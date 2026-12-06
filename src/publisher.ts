@@ -115,6 +115,41 @@ export type PublishedOutput
     | { type: 'triage_issue', issueNumber: number, commentId: number, url?: string, updated: boolean, labels: string[] }
     | { type: 'update_pr', prNumber: number, url?: string, updated: boolean }
 
+const AI_DISCLOSURE_LINE_REGEX = /^\s*>\s*🤖\s*AI disclosure:/i
+
+/**
+ * Deterministically deduplicates multiple `> 🤖 AI disclosure:` lines outside fenced code blocks,
+ * preserving only the first existing disclosure line.
+ */
+function deduplicateAiDisclosureLines(body: string): string {
+  const normalized = body.replaceAll('\r\n', '\n')
+  const lines = normalized.split('\n')
+  const kept: string[] = []
+  let inFence = false
+  let seenDisclosure = false
+
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence
+      kept.push(line)
+      continue
+    }
+    if (!inFence && AI_DISCLOSURE_LINE_REGEX.test(line)) {
+      if (seenDisclosure) {
+        // Collapse an extra blank line left immediately before the dropped duplicate disclosure.
+        if (kept.length > 0 && kept[kept.length - 1]!.trim() === '')
+          kept.pop()
+        continue
+      }
+      seenDisclosure = true
+    }
+    kept.push(line)
+  }
+
+  return kept.join('\n')
+}
+
 export interface SafeOutputsPublisher {
   publish: (proposal: SafeOutputProposal, signal?: AbortSignal) => Promise<Result<PublishedOutput, TaskFailure>>
   publishAll: (proposals: readonly SafeOutputProposal[], signal?: AbortSignal) => Promise<Result<PublishedOutput[], TaskFailure>>
@@ -1730,7 +1765,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         const currentTitle = typeof prObj.title === 'string' ? prObj.title : ''
         const currentBody = typeof prObj.body === 'string' ? prObj.body : ''
         const nextTitle = scrubbed.title !== undefined ? scrubbed.title.trim() : undefined
-        const nextBody = scrubbed.body
+        const nextBody = scrubbed.body !== undefined ? deduplicateAiDisclosureLines(scrubbed.body) : undefined
 
         const patchPayload: { title?: string, body?: string } = {}
         if (nextTitle !== undefined && nextTitle.length > 0 && nextTitle !== currentTitle)

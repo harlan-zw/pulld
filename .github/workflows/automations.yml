@@ -154,6 +154,7 @@ jobs:
           COLLECT_COMMAND: ${{ inputs.collect-command }}
           GH_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
         run: |
           set -euo pipefail
           if [ "$ROUTINE" = "custom" ] && [ -z "$PROMPT" ] && [ -z "$PROMPT_FILE" ] && [ -z "$SCRIPT" ]; then
@@ -162,27 +163,107 @@ jobs:
           fi
 
           CONTEXT_PATH="/tmp/pulld-schedule-context.json"
+          RAW_FAILED_RUNS_FILE="/tmp/pulld-raw-failed-runs.json"
+          SUCCESS_RUNS_FILE="/tmp/pulld-success-runs.json"
+          OPEN_PR_BRANCHES_FILE="/tmp/pulld-open-pr-branches.json"
           FAILED_RUNS_FILE="/tmp/pulld-failed-runs.json"
           FAILED_LOGS_DIR="/tmp/pulld-failed-logs"
           OPEN_PRS_FILE="/tmp/pulld-open-prs.json"
           COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"
           : > "$COLLECT_OUTPUT_FILE"
-          rm -f "$FAILED_RUNS_FILE" "$OPEN_PRS_FILE"
+          rm -f "$RAW_FAILED_RUNS_FILE" "$SUCCESS_RUNS_FILE" "$OPEN_PR_BRANCHES_FILE" "$FAILED_RUNS_FILE" "$OPEN_PRS_FILE"
           rm -rf "$FAILED_LOGS_DIR"
           mkdir -p "$FAILED_LOGS_DIR"
 
           if [ "$ROUTINE" = "ci-review" ] && [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
-            gh run list --repo "$GITHUB_REPOSITORY" --status failure --limit 10 \
+            gh run list --repo "$GITHUB_REPOSITORY" --status failure --limit 30 \
               --json databaseId,name,workflowName,headBranch,headSha,event,conclusion,createdAt,url \
-              > "$FAILED_RUNS_FILE" 2>/dev/null || rm -f "$FAILED_RUNS_FILE"
+              > "$RAW_FAILED_RUNS_FILE" 2>/dev/null || rm -f "$RAW_FAILED_RUNS_FILE"
 
-            if [ -f "$FAILED_RUNS_FILE" ]; then
+            gh run list --repo "$GITHUB_REPOSITORY" --status success --limit 30 \
+              --json databaseId,workflowName,headBranch,createdAt \
+              > "$SUCCESS_RUNS_FILE" 2>/dev/null || rm -f "$SUCCESS_RUNS_FILE"
+
+            gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 50 \
+              --json headRefName \
+              > "$OPEN_PR_BRANCHES_FILE" 2>/dev/null || rm -f "$OPEN_PR_BRANCHES_FILE"
+
+            if [ -f "$RAW_FAILED_RUNS_FILE" ]; then
+              RAW_FAILED_RUNS_FILE="$RAW_FAILED_RUNS_FILE" \
+              SUCCESS_RUNS_FILE="$SUCCESS_RUNS_FILE" \
+              OPEN_PR_BRANCHES_FILE="$OPEN_PR_BRANCHES_FILE" \
+              FAILED_RUNS_FILE="$FAILED_RUNS_FILE" \
+              DEFAULT_BRANCH="$DEFAULT_BRANCH" \
+              node -e '
+                const fs = require("node:fs")
+                const readArray = (p) => {
+                  if (!p || !fs.existsSync(p)) return []
+                  try {
+                    const parsed = JSON.parse(fs.readFileSync(p, "utf8"))
+                    return Array.isArray(parsed) ? parsed : []
+                  }
+                  catch {
+                    return []
+                  }
+                }
+                const failedRuns = readArray(process.env.RAW_FAILED_RUNS_FILE)
+                const successRuns = readArray(process.env.SUCCESS_RUNS_FILE)
+                const openPrs = readArray(process.env.OPEN_PR_BRANCHES_FILE)
+                const defaultBranch = (process.env.DEFAULT_BRANCH || "main").trim()
+                const activeBranches = new Set([defaultBranch])
+                for (const pr of openPrs) {
+                  if (pr && typeof pr.headRefName === "string" && pr.headRefName.trim().length > 0)
+                    activeBranches.add(pr.headRefName.trim())
+                }
+                const newestSuccessByWorkflowBranch = new Map()
+                const newestSuccessByBranch = new Map()
+                for (const run of successRuns) {
+                  if (!run || typeof run.headBranch !== "string" || typeof run.createdAt !== "string")
+                    continue
+                  const ts = Date.parse(run.createdAt)
+                  if (!Number.isFinite(ts))
+                    continue
+                  const wf = typeof run.workflowName === "string" ? run.workflowName.trim() : ""
+                  const key = `${wf}\0${run.headBranch}`
+                  if (ts > (newestSuccessByWorkflowBranch.get(key) ?? -Infinity))
+                    newestSuccessByWorkflowBranch.set(key, ts)
+                  if (ts > (newestSuccessByBranch.get(run.headBranch) ?? -Infinity))
+                    newestSuccessByBranch.set(run.headBranch, ts)
+                }
+                const cutoffMs = Date.now() - 7 * 24 * 60 * 60 * 1000
+                const active = []
+                for (const run of failedRuns) {
+                  if (!run || !Number.isSafeInteger(run.databaseId) || run.databaseId <= 0)
+                    continue
+                  const createdMs = typeof run.createdAt === "string" ? Date.parse(run.createdAt) : Number.NaN
+                  if (!Number.isFinite(createdMs) || createdMs < cutoffMs)
+                    continue
+                  const branch = typeof run.headBranch === "string" ? run.headBranch.trim() : ""
+                  if (!branch || !activeBranches.has(branch))
+                    continue
+                  if (run.conclusion === "startup_failure")
+                    continue
+                  const wf = typeof run.workflowName === "string" ? run.workflowName.trim() : ""
+                  const latestSameWfSuccess = newestSuccessByWorkflowBranch.get(`${wf}\0${branch}`)
+                  if (latestSameWfSuccess !== undefined && latestSameWfSuccess > createdMs)
+                    continue
+                  // Drop legacy renamed Octorun workflows when a newer green run exists on the same branch.
+                  if (/\boctorun\b/i.test(wf)) {
+                    const latestBranchSuccess = newestSuccessByBranch.get(branch)
+                    if (latestBranchSuccess !== undefined && latestBranchSuccess > createdMs)
+                      continue
+                  }
+                  active.push(run)
+                }
+                fs.writeFileSync(process.env.FAILED_RUNS_FILE, JSON.stringify(active, null, 2))
+              '
+
               RUN_IDS=$(FAILED_RUNS_FILE="$FAILED_RUNS_FILE" node -e '
                 const fs = require("node:fs")
                 try {
                   const runs = JSON.parse(fs.readFileSync(process.env.FAILED_RUNS_FILE, "utf8"))
                   if (Array.isArray(runs)) {
-                    for (const run of runs.slice(0, 3)) {
+                    for (const run of runs.slice(0, 5)) {
                       if (run && Number.isSafeInteger(run.databaseId) && run.databaseId > 0)
                         console.log(run.databaseId)
                     }
@@ -191,12 +272,30 @@ jobs:
                 catch {}
               ')
 
+              ZERO_JOB_IDS=""
               for RUN_ID in $RUN_IDS; do
                 if [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
+                  JOB_COUNT="$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json jobs --jq '.jobs | length' 2>/dev/null || echo "")"
+                  if [ "$JOB_COUNT" = "0" ]; then
+                    ZERO_JOB_IDS="${ZERO_JOB_IDS} ${RUN_ID}"
+                    continue
+                  fi
                   (gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --log-failed 2>/dev/null || true) \
                     | tail -c 8000 > "$FAILED_LOGS_DIR/${RUN_ID}.log" || true
                 fi
               done
+
+              if [ -n "${ZERO_JOB_IDS// }" ]; then
+                FAILED_RUNS_FILE="$FAILED_RUNS_FILE" ZERO_JOB_IDS="$ZERO_JOB_IDS" node -e '
+                  const fs = require("node:fs")
+                  const drop = new Set((process.env.ZERO_JOB_IDS || "").trim().split(/\s+/).filter(Boolean).map(Number))
+                  const runs = JSON.parse(fs.readFileSync(process.env.FAILED_RUNS_FILE, "utf8"))
+                  if (Array.isArray(runs)) {
+                    const kept = runs.filter(r => !drop.has(r.databaseId))
+                    fs.writeFileSync(process.env.FAILED_RUNS_FILE, JSON.stringify(kept, null, 2))
+                  }
+                '
+              fi
             fi
           fi
 

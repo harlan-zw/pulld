@@ -515,4 +515,75 @@ describe('runFleetDigest', () => {
     expect(authHeaders.some(line => line.includes('/repos/harlan-zw/ok-repo/') && line.includes('Bearer inst_harlan-zw_ok-repo_read'))).toBe(true)
     expect(authHeaders.some(line => line.includes('/repos/harlan-zw/digest-hub/') && line.includes('Bearer inst_harlan-zw_digest-hub_comment'))).toBe(true)
   })
+
+  it('paginates /issues?state=open&per_page=100 via Link headers when collecting tracking issues', async () => {
+    const issueUrls: string[] = []
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+
+      if (method === 'GET' && url.endsWith('/repos/harlan-zw/busy/contents/.pulld.yaml'))
+        return jsonResponse({ message: 'Not Found' }, 404)
+      if (method === 'GET' && url.includes('/repos/harlan-zw/busy/pulls?state=open'))
+        return jsonResponse([])
+      if (method === 'GET' && url.includes('/repos/harlan-zw/busy/issues?state=open')) {
+        issueUrls.push(url)
+        if (!url.includes('page=2')) {
+          return new Response(JSON.stringify([
+            {
+              number: 1,
+              title: 'Regular bug',
+              html_url: 'https://github.com/harlan-zw/busy/issues/1',
+              user: { login: 'harlan-zw' },
+              author_association: 'OWNER',
+              body: 'Not a state issue',
+            },
+          ]), {
+            status: 200,
+            headers: {
+              'content-type': 'application/json',
+              'link': '<https://api.github.com/repos/harlan-zw/busy/issues?state=open&per_page=100&page=2>; rel="next"',
+            },
+          })
+        }
+        return jsonResponse([
+          {
+            number: 150,
+            title: 'CI review tracking',
+            html_url: 'https://github.com/harlan-zw/busy/issues/150',
+            user: { login: 'github-actions[bot]' },
+            author_association: 'NONE',
+            updated_at: '2026-12-06T22:10:00Z',
+            body: '<!-- pulld:state:ci-review -->\nActive CI issue.',
+          },
+        ])
+      }
+
+      return jsonResponse({ message: `Unhandled ${method} ${url}` }, 500)
+    }
+
+    const result = await runFleetDigest({
+      repos: ['harlan-zw/busy'],
+      dryRun: true,
+      token: 'ghs_test_token',
+      updatedAt: '2026-12-06T22:30:00Z',
+      fetch: mockFetch,
+    })
+
+    expect(result._tag).toBe('Ok')
+    if (result._tag !== 'Ok')
+      return
+    expect(issueUrls).toHaveLength(2)
+    expect(issueUrls[0]).toContain('per_page=100')
+    expect(issueUrls[1]).toContain('page=2')
+    expect(result.value.trackingIssues).toEqual([
+      {
+        repo: 'harlan-zw/busy',
+        number: 150,
+        title: 'CI review tracking',
+        url: 'https://github.com/harlan-zw/busy/issues/150',
+        updatedAt: '2026-12-06T22:10:00Z',
+      },
+    ])
+  })
 })

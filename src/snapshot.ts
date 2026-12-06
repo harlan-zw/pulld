@@ -107,9 +107,12 @@ export interface BuildSnapshotOptions {
   workspaceDir: string
   baseRef?: string
   contextJson?: JsonObject
+  extraFiles?: Readonly<Record<string, string>>
   maxBytes?: number
   maxFileBytes?: number
 }
+
+const SAFE_EXTRA_FILE_NAME_PATTERN = /^[\w.-]+$/
 
 export interface BuiltSnapshot {
   archive: Buffer
@@ -349,6 +352,19 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
     if (options.contextJson !== undefined) {
       await writeFile(join(stagingDir, '.pulld-context.json'), JSON.stringify(options.contextJson, null, 2), 'utf8')
       includedFiles++
+    }
+
+    if (options.extraFiles !== undefined) {
+      for (const [name, content] of Object.entries(options.extraFiles)) {
+        if (!SAFE_EXTRA_FILE_NAME_PATTERN.test(name) || name === '.' || name === '..') {
+          return err({
+            _tag: 'Configuration',
+            message: `Invalid extraFiles filename: "${name}". Must be a root-level filename without path separators.`,
+          })
+        }
+        await writeFile(join(stagingDir, name), content, 'utf8')
+        includedFiles++
+      }
     }
 
     const packed = await execFileAsync('tar', ['-czf', archivePath, '-C', stagingDir, '.'], {

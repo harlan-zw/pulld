@@ -579,6 +579,28 @@ describe('evaluateBuiltInRoutineGate', () => {
       routine: 'ci-review',
       hasOpenStateIssue: false,
     })).toBeNull()
+
+    expect(evaluateBuiltInRoutineGate({
+      routine: 'ci-review',
+      hasOpenStateIssue: false,
+      failedRuns: [
+        { databaseId: 2, conclusion: 'startup_failure' },
+        { databaseId: 3, jobsCount: 0 },
+      ],
+    })).toEqual({
+      _tag: 'Skip',
+      reason: 'No actionable failed workflow runs.',
+    })
+
+    expect(evaluateBuiltInRoutineGate({
+      routine: 'ci-review',
+      hasOpenStateIssue: true,
+      failedRuns: [{ databaseId: 2, conclusion: 'startup_failure' }],
+    })).toEqual({
+      _tag: 'CloseStateIssue',
+      title: 'CI review: all checks green',
+      body: 'No recent failed workflow runs remain.',
+    })
   })
 
   it('handles stale-prs skip, closeStateIssue, and proceed cases', () => {

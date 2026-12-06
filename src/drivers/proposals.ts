@@ -42,6 +42,7 @@ export function buildDriverSystemPrompt(job: JobSpec, extraRules?: string): stri
     '',
     '## Job Context',
     ...contextLines,
+    '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
     '',
     '## Required Structured Safe Outputs',
     `Allowed output types for this job: ${allowed.join(', ')}.`,
@@ -59,14 +60,15 @@ export function buildDriverSystemPrompt(job: JobSpec, extraRules?: string): stri
     '- Answer first. Short lines, plain words, active voice.',
     '- Never write filler intros ("Thanks, this is a well-structured feature..."), "Checked and fine" walls, or apologies about not running tests.',
     '- Never use em dashes or hyphens as dashes.',
-    '- For `post_review`, always populate `findings` (use `[]` when clean) and keep `body` empty (`""`) or a single sentence under 160 chars; Pulld renders the canonical status comment and inline cards automatically.',
-    '- Score each finding with `severity` (`critical|high|medium|low`) and `confidence` (0 to 100): `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` is hidden as noise. Omit `worth`, `visionFit`, and `scopeFit` unless relevant; do not explain scores in prose.',
+    '- For `post_review`, emit ONLY the `pulld-proposals` block (no pre-JSON narrative summary or test-running apologies), always populate `findings` (use `[]` when clean), and keep `body` empty (`""`) or a single sentence under 160 chars; Pulld renders the canonical status comment and inline cards automatically.',
+    '- Score each finding with `severity` (`critical|high|medium|low`) and `confidence` (0 to 100): `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` is hidden as noise. Populate `worth`, `visionFit`, and `scopeFit` when reviewing PRs; do not explain scores in prose.',
   ]
 
   if (allowed.includes('propose_patch')) {
     sections.push(
       '',
       'If you edited files inside the workspace for a `propose_patch` proposal, you may include an explicit unified `diff` or omit `diff` so the daemon can capture `git diff` from the workspace.',
+      'The daemon sandbox has no `node_modules` or `gh` credentials; emitted `propose_patch` diffs are verified in GitHub Actions by the runner\'s `verify` loop.',
     )
   }
 

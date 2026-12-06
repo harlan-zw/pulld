@@ -1,4 +1,5 @@
 # Opt-in label-triggered fork-safe pull request review (pulld:review).
+# Note: GitHub disables pull_request_target on public repositories by default unless enabled in repository/org Actions settings; otherwise label events produce startup_failure.
 # Runs with zero checkout (trust-tier: untrusted, outputs clamped to post_review,comment).
 # Comment commands and review thread replies are handled by pulld.yml with zero overlap.
 # Reads PULLD_RELAY_URL from organization or repository variables automatically.
