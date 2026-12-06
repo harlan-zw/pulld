@@ -3875,4 +3875,335 @@ describe('pulld action v1', () => {
     // Final review overview
     expect(postedComments.at(-1)).toContain(`[run logs](${runUrl}) · [AI policy](${policyUrl})`)
   })
+
+  it('skips state issues, bot-triggered issues, and non-maintainer labelers while allowing trusted maintainer issue implementation', async () => {
+    const submittedJobs: Array<Record<string, unknown>> = []
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (method === 'GET' && url.includes('/collaborators/triage-user/permission'))
+        return new Response(JSON.stringify({ permission: 'triage' }), { status: 200 })
+      if (method === 'GET' && url.includes('/collaborators/trusted-collab/permission'))
+        return new Response(JSON.stringify({ permission: 'write' }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        submittedJobs.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const baseOpts = {
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'issues',
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    } as const
+
+    // 1. issues:opened on a Pulld state tracking issue -> neutral no_op, 0 relay calls
+    const stateOpened = await runAction({
+      ...baseOpts,
+      eventPayload: {
+        action: 'opened',
+        sender: { login: 'harlan-zw', type: 'User' },
+        issue: {
+          number: 63,
+          title: 'CI review',
+          body: '<!-- pulld:state:ci-review -->\nScheduled CI review.',
+          user: { login: 'harlan-zw', type: 'User' },
+        },
+      },
+    })
+    expect(stateOpened._tag).toBe('Ok')
+    if (stateOpened._tag === 'Ok') {
+      expect(stateOpened.value.status).toBe('neutral')
+      expect(stateOpened.value.neutralReason).toBe('no_op')
+    }
+
+    // 2. issues:labeled on a Pulld state tracking issue even by repo owner -> neutral no_op, 0 relay calls
+    const stateLabeled = await runAction({
+      ...baseOpts,
+      eventPayload: {
+        action: 'labeled',
+        label: { name: 'ready' },
+        sender: { login: 'harlan-zw', type: 'User' },
+        issue: {
+          number: 63,
+          title: 'CI review',
+          body: '<!-- pulld:state:ci-review -->\nScheduled CI review.',
+          user: { login: 'harlan-zw', type: 'User' },
+        },
+      },
+    })
+    expect(stateLabeled._tag).toBe('Ok')
+    if (stateLabeled._tag === 'Ok') {
+      expect(stateLabeled.value.status).toBe('neutral')
+      expect(stateLabeled.value.neutralReason).toBe('no_op')
+    }
+
+    // 3. issues:opened by a Bot user -> neutral no_op, 0 relay calls
+    const botOpened = await runAction({
+      ...baseOpts,
+      eventPayload: {
+        action: 'opened',
+        sender: { login: 'harlan-github-agent[bot]', type: 'Bot' },
+        issue: {
+          number: 64,
+          title: 'Automated report',
+          body: 'Automated issue body.',
+          user: { login: 'harlan-github-agent[bot]', type: 'Bot' },
+        },
+      },
+    })
+    expect(botOpened._tag).toBe('Ok')
+    if (botOpened._tag === 'Ok') {
+      expect(botOpened.value.status).toBe('neutral')
+      expect(botOpened.value.neutralReason).toBe('no_op')
+    }
+
+    // 4. issues:opened where issue.user is a Bot even if sender omits Bot type -> neutral no_op
+    const botAuthorOpened = await runAction({
+      ...baseOpts,
+      eventPayload: {
+        action: 'opened',
+        sender: { login: 'dependabot[bot]' },
+        issue: {
+          number: 65,
+          title: 'Bump dep',
+          body: 'Dependabot issue.',
+          user: { login: 'dependabot[bot]', type: 'Bot' },
+        },
+      },
+    })
+    expect(botAuthorOpened._tag).toBe('Ok')
+    if (botAuthorOpened._tag === 'Ok') {
+      expect(botAuthorOpened.value.status).toBe('neutral')
+      expect(botAuthorOpened.value.neutralReason).toBe('no_op')
+    }
+
+    // 5. issues:labeled (ready & pulld:implement) by a Bot sender -> neutral no_op, 0 relay calls
+    for (const labelName of ['ready', 'pulld:implement']) {
+      const botLabeled = await runAction({
+        ...baseOpts,
+        eventPayload: {
+          action: 'labeled',
+          label: { name: labelName },
+          sender: { login: 'harlan-github-agent[bot]', type: 'Bot' },
+          issue: {
+            number: 66,
+            title: 'Human issue',
+            body: 'Please fix this bug.',
+            user: { login: 'some-user', type: 'User' },
+          },
+        },
+      })
+      expect(botLabeled._tag).toBe('Ok')
+      if (botLabeled._tag === 'Ok') {
+        expect(botLabeled.value.status).toBe('neutral')
+        expect(botLabeled.value.neutralReason).toBe('no_op')
+      }
+    }
+
+    // 6. issues:labeled (pulld:implement) by non-maintainer outsider or triage-only user -> neutral no_op
+    const outsiderLabeled = await runAction({
+      ...baseOpts,
+      eventPayload: {
+        action: 'labeled',
+        label: { name: 'pulld:implement' },
+        sender: { login: 'random-outsider', type: 'User', author_association: 'NONE' },
+        issue: {
+          number: 67,
+          title: 'Human issue',
+          body: 'Please fix this bug.',
+          user: { login: 'random-outsider', type: 'User' },
+        },
+      },
+    })
+    expect(outsiderLabeled._tag).toBe('Ok')
+    if (outsiderLabeled._tag === 'Ok') {
+      expect(outsiderLabeled.value.status).toBe('neutral')
+      expect(outsiderLabeled.value.neutralReason).toBe('no_op')
+    }
+
+    const triageLabeled = await runAction({
+      ...baseOpts,
+      eventPayload: {
+        action: 'labeled',
+        label: { name: 'ready' },
+        sender: { login: 'triage-user', type: 'User' },
+        issue: {
+          number: 68,
+          title: 'Human issue',
+          body: 'Please fix this bug.',
+          user: { login: 'some-user', type: 'User' },
+        },
+      },
+    })
+    expect(triageLabeled._tag).toBe('Ok')
+    if (triageLabeled._tag === 'Ok') {
+      expect(triageLabeled.value.status).toBe('neutral')
+      expect(triageLabeled.value.neutralReason).toBe('no_op')
+    }
+
+    expect(submittedJobs).toHaveLength(0)
+
+    // 7. issues:labeled (pulld:implement) by human repo owner -> proceeds as trusted with propose_patch
+    const ownerLabeled = await runAction({
+      ...baseOpts,
+      eventPayload: {
+        action: 'labeled',
+        label: { name: 'pulld:implement' },
+        sender: { login: 'harlan-zw', type: 'User' },
+        issue: {
+          number: 69,
+          title: 'Fix relay error detail',
+          body: 'Surface relay error body on 4xx responses.',
+          user: { login: 'some-contributor', type: 'User' },
+        },
+      },
+    })
+    expect(ownerLabeled._tag).toBe('Ok')
+    if (ownerLabeled._tag === 'Ok')
+      expect(ownerLabeled.value.neutralReason).toBe('daemon_offline')
+
+    // 8. issues:labeled (ready) by human collaborator with write permission -> proceeds as trusted with propose_patch
+    const collabLabeled = await runAction({
+      ...baseOpts,
+      eventPayload: {
+        action: 'labeled',
+        label: { name: 'ready' },
+        sender: { login: 'trusted-collab', type: 'User' },
+        issue: {
+          number: 70,
+          title: 'Add retry guard',
+          body: 'Guard transient retry loop.',
+          user: { login: 'some-contributor', type: 'User' },
+        },
+      },
+    })
+    expect(collabLabeled._tag).toBe('Ok')
+    if (collabLabeled._tag === 'Ok')
+      expect(collabLabeled.value.neutralReason).toBe('daemon_offline')
+
+    expect(submittedJobs).toHaveLength(2)
+    expect(submittedJobs[0]?.trustTier).toBe('trusted')
+    expect(submittedJobs[0]?.allowedOutputs).toEqual(['propose_patch', 'comment'])
+    expect(submittedJobs[1]?.trustTier).toBe('trusted')
+    expect(submittedJobs[1]?.allowedOutputs).toEqual(['propose_patch', 'comment'])
+  })
+
+  it('surfaces scrubbed relay HTTP error details on job registration and snapshot upload, falling back cleanly on non-JSON', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-relay-err-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'index.ts'), 'export const ok = true\n', 'utf8')
+
+    // 1. POST /v1/jobs HTTP 400 with structured error payload
+    const job400Res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Review changes.',
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      fetch: vi.fn(async () => new Response(JSON.stringify({
+        ok: false,
+        error: { code: 'invalid_spec', message: 'unknown field foo in JobSpec' },
+      }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      })) as unknown as typeof globalThis.fetch,
+      onLog: () => {},
+    })
+    expect(job400Res._tag).toBe('Err')
+    if (job400Res._tag === 'Err') {
+      expect(job400Res.error._tag).toBe('Permanent')
+      expect(job400Res.error.message).toBe('Relay job registration failed with HTTP 400: [invalid_spec] unknown field foo in JobSpec')
+    }
+
+    // 2. Snapshot upload PUT /v1/snapshots/:id HTTP 403 with structured error payload
+    const snap403Res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Review changes.',
+      workspaceDir: wsDir,
+      skipSnapshot: false,
+      relayToken: 'static-client-token',
+      fetch: vi.fn(async () => new Response(JSON.stringify({
+        ok: false,
+        error: { code: 'forbidden', message: 'OIDC token repository does not match snapshot owner' },
+      }), {
+        status: 403,
+        headers: { 'content-type': 'application/json' },
+      })) as unknown as typeof globalThis.fetch,
+      onLog: () => {},
+    })
+    expect(snap403Res._tag).toBe('Err')
+    if (snap403Res._tag === 'Err') {
+      expect(snap403Res.error._tag).toBe('Authorization')
+      expect(snap403Res.error.message).toBe('Relay snapshot upload failed with HTTP 403: [forbidden] OIDC token repository does not match snapshot owner')
+    }
+
+    // 3. Non-JSON error body falls back cleanly to status only without throwing
+    const nonJsonRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Review changes.',
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      fetch: vi.fn(async () => new Response('<html><body>502 Bad Gateway</body></html>', {
+        status: 502,
+        headers: { 'content-type': 'text/html' },
+      })) as unknown as typeof globalThis.fetch,
+      onLog: () => {},
+    })
+    expect(nonJsonRes._tag).toBe('Err')
+    if (nonJsonRes._tag === 'Err') {
+      expect(nonJsonRes.error._tag).toBe('Transient')
+      expect(nonJsonRes.error.message).toBe('Relay job registration failed with HTTP 502.')
+    }
+
+    // 4. Secret-like tokens and privateDetails in relay error messages are redacted and long messages truncated
+    const secretToken = 'ghp_1234567890abcdef1234567890abcdef'
+    const fakeJwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNDU2'
+    const longSuffix = 'x'.repeat(400)
+    const secretErrRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Review changes.',
+      skipSnapshot: true,
+      relayToken: 'super-secret-relay-token-9999',
+      privateDetails: ['hogwild.internal.lan'],
+      fetch: vi.fn(async () => new Response(JSON.stringify({
+        ok: false,
+        error: {
+          code: 'auth_error',
+          message: `Rejected token ${secretToken} jwt ${fakeJwt} client super-secret-relay-token-9999 host hogwild.internal.lan ${longSuffix}`,
+        },
+      }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      })) as unknown as typeof globalThis.fetch,
+      onLog: () => {},
+    })
+    expect(secretErrRes._tag).toBe('Err')
+    if (secretErrRes._tag === 'Err') {
+      expect(secretErrRes.error._tag).toBe('Authorization')
+      expect(secretErrRes.error.message).toContain('HTTP 401: [auth_error]')
+      expect(secretErrRes.error.message).not.toContain(secretToken)
+      expect(secretErrRes.error.message).not.toContain(fakeJwt)
+      expect(secretErrRes.error.message).not.toContain('super-secret-relay-token-9999')
+      expect(secretErrRes.error.message).not.toContain('hogwild.internal.lan')
+      expect(secretErrRes.error.message).toContain('ghp_***')
+      expect(secretErrRes.error.message).toContain('[REDACTED_JWT]')
+      expect(secretErrRes.error.message).toContain('[REDACTED_PRIVATE]')
+      expect(secretErrRes.error.message.length).toBeLessThanOrEqual('Relay job registration failed with HTTP 401: '.length + 300)
+    }
+  })
 })

@@ -1149,6 +1149,73 @@ async function fetchOpenBotPriorFindings(
   return ok(findings)
 }
 
+const PULLD_STATE_MARKER_PATTERN = /<!--\s*pulld:state:[^>]+-->/i
+const MAX_RELAY_ERROR_DETAIL_CHARS = 300
+const MAX_RELAY_ERROR_BODY_BYTES = 64 * 1024
+
+function hasPulldStateMarker(body: unknown): boolean {
+  return typeof body === 'string' && PULLD_STATE_MARKER_PATTERN.test(body)
+}
+
+function isBotGitHubActor(actor: Record<string, unknown> | null): boolean {
+  if (!actor)
+    return false
+  const actorType = typeof actor.type === 'string' ? actor.type.trim().toLowerCase() : ''
+  if (actorType === 'bot')
+    return true
+  const login = typeof actor.login === 'string' ? actor.login.trim().toLowerCase() : ''
+  return login.endsWith('[bot]')
+}
+
+async function readRelayErrorDetail(
+  response: Response,
+  privateDetails?: readonly string[],
+): Promise<string | null> {
+  const rawText = await response.text().catch(() => {
+    // Unreadable error response body falls back to HTTP status only.
+    return ''
+  })
+  if (!rawText || rawText.length > MAX_RELAY_ERROR_BODY_BYTES)
+    return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText)
+  }
+  catch {
+    // Non-JSON relay error body (for example proxy HTML) falls back to HTTP status only.
+    return null
+  }
+  if (!isPlainObject(parsed))
+    return null
+  const errorObj = isPlainObject(parsed.error) ? parsed.error : null
+  const rawMessage = typeof errorObj?.message === 'string'
+    ? errorObj.message
+    : typeof parsed.message === 'string'
+      ? parsed.message
+      : ''
+  const rawCode = typeof errorObj?.code === 'string' ? errorObj.code : ''
+  const cleanMessage = rawMessage
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleanMessage)
+    return null
+  const cleanCode = rawCode
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const combined = cleanCode ? `[${cleanCode}] ${cleanMessage}` : cleanMessage
+  const scrubbed = redactSecrets(
+    combined,
+    privateDetails && privateDetails.length > 0 ? { privateDetails } : {},
+  )
+  if (scrubbed.length <= MAX_RELAY_ERROR_DETAIL_CHARS)
+    return scrubbed
+  return `${scrubbed.slice(0, MAX_RELAY_ERROR_DETAIL_CHARS - 1).trimEnd()}…`
+}
+
 function isTrustedCommentAuthor(eventPayload: JsonObject | undefined, ownerLogin: string): boolean {
   if (!eventPayload)
     return false
@@ -1184,6 +1251,41 @@ async function isTrustedCheckboxEditor(
   if (sender && typeof sender.author_association === 'string')
     return false
   if (comment && isTrustedMaintainerAuthor(comment) && (!senderLogin || (commentUserLogin !== undefined && commentUserLogin.toLowerCase() === senderLogin.toLowerCase())))
+    return true
+  if (senderLogin && hasGitHubAuth) {
+    const permRes = await githubRest('read', `${repoPath}/collaborators/${encodeURIComponent(senderLogin)}/permission`)
+    if (permRes._tag === 'Ok') {
+      const permission = githubObject(permRes.value.data)?.permission
+      if (permission === 'admin' || permission === 'maintain' || permission === 'write')
+        return true
+    }
+  }
+  return false
+}
+
+async function isTrustedIssueLabeler(
+  eventPayload: JsonObject | undefined,
+  ownerLogin: string,
+  repoPath: string,
+  hasGitHubAuth: boolean,
+  githubRest: GitHubRestFn,
+): Promise<boolean> {
+  if (!eventPayload)
+    return false
+  const sender = githubObject(eventPayload.sender)
+  if (!sender || isBotGitHubActor(sender))
+    return false
+  const senderLogin = typeof sender.login === 'string' ? sender.login.trim() : undefined
+  if (senderLogin && senderLogin.toLowerCase() === ownerLogin.toLowerCase())
+    return true
+  if (isTrustedMaintainerAuthor(sender))
+    return true
+  if (typeof sender.author_association === 'string')
+    return false
+  const issue = githubObject(eventPayload.issue)
+  const issueUser = githubObject(issue?.user)
+  const issueUserLogin = typeof issueUser?.login === 'string' ? issueUser.login.trim() : undefined
+  if (issue && isTrustedMaintainerAuthor(issue) && senderLogin && issueUserLogin && issueUserLogin.toLowerCase() === senderLogin.toLowerCase())
     return true
   if (senderLogin && hasGitHubAuth) {
     const permRes = await githubRest('read', `${repoPath}/collaborators/${encodeURIComponent(senderLogin)}/permission`)
@@ -2200,13 +2302,26 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
   else if (normalizedEventName && ZERO_TOUCH_EVENTS.has(normalizedEventName) && (effectivePrompt.length === 0 || resolvedOutputs === undefined)) {
+    if (normalizedEventName === 'issues' && effectivePrompt.length === 0) {
+      if (hasPulldStateMarker(payloadIssue?.body) || hasPulldStateMarker(effectiveContextJson?.issueBody))
+        return returnNeutralNoOp('Ignoring Pulld state tracking issue. Exiting neutrally.')
+
+      const payloadSender = githubObject(eventPayload?.sender)
+      if (isBotGitHubActor(payloadSender))
+        return returnNeutralNoOp('Ignoring issues event triggered by bot actor. Exiting neutrally.')
+
+      if (eventAction === 'opened') {
+        const issueUser = githubObject(payloadIssue?.user)
+        if (isBotGitHubActor(issueUser))
+          return returnNeutralNoOp('Ignoring issue opened by bot actor. Exiting neutrally.')
+      }
+    }
     if (normalizedEventName === 'pull_request_review_comment' && effectivePrompt.length === 0) {
       if (eventAction && eventAction !== 'created')
         return returnNeutralNoOp(`Ignoring pull_request_review_comment "${eventAction}" event. Exiting neutrally.`)
 
       const payloadSender = githubObject(eventPayload?.sender)
-      const senderType = typeof payloadSender?.type === 'string' ? payloadSender.type.trim().toLowerCase() : ''
-      if (senderType === 'bot')
+      if (isBotGitHubActor(payloadSender))
         return returnNeutralNoOp('Ignoring pull request review comment from bot actor. Exiting neutrally.')
 
       if (!isTrustedCommentAuthor(eventPayload, parsedRepo.value.owner))
@@ -2249,6 +2364,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         return returnNeutralNoOp(`Event "${normalizedEventName}"${eventAction ? ` (${eventAction})` : ''} does not trigger Pulld work. Exiting neutrally.`)
     }
     else {
+      if (normalizedEventName === 'issues' && eventAction === 'labeled' && effectivePrompt.length === 0) {
+        if ((options.trustTier ?? 'trusted') !== 'trusted')
+          return returnNeutralNoOp('Ignoring issues labeled event with untrusted trustTier. Exiting neutrally.')
+        const trustedLabeler = await isTrustedIssueLabeler(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubRest)
+        if (!trustedLabeler)
+          return returnNeutralNoOp('Ignoring issues labeled event from non-maintainer actor. Exiting neutrally.')
+      }
       if (effectivePrompt.length === 0)
         effectivePrompt = defaults.prompt
       if (resolvedOutputs === undefined)
@@ -2868,6 +2990,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const relayHeaders: Record<string, string> = {
     ...(relayAuthToken ? { authorization: `Bearer ${relayAuthToken}` } : {}),
   }
+  const relayErrorPrivateDetails = [
+    ...(options.privateDetails ?? []),
+    ...(relayAuthToken ? [relayAuthToken] : []),
+  ]
 
   // 2. Build and upload stripped snapshot unless skipped.
   let snapshotUrl: string | undefined
@@ -2901,9 +3027,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return uploadRes
     }
     if (!uploadRes.value.ok) {
+      const detail = await readRelayErrorDetail(uploadRes.value, relayErrorPrivateDetails)
       const failure: TaskFailure = {
         _tag: uploadRes.value.status >= 500 ? 'Transient' : uploadRes.value.status === 401 || uploadRes.value.status === 403 ? 'Authorization' : 'Permanent',
-        message: `Relay snapshot upload failed with HTTP ${uploadRes.value.status}.`,
+        message: detail
+          ? `Relay snapshot upload failed with HTTP ${uploadRes.value.status}: ${detail}`
+          : `Relay snapshot upload failed with HTTP ${uploadRes.value.status}.`,
       }
       await cleanupPreFlightFailure('⚪ **Error** · failed to upload repository snapshot', 'Review failed', failure.message)
       return err(failure)
@@ -2982,9 +3111,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   if (!registerRes.value.ok) {
+    const detail = await readRelayErrorDetail(registerRes.value, relayErrorPrivateDetails)
     const failure: TaskFailure = {
       _tag: registerRes.value.status >= 500 ? 'Transient' : registerRes.value.status === 401 || registerRes.value.status === 403 ? 'Authorization' : 'Permanent',
-      message: `Relay job registration failed with HTTP ${registerRes.value.status}.`,
+      message: detail
+        ? `Relay job registration failed with HTTP ${registerRes.value.status}: ${detail}`
+        : `Relay job registration failed with HTTP ${registerRes.value.status}.`,
     }
     await cleanupPreFlightFailure('⚪ **Error** · failed to register job with Pulld relay', 'Review failed', failure.message)
     return err(failure)

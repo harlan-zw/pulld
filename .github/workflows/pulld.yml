@@ -94,7 +94,7 @@ on:
 
 jobs:
   pulld:
-    if: ${{ (inputs.relay-url != '' || vars.PULLD_RELAY_URL != '') && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) }}
+    if: ${{ (inputs.relay-url != '' || vars.PULLD_RELAY_URL != '') && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) && (github.event_name != 'issues' || (github.event.sender.type != 'Bot' && !(github.event.action == 'opened' && github.event.issue.user.type == 'Bot') && !contains(github.event.issue.body || '', '<!-- pulld:state:'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
