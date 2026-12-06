@@ -358,6 +358,8 @@ describe('cli onboard command', () => {
     expect(pulldWorkflow.jobs?.pulld?.if).toContain('!github.event.pull_request.draft')
     expect(pulldWorkflow.jobs?.pulld?.if).toContain('issue_comment')
     expect(pulldWorkflow.jobs?.pulld?.if).toContain('pull_request_review_comment')
+    expect(pulldWorkflow.jobs?.pulld?.if).toContain('PULLD_BOT_HANDLE')
+    expect(pulldWorkflow.jobs?.pulld?.if).toContain('PULLD_APP_ID')
     expect(pulldWorkflow.jobs?.pulld?.if).toContain('<!-- pulld:state:')
 
     // pulld-commands.yml is opt-in via --fork-commands
@@ -413,7 +415,7 @@ describe('cli onboard command', () => {
     }
     expect(await readFile(join(dir, '.pulld.yaml'), 'utf8')).toBe('preset: rapid\n')
 
-    // Opt-in --fork-commands generates pulld-commands.yml
+    // Opt-in --fork-commands generates pulld-commands.yml and --bot-handle sets PULLD_BOT_HANDLE
     const forkStdout: string[] = []
     const forkStderr: string[] = []
     const forkCode = await runCli([
@@ -421,6 +423,8 @@ describe('cli onboard command', () => {
       'harlan-zw/example-pkg',
       '--relay-url',
       'https://pulld-relay.example.workers.dev',
+      '--bot-handle',
+      '@harlan-github-agent[bot]',
       '--fork-commands',
       '--dir',
       dir,
@@ -431,6 +435,7 @@ describe('cli onboard command', () => {
     })
     expect(forkCode).toBe(0)
     expect(forkStderr.join('')).toBe('')
+    expect(calls.some(c => c.args.join(' ') === 'variable set PULLD_BOT_HANDLE --body harlan-github-agent -R harlan-zw/example-pkg')).toBe(true)
     const commandsWorkflowText = await readFile(join(dir, '.github', 'workflows', 'pulld-commands.yml'), 'utf8')
     expect(commandsWorkflowText).not.toContain('secrets: inherit')
     expect(commandsWorkflowText).toContain('pull_request_target')

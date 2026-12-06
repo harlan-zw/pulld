@@ -180,8 +180,8 @@ jobs:
   pulld:
     if: >-
       (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) &&
-      (github.event_name != 'issue_comment' || (github.event.sender.type == 'User' && ((github.event.action == 'created' && !contains(github.event.comment.body || '', '<!-- pulld:') && (contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))))) || (github.event.action == 'edited' && contains(github.event.comment.body || '', '<!-- pulld:action:') && contains(github.event.changes.body.from || '', '<!-- pulld:action:') && contains(github.event.comment.body || '', '[x]'))))) &&
-      (github.event_name != 'pull_request_review_comment' || (github.event.sender.type == 'User' && github.event.action == 'created' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (github.event.comment.in_reply_to_id != null || contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE)))))) &&
+      (github.event_name != 'issue_comment' || (github.event.sender.type == 'User' && ((github.event.action == 'created' && !contains(github.event.comment.body || '', '<!-- pulld:') && (contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))) || (vars.PULLD_BOT_HANDLE == '' && vars.PULLD_APP_ID != '' && contains(github.event.comment.body || '', '@')))) || (github.event.action == 'edited' && contains(github.event.comment.body || '', '<!-- pulld:action:') && contains(github.event.changes.body.from || '', '<!-- pulld:action:') && contains(github.event.comment.body || '', '[x]'))))) &&
+      (github.event_name != 'pull_request_review_comment' || (github.event.sender.type == 'User' && github.event.action == 'created' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (github.event.comment.in_reply_to_id != null || contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))) || (vars.PULLD_BOT_HANDLE == '' && vars.PULLD_APP_ID != '' && contains(github.event.comment.body || '', '@'))))) &&
       (github.event_name != 'issues' || (github.event.sender.type == 'User' && !(github.event.action == 'opened' && github.event.issue.user.type == 'Bot') && !contains(github.event.issue.body || '', '<!-- pulld:state:') && (github.event.action == 'opened' || (github.event.action == 'labeled' && (github.event.label.name == 'pulld:implement' || github.event.label.name == 'ready')))))
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
     secrets:
@@ -1073,6 +1073,7 @@ Usage:
 Options:
   --relay-url <url>               HTTPS URL of the Pulld relay (required, or PULLD_RELAY_URL)
   --app-id <id>                   Optional GitHub App ID (sets PULLD_APP_ID variable)
+  --bot-handle <handle>           Optional custom bot handle without @ (sets PULLD_BOT_HANDLE variable)
   --app-private-key-file <path>   Optional PEM key file piped via stdin to PULLD_APP_PRIVATE_KEY
   --github-token-file <path>      Optional token file piped via stdin to PULLD_GITHUB_TOKEN
   --ai-policy-url <url>           Optional HTTPS URL (sets PULLD_AI_POLICY_URL variable)
@@ -1128,6 +1129,7 @@ export interface OnboardRepoOptions {
   repo: string
   relayUrl: string
   appId?: string | number
+  botHandle?: string
   appPrivateKeyFile?: string
   githubTokenFile?: string
   aiPolicyUrl?: string
@@ -1157,6 +1159,7 @@ interface ParsedOnboardArgs {
   repo?: string
   relayUrl?: string
   appId?: string
+  botHandle?: string
   appPrivateKeyFile?: string
   githubTokenFile?: string
   aiPolicyUrl?: string
@@ -1175,6 +1178,7 @@ function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboardArgs,
   const valueFlags = new Set([
     '--relay-url',
     '--app-id',
+    '--bot-handle',
     '--app-private-key-file',
     '--github-token-file',
     '--ai-policy-url',
@@ -1227,6 +1231,7 @@ function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboardArgs,
   const repo = positionals[0]
   const relayUrl = values.get('--relay-url')
   const appId = values.get('--app-id')
+  const botHandle = values.get('--bot-handle')
   const appPrivateKeyFile = values.get('--app-private-key-file')
   const githubTokenFile = values.get('--github-token-file')
   const aiPolicyUrl = values.get('--ai-policy-url')
@@ -1237,6 +1242,7 @@ function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboardArgs,
     ...(repo !== undefined ? { repo } : {}),
     ...(relayUrl !== undefined ? { relayUrl } : {}),
     ...(appId !== undefined ? { appId } : {}),
+    ...(botHandle !== undefined ? { botHandle } : {}),
     ...(appPrivateKeyFile !== undefined ? { appPrivateKeyFile } : {}),
     ...(githubTokenFile !== undefined ? { githubTokenFile } : {}),
     ...(aiPolicyUrl !== undefined ? { aiPolicyUrl } : {}),
@@ -1376,6 +1382,14 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
     normalizedAppId = rawAppId
   }
 
+  let normalizedBotHandle: string | undefined
+  if (options.botHandle !== undefined) {
+    const stripped = options.botHandle.trim().replace(/^@+/, '').replace(/\[bot\]$/i, '')
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(stripped))
+      return err({ _tag: 'Configuration', message: '--bot-handle must be a valid GitHub login or app slug.' })
+    normalizedBotHandle = stripped
+  }
+
   let preset: PresetBucket = 'balanced'
   if (options.preset !== undefined) {
     const trimmedPreset = options.preset.trim()
@@ -1409,6 +1423,8 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
   ]
   if (normalizedAppId !== undefined)
     variables.push({ name: 'PULLD_APP_ID', value: normalizedAppId })
+  if (normalizedBotHandle !== undefined)
+    variables.push({ name: 'PULLD_BOT_HANDLE', value: normalizedBotHandle })
   if (normalizedAiPolicyUrl !== undefined)
     variables.push({ name: 'PULLD_AI_POLICY_URL', value: normalizedAiPolicyUrl })
 
@@ -1611,6 +1627,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       repo,
       relayUrl,
       ...(parsedOnboard.value.appId !== undefined ? { appId: parsedOnboard.value.appId } : {}),
+      ...(parsedOnboard.value.botHandle !== undefined ? { botHandle: parsedOnboard.value.botHandle } : {}),
       ...(parsedOnboard.value.appPrivateKeyFile !== undefined ? { appPrivateKeyFile: parsedOnboard.value.appPrivateKeyFile } : {}),
       ...(parsedOnboard.value.githubTokenFile !== undefined ? { githubTokenFile: parsedOnboard.value.githubTokenFile } : {}),
       ...(parsedOnboard.value.aiPolicyUrl !== undefined ? { aiPolicyUrl: parsedOnboard.value.aiPolicyUrl } : {}),
