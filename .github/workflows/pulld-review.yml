@@ -22,6 +22,6 @@ permissions:
 
 jobs:
   review:
-    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
+    if: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) && (github.event_name != 'issues' || (github.event.sender.type != 'Bot' && !(github.event.action == 'opened' && github.event.issue.user.type == 'Bot') && !contains(github.event.issue.body || '', '<!-- pulld:state:'))) }}
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
     secrets: inherit
