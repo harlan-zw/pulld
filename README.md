@@ -20,22 +20,22 @@
 
 Adding AI pull request reviews across GitHub repositories usually means paying for a hosted review SaaS, storing long-lived API keys in GitHub Actions secrets, or locking into one provider.
 
-Pulld keeps your local `claude`, `codex`, `agy`, and `opencode` logins on your own machine behind an outbound daemon. GitHub Actions authenticates to your Cloudflare Durable Object relay with short-lived OIDC tokens (`id-token: write`) and uploads a stripped repository snapshot. The daemon runs your local agent providers inside a sandbox, and GitHub Actions validates every proposed change against repository policy before publishing.
+Pulld keeps your local `claude`, `codex`, `agy`, and `opencode` logins on your own machine behind an outbound daemon. GitHub Actions authenticates to your Cloudflare Durable Object relay with short-lived OIDC tokens (`id-token: write`) and uploads a stripped repository snapshot. The daemon runs your local agent providers in an isolated workspace directory (wrap `pulld start` in Bubblewrap or Docker for OS-level isolation), and GitHub Actions validates every proposed change against repository policy before publishing.
 
 | Component | Role | What stays there |
 | --- | --- | --- |
 | **GitHub Actions** | Authenticates with OIDC, uploads a stripped snapshot, verifies patches, and publishes safe outputs. | Short-lived OIDC tokens, `GITHUB_TOKEN`, and optional bot credentials. |
 | **Cloudflare Relay** | Verifies GitHub Actions OIDC claims and streams job events over WebSockets (`relay/`). | OIDC allowlists and active job streams; zero provider credentials or repo secrets. |
-| **Self-Hosted Daemon** | Connects outbound via `pulld start`, runs local agent providers in a sandbox, and proposes structured outputs. | Local CLI logins (`claude`, `codex`, `agy`, `opencode`), MCP servers, and host files. |
+| **Self-Hosted Daemon** | Connects outbound via `pulld start`, runs local agent providers in an isolated workspace (and an outer OS sandbox when configured), and proposes structured outputs. | Local CLI logins (`claude`, `codex`, `agy`, `opencode`), MCP servers, and host files. |
 
 ## Features
 
 - 🔐 **Zero-API-key OIDC relay:** GitHub Actions authenticates with short-lived OIDC tokens (`id-token: write`), so personal CLI logins and API keys stay off GitHub runners.
 - 🔁 **Multi-provider failover:** runs `claude`, `codex`, `agy`, and `opencode` in `driverOrder`, with automatic rate-limit cooldown failover when a provider reaches usage limits.
 - ⚡ **Zero-touch GitHub Actions workflows:** one reusable caller handles pull request reviews, `@pulld` commands, review thread replies, and GitHub issue triage without per-repo GitHub Actions workflow edits.
-- 📜 **Declarative `.pulld.yaml` policy:** reads presets, specialist reviewers, sensitive paths, protected paths, and labels from your default branch so untrusted pull requests cannot expand permissions.
+- 📜 **Declarative `.pulld.yaml` policy:** reads presets, specialist reviewers, sensitive paths, protected paths, and labels from the target base branch (or default branch) so untrusted pull requests cannot expand permissions.
 - ✏️ **Owner-only PR conformance:** set `prConformance: true` in `.pulld.yaml` to auto-fix non-conforming pull request titles and descriptions for the repository owner or an explicit `authors` allowlist.
-- 🧪 **Bubblewrap warm verify loop:** applies `propose_patch` diffs in-runner, runs your `verify` command inside Bubblewrap, and streams failures back to the live agent for up to `max-verify-rounds` retries.
+- 🧪 **Bubblewrap warm verify loop:** applies `propose_patch` diffs in-runner, runs your `verify` command inside Bubblewrap when available (falling back to `bash` with a minimal sanitized environment), and streams failures back to the live agent for up to `max-verify-rounds` retries.
 - 🛡️ **Merge-safe review UX:** posts blocking findings inline while keeping non-blocking follow-ups out of review threads by default, alongside a collapsed `Score breakdown`, `[run logs]`, and optional `[AI policy]`.
 - 🧭 **Fleet CLI:** use `pulld onboard` to configure repository variables, stdin-piped secrets, and starter files, and run zero-LLM `pulld digest` to update one pinned cross-repo Needs You issue.
 
@@ -64,28 +64,31 @@ The commands below use `pulld` as shorthand for `node dist/cli.mjs`.
 
 ### 1. Deploy the Cloudflare relay
 
-Install dependencies and deploy the Durable Object relay from `relay/`:
+Install dependencies and deploy the Durable Object relay from `relay/` in a subshell so your terminal stays in the repository root:
 
 ```bash
-cd relay
-pnpm install
-pnpm exec wrangler deploy
+(cd relay && pnpm install && pnpm exec wrangler deploy)
 ```
 
 Set `PULLD_DAEMON_TOKEN` and your OIDC allowlist (`PULLD_OIDC_ALLOWED_REPOS` or `PULLD_OIDC_ALLOWED_OWNERS`) on the deployed relay. See [relay/README.md](./relay/README.md) for all relay settings.
 
-### 2. Check local agent providers and start the daemon
+### 2. Sandbox and start the local daemon
 
-Verify local CLI readiness, scaffold `~/.config/pulld/profile.yaml`, and connect outbound to your relay:
+Check local CLI readiness and scaffold `~/.config/pulld/profile.yaml`:
 
 ```bash
 pulld auth
 pulld init --relay https://pulld-relay.<your-subdomain>.workers.dev
+```
+
+Before running `pulld start`, wrap the daemon in an OS sandbox so host files stay hidden from agent CLIs. `pulld start` still launches local agent providers directly when Bubblewrap (`bwrap`) is unavailable, and providers such as `opencode` enable Bash on trusted jobs.
+
+On Linux hosts, install [examples/sandbox/pulld-daemon-bwrap.service](./examples/sandbox/pulld-daemon-bwrap.service) and follow [Sandbox the Pulld daemon](./docs/guides/sandbox.md) to run `pulld start` inside Bubblewrap (`bwrap`) or Docker. For quick local testing inside an isolated host or container, connect directly:
+
+```bash
 export PULLD_DAEMON_TOKEN="<your-daemon-token>"
 pulld start --relay https://pulld-relay.<your-subdomain>.workers.dev
 ```
-
-On Linux hosts, isolate the daemon with Bubblewrap (`bwrap`) using [examples/sandbox/pulld-daemon-bwrap.service](./examples/sandbox/pulld-daemon-bwrap.service).
 
 ### 3. Onboard a repository
 
@@ -137,7 +140,7 @@ jobs:
 
 Pass only `PULLD_APP_PRIVATE_KEY` and `PULLD_GITHUB_TOKEN` explicitly under `secrets:` instead of inheriting all repository secrets. Leave both unset to publish with `GITHUB_TOKEN`, or configure `PULLD_APP_ID` with `PULLD_APP_PRIVATE_KEY` for a GitHub App bot.
 
-Customize repository policy in `.pulld.yaml` on your default branch:
+Customize repository policy in `.pulld.yaml` on your default branch and on any other base branch that receives pull requests:
 
 ```yaml
 preset: balanced
@@ -167,7 +170,7 @@ Active `.pulld.yaml` fields:
 | Field | Purpose |
 | --- | --- |
 | `preset` | Starter review preset (`strict`, `balanced`, `frugal`, or `rapid`). Defaults to `balanced`. |
-| `verify` | Command run in-runner inside Bubblewrap to verify agent patches. |
+| `verify` | Command run in-runner inside Bubblewrap when available (falling back to `bash` with a minimal sanitized environment) to verify agent patches. |
 | `autoMerge` | Opt-in auto-merge for verified low-risk pull requests (`true` or `false`). |
 | `prConformance` | Auto-fix owner pull request titles and descriptions (`true` or `{ authors: [...] }`). |
 | `reviewers` | Specialist review roles (`correctness`, `security`, `regression`, `perf`). |
@@ -191,7 +194,7 @@ Active `.pulld.yaml` fields:
 
 ### Reusable GitHub Actions Workflows (`@v0`)
 
-Every reusable GitHub Actions workflow falls back to `vars.PULLD_RELAY_URL` when `relay-url` is omitted. Pass `PULLD_APP_PRIVATE_KEY` and `PULLD_GITHUB_TOKEN` explicitly under `secrets:` to forward optional bot credentials without inheriting unrelated secrets.
+Every reusable GitHub Actions workflow falls back to `vars.PULLD_RELAY_URL` when `relay-url` is omitted. For optional bot credentials, `pulld.yml`, `run-fork-review.yml`, and `automations.yml` accept `PULLD_APP_PRIVATE_KEY` and `PULLD_GITHUB_TOKEN` (or lowercase `app-private-key` and `github-token`), while `run.yml` and `verify-release.yml` declare lowercase `app-private-key` and `github-token` mapped from your repository secrets.
 
 | Reusable GitHub Actions workflow | Purpose | Example |
 | --- | --- | --- |
