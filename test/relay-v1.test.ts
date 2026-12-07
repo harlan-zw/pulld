@@ -920,4 +920,227 @@ describe('cloudflare DO Relay v1', () => {
     expect(ps.ok).toBe(true)
     expect(ps.daemons.map(d => d.daemonId)).toEqual(['daemon-token-1'])
   })
+
+  it('queues excess jobs beyond daemon maxConcurrency and dispatches immediately when a slot frees', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-hogwild',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+
+    const submitJob = async (id: string) => {
+      const res = await h.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: {
+          'authorization': `Bearer ${BRIDGE_SECRET}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(makeJobSpec({ id, backend: 'claude' })),
+      })
+      expect(res.status).toBe(201)
+      return await res.json() as { ok: boolean, jobId: string, state: string }
+    }
+
+    const job1 = await submitJob('job_conc_01')
+    const job2 = await submitJob('job_conc_02')
+    const job3 = await submitJob('job_conc_03')
+
+    expect(job1.state).toBe('running')
+    expect(job2.state).toBe('running')
+    expect(job3.state).toBe('queued')
+
+    const assignedBefore = daemon.frames().filter(f => f._tag === 'JobAssign').map(f => f.job.id)
+    expect(assignedBefore).toEqual(['job_conc_01', 'job_conc_02'])
+
+    const client3 = await h.connectClient(`/ws/client?jobId=job_conc_03&token=${encodeURIComponent(BRIDGE_SECRET)}`)
+    expect(client3.res.status).toBe(101)
+
+    // Completing job #1 frees one slot and immediately dispatches job #3.
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_conc_01',
+      event: { type: 'job.completed', status: 'succeeded', message: 'Done 1' },
+    })
+
+    const assignedAfter = daemon.frames().filter(f => f._tag === 'JobAssign').map(f => f.job.id)
+    expect(assignedAfter).toEqual(['job_conc_01', 'job_conc_02', 'job_conc_03'])
+
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_conc_03',
+      event: { type: 'job.completed', status: 'succeeded', message: 'Done 3' },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_conc_02',
+      event: { type: 'job.completed', status: 'succeeded', message: 'Done 2' },
+    })
+
+    expect(client3.frames!().at(-1)).toMatchObject({
+      _tag: 'RelayEvent',
+      event: { jobId: 'job_conc_03', type: 'job.completed', status: 'succeeded', message: 'Done 3' },
+    })
+
+    const psRes = await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    const ps = await psRes.json() as { jobs: JobSummary[] }
+    expect(ps.jobs.every(j => j.state === 'succeeded')).toBe(true)
+  })
+
+  it('re-queues a job instead of failing it when a daemon rejects with maximum concurrency', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-busy',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+
+    const createJob = async (id: string) => {
+      const res = await h.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: {
+          'authorization': `Bearer ${BRIDGE_SECRET}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(makeJobSpec({ id, backend: 'claude' })),
+      })
+      expect(res.status).toBe(201)
+    }
+
+    await createJob('job_requeue_01')
+    await createJob('job_requeue_02')
+
+    const client2 = await h.connectClient(`/ws/client?jobId=job_requeue_02&token=${encodeURIComponent(BRIDGE_SECRET)}`)
+    expect(client2.res.status).toBe(101)
+
+    // Simulate a race where the daemon still rejects job #2 at max concurrency.
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_requeue_02',
+      event: {
+        type: 'job.completed',
+        status: 'failed',
+        message: 'Daemon is at maximum concurrency.',
+      },
+    })
+
+    // Job #2 must be back in queued state (not failed), emit job.queued (not agent.log/job.completed).
+    const psMid = await (await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })).json() as { jobs: JobSummary[] }
+    expect(psMid.jobs.find(j => j.id === 'job_requeue_02')?.state).toBe('queued')
+    expect(
+      client2.frames!().some(f => f._tag === 'RelayEvent' && (f.event.type === 'job.completed' || f.event.type === 'agent.log')),
+    ).toBe(false)
+    expect(client2.frames!().at(-1)).toMatchObject({
+      _tag: 'RelayEvent',
+      event: { jobId: 'job_requeue_02', type: 'job.queued' },
+    })
+    // Should not immediately loop back onto the same daemon before a slot frees.
+    expect(
+      daemon.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_requeue_02'),
+    ).toHaveLength(1)
+
+    // A second daemon that also rejects at max concurrency must not bounce the job back to daemon-busy during backoff.
+    const daemon2 = await h.connectDaemon({
+      daemonId: 'daemon-busy-2',
+      maxConcurrency: 1,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+    expect(
+      daemon2.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_requeue_02'),
+    ).toHaveLength(1)
+    await daemon2.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_requeue_02',
+      event: {
+        type: 'job.completed',
+        status: 'failed',
+        message: 'Daemon is at maximum concurrency.',
+      },
+    })
+    expect(
+      daemon.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_requeue_02'),
+    ).toHaveLength(1)
+
+    // When job #1 finishes, daemon-busy's backoff clears and job #2 is re-dispatched and succeeds cleanly.
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_requeue_01',
+      event: { type: 'job.completed', status: 'succeeded' },
+    })
+    expect(
+      daemon.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_requeue_02'),
+    ).toHaveLength(2)
+
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_requeue_02',
+      event: { type: 'job.completed', status: 'succeeded', message: 'Recovered after requeue' },
+    })
+    expect(client2.frames!().at(-1)).toMatchObject({
+      _tag: 'RelayEvent',
+      event: { jobId: 'job_requeue_02', type: 'job.completed', status: 'succeeded', message: 'Recovered after requeue' },
+    })
+  })
+
+  it('preserves pending concurrency backoff retry across an earlier cleanup alarm', async () => {
+    let fakeNow = 1_750_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow)
+
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-alarm-backoff',
+      maxConcurrency: 1,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+
+    // Upload a snapshot so an earlier cleanup alarm is pending.
+    const snapRes = await h.fetch('/v1/snapshots/snap_early_alarm', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+      body: new Uint8Array([1, 2, 3]),
+    })
+    expect(snapRes.status).toBe(201)
+
+    // Advance to 200ms before the snapshot expires, then submit a job that the daemon rejects at max concurrency.
+    fakeNow += SNAPSHOT_TTL_MS - 200
+    const jobRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_alarm_backoff', backend: 'claude' })),
+    })
+    expect(jobRes.status).toBe(201)
+
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_alarm_backoff',
+      event: {
+        type: 'job.completed',
+        status: 'failed',
+        message: 'Daemon is at maximum concurrency.',
+      },
+    })
+    const backoffDeadline = fakeNow + 1_000
+
+    // Fire the earlier snapshot alarm at +200ms (still inside backoff): job stays queued AND alarm is rescheduled for backoffDeadline.
+    fakeNow += 200
+    await h.relay.alarm()
+    expect(
+      daemon.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_alarm_backoff'),
+    ).toHaveLength(1)
+    expect(h.getAlarm()).toBe(backoffDeadline)
+
+    // Fire the rescheduled alarm at backoffDeadline: job is dispatched cleanly.
+    fakeNow = backoffDeadline
+    await h.relay.alarm()
+    expect(
+      daemon.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_alarm_backoff'),
+    ).toHaveLength(2)
+  })
 })

@@ -151,6 +151,7 @@ interface MinTsRow extends Record<string, SqlStorageValue> {
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024
 const COMPLETED_JOB_TTL_MS = 24 * 60 * 60 * 1000
+const CONCURRENCY_RETRY_DELAY_MS = 1_000
 const DEFAULT_POOL_NAME = 'default'
 const POOL_NAME_PATTERN = /^[\w.-]{1,64}$/
 const ID_PATTERN = /^[\w-]{4,128}$/
@@ -172,6 +173,10 @@ function isPositiveInt(value: unknown): value is number {
 
 function isTerminalState(state: string): state is 'succeeded' | 'failed' | 'cancelled' {
   return state === 'succeeded' || state === 'failed' || state === 'cancelled'
+}
+
+function isConcurrencyRejectionMessage(message: string | undefined): boolean {
+  return typeof message === 'string' && /^daemon is at maximum concurrency\.?$/i.test(message.trim())
 }
 
 function isKnownRoute(pathname: string): boolean {
@@ -463,6 +468,7 @@ function selectBestDaemon(
 
 export class BridgeRelay extends DurableObject<Env> {
   private schemaReady = false
+  private readonly daemonBackoffUntil = new Map<string, number>()
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -604,6 +610,7 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ensureSchema()
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
+      this.daemonBackoffUntil.delete(attachment.daemonId)
       await this.failJobsForDaemon(attachment.daemonId, 'Daemon disconnected.')
     }
     else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
@@ -616,6 +623,7 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ensureSchema()
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
+      this.daemonBackoffUntil.delete(attachment.daemonId)
       await this.failJobsForDaemon(attachment.daemonId, 'Daemon disconnected.')
     }
     else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
@@ -632,8 +640,9 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE expires_at <= ?', now)
 
     // 2. Purge expired R2 snapshots if an R2 bucket is bound.
+    let nextR2Snapshot: number | null = null
     if (this.env.SNAPSHOTS)
-      await this.purgeExpiredR2Snapshots(this.env.SNAPSHOTS, now)
+      nextR2Snapshot = await this.purgeExpiredR2Snapshots(this.env.SNAPSHOTS, now)
 
     // 3. Purge terminal jobs older than 24h and their orphaned events.
     const jobCutoff = now - COMPLETED_JOB_TTL_MS
@@ -643,7 +652,10 @@ export class BridgeRelay extends DurableObject<Env> {
     )
     this.ctx.storage.sql.exec('DELETE FROM events WHERE job_id NOT IN (SELECT id FROM jobs)')
 
-    // 4. Reschedule next cleanup alarm if snapshots or completed jobs remain.
+    // 4. Retry any queued jobs waiting on concurrency backoff or cleanup.
+    this.dispatchQueuedJobs()
+
+    // 5. Reschedule next cleanup alarm if snapshots or completed jobs remain.
     const nextSnapshot = this.ctx.storage.sql
       .exec<MinTsRow>('SELECT MIN(expires_at) AS min_ts FROM snapshots')
       .toArray()[0]
@@ -658,17 +670,26 @@ export class BridgeRelay extends DurableObject<Env> {
     const candidates: number[] = []
     if (nextSnapshot !== null)
       candidates.push(nextSnapshot)
+    if (nextR2Snapshot !== null)
+      candidates.push(nextR2Snapshot)
     if (nextCompletedJobUpdated !== null)
       candidates.push(nextCompletedJobUpdated + COMPLETED_JOB_TTL_MS)
 
+    if (this.hasQueuedJobs() && this.daemonBackoffUntil.size > 0) {
+      const earliestBackoff = Math.min(...this.daemonBackoffUntil.values())
+      if (Number.isFinite(earliestBackoff))
+        candidates.push(earliestBackoff)
+    }
+
     if (candidates.length > 0) {
-      const nextAlarm = Math.max(now + 1_000, Math.min(...candidates))
+      const nextAlarm = Math.max(now + 100, Math.min(...candidates))
       await this.ctx.storage.setAlarm(nextAlarm)
     }
   }
 
-  private async purgeExpiredR2Snapshots(bucket: R2Bucket, now: number): Promise<void> {
+  private async purgeExpiredR2Snapshots(bucket: R2Bucket, now: number): Promise<number | null> {
     let cursor: string | undefined
+    let earliestLiveExpiry: number | null = null
     while (true) {
       const listed = await bucket.list(cursor !== undefined ? { cursor } : undefined)
       const expiredKeys: string[] = []
@@ -678,6 +699,8 @@ export class BridgeRelay extends DurableObject<Env> {
         const expiresAt = Number.isFinite(parsedExp) ? parsedExp : obj.uploaded.getTime() + SNAPSHOT_TTL_MS
         if (expiresAt <= now)
           expiredKeys.push(obj.key)
+        else if (earliestLiveExpiry === null || expiresAt < earliestLiveExpiry)
+          earliestLiveExpiry = expiresAt
       }
       if (expiredKeys.length > 0)
         await bucket.delete(expiredKeys)
@@ -685,6 +708,7 @@ export class BridgeRelay extends DurableObject<Env> {
         break
       cursor = listed.cursor
     }
+    return earliestLiveExpiry
   }
 
   private async scheduleCleanupAlarm(targetMs: number): Promise<void> {
@@ -1091,6 +1115,11 @@ export class BridgeRelay extends DurableObject<Env> {
 
     const current = this.getJob(spec.id)
     const state = (current?.state ?? 'queued') as JobState
+    if (state === 'queued' && this.daemonBackoffUntil.size > 0) {
+      const earliestBackoff = Math.min(...this.daemonBackoffUntil.values())
+      if (Number.isFinite(earliestBackoff))
+        await this.scheduleCleanupAlarm(earliestBackoff)
+    }
 
     return jsonResponse({
       ok: true,
@@ -1322,8 +1351,39 @@ export class BridgeRelay extends DurableObject<Env> {
       return
     }
 
-    if (isTerminalState(job.state))
+    if (isTerminalState(job.state)) {
+      if (payload.type === 'job.completed' && !isConcurrencyRejectionMessage(payload.message)) {
+        this.daemonBackoffUntil.delete(attachment.daemonId)
+        this.dispatchQueuedJobs()
+      }
       return
+    }
+
+    if (
+      payload.type === 'job.completed'
+      && payload.status === 'failed'
+      && payload.usage === undefined
+      && isConcurrencyRejectionMessage(payload.message)
+    ) {
+      const retryAt = Date.now() + CONCURRENCY_RETRY_DELAY_MS
+      this.daemonBackoffUntil.set(attachment.daemonId, retryAt)
+      const event = this.appendJobEvent(
+        job,
+        {
+          type: 'job.queued',
+          repo: job.repo,
+          trigger: job.trigger as JobTrigger,
+          trustTier: job.trust_tier as TrustTier,
+        },
+        'queued',
+        null,
+      )
+      this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
+      this.dispatchQueuedJobs()
+      if (this.hasQueuedJobs())
+        await this.scheduleCleanupAlarm(retryAt)
+      return
+    }
 
     let nextState = job.state as JobState
     let nextDaemonId = job.daemon_id ?? attachment.daemonId
@@ -1333,6 +1393,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
     else if (payload.type === 'job.completed') {
       nextState = payload.status
+      this.daemonBackoffUntil.delete(attachment.daemonId)
     }
 
     const event = this.appendJobEvent(job, payload, nextState, nextDaemonId)
@@ -1558,7 +1619,14 @@ export class BridgeRelay extends DurableObject<Env> {
     if (queuedJobs.length === 0)
       return
 
+    const now = Date.now()
+    for (const [daemonId, until] of this.daemonBackoffUntil) {
+      if (until <= now)
+        this.daemonBackoffUntil.delete(daemonId)
+    }
+
     let candidates = this.listAuthenticatedDaemons()
+      .filter(c => (this.daemonBackoffUntil.get(c.attachment.daemonId) ?? 0) <= now)
     if (candidates.length === 0)
       return
 
@@ -1603,6 +1671,14 @@ export class BridgeRelay extends DurableObject<Env> {
         candidates = candidates.filter(c => c.socket !== chosen.socket)
       }
     }
+  }
+
+  private hasQueuedJobs(): boolean {
+    const count = this.ctx.storage.sql
+      .exec<CountRow>('SELECT COUNT(*) AS count FROM jobs WHERE state = \'queued\'')
+      .toArray()[0]
+      ?.count ?? 0
+    return count > 0
   }
 
   private getJob(jobId: string): JobRow | null {

@@ -151,7 +151,17 @@ export function deriveMaxTrustTier(identity: VerifiedOidcIdentity, policy: OidcP
     return 'untrusted'
 
   const actor = identity.actor?.trim().toLowerCase()
-  if (eventName === 'workflow_dispatch' || eventName === 'release') {
+  if (eventName === 'workflow_dispatch') {
+    if (isForkIdentity(identity))
+      return 'untrusted'
+    if (policy.allowedTrustedActors.length === 0)
+      return 'trusted'
+    return actor !== undefined && isAllowedTrustedActor(actor, policy)
+      ? 'trusted'
+      : 'untrusted'
+  }
+
+  if (eventName === 'release') {
     if (policy.allowedTrustedActors.length === 0)
       return 'trusted'
     return actor !== undefined && isAllowedTrustedActor(actor, policy)
