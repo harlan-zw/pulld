@@ -74,7 +74,7 @@ export interface DependencyUpdatesCollection {
   routine: 'dependency-updates'
   collectedAt: string
   openPullRequests: CollectedPullRequest[]
-  outdatedDependencies: JsonValue
+  outdatedDependencies?: JsonValue
   outdatedError?: string
 }
 
@@ -426,21 +426,24 @@ export async function collectDependencyUpdates(deps: CollectorDeps): Promise<Res
   const usePnpm = checkExists(join(cwd, 'pnpm-lock.yaml'))
   const hasNpm = !usePnpm && (checkExists(join(cwd, 'package-lock.json')) || checkExists(join(cwd, 'package.json')))
 
-  let outdatedDependencies: JsonValue = {}
+  let outdatedDependencies: JsonValue | undefined
   let outdatedError: string | undefined
 
   if (usePnpm || hasNpm) {
     const command = usePnpm ? 'pnpm' : 'npm'
     const args = usePnpm
       ? ['outdated', '--recursive', '--format', 'json']
-      : ['outdated', '--json']
+      : ['outdated', '--json', '--ignore-scripts']
 
-    // Deliberately omit GH_TOKEN from package manager invocations.
+    // Deliberately omit GH_TOKEN and disable scripts on package manager invocations.
     const outdatedRes = await exec({
       command,
       args,
       cwd,
-      env: buildSanitizedToolEnv(process.env),
+      env: buildSanitizedToolEnv(process.env, {
+        npm_config_ignore_scripts: 'true',
+        PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS: 'false',
+      }),
       timeoutMs: 30_000,
       ...(deps.signal ? { signal: deps.signal } : {}),
     }).then(ok, (error: unknown): Result<never, TaskFailure> => {
@@ -459,7 +462,10 @@ export async function collectDependencyUpdates(deps: CollectorDeps): Promise<Res
     }
     else {
       const trimmed = outdatedRes.value.stdout.trim()
-      if (trimmed.length > 0) {
+      if (trimmed.length === 0) {
+        outdatedDependencies = {}
+      }
+      else {
         try {
           outdatedDependencies = JSON.parse(trimmed) as JsonValue
         }
@@ -474,7 +480,7 @@ export async function collectDependencyUpdates(deps: CollectorDeps): Promise<Res
     routine: 'dependency-updates',
     collectedAt: new Date(now()).toISOString(),
     openPullRequests,
-    outdatedDependencies,
+    ...(outdatedDependencies !== undefined ? { outdatedDependencies } : {}),
     ...(outdatedError !== undefined ? { outdatedError } : {}),
   })
 }

@@ -1591,8 +1591,11 @@ export class BridgeRelay extends DurableObject<Env> {
         }
 
         const nextAttachment: ClientSocketAttachment = {
-          ...attachment,
+          role: 'client',
+          authenticated: true,
+          authKind: attachment.authKind,
           socketId: attachment.socketId || crypto.randomUUID(),
+          ...(attachment.repo !== undefined ? { repo: attachment.repo } : {}),
           jobId: frame.jobId,
           cancelOnDisconnect: frame.cancelOnDisconnect ?? attachment.cancelOnDisconnect,
           ...(supportsTools ? { supportsTools: true } : {}),

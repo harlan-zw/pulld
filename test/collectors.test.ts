@@ -289,5 +289,23 @@ describe('collectDependencyUpdates and collectStalePrs', () => {
       expect(staleRes.value.openPullRequests[0]?.number).toBe(12)
       expect(staleRes.value.openPullRequests[0]?.author).toBe('pulld[bot]')
     }
+
+    // Failed pnpm outdated omits outdatedDependencies so zero-token gate will not close tracking issue
+    const failedDepRes = await collectDependencyUpdates({
+      repository: 'acme/widget',
+      workspaceDir: '/tmp/repo',
+      githubToken: 'ghs_secret_token_999999',
+      exec: async (req) => {
+        if (req.command === 'gh')
+          return { exitCode: 0, stdout: '[]', stderr: '', stdoutTruncated: false, stderrTruncated: false }
+        return { exitCode: 2, stdout: '', stderr: 'registry unavailable', stdoutTruncated: false, stderrTruncated: false }
+      },
+      fileExists: p => p.endsWith('pnpm-lock.yaml'),
+    })
+    expect(failedDepRes._tag).toBe('Ok')
+    if (failedDepRes._tag === 'Ok') {
+      expect(failedDepRes.value.outdatedDependencies).toBeUndefined()
+      expect(failedDepRes.value.outdatedError).toContain('registry unavailable')
+    }
   })
 })

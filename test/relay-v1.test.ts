@@ -1148,7 +1148,7 @@ describe('cloudflare DO Relay v1', () => {
     const h = await createRelayHarness()
     const daemon = await h.connectDaemon({
       daemonId: 'daemon-tools-1',
-      maxConcurrency: 2,
+      maxConcurrency: 4,
       drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
     })
 
@@ -1251,6 +1251,42 @@ describe('cloudflare DO Relay v1', () => {
       output: '[{"number":43}]',
     })
     expect(daemon.frames().filter(f => f._tag === 'ToolResult' && f.callId === 'call-ok-1')).toHaveLength(1)
+
+    // Re-subscribing a tool-authorized socket to a different job clears supportsTools unless authorized for the new job
+    const secondTrustedRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tools_trusted_2',
+        trustTier: 'trusted',
+        backend: 'claude',
+        allowedTools: ['pr-list'],
+      })),
+    })
+    expect(secondTrustedRes.status).toBe(201)
+
+    await actionClient.send!({
+      _tag: 'ClientSubscribe',
+      jobId: 'job_tools_trusted_2',
+      afterSeq: 0,
+    })
+    await daemon.send({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job_tools_trusted_2',
+      callId: 'call-cross-job',
+      tool: 'pr-list',
+      args: {},
+    })
+    expect(actionClient.frames!().some(f => f._tag === 'ToolRequest' && f.callId === 'call-cross-job')).toBe(false)
+    expect(daemon.frames().find(f => f._tag === 'ToolResult' && f.callId === 'call-cross-job')).toMatchObject({
+      _tag: 'ToolResult',
+      ok: false,
+      error: expect.stringContaining('No connected dispatching action client'),
+    })
 
     // Disallowed tool is rejected immediately by relay without reaching actionClient
     await daemon.send({
