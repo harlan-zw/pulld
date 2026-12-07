@@ -788,10 +788,37 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           totalUsage = mergeUsage(totalUsage, turnOutcome.error.usage)
           if (turnOutcome.error._tag === 'Capacity') {
             driverCooldownUntil.set(activeDriver.id, now() + rateLimitCooldownMs)
-            if (job.backend === 'auto' && round === 1 && !publishedProposals) {
+            if (job.backend === 'auto' && !job.model?.trim() && round === 1 && !publishedProposals) {
               const nextDriver = await selectDriver(job, { excludeIds: triedDrivers, allowCooledFallback: false })
               if (nextDriver) {
                 const failedDriverId = activeDriver.id
+                const previousSandbox = sandbox
+                sandbox = null
+                if (previousSandbox) {
+                  await previousSandbox.cleanup().catch((error: unknown) => {
+                    const message = error instanceof Error ? error.message : String(error)
+                    log(`Sandbox cleanup failed before failover for job ${job.id}: ${message}`)
+                  })
+                }
+                const freshSandboxResult = await prepareJobSandbox({
+                  job,
+                  profile: effectiveProfile,
+                  ...(snapshotArchive ? { snapshotArchive } : {}),
+                  ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
+                })
+                if (entry.cancelled) {
+                  if (freshSandboxResult._tag === 'Ok')
+                    sandbox = freshSandboxResult.value
+                  finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.', totalUsage)
+                  return
+                }
+                if (freshSandboxResult._tag === 'Err') {
+                  finishWithStatus('failed', freshSandboxResult.error.message, totalUsage)
+                  return
+                }
+                sandbox = freshSandboxResult.value
+                entry.workspaceDir = sandbox.paths.workspaceDir
+
                 triedDrivers.add(nextDriver.id)
                 activeDriver = nextDriver
                 activeModel = resolveDriverModel(activeDriver.id)

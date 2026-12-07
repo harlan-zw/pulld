@@ -1,6 +1,9 @@
 import type { AgentDriver, DriverRunContext, VerifyFeedback } from '../src/drivers/types.ts'
 import type { DaemonProfile, PulldPlugin } from '../src/profile.ts'
 import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
+import { existsSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
 import { DEFAULT_DAEMON_PROFILE, definePulldPlugin } from '../src/profile.ts'
@@ -808,12 +811,16 @@ describe('startPulldDaemon', () => {
     let currentTime = 1_000_000
     const claudeModels: Array<string | undefined> = []
     const codexModels: Array<string | undefined> = []
+    let claudeWorkspaceDir: string | undefined
+    let codexSawDirtyFile = false
     let claudeShouldFail = true
     let codexShouldFail = false
 
     const claudeRun = vi.fn(async (ctx: DriverRunContext) => {
       claudeModels.push(ctx.model)
       if (claudeShouldFail) {
+        claudeWorkspaceDir = ctx.sandbox.workspaceDir
+        await writeFile(join(ctx.sandbox.workspaceDir, 'partial-claude-edit.txt'), 'dirty', 'utf8')
         return err({
           _tag: 'Capacity' as const,
           message: 'Claude reached its usage limit. Retry after capacity returns.',
@@ -836,6 +843,8 @@ describe('startPulldDaemon', () => {
 
     const codexRun = vi.fn(async (ctx: DriverRunContext) => {
       codexModels.push(ctx.model)
+      if (existsSync(join(ctx.sandbox.workspaceDir, 'partial-claude-edit.txt')) || ctx.sandbox.workspaceDir === claudeWorkspaceDir)
+        codexSawDirtyFile = true
       if (codexShouldFail) {
         return err({
           _tag: 'Capacity' as const,
@@ -911,6 +920,7 @@ describe('startPulldDaemon', () => {
 
       expect(claudeRun).toHaveBeenCalledTimes(1)
       expect(codexRun).toHaveBeenCalledTimes(1)
+      expect(codexSawDirtyFile).toBe(false)
       expect(claudeModels).toEqual(['claude-opus-5-5'])
       expect(codexModels).toEqual([undefined])
 
@@ -1027,6 +1037,27 @@ describe('startPulldDaemon', () => {
       expect(eventsFor('job-after-cooldown').filter(e => e.type === 'job.claimed')).toEqual([
         { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
       ])
+
+      // 6. Explicit provider-specific job.model with backend='auto' does NOT fail over to another provider.
+      claudeShouldFail = true
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-explicit-model-no-failover',
+          backend: 'auto',
+          model: 'claude-opus-5-5',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-explicit-model-no-failover').some(e => e.type === 'job.completed'))
+
+      expect(claudeRun).toHaveBeenCalledTimes(5)
+      expect(codexRun).toHaveBeenCalledTimes(3)
+      expect(eventsFor('job-explicit-model-no-failover').at(-1)).toMatchObject({
+        type: 'job.completed',
+        status: 'failed',
+        message: 'Claude reached its usage limit. Retry after capacity returns.',
+      })
     }
     finally {
       await handle.stop()

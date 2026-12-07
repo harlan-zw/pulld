@@ -832,8 +832,9 @@ describe('codex driver', () => {
     expect(trustedCall.args[configFlagIndex + 1]).toContain('mcp_servers=')
   })
 
-  it('uses danger-full-access when PULLD_OUTER_SANDBOX is enabled and keeps workspace-write/read-only otherwise', async () => {
+  it('uses danger-full-access for trusted jobs when PULLD_OUTER_SANDBOX is enabled and keeps read-only for untrusted jobs', async () => {
     const { spawn, calls } = createMockSpawn([
+      { stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: VALID_COMMENT_BLOCK })}\n`] },
       { stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: VALID_COMMENT_BLOCK })}\n`] },
       { stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: VALID_COMMENT_BLOCK })}\n`] },
       { stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: VALID_COMMENT_BLOCK })}\n`] },
@@ -848,14 +849,16 @@ describe('codex driver', () => {
     const { ctx: untrustedCtx } = makeContext({ trustTier: 'untrusted' })
 
     expect((await outerOne.run(trustedCtx))._tag).toBe('Ok')
+    expect((await outerTrue.run(trustedCtx))._tag).toBe('Ok')
     expect((await outerTrue.run(untrustedCtx))._tag).toBe('Ok')
     expect((await defaultDriver.run(trustedCtx))._tag).toBe('Ok')
     expect((await defaultDriver.run(untrustedCtx))._tag).toBe('Ok')
 
     expect(calls[0]!.args.slice(0, 3)).toEqual(['exec', '-s', 'danger-full-access'])
     expect(calls[1]!.args.slice(0, 3)).toEqual(['exec', '-s', 'danger-full-access'])
-    expect(calls[2]!.args.slice(0, 3)).toEqual(['exec', '-s', 'workspace-write'])
-    expect(calls[3]!.args.slice(0, 3)).toEqual(['exec', '-s', 'read-only'])
+    expect(calls[2]!.args.slice(0, 3)).toEqual(['exec', '-s', 'read-only'])
+    expect(calls[3]!.args.slice(0, 3)).toEqual(['exec', '-s', 'workspace-write'])
+    expect(calls[4]!.args.slice(0, 3)).toEqual(['exec', '-s', 'read-only'])
   })
 })
 
