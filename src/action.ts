@@ -12,11 +12,13 @@ import type {
   RelayToClientFrame,
   SafeOutputProposal,
   SafeOutputType,
+  ToolRequestFrame,
   TrustTier,
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
 import type { RepoPulldConfig } from './repo-policy.ts'
 import type { ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
+import type { PulldToolRegistry } from './tools.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
@@ -50,10 +52,16 @@ import { selectEffectiveModelTier } from './presets/policy.ts'
 import { assessPullRequest, detectImplementationDrift, hasAdvisoryFindingRisk, isBlockingFinding, worthToValue } from './presets/scoring.ts'
 import {
   clampAllowedOutputsForTrustTier,
+  clampAllowedToolsForTrustTier,
   isValidGitBranchRef,
   isValidStateKey,
+  isValidToolName,
+  MAX_ALLOWED_TOOLS,
+  MAX_TOOL_ERROR_CHARS,
+  MAX_TOOL_OUTPUT_CHARS,
   MAX_VERIFY_OUTPUT_CHARS,
   normalizeStateKey,
+  parseToolRequestFrame,
   VALID_BACKENDS,
   VALID_SAFE_OUTPUTS,
   VALID_TRIGGERS,
@@ -92,6 +100,7 @@ import {
 } from './review-format.ts'
 import { redactSecrets, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
+import { createBuiltinReadTools, createPulldToolRegistry, scrubToolText } from './tools.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -152,6 +161,9 @@ export interface RunActionOptions {
   agent?: AgentBackend
   model?: string
   allowedOutputs?: readonly SafeOutputType[]
+  allowedTools?: readonly string[]
+  toolRegistry?: PulldToolRegistry
+  maxToolCalls?: number
   baseRef?: string
   prNumber?: number
   issueNumber?: number
@@ -1008,7 +1020,13 @@ function parseRelayClientFrame(raw: string): RelayToClientFrame | null {
   catch {
     return null
   }
-  if (!isPlainObject(parsed) || typeof parsed._tag !== 'string')
+  if (!isPlainObject(parsed))
+    return null
+  if (parsed._tag === 'ToolRequest' || (parsed._tag === undefined && parsed.type === 'tool.request')) {
+    const parsedToolReq = parseToolRequestFrame(parsed)
+    return parsedToolReq._tag === 'Ok' ? parsedToolReq.value : null
+  }
+  if (typeof parsed._tag !== 'string')
     return null
   switch (parsed._tag) {
     case 'RelayEvent':
@@ -3490,6 +3508,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   // 3. Register job via POST /v1/jobs.
+  let allowedTools = clampAllowedToolsForTrustTier(options.allowedTools, trustTier)
+
   const jobSpec: JobSpec = {
     id: jobId,
     repo: {
@@ -3508,6 +3528,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(effectiveModel ? { model: effectiveModel } : {}),
     ...(effectiveModelTier ? { modelTier: effectiveModelTier } : {}),
     allowedOutputs,
+    ...(allowedTools.length > 0 ? { allowedTools } : {}),
     limits: {
       timeoutSec: options.timeoutSec ?? 900,
       ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
@@ -3566,17 +3587,32 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   const registerJson = await registerRes.value.json().catch(() => null)
   const relayJob = isPlainObject(registerJson) && isPlainObject(registerJson.job) ? registerJson.job : registerJson
+  let toolClientToken: string | undefined
   if (isPlainObject(relayJob)) {
     if (relayJob.trustTier === 'untrusted' && trustTier !== 'untrusted') {
       trustTier = 'untrusted'
       allowedOutputs = clampAllowedOutputsForTrustTier(allowedOutputs, 'untrusted')
-      log('[pulld] system: Relay downgraded job trustTier to untrusted; clamped local allowedOutputs.')
+      allowedTools = []
+      log('[pulld] system: Relay downgraded job trustTier to untrusted; clamped local allowedOutputs and allowedTools.')
     }
     if (Array.isArray(relayJob.allowedOutputs)) {
       const relaySet = new Set(
         relayJob.allowedOutputs.filter((item): item is SafeOutputType => typeof item === 'string' && VALID_SAFE_OUTPUTS.has(item as SafeOutputType)),
       )
       allowedOutputs = allowedOutputs.filter(output => relaySet.has(output))
+    }
+    if (Array.isArray(relayJob.allowedTools)) {
+      const relayToolSet = new Set(
+        relayJob.allowedTools.filter((item): item is string => typeof item === 'string' && isValidToolName(item)),
+      )
+      allowedTools = clampAllowedToolsForTrustTier(
+        allowedTools.filter(tool => relayToolSet.has(tool)),
+        trustTier,
+      )
+    }
+    if (typeof relayJob.toolClientToken === 'string' && relayJob.toolClientToken.trim().length > 0 && trustTier === 'trusted') {
+      toolClientToken = relayJob.toolClientToken.trim()
+      relayErrorPrivateDetails.push(toolClientToken)
     }
   }
   const effectiveJobId = isPlainObject(registerJson) && typeof registerJson.id === 'string'
@@ -3619,6 +3655,104 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const sendFrame = (frame: unknown): void => {
     if (activeSocket && activeSocket.readyState === 1)
       activeSocket.send(JSON.stringify(frame))
+  }
+
+  const maxToolCalls = options.maxToolCalls ?? 20
+  let toolCallCount = 0
+  let resolvedToolRegistry: PulldToolRegistry | null = options.toolRegistry ?? null
+  let cachedToolGithubToken: string | undefined = options.githubToken?.trim() || undefined
+  let resolvedToolTokenOnce = cachedToolGithubToken !== undefined
+  const toolAbortController = new AbortController()
+  // Serialize verification patch checkout mutations against brokered tool executions
+  // so read-only tools (especially deps-outdated) always see a clean checkout.
+  let workspaceLockTail: Promise<void> = Promise.resolve()
+  const withWorkspaceLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = workspaceLockTail
+    let release!: () => void
+    workspaceLockTail = new Promise<void>((resolveLock) => {
+      release = resolveLock
+    })
+    await prev
+    try {
+      return await fn()
+    }
+    finally {
+      release()
+    }
+  }
+
+  const resolveToolGithubToken = async (): Promise<string | undefined> => {
+    if (resolvedToolTokenOnce)
+      return cachedToolGithubToken
+    resolvedToolTokenOnce = true
+    if (derivedAppAuth) {
+      const cred = await derivedAppAuth.token(options.repository, 'read', toolAbortController.signal)
+      if (cred._tag === 'Ok')
+        cachedToolGithubToken = cred.value.token
+    }
+    return cachedToolGithubToken
+  }
+
+  const handleToolRequest = async (frame: ToolRequestFrame): Promise<void> => {
+    if (frame.jobId !== effectiveJobId)
+      return
+
+    const sendToolResult = (okFlag: boolean, output?: string, errorMsg?: string): void => {
+      const privateList = [
+        ...relayErrorPrivateDetails,
+        ...(cachedToolGithubToken ? [cachedToolGithubToken] : []),
+      ]
+      const scrubOpts = privateList.length > 0 ? { privateDetails: privateList } : {}
+      const cleanOutput = output !== undefined
+        ? truncateOutput(scrubToolText(output, scrubOpts), MAX_TOOL_OUTPUT_CHARS)
+        : undefined
+      const cleanError = errorMsg !== undefined
+        ? truncateOutput(scrubToolText(errorMsg, scrubOpts), MAX_TOOL_ERROR_CHARS)
+        : undefined
+      log(`[pulld] tool-broker: ${frame.tool} -> ${okFlag ? 'ok' : 'err'}`)
+      sendFrame({
+        _tag: 'ToolResult',
+        type: 'tool.result',
+        jobId: effectiveJobId,
+        callId: frame.callId,
+        ok: okFlag,
+        ...(cleanOutput !== undefined ? { output: cleanOutput } : {}),
+        ...(cleanError !== undefined ? { error: cleanError } : {}),
+      })
+    }
+
+    if (trustTier !== 'trusted') {
+      sendToolResult(false, undefined, 'Brokered tools are disabled for untrusted jobs.')
+      return
+    }
+    if (!allowedTools.includes(frame.tool)) {
+      sendToolResult(false, undefined, `Tool "${frame.tool}" is not allowed for this job.`)
+      return
+    }
+    if (toolCallCount >= maxToolCalls) {
+      sendToolResult(false, undefined, `Maximum brokered tool call limit (${maxToolCalls}) exceeded for this job.`)
+      return
+    }
+    toolCallCount += 1
+
+    if (!resolvedToolRegistry)
+      resolvedToolRegistry = createPulldToolRegistry(createBuiltinReadTools())
+
+    const toolGithubToken = await resolveToolGithubToken()
+    const privateList = [
+      ...relayErrorPrivateDetails,
+      ...(toolGithubToken ? [toolGithubToken] : []),
+    ]
+
+    const result = await withWorkspaceLock(() => resolvedToolRegistry!.execute(frame.tool, frame.args, {
+      repository: options.repository,
+      workspaceDir: options.workspaceDir ?? process.cwd(),
+      ...(toolGithubToken ? { githubToken: toolGithubToken } : {}),
+      ...(privateList.length > 0 ? { privateDetails: privateList } : {}),
+      signal: toolAbortController.signal,
+    }))
+
+    sendToolResult(result.ok, result.output, result.error)
   }
 
   let eventQueue: Promise<void> = Promise.resolve()
@@ -3802,7 +3936,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       const label = resolvedBatch.length > 1 ? ` (patch ${i + 1}/${resolvedBatch.length}: ${patch.title})` : ''
       log(`[pulld] system: Running verify round ${round}${label}: ${verifyCommand}`)
-      const outcome = await verifyExecutor({
+      const outcome = await withWorkspaceLock(() => verifyExecutor({
         round,
         proposal: patch,
         ...(chain.ancestorProposals.length > 0 ? { ancestorProposals: chain.ancestorProposals } : {}),
@@ -3812,9 +3946,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(trustedGitHubServerOrigin ? { githubServerUrl: trustedGitHubServerOrigin } : {}),
         ...(verifyGitAuthToken ? { gitAuthToken: verifyGitAuthToken } : {}),
         verifyCommand,
-        workspaceDir: options.workspaceDir,
+        workspaceDir: options.workspaceDir!,
         ...(options.signal ? { signal: options.signal } : {}),
-      })
+      }))
       if (!outcome.passed) {
         const detail = resolvedBatch.length === 1
           ? outcome.output
@@ -3976,6 +4110,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (finished)
         return
       finished = true
+      toolAbortController.abort()
       clearPendingVerifyTimer()
       clearTimeout(daemonTimer)
       if (reconnectTimer)
@@ -4031,6 +4166,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           jobId: effectiveJobId,
           afterSeq: lastSeq,
           cancelOnDisconnect: true,
+          ...(trustTier === 'trusted' && allowedTools.length > 0 && toolClientToken
+            ? { supportsTools: true, toolClientToken }
+            : {}),
         })
       })
 
@@ -4065,6 +4203,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
               finish(ok(undefined))
             })
           }
+        }
+        else if (frame._tag === 'ToolRequest') {
+          void handleToolRequest(frame)
         }
         else if (frame._tag === 'RelayError') {
           log(`[pulld] system: Relay error: ${frame.message}`)
@@ -4398,6 +4539,28 @@ function parseOutputsList(raw: string | undefined): Result<SafeOutputType[], Tas
     : err({ _tag: 'Configuration', message: 'allowed-outputs must include at least one SafeOutputType.' })
 }
 
+function parseToolsList(raw: string | undefined): Result<string[], TaskFailure> {
+  if (!raw || raw.trim().length === 0)
+    return ok([])
+  const normalized = raw.trim().toLowerCase()
+  if (normalized === 'none')
+    return ok([])
+  const out: string[] = []
+  for (const part of raw.split(',')) {
+    const item = part.trim()
+    if (!item)
+      continue
+    if (!isValidToolName(item))
+      return err({ _tag: 'Configuration', message: `Invalid allowed tool name: "${item}".` })
+    if (!out.includes(item)) {
+      out.push(item)
+      if (out.length > MAX_ALLOWED_TOOLS)
+        return err({ _tag: 'Configuration', message: `allowed-tools supports at most ${MAX_ALLOWED_TOOLS} tools.` })
+    }
+  }
+  return ok(out)
+}
+
 function inferTriggerFromEvent(eventName: string | undefined): JobTrigger {
   switch (eventName) {
     case 'pull_request':
@@ -4608,6 +4771,17 @@ export async function runActionFromEnv(
     explicitAllowedOutputs = parsedOutputs.value
   }
 
+  let explicitAllowedTools: string[] | undefined
+  if (overrides.allowedTools) {
+    explicitAllowedTools = clampAllowedToolsForTrustTier(overrides.allowedTools, trustTier)
+  }
+  else if (env.INPUT_ALLOWED_TOOLS?.trim()) {
+    const parsedTools = parseToolsList(env.INPUT_ALLOWED_TOOLS)
+    if (parsedTools._tag === 'Err')
+      return parsedTools
+    explicitAllowedTools = clampAllowedToolsForTrustTier(parsedTools.value, trustTier)
+  }
+
   const parseOptionalInt = (raw: string | undefined): number | undefined => {
     if (!raw || raw.trim().length === 0)
       return undefined
@@ -4759,6 +4933,7 @@ export async function runActionFromEnv(
     trustTier,
     ...(rawAgent !== undefined ? { agent: rawAgent as AgentBackend } : {}),
     ...(explicitAllowedOutputs !== undefined ? { allowedOutputs: explicitAllowedOutputs } : {}),
+    ...(explicitAllowedTools !== undefined && explicitAllowedTools.length > 0 ? { allowedTools: explicitAllowedTools } : {}),
     workspaceDir,
     skipSnapshot,
     maxVerifyRounds,

@@ -28,6 +28,12 @@ export interface DriverSandboxPaths {
   }
 }
 
+export interface DriverToolBrokerConfig {
+  url: string
+  token: string
+  allowedTools: readonly string[]
+}
+
 export interface DriverRunContext {
   job: JobSpec
   trustTier: TrustTier
@@ -36,6 +42,7 @@ export interface DriverRunContext {
   systemPrompt: string
   userPrompt: string
   sandbox: DriverSandboxPaths
+  toolBroker?: DriverToolBrokerConfig
   signal: AbortSignal
   onEvent: (event: JobEventPayload) => void
   onProcess?: (pid: number) => void

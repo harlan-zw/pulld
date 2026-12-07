@@ -1143,4 +1143,201 @@ describe('cloudflare DO Relay v1', () => {
       daemon.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_alarm_backoff'),
     ).toHaveLength(2)
   })
+
+  it('forwards tool.request and tool.result on trusted jobs and rejects disallowed tools or untrusted jobs', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-tools-1',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+
+    // 1. Trusted job with allowedTools
+    const trustedRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tools_trusted',
+        trustTier: 'trusted',
+        backend: 'claude',
+        allowedTools: ['ci-run-log', 'pr-list'],
+      })),
+    })
+    expect(trustedRes.status).toBe(201)
+    const trustedBody = await trustedRes.json() as { allowedTools: string[], toolClientToken?: string }
+    expect(trustedBody.allowedTools).toEqual(['ci-run-log', 'pr-list'])
+    expect(typeof trustedBody.toolClientToken).toBe('string')
+    expect(trustedBody.toolClientToken!.length).toBeGreaterThanOrEqual(32)
+
+    // Unbound same-repo watcher trying to claim supportsTools without toolClientToken is rejected
+    const watcher = await h.connectClient('/ws/client?jobId=job_tools_trusted', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
+    await watcher.send!({
+      _tag: 'ClientSubscribe',
+      jobId: 'job_tools_trusted',
+      afterSeq: 0,
+      supportsTools: true,
+      toolClientToken: 'wrong-token',
+    })
+    expect(watcher.frames!().some(f => f._tag === 'RelayError' && f.message.includes('tool channel'))).toBe(true)
+
+    // Dispatching action client binds with the exact toolClientToken returned by POST /v1/jobs
+    const actionClient = await h.connectClient('/ws/client?jobId=job_tools_trusted', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
+    await actionClient.send!({
+      _tag: 'ClientSubscribe',
+      jobId: 'job_tools_trusted',
+      afterSeq: 0,
+      supportsTools: true,
+      toolClientToken: trustedBody.toolClientToken,
+    })
+
+    // Allowed tool forwards ONLY to bound actionClient (never watcher)
+    await daemon.send({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job_tools_trusted',
+      callId: 'call-ok-1',
+      tool: 'pr-list',
+      args: { state: 'open' },
+    })
+    const forwarded = actionClient.frames!().find(f => f._tag === 'ToolRequest')
+    expect(forwarded).toMatchObject({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job_tools_trusted',
+      callId: 'call-ok-1',
+      tool: 'pr-list',
+      args: { state: 'open' },
+    })
+    expect(watcher.frames!().some(f => f._tag === 'ToolRequest')).toBe(false)
+
+    // Spoofed ToolResult from watcher is rejected by relay
+    await watcher.send!({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: 'job_tools_trusted',
+      callId: 'call-ok-1',
+      ok: true,
+      output: '[{"number":999,"title":"spoofed"}]',
+    })
+    expect(daemon.frames().some(f => f._tag === 'ToolResult' && f.callId === 'call-ok-1')).toBe(false)
+
+    // Legitimate ToolResult from bound actionClient succeeds once; replay is rejected
+    await actionClient.send!({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: 'job_tools_trusted',
+      callId: 'call-ok-1',
+      ok: true,
+      output: '[{"number":42}]',
+    })
+    expect(daemon.frames().find(f => f._tag === 'ToolResult' && f.callId === 'call-ok-1')).toMatchObject({
+      _tag: 'ToolResult',
+      ok: true,
+      output: '[{"number":42}]',
+    })
+    await actionClient.send!({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: 'job_tools_trusted',
+      callId: 'call-ok-1',
+      ok: true,
+      output: '[{"number":43}]',
+    })
+    expect(daemon.frames().filter(f => f._tag === 'ToolResult' && f.callId === 'call-ok-1')).toHaveLength(1)
+
+    // Re-subscribing a tool-authorized socket to a different job clears supportsTools unless authorized for the new job
+    const secondTrustedRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tools_trusted_2',
+        trustTier: 'trusted',
+        backend: 'claude',
+        allowedTools: ['pr-list'],
+      })),
+    })
+    expect(secondTrustedRes.status).toBe(201)
+
+    await actionClient.send!({
+      _tag: 'ClientSubscribe',
+      jobId: 'job_tools_trusted_2',
+      afterSeq: 0,
+    })
+    await daemon.send({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job_tools_trusted_2',
+      callId: 'call-cross-job',
+      tool: 'pr-list',
+      args: {},
+    })
+    expect(actionClient.frames!().some(f => f._tag === 'ToolRequest' && f.callId === 'call-cross-job')).toBe(false)
+    expect(daemon.frames().find(f => f._tag === 'ToolResult' && f.callId === 'call-cross-job')).toMatchObject({
+      _tag: 'ToolResult',
+      ok: false,
+      error: expect.stringContaining('No connected dispatching action client'),
+    })
+
+    // Disallowed tool is rejected immediately by relay without reaching actionClient
+    await daemon.send({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job_tools_trusted',
+      callId: 'call-denied-1',
+      tool: 'issue-get',
+      args: { number: 1 },
+    })
+    expect(actionClient.frames!().some(f => f._tag === 'ToolRequest' && f.callId === 'call-denied-1')).toBe(false)
+    expect(daemon.frames().find(f => f._tag === 'ToolResult' && f.callId === 'call-denied-1')).toMatchObject({
+      _tag: 'ToolResult',
+      ok: false,
+      error: expect.stringContaining('not allowed'),
+    })
+
+    // 2. Untrusted job always clamps allowedTools to [] and rejects tool.request
+    const untrustedRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tools_untrusted',
+        trustTier: 'untrusted',
+        backend: 'claude',
+        allowedTools: ['pr-list'],
+      })),
+    })
+    expect(untrustedRes.status).toBe(201)
+    const untrustedBody = await untrustedRes.json() as { allowedTools: string[] }
+    expect(untrustedBody.allowedTools).toEqual([])
+
+    const untrustedClient = await h.connectClient('/ws/client?jobId=job_tools_untrusted', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
+    await daemon.send({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job_tools_untrusted',
+      callId: 'call-untrusted-1',
+      tool: 'pr-list',
+      args: {},
+    })
+    expect(untrustedClient.frames!().some(f => f._tag === 'ToolRequest')).toBe(false)
+    expect(daemon.frames().find(f => f._tag === 'ToolResult' && f.callId === 'call-untrusted-1')).toMatchObject({
+      _tag: 'ToolResult',
+      ok: false,
+      error: expect.stringContaining('untrusted'),
+    })
+  })
 })

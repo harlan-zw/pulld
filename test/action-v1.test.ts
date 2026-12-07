@@ -18,6 +18,7 @@ import {
   renderCanonicalReviewComment,
   renderInlineFindingComment,
 } from '../src/publisher.ts'
+import { createPulldToolRegistry, definePulldTool } from '../src/tools.ts'
 import { ok } from '../src/types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -4872,6 +4873,191 @@ describe('pulld action v1', () => {
       onLog: () => {},
     })
     expect(issueImplement?.modelTier).toBeUndefined()
+  })
+
+  it('executes allowed brokered tool.request frames on trusted jobs, scrubs secrets, enforces call limits, and blocks untrusted jobs', async () => {
+    let executedCalls = 0
+    const customRegistry = createPulldToolRegistry([
+      definePulldTool<{ id: number }>({
+        name: 'pr-list',
+        description: 'Test PR list',
+        access: 'read',
+        parseInput: raw => ok({ id: typeof raw.id === 'number' ? raw.id : 1 }),
+        run: async (input) => {
+          executedCalls += 1
+          return ok(`pr=${input.id} secret=ghp_1234567890abcdef1234567890abcdef1234`)
+        },
+      }),
+    ])
+
+    const logs: string[] = []
+    let socket!: MockActionSocket
+
+    const actionPromise = runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      trigger: 'schedule',
+      trustTier: 'trusted',
+      prompt: 'Check PRs.',
+      allowedOutputs: ['comment'],
+      allowedTools: ['pr-list'],
+      toolRegistry: customRegistry,
+      maxToolCalls: 2,
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_runner_secret_token_xyz',
+      onLog: line => logs.push(line),
+      fetch: async () => new Response(JSON.stringify({
+        ok: true,
+        id: 'job_action_tools_1',
+        trustTier: 'trusted',
+        allowedOutputs: ['comment'],
+        allowedTools: ['pr-list'],
+        toolClientToken: 'tool-channel-secret-token-0123456789',
+      }), { status: 201, headers: { 'content-type': 'application/json' } }),
+      createWebSocket: (url) => {
+        socket = new MockActionSocket(url)
+        queueMicrotask(() => {
+          socket.open()
+          socket.receive({
+            _tag: 'RelayEvent',
+            event: { seq: 1, ts: 1, jobId: 'job_action_tools_1', type: 'job.claimed', daemonId: 'd1', backend: 'claude' },
+          })
+          // 1. Valid allowed tool call -> ok + scrubbed
+          socket.receive({
+            _tag: 'ToolRequest',
+            type: 'tool.request',
+            jobId: 'job_action_tools_1',
+            callId: 'c1',
+            tool: 'pr-list',
+            args: { id: 10 },
+          })
+          // 2. Disallowed tool call -> err (does not consume call budget)
+          socket.receive({
+            _tag: 'ToolRequest',
+            type: 'tool.request',
+            jobId: 'job_action_tools_1',
+            callId: 'c2',
+            tool: 'ci-run-log',
+            args: { runId: 5 },
+          })
+          // 3. Second valid tool call -> ok (hits limit=2)
+          socket.receive({
+            _tag: 'ToolRequest',
+            type: 'tool.request',
+            jobId: 'job_action_tools_1',
+            callId: 'c3',
+            tool: 'pr-list',
+            args: { id: 11 },
+          })
+          // 4. Third valid tool call -> rejected by maxToolCalls limit
+          socket.receive({
+            _tag: 'ToolRequest',
+            type: 'tool.request',
+            jobId: 'job_action_tools_1',
+            callId: 'c4',
+            tool: 'pr-list',
+            args: { id: 12 },
+          })
+          setTimeout(() => {
+            socket.receive({
+              _tag: 'RelayEvent',
+              event: { seq: 2, ts: 2, jobId: 'job_action_tools_1', type: 'job.completed', status: 'succeeded' },
+            })
+          }, 30)
+        })
+        return socket
+      },
+    })
+
+    const res = await actionPromise
+    expect(res._tag).toBe('Ok')
+    expect(executedCalls).toBe(2)
+
+    const sub = socket.sent.find(f => f._tag === 'ClientSubscribe')
+    expect(sub).toMatchObject({
+      _tag: 'ClientSubscribe',
+      supportsTools: true,
+      toolClientToken: 'tool-channel-secret-token-0123456789',
+    })
+
+    const results = socket.sent.filter(f => f._tag === 'ToolResult')
+    const byCall = new Map(results.map(r => [r.callId, r]))
+    expect(byCall.get('c1')?.ok).toBe(true)
+    expect(byCall.get('c1')?.output).toContain('pr=10')
+    expect(byCall.get('c1')?.output).not.toContain('ghp_1234567890abcdef')
+    expect(byCall.get('c2')).toMatchObject({ ok: false, error: expect.stringContaining('not allowed') })
+    expect(byCall.get('c3')?.ok).toBe(true)
+    expect(byCall.get('c4')).toMatchObject({ ok: false, error: expect.stringContaining('limit') })
+    expect(logs.some(line => line.includes('[pulld] tool-broker: pr-list -> ok'))).toBe(true)
+
+    // Untrusted job never executes tools even if a stray ToolRequest arrives
+    let untrustedExecuted = false
+    let untrustedSocket!: MockActionSocket
+    const untrustedRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      trigger: 'pr_review',
+      trustTier: 'untrusted',
+      prompt: 'Review fork PR.',
+      allowedOutputs: ['post_review'],
+      allowedTools: ['pr-list'],
+      toolRegistry: createPulldToolRegistry([
+        definePulldTool({
+          name: 'pr-list',
+          description: 'Should never run',
+          access: 'read',
+          parseInput: () => ok({}),
+          run: async () => {
+            untrustedExecuted = true
+            return ok('should-not-run')
+          },
+        }),
+      ]),
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      onLog: () => {},
+      fetch: async (_url, init) => {
+        const posted = JSON.parse(String(init?.body ?? '{}')) as { allowedTools?: string[] }
+        expect(posted.allowedTools).toBeUndefined()
+        return new Response(JSON.stringify({
+          ok: true,
+          id: 'job_action_tools_untrusted',
+          trustTier: 'untrusted',
+          allowedOutputs: ['post_review'],
+          allowedTools: [],
+        }), { status: 201, headers: { 'content-type': 'application/json' } })
+      },
+      createWebSocket: (url) => {
+        untrustedSocket = new MockActionSocket(url)
+        queueMicrotask(() => {
+          untrustedSocket.open()
+          untrustedSocket.receive({
+            _tag: 'ToolRequest',
+            type: 'tool.request',
+            jobId: 'job_action_tools_untrusted',
+            callId: 'u1',
+            tool: 'pr-list',
+            args: {},
+          })
+          setTimeout(() => {
+            untrustedSocket.receive({
+              _tag: 'RelayEvent',
+              event: { seq: 1, ts: 1, jobId: 'job_action_tools_untrusted', type: 'job.completed', status: 'succeeded' },
+            })
+          }, 20)
+        })
+        return untrustedSocket
+      },
+    })
+    expect(untrustedRes._tag).toBe('Ok')
+    expect(untrustedExecuted).toBe(false)
+    expect(untrustedSocket.sent.find(f => f._tag === 'ToolResult' && f.callId === 'u1')).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('untrusted'),
+    })
   })
 
   it('verifies stacked propose_patch proposals in order with ancestor patches applied and publishes both cleanly', async () => {

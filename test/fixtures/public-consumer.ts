@@ -5,7 +5,7 @@ import type { ReviewPolicy } from 'pulld/presets'
 import type { PulldPlugin } from 'pulld/profile'
 import type { JobSpec } from 'pulld/protocol'
 import type { SafePublisherOptions } from 'pulld/publisher'
-import { definePulldPlugin, ok } from 'pulld'
+import { createBuiltinReadTools, createPulldToolRegistry, definePulldPlugin, definePulldTool, ok } from 'pulld'
 import { startPulldDaemon } from 'pulld/daemon'
 import { checkClaudeAuthentication, createDefaultDrivers } from 'pulld/drivers'
 import { createGitHubClient } from 'pulld/github'
@@ -69,6 +69,17 @@ export function evaluatePreset(yamlText: string): ReviewPolicy | null {
     isTrivial: floor.isProseOnly,
   })
   return policy
+}
+
+export function createTools() {
+  const custom = definePulldTool<{ tag: string }>({
+    name: 'custom-read',
+    description: 'Read custom metadata.',
+    access: 'read',
+    parseInput: raw => ok({ tag: typeof raw.tag === 'string' ? raw.tag : 'latest' }),
+    run: async input => ok(input.tag),
+  })
+  return createPulldToolRegistry([...createBuiltinReadTools(), custom])
 }
 
 void invalidPlugin

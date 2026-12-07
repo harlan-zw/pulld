@@ -30,6 +30,10 @@ inputs:
     description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue,triage_issue,reply_review_comment,enable_auto_merge). Leave empty for event defaults.
     required: false
     default: ''
+  allowed-tools:
+    description: Comma-separated brokered read-only tools (ci-run-log,pr-list,issue-get,deps-outdated). Ignored on untrusted jobs.
+    required: false
+    default: ''
   trust-tier:
     description: Trust tier (trusted or untrusted). Fork PRs are always clamped to untrusted.
     required: false
@@ -137,6 +141,7 @@ runs:
         INPUT_AGENT: ${{ inputs.agent }}
         INPUT_MODEL: ${{ inputs.model }}
         INPUT_ALLOWED_OUTPUTS: ${{ inputs.allowed-outputs }}
+        INPUT_ALLOWED_TOOLS: ${{ inputs.allowed-tools }}
         INPUT_TRUST_TIER: ${{ inputs.trust-tier }}
         INPUT_VERIFY: ${{ inputs.verify }}
         INPUT_MAX_VERIFY_ROUNDS: ${{ inputs.max-verify-rounds }}

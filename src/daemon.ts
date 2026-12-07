@@ -1,4 +1,5 @@
-import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './drivers/types.ts'
+import type { IncomingMessage, Server, ServerResponse } from 'node:http'
+import type { AgentDriver, DriverRunContext, DriverToolBrokerConfig, DriverTurnResult, VerifyFeedback } from './drivers/types.ts'
 import type { DaemonProfile, PulldPlugin } from './profile.ts'
 import type {
   ConcreteAgentBackend,
@@ -12,8 +13,9 @@ import type {
 } from './protocol.ts'
 import type { PreparedSandbox } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
-import type { Result, TaskFailure, Usage } from './types.ts'
-import { randomUUID } from 'node:crypto'
+import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createServer } from 'node:http'
 import { hostname as osHostname } from 'node:os'
 import { dirname } from 'node:path'
 import { buildDriverSystemPrompt, containsRawProposalsPayload, parseProposalsFromText } from './drivers/proposals.ts'
@@ -21,19 +23,25 @@ import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { mergeDaemonProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
+  clampAllowedToolsForTrustTier,
+  isValidToolName,
   MAX_SNAPSHOT_BYTES,
+  MAX_TOOL_ARGS_BYTES,
   MAX_VERIFY_OUTPUT_CHARS,
   parseJobSpec,
+  parseToolResultFrame,
   PROTOCOL_VERSION,
 } from './protocol.ts'
 import { prepareJobSandbox } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
-import { err, isPlainObject, ok } from './types.ts'
+import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
 const RECONNECT_MIN_MS = 1000
 const RECONNECT_MAX_MS = 30_000
 const STOP_DRAIN_TIMEOUT_MS = 10_000
 const MAX_AGENT_LOG_CHARS = 8192
+const DEFAULT_TOOL_CALL_TIMEOUT_MS = 35_000
+const MAX_LOCAL_BROKER_BODY_BYTES = MAX_TOOL_ARGS_BYTES + 2048
 
 export const RATE_LIMIT_COOLDOWN_MS = 15 * 60 * 1000
 
@@ -50,6 +58,7 @@ export interface PulldDaemonOptions {
   env?: NodeJS.ProcessEnv
   now?: () => number
   rateLimitCooldownMs?: number
+  toolCallTimeoutMs?: number
   fetch?: typeof globalThis.fetch
   createWebSocket?: (url: string) => WebSocket
   onLog?: (line: string) => void
@@ -60,16 +69,35 @@ export interface PulldDaemonHandle {
   activeJobIds: () => string[]
 }
 
+interface ToolBrokerCallResponse {
+  ok: boolean
+  output?: string
+  error?: string
+  timedOut?: boolean
+}
+
+interface PendingToolCall {
+  resolve: (res: ToolBrokerCallResponse) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+interface LocalToolBrokerHandle {
+  config: DriverToolBrokerConfig
+  close: () => Promise<void>
+}
+
 interface ActiveJobEntry {
   jobId: string
   abortController: AbortController
   pids: Set<number>
   workspaceDir?: string
+  toolBrokerToken?: string
   cancelled: boolean
   cancelReason?: string
   timedOut: boolean
   feedbackQueue: VerifyFeedback[]
   feedbackWaiter: ((feedback: VerifyFeedback | null) => void) | null
+  pendingToolCalls: Map<string, PendingToolCall>
   donePromise: Promise<void>
   doneResolve: () => void
 }
@@ -99,7 +127,11 @@ function decodeMessageData(data: unknown): string | null {
 }
 
 function parseRelayToDaemonFrame(raw: unknown): Result<RelayToDaemonFrame, TaskFailure> {
-  if (!isPlainObject(raw) || typeof raw._tag !== 'string')
+  if (!isPlainObject(raw))
+    return err({ _tag: 'Configuration', message: 'Relay frame must be an object with _tag.' })
+  if (raw._tag === 'ToolResult' || (raw._tag === undefined && raw.type === 'tool.result'))
+    return parseToolResultFrame(raw)
+  if (typeof raw._tag !== 'string')
     return err({ _tag: 'Configuration', message: 'Relay frame must be an object with _tag.' })
 
   switch (raw._tag) {
@@ -330,8 +362,79 @@ export function stripSandboxPathsFromSummary(summary: string, workspaceDir: stri
   return out
 }
 
-function buildSystemPrompt(job: JobSpec, allowedOutputs: readonly SafeOutputType[]): string {
-  return buildDriverSystemPrompt({ ...job, allowedOutputs: [...allowedOutputs] })
+function buildSystemPrompt(
+  job: JobSpec,
+  allowedOutputs: readonly SafeOutputType[],
+  allowedTools: readonly string[],
+): string {
+  return buildDriverSystemPrompt({
+    ...job,
+    allowedOutputs: [...allowedOutputs],
+    ...(allowedTools.length > 0 ? { allowedTools: [...allowedTools] } : {}),
+  })
+}
+
+function timingSafeSecretEqual(provided: string, expected: string): boolean {
+  const hashA = createHash('sha256').update(provided).digest()
+  const hashB = createHash('sha256').update(expected).digest()
+  return timingSafeEqual(hashA, hashB)
+}
+
+function writeJsonResponse(res: ServerResponse, status: number, body: Record<string, unknown>): void {
+  const payload = JSON.stringify(body)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  })
+  res.end(payload)
+}
+
+function readHttpJsonBody(req: IncomingMessage, maxBytes: number): Promise<Result<JsonObject, { status: number, message: string }>> {
+  return new Promise((resolvePromise) => {
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+    let done = false
+
+    const finish = (res: Result<JsonObject, { status: number, message: string }>): void => {
+      if (done)
+        return
+      done = true
+      resolvePromise(res)
+    }
+
+    req.on('data', (chunk: Buffer) => {
+      if (done)
+        return
+      totalBytes += chunk.byteLength
+      if (totalBytes > maxBytes) {
+        finish(err({ status: 413, message: 'Request body too large.' }))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+
+    req.on('error', () => {
+      finish(err({ status: 400, message: 'Failed to read request body.' }))
+    })
+
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks, totalBytes).toString('utf8')
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(raw)
+      }
+      catch {
+        finish(err({ status: 400, message: 'Request body must be valid JSON.' }))
+        return
+      }
+      if (!isPlainObject(parsed) || !isJsonValue(parsed)) {
+        finish(err({ status: 400, message: 'Request body must be a JSON object.' }))
+        return
+      }
+      finish(ok(parsed as JsonObject))
+    })
+  })
 }
 
 export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle {
@@ -342,6 +445,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const env = options.env ?? process.env
   const now = options.now ?? Date.now
   const rateLimitCooldownMs = options.rateLimitCooldownMs ?? RATE_LIMIT_COOLDOWN_MS
+  const toolCallTimeoutMs = options.toolCallTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS
   const wsFactory = options.createWebSocket ?? ((url: string) => new WebSocket(url))
   const wsUrl = buildDaemonWsUrl(options.relayUrl, options.pool)
   const scrubberOpts: ScrubberOptions = { privateDetails: effectiveProfile.privateDetails }
@@ -372,7 +476,17 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
   }
 
+  const getJobScrubberOpts = (jobId: string): ScrubberOptions => {
+    const token = activeJobs.get(jobId)?.toolBrokerToken
+    if (!token)
+      return scrubberOpts
+    return {
+      privateDetails: [...(scrubberOpts.privateDetails ?? []), token],
+    }
+  }
+
   const emitJobEvent = (jobId: string, event: JobEventPayload): void => {
+    const jobScrubber = getJobScrubberOpts(jobId)
     let scrubbed: JobEventPayload = event
     if (event.type === 'agent.log') {
       const workspaceDir = activeJobs.get(jobId)?.workspaceDir
@@ -381,22 +495,161 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         : event.summary
       scrubbed = {
         ...event,
-        summary: truncateOutput(redactSecrets(relativeSummary, scrubberOpts), MAX_AGENT_LOG_CHARS),
+        summary: truncateOutput(redactSecrets(relativeSummary, jobScrubber), MAX_AGENT_LOG_CHARS),
       }
     }
     else if (event.type === 'job.proposal') {
       scrubbed = {
         ...event,
-        proposal: scrubProposal(event.proposal, scrubberOpts),
+        proposal: scrubProposal(event.proposal, jobScrubber),
       }
     }
     else if (event.type === 'job.completed' && event.message !== undefined) {
       scrubbed = {
         ...event,
-        message: redactSecrets(event.message, scrubberOpts),
+        message: redactSecrets(event.message, jobScrubber),
       }
     }
     sendFrame({ _tag: 'DaemonEvent', jobId, event: scrubbed })
+  }
+
+  const resolveAllPendingToolCalls = (entry: ActiveJobEntry, error: string): void => {
+    for (const [callId, pending] of entry.pendingToolCalls) {
+      clearTimeout(pending.timer)
+      entry.pendingToolCalls.delete(callId)
+      pending.resolve({ ok: false, error })
+    }
+  }
+
+  const startLocalToolBroker = async (
+    entry: ActiveJobEntry,
+    allowedTools: readonly string[],
+  ): Promise<LocalToolBrokerHandle> => {
+    const token = randomBytes(32).toString('hex')
+    entry.toolBrokerToken = token
+    const allowedSet = new Set(allowedTools)
+
+    const server: Server = createServer((req, res) => {
+      const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : ''
+      const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authHeader)
+      if (!bearerMatch?.[1] || !timingSafeSecretEqual(bearerMatch[1], token)) {
+        writeJsonResponse(res, 401, { ok: false, error: 'Unauthorized.' })
+        return
+      }
+
+      const urlPath = (req.url ?? '/').split('?')[0] ?? '/'
+      if (urlPath === '/tools') {
+        if (req.method !== 'GET') {
+          writeJsonResponse(res, 405, { ok: false, error: 'Method not allowed.' })
+          return
+        }
+        writeJsonResponse(res, 200, { ok: true, tools: [...allowedTools] })
+        return
+      }
+
+      if (urlPath !== '/call') {
+        writeJsonResponse(res, 404, { ok: false, error: 'Not found.' })
+        return
+      }
+
+      if (req.method !== 'POST') {
+        writeJsonResponse(res, 405, { ok: false, error: 'Method not allowed.' })
+        return
+      }
+
+      void readHttpJsonBody(req, MAX_LOCAL_BROKER_BODY_BYTES).then((bodyRes) => {
+        if (bodyRes._tag === 'Err') {
+          writeJsonResponse(res, bodyRes.error.status, { ok: false, error: bodyRes.error.message })
+          return
+        }
+        const body = bodyRes.value
+        const toolName = typeof body.tool === 'string' ? body.tool.trim() : ''
+        if (!isValidToolName(toolName)) {
+          writeJsonResponse(res, 400, { ok: false, error: 'Invalid tool name.' })
+          return
+        }
+        if (!allowedSet.has(toolName)) {
+          writeJsonResponse(res, 403, { ok: false, error: `Tool "${toolName}" is not allowed for this job.` })
+          return
+        }
+
+        const rawArgs = body.args === undefined ? {} : body.args
+        if (!isPlainObject(rawArgs) || !isJsonValue(rawArgs)) {
+          writeJsonResponse(res, 400, { ok: false, error: 'Tool args must be a JSON object.' })
+          return
+        }
+        if (JSON.stringify(rawArgs).length > MAX_TOOL_ARGS_BYTES) {
+          writeJsonResponse(res, 413, { ok: false, error: `Tool args exceed ${MAX_TOOL_ARGS_BYTES} char limit.` })
+          return
+        }
+
+        if (entry.cancelled || entry.timedOut || entry.abortController.signal.aborted) {
+          writeJsonResponse(res, 503, { ok: false, error: 'Job is no longer active.' })
+          return
+        }
+        if (!currentWs || currentWs.readyState !== 1) {
+          writeJsonResponse(res, 503, { ok: false, error: 'Relay connection is not available.' })
+          return
+        }
+
+        const callId = randomUUID()
+        const responsePromise = new Promise<ToolBrokerCallResponse>((resolveCall) => {
+          const timer = setTimeout(() => {
+            entry.pendingToolCalls.delete(callId)
+            resolveCall({
+              ok: false,
+              error: `Tool "${toolName}" timed out after ${toolCallTimeoutMs}ms.`,
+              timedOut: true,
+            })
+          }, toolCallTimeoutMs)
+          entry.pendingToolCalls.set(callId, { resolve: resolveCall, timer })
+        })
+
+        sendFrame({
+          _tag: 'ToolRequest',
+          type: 'tool.request',
+          jobId: entry.jobId,
+          callId,
+          tool: toolName,
+          args: rawArgs as JsonObject,
+        })
+
+        void responsePromise.then((outcome) => {
+          const status = outcome.timedOut ? 504 : 200
+          writeJsonResponse(res, status, {
+            ok: outcome.ok,
+            ...(outcome.output !== undefined ? { output: outcome.output } : {}),
+            ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+          })
+        })
+      })
+    })
+
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once('error', rejectListen)
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', rejectListen)
+        resolveListen()
+      })
+    })
+
+    const addr = server.address()
+    if (!addr || typeof addr === 'string') {
+      await new Promise<void>(resolveClose => server.close(() => resolveClose()))
+      throw new Error('Failed to bind local tool broker on loopback port.')
+    }
+
+    return {
+      config: {
+        url: `http://127.0.0.1:${addr.port}`,
+        token,
+        allowedTools: [...allowedTools],
+      },
+      close: () => new Promise<void>((resolveClose) => {
+        server.closeAllConnections?.()
+        server.close(() => resolveClose())
+      }),
+    }
   }
 
   const probeAllDrivers = async (): Promise<DaemonDriverStatus[]> => {
@@ -513,6 +766,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     entry.abortController.abort(new Error(reason))
     killTrackedProcesses(entry.pids)
     wakeVerifyWaiter(entry, null)
+    resolveAllPendingToolCalls(entry, reason)
   }
 
   const raceWithAbort = <T>(
@@ -571,12 +825,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       timedOut: false,
       feedbackQueue: [],
       feedbackWaiter: null,
+      pendingToolCalls: new Map<string, PendingToolCall>(),
       donePromise,
       doneResolve,
     }
     activeJobs.set(job.id, entry)
 
     let sandbox: PreparedSandbox | null = null
+    let localToolBroker: LocalToolBrokerHandle | null = null
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null
     let totalUsage: Usage | undefined
     let completionEvent: Extract<JobEventPayload, { type: 'job.completed' }> | null = null
@@ -704,14 +960,19 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       })
 
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
-      const systemPrompt = buildSystemPrompt(job, clampedOutputs)
+      const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
+      const systemPrompt = buildSystemPrompt(job, clampedOutputs, clampedTools)
       const maxVerifyRounds = job.limits.maxVerifyRounds ?? 0
+
+      if (job.trustTier === 'trusted' && clampedTools.length > 0)
+        localToolBroker = await startLocalToolBroker(entry, clampedTools)
 
       timeoutTimer = setTimeout(() => {
         entry.timedOut = true
         entry.abortController.abort(new Error(`Job timed out after ${job.limits.timeoutSec}s`))
         killTrackedProcesses(entry.pids)
         wakeVerifyWaiter(entry, null)
+        resolveAllPendingToolCalls(entry, `Job timed out after ${job.limits.timeoutSec}s.`)
       }, job.limits.timeoutSec * 1000)
 
       const makeContext = (round: number, model: string | undefined): DriverRunContext => ({
@@ -722,6 +983,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         systemPrompt,
         userPrompt: job.prompt,
         sandbox: sandbox!.paths,
+        ...(localToolBroker ? { toolBroker: localToolBroker.config } : {}),
         signal: entry.abortController.signal,
         onEvent: (event: JobEventPayload) => {
           if (event.type === 'agent.log')
@@ -953,6 +1215,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     finally {
       if (timeoutTimer)
         clearTimeout(timeoutTimer)
+      resolveAllPendingToolCalls(entry, 'Job finished.')
+      if (localToolBroker) {
+        await localToolBroker.close().catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error)
+          log(`Local tool broker close failed for job ${job.id}: ${message}`)
+        })
+      }
       if (sandbox) {
         await sandbox.cleanup().catch((error: unknown) => {
           const message = error instanceof Error ? error.message : String(error)
@@ -999,6 +1268,20 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           wakeVerifyWaiter(entry, feedback)
         else
           entry.feedbackQueue.push(feedback)
+        return
+      }
+      case 'ToolResult': {
+        const entry = activeJobs.get(frame.jobId)
+        const pending = entry?.pendingToolCalls.get(frame.callId)
+        if (!entry || !pending)
+          return
+        clearTimeout(pending.timer)
+        entry.pendingToolCalls.delete(frame.callId)
+        pending.resolve({
+          ok: frame.ok,
+          ...(frame.output !== undefined ? { output: frame.output } : {}),
+          ...(frame.error !== undefined ? { error: frame.error } : {}),
+        })
         return
       }
       case 'JobCancel': {

@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process'
 import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { formatVerifyFeedbackPrompt, parseProposalsFromText } from './proposals.ts'
+import { formatVerifyFeedbackPrompt, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
 
 export interface ClaudeDriverOptions {
   binary?: string
@@ -188,6 +188,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     const env: Record<string, string> = {
       ...toStringEnv(claudeEnvironment(baseEnv)),
+      ...toolBrokerEnv(ctx),
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     }

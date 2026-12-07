@@ -2,8 +2,15 @@ import { describe, expect, it } from 'vitest'
 import { buildDriverSystemPrompt, extractProposalsFromText } from '../src/drivers/proposals.ts'
 import {
   clampAllowedOutputsForTrustTier,
+  clampAllowedToolsForTrustTier,
+  MAX_TOOL_ERROR_CHARS,
+  MAX_TOOL_OUTPUT_CHARS,
+  parseClientFrame,
+  parseDaemonFrame,
   parseJobSpec,
   parseSafeOutputProposal,
+  parseToolRequestFrame,
+  parseToolResultFrame,
   UNTRUSTED_ALLOWED_OUTPUTS,
 } from '../src/protocol.ts'
 import { scrubProposal } from '../src/scrubber.ts'
@@ -136,6 +143,94 @@ describe('parseJobSpec', () => {
     expect(extracted).toEqual([
       { type: 'update_pr', prNumber: 12, title: 'fix: valid title' },
     ])
+  })
+
+  it('validates allowedTools, clamps untrusted jobs to [], and parses tool.request/tool.result frames', () => {
+    // Trusted job keeps deduplicated valid slugs
+    const trusted = parseJobSpec(baseJob({
+      trustTier: 'trusted',
+      allowedTools: ['ci-run-log', 'pr-list', 'ci-run-log'],
+    }))
+    expect(trusted._tag).toBe('Ok')
+    if (trusted._tag === 'Ok') {
+      expect(trusted.value.allowedTools).toEqual(['ci-run-log', 'pr-list'])
+      const prompt = buildDriverSystemPrompt(trusted.value)
+      expect(prompt).toContain('Brokered read-only tools: ci-run-log, pr-list.')
+    }
+
+    // Untrusted job ALWAYS clamps allowedTools to []
+    const untrusted = parseJobSpec(baseJob({
+      trustTier: 'untrusted',
+      allowedTools: ['ci-run-log', 'pr-list'],
+    }))
+    expect(untrusted._tag).toBe('Ok')
+    if (untrusted._tag === 'Ok') {
+      expect(untrusted.value.allowedTools).toEqual([])
+      const prompt = buildDriverSystemPrompt(untrusted.value)
+      expect(prompt).not.toContain('Brokered read-only tools')
+    }
+    expect(clampAllowedToolsForTrustTier(['ci-run-log'], 'untrusted')).toEqual([])
+
+    // Rejects invalid slugs or >32 entries
+    for (const badTools of [
+      ['UPPERCASE'],
+      ['../escape'],
+      ['has space'],
+      Array.from({ length: 33 }, (_, i) => `tool-${i}`),
+    ]) {
+      const parsed = parseJobSpec(baseJob({ allowedTools: badTools }))
+      expect(parsed._tag).toBe('Err')
+    }
+
+    // tool.request / tool.result frame parsing (both _tag and bare type forms)
+    const reqByType = parseDaemonFrame({
+      type: 'tool.request',
+      jobId: 'job-proto-01',
+      callId: 'call-1',
+      tool: 'ci-run-log',
+      args: { runId: 99 },
+    })
+    expect(reqByType._tag).toBe('Ok')
+    if (reqByType._tag === 'Ok') {
+      expect(reqByType.value._tag).toBe('ToolRequest')
+    }
+
+    const badReq = parseToolRequestFrame({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job-proto-01',
+      callId: 'call-1',
+      tool: 'BAD_TOOL',
+      args: {},
+    })
+    expect(badReq._tag).toBe('Err')
+
+    const resByType = parseClientFrame({
+      type: 'tool.result',
+      jobId: 'job-proto-01',
+      callId: 'call-1',
+      ok: true,
+      output: 'ok',
+    })
+    expect(resByType._tag).toBe('Ok')
+
+    expect(parseToolResultFrame({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: 'job-proto-01',
+      callId: 'call-1',
+      ok: true,
+      output: 'x'.repeat(MAX_TOOL_OUTPUT_CHARS + 1),
+    })._tag).toBe('Err')
+
+    expect(parseToolResultFrame({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: 'job-proto-01',
+      callId: 'call-1',
+      ok: false,
+      error: 'e'.repeat(MAX_TOOL_ERROR_CHARS + 1),
+    })._tag).toBe('Err')
   })
 
   it('validates propose_patch baseBranch refs, preserves baseBranch through scrubProposal, and documents stacking in driver prompt', () => {

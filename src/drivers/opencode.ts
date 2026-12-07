@@ -6,7 +6,7 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { err, isPlainObject, ok } from '../types.ts'
-import { formatVerifyFeedbackPrompt, parseProposalsFromText } from './proposals.ts'
+import { formatVerifyFeedbackPrompt, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
 
 export interface OpenCodeDriverOptions {
   binary?: string
@@ -283,6 +283,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
 
     const env: Record<string, string> = {
       ...sanitizeOpenCodeEnv(baseEnv),
+      ...toolBrokerEnv(ctx),
       OPENCODE_FILEWATCHER_DISABLE: 'true',
       OPENCODE_CONFIG_CONTENT: buildOpenCodeConfigContent(ctx),
     }

@@ -1,6 +1,8 @@
+import type { CollectorRoutine } from './collectors.ts'
 import type { AgentBackend, JobTrigger, SafeOutputType, TrustTier } from './protocol.ts'
-import type { Result, TaskFailure } from './types.ts'
-import { VALID_BACKENDS, VALID_SAFE_OUTPUTS, VALID_TRIGGERS, VALID_TRUST_TIERS } from './protocol.ts'
+import type { JsonObject, JsonValue, Result, TaskFailure } from './types.ts'
+import { VALID_COLLECTOR_ROUTINES } from './collectors.ts'
+import { isValidToolName, VALID_BACKENDS, VALID_SAFE_OUTPUTS, VALID_TRIGGERS, VALID_TRUST_TIERS } from './protocol.ts'
 import { err, ok } from './types.ts'
 
 export type CliCommand
@@ -79,6 +81,26 @@ export type CliCommand
     reason: string
     relayUrl?: string
     token?: string
+    json: boolean
+  }
+  | {
+    _tag: 'Collect'
+    routine: CollectorRoutine
+    repo?: string
+    defaultBranch?: string
+    outFile?: string
+    json: boolean
+  }
+  | {
+    _tag: 'Tool'
+    action: 'list'
+    json: boolean
+  }
+  | {
+    _tag: 'Tool'
+    action: 'call'
+    tool: string
+    args: JsonObject
     json: boolean
   }
   | {
@@ -172,6 +194,71 @@ function parseOutputsCsv(raw: string): Result<SafeOutputType[], TaskFailure> {
   if (outputs.length === 0)
     return err({ _tag: 'Configuration', message: '--outputs requires at least one output type.' })
   return ok(outputs)
+}
+
+function kebabToCamel(key: string): string {
+  return key.replace(/-([a-z0-9])/gi, (_, ch: string) => ch.toUpperCase())
+}
+
+function coerceToolArgValue(raw: string): JsonValue {
+  if (raw === 'true')
+    return true
+  if (raw === 'false')
+    return false
+  if (/^-?\d+$/.test(raw)) {
+    const num = Number(raw)
+    if (Number.isSafeInteger(num))
+      return num
+  }
+  return raw
+}
+
+function parseDynamicToolArgs(args: readonly string[]): Result<{ toolArgs: JsonObject, json: boolean, help: boolean }, TaskFailure> {
+  const toolArgs: JsonObject = {}
+  let json = false
+  let help = false
+
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!
+    if (token === '-h' || token === '--help') {
+      help = true
+      continue
+    }
+    if (token === '--json') {
+      json = true
+      continue
+    }
+    if (!token.startsWith('--') || token.length <= 2)
+      return err({ _tag: 'Configuration', message: `Unexpected tool argument: "${token}". Use --key value flags.` })
+
+    const rawBody = token.slice(2)
+    const eqIdx = rawBody.indexOf('=')
+    let rawKey: string
+    let rawVal: string | undefined
+
+    if (eqIdx !== -1) {
+      rawKey = rawBody.slice(0, eqIdx)
+      rawVal = rawBody.slice(eqIdx + 1)
+    }
+    else {
+      rawKey = rawBody
+      const next = args[i + 1]
+      if (next !== undefined && !next.startsWith('--')) {
+        rawVal = next
+        i += 1
+      }
+    }
+
+    if (!/^[a-z0-9][\w-]{0,63}$/i.test(rawKey))
+      return err({ _tag: 'Configuration', message: `Invalid tool flag name: "--${rawKey}".` })
+    const key = kebabToCamel(rawKey)
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype')
+      return err({ _tag: 'Configuration', message: `Invalid tool flag name: "--${rawKey}".` })
+
+    toolArgs[key] = rawVal === undefined ? true : coerceToolArgValue(rawVal)
+  }
+
+  return ok({ toolArgs, json, help })
 }
 
 export function parseCliArguments(argv: readonly string[]): Result<CliCommand, TaskFailure> {
@@ -464,6 +551,64 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       })
     }
 
+    case 'collect': {
+      const tokens = tokenizeArgs(
+        rest,
+        new Set(['--repo', '--default-branch', '--out']),
+        new Set(['--json']),
+      )
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      const routineRaw = tokens.value.positionals[0]?.trim().toLowerCase()
+      if (!routineRaw || !VALID_COLLECTOR_ROUTINES.has(routineRaw as CollectorRoutine))
+        return err({ _tag: 'Configuration', message: 'collect requires a routine: ci-review, dependency-updates, or stale-prs.' })
+      const repo = tokens.value.values.get('--repo')?.trim()
+      const defaultBranch = tokens.value.values.get('--default-branch')?.trim()
+      const outFile = tokens.value.values.get('--out')?.trim()
+      return ok({
+        _tag: 'Collect',
+        routine: routineRaw as CollectorRoutine,
+        ...(repo ? { repo } : {}),
+        ...(defaultBranch ? { defaultBranch } : {}),
+        ...(outFile ? { outFile } : {}),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
+    case 'tool': {
+      const sub = rest[0]
+      if (!sub || sub === '-h' || sub === '--help')
+        return ok({ _tag: 'Help' })
+      if (sub === 'list') {
+        const tokens = tokenizeArgs(rest.slice(1), new Set(), new Set(['--json']))
+        if (tokens._tag === 'Err')
+          return tokens
+        if (tokens.value.booleans.has('--help'))
+          return ok({ _tag: 'Help' })
+        return ok({
+          _tag: 'Tool',
+          action: 'list',
+          json: tokens.value.booleans.has('--json'),
+        })
+      }
+      if (!isValidToolName(sub))
+        return err({ _tag: 'Configuration', message: `Invalid tool name: "${sub}".` })
+      const parsedDynamic = parseDynamicToolArgs(rest.slice(1))
+      if (parsedDynamic._tag === 'Err')
+        return parsedDynamic
+      if (parsedDynamic.value.help)
+        return ok({ _tag: 'Help' })
+      return ok({
+        _tag: 'Tool',
+        action: 'call',
+        tool: sub,
+        args: parsedDynamic.value.toolArgs,
+        json: parsedDynamic.value.json,
+      })
+    }
+
     case 'auth': {
       const tokens = tokenizeArgs(rest, new Set(), new Set(['--json']))
       if (tokens._tag === 'Err')
@@ -490,6 +635,8 @@ Usage:
   pulld submit --repo owner/name --prompt TEXT [--trigger manual] [--trust-tier trusted] [--agent auto] [--outputs LIST] [--watch]
   pulld watch <job-id> [--after-seq N] [--relay URL] [--token TOKEN]
   pulld cancel <job-id> [--reason TEXT] [--relay URL] [--token TOKEN]
+  pulld collect <ci-review|dependency-updates|stale-prs> [--repo owner/name] [--default-branch main] [--out FILE] [--json]
+  pulld tool <list|name> [--key value ...] [--json]
   pulld auth [--json]
   pulld version [--json]
 `

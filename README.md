@@ -228,6 +228,8 @@ Copy these helper GitHub Actions workflows into a central control repository or 
 | `pulld watch <job-id>` | Stream live job events with reconnect replay. |
 | `pulld cancel <job-id>` | Cancel a queued or running job. |
 | `pulld action` | Run the GitHub Actions job dispatcher and Safe Outputs Publisher. |
+| `pulld collect <routine>` | Collect typed pre-flight context JSON (`ci-review`, `dependency-updates`, or `stale-prs`). |
+| `pulld tool <list\|name>` | List or call runner-brokered read-only tools from a trusted Pulld job sandbox. |
 | `pulld auth` | Check local agent provider CLI readiness. |
 | `pulld version` | Print the installed Pulld version. |
 
@@ -267,6 +269,8 @@ export const myBotPlugin = definePulldPlugin({
   authorizeJob: () => ok(undefined),
 })
 ```
+
+Use `definePulldTool` and `createPulldToolRegistry` to register typed read-only tools executed in GitHub Actions and brokered to trusted jobs over the relay. Built-in read tools (`ci-run-log`, `pr-list`, `issue-get`, `deps-outdated`) keep repository tokens off the daemon while scrubbing outputs before they return.
 
 Package entry points: `pulld`, `pulld/protocol`, `pulld/profile`, `pulld/daemon`, `pulld/drivers`, `pulld/publisher`, `pulld/github`, and `pulld/presets`.
 
