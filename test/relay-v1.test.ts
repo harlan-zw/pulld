@@ -448,6 +448,8 @@ describe('cloudflare DO Relay v1', () => {
       body: JSON.stringify(makeJobSpec({ id: 'job_health_01', backend: 'claude' })),
     })
     expect(createRes.status).toBe(201)
+    const createJson = await createRes.json() as { ok: boolean, connectedWorkers?: number }
+    expect(createJson.connectedWorkers).toBe(1)
 
     const runningHealth = await h.fetch('/health')
     const healthJson = await runningHealth.json() as { ok: boolean, connectedWorkers: number, activeJobs: number }

@@ -1173,10 +1173,12 @@ export class BridgeRelay extends DurableObject<Env> {
         await this.scheduleCleanupAlarm(earliestBackoff)
     }
 
+    const connectedWorkers = this.listAuthenticatedDaemons().length
     return jsonResponse({
       ok: true,
       jobId: spec.id,
       state,
+      connectedWorkers,
       trustTier: spec.trustTier,
       allowedOutputs: spec.allowedOutputs,
       allowedTools: effectiveAllowedTools,

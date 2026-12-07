@@ -485,6 +485,118 @@ describe('pulld action v1', () => {
     expect(sockets[0]!.sent.some(f => f._tag === 'ClientCancel')).toBe(true)
   })
 
+  it('distinguishes daemon_busy from daemon_offline and waits queueWaitSec when daemons are connected', async () => {
+    let registeredJobId = ''
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (init?.method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init.body)) as { id: string }
+        registeredJobId = body.id
+        return new Response(JSON.stringify({ id: body.id, connectedWorkers: 1 }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const logs: string[] = []
+    const sockets: MockActionSocket[] = []
+    const startedAt = Date.now()
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Review PR',
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      waitForDaemonSec: 0.05,
+      queueWaitSec: 0.2,
+      fetch: fetchFn,
+      onLog: line => logs.push(line),
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        sockets.push(sock)
+        queueMicrotask(() => sock.open())
+        return sock
+      },
+    })
+    const elapsedMs = Date.now() - startedAt
+
+    expect(registeredJobId).toBeTruthy()
+    expect(elapsedMs).toBeGreaterThanOrEqual(160)
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value.status).toBe('neutral')
+      expect(res.value.neutralReason).toBe('daemon_busy')
+      expect(res.value.message).toContain('busy')
+      expect(res.value.shouldFail).toBe(false)
+    }
+    expect(sockets[0]!.sent.some(f => f._tag === 'ClientCancel')).toBe(true)
+    expect(logs.some(line => line.includes('daemon(s) online'))).toBe(true)
+  })
+
+  it('succeeds when a busy online daemon claims a queued job after waitForDaemonSec but within queueWaitSec', async () => {
+    let registeredJobId = ''
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (init?.method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init.body)) as { id: string }
+        registeredJobId = body.id
+        return new Response(JSON.stringify({ id: body.id, connectedWorkers: 1 }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Review PR',
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      waitForDaemonSec: 0.05,
+      queueWaitSec: 1,
+      fetch: fetchFn,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          setTimeout(() => {
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 2,
+                ts: Date.now(),
+                jobId: registeredJobId,
+                type: 'job.claimed',
+                daemonId: 'hogwild',
+                backend: 'codex',
+              },
+            })
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 3,
+                ts: Date.now(),
+                jobId: registeredJobId,
+                type: 'job.completed',
+                status: 'succeeded',
+                message: 'Done',
+              },
+            })
+          }, 120)
+        })
+        return sock
+      },
+    })
+
+    expect(registeredJobId).toBeTruthy()
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value.status).toBe('succeeded')
+      expect(res.value.shouldFail).toBe(false)
+    }
+  })
+
   it('rejects protected-path patches during verify loop without executing verifyCommand', async () => {
     const { fetchFn, getJobId } = makeRelayFetch()
     const sockets: MockActionSocket[] = []
