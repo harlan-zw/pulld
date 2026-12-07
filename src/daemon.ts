@@ -579,18 +579,19 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     let sandbox: PreparedSandbox | null = null
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null
     let totalUsage: Usage | undefined
+    let completionEvent: Extract<JobEventPayload, { type: 'job.completed' }> | null = null
 
     const finishWithStatus = (
       status: 'succeeded' | 'failed' | 'cancelled',
       message?: string,
       usage?: Usage,
     ): void => {
-      emitJobEvent(job.id, {
+      completionEvent = {
         type: 'job.completed',
         status,
         ...(message !== undefined ? { message } : {}),
         ...(usage !== undefined ? { usage } : {}),
-      })
+      }
     }
 
     try {
@@ -958,7 +959,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           log(`Sandbox cleanup failed for job ${job.id}: ${message}`)
         })
       }
+      // Release the concurrency slot before notifying the relay so an immediate follow-up
+      // JobAssign never races with activeJobs cleanup.
       activeJobs.delete(job.id)
+      if (completionEvent)
+        emitJobEvent(job.id, completionEvent)
       entry.doneResolve()
     }
   }
@@ -1069,8 +1074,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     })
 
     ws.addEventListener('close', () => {
-      if (currentWs === ws)
+      if (currentWs === ws) {
         currentWs = null
+        // The relay fails assigned jobs on daemon disconnect; abort orphaned local work
+        // so stale jobs do not hold concurrency slots across reconnects.
+        for (const jobId of [...activeJobs.keys()])
+          cancelJob(jobId, 'Relay connection closed.')
+      }
       if (!stopped)
         scheduleReconnect()
     })

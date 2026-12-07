@@ -60,7 +60,10 @@ jobs:
             readGitHubJson,
           } from './src/github-auth.ts'
 
-          const rawRepos = (process.env.PULLD_REPOS_OVERRIDE ?? '').trim() || (process.env.PULLD_FLEET_REPOS ?? '')
+          const reposOverride = (process.env.PULLD_REPOS_OVERRIDE ?? '').trim()
+          const hasReposOverride = reposOverride.length > 0
+          const rawRepos = hasReposOverride ? reposOverride : (process.env.PULLD_FLEET_REPOS ?? '')
+          const RECENT_RUN_WINDOW_MS = 6 * 24 * 60 * 60 * 1000
           const seen = new Set()
           const repos = []
           for (const entry of rawRepos.split(/[\s,]+/)) {
@@ -191,6 +194,46 @@ jobs:
             const defaultBranch = metaJson._tag === 'Ok' && typeof githubObject(metaJson.value)?.default_branch === 'string' && githubObject(metaJson.value).default_branch.trim().length > 0
               ? githubObject(metaJson.value).default_branch.trim()
               : 'main'
+
+            if (!hasReposOverride) {
+              const runsRes = await fetch(`${apiBase}${repoPath}/actions/workflows/${encodeURIComponent(workflowFile)}/runs?per_page=1`, {
+                headers: headersFor(token),
+                signal: AbortSignal.timeout(15_000),
+                redirect: 'error',
+              }).catch(error => error)
+
+              if (runsRes instanceof Error) {
+                console.warn(`::warning::Could not check recent ${workflowFile} runs for ${repo}: ${runsRes.message}`)
+              }
+              else if (runsRes.ok) {
+                const runsJson = await readGitHubJson(runsRes)
+                const workflowRuns = runsJson._tag === 'Ok' ? githubObject(runsJson.value)?.workflow_runs : undefined
+                const latestRun = Array.isArray(workflowRuns) && workflowRuns.length > 0 ? githubObject(workflowRuns[0]) : null
+                const startedRaw = typeof latestRun?.run_started_at === 'string'
+                  ? latestRun.run_started_at
+                  : typeof latestRun?.created_at === 'string'
+                    ? latestRun.created_at
+                    : undefined
+                const startedMs = startedRaw ? Date.parse(startedRaw) : Number.NaN
+                if (Number.isFinite(startedMs) && (Date.now() - startedMs) < RECENT_RUN_WINDOW_MS) {
+                  const ageHours = Math.max(0, Math.round((Date.now() - startedMs) / (60 * 60 * 1000)))
+                  console.log(`Skipping ${repo}: ${workflowFile} already ran ${ageHours}h ago (within 144h window)`)
+                  skipped++
+                  continue
+                }
+              }
+              else {
+                await runsRes.body?.cancel().catch(() => {
+                  // Discarding failed response body cannot override the HTTP status outcome.
+                })
+                if (runsRes.status === 403 || runsRes.status === 404) {
+                  console.warn(`::warning::Skipping ${repo}: ${workflowFile} runs unavailable (HTTP ${runsRes.status})`)
+                  skipped++
+                  continue
+                }
+                console.warn(`::warning::Could not check recent ${workflowFile} runs for ${repo}: HTTP ${runsRes.status}`)
+              }
+            }
 
             const dispatchBody = routine
               ? { ref: defaultBranch, inputs: { routine } }

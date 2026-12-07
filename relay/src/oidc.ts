@@ -140,6 +140,11 @@ function isForkIdentity(identity: VerifiedOidcIdentity): boolean {
   return false
 }
 
+function isDefaultBranchRef(ref: string | undefined): boolean {
+  const normalized = ref?.trim().toLowerCase()
+  return normalized === 'refs/heads/main' || normalized === 'refs/heads/master'
+}
+
 export function deriveMaxTrustTier(identity: VerifiedOidcIdentity, policy: OidcPolicy): TrustTier {
   const eventName = identity.eventName?.trim().toLowerCase()
   if (eventName === 'schedule')
@@ -151,7 +156,17 @@ export function deriveMaxTrustTier(identity: VerifiedOidcIdentity, policy: OidcP
     return 'untrusted'
 
   const actor = identity.actor?.trim().toLowerCase()
-  if (eventName === 'workflow_dispatch' || eventName === 'release') {
+  if (eventName === 'workflow_dispatch') {
+    if (isForkIdentity(identity))
+      return 'untrusted'
+    if (policy.allowedTrustedActors.length === 0)
+      return 'trusted'
+    if (actor !== undefined && (isAllowedTrustedActor(actor, policy) || isDefaultBranchRef(identity.ref)))
+      return 'trusted'
+    return 'untrusted'
+  }
+
+  if (eventName === 'release') {
     if (policy.allowedTrustedActors.length === 0)
       return 'trusted'
     return actor !== undefined && isAllowedTrustedActor(actor, policy)

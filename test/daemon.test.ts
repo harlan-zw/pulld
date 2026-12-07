@@ -1082,4 +1082,111 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
   })
+
+  it('releases concurrency slot before emitting job.completed so immediate follow-up assignments succeed', async () => {
+    const sockets: MockWebSocket[] = []
+    let releaseJob1!: () => void
+    let releaseJob2!: () => void
+    let startedCount = 0
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx: DriverRunContext) => {
+        startedCount += 1
+        if (ctx.job.id === 'job-slot-1') {
+          await new Promise<void>((resolve) => {
+            releaseJob1 = resolve
+          })
+        }
+        else if (ctx.job.id === 'job-slot-2') {
+          await new Promise<void>((resolve) => {
+            releaseJob2 = resolve
+          })
+        }
+        return ok({
+          sessionId: `sess-${ctx.job.id}`,
+          finalText: `Done ${ctx.job.id}`,
+          proposals: [],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const profile: DaemonProfile = {
+      ...DEFAULT_DAEMON_PROFILE,
+      concurrency: 2,
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-concurrency',
+      profile,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      // Intercept ws.send so that the very instant job-slot-1 emits job.completed,
+      // the relay synchronously assigns job-slot-3 (reproducing the live relay dispatch).
+      let dispatchedJob3 = false
+      const origSend = ws.send.bind(ws)
+      ws.send = (data: string) => {
+        origSend(data)
+        const parsed = JSON.parse(data) as DaemonToRelayFrame
+        if (
+          !dispatchedJob3
+          && parsed._tag === 'DaemonEvent'
+          && parsed.jobId === 'job-slot-1'
+          && parsed.event.type === 'job.completed'
+        ) {
+          dispatchedJob3 = true
+          expect(handle.activeJobIds()).not.toContain('job-slot-1')
+          ws.receiveFromRelay({
+            _tag: 'JobAssign',
+            job: makeJob({ id: 'job-slot-3', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+          })
+        }
+      }
+
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-slot-1', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-slot-2', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      await waitFor(() => startedCount === 2)
+
+      releaseJob1()
+
+      const completedFor = (jobId: string) => ws.sentFrames.find(
+        f => f._tag === 'DaemonEvent' && f.jobId === jobId && f.event.type === 'job.completed',
+      )
+
+      await waitFor(() => completedFor('job-slot-3') !== undefined)
+      releaseJob2()
+      await waitFor(() => completedFor('job-slot-2') !== undefined)
+
+      for (const id of ['job-slot-1', 'job-slot-2', 'job-slot-3']) {
+        const frame = completedFor(id)
+        expect(frame?._tag).toBe('DaemonEvent')
+        if (frame?._tag === 'DaemonEvent' && frame.event.type === 'job.completed')
+          expect(frame.event.status).toBe('succeeded')
+      }
+    }
+    finally {
+      await handle.stop()
+    }
+  })
 })

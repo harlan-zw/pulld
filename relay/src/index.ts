@@ -151,6 +151,7 @@ interface MinTsRow extends Record<string, SqlStorageValue> {
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024
 const COMPLETED_JOB_TTL_MS = 24 * 60 * 60 * 1000
+const CONCURRENCY_RETRY_DELAY_MS = 1_000
 const DEFAULT_POOL_NAME = 'default'
 const POOL_NAME_PATTERN = /^[\w.-]{1,64}$/
 const ID_PATTERN = /^[\w-]{4,128}$/
@@ -172,6 +173,10 @@ function isPositiveInt(value: unknown): value is number {
 
 function isTerminalState(state: string): state is 'succeeded' | 'failed' | 'cancelled' {
   return state === 'succeeded' || state === 'failed' || state === 'cancelled'
+}
+
+function isConcurrencyRejectionMessage(message: string | undefined): boolean {
+  return typeof message === 'string' && /^daemon is at maximum concurrency\.?$/i.test(message.trim())
 }
 
 function isKnownRoute(pathname: string): boolean {
@@ -643,7 +648,10 @@ export class BridgeRelay extends DurableObject<Env> {
     )
     this.ctx.storage.sql.exec('DELETE FROM events WHERE job_id NOT IN (SELECT id FROM jobs)')
 
-    // 4. Reschedule next cleanup alarm if snapshots or completed jobs remain.
+    // 4. Retry any queued jobs waiting on concurrency backoff or cleanup.
+    this.dispatchQueuedJobs()
+
+    // 5. Reschedule next cleanup alarm if snapshots or completed jobs remain.
     const nextSnapshot = this.ctx.storage.sql
       .exec<MinTsRow>('SELECT MIN(expires_at) AS min_ts FROM snapshots')
       .toArray()[0]
@@ -1322,8 +1330,35 @@ export class BridgeRelay extends DurableObject<Env> {
       return
     }
 
-    if (isTerminalState(job.state))
+    if (isTerminalState(job.state)) {
+      if (payload.type === 'job.completed' && !isConcurrencyRejectionMessage(payload.message))
+        this.dispatchQueuedJobs()
       return
+    }
+
+    if (
+      payload.type === 'job.completed'
+      && payload.status === 'failed'
+      && payload.usage === undefined
+      && isConcurrencyRejectionMessage(payload.message)
+    ) {
+      const event = this.appendJobEvent(
+        job,
+        {
+          type: 'agent.log',
+          stream: 'system',
+          summary: `Daemon ${attachment.daemonId} was at maximum concurrency; re-queued job for the next available slot.`,
+        },
+        'queued',
+        null,
+      )
+      this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
+      this.dispatchQueuedJobs(new Set([attachment.daemonId]))
+      const updated = this.getJob(jobId)
+      if (updated?.state === 'queued')
+        await this.scheduleCleanupAlarm(Date.now() + CONCURRENCY_RETRY_DELAY_MS)
+      return
+    }
 
     let nextState = job.state as JobState
     let nextDaemonId = job.daemon_id ?? attachment.daemonId
@@ -1551,7 +1586,7 @@ export class BridgeRelay extends DurableObject<Env> {
     await this.scheduleCleanupAlarm(latestTs + COMPLETED_JOB_TTL_MS)
   }
 
-  private dispatchQueuedJobs(): void {
+  private dispatchQueuedJobs(excludedDaemonIds?: ReadonlySet<string>): void {
     const queuedJobs = this.ctx.storage.sql
       .exec<JobRow>('SELECT * FROM jobs WHERE state = \'queued\' ORDER BY created_at ASC')
       .toArray()
@@ -1559,6 +1594,8 @@ export class BridgeRelay extends DurableObject<Env> {
       return
 
     let candidates = this.listAuthenticatedDaemons()
+    if (excludedDaemonIds && excludedDaemonIds.size > 0)
+      candidates = candidates.filter(c => !excludedDaemonIds.has(c.attachment.daemonId))
     if (candidates.length === 0)
       return
 
