@@ -122,7 +122,13 @@ export interface VerifyExecutionInput {
   ancestorProposals?: readonly Extract<SafeOutputProposal, { type: 'propose_patch' }>[]
   /** Remote base branch to fetch and check out before applying patches when stacking on an existing remote branch. */
   baseRef?: string
-  /** Optional GitHub auth token used only for authenticated `git fetch` of private remote base branches. */
+  /** Exact commit SHA already resolved for `baseRef` earlier in this verification batch (prevents re-fetching). */
+  pinnedBaseSha?: string
+  /** Repository slug (`owner/name`) used to construct the canonical HTTPS GitHub fetch URL when `gitAuthToken` is set. */
+  repository?: string
+  /** GitHub server origin (defaults to `https://github.com`) used to scope authenticated fetches. */
+  githubServerUrl?: string
+  /** Optional read-only GitHub auth token used only for authenticated `git fetch` of private remote base branches. */
   gitAuthToken?: string
   verifyCommand: string
   workspaceDir: string
@@ -763,50 +769,93 @@ async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<VerifyEx
           output: `Invalid baseBranch "${input.baseRef}" in verify round ${input.round}.`,
         }
       }
-      const fetchEnv: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
-      if (input.gitAuthToken) {
-        const encoded = Buffer.from(`x-access-token:${input.gitAuthToken}`, 'utf8').toString('base64')
-        fetchEnv.GIT_CONFIG_COUNT = '1'
-        fetchEnv.GIT_CONFIG_KEY_0 = 'http.extraheader'
-        fetchEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${encoded}`
-      }
-      const fetched = await execFileAsync(
-        'git',
-        ['fetch', 'origin', `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`],
-        { cwd: input.workspaceDir, env: fetchEnv, maxBuffer: 2 * 1024 * 1024 },
-      ).then(() => ok(`refs/remotes/origin/${input.baseRef}`), async (fetchError: unknown) => {
-        const remoteTrackingExists = await execFileAsync(
-          'git',
-          ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${input.baseRef}`],
-          { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
-        ).then(() => true, () => false)
-        if (remoteTrackingExists)
-          return ok(`refs/remotes/origin/${input.baseRef}`)
-        const localExists = await execFileAsync(
-          'git',
-          ['rev-parse', '--verify', '--quiet', `refs/heads/${input.baseRef}`],
-          { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
-        ).then(() => true, () => false)
-        if (localExists)
-          return ok(`refs/heads/${input.baseRef}`)
-        const detail = typeof fetchError === 'object' && fetchError !== null && 'stderr' in fetchError
-          ? String(fetchError.stderr)
-          : fetchError instanceof Error
-            ? fetchError.message
-            : String(fetchError)
-        return err(detail)
-      })
-      if (fetched._tag === 'Err') {
-        return {
-          passed: false,
-          output: `Failed to fetch baseBranch "${input.baseRef}" in verify round ${input.round}:\n${fetched.error}`,
+      if (input.pinnedBaseSha) {
+        const pinnedCheck = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${input.pinnedBaseSha}^{commit}`], {
+          cwd: input.workspaceDir,
+          maxBuffer: 1024 * 1024,
+        }).then(({ stdout }) => ok(stdout.trim()), (error: unknown) => {
+          const detail = error instanceof Error ? error.message : String(error)
+          return err(detail)
+        })
+        if (pinnedCheck._tag === 'Err') {
+          return {
+            passed: false,
+            output: `Pinned base commit "${input.pinnedBaseSha}" for baseBranch "${input.baseRef}" is unavailable:\n${pinnedCheck.error}`,
+          }
         }
+        resolvedBaseSha = pinnedCheck.value
       }
-      resolvedBaseSha = await execFileAsync('git', ['rev-parse', '--verify', `${fetched.value}^{commit}`], {
-        cwd: input.workspaceDir,
-        maxBuffer: 1024 * 1024,
-      }).then(({ stdout }) => stdout.trim() || undefined, () => undefined)
-      const checkedOut = await execFileAsync('git', ['checkout', '--detach', resolvedBaseSha ?? fetched.value], {
+      else {
+        const serverOrigin = (input.githubServerUrl ?? 'https://github.com').replace(/\/+$/, '')
+        const parsedRepo = input.repository ? parseRepositoryName(input.repository) : null
+        const canonicalRepoUrl = input.gitAuthToken && parsedRepo && parsedRepo._tag === 'Ok'
+          ? `${serverOrigin}/${parsedRepo.value.owner}/${parsedRepo.value.name}.git`
+          : undefined
+        const fetchEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+        }
+        const fetchArgs = canonicalRepoUrl
+          ? [
+              '-c',
+              'protocol.allow=never',
+              '-c',
+              'protocol.https.allow=always',
+              '-c',
+              'credential.helper=',
+              'fetch',
+              '--no-tags',
+              '--',
+              canonicalRepoUrl,
+              `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`,
+            ]
+          : ['fetch', '--no-tags', 'origin', `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`]
+        if (canonicalRepoUrl && input.gitAuthToken) {
+          const encoded = Buffer.from(`x-access-token:${input.gitAuthToken}`, 'utf8').toString('base64')
+          fetchEnv.GIT_CONFIG_COUNT = '1'
+          fetchEnv.GIT_CONFIG_KEY_0 = `http.${serverOrigin}/.extraheader`
+          fetchEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${encoded}`
+        }
+        const fetched = await execFileAsync(
+          'git',
+          fetchArgs,
+          { cwd: input.workspaceDir, env: fetchEnv, maxBuffer: 2 * 1024 * 1024 },
+        ).then(() => ok(`refs/remotes/origin/${input.baseRef}`), async (fetchError: unknown) => {
+          const remoteTrackingExists = await execFileAsync(
+            'git',
+            ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${input.baseRef}`],
+            { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
+          ).then(() => true, () => false)
+          if (remoteTrackingExists)
+            return ok(`refs/remotes/origin/${input.baseRef}`)
+          const localExists = await execFileAsync(
+            'git',
+            ['rev-parse', '--verify', '--quiet', `refs/heads/${input.baseRef}`],
+            { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
+          ).then(() => true, () => false)
+          if (localExists)
+            return ok(`refs/heads/${input.baseRef}`)
+          const detail = typeof fetchError === 'object' && fetchError !== null && 'stderr' in fetchError
+            ? String(fetchError.stderr)
+            : fetchError instanceof Error
+              ? fetchError.message
+              : String(fetchError)
+          return err(detail)
+        })
+        if (fetched._tag === 'Err') {
+          return {
+            passed: false,
+            output: `Failed to fetch baseBranch "${input.baseRef}" in verify round ${input.round}:\n${fetched.error}`,
+          }
+        }
+        resolvedBaseSha = await execFileAsync('git', ['rev-parse', '--verify', `${fetched.value}^{commit}`], {
+          cwd: input.workspaceDir,
+          maxBuffer: 1024 * 1024,
+        }).then(({ stdout }) => stdout.trim() || undefined, () => undefined)
+      }
+      const checkedOut = await execFileAsync('git', ['checkout', '--detach', resolvedBaseSha ?? `refs/remotes/origin/${input.baseRef}`], {
         cwd: input.workspaceDir,
         maxBuffer: 2 * 1024 * 1024,
       }).then(() => ok(undefined), (error: unknown) => {
@@ -3547,19 +3596,53 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     pendingVerifyRound = null
 
     const passedOutputs: string[] = []
+    const batchPinnedBaseCommits = new Map<string, string>()
+    const resolvedBatch: PatchProposal[] = []
     for (let i = 0; i < batch.length; i++) {
-      const patch = batch[i]!
+      const rawPatch = batch[i]!
+      let effectivePatch = rawPatch
+      // If updating an existing open stacked PR with baseBranch omitted, resolve its current PR base
+      // before verification so verification and publishing use the exact same parent branch.
+      if (
+        rawPatch.baseBranch === undefined
+        && rawPatch.targetPrNumber === undefined
+        && hasGitHubAuth
+      ) {
+        const resolvedBranch = resolvePatchBranchName(rawPatch.branchName, rawPatch.title, effectiveJobId)
+        const existingRes = await githubRest(
+          'read',
+          `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedRepo.value.owner}:${resolvedBranch}`)}`,
+        )
+        if (existingRes._tag === 'Ok' && Array.isArray(existingRes.value.data)) {
+          const existingPr = existingRes.value.data
+            .map(githubObject)
+            .find(item => item !== null && githubId(item.number))
+          const existingBaseObj = existingPr ? githubObject(existingPr.base) : null
+          const existingBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
+            ? existingBaseObj.ref.trim()
+            : undefined
+          if (existingBaseRef && existingBaseRef !== defaultBaseBranch) {
+            effectivePatch = { ...rawPatch, baseBranch: existingBaseRef }
+          }
+        }
+      }
+      resolvedBatch.push(effectivePatch)
+    }
+
+    for (let i = 0; i < resolvedBatch.length; i++) {
+      const patch = resolvedBatch[i]!
       const policy = validateProposalPolicy(patch, {
         allowedOutputs,
         ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
       })
       if (policy._tag === 'Err') {
-        const message = batch.length === 1
+        const message = resolvedBatch.length === 1
           ? `Blocked by protected path policy: ${policy.error.message}`
           : `Patch ${i + 1} ("${patch.title}") failed verify: blocked by protected path policy: ${policy.error.message}`
         const outputTail = truncateOutput(message, MAX_VERIFY_OUTPUT_CHARS)
         patchVerified = false
         verifiedPatchProposals = []
+        verifiedBaseCommits.clear()
         verifyRounds.push({ round, passed: false, outputTail })
         log(`[pulld] system: Verify round ${round} blocked by policy: ${policy.error.message}`)
         sendFrame({
@@ -3579,6 +3662,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         )
         patchVerified = false
         verifiedPatchProposals = []
+        verifiedBaseCommits.clear()
         verifyRounds.push({ round, passed: false, outputTail })
         sendFrame({
           _tag: 'ClientVerifyResult',
@@ -3590,11 +3674,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         return
       }
 
-      const chain = resolvePatchVerifyChain(batch, i, defaultBaseBranch, effectiveJobId)
+      const chain = resolvePatchVerifyChain(resolvedBatch, i, defaultBaseBranch, effectiveJobId)
+      const existingPinnedSha = chain.remoteBaseRef ? batchPinnedBaseCommits.get(chain.remoteBaseRef) : undefined
       let verifyGitAuthToken: string | undefined
-      if (chain.remoteBaseRef) {
+      if (chain.remoteBaseRef && !existingPinnedSha) {
         if (derivedAppAuth) {
-          const cred = await derivedAppAuth.token(options.repository, 'contents_write', options.signal)
+          const cred = await derivedAppAuth.token(options.repository, 'read', options.signal)
           if (cred._tag === 'Ok')
             verifyGitAuthToken = cred.value.token
         }
@@ -3602,20 +3687,22 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           verifyGitAuthToken = options.githubToken.trim()
         }
       }
-      const label = batch.length > 1 ? ` (patch ${i + 1}/${batch.length}: ${patch.title})` : ''
+      const label = resolvedBatch.length > 1 ? ` (patch ${i + 1}/${resolvedBatch.length}: ${patch.title})` : ''
       log(`[pulld] system: Running verify round ${round}${label}: ${verifyCommand}`)
       const outcome = await verifyExecutor({
         round,
         proposal: patch,
         ...(chain.ancestorProposals.length > 0 ? { ancestorProposals: chain.ancestorProposals } : {}),
         ...(chain.remoteBaseRef ? { baseRef: chain.remoteBaseRef } : {}),
+        ...(existingPinnedSha ? { pinnedBaseSha: existingPinnedSha } : {}),
+        repository: options.repository,
         ...(verifyGitAuthToken ? { gitAuthToken: verifyGitAuthToken } : {}),
         verifyCommand,
         workspaceDir: options.workspaceDir,
         ...(options.signal ? { signal: options.signal } : {}),
       })
       if (!outcome.passed) {
-        const detail = batch.length === 1
+        const detail = resolvedBatch.length === 1
           ? outcome.output
           : `Patch ${i + 1} ("${patch.title}") failed verify:\n${outcome.output}`
         const outputTail = truncateOutput(detail, MAX_VERIFY_OUTPUT_CHARS)
@@ -3633,12 +3720,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         })
         return
       }
-      if (chain.remoteBaseRef && outcome.resolvedBaseSha)
-        verifiedBaseCommits.set(chain.remoteBaseRef, outcome.resolvedBaseSha)
-      passedOutputs.push(batch.length === 1 ? outcome.output : `Patch ${i + 1} ("${patch.title}"):\n${outcome.output}`)
+      if (chain.remoteBaseRef && !existingPinnedSha && outcome.resolvedBaseSha)
+        batchPinnedBaseCommits.set(chain.remoteBaseRef, outcome.resolvedBaseSha)
+      passedOutputs.push(resolvedBatch.length === 1 ? outcome.output : `Patch ${i + 1} ("${patch.title}"):\n${outcome.output}`)
     }
 
     const outputTail = truncateOutput(passedOutputs.join('\n\n'), MAX_VERIFY_OUTPUT_CHARS)
+    verifiedBaseCommits.clear()
+    for (const [branch, sha] of batchPinnedBaseCommits)
+      verifiedBaseCommits.set(branch, sha)
     verifiedPatchProposals = batch
     patchVerified = true
     verifyRounds.push({ round, passed: true, outputTail })

@@ -3013,7 +3013,7 @@ describe('createSafeOutputsPublisher', () => {
       ].join('\n')
 
       const prRequests: Array<{ method: string, path: string, body: Record<string, unknown> | null }> = []
-      const openPrsByHead = new Map<string, number>()
+      const openPrsByHead = new Map<string, { number: number, base: string }>()
       let nextPrNumber = 500
 
       const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -3024,15 +3024,17 @@ describe('createSafeOutputsPublisher', () => {
 
         if (method === 'GET' && url.pathname.endsWith('/pulls')) {
           const head = url.searchParams.get('head') ?? ''
-          const existingNum = openPrsByHead.get(head)
+          const existing = openPrsByHead.get(head)
           return new Response(
-            JSON.stringify(existingNum ? [{ number: existingNum, html_url: `https://github.com/harlan-zw/pulld/pull/${existingNum}`, draft: true }] : []),
+            JSON.stringify(existing
+              ? [{ number: existing.number, html_url: `https://github.com/harlan-zw/pulld/pull/${existing.number}`, draft: true, base: { ref: existing.base } }]
+              : []),
             { status: 200 },
           )
         }
         if (method === 'POST' && url.pathname.endsWith('/pulls')) {
           const num = nextPrNumber++
-          openPrsByHead.set(`harlan-zw:${String(body?.head ?? '')}`, num)
+          openPrsByHead.set(`harlan-zw:${String(body?.head ?? '')}`, { number: num, base: String(body?.base ?? 'main') })
           return new Response(
             JSON.stringify({ number: num, html_url: `https://github.com/harlan-zw/pulld/pull/${num}`, draft: Boolean(body?.draft) }),
             { status: 201 },
@@ -3162,20 +3164,22 @@ describe('createSafeOutputsPublisher', () => {
         expect(selfBaseRes.error.message).toContain('cannot equal baseBranch')
       }
 
-      // 5. Updating an existing stacked PR without explicit baseBranch preserves existing base (omits `base` from PATCH).
+      // 5. Updating an existing stacked PR without explicit baseBranch preserves BOTH existing base AND git ancestry.
       const patchCountBefore = prRequests.filter(r => r.method === 'PATCH').length
       const preserveBaseRes = await publisher.publish({
         type: 'propose_patch',
         branchName: 'chore/deps-major',
         title: 'chore(deps): major updates (body refresh)',
         body: 'Refreshed body only.',
-        diff: minorDiff,
+        diff: majorStackedDiff,
         draft: true,
       })
       expect(preserveBaseRes._tag).toBe('Ok')
       const patchAfter = prRequests.filter(r => r.method === 'PATCH').slice(patchCountBefore)
       expect(patchAfter).toHaveLength(1)
       expect(patchAfter[0]?.body).not.toHaveProperty('base')
+      const { stdout: preservedParentSha } = await execGit('git', ['rev-parse', 'refs/heads/pulld/chore/deps-major^'], { cwd: repoDir })
+      expect(preservedParentSha.trim()).toBe(pr1Sha.trim())
 
       // 6. Pinned verifiedBaseCommits wins over a stale local branch of the same name.
       await execGit('git', ['checkout', '-B', 'feat/existing-minor', 'main'], { cwd: repoDir })

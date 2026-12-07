@@ -240,24 +240,30 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
           REPO: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
           MERGED_PR_NUMBER: ${{ github.event.pull_request.number }}
           MERGED_HEAD_REF: ${{ github.event.pull_request.head.ref }}
           MERGED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           TARGET_BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           set -euo pipefail
+          SERVER_ORIGIN="${GITHUB_SERVER_URL%/}"
           AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           git_auth() {
             GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_NOSYSTEM=1 \
+            GIT_CONFIG_GLOBAL=/dev/null \
             GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.extraheader" \
+            GIT_CONFIG_KEY_0="http.${SERVER_ORIGIN}/.extraheader" \
             GIT_CONFIG_VALUE_0="$AUTH_HEADER" \
             git "$@"
           }
 
-          git_auth fetch origin "refs/heads/${TARGET_BASE_REF}:refs/remotes/origin/${TARGET_BASE_REF}"
+          REPO_URL="${SERVER_ORIGIN}/${REPO}.git"
+          TARGET_TRACKING_REF="refs/remotes/origin/${TARGET_BASE_REF}"
+          git_auth fetch --no-tags "$REPO_URL" "refs/heads/${TARGET_BASE_REF}:${TARGET_TRACKING_REF}"
           if ! git rev-parse --verify --quiet "${MERGED_HEAD_SHA}^{commit}" >/dev/null 2>&1; then
-            git_auth fetch origin "refs/pull/${MERGED_PR_NUMBER}/head" || true
+            git_auth fetch --no-tags "$REPO_URL" "refs/pull/${MERGED_PR_NUMBER}/head" || true
           fi
 
           CHILDREN="$(jq -r '.[] | [.number, .headRefName, .isCrossRepository] | @tsv' /tmp/pulld-stack-children.json)"
@@ -267,19 +273,41 @@ jobs:
             fi
 
             REBASED="false"
-            REBASE_CONFLICT="false"
-            if [ "$IS_CROSS_REPO" != "true" ] && git rev-parse --verify --quiet "${MERGED_HEAD_SHA}^{commit}" >/dev/null 2>&1; then
-              if git_auth fetch origin "refs/heads/${CHILD_HEAD}:refs/remotes/origin/${CHILD_HEAD}"; then
-                git checkout -B "$CHILD_HEAD" "origin/${CHILD_HEAD}"
-                if git -c user.name="pulld[bot]" -c user.email="pulld[bot]@users.noreply.github.com" \
-                  rebase --onto "origin/${TARGET_BASE_REF}" "$MERGED_HEAD_SHA" "$CHILD_HEAD"; then
-                  if git_auth push --force-with-lease origin "HEAD:refs/heads/${CHILD_HEAD}"; then
-                    REBASED="true"
-                  fi
+            SKIP_REASON=""
+            # Only auto-rebase Pulld-managed stack branches (pulld/*); never rewrite arbitrary user or protected branches.
+            if [ "$IS_CROSS_REPO" = "true" ]; then
+              SKIP_REASON="cross-repository pull request"
+            elif [[ "$CHILD_HEAD" != pulld/* ]]; then
+              SKIP_REASON="non-Pulld branch"
+            elif ! git rev-parse --verify --quiet "${MERGED_HEAD_SHA}^{commit}" >/dev/null 2>&1; then
+              SKIP_REASON="merged parent commit unavailable"
+            else
+              CHILD_TRACKING_REF="refs/remotes/origin/${CHILD_HEAD}"
+              if git_auth fetch --no-tags "$REPO_URL" "refs/heads/${CHILD_HEAD}:${CHILD_TRACKING_REF}"; then
+                CHILD_OLD_SHA="$(git rev-parse --verify "${CHILD_TRACKING_REF}^{commit}")"
+                if ! git merge-base --is-ancestor "$MERGED_HEAD_SHA" "$CHILD_OLD_SHA"; then
+                  SKIP_REASON="merged parent commit is not an ancestor of \`${CHILD_HEAD}\`; manual rebase required"
                 else
-                  git rebase --abort || true
-                  REBASE_CONFLICT="true"
+                  MERGE_COUNT="$(git rev-list --merges --count "${MERGED_HEAD_SHA}..${CHILD_OLD_SHA}")"
+                  if [ "$MERGE_COUNT" != "0" ]; then
+                    SKIP_REASON="branch contains merge commits; manual rebase required"
+                  else
+                    git checkout --detach "$CHILD_OLD_SHA"
+                    if git -c user.name="pulld[bot]" -c user.email="pulld[bot]@users.noreply.github.com" \
+                      rebase --onto "$TARGET_TRACKING_REF" "$MERGED_HEAD_SHA" HEAD; then
+                      if git_auth push "--force-with-lease=refs/heads/${CHILD_HEAD}:${CHILD_OLD_SHA}" "$REPO_URL" "HEAD:refs/heads/${CHILD_HEAD}"; then
+                        REBASED="true"
+                      else
+                        SKIP_REASON="force-with-lease push rejected; manual rebase required"
+                      fi
+                    else
+                      git rebase --abort || true
+                      SKIP_REASON="automatic rebase onto \`${TARGET_BASE_REF}\` had conflicts; manual rebase required"
+                    fi
+                  fi
                 fi
+              else
+                SKIP_REASON="could not fetch child branch; manual rebase required"
               fi
             fi
 
@@ -287,8 +315,8 @@ jobs:
             gh pr edit "$CHILD_NUM" --repo "$REPO" --base "$TARGET_BASE_REF"
             if [ "$REBASED" = "true" ]; then
               COMMENT_BODY="Parent PR #${MERGED_PR_NUMBER} merged. Rebased \`${CHILD_HEAD}\` onto \`${TARGET_BASE_REF}\` and retargeted base branch from \`${MERGED_HEAD_REF}\` to \`${TARGET_BASE_REF}\`."
-            elif [ "$REBASE_CONFLICT" = "true" ]; then
-              COMMENT_BODY="Parent PR #${MERGED_PR_NUMBER} merged. Retargeted base branch from \`${MERGED_HEAD_REF}\` to \`${TARGET_BASE_REF}\`; automatic rebase onto \`${TARGET_BASE_REF}\` had conflicts and needs a manual rebase."
+            elif [ -n "$SKIP_REASON" ]; then
+              COMMENT_BODY="Parent PR #${MERGED_PR_NUMBER} merged. Retargeted base branch from \`${MERGED_HEAD_REF}\` to \`${TARGET_BASE_REF}\` (${SKIP_REASON})."
             else
               COMMENT_BODY="Parent PR #${MERGED_PR_NUMBER} merged. Retargeted base branch from \`${MERGED_HEAD_REF}\` to \`${TARGET_BASE_REF}\`."
             fi

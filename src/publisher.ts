@@ -2014,7 +2014,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         const gitName = options.identity?.gitName ?? options.identity?.actorLogin ?? 'pulld[bot]'
         const gitEmail = options.identity?.gitEmail ?? `${gitName.replace(/[^\w.+-]/g, '-')}@users.noreply.github.com`
 
-        const applyCommitAndPush = async (targetBranch: string): Promise<Result<void, TaskFailure>> => {
+        const applyAndStage = async (): Promise<Result<void, TaskFailure>> => {
           const tempDir = await mkdtemp(join(tmpdir(), 'pulld-patch-'))
           const patchFile = join(tempDir, 'proposal.patch')
           try {
@@ -2043,7 +2043,10 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
               message: `Staged patch touches protected path(s): ${blockedStaged.join(', ')}.`,
             })
           }
+          return ok(undefined)
+        }
 
+        const commitAndPush = async (targetBranch: string): Promise<Result<void, TaskFailure>> => {
           const committed = await runGit(
             ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'commit', '-m', scrubbed.title],
             options.workspaceDir!,
@@ -2059,6 +2062,13 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             return pushed
 
           return ok(undefined)
+        }
+
+        const applyCommitAndPush = async (targetBranch: string): Promise<Result<void, TaskFailure>> => {
+          const stagedResult = await applyAndStage()
+          if (stagedResult._tag === 'Err')
+            return stagedResult
+          return commitAndPush(targetBranch)
         }
 
         if (scrubbed.targetPrNumber !== undefined && options.allowPushToPrBranch === true) {
@@ -2143,94 +2153,159 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             message: `Invalid propose_patch baseBranch ref: "${rawBaseBranch}".`,
           })
         }
-        const effectiveBaseBranch = rawBaseBranch !== undefined
-          ? (publishedBranchByRequestedName.get(rawBaseBranch) ?? rawBaseBranch)
-          : baseBranch
-        if (!isValidGitBranchRef(effectiveBaseBranch)) {
-          return err({
-            _tag: 'Configuration',
-            message: `Invalid propose_patch baseBranch ref: "${effectiveBaseBranch}".`,
-          })
-        }
-        if (branchName === effectiveBaseBranch) {
-          return err({
-            _tag: 'Configuration',
-            message: `propose_patch branchName "${branchName}" cannot equal baseBranch "${effectiveBaseBranch}".`,
-          })
-        }
 
-        let checkoutArgs: string[]
-        if (effectiveBaseBranch === baseBranch) {
-          if (options.baseRef) {
-            checkoutArgs = ['checkout', '-B', branchName, options.baseRef]
+        const checkoutBranchFromBase = async (targetBaseBranch: string): Promise<Result<void, TaskFailure>> => {
+          if (!isValidGitBranchRef(targetBaseBranch)) {
+            return err({
+              _tag: 'Configuration',
+              message: `Invalid propose_patch baseBranch ref: "${targetBaseBranch}".`,
+            })
           }
-          else if (publishedLocalBranches.size > 0) {
-            const localDefaultRef = await runGit(
-              ['rev-parse', '--verify', '--quiet', `refs/heads/${baseBranch}`],
-              options.workspaceDir,
-            )
-            checkoutArgs = localDefaultRef._tag === 'Ok'
-              ? ['checkout', '-B', branchName, `refs/heads/${baseBranch}`]
-              : ['checkout', '-B', branchName]
+          if (branchName === targetBaseBranch) {
+            return err({
+              _tag: 'Configuration',
+              message: `propose_patch branchName "${branchName}" cannot equal baseBranch "${targetBaseBranch}".`,
+            })
           }
-          else {
-            checkoutArgs = ['checkout', '-B', branchName]
-          }
-        }
-        else if (publishedLocalBranches.has(effectiveBaseBranch)) {
-          checkoutArgs = ['checkout', '-B', branchName, `refs/heads/${effectiveBaseBranch}`]
-        }
-        else {
-          const verifiedBaseSha = options.verifiedBaseCommits?.get(effectiveBaseBranch)
-          if (verifiedBaseSha) {
-            const verifiedCommit = await runGit(
-              ['rev-parse', '--verify', '--quiet', `${verifiedBaseSha}^{commit}`],
-              options.workspaceDir,
-            )
-            if (verifiedCommit._tag === 'Err') {
-              return err({
-                _tag: 'Permanent',
-                message: `Verified base commit "${verifiedBaseSha}" for baseBranch "${effectiveBaseBranch}" is no longer available locally.`,
-              })
+          let checkoutArgs: string[]
+          if (targetBaseBranch === baseBranch) {
+            if (options.baseRef) {
+              checkoutArgs = ['checkout', '-B', branchName, options.baseRef]
             }
-            checkoutArgs = ['checkout', '-B', branchName, verifiedBaseSha]
-          }
-          else {
-            const fetchedBase = await runGit(
-              ['fetch', 'origin', `refs/heads/${effectiveBaseBranch}:refs/remotes/origin/${effectiveBaseBranch}`],
-              options.workspaceDir,
-            )
-            if (fetchedBase._tag === 'Ok') {
-              checkoutArgs = ['checkout', '-B', branchName, `origin/${effectiveBaseBranch}`]
+            else if (publishedLocalBranches.size > 0) {
+              const localDefaultRef = await runGit(
+                ['rev-parse', '--verify', '--quiet', `refs/heads/${baseBranch}`],
+                options.workspaceDir!,
+              )
+              checkoutArgs = localDefaultRef._tag === 'Ok'
+                ? ['checkout', '-B', branchName, `refs/heads/${baseBranch}`]
+                : ['checkout', '-B', branchName]
             }
             else {
-              const remoteTrackingRef = await runGit(
-                ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${effectiveBaseBranch}`],
-                options.workspaceDir,
+              checkoutArgs = ['checkout', '-B', branchName]
+            }
+          }
+          else if (publishedLocalBranches.has(targetBaseBranch)) {
+            checkoutArgs = ['checkout', '-B', branchName, `refs/heads/${targetBaseBranch}`]
+          }
+          else {
+            const verifiedBaseSha = options.verifiedBaseCommits?.get(targetBaseBranch)
+            if (verifiedBaseSha) {
+              const verifiedCommit = await runGit(
+                ['rev-parse', '--verify', '--quiet', `${verifiedBaseSha}^{commit}`],
+                options.workspaceDir!,
               )
-              if (remoteTrackingRef._tag === 'Ok') {
-                checkoutArgs = ['checkout', '-B', branchName, `origin/${effectiveBaseBranch}`]
+              if (verifiedCommit._tag === 'Err') {
+                return err({
+                  _tag: 'Permanent',
+                  message: `Verified base commit "${verifiedBaseSha}" for baseBranch "${targetBaseBranch}" is no longer available locally.`,
+                })
+              }
+              checkoutArgs = ['checkout', '-B', branchName, verifiedBaseSha]
+            }
+            else {
+              const fetchedBase = await runGit(
+                ['fetch', 'origin', `refs/heads/${targetBaseBranch}:refs/remotes/origin/${targetBaseBranch}`],
+                options.workspaceDir!,
+              )
+              if (fetchedBase._tag === 'Ok') {
+                checkoutArgs = ['checkout', '-B', branchName, `refs/remotes/origin/${targetBaseBranch}`]
               }
               else {
-                const localBaseRef = await runGit(
-                  ['rev-parse', '--verify', '--quiet', `refs/heads/${effectiveBaseBranch}`],
-                  options.workspaceDir,
+                const remoteTrackingRef = await runGit(
+                  ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${targetBaseBranch}`],
+                  options.workspaceDir!,
                 )
-                if (localBaseRef._tag === 'Ok')
-                  checkoutArgs = ['checkout', '-B', branchName, `refs/heads/${effectiveBaseBranch}`]
-                else
-                  return fetchedBase
+                if (remoteTrackingRef._tag === 'Ok') {
+                  checkoutArgs = ['checkout', '-B', branchName, `refs/remotes/origin/${targetBaseBranch}`]
+                }
+                else {
+                  const localBaseRef = await runGit(
+                    ['rev-parse', '--verify', '--quiet', `refs/heads/${targetBaseBranch}`],
+                    options.workspaceDir!,
+                  )
+                  if (localBaseRef._tag === 'Ok')
+                    checkoutArgs = ['checkout', '-B', branchName, `refs/heads/${targetBaseBranch}`]
+                  else
+                    return fetchedBase
+                }
               }
             }
           }
+          const checkoutRes = await runGit(checkoutArgs, options.workspaceDir!)
+          return checkoutRes._tag === 'Err' ? checkoutRes : ok(undefined)
         }
-        const checkout = await runGit(checkoutArgs, options.workspaceDir)
-        if (checkout._tag === 'Err')
-          return checkout
 
-        const pushedResult = await applyCommitAndPush(branchName)
-        if (pushedResult._tag === 'Err')
-          return pushedResult
+        const lookupExistingOpenPr = async (): Promise<Result<Record<string, unknown> | undefined, TaskFailure>> => {
+          const existingPrs = await githubRequest(
+            'contents_write',
+            `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedRepo.value.owner}:${branchName}`)}`,
+            { signal },
+          )
+          if (existingPrs._tag === 'Err')
+            return existingPrs
+          const found = Array.isArray(existingPrs.value.data)
+            ? existingPrs.value.data
+                .map(githubObject)
+                .find(item => item !== null && githubId(item.number))
+            : undefined
+          return ok(found ?? undefined)
+        }
+
+        let effectiveBaseBranch = rawBaseBranch !== undefined
+          ? (publishedBranchByRequestedName.get(rawBaseBranch) ?? rawBaseBranch)
+          : baseBranch
+
+        let existingPr: Record<string, unknown> | undefined
+        if (rawBaseBranch !== undefined) {
+          const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
+          if (checkedOut._tag === 'Err')
+            return checkedOut
+          const pushedResult = await applyCommitAndPush(branchName)
+          if (pushedResult._tag === 'Err')
+            return pushedResult
+          const lookupRes = await lookupExistingOpenPr()
+          if (lookupRes._tag === 'Err')
+            return lookupRes
+          existingPr = lookupRes.value
+        }
+        else {
+          const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
+          if (checkedOut._tag === 'Err')
+            return checkedOut
+          const stagedOnDefault = await applyAndStage()
+          if (stagedOnDefault._tag === 'Err' && stagedOnDefault.error._tag === 'Authorization')
+            return stagedOnDefault
+
+          const lookupRes = await lookupExistingOpenPr()
+          if (lookupRes._tag === 'Err') {
+            await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir)
+            return lookupRes
+          }
+          existingPr = lookupRes.value
+          const existingBaseObj = existingPr ? githubObject(existingPr.base) : null
+          const existingPrBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
+            ? existingBaseObj.ref.trim()
+            : undefined
+
+          if (existingPrBaseRef && existingPrBaseRef !== effectiveBaseBranch) {
+            effectiveBaseBranch = existingPrBaseRef
+            await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir)
+            const checkedOutStack = await checkoutBranchFromBase(effectiveBaseBranch)
+            if (checkedOutStack._tag === 'Err')
+              return checkedOutStack
+            const pushedResult = await applyCommitAndPush(branchName)
+            if (pushedResult._tag === 'Err')
+              return pushedResult
+          }
+          else {
+            if (stagedOnDefault._tag === 'Err')
+              return stagedOnDefault
+            const pushedResult = await commitAndPush(branchName)
+            if (pushedResult._tag === 'Err')
+              return pushedResult
+          }
+        }
 
         publishedLocalBranches.add(branchName)
         publishedBranchByRequestedName.set(branchName, branchName)
@@ -2240,47 +2315,30 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         const draft = scrubbed.draft ?? true
 
-        const existingPrs = await githubRequest(
-          'contents_write',
-          `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedRepo.value.owner}:${branchName}`)}`,
-          { signal },
-        )
-        if (existingPrs._tag === 'Err')
-          return existingPrs
-
-        if (Array.isArray(existingPrs.value.data)) {
-          const existing = existingPrs.value.data
-            .map(githubObject)
-            .find(item => item !== null && githubId(item.number))
-          if (existing && githubId(existing.number)) {
-            const existingBaseObj = githubObject(existing.base)
-            const existingBaseRef = typeof existingBaseObj?.ref === 'string' && existingBaseObj.ref.trim().length > 0
-              ? existingBaseObj.ref.trim()
-              : effectiveBaseBranch
-            const updated = await githubRequest('contents_write', `${repoPath}/pulls/${existing.number}`, {
-              method: 'PATCH',
-              body: {
-                title: scrubbed.title,
-                body,
-                ...(rawBaseBranch !== undefined ? { base: effectiveBaseBranch } : {}),
-              },
-              signal,
-            })
-            if (updated._tag === 'Err')
-              return updated
-            const obj = githubObject(updated.value.data)
-            const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
-            const isDraft = typeof obj?.draft === 'boolean' ? obj.draft : draft
-            return ok({
-              type: 'propose_patch',
-              branch: branchName,
-              baseBranch: rawBaseBranch !== undefined ? effectiveBaseBranch : existingBaseRef,
-              prNumber: existing.number,
-              ...(url ? { url } : {}),
-              created: false,
-              draft: isDraft,
-            })
-          }
+        if (existingPr && githubId(existingPr.number)) {
+          const updated = await githubRequest('contents_write', `${repoPath}/pulls/${existingPr.number}`, {
+            method: 'PATCH',
+            body: {
+              title: scrubbed.title,
+              body,
+              ...(rawBaseBranch !== undefined ? { base: effectiveBaseBranch } : {}),
+            },
+            signal,
+          })
+          if (updated._tag === 'Err')
+            return updated
+          const obj = githubObject(updated.value.data)
+          const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+          const isDraft = typeof obj?.draft === 'boolean' ? obj.draft : draft
+          return ok({
+            type: 'propose_patch',
+            branch: branchName,
+            baseBranch: effectiveBaseBranch,
+            prNumber: existingPr.number,
+            ...(url ? { url } : {}),
+            created: false,
+            draft: isDraft,
+          })
         }
 
         const opened = await githubRequest('contents_write', `${repoPath}/pulls`, {
