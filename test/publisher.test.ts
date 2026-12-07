@@ -2724,6 +2724,51 @@ describe('createSafeOutputsPublisher', () => {
       updated: true,
     }))
     expect(editable.patches).toEqual([{ title: 'feat: add pr conformance' }])
+
+    // Deterministically deduplicates multiple AI disclosure lines (keeping only the first)
+    const dedupPatches: Array<Record<string, unknown>> = []
+    const existingDisclosure = '> 🤖 AI disclosure: [Harlan Agent Kit](https://github.com/harlan-zw/harlan-agent-kit) modified this description.'
+    const extraDisclosure = '> 🤖 AI disclosure: Pulld updated this pull request description.'
+    const dedupFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.pathname.endsWith('/pulls/77')) {
+        return new Response(JSON.stringify({
+          number: 77,
+          state: 'open',
+          title: 'feat: add pr conformance',
+          body: `Old body\n\n${existingDisclosure}`,
+          user: { login: 'harlan-zw' },
+          head: { repo: { full_name: 'harlan-zw/pulld' } },
+          html_url: 'https://github.com/harlan-zw/pulld/pull/77',
+        }), { status: 200 })
+      }
+      if (method === 'PATCH' && url.pathname.endsWith('/pulls/77')) {
+        if (body)
+          dedupPatches.push(body)
+        return new Response(JSON.stringify({ number: 77, html_url: 'https://github.com/harlan-zw/pulld/pull/77' }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const dedupPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: ['harlan-zw'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: dedupFetch,
+    })
+    const dedupRes = await dedupPub.publish({
+      type: 'update_pr',
+      prNumber: 77,
+      body: `### 📚 Description\n\nClean description.\n\n${existingDisclosure}\n\n${extraDisclosure}`,
+    })
+    expect(dedupRes._tag).toBe('Ok')
+    expect(dedupPatches).toHaveLength(1)
+    expect(dedupPatches[0]?.body).toContain(existingDisclosure)
+    expect(dedupPatches[0]?.body).not.toContain(extraDisclosure)
   })
 
   it('includes [logs] footer link in canonical and legacy post_review comments when runUrl is set', async () => {

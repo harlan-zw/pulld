@@ -836,6 +836,18 @@ export async function runAutomationScript(
   }
 }
 
+function isActionableCiFailedRun(run: unknown): boolean {
+  if (!isPlainObject(run))
+    return false
+  if (run.conclusion === 'startup_failure')
+    return false
+  if (typeof run.jobsCount === 'number' && run.jobsCount <= 0)
+    return false
+  if (run.actionable === false || run.superseded === true || run.stale === true)
+    return false
+  return true
+}
+
 /**
  * Pure zero-token gate for built-in scheduled routines.
  * Returns a Skip or CloseStateIssue decision when no agent turn is needed, or null to proceed.
@@ -857,6 +869,20 @@ export function evaluateBuiltInRoutineGate(input: BuiltInRoutineGateInput): Auto
       return {
         _tag: 'Skip',
         reason: 'No failed workflow runs.',
+      }
+    }
+    const actionableRuns = input.failedRuns.filter(isActionableCiFailedRun)
+    if (actionableRuns.length === 0) {
+      if (input.hasOpenStateIssue) {
+        return {
+          _tag: 'CloseStateIssue',
+          title: 'CI review: all checks green',
+          body: 'No recent failed workflow runs remain.',
+        }
+      }
+      return {
+        _tag: 'Skip',
+        reason: 'No actionable failed workflow runs.',
       }
     }
     return null

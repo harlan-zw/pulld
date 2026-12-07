@@ -230,4 +230,38 @@ describe('buildStrippedSnapshot', () => {
     expect(result.value.strippedFiles).toContain('assets/demo.mp4')
     expect(result.value.strippedFiles).toContain('assets/huge.txt')
   })
+
+  it('writes safe root-level extraFiles into snapshot archive and rejects path traversal names', async () => {
+    const workspace = await makeTempDir('pulld-snap-extra-')
+    await writeFile(join(workspace, 'index.ts'), 'export const x = 1\n', 'utf8')
+
+    const result = await buildStrippedSnapshot({
+      workspaceDir: workspace,
+      contextJson: { diffFile: '.pulld-diff.patch', incrementalDiffFile: '.pulld-incremental.patch' },
+      extraFiles: {
+        '.pulld-diff.patch': 'diff --git a/index.ts b/index.ts\n+export const x = 2\n',
+        '.pulld-incremental.patch': 'diff --git a/index.ts b/index.ts\n+export const x = 3\n',
+      },
+    })
+    expect(result._tag).toBe('Ok')
+    if (result._tag !== 'Ok')
+      return
+
+    const entries = await listTarEntries(result.value.archive)
+    expect(entries).toContain('.pulld-context.json')
+    expect(entries).toContain('.pulld-diff.patch')
+    expect(entries).toContain('.pulld-incremental.patch')
+
+    const outDir = await extractTarToDir(result.value.archive)
+    const extracted = await readFile(join(outDir, '.pulld-diff.patch'), 'utf8')
+    expect(extracted).toContain('+export const x = 2')
+
+    const bad = await buildStrippedSnapshot({
+      workspaceDir: workspace,
+      extraFiles: { '../escape.patch': 'bad' },
+    })
+    expect(bad._tag).toBe('Err')
+    if (bad._tag === 'Err')
+      expect(bad.error._tag).toBe('Configuration')
+  })
 })

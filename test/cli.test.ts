@@ -270,7 +270,6 @@ describe('cli onboard command', () => {
     ])
     expect(parsed.plannedFiles.map(file => file.relativePath)).toEqual([
       join('.github', 'workflows', 'pulld.yml'),
-      join('.github', 'workflows', 'pulld-commands.yml'),
       join('.github', 'workflows', 'pulld-automations.yml'),
       '.pulld.yaml',
     ])
@@ -357,17 +356,14 @@ describe('cli onboard command', () => {
       PULLD_GITHUB_TOKEN: `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
     })
     expect(pulldWorkflow.jobs?.pulld?.if).toContain('!github.event.pull_request.draft')
+    expect(pulldWorkflow.jobs?.pulld?.if).toContain('issue_comment')
+    expect(pulldWorkflow.jobs?.pulld?.if).toContain('pull_request_review_comment')
+    expect(pulldWorkflow.jobs?.pulld?.if).toContain('PULLD_BOT_HANDLE')
+    expect(pulldWorkflow.jobs?.pulld?.if).toContain('PULLD_APP_ID')
+    expect(pulldWorkflow.jobs?.pulld?.if).toContain('<!-- pulld:state:')
 
-    const commandsWorkflowText = await readFile(join(dir, '.github', 'workflows', 'pulld-commands.yml'), 'utf8')
-    expect(commandsWorkflowText).not.toContain('secrets: inherit')
-    const commandsWorkflow = parseYaml(commandsWorkflowText) as {
-      jobs?: { command?: { uses?: string, secrets?: Record<string, string> } }
-    }
-    expect(commandsWorkflow.jobs?.command?.uses).toBe('harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0')
-    expect(commandsWorkflow.jobs?.command?.secrets).toEqual({
-      PULLD_APP_PRIVATE_KEY: `\${{ secrets.PULLD_APP_PRIVATE_KEY }}`,
-      PULLD_GITHUB_TOKEN: `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
-    })
+    // pulld-commands.yml is opt-in via --fork-commands
+    expect(existsSync(join(dir, '.github', 'workflows', 'pulld-commands.yml'))).toBe(false)
 
     const automationsWorkflowText = await readFile(join(dir, '.github', 'workflows', 'pulld-automations.yml'), 'utf8')
     expect(automationsWorkflowText).not.toContain('secrets: inherit')
@@ -400,7 +396,7 @@ describe('cli onboard command', () => {
     expect(skippedRes._tag).toBe('Ok')
     if (skippedRes._tag === 'Ok') {
       expect(skippedRes.value.writtenFiles).toEqual([])
-      expect(skippedRes.value.skippedFiles).toHaveLength(4)
+      expect(skippedRes.value.skippedFiles).toHaveLength(3)
     }
     expect(await readFile(join(dir, '.pulld.yaml'), 'utf8')).toBe('preset: frugal\n')
 
@@ -414,10 +410,43 @@ describe('cli onboard command', () => {
     })
     expect(forcedRes._tag).toBe('Ok')
     if (forcedRes._tag === 'Ok') {
-      expect(forcedRes.value.writtenFiles).toHaveLength(4)
+      expect(forcedRes.value.writtenFiles).toHaveLength(3)
       expect(forcedRes.value.skippedFiles).toEqual([])
     }
     expect(await readFile(join(dir, '.pulld.yaml'), 'utf8')).toBe('preset: rapid\n')
+
+    // Opt-in --fork-commands generates pulld-commands.yml and --bot-handle sets PULLD_BOT_HANDLE
+    const forkStdout: string[] = []
+    const forkStderr: string[] = []
+    const forkCode = await runCli([
+      'onboard',
+      'harlan-zw/example-pkg',
+      '--relay-url',
+      'https://pulld-relay.example.workers.dev',
+      '--bot-handle',
+      '@harlan-github-agent[bot]',
+      '--fork-commands',
+      '--dir',
+      dir,
+    ], {
+      stdout: chunk => forkStdout.push(chunk),
+      stderr: chunk => forkStderr.push(chunk),
+      exec: mockExec,
+    })
+    expect(forkCode).toBe(0)
+    expect(forkStderr.join('')).toBe('')
+    expect(calls.some(c => c.args.join(' ') === 'variable set PULLD_BOT_HANDLE --body harlan-github-agent -R harlan-zw/example-pkg')).toBe(true)
+    const commandsWorkflowText = await readFile(join(dir, '.github', 'workflows', 'pulld-commands.yml'), 'utf8')
+    expect(commandsWorkflowText).not.toContain('secrets: inherit')
+    expect(commandsWorkflowText).toContain('pull_request_target')
+    const commandsWorkflow = parseYaml(commandsWorkflowText) as {
+      jobs?: { command?: { uses?: string, secrets?: Record<string, string> } }
+    }
+    expect(commandsWorkflow.jobs?.command?.uses).toBe('harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0')
+    expect(commandsWorkflow.jobs?.command?.secrets).toEqual({
+      PULLD_APP_PRIVATE_KEY: `\${{ secrets.PULLD_APP_PRIVATE_KEY }}`,
+      PULLD_GITHUB_TOKEN: `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
+    })
   })
 
   it('skips workflow and config generation when --vars-only is set', async () => {

@@ -642,6 +642,10 @@ describe('startPulldDaemon', () => {
       'Glob: /tmp/pulld-job-QlTxWk/workspace and /tmp/pulld-job-QlTxWk/agent-config/hooks.json',
       '/tmp/pulld-job-QlTxWk/workspace',
     )).toBe('Glob: . and agent-config/hooks.json')
+    expect(stripSandboxPathsFromSummary(
+      'Bash: ls /tmp/pulld-job-QlTxWk && echo /tmp/pulld-job-QlTxWk2',
+      '/tmp/pulld-job-QlTxWk/workspace',
+    )).toBe('Bash: ls . && echo /tmp/pulld-job-QlTxWk2')
 
     const sockets: MockWebSocket[] = []
     const driver: AgentDriver = {

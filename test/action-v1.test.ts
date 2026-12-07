@@ -2,7 +2,7 @@ import type { ActionWebSocket } from '../src/action.ts'
 import type { ClientToRelayFrame, JobEvent, JobEventPayload, RelayToClientFrame, SafeOutputProposal } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -1435,11 +1435,21 @@ describe('pulld action v1', () => {
     await writeFile(archivePath, Buffer.from(uploadedArchive!))
     await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
     const contextJson = JSON.parse(await readFile(join(extractDir, '.pulld-context.json'), 'utf8')) as {
-      incrementalReview?: { sinceHeadSha: string, diff: string }
+      diffFile?: string
+      incrementalDiffFile?: string
+      incrementalReview?: { sinceHeadSha: string, diffFile?: string, diff: string }
     }
+    expect(contextJson.diffFile).toBe('.pulld-diff.patch')
+    expect(contextJson.incrementalDiffFile).toBe('.pulld-incremental.patch')
     expect(contextJson.incrementalReview?.sinceHeadSha).toBe(reviewedSha)
+    expect(contextJson.incrementalReview?.diffFile).toBe('.pulld-incremental.patch')
     expect(contextJson.incrementalReview?.diff).toContain('-export const version = 2')
     expect(contextJson.incrementalReview?.diff).toContain('+export const version = 3')
+    const rawDiffPatch = await readFile(join(extractDir, '.pulld-diff.patch'), 'utf8')
+    expect(rawDiffPatch).toContain('+export const version = 3')
+    const rawIncrementalPatch = await readFile(join(extractDir, '.pulld-incremental.patch'), 'utf8')
+    expect(rawIncrementalPatch).toContain('-export const version = 2')
+    expect(rawIncrementalPatch).toContain('+export const version = 3')
   })
 
   it('mirrors pulld / review Check Run via appAuth, injects revert/review_comment context, and formats new summary outputs', async () => {
@@ -4205,5 +4215,387 @@ describe('pulld action v1', () => {
       expect(secretErrRes.error.message).toContain('[REDACTED_PRIVATE]')
       expect(secretErrRes.error.message.length).toBeLessThanOrEqual('Relay job registration failed with HTTP 401: '.length + 300)
     }
+  })
+
+  it('short-circuits automatic pr_review on dist/action.mjs and ignorePaths-only commits with zero daemon wake', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-noop-artifact-'))
+    tempDirs.push(repoDir)
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await mkdir(join(repoDir, 'dist'), { recursive: true })
+    await mkdir(join(repoDir, 'generated'), { recursive: true })
+    await writeFile(join(repoDir, '.pulld.yaml'), 'preset: balanced\nignorePaths:\n  - "generated/**"\n', 'utf8')
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 1\n', 'utf8')
+    await writeFile(join(repoDir, 'dist', 'action.mjs'), '// bundle v1\n', 'utf8')
+    await writeFile(join(repoDir, 'generated', 'schema.json'), '{"v":1}\n', 'utf8')
+    await execFileAsync('git', ['add', '.'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+
+    await execFileAsync('git', ['checkout', '-b', 'feat/rebuild-only'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 2\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'feat: bump version'], { cwd: repoDir })
+    const reviewedSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    // Artifact-only commit touching dist/action.mjs and ignored generated/**
+    await writeFile(join(repoDir, 'dist', 'action.mjs'), '// bundle v2\n', 'utf8')
+    await writeFile(join(repoDir, 'generated', 'schema.json'), '{"v":2}\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'chore: rebuild dist/action.mjs'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    let relayCalled = false
+    const checkRunBodies: Array<Record<string, unknown>> = []
+    let overviewPatched = false
+
+    const mockAppAuth = {
+      appId: 91,
+      token: vi.fn(async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 })),
+      identity: vi.fn(async () => ok({ id: 91, slug: 'pulld-bot' })),
+      invalidate: vi.fn(),
+    }
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+
+      if (url.includes('/v1/jobs') || url.includes('/v1/snapshots/')) {
+        relayCalled = true
+        return new Response('{}', { status: 500 })
+      }
+      if (method === 'GET' && url.includes('/pulls/91/files'))
+        return new Response(JSON.stringify([{ filename: 'dist/action.mjs', status: 'modified', additions: 1, deletions: 1 }]), { status: 200 })
+      if (method === 'GET' && url.includes('/issues/91/comments')) {
+        return new Response(JSON.stringify([{
+          id: 9101,
+          user: { login: 'github-actions[bot]' },
+          body: `<!-- pulld:overview:pr-91 -->\n<!-- pulld:reviewed-sha:${reviewedSha} -->\n🟢 **Ready**\n\n<sub>pulld automated review</sub>`,
+        }]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/91/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'PATCH' && url.includes('/issues/comments/9101')) {
+        overviewPatched = true
+        return new Response(JSON.stringify({ id: 9101 }), { status: 200 })
+      }
+      if (method === 'POST' && url.includes('/check-runs')) {
+        checkRunBodies.push(body)
+        return new Response(JSON.stringify({ id: 9199 }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      prNumber: 91,
+      eventName: 'pull_request',
+      eventPayload: { action: 'synchronize', pull_request: { number: 91, draft: false, head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } }, base: { ref: 'main' } } },
+      workspaceDir: repoDir,
+      relayToken: 'static-client-token',
+      appAuth: mockAppAuth,
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value.status).toBe('neutral')
+      expect(res.value.neutralReason).toBe('no_op')
+    }
+    expect(relayCalled).toBe(false)
+    expect(overviewPatched).toBe(false)
+    expect(checkRunBodies).toHaveLength(1)
+    expect(checkRunBodies[0]).toMatchObject({
+      name: 'pulld / review',
+      head_sha: headSha,
+      status: 'completed',
+      conclusion: 'neutral',
+      output: {
+        title: 'No reviewable changes since last review',
+      },
+    })
+  })
+
+  it('sets neutral Skipped Check Run when pr_review emits 0 post_review outputs, reflects riskFlag title, and appends usage telemetry', async () => {
+    const mockAppAuth = {
+      appId: 92,
+      token: vi.fn(async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 })),
+      identity: vi.fn(async () => ok({ id: 92, slug: 'pulld-bot' })),
+      invalidate: vi.fn(),
+    }
+
+    // Case 1: pr_review succeeded with 0 post_review outputs -> neutral Skipped + usage telemetry
+    const skippedCheckPatches: Array<Record<string, unknown>> = []
+    const fetchSkipped = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      if (url.includes('/check-runs')) {
+        if (method === 'PATCH')
+          skippedCheckPatches.push(body)
+        return new Response(JSON.stringify({ id: 9201 }), { status: method === 'POST' ? 201 : 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/92/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes('/pulls/92/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes('/pulls/92/files'))
+        return new Response(JSON.stringify([{ filename: 'src/index.ts', status: 'modified', additions: 5, deletions: 2 }]), { status: 200 })
+      if (method === 'POST' && url.includes('/issues/92/comments'))
+        return new Response(JSON.stringify({ id: 9202 }), { status: 201 })
+      if (method === 'PATCH' && url.includes('/issues/comments/9202'))
+        return new Response(JSON.stringify({ id: 9202 }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs'))
+        return new Response(JSON.stringify({ id: String(body.id ?? 'job-skip-chk') }), { status: 201 })
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const skippedRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prNumber: 92,
+      eventName: 'pull_request',
+      trigger: 'pr_review',
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      appAuth: mockAppAuth,
+      fetch: fetchSkipped,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-skip-chk'
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.claimed', daemonId: 'd1', backend: 'claude', model: 'claude-opus-5-5' } })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 2,
+              ts: 2,
+              jobId,
+              type: 'job.completed',
+              status: 'succeeded',
+              usage: { inputTokens: 1200, outputTokens: 300, costUsd: 0.0425 },
+            },
+          })
+        })
+        return sock
+      },
+    })
+    expect(skippedRes._tag).toBe('Ok')
+    expect(skippedCheckPatches).toHaveLength(1)
+    expect(skippedCheckPatches[0]).toMatchObject({
+      status: 'completed',
+      conclusion: 'neutral',
+      output: {
+        title: 'Skipped',
+      },
+    })
+    const skippedSummary = String((skippedCheckPatches[0]?.output as { summary?: string })?.summary ?? '')
+    expect(skippedSummary).toContain('claude (claude-opus-5-5)')
+    expect(skippedSummary).toContain('1200 in / 300 out ($0.0425)')
+
+    // Case 2: pr_review with protected path riskFlag (Delicate) + worth 4 (V80) -> title "Delicate · V80" + telemetry
+    const delicateCheckPatches: Array<Record<string, unknown>> = []
+    const fetchDelicate = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      if (url.includes('/check-runs')) {
+        if (method === 'PATCH')
+          delicateCheckPatches.push(body)
+        return new Response(JSON.stringify({ id: 9203 }), { status: method === 'POST' ? 201 : 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/93/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes('/pulls/93/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes('/pulls/93/files'))
+        return new Response(JSON.stringify([{ filename: '.github/workflows/pulld.yml', status: 'modified', additions: 4, deletions: 1 }]), { status: 200 })
+      if (method === 'POST' && url.includes('/issues/93/comments'))
+        return new Response(JSON.stringify({ id: 9204 }), { status: 201 })
+      if (method === 'PATCH' && url.includes('/issues/comments/9204'))
+        return new Response(JSON.stringify({ id: 9204 }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs'))
+        return new Response(JSON.stringify({ id: String(body.id ?? 'job-delicate-chk') }), { status: 201 })
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const delicateRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prNumber: 93,
+      eventName: 'pull_request',
+      trigger: 'pr_review',
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      appAuth: mockAppAuth,
+      fetch: fetchDelicate,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-delicate-chk'
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.claimed', daemonId: 'd1', backend: 'claude', model: 'claude-opus-5-5' } })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 2,
+              ts: 2,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'post_review',
+                prNumber: 93,
+                event: 'COMMENT',
+                body: '',
+                comments: [],
+                findings: [],
+                worth: 4,
+                visionFit: 'Aligned',
+                scopeFit: 'Focused',
+              },
+            },
+          })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 3,
+              ts: 3,
+              jobId,
+              type: 'job.completed',
+              status: 'succeeded',
+              usage: { inputTokens: 8500, outputTokens: 900, costUsd: 0.1234 },
+            },
+          })
+        })
+        return sock
+      },
+    })
+    expect(delicateRes._tag).toBe('Ok')
+    expect(delicateCheckPatches).toHaveLength(1)
+    expect(delicateCheckPatches[0]).toMatchObject({
+      status: 'completed',
+      conclusion: 'success',
+      output: {
+        title: 'Delicate · V80',
+      },
+    })
+    const delicateSummary = String((delicateCheckPatches[0]?.output as { summary?: string })?.summary ?? '')
+    expect(delicateSummary).toContain('claude (claude-opus-5-5)')
+    expect(delicateSummary).toContain('8500 in / 900 out ($0.1234)')
+  })
+
+  it('routes issue_opened triage and scheduled ci-review scans through modelTier without downgrading issue implementation', async () => {
+    const frugalDir = await mkdtemp(join(tmpdir(), 'pulld-tier-frugal-'))
+    tempDirs.push(frugalDir)
+    await writeFile(join(frugalDir, '.pulld.yaml'), 'preset: frugal\n', 'utf8')
+
+    const captureJob = async (opts: Parameters<typeof runAction>[0]): Promise<Record<string, unknown> | null> => {
+      let job: Record<string, unknown> | null = null
+      await runAction({
+        ...opts,
+        fetch: vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+          if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+            job = JSON.parse(String(init.body)) as Record<string, unknown>
+            return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+          }
+          return new Response('{}', { status: 404 })
+        }) as unknown as typeof globalThis.fetch,
+      })
+      return job
+    }
+
+    // 1. issue_opened triage on default balanced preset -> modelTier: 'standard'
+    const triageBalanced = await captureJob({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'issues',
+      eventPayload: {
+        action: 'opened',
+        sender: { login: 'harlan-zw', type: 'User' },
+        issue: { number: 12, title: 'Bug', body: 'Repro steps', user: { login: 'harlan-zw', type: 'User' } },
+      },
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      onLog: () => {},
+    })
+    expect(triageBalanced?.modelTier).toBe('standard')
+
+    // 2. issue_opened triage on frugal preset -> modelTier: 'fast'
+    const triageFrugal = await captureJob({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'issues',
+      eventPayload: {
+        action: 'opened',
+        sender: { login: 'harlan-zw', type: 'User' },
+        issue: { number: 13, title: 'Bug', body: 'Repro steps', user: { login: 'harlan-zw', type: 'User' } },
+      },
+      workspaceDir: frugalDir,
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      onLog: () => {},
+    })
+    expect(triageFrugal?.modelTier).toBe('fast')
+
+    // 3. scheduled ci-review scan -> modelTier: 'standard' (balanced) and 'fast' (frugal)
+    const ciBalanced = await captureJob({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      trigger: 'schedule',
+      routine: 'ci-review',
+      prompt: 'Inspect failed runs.',
+      contextJson: { failedRuns: [{ databaseId: 101, workflowName: 'CI' }] },
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      onLog: () => {},
+    })
+    expect(ciBalanced?.modelTier).toBe('standard')
+
+    const ciFrugal = await captureJob({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      trigger: 'schedule',
+      routine: 'ci-review',
+      prompt: 'Inspect failed runs.',
+      contextJson: { failedRuns: [{ databaseId: 101, workflowName: 'CI' }] },
+      workspaceDir: frugalDir,
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      onLog: () => {},
+    })
+    expect(ciFrugal?.modelTier).toBe('fast')
+
+    // 4. issue labeled 'ready' (propose_patch implementation) keeps modelTier unset (daemon default flagship)
+    const issueImplement = await captureJob({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'issues',
+      eventPayload: {
+        action: 'labeled',
+        label: { name: 'ready' },
+        sender: { login: 'harlan-zw', type: 'User' },
+        issue: { number: 14, title: 'Feature', body: 'Implement X', user: { login: 'harlan-zw', type: 'User' } },
+      },
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      onLog: () => {},
+    })
+    expect(issueImplement?.modelTier).toBeUndefined()
   })
 })

@@ -178,7 +178,11 @@ permissions:
 
 jobs:
   pulld:
-    if: \${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
+    if: >-
+      (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) &&
+      (github.event_name != 'issue_comment' || (github.event.sender.type == 'User' && ((github.event.action == 'created' && !contains(github.event.comment.body || '', '<!-- pulld:') && (contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))) || (vars.PULLD_BOT_HANDLE == '' && vars.PULLD_APP_ID != '' && contains(github.event.comment.body || '', '@')))) || (github.event.action == 'edited' && contains(github.event.comment.body || '', '<!-- pulld:action:') && contains(github.event.changes.body.from || '', '<!-- pulld:action:') && contains(github.event.comment.body || '', '[x]'))))) &&
+      (github.event_name != 'pull_request_review_comment' || (github.event.sender.type == 'User' && github.event.action == 'created' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (github.event.comment.in_reply_to_id != null || contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))) || (vars.PULLD_BOT_HANDLE == '' && vars.PULLD_APP_ID != '' && contains(github.event.comment.body || '', '@'))))) &&
+      (github.event_name != 'issues' || (github.event.sender.type == 'User' && !(github.event.action == 'opened' && github.event.issue.user.type == 'Bot') && !contains(github.event.issue.body || '', '<!-- pulld:state:') && (github.event.action == 'opened' || (github.event.action == 'labeled' && (github.event.label.name == 'pulld:implement' || github.event.label.name == 'ready')))))
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
     secrets:
       PULLD_APP_PRIVATE_KEY: \${{ secrets.PULLD_APP_PRIVATE_KEY }}
@@ -188,6 +192,7 @@ jobs:
 
 function buildCommandsWorkflowTemplate(): string {
   return `# Opt-in label-triggered fork-safe pull request review (pulld:review).
+# Note: GitHub disables pull_request_target on public repositories by default unless enabled in repository/org Actions settings; otherwise label events produce startup_failure.
 # Runs with zero checkout (trust-tier: untrusted, outputs clamped to post_review,comment).
 # Passes only Pulld bot identity secrets explicitly (no blanket secret inheritance on pull_request_target).
 
@@ -925,31 +930,41 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
       }
     }
 
-    const issuesRes = await githubRequest(repo, 'read', `${repoPath}/issues?state=open&per_page=50`)
-    if (issuesRes._tag === 'Err') {
-      warnings.push(`\`${repo}\`: failed to load tracking issues (${issuesRes.error.message})`)
-      continue
-    }
+    let issuesNextPath: string | null = `${repoPath}/issues?state=open&per_page=100`
+    let issuesFailed = false
+    for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && issuesNextPath; page++) {
+      const issuesRes = await githubRequest(repo, 'read', issuesNextPath)
+      if (issuesRes._tag === 'Err') {
+        warnings.push(`\`${repo}\`: failed to load tracking issues (${issuesRes.error.message})`)
+        issuesFailed = true
+        break
+      }
 
-    const rawIssues = Array.isArray(issuesRes.value.data) ? issuesRes.value.data : []
-    for (const rawIssue of rawIssues) {
-      const issue = githubObject(rawIssue)
-      if (!issue || 'pull_request' in issue || !githubId(issue.number) || typeof issue.body !== 'string')
-        continue
-      if (!issue.body.includes(STATE_MARKER_PREFIX))
-        continue
-      if (issue.body.includes(FLEET_NEEDS_YOU_MARKER) || issue.body.includes(LEGACY_FLEET_DIGEST_MARKER))
-        continue
-      if (!isTrustedStateAuthor(issue, trustOptions))
-        continue
-      trackingIssues.push({
-        repo,
-        number: issue.number,
-        title: typeof issue.title === 'string' ? issue.title : '',
-        url: typeof issue.html_url === 'string' ? issue.html_url : '',
-        updatedAt: typeof issue.updated_at === 'string' ? issue.updated_at : '',
-      })
+      const rawIssues = Array.isArray(issuesRes.value.data) ? issuesRes.value.data : []
+      for (const rawIssue of rawIssues) {
+        const issue = githubObject(rawIssue)
+        if (!issue || 'pull_request' in issue || !githubId(issue.number) || typeof issue.body !== 'string')
+          continue
+        if (!issue.body.includes(STATE_MARKER_PREFIX))
+          continue
+        if (issue.body.includes(FLEET_NEEDS_YOU_MARKER) || issue.body.includes(LEGACY_FLEET_DIGEST_MARKER))
+          continue
+        if (!isTrustedStateAuthor(issue, trustOptions))
+          continue
+        trackingIssues.push({
+          repo,
+          number: issue.number,
+          title: typeof issue.title === 'string' ? issue.title : '',
+          url: typeof issue.html_url === 'string' ? issue.html_url : '',
+          updatedAt: typeof issue.updated_at === 'string' ? issue.updated_at : '',
+        })
+      }
+
+      const links = parseGitHubLinkHeader(issuesRes.value.linkHeader)
+      issuesNextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
     }
+    if (issuesFailed)
+      continue
   }
 
   const updatedAt = options.updatedAt ?? new Date().toISOString()
@@ -1058,11 +1073,13 @@ Usage:
 Options:
   --relay-url <url>               HTTPS URL of the Pulld relay (required, or PULLD_RELAY_URL)
   --app-id <id>                   Optional GitHub App ID (sets PULLD_APP_ID variable)
+  --bot-handle <handle>           Optional custom bot handle without @ (sets PULLD_BOT_HANDLE variable)
   --app-private-key-file <path>   Optional PEM key file piped via stdin to PULLD_APP_PRIVATE_KEY
   --github-token-file <path>      Optional token file piped via stdin to PULLD_GITHUB_TOKEN
   --ai-policy-url <url>           Optional HTTPS URL (sets PULLD_AI_POLICY_URL variable)
   --preset <name>                 Starter preset for .pulld.yaml (strict|balanced|frugal|rapid)
   --pr-conformance                Enable prConformance: true in .pulld.yaml
+  --fork-commands                 Also generate pulld-commands.yml (requires pull_request_target enabled)
   --vars-only                     Only configure GitHub variables/secrets (skip workflow files)
   --dir <path>                    Local workspace directory to write workflows and .pulld.yaml
   --force                         Overwrite existing files when --dir is provided
@@ -1112,11 +1129,13 @@ export interface OnboardRepoOptions {
   repo: string
   relayUrl: string
   appId?: string | number
+  botHandle?: string
   appPrivateKeyFile?: string
   githubTokenFile?: string
   aiPolicyUrl?: string
   preset?: PresetBucket | string
   prConformance?: boolean
+  forkCommands?: boolean
   varsOnly?: boolean
   dir?: string
   force?: boolean
@@ -1140,11 +1159,13 @@ interface ParsedOnboardArgs {
   repo?: string
   relayUrl?: string
   appId?: string
+  botHandle?: string
   appPrivateKeyFile?: string
   githubTokenFile?: string
   aiPolicyUrl?: string
   preset?: string
   prConformance: boolean
+  forkCommands: boolean
   varsOnly: boolean
   dir?: string
   force: boolean
@@ -1157,13 +1178,14 @@ function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboardArgs,
   const valueFlags = new Set([
     '--relay-url',
     '--app-id',
+    '--bot-handle',
     '--app-private-key-file',
     '--github-token-file',
     '--ai-policy-url',
     '--preset',
     '--dir',
   ])
-  const booleanFlags = new Set(['--pr-conformance', '--vars-only', '--force', '--dry-run', '--json'])
+  const booleanFlags = new Set(['--pr-conformance', '--fork-commands', '--vars-only', '--force', '--dry-run', '--json'])
   const positionals: string[] = []
   const values = new Map<string, string>()
   const booleans = new Set<string>()
@@ -1209,6 +1231,7 @@ function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboardArgs,
   const repo = positionals[0]
   const relayUrl = values.get('--relay-url')
   const appId = values.get('--app-id')
+  const botHandle = values.get('--bot-handle')
   const appPrivateKeyFile = values.get('--app-private-key-file')
   const githubTokenFile = values.get('--github-token-file')
   const aiPolicyUrl = values.get('--ai-policy-url')
@@ -1219,11 +1242,13 @@ function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboardArgs,
     ...(repo !== undefined ? { repo } : {}),
     ...(relayUrl !== undefined ? { relayUrl } : {}),
     ...(appId !== undefined ? { appId } : {}),
+    ...(botHandle !== undefined ? { botHandle } : {}),
     ...(appPrivateKeyFile !== undefined ? { appPrivateKeyFile } : {}),
     ...(githubTokenFile !== undefined ? { githubTokenFile } : {}),
     ...(aiPolicyUrl !== undefined ? { aiPolicyUrl } : {}),
     ...(preset !== undefined ? { preset } : {}),
     prConformance: booleans.has('--pr-conformance'),
+    forkCommands: booleans.has('--fork-commands'),
     varsOnly: booleans.has('--vars-only'),
     ...(dir !== undefined ? { dir } : {}),
     force: booleans.has('--force'),
@@ -1357,6 +1382,14 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
     normalizedAppId = rawAppId
   }
 
+  let normalizedBotHandle: string | undefined
+  if (options.botHandle !== undefined) {
+    const stripped = options.botHandle.trim().replace(/^@+/, '').replace(/\[bot\]$/i, '')
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i.test(stripped))
+      return err({ _tag: 'Configuration', message: '--bot-handle must be a valid GitHub login or app slug.' })
+    normalizedBotHandle = stripped
+  }
+
   let preset: PresetBucket = 'balanced'
   if (options.preset !== undefined) {
     const trimmedPreset = options.preset.trim()
@@ -1390,6 +1423,8 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
   ]
   if (normalizedAppId !== undefined)
     variables.push({ name: 'PULLD_APP_ID', value: normalizedAppId })
+  if (normalizedBotHandle !== undefined)
+    variables.push({ name: 'PULLD_BOT_HANDLE', value: normalizedBotHandle })
   if (normalizedAiPolicyUrl !== undefined)
     variables.push({ name: 'PULLD_AI_POLICY_URL', value: normalizedAiPolicyUrl })
 
@@ -1401,11 +1436,14 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
 
   const varsOnly = options.varsOnly === true
   const prConformance = options.prConformance === true
+  const forkCommands = options.forkCommands === true
   const plannedFiles: OnboardPlannedFile[] = varsOnly
     ? []
     : [
         { relativePath: join('.github', 'workflows', 'pulld.yml'), content: buildWorkflowTemplate() },
-        { relativePath: join('.github', 'workflows', 'pulld-commands.yml'), content: buildCommandsWorkflowTemplate() },
+        ...(forkCommands
+          ? [{ relativePath: join('.github', 'workflows', 'pulld-commands.yml'), content: buildCommandsWorkflowTemplate() }]
+          : []),
         { relativePath: join('.github', 'workflows', 'pulld-automations.yml'), content: buildAutomationsWorkflowTemplate() },
         { relativePath: '.pulld.yaml', content: buildMinimalPulldConfigTemplate({ preset, prConformance }) },
       ]
@@ -1589,11 +1627,13 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       repo,
       relayUrl,
       ...(parsedOnboard.value.appId !== undefined ? { appId: parsedOnboard.value.appId } : {}),
+      ...(parsedOnboard.value.botHandle !== undefined ? { botHandle: parsedOnboard.value.botHandle } : {}),
       ...(parsedOnboard.value.appPrivateKeyFile !== undefined ? { appPrivateKeyFile: parsedOnboard.value.appPrivateKeyFile } : {}),
       ...(parsedOnboard.value.githubTokenFile !== undefined ? { githubTokenFile: parsedOnboard.value.githubTokenFile } : {}),
       ...(parsedOnboard.value.aiPolicyUrl !== undefined ? { aiPolicyUrl: parsedOnboard.value.aiPolicyUrl } : {}),
       ...(parsedOnboard.value.preset !== undefined ? { preset: parsedOnboard.value.preset } : {}),
       prConformance: parsedOnboard.value.prConformance,
+      forkCommands: parsedOnboard.value.forkCommands,
       varsOnly: parsedOnboard.value.varsOnly,
       ...(parsedOnboard.value.dir !== undefined ? { dir: parsedOnboard.value.dir } : {}),
       force: parsedOnboard.value.force,

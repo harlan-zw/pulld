@@ -879,7 +879,7 @@ const STRUCTURED_REVIEW_PROMPT_ADDENDUM = [
   '## Structured Review Output',
   'Emit one `post_review` proposal with a structured `findings` array (`[]` when clean) and keep `body` empty (`""`) or a single sentence under 160 chars.',
   'Each finding must include `summary`, `proof`, `fix`, `severity` (`"critical" | "high" | "medium" | "low"`), `confidence` (0 to 100), and when applicable `path`, `line`, `side`, `scope` (`"change" | "existing" | "unknown"`), and optional `suggestion`.',
-  'Thresholds: `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` confidence is hidden as noise. Optional PR-level `worth` (0 to 5), `visionFit`, and `scopeFit` may be included when relevant; do not explain scores in prose.',
+  'Thresholds: `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` confidence is hidden as noise. Populate PR-level `worth` (0 to 5), `visionFit`, and `scopeFit`; do not explain scores in prose.',
   'Write plain, direct prose with short lines, zero filler intros, and no em dashes or hyphens as dashes.',
 ].join('\n')
 
@@ -1004,6 +1004,41 @@ function renderDeterministicCommandReply(
   return lines.join('\n')
 }
 
+const INCREMENTAL_DIFF_DEFAULT_EXCLUDES: readonly string[] = [
+  ':!dist/action.mjs',
+  ':(exclude,glob)dist/**',
+  ':(exclude,glob)**/dist/**',
+  ':(exclude,glob)**/pnpm-lock.yaml',
+  ':(exclude,glob)**/pnpm-lock.yml',
+  ':(exclude,glob)**/package-lock.json',
+  ':(exclude,glob)**/yarn.lock',
+  ':(exclude,glob)**/bun.lock',
+  ':(exclude,glob)**/bun.lockb',
+  ':(exclude,glob)**/Cargo.lock',
+  ':(exclude,glob)**/composer.lock',
+  ':(exclude,glob)**/Gemfile.lock',
+  ':(exclude,glob)**/poetry.lock',
+  ':(exclude,glob)**/uv.lock',
+]
+
+type IncrementalReviewDiffResult
+  = | { _tag: 'Diff', diff: string }
+    | { _tag: 'NoReviewableChanges' }
+    | { _tag: 'Unavailable' }
+
+function buildIncrementalExcludePathspecs(ignorePaths?: readonly string[]): string[] {
+  const specs = [...INCREMENTAL_DIFF_DEFAULT_EXCLUDES]
+  if (ignorePaths) {
+    for (const rawPattern of ignorePaths) {
+      const pattern = rawPattern.trim()
+      if (!pattern || pattern.startsWith(':') || pattern.startsWith('-') || pattern.includes('\0'))
+        continue
+      specs.push(`:(exclude,glob)${pattern}`)
+    }
+  }
+  return specs
+}
+
 async function capturePullRequestDiffText(workspaceDir: string, baseRef: string | undefined): Promise<string | undefined> {
   if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
     return undefined
@@ -1011,7 +1046,7 @@ async function capturePullRequestDiffText(workspaceDir: string, baseRef: string 
     ? [baseRef]
     : [`origin/${baseRef}`, baseRef]
   for (const candidate of candidates) {
-    const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`], {
+    const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`, '--', '.', ':!dist/action.mjs'], {
       cwd: workspaceDir,
       encoding: 'utf8',
       maxBuffer: 8 * 1024 * 1024,
@@ -1022,20 +1057,30 @@ async function capturePullRequestDiffText(workspaceDir: string, baseRef: string 
   return undefined
 }
 
-async function computeIncrementalReviewDiff(workspaceDir: string, sinceHeadSha: string): Promise<string | undefined> {
+async function computeIncrementalReviewDiff(
+  workspaceDir: string,
+  sinceHeadSha: string,
+  options?: { ignorePaths?: readonly string[] },
+): Promise<IncrementalReviewDiffResult> {
   if (!GIT_SHA_PATTERN.test(sinceHeadSha))
-    return undefined
+    return { _tag: 'Unavailable' }
   const isAncestor = await execFileAsync('git', ['merge-base', '--is-ancestor', sinceHeadSha, 'HEAD'], {
     cwd: workspaceDir,
     maxBuffer: 64 * 1024,
   }).then(() => true, () => false)
   if (!isAncestor)
-    return undefined
-  return execFileAsync('git', ['diff', '--no-color', `${sinceHeadSha}..HEAD`], {
+    return { _tag: 'Unavailable' }
+  const excludeSpecs = buildIncrementalExcludePathspecs(options?.ignorePaths)
+  return execFileAsync('git', ['diff', '--no-color', `${sinceHeadSha}..HEAD`, '--', '.', ...excludeSpecs], {
     cwd: workspaceDir,
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
-  }).then(r => r.stdout.trim().length > 0 ? r.stdout.slice(0, 80_000) : undefined, () => undefined)
+  }).then(
+    (r): IncrementalReviewDiffResult => r.stdout.trim().length > 0
+      ? { _tag: 'Diff', diff: r.stdout.slice(0, 80_000) }
+      : { _tag: 'NoReviewableChanges' },
+    (): IncrementalReviewDiffResult => ({ _tag: 'Unavailable' }),
+  )
 }
 
 const INLINE_FINDING_SUMMARY_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*/u
@@ -2700,6 +2745,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
+  // Route issue triage and scheduled ci-review scans through modelTier instead of defaulting every non-PR job to flagship.
+  if (!effectiveModel && effectiveModelTier === undefined) {
+    const isIssueTriage = trigger === 'issue_opened'
+      && allowedOutputs.includes('triage_issue')
+      && !allowedOutputs.includes('propose_patch')
+    const isCiReviewScan = trigger === 'schedule'
+      && routineName?.trim().toLowerCase() === 'ci-review'
+    if (isIssueTriage || isCiReviewScan) {
+      effectiveModelTier = repoConfig.policy.preset === 'frugal' || repoConfig.policy.preset === 'rapid'
+        ? 'fast'
+        : 'standard'
+    }
+  }
+
   // Owner-only PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, and non-conforming.
   if (trigger === 'pr_review' && trustTier === 'trusted' && effectivePrNumber !== undefined && repoConfig.prConformance) {
     const payloadPrUser = githubObject(payloadPr?.user)
@@ -2799,6 +2858,32 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let workingCommentId: number | undefined
   let checkRunId: number | undefined
   let dismissedFingerprints: Set<string> = new Set()
+  let incrementalDiffText: string | undefined
+  let backend: ConcreteAgentBackend | undefined
+  let model: string | undefined
+  let terminalUsage: Usage | undefined
+
+  const postNoReviewableChangesCheckRun = async (sinceSha: string): Promise<void> => {
+    if (!derivedAppAuth || options.dryRun)
+      return
+    const createdCheck = await githubRest('check', `${repoPath}/check-runs`, {
+      method: 'POST',
+      body: {
+        name: 'pulld / review',
+        head_sha: options.headSha,
+        status: 'completed',
+        conclusion: 'neutral',
+        completed_at: new Date().toISOString(),
+        ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
+        output: {
+          title: 'No reviewable changes since last review',
+          summary: `Only ignored or build artifact files changed since \`${sinceSha.slice(0, 7)}\`. Skipped waking daemon (0 LLM spend).`,
+        },
+      },
+    })
+    if (createdCheck._tag === 'Err')
+      log(`[pulld] system: Warning: failed to post no-op Check Run "pulld / review": ${createdCheck.error.message}`)
+  }
 
   if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth) {
     const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, apiBase, githubRest)
@@ -2842,17 +2927,36 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       previousHeadline = extractEffectivePreviousHeadline(existingOverview.body)
     }
 
-    if (lastReviewedSha && !forceFullReview && options.workspaceDir) {
-      const incrementalDiff = await computeIncrementalReviewDiff(options.workspaceDir, lastReviewedSha)
-      if (incrementalDiff !== undefined) {
-        effectiveContextJson = {
-          ...(effectiveContextJson ?? {}),
-          incrementalReview: {
-            sinceHeadSha: lastReviewedSha,
-            diff: incrementalDiff,
-          },
+    const isAutomaticPrEvent = normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'
+    if (lastReviewedSha && !forceFullReview) {
+      if (isAutomaticPrEvent && lastReviewedSha.toLowerCase() === options.headSha.toLowerCase()) {
+        await postNoReviewableChangesCheckRun(lastReviewedSha)
+        return returnNeutralNoOp(`Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
+      }
+      if (options.workspaceDir) {
+        const incrementalResult = await computeIncrementalReviewDiff(options.workspaceDir, lastReviewedSha, {
+          ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
+        })
+        if (incrementalResult._tag === 'NoReviewableChanges' && isAutomaticPrEvent) {
+          await postNoReviewableChangesCheckRun(lastReviewedSha)
+          return returnNeutralNoOp(`Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
         }
-        effectivePrompt = `${effectivePrompt.trimEnd()}\n\nIncremental review: focus on changes since \`${lastReviewedSha.slice(0, 7)}\` (see \`incrementalReview\` in \`.pulld-context.json\`) and re-verify prior findings.`
+        if (incrementalResult._tag === 'Diff') {
+          incrementalDiffText = incrementalResult.diff
+          const contextDiffPreview = incrementalDiffText.length <= 4_000
+            ? incrementalDiffText
+            : `${incrementalDiffText.slice(0, 4_000)}\n... (truncated; read .pulld-incremental.patch for full diff)`
+          effectiveContextJson = {
+            ...(effectiveContextJson ?? {}),
+            incrementalDiffFile: '.pulld-incremental.patch',
+            incrementalReview: {
+              sinceHeadSha: lastReviewedSha,
+              diffFile: '.pulld-incremental.patch',
+              diff: contextDiffPreview,
+            },
+          }
+          effectivePrompt = `${effectivePrompt.trimEnd()}\n\nIncremental review: focus on changes since \`${lastReviewedSha.slice(0, 7)}\` (read \`.pulld-incremental.patch\` first, or see \`incrementalReview\` in \`.pulld-context.json\`) and re-verify prior findings.`
+        }
       }
     }
 
@@ -2941,6 +3045,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const completeCheckRun = async (conclusion: 'success' | 'neutral', title: string, summary: string): Promise<void> => {
     if (checkRunId === undefined || !derivedAppAuth)
       return
+    const telemetryParts: string[] = []
+    if (backend || model)
+      telemetryParts.push(backend && model ? `${backend} (${model})` : (backend ?? model ?? ''))
+    if (terminalUsage) {
+      const cost = terminalUsage.costUsd !== null ? ` ($${terminalUsage.costUsd.toFixed(4)})` : ''
+      telemetryParts.push(`${terminalUsage.inputTokens} in / ${terminalUsage.outputTokens} out${cost}`)
+    }
+    const fullSummary = telemetryParts.length > 0
+      ? `${summary}\n\n${telemetryParts.join(' · ')}`
+      : summary
     const traceText = renderAgentTraceDetails(agentTrace, options.privateDetails)
     const patched = await githubRest('check', `${repoPath}/check-runs/${checkRunId}`, {
       method: 'PATCH',
@@ -2951,7 +3065,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
         output: {
           title,
-          summary,
+          summary: fullSummary,
           ...(traceText ? { text: traceText } : {}),
         },
       },
@@ -2968,6 +3082,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const diffText = options.workspaceDir && options.baseRef && (trigger === 'pr_review' || allowedOutputs.includes('post_review'))
     ? await capturePullRequestDiffText(options.workspaceDir, options.baseRef)
     : undefined
+
+  const snapshotExtraFiles: Record<string, string> = {}
+  if (diffText) {
+    snapshotExtraFiles['.pulld-diff.patch'] = diffText
+    effectiveContextJson = {
+      ...(effectiveContextJson ?? {}),
+      diffFile: '.pulld-diff.patch',
+    }
+  }
+  if (incrementalDiffText)
+    snapshotExtraFiles['.pulld-incremental.patch'] = incrementalDiffText
 
   // 1. Resolve relay auth token (GitHub Actions OIDC preferred, static token fallback).
   let relayAuthToken = options.relayToken?.trim() ?? ''
@@ -3002,6 +3127,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       workspaceDir: options.workspaceDir,
       ...(options.baseRef ? { baseRef: options.baseRef } : {}),
       ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
+      ...(Object.keys(snapshotExtraFiles).length > 0 ? { extraFiles: snapshotExtraFiles } : {}),
     })
     if (built._tag === 'Err') {
       await cleanupPreFlightFailure('⚪ **Error** · failed to build repository snapshot', 'Review failed', built.error.message)
@@ -3154,11 +3280,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   let lastSeq = 0
   let claimed = false
-  let backend: ConcreteAgentBackend | undefined
-  let model: string | undefined
   let terminalStatus: JobTerminalStatus | undefined
   let terminalMessage: string | undefined
-  let terminalUsage: Usage | undefined
   let neutralOffline = false
   let activeSocket: ActionWebSocket | null = null
 
@@ -3509,6 +3632,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const published: PublishedOutput[] = []
+  let postReviewGovernance: ReturnType<typeof evaluatePostReviewGovernance> | undefined
+  let postReviewScoreBreakdown: ReviewScoreBreakdown | undefined
 
   if (finalStatus === 'succeeded' && !options.dryRun && finalProposals.length > 0) {
     const postReviewProposal = finalProposals.find(
@@ -3521,6 +3646,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       dismissedFingerprints,
       repoConfig,
     })
+    postReviewGovernance = governance
 
     const reviewScoreBreakdown: ReviewScoreBreakdown | undefined = postReviewProposal
       ? (() => {
@@ -3550,6 +3676,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           }
         })()
       : undefined
+    postReviewScoreBreakdown = reviewScoreBreakdown
 
     const mainProposals = finalProposals.filter(
       proposal => proposal.type !== 'enable_auto_merge' && proposal.type !== 'update_pr',
@@ -3668,14 +3795,28 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   if (finalStatus === 'succeeded') {
-    if (workingCommentId !== undefined && !published.some(item => item.type === 'post_review'))
+    const postReviewPublished = published.some(item => item.type === 'post_review')
+    if (workingCommentId !== undefined && !postReviewPublished)
       await updateWorkingCommentStatus('⚪ **Skipped** · review produced no output')
     const blocked = hasBlockingReviewOutcome(finalProposals, dismissedFingerprints)
-    await completeCheckRun(
-      blocked ? 'neutral' : 'success',
-      blocked ? 'Changes needed' : 'Ready',
-      blocked ? 'Blocking review findings remain.' : 'No blocking review findings found.',
-    )
+    if (trigger === 'pr_review' && !postReviewPublished) {
+      await completeCheckRun('neutral', 'Skipped', 'Review produced no post_review output.')
+    }
+    else if (blocked) {
+      await completeCheckRun('neutral', 'Changes needed', 'Blocking review findings remain.')
+    }
+    else if (postReviewGovernance?.riskFlag) {
+      const riskWord = postReviewGovernance.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review'
+      const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
+      const riskSummary = postReviewGovernance.riskFlag.reason
+        ? `No blocking review findings found (${postReviewGovernance.riskFlag.label}). ${postReviewGovernance.riskFlag.reason}`
+        : `No blocking review findings found (${postReviewGovernance.riskFlag.label}).`
+      await completeCheckRun('success', `${riskWord}${valueSuffix}`, riskSummary)
+    }
+    else {
+      const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
+      await completeCheckRun('success', `Ready${valueSuffix}`, 'No blocking review findings found.')
+    }
   }
   else {
     await cleanupPreFlightFailure(

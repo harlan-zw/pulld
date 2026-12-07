@@ -320,6 +320,7 @@ export function stripSandboxPathsFromSummary(summary: string, workspaceDir: stri
     out = out
       .replaceAll(`${rootDir}/`, '')
       .replaceAll(`${rootDir}\\`, '')
+      .replace(new RegExp(`${escapeRegexLiteral(rootDir)}(?![\\w.-])`, 'g'), '.')
   }
 
   return out
