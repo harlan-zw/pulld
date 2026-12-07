@@ -748,18 +748,19 @@ function resolvePatchVerifyChain(
   exactBaseRefIndices?: ReadonlySet<number>,
   destinationBranchByIndex?: ReadonlyMap<number, string>,
 ): { ancestorProposals: PatchProposal[], remoteBaseRef?: string } {
-  const indexByResolvedBranch = new Map<string, number>()
-  const indexByAliasBranch = new Map<string, number>()
-  for (let j = 0; j < index; j++) {
-    const earlier = patches[j]!
-    const explicitDest = destinationBranchByIndex?.get(j)
-    const resolved = explicitDest ?? resolvePatchBranchName(earlier.branchName, earlier.title, jobId)
-    indexByResolvedBranch.set(resolved, j)
-    if (!explicitDest) {
-      const rawBranch = earlier.branchName?.trim()
-      if (rawBranch)
-        indexByAliasBranch.set(rawBranch, j)
+  const findPrecedingParent = (cursor: number, requestedBase: string): number | undefined => {
+    const exactOnly = exactBaseRefIndices?.has(cursor) === true
+    let aliasMatch: number | undefined
+    for (let j = cursor - 1; j >= 0; j--) {
+      const earlier = patches[j]!
+      const explicitDest = destinationBranchByIndex?.get(j)
+      const resolved = explicitDest ?? resolvePatchBranchName(earlier.branchName, earlier.title, jobId)
+      if (resolved === requestedBase)
+        return j
+      if (!exactOnly && !explicitDest && aliasMatch === undefined && earlier.branchName?.trim() === requestedBase)
+        aliasMatch = j
     }
+    return aliasMatch
   }
 
   const ancestorsReversed: PatchProposal[] = []
@@ -769,10 +770,8 @@ function resolvePatchVerifyChain(
     const requestedBase = patches[cursor]?.baseBranch?.trim()
     if (!requestedBase)
       break
-    const parentIdx = exactBaseRefIndices?.has(cursor)
-      ? indexByResolvedBranch.get(requestedBase)
-      : (indexByResolvedBranch.get(requestedBase) ?? indexByAliasBranch.get(requestedBase))
-    if (parentIdx === undefined || parentIdx >= cursor || visited.has(parentIdx))
+    const parentIdx = findPrecedingParent(cursor, requestedBase)
+    if (parentIdx === undefined || visited.has(parentIdx))
       break
     visited.add(parentIdx)
     ancestorsReversed.push(patches[parentIdx]!)
@@ -780,9 +779,7 @@ function resolvePatchVerifyChain(
   }
 
   const rootBase = patches[cursor]?.baseBranch?.trim()
-  const matchedEarlier = rootBase
-    ? (exactBaseRefIndices?.has(cursor) ? indexByResolvedBranch.has(rootBase) : (indexByResolvedBranch.has(rootBase) || indexByAliasBranch.has(rootBase)))
-    : false
+  const matchedEarlier = rootBase ? findPrecedingParent(cursor, rootBase) !== undefined : false
   const remoteBaseRef = rootBase && rootBase !== defaultBaseBranch && !matchedEarlier
     ? rootBase
     : undefined
@@ -3648,6 +3645,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const exactBaseRefIndices = new Set<number>()
     const destinationBranchByIndex = new Map<number, string>()
     const seenDirectPushPrNumbers = new Set<number>()
+    const seenDestinationBranches = new Set<string>()
     const resolvedBatch: PatchProposal[] = []
     const failVerifyRound = (message: string): void => {
       const outputTail = truncateOutput(message, MAX_VERIFY_OUTPUT_CHARS)
@@ -3735,6 +3733,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           }
         }
       }
+      const finalDestinationBranch = destinationBranchByIndex.get(i) ?? resolvedBranch
+      if (seenDestinationBranches.has(finalDestinationBranch)) {
+        failVerifyRound(`Multiple patches in one round cannot target the same destination branch "${finalDestinationBranch}".`)
+        return
+      }
+      seenDestinationBranches.add(finalDestinationBranch)
       resolvedBatch.push(effectivePatch)
     }
 

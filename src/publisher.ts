@@ -820,7 +820,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
 
   let resolvedAppActorLogin: string | undefined
   let appActorLoginAttempted = false
-  const publishedBranchByRequestedName = new Map<string, string>()
+  const publishedBranchAliases = new Map<string, string>()
   const publishedLocalBranches = new Set<string>()
 
   const resolveTrustOptions = async (signal?: AbortSignal): Promise<TrustedStateAuthorOptions> => {
@@ -2149,7 +2149,6 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             return pushedResult
 
           publishedLocalBranches.add(headRef)
-          publishedBranchByRequestedName.set(headRef, headRef)
 
           const url = typeof prObj.html_url === 'string' ? prObj.html_url : undefined
           return ok({
@@ -2271,7 +2270,9 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         }
 
         let effectiveBaseBranch = rawBaseBranch !== undefined
-          ? (publishedBranchByRequestedName.get(rawBaseBranch) ?? rawBaseBranch)
+          ? (publishedLocalBranches.has(rawBaseBranch)
+              ? rawBaseBranch
+              : (publishedBranchAliases.get(rawBaseBranch) ?? rawBaseBranch))
           : baseBranch
 
         let existingPr: Record<string, unknown> | undefined
@@ -2335,9 +2336,8 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         }
 
         publishedLocalBranches.add(branchName)
-        publishedBranchByRequestedName.set(branchName, branchName)
-        if (scrubbed.branchName?.trim())
-          publishedBranchByRequestedName.set(scrubbed.branchName.trim(), branchName)
+        if (scrubbed.branchName?.trim() && scrubbed.branchName.trim() !== branchName)
+          publishedBranchAliases.set(scrubbed.branchName.trim(), branchName)
 
         const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         const draft = scrubbed.draft ?? true
