@@ -53,6 +53,7 @@ import { assessPullRequest, detectImplementationDrift, hasAdvisoryFindingRisk, i
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
+  isValidGitBranchRef,
   isValidStateKey,
   isValidToolName,
   MAX_ALLOWED_TOOLS,
@@ -75,6 +76,7 @@ import {
   isTrustedStateAuthor,
   MAX_STATE_ISSUE_PAGES,
   parseGitHubLinkHeader,
+  resolvePatchBranchName,
   toSameOriginApiPath,
   validateProposalPolicy,
 } from './publisher.ts'
@@ -125,9 +127,28 @@ export interface AgentTraceEntry {
 export interface VerifyExecutionInput {
   round: number
   proposal: Extract<SafeOutputProposal, { type: 'propose_patch' }>
+  /** Earlier patches in the same round forming the ancestor chain when `proposal.baseBranch` stacks on them. */
+  ancestorProposals?: readonly Extract<SafeOutputProposal, { type: 'propose_patch' }>[]
+  /** Remote base branch to fetch and check out before applying patches when stacking on an existing remote branch. */
+  baseRef?: string
+  /** Exact commit SHA already resolved for `baseRef` earlier in this verification batch (prevents re-fetching). */
+  pinnedBaseSha?: string
+  /** Repository slug (`owner/name`) used to construct the canonical HTTPS GitHub fetch URL when `gitAuthToken` is set. */
+  repository?: string
+  /** GitHub server origin (defaults to `https://github.com`) used to scope authenticated fetches. */
+  githubServerUrl?: string
+  /** Optional read-only GitHub auth token used only for authenticated `git fetch` of private remote base branches. */
+  gitAuthToken?: string
   verifyCommand: string
   workspaceDir: string
   signal?: AbortSignal
+}
+
+export interface VerifyExecutionResult {
+  passed: boolean
+  output: string
+  /** Resolved commit SHA of `baseRef` when verifying against a remote stack base. */
+  resolvedBaseSha?: string
 }
 
 export interface RunActionOptions {
@@ -176,6 +197,7 @@ export interface RunActionOptions {
   oidcAudience?: string
   githubToken?: string
   githubApiUrl?: string
+  githubServerUrl?: string
   appAuth?: GitHubAppAuth
   identity?: PublisherIdentity
   publisher?: SafeOutputsPublisher
@@ -184,7 +206,7 @@ export interface RunActionOptions {
   reconnectDelayMs?: number
   fetch?: typeof globalThis.fetch
   createWebSocket?: (url: string) => ActionWebSocket
-  runVerify?: (input: VerifyExecutionInput) => Promise<{ passed: boolean, output: string }>
+  runVerify?: (input: VerifyExecutionInput) => Promise<VerifyExecutionResult>
   onLog?: (line: string) => void
   signal?: AbortSignal
 }
@@ -685,27 +707,252 @@ async function probeVerifyBwrapAvailable(): Promise<boolean> {
   return verifyBwrapAvailableCache
 }
 
-async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed: boolean, output: string }> {
+function resolveTrustedGitHubServerOrigin(githubServerUrl?: string, githubApiUrl?: string): string | undefined {
+  const rawServer = githubServerUrl?.trim()
+  if (rawServer) {
+    try {
+      const parsed = new URL(rawServer)
+      if (parsed.protocol === 'https:' && parsed.hostname.length > 0 && !parsed.username && !parsed.password)
+        return parsed.origin
+      return undefined
+    }
+    catch {
+      return undefined
+    }
+  }
+  const rawApi = githubApiUrl?.trim()
+  if (rawApi) {
+    try {
+      const parsed = new URL(rawApi)
+      if (parsed.protocol !== 'https:' || parsed.hostname.length === 0 || parsed.username || parsed.password)
+        return undefined
+      if (parsed.hostname.toLowerCase() === 'api.github.com')
+        return 'https://github.com'
+      if (parsed.pathname.replace(/\/+$/, '').toLowerCase() === '/api/v3')
+        return parsed.origin
+      // Unknown custom API URL without explicit githubServerUrl: do not guess github.com and risk leaking Enterprise tokens.
+      return undefined
+    }
+    catch {
+      return undefined
+    }
+  }
+  return 'https://github.com'
+}
+
+function normalizeActionBaseBranch(baseRef?: string): string {
+  const trimmed = baseRef?.trim()
+  if (!trimmed)
+    return 'main'
+  return trimmed
+    .replace(/^refs\/remotes\/origin\//, '')
+    .replace(/^refs\/heads\//, '')
+    .replace(/^origin\//, '')
+}
+
+type PatchProposal = Extract<SafeOutputProposal, { type: 'propose_patch' }>
+
+function resolvePatchVerifyChain(
+  patches: readonly PatchProposal[],
+  index: number,
+  defaultBaseBranch: string,
+  jobId: string,
+  exactBaseRefIndices?: ReadonlySet<number>,
+  destinationBranchByIndex?: ReadonlyMap<number, string>,
+): { ancestorProposals: PatchProposal[], remoteBaseRef?: string } {
+  const findPrecedingParent = (cursor: number, requestedBase: string): number | undefined => {
+    const exactOnly = exactBaseRefIndices?.has(cursor) === true
+    let aliasMatch: number | undefined
+    for (let j = cursor - 1; j >= 0; j--) {
+      const earlier = patches[j]!
+      const explicitDest = destinationBranchByIndex?.get(j)
+      const resolved = explicitDest ?? resolvePatchBranchName(earlier.branchName, earlier.title, jobId)
+      if (resolved === requestedBase)
+        return j
+      if (!exactOnly && !explicitDest && aliasMatch === undefined && earlier.branchName?.trim() === requestedBase)
+        aliasMatch = j
+    }
+    return aliasMatch
+  }
+
+  const ancestorsReversed: PatchProposal[] = []
+  const visited = new Set<number>([index])
+  let cursor = index
+  while (true) {
+    const requestedBase = patches[cursor]?.baseBranch?.trim()
+    if (!requestedBase)
+      break
+    const parentIdx = findPrecedingParent(cursor, requestedBase)
+    if (parentIdx === undefined || visited.has(parentIdx))
+      break
+    visited.add(parentIdx)
+    ancestorsReversed.push(patches[parentIdx]!)
+    cursor = parentIdx
+  }
+
+  const rootBase = patches[cursor]?.baseBranch?.trim()
+  const matchedEarlier = rootBase ? findPrecedingParent(cursor, rootBase) !== undefined : false
+  const remoteBaseRef = rootBase && rootBase !== defaultBaseBranch && !matchedEarlier
+    ? rootBase
+    : undefined
+
+  return {
+    ancestorProposals: ancestorsReversed.reverse(),
+    ...(remoteBaseRef ? { remoteBaseRef } : {}),
+  }
+}
+
+async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<VerifyExecutionResult> {
   const tempDir = await mkdtemp(join(tmpdir(), 'pulld-verify-'))
-  const patchPath = join(tempDir, `round-${input.round}.patch`)
+  const originalHeadBranch = await execFileAsync('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+    cwd: input.workspaceDir,
+    maxBuffer: 1024 * 1024,
+  }).then(({ stdout }) => stdout.trim(), () => '')
+  const originalHeadRef = originalHeadBranch || await execFileAsync('git', ['rev-parse', 'HEAD'], {
+    cwd: input.workspaceDir,
+    maxBuffer: 1024 * 1024,
+  }).then(({ stdout }) => stdout.trim(), () => '')
+  let switchedBaseRef = false
+  let resolvedBaseSha: string | undefined
   await runGitResetClean(input.workspaceDir)
   try {
-    await writeFile(patchPath, input.proposal.diff, 'utf8')
-    const applied = await execFileAsync('git', ['apply', patchPath], {
-      cwd: input.workspaceDir,
-      maxBuffer: 2 * 1024 * 1024,
-    }).then(() => ok(undefined), (error: unknown) => {
-      const detail = typeof error === 'object' && error !== null && 'stderr' in error
-        ? String(error.stderr)
-        : error instanceof Error
-          ? error.message
-          : String(error)
-      return err(detail)
-    })
-    if (applied._tag === 'Err') {
-      return {
-        passed: false,
-        output: `Failed to apply patch in verify round ${input.round}:\n${applied.error}`,
+    if (input.baseRef) {
+      if (!isValidGitBranchRef(input.baseRef)) {
+        return {
+          passed: false,
+          output: `Invalid baseBranch "${input.baseRef}" in verify round ${input.round}.`,
+        }
+      }
+      if (input.pinnedBaseSha) {
+        const pinnedCheck = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${input.pinnedBaseSha}^{commit}`], {
+          cwd: input.workspaceDir,
+          maxBuffer: 1024 * 1024,
+        }).then(({ stdout }) => ok(stdout.trim()), (error: unknown) => {
+          const detail = error instanceof Error ? error.message : String(error)
+          return err(detail)
+        })
+        if (pinnedCheck._tag === 'Err') {
+          return {
+            passed: false,
+            output: `Pinned base commit "${input.pinnedBaseSha}" for baseBranch "${input.baseRef}" is unavailable:\n${pinnedCheck.error}`,
+          }
+        }
+        resolvedBaseSha = pinnedCheck.value
+      }
+      else {
+        const serverOrigin = input.githubServerUrl ? resolveTrustedGitHubServerOrigin(input.githubServerUrl) : undefined
+        const parsedRepo = input.repository ? parseRepositoryName(input.repository) : null
+        const canonicalRepoUrl = input.gitAuthToken && serverOrigin && parsedRepo && parsedRepo._tag === 'Ok'
+          ? `${serverOrigin}/${parsedRepo.value.owner}/${parsedRepo.value.name}.git`
+          : undefined
+        const fetchEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+        }
+        const fetchArgs = canonicalRepoUrl
+          ? [
+              '-c',
+              'protocol.allow=never',
+              '-c',
+              'protocol.https.allow=always',
+              '-c',
+              'credential.helper=',
+              'fetch',
+              '--no-tags',
+              '--',
+              canonicalRepoUrl,
+              `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`,
+            ]
+          : ['fetch', '--no-tags', 'origin', `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`]
+        if (canonicalRepoUrl && input.gitAuthToken) {
+          const encoded = Buffer.from(`x-access-token:${input.gitAuthToken}`, 'utf8').toString('base64')
+          fetchEnv.GIT_CONFIG_COUNT = '1'
+          fetchEnv.GIT_CONFIG_KEY_0 = `http.${serverOrigin}/.extraheader`
+          fetchEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${encoded}`
+        }
+        const fetched = await execFileAsync(
+          'git',
+          fetchArgs,
+          { cwd: input.workspaceDir, env: fetchEnv, maxBuffer: 2 * 1024 * 1024 },
+        ).then(() => ok(`refs/remotes/origin/${input.baseRef}`), async (fetchError: unknown) => {
+          const remoteTrackingExists = await execFileAsync(
+            'git',
+            ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${input.baseRef}`],
+            { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
+          ).then(() => true, () => false)
+          if (remoteTrackingExists)
+            return ok(`refs/remotes/origin/${input.baseRef}`)
+          const localExists = await execFileAsync(
+            'git',
+            ['rev-parse', '--verify', '--quiet', `refs/heads/${input.baseRef}`],
+            { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
+          ).then(() => true, () => false)
+          if (localExists)
+            return ok(`refs/heads/${input.baseRef}`)
+          const detail = typeof fetchError === 'object' && fetchError !== null && 'stderr' in fetchError
+            ? String(fetchError.stderr)
+            : fetchError instanceof Error
+              ? fetchError.message
+              : String(fetchError)
+          return err(detail)
+        })
+        if (fetched._tag === 'Err') {
+          return {
+            passed: false,
+            output: `Failed to fetch baseBranch "${input.baseRef}" in verify round ${input.round}:\n${fetched.error}`,
+          }
+        }
+        resolvedBaseSha = await execFileAsync('git', ['rev-parse', '--verify', `${fetched.value}^{commit}`], {
+          cwd: input.workspaceDir,
+          maxBuffer: 1024 * 1024,
+        }).then(({ stdout }) => stdout.trim() || undefined, () => undefined)
+      }
+      const checkedOut = await execFileAsync('git', ['checkout', '--detach', resolvedBaseSha ?? `refs/remotes/origin/${input.baseRef}`], {
+        cwd: input.workspaceDir,
+        maxBuffer: 2 * 1024 * 1024,
+      }).then(() => ok(undefined), (error: unknown) => {
+        const detail = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr)
+          : error instanceof Error
+            ? error.message
+            : String(error)
+        return err(detail)
+      })
+      if (checkedOut._tag === 'Err') {
+        return {
+          passed: false,
+          output: `Failed to checkout baseBranch "${input.baseRef}" in verify round ${input.round}:\n${checkedOut.error}`,
+        }
+      }
+      switchedBaseRef = true
+    }
+
+    const patchChain = [...(input.ancestorProposals ?? []), input.proposal]
+    for (let step = 0; step < patchChain.length; step++) {
+      const currentPatch = patchChain[step]!
+      const patchPath = join(tempDir, `round-${input.round}-step-${step}.patch`)
+      await writeFile(patchPath, currentPatch.diff, 'utf8')
+      const applied = await execFileAsync('git', ['apply', patchPath], {
+        cwd: input.workspaceDir,
+        maxBuffer: 2 * 1024 * 1024,
+      }).then(() => ok(undefined), (error: unknown) => {
+        const detail = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr)
+          : error instanceof Error
+            ? error.message
+            : String(error)
+        return err(detail)
+      })
+      if (applied._tag === 'Err') {
+        const isAncestor = step < patchChain.length - 1
+        return {
+          passed: false,
+          output: isAncestor
+            ? `Failed to apply ancestor patch "${currentPatch.title}" in verify round ${input.round}:\n${applied.error}`
+            : `Failed to apply patch in verify round ${input.round}:\n${applied.error}`,
+        }
       }
     }
 
@@ -717,19 +964,36 @@ async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed
       maxBuffer: 4 * 1024 * 1024,
       ...(input.signal ? { signal: input.signal } : {}),
     }).then(
-      ({ stdout, stderr }) => ({ passed: true, output: `${stdout}${stderr}`.trim() }),
+      ({ stdout, stderr }) => ({
+        passed: true,
+        output: `${stdout}${stderr}`.trim(),
+        ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+      }),
       (error: unknown) => {
         const stdout = typeof error === 'object' && error !== null && 'stdout' in error ? String(error.stdout) : ''
         const stderr = typeof error === 'object' && error !== null && 'stderr' in error ? String(error.stderr) : ''
         const fallback = error instanceof Error ? error.message : String(error)
         const combined = `${stdout}${stderr}`.trim()
-        return { passed: false, output: combined.length > 0 ? combined : fallback }
+        return {
+          passed: false,
+          output: combined.length > 0 ? combined : fallback,
+          ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+        }
       },
     )
     return verifyOutcome
   }
   finally {
     await runGitResetClean(input.workspaceDir)
+    if (switchedBaseRef && originalHeadRef) {
+      await execFileAsync('git', ['checkout', '--force', originalHeadRef], {
+        cwd: input.workspaceDir,
+        maxBuffer: 1024 * 1024,
+      }).catch(() => {
+        // Best-effort restore of original HEAD after checking out remote baseBranch.
+      })
+      await runGitResetClean(input.workspaceDir)
+    }
     await rm(tempDir, { recursive: true, force: true }).catch(() => {
       // Best-effort cleanup of temp verify patch directory.
     })
@@ -896,10 +1160,15 @@ export function formatActionSummaryMarkdown(
             lines.push(`- State issue \`${item.stateKey}\` (${item.action})`)
           break
         case 'propose_patch':
-          if (item.pushedToPrBranch)
+          if (item.pushedToPrBranch) {
             lines.push(`- Patch pushed to PR #${item.prNumber} on \`${item.branch}\`${item.url ? `: ${item.url}` : ''}`)
-          else
-            lines.push(`- Patch PR #${item.prNumber} on \`${item.branch}\` (${item.draft ? 'draft' : 'ready'})${item.url ? `: ${item.url}` : ''}`)
+          }
+          else {
+            const baseSuffix = item.baseBranch && item.baseBranch !== 'main' && item.baseBranch !== 'master'
+              ? ` -> \`${item.baseBranch}\``
+              : ''
+            lines.push(`- Patch PR #${item.prNumber} on \`${item.branch}\`${baseSuffix} (${item.draft ? 'draft' : 'ready'})${item.url ? `: ${item.url}` : ''}`)
+          }
           break
         case 'enable_auto_merge':
           lines.push(`- Auto-merge on PR #${item.prNumber} (\`${item.mergeMethod}\`, ${item.enabled ? 'enabled' : 'disabled'})`)
@@ -2720,11 +2989,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const openPullRequests = Array.isArray(effectiveContextJson?.openPullRequests)
       ? effectiveContextJson.openPullRequests
       : undefined
+    const outdatedDependencies = effectiveContextJson !== undefined && 'outdatedDependencies' in effectiveContextJson
+      ? effectiveContextJson.outdatedDependencies
+      : undefined
     const gateDecision = evaluateBuiltInRoutineGate({
       routine: routineName,
       hasOpenStateIssue: stateIssue !== null,
       ...(failedRuns !== undefined ? { failedRuns } : {}),
       ...(openPullRequests !== undefined ? { openPullRequests } : {}),
+      ...(outdatedDependencies !== undefined ? { outdatedDependencies } : {}),
     })
     if (gateDecision?._tag === 'Skip')
       return returnNeutralNoOp(gateDecision.reason ? `Routine "${routineName}" skipped: ${gateDecision.reason}` : `Routine "${routineName}" skipped. Exiting neutrally.`)
@@ -3366,10 +3639,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   let currentProposalRound = 0
   const nonPatchProposals: SafeOutputProposal[] = []
-  let latestPatchProposal: Extract<SafeOutputProposal, { type: 'propose_patch' }> | null = null
+  let roundPatchProposals: PatchProposal[] = []
+  let verifiedPatchProposals: PatchProposal[] = []
+  const verifiedBaseCommits = new Map<string, string>()
+  const verifiedExpectedBaseBranches = new Map<string, string>()
+  const trustedGitHubServerOrigin = resolveTrustedGitHubServerOrigin(options.githubServerUrl, options.githubApiUrl)
   let patchVerified = false
   const verifyRounds: VerifyRoundSummary[] = []
   let malformedProposalsSummary: string | undefined
+  let pendingVerifyRound: number | null = null
+  let pendingVerifyTimer: ReturnType<typeof setTimeout> | undefined
+  const defaultBaseBranch = normalizeActionBaseBranch(options.baseRef)
+  const VERIFY_BATCH_SETTLE_MS = 200
 
   const sendFrame = (frame: unknown): void => {
     if (activeSocket && activeSocket.readyState === 1)
@@ -3474,6 +3755,254 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     sendToolResult(result.ok, result.output, result.error)
   }
 
+  let eventQueue: Promise<void> = Promise.resolve()
+
+  const clearPendingVerifyTimer = (): void => {
+    if (pendingVerifyTimer !== undefined) {
+      clearTimeout(pendingVerifyTimer)
+      pendingVerifyTimer = undefined
+    }
+  }
+
+  const flushPendingVerify = async (): Promise<void> => {
+    clearPendingVerifyTimer()
+    if (!verifyCommand || pendingVerifyRound === null || roundPatchProposals.length === 0)
+      return
+
+    const round = pendingVerifyRound
+    const batch = [...roundPatchProposals]
+    pendingVerifyRound = null
+
+    const passedOutputs: string[] = []
+    const batchPinnedBaseCommits = new Map<string, string>()
+    const batchExpectedBaseBranches = new Map<string, string>()
+    const exactBaseRefIndices = new Set<number>()
+    const destinationBranchByIndex = new Map<number, string>()
+    const seenDirectPushPrNumbers = new Set<number>()
+    const seenDestinationBranches = new Set<string>()
+    const resolvedBatch: PatchProposal[] = []
+    const failVerifyRound = (message: string): void => {
+      const outputTail = truncateOutput(message, MAX_VERIFY_OUTPUT_CHARS)
+      patchVerified = false
+      verifiedPatchProposals = []
+      verifiedBaseCommits.clear()
+      verifiedExpectedBaseBranches.clear()
+      verifyRounds.push({ round, passed: false, outputTail })
+      sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail })
+    }
+    for (let i = 0; i < batch.length; i++) {
+      const rawPatch = batch[i]!
+      let effectivePatch = rawPatch
+      const resolvedBranch = resolvePatchBranchName(rawPatch.branchName, rawPatch.title, effectiveJobId)
+      const isDirectPush = rawPatch.targetPrNumber !== undefined && effectiveAllowPushToPrBranch
+      // If pushing directly to a PR head branch, authorize targetPrNumber and resolve its exact head ref before verification.
+      if (isDirectPush) {
+        if (allowedTargetNumbers !== undefined && !allowedTargetNumbers.includes(rawPatch.targetPrNumber!)) {
+          failVerifyRound(`Blocked by protected path policy: propose_patch target #${rawPatch.targetPrNumber} is not permitted for this job.`)
+          return
+        }
+        if (seenDirectPushPrNumbers.has(rawPatch.targetPrNumber!)) {
+          failVerifyRound(`Multiple patches in one round cannot target the same PR #${rawPatch.targetPrNumber} for direct push.`)
+          return
+        }
+        seenDirectPushPrNumbers.add(rawPatch.targetPrNumber!)
+        if (hasGitHubAuth) {
+          const targetPrRes = await githubRest('read', `${repoPath}/pulls/${rawPatch.targetPrNumber}`)
+          if (targetPrRes._tag === 'Err') {
+            failVerifyRound(`Failed to resolve target PR #${rawPatch.targetPrNumber} before verify: ${targetPrRes.error.message}`)
+            return
+          }
+          const prObj = githubObject(targetPrRes.value.data)
+          if (!prObj || prObj.state !== 'open') {
+            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} is not open.`)
+            return
+          }
+          const headObj = githubObject(prObj.head)
+          const headRepoObj = githubObject(headObj?.repo)
+          const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
+          if (headRepoFullName.toLowerCase() !== options.repository.toLowerCase()) {
+            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} is from a fork and cannot be pushed to directly.`)
+            return
+          }
+          const targetHeadRef = typeof headObj?.ref === 'string' && isValidGitBranchRef(headObj.ref.trim())
+            ? headObj.ref.trim()
+            : undefined
+          if (!targetHeadRef) {
+            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} did not return a valid head branch ref.`)
+            return
+          }
+          destinationBranchByIndex.set(i, targetHeadRef)
+          exactBaseRefIndices.add(i)
+          effectivePatch = { ...rawPatch, baseBranch: targetHeadRef }
+        }
+      }
+      // Whenever the branch-publishing path is used and baseBranch is omitted, resolve any existing open PR's base
+      // before verification so verification and publishing use the exact same parent branch.
+      else if (rawPatch.baseBranch === undefined && hasGitHubAuth) {
+        const existingRes = await githubRest(
+          'read',
+          `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedRepo.value.owner}:${resolvedBranch}`)}`,
+        )
+        if (existingRes._tag === 'Err') {
+          failVerifyRound(`Failed to look up existing PR base for "${resolvedBranch}" before verify: ${existingRes.error.message}`)
+          return
+        }
+        if (Array.isArray(existingRes.value.data)) {
+          const existingPr = existingRes.value.data
+            .map(githubObject)
+            .find(item => item !== null && githubId(item.number))
+          const existingBaseObj = existingPr ? githubObject(existingPr.base) : null
+          const existingBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
+            ? existingBaseObj.ref.trim()
+            : undefined
+          if (existingBaseRef) {
+            batchExpectedBaseBranches.set(resolvedBranch, existingBaseRef)
+            if (existingBaseRef !== defaultBaseBranch) {
+              exactBaseRefIndices.add(i)
+              effectivePatch = { ...rawPatch, baseBranch: existingBaseRef }
+            }
+          }
+          else {
+            batchExpectedBaseBranches.set(resolvedBranch, defaultBaseBranch)
+          }
+        }
+      }
+      const finalDestinationBranch = destinationBranchByIndex.get(i) ?? resolvedBranch
+      if (seenDestinationBranches.has(finalDestinationBranch)) {
+        failVerifyRound(`Multiple patches in one round cannot target the same destination branch "${finalDestinationBranch}".`)
+        return
+      }
+      seenDestinationBranches.add(finalDestinationBranch)
+      resolvedBatch.push(effectivePatch)
+    }
+
+    for (let i = 0; i < resolvedBatch.length; i++) {
+      const patch = resolvedBatch[i]!
+      const policy = validateProposalPolicy(patch, {
+        allowedOutputs,
+        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+      })
+      if (policy._tag === 'Err') {
+        const message = resolvedBatch.length === 1
+          ? `Blocked by protected path policy: ${policy.error.message}`
+          : `Patch ${i + 1} ("${patch.title}") failed verify: blocked by protected path policy: ${policy.error.message}`
+        const outputTail = truncateOutput(message, MAX_VERIFY_OUTPUT_CHARS)
+        patchVerified = false
+        verifiedPatchProposals = []
+        verifiedBaseCommits.clear()
+        verifyRounds.push({ round, passed: false, outputTail })
+        log(`[pulld] system: Verify round ${round} blocked by policy: ${policy.error.message}`)
+        sendFrame({
+          _tag: 'ClientVerifyResult',
+          jobId: effectiveJobId,
+          round,
+          passed: false,
+          outputTail,
+        })
+        return
+      }
+
+      if (!options.workspaceDir) {
+        const outputTail = truncateOutput(
+          'Cannot run verify command without workspaceDir.',
+          MAX_VERIFY_OUTPUT_CHARS,
+        )
+        patchVerified = false
+        verifiedPatchProposals = []
+        verifiedBaseCommits.clear()
+        verifyRounds.push({ round, passed: false, outputTail })
+        sendFrame({
+          _tag: 'ClientVerifyResult',
+          jobId: effectiveJobId,
+          round,
+          passed: false,
+          outputTail,
+        })
+        return
+      }
+
+      const chain = resolvePatchVerifyChain(resolvedBatch, i, defaultBaseBranch, effectiveJobId, exactBaseRefIndices, destinationBranchByIndex)
+      const existingPinnedSha = chain.remoteBaseRef ? batchPinnedBaseCommits.get(chain.remoteBaseRef) : undefined
+      let verifyGitAuthToken: string | undefined
+      if (chain.remoteBaseRef && !existingPinnedSha && trustedGitHubServerOrigin) {
+        if (derivedAppAuth) {
+          const cred = await derivedAppAuth.token(options.repository, 'read', options.signal)
+          if (cred._tag === 'Ok')
+            verifyGitAuthToken = cred.value.token
+        }
+        else if (options.githubToken?.trim()) {
+          verifyGitAuthToken = options.githubToken.trim()
+        }
+      }
+      const label = resolvedBatch.length > 1 ? ` (patch ${i + 1}/${resolvedBatch.length}: ${patch.title})` : ''
+      log(`[pulld] system: Running verify round ${round}${label}: ${verifyCommand}`)
+      const outcome = await withWorkspaceLock(() => verifyExecutor({
+        round,
+        proposal: patch,
+        ...(chain.ancestorProposals.length > 0 ? { ancestorProposals: chain.ancestorProposals } : {}),
+        ...(chain.remoteBaseRef ? { baseRef: chain.remoteBaseRef } : {}),
+        ...(existingPinnedSha ? { pinnedBaseSha: existingPinnedSha } : {}),
+        repository: options.repository,
+        ...(trustedGitHubServerOrigin ? { githubServerUrl: trustedGitHubServerOrigin } : {}),
+        ...(verifyGitAuthToken ? { gitAuthToken: verifyGitAuthToken } : {}),
+        verifyCommand,
+        workspaceDir: options.workspaceDir!,
+        ...(options.signal ? { signal: options.signal } : {}),
+      }))
+      if (!outcome.passed) {
+        const detail = resolvedBatch.length === 1
+          ? outcome.output
+          : `Patch ${i + 1} ("${patch.title}") failed verify:\n${outcome.output}`
+        const outputTail = truncateOutput(detail, MAX_VERIFY_OUTPUT_CHARS)
+        patchVerified = false
+        verifiedPatchProposals = []
+        verifiedBaseCommits.clear()
+        verifiedExpectedBaseBranches.clear()
+        verifyRounds.push({ round, passed: false, outputTail })
+        log(`[pulld] system: Verify round ${round}${label} failed.`)
+        sendFrame({
+          _tag: 'ClientVerifyResult',
+          jobId: effectiveJobId,
+          round,
+          passed: false,
+          outputTail,
+        })
+        return
+      }
+      if (chain.remoteBaseRef && !existingPinnedSha && outcome.resolvedBaseSha)
+        batchPinnedBaseCommits.set(chain.remoteBaseRef, outcome.resolvedBaseSha)
+      passedOutputs.push(resolvedBatch.length === 1 ? outcome.output : `Patch ${i + 1} ("${patch.title}"):\n${outcome.output}`)
+    }
+
+    const outputTail = truncateOutput(passedOutputs.join('\n\n'), MAX_VERIFY_OUTPUT_CHARS)
+    verifiedBaseCommits.clear()
+    for (const [branch, sha] of batchPinnedBaseCommits)
+      verifiedBaseCommits.set(branch, sha)
+    verifiedExpectedBaseBranches.clear()
+    for (const [branch, expectedBase] of batchExpectedBaseBranches)
+      verifiedExpectedBaseBranches.set(branch, expectedBase)
+    verifiedPatchProposals = batch
+    patchVerified = true
+    verifyRounds.push({ round, passed: true, outputTail })
+    log(`[pulld] system: Verify round ${round} passed.`)
+    sendFrame({
+      _tag: 'ClientVerifyResult',
+      jobId: effectiveJobId,
+      round,
+      passed: true,
+      outputTail,
+    })
+  }
+
+  const schedulePendingVerify = (round: number): void => {
+    pendingVerifyRound = round
+    clearPendingVerifyTimer()
+    pendingVerifyTimer = setTimeout(() => {
+      pendingVerifyTimer = undefined
+      eventQueue = eventQueue.then(() => flushPendingVerify())
+    }, VERIFY_BATCH_SETTLE_MS)
+  }
+
   const handleEvent = async (event: JobEvent): Promise<void> => {
     switch (event.type) {
       case 'job.queued':
@@ -3514,82 +4043,22 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         if (event.round < currentProposalRound)
           break
         if (event.round > currentProposalRound) {
+          await flushPendingVerify()
           currentProposalRound = event.round
           nonPatchProposals.length = 0
-          latestPatchProposal = null
+          roundPatchProposals = []
+          verifiedPatchProposals = []
+          verifiedBaseCommits.clear()
+          verifiedExpectedBaseBranches.clear()
           patchVerified = false
         }
         const proposal = event.proposal
         if (proposal.type === 'propose_patch') {
           if (verifyCommand) {
-            const policy = validateProposalPolicy(proposal, {
-              allowedOutputs,
-              ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
-            })
-            if (policy._tag === 'Err') {
-              const outputTail = truncateOutput(
-                `Blocked by protected path policy: ${policy.error.message}`,
-                MAX_VERIFY_OUTPUT_CHARS,
-              )
-              patchVerified = false
-              latestPatchProposal = null
-              verifyRounds.push({ round: event.round, passed: false, outputTail })
-              log(`[pulld] system: Verify round ${event.round} blocked by policy: ${policy.error.message}`)
-              sendFrame({
-                _tag: 'ClientVerifyResult',
-                jobId: effectiveJobId,
-                round: event.round,
-                passed: false,
-                outputTail,
-              })
-              break
-            }
-
-            if (!options.workspaceDir) {
-              const outputTail = truncateOutput(
-                'Cannot run verify command without workspaceDir.',
-                MAX_VERIFY_OUTPUT_CHARS,
-              )
-              patchVerified = false
-              latestPatchProposal = null
-              verifyRounds.push({ round: event.round, passed: false, outputTail })
-              sendFrame({
-                _tag: 'ClientVerifyResult',
-                jobId: effectiveJobId,
-                round: event.round,
-                passed: false,
-                outputTail,
-              })
-              break
-            }
-
-            log(`[pulld] system: Running verify round ${event.round}: ${verifyCommand}`)
-            const outcome = await withWorkspaceLock(() => verifyExecutor({
-              round: event.round,
-              proposal,
-              verifyCommand,
-              workspaceDir: options.workspaceDir!,
-              ...(options.signal ? { signal: options.signal } : {}),
-            }))
-            const outputTail = truncateOutput(outcome.output, MAX_VERIFY_OUTPUT_CHARS)
-            verifyRounds.push({ round: event.round, passed: outcome.passed, outputTail })
-            if (outcome.passed) {
-              latestPatchProposal = proposal
-              patchVerified = true
-              log(`[pulld] system: Verify round ${event.round} passed.`)
-            }
-            else {
-              latestPatchProposal = null
-              patchVerified = false
-              log(`[pulld] system: Verify round ${event.round} failed.`)
-            }
-            sendFrame({
-              _tag: 'ClientVerifyResult',
-              jobId: effectiveJobId,
-              round: event.round,
-              passed: outcome.passed,
-              outputTail,
-            })
+            roundPatchProposals.push(proposal)
+            patchVerified = false
+            verifiedPatchProposals = []
+            schedulePendingVerify(event.round)
           }
           else {
             const policy = validateProposalPolicy(proposal, {
@@ -3597,7 +4066,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
               ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
             })
             if (policy._tag === 'Ok') {
-              latestPatchProposal = proposal
+              roundPatchProposals.push(proposal)
+              verifiedPatchProposals.push(proposal)
               patchVerified = true
             }
             else {
@@ -3622,6 +4092,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
       case 'job.completed':
         claimed = true
+        await flushPendingVerify()
         terminalStatus = event.status
         terminalMessage = event.message
         terminalUsage = event.usage
@@ -3629,8 +4100,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         break
     }
   }
-
-  let eventQueue: Promise<void> = Promise.resolve()
 
   const streamResult = await new Promise<Result<void, TaskFailure>>((resolveStream) => {
     let finished = false
@@ -3642,6 +4111,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         return
       finished = true
       toolAbortController.abort()
+      clearPendingVerifyTimer()
       clearTimeout(daemonTimer)
       if (reconnectTimer)
         clearTimeout(reconnectTimer)
@@ -3726,7 +4196,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           if (frame.lastSeq > lastSeq)
             lastSeq = frame.lastSeq
           if (frame.state === 'succeeded' || frame.state === 'failed' || frame.state === 'cancelled') {
-            eventQueue = eventQueue.then(() => {
+            eventQueue = eventQueue.then(async () => {
+              await flushPendingVerify()
               if (!terminalStatus)
                 terminalStatus = frame.state as JobTerminalStatus
               finish(ok(undefined))
@@ -3792,8 +4263,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const assembledProposals: SafeOutputProposal[] = [...nonPatchProposals]
-  if (latestPatchProposal && patchVerified)
-    assembledProposals.push(latestPatchProposal)
+  if (patchVerified && verifiedPatchProposals.length > 0)
+    assembledProposals.push(...verifiedPatchProposals)
   const finalProposals = deduplicateFinalProposals(assembledProposals)
 
   const finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'
@@ -3903,6 +4374,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+        ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
+        ...(verifiedExpectedBaseBranches.size > 0 ? { verifiedExpectedBaseBranches } : {}),
         headSha: options.headSha,
         ...(backend ? { backend } : {}),
         ...(model ? { model } : {}),
@@ -4329,12 +4802,14 @@ export async function runActionFromEnv(
       ...(appPrivateKey ? { privateKey: appPrivateKey } : {}),
     }
   }
+  const githubApiUrl = overrides.githubApiUrl ?? (env.GITHUB_API_URL?.trim() || undefined)
+  const githubServerUrl = overrides.githubServerUrl ?? (env.GITHUB_SERVER_URL?.trim() || undefined)
   if (!appAuth && appId && appPrivateKey) {
     appAuth = createGitHubAppAuth({
       appId,
       privateKey: appPrivateKey,
       ...(overrides.fetch ? { fetch: overrides.fetch } : {}),
-      ...(overrides.githubApiUrl ? { apiUrl: overrides.githubApiUrl } : {}),
+      ...(githubApiUrl ? { apiUrl: githubApiUrl } : {}),
     })
   }
 
@@ -4482,6 +4957,8 @@ export async function runActionFromEnv(
     ...(env.ACTIONS_ID_TOKEN_REQUEST_URL ? { oidcRequestUrl: env.ACTIONS_ID_TOKEN_REQUEST_URL } : {}),
     ...(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ? { oidcRequestToken: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN } : {}),
     ...(githubToken ? { githubToken } : {}),
+    ...(githubApiUrl ? { githubApiUrl } : {}),
+    ...(githubServerUrl ? { githubServerUrl } : {}),
     ...(appAuth ? { appAuth } : {}),
     ...(identity ? { identity } : {}),
     ...(summaryPath ? { summaryPath } : {}),
