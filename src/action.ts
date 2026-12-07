@@ -3314,6 +3314,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   const registerJson = await registerRes.value.json().catch(() => null)
   const relayJob = isPlainObject(registerJson) && isPlainObject(registerJson.job) ? registerJson.job : registerJson
+  let toolClientToken: string | undefined
   if (isPlainObject(relayJob)) {
     if (relayJob.trustTier === 'untrusted' && trustTier !== 'untrusted') {
       trustTier = 'untrusted'
@@ -3335,6 +3336,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         allowedTools.filter(tool => relayToolSet.has(tool)),
         trustTier,
       )
+    }
+    if (typeof relayJob.toolClientToken === 'string' && relayJob.toolClientToken.trim().length > 0 && trustTier === 'trusted') {
+      toolClientToken = relayJob.toolClientToken.trim()
+      relayErrorPrivateDetails.push(toolClientToken)
     }
   }
   const effectiveJobId = isPlainObject(registerJson) && typeof registerJson.id === 'string'
@@ -3377,6 +3382,23 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let cachedToolGithubToken: string | undefined = options.githubToken?.trim() || undefined
   let resolvedToolTokenOnce = cachedToolGithubToken !== undefined
   const toolAbortController = new AbortController()
+  // Serialize verification patch checkout mutations against brokered tool executions
+  // so read-only tools (especially deps-outdated) always see a clean checkout.
+  let workspaceLockTail: Promise<void> = Promise.resolve()
+  const withWorkspaceLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = workspaceLockTail
+    let release!: () => void
+    workspaceLockTail = new Promise<void>((resolveLock) => {
+      release = resolveLock
+    })
+    await prev
+    try {
+      return await fn()
+    }
+    finally {
+      release()
+    }
+  }
 
   const resolveToolGithubToken = async (): Promise<string | undefined> => {
     if (resolvedToolTokenOnce)
@@ -3441,13 +3463,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(toolGithubToken ? [toolGithubToken] : []),
     ]
 
-    const result = await resolvedToolRegistry.execute(frame.tool, frame.args, {
+    const result = await withWorkspaceLock(() => resolvedToolRegistry!.execute(frame.tool, frame.args, {
       repository: options.repository,
       workspaceDir: options.workspaceDir ?? process.cwd(),
       ...(toolGithubToken ? { githubToken: toolGithubToken } : {}),
       ...(privateList.length > 0 ? { privateDetails: privateList } : {}),
       signal: toolAbortController.signal,
-    })
+    }))
 
     sendToolResult(result.ok, result.output, result.error)
   }
@@ -3542,13 +3564,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             }
 
             log(`[pulld] system: Running verify round ${event.round}: ${verifyCommand}`)
-            const outcome = await verifyExecutor({
+            const outcome = await withWorkspaceLock(() => verifyExecutor({
               round: event.round,
               proposal,
               verifyCommand,
-              workspaceDir: options.workspaceDir,
+              workspaceDir: options.workspaceDir!,
               ...(options.signal ? { signal: options.signal } : {}),
-            })
+            }))
             const outputTail = truncateOutput(outcome.output, MAX_VERIFY_OUTPUT_CHARS)
             verifyRounds.push({ round: event.round, passed: outcome.passed, outputTail })
             if (outcome.passed) {
@@ -3674,7 +3696,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           jobId: effectiveJobId,
           afterSeq: lastSeq,
           cancelOnDisconnect: true,
-          ...(trustTier === 'trusted' && allowedTools.length > 0 ? { supportsTools: true } : {}),
+          ...(trustTier === 'trusted' && allowedTools.length > 0 && toolClientToken
+            ? { supportsTools: true, toolClientToken }
+            : {}),
         })
       })
 

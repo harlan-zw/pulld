@@ -4914,6 +4914,7 @@ describe('pulld action v1', () => {
         trustTier: 'trusted',
         allowedOutputs: ['comment'],
         allowedTools: ['pr-list'],
+        toolClientToken: 'tool-channel-secret-token-0123456789',
       }), { status: 201, headers: { 'content-type': 'application/json' } }),
       createWebSocket: (url) => {
         socket = new MockActionSocket(url)
@@ -4975,7 +4976,11 @@ describe('pulld action v1', () => {
     expect(executedCalls).toBe(2)
 
     const sub = socket.sent.find(f => f._tag === 'ClientSubscribe')
-    expect(sub).toMatchObject({ _tag: 'ClientSubscribe', supportsTools: true })
+    expect(sub).toMatchObject({
+      _tag: 'ClientSubscribe',
+      supportsTools: true,
+      toolClientToken: 'tool-channel-secret-token-0123456789',
+    })
 
     const results = socket.sent.filter(f => f._tag === 'ToolResult')
     const byCall = new Map(results.map(r => [r.callId, r]))

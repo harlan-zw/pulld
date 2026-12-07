@@ -96,7 +96,7 @@ describe('filterActiveFailedRuns and collectCiReview', () => {
         createdAt: '2026-12-07T08:00:00Z',
         url: 'https://github.com/acme/widget/actions/runs/107',
       },
-      // Legacy Octorun workflow -> excluded
+      // Legacy Octorun workflow superseded by newer green run on main -> excluded
       {
         databaseId: 108,
         name: 'Octorun Review',
@@ -105,7 +105,7 @@ describe('filterActiveFailedRuns and collectCiReview', () => {
         headSha: '2222888',
         event: 'push',
         conclusion: 'failure',
-        createdAt: '2026-12-07T08:00:00Z',
+        createdAt: '2026-12-05T08:00:00Z',
         url: 'https://github.com/acme/widget/actions/runs/108',
       },
       // Superseded by newer green run for same workflow+branch -> excluded

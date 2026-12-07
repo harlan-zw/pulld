@@ -340,6 +340,7 @@ export type ClientToRelayFrame
     afterSeq: number
     cancelOnDisconnect?: boolean
     supportsTools?: boolean
+    toolClientToken?: string
   }
   | {
     _tag: 'ClientVerifyResult'
@@ -1077,12 +1078,15 @@ export function parseClientFrame(raw: unknown): Result<ClientToRelayFrame, TaskF
         return err({ _tag: 'Configuration', message: 'ClientSubscribe cancelOnDisconnect must be boolean.' })
       if (raw.supportsTools !== undefined && typeof raw.supportsTools !== 'boolean')
         return err({ _tag: 'Configuration', message: 'ClientSubscribe supportsTools must be boolean.' })
+      if (raw.toolClientToken !== undefined && !isNonEmptyString(raw.toolClientToken, 256))
+        return err({ _tag: 'Configuration', message: 'ClientSubscribe toolClientToken must be a non-empty string up to 256 chars.' })
       return ok({
         _tag: 'ClientSubscribe',
         jobId: raw.jobId,
         afterSeq: raw.afterSeq,
         ...(raw.cancelOnDisconnect !== undefined ? { cancelOnDisconnect: raw.cancelOnDisconnect } : {}),
         ...(raw.supportsTools !== undefined ? { supportsTools: raw.supportsTools } : {}),
+        ...(raw.toolClientToken !== undefined ? { toolClientToken: raw.toolClientToken.trim() } : {}),
       })
     }
     case 'ClientVerifyResult': {

@@ -87,6 +87,7 @@ interface ClientSocketAttachment {
   role: 'client'
   authenticated: true
   authKind: 'secret' | 'oidc'
+  socketId: string
   repo?: string
   jobId?: string
   cancelOnDisconnect: boolean
@@ -149,6 +150,18 @@ interface DaemonActiveRow extends Record<string, SqlStorageValue> {
 
 interface MinTsRow extends Record<string, SqlStorageValue> {
   min_ts: number | null
+}
+
+interface ToolChannelRow extends Record<string, SqlStorageValue> {
+  job_id: string
+  client_token: string
+}
+
+interface ToolPendingCallRow extends Record<string, SqlStorageValue> {
+  job_id: string
+  call_id: string
+  socket_id: string
+  created_at: number
 }
 
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
@@ -313,6 +326,7 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
       role: 'client',
       authenticated: true,
       authKind,
+      socketId: isNonEmptyString(raw.socketId) ? raw.socketId : '',
       ...(isNonEmptyString(raw.repo) ? { repo: raw.repo } : {}),
       ...(isNonEmptyString(raw.jobId) ? { jobId: raw.jobId } : {}),
       cancelOnDisconnect: raw.cancelOnDisconnect === true,
@@ -519,6 +533,21 @@ export class BridgeRelay extends DurableObject<Env> {
     `)
     sql.exec('CREATE INDEX IF NOT EXISTS idx_jobs_state_created ON jobs (state, created_at)')
     sql.exec('CREATE INDEX IF NOT EXISTS idx_snapshots_expires ON snapshots (expires_at)')
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS tool_channels (
+        job_id TEXT PRIMARY KEY,
+        client_token TEXT NOT NULL
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS tool_pending_calls (
+        job_id TEXT NOT NULL,
+        call_id TEXT NOT NULL,
+        socket_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (job_id, call_id)
+      )
+    `)
     this.schemaReady = true
   }
 
@@ -655,6 +684,8 @@ export class BridgeRelay extends DurableObject<Env> {
       jobCutoff,
     )
     this.ctx.storage.sql.exec('DELETE FROM events WHERE job_id NOT IN (SELECT id FROM jobs)')
+    this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id NOT IN (SELECT id FROM jobs)')
+    this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id NOT IN (SELECT id FROM jobs)')
 
     // 4. Retry any queued jobs waiting on concurrency backoff or cleanup.
     this.dispatchQueuedJobs()
@@ -1120,6 +1151,18 @@ export class BridgeRelay extends DurableObject<Env> {
       JSON.stringify(queuedEvent),
     )
 
+    let toolClientToken: string | undefined
+    if (spec.trustTier === 'trusted' && effectiveAllowedTools.length > 0) {
+      const bytes = new Uint8Array(32)
+      crypto.getRandomValues(bytes)
+      toolClientToken = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+      this.ctx.storage.sql.exec(
+        'INSERT OR REPLACE INTO tool_channels (job_id, client_token) VALUES (?, ?)',
+        spec.id,
+        toolClientToken,
+      )
+    }
+
     this.dispatchQueuedJobs()
 
     const current = this.getJob(spec.id)
@@ -1137,6 +1180,7 @@ export class BridgeRelay extends DurableObject<Env> {
       trustTier: spec.trustTier,
       allowedOutputs: spec.allowedOutputs,
       allowedTools: effectiveAllowedTools,
+      ...(toolClientToken !== undefined ? { toolClientToken } : {}),
       wsPath: `/ws/client?jobId=${encodeURIComponent(spec.id)}`,
     }, 201)
   }
@@ -1248,6 +1292,7 @@ export class BridgeRelay extends DurableObject<Env> {
       role: 'client',
       authenticated: true,
       authKind: auth.value._tag === 'Oidc' ? 'oidc' : 'secret',
+      socketId: crypto.randomUUID(),
       ...(auth.value._tag === 'Oidc' ? { repo: auth.value.identity.repository.toLowerCase() } : {}),
       ...(jobId !== undefined ? { jobId } : {}),
       cancelOnDisconnect,
@@ -1402,14 +1447,28 @@ export class BridgeRelay extends DurableObject<Env> {
       return
     }
 
-    const clientSocket = this.findToolClientSocket(frame.jobId)
-    if (!clientSocket) {
-      rejectTool('No connected action client is available to execute brokered tools.')
+    const target = this.findToolClientSocket(frame.jobId)
+    if (!target) {
+      rejectTool('No connected dispatching action client is available to execute brokered tools.')
       return
     }
 
-    if (!sendClientFrame(clientSocket, frame))
+    this.ctx.storage.sql.exec(
+      'INSERT OR REPLACE INTO tool_pending_calls (job_id, call_id, socket_id, created_at) VALUES (?, ?, ?, ?)',
+      frame.jobId,
+      frame.callId,
+      target.socketId,
+      Date.now(),
+    )
+
+    if (!sendClientFrame(target.socket, frame)) {
+      this.ctx.storage.sql.exec(
+        'DELETE FROM tool_pending_calls WHERE job_id = ? AND call_id = ?',
+        frame.jobId,
+        frame.callId,
+      )
       rejectTool('Failed to forward tool request to action client.')
+    }
   }
 
   private async handleDaemonEvent(
@@ -1478,6 +1537,8 @@ export class BridgeRelay extends DurableObject<Env> {
     this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
 
     if (payload.type === 'job.completed') {
+      this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', jobId)
+      this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', jobId)
       await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
       this.dispatchQueuedJobs()
     }
@@ -1510,15 +1571,31 @@ export class BridgeRelay extends DurableObject<Env> {
           return
         }
 
+        let supportsTools = attachment.supportsTools === true && attachment.jobId === frame.jobId
+        if (frame.supportsTools === false) {
+          supportsTools = false
+        }
+        else if (frame.supportsTools === true) {
+          const channelRow = this.ctx.storage.sql
+            .exec<ToolChannelRow>('SELECT job_id, client_token FROM tool_channels WHERE job_id = ? LIMIT 1', frame.jobId)
+            .toArray()[0]
+          if (
+            !channelRow
+            || !frame.toolClientToken
+            || !(await timingSafeTokenEqual(frame.toolClientToken, channelRow.client_token))
+          ) {
+            sendClientFrame(ws, { _tag: 'RelayError', message: 'Not authorized to bind tool channel for this job.', jobId: frame.jobId })
+            return
+          }
+          supportsTools = true
+        }
+
         const nextAttachment: ClientSocketAttachment = {
           ...attachment,
+          socketId: attachment.socketId || crypto.randomUUID(),
           jobId: frame.jobId,
           cancelOnDisconnect: frame.cancelOnDisconnect ?? attachment.cancelOnDisconnect,
-          ...(frame.supportsTools !== undefined
-            ? { supportsTools: frame.supportsTools }
-            : attachment.supportsTools !== undefined
-              ? { supportsTools: attachment.supportsTools }
-              : {}),
+          ...(supportsTools ? { supportsTools: true } : {}),
         }
         ws.serializeAttachment(nextAttachment)
         this.replayJobEventsToClient(ws, job, frame.afterSeq)
@@ -1542,6 +1619,26 @@ export class BridgeRelay extends DurableObject<Env> {
           sendClientFrame(ws, { _tag: 'RelayError', message: 'Brokered tools are disabled for untrusted jobs.', jobId: frame.jobId })
           return
         }
+        if (attachment.supportsTools !== true || !attachment.socketId || attachment.jobId !== frame.jobId) {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'Client is not bound to the tool channel for this job.', jobId: frame.jobId })
+          return
+        }
+        const pending = this.ctx.storage.sql
+          .exec<ToolPendingCallRow>(
+            'SELECT job_id, call_id, socket_id, created_at FROM tool_pending_calls WHERE job_id = ? AND call_id = ? LIMIT 1',
+            frame.jobId,
+            frame.callId,
+          )
+          .toArray()[0]
+        if (!pending || pending.socket_id !== attachment.socketId) {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'No matching pending tool request for this client.', jobId: frame.jobId })
+          return
+        }
+        this.ctx.storage.sql.exec(
+          'DELETE FROM tool_pending_calls WHERE job_id = ? AND call_id = ?',
+          frame.jobId,
+          frame.callId,
+        )
         if (job.daemon_id !== null) {
           const daemon = this.findDaemonSocket(job.daemon_id)
           if (daemon)
@@ -1692,6 +1789,8 @@ export class BridgeRelay extends DurableObject<Env> {
         sendDaemonFrame(daemon.socket, { _tag: 'JobCancel', jobId, reason })
     }
 
+    this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', jobId)
+    this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', jobId)
     await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
     this.dispatchQueuedJobs()
     return 'cancelled'
@@ -1826,20 +1925,17 @@ export class BridgeRelay extends DurableObject<Env> {
     return null
   }
 
-  private findToolClientSocket(jobId: string): WebSocket | null {
-    let fallback: WebSocket | null = null
+  private findToolClientSocket(jobId: string): { socket: WebSocket, socketId: string } | null {
     for (const socket of this.ctx.getWebSockets('client')) {
       if (socket.readyState !== WebSocket.OPEN)
         continue
       const attachment = parseSocketAttachment(socket.deserializeAttachment())
       if (attachment?.role !== 'client' || attachment.jobId !== jobId)
         continue
-      if (attachment.supportsTools === true)
-        return socket
-      if (fallback === null)
-        fallback = socket
+      if (attachment.supportsTools === true && attachment.socketId.length > 0)
+        return { socket, socketId: attachment.socketId }
     }
-    return fallback
+    return null
   }
 
   private broadcastToClients(jobId: string, frame: RelayToClientFrame): void {

@@ -152,6 +152,7 @@ export function filterActiveFailedRuns(input: FilterFailedRunsInput): CollectedF
   }
 
   const newestSuccessByWorkflowBranch = new Map<string, number>()
+  const newestSuccessByBranch = new Map<string, number>()
   for (const run of input.successRuns) {
     if (!isPlainObject(run))
       continue
@@ -167,6 +168,9 @@ export function filterActiveFailedRuns(input: FilterFailedRunsInput): CollectedF
     const prev = newestSuccessByWorkflowBranch.get(key)
     if (prev === undefined || ts > prev)
       newestSuccessByWorkflowBranch.set(key, ts)
+    const prevBranch = newestSuccessByBranch.get(branch)
+    if (prevBranch === undefined || ts > prevBranch)
+      newestSuccessByBranch.set(branch, ts)
   }
 
   const windowMs = input.windowMs ?? CI_REVIEW_WINDOW_MS
@@ -202,12 +206,17 @@ export function filterActiveFailedRuns(input: FilterFailedRunsInput): CollectedF
     const workflowName = asNonEmptyString(run.workflowName)
     if (workflowName === 'Dependabot Updates')
       continue
-    if (/\boctorun\b/i.test(workflowName))
-      continue
 
     const latestSameWfSuccess = newestSuccessByWorkflowBranch.get(`${workflowName}\0${headBranch}`)
     if (latestSameWfSuccess !== undefined && latestSameWfSuccess > createdMs)
       continue
+
+    // Drop legacy renamed Octorun workflows when a newer green run exists on the same branch.
+    if (/\boctorun\b/i.test(workflowName)) {
+      const latestBranchSuccess = newestSuccessByBranch.get(headBranch)
+      if (latestBranchSuccess !== undefined && latestBranchSuccess > createdMs)
+        continue
+    }
 
     active.push({
       databaseId,
@@ -363,7 +372,8 @@ export async function collectCiReview(deps: CollectorDeps): Promise<Result<CiRev
       args: ['run', 'view', String(run.databaseId), '--repo', deps.repository, '--log-failed'],
       cwd,
       env: buildCollectorGhEnv(deps.githubToken),
-      maxOutputBytes: 512 * 1024,
+      maxOutputBytes: 256 * 1024,
+      captureTail: true,
       timeoutMs: 30_000,
       ...(deps.signal ? { signal: deps.signal } : {}),
     }).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'Failed to read failed job log.' }))

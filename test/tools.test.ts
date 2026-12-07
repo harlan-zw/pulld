@@ -4,6 +4,7 @@ import { MAX_TOOL_ERROR_CHARS, MAX_TOOL_OUTPUT_CHARS } from '../src/protocol.ts'
 import {
   createBuiltinReadTools,
   createPulldToolRegistry,
+  defaultToolProcessRunner,
   definePulldTool,
 } from '../src/tools.ts'
 import { err, ok } from '../src/types.ts'
@@ -236,19 +237,48 @@ describe('createBuiltinReadTools', () => {
       { author: 'harlan-zw', createdAt: '2026-12-07T00:00:00Z', body: 'Please inspect' },
     ])
 
-    // 4. deps-outdated uses pnpm when pnpm-lock.yaml exists, succeeds on exit code 1, omits GH_TOKEN
+    // 4. deps-outdated uses pnpm when pnpm-lock.yaml exists, succeeds on exit code 1, omits GH_TOKEN, disables scripts
     const pnpmRes = await registry.execute('deps-outdated', {}, ctx)
     expect(pnpmRes.ok).toBe(true)
     expect(JSON.parse(pnpmRes.output!)).toEqual({ yaml: { current: '2.8.0', latest: '2.9.1' } })
     const pnpmCall = calls.find(c => c.command === 'pnpm')
     expect(pnpmCall?.env?.GH_TOKEN).toBeUndefined()
+    expect(pnpmCall?.env?.npm_config_ignore_scripts).toBe('true')
+    expect(pnpmCall?.env?.PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS).toBe('false')
 
-    // 5. deps-outdated falls back to npm when no pnpm-lock.yaml exists
+    // 5. deps-outdated wraps in read-only bwrap when bwrapAvailable is true
+    const bwrapCalls: PulldToolExecRequest[] = []
+    const bwrapRes = await registry.execute('deps-outdated', {}, {
+      ...ctx,
+      bwrapAvailable: true,
+      exec: async (req) => {
+        bwrapCalls.push(req)
+        return { exitCode: 0, stdout: '{}', stderr: '', stdoutTruncated: false, stderrTruncated: false }
+      },
+    })
+    expect(bwrapRes.ok).toBe(true)
+    expect(bwrapCalls[0]?.command).toBe('bwrap')
+    expect(bwrapCalls[0]?.args).toContain('--unshare-pid')
+    expect(bwrapCalls[0]?.args).toContain('--ro-bind')
+    expect(bwrapCalls[0]?.args).toContain('pnpm')
+
+    // 6. deps-outdated falls back to npm when no pnpm-lock.yaml exists
     const npmRes = await registry.execute('deps-outdated', {}, {
       ...ctx,
       fileExists: () => false,
     })
     expect(npmRes.ok).toBe(true)
     expect(JSON.parse(npmRes.output!)).toEqual({ vitest: { current: '4.0.0', latest: '5.0.3' } })
+
+    // 7. Rolling tail buffer retains the actual end of long process stdout
+    const tailRes = await defaultToolProcessRunner({
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write("A".repeat(4000) + "FINAL_MARKER")'],
+      cwd: process.cwd(),
+      maxOutputBytes: 128,
+      captureTail: true,
+    })
+    expect(tailRes.stdoutTruncated).toBe(true)
+    expect(tailRes.stdout).toContain('FINAL_MARKER')
   })
 })

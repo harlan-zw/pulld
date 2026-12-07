@@ -1167,13 +1167,25 @@ describe('cloudflare DO Relay v1', () => {
       })),
     })
     expect(trustedRes.status).toBe(201)
-    const trustedBody = await trustedRes.json() as { allowedTools: string[] }
+    const trustedBody = await trustedRes.json() as { allowedTools: string[], toolClientToken?: string }
     expect(trustedBody.allowedTools).toEqual(['ci-run-log', 'pr-list'])
+    expect(typeof trustedBody.toolClientToken).toBe('string')
+    expect(trustedBody.toolClientToken!.length).toBeGreaterThanOrEqual(32)
 
-    // Passive watcher connects first (supportsTools unset), action client connects second with supportsTools: true
+    // Unbound same-repo watcher trying to claim supportsTools without toolClientToken is rejected
     const watcher = await h.connectClient('/ws/client?jobId=job_tools_trusted', {
       authorization: `Bearer ${BRIDGE_SECRET}`,
     })
+    await watcher.send!({
+      _tag: 'ClientSubscribe',
+      jobId: 'job_tools_trusted',
+      afterSeq: 0,
+      supportsTools: true,
+      toolClientToken: 'wrong-token',
+    })
+    expect(watcher.frames!().some(f => f._tag === 'RelayError' && f.message.includes('tool channel'))).toBe(true)
+
+    // Dispatching action client binds with the exact toolClientToken returned by POST /v1/jobs
     const actionClient = await h.connectClient('/ws/client?jobId=job_tools_trusted', {
       authorization: `Bearer ${BRIDGE_SECRET}`,
     })
@@ -1182,9 +1194,10 @@ describe('cloudflare DO Relay v1', () => {
       jobId: 'job_tools_trusted',
       afterSeq: 0,
       supportsTools: true,
+      toolClientToken: trustedBody.toolClientToken,
     })
 
-    // Allowed tool forwards to actionClient (not watcher) and relays ToolResult back to daemon
+    // Allowed tool forwards ONLY to bound actionClient (never watcher)
     await daemon.send({
       _tag: 'ToolRequest',
       type: 'tool.request',
@@ -1204,6 +1217,18 @@ describe('cloudflare DO Relay v1', () => {
     })
     expect(watcher.frames!().some(f => f._tag === 'ToolRequest')).toBe(false)
 
+    // Spoofed ToolResult from watcher is rejected by relay
+    await watcher.send!({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: 'job_tools_trusted',
+      callId: 'call-ok-1',
+      ok: true,
+      output: '[{"number":999,"title":"spoofed"}]',
+    })
+    expect(daemon.frames().some(f => f._tag === 'ToolResult' && f.callId === 'call-ok-1')).toBe(false)
+
+    // Legitimate ToolResult from bound actionClient succeeds once; replay is rejected
     await actionClient.send!({
       _tag: 'ToolResult',
       type: 'tool.result',
@@ -1217,6 +1242,15 @@ describe('cloudflare DO Relay v1', () => {
       ok: true,
       output: '[{"number":42}]',
     })
+    await actionClient.send!({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: 'job_tools_trusted',
+      callId: 'call-ok-1',
+      ok: true,
+      output: '[{"number":43}]',
+    })
+    expect(daemon.frames().filter(f => f._tag === 'ToolResult' && f.callId === 'call-ok-1')).toHaveLength(1)
 
     // Disallowed tool is rejected immediately by relay without reaching actionClient
     await daemon.send({
