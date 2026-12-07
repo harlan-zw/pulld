@@ -151,6 +151,7 @@ export interface BuiltInRoutineGateInput {
   hasOpenStateIssue: boolean
   failedRuns?: readonly unknown[]
   openPullRequests?: readonly unknown[]
+  outdatedDependencies?: unknown
 }
 
 function redactJsonValue(value: JsonValue): JsonValue {
@@ -902,6 +903,30 @@ export function evaluateBuiltInRoutineGate(input: BuiltInRoutineGateInput): Auto
       return {
         _tag: 'Skip',
         reason: 'No open pull requests.',
+      }
+    }
+    return null
+  }
+
+  if (routine === 'dependency-updates') {
+    if (input.outdatedDependencies === undefined)
+      return null
+    const isEmpty = Array.isArray(input.outdatedDependencies)
+      ? input.outdatedDependencies.length === 0
+      : isPlainObject(input.outdatedDependencies)
+        ? Object.keys(input.outdatedDependencies).length === 0
+        : false
+    if (isEmpty) {
+      if (input.hasOpenStateIssue) {
+        return {
+          _tag: 'CloseStateIssue',
+          title: 'Dependency updates: all dependencies current',
+          body: 'No outdated dependencies remain.',
+        }
+      }
+      return {
+        _tag: 'Skip',
+        reason: 'No outdated dependencies.',
       }
     }
     return null

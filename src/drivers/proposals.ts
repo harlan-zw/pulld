@@ -8,7 +8,7 @@ const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","worth":<0-5>,"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
   reply_review_comment: '{"type":"reply_review_comment","prNumber":<int>,"commentId":<int>,"body":"<markdown>"}',
   set_labels: '{"type":"set_labels","number":<int>,"add":["<label>"],"remove":["<label>"]}',
-  propose_patch: '{"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<unified diff>","branchName":"<optional>","draft":false,"targetPrNumber":<optional int>}',
+  propose_patch: '{"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<unified diff>","branchName":"<optional>","baseBranch":"<parent-branch>","draft":false,"targetPrNumber":<optional int>}',
   create_issue: '{"type":"create_issue","title":"<title>","body":"<markdown>","labels":["<label>"]}',
   upsert_issue: '{"type":"upsert_issue","stateKey":"<key>","title":"<title>","body":"<markdown>","state":"open"|"closed","labels":["<label>"]}',
   enable_auto_merge: '{"type":"enable_auto_merge","prNumber":<int>,"mergeMethod":"SQUASH"|"MERGE"|"REBASE"}',
@@ -68,6 +68,7 @@ export function buildDriverSystemPrompt(job: JobSpec, extraRules?: string): stri
     sections.push(
       '',
       'If you edited files inside the workspace for a `propose_patch` proposal, you may include an explicit unified `diff` or omit `diff` so the daemon can capture `git diff` from the workspace.',
+      'To stack PR #2 on top of PR #1, set `baseBranch` on PR #2 to PR #1\'s `branchName` (or an existing open same-repo PR\'s `headRefName`) and emit PR #1 before PR #2 in `proposals`.',
       'The daemon sandbox has no `node_modules` or `gh` credentials; emitted `propose_patch` diffs are verified in GitHub Actions by the runner\'s `verify` loop.',
     )
   }

@@ -96,7 +96,7 @@ jobs:
   pulld:
     if: >-
       (inputs.relay-url != '' || vars.PULLD_RELAY_URL != '') &&
-      (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) &&
+      (github.event_name != 'pull_request' || (github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) &&
       (github.event_name != 'issue_comment' || (github.event.sender.type == 'User' && ((github.event.action == 'created' && !contains(github.event.comment.body || '', '<!-- pulld:') && (contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))) || (vars.PULLD_BOT_HANDLE == '' && (inputs.app-id != '' || vars.PULLD_APP_ID != '') && contains(github.event.comment.body || '', '@')))) || (github.event.action == 'edited' && contains(github.event.comment.body || '', '<!-- pulld:action:') && contains(github.event.changes.body.from || '', '<!-- pulld:action:') && contains(github.event.comment.body || '', '[x]'))))) &&
       (github.event_name != 'pull_request_review_comment' || (github.event.sender.type == 'User' && github.event.action == 'created' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (github.event.comment.in_reply_to_id != null || contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))) || (vars.PULLD_BOT_HANDLE == '' && (inputs.app-id != '' || vars.PULLD_APP_ID != '') && contains(github.event.comment.body || '', '@'))))) &&
       (github.event_name != 'issues' || (github.event.sender.type == 'User' && !(github.event.action == 'opened' && github.event.issue.user.type == 'Bot') && !contains(github.event.issue.body || '', '<!-- pulld:state:') && (github.event.action == 'opened' || (github.event.action == 'labeled' && (github.event.label.name == 'pulld:implement' || github.event.label.name == 'ready')))))
@@ -188,3 +188,137 @@ jobs:
           oidc-audience: ${{ inputs.oidc-audience }}
           ai-policy-url: ${{ inputs.ai-policy-url || vars.PULLD_AI_POLICY_URL }}
           github-token: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
+
+  retarget-stack:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Find stacked pull requests
+        id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
+          REPO: ${{ github.repository }}
+          MERGED_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          TARGET_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MERGED_HEAD_REF" ] || [ -z "$TARGET_BASE_REF" ] || [ "$MERGED_HEAD_REF" = "$TARGET_BASE_REF" ]; then
+            echo "has_children=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh pr list --repo "$REPO" --state open --base "$MERGED_HEAD_REF" --limit 50 \
+            --json number,headRefName,isCrossRepository \
+            > /tmp/pulld-stack-children.json
+          COUNT="$(jq 'length' /tmp/pulld-stack-children.json)"
+          if [ "$COUNT" = "0" ]; then
+            echo "No open stacked pull requests targeting ${MERGED_HEAD_REF}."
+            echo "has_children=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Found ${COUNT} open stacked pull request(s) targeting ${MERGED_HEAD_REF}."
+          echo "has_children=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository for stack rebase
+        if: ${{ steps.find.outputs.has_children == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Rebase and retarget stacked pull requests
+        if: ${{ steps.find.outputs.has_children == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
+          REPO: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          MERGED_PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGED_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          MERGED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TARGET_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          SERVER_ORIGIN="${GITHUB_SERVER_URL%/}"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git_auth() {
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_NOSYSTEM=1 \
+            GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${SERVER_ORIGIN}/.extraheader" \
+            GIT_CONFIG_VALUE_0="$AUTH_HEADER" \
+            git "$@"
+          }
+
+          REPO_URL="${SERVER_ORIGIN}/${REPO}.git"
+          TARGET_TRACKING_REF="refs/remotes/origin/${TARGET_BASE_REF}"
+          git_auth fetch --no-tags "$REPO_URL" "refs/heads/${TARGET_BASE_REF}:${TARGET_TRACKING_REF}"
+          if ! git rev-parse --verify --quiet "${MERGED_HEAD_SHA}^{commit}" >/dev/null 2>&1; then
+            git_auth fetch --no-tags "$REPO_URL" "refs/pull/${MERGED_PR_NUMBER}/head" || true
+          fi
+
+          CHILDREN="$(jq -r '.[] | [.number, .headRefName, .isCrossRepository] | @tsv' /tmp/pulld-stack-children.json)"
+          while IFS=$'\t' read -r CHILD_NUM CHILD_HEAD IS_CROSS_REPO; do
+            if [[ ! "$CHILD_NUM" =~ ^[0-9]+$ ]] || [ -z "$CHILD_HEAD" ] || [ "$CHILD_HEAD" = "$TARGET_BASE_REF" ]; then
+              continue
+            fi
+
+            REBASED="false"
+            SKIP_REASON=""
+            # Only auto-rebase Pulld-managed stack branches (pulld/*); never rewrite arbitrary user or protected branches.
+            if [ "$IS_CROSS_REPO" = "true" ]; then
+              SKIP_REASON="cross-repository pull request"
+            elif [[ "$CHILD_HEAD" != pulld/* ]]; then
+              SKIP_REASON="non-Pulld branch"
+            elif ! git rev-parse --verify --quiet "${MERGED_HEAD_SHA}^{commit}" >/dev/null 2>&1; then
+              SKIP_REASON="merged parent commit unavailable"
+            else
+              CHILD_TRACKING_REF="refs/remotes/origin/${CHILD_HEAD}"
+              if git_auth fetch --no-tags "$REPO_URL" "refs/heads/${CHILD_HEAD}:${CHILD_TRACKING_REF}"; then
+                CHILD_OLD_SHA="$(git rev-parse --verify "${CHILD_TRACKING_REF}^{commit}")"
+                if ! git merge-base --is-ancestor "$MERGED_HEAD_SHA" "$CHILD_OLD_SHA"; then
+                  SKIP_REASON="merged parent commit is not an ancestor of \`${CHILD_HEAD}\`; manual rebase required"
+                else
+                  MERGE_COUNT="$(git rev-list --merges --count "${MERGED_HEAD_SHA}..${CHILD_OLD_SHA}")"
+                  if [ "$MERGE_COUNT" != "0" ]; then
+                    SKIP_REASON="branch contains merge commits; manual rebase required"
+                  else
+                    git checkout --detach "$CHILD_OLD_SHA"
+                    if git -c user.name="pulld[bot]" -c user.email="pulld[bot]@users.noreply.github.com" \
+                      rebase --onto "$TARGET_TRACKING_REF" "$MERGED_HEAD_SHA" HEAD; then
+                      if git_auth push "--force-with-lease=refs/heads/${CHILD_HEAD}:${CHILD_OLD_SHA}" "$REPO_URL" "HEAD:refs/heads/${CHILD_HEAD}"; then
+                        REBASED="true"
+                      else
+                        SKIP_REASON="force-with-lease push rejected; manual rebase required"
+                      fi
+                    else
+                      git rebase --abort || true
+                      SKIP_REASON="automatic rebase onto \`${TARGET_BASE_REF}\` had conflicts; manual rebase required"
+                    fi
+                  fi
+                fi
+              else
+                SKIP_REASON="could not fetch child branch; manual rebase required"
+              fi
+            fi
+
+            echo "Retargeting PR #${CHILD_NUM} (${CHILD_HEAD}) from ${MERGED_HEAD_REF} to ${TARGET_BASE_REF} (rebased=${REBASED})"
+            gh pr edit "$CHILD_NUM" --repo "$REPO" --base "$TARGET_BASE_REF"
+            if [ "$REBASED" = "true" ]; then
+              COMMENT_BODY="Parent PR #${MERGED_PR_NUMBER} merged. Rebased \`${CHILD_HEAD}\` onto \`${TARGET_BASE_REF}\` and retargeted base branch from \`${MERGED_HEAD_REF}\` to \`${TARGET_BASE_REF}\`."
+            elif [ -n "$SKIP_REASON" ]; then
+              COMMENT_BODY="Parent PR #${MERGED_PR_NUMBER} merged. Retargeted base branch from \`${MERGED_HEAD_REF}\` to \`${TARGET_BASE_REF}\` (${SKIP_REASON})."
+            else
+              COMMENT_BODY="Parent PR #${MERGED_PR_NUMBER} merged. Retargeted base branch from \`${MERGED_HEAD_REF}\` to \`${TARGET_BASE_REF}\`."
+            fi
+            gh pr comment "$CHILD_NUM" --repo "$REPO" --body "$COMMENT_BODY" || true
+          done <<< "$CHILDREN"

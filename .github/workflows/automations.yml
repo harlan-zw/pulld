@@ -134,6 +134,35 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Detect package manager
+        id: pkg-manager
+        shell: bash
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            echo "manager=pnpm" >> "$GITHUB_OUTPUT"
+            if node -e 'const fs=require("node:fs"); const p=fs.existsSync("package.json")?JSON.parse(fs.readFileSync("package.json","utf8")):{}; process.exit(typeof p.packageManager==="string" && p.packageManager.startsWith("pnpm@") ? 0 : 1)' 2>/dev/null; then
+              echo "pnpm_version=" >> "$GITHUB_OUTPUT"
+            else
+              echo "pnpm_version=10" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ -f package-lock.json ]; then
+            echo "manager=npm" >> "$GITHUB_OUTPUT"
+          else
+            echo "manager=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup pnpm for dependency-updates
+        if: ${{ inputs.routine == 'dependency-updates' && steps.pkg-manager.outputs.manager == 'pnpm' }}
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        with:
+          version: ${{ steps.pkg-manager.outputs.pnpm_version }}
+
+      - name: Setup Node.js for dependency-updates
+        if: ${{ inputs.routine == 'dependency-updates' && steps.pkg-manager.outputs.manager != 'none' }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+
       - name: Prepare automation context and routine prompt
         id: prepare
         shell: bash
@@ -161,7 +190,9 @@ jobs:
           FAILED_RUNS_FILE="/tmp/pulld-failed-runs.json"
           FAILED_LOGS_DIR="/tmp/pulld-failed-logs"
           OPEN_PRS_FILE="/tmp/pulld-open-prs.json"
-          rm -f "$RAW_FAILED_RUNS_FILE" "$SUCCESS_RUNS_FILE" "$OPEN_PR_BRANCHES_FILE" "$FAILED_RUNS_FILE" "$OPEN_PRS_FILE"
+          OUTDATED_DEPS_RAW_FILE="/tmp/pulld-outdated-deps-raw.json"
+          OUTDATED_DEPS_FILE="/tmp/pulld-outdated-deps.json"
+          rm -f "$RAW_FAILED_RUNS_FILE" "$SUCCESS_RUNS_FILE" "$OPEN_PR_BRANCHES_FILE" "$FAILED_RUNS_FILE" "$OPEN_PRS_FILE" "$OUTDATED_DEPS_RAW_FILE" "$OUTDATED_DEPS_FILE"
           rm -rf "$FAILED_LOGS_DIR"
           mkdir -p "$FAILED_LOGS_DIR"
 
@@ -300,10 +331,112 @@ jobs:
               > "$OPEN_PRS_FILE" 2>/dev/null || rm -f "$OPEN_PRS_FILE"
           fi
 
+          if [ "$ROUTINE" = "dependency-updates" ]; then
+            if [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
+              gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 30 \
+                --json number,title,headRefName,baseRefName,author,labels,isDraft,url \
+                > "$OPEN_PRS_FILE" 2>/dev/null || rm -f "$OPEN_PRS_FILE"
+            fi
+
+            OUTDATED_EXIT=""
+            if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then
+              set +e
+              pnpm outdated --recursive --format json > "$OUTDATED_DEPS_RAW_FILE" 2>/dev/null
+              OUTDATED_EXIT="$?"
+              set -e
+            elif [ -f package-lock.json ] && command -v npm >/dev/null 2>&1; then
+              set +e
+              npm outdated --json > "$OUTDATED_DEPS_RAW_FILE" 2>/dev/null
+              OUTDATED_EXIT="$?"
+              set -e
+            fi
+
+            if [ -n "$OUTDATED_EXIT" ]; then
+              OUTDATED_DEPS_RAW_FILE="$OUTDATED_DEPS_RAW_FILE" \
+              OUTDATED_DEPS_FILE="$OUTDATED_DEPS_FILE" \
+              OUTDATED_EXIT="$OUTDATED_EXIT" \
+              node -e '
+                const fs = require("node:fs")
+                const path = require("node:path")
+                const rawPath = process.env.OUTDATED_DEPS_RAW_FILE
+                const outPath = process.env.OUTDATED_DEPS_FILE
+                const exitCode = Number(process.env.OUTDATED_EXIT)
+                const raw = fs.existsSync(rawPath) ? fs.readFileSync(rawPath, "utf8").trim() : ""
+                let parsed
+                if (raw.length === 0) {
+                  if (exitCode !== 0) process.exit(0)
+                  parsed = {}
+                }
+                else {
+                  try {
+                    parsed = JSON.parse(raw)
+                  }
+                  catch {
+                    process.exit(0)
+                  }
+                }
+                if (parsed === null || typeof parsed !== "object") process.exit(0)
+                const cwd = process.cwd()
+                const normalizeLoc = (entry) => {
+                  if (entry && typeof entry === "object" && Array.isArray(entry.dependentPackages)) {
+                    entry.dependentPackages = entry.dependentPackages.map((dep) => {
+                      if (dep && typeof dep === "object" && typeof dep.location === "string") {
+                        const rel = path.relative(cwd, dep.location)
+                        return { ...dep, location: rel && !rel.startsWith("..") ? rel : "." }
+                      }
+                      return dep
+                    })
+                  }
+                }
+                if (Array.isArray(parsed)) {
+                  for (const item of parsed) normalizeLoc(item)
+                }
+                else {
+                  for (const value of Object.values(parsed)) normalizeLoc(value)
+                }
+                const MAX_CHARS = 50000
+                const originalCount = Array.isArray(parsed) ? parsed.length : Object.keys(parsed).length
+                let serialized = JSON.stringify(parsed, null, 2)
+                if (serialized.length > MAX_CHARS) {
+                  if (Array.isArray(parsed)) {
+                    const trimmed = []
+                    for (const item of parsed) {
+                      const next = JSON.stringify([...trimmed, item], null, 2)
+                      if (next.length > MAX_CHARS) break
+                      trimmed.push(item)
+                    }
+                    if (trimmed.length === 0 && originalCount > 0) {
+                      serialized = JSON.stringify([{ truncated: true, totalOutdated: originalCount }], null, 2)
+                    }
+                    else {
+                      serialized = JSON.stringify(trimmed, null, 2)
+                    }
+                  }
+                  else {
+                    const trimmed = {}
+                    for (const [k, v] of Object.entries(parsed)) {
+                      const next = JSON.stringify({ ...trimmed, [k]: v }, null, 2)
+                      if (next.length > MAX_CHARS) break
+                      trimmed[k] = v
+                    }
+                    if (Object.keys(trimmed).length === 0 && originalCount > 0) {
+                      serialized = JSON.stringify({ _truncated: { totalOutdated: originalCount } }, null, 2)
+                    }
+                    else {
+                      serialized = JSON.stringify(trimmed, null, 2)
+                    }
+                  }
+                }
+                fs.writeFileSync(outPath, serialized)
+              '
+            fi
+          fi
+
           CONTEXT_PATH="$CONTEXT_PATH" \
           FAILED_RUNS_FILE="$FAILED_RUNS_FILE" \
           FAILED_LOGS_DIR="$FAILED_LOGS_DIR" \
           OPEN_PRS_FILE="$OPEN_PRS_FILE" \
+          OUTDATED_DEPS_FILE="$OUTDATED_DEPS_FILE" \
           node -e '
             const fs = require("node:fs")
             const path = require("node:path")
@@ -312,6 +445,15 @@ jobs:
               try {
                 const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"))
                 return Array.isArray(parsed) ? parsed : undefined
+              }
+              catch {
+                return undefined
+              }
+            }
+            const readJsonValue = (filePath) => {
+              if (!filePath || !fs.existsSync(filePath)) return undefined
+              try {
+                return JSON.parse(fs.readFileSync(filePath, "utf8"))
               }
               catch {
                 return undefined
@@ -353,6 +495,8 @@ jobs:
             }
             const openPullRequests = readJsonArray(process.env.OPEN_PRS_FILE)
             if (openPullRequests !== undefined) ctx.openPullRequests = openPullRequests
+            const outdatedDependencies = readJsonValue(process.env.OUTDATED_DEPS_FILE)
+            if (outdatedDependencies !== undefined) ctx.outdatedDependencies = outdatedDependencies
             fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
           '
 
@@ -363,7 +507,7 @@ jobs:
                 DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context, maintainer comments, and recent failed GitHub Actions runs (including failed job log tails). Triage actionable root causes, propose a minimal verified fix PR when practical, and use upsert_issue to update or close the single tracking issue instead of opening duplicates."
                 ;;
               dependency-updates)
-                DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context and maintainer comments, then inspect repository dependency manifests for outdated minor or patch dependencies. Propose a clean verified update PR if safe updates exist, and use upsert_issue to track remaining items or close the tracking issue when dependencies are up to date."
+                DEFAULT_PROMPT="Inspect .pulld-context.json (stateIssue, maintainer comments, openPullRequests, outdatedDependencies) and repository manifests (package.json, pnpm-workspace.yaml catalogs). Separate updates into stacked pull requests so lockfiles never conflict: (1) PR 1 for safe compatible minor and patch updates with branchName \"chore/deps-minor-patch\", baseBranch \"${DEFAULT_BRANCH}\", draft false (preserve catalog:/workspace: references and keep TypeScript on v6, never TypeScript 7); (2) PR 2 for major or breaking upgrades stacked on PR 1 with branchName \"chore/deps-major\", baseBranch \"chore/deps-minor-patch\" (or the headRefName of an already-open minor/patch dependency PR in openPullRequests; fall back to \"${DEFAULT_BRANCH}\" only if there are no minor/patch updates or open minor/patch dep PR), draft true. Attempt major upgrades and migrations on top of PR 1's tree, drop any blocked major upgrade rather than weakening tests, note \"Stacked on \`<baseBranch>\`\" in PR 2's description, emit PR 1 before PR 2 in pulld-proposals, and use upsert_issue (stateKey \"dependency-updates\") to record deferred/blocked upgrades or close the tracking issue when dependencies are current."
                 ;;
               stale-prs)
                 DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context, maintainer comments, and open pull requests. Summarize actionable blockers or needed follow-ups in the single tracking issue via upsert_issue, or close it when no pull requests need attention."
@@ -402,6 +546,22 @@ jobs:
               if [ "$ACTIONABLE_COUNT" = "0" ]; then
                 NEEDS_VERIFY_DEPS="false"
               fi
+            elif [ "$ROUTINE" = "dependency-updates" ] && [ -z "$SCRIPT" ] && [ -f "$OUTDATED_DEPS_FILE" ]; then
+              OUTDATED_COUNT=$(OUTDATED_DEPS_FILE="$OUTDATED_DEPS_FILE" node -e '
+                const fs = require("node:fs")
+                try {
+                  const data = JSON.parse(fs.readFileSync(process.env.OUTDATED_DEPS_FILE, "utf8"))
+                  if (Array.isArray(data)) console.log(data.length)
+                  else if (data && typeof data === "object") console.log(Object.keys(data).length)
+                  else console.log(-1)
+                }
+                catch {
+                  console.log(-1)
+                }
+              ')
+              if [ "$OUTDATED_COUNT" = "0" ]; then
+                NEEDS_VERIFY_DEPS="false"
+              fi
             fi
           fi
           echo "needs_verify_deps=${NEEDS_VERIFY_DEPS}" >> "$GITHUB_OUTPUT"
@@ -414,46 +574,28 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
           fi
 
-      - name: Detect verify package manager
-        id: verify-deps
-        if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' }}
-        shell: bash
-        run: |
-          if [ -f pnpm-lock.yaml ]; then
-            echo "manager=pnpm" >> "$GITHUB_OUTPUT"
-            if node -e 'const fs=require("node:fs"); const p=fs.existsSync("package.json")?JSON.parse(fs.readFileSync("package.json","utf8")):{}; process.exit(typeof p.packageManager==="string" && p.packageManager.startsWith("pnpm@") ? 0 : 1)' 2>/dev/null; then
-              echo "pnpm_version=" >> "$GITHUB_OUTPUT"
-            else
-              echo "pnpm_version=10" >> "$GITHUB_OUTPUT"
-            fi
-          elif [ -f package-lock.json ]; then
-            echo "manager=npm" >> "$GITHUB_OUTPUT"
-          else
-            echo "manager=none" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Setup pnpm for verify
-        if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && steps.verify-deps.outputs.manager == 'pnpm' }}
+        if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && inputs.routine != 'dependency-updates' && steps.pkg-manager.outputs.manager == 'pnpm' }}
         uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
         with:
-          version: ${{ steps.verify-deps.outputs.pnpm_version }}
+          version: ${{ steps.pkg-manager.outputs.pnpm_version }}
 
       - name: Setup Node.js for verify
-        if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' }}
+        if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && !(inputs.routine == 'dependency-updates' && steps.pkg-manager.outputs.manager != 'none') }}
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 24
 
       - name: Install verify dependencies
-        if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && steps.verify-deps.outputs.manager != 'none' }}
+        if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && steps.pkg-manager.outputs.manager != 'none' }}
         shell: bash
         run: |
-          if [ "${{ steps.verify-deps.outputs.manager }}" = "pnpm" ]; then
+          if [ "${{ steps.pkg-manager.outputs.manager }}" = "pnpm" ]; then
             if ! pnpm install --frozen-lockfile; then
               echo "::warning::pnpm install --frozen-lockfile failed (likely a workspace/example postinstall script); retrying with --ignore-scripts."
               pnpm install --frozen-lockfile --ignore-scripts
             fi
-          elif [ "${{ steps.verify-deps.outputs.manager }}" = "npm" ]; then
+          elif [ "${{ steps.pkg-manager.outputs.manager }}" = "npm" ]; then
             npm ci
           fi
 
