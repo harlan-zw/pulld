@@ -198,32 +198,99 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      contents: write
       pull-requests: write
     steps:
-      - name: Retarget stacked pull requests
+      - name: Find stacked pull requests
+        id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
+          REPO: ${{ github.repository }}
+          MERGED_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          TARGET_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MERGED_HEAD_REF" ] || [ -z "$TARGET_BASE_REF" ] || [ "$MERGED_HEAD_REF" = "$TARGET_BASE_REF" ]; then
+            echo "has_children=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh pr list --repo "$REPO" --state open --base "$MERGED_HEAD_REF" --limit 50 \
+            --json number,headRefName,isCrossRepository \
+            > /tmp/pulld-stack-children.json
+          COUNT="$(jq 'length' /tmp/pulld-stack-children.json)"
+          if [ "$COUNT" = "0" ]; then
+            echo "No open stacked pull requests targeting ${MERGED_HEAD_REF}."
+            echo "has_children=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Found ${COUNT} open stacked pull request(s) targeting ${MERGED_HEAD_REF}."
+          echo "has_children=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository for stack rebase
+        if: ${{ steps.find.outputs.has_children == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Rebase and retarget stacked pull requests
+        if: ${{ steps.find.outputs.has_children == 'true' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
           REPO: ${{ github.repository }}
           MERGED_PR_NUMBER: ${{ github.event.pull_request.number }}
           MERGED_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          MERGED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           TARGET_BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           set -euo pipefail
-          if [ -z "$MERGED_HEAD_REF" ] || [ -z "$TARGET_BASE_REF" ] || [ "$MERGED_HEAD_REF" = "$TARGET_BASE_REF" ]; then
-            exit 0
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git_auth() {
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.extraheader" \
+            GIT_CONFIG_VALUE_0="$AUTH_HEADER" \
+            git "$@"
+          }
+
+          git_auth fetch origin "refs/heads/${TARGET_BASE_REF}:refs/remotes/origin/${TARGET_BASE_REF}"
+          if ! git rev-parse --verify --quiet "${MERGED_HEAD_SHA}^{commit}" >/dev/null 2>&1; then
+            git_auth fetch origin "refs/pull/${MERGED_PR_NUMBER}/head" || true
           fi
-          CHILD_PRS="$(gh pr list --repo "$REPO" --state open --base "$MERGED_HEAD_REF" --limit 50 --json number,headRefName --jq '.[] | [.number, .headRefName] | @tsv')"
-          if [ -z "$CHILD_PRS" ]; then
-            echo "No open stacked pull requests targeting ${MERGED_HEAD_REF}."
-            exit 0
-          fi
-          while IFS=$'\t' read -r CHILD_NUM CHILD_HEAD; do
-            if [[ ! "$CHILD_NUM" =~ ^[0-9]+$ ]] || [ "$CHILD_HEAD" = "$TARGET_BASE_REF" ]; then
+
+          CHILDREN="$(jq -r '.[] | [.number, .headRefName, .isCrossRepository] | @tsv' /tmp/pulld-stack-children.json)"
+          while IFS=$'\t' read -r CHILD_NUM CHILD_HEAD IS_CROSS_REPO; do
+            if [[ ! "$CHILD_NUM" =~ ^[0-9]+$ ]] || [ -z "$CHILD_HEAD" ] || [ "$CHILD_HEAD" = "$TARGET_BASE_REF" ]; then
               continue
             fi
-            echo "Retargeting PR #${CHILD_NUM} (${CHILD_HEAD}) from ${MERGED_HEAD_REF} to ${TARGET_BASE_REF}"
+
+            REBASED="false"
+            REBASE_CONFLICT="false"
+            if [ "$IS_CROSS_REPO" != "true" ] && git rev-parse --verify --quiet "${MERGED_HEAD_SHA}^{commit}" >/dev/null 2>&1; then
+              if git_auth fetch origin "refs/heads/${CHILD_HEAD}:refs/remotes/origin/${CHILD_HEAD}"; then
+                git checkout -B "$CHILD_HEAD" "origin/${CHILD_HEAD}"
+                if git -c user.name="pulld[bot]" -c user.email="pulld[bot]@users.noreply.github.com" \
+                  rebase --onto "origin/${TARGET_BASE_REF}" "$MERGED_HEAD_SHA" "$CHILD_HEAD"; then
+                  if git_auth push --force-with-lease origin "HEAD:refs/heads/${CHILD_HEAD}"; then
+                    REBASED="true"
+                  fi
+                else
+                  git rebase --abort || true
+                  REBASE_CONFLICT="true"
+                fi
+              fi
+            fi
+
+            echo "Retargeting PR #${CHILD_NUM} (${CHILD_HEAD}) from ${MERGED_HEAD_REF} to ${TARGET_BASE_REF} (rebased=${REBASED})"
             gh pr edit "$CHILD_NUM" --repo "$REPO" --base "$TARGET_BASE_REF"
-            gh pr comment "$CHILD_NUM" --repo "$REPO" \
-              --body "Parent PR #${MERGED_PR_NUMBER} merged. Retargeted base branch from \`${MERGED_HEAD_REF}\` to \`${TARGET_BASE_REF}\`." || true
-          done <<< "$CHILD_PRS"
+            if [ "$REBASED" = "true" ]; then
+              COMMENT_BODY="Parent PR #${MERGED_PR_NUMBER} merged. Rebased \`${CHILD_HEAD}\` onto \`${TARGET_BASE_REF}\` and retargeted base branch from \`${MERGED_HEAD_REF}\` to \`${TARGET_BASE_REF}\`."
+            elif [ "$REBASE_CONFLICT" = "true" ]; then
+              COMMENT_BODY="Parent PR #${MERGED_PR_NUMBER} merged. Retargeted base branch from \`${MERGED_HEAD_REF}\` to \`${TARGET_BASE_REF}\`; automatic rebase onto \`${TARGET_BASE_REF}\` had conflicts and needs a manual rebase."
+            else
+              COMMENT_BODY="Parent PR #${MERGED_PR_NUMBER} merged. Retargeted base branch from \`${MERGED_HEAD_REF}\` to \`${TARGET_BASE_REF}\`."
+            fi
+            gh pr comment "$CHILD_NUM" --repo "$REPO" --body "$COMMENT_BODY" || true
+          done <<< "$CHILDREN"

@@ -63,6 +63,8 @@ export interface SafePublisherOptions {
   allowedTargetNumbers?: readonly number[]
   workspaceDir?: string
   baseRef?: string
+  /** Optional map of remote baseBranch names to exact commit SHAs verified during the warm verify loop. */
+  verifiedBaseCommits?: ReadonlyMap<string, string>
   headSha?: string
   backend?: string
   model?: string
@@ -817,6 +819,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
   let resolvedAppActorLogin: string | undefined
   let appActorLoginAttempted = false
   const publishedBranchByRequestedName = new Map<string, string>()
+  const publishedLocalBranches = new Set<string>()
 
   const resolveTrustOptions = async (signal?: AbortSignal): Promise<TrustedStateAuthorOptions> => {
     const trustAppId = derivedAppAuth?.appId ?? options.identity?.appId
@@ -2161,7 +2164,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           if (options.baseRef) {
             checkoutArgs = ['checkout', '-B', branchName, options.baseRef]
           }
-          else if (publishedBranchByRequestedName.size > 0) {
+          else if (publishedLocalBranches.size > 0) {
             const localDefaultRef = await runGit(
               ['rev-parse', '--verify', '--quiet', `refs/heads/${baseBranch}`],
               options.workspaceDir,
@@ -2174,22 +2177,51 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             checkoutArgs = ['checkout', '-B', branchName]
           }
         }
+        else if (publishedLocalBranches.has(effectiveBaseBranch)) {
+          checkoutArgs = ['checkout', '-B', branchName, `refs/heads/${effectiveBaseBranch}`]
+        }
         else {
-          const localBaseRef = await runGit(
-            ['rev-parse', '--verify', '--quiet', `refs/heads/${effectiveBaseBranch}`],
-            options.workspaceDir,
-          )
-          if (localBaseRef._tag === 'Ok') {
-            checkoutArgs = ['checkout', '-B', branchName, `refs/heads/${effectiveBaseBranch}`]
+          const verifiedBaseSha = options.verifiedBaseCommits?.get(effectiveBaseBranch)
+          if (verifiedBaseSha) {
+            const verifiedCommit = await runGit(
+              ['rev-parse', '--verify', '--quiet', `${verifiedBaseSha}^{commit}`],
+              options.workspaceDir,
+            )
+            if (verifiedCommit._tag === 'Err') {
+              return err({
+                _tag: 'Permanent',
+                message: `Verified base commit "${verifiedBaseSha}" for baseBranch "${effectiveBaseBranch}" is no longer available locally.`,
+              })
+            }
+            checkoutArgs = ['checkout', '-B', branchName, verifiedBaseSha]
           }
           else {
             const fetchedBase = await runGit(
               ['fetch', 'origin', `refs/heads/${effectiveBaseBranch}:refs/remotes/origin/${effectiveBaseBranch}`],
               options.workspaceDir,
             )
-            if (fetchedBase._tag === 'Err')
-              return fetchedBase
-            checkoutArgs = ['checkout', '-B', branchName, `origin/${effectiveBaseBranch}`]
+            if (fetchedBase._tag === 'Ok') {
+              checkoutArgs = ['checkout', '-B', branchName, `origin/${effectiveBaseBranch}`]
+            }
+            else {
+              const remoteTrackingRef = await runGit(
+                ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${effectiveBaseBranch}`],
+                options.workspaceDir,
+              )
+              if (remoteTrackingRef._tag === 'Ok') {
+                checkoutArgs = ['checkout', '-B', branchName, `origin/${effectiveBaseBranch}`]
+              }
+              else {
+                const localBaseRef = await runGit(
+                  ['rev-parse', '--verify', '--quiet', `refs/heads/${effectiveBaseBranch}`],
+                  options.workspaceDir,
+                )
+                if (localBaseRef._tag === 'Ok')
+                  checkoutArgs = ['checkout', '-B', branchName, `refs/heads/${effectiveBaseBranch}`]
+                else
+                  return fetchedBase
+              }
+            }
           }
         }
         const checkout = await runGit(checkoutArgs, options.workspaceDir)
@@ -2200,6 +2232,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         if (pushedResult._tag === 'Err')
           return pushedResult
 
+        publishedLocalBranches.add(branchName)
         publishedBranchByRequestedName.set(branchName, branchName)
         if (scrubbed.branchName?.trim())
           publishedBranchByRequestedName.set(scrubbed.branchName.trim(), branchName)
@@ -2220,9 +2253,17 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             .map(githubObject)
             .find(item => item !== null && githubId(item.number))
           if (existing && githubId(existing.number)) {
+            const existingBaseObj = githubObject(existing.base)
+            const existingBaseRef = typeof existingBaseObj?.ref === 'string' && existingBaseObj.ref.trim().length > 0
+              ? existingBaseObj.ref.trim()
+              : effectiveBaseBranch
             const updated = await githubRequest('contents_write', `${repoPath}/pulls/${existing.number}`, {
               method: 'PATCH',
-              body: { title: scrubbed.title, body, base: effectiveBaseBranch },
+              body: {
+                title: scrubbed.title,
+                body,
+                ...(rawBaseBranch !== undefined ? { base: effectiveBaseBranch } : {}),
+              },
               signal,
             })
             if (updated._tag === 'Err')
@@ -2233,7 +2274,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             return ok({
               type: 'propose_patch',
               branch: branchName,
-              baseBranch: effectiveBaseBranch,
+              baseBranch: rawBaseBranch !== undefined ? effectiveBaseBranch : existingBaseRef,
               prNumber: existing.number,
               ...(url ? { url } : {}),
               created: false,

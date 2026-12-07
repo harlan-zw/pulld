@@ -3161,6 +3161,47 @@ describe('createSafeOutputsPublisher', () => {
         expect(selfBaseRes.error._tag).toBe('Configuration')
         expect(selfBaseRes.error.message).toContain('cannot equal baseBranch')
       }
+
+      // 5. Updating an existing stacked PR without explicit baseBranch preserves existing base (omits `base` from PATCH).
+      const patchCountBefore = prRequests.filter(r => r.method === 'PATCH').length
+      const preserveBaseRes = await publisher.publish({
+        type: 'propose_patch',
+        branchName: 'chore/deps-major',
+        title: 'chore(deps): major updates (body refresh)',
+        body: 'Refreshed body only.',
+        diff: minorDiff,
+        draft: true,
+      })
+      expect(preserveBaseRes._tag).toBe('Ok')
+      const patchAfter = prRequests.filter(r => r.method === 'PATCH').slice(patchCountBefore)
+      expect(patchAfter).toHaveLength(1)
+      expect(patchAfter[0]?.body).not.toHaveProperty('base')
+
+      // 6. Pinned verifiedBaseCommits wins over a stale local branch of the same name.
+      await execGit('git', ['checkout', '-B', 'feat/existing-minor', 'main'], { cwd: repoDir })
+      await execGit('git', ['checkout', 'main'], { cwd: repoDir })
+      const { stdout: remoteExistingSha } = await execGit('git', ['rev-parse', 'refs/remotes/origin/feat/existing-minor'], { cwd: repoDir })
+      const pinnedPublisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: repoDir,
+        baseRef: 'origin/main',
+        verifiedBaseCommits: new Map([['feat/existing-minor', remoteExistingSha.trim()]]),
+        fetch: mockFetch,
+      })
+      const pinnedRes = await pinnedPublisher.publish({
+        type: 'propose_patch',
+        branchName: 'chore/deps-pinned-major',
+        baseBranch: 'feat/existing-minor',
+        title: 'chore(deps): pinned major',
+        body: 'Pinned to verified remote base commit.',
+        diff: majorOnRemoteDiff,
+        draft: true,
+      })
+      expect(pinnedRes._tag).toBe('Ok')
+      const { stdout: pinnedParentSha } = await execGit('git', ['rev-parse', 'refs/heads/pulld/chore/deps-pinned-major^'], { cwd: repoDir })
+      expect(pinnedParentSha.trim()).toBe(remoteExistingSha.trim())
     }
     finally {
       await rm(rootDir, { recursive: true, force: true })

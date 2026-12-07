@@ -122,9 +122,18 @@ export interface VerifyExecutionInput {
   ancestorProposals?: readonly Extract<SafeOutputProposal, { type: 'propose_patch' }>[]
   /** Remote base branch to fetch and check out before applying patches when stacking on an existing remote branch. */
   baseRef?: string
+  /** Optional GitHub auth token used only for authenticated `git fetch` of private remote base branches. */
+  gitAuthToken?: string
   verifyCommand: string
   workspaceDir: string
   signal?: AbortSignal
+}
+
+export interface VerifyExecutionResult {
+  passed: boolean
+  output: string
+  /** Resolved commit SHA of `baseRef` when verifying against a remote stack base. */
+  resolvedBaseSha?: string
 }
 
 export interface RunActionOptions {
@@ -178,7 +187,7 @@ export interface RunActionOptions {
   reconnectDelayMs?: number
   fetch?: typeof globalThis.fetch
   createWebSocket?: (url: string) => ActionWebSocket
-  runVerify?: (input: VerifyExecutionInput) => Promise<{ passed: boolean, output: string }>
+  runVerify?: (input: VerifyExecutionInput) => Promise<VerifyExecutionResult>
   onLog?: (line: string) => void
   signal?: AbortSignal
 }
@@ -733,7 +742,7 @@ function resolvePatchVerifyChain(
   }
 }
 
-async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed: boolean, output: string }> {
+async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<VerifyExecutionResult> {
   const tempDir = await mkdtemp(join(tmpdir(), 'pulld-verify-'))
   const originalHeadBranch = await execFileAsync('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
     cwd: input.workspaceDir,
@@ -744,6 +753,7 @@ async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed
     maxBuffer: 1024 * 1024,
   }).then(({ stdout }) => stdout.trim(), () => '')
   let switchedBaseRef = false
+  let resolvedBaseSha: string | undefined
   await runGitResetClean(input.workspaceDir)
   try {
     if (input.baseRef) {
@@ -753,11 +763,25 @@ async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed
           output: `Invalid baseBranch "${input.baseRef}" in verify round ${input.round}.`,
         }
       }
+      const fetchEnv: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+      if (input.gitAuthToken) {
+        const encoded = Buffer.from(`x-access-token:${input.gitAuthToken}`, 'utf8').toString('base64')
+        fetchEnv.GIT_CONFIG_COUNT = '1'
+        fetchEnv.GIT_CONFIG_KEY_0 = 'http.extraheader'
+        fetchEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${encoded}`
+      }
       const fetched = await execFileAsync(
         'git',
         ['fetch', 'origin', `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`],
-        { cwd: input.workspaceDir, maxBuffer: 2 * 1024 * 1024 },
-      ).then(() => ok(`origin/${input.baseRef}`), async (fetchError: unknown) => {
+        { cwd: input.workspaceDir, env: fetchEnv, maxBuffer: 2 * 1024 * 1024 },
+      ).then(() => ok(`refs/remotes/origin/${input.baseRef}`), async (fetchError: unknown) => {
+        const remoteTrackingExists = await execFileAsync(
+          'git',
+          ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${input.baseRef}`],
+          { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
+        ).then(() => true, () => false)
+        if (remoteTrackingExists)
+          return ok(`refs/remotes/origin/${input.baseRef}`)
         const localExists = await execFileAsync(
           'git',
           ['rev-parse', '--verify', '--quiet', `refs/heads/${input.baseRef}`],
@@ -778,7 +802,11 @@ async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed
           output: `Failed to fetch baseBranch "${input.baseRef}" in verify round ${input.round}:\n${fetched.error}`,
         }
       }
-      const checkedOut = await execFileAsync('git', ['checkout', '--detach', fetched.value], {
+      resolvedBaseSha = await execFileAsync('git', ['rev-parse', '--verify', `${fetched.value}^{commit}`], {
+        cwd: input.workspaceDir,
+        maxBuffer: 1024 * 1024,
+      }).then(({ stdout }) => stdout.trim() || undefined, () => undefined)
+      const checkedOut = await execFileAsync('git', ['checkout', '--detach', resolvedBaseSha ?? fetched.value], {
         cwd: input.workspaceDir,
         maxBuffer: 2 * 1024 * 1024,
       }).then(() => ok(undefined), (error: unknown) => {
@@ -833,13 +861,21 @@ async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed
       maxBuffer: 4 * 1024 * 1024,
       ...(input.signal ? { signal: input.signal } : {}),
     }).then(
-      ({ stdout, stderr }) => ({ passed: true, output: `${stdout}${stderr}`.trim() }),
+      ({ stdout, stderr }) => ({
+        passed: true,
+        output: `${stdout}${stderr}`.trim(),
+        ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+      }),
       (error: unknown) => {
         const stdout = typeof error === 'object' && error !== null && 'stdout' in error ? String(error.stdout) : ''
         const stderr = typeof error === 'object' && error !== null && 'stderr' in error ? String(error.stderr) : ''
         const fallback = error instanceof Error ? error.message : String(error)
         const combined = `${stdout}${stderr}`.trim()
-        return { passed: false, output: combined.length > 0 ? combined : fallback }
+        return {
+          passed: false,
+          output: combined.length > 0 ? combined : fallback,
+          ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+        }
       },
     )
     return verifyOutcome
@@ -3478,6 +3514,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const nonPatchProposals: SafeOutputProposal[] = []
   let roundPatchProposals: PatchProposal[] = []
   let verifiedPatchProposals: PatchProposal[] = []
+  const verifiedBaseCommits = new Map<string, string>()
   let patchVerified = false
   const verifyRounds: VerifyRoundSummary[] = []
   let malformedProposalsSummary: string | undefined
@@ -3554,6 +3591,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
 
       const chain = resolvePatchVerifyChain(batch, i, defaultBaseBranch, effectiveJobId)
+      let verifyGitAuthToken: string | undefined
+      if (chain.remoteBaseRef) {
+        if (derivedAppAuth) {
+          const cred = await derivedAppAuth.token(options.repository, 'contents_write', options.signal)
+          if (cred._tag === 'Ok')
+            verifyGitAuthToken = cred.value.token
+        }
+        else if (options.githubToken?.trim()) {
+          verifyGitAuthToken = options.githubToken.trim()
+        }
+      }
       const label = batch.length > 1 ? ` (patch ${i + 1}/${batch.length}: ${patch.title})` : ''
       log(`[pulld] system: Running verify round ${round}${label}: ${verifyCommand}`)
       const outcome = await verifyExecutor({
@@ -3561,6 +3609,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         proposal: patch,
         ...(chain.ancestorProposals.length > 0 ? { ancestorProposals: chain.ancestorProposals } : {}),
         ...(chain.remoteBaseRef ? { baseRef: chain.remoteBaseRef } : {}),
+        ...(verifyGitAuthToken ? { gitAuthToken: verifyGitAuthToken } : {}),
         verifyCommand,
         workspaceDir: options.workspaceDir,
         ...(options.signal ? { signal: options.signal } : {}),
@@ -3572,6 +3621,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         const outputTail = truncateOutput(detail, MAX_VERIFY_OUTPUT_CHARS)
         patchVerified = false
         verifiedPatchProposals = []
+        verifiedBaseCommits.clear()
         verifyRounds.push({ round, passed: false, outputTail })
         log(`[pulld] system: Verify round ${round}${label} failed.`)
         sendFrame({
@@ -3583,6 +3633,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         })
         return
       }
+      if (chain.remoteBaseRef && outcome.resolvedBaseSha)
+        verifiedBaseCommits.set(chain.remoteBaseRef, outcome.resolvedBaseSha)
       passedOutputs.push(batch.length === 1 ? outcome.output : `Patch ${i + 1} ("${patch.title}"):\n${outcome.output}`)
     }
 
@@ -3654,6 +3706,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           nonPatchProposals.length = 0
           roundPatchProposals = []
           verifiedPatchProposals = []
+          verifiedBaseCommits.clear()
           patchVerified = false
         }
         const proposal = event.proposal
@@ -3971,6 +4024,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+        ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
         headSha: options.headSha,
         ...(backend ? { backend } : {}),
         ...(model ? { model } : {}),

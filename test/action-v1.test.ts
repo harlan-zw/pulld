@@ -5082,4 +5082,100 @@ describe('pulld action v1', () => {
     expect(res.value.verifyRounds[0]?.outputTail).toContain('Breaking major typecheck error')
     expect(publishedProposals).toHaveLength(0)
   })
+
+  it('verifies a remote-stacked patch using existing remote-tracking ref when fetch fails without credentials', async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), 'pulld-action-remote-stack-'))
+    tempDirs.push(rootDir)
+    const originDir = join(rootDir, 'origin.git')
+    const wsDir = join(rootDir, 'ws')
+    await execFileAsync('git', ['init', '--bare', '--initial-branch=main', originDir])
+    await execFileAsync('git', ['clone', originDir, wsDir])
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: wsDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: wsDir })
+    await writeFile(join(wsDir, 'deps.json'), '{"a":"1.0.0","b":"1.0.0"}\n', 'utf8')
+    await execFileAsync('git', ['add', 'deps.json'], { cwd: wsDir })
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: wsDir })
+    await execFileAsync('git', ['push', '-u', 'origin', 'main'], { cwd: wsDir })
+
+    // Push parent branch, fetch it into refs/remotes/origin/feat/minor-pr, then delete local branch & break origin URL
+    // to simulate actions/checkout(fetch-depth: 0, persist-credentials: false) on a private repo.
+    await execFileAsync('git', ['checkout', '-b', 'feat/minor-pr'], { cwd: wsDir })
+    await writeFile(join(wsDir, 'deps.json'), '{"a":"1.5.0","b":"1.0.0"}\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'minor update'], { cwd: wsDir })
+    await execFileAsync('git', ['push', '-u', 'origin', 'feat/minor-pr'], { cwd: wsDir })
+    await execFileAsync('git', ['checkout', 'main'], { cwd: wsDir })
+    await execFileAsync('git', ['branch', '-D', 'feat/minor-pr'], { cwd: wsDir })
+    await execFileAsync('git', ['remote', 'set-url', 'origin', '/nonexistent/private-repo.git'], { cwd: wsDir })
+
+    const majorOnRemoteDiff = [
+      'diff --git a/deps.json b/deps.json',
+      '--- a/deps.json',
+      '+++ b/deps.json',
+      '@@ -1 +1 @@',
+      '-{"a":"1.5.0","b":"1.0.0"}',
+      '+{"a":"1.5.0","b":"2.0.0"}',
+      '',
+    ].join('\n')
+
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const publishedProposals: SafeOutputProposal[] = []
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Stack major update on open minor PR.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      baseRef: 'main',
+      verifyCommand: 'node -e "const d = JSON.parse(require(\'node:fs\').readFileSync(\'deps.json\', \'utf8\')); if (d.a !== \'1.5.0\' || d.b !== \'2.0.0\') process.exit(1); console.log(\'REMOTE_STACK_OK\')"',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/chore/deps-major', baseBranch: 'feat/minor-pr', prNumber: 201, created: true, draft: true }),
+        publishAll: async (proposals) => {
+          publishedProposals.push(...proposals)
+          return ok([{ type: 'propose_patch', branch: 'pulld/chore/deps-major', baseBranch: 'feat/minor-pr', prNumber: 201, created: true, draft: true }])
+        },
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = getJobId()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-major',
+              baseBranch: 'feat/minor-pr',
+              title: 'chore(deps): major on remote PR',
+              body: 'Stacked on `feat/minor-pr`.',
+              diff: majorOnRemoteDiff,
+              draft: true,
+            },
+          })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag !== 'Ok')
+      return
+    expect(res.value.verifyRounds).toHaveLength(1)
+    expect(res.value.verifyRounds[0]?.passed).toBe(true)
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('REMOTE_STACK_OK')
+    expect(publishedProposals).toHaveLength(1)
+    // Workspace HEAD is restored cleanly back to main after remote baseBranch verification.
+    const { stdout: finalBranch } = await execFileAsync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: wsDir })
+    expect(finalBranch.trim()).toBe('main')
+  })
 })

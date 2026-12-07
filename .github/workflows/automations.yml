@@ -395,6 +395,7 @@ jobs:
                   for (const value of Object.values(parsed)) normalizeLoc(value)
                 }
                 const MAX_CHARS = 50000
+                const originalCount = Array.isArray(parsed) ? parsed.length : Object.keys(parsed).length
                 let serialized = JSON.stringify(parsed, null, 2)
                 if (serialized.length > MAX_CHARS) {
                   if (Array.isArray(parsed)) {
@@ -404,7 +405,12 @@ jobs:
                       if (next.length > MAX_CHARS) break
                       trimmed.push(item)
                     }
-                    serialized = JSON.stringify(trimmed, null, 2)
+                    if (trimmed.length === 0 && originalCount > 0) {
+                      serialized = JSON.stringify([{ truncated: true, totalOutdated: originalCount }], null, 2)
+                    }
+                    else {
+                      serialized = JSON.stringify(trimmed, null, 2)
+                    }
                   }
                   else {
                     const trimmed = {}
@@ -413,7 +419,12 @@ jobs:
                       if (next.length > MAX_CHARS) break
                       trimmed[k] = v
                     }
-                    serialized = JSON.stringify(trimmed, null, 2)
+                    if (Object.keys(trimmed).length === 0 && originalCount > 0) {
+                      serialized = JSON.stringify({ _truncated: { totalOutdated: originalCount } }, null, 2)
+                    }
+                    else {
+                      serialized = JSON.stringify(trimmed, null, 2)
+                    }
                   }
                 }
                 fs.writeFileSync(outPath, serialized)
