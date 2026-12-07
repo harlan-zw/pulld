@@ -207,7 +207,11 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       return err({ _tag: 'Permanent', message: 'Codex turn was cancelled before starting.' })
 
     const model = ctx.model ?? ctx.job.model
-    const sandboxMode = ctx.trustTier === 'trusted' ? 'workspace-write' : 'read-only'
+    const outerSandbox = baseEnv.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
+    const inOuterSandbox = outerSandbox === '1' || outerSandbox === 'true'
+    const sandboxMode = inOuterSandbox
+      ? 'danger-full-access'
+      : (ctx.trustTier === 'trusted' ? 'workspace-write' : 'read-only')
 
     const args: string[] = resumeSessionId !== undefined && resumeSessionId.trim().length > 0
       ? ['exec', 'resume', resumeSessionId.trim(), '--json']
