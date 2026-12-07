@@ -2127,7 +2127,20 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           if (fetched._tag === 'Err')
             return fetched
 
-          const checkout = await runGit(['checkout', '-B', headRef, `origin/${headRef}`], options.workspaceDir)
+          const pinnedTargetSha = options.verifiedBaseCommits?.get(headRef)
+          let checkoutTarget = `origin/${headRef}`
+          if (pinnedTargetSha) {
+            const remoteHeadSha = await runGit(['rev-parse', '--verify', `refs/remotes/origin/${headRef}^{commit}`], options.workspaceDir)
+            if (remoteHeadSha._tag === 'Err' || remoteHeadSha.value.trim() !== pinnedTargetSha) {
+              return err({
+                _tag: 'Permanent',
+                message: `PR #${scrubbed.targetPrNumber} head branch "${headRef}" moved since verification; aborting direct push.`,
+              })
+            }
+            checkoutTarget = pinnedTargetSha
+          }
+
+          const checkout = await runGit(['checkout', '-B', headRef, checkoutTarget], options.workspaceDir)
           if (checkout._tag === 'Err')
             return checkout
 

@@ -211,6 +211,18 @@ describe('parseJobSpec', () => {
       }
     }
 
+    const conflictingTarget = parseSafeOutputProposal({
+      type: 'propose_patch',
+      title: 'chore: conflict',
+      body: 'Body',
+      diff: sampleDiff,
+      baseBranch: 'chore/deps-minor-patch',
+      targetPrNumber: 12,
+    })
+    expect(conflictingTarget._tag).toBe('Err')
+    if (conflictingTarget._tag === 'Err')
+      expect(conflictingTarget.error.message).toContain('targetPrNumber')
+
     const jobResult = parseJobSpec(baseJob({ allowedOutputs: ['propose_patch'] }))
     expect(jobResult._tag).toBe('Ok')
     if (jobResult._tag === 'Ok') {

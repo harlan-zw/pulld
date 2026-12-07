@@ -577,6 +577,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         return err({ _tag: 'Configuration', message: 'propose_patch draft must be boolean.' })
       if (raw.targetPrNumber !== undefined && !isPositiveInt(raw.targetPrNumber))
         return err({ _tag: 'Configuration', message: 'propose_patch targetPrNumber must be a positive integer.' })
+      if (raw.targetPrNumber !== undefined && baseBranch !== undefined)
+        return err({ _tag: 'Configuration', message: 'propose_patch cannot specify both baseBranch and targetPrNumber.' })
       return ok({
         type: 'propose_patch',
         title: raw.title.trim(),

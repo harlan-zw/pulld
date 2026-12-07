@@ -745,15 +745,17 @@ function resolvePatchVerifyChain(
   index: number,
   defaultBaseBranch: string,
   jobId: string,
+  exactBaseRefIndices?: ReadonlySet<number>,
 ): { ancestorProposals: PatchProposal[], remoteBaseRef?: string } {
-  const indexByBranch = new Map<string, number>()
+  const indexByResolvedBranch = new Map<string, number>()
+  const indexByAliasBranch = new Map<string, number>()
   for (let j = 0; j < index; j++) {
     const earlier = patches[j]!
     const resolved = resolvePatchBranchName(earlier.branchName, earlier.title, jobId)
-    indexByBranch.set(resolved, j)
+    indexByResolvedBranch.set(resolved, j)
     const rawBranch = earlier.branchName?.trim()
     if (rawBranch)
-      indexByBranch.set(rawBranch, j)
+      indexByAliasBranch.set(rawBranch, j)
   }
 
   const ancestorsReversed: PatchProposal[] = []
@@ -763,7 +765,9 @@ function resolvePatchVerifyChain(
     const requestedBase = patches[cursor]?.baseBranch?.trim()
     if (!requestedBase)
       break
-    const parentIdx = indexByBranch.get(requestedBase)
+    const parentIdx = exactBaseRefIndices?.has(cursor)
+      ? indexByResolvedBranch.get(requestedBase)
+      : (indexByResolvedBranch.get(requestedBase) ?? indexByAliasBranch.get(requestedBase))
     if (parentIdx === undefined || parentIdx >= cursor || visited.has(parentIdx))
       break
     visited.add(parentIdx)
@@ -772,7 +776,10 @@ function resolvePatchVerifyChain(
   }
 
   const rootBase = patches[cursor]?.baseBranch?.trim()
-  const remoteBaseRef = rootBase && rootBase !== defaultBaseBranch && !indexByBranch.has(rootBase)
+  const matchedEarlier = rootBase
+    ? (exactBaseRefIndices?.has(cursor) ? indexByResolvedBranch.has(rootBase) : (indexByResolvedBranch.has(rootBase) || indexByAliasBranch.has(rootBase)))
+    : false
+  const remoteBaseRef = rootBase && rootBase !== defaultBaseBranch && !matchedEarlier
     ? rootBase
     : undefined
 
@@ -3634,14 +3641,56 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const passedOutputs: string[] = []
     const batchPinnedBaseCommits = new Map<string, string>()
     const batchExpectedBaseBranches = new Map<string, string>()
+    const exactBaseRefIndices = new Set<number>()
     const resolvedBatch: PatchProposal[] = []
     for (let i = 0; i < batch.length; i++) {
       const rawPatch = batch[i]!
       let effectivePatch = rawPatch
       const resolvedBranch = resolvePatchBranchName(rawPatch.branchName, rawPatch.title, effectiveJobId)
+      // If pushing directly to a PR head branch, resolve its exact head ref before verification.
+      if (
+        rawPatch.targetPrNumber !== undefined
+        && effectiveAllowPushToPrBranch
+        && hasGitHubAuth
+      ) {
+        const targetPrRes = await githubRest('read', `${repoPath}/pulls/${rawPatch.targetPrNumber}`)
+        if (targetPrRes._tag === 'Err') {
+          const outputTail = truncateOutput(
+            `Failed to resolve target PR #${rawPatch.targetPrNumber} before verify: ${targetPrRes.error.message}`,
+            MAX_VERIFY_OUTPUT_CHARS,
+          )
+          patchVerified = false
+          verifiedPatchProposals = []
+          verifiedBaseCommits.clear()
+          verifiedExpectedBaseBranches.clear()
+          verifyRounds.push({ round, passed: false, outputTail })
+          sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail })
+          return
+        }
+        const prObj = githubObject(targetPrRes.value.data)
+        const headObj = prObj ? githubObject(prObj.head) : null
+        const targetHeadRef = typeof headObj?.ref === 'string' && isValidGitBranchRef(headObj.ref.trim())
+          ? headObj.ref.trim()
+          : undefined
+        if (!targetHeadRef) {
+          const outputTail = truncateOutput(
+            `Target PR #${rawPatch.targetPrNumber} did not return a valid head branch ref.`,
+            MAX_VERIFY_OUTPUT_CHARS,
+          )
+          patchVerified = false
+          verifiedPatchProposals = []
+          verifiedBaseCommits.clear()
+          verifiedExpectedBaseBranches.clear()
+          verifyRounds.push({ round, passed: false, outputTail })
+          sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail })
+          return
+        }
+        exactBaseRefIndices.add(i)
+        effectivePatch = { ...rawPatch, baseBranch: targetHeadRef }
+      }
       // If updating an existing open stacked PR with baseBranch omitted, resolve its current PR base
       // before verification so verification and publishing use the exact same parent branch.
-      if (
+      else if (
         rawPatch.baseBranch === undefined
         && rawPatch.targetPrNumber === undefined
         && hasGitHubAuth
@@ -3650,7 +3699,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           'read',
           `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedRepo.value.owner}:${resolvedBranch}`)}`,
         )
-        if (existingRes._tag === 'Ok' && Array.isArray(existingRes.value.data)) {
+        if (existingRes._tag === 'Err') {
+          const outputTail = truncateOutput(
+            `Failed to look up existing PR base for "${resolvedBranch}" before verify: ${existingRes.error.message}`,
+            MAX_VERIFY_OUTPUT_CHARS,
+          )
+          patchVerified = false
+          verifiedPatchProposals = []
+          verifiedBaseCommits.clear()
+          verifiedExpectedBaseBranches.clear()
+          verifyRounds.push({ round, passed: false, outputTail })
+          sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail })
+          return
+        }
+        if (Array.isArray(existingRes.value.data)) {
           const existingPr = existingRes.value.data
             .map(githubObject)
             .find(item => item !== null && githubId(item.number))
@@ -3660,8 +3722,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             : undefined
           if (existingBaseRef) {
             batchExpectedBaseBranches.set(resolvedBranch, existingBaseRef)
-            if (existingBaseRef !== defaultBaseBranch)
+            if (existingBaseRef !== defaultBaseBranch) {
+              exactBaseRefIndices.add(i)
               effectivePatch = { ...rawPatch, baseBranch: existingBaseRef }
+            }
           }
           else {
             batchExpectedBaseBranches.set(resolvedBranch, defaultBaseBranch)
@@ -3716,7 +3780,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         return
       }
 
-      const chain = resolvePatchVerifyChain(resolvedBatch, i, defaultBaseBranch, effectiveJobId)
+      const chain = resolvePatchVerifyChain(resolvedBatch, i, defaultBaseBranch, effectiveJobId, exactBaseRefIndices)
       const existingPinnedSha = chain.remoteBaseRef ? batchPinnedBaseCommits.get(chain.remoteBaseRef) : undefined
       let verifyGitAuthToken: string | undefined
       if (chain.remoteBaseRef && !existingPinnedSha && trustedGitHubServerOrigin) {
@@ -4557,12 +4621,14 @@ export async function runActionFromEnv(
       ...(appPrivateKey ? { privateKey: appPrivateKey } : {}),
     }
   }
+  const githubApiUrl = overrides.githubApiUrl ?? (env.GITHUB_API_URL?.trim() || undefined)
+  const githubServerUrl = overrides.githubServerUrl ?? (env.GITHUB_SERVER_URL?.trim() || undefined)
   if (!appAuth && appId && appPrivateKey) {
     appAuth = createGitHubAppAuth({
       appId,
       privateKey: appPrivateKey,
       ...(overrides.fetch ? { fetch: overrides.fetch } : {}),
-      ...(overrides.githubApiUrl ? { apiUrl: overrides.githubApiUrl } : {}),
+      ...(githubApiUrl ? { apiUrl: githubApiUrl } : {}),
     })
   }
 
@@ -4709,8 +4775,8 @@ export async function runActionFromEnv(
     ...(env.ACTIONS_ID_TOKEN_REQUEST_URL ? { oidcRequestUrl: env.ACTIONS_ID_TOKEN_REQUEST_URL } : {}),
     ...(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ? { oidcRequestToken: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN } : {}),
     ...(githubToken ? { githubToken } : {}),
-    ...(overrides.githubApiUrl ?? env.GITHUB_API_URL?.trim() ? { githubApiUrl: overrides.githubApiUrl ?? env.GITHUB_API_URL!.trim() } : {}),
-    ...(overrides.githubServerUrl ?? env.GITHUB_SERVER_URL?.trim() ? { githubServerUrl: overrides.githubServerUrl ?? env.GITHUB_SERVER_URL!.trim() } : {}),
+    ...(githubApiUrl ? { githubApiUrl } : {}),
+    ...(githubServerUrl ? { githubServerUrl } : {}),
     ...(appAuth ? { appAuth } : {}),
     ...(identity ? { identity } : {}),
     ...(summaryPath ? { summaryPath } : {}),
