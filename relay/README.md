@@ -39,7 +39,7 @@ pnpm exec wrangler secret put PULLD_OIDC_ALLOWED_REPOS
 - `PULLD_OIDC_ALLOWED_REPOS`: Comma-separated `owner/repo` allowlist verified against GitHub JWKS and bound to each job repository.
 - `PULLD_OIDC_ALLOWED_OWNERS`: Optional comma-separated GitHub owner allowlist for GitHub Actions OIDC JWTs.
 - `PULLD_OIDC_ALLOWED_WORKFLOW_REFS`: Optional comma-separated `job_workflow_ref` allowlist (exact ref or `<owner>/<repo>/.github/workflows/<file>.yml@` prefix; trailing `@` rules accept `refs/heads/`, `refs/tags/`, or a 40-char hex SHA and reject `refs/pull/`).
-- `PULLD_OIDC_ALLOWED_TRUSTED_ACTORS`: Optional comma-separated GitHub logins permitted to run trusted-tier jobs.
+- `PULLD_OIDC_ALLOWED_TRUSTED_ACTORS`: Optional comma-separated GitHub logins permitted to run trusted-tier jobs (include GitHub App bot actors such as `<app-slug>[bot]` when dispatching `workflow_dispatch` via a GitHub App).
 - `PULLD_OIDC_AUDIENCE`: Optional expected JWT audience (defaults to the relay origin URL).
 - `PULLD_OIDC_ISSUER`: Optional OIDC issuer override (defaults to `https://token.actions.githubusercontent.com`).
 - `PULLD_OIDC_JWKS_URL`: Optional OIDC JWKS URL override.

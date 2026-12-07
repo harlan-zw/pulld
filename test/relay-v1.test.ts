@@ -1085,4 +1085,62 @@ describe('cloudflare DO Relay v1', () => {
       event: { jobId: 'job_requeue_02', type: 'job.completed', status: 'succeeded', message: 'Recovered after requeue' },
     })
   })
+
+  it('preserves pending concurrency backoff retry across an earlier cleanup alarm', async () => {
+    let fakeNow = 1_750_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow)
+
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-alarm-backoff',
+      maxConcurrency: 1,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+
+    // Upload a snapshot so an earlier cleanup alarm is pending.
+    const snapRes = await h.fetch('/v1/snapshots/snap_early_alarm', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+      body: new Uint8Array([1, 2, 3]),
+    })
+    expect(snapRes.status).toBe(201)
+
+    // Advance to 200ms before the snapshot expires, then submit a job that the daemon rejects at max concurrency.
+    fakeNow += SNAPSHOT_TTL_MS - 200
+    const jobRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_alarm_backoff', backend: 'claude' })),
+    })
+    expect(jobRes.status).toBe(201)
+
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_alarm_backoff',
+      event: {
+        type: 'job.completed',
+        status: 'failed',
+        message: 'Daemon is at maximum concurrency.',
+      },
+    })
+    const backoffDeadline = fakeNow + 1_000
+
+    // Fire the earlier snapshot alarm at +200ms (still inside backoff): job stays queued AND alarm is rescheduled for backoffDeadline.
+    fakeNow += 200
+    await h.relay.alarm()
+    expect(
+      daemon.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_alarm_backoff'),
+    ).toHaveLength(1)
+    expect(h.getAlarm()).toBe(backoffDeadline)
+
+    // Fire the rescheduled alarm at backoffDeadline: job is dispatched cleanly.
+    fakeNow = backoffDeadline
+    await h.relay.alarm()
+    expect(
+      daemon.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_alarm_backoff'),
+    ).toHaveLength(2)
+  })
 })

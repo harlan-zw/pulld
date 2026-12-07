@@ -672,8 +672,18 @@ export class BridgeRelay extends DurableObject<Env> {
     if (nextCompletedJobUpdated !== null)
       candidates.push(nextCompletedJobUpdated + COMPLETED_JOB_TTL_MS)
 
+    const queuedCount = this.ctx.storage.sql
+      .exec<CountRow>('SELECT COUNT(*) AS count FROM jobs WHERE state = \'queued\'')
+      .toArray()[0]
+      ?.count ?? 0
+    if (queuedCount > 0 && this.daemonBackoffUntil.size > 0) {
+      const earliestBackoff = Math.min(...this.daemonBackoffUntil.values())
+      if (Number.isFinite(earliestBackoff))
+        candidates.push(earliestBackoff)
+    }
+
     if (candidates.length > 0) {
-      const nextAlarm = Math.max(now + 1_000, Math.min(...candidates))
+      const nextAlarm = Math.max(now + 100, Math.min(...candidates))
       await this.ctx.storage.setAlarm(nextAlarm)
     }
   }

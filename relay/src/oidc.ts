@@ -140,15 +140,6 @@ function isForkIdentity(identity: VerifiedOidcIdentity): boolean {
   return false
 }
 
-function isDefaultBranchRef(ref: string | undefined): boolean {
-  const normalized = ref?.trim().toLowerCase()
-  return normalized === 'refs/heads/main' || normalized === 'refs/heads/master'
-}
-
-function isGitHubAppBotActor(actor: string): boolean {
-  return /^[a-z0-9][a-z0-9-]*\[bot\]$/i.test(actor)
-}
-
 export function deriveMaxTrustTier(identity: VerifiedOidcIdentity, policy: OidcPolicy): TrustTier {
   const eventName = identity.eventName?.trim().toLowerCase()
   if (eventName === 'schedule')
@@ -165,14 +156,7 @@ export function deriveMaxTrustTier(identity: VerifiedOidcIdentity, policy: OidcP
       return 'untrusted'
     if (policy.allowedTrustedActors.length === 0)
       return 'trusted'
-    if (actor === undefined)
-      return 'untrusted'
-    if (isAllowedTrustedActor(actor, policy))
-      return 'trusted'
-    // An installed GitHub App with actions:write dispatching the default branch workflow
-    // (for example, the central fleet clock) is equivalent to a scheduled run, while
-    // human actors still require explicit allowedTrustedActors membership.
-    return isGitHubAppBotActor(actor) && isDefaultBranchRef(identity.ref)
+    return actor !== undefined && isAllowedTrustedActor(actor, policy)
       ? 'trusted'
       : 'untrusted'
   }

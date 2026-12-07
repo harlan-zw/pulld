@@ -317,15 +317,19 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'someone' }, policyWithoutTrustedActors)).toBe('trusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'release', actor: 'someone' }, policyWithoutTrustedActors)).toBe('trusted')
 
-    // workflow_dispatch on default branch (main/master) stays trusted for authenticated App bots even with allowedTrustedActors configured
-    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'harlan-github-agent[bot]', ref: 'refs/heads/main' }, policyWithTrustedActors)).toBe('trusted')
-    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'harlan-github-agent[bot]', ref: 'refs/heads/master' }, policyWithTrustedActors)).toBe('trusted')
-    // Non-allowlisted human actors, non-default branches, forks, and missing actors remain strictly clamped
+    // workflow_dispatch respects allowedTrustedActors (including GitHub App bots) and clamps fork identities
+    const policyWithAppBot = buildOidcPolicy({
+      allowedRepos: 'harlan-zw/pulld',
+      allowedTrustedActors: 'Harlan-ZW, harlan-github-agent[bot]',
+      requestOrigin: RELAY_ORIGIN,
+    })!
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'harlan-github-agent[bot]', ref: 'refs/heads/main' }, policyWithAppBot)).toBe('trusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'harlan-github-agent[bot]', ref: 'refs/heads/main' }, policyWithoutTrustedActors)).toBe('trusted')
+    // Unlisted actors (human or bot), missing actor, and fork identities stay clamped to untrusted
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'harlan-github-agent[bot]', ref: 'refs/heads/main' }, policyWithTrustedActors)).toBe('untrusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'stranger', ref: 'refs/heads/main' }, policyWithTrustedActors)).toBe('untrusted')
-    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'harlan-github-agent[bot]', ref: 'refs/heads/feat/other' }, policyWithTrustedActors)).toBe('untrusted')
-    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'Harlan-ZW', ref: 'refs/heads/feat/other' }, policyWithTrustedActors)).toBe('trusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', ref: 'refs/heads/main' }, policyWithTrustedActors)).toBe('untrusted')
-    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'harlan-github-agent[bot]', ref: 'refs/heads/main', headRepository: 'stranger/pulld' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'harlan-github-agent[bot]', ref: 'refs/heads/main', headRepository: 'stranger/pulld' }, policyWithAppBot)).toBe('untrusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request', actor: 'harlan-github-agent[bot]', ref: 'refs/heads/main', headRef: 'feat/pr' }, policyWithTrustedActors)).toBe('untrusted')
 
     // release respects allowedTrustedActors when configured (trusted for allowed actor, untrusted for unknown/missing actor)
