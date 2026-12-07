@@ -468,6 +468,7 @@ function selectBestDaemon(
 
 export class BridgeRelay extends DurableObject<Env> {
   private schemaReady = false
+  private readonly daemonBackoffUntil = new Map<string, number>()
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -609,6 +610,7 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ensureSchema()
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
+      this.daemonBackoffUntil.delete(attachment.daemonId)
       await this.failJobsForDaemon(attachment.daemonId, 'Daemon disconnected.')
     }
     else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
@@ -621,6 +623,7 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ensureSchema()
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
+      this.daemonBackoffUntil.delete(attachment.daemonId)
       await this.failJobsForDaemon(attachment.daemonId, 'Daemon disconnected.')
     }
     else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
@@ -1331,8 +1334,10 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     if (isTerminalState(job.state)) {
-      if (payload.type === 'job.completed' && !isConcurrencyRejectionMessage(payload.message))
+      if (payload.type === 'job.completed' && !isConcurrencyRejectionMessage(payload.message)) {
+        this.daemonBackoffUntil.delete(attachment.daemonId)
         this.dispatchQueuedJobs()
+      }
       return
     }
 
@@ -1342,21 +1347,24 @@ export class BridgeRelay extends DurableObject<Env> {
       && payload.usage === undefined
       && isConcurrencyRejectionMessage(payload.message)
     ) {
+      const retryAt = Date.now() + CONCURRENCY_RETRY_DELAY_MS
+      this.daemonBackoffUntil.set(attachment.daemonId, retryAt)
       const event = this.appendJobEvent(
         job,
         {
-          type: 'agent.log',
-          stream: 'system',
-          summary: `Daemon ${attachment.daemonId} was at maximum concurrency; re-queued job for the next available slot.`,
+          type: 'job.queued',
+          repo: job.repo,
+          trigger: job.trigger as JobTrigger,
+          trustTier: job.trust_tier as TrustTier,
         },
         'queued',
         null,
       )
       this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
-      this.dispatchQueuedJobs(new Set([attachment.daemonId]))
+      this.dispatchQueuedJobs()
       const updated = this.getJob(jobId)
       if (updated?.state === 'queued')
-        await this.scheduleCleanupAlarm(Date.now() + CONCURRENCY_RETRY_DELAY_MS)
+        await this.scheduleCleanupAlarm(retryAt)
       return
     }
 
@@ -1368,6 +1376,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
     else if (payload.type === 'job.completed') {
       nextState = payload.status
+      this.daemonBackoffUntil.delete(attachment.daemonId)
     }
 
     const event = this.appendJobEvent(job, payload, nextState, nextDaemonId)
@@ -1586,16 +1595,21 @@ export class BridgeRelay extends DurableObject<Env> {
     await this.scheduleCleanupAlarm(latestTs + COMPLETED_JOB_TTL_MS)
   }
 
-  private dispatchQueuedJobs(excludedDaemonIds?: ReadonlySet<string>): void {
+  private dispatchQueuedJobs(): void {
     const queuedJobs = this.ctx.storage.sql
       .exec<JobRow>('SELECT * FROM jobs WHERE state = \'queued\' ORDER BY created_at ASC')
       .toArray()
     if (queuedJobs.length === 0)
       return
 
+    const now = Date.now()
+    for (const [daemonId, until] of this.daemonBackoffUntil) {
+      if (until <= now)
+        this.daemonBackoffUntil.delete(daemonId)
+    }
+
     let candidates = this.listAuthenticatedDaemons()
-    if (excludedDaemonIds && excludedDaemonIds.size > 0)
-      candidates = candidates.filter(c => !excludedDaemonIds.has(c.attachment.daemonId))
+      .filter(c => (this.daemonBackoffUntil.get(c.attachment.daemonId) ?? 0) <= now)
     if (candidates.length === 0)
       return
 

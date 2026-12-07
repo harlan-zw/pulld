@@ -320,7 +320,8 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     // workflow_dispatch on default branch (main/master) stays trusted for authenticated App bots even with allowedTrustedActors configured
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'harlan-github-agent[bot]', ref: 'refs/heads/main' }, policyWithTrustedActors)).toBe('trusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'harlan-github-agent[bot]', ref: 'refs/heads/master' }, policyWithTrustedActors)).toBe('trusted')
-    // Non-default branch workflow_dispatch still requires allowedTrustedActors, and forks/missing actor stay untrusted
+    // Non-allowlisted human actors, non-default branches, forks, and missing actors remain strictly clamped
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'stranger', ref: 'refs/heads/main' }, policyWithTrustedActors)).toBe('untrusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'harlan-github-agent[bot]', ref: 'refs/heads/feat/other' }, policyWithTrustedActors)).toBe('untrusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'Harlan-ZW', ref: 'refs/heads/feat/other' }, policyWithTrustedActors)).toBe('trusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', ref: 'refs/heads/main' }, policyWithTrustedActors)).toBe('untrusted')

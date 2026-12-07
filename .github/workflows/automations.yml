@@ -143,7 +143,6 @@ jobs:
           STATE_KEY: ${{ inputs.state-key }}
           PROMPT: ${{ inputs.prompt }}
           PROMPT_FILE: ${{ inputs.prompt-file }}
-          COLLECT_COMMAND: ${{ inputs.collect-command }}
           VERIFY_CMD: ${{ inputs.verify }}
           GH_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -162,8 +161,6 @@ jobs:
           FAILED_RUNS_FILE="/tmp/pulld-failed-runs.json"
           FAILED_LOGS_DIR="/tmp/pulld-failed-logs"
           OPEN_PRS_FILE="/tmp/pulld-open-prs.json"
-          COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"
-          : > "$COLLECT_OUTPUT_FILE"
           rm -f "$RAW_FAILED_RUNS_FILE" "$SUCCESS_RUNS_FILE" "$OPEN_PR_BRANCHES_FILE" "$FAILED_RUNS_FILE" "$OPEN_PRS_FILE"
           rm -rf "$FAILED_LOGS_DIR"
           mkdir -p "$FAILED_LOGS_DIR"
@@ -303,27 +300,10 @@ jobs:
               > "$OPEN_PRS_FILE" 2>/dev/null || rm -f "$OPEN_PRS_FILE"
           fi
 
-          COLLECT_EXIT_CODE=""
-          if [ -n "$COLLECT_COMMAND" ]; then
-            set +e
-            env -i \
-              PATH="$PATH" \
-              HOME="$HOME" \
-              USER="${USER:-runner}" \
-              LANG="${LANG:-C.UTF-8}" \
-              TMPDIR="${TMPDIR:-/tmp}" \
-              CI="true" \
-              bash -c "$COLLECT_COMMAND" > "$COLLECT_OUTPUT_FILE" 2>&1
-            COLLECT_EXIT_CODE="$?"
-            set -e
-          fi
-
           CONTEXT_PATH="$CONTEXT_PATH" \
           FAILED_RUNS_FILE="$FAILED_RUNS_FILE" \
           FAILED_LOGS_DIR="$FAILED_LOGS_DIR" \
           OPEN_PRS_FILE="$OPEN_PRS_FILE" \
-          COLLECT_OUTPUT_FILE="$COLLECT_OUTPUT_FILE" \
-          COLLECT_EXIT_CODE="$COLLECT_EXIT_CODE" \
           node -e '
             const fs = require("node:fs")
             const path = require("node:path")
@@ -373,12 +353,6 @@ jobs:
             }
             const openPullRequests = readJsonArray(process.env.OPEN_PRS_FILE)
             if (openPullRequests !== undefined) ctx.openPullRequests = openPullRequests
-            if (process.env.COLLECT_COMMAND) {
-              const raw = fs.readFileSync(process.env.COLLECT_OUTPUT_FILE, "utf8")
-              ctx.collectCommand = process.env.COLLECT_COMMAND
-              ctx.collectExitCode = Number(process.env.COLLECT_EXIT_CODE)
-              ctx.collectOutput = raw.length > 32000 ? raw.slice(-32000) : raw
-            }
             fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
           '
 
@@ -482,6 +456,42 @@ jobs:
           elif [ "${{ steps.verify-deps.outputs.manager }}" = "npm" ]; then
             npm ci
           fi
+
+      - name: Collect custom automation context
+        if: ${{ inputs.collect-command != '' }}
+        shell: bash
+        env:
+          COLLECT_COMMAND: ${{ inputs.collect-command }}
+        run: |
+          set -euo pipefail
+          CONTEXT_PATH="/tmp/pulld-schedule-context.json"
+          COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"
+          : > "$COLLECT_OUTPUT_FILE"
+          set +e
+          env -i \
+            PATH="$PATH" \
+            HOME="$HOME" \
+            USER="${USER:-runner}" \
+            LANG="${LANG:-C.UTF-8}" \
+            TMPDIR="${TMPDIR:-/tmp}" \
+            CI="true" \
+            bash -c "$COLLECT_COMMAND" > "$COLLECT_OUTPUT_FILE" 2>&1
+          COLLECT_EXIT_CODE="$?"
+          set -e
+          CONTEXT_PATH="$CONTEXT_PATH" \
+          COLLECT_OUTPUT_FILE="$COLLECT_OUTPUT_FILE" \
+          COLLECT_EXIT_CODE="$COLLECT_EXIT_CODE" \
+          node -e '
+            const fs = require("node:fs")
+            const ctx = fs.existsSync(process.env.CONTEXT_PATH)
+              ? JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
+              : {}
+            const raw = fs.readFileSync(process.env.COLLECT_OUTPUT_FILE, "utf8")
+            ctx.collectCommand = process.env.COLLECT_COMMAND
+            ctx.collectExitCode = Number(process.env.COLLECT_EXIT_CODE)
+            ctx.collectOutput = raw.length > 32000 ? raw.slice(-32000) : raw
+            fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
+          '
 
       - name: Run Pulld Automation Action
         uses: harlan-zw/pulld@v0

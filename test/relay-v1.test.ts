@@ -1026,20 +1026,46 @@ describe('cloudflare DO Relay v1', () => {
       },
     })
 
-    // Job #2 must be back in queued state (not failed) and client must NOT see job.completed.
+    // Job #2 must be back in queued state (not failed), emit job.queued (not agent.log/job.completed).
     const psMid = await (await h.fetch('/v1/ps', {
       headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
     })).json() as { jobs: JobSummary[] }
     expect(psMid.jobs.find(j => j.id === 'job_requeue_02')?.state).toBe('queued')
     expect(
-      client2.frames!().some(f => f._tag === 'RelayEvent' && f.event.type === 'job.completed'),
+      client2.frames!().some(f => f._tag === 'RelayEvent' && (f.event.type === 'job.completed' || f.event.type === 'agent.log')),
     ).toBe(false)
+    expect(client2.frames!().at(-1)).toMatchObject({
+      _tag: 'RelayEvent',
+      event: { jobId: 'job_requeue_02', type: 'job.queued' },
+    })
     // Should not immediately loop back onto the same daemon before a slot frees.
     expect(
       daemon.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_requeue_02'),
     ).toHaveLength(1)
 
-    // When job #1 finishes, job #2 is re-dispatched and succeeds cleanly.
+    // A second daemon that also rejects at max concurrency must not bounce the job back to daemon-busy during backoff.
+    const daemon2 = await h.connectDaemon({
+      daemonId: 'daemon-busy-2',
+      maxConcurrency: 1,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+    expect(
+      daemon2.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_requeue_02'),
+    ).toHaveLength(1)
+    await daemon2.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_requeue_02',
+      event: {
+        type: 'job.completed',
+        status: 'failed',
+        message: 'Daemon is at maximum concurrency.',
+      },
+    })
+    expect(
+      daemon.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_requeue_02'),
+    ).toHaveLength(1)
+
+    // When job #1 finishes, daemon-busy's backoff clears and job #2 is re-dispatched and succeeds cleanly.
     await daemon.send({
       _tag: 'DaemonEvent',
       jobId: 'job_requeue_01',
