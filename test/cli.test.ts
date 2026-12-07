@@ -1,12 +1,14 @@
 import type { OnboardExecFn, OnboardExecOptions, OnboardRepoResult } from '../src/cli.ts'
+import type { GitHubAppAuth } from '../src/github-auth.ts'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
-import { runCli, runOnboardRepo } from '../src/cli.ts'
+import { runCli, runFleetDigest, runOnboardRepo } from '../src/cli.ts'
 import { FLEET_NEEDS_YOU_MARKER, parseRepoPulldConfigYaml } from '../src/repo-policy.ts'
+import { err, ok } from '../src/types.ts'
 
 const tempDirs: string[] = []
 
@@ -117,6 +119,94 @@ describe('cli init and digest commands', () => {
     })
     expect(badAppIdCode).toBe(1)
     expect(appErrOut.join('')).toContain('PULLD_APP_ID')
+  })
+
+  it('falls back to GITHUB_TOKEN for read requests when appAuth fails on a non-installed public repo while keeping writes strict', async () => {
+    const authHeadersByPath = new Map<string, string | null>()
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const headers = new Headers(init?.headers)
+      authHeadersByPath.set(`${init?.method ?? 'GET'} ${url.pathname}`, headers.get('authorization'))
+
+      if (url.pathname.endsWith('/contents/.pulld.yaml'))
+        return jsonResponse({ message: 'Not Found' }, 404)
+      if (url.pathname === '/repos/harlan-zw/pulld/pulls')
+        return jsonResponse([])
+      if (url.pathname === '/repos/harlan-zw/pulld/issues')
+        return jsonResponse([])
+      if (url.pathname === '/repos/nuxt-modules/robots/pulls') {
+        return jsonResponse([{
+          number: 77,
+          title: 'Fix sitemap robots directive',
+          html_url: 'https://github.com/nuxt-modules/robots/pull/77',
+          draft: false,
+          head: { repo: { full_name: 'nuxt-modules/robots' } },
+        }])
+      }
+      if (url.pathname === '/repos/nuxt-modules/robots/pulls/77/files')
+        return jsonResponse([{ filename: '.github/workflows/ci.yml', status: 'modified', additions: 10, deletions: 2 }])
+      if (url.pathname === '/repos/nuxt-modules/robots/issues/77/comments') {
+        return jsonResponse([{
+          id: 7701,
+          user: { login: 'github-actions[bot]' },
+          author_association: 'NONE',
+          body: '<!-- pulld:overview:pr-77 -->\n🟢 **Ready** · V90\n\nLooks clean.',
+        }])
+      }
+      if (url.pathname === '/repos/nuxt-modules/robots/issues')
+        return jsonResponse([])
+      return jsonResponse({ message: `Unexpected ${init?.method ?? 'GET'} ${url.pathname}` }, 500)
+    }
+
+    const appAuth: GitHubAppAuth = {
+      appId: 4579275,
+      invalidate: () => {},
+      identity: async () => ok({ id: 4579275, slug: 'harlan-github-agent' }),
+      token: async (repository) => {
+        if (repository === 'harlan-zw/pulld') {
+          return ok({
+            token: 'ghs_app_pulld_token',
+            expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            installationId: 153392988,
+          })
+        }
+        return err({ _tag: 'Permanent', message: 'GitHub returned HTTP 404.' })
+      },
+    }
+
+    const result = await runFleetDigest({
+      repos: ['harlan-zw/pulld', 'nuxt-modules/robots'],
+      digestRepo: 'harlan-zw/pulld',
+      appAuth,
+      token: 'ghs_fallback_github_token',
+      dryRun: true,
+      fetch: mockFetch,
+    })
+
+    expect(result._tag).toBe('Ok')
+    if (result._tag !== 'Ok')
+      return
+    expect(result.value.warnings).toEqual([])
+    expect(result.value.needsYouPrs).toHaveLength(1)
+    expect(result.value.needsYouPrs[0]?.repo).toBe('nuxt-modules/robots')
+    expect(result.value.needsYouPrs[0]?.prNumber).toBe(77)
+    expect(authHeadersByPath.get('GET /repos/harlan-zw/pulld/pulls')).toBe('Bearer ghs_app_pulld_token')
+    expect(authHeadersByPath.get('GET /repos/nuxt-modules/robots/pulls')).toBe('Bearer ghs_fallback_github_token')
+    expect(authHeadersByPath.get('GET /repos/nuxt-modules/robots/pulls/77/files')).toBe('Bearer ghs_fallback_github_token')
+    expect(authHeadersByPath.get('GET /repos/nuxt-modules/robots/issues')).toBe('Bearer ghs_fallback_github_token')
+
+    // Write operations on the digest repository must still require the App token and not fall back to GITHUB_TOKEN.
+    const writeFail = await runFleetDigest({
+      repos: ['nuxt-modules/robots'],
+      digestRepo: 'nuxt-modules/robots',
+      appAuth,
+      token: 'ghs_fallback_github_token',
+      dryRun: false,
+      fetch: mockFetch,
+    })
+    expect(writeFail._tag).toBe('Err')
+    if (writeFail._tag === 'Err')
+      expect(writeFail.error.message).toContain('HTTP 404')
   })
 })
 
