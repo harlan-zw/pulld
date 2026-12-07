@@ -142,6 +142,46 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
           fi
 
+      - name: Detect verify package manager
+        id: verify-deps
+        if: ${{ inputs.verify != '' }}
+        shell: bash
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            echo "manager=pnpm" >> "$GITHUB_OUTPUT"
+            if node -e 'const fs=require("node:fs"); const p=fs.existsSync("package.json")?JSON.parse(fs.readFileSync("package.json","utf8")):{}; process.exit(typeof p.packageManager==="string" && p.packageManager.startsWith("pnpm@") ? 0 : 1)' 2>/dev/null; then
+              echo "pnpm_version=" >> "$GITHUB_OUTPUT"
+            else
+              echo "pnpm_version=10" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ -f package-lock.json ]; then
+            echo "manager=npm" >> "$GITHUB_OUTPUT"
+          else
+            echo "manager=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup pnpm for verify
+        if: ${{ inputs.verify != '' && steps.verify-deps.outputs.manager == 'pnpm' }}
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        with:
+          version: ${{ steps.verify-deps.outputs.pnpm_version }}
+
+      - name: Setup Node.js for verify
+        if: ${{ inputs.verify != '' }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+
+      - name: Install verify dependencies
+        if: ${{ inputs.verify != '' && steps.verify-deps.outputs.manager != 'none' }}
+        shell: bash
+        run: |
+          if [ "${{ steps.verify-deps.outputs.manager }}" = "pnpm" ]; then
+            pnpm install --frozen-lockfile
+          elif [ "${{ steps.verify-deps.outputs.manager }}" = "npm" ]; then
+            npm ci
+          fi
+
       - name: Prepare automation context and routine prompt
         id: prepare
         shell: bash
@@ -243,7 +283,12 @@ jobs:
                     continue
                   if (run.conclusion === "startup_failure")
                     continue
+                  const event = typeof run.event === "string" ? run.event.trim().toLowerCase() : ""
+                  if (event === "dynamic")
+                    continue
                   const wf = typeof run.workflowName === "string" ? run.workflowName.trim() : ""
+                  if (wf === "Dependabot Updates")
+                    continue
                   const latestSameWfSuccess = newestSuccessByWorkflowBranch.get(`${wf}\0${branch}`)
                   if (latestSameWfSuccess !== undefined && latestSameWfSuccess > createdMs)
                     continue
