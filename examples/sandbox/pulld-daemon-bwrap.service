@@ -33,6 +33,8 @@ EnvironmentFile=%h/.config/pulld/daemon.env
 Environment=HOME=%h
 Environment=XDG_CONFIG_HOME=%h/.config
 Environment=XDG_STATE_HOME=%h/.local/state
+# Outer bwrap provides host isolation; disable Codex's nested sandbox for trusted jobs.
+Environment=PULLD_OUTER_SANDBOX=1
 Environment=PATH=%h/.local/share/pnpm:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 ExecStart=/usr/bin/bwrap \
@@ -63,7 +65,8 @@ ExecStart=/usr/bin/bwrap \
   -- \
   pulld start \
   --relay $PULLD_RELAY_URL \
-  --profile %h/.config/pulld/profile.yaml
+  --profile %h/.config/pulld/profile.yaml \
+  --concurrency 1
 
 [Install]
 WantedBy=default.target

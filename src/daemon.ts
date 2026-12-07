@@ -35,6 +35,8 @@ const RECONNECT_MAX_MS = 30_000
 const STOP_DRAIN_TIMEOUT_MS = 10_000
 const MAX_AGENT_LOG_CHARS = 8192
 
+export const RATE_LIMIT_COOLDOWN_MS = 15 * 60 * 1000
+
 export interface PulldDaemonOptions {
   relayUrl: string
   token: string
@@ -46,6 +48,8 @@ export interface PulldDaemonOptions {
   plugin?: PulldPlugin
   bwrapAvailable?: boolean
   env?: NodeJS.ProcessEnv
+  now?: () => number
+  rateLimitCooldownMs?: number
   fetch?: typeof globalThis.fetch
   createWebSocket?: (url: string) => WebSocket
   onLog?: (line: string) => void
@@ -336,12 +340,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const host = options.hostname ?? osHostname()
   const fetchImpl = options.fetch ?? globalThis.fetch
   const env = options.env ?? process.env
+  const now = options.now ?? Date.now
+  const rateLimitCooldownMs = options.rateLimitCooldownMs ?? RATE_LIMIT_COOLDOWN_MS
   const wsFactory = options.createWebSocket ?? ((url: string) => new WebSocket(url))
   const wsUrl = buildDaemonWsUrl(options.relayUrl, options.pool)
   const scrubberOpts: ScrubberOptions = { privateDetails: effectiveProfile.privateDetails }
 
   const activeJobs = new Map<string, ActiveJobEntry>()
   const driverStatuses = new Map<ConcreteAgentBackend, DaemonDriverStatus>()
+  const driverCooldownUntil = new Map<ConcreteAgentBackend, number>()
 
   let currentWs: WebSocket | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -407,7 +414,21 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     return statuses
   }
 
-  const selectDriver = async (job: JobSpec): Promise<AgentDriver | null> => {
+  const getCooldownUntil = (id: ConcreteAgentBackend, currentTime: number): number | undefined => {
+    const until = driverCooldownUntil.get(id)
+    if (until === undefined)
+      return undefined
+    if (until <= currentTime) {
+      driverCooldownUntil.delete(id)
+      return undefined
+    }
+    return until
+  }
+
+  const selectDriver = async (
+    job: JobSpec,
+    selectOptions: { excludeIds?: ReadonlySet<ConcreteAgentBackend>, allowCooledFallback?: boolean } = {},
+  ): Promise<AgentDriver | null> => {
     if (driverStatuses.size === 0 && options.drivers.length > 0)
       await probeAllDrivers()
 
@@ -415,9 +436,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     for (const driver of options.drivers)
       byId.set(driver.id, driver)
 
+    const excludeIds = selectOptions.excludeIds
+    const allowCooledFallback = selectOptions.allowCooledFallback ?? true
     const isReady = (id: ConcreteAgentBackend): boolean => driverStatuses.get(id)?.ready === true
 
     if (job.backend !== 'auto') {
+      if (excludeIds?.has(job.backend))
+        return null
       const exact = byId.get(job.backend)
       return exact && isReady(exact.id) ? exact : null
     }
@@ -434,11 +459,29 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         candidates.push(driver.id)
     }
 
-    for (const candidateId of candidates) {
-      const driver = byId.get(candidateId)
-      if (driver && isReady(candidateId))
-        return driver
+    const readyCandidates = candidates.filter(
+      id => !excludeIds?.has(id) && byId.has(id) && isReady(id),
+    )
+    if (readyCandidates.length === 0)
+      return null
+
+    // Preserve normal provider order when an explicit provider-specific model is set.
+    if (job.model?.trim())
+      return byId.get(readyCandidates[0]!)!
+
+    const currentTime = now()
+    let leastRecentlyCooled: { id: ConcreteAgentBackend, until: number } | null = null
+
+    for (const candidateId of readyCandidates) {
+      const cooldownUntil = getCooldownUntil(candidateId, currentTime)
+      if (cooldownUntil === undefined)
+        return byId.get(candidateId)!
+      if (leastRecentlyCooled === null || cooldownUntil < leastRecentlyCooled.until)
+        leastRecentlyCooled = { id: candidateId, until: cooldownUntil }
     }
+
+    if (allowCooledFallback && leastRecentlyCooled !== null)
+      return byId.get(leastRecentlyCooled.id)!
     return null
   }
 
@@ -569,8 +612,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       }
 
-      const driver = await selectDriver(job)
-      if (!driver) {
+      let activeDriver = await selectDriver(job)
+      if (!activeDriver) {
         finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
         return
       }
@@ -614,49 +657,49 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       sandbox = sandboxResult.value
       entry.workspaceDir = sandbox.paths.workspaceDir
 
-      const resolveDriverModel = (): string | undefined => {
+      const resolveDriverModel = (driverId: ConcreteAgentBackend): string | undefined => {
         const explicitModel = job.model?.trim()
         if (explicitModel)
           return explicitModel
 
-        const providerEnvModel = env[PROVIDER_MODEL_ENV_KEYS[driver.id]]?.trim()
+        const providerEnvModel = env[PROVIDER_MODEL_ENV_KEYS[driverId]]?.trim()
         if (providerEnvModel)
           return providerEnvModel
 
         const allowGlobalModelEnv = job.backend !== 'auto'
-        const profileModel = effectiveProfile.models[driver.id]?.trim()
+        const profileModel = effectiveProfile.models[driverId]?.trim()
 
         if (job.modelTier !== undefined) {
-          const resolved = resolveProviderModel(driver.id, {
+          const resolved = resolveProviderModel(driverId, {
             tier: job.modelTier,
             env,
             allowGlobalModelEnv,
           })
           if (resolved._tag === 'Ok')
             return resolved.value
-          log(`Failed to resolve model for driver "${driver.id}" with tier "${job.modelTier}": ${resolved.error.message}`)
+          log(`Failed to resolve model for driver "${driverId}" with tier "${job.modelTier}": ${resolved.error.message}`)
           return profileModel || undefined
         }
 
         if (profileModel)
           return profileModel
 
-        const resolved = resolveProviderModel(driver.id, {
+        const resolved = resolveProviderModel(driverId, {
           env,
           allowGlobalModelEnv,
         })
         if (resolved._tag === 'Ok')
           return resolved.value
-        log(`Failed to resolve default model for driver "${driver.id}": ${resolved.error.message}`)
+        log(`Failed to resolve default model for driver "${driverId}": ${resolved.error.message}`)
         return undefined
       }
 
-      const model = resolveDriverModel()
+      let activeModel = resolveDriverModel(activeDriver.id)
       emitJobEvent(job.id, {
         type: 'job.claimed',
         daemonId,
-        backend: driver.id,
-        ...(model ? { model } : {}),
+        backend: activeDriver.id,
+        ...(activeModel ? { model: activeModel } : {}),
       })
 
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
@@ -670,7 +713,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         wakeVerifyWaiter(entry, null)
       }, job.limits.timeoutSec * 1000)
 
-      const makeContext = (round: number): DriverRunContext => ({
+      const makeContext = (round: number, model: string | undefined): DriverRunContext => ({
         job,
         trustTier: job.trustTier,
         round,
@@ -688,6 +731,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             entry.pids.add(pid)
         },
       })
+
+      let publishedProposals = false
 
       const processAndEmitProposals = async (
         proposals: readonly SafeOutputProposal[],
@@ -719,6 +764,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           }
           if (candidate.type === 'propose_patch')
             hasPatchProposal = true
+          publishedProposals = true
           emitJobEvent(job.id, {
             type: 'job.proposal',
             round: currentRound,
@@ -730,7 +776,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
       let round = 1
       let activeSessionId: string | undefined
-      let turnOutcome = await raceWithAbort(driver.run(makeContext(round)), entry)
+      const triedDrivers = new Set<ConcreteAgentBackend>([activeDriver.id])
+      let turnOutcome = await raceWithAbort(activeDriver.run(makeContext(round, activeModel)), entry)
 
       while (true) {
         if (entry.cancelled) {
@@ -742,8 +789,77 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           return
         }
         if (turnOutcome._tag === 'Err') {
-          const failureUsage = mergeUsage(totalUsage, turnOutcome.error.usage)
-          finishWithStatus('failed', turnOutcome.error.message, failureUsage)
+          totalUsage = mergeUsage(totalUsage, turnOutcome.error.usage)
+          if (turnOutcome.error._tag === 'Capacity') {
+            driverCooldownUntil.set(activeDriver.id, now() + rateLimitCooldownMs)
+            if (job.backend === 'auto' && !job.model?.trim() && round === 1 && !publishedProposals) {
+              const nextDriver = await selectDriver(job, { excludeIds: triedDrivers, allowCooledFallback: false })
+              if (nextDriver) {
+                const failedDriverId = activeDriver.id
+                const previousSandbox = sandbox
+                sandbox = null
+                if (previousSandbox) {
+                  await previousSandbox.cleanup().catch((error: unknown) => {
+                    const message = error instanceof Error ? error.message : String(error)
+                    log(`Sandbox cleanup failed before failover for job ${job.id}: ${message}`)
+                  })
+                }
+                if (entry.cancelled) {
+                  finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.', totalUsage)
+                  return
+                }
+                if (entry.timedOut) {
+                  finishWithStatus('failed', `Job timed out after ${job.limits.timeoutSec}s.`, totalUsage)
+                  return
+                }
+                const freshSandboxResult = await prepareJobSandbox({
+                  job,
+                  profile: effectiveProfile,
+                  ...(snapshotArchive ? { snapshotArchive } : {}),
+                  ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
+                })
+                if (entry.cancelled) {
+                  if (freshSandboxResult._tag === 'Ok')
+                    sandbox = freshSandboxResult.value
+                  finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.', totalUsage)
+                  return
+                }
+                if (entry.timedOut) {
+                  if (freshSandboxResult._tag === 'Ok')
+                    sandbox = freshSandboxResult.value
+                  finishWithStatus('failed', `Job timed out after ${job.limits.timeoutSec}s.`, totalUsage)
+                  return
+                }
+                if (freshSandboxResult._tag === 'Err') {
+                  finishWithStatus('failed', freshSandboxResult.error.message, totalUsage)
+                  return
+                }
+                sandbox = freshSandboxResult.value
+                entry.workspaceDir = sandbox.paths.workspaceDir
+
+                triedDrivers.add(nextDriver.id)
+                activeDriver = nextDriver
+                activeModel = resolveDriverModel(activeDriver.id)
+                activeSessionId = undefined
+                const failoverMessage = `Provider ${failedDriverId} reached its usage limit; failing over to ${activeDriver.id}.`
+                log(failoverMessage)
+                emitJobEvent(job.id, {
+                  type: 'agent.log',
+                  stream: 'system',
+                  summary: failoverMessage,
+                })
+                emitJobEvent(job.id, {
+                  type: 'job.claimed',
+                  daemonId,
+                  backend: activeDriver.id,
+                  ...(activeModel ? { model: activeModel } : {}),
+                })
+                turnOutcome = await raceWithAbort(activeDriver.run(makeContext(round, activeModel)), entry)
+                continue
+              }
+            }
+          }
+          finishWithStatus('failed', turnOutcome.error.message, totalUsage)
           return
         }
 
@@ -814,7 +930,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         if (round < maxVerifyRounds) {
           round += 1
           turnOutcome = await raceWithAbort(
-            driver.resume(makeContext(round), activeSessionId, feedback),
+            activeDriver.resume(makeContext(round, activeModel), activeSessionId, feedback),
             entry,
           )
           continue

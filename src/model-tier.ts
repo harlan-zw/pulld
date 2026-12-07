@@ -29,8 +29,8 @@ export const PROVIDER_TIER_MODELS: Record<ConcreteAgentBackend, Record<ModelTier
   },
   codex: {
     flagship: undefined,
-    standard: 'gpt-5-mini',
-    fast: 'gpt-5-nano',
+    standard: undefined,
+    fast: undefined,
   },
   agy: {
     flagship: undefined,

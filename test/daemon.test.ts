@@ -1,8 +1,11 @@
 import type { AgentDriver, DriverRunContext, VerifyFeedback } from '../src/drivers/types.ts'
 import type { DaemonProfile, PulldPlugin } from '../src/profile.ts'
 import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
+import { existsSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
+import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
 import { DEFAULT_DAEMON_PROFILE, definePulldPlugin } from '../src/profile.ts'
 import { err, ok } from '../src/types.ts'
 
@@ -608,7 +611,7 @@ describe('startPulldDaemon', () => {
       ],
       env: { PULLD_MODEL: 'claude-should-not-leak' },
     })
-    expect(failoverCodex).toEqual({ claimedModel: 'gpt-5-nano', driverModel: 'gpt-5-nano' })
+    expect(failoverCodex).toEqual({ claimedModel: undefined, driverModel: undefined })
 
     // 5. When job.modelTier is unset, profile.models[driver.id] wins over tier default.
     const profileFallback = await runScenario({
@@ -797,6 +800,283 @@ describe('startPulldDaemon', () => {
           body: 'Plain prose answer for human readers.',
         },
       })
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it('fails over on Capacity errors in backend=auto, cools down the limited driver, and respects explicit backends', async () => {
+    const sockets: MockWebSocket[] = []
+    let currentTime = 1_000_000
+    const claudeModels: Array<string | undefined> = []
+    const codexModels: Array<string | undefined> = []
+    let claudeWorkspaceDir: string | undefined
+    let codexSawDirtyFile = false
+    let claudeShouldFail = true
+    let codexShouldFail = false
+
+    const claudeRun = vi.fn(async (ctx: DriverRunContext) => {
+      claudeModels.push(ctx.model)
+      if (claudeShouldFail) {
+        claudeWorkspaceDir = ctx.sandbox.workspaceDir
+        await writeFile(join(ctx.sandbox.workspaceDir, 'partial-claude-edit.txt'), 'dirty', 'utf8')
+        return err({
+          _tag: 'Capacity' as const,
+          message: 'Claude reached its usage limit. Retry after capacity returns.',
+          usage: { inputTokens: 10, outputTokens: 0, costUsd: 0 },
+        })
+      }
+      return ok({
+        finalText: 'Claude recovered',
+        usage: { inputTokens: 40, outputTokens: 20, costUsd: 0.01 },
+        proposals: [
+          {
+            type: 'comment' as const,
+            target: 'pr' as const,
+            number: 7,
+            body: 'Review from claude',
+          },
+        ],
+      })
+    })
+
+    const codexRun = vi.fn(async (ctx: DriverRunContext) => {
+      codexModels.push(ctx.model)
+      if (existsSync(join(ctx.sandbox.workspaceDir, 'partial-claude-edit.txt')) || ctx.sandbox.workspaceDir === claudeWorkspaceDir)
+        codexSawDirtyFile = true
+      if (codexShouldFail) {
+        return err({
+          _tag: 'Capacity' as const,
+          message: 'Codex reached its usage limit. Retry after capacity returns.',
+        })
+      }
+      return ok({
+        finalText: 'Codex succeeded',
+        usage: { inputTokens: 120, outputTokens: 60, costUsd: null },
+        proposals: [
+          {
+            type: 'comment' as const,
+            target: 'pr' as const,
+            number: 7,
+            body: 'Review from codex',
+          },
+        ],
+      })
+    })
+
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-failover',
+      now: () => currentTime,
+      env: {},
+      profile: {
+        ...DEFAULT_DAEMON_PROFILE,
+        driverOrder: ['claude', 'codex'],
+      },
+      drivers: [
+        {
+          id: 'claude',
+          probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+          run: claudeRun,
+          resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+        },
+        {
+          id: 'codex',
+          probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
+          run: codexRun,
+          resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+        },
+      ],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      const eventsFor = (jobId: string) => ws.sentFrames
+        .filter((f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === jobId,
+        )
+        .map(f => f.event)
+
+      // 1. Auto job: claude hits Capacity on turn 1 -> fails over to codex in the same job.
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-failover-01',
+          backend: 'auto',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-failover-01').some(e => e.type === 'job.completed'))
+
+      expect(claudeRun).toHaveBeenCalledTimes(1)
+      expect(codexRun).toHaveBeenCalledTimes(1)
+      expect(codexSawDirtyFile).toBe(false)
+      expect(claudeModels).toEqual(['claude-opus-5-5'])
+      expect(codexModels).toEqual([undefined])
+
+      const job1Events = eventsFor('job-failover-01')
+      expect(job1Events).toContainEqual({
+        type: 'agent.log',
+        stream: 'system',
+        summary: 'Provider claude reached its usage limit; failing over to codex.',
+      })
+      expect(job1Events.filter(e => e.type === 'job.claimed')).toEqual([
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'codex' },
+      ])
+      expect(job1Events).toContainEqual({
+        type: 'job.proposal',
+        round: 1,
+        proposal: { type: 'comment', target: 'pr', number: 7, body: 'Review from codex' },
+      })
+      expect(job1Events.at(-1)).toEqual({
+        type: 'job.completed',
+        status: 'succeeded',
+        usage: { inputTokens: 130, outputTokens: 60, costUsd: 0 },
+      })
+
+      // 2. Subsequent auto job within the cooldown window routes directly to codex without re-hitting claude.
+      currentTime += 60_000
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-failover-02',
+          backend: 'auto',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-failover-02').some(e => e.type === 'job.completed'))
+
+      expect(claudeRun).toHaveBeenCalledTimes(1)
+      expect(codexRun).toHaveBeenCalledTimes(2)
+      expect(eventsFor('job-failover-02').filter(e => e.type === 'job.claimed')).toEqual([
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'codex' },
+      ])
+
+      // 3. Explicit backend='claude' does NOT switch providers even when claude hits Capacity.
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-explicit-claude',
+          backend: 'claude',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-explicit-claude').some(e => e.type === 'job.completed'))
+
+      expect(claudeRun).toHaveBeenCalledTimes(2)
+      expect(codexRun).toHaveBeenCalledTimes(2)
+      expect(eventsFor('job-explicit-claude').at(-1)).toEqual({
+        type: 'job.completed',
+        status: 'failed',
+        message: 'Claude reached its usage limit. Retry after capacity returns.',
+        usage: { inputTokens: 10, outputTokens: 0, costUsd: 0 },
+      })
+
+      // 4. When all ready drivers enter cooldown, a subsequent auto job tries the least-recently-cooled driver.
+      currentTime += 60_000
+      codexShouldFail = true
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-codex-limited',
+          backend: 'auto',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-codex-limited').some(e => e.type === 'job.completed'))
+      expect(codexRun).toHaveBeenCalledTimes(3)
+      expect(eventsFor('job-codex-limited').at(-1)).toMatchObject({
+        type: 'job.completed',
+        status: 'failed',
+      })
+
+      // Now both claude (cooled earlier) and codex (cooled later) are in cooldown.
+      claudeShouldFail = false
+      currentTime += 1000
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-all-cooled-fallback',
+          backend: 'auto',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-all-cooled-fallback').some(e => e.type === 'job.completed'))
+
+      expect(claudeRun).toHaveBeenCalledTimes(3)
+      expect(eventsFor('job-all-cooled-fallback').at(-1)).toMatchObject({
+        type: 'job.completed',
+        status: 'succeeded',
+      })
+
+      // 5. After cooldown expires, normal driverOrder (claude first) resumes automatically.
+      currentTime += RATE_LIMIT_COOLDOWN_MS + 1
+      codexShouldFail = false
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-after-cooldown',
+          backend: 'auto',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-after-cooldown').some(e => e.type === 'job.completed'))
+
+      expect(claudeRun).toHaveBeenCalledTimes(4)
+      expect(eventsFor('job-after-cooldown').filter(e => e.type === 'job.claimed')).toEqual([
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
+      ])
+
+      // 6. Explicit provider-specific job.model with backend='auto' neither fails over nor gets cooldown-rerouted.
+      claudeShouldFail = true
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-explicit-model-no-failover',
+          backend: 'auto',
+          model: 'claude-opus-5-5',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-explicit-model-no-failover').some(e => e.type === 'job.completed'))
+
+      expect(claudeRun).toHaveBeenCalledTimes(5)
+      expect(codexRun).toHaveBeenCalledTimes(3)
+      expect(eventsFor('job-explicit-model-no-failover').at(-1)).toMatchObject({
+        type: 'job.completed',
+        status: 'failed',
+        message: 'Claude reached its usage limit. Retry after capacity returns.',
+      })
+
+      // Even while claude is now in cooldown, another auto job with explicit model still selects claude.
+      claudeShouldFail = false
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-explicit-model-ignores-cooldown',
+          backend: 'auto',
+          model: 'claude-opus-5-5',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-explicit-model-ignores-cooldown').some(e => e.type === 'job.completed'))
+
+      expect(claudeRun).toHaveBeenCalledTimes(6)
+      expect(codexRun).toHaveBeenCalledTimes(3)
+      expect(eventsFor('job-explicit-model-ignores-cooldown').filter(e => e.type === 'job.claimed')).toEqual([
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
+      ])
     }
     finally {
       await handle.stop()
