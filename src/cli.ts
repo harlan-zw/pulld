@@ -734,9 +734,15 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
           message: `GitHub App token minting failed: ${error instanceof Error ? error.message : String(error)}`,
         }),
       )
-      if (cred._tag === 'Err')
-        return cred
-      return ok(cred.value.token)
+      if (cred._tag === 'Ok')
+        return ok(cred.value.token)
+      if (access === 'read' && !options.signal?.aborted) {
+        if (fallbackToken)
+          return ok(fallbackToken)
+        if (dryRun)
+          return ok(undefined)
+      }
+      return cred
     }
     if (fallbackToken)
       return ok(fallbackToken)

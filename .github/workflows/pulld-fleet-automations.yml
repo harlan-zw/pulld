@@ -1,0 +1,234 @@
+# Central fleet clock for multi-repo Pulld automation workflows.
+# Dispatches workflow_dispatch on each repository's pulld-automations.yml so
+# GitHub never pauses automation schedules after 60 days of inactivity.
+# Uses PULLD_APP_ID + PULLD_APP_PRIVATE_KEY (per-repo actions:write tokens) when
+# configured, falling back to FLEET_DISPATCH_TOKEN if set.
+
+name: Pulld Fleet Automations
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      routine:
+        description: Optional automation routine (e.g. ci-review, dependency-updates, stale-prs). Leave blank to use each repository default.
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: pulld-fleet-automations
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+      - name: Dispatch fleet automation workflows
+        env:
+          PULLD_FLEET_REPOS: ${{ vars.PULLD_FLEET_REPOS || 'harlan-zw/pulld,harlan-zw/brundlefly,harlan-zw/mdream' }}
+          PULLD_APP_ID: ${{ vars.PULLD_APP_ID }}
+          PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+          FLEET_DISPATCH_TOKEN: ${{ secrets.FLEET_DISPATCH_TOKEN }}
+          PULLD_WORKFLOW_FILE: pulld-automations.yml
+          PULLD_ROUTINE: ${{ inputs.routine }}
+        run: |
+          node --experimental-strip-types --input-type=module <<'EOF'
+          import process from 'node:process'
+          import {
+            createGitHubAppAuth,
+            githubId,
+            githubObject,
+            parseRepositoryName,
+            readGitHubJson,
+          } from './src/github-auth.ts'
+
+          const rawRepos = process.env.PULLD_FLEET_REPOS ?? ''
+          const seen = new Set()
+          const repos = []
+          for (const entry of rawRepos.split(/[\s,]+/)) {
+            const trimmed = entry.trim()
+            if (!trimmed)
+              continue
+            const key = trimmed.toLowerCase()
+            if (seen.has(key))
+              continue
+            seen.add(key)
+            repos.push(trimmed)
+          }
+
+          if (repos.length === 0) {
+            console.error('::error::PULLD_FLEET_REPOS is empty.')
+            process.exit(1)
+          }
+
+          const workflowFile = (process.env.PULLD_WORKFLOW_FILE ?? 'pulld-automations.yml').trim()
+          const routine = (process.env.PULLD_ROUTINE ?? '').trim()
+          if (routine && !/^[a-z0-9][a-z0-9-]*$/i.test(routine)) {
+            console.error(`::error::Invalid routine input "${routine}".`)
+            process.exit(1)
+          }
+
+          const rawAppId = (process.env.PULLD_APP_ID ?? '').trim()
+          const rawPrivateKey = (process.env.PULLD_APP_PRIVATE_KEY ?? '').trim()
+          const privateKey = rawPrivateKey
+            ? (!rawPrivateKey.includes('\n') && rawPrivateKey.includes('\\n')
+                ? rawPrivateKey.replaceAll('\\n', '\n')
+                : rawPrivateKey)
+            : ''
+          const fallbackToken = (process.env.FLEET_DISPATCH_TOKEN ?? '').trim() || undefined
+
+          let appAuth
+          if (rawAppId && privateKey) {
+            const appId = Number(rawAppId)
+            if (!githubId(appId)) {
+              console.error('::error::PULLD_APP_ID must be a positive integer.')
+              process.exit(1)
+            }
+            appAuth = createGitHubAppAuth({ appId, privateKey })
+          }
+
+          if (!appAuth && !fallbackToken) {
+            console.error('::error::Configure PULLD_APP_ID + PULLD_APP_PRIVATE_KEY or FLEET_DISPATCH_TOKEN.')
+            process.exit(1)
+          }
+
+          const apiBase = 'https://api.github.com'
+          const headersFor = token => ({
+            'accept': 'application/vnd.github+json',
+            'authorization': `Bearer ${token}`,
+            'content-type': 'application/json',
+            'user-agent': 'pulld',
+            'x-github-api-version': '2022-11-28',
+          })
+
+          let dispatched = 0
+          let skipped = 0
+          let failed = 0
+
+          for (const repo of repos) {
+            const parsed = parseRepositoryName(repo)
+            if (parsed._tag === 'Err') {
+              console.warn(`::warning::Skipping invalid repository "${repo}": ${parsed.error.message}`)
+              skipped++
+              continue
+            }
+
+            let token = fallbackToken
+            if (appAuth) {
+              const cred = await appAuth.token(repo, 'actions_write').catch(error => ({
+                _tag: 'Err',
+                error: {
+                  _tag: 'Authorization',
+                  message: error instanceof Error ? error.message : String(error),
+                },
+              }))
+              if (cred._tag === 'Ok') {
+                token = cred.value.token
+              }
+              else if (fallbackToken) {
+                console.log(`Falling back to FLEET_DISPATCH_TOKEN for ${repo}: ${cred.error.message}`)
+                token = fallbackToken
+              }
+              else if (cred.error._tag === 'Permanent' || cred.error._tag === 'Authorization') {
+                console.warn(`::warning::Skipping ${repo}: ${cred.error.message}`)
+                skipped++
+                continue
+              }
+              else {
+                console.error(`::error::Failed to mint token for ${repo}: ${cred.error.message}`)
+                failed++
+                continue
+              }
+            }
+
+            const repoPath = `/repos/${encodeURIComponent(parsed.value.owner)}/${encodeURIComponent(parsed.value.name)}`
+            const metaRes = await fetch(`${apiBase}${repoPath}`, {
+              headers: headersFor(token),
+              signal: AbortSignal.timeout(15_000),
+              redirect: 'error',
+            }).catch(error => error)
+
+            if (metaRes instanceof Error) {
+              console.error(`::error::Failed to fetch metadata for ${repo}: ${metaRes.message}`)
+              failed++
+              continue
+            }
+
+            if (!metaRes.ok) {
+              await metaRes.body?.cancel().catch(() => {
+                // Discarding failed response body cannot override the HTTP status outcome.
+              })
+              if (metaRes.status === 403 || metaRes.status === 404) {
+                console.warn(`::warning::Skipping ${repo}: repository metadata unavailable (HTTP ${metaRes.status})`)
+                skipped++
+              }
+              else {
+                console.error(`::error::Failed to fetch metadata for ${repo}: HTTP ${metaRes.status}`)
+                failed++
+              }
+              continue
+            }
+
+            const metaJson = await readGitHubJson(metaRes)
+            const defaultBranch = metaJson._tag === 'Ok' && typeof githubObject(metaJson.value)?.default_branch === 'string' && githubObject(metaJson.value).default_branch.trim().length > 0
+              ? githubObject(metaJson.value).default_branch.trim()
+              : 'main'
+
+            const dispatchBody = routine
+              ? { ref: defaultBranch, inputs: { routine } }
+              : { ref: defaultBranch }
+
+            const dispatchRes = await fetch(`${apiBase}${repoPath}/actions/workflows/${encodeURIComponent(workflowFile)}/dispatches`, {
+              method: 'POST',
+              headers: headersFor(token),
+              body: JSON.stringify(dispatchBody),
+              signal: AbortSignal.timeout(15_000),
+              redirect: 'error',
+            }).catch(error => error)
+
+            if (dispatchRes instanceof Error) {
+              console.error(`::error::Failed to dispatch ${workflowFile} on ${repo}: ${dispatchRes.message}`)
+              failed++
+              continue
+            }
+
+            if (dispatchRes.ok) {
+              await dispatchRes.body?.cancel().catch(() => {
+                // Discarding empty 204 body cannot override the successful dispatch outcome.
+              })
+              console.log(`Dispatched ${workflowFile} on ${repo}@${defaultBranch}${routine ? ` (routine=${routine})` : ''}`)
+              dispatched++
+              continue
+            }
+
+            const errJson = await readGitHubJson(dispatchRes)
+            const detail = errJson._tag === 'Ok' && typeof githubObject(errJson.value)?.message === 'string'
+              ? ` (${githubObject(errJson.value).message})`
+              : ''
+
+            if (dispatchRes.status === 403 || dispatchRes.status === 404) {
+              console.warn(`::warning::Skipping ${repo}: ${workflowFile} dispatch unavailable (HTTP ${dispatchRes.status})${detail}`)
+              skipped++
+            }
+            else {
+              console.error(`::error::Failed to dispatch ${workflowFile} on ${repo}: HTTP ${dispatchRes.status}${detail}`)
+              failed++
+            }
+          }
+
+          console.log(`Fleet automations summary: dispatched=${dispatched}, skipped=${skipped}, failed=${failed}`)
+          if (failed > 0)
+            process.exit(1)
+          EOF
