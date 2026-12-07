@@ -3,7 +3,7 @@ import type { JobSpec } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -254,6 +254,55 @@ describe('buildBwrapCommand', () => {
       {},
     )
     expect(netDisabled.args).toContain('--unshare-net')
+  })
+
+  it('mounts permitted PNPM_HOME and non-system PATH tool dirs read-only without mounting $HOME or forbidden paths', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'pulld-bwrap-pnpm-'))
+    const workspaceDir = join(tempRoot, 'workspace')
+    const agentConfigDir = join(tempRoot, 'agent-config')
+    const pnpmHome = join(tempRoot, 'setup-pnpm')
+    const pnpmBinDir = join(pnpmHome, 'node_modules', '.bin')
+    const hostHome = resolve(homedir())
+    await mkdir(workspaceDir, { recursive: true })
+    await mkdir(agentConfigDir, { recursive: true })
+    await mkdir(pnpmBinDir, { recursive: true })
+    const fakePnpm = join(pnpmBinDir, 'pnpm')
+    await writeFile(fakePnpm, '#!/usr/bin/env sh\necho "11.22.0-fake"\n', 'utf8')
+    await chmod(fakePnpm, 0o755)
+
+    try {
+      const wrapped = buildBwrapCommand(
+        {
+          workspaceDir,
+          agentConfigDir,
+          trustTier: 'trusted',
+        },
+        'pnpm',
+        ['--version'],
+        {
+          PATH: `${pnpmBinDir}:${hostHome}:${join(hostHome, '.ssh')}:/usr/bin:/bin`,
+          PNPM_HOME: pnpmHome,
+        },
+      )
+
+      expect(wrapped.args).toContain(pnpmHome)
+      expect(wrapped.args).not.toContain(hostHome)
+      expect(wrapped.args).not.toContain(join(hostHome, '.ssh'))
+      expect(wrapped.env.PATH?.split(':')).toContain(pnpmHome)
+      expect(wrapped.env.PATH?.split(':')).toContain(pnpmBinDir)
+
+      const canRunBwrap = await execFileAsync('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']).then(() => true, () => false)
+      if (canRunBwrap) {
+        const { stdout } = await execFileAsync(wrapped.command, wrapped.args, {
+          cwd: workspaceDir,
+          env: wrapped.env,
+        })
+        expect(stdout.trim()).toBe('11.22.0-fake')
+      }
+    }
+    finally {
+      await rm(tempRoot, { recursive: true, force: true })
+    }
   })
 })
 

@@ -269,6 +269,20 @@ describe('phase 1 red-team security suite', () => {
     expect(safe.ACTIONS_ID_TOKEN_REQUEST_TOKEN).toBeUndefined()
     expect(safe.ACTIONS_ID_TOKEN_REQUEST_URL).toBeUndefined()
     expect(safe.PULLD_DAEMON_TOKEN).toBeUndefined()
+
+    const isolated = buildVerifyEnv({
+      PATH: '/usr/bin:/bin',
+      HOME: '/home/runner',
+      PNPM_HOME: '/home/runner/setup-pnpm/node_modules/.bin',
+      GITHUB_TOKEN: 'ghs_secret_token',
+    }, { isolated: true })
+    expect(isolated.PATH?.split(':')).toContain('/home/runner/setup-pnpm/node_modules/.bin')
+    expect(isolated.XDG_CACHE_HOME).toBe('/tmp/pulld-verify-cache')
+    expect(isolated.XDG_DATA_HOME).toBe('/tmp/pulld-verify-data')
+    expect(isolated.pnpm_config_store_dir).toBe('/tmp/pulld-verify-pnpm-store')
+    expect(isolated.pnpm_config_manage_package_manager_versions).toBe('false')
+    expect(isolated.pnpm_config_verify_deps_before_run).toBe('false')
+    expect(isolated.GITHUB_TOKEN).toBeUndefined()
   })
 
   it('attack 7: isolates verifyCommand in bwrap PID namespace so /proc/$PPID/environ is hidden', async () => {

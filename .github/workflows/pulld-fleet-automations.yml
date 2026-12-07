@@ -16,6 +16,11 @@ on:
         required: false
         default: ''
         type: string
+      repos:
+        description: Optional comma-separated owner/repo override (defaults to PULLD_FLEET_REPOS when blank).
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: pulld-fleet-automations
@@ -38,6 +43,7 @@ jobs:
       - name: Dispatch fleet automation workflows
         env:
           PULLD_FLEET_REPOS: ${{ vars.PULLD_FLEET_REPOS || 'harlan-zw/pulld,harlan-zw/brundlefly,harlan-zw/mdream' }}
+          PULLD_REPOS_OVERRIDE: ${{ inputs.repos }}
           PULLD_APP_ID: ${{ vars.PULLD_APP_ID }}
           PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
           FLEET_DISPATCH_TOKEN: ${{ secrets.FLEET_DISPATCH_TOKEN }}
@@ -54,7 +60,7 @@ jobs:
             readGitHubJson,
           } from './src/github-auth.ts'
 
-          const rawRepos = process.env.PULLD_FLEET_REPOS ?? ''
+          const rawRepos = (process.env.PULLD_REPOS_OVERRIDE ?? '').trim() || (process.env.PULLD_FLEET_REPOS ?? '')
           const seen = new Set()
           const repos = []
           for (const entry of rawRepos.split(/[\s,]+/)) {

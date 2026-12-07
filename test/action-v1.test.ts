@@ -223,6 +223,191 @@ describe('pulld action v1', () => {
     expect(summaryMd).toContain('Patch PR #9')
   })
 
+  it('supersedes earlier failed verify-round proposals and deduplicates upsert_issue by stateKey', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-dedupe-ws-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'src-file.ts'), 'export const x = 1\n', 'utf8')
+
+    // Case 1: Round 1 fails ([upsert_issue, propose_patch]), Round 2 also fails ([upsert_issue, propose_patch])
+    // Only Round 2's single upsert_issue may be published to GitHub (never 2 duplicate issues).
+    const { fetchFn: relayFetch1, getJobId: getJobId1 } = makeRelayFetch()
+    let githubCreateIssueCalls = 0
+    const combinedFetch1: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.startsWith('https://api.github.com/repos/harlan-zw/pulld/issues')) {
+        if ((init?.method ?? 'GET') === 'GET') {
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (init?.method === 'POST') {
+          githubCreateIssueCalls++
+          const body = JSON.parse(String(init.body ?? '{}')) as { title?: string }
+          return new Response(JSON.stringify({
+            number: 67 + githubCreateIssueCalls,
+            html_url: `https://github.com/harlan-zw/pulld/issues/${67 + githubCreateIssueCalls}`,
+            title: body.title ?? '',
+          }), {
+            status: 201,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+      }
+      return relayFetch1(input, init)
+    }
+
+    const res1 = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Triage CI failures',
+      trigger: 'schedule',
+      trustTier: 'trusted',
+      stateKey: 'ci-review',
+      allowedOutputs: ['propose_patch', 'upsert_issue', 'comment'],
+      workspaceDir: wsDir,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      githubToken: 'ghp_test_token',
+      fetch: combinedFetch1,
+      runVerify: async ({ round }) => ({ passed: false, output: `verify failed on round ${round}` }),
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = getJobId1()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'hogwild', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'upsert_issue',
+              stateKey: 'ci-review',
+              title: 'Round 1 tracking issue',
+              body: 'Round 1 body',
+              state: 'open',
+            },
+          })
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: { type: 'propose_patch', title: 'fix: r1', body: 'Round 1', diff: ROUND_1_DIFF },
+          })
+          emit(4, {
+            type: 'job.proposal',
+            round: 2,
+            proposal: {
+              type: 'upsert_issue',
+              stateKey: 'ci-review',
+              title: 'Round 2 tracking issue',
+              body: 'Round 2 body',
+              state: 'open',
+            },
+          })
+          emit(5, {
+            type: 'job.proposal',
+            round: 2,
+            proposal: { type: 'propose_patch', title: 'fix: r2', body: 'Round 2', diff: ROUND_2_DIFF },
+          })
+          emit(6, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+
+    expect(res1._tag).toBe('Ok')
+    if (res1._tag !== 'Ok')
+      return
+    expect(githubCreateIssueCalls).toBe(1)
+    expect(res1.value.proposals).toEqual([
+      expect.objectContaining({
+        type: 'upsert_issue',
+        stateKey: 'ci-review',
+        title: 'Round 2 tracking issue',
+      }),
+    ])
+    expect(res1.value.published).toEqual([
+      expect.objectContaining({
+        type: 'upsert_issue',
+        number: 68,
+        stateKey: 'ci-review',
+        action: 'created',
+      }),
+    ])
+
+    // Case 2: Within a single round, duplicate upsert_issue proposals targeting the same normalized stateKey keep only the last one.
+    const { fetchFn: relayFetch2, getJobId: getJobId2 } = makeRelayFetch()
+    const publishedProposals2: SafeOutputProposal[] = []
+    const res2 = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Triage CI failures',
+      trigger: 'schedule',
+      trustTier: 'trusted',
+      stateKey: 'ci-review',
+      allowedOutputs: ['upsert_issue', 'comment'],
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      fetch: relayFetch2,
+      publisher: {
+        publish: async () => ok({ type: 'upsert_issue', number: 68, stateKey: 'ci-review', action: 'updated' }),
+        publishAll: async (proposals) => {
+          publishedProposals2.push(...proposals)
+          return ok([{ type: 'upsert_issue', number: 68, stateKey: 'ci-review', action: 'updated' }])
+        },
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = getJobId2()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'hogwild', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'upsert_issue',
+              stateKey: 'ci-review',
+              title: 'Draft tracking issue',
+              body: 'Draft body',
+              state: 'open',
+            },
+          })
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'upsert_issue',
+              stateKey: 'CI-REVIEW',
+              title: 'Final tracking issue',
+              body: 'Final body',
+              state: 'open',
+            },
+          })
+          emit(4, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+
+    expect(res2._tag).toBe('Ok')
+    if (res2._tag !== 'Ok')
+      return
+    expect(publishedProposals2).toHaveLength(1)
+    expect(publishedProposals2[0]).toMatchObject({
+      type: 'upsert_issue',
+      title: 'Final tracking issue',
+    })
+  })
+
   it('reconnects automatically from lastSeq and deduplicates replayed events', async () => {
     const { fetchFn, getJobId } = makeRelayFetch()
     const sockets: MockActionSocket[] = []

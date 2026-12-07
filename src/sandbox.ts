@@ -410,6 +410,44 @@ export interface BwrapOptions {
   unshareNet?: boolean
 }
 
+function isCoveredByPathPrefix(candidate: string, prefix: string): boolean {
+  const normCandidate = normalizePosix(candidate)
+  const normPrefix = normalizePosix(prefix)
+  return normCandidate === normPrefix || normCandidate.startsWith(`${normPrefix}/`)
+}
+
+function collectPermittedToolRoBinds(
+  env: Record<string, string>,
+  coveredPrefixes: readonly string[],
+  protectedRoots: readonly string[],
+): string[] {
+  const candidates: string[] = []
+  const rawPnpmHome = env.PNPM_HOME?.trim()
+  if (rawPnpmHome)
+    candidates.push(resolve(rawPnpmHome))
+  if (env.PATH) {
+    for (const entry of env.PATH.split(':')) {
+      const trimmed = entry.trim()
+      if (trimmed.length > 0)
+        candidates.push(resolve(trimmed))
+    }
+  }
+
+  const covered = [...coveredPrefixes]
+  const binds: string[] = []
+  for (const candidate of candidates) {
+    if (!isPermittedHostPath(candidate) || !existsSync(candidate))
+      continue
+    if (covered.some(prefix => isCoveredByPathPrefix(candidate, prefix)))
+      continue
+    if (protectedRoots.some(root => isCoveredByPathPrefix(root, candidate)))
+      continue
+    binds.push(candidate)
+    covered.push(candidate)
+  }
+  return binds
+}
+
 export function buildBwrapCommand(
   options: BwrapOptions,
   command: string,
@@ -444,13 +482,19 @@ export function buildBwrapCommand(
     '/run',
   )
 
+  const boundRoPrefixes: string[] = []
   for (const sysPath of BWRAP_SYSTEM_RO_BINDS) {
-    if (existsSync(sysPath))
+    if (existsSync(sysPath)) {
       bwrapArgs.push('--ro-bind', sysPath, sysPath)
+      boundRoPrefixes.push(sysPath)
+    }
   }
 
   bwrapArgs.push('--bind', resolvedWorkspace, resolvedWorkspace)
   bwrapArgs.push('--ro-bind', resolvedAgentConfig, resolvedAgentConfig)
+
+  const coveredPrefixes = [...boundRoPrefixes, resolvedWorkspace, resolvedAgentConfig]
+  const protectedRoots = [resolvedWorkspace, resolvedAgentConfig]
 
   if (options.extraRoBinds) {
     for (const bind of options.extraRoBinds) {
@@ -459,6 +503,8 @@ export function buildBwrapCommand(
         continue
       const guestPath = bind.guest ? resolve(bind.guest) : hostPath
       bwrapArgs.push('--ro-bind', hostPath, guestPath)
+      if (hostPath === guestPath)
+        coveredPrefixes.push(hostPath)
     }
   }
 
@@ -468,7 +514,20 @@ export function buildBwrapCommand(
       if (resolvedAuth === '/' || resolvedAuth === resolvedHome)
         continue
       bwrapArgs.push('--bind', resolvedAuth, resolvedAuth)
+      coveredPrefixes.push(resolvedAuth)
+      protectedRoots.push(resolvedAuth)
     }
+  }
+
+  for (const toolDir of collectPermittedToolRoBinds(env, coveredPrefixes, protectedRoots))
+    bwrapArgs.push('--ro-bind', toolDir, toolDir)
+
+  const nextEnv: Record<string, string> = { ...env }
+  const pnpmHome = nextEnv.PNPM_HOME?.trim()
+  if (pnpmHome && isPermittedHostPath(pnpmHome)) {
+    const pathEntries = (nextEnv.PATH ?? '').split(':').filter(Boolean)
+    if (!pathEntries.includes(pnpmHome))
+      nextEnv.PATH = [pnpmHome, ...pathEntries].join(':')
   }
 
   bwrapArgs.push('--chdir', resolvedWorkspace, '--', command, ...args)
@@ -476,7 +535,7 @@ export function buildBwrapCommand(
   return {
     command: 'bwrap',
     args: bwrapArgs,
-    env: { ...env },
+    env: nextEnv,
   }
 }
 

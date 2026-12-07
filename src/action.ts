@@ -524,6 +524,23 @@ function relayOrigin(relayUrl: string): Result<string, TaskFailure> {
   }
 }
 
+function deduplicateFinalProposals(proposals: readonly SafeOutputProposal[]): SafeOutputProposal[] {
+  const lastUpsertIndexByKey = new Map<string, number>()
+  for (let i = 0; i < proposals.length; i++) {
+    const proposal = proposals[i]!
+    if (proposal.type === 'upsert_issue') {
+      const key = normalizeStateKey(proposal.stateKey) || proposal.stateKey.trim()
+      lastUpsertIndexByKey.set(key, i)
+    }
+  }
+  return proposals.filter((proposal, index) => {
+    if (proposal.type !== 'upsert_issue')
+      return true
+    const key = normalizeStateKey(proposal.stateKey) || proposal.stateKey.trim()
+    return lastUpsertIndexByKey.get(key) === index
+  })
+}
+
 async function runGitResetClean(workspaceDir: string): Promise<void> {
   await execFileAsync('git', ['reset', '--hard', 'HEAD'], { cwd: workspaceDir, maxBuffer: 1024 * 1024 }).catch(() => {
     // Best-effort reset before/after verify round.
@@ -558,11 +575,19 @@ const SAFE_VERIFY_ENV_EXACT = new Set([
 
 const SAFE_VERIFY_ENV_PREFIXES = ['LC_', 'XDG_', 'COREPACK_']
 
+export interface BuildVerifyEnvOptions {
+  /** When true (bwrap read-only rootfs), redirect cache/store/state dirs to writable /tmp. */
+  isolated?: boolean
+}
+
 /**
  * Returns a minimal sanitized environment for in-runner `verify` commands so
  * agent-edited test scripts cannot exfiltrate GITHUB_TOKEN, OIDC tokens, or app keys.
  */
-export function buildVerifyEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+export function buildVerifyEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  options: BuildVerifyEnvOptions = {},
+): Record<string, string> {
   const safe: Record<string, string> = {}
   for (const [key, value] of Object.entries(sourceEnv)) {
     if (value === undefined)
@@ -571,6 +596,23 @@ export function buildVerifyEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Reco
       continue
     if (SAFE_VERIFY_ENV_EXACT.has(key) || SAFE_VERIFY_ENV_PREFIXES.some(prefix => key.startsWith(prefix)))
       safe[key] = value
+  }
+  const pnpmHome = safe.PNPM_HOME?.trim()
+  if (pnpmHome) {
+    const pathEntries = (safe.PATH ?? '').split(':').filter(Boolean)
+    if (!pathEntries.includes(pnpmHome))
+      safe.PATH = [pnpmHome, ...pathEntries].join(':')
+  }
+  if (options.isolated) {
+    safe.TMPDIR = '/tmp'
+    safe.XDG_CACHE_HOME = '/tmp/pulld-verify-cache'
+    safe.XDG_STATE_HOME = '/tmp/pulld-verify-state'
+    safe.XDG_DATA_HOME = '/tmp/pulld-verify-data'
+    safe.COREPACK_HOME = '/tmp/pulld-verify-corepack'
+    safe.npm_config_cache = '/tmp/pulld-verify-npm-cache'
+    safe.pnpm_config_store_dir = '/tmp/pulld-verify-pnpm-store'
+    safe.pnpm_config_manage_package_manager_versions = 'false'
+    safe.pnpm_config_verify_deps_before_run = 'false'
   }
   return safe
 }
@@ -659,7 +701,7 @@ async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed
     const invocation = buildVerifyInvocation(input.verifyCommand, input.workspaceDir, useBwrap)
     const verifyOutcome = await execFileAsync(invocation.command, invocation.args, {
       cwd: input.workspaceDir,
-      env: buildVerifyEnv(process.env),
+      env: buildVerifyEnv(process.env, { isolated: useBwrap }),
       maxBuffer: 4 * 1024 * 1024,
       ...(input.signal ? { signal: input.signal } : {}),
     }).then(
@@ -3286,6 +3328,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let neutralOffline = false
   let activeSocket: ActionWebSocket | null = null
 
+  let currentProposalRound = 0
   const nonPatchProposals: SafeOutputProposal[] = []
   let latestPatchProposal: Extract<SafeOutputProposal, { type: 'propose_patch' }> | null = null
   let patchVerified = false
@@ -3334,6 +3377,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
       case 'job.proposal': {
         claimed = true
+        if (event.round < currentProposalRound)
+          break
+        if (event.round > currentProposalRound) {
+          currentProposalRound = event.round
+          nonPatchProposals.length = 0
+          latestPatchProposal = null
+          patchVerified = false
+        }
         const proposal = event.proposal
         if (proposal.type === 'propose_patch') {
           if (verifyCommand) {
@@ -3599,9 +3650,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     return ok(neutral)
   }
 
-  const finalProposals: SafeOutputProposal[] = [...nonPatchProposals]
+  const assembledProposals: SafeOutputProposal[] = [...nonPatchProposals]
   if (latestPatchProposal && patchVerified)
-    finalProposals.push(latestPatchProposal)
+    assembledProposals.push(latestPatchProposal)
+  const finalProposals = deduplicateFinalProposals(assembledProposals)
 
   const finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'
 
