@@ -185,6 +185,7 @@ export interface RunActionOptions {
   oidcAudience?: string
   githubToken?: string
   githubApiUrl?: string
+  githubServerUrl?: string
   appAuth?: GitHubAppAuth
   identity?: PublisherIdentity
   publisher?: SafeOutputsPublisher
@@ -694,6 +695,39 @@ async function probeVerifyBwrapAvailable(): Promise<boolean> {
   return verifyBwrapAvailableCache
 }
 
+function resolveTrustedGitHubServerOrigin(githubServerUrl?: string, githubApiUrl?: string): string | undefined {
+  const rawServer = githubServerUrl?.trim()
+  if (rawServer) {
+    try {
+      const parsed = new URL(rawServer)
+      if (parsed.protocol === 'https:' && parsed.hostname.length > 0 && !parsed.username && !parsed.password)
+        return parsed.origin
+      return undefined
+    }
+    catch {
+      return undefined
+    }
+  }
+  const rawApi = githubApiUrl?.trim()
+  if (rawApi) {
+    try {
+      const parsed = new URL(rawApi)
+      if (parsed.protocol !== 'https:' || parsed.hostname.length === 0 || parsed.username || parsed.password)
+        return undefined
+      if (parsed.hostname.toLowerCase() === 'api.github.com')
+        return 'https://github.com'
+      if (parsed.pathname.replace(/\/+$/, '').toLowerCase() === '/api/v3')
+        return parsed.origin
+      // Unknown custom API URL without explicit githubServerUrl: do not guess github.com and risk leaking Enterprise tokens.
+      return undefined
+    }
+    catch {
+      return undefined
+    }
+  }
+  return 'https://github.com'
+}
+
 function normalizeActionBaseBranch(baseRef?: string): string {
   const trimmed = baseRef?.trim()
   if (!trimmed)
@@ -786,9 +820,9 @@ async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<VerifyEx
         resolvedBaseSha = pinnedCheck.value
       }
       else {
-        const serverOrigin = (input.githubServerUrl ?? 'https://github.com').replace(/\/+$/, '')
+        const serverOrigin = input.githubServerUrl ? resolveTrustedGitHubServerOrigin(input.githubServerUrl) : undefined
         const parsedRepo = input.repository ? parseRepositoryName(input.repository) : null
-        const canonicalRepoUrl = input.gitAuthToken && parsedRepo && parsedRepo._tag === 'Ok'
+        const canonicalRepoUrl = input.gitAuthToken && serverOrigin && parsedRepo && parsedRepo._tag === 'Ok'
           ? `${serverOrigin}/${parsedRepo.value.owner}/${parsedRepo.value.name}.git`
           : undefined
         const fetchEnv: NodeJS.ProcessEnv = {
@@ -3564,6 +3598,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let roundPatchProposals: PatchProposal[] = []
   let verifiedPatchProposals: PatchProposal[] = []
   const verifiedBaseCommits = new Map<string, string>()
+  const verifiedExpectedBaseBranches = new Map<string, string>()
+  const trustedGitHubServerOrigin = resolveTrustedGitHubServerOrigin(options.githubServerUrl, options.githubApiUrl)
   let patchVerified = false
   const verifyRounds: VerifyRoundSummary[] = []
   let malformedProposalsSummary: string | undefined
@@ -3597,10 +3633,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     const passedOutputs: string[] = []
     const batchPinnedBaseCommits = new Map<string, string>()
+    const batchExpectedBaseBranches = new Map<string, string>()
     const resolvedBatch: PatchProposal[] = []
     for (let i = 0; i < batch.length; i++) {
       const rawPatch = batch[i]!
       let effectivePatch = rawPatch
+      const resolvedBranch = resolvePatchBranchName(rawPatch.branchName, rawPatch.title, effectiveJobId)
       // If updating an existing open stacked PR with baseBranch omitted, resolve its current PR base
       // before verification so verification and publishing use the exact same parent branch.
       if (
@@ -3608,7 +3646,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         && rawPatch.targetPrNumber === undefined
         && hasGitHubAuth
       ) {
-        const resolvedBranch = resolvePatchBranchName(rawPatch.branchName, rawPatch.title, effectiveJobId)
         const existingRes = await githubRest(
           'read',
           `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedRepo.value.owner}:${resolvedBranch}`)}`,
@@ -3621,8 +3658,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           const existingBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
             ? existingBaseObj.ref.trim()
             : undefined
-          if (existingBaseRef && existingBaseRef !== defaultBaseBranch) {
-            effectivePatch = { ...rawPatch, baseBranch: existingBaseRef }
+          if (existingBaseRef) {
+            batchExpectedBaseBranches.set(resolvedBranch, existingBaseRef)
+            if (existingBaseRef !== defaultBaseBranch)
+              effectivePatch = { ...rawPatch, baseBranch: existingBaseRef }
+          }
+          else {
+            batchExpectedBaseBranches.set(resolvedBranch, defaultBaseBranch)
           }
         }
       }
@@ -3677,7 +3719,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const chain = resolvePatchVerifyChain(resolvedBatch, i, defaultBaseBranch, effectiveJobId)
       const existingPinnedSha = chain.remoteBaseRef ? batchPinnedBaseCommits.get(chain.remoteBaseRef) : undefined
       let verifyGitAuthToken: string | undefined
-      if (chain.remoteBaseRef && !existingPinnedSha) {
+      if (chain.remoteBaseRef && !existingPinnedSha && trustedGitHubServerOrigin) {
         if (derivedAppAuth) {
           const cred = await derivedAppAuth.token(options.repository, 'read', options.signal)
           if (cred._tag === 'Ok')
@@ -3696,6 +3738,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(chain.remoteBaseRef ? { baseRef: chain.remoteBaseRef } : {}),
         ...(existingPinnedSha ? { pinnedBaseSha: existingPinnedSha } : {}),
         repository: options.repository,
+        ...(trustedGitHubServerOrigin ? { githubServerUrl: trustedGitHubServerOrigin } : {}),
         ...(verifyGitAuthToken ? { gitAuthToken: verifyGitAuthToken } : {}),
         verifyCommand,
         workspaceDir: options.workspaceDir,
@@ -3709,6 +3752,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         patchVerified = false
         verifiedPatchProposals = []
         verifiedBaseCommits.clear()
+        verifiedExpectedBaseBranches.clear()
         verifyRounds.push({ round, passed: false, outputTail })
         log(`[pulld] system: Verify round ${round}${label} failed.`)
         sendFrame({
@@ -3729,6 +3773,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     verifiedBaseCommits.clear()
     for (const [branch, sha] of batchPinnedBaseCommits)
       verifiedBaseCommits.set(branch, sha)
+    verifiedExpectedBaseBranches.clear()
+    for (const [branch, expectedBase] of batchExpectedBaseBranches)
+      verifiedExpectedBaseBranches.set(branch, expectedBase)
     verifiedPatchProposals = batch
     patchVerified = true
     verifyRounds.push({ round, passed: true, outputTail })
@@ -3797,6 +3844,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           roundPatchProposals = []
           verifiedPatchProposals = []
           verifiedBaseCommits.clear()
+          verifiedExpectedBaseBranches.clear()
           patchVerified = false
         }
         const proposal = event.proposal
@@ -4115,6 +4163,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(options.baseRef ? { baseRef: options.baseRef } : {}),
         ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
+        ...(verifiedExpectedBaseBranches.size > 0 ? { verifiedExpectedBaseBranches } : {}),
         headSha: options.headSha,
         ...(backend ? { backend } : {}),
         ...(model ? { model } : {}),
@@ -4660,6 +4709,8 @@ export async function runActionFromEnv(
     ...(env.ACTIONS_ID_TOKEN_REQUEST_URL ? { oidcRequestUrl: env.ACTIONS_ID_TOKEN_REQUEST_URL } : {}),
     ...(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ? { oidcRequestToken: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN } : {}),
     ...(githubToken ? { githubToken } : {}),
+    ...(overrides.githubApiUrl ?? env.GITHUB_API_URL?.trim() ? { githubApiUrl: overrides.githubApiUrl ?? env.GITHUB_API_URL!.trim() } : {}),
+    ...(overrides.githubServerUrl ?? env.GITHUB_SERVER_URL?.trim() ? { githubServerUrl: overrides.githubServerUrl ?? env.GITHUB_SERVER_URL!.trim() } : {}),
     ...(appAuth ? { appAuth } : {}),
     ...(identity ? { identity } : {}),
     ...(summaryPath ? { summaryPath } : {}),

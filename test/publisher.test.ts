@@ -3206,6 +3206,29 @@ describe('createSafeOutputsPublisher', () => {
       expect(pinnedRes._tag).toBe('Ok')
       const { stdout: pinnedParentSha } = await execGit('git', ['rev-parse', 'refs/heads/pulld/chore/deps-pinned-major^'], { cwd: repoDir })
       expect(pinnedParentSha.trim()).toBe(remoteExistingSha.trim())
+
+      // 7. Aborts publish if an existing PR's base branch changed after verification.
+      const driftedPublisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: repoDir,
+        baseRef: 'origin/main',
+        verifiedExpectedBaseBranches: new Map([['pulld/chore/deps-major', 'main']]),
+        fetch: mockFetch,
+      })
+      const driftedRes = await driftedPublisher.publish({
+        type: 'propose_patch',
+        branchName: 'chore/deps-major',
+        title: 'chore(deps): drifted base',
+        body: 'Should abort because PR base changed.',
+        diff: minorDiff,
+      })
+      expect(driftedRes._tag).toBe('Err')
+      if (driftedRes._tag === 'Err') {
+        expect(driftedRes.error._tag).toBe('Permanent')
+        expect(driftedRes.error.message).toContain('changed from verified')
+      }
     }
     finally {
       await rm(rootDir, { recursive: true, force: true })

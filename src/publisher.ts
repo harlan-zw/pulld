@@ -65,6 +65,8 @@ export interface SafePublisherOptions {
   baseRef?: string
   /** Optional map of remote baseBranch names to exact commit SHAs verified during the warm verify loop. */
   verifiedBaseCommits?: ReadonlyMap<string, string>
+  /** Optional map of patch head branch names to the exact base branch resolved during verification. */
+  verifiedExpectedBaseBranches?: ReadonlyMap<string, string>
   headSha?: string
   backend?: string
   model?: string
@@ -2287,6 +2289,15 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           const existingPrBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
             ? existingBaseObj.ref.trim()
             : undefined
+          const verifiedExpectedBase = options.verifiedExpectedBaseBranches?.get(branchName)
+          const observedBase = existingPrBaseRef ?? baseBranch
+          if (verifiedExpectedBase !== undefined && observedBase !== verifiedExpectedBase) {
+            await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir)
+            return err({
+              _tag: 'Permanent',
+              message: `PR base branch for "${branchName}" changed from verified "${verifiedExpectedBase}" to "${observedBase}"; aborting publish.`,
+            })
+          }
 
           if (existingPrBaseRef && existingPrBaseRef !== effectiveBaseBranch) {
             effectiveBaseBranch = existingPrBaseRef
