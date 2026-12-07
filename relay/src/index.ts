@@ -640,8 +640,9 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE expires_at <= ?', now)
 
     // 2. Purge expired R2 snapshots if an R2 bucket is bound.
+    let nextR2Snapshot: number | null = null
     if (this.env.SNAPSHOTS)
-      await this.purgeExpiredR2Snapshots(this.env.SNAPSHOTS, now)
+      nextR2Snapshot = await this.purgeExpiredR2Snapshots(this.env.SNAPSHOTS, now)
 
     // 3. Purge terminal jobs older than 24h and their orphaned events.
     const jobCutoff = now - COMPLETED_JOB_TTL_MS
@@ -669,14 +670,12 @@ export class BridgeRelay extends DurableObject<Env> {
     const candidates: number[] = []
     if (nextSnapshot !== null)
       candidates.push(nextSnapshot)
+    if (nextR2Snapshot !== null)
+      candidates.push(nextR2Snapshot)
     if (nextCompletedJobUpdated !== null)
       candidates.push(nextCompletedJobUpdated + COMPLETED_JOB_TTL_MS)
 
-    const queuedCount = this.ctx.storage.sql
-      .exec<CountRow>('SELECT COUNT(*) AS count FROM jobs WHERE state = \'queued\'')
-      .toArray()[0]
-      ?.count ?? 0
-    if (queuedCount > 0 && this.daemonBackoffUntil.size > 0) {
+    if (this.hasQueuedJobs() && this.daemonBackoffUntil.size > 0) {
       const earliestBackoff = Math.min(...this.daemonBackoffUntil.values())
       if (Number.isFinite(earliestBackoff))
         candidates.push(earliestBackoff)
@@ -688,8 +687,9 @@ export class BridgeRelay extends DurableObject<Env> {
     }
   }
 
-  private async purgeExpiredR2Snapshots(bucket: R2Bucket, now: number): Promise<void> {
+  private async purgeExpiredR2Snapshots(bucket: R2Bucket, now: number): Promise<number | null> {
     let cursor: string | undefined
+    let earliestLiveExpiry: number | null = null
     while (true) {
       const listed = await bucket.list(cursor !== undefined ? { cursor } : undefined)
       const expiredKeys: string[] = []
@@ -699,6 +699,8 @@ export class BridgeRelay extends DurableObject<Env> {
         const expiresAt = Number.isFinite(parsedExp) ? parsedExp : obj.uploaded.getTime() + SNAPSHOT_TTL_MS
         if (expiresAt <= now)
           expiredKeys.push(obj.key)
+        else if (earliestLiveExpiry === null || expiresAt < earliestLiveExpiry)
+          earliestLiveExpiry = expiresAt
       }
       if (expiredKeys.length > 0)
         await bucket.delete(expiredKeys)
@@ -706,6 +708,7 @@ export class BridgeRelay extends DurableObject<Env> {
         break
       cursor = listed.cursor
     }
+    return earliestLiveExpiry
   }
 
   private async scheduleCleanupAlarm(targetMs: number): Promise<void> {
@@ -1112,6 +1115,11 @@ export class BridgeRelay extends DurableObject<Env> {
 
     const current = this.getJob(spec.id)
     const state = (current?.state ?? 'queued') as JobState
+    if (state === 'queued' && this.daemonBackoffUntil.size > 0) {
+      const earliestBackoff = Math.min(...this.daemonBackoffUntil.values())
+      if (Number.isFinite(earliestBackoff))
+        await this.scheduleCleanupAlarm(earliestBackoff)
+    }
 
     return jsonResponse({
       ok: true,
@@ -1372,8 +1380,7 @@ export class BridgeRelay extends DurableObject<Env> {
       )
       this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
       this.dispatchQueuedJobs()
-      const updated = this.getJob(jobId)
-      if (updated?.state === 'queued')
+      if (this.hasQueuedJobs())
         await this.scheduleCleanupAlarm(retryAt)
       return
     }
@@ -1664,6 +1671,14 @@ export class BridgeRelay extends DurableObject<Env> {
         candidates = candidates.filter(c => c.socket !== chosen.socket)
       }
     }
+  }
+
+  private hasQueuedJobs(): boolean {
+    const count = this.ctx.storage.sql
+      .exec<CountRow>('SELECT COUNT(*) AS count FROM jobs WHERE state = \'queued\'')
+      .toArray()[0]
+      ?.count ?? 0
+    return count > 0
   }
 
   private getJob(jobId: string): JobRow | null {
