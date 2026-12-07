@@ -16,7 +16,7 @@ import type { Result, TaskFailure, Usage } from './types.ts'
 import { randomUUID } from 'node:crypto'
 import { hostname as osHostname } from 'node:os'
 import { dirname } from 'node:path'
-import { buildDriverSystemPrompt } from './drivers/proposals.ts'
+import { buildDriverSystemPrompt, containsRawProposalsPayload, parseProposalsFromText } from './drivers/proposals.ts'
 import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { mergeDaemonProfile } from './profile.ts'
 import {
@@ -753,22 +753,35 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           activeSessionId = turnValue.sessionId
 
         let effectiveProposals = turnValue.proposals
-        if (effectiveProposals.length === 0 && turnValue.finalText.trim().length > 0 && clampedOutputs.includes('comment')) {
-          if (job.repo.prNumber !== undefined) {
-            effectiveProposals = [{
-              type: 'comment',
-              target: 'pr',
-              number: job.repo.prNumber,
-              body: turnValue.finalText.trim().slice(0, 65_000),
-            }]
+        const trimmedFinalText = turnValue.finalText.trim()
+        if (effectiveProposals.length === 0 && trimmedFinalText.length > 0) {
+          if (containsRawProposalsPayload(trimmedFinalText)) {
+            const extraction = parseProposalsFromText(trimmedFinalText, clampedOutputs)
+            emitJobEvent(job.id, {
+              type: 'agent.log',
+              stream: 'system',
+              summary: extraction._tag === 'Malformed'
+                ? extraction.reason
+                : 'Structured pulld-proposals block produced no publishable proposals; raw output suppressed from PR comments.',
+            })
           }
-          else if (job.repo.issueNumber !== undefined) {
-            effectiveProposals = [{
-              type: 'comment',
-              target: 'issue',
-              number: job.repo.issueNumber,
-              body: turnValue.finalText.trim().slice(0, 65_000),
-            }]
+          else if (clampedOutputs.includes('comment')) {
+            if (job.repo.prNumber !== undefined) {
+              effectiveProposals = [{
+                type: 'comment',
+                target: 'pr',
+                number: job.repo.prNumber,
+                body: trimmedFinalText.slice(0, 65_000),
+              }]
+            }
+            else if (job.repo.issueNumber !== undefined) {
+              effectiveProposals = [{
+                type: 'comment',
+                target: 'issue',
+                number: job.repo.issueNumber,
+                body: trimmedFinalText.slice(0, 65_000),
+              }]
+            }
           }
         }
 

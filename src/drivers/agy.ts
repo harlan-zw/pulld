@@ -4,7 +4,7 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
 import { err, isPlainObject, ok } from '../types.ts'
-import { extractProposalsFromText, formatVerifyFeedbackPrompt } from './proposals.ts'
+import { formatVerifyFeedbackPrompt, parseProposalsFromText } from './proposals.ts'
 
 export interface AgyDriverOptions {
   binary?: string
@@ -464,7 +464,15 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     }
 
     const finalText = (responseText ?? textParts.join('\n')).trim()
-    const proposals = extractProposalsFromText(finalText, ctx.job.allowedOutputs)
+    const extracted = parseProposalsFromText(finalText, ctx.job.allowedOutputs)
+    if (extracted._tag === 'Extracted' && extracted.recovered) {
+      ctx.onEvent({
+        type: 'agent.log',
+        stream: 'system',
+        summary: 'Recovered minor JSON syntax error in pulld-proposals block.',
+      })
+    }
+    const proposals = extracted._tag === 'Extracted' ? extracted.proposals : []
 
     return ok({
       ...(sessionId !== undefined ? { sessionId } : {}),
