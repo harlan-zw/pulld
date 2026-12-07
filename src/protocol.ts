@@ -14,6 +14,13 @@ export const MAX_SNAPSHOT_BYTES = 25 * 1024 * 1024
 export const SNAPSHOT_TTL_MS = 15 * 60 * 1000
 export const MAX_PROMPT_CHARS = 200_000
 export const MAX_VERIFY_OUTPUT_CHARS = 32_000
+export const MAX_ALLOWED_TOOLS = 32
+export const MAX_TOOL_OUTPUT_CHARS = 16_384
+export const MAX_TOOL_ERROR_CHARS = 2_000
+export const MAX_TOOL_CALL_ID_CHARS = 128
+export const MAX_TOOL_ARGS_BYTES = 16_384
+export const TOOL_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/
+export const TOOL_CALL_ID_PATTERN = /^[\w.:-]{1,128}$/
 
 export type TrustTier = 'untrusted' | 'trusted'
 export type SafeOutputType = 'comment' | 'post_review' | 'reply_review_comment' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue' | 'enable_auto_merge' | 'triage_issue' | 'update_pr'
@@ -44,6 +51,10 @@ export function isValidStateKey(value: string): boolean {
   return STATE_KEY_PATTERN.test(value)
 }
 
+export function isValidToolName(value: string): boolean {
+  return TOOL_NAME_PATTERN.test(value)
+}
+
 export interface JobRepoContext {
   owner: string
   name: string
@@ -70,6 +81,8 @@ export interface JobSpec {
   model?: string
   modelTier?: ModelTier
   allowedOutputs: SafeOutputType[]
+  /** Optional allowlisted brokered read-only tool names (always clamped to [] for untrusted jobs). */
+  allowedTools?: string[]
   limits: JobLimits
   /** Optional scheduling priority (higher claimed first; default 0). */
   priority?: number
@@ -246,6 +259,25 @@ export interface JobSummary {
   lastSeq: number
 }
 
+export interface ToolRequestFrame {
+  _tag: 'ToolRequest'
+  type: 'tool.request'
+  jobId: string
+  callId: string
+  tool: string
+  args: JsonObject
+}
+
+export interface ToolResultFrame {
+  _tag: 'ToolResult'
+  type: 'tool.result'
+  jobId: string
+  callId: string
+  ok: boolean
+  output?: string
+  error?: string
+}
+
 export type DaemonToRelayFrame
   = | {
     _tag: 'DaemonHello'
@@ -261,6 +293,7 @@ export type DaemonToRelayFrame
     jobId: string
     event: JobEventPayload
   }
+  | ToolRequestFrame
   | {
     _tag: 'DaemonPong'
     ts: number
@@ -284,6 +317,7 @@ export type RelayToDaemonFrame
     passed: boolean
     outputTail: string
   }
+  | ToolResultFrame
   | {
     _tag: 'JobCancel'
     jobId: string
@@ -305,6 +339,7 @@ export type ClientToRelayFrame
     jobId: string
     afterSeq: number
     cancelOnDisconnect?: boolean
+    supportsTools?: boolean
   }
   | {
     _tag: 'ClientVerifyResult'
@@ -313,6 +348,7 @@ export type ClientToRelayFrame
     passed: boolean
     outputTail: string
   }
+  | ToolResultFrame
   | {
     _tag: 'ClientCancel'
     jobId: string
@@ -334,6 +370,7 @@ export type RelayToClientFrame
     lastSeq: number
     state: JobState
   }
+  | ToolRequestFrame
   | {
     _tag: 'RelayPong'
     ts: number
@@ -369,6 +406,81 @@ export function clampAllowedOutputsForTrustTier(
   if (trustTier === 'trusted')
     return unique
   return unique.filter(output => UNTRUSTED_ALLOWED_OUTPUTS.includes(output))
+}
+
+export function clampAllowedToolsForTrustTier(
+  tools: readonly string[] | undefined,
+  trustTier: TrustTier,
+): string[] {
+  if (trustTier !== 'trusted' || !tools || tools.length === 0)
+    return []
+  const unique: string[] = []
+  for (const raw of tools) {
+    if (typeof raw !== 'string' || !TOOL_NAME_PATTERN.test(raw))
+      continue
+    if (!unique.includes(raw)) {
+      unique.push(raw)
+      if (unique.length >= MAX_ALLOWED_TOOLS)
+        break
+    }
+  }
+  return unique
+}
+
+export function parseToolRequestFrame(raw: unknown): Result<ToolRequestFrame, TaskFailure> {
+  if (!isPlainObject(raw))
+    return err({ _tag: 'Configuration', message: 'Tool request frame must be a JSON object.' })
+  const hasTag = raw._tag === 'ToolRequest'
+  const hasType = raw.type === 'tool.request'
+  if ((!hasTag && !hasType) || (raw._tag !== undefined && !hasTag) || (raw.type !== undefined && !hasType))
+    return err({ _tag: 'Configuration', message: 'Invalid tool.request frame discriminator.' })
+  if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId))
+    return err({ _tag: 'Configuration', message: 'Invalid tool.request jobId.' })
+  if (typeof raw.callId !== 'string' || !TOOL_CALL_ID_PATTERN.test(raw.callId))
+    return err({ _tag: 'Configuration', message: 'Invalid tool.request callId.' })
+  if (typeof raw.tool !== 'string' || !TOOL_NAME_PATTERN.test(raw.tool))
+    return err({ _tag: 'Configuration', message: 'Invalid tool.request tool name.' })
+  if (!isPlainObject(raw.args) || !isJsonValue(raw.args))
+    return err({ _tag: 'Configuration', message: 'tool.request args must be a JSON object.' })
+  const serializedArgs = JSON.stringify(raw.args)
+  if (serializedArgs.length > MAX_TOOL_ARGS_BYTES)
+    return err({ _tag: 'Configuration', message: `tool.request args exceed ${MAX_TOOL_ARGS_BYTES} char limit.` })
+  return ok({
+    _tag: 'ToolRequest',
+    type: 'tool.request',
+    jobId: raw.jobId,
+    callId: raw.callId,
+    tool: raw.tool,
+    args: raw.args as JsonObject,
+  })
+}
+
+export function parseToolResultFrame(raw: unknown): Result<ToolResultFrame, TaskFailure> {
+  if (!isPlainObject(raw))
+    return err({ _tag: 'Configuration', message: 'Tool result frame must be a JSON object.' })
+  const hasTag = raw._tag === 'ToolResult'
+  const hasType = raw.type === 'tool.result'
+  if ((!hasTag && !hasType) || (raw._tag !== undefined && !hasTag) || (raw.type !== undefined && !hasType))
+    return err({ _tag: 'Configuration', message: 'Invalid tool.result frame discriminator.' })
+  if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId))
+    return err({ _tag: 'Configuration', message: 'Invalid tool.result jobId.' })
+  if (typeof raw.callId !== 'string' || !TOOL_CALL_ID_PATTERN.test(raw.callId))
+    return err({ _tag: 'Configuration', message: 'Invalid tool.result callId.' })
+  if (typeof raw.ok !== 'boolean')
+    return err({ _tag: 'Configuration', message: 'tool.result ok must be boolean.' })
+  if (raw.output !== undefined && (typeof raw.output !== 'string' || raw.output.length > MAX_TOOL_OUTPUT_CHARS))
+    return err({ _tag: 'Configuration', message: `tool.result output must be a string up to ${MAX_TOOL_OUTPUT_CHARS} chars.` })
+  if (raw.error !== undefined && (typeof raw.error !== 'string' || raw.error.length > MAX_TOOL_ERROR_CHARS))
+    return err({ _tag: 'Configuration', message: `tool.result error must be a string up to ${MAX_TOOL_ERROR_CHARS} chars.` })
+  return ok({
+    _tag: 'ToolResult',
+    type: 'tool.result',
+    jobId: raw.jobId,
+    callId: raw.callId,
+    ok: raw.ok,
+    ...(raw.output !== undefined ? { output: raw.output } : {}),
+    ...(raw.error !== undefined ? { error: raw.error } : {}),
+  })
 }
 
 export function parseDriverStatuses(raw: unknown): Result<DaemonDriverStatus[], TaskFailure> {
@@ -771,6 +883,20 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
       allowedOutputs.push(item as SafeOutputType)
   }
 
+  let allowedTools: string[] | undefined
+  if (raw.allowedTools !== undefined) {
+    if (!Array.isArray(raw.allowedTools) || raw.allowedTools.length > MAX_ALLOWED_TOOLS)
+      return err({ _tag: 'Configuration', message: `allowedTools must be an array of at most ${MAX_ALLOWED_TOOLS} tool names.` })
+    const parsedTools: string[] = []
+    for (const item of raw.allowedTools) {
+      if (typeof item !== 'string' || !TOOL_NAME_PATTERN.test(item))
+        return err({ _tag: 'Configuration', message: `Invalid allowedTool name: ${String(item)}.` })
+      if (!parsedTools.includes(item))
+        parsedTools.push(item)
+    }
+    allowedTools = clampAllowedToolsForTrustTier(parsedTools, raw.trustTier as TrustTier)
+  }
+
   if (!isPlainObject(raw.limits) || !isPositiveInt(raw.limits.timeoutSec, 7200))
     return err({ _tag: 'Configuration', message: 'limits.timeoutSec must be between 1 and 7200.' })
   if (raw.limits.maxTurns !== undefined && !isPositiveInt(raw.limits.maxTurns, 100))
@@ -803,6 +929,7 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     ...(raw.model !== undefined ? { model: raw.model.trim() } : {}),
     ...(modelTier !== undefined ? { modelTier } : {}),
     allowedOutputs,
+    ...(allowedTools !== undefined ? { allowedTools } : {}),
     limits: {
       timeoutSec: raw.limits.timeoutSec,
       ...(raw.limits.maxTurns !== undefined ? { maxTurns: raw.limits.maxTurns } : {}),
@@ -887,7 +1014,11 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
 }
 
 export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskFailure> {
-  if (!isPlainObject(raw) || typeof raw._tag !== 'string')
+  if (!isPlainObject(raw))
+    return err({ _tag: 'Configuration', message: 'Daemon frame must be an object with _tag.' })
+  if (raw._tag === 'ToolRequest' || (raw._tag === undefined && raw.type === 'tool.request'))
+    return parseToolRequestFrame(raw)
+  if (typeof raw._tag !== 'string')
     return err({ _tag: 'Configuration', message: 'Daemon frame must be an object with _tag.' })
 
   switch (raw._tag) {
@@ -931,7 +1062,11 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
 }
 
 export function parseClientFrame(raw: unknown): Result<ClientToRelayFrame, TaskFailure> {
-  if (!isPlainObject(raw) || typeof raw._tag !== 'string')
+  if (!isPlainObject(raw))
+    return err({ _tag: 'Configuration', message: 'Client frame must be an object with _tag.' })
+  if (raw._tag === 'ToolResult' || (raw._tag === undefined && raw.type === 'tool.result'))
+    return parseToolResultFrame(raw)
+  if (typeof raw._tag !== 'string')
     return err({ _tag: 'Configuration', message: 'Client frame must be an object with _tag.' })
 
   switch (raw._tag) {
@@ -940,11 +1075,14 @@ export function parseClientFrame(raw: unknown): Result<ClientToRelayFrame, TaskF
         return err({ _tag: 'Configuration', message: 'Invalid ClientSubscribe frame.' })
       if (raw.cancelOnDisconnect !== undefined && typeof raw.cancelOnDisconnect !== 'boolean')
         return err({ _tag: 'Configuration', message: 'ClientSubscribe cancelOnDisconnect must be boolean.' })
+      if (raw.supportsTools !== undefined && typeof raw.supportsTools !== 'boolean')
+        return err({ _tag: 'Configuration', message: 'ClientSubscribe supportsTools must be boolean.' })
       return ok({
         _tag: 'ClientSubscribe',
         jobId: raw.jobId,
         afterSeq: raw.afterSeq,
         ...(raw.cancelOnDisconnect !== undefined ? { cancelOnDisconnect: raw.cancelOnDisconnect } : {}),
+        ...(raw.supportsTools !== undefined ? { supportsTools: raw.supportsTools } : {}),
       })
     }
     case 'ClientVerifyResult': {

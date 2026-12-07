@@ -1189,4 +1189,152 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
   })
+
+  it('hosts an ephemeral local tool broker for trusted jobs, forwards calls over WS, scrubs broker token, and withholds broker on untrusted jobs', async () => {
+    const sockets: MockWebSocket[] = []
+    let observedTrustedBrokerUrl = ''
+    let observedTrustedBrokerToken = ''
+    let observedToolOutput = ''
+    let observedUnauthorizedStatus = 0
+    let observedDisallowedStatus = 0
+    let observedUntrustedBroker: unknown = 'unset'
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx: DriverRunContext) => {
+        if (ctx.job.trustTier === 'untrusted') {
+          observedUntrustedBroker = ctx.toolBroker
+          return ok({ finalText: 'untrusted ok', proposals: [] })
+        }
+
+        expect(ctx.toolBroker).toBeDefined()
+        observedTrustedBrokerUrl = ctx.toolBroker!.url
+        observedTrustedBrokerToken = ctx.toolBroker!.token
+        expect(ctx.systemPrompt).toContain('Brokered read-only tools: pr-list.')
+
+        // Log the token intentionally to verify daemon scrubber strips it
+        ctx.onEvent({
+          type: 'agent.log',
+          stream: 'tool',
+          summary: `leaked ${ctx.toolBroker!.token}`,
+        })
+
+        const unauthRes = await fetch(`${ctx.toolBroker!.url}/tools`)
+        observedUnauthorizedStatus = unauthRes.status
+
+        const listRes = await fetch(`${ctx.toolBroker!.url}/tools`, {
+          headers: { authorization: `Bearer ${ctx.toolBroker!.token}` },
+        })
+        const listJson = await listRes.json() as { ok: boolean, tools: string[] }
+        expect(listJson).toEqual({ ok: true, tools: ['pr-list'] })
+
+        const disallowedRes = await fetch(`${ctx.toolBroker!.url}/call`, {
+          method: 'POST',
+          headers: {
+            'authorization': `Bearer ${ctx.toolBroker!.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ tool: 'ci-run-log', args: { runId: 1 } }),
+        })
+        observedDisallowedStatus = disallowedRes.status
+
+        const callRes = await fetch(`${ctx.toolBroker!.url}/call`, {
+          method: 'POST',
+          headers: {
+            'authorization': `Bearer ${ctx.toolBroker!.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ tool: 'pr-list', args: { state: 'open' } }),
+        })
+        const callJson = await callRes.json() as { ok: boolean, output?: string }
+        expect(callJson.ok).toBe(true)
+        observedToolOutput = callJson.output ?? ''
+
+        return ok({ finalText: 'trusted ok', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-tool-broker',
+      profile: { ...DEFAULT_DAEMON_PROFILE, concurrency: 2 },
+      drivers: [driver],
+      toolCallTimeoutMs: 5_000,
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      const origSend = ws.send.bind(ws)
+      ws.send = (data: string) => {
+        origSend(data)
+        const parsed = JSON.parse(data) as DaemonToRelayFrame
+        if (parsed._tag === 'ToolRequest') {
+          ws.receiveFromRelay({
+            _tag: 'ToolResult',
+            type: 'tool.result',
+            jobId: parsed.jobId,
+            callId: parsed.callId,
+            ok: true,
+            output: JSON.stringify([{ number: 77, title: 'Brokered PR' }]),
+          })
+        }
+      }
+
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-broker-trusted',
+          trustTier: 'trusted',
+          allowedTools: ['pr-list'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-broker-untrusted',
+          trustTier: 'untrusted',
+          allowedTools: [],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-broker-trusted' && f.event.type === 'job.completed')
+        && ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-broker-untrusted' && f.event.type === 'job.completed'),
+      )
+
+      expect(observedUnauthorizedStatus).toBe(401)
+      expect(observedDisallowedStatus).toBe(403)
+      expect(observedToolOutput).toContain('Brokered PR')
+      expect(observedUntrustedBroker).toBeUndefined()
+
+      // Verify broker token was scrubbed from agent.log
+      const leakedLog = ws.sentFrames.find(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-broker-trusted' && f.event.type === 'agent.log',
+      )
+      expect(leakedLog?._tag).toBe('DaemonEvent')
+      if (leakedLog?._tag === 'DaemonEvent' && leakedLog.event.type === 'agent.log') {
+        expect(leakedLog.event.summary).not.toContain(observedTrustedBrokerToken)
+        expect(leakedLog.event.summary).toContain('[REDACTED_PRIVATE]')
+      }
+
+      // Broker server is closed after job finishes
+      await expect(fetch(`${observedTrustedBrokerUrl}/tools`)).rejects.toThrow()
+    }
+    finally {
+      await handle.stop()
+    }
+  })
 })

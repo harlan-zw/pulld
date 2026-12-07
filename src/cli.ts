@@ -7,6 +7,7 @@ import type { WorthTier } from './presets/scoring.ts'
 import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, RelayToClientFrame } from './protocol.ts'
 import type { TrustedStateAuthorOptions } from './publisher.ts'
 import type { NeedsYouPullRequestInput } from './repo-policy.ts'
+import type { PulldToolProcessRunner } from './tools.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFileSync, spawn } from 'node:child_process'
@@ -18,6 +19,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runActionFromEnv } from './action.ts'
 import { CLI_HELP_TEXT, parseCliArguments } from './cli-arguments.ts'
+import { collectRoutineContext } from './collectors.ts'
 import { startPulldDaemon } from './daemon.ts'
 import { createDefaultDrivers, probeAllDrivers } from './drivers/index.ts'
 import {
@@ -58,6 +60,7 @@ export interface CliDeps {
   fetch?: typeof globalThis.fetch
   createWebSocket?: (url: string) => ActionWebSocket
   exec?: OnboardExecFn
+  toolExec?: PulldToolProcessRunner
   readFile?: OnboardReadFileFn
 }
 
@@ -69,6 +72,22 @@ function resolveDefaultProfilePath(env: NodeJS.ProcessEnv): string {
     return join(xdg, 'pulld', 'profile.yaml')
   const home = env.HOME?.trim() || homedir()
   return join(home, DEFAULT_PROFILE_RELATIVE)
+}
+
+function resolveLoopbackBrokerUrl(raw: string | undefined): Result<string, TaskFailure> {
+  const trimmed = raw?.trim().replace(/\/+$/, '') ?? ''
+  if (!trimmed)
+    return err({ _tag: 'Configuration', message: 'PULLD_TOOL_BROKER_URL is not set. Run pulld tool inside a trusted Pulld job sandbox.' })
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  }
+  catch {
+    return err({ _tag: 'Configuration', message: `Invalid PULLD_TOOL_BROKER_URL: "${trimmed}".` })
+  }
+  if (parsed.protocol !== 'http:' || (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost' && parsed.hostname !== '[::1]'))
+    return err({ _tag: 'Authorization', message: 'PULLD_TOOL_BROKER_URL must point to a local loopback http:// address.' })
+  return ok(trimmed)
 }
 
 function resolveRelayUrl(explicit: string | undefined, env: NodeJS.ProcessEnv): Result<string, TaskFailure> {
@@ -2067,6 +2086,120 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         return emitError({ _tag: 'Permanent', message: `Relay cancel returned HTTP ${response.value.status}.` }, command.json)
 
       stdout(command.json ? `${JSON.stringify({ id: command.jobId, cancelled: true, reason: command.reason })}\n` : `Cancelled ${command.jobId}\n`)
+      return 0
+    }
+
+    case 'Collect': {
+      const repo = command.repo?.trim() || env.GITHUB_REPOSITORY?.trim() || ''
+      if (!repo)
+        return emitError({ _tag: 'Configuration', message: 'collect requires --repo owner/name (or GITHUB_REPOSITORY).' }, command.json)
+      const defaultBranch = command.defaultBranch?.trim() || env.DEFAULT_BRANCH?.trim() || 'main'
+      const githubToken = env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || undefined
+
+      const collected = await collectRoutineContext(command.routine, {
+        repository: repo,
+        defaultBranch,
+        workspaceDir: cwd,
+        ...(githubToken ? { githubToken } : {}),
+        ...(deps.toolExec ? { exec: deps.toolExec } : {}),
+      })
+      if (collected._tag === 'Err')
+        return emitError(collected.error, command.json)
+
+      const payloadJson = `${JSON.stringify(collected.value, null, 2)}\n`
+      if (command.outFile) {
+        const outPath = resolve(cwd, command.outFile)
+        await mkdir(dirname(outPath), { recursive: true })
+        await writeFile(outPath, payloadJson, 'utf8')
+      }
+
+      if (command.json || !command.outFile) {
+        stdout(payloadJson)
+      }
+      else if (collected.value.routine === 'ci-review') {
+        stdout(`Collected ci-review context (${collected.value.failedRuns.length} failed run(s)) -> ${command.outFile}\n`)
+      }
+      else if (collected.value.routine === 'dependency-updates') {
+        stdout(`Collected dependency-updates context (${collected.value.openPullRequests.length} open PR(s)) -> ${command.outFile}\n`)
+      }
+      else {
+        stdout(`Collected stale-prs context (${collected.value.openPullRequests.length} open PR(s)) -> ${command.outFile}\n`)
+      }
+      return 0
+    }
+
+    case 'Tool': {
+      const brokerUrlRes = resolveLoopbackBrokerUrl(env.PULLD_TOOL_BROKER_URL)
+      if (brokerUrlRes._tag === 'Err')
+        return emitError(brokerUrlRes.error, command.json)
+      const brokerToken = env.PULLD_TOOL_TOKEN?.trim() ?? ''
+      if (!brokerToken)
+        return emitError({ _tag: 'Configuration', message: 'PULLD_TOOL_TOKEN is not set.' }, command.json)
+
+      if (command.action === 'list') {
+        const response = await Promise.resolve().then(() => fetchFn(`${brokerUrlRes.value}/tools`, {
+          method: 'GET',
+          headers: {
+            accept: 'application/json',
+            authorization: `Bearer ${brokerToken}`,
+          },
+        })).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'Failed to reach local Pulld tool broker.' }))
+        if (response._tag === 'Err')
+          return emitError(response.error, command.json)
+
+        const body = await response.value.json().catch(() => null)
+        if (!response.value.ok || !isPlainObject(body) || body.ok !== true || !Array.isArray(body.tools)) {
+          const message = isPlainObject(body) && typeof body.error === 'string'
+            ? body.error
+            : `Tool broker returned HTTP ${response.value.status}.`
+          return emitError({ _tag: 'Permanent', message }, command.json)
+        }
+
+        const tools = body.tools.filter((item): item is string => typeof item === 'string')
+        if (command.json)
+          stdout(`${JSON.stringify({ ok: true, tools })}\n`)
+        else
+          stdout(tools.length > 0 ? `${tools.join('\n')}\n` : '(no brokered tools enabled)\n')
+        return 0
+      }
+
+      const response = await Promise.resolve().then(() => fetchFn(`${brokerUrlRes.value}/call`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'accept': 'application/json',
+          'authorization': `Bearer ${brokerToken}`,
+        },
+        body: JSON.stringify({
+          tool: command.tool,
+          args: command.args,
+        }),
+      })).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'Failed to reach local Pulld tool broker.' }))
+      if (response._tag === 'Err')
+        return emitError(response.error, command.json)
+
+      const body = await response.value.json().catch(() => null)
+      if (!isPlainObject(body))
+        return emitError({ _tag: 'Transient', message: `Tool broker returned invalid JSON (HTTP ${response.value.status}).` }, command.json)
+
+      if (body.ok !== true) {
+        const errorMsg = typeof body.error === 'string' && body.error.trim().length > 0
+          ? body.error
+          : `Tool "${command.tool}" failed with HTTP ${response.value.status}.`
+        if (command.json) {
+          stdout(`${JSON.stringify({ ok: false, tool: command.tool, error: errorMsg })}\n`)
+          return 1
+        }
+        return emitError({ _tag: 'Permanent', message: errorMsg }, false)
+      }
+
+      const output = typeof body.output === 'string' ? body.output : ''
+      if (command.json) {
+        stdout(`${JSON.stringify({ ok: true, tool: command.tool, output })}\n`)
+      }
+      else {
+        stdout(output.endsWith('\n') ? output : `${output}\n`)
+      }
       return 0
     }
   }

@@ -1,0 +1,48 @@
+name: Pulld Collect
+description: Collect typed pre-flight context JSON for built-in Pulld automation workflows.
+author: Harlan Wilton
+
+inputs:
+  routine:
+    description: Built-in collector routine (ci-review, dependency-updates, or stale-prs).
+    required: true
+  repo:
+    description: Target repository in owner/name format.
+    required: false
+    default: ${{ github.repository }}
+  default-branch:
+    description: Repository default branch name.
+    required: false
+    default: main
+  out:
+    description: Output path for the collected JSON context file.
+    required: false
+    default: /tmp/pulld-schedule-context.json
+  github-token:
+    description: GitHub token used for read-only gh queries.
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Node.js 24
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version: '24'
+    - name: Run Pulld Collector
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        COLLECT_ROUTINE: ${{ inputs.routine }}
+        COLLECT_REPO: ${{ inputs.repo }}
+        COLLECT_DEFAULT_BRANCH: ${{ inputs.default-branch }}
+        COLLECT_OUT: ${{ inputs.out }}
+      run: |
+        set -euo pipefail
+        rm -f "$COLLECT_OUT"
+        node "${ACTION_PATH}/../dist/action.mjs" collect "$COLLECT_ROUTINE" \
+          --repo "$COLLECT_REPO" \
+          --default-branch "$COLLECT_DEFAULT_BRANCH" \
+          --out "$COLLECT_OUT"

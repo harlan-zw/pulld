@@ -613,4 +613,107 @@ describe('cli onboard command', () => {
       expect(ghFailRes.error.message).toContain('[REDACTED]')
     }
   })
+
+  it('supports pulld collect and pulld tool CLI subcommands with loopback enforcement', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-collect-cli-'))
+    tempDirs.push(dir)
+    const outPath = join(dir, 'context.json')
+
+    let collectStdout = ''
+    const collectCode = await runCli(
+      ['collect', 'stale-prs', '--repo', 'harlan-zw/pulld', '--out', outPath, '--json'],
+      {
+        cwd: dir,
+        env: { GH_TOKEN: 'ghs_test_token' },
+        stdout: (chunk) => {
+          collectStdout += chunk
+        },
+        stderr: () => {},
+        toolExec: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              number: 5,
+              title: 'Open PR',
+              author: { login: 'harlan-zw' },
+              isDraft: false,
+              createdAt: '2026-12-01T00:00:00Z',
+              updatedAt: '2026-12-02T00:00:00Z',
+              headRefName: 'feat/x',
+              baseRefName: 'main',
+              url: 'https://github.com/harlan-zw/pulld/pull/5',
+            },
+          ]),
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        }),
+      },
+    )
+
+    expect(collectCode).toBe(0)
+    const written = JSON.parse(await readFile(outPath, 'utf8')) as { routine: string, openPullRequests: Array<{ number: number }> }
+    expect(written.routine).toBe('stale-prs')
+    expect(written.openPullRequests[0]?.number).toBe(5)
+    expect(JSON.parse(collectStdout)).toEqual(written)
+
+    // pulld tool rejects non-loopback broker URLs
+    let toolErr = ''
+    const badHostCode = await runCli(['tool', 'list', '--json'], {
+      env: {
+        PULLD_TOOL_BROKER_URL: 'https://evil.example.com',
+        PULLD_TOOL_TOKEN: 'secret-token',
+      },
+      stdout: () => {},
+      stderr: (chunk) => {
+        toolErr += chunk
+      },
+    })
+    expect(badHostCode).toBe(1)
+    expect(toolErr).toContain('loopback')
+
+    // pulld tool list and pulld tool <name> --run-id 42 --json work against local broker
+    const brokerRequests: Array<{ url: string, auth: string | null, body: unknown }> = []
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const headers = new Headers(init?.headers)
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      brokerRequests.push({ url, auth: headers.get('authorization'), body })
+      if (url.endsWith('/tools'))
+        return jsonResponse({ ok: true, tools: ['ci-run-log', 'pr-list'] })
+      return jsonResponse({ ok: true, output: 'failed test output' })
+    }
+
+    let listOut = ''
+    const listCode = await runCli(['tool', 'list', '--json'], {
+      env: {
+        PULLD_TOOL_BROKER_URL: 'http://127.0.0.1:43210',
+        PULLD_TOOL_TOKEN: 'tok123',
+      },
+      fetch: mockFetch,
+      stdout: (chunk) => {
+        listOut += chunk
+      },
+      stderr: () => {},
+    })
+    expect(listCode).toBe(0)
+    expect(JSON.parse(listOut)).toEqual({ ok: true, tools: ['ci-run-log', 'pr-list'] })
+
+    let callOut = ''
+    const callCode = await runCli(['tool', 'ci-run-log', '--run-id', '42', '--json'], {
+      env: {
+        PULLD_TOOL_BROKER_URL: 'http://127.0.0.1:43210',
+        PULLD_TOOL_TOKEN: 'tok123',
+      },
+      fetch: mockFetch,
+      stdout: (chunk) => {
+        callOut += chunk
+      },
+      stderr: () => {},
+    })
+    expect(callCode).toBe(0)
+    expect(JSON.parse(callOut)).toEqual({ ok: true, tool: 'ci-run-log', output: 'failed test output' })
+    expect(brokerRequests[1]?.auth).toBe('Bearer tok123')
+    expect(brokerRequests[1]?.body).toEqual({ tool: 'ci-run-log', args: { runId: 42 } })
+  })
 })

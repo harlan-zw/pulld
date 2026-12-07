@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import type { JsonValue, Result } from './types.ts'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
 import { runActionFromEnv } from './action.ts'
 import { parseCliArguments } from './cli-arguments.ts'
+import { collectRoutineContext } from './collectors.ts'
 import { err, ok } from './types.ts'
 
 function writeResult(result: Result<JsonValue>, json: boolean): number {
@@ -16,6 +19,40 @@ function writeResult(result: Result<JsonValue>, json: boolean): number {
 }
 
 async function main(args: string[]): Promise<number> {
+  if (args[0] === 'collect') {
+    const parsed = parseCliArguments(args)
+    if (parsed._tag === 'Err')
+      return writeResult(parsed, args.includes('--json'))
+    if (parsed.value._tag !== 'Collect')
+      return writeResult(err({ _tag: 'Configuration', message: 'Invalid collect arguments.' }), args.includes('--json'))
+
+    const command = parsed.value
+    const repo = command.repo?.trim() || process.env.GITHUB_REPOSITORY?.trim() || ''
+    if (!repo)
+      return writeResult(err({ _tag: 'Configuration', message: 'collect requires --repo owner/name (or GITHUB_REPOSITORY).' }), command.json)
+    const defaultBranch = command.defaultBranch?.trim() || process.env.DEFAULT_BRANCH?.trim() || 'main'
+    const githubToken = process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim() || undefined
+
+    const collected = await collectRoutineContext(command.routine, {
+      repository: repo,
+      defaultBranch,
+      workspaceDir: process.cwd(),
+      ...(githubToken ? { githubToken } : {}),
+    })
+    if (collected._tag === 'Err')
+      return writeResult(collected, command.json)
+
+    const payloadJson = `${JSON.stringify(collected.value, null, 2)}\n`
+    if (command.outFile) {
+      const outPath = resolve(process.cwd(), command.outFile)
+      await mkdir(dirname(outPath), { recursive: true })
+      await writeFile(outPath, payloadJson, 'utf8')
+    }
+    if (command.json || !command.outFile)
+      process.stdout.write(payloadJson)
+    return 0
+  }
+
   const effectiveArgs = args[0] === 'action' ? args : ['action', ...args]
   const parsed = parseCliArguments(effectiveArgs)
   if (parsed._tag === 'Err')

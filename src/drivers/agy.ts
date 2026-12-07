@@ -4,7 +4,7 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
 import { err, isPlainObject, ok } from '../types.ts'
-import { formatVerifyFeedbackPrompt, parseProposalsFromText } from './proposals.ts'
+import { formatVerifyFeedbackPrompt, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
 
 export interface AgyDriverOptions {
   binary?: string
@@ -257,7 +257,10 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0)
       args.push('--settings', JSON.stringify({ mcpServers: ctx.sandbox.mcps }))
 
-    const env = sanitizeAgyEnv(baseEnv)
+    const env: Record<string, string> = {
+      ...sanitizeAgyEnv(baseEnv),
+      ...toolBrokerEnv(ctx),
+    }
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
       : { command: binary, args, env }

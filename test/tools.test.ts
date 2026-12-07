@@ -1,0 +1,254 @@
+import type { PulldToolExecRequest } from '../src/tools.ts'
+import { describe, expect, it } from 'vitest'
+import { MAX_TOOL_ERROR_CHARS, MAX_TOOL_OUTPUT_CHARS } from '../src/protocol.ts'
+import {
+  createBuiltinReadTools,
+  createPulldToolRegistry,
+  definePulldTool,
+} from '../src/tools.ts'
+import { err, ok } from '../src/types.ts'
+
+describe('definePulldTool and createPulldToolRegistry', () => {
+  it('validates tool names and read-only access at definition time', () => {
+    expect(() => definePulldTool({
+      name: 'InvalidName',
+      description: 'Bad slug',
+      access: 'read',
+      parseInput: () => ok({}),
+      run: async () => ok('ok'),
+    })).toThrow(/Invalid Pulld tool name/i)
+
+    expect(() => definePulldTool({
+      name: 'write-tool',
+      description: 'Disallowed write',
+      access: 'write' as unknown as 'read',
+      parseInput: () => ok({}),
+      run: async () => ok('ok'),
+    })).toThrow(/read-only/i)
+  })
+
+  it('lists tools, validates inputs, enforces timeouts, truncates output, and scrubs secrets', async () => {
+    const echoTool = definePulldTool<{ msg: string, delayMs?: number }>({
+      name: 'echo-test',
+      description: 'Echoes a message.',
+      access: 'read',
+      parseInput: (raw) => {
+        if (typeof raw.msg !== 'string' || raw.msg.length === 0)
+          return err({ _tag: 'Configuration', message: 'msg must be a non-empty string.' })
+        const delayMs = typeof raw.delayMs === 'number' ? raw.delayMs : undefined
+        return ok({ msg: raw.msg, ...(delayMs !== undefined ? { delayMs } : {}) })
+      },
+      run: async (input, ctx) => {
+        if (input.delayMs !== undefined) {
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, input.delayMs)
+            ctx.signal.addEventListener('abort', () => {
+              clearTimeout(timer)
+              reject(new Error('aborted'))
+            }, { once: true })
+          })
+        }
+        return ok(input.msg)
+      },
+    })
+
+    const registry = createPulldToolRegistry([echoTool], { timeoutMs: 80 })
+    expect(registry.list()).toEqual([
+      { name: 'echo-test', description: 'Echoes a message.', access: 'read' },
+    ])
+    expect(registry.get('echo-test')).toBeDefined()
+    expect(registry.get('missing')).toBeUndefined()
+
+    const baseCtx = {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp/workspace',
+      githubToken: 'ghp_1234567890abcdef1234567890abcdef1234',
+      privateDetails: ['secret-host.internal', 'custom-secret-val'],
+    }
+
+    // Input validation error
+    const badInput = await registry.execute('echo-test', {}, baseCtx)
+    expect(badInput.ok).toBe(false)
+    expect(badInput.error).toContain('msg must be a non-empty string')
+
+    // Unknown tool
+    const missing = await registry.execute('nope', {}, baseCtx)
+    expect(missing.ok).toBe(false)
+    expect(missing.error).toContain('Unknown tool')
+
+    // Secret scrubbing (token regex + githubToken + privateDetails + PEM)
+    const scrubbed = await registry.execute('echo-test', {
+      msg: [
+        'token=ghp_1234567890abcdef1234567890abcdef1234',
+        'host=secret-host.internal',
+        'custom=custom-secret-val',
+        '-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQ==\n-----END PRIVATE KEY-----',
+      ].join('\n'),
+    }, baseCtx)
+    expect(scrubbed.ok).toBe(true)
+    expect(scrubbed.output).not.toContain('ghp_1234567890abcdef')
+    expect(scrubbed.output).not.toContain('secret-host.internal')
+    expect(scrubbed.output).not.toContain('custom-secret-val')
+    expect(scrubbed.output).not.toContain('MIIEvAIBADANBgkqhkiG9w0BAQ')
+    expect(scrubbed.output).toContain('[REDACTED_PRIVATE]')
+    expect(scrubbed.output).toContain('[REDACTED_PRIVATE_KEY]')
+
+    // 16 KB output truncation
+    const huge = await registry.execute('echo-test', { msg: 'x'.repeat(25_000) }, baseCtx)
+    expect(huge.ok).toBe(true)
+    expect(huge.output!.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_CHARS)
+    expect(huge.output).toContain('...[truncated]')
+
+    // Timeout enforcement
+    const timedOut = await registry.execute('echo-test', { msg: 'slow', delayMs: 500 }, baseCtx)
+    expect(timedOut.ok).toBe(false)
+    expect(timedOut.error).toContain('timed out')
+
+    // Error truncation (2 KB cap)
+    const failTool = definePulldTool({
+      name: 'big-err',
+      description: 'Fails with a huge error.',
+      access: 'read',
+      parseInput: () => ok({}),
+      run: async () => err({ _tag: 'Transient', message: 'e'.repeat(5_000) }),
+    })
+    const errRegistry = createPulldToolRegistry([failTool])
+    const bigErr = await errRegistry.execute('big-err', {}, baseCtx)
+    expect(bigErr.ok).toBe(false)
+    expect(bigErr.error!.length).toBeLessThanOrEqual(MAX_TOOL_ERROR_CHARS)
+  })
+})
+
+describe('createBuiltinReadTools', () => {
+  it('executes ci-run-log, pr-list, issue-get, and deps-outdated with credential isolation', async () => {
+    const calls: PulldToolExecRequest[] = []
+    const mockExec = async (req: PulldToolExecRequest) => {
+      calls.push(req)
+      if (req.command === 'gh' && req.args[0] === 'run' && req.args[1] === 'view') {
+        return {
+          exitCode: 0,
+          stdout: `${'old-line\n'.repeat(3000)}FAIL src/foo.test.ts\ntoken=ghp_9999999999abcdef9999999999abcdef9999\n`,
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        }
+      }
+      if (req.command === 'gh' && req.args[0] === 'pr' && req.args[1] === 'list') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              number: 42,
+              title: 'feat: add tools',
+              headRefName: 'feat/tools',
+              baseRefName: 'main',
+              author: { login: 'harlan-zw' },
+              isDraft: false,
+              url: 'https://github.com/acme/widget/pull/42',
+            },
+          ]),
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        }
+      }
+      if (req.command === 'gh' && req.args[0] === 'issue' && req.args[1] === 'view') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            number: 17,
+            title: 'CI failure tracking',
+            state: 'OPEN',
+            labels: [{ name: 'ci' }],
+            author: { login: 'pulld[bot]' },
+            body: 'Leak check Bearer supersecrettoken1234567890',
+            url: 'https://github.com/acme/widget/issues/17',
+            comments: [
+              { author: { login: 'harlan-zw' }, createdAt: '2026-12-07T00:00:00Z', body: 'Please inspect' },
+            ],
+          }),
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        }
+      }
+      if (req.command === 'pnpm' && req.args[0] === 'outdated') {
+        return {
+          exitCode: 1,
+          stdout: JSON.stringify({ yaml: { current: '2.8.0', latest: '2.9.1' } }),
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        }
+      }
+      if (req.command === 'npm' && req.args[0] === 'outdated') {
+        return {
+          exitCode: 1,
+          stdout: JSON.stringify({ vitest: { current: '4.0.0', latest: '5.0.3' } }),
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        }
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unexpected command', stdoutTruncated: false, stderrTruncated: false }
+    }
+
+    const registry = createPulldToolRegistry(createBuiltinReadTools())
+    const ctx = {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp/repo',
+      githubToken: 'ghs_runner_secret_token_1234567890',
+      exec: mockExec,
+      fileExists: (p: string) => p.endsWith('pnpm-lock.yaml'),
+    }
+
+    // 1. ci-run-log keeps failure tail and redacts token
+    const logRes = await registry.execute('ci-run-log', { runId: 12345 }, ctx)
+    expect(logRes.ok).toBe(true)
+    expect(logRes.output).toContain('FAIL src/foo.test.ts')
+    expect(logRes.output).not.toContain('ghp_9999999999abcdef')
+    expect(logRes.output!.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_CHARS)
+    expect(calls[0]?.env?.GH_TOKEN).toBe('ghs_runner_secret_token_1234567890')
+
+    // 2. pr-list returns compact JSON
+    const prRes = await registry.execute('pr-list', { state: 'open', base: 'main', limit: 5 }, ctx)
+    expect(prRes.ok).toBe(true)
+    expect(JSON.parse(prRes.output!)).toEqual([
+      {
+        number: 42,
+        title: 'feat: add tools',
+        headRefName: 'feat/tools',
+        baseRefName: 'main',
+        author: 'harlan-zw',
+        isDraft: false,
+        url: 'https://github.com/acme/widget/pull/42',
+      },
+    ])
+
+    // 3. issue-get returns normalized issue with scrubbed body
+    const issueRes = await registry.execute('issue-get', { number: 17 }, ctx)
+    expect(issueRes.ok).toBe(true)
+    const issueJson = JSON.parse(issueRes.output!) as Record<string, unknown>
+    expect(issueJson.number).toBe(17)
+    expect(issueJson.labels).toEqual(['ci'])
+    expect(issueJson.body).not.toContain('supersecrettoken1234567890')
+    expect(issueJson.comments).toEqual([
+      { author: 'harlan-zw', createdAt: '2026-12-07T00:00:00Z', body: 'Please inspect' },
+    ])
+
+    // 4. deps-outdated uses pnpm when pnpm-lock.yaml exists, succeeds on exit code 1, omits GH_TOKEN
+    const pnpmRes = await registry.execute('deps-outdated', {}, ctx)
+    expect(pnpmRes.ok).toBe(true)
+    expect(JSON.parse(pnpmRes.output!)).toEqual({ yaml: { current: '2.8.0', latest: '2.9.1' } })
+    const pnpmCall = calls.find(c => c.command === 'pnpm')
+    expect(pnpmCall?.env?.GH_TOKEN).toBeUndefined()
+
+    // 5. deps-outdated falls back to npm when no pnpm-lock.yaml exists
+    const npmRes = await registry.execute('deps-outdated', {}, {
+      ...ctx,
+      fileExists: () => false,
+    })
+    expect(npmRes.ok).toBe(true)
+    expect(JSON.parse(npmRes.output!)).toEqual({ vitest: { current: '4.0.0', latest: '5.0.3' } })
+  })
+})

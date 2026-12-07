@@ -58,6 +58,11 @@ on:
         required: false
         default: propose_patch,upsert_issue,comment
         type: string
+      allowed-tools:
+        description: Comma-separated brokered read-only tools (ci-run-log,pr-list,issue-get,deps-outdated, or none). Defaults per routine.
+        required: false
+        default: ''
+        type: string
       state-key:
         description: GitHub Issue state key for cross-run memory; defaults to script basename or routine name, or set to none to disable.
         required: false
@@ -134,6 +139,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Collect built-in automation context
+        if: ${{ inputs.routine == 'ci-review' || inputs.routine == 'dependency-updates' || inputs.routine == 'stale-prs' }}
+        continue-on-error: true
+        uses: harlan-zw/pulld/collect@v0
+        with:
+          routine: ${{ inputs.routine }}
+          repo: ${{ github.repository }}
+          default-branch: ${{ github.event.repository.default_branch || 'main' }}
+          out: /tmp/pulld-schedule-context.json
+          github-token: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
+
       - name: Prepare automation context and routine prompt
         id: prepare
         shell: bash
@@ -144,9 +160,7 @@ jobs:
           PROMPT: ${{ inputs.prompt }}
           PROMPT_FILE: ${{ inputs.prompt-file }}
           VERIFY_CMD: ${{ inputs.verify }}
-          GH_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          ALLOWED_TOOLS: ${{ inputs.allowed-tools }}
         run: |
           set -euo pipefail
           if [ "$ROUTINE" = "custom" ] && [ -z "$PROMPT" ] && [ -z "$PROMPT_FILE" ] && [ -z "$SCRIPT" ]; then
@@ -155,206 +169,16 @@ jobs:
           fi
 
           CONTEXT_PATH="/tmp/pulld-schedule-context.json"
-          RAW_FAILED_RUNS_FILE="/tmp/pulld-raw-failed-runs.json"
-          SUCCESS_RUNS_FILE="/tmp/pulld-success-runs.json"
-          OPEN_PR_BRANCHES_FILE="/tmp/pulld-open-pr-branches.json"
-          FAILED_RUNS_FILE="/tmp/pulld-failed-runs.json"
-          FAILED_LOGS_DIR="/tmp/pulld-failed-logs"
-          OPEN_PRS_FILE="/tmp/pulld-open-prs.json"
-          rm -f "$RAW_FAILED_RUNS_FILE" "$SUCCESS_RUNS_FILE" "$OPEN_PR_BRANCHES_FILE" "$FAILED_RUNS_FILE" "$OPEN_PRS_FILE"
-          rm -rf "$FAILED_LOGS_DIR"
-          mkdir -p "$FAILED_LOGS_DIR"
-
-          if [ "$ROUTINE" = "ci-review" ] && [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
-            gh run list --repo "$GITHUB_REPOSITORY" --status failure --limit 30 \
-              --json databaseId,name,workflowName,headBranch,headSha,event,conclusion,createdAt,url \
-              > "$RAW_FAILED_RUNS_FILE" 2>/dev/null || rm -f "$RAW_FAILED_RUNS_FILE"
-
-            gh run list --repo "$GITHUB_REPOSITORY" --status success --limit 30 \
-              --json databaseId,workflowName,headBranch,createdAt \
-              > "$SUCCESS_RUNS_FILE" 2>/dev/null || rm -f "$SUCCESS_RUNS_FILE"
-
-            gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 50 \
-              --json headRefName \
-              > "$OPEN_PR_BRANCHES_FILE" 2>/dev/null || rm -f "$OPEN_PR_BRANCHES_FILE"
-
-            if [ -f "$RAW_FAILED_RUNS_FILE" ]; then
-              RAW_FAILED_RUNS_FILE="$RAW_FAILED_RUNS_FILE" \
-              SUCCESS_RUNS_FILE="$SUCCESS_RUNS_FILE" \
-              OPEN_PR_BRANCHES_FILE="$OPEN_PR_BRANCHES_FILE" \
-              FAILED_RUNS_FILE="$FAILED_RUNS_FILE" \
-              DEFAULT_BRANCH="$DEFAULT_BRANCH" \
-              node -e '
-                const fs = require("node:fs")
-                const readArray = (p) => {
-                  if (!p || !fs.existsSync(p)) return []
-                  try {
-                    const parsed = JSON.parse(fs.readFileSync(p, "utf8"))
-                    return Array.isArray(parsed) ? parsed : []
-                  }
-                  catch {
-                    return []
-                  }
-                }
-                const failedRuns = readArray(process.env.RAW_FAILED_RUNS_FILE)
-                const successRuns = readArray(process.env.SUCCESS_RUNS_FILE)
-                const openPrs = readArray(process.env.OPEN_PR_BRANCHES_FILE)
-                const defaultBranch = (process.env.DEFAULT_BRANCH || "main").trim()
-                const activeBranches = new Set([defaultBranch])
-                for (const pr of openPrs) {
-                  if (pr && typeof pr.headRefName === "string" && pr.headRefName.trim().length > 0)
-                    activeBranches.add(pr.headRefName.trim())
-                }
-                const newestSuccessByWorkflowBranch = new Map()
-                const newestSuccessByBranch = new Map()
-                for (const run of successRuns) {
-                  if (!run || typeof run.headBranch !== "string" || typeof run.createdAt !== "string")
-                    continue
-                  const ts = Date.parse(run.createdAt)
-                  if (!Number.isFinite(ts))
-                    continue
-                  const wf = typeof run.workflowName === "string" ? run.workflowName.trim() : ""
-                  const key = `${wf}\0${run.headBranch}`
-                  if (ts > (newestSuccessByWorkflowBranch.get(key) ?? -Infinity))
-                    newestSuccessByWorkflowBranch.set(key, ts)
-                  if (ts > (newestSuccessByBranch.get(run.headBranch) ?? -Infinity))
-                    newestSuccessByBranch.set(run.headBranch, ts)
-                }
-                const cutoffMs = Date.now() - 7 * 24 * 60 * 60 * 1000
-                const active = []
-                for (const run of failedRuns) {
-                  if (!run || !Number.isSafeInteger(run.databaseId) || run.databaseId <= 0)
-                    continue
-                  const createdMs = typeof run.createdAt === "string" ? Date.parse(run.createdAt) : Number.NaN
-                  if (!Number.isFinite(createdMs) || createdMs < cutoffMs)
-                    continue
-                  const branch = typeof run.headBranch === "string" ? run.headBranch.trim() : ""
-                  if (!branch || !activeBranches.has(branch))
-                    continue
-                  if (run.conclusion === "startup_failure")
-                    continue
-                  const event = typeof run.event === "string" ? run.event.trim().toLowerCase() : ""
-                  if (event === "dynamic")
-                    continue
-                  const wf = typeof run.workflowName === "string" ? run.workflowName.trim() : ""
-                  if (wf === "Dependabot Updates")
-                    continue
-                  const latestSameWfSuccess = newestSuccessByWorkflowBranch.get(`${wf}\0${branch}`)
-                  if (latestSameWfSuccess !== undefined && latestSameWfSuccess > createdMs)
-                    continue
-                  // Drop legacy renamed Octorun workflows when a newer green run exists on the same branch.
-                  if (/\boctorun\b/i.test(wf)) {
-                    const latestBranchSuccess = newestSuccessByBranch.get(branch)
-                    if (latestBranchSuccess !== undefined && latestBranchSuccess > createdMs)
-                      continue
-                  }
-                  active.push(run)
-                }
-                fs.writeFileSync(process.env.FAILED_RUNS_FILE, JSON.stringify(active, null, 2))
-              '
-
-              RUN_IDS=$(FAILED_RUNS_FILE="$FAILED_RUNS_FILE" node -e '
-                const fs = require("node:fs")
-                try {
-                  const runs = JSON.parse(fs.readFileSync(process.env.FAILED_RUNS_FILE, "utf8"))
-                  if (Array.isArray(runs)) {
-                    for (const run of runs.slice(0, 5)) {
-                      if (run && Number.isSafeInteger(run.databaseId) && run.databaseId > 0)
-                        console.log(run.databaseId)
-                    }
-                  }
-                }
-                catch {}
-              ')
-
-              ZERO_JOB_IDS=""
-              for RUN_ID in $RUN_IDS; do
-                if [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
-                  JOB_COUNT="$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json jobs --jq '.jobs | length' 2>/dev/null || echo "")"
-                  if [ "$JOB_COUNT" = "0" ]; then
-                    ZERO_JOB_IDS="${ZERO_JOB_IDS} ${RUN_ID}"
-                    continue
-                  fi
-                  (gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --log-failed 2>/dev/null || true) \
-                    | tail -c 8000 > "$FAILED_LOGS_DIR/${RUN_ID}.log" || true
-                fi
-              done
-
-              if [ -n "${ZERO_JOB_IDS// }" ]; then
-                FAILED_RUNS_FILE="$FAILED_RUNS_FILE" ZERO_JOB_IDS="$ZERO_JOB_IDS" node -e '
-                  const fs = require("node:fs")
-                  const drop = new Set((process.env.ZERO_JOB_IDS || "").trim().split(/\s+/).filter(Boolean).map(Number))
-                  const runs = JSON.parse(fs.readFileSync(process.env.FAILED_RUNS_FILE, "utf8"))
-                  if (Array.isArray(runs)) {
-                    const kept = runs.filter(r => !drop.has(r.databaseId))
-                    fs.writeFileSync(process.env.FAILED_RUNS_FILE, JSON.stringify(kept, null, 2))
-                  }
-                '
-              fi
-            fi
+          if [ "$ROUTINE" = "custom" ] || [ ! -f "$CONTEXT_PATH" ]; then
+            CONTEXT_PATH="$CONTEXT_PATH" node -e '
+              const fs = require("node:fs")
+              const ctx = {
+                routine: process.env.ROUTINE || "custom",
+                collectedAt: new Date().toISOString(),
+              }
+              fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
+            '
           fi
-
-          if [ "$ROUTINE" = "stale-prs" ] && [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
-            gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 10 \
-              --json number,title,author,isDraft,createdAt,updatedAt,headRefName,mergeable,reviewDecision,url \
-              > "$OPEN_PRS_FILE" 2>/dev/null || rm -f "$OPEN_PRS_FILE"
-          fi
-
-          CONTEXT_PATH="$CONTEXT_PATH" \
-          FAILED_RUNS_FILE="$FAILED_RUNS_FILE" \
-          FAILED_LOGS_DIR="$FAILED_LOGS_DIR" \
-          OPEN_PRS_FILE="$OPEN_PRS_FILE" \
-          node -e '
-            const fs = require("node:fs")
-            const path = require("node:path")
-            const readJsonArray = (filePath) => {
-              if (!fs.existsSync(filePath)) return undefined
-              try {
-                const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"))
-                return Array.isArray(parsed) ? parsed : undefined
-              }
-              catch {
-                return undefined
-              }
-            }
-            const redactLog = (text) => text
-              .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]")
-              .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, "[REDACTED_PRIVATE_KEY]")
-              .replace(/(x-access-token:)[^@\s]+(@)/gi, "$1***$2")
-              .replace(/\b(gh[pousr]_)[A-Za-z0-9]{16,}\b/g, "$1***")
-              .replace(/\b(github_pat_)\w{16,}\b/g, "$1***")
-              .replace(/\b(sk-ant-[\w-]{8,})\b/g, "sk-ant-***")
-              .replace(/\b(sk-proj-[\w-]{8,})\b/g, "sk-proj-***")
-              .replace(/\b(sk-)[\w-]{16,}\b/g, "$1***")
-              .replace(/\b(Bearer\s+)[\w.-]{16,}\b/gi, "$1***")
-              .replace(/\b(eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,})\b/g, "[REDACTED_JWT]")
-              .replace(/("?(?:access_token|refresh_token|oauth_token|api_key|private_key|client_secret)"?\s*[:=]\s*"?)([^"\s,}]{12,})("?)/gi, "$1***$3")
-            const ctx = {
-              routine: process.env.ROUTINE || "custom",
-              collectedAt: new Date().toISOString(),
-            }
-            const failedRuns = readJsonArray(process.env.FAILED_RUNS_FILE)
-            if (failedRuns !== undefined) {
-              const logsDir = process.env.FAILED_LOGS_DIR
-              for (const run of failedRuns) {
-                if (!run || !Number.isSafeInteger(run.databaseId) || run.databaseId <= 0 || !logsDir)
-                  continue
-                const logPath = path.join(logsDir, `${run.databaseId}.log`)
-                if (!fs.existsSync(logPath))
-                  continue
-                try {
-                  const rawTail = fs.readFileSync(logPath, "utf8")
-                  if (rawTail.trim().length > 0)
-                    run.logTail = redactLog(rawTail)
-                }
-                catch {}
-              }
-              ctx.failedRuns = failedRuns
-            }
-            const openPullRequests = readJsonArray(process.env.OPEN_PRS_FILE)
-            if (openPullRequests !== undefined) ctx.openPullRequests = openPullRequests
-            fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
-          '
 
           DEFAULT_PROMPT=""
           if [ -z "$PROMPT" ] && [ -z "$PROMPT_FILE" ] && [ -z "$SCRIPT" ]; then
@@ -372,6 +196,26 @@ jobs:
           fi
           echo "default_prompt=${DEFAULT_PROMPT}" >> "$GITHUB_OUTPUT"
 
+          EFFECTIVE_ALLOWED_TOOLS=""
+          if [ "$ALLOWED_TOOLS" = "none" ]; then
+            EFFECTIVE_ALLOWED_TOOLS=""
+          elif [ -n "$ALLOWED_TOOLS" ]; then
+            EFFECTIVE_ALLOWED_TOOLS="$ALLOWED_TOOLS"
+          else
+            case "$ROUTINE" in
+              ci-review)
+                EFFECTIVE_ALLOWED_TOOLS="ci-run-log,issue-get,pr-list"
+                ;;
+              dependency-updates)
+                EFFECTIVE_ALLOWED_TOOLS="pr-list,deps-outdated"
+                ;;
+              stale-prs)
+                EFFECTIVE_ALLOWED_TOOLS="pr-list,issue-get"
+                ;;
+            esac
+          fi
+          echo "allowed_tools=${EFFECTIVE_ALLOWED_TOOLS}" >> "$GITHUB_OUTPUT"
+
           EFFECTIVE_STATE_KEY=""
           if [ "$STATE_KEY" = "none" ]; then
             EFFECTIVE_STATE_KEY=""
@@ -388,12 +232,12 @@ jobs:
           NEEDS_VERIFY_DEPS="false"
           if [ -n "${VERIFY_CMD//[[:space:]]/}" ]; then
             NEEDS_VERIFY_DEPS="true"
-            if [ "$ROUTINE" = "ci-review" ] && [ -z "$SCRIPT" ] && [ -f "$FAILED_RUNS_FILE" ]; then
-              ACTIONABLE_COUNT=$(FAILED_RUNS_FILE="$FAILED_RUNS_FILE" node -e '
+            if [ "$ROUTINE" = "ci-review" ] && [ -z "$SCRIPT" ] && [ -f "$CONTEXT_PATH" ]; then
+              ACTIONABLE_COUNT=$(CONTEXT_PATH="$CONTEXT_PATH" node -e '
                 const fs = require("node:fs")
                 try {
-                  const runs = JSON.parse(fs.readFileSync(process.env.FAILED_RUNS_FILE, "utf8"))
-                  console.log(Array.isArray(runs) ? runs.length : -1)
+                  const ctx = JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
+                  console.log(Array.isArray(ctx.failedRuns) ? ctx.failedRuns.length : -1)
                 }
                 catch {
                   console.log(-1)
@@ -507,6 +351,7 @@ jobs:
           agent: ${{ inputs.agent }}
           model: ${{ inputs.model }}
           allowed-outputs: ${{ inputs.allowed-outputs }}
+          allowed-tools: ${{ steps.prepare.outputs.allowed_tools }}
           verify: ${{ inputs.verify }}
           max-verify-rounds: ${{ inputs.max-verify-rounds }}
           wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}

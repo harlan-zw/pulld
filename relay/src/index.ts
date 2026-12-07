@@ -12,6 +12,7 @@ import type {
   JobTrigger,
   RelayToClientFrame,
   RelayToDaemonFrame,
+  ToolRequestFrame,
   TrustTier,
 } from '../../src/protocol.ts'
 import type { JsonObject, JsonValue, Result } from '../../src/types.ts'
@@ -19,6 +20,7 @@ import type { OidcPolicy, VerifiedOidcIdentity } from './oidc.ts'
 import { DurableObject } from 'cloudflare:workers'
 import {
   clampAllowedOutputsForTrustTier,
+  clampAllowedToolsForTrustTier,
   MAX_SNAPSHOT_BYTES,
   parseClientFrame,
   parseDaemonFrame,
@@ -88,6 +90,7 @@ interface ClientSocketAttachment {
   repo?: string
   jobId?: string
   cancelOnDisconnect: boolean
+  supportsTools?: boolean
 }
 
 type SocketAttachment = DaemonSocketAttachment | ClientSocketAttachment
@@ -313,6 +316,7 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
       ...(isNonEmptyString(raw.repo) ? { repo: raw.repo } : {}),
       ...(isNonEmptyString(raw.jobId) ? { jobId: raw.jobId } : {}),
       cancelOnDisconnect: raw.cancelOnDisconnect === true,
+      ...(raw.supportsTools === true ? { supportsTools: true } : {}),
     }
   }
   return null
@@ -1034,13 +1038,18 @@ export class BridgeRelay extends DurableObject<Env> {
           ...spec,
           trustTier: 'untrusted',
           allowedOutputs: clampAllowedOutputsForTrustTier(spec.allowedOutputs, 'untrusted'),
+          ...(spec.allowedTools !== undefined ? { allowedTools: [] } : {}),
         }
       }
     }
 
+    const effectiveAllowedTools = clampAllowedToolsForTrustTier(spec.allowedTools, spec.trustTier)
     spec = {
       ...spec,
       allowedOutputs: clampAllowedOutputsForTrustTier(spec.allowedOutputs, spec.trustTier),
+      ...(spec.allowedTools !== undefined || effectiveAllowedTools.length > 0
+        ? { allowedTools: effectiveAllowedTools }
+        : {}),
     }
 
     if (spec.snapshotUrl !== undefined) {
@@ -1127,6 +1136,7 @@ export class BridgeRelay extends DurableObject<Env> {
       state,
       trustTier: spec.trustTier,
       allowedOutputs: spec.allowedOutputs,
+      allowedTools: effectiveAllowedTools,
       wsPath: `/ws/client?jobId=${encodeURIComponent(spec.id)}`,
     }, 201)
   }
@@ -1330,8 +1340,76 @@ export class BridgeRelay extends DurableObject<Env> {
       }
       case 'DaemonEvent': {
         await this.handleDaemonEvent(ws, attachment, frame.jobId, frame.event)
+        return
+      }
+      case 'ToolRequest': {
+        this.handleDaemonToolRequest(ws, attachment, frame)
       }
     }
+  }
+
+  private handleDaemonToolRequest(
+    ws: WebSocket,
+    attachment: AuthenticatedDaemonAttachment,
+    frame: ToolRequestFrame,
+  ): void {
+    const rejectTool = (error: string): void => {
+      sendDaemonFrame(ws, {
+        _tag: 'ToolResult',
+        type: 'tool.result',
+        jobId: frame.jobId,
+        callId: frame.callId,
+        ok: false,
+        error,
+      })
+    }
+
+    const job = this.getJob(frame.jobId)
+    if (!job) {
+      rejectTool('Unknown job.')
+      return
+    }
+    if (job.daemon_id === null || job.daemon_id !== attachment.daemonId) {
+      rejectTool('Job is not owned by this daemon.')
+      return
+    }
+    if (isTerminalState(job.state)) {
+      rejectTool('Job is already completed.')
+      return
+    }
+    if (job.trust_tier !== 'trusted') {
+      rejectTool('Brokered tools are disabled for untrusted jobs.')
+      return
+    }
+
+    let parsedSpecRaw: unknown
+    try {
+      parsedSpecRaw = JSON.parse(job.spec_json)
+    }
+    catch {
+      rejectTool('Stored job specification could not be parsed.')
+      return
+    }
+    const parsedSpec = parseJobSpec(parsedSpecRaw)
+    if (parsedSpec._tag === 'Err' || parsedSpec.value.trustTier !== 'trusted') {
+      rejectTool('Brokered tools are disabled for this job.')
+      return
+    }
+
+    const effectiveAllowedTools = clampAllowedToolsForTrustTier(parsedSpec.value.allowedTools, parsedSpec.value.trustTier)
+    if (!effectiveAllowedTools.includes(frame.tool)) {
+      rejectTool(`Tool "${frame.tool}" is not allowed for this job.`)
+      return
+    }
+
+    const clientSocket = this.findToolClientSocket(frame.jobId)
+    if (!clientSocket) {
+      rejectTool('No connected action client is available to execute brokered tools.')
+      return
+    }
+
+    if (!sendClientFrame(clientSocket, frame))
+      rejectTool('Failed to forward tool request to action client.')
   }
 
   private async handleDaemonEvent(
@@ -1436,9 +1514,39 @@ export class BridgeRelay extends DurableObject<Env> {
           ...attachment,
           jobId: frame.jobId,
           cancelOnDisconnect: frame.cancelOnDisconnect ?? attachment.cancelOnDisconnect,
+          ...(frame.supportsTools !== undefined
+            ? { supportsTools: frame.supportsTools }
+            : attachment.supportsTools !== undefined
+              ? { supportsTools: attachment.supportsTools }
+              : {}),
         }
         ws.serializeAttachment(nextAttachment)
         this.replayJobEventsToClient(ws, job, frame.afterSeq)
+        return
+      }
+      case 'ToolResult': {
+        const job = this.getJob(frame.jobId)
+        if (!job) {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'Job not found.', jobId: frame.jobId })
+          return
+        }
+        if (attachment.authKind === 'oidc' && attachment.repo !== job.repo.toLowerCase()) {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'Not authorized for this job.', jobId: frame.jobId })
+          return
+        }
+        if (isTerminalState(job.state)) {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'Job is already completed.', jobId: frame.jobId })
+          return
+        }
+        if (job.trust_tier !== 'trusted') {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'Brokered tools are disabled for untrusted jobs.', jobId: frame.jobId })
+          return
+        }
+        if (job.daemon_id !== null) {
+          const daemon = this.findDaemonSocket(job.daemon_id)
+          if (daemon)
+            sendDaemonFrame(daemon.socket, frame)
+        }
         return
       }
       case 'ClientVerifyResult': {
@@ -1716,6 +1824,22 @@ export class BridgeRelay extends DurableObject<Env> {
         return candidate
     }
     return null
+  }
+
+  private findToolClientSocket(jobId: string): WebSocket | null {
+    let fallback: WebSocket | null = null
+    for (const socket of this.ctx.getWebSockets('client')) {
+      if (socket.readyState !== WebSocket.OPEN)
+        continue
+      const attachment = parseSocketAttachment(socket.deserializeAttachment())
+      if (attachment?.role !== 'client' || attachment.jobId !== jobId)
+        continue
+      if (attachment.supportsTools === true)
+        return socket
+      if (fallback === null)
+        fallback = socket
+    }
+    return fallback
   }
 
   private broadcastToClients(jobId: string, frame: RelayToClientFrame): void {

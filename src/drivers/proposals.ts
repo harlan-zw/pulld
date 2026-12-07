@@ -1,7 +1,20 @@
 import type { JobSpec, SafeOutputProposal, SafeOutputType } from '../protocol.ts'
-import type { VerifyFeedback } from './types.ts'
-import { parseSafeOutputProposal } from '../protocol.ts'
+import type { DriverRunContext, VerifyFeedback } from './types.ts'
+import { clampAllowedToolsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
 import { isPlainObject } from '../types.ts'
+
+export function toolBrokerEnv(ctx: DriverRunContext): Record<string, string> {
+  if (ctx.trustTier !== 'trusted' || !ctx.toolBroker || ctx.toolBroker.allowedTools.length === 0)
+    return {}
+  const allowedTools = clampAllowedToolsForTrustTier(ctx.toolBroker.allowedTools, ctx.trustTier)
+  if (allowedTools.length === 0)
+    return {}
+  return {
+    PULLD_TOOL_BROKER_URL: ctx.toolBroker.url,
+    PULLD_TOOL_TOKEN: ctx.toolBroker.token,
+    PULLD_ALLOWED_TOOLS: allowedTools.join(','),
+  }
+}
 
 const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   comment: '{"type":"comment","target":"issue"|"pr","number":<int>,"body":"<markdown>"}',
@@ -18,6 +31,7 @@ const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
 
 export function buildDriverSystemPrompt(job: JobSpec, extraRules?: string): string {
   const allowed = [...new Set(job.allowedOutputs)]
+  const allowedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
   const repoFullName = `${job.repo.owner}/${job.repo.name}`
 
   const contextLines = [
@@ -28,6 +42,9 @@ export function buildDriverSystemPrompt(job: JobSpec, extraRules?: string): stri
     ...(job.repo.issueNumber !== undefined ? [`- Issue: #${job.repo.issueNumber}`] : []),
     `- Trigger: ${job.trigger}`,
     `- Trust tier: ${job.trustTier}`,
+    ...(job.trustTier === 'trusted' && allowedTools.length > 0
+      ? [`- Brokered read-only tools: ${allowedTools.join(', ')}. Run \`pulld tool <name> --key value --json\` (or \`pulld tool list\`) to query live data without local credentials.`]
+      : []),
   ]
 
   const schemaLines = allowed.map(type => `- ${type}: ${OUTPUT_SCHEMAS[type]}`)

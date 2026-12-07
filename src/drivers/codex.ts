@@ -4,7 +4,7 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
 import { err, isPlainObject, ok } from '../types.ts'
-import { formatVerifyFeedbackPrompt, parseProposalsFromText } from './proposals.ts'
+import { formatVerifyFeedbackPrompt, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
 
 export interface CodexDriverOptions {
   binary?: string
@@ -228,7 +228,10 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     args.push('-')
 
-    const env = sanitizeCodexEnv(baseEnv)
+    const env: Record<string, string> = {
+      ...sanitizeCodexEnv(baseEnv),
+      ...toolBrokerEnv(ctx),
+    }
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
       : { command: binary, args, env }
