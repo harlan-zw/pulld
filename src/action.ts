@@ -746,16 +746,20 @@ function resolvePatchVerifyChain(
   defaultBaseBranch: string,
   jobId: string,
   exactBaseRefIndices?: ReadonlySet<number>,
+  destinationBranchByIndex?: ReadonlyMap<number, string>,
 ): { ancestorProposals: PatchProposal[], remoteBaseRef?: string } {
   const indexByResolvedBranch = new Map<string, number>()
   const indexByAliasBranch = new Map<string, number>()
   for (let j = 0; j < index; j++) {
     const earlier = patches[j]!
-    const resolved = resolvePatchBranchName(earlier.branchName, earlier.title, jobId)
+    const explicitDest = destinationBranchByIndex?.get(j)
+    const resolved = explicitDest ?? resolvePatchBranchName(earlier.branchName, earlier.title, jobId)
     indexByResolvedBranch.set(resolved, j)
-    const rawBranch = earlier.branchName?.trim()
-    if (rawBranch)
-      indexByAliasBranch.set(rawBranch, j)
+    if (!explicitDest) {
+      const rawBranch = earlier.branchName?.trim()
+      if (rawBranch)
+        indexByAliasBranch.set(rawBranch, j)
+    }
   }
 
   const ancestorsReversed: PatchProposal[] = []
@@ -3642,74 +3646,73 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const batchPinnedBaseCommits = new Map<string, string>()
     const batchExpectedBaseBranches = new Map<string, string>()
     const exactBaseRefIndices = new Set<number>()
+    const destinationBranchByIndex = new Map<number, string>()
+    const seenDirectPushPrNumbers = new Set<number>()
     const resolvedBatch: PatchProposal[] = []
+    const failVerifyRound = (message: string): void => {
+      const outputTail = truncateOutput(message, MAX_VERIFY_OUTPUT_CHARS)
+      patchVerified = false
+      verifiedPatchProposals = []
+      verifiedBaseCommits.clear()
+      verifiedExpectedBaseBranches.clear()
+      verifyRounds.push({ round, passed: false, outputTail })
+      sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail })
+    }
     for (let i = 0; i < batch.length; i++) {
       const rawPatch = batch[i]!
       let effectivePatch = rawPatch
       const resolvedBranch = resolvePatchBranchName(rawPatch.branchName, rawPatch.title, effectiveJobId)
-      // If pushing directly to a PR head branch, resolve its exact head ref before verification.
-      if (
-        rawPatch.targetPrNumber !== undefined
-        && effectiveAllowPushToPrBranch
-        && hasGitHubAuth
-      ) {
-        const targetPrRes = await githubRest('read', `${repoPath}/pulls/${rawPatch.targetPrNumber}`)
-        if (targetPrRes._tag === 'Err') {
-          const outputTail = truncateOutput(
-            `Failed to resolve target PR #${rawPatch.targetPrNumber} before verify: ${targetPrRes.error.message}`,
-            MAX_VERIFY_OUTPUT_CHARS,
-          )
-          patchVerified = false
-          verifiedPatchProposals = []
-          verifiedBaseCommits.clear()
-          verifiedExpectedBaseBranches.clear()
-          verifyRounds.push({ round, passed: false, outputTail })
-          sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail })
+      const isDirectPush = rawPatch.targetPrNumber !== undefined && effectiveAllowPushToPrBranch
+      // If pushing directly to a PR head branch, authorize targetPrNumber and resolve its exact head ref before verification.
+      if (isDirectPush) {
+        if (allowedTargetNumbers !== undefined && !allowedTargetNumbers.includes(rawPatch.targetPrNumber!)) {
+          failVerifyRound(`Blocked by protected path policy: propose_patch target #${rawPatch.targetPrNumber} is not permitted for this job.`)
           return
         }
-        const prObj = githubObject(targetPrRes.value.data)
-        const headObj = prObj ? githubObject(prObj.head) : null
-        const targetHeadRef = typeof headObj?.ref === 'string' && isValidGitBranchRef(headObj.ref.trim())
-          ? headObj.ref.trim()
-          : undefined
-        if (!targetHeadRef) {
-          const outputTail = truncateOutput(
-            `Target PR #${rawPatch.targetPrNumber} did not return a valid head branch ref.`,
-            MAX_VERIFY_OUTPUT_CHARS,
-          )
-          patchVerified = false
-          verifiedPatchProposals = []
-          verifiedBaseCommits.clear()
-          verifiedExpectedBaseBranches.clear()
-          verifyRounds.push({ round, passed: false, outputTail })
-          sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail })
+        if (seenDirectPushPrNumbers.has(rawPatch.targetPrNumber!)) {
+          failVerifyRound(`Multiple patches in one round cannot target the same PR #${rawPatch.targetPrNumber} for direct push.`)
           return
         }
-        exactBaseRefIndices.add(i)
-        effectivePatch = { ...rawPatch, baseBranch: targetHeadRef }
+        seenDirectPushPrNumbers.add(rawPatch.targetPrNumber!)
+        if (hasGitHubAuth) {
+          const targetPrRes = await githubRest('read', `${repoPath}/pulls/${rawPatch.targetPrNumber}`)
+          if (targetPrRes._tag === 'Err') {
+            failVerifyRound(`Failed to resolve target PR #${rawPatch.targetPrNumber} before verify: ${targetPrRes.error.message}`)
+            return
+          }
+          const prObj = githubObject(targetPrRes.value.data)
+          if (!prObj || prObj.state !== 'open') {
+            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} is not open.`)
+            return
+          }
+          const headObj = githubObject(prObj.head)
+          const headRepoObj = githubObject(headObj?.repo)
+          const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
+          if (headRepoFullName.toLowerCase() !== options.repository.toLowerCase()) {
+            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} is from a fork and cannot be pushed to directly.`)
+            return
+          }
+          const targetHeadRef = typeof headObj?.ref === 'string' && isValidGitBranchRef(headObj.ref.trim())
+            ? headObj.ref.trim()
+            : undefined
+          if (!targetHeadRef) {
+            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} did not return a valid head branch ref.`)
+            return
+          }
+          destinationBranchByIndex.set(i, targetHeadRef)
+          exactBaseRefIndices.add(i)
+          effectivePatch = { ...rawPatch, baseBranch: targetHeadRef }
+        }
       }
-      // If updating an existing open stacked PR with baseBranch omitted, resolve its current PR base
+      // Whenever the branch-publishing path is used and baseBranch is omitted, resolve any existing open PR's base
       // before verification so verification and publishing use the exact same parent branch.
-      else if (
-        rawPatch.baseBranch === undefined
-        && rawPatch.targetPrNumber === undefined
-        && hasGitHubAuth
-      ) {
+      else if (rawPatch.baseBranch === undefined && hasGitHubAuth) {
         const existingRes = await githubRest(
           'read',
           `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedRepo.value.owner}:${resolvedBranch}`)}`,
         )
         if (existingRes._tag === 'Err') {
-          const outputTail = truncateOutput(
-            `Failed to look up existing PR base for "${resolvedBranch}" before verify: ${existingRes.error.message}`,
-            MAX_VERIFY_OUTPUT_CHARS,
-          )
-          patchVerified = false
-          verifiedPatchProposals = []
-          verifiedBaseCommits.clear()
-          verifiedExpectedBaseBranches.clear()
-          verifyRounds.push({ round, passed: false, outputTail })
-          sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail })
+          failVerifyRound(`Failed to look up existing PR base for "${resolvedBranch}" before verify: ${existingRes.error.message}`)
           return
         }
         if (Array.isArray(existingRes.value.data)) {
@@ -3780,7 +3783,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         return
       }
 
-      const chain = resolvePatchVerifyChain(resolvedBatch, i, defaultBaseBranch, effectiveJobId, exactBaseRefIndices)
+      const chain = resolvePatchVerifyChain(resolvedBatch, i, defaultBaseBranch, effectiveJobId, exactBaseRefIndices, destinationBranchByIndex)
       const existingPinnedSha = chain.remoteBaseRef ? batchPinnedBaseCommits.get(chain.remoteBaseRef) : undefined
       let verifyGitAuthToken: string | undefined
       if (chain.remoteBaseRef && !existingPinnedSha && trustedGitHubServerOrigin) {

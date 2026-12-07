@@ -2148,6 +2148,9 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           if (pushedResult._tag === 'Err')
             return pushedResult
 
+          publishedLocalBranches.add(headRef)
+          publishedBranchByRequestedName.set(headRef, headRef)
+
           const url = typeof prObj.html_url === 'string' ? prObj.html_url : undefined
           return ok({
             type: 'propose_patch',
