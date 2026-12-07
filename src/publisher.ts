@@ -25,7 +25,7 @@ import {
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { evaluateIssueScore, isBlockingFinding } from './presets/scoring.ts'
 import { isProtectedPath } from './profile.ts'
-import { isValidStateKey, normalizeStateKey } from './protocol.ts'
+import { isValidGitBranchRef, isValidStateKey, normalizeStateKey } from './protocol.ts'
 import {
   cleanFindingSummary,
   extractBlockingSummaries,
@@ -111,7 +111,7 @@ export type PublishedOutput
     | { type: 'set_labels', number: number, added: string[], removed: string[] }
     | { type: 'create_issue', number: number, url?: string, created: boolean }
     | { type: 'upsert_issue', number: number, stateKey: string, url?: string, action: 'created' | 'updated' | 'closed' | 'noop' }
-    | { type: 'propose_patch', branch: string, prNumber: number, url?: string, created: boolean, draft: boolean, pushedToPrBranch?: boolean }
+    | { type: 'propose_patch', branch: string, baseBranch?: string, prNumber: number, url?: string, created: boolean, draft: boolean, pushedToPrBranch?: boolean }
     | { type: 'enable_auto_merge', prNumber: number, mergeMethod: 'SQUASH' | 'MERGE' | 'REBASE', enabled: boolean }
     | { type: 'triage_issue', issueNumber: number, commentId: number, url?: string, updated: boolean, labels: string[] }
     | { type: 'update_pr', prNumber: number, url?: string, updated: boolean }
@@ -605,7 +605,7 @@ function decorateBody(body: string, markers: readonly (string | undefined)[], di
   return parts.filter(part => part.length > 0).join('\n\n')
 }
 
-function resolvePatchBranchName(branchName: string | undefined, title: string, jobId?: string): string {
+export function resolvePatchBranchName(branchName: string | undefined, title: string, jobId?: string): string {
   const raw = branchName?.trim() || title.trim()
   const withoutPrefix = raw.replace(/^pulld\//i, '')
   const slug = withoutPrefix
@@ -816,6 +816,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
 
   let resolvedAppActorLogin: string | undefined
   let appActorLoginAttempted = false
+  const publishedBranchByRequestedName = new Map<string, string>()
 
   const resolveTrustOptions = async (signal?: AbortSignal): Promise<TrustedStateAuthorOptions> => {
     const trustAppId = derivedAppAuth?.appId ?? options.identity?.appId
@@ -2132,9 +2133,65 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         }
 
         const branchName = resolvePatchBranchName(scrubbed.branchName, scrubbed.title, options.jobId)
-        const checkoutArgs = options.baseRef
-          ? ['checkout', '-B', branchName, options.baseRef]
-          : ['checkout', '-B', branchName]
+        const rawBaseBranch = scrubbed.baseBranch?.trim()
+        if (rawBaseBranch !== undefined && !isValidGitBranchRef(rawBaseBranch)) {
+          return err({
+            _tag: 'Configuration',
+            message: `Invalid propose_patch baseBranch ref: "${rawBaseBranch}".`,
+          })
+        }
+        const effectiveBaseBranch = rawBaseBranch !== undefined
+          ? (publishedBranchByRequestedName.get(rawBaseBranch) ?? rawBaseBranch)
+          : baseBranch
+        if (!isValidGitBranchRef(effectiveBaseBranch)) {
+          return err({
+            _tag: 'Configuration',
+            message: `Invalid propose_patch baseBranch ref: "${effectiveBaseBranch}".`,
+          })
+        }
+        if (branchName === effectiveBaseBranch) {
+          return err({
+            _tag: 'Configuration',
+            message: `propose_patch branchName "${branchName}" cannot equal baseBranch "${effectiveBaseBranch}".`,
+          })
+        }
+
+        let checkoutArgs: string[]
+        if (effectiveBaseBranch === baseBranch) {
+          if (options.baseRef) {
+            checkoutArgs = ['checkout', '-B', branchName, options.baseRef]
+          }
+          else if (publishedBranchByRequestedName.size > 0) {
+            const localDefaultRef = await runGit(
+              ['rev-parse', '--verify', '--quiet', `refs/heads/${baseBranch}`],
+              options.workspaceDir,
+            )
+            checkoutArgs = localDefaultRef._tag === 'Ok'
+              ? ['checkout', '-B', branchName, `refs/heads/${baseBranch}`]
+              : ['checkout', '-B', branchName]
+          }
+          else {
+            checkoutArgs = ['checkout', '-B', branchName]
+          }
+        }
+        else {
+          const localBaseRef = await runGit(
+            ['rev-parse', '--verify', '--quiet', `refs/heads/${effectiveBaseBranch}`],
+            options.workspaceDir,
+          )
+          if (localBaseRef._tag === 'Ok') {
+            checkoutArgs = ['checkout', '-B', branchName, `refs/heads/${effectiveBaseBranch}`]
+          }
+          else {
+            const fetchedBase = await runGit(
+              ['fetch', 'origin', `refs/heads/${effectiveBaseBranch}:refs/remotes/origin/${effectiveBaseBranch}`],
+              options.workspaceDir,
+            )
+            if (fetchedBase._tag === 'Err')
+              return fetchedBase
+            checkoutArgs = ['checkout', '-B', branchName, `origin/${effectiveBaseBranch}`]
+          }
+        }
         const checkout = await runGit(checkoutArgs, options.workspaceDir)
         if (checkout._tag === 'Err')
           return checkout
@@ -2142,6 +2199,10 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         const pushedResult = await applyCommitAndPush(branchName)
         if (pushedResult._tag === 'Err')
           return pushedResult
+
+        publishedBranchByRequestedName.set(branchName, branchName)
+        if (scrubbed.branchName?.trim())
+          publishedBranchByRequestedName.set(scrubbed.branchName.trim(), branchName)
 
         const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         const draft = scrubbed.draft ?? true
@@ -2161,7 +2222,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           if (existing && githubId(existing.number)) {
             const updated = await githubRequest('contents_write', `${repoPath}/pulls/${existing.number}`, {
               method: 'PATCH',
-              body: { title: scrubbed.title, body },
+              body: { title: scrubbed.title, body, base: effectiveBaseBranch },
               signal,
             })
             if (updated._tag === 'Err')
@@ -2172,6 +2233,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             return ok({
               type: 'propose_patch',
               branch: branchName,
+              baseBranch: effectiveBaseBranch,
               prNumber: existing.number,
               ...(url ? { url } : {}),
               created: false,
@@ -2186,7 +2248,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             title: scrubbed.title,
             body,
             head: branchName,
-            base: baseBranch,
+            base: effectiveBaseBranch,
             draft,
           },
           signal,
@@ -2199,6 +2261,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         return ok({
           type: 'propose_patch',
           branch: branchName,
+          baseBranch: effectiveBaseBranch,
           prNumber,
           ...(url ? { url } : {}),
           created: true,

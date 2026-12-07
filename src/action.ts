@@ -50,6 +50,7 @@ import { selectEffectiveModelTier } from './presets/policy.ts'
 import { assessPullRequest, detectImplementationDrift, hasAdvisoryFindingRisk, isBlockingFinding, worthToValue } from './presets/scoring.ts'
 import {
   clampAllowedOutputsForTrustTier,
+  isValidGitBranchRef,
   isValidStateKey,
   MAX_VERIFY_OUTPUT_CHARS,
   normalizeStateKey,
@@ -67,6 +68,7 @@ import {
   isTrustedStateAuthor,
   MAX_STATE_ISSUE_PAGES,
   parseGitHubLinkHeader,
+  resolvePatchBranchName,
   toSameOriginApiPath,
   validateProposalPolicy,
 } from './publisher.ts'
@@ -116,6 +118,10 @@ export interface AgentTraceEntry {
 export interface VerifyExecutionInput {
   round: number
   proposal: Extract<SafeOutputProposal, { type: 'propose_patch' }>
+  /** Earlier patches in the same round forming the ancestor chain when `proposal.baseBranch` stacks on them. */
+  ancestorProposals?: readonly Extract<SafeOutputProposal, { type: 'propose_patch' }>[]
+  /** Remote base branch to fetch and check out before applying patches when stacking on an existing remote branch. */
+  baseRef?: string
   verifyCommand: string
   workspaceDir: string
   signal?: AbortSignal
@@ -673,27 +679,149 @@ async function probeVerifyBwrapAvailable(): Promise<boolean> {
   return verifyBwrapAvailableCache
 }
 
+function normalizeActionBaseBranch(baseRef?: string): string {
+  const trimmed = baseRef?.trim()
+  if (!trimmed)
+    return 'main'
+  return trimmed
+    .replace(/^refs\/remotes\/origin\//, '')
+    .replace(/^refs\/heads\//, '')
+    .replace(/^origin\//, '')
+}
+
+type PatchProposal = Extract<SafeOutputProposal, { type: 'propose_patch' }>
+
+function resolvePatchVerifyChain(
+  patches: readonly PatchProposal[],
+  index: number,
+  defaultBaseBranch: string,
+  jobId: string,
+): { ancestorProposals: PatchProposal[], remoteBaseRef?: string } {
+  const indexByBranch = new Map<string, number>()
+  for (let j = 0; j < index; j++) {
+    const earlier = patches[j]!
+    const resolved = resolvePatchBranchName(earlier.branchName, earlier.title, jobId)
+    indexByBranch.set(resolved, j)
+    const rawBranch = earlier.branchName?.trim()
+    if (rawBranch)
+      indexByBranch.set(rawBranch, j)
+  }
+
+  const ancestorsReversed: PatchProposal[] = []
+  const visited = new Set<number>([index])
+  let cursor = index
+  while (true) {
+    const requestedBase = patches[cursor]?.baseBranch?.trim()
+    if (!requestedBase)
+      break
+    const parentIdx = indexByBranch.get(requestedBase)
+    if (parentIdx === undefined || parentIdx >= cursor || visited.has(parentIdx))
+      break
+    visited.add(parentIdx)
+    ancestorsReversed.push(patches[parentIdx]!)
+    cursor = parentIdx
+  }
+
+  const rootBase = patches[cursor]?.baseBranch?.trim()
+  const remoteBaseRef = rootBase && rootBase !== defaultBaseBranch && !indexByBranch.has(rootBase)
+    ? rootBase
+    : undefined
+
+  return {
+    ancestorProposals: ancestorsReversed.reverse(),
+    ...(remoteBaseRef ? { remoteBaseRef } : {}),
+  }
+}
+
 async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed: boolean, output: string }> {
   const tempDir = await mkdtemp(join(tmpdir(), 'pulld-verify-'))
-  const patchPath = join(tempDir, `round-${input.round}.patch`)
+  const originalHeadBranch = await execFileAsync('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+    cwd: input.workspaceDir,
+    maxBuffer: 1024 * 1024,
+  }).then(({ stdout }) => stdout.trim(), () => '')
+  const originalHeadRef = originalHeadBranch || await execFileAsync('git', ['rev-parse', 'HEAD'], {
+    cwd: input.workspaceDir,
+    maxBuffer: 1024 * 1024,
+  }).then(({ stdout }) => stdout.trim(), () => '')
+  let switchedBaseRef = false
   await runGitResetClean(input.workspaceDir)
   try {
-    await writeFile(patchPath, input.proposal.diff, 'utf8')
-    const applied = await execFileAsync('git', ['apply', patchPath], {
-      cwd: input.workspaceDir,
-      maxBuffer: 2 * 1024 * 1024,
-    }).then(() => ok(undefined), (error: unknown) => {
-      const detail = typeof error === 'object' && error !== null && 'stderr' in error
-        ? String(error.stderr)
-        : error instanceof Error
-          ? error.message
-          : String(error)
-      return err(detail)
-    })
-    if (applied._tag === 'Err') {
-      return {
-        passed: false,
-        output: `Failed to apply patch in verify round ${input.round}:\n${applied.error}`,
+    if (input.baseRef) {
+      if (!isValidGitBranchRef(input.baseRef)) {
+        return {
+          passed: false,
+          output: `Invalid baseBranch "${input.baseRef}" in verify round ${input.round}.`,
+        }
+      }
+      const fetched = await execFileAsync(
+        'git',
+        ['fetch', 'origin', `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`],
+        { cwd: input.workspaceDir, maxBuffer: 2 * 1024 * 1024 },
+      ).then(() => ok(`origin/${input.baseRef}`), async (fetchError: unknown) => {
+        const localExists = await execFileAsync(
+          'git',
+          ['rev-parse', '--verify', '--quiet', `refs/heads/${input.baseRef}`],
+          { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
+        ).then(() => true, () => false)
+        if (localExists)
+          return ok(`refs/heads/${input.baseRef}`)
+        const detail = typeof fetchError === 'object' && fetchError !== null && 'stderr' in fetchError
+          ? String(fetchError.stderr)
+          : fetchError instanceof Error
+            ? fetchError.message
+            : String(fetchError)
+        return err(detail)
+      })
+      if (fetched._tag === 'Err') {
+        return {
+          passed: false,
+          output: `Failed to fetch baseBranch "${input.baseRef}" in verify round ${input.round}:\n${fetched.error}`,
+        }
+      }
+      const checkedOut = await execFileAsync('git', ['checkout', '--detach', fetched.value], {
+        cwd: input.workspaceDir,
+        maxBuffer: 2 * 1024 * 1024,
+      }).then(() => ok(undefined), (error: unknown) => {
+        const detail = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr)
+          : error instanceof Error
+            ? error.message
+            : String(error)
+        return err(detail)
+      })
+      if (checkedOut._tag === 'Err') {
+        return {
+          passed: false,
+          output: `Failed to checkout baseBranch "${input.baseRef}" in verify round ${input.round}:\n${checkedOut.error}`,
+        }
+      }
+      switchedBaseRef = true
+    }
+
+    const patchChain = [...(input.ancestorProposals ?? []), input.proposal]
+    for (let step = 0; step < patchChain.length; step++) {
+      const currentPatch = patchChain[step]!
+      const patchPath = join(tempDir, `round-${input.round}-step-${step}.patch`)
+      await writeFile(patchPath, currentPatch.diff, 'utf8')
+      const applied = await execFileAsync('git', ['apply', patchPath], {
+        cwd: input.workspaceDir,
+        maxBuffer: 2 * 1024 * 1024,
+      }).then(() => ok(undefined), (error: unknown) => {
+        const detail = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr)
+          : error instanceof Error
+            ? error.message
+            : String(error)
+        return err(detail)
+      })
+      if (applied._tag === 'Err') {
+        const isAncestor = step < patchChain.length - 1
+        return {
+          passed: false,
+          output: isAncestor
+            ? `Failed to apply ancestor patch "${currentPatch.title}" in verify round ${input.round}:\n${applied.error}`
+            : `Failed to apply patch in verify round ${input.round}:\n${applied.error}`,
+        }
       }
     }
 
@@ -718,6 +846,15 @@ async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed
   }
   finally {
     await runGitResetClean(input.workspaceDir)
+    if (switchedBaseRef && originalHeadRef) {
+      await execFileAsync('git', ['checkout', '--force', originalHeadRef], {
+        cwd: input.workspaceDir,
+        maxBuffer: 1024 * 1024,
+      }).catch(() => {
+        // Best-effort restore of original HEAD after checking out remote baseBranch.
+      })
+      await runGitResetClean(input.workspaceDir)
+    }
     await rm(tempDir, { recursive: true, force: true }).catch(() => {
       // Best-effort cleanup of temp verify patch directory.
     })
@@ -878,10 +1015,15 @@ export function formatActionSummaryMarkdown(
             lines.push(`- State issue \`${item.stateKey}\` (${item.action})`)
           break
         case 'propose_patch':
-          if (item.pushedToPrBranch)
+          if (item.pushedToPrBranch) {
             lines.push(`- Patch pushed to PR #${item.prNumber} on \`${item.branch}\`${item.url ? `: ${item.url}` : ''}`)
-          else
-            lines.push(`- Patch PR #${item.prNumber} on \`${item.branch}\` (${item.draft ? 'draft' : 'ready'})${item.url ? `: ${item.url}` : ''}`)
+          }
+          else {
+            const baseSuffix = item.baseBranch && item.baseBranch !== 'main' && item.baseBranch !== 'master'
+              ? ` -> \`${item.baseBranch}\``
+              : ''
+            lines.push(`- Patch PR #${item.prNumber} on \`${item.branch}\`${baseSuffix} (${item.draft ? 'draft' : 'ready'})${item.url ? `: ${item.url}` : ''}`)
+          }
           break
         case 'enable_auto_merge':
           lines.push(`- Auto-merge on PR #${item.prNumber} (\`${item.mergeMethod}\`, ${item.enabled ? 'enabled' : 'disabled'})`)
@@ -2702,11 +2844,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const openPullRequests = Array.isArray(effectiveContextJson?.openPullRequests)
       ? effectiveContextJson.openPullRequests
       : undefined
+    const outdatedDependencies = effectiveContextJson !== undefined && 'outdatedDependencies' in effectiveContextJson
+      ? effectiveContextJson.outdatedDependencies
+      : undefined
     const gateDecision = evaluateBuiltInRoutineGate({
       routine: routineName,
       hasOpenStateIssue: stateIssue !== null,
       ...(failedRuns !== undefined ? { failedRuns } : {}),
       ...(openPullRequests !== undefined ? { openPullRequests } : {}),
+      ...(outdatedDependencies !== undefined ? { outdatedDependencies } : {}),
     })
     if (gateDecision?._tag === 'Skip')
       return returnNeutralNoOp(gateDecision.reason ? `Routine "${routineName}" skipped: ${gateDecision.reason}` : `Routine "${routineName}" skipped. Exiting neutrally.`)
@@ -3330,14 +3476,137 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   let currentProposalRound = 0
   const nonPatchProposals: SafeOutputProposal[] = []
-  let latestPatchProposal: Extract<SafeOutputProposal, { type: 'propose_patch' }> | null = null
+  let roundPatchProposals: PatchProposal[] = []
+  let verifiedPatchProposals: PatchProposal[] = []
   let patchVerified = false
   const verifyRounds: VerifyRoundSummary[] = []
   let malformedProposalsSummary: string | undefined
+  let pendingVerifyRound: number | null = null
+  let pendingVerifyTimer: ReturnType<typeof setTimeout> | undefined
+  const defaultBaseBranch = normalizeActionBaseBranch(options.baseRef)
+  const VERIFY_BATCH_SETTLE_MS = 200
 
   const sendFrame = (frame: unknown): void => {
     if (activeSocket && activeSocket.readyState === 1)
       activeSocket.send(JSON.stringify(frame))
+  }
+
+  let eventQueue: Promise<void> = Promise.resolve()
+
+  const clearPendingVerifyTimer = (): void => {
+    if (pendingVerifyTimer !== undefined) {
+      clearTimeout(pendingVerifyTimer)
+      pendingVerifyTimer = undefined
+    }
+  }
+
+  const flushPendingVerify = async (): Promise<void> => {
+    clearPendingVerifyTimer()
+    if (!verifyCommand || pendingVerifyRound === null || roundPatchProposals.length === 0)
+      return
+
+    const round = pendingVerifyRound
+    const batch = [...roundPatchProposals]
+    pendingVerifyRound = null
+
+    const passedOutputs: string[] = []
+    for (let i = 0; i < batch.length; i++) {
+      const patch = batch[i]!
+      const policy = validateProposalPolicy(patch, {
+        allowedOutputs,
+        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+      })
+      if (policy._tag === 'Err') {
+        const message = batch.length === 1
+          ? `Blocked by protected path policy: ${policy.error.message}`
+          : `Patch ${i + 1} ("${patch.title}") failed verify: blocked by protected path policy: ${policy.error.message}`
+        const outputTail = truncateOutput(message, MAX_VERIFY_OUTPUT_CHARS)
+        patchVerified = false
+        verifiedPatchProposals = []
+        verifyRounds.push({ round, passed: false, outputTail })
+        log(`[pulld] system: Verify round ${round} blocked by policy: ${policy.error.message}`)
+        sendFrame({
+          _tag: 'ClientVerifyResult',
+          jobId: effectiveJobId,
+          round,
+          passed: false,
+          outputTail,
+        })
+        return
+      }
+
+      if (!options.workspaceDir) {
+        const outputTail = truncateOutput(
+          'Cannot run verify command without workspaceDir.',
+          MAX_VERIFY_OUTPUT_CHARS,
+        )
+        patchVerified = false
+        verifiedPatchProposals = []
+        verifyRounds.push({ round, passed: false, outputTail })
+        sendFrame({
+          _tag: 'ClientVerifyResult',
+          jobId: effectiveJobId,
+          round,
+          passed: false,
+          outputTail,
+        })
+        return
+      }
+
+      const chain = resolvePatchVerifyChain(batch, i, defaultBaseBranch, effectiveJobId)
+      const label = batch.length > 1 ? ` (patch ${i + 1}/${batch.length}: ${patch.title})` : ''
+      log(`[pulld] system: Running verify round ${round}${label}: ${verifyCommand}`)
+      const outcome = await verifyExecutor({
+        round,
+        proposal: patch,
+        ...(chain.ancestorProposals.length > 0 ? { ancestorProposals: chain.ancestorProposals } : {}),
+        ...(chain.remoteBaseRef ? { baseRef: chain.remoteBaseRef } : {}),
+        verifyCommand,
+        workspaceDir: options.workspaceDir,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      if (!outcome.passed) {
+        const detail = batch.length === 1
+          ? outcome.output
+          : `Patch ${i + 1} ("${patch.title}") failed verify:\n${outcome.output}`
+        const outputTail = truncateOutput(detail, MAX_VERIFY_OUTPUT_CHARS)
+        patchVerified = false
+        verifiedPatchProposals = []
+        verifyRounds.push({ round, passed: false, outputTail })
+        log(`[pulld] system: Verify round ${round}${label} failed.`)
+        sendFrame({
+          _tag: 'ClientVerifyResult',
+          jobId: effectiveJobId,
+          round,
+          passed: false,
+          outputTail,
+        })
+        return
+      }
+      passedOutputs.push(batch.length === 1 ? outcome.output : `Patch ${i + 1} ("${patch.title}"):\n${outcome.output}`)
+    }
+
+    const outputTail = truncateOutput(passedOutputs.join('\n\n'), MAX_VERIFY_OUTPUT_CHARS)
+    verifiedPatchProposals = batch
+    patchVerified = true
+    verifyRounds.push({ round, passed: true, outputTail })
+    log(`[pulld] system: Verify round ${round} passed.`)
+    sendFrame({
+      _tag: 'ClientVerifyResult',
+      jobId: effectiveJobId,
+      round,
+      passed: true,
+      outputTail,
+    })
+  }
+
+  const schedulePendingVerify = (round: number): void => {
+    pendingVerifyRound = round
+    clearPendingVerifyTimer()
+    pendingVerifyTimer = setTimeout(() => {
+      pendingVerifyTimer = undefined
+      eventQueue = eventQueue.then(() => flushPendingVerify())
+    }, VERIFY_BATCH_SETTLE_MS)
   }
 
   const handleEvent = async (event: JobEvent): Promise<void> => {
@@ -3380,82 +3649,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         if (event.round < currentProposalRound)
           break
         if (event.round > currentProposalRound) {
+          await flushPendingVerify()
           currentProposalRound = event.round
           nonPatchProposals.length = 0
-          latestPatchProposal = null
+          roundPatchProposals = []
+          verifiedPatchProposals = []
           patchVerified = false
         }
         const proposal = event.proposal
         if (proposal.type === 'propose_patch') {
           if (verifyCommand) {
-            const policy = validateProposalPolicy(proposal, {
-              allowedOutputs,
-              ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
-            })
-            if (policy._tag === 'Err') {
-              const outputTail = truncateOutput(
-                `Blocked by protected path policy: ${policy.error.message}`,
-                MAX_VERIFY_OUTPUT_CHARS,
-              )
-              patchVerified = false
-              latestPatchProposal = null
-              verifyRounds.push({ round: event.round, passed: false, outputTail })
-              log(`[pulld] system: Verify round ${event.round} blocked by policy: ${policy.error.message}`)
-              sendFrame({
-                _tag: 'ClientVerifyResult',
-                jobId: effectiveJobId,
-                round: event.round,
-                passed: false,
-                outputTail,
-              })
-              break
-            }
-
-            if (!options.workspaceDir) {
-              const outputTail = truncateOutput(
-                'Cannot run verify command without workspaceDir.',
-                MAX_VERIFY_OUTPUT_CHARS,
-              )
-              patchVerified = false
-              latestPatchProposal = null
-              verifyRounds.push({ round: event.round, passed: false, outputTail })
-              sendFrame({
-                _tag: 'ClientVerifyResult',
-                jobId: effectiveJobId,
-                round: event.round,
-                passed: false,
-                outputTail,
-              })
-              break
-            }
-
-            log(`[pulld] system: Running verify round ${event.round}: ${verifyCommand}`)
-            const outcome = await verifyExecutor({
-              round: event.round,
-              proposal,
-              verifyCommand,
-              workspaceDir: options.workspaceDir,
-              ...(options.signal ? { signal: options.signal } : {}),
-            })
-            const outputTail = truncateOutput(outcome.output, MAX_VERIFY_OUTPUT_CHARS)
-            verifyRounds.push({ round: event.round, passed: outcome.passed, outputTail })
-            if (outcome.passed) {
-              latestPatchProposal = proposal
-              patchVerified = true
-              log(`[pulld] system: Verify round ${event.round} passed.`)
-            }
-            else {
-              latestPatchProposal = null
-              patchVerified = false
-              log(`[pulld] system: Verify round ${event.round} failed.`)
-            }
-            sendFrame({
-              _tag: 'ClientVerifyResult',
-              jobId: effectiveJobId,
-              round: event.round,
-              passed: outcome.passed,
-              outputTail,
-            })
+            roundPatchProposals.push(proposal)
+            patchVerified = false
+            verifiedPatchProposals = []
+            schedulePendingVerify(event.round)
           }
           else {
             const policy = validateProposalPolicy(proposal, {
@@ -3463,7 +3670,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
               ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
             })
             if (policy._tag === 'Ok') {
-              latestPatchProposal = proposal
+              roundPatchProposals.push(proposal)
+              verifiedPatchProposals.push(proposal)
               patchVerified = true
             }
             else {
@@ -3488,6 +3696,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
       case 'job.completed':
         claimed = true
+        await flushPendingVerify()
         terminalStatus = event.status
         terminalMessage = event.message
         terminalUsage = event.usage
@@ -3495,8 +3704,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         break
     }
   }
-
-  let eventQueue: Promise<void> = Promise.resolve()
 
   const streamResult = await new Promise<Result<void, TaskFailure>>((resolveStream) => {
     let finished = false
@@ -3507,6 +3714,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (finished)
         return
       finished = true
+      clearPendingVerifyTimer()
       clearTimeout(daemonTimer)
       if (reconnectTimer)
         clearTimeout(reconnectTimer)
@@ -3588,7 +3796,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           if (frame.lastSeq > lastSeq)
             lastSeq = frame.lastSeq
           if (frame.state === 'succeeded' || frame.state === 'failed' || frame.state === 'cancelled') {
-            eventQueue = eventQueue.then(() => {
+            eventQueue = eventQueue.then(async () => {
+              await flushPendingVerify()
               if (!terminalStatus)
                 terminalStatus = frame.state as JobTerminalStatus
               finish(ok(undefined))
@@ -3651,8 +3860,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const assembledProposals: SafeOutputProposal[] = [...nonPatchProposals]
-  if (latestPatchProposal && patchVerified)
-    assembledProposals.push(latestPatchProposal)
+  if (patchVerified && verifiedPatchProposals.length > 0)
+    assembledProposals.push(...verifiedPatchProposals)
   const finalProposals = deduplicateFinalProposals(assembledProposals)
 
   const finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'

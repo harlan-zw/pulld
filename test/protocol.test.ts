@@ -6,6 +6,7 @@ import {
   parseSafeOutputProposal,
   UNTRUSTED_ALLOWED_OUTPUTS,
 } from '../src/protocol.ts'
+import { scrubProposal } from '../src/scrubber.ts'
 
 function baseJob(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -135,5 +136,87 @@ describe('parseJobSpec', () => {
     expect(extracted).toEqual([
       { type: 'update_pr', prNumber: 12, title: 'fix: valid title' },
     ])
+  })
+
+  it('validates propose_patch baseBranch refs, preserves baseBranch through scrubProposal, and documents stacking in driver prompt', () => {
+    const sampleDiff = 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-a\n+b\n'
+
+    const validParsed = parseSafeOutputProposal({
+      type: 'propose_patch',
+      branchName: 'chore/deps-major',
+      baseBranch: '  chore/deps-minor-patch  ',
+      title: 'chore(deps): major updates',
+      body: 'Stacked on `chore/deps-minor-patch`.',
+      diff: sampleDiff,
+      draft: true,
+    })
+    expect(validParsed).toEqual({
+      _tag: 'Ok',
+      value: {
+        type: 'propose_patch',
+        branchName: 'chore/deps-major',
+        baseBranch: 'chore/deps-minor-patch',
+        title: 'chore(deps): major updates',
+        body: 'Stacked on `chore/deps-minor-patch`.',
+        diff: sampleDiff,
+        draft: true,
+      },
+    })
+
+    if (validParsed._tag === 'Ok') {
+      const scrubbed = scrubProposal(validParsed.value)
+      expect(scrubbed).toMatchObject({
+        type: 'propose_patch',
+        branchName: 'chore/deps-major',
+        baseBranch: 'chore/deps-minor-patch',
+      })
+    }
+
+    for (const badBase of [
+      '',
+      '   ',
+      123,
+      null,
+      '-leading-dash',
+      'a..b',
+      'has space',
+      'has\ttab',
+      'has\nnewline',
+      'bad~1',
+      'bad^2',
+      'bad:ref',
+      'bad?ref',
+      'bad*ref',
+      'bad[0]',
+      'bad\\slash',
+      'bad@{1}',
+      'trailing.',
+      'branch.lock',
+      'trailing/',
+      '/leading',
+      'double//slash',
+      'a'.repeat(201),
+    ]) {
+      const parsed = parseSafeOutputProposal({
+        type: 'propose_patch',
+        title: 'chore(deps): major updates',
+        body: 'Body',
+        diff: sampleDiff,
+        baseBranch: badBase,
+      })
+      expect(parsed._tag, JSON.stringify(badBase)).toBe('Err')
+      if (parsed._tag === 'Err') {
+        expect(parsed.error._tag).toBe('Configuration')
+        expect(parsed.error.message).toContain('baseBranch')
+      }
+    }
+
+    const jobResult = parseJobSpec(baseJob({ allowedOutputs: ['propose_patch'] }))
+    expect(jobResult._tag).toBe('Ok')
+    if (jobResult._tag === 'Ok') {
+      const prompt = buildDriverSystemPrompt(jobResult.value)
+      expect(prompt).toContain('"baseBranch":"<parent-branch>"')
+      expect(prompt).toContain('To stack PR #2 on top of PR #1')
+    }
   })
 })

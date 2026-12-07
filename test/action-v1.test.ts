@@ -4873,4 +4873,213 @@ describe('pulld action v1', () => {
     })
     expect(issueImplement?.modelTier).toBeUndefined()
   })
+
+  it('verifies stacked propose_patch proposals in order with ancestor patches applied and publishes both cleanly', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-stack-ws-'))
+    tempDirs.push(wsDir)
+    await execFileAsync('git', ['init', '--initial-branch=main'], { cwd: wsDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: wsDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: wsDir })
+    await writeFile(join(wsDir, 'deps.json'), '{"a":"1.0.0","b":"1.0.0"}\n', 'utf8')
+    await execFileAsync('git', ['add', 'deps.json'], { cwd: wsDir })
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: wsDir })
+
+    const patch1Diff = [
+      'diff --git a/deps.json b/deps.json',
+      '--- a/deps.json',
+      '+++ b/deps.json',
+      '@@ -1 +1 @@',
+      '-{"a":"1.0.0","b":"1.0.0"}',
+      '+{"a":"1.1.0","b":"1.0.0"}',
+      '',
+    ].join('\n')
+    const patch2Diff = [
+      'diff --git a/deps.json b/deps.json',
+      '--- a/deps.json',
+      '+++ b/deps.json',
+      '@@ -1 +1 @@',
+      '-{"a":"1.1.0","b":"1.0.0"}',
+      '+{"a":"1.1.0","b":"2.0.0"}',
+      '',
+    ].join('\n')
+
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const sockets: MockActionSocket[] = []
+    const publishedProposals: SafeOutputProposal[] = []
+    const summaryPath = join(wsDir, 'SUMMARY.md')
+
+    // Uses defaultVerifyPatch against real git repo: PR #2 can ONLY apply and pass if PR #1 is applied first!
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Update dependencies in a stack.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      baseRef: 'main',
+      verifyCommand: 'node -e "const d = JSON.parse(require(\'node:fs\').readFileSync(\'deps.json\', \'utf8\')); if (d.a !== \'1.1.0\') process.exit(1); console.log(\'VERIFIED:\' + d.a + \':\' + d.b)"',
+      relayToken: 'static-client-token',
+      summaryPath,
+      fetch: fetchFn,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/chore/deps-minor-patch', baseBranch: 'main', prNumber: 101, created: true, draft: false }),
+        publishAll: async (proposals) => {
+          publishedProposals.push(...proposals)
+          return ok([
+            { type: 'propose_patch', branch: 'pulld/chore/deps-minor-patch', baseBranch: 'main', prNumber: 101, created: true, draft: false },
+            { type: 'propose_patch', branch: 'pulld/chore/deps-major', baseBranch: 'pulld/chore/deps-minor-patch', prNumber: 102, created: true, draft: true },
+          ])
+        },
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        sockets.push(sock)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = getJobId()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-minor-patch',
+              baseBranch: 'main',
+              title: 'chore(deps): minor and patch updates',
+              body: 'PR 1',
+              diff: patch1Diff,
+              draft: false,
+            },
+          })
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-major',
+              baseBranch: 'chore/deps-minor-patch',
+              title: 'chore(deps): major updates',
+              body: 'PR 2 stacked on PR 1',
+              diff: patch2Diff,
+              draft: true,
+            },
+          })
+          emit(4, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag !== 'Ok')
+      return
+
+    expect(res.value.verifyRounds).toHaveLength(1)
+    expect(res.value.verifyRounds[0]?.passed).toBe(true)
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('VERIFIED:1.1.0:1.0.0')
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('VERIFIED:1.1.0:2.0.0')
+
+    const verifyFrames = sockets[0]!.sent.filter(f => f._tag === 'ClientVerifyResult')
+    expect(verifyFrames).toHaveLength(1)
+    expect(verifyFrames[0]).toMatchObject({ _tag: 'ClientVerifyResult', round: 1, passed: true })
+
+    expect(publishedProposals).toHaveLength(2)
+    expect(publishedProposals[0]).toMatchObject({ type: 'propose_patch', branchName: 'chore/deps-minor-patch' })
+    expect(publishedProposals[1]).toMatchObject({ type: 'propose_patch', branchName: 'chore/deps-major', baseBranch: 'chore/deps-minor-patch' })
+
+    const summaryMd = await readFile(summaryPath, 'utf8')
+    expect(summaryMd).toContain('- Patch PR #101 on `pulld/chore/deps-minor-patch` (ready)')
+    expect(summaryMd).toContain('- Patch PR #102 on `pulld/chore/deps-major` -> `pulld/chore/deps-minor-patch` (draft)')
+  })
+
+  it('reports which stacked patch failed verify and withholds all patches from publishing', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-stack-fail-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'src-file.ts'), 'export const x = 1\n', 'utf8')
+
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const sockets: MockActionSocket[] = []
+    const publishedProposals: SafeOutputProposal[] = []
+
+    const runVerify = vi.fn(async ({ proposal, ancestorProposals }) => {
+      if (proposal.branchName === 'chore/deps-minor-patch')
+        return { passed: true, output: 'PR 1 ok' }
+      expect(ancestorProposals).toHaveLength(1)
+      expect(ancestorProposals?.[0]?.branchName).toBe('chore/deps-minor-patch')
+      return { passed: false, output: 'Breaking major typecheck error' }
+    })
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Update dependencies.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      runVerify,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async (proposals) => {
+          publishedProposals.push(...proposals)
+          return ok([])
+        },
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        sockets.push(sock)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = getJobId()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-minor-patch',
+              title: 'chore(deps): minor updates',
+              body: 'PR 1',
+              diff: ROUND_1_DIFF,
+            },
+          })
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-major',
+              baseBranch: 'chore/deps-minor-patch',
+              title: 'chore(deps): major updates',
+              body: 'PR 2',
+              diff: ROUND_2_DIFF,
+            },
+          })
+          emit(4, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag !== 'Ok')
+      return
+
+    expect(runVerify).toHaveBeenCalledTimes(2)
+    expect(res.value.verifyRounds).toHaveLength(1)
+    expect(res.value.verifyRounds[0]?.passed).toBe(false)
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('Patch 2 ("chore(deps): major updates") failed verify:')
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('Breaking major typecheck error')
+    expect(publishedProposals).toHaveLength(0)
+  })
 })

@@ -35,6 +35,23 @@ export const VALID_SCOPE_FITS = new Set<ReviewScopeFit>(['Focused', 'BatchedFoll
 
 export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review', 'reply_review_comment', 'triage_issue']
 export const STATE_KEY_PATTERN = /^[a-z0-9][\w.:-]{0,63}$/i
+export const MAX_GIT_BRANCH_REF_CHARS = 200
+
+export function isValidGitBranchRef(value: string): boolean {
+  if (value.length === 0 || value.length > MAX_GIT_BRANCH_REF_CHARS)
+    return false
+  if (value === '@' || value.startsWith('-') || value.startsWith('/') || value.endsWith('/') || value.endsWith('.') || value.endsWith('.lock'))
+    return false
+  if (value.includes('..') || value.includes('@{') || value.includes('//'))
+    return false
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u0020\u007F~^:?*[\\]/.test(value))
+    return false
+  const segments = value.split('/')
+  if (segments.some(segment => segment.length === 0 || segment.startsWith('.') || segment.endsWith('.') || segment.endsWith('.lock')))
+    return false
+  return true
+}
 
 export function normalizeStateKey(value: string): string {
   return value.trim().toLowerCase()
@@ -124,6 +141,7 @@ export type SafeOutputProposal
   | {
     type: 'propose_patch'
     branchName?: string
+    baseBranch?: string
     title: string
     body: string
     diff: string
@@ -546,6 +564,15 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         return err({ _tag: 'Configuration', message: 'propose_patch requires a non-empty unified diff up to 2MB.' })
       if (raw.branchName !== undefined && !isNonEmptyString(raw.branchName, 128))
         return err({ _tag: 'Configuration', message: 'propose_patch branchName must be a valid string.' })
+      let baseBranch: string | undefined
+      if (raw.baseBranch !== undefined) {
+        if (typeof raw.baseBranch !== 'string')
+          return err({ _tag: 'Configuration', message: 'propose_patch baseBranch must be a valid git branch name.' })
+        const trimmedBaseBranch = raw.baseBranch.trim()
+        if (!isValidGitBranchRef(trimmedBaseBranch))
+          return err({ _tag: 'Configuration', message: 'propose_patch baseBranch must be a valid git branch ref (non-empty, max 200 chars, no leading "-", "..", whitespace, control chars, "~^:?*[\\", "@{", or trailing ".", ".lock", "/").' })
+        baseBranch = trimmedBaseBranch
+      }
       if (raw.draft !== undefined && typeof raw.draft !== 'boolean')
         return err({ _tag: 'Configuration', message: 'propose_patch draft must be boolean.' })
       if (raw.targetPrNumber !== undefined && !isPositiveInt(raw.targetPrNumber))
@@ -556,6 +583,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         body: raw.body,
         diff: raw.diff,
         ...(raw.branchName !== undefined ? { branchName: raw.branchName.trim() } : {}),
+        ...(baseBranch !== undefined ? { baseBranch } : {}),
         ...(raw.draft !== undefined ? { draft: raw.draft } : {}),
         ...(raw.targetPrNumber !== undefined ? { targetPrNumber: raw.targetPrNumber } : {}),
       })

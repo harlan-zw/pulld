@@ -635,7 +635,57 @@ describe('evaluateBuiltInRoutineGate', () => {
     })).toBeNull()
   })
 
-  it('returns null for other routines', () => {
+  it('handles dependency-updates zero-token skip, closeStateIssue, and proceed cases', () => {
+    expect(evaluateBuiltInRoutineGate({
+      routine: 'dependency-updates',
+      hasOpenStateIssue: false,
+      outdatedDependencies: {},
+    })).toEqual({
+      _tag: 'Skip',
+      reason: 'No outdated dependencies.',
+    })
+
+    expect(evaluateBuiltInRoutineGate({
+      routine: 'dependency-updates',
+      hasOpenStateIssue: false,
+      outdatedDependencies: [],
+    })).toEqual({
+      _tag: 'Skip',
+      reason: 'No outdated dependencies.',
+    })
+
+    expect(evaluateBuiltInRoutineGate({
+      routine: 'dependency-updates',
+      hasOpenStateIssue: true,
+      outdatedDependencies: {},
+    })).toEqual({
+      _tag: 'CloseStateIssue',
+      title: 'Dependency updates: all dependencies current',
+      body: 'No outdated dependencies remain.',
+    })
+
+    expect(evaluateBuiltInRoutineGate({
+      routine: 'dependency-updates',
+      hasOpenStateIssue: true,
+      outdatedDependencies: [],
+    })).toEqual({
+      _tag: 'CloseStateIssue',
+      title: 'Dependency updates: all dependencies current',
+      body: 'No outdated dependencies remain.',
+    })
+
+    expect(evaluateBuiltInRoutineGate({
+      routine: 'dependency-updates',
+      hasOpenStateIssue: false,
+      outdatedDependencies: { vitest: { current: '5.0.3', latest: '5.1.2' } },
+    })).toBeNull()
+
+    expect(evaluateBuiltInRoutineGate({
+      routine: 'dependency-updates',
+      hasOpenStateIssue: false,
+      outdatedDependencies: [{ name: 'vitest', current: '5.0.3', latest: '5.1.2' }],
+    })).toBeNull()
+
     expect(evaluateBuiltInRoutineGate({
       routine: 'dependency-updates',
       hasOpenStateIssue: false,

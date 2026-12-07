@@ -1,5 +1,10 @@
 import type { GitHubAppAuth } from '../src/github-auth.ts'
 import type { SafeOutputProposal } from '../src/protocol.ts'
+import { execFile } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
 import { BUILTIN_REVIEW_POLICIES } from '../src/presets/policy.ts'
 import {
@@ -2951,5 +2956,214 @@ describe('createSafeOutputsPublisher', () => {
     expect(body).toContain('- **Config:** preset `balanced` · `claude` (`claude-opus-5-5`)')
     expect(body).toContain(`- **Logs:** [View CI run](${runUrl})`)
     expect(body).toContain(`<sub>pulld automated review · \`claude\` · \`claude-opus-5-5\` · [run logs](${runUrl}) · \`@pulld review\` · \`@pulld repair\` · a person merges</sub>`)
+  })
+
+  it('stacks propose_patch PR #2 on PR #1 in publishAll, updates base on existing PRs, fetches remote baseBranch, and rejects self-base', async () => {
+    const execGit = promisify(execFile)
+    const rootDir = await mkdtemp(join(tmpdir(), 'pulld-stacked-pub-'))
+    try {
+      const originDir = join(rootDir, 'origin.git')
+      const repoDir = join(rootDir, 'work')
+      await execGit('git', ['init', '--bare', '--initial-branch=main', originDir])
+      await execGit('git', ['clone', originDir, repoDir])
+      await execGit('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+      await execGit('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+      await writeFile(join(repoDir, 'deps.txt'), 'pkg-a@1.0.0\npkg-b@1.0.0\n', 'utf8')
+      await execGit('git', ['add', 'deps.txt'], { cwd: repoDir })
+      await execGit('git', ['commit', '-m', 'init'], { cwd: repoDir })
+      await execGit('git', ['push', '-u', 'origin', 'main'], { cwd: repoDir })
+
+      // Also create a remote-only branch (not checked out locally) to test remote baseBranch fetch.
+      await execGit('git', ['checkout', '-b', 'feat/existing-minor'], { cwd: repoDir })
+      await writeFile(join(repoDir, 'deps.txt'), 'pkg-a@1.2.0\npkg-b@1.0.0\n', 'utf8')
+      await execGit('git', ['commit', '-am', 'existing minor'], { cwd: repoDir })
+      await execGit('git', ['push', '-u', 'origin', 'feat/existing-minor'], { cwd: repoDir })
+      await execGit('git', ['checkout', 'main'], { cwd: repoDir })
+      await execGit('git', ['branch', '-D', 'feat/existing-minor'], { cwd: repoDir })
+
+      const minorDiff = [
+        'diff --git a/deps.txt b/deps.txt',
+        '--- a/deps.txt',
+        '+++ b/deps.txt',
+        '@@ -1,2 +1,2 @@',
+        '-pkg-a@1.0.0',
+        '+pkg-a@1.1.0',
+        ' pkg-b@1.0.0',
+        '',
+      ].join('\n')
+      const majorStackedDiff = [
+        'diff --git a/deps.txt b/deps.txt',
+        '--- a/deps.txt',
+        '+++ b/deps.txt',
+        '@@ -1,2 +1,2 @@',
+        ' pkg-a@1.1.0',
+        '-pkg-b@1.0.0',
+        '+pkg-b@2.0.0',
+        '',
+      ].join('\n')
+      const majorOnRemoteDiff = [
+        'diff --git a/deps.txt b/deps.txt',
+        '--- a/deps.txt',
+        '+++ b/deps.txt',
+        '@@ -1,2 +1,2 @@',
+        ' pkg-a@1.2.0',
+        '-pkg-b@1.0.0',
+        '+pkg-b@3.0.0',
+        '',
+      ].join('\n')
+
+      const prRequests: Array<{ method: string, path: string, body: Record<string, unknown> | null }> = []
+      const openPrsByHead = new Map<string, number>()
+      let nextPrNumber = 500
+
+      const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null
+        prRequests.push({ method, path: url.pathname + url.search, body })
+
+        if (method === 'GET' && url.pathname.endsWith('/pulls')) {
+          const head = url.searchParams.get('head') ?? ''
+          const existingNum = openPrsByHead.get(head)
+          return new Response(
+            JSON.stringify(existingNum ? [{ number: existingNum, html_url: `https://github.com/harlan-zw/pulld/pull/${existingNum}`, draft: true }] : []),
+            { status: 200 },
+          )
+        }
+        if (method === 'POST' && url.pathname.endsWith('/pulls')) {
+          const num = nextPrNumber++
+          openPrsByHead.set(`harlan-zw:${String(body?.head ?? '')}`, num)
+          return new Response(
+            JSON.stringify({ number: num, html_url: `https://github.com/harlan-zw/pulld/pull/${num}`, draft: Boolean(body?.draft) }),
+            { status: 201 },
+          )
+        }
+        if (method === 'PATCH' && /\/pulls\/\d+$/.test(url.pathname)) {
+          const num = Number(url.pathname.split('/').pop())
+          return new Response(
+            JSON.stringify({ number: num, html_url: `https://github.com/harlan-zw/pulld/pull/${num}`, draft: true }),
+            { status: 200 },
+          )
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const publisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: repoDir,
+        baseRef: 'origin/main',
+        fetch: mockFetch,
+      })
+
+      // 1. Stack PR #2 onto PR #1 created earlier in the same publishAll call.
+      const stackedRes = await publisher.publishAll([
+        {
+          type: 'propose_patch',
+          branchName: 'chore/deps-minor-patch',
+          baseBranch: 'main',
+          title: 'chore(deps): minor and patch updates',
+          body: 'Safe minor updates.',
+          diff: minorDiff,
+          draft: false,
+        },
+        {
+          type: 'propose_patch',
+          branchName: 'chore/deps-major',
+          baseBranch: 'chore/deps-minor-patch',
+          title: 'chore(deps): major updates',
+          body: 'Stacked on `chore/deps-minor-patch`.',
+          diff: majorStackedDiff,
+          draft: true,
+        },
+      ])
+
+      expect(stackedRes._tag).toBe('Ok')
+      if (stackedRes._tag !== 'Ok')
+        return
+      expect(stackedRes.value).toHaveLength(2)
+      expect(stackedRes.value[0]).toMatchObject({
+        type: 'propose_patch',
+        branch: 'pulld/chore/deps-minor-patch',
+        baseBranch: 'main',
+        prNumber: 500,
+        created: true,
+        draft: false,
+      })
+      expect(stackedRes.value[1]).toMatchObject({
+        type: 'propose_patch',
+        branch: 'pulld/chore/deps-major',
+        baseBranch: 'pulld/chore/deps-minor-patch',
+        prNumber: 501,
+        created: true,
+        draft: true,
+      })
+
+      // Verify git ancestry: PR #2's parent commit is PR #1's commit!
+      const { stdout: pr1Sha } = await execGit('git', ['rev-parse', 'refs/heads/pulld/chore/deps-minor-patch'], { cwd: repoDir })
+      const { stdout: pr2ParentSha } = await execGit('git', ['rev-parse', 'refs/heads/pulld/chore/deps-major^'], { cwd: repoDir })
+      expect(pr2ParentSha.trim()).toBe(pr1Sha.trim())
+
+      const postPr2 = prRequests.find(r => r.method === 'POST' && r.body?.head === 'pulld/chore/deps-major')
+      expect(postPr2?.body?.base).toBe('pulld/chore/deps-minor-patch')
+
+      // 2. Re-running updates existing open PR #2 and includes `base` in PATCH payload.
+      const rerunRes = await publisher.publish({
+        type: 'propose_patch',
+        branchName: 'chore/deps-major',
+        baseBranch: 'chore/deps-minor-patch',
+        title: 'chore(deps): major updates (updated)',
+        body: 'Still stacked.',
+        diff: majorStackedDiff,
+        draft: true,
+      })
+      expect(rerunRes._tag).toBe('Ok')
+      const patchPr2 = prRequests.find(r => r.method === 'PATCH' && r.path === '/repos/harlan-zw/pulld/pulls/501')
+      expect(patchPr2?.body).toMatchObject({
+        title: 'chore(deps): major updates (updated)',
+        base: 'pulld/chore/deps-minor-patch',
+      })
+
+      // 3. Stacking onto a remote-only existing branch fetches it from origin and opens PR targeting it.
+      const remoteStackRes = await publisher.publish({
+        type: 'propose_patch',
+        branchName: 'chore/deps-major-remote',
+        baseBranch: 'feat/existing-minor',
+        title: 'chore(deps): major on existing remote PR',
+        body: 'Stacked on `feat/existing-minor`.',
+        diff: majorOnRemoteDiff,
+        draft: true,
+      })
+      expect(remoteStackRes._tag).toBe('Ok')
+      if (remoteStackRes._tag === 'Ok') {
+        expect(remoteStackRes.value).toMatchObject({
+          type: 'propose_patch',
+          branch: 'pulld/chore/deps-major-remote',
+          baseBranch: 'feat/existing-minor',
+          created: true,
+        })
+      }
+      const postRemote = prRequests.find(r => r.method === 'POST' && r.body?.head === 'pulld/chore/deps-major-remote')
+      expect(postRemote?.body?.base).toBe('feat/existing-minor')
+
+      // 4. Rejects self-base (branchName === effectiveBaseBranch) with Configuration error.
+      const selfBaseRes = await publisher.publish({
+        type: 'propose_patch',
+        branchName: 'pulld/self-loop',
+        baseBranch: 'pulld/self-loop',
+        title: 'chore: self base',
+        body: 'Invalid',
+        diff: minorDiff,
+      })
+      expect(selfBaseRes._tag).toBe('Err')
+      if (selfBaseRes._tag === 'Err') {
+        expect(selfBaseRes.error._tag).toBe('Configuration')
+        expect(selfBaseRes.error.message).toContain('cannot equal baseBranch')
+      }
+    }
+    finally {
+      await rm(rootDir, { recursive: true, force: true })
+    }
   })
 })

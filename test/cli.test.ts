@@ -44,12 +44,29 @@ describe('cli init and digest commands', () => {
     expect(workflowText).toContain('uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0')
     expect(workflowText).not.toContain('secrets: inherit')
 
-    const parsed = parseYaml(workflowText) as { jobs?: { pulld?: { uses?: string, secrets?: Record<string, string> } } }
+    const parsed = parseYaml(workflowText) as {
+      on?: { pull_request?: { types?: string[] } }
+      jobs?: { pulld?: { if?: string, uses?: string, secrets?: Record<string, string> } }
+    }
+    expect(parsed.on?.pull_request?.types).toContain('closed')
+    expect(parsed.jobs?.pulld?.if).toContain('github.event.action != \'closed\'')
+    expect(parsed.jobs?.pulld?.if).toContain('github.event.pull_request.merged == true')
     expect(parsed.jobs?.pulld?.uses).toBe('harlan-zw/pulld/.github/workflows/pulld.yml@v0')
     expect(parsed.jobs?.pulld?.secrets).toEqual({
       PULLD_APP_PRIVATE_KEY: `\${{ secrets.PULLD_APP_PRIVATE_KEY }}`,
       PULLD_GITHUB_TOKEN: `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
     })
+
+    const reusableText = await readFile(join(process.cwd(), '.github', 'workflows', 'pulld.yml'), 'utf8')
+    const reusable = parseYaml(reusableText) as {
+      jobs?: {
+        'pulld'?: { if?: string }
+        'retarget-stack'?: { if?: string }
+      }
+    }
+    expect(reusable.jobs?.pulld?.if).toContain('github.event.action != \'closed\'')
+    expect(reusable.jobs?.['retarget-stack']?.if).toContain('github.event.action == \'closed\'')
+    expect(reusable.jobs?.['retarget-stack']?.if).toContain('github.event.pull_request.merged == true')
   })
 
   it('runs pulld digest --dry-run from env vars without mutating GitHub issues', async () => {
