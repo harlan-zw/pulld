@@ -207,6 +207,9 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       return err({ _tag: 'Permanent', message: 'Codex turn was cancelled before starting.' })
 
     const model = ctx.model ?? ctx.job.model
+    // Explicit operator opt-in for daemons already running inside an outer bwrap/container
+    // where Codex's nested sandbox cannot start. Scoped strictly to trusted jobs (matching
+    // Claude's trusted Bash access); untrusted jobs always stay read-only.
     const outerSandbox = baseEnv.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
     const inOuterSandbox = outerSandbox === '1' || outerSandbox === 'true'
     const sandboxMode = ctx.trustTier === 'trusted'

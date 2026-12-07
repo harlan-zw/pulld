@@ -1038,7 +1038,7 @@ describe('startPulldDaemon', () => {
         { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
       ])
 
-      // 6. Explicit provider-specific job.model with backend='auto' does NOT fail over to another provider.
+      // 6. Explicit provider-specific job.model with backend='auto' neither fails over nor gets cooldown-rerouted.
       claudeShouldFail = true
       ws.receiveFromRelay({
         _tag: 'JobAssign',
@@ -1058,6 +1058,25 @@ describe('startPulldDaemon', () => {
         status: 'failed',
         message: 'Claude reached its usage limit. Retry after capacity returns.',
       })
+
+      // Even while claude is now in cooldown, another auto job with explicit model still selects claude.
+      claudeShouldFail = false
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-explicit-model-ignores-cooldown',
+          backend: 'auto',
+          model: 'claude-opus-5-5',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-explicit-model-ignores-cooldown').some(e => e.type === 'job.completed'))
+
+      expect(claudeRun).toHaveBeenCalledTimes(6)
+      expect(codexRun).toHaveBeenCalledTimes(3)
+      expect(eventsFor('job-explicit-model-ignores-cooldown').filter(e => e.type === 'job.claimed')).toEqual([
+        { type: 'job.claimed', daemonId: 'daemon-failover', backend: 'claude', model: 'claude-opus-5-5' },
+      ])
     }
     finally {
       await handle.stop()

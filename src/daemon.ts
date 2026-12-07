@@ -465,6 +465,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     if (readyCandidates.length === 0)
       return null
 
+    // Preserve normal provider order when an explicit provider-specific model is set.
+    if (job.model?.trim())
+      return byId.get(readyCandidates[0]!)!
+
     const currentTime = now()
     let leastRecentlyCooled: { id: ConcreteAgentBackend, until: number } | null = null
 
@@ -800,6 +804,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                     log(`Sandbox cleanup failed before failover for job ${job.id}: ${message}`)
                   })
                 }
+                if (entry.cancelled) {
+                  finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.', totalUsage)
+                  return
+                }
+                if (entry.timedOut) {
+                  finishWithStatus('failed', `Job timed out after ${job.limits.timeoutSec}s.`, totalUsage)
+                  return
+                }
                 const freshSandboxResult = await prepareJobSandbox({
                   job,
                   profile: effectiveProfile,
@@ -810,6 +822,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   if (freshSandboxResult._tag === 'Ok')
                     sandbox = freshSandboxResult.value
                   finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.', totalUsage)
+                  return
+                }
+                if (entry.timedOut) {
+                  if (freshSandboxResult._tag === 'Ok')
+                    sandbox = freshSandboxResult.value
+                  finishWithStatus('failed', `Job timed out after ${job.limits.timeoutSec}s.`, totalUsage)
                   return
                 }
                 if (freshSandboxResult._tag === 'Err') {
