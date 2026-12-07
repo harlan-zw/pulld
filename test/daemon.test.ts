@@ -711,4 +711,95 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
   })
+
+  it('suppresses fallback PR comment when finalText contains malformed or empty pulld-proposals JSON', async () => {
+    const sockets: MockWebSocket[] = []
+    let turnIndex = 0
+    const outputs = [
+      '```pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":7,broken\n```',
+      '```pulld-proposals\n{"proposals":[]}\n```',
+      '{"proposals":[{"type":"post_review","prNumber":7,broken',
+      'Plain prose answer for human readers.',
+    ]
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async () => {
+        const text = outputs[turnIndex++] ?? ''
+        return ok({ finalText: text, proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-suppress-raw',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      const jobIds = ['job-malformed-fence', 'job-empty-fence', 'job-malformed-bare', 'job-plain-prose']
+      for (const jobId of jobIds) {
+        ws.receiveFromRelay({
+          _tag: 'JobAssign',
+          job: makeJob({
+            id: jobId,
+            allowedOutputs: ['comment', 'post_review'],
+            limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+          }),
+        })
+        await waitFor(() =>
+          ws.sentFrames.some(
+            f => f._tag === 'DaemonEvent' && f.jobId === jobId && f.event.type === 'job.completed',
+          ),
+        )
+      }
+
+      const proposalsFor = (jobId: string) => ws.sentFrames.filter(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === jobId && f.event.type === 'job.proposal',
+      )
+      const logsFor = (jobId: string) => ws.sentFrames
+        .filter((f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === jobId && f.event.type === 'agent.log',
+        )
+        .map(f => f.event.type === 'agent.log' ? f.event.summary : '')
+
+      expect(proposalsFor('job-malformed-fence')).toHaveLength(0)
+      expect(logsFor('job-malformed-fence').some(line => line.includes('Malformed pulld-proposals JSON; raw output suppressed from PR comments'))).toBe(true)
+
+      expect(proposalsFor('job-empty-fence')).toHaveLength(0)
+      expect(logsFor('job-empty-fence').some(line => line.includes('raw output suppressed from PR comments'))).toBe(true)
+
+      expect(proposalsFor('job-malformed-bare')).toHaveLength(0)
+      expect(logsFor('job-malformed-bare').some(line => line.includes('Malformed pulld-proposals JSON; raw output suppressed from PR comments'))).toBe(true)
+
+      expect(proposalsFor('job-plain-prose')).toHaveLength(1)
+      expect(proposalsFor('job-plain-prose')[0]?.event).toEqual({
+        type: 'job.proposal',
+        round: 1,
+        proposal: {
+          type: 'comment',
+          target: 'pr',
+          number: 7,
+          body: 'Plain prose answer for human readers.',
+        },
+      })
+    }
+    finally {
+      await handle.stop()
+    }
+  })
 })

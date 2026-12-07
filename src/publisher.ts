@@ -11,6 +11,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { containsRawProposalsPayload } from './drivers/proposals.ts'
 import { classifyFindingScope, parseAddedDiffLines } from './finding-scope.ts'
 import {
   createGitHubAppAuth,
@@ -377,6 +378,13 @@ export function validateProposalPolicy(
     return err({
       _tag: 'Authorization',
       message: `Output type "${proposal.type}" is not permitted by allowedOutputs.`,
+    })
+  }
+
+  if (proposal.type === 'comment' && containsRawProposalsPayload(proposal.body)) {
+    return err({
+      _tag: 'Configuration',
+      message: 'Comment proposal cannot contain raw pulld-proposals JSON payloads.',
     })
   }
 

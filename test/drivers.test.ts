@@ -6,12 +6,14 @@ import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import {
   buildDriverSystemPrompt,
+  containsRawProposalsPayload,
   createAgyDriver,
   createClaudeDriver,
   createCodexDriver,
   createOpenCodeDriver,
   extractProposalsFromText,
   formatVerifyFeedbackPrompt,
+  parseProposalsFromText,
   probeAllDrivers,
   selectReadyDriver,
 } from '../src/drivers/index.ts'
@@ -457,6 +459,7 @@ describe('proposals & prompts', () => {
   it('safely ignores malformed JSON and falls back to last valid JSON object containing proposals', () => {
     const malformedOnly = '```pulld-proposals\n{ not valid json\n```'
     expect(extractProposalsFromText(malformedOnly, ['comment'])).toEqual([])
+    expect(parseProposalsFromText(malformedOnly, ['comment'])._tag).toBe('Malformed')
 
     const fallbackText = [
       'Here is some prose with {"unrelated": true} and then the final payload:',
@@ -465,6 +468,63 @@ describe('proposals & prompts', () => {
     expect(extractProposalsFromText(fallbackText, ['comment'])).toEqual([
       { type: 'comment', target: 'issue', number: 7, body: 'Triaged.' },
     ])
+  })
+
+  it('recovers minor LLM JSON glitches (extra closing brace, trailing commas) while enforcing strict schema validation', () => {
+    // Exact live incident shape: extra `}` before `]}` ("comments":[]}}]})
+    const extraBraceBlock = [
+      '```pulld-proposals',
+      '{"proposals":[{"type":"post_review","prNumber":42,"event":"COMMENT","body":"","worth":3,"visionFit":"Aligned","scopeFit":"Focused","findings":[{"summary":"Missing author_association guard","proof":"Any user can trigger the workflow from an issue comment.","fix":"Require OWNER, MEMBER, or COLLABORATOR.","severity":"medium","confidence":70,"path":".github/workflows/pulld.yml","line":32,"side":"RIGHT","scope":"change"}],"comments":[]}}]}',
+      '```',
+    ].join('\n')
+
+    const recoveredExtraBrace = parseProposalsFromText(extraBraceBlock, ['comment', 'post_review'])
+    expect(recoveredExtraBrace._tag).toBe('Extracted')
+    if (recoveredExtraBrace._tag === 'Extracted') {
+      expect(recoveredExtraBrace.recovered).toBe(true)
+      expect(recoveredExtraBrace.proposals).toHaveLength(1)
+      expect(recoveredExtraBrace.proposals[0]?.type).toBe('post_review')
+      if (recoveredExtraBrace.proposals[0]?.type === 'post_review') {
+        expect(recoveredExtraBrace.proposals[0].prNumber).toBe(42)
+        expect(recoveredExtraBrace.proposals[0].findings).toHaveLength(1)
+        expect(recoveredExtraBrace.proposals[0].findings?.[0]?.summary).toBe('Missing author_association guard')
+      }
+    }
+
+    // Trailing commas + string literal containing braces/commas + invalid schema item dropped
+    const trailingCommaBlock = [
+      '```pulld-proposals',
+      '{"proposals":[{"type":"comment","target":"pr","number":42,"body":"Keep { a: [1, 2,], }} intact",},{"type":"comment","target":"pr","number":-1,"body":"invalid schema",},],}',
+      '```',
+    ].join('\n')
+    expect(extractProposalsFromText(trailingCommaBlock, ['comment'])).toEqual([
+      { type: 'comment', target: 'pr', number: 42, body: 'Keep { a: [1, 2,], }} intact' },
+    ])
+
+    // Unrecoverable malformed JSON never leaks and signals Malformed
+    const unrecoverable = [
+      '```pulld-proposals',
+      '{"proposals":[{"type":"post_review","prNumber":42,"findings":[unquoted broken',
+      '```',
+    ].join('\n')
+    expect(extractProposalsFromText(unrecoverable, ['comment', 'post_review'])).toEqual([])
+    const unrecoverableRes = parseProposalsFromText(unrecoverable, ['comment', 'post_review'])
+    expect(unrecoverableRes._tag).toBe('Malformed')
+    if (unrecoverableRes._tag === 'Malformed')
+      expect(unrecoverableRes.reason).toContain('Malformed pulld-proposals JSON')
+  })
+
+  it('detects raw pulld-proposals payloads without flagging normal prose or inline mentions', () => {
+    expect(containsRawProposalsPayload('```pulld-proposals\n{"proposals":[]}\n```')).toBe(true)
+    expect(containsRawProposalsPayload('```pulld-proposals\n{"proposals":[{"type":"post_review"')).toBe(true)
+    expect(containsRawProposalsPayload('~~~pulld-proposals\n{ broken\n~~~')).toBe(true)
+    expect(containsRawProposalsPayload('{"proposals":[{"type":"post_review","prNumber":1}]}')).toBe(true)
+    expect(containsRawProposalsPayload('```json\n{"proposals":[{"type":"comment"}]}\n```')).toBe(true)
+    expect(containsRawProposalsPayload('Summary:\n{"proposals": [broken')).toBe(true)
+
+    expect(containsRawProposalsPayload('Looks good to me.')).toBe(false)
+    expect(containsRawProposalsPayload('The `pulld-proposals` block parser handles trailing commas.')).toBe(false)
+    expect(containsRawProposalsPayload('Example config:\n```json\n{"name":"pulld"}\n```')).toBe(false)
   })
 
   it('populates missing propose_patch diff when workspaceDiff option is supplied', () => {

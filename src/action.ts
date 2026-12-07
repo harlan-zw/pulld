@@ -26,6 +26,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { evaluateBuiltInRoutineGate, runAutomationScript } from './automation.ts'
+import { containsRawProposalsPayload, MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectRevertTarget } from './finding-scope.ts'
 import {
   createGitHubAppAuth,
@@ -3289,6 +3290,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let latestPatchProposal: Extract<SafeOutputProposal, { type: 'propose_patch' }> | null = null
   let patchVerified = false
   const verifyRounds: VerifyRoundSummary[] = []
+  let malformedProposalsSummary: string | undefined
 
   const sendFrame = (frame: unknown): void => {
     if (activeSocket && activeSocket.readyState === 1)
@@ -3324,6 +3326,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             }
           }
         }
+        if (event.stream === 'system' && scrubbedSummary.startsWith('Malformed pulld-proposals JSON'))
+          malformedProposalsSummary = scrubbedSummary
         log(`[pulld] ${event.stream}: ${scrubbedSummary}`)
         break
       }
@@ -3415,6 +3419,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
               log(`[pulld] system: Ignoring policy-blocked patch proposal: ${policy.error.message}`)
             }
           }
+        }
+        else if (proposal.type === 'comment' && containsRawProposalsPayload(proposal.body)) {
+          malformedProposalsSummary = MALFORMED_PROPOSALS_DIAGNOSTIC
+          log(`[pulld] system: ${MALFORMED_PROPOSALS_DIAGNOSTIC}`)
         }
         else {
           nonPatchProposals.push(proposal)
@@ -3800,7 +3808,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       await updateWorkingCommentStatus('⚪ **Skipped** · review produced no output')
     const blocked = hasBlockingReviewOutcome(finalProposals, dismissedFingerprints)
     if (trigger === 'pr_review' && !postReviewPublished) {
-      await completeCheckRun('neutral', 'Skipped', 'Review produced no post_review output.')
+      await completeCheckRun(
+        'neutral',
+        'Skipped',
+        malformedProposalsSummary ?? 'Review produced no post_review output.',
+      )
     }
     else if (blocked) {
       await completeCheckRun('neutral', 'Changes needed', 'Blocking review findings remain.')

@@ -18,9 +18,13 @@ export { createOpenCodeDriver } from './opencode.ts'
 export type { OpenCodeDriverOptions } from './opencode.ts'
 export {
   buildDriverSystemPrompt,
+  containsRawProposalsPayload,
   extractProposalsFromText,
   formatVerifyFeedbackPrompt,
+  MALFORMED_PROPOSALS_DIAGNOSTIC,
+  parseProposalsFromText,
 } from './proposals.ts'
+export type { ProposalExtractionResult } from './proposals.ts'
 export type {
   AgentDriver,
   DriverRunContext,

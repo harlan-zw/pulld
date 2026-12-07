@@ -4400,6 +4400,96 @@ describe('pulld action v1', () => {
     expect(skippedSummary).toContain('claude (claude-opus-5-5)')
     expect(skippedSummary).toContain('1200 in / 300 out ($0.0425)')
 
+    // Case 1b: pr_review with raw pulld-proposals comment proposal or malformed log -> suppresses PR comment and emits neutral Skipped diagnostic
+    const malformedCheckPatches: Array<Record<string, unknown>> = []
+    const malformedCommentPosts: string[] = []
+    const fetchMalformed = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      if (url.includes('/check-runs')) {
+        if (method === 'PATCH')
+          malformedCheckPatches.push(body)
+        return new Response(JSON.stringify({ id: 9291 }), { status: method === 'POST' ? 201 : 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/92/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes('/pulls/92/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes('/pulls/92/files'))
+        return new Response(JSON.stringify([{ filename: 'src/index.ts', status: 'modified', additions: 5, deletions: 2 }]), { status: 200 })
+      if (method === 'POST' && url.includes('/issues/92/comments')) {
+        malformedCommentPosts.push(String(body.body ?? ''))
+        return new Response(JSON.stringify({ id: 9292 }), { status: 201 })
+      }
+      if (method === 'PATCH' && url.includes('/issues/comments/9292'))
+        return new Response(JSON.stringify({ id: 9292 }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs'))
+        return new Response(JSON.stringify({ id: String(body.id ?? 'job-malformed-chk') }), { status: 201 })
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const malformedRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prNumber: 92,
+      eventName: 'pull_request',
+      trigger: 'pr_review',
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      appAuth: mockAppAuth,
+      fetch: fetchMalformed,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-malformed-chk'
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.claimed', daemonId: 'd1', backend: 'claude', model: 'claude-opus-5-5' } })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 2,
+              ts: 2,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'comment',
+                target: 'pr',
+                number: 92,
+                body: '```pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":92,"comments":[]}}]}\n```',
+              },
+            },
+          })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 3,
+              ts: 3,
+              jobId,
+              type: 'job.completed',
+              status: 'succeeded',
+            },
+          })
+        })
+        return sock
+      },
+    })
+    expect(malformedRes._tag).toBe('Ok')
+    expect(malformedCommentPosts.some(body => body.includes('pulld-proposals'))).toBe(false)
+    expect(malformedCheckPatches).toHaveLength(1)
+    expect(malformedCheckPatches[0]).toMatchObject({
+      status: 'completed',
+      conclusion: 'neutral',
+      output: {
+        title: 'Skipped',
+      },
+    })
+    const malformedSummary = String((malformedCheckPatches[0]?.output as { summary?: string })?.summary ?? '')
+    expect(malformedSummary).toContain('Malformed pulld-proposals JSON; raw output suppressed from PR comments')
+
     // Case 2: pr_review with protected path riskFlag (Delicate) + worth 4 (V80) -> title "Delicate · V80" + telemetry
     const delicateCheckPatches: Array<Record<string, unknown>> = []
     const fetchDelicate = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {

@@ -80,6 +80,32 @@ export function buildDriverSystemPrompt(job: JobSpec, extraRules?: string): stri
   return sections.join('\n')
 }
 
+export const MALFORMED_PROPOSALS_DIAGNOSTIC = 'Malformed pulld-proposals JSON; raw output suppressed from PR comments.'
+
+export type ProposalExtractionResult
+  = | { _tag: 'Extracted', proposals: SafeOutputProposal[], recovered: boolean }
+    | { _tag: 'Empty', hadProposalsBlock: boolean }
+    | { _tag: 'Malformed', reason: string }
+
+const MAX_RECOVERABLE_STRAY_CLOSERS = 2
+const FENCED_PULLD_PROPOSALS_HEADER_REGEX = /^[ \t]*(?:`{3,}|~{3,})[ \t]*pulld-proposals\b/im
+const RAW_PROPOSALS_LINE_REGEX = /^[ \t]*\{\s*"proposals"\s*:\s*\[/m
+const WHOLE_GENERIC_FENCE_REGEX = /^(`{3,}|~{3,})(?:pulld-proposals|json)?[ \t]*\r?\n([\s\S]*?)(?:\r?\n\1[ \t]*)?$/i
+
+export function containsRawProposalsPayload(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed)
+    return false
+  if (FENCED_PULLD_PROPOSALS_HEADER_REGEX.test(trimmed))
+    return true
+  if (RAW_PROPOSALS_LINE_REGEX.test(trimmed))
+    return true
+  const fenceMatch = WHOLE_GENERIC_FENCE_REGEX.exec(trimmed)
+  if (fenceMatch?.[2] !== undefined && RAW_PROPOSALS_LINE_REGEX.test(fenceMatch[2].trim()))
+    return true
+  return false
+}
+
 function parseJsonSafely(raw: string): unknown {
   try {
     return JSON.parse(raw) as unknown
@@ -87,6 +113,105 @@ function parseJsonSafely(raw: string): unknown {
   catch {
     return null
   }
+}
+
+function stripTrailingJsonCommas(raw: string): string {
+  let out = ''
+  let inString = false
+  let escaped = false
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    if (inString) {
+      out += ch
+      if (escaped) {
+        escaped = false
+      }
+      else if (ch === '\\') {
+        escaped = true
+      }
+      else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+
+    if (ch === '"') {
+      inString = true
+      out += ch
+      continue
+    }
+
+    if (ch === ',') {
+      let j = i + 1
+      while (j < raw.length && (raw[j] === ' ' || raw[j] === '\t' || raw[j] === '\n' || raw[j] === '\r'))
+        j++
+      if (raw[j] === '}' || raw[j] === ']')
+        continue
+    }
+
+    out += ch
+  }
+
+  return out
+}
+
+function dropStrayClosingDelimiters(raw: string, maxDrops = MAX_RECOVERABLE_STRAY_CLOSERS): string | null {
+  const stack: Array<'{' | '['> = []
+  let out = ''
+  let inString = false
+  let escaped = false
+  let drops = 0
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    if (inString) {
+      out += ch
+      if (escaped) {
+        escaped = false
+      }
+      else if (ch === '\\') {
+        escaped = true
+      }
+      else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+
+    if (ch === '"') {
+      inString = true
+      out += ch
+      continue
+    }
+
+    if (ch === '{' || ch === '[') {
+      stack.push(ch)
+      out += ch
+      continue
+    }
+
+    if (ch === '}' || ch === ']') {
+      const expected = ch === '}' ? '{' : '['
+      if (stack.length > 0 && stack[stack.length - 1] === expected) {
+        stack.pop()
+        out += ch
+      }
+      else {
+        drops++
+        if (drops > maxDrops)
+          return null
+      }
+      continue
+    }
+
+    out += ch
+  }
+
+  if (inString || stack.length > 0 || drops === 0)
+    return null
+
+  return out
 }
 
 function extractBalancedJsonObjects(text: string): string[] {
@@ -135,31 +260,51 @@ function extractBalancedJsonObjects(text: string): string[] {
   return candidates
 }
 
-function extractProposalsArrayFromJson(rawJson: string): unknown[] | null {
-  const parsed = parseJsonSafely(rawJson.trim())
-  if (!isPlainObject(parsed) || !Array.isArray(parsed.proposals))
+function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[], recovered: boolean } | null {
+  const trimmed = rawJson.trim()
+  if (!trimmed)
     return null
-  return parsed.proposals
+
+  const strict = parseJsonSafely(trimmed)
+  if (isPlainObject(strict) && Array.isArray(strict.proposals))
+    return { proposals: strict.proposals, recovered: false }
+
+  const withoutTrailingCommas = stripTrailingJsonCommas(trimmed)
+  if (withoutTrailingCommas !== trimmed) {
+    const parsedNoTrailing = parseJsonSafely(withoutTrailingCommas)
+    if (isPlainObject(parsedNoTrailing) && Array.isArray(parsedNoTrailing.proposals))
+      return { proposals: parsedNoTrailing.proposals, recovered: true }
+  }
+
+  const balanced = dropStrayClosingDelimiters(withoutTrailingCommas)
+  if (balanced !== null) {
+    const parsedBalanced = parseJsonSafely(balanced)
+    if (isPlainObject(parsedBalanced) && Array.isArray(parsedBalanced.proposals))
+      return { proposals: parsedBalanced.proposals, recovered: true }
+  }
+
+  return null
 }
 
-export function extractProposalsFromText(
+export function parseProposalsFromText(
   text: string,
   allowedOutputs: readonly SafeOutputType[],
   options?: { workspaceDiff?: string },
-): SafeOutputProposal[] {
-  if (!text.trim() || allowedOutputs.length === 0)
-    return []
+): ProposalExtractionResult {
+  const trimmed = text.trim()
+  if (!trimmed || allowedOutputs.length === 0)
+    return { _tag: 'Empty', hadProposalsBlock: false }
 
   const allowedSet = new Set<SafeOutputType>(allowedOutputs)
-  let rawProposals: unknown[] | null = null
+  let extracted: { proposals: unknown[], recovered: boolean } | null = null
 
-  // 1. Prefer the last valid fenced ```pulld-proposals block.
-  const fencedPattern = /```pulld-proposals[^\n]*\n([\s\S]*?)```/gi
+  // 1. Prefer the last valid fenced ```pulld-proposals (or ~~~pulld-proposals) block.
+  const fencedPattern = /(`{3,}|~{3,})[ \t]*pulld-proposals[^\n]*\n([\s\S]*?)\1/gi
   const fencedBlocks: string[] = []
   let match = fencedPattern.exec(text)
   while (match !== null) {
-    if (match[1] !== undefined)
-      fencedBlocks.push(match[1])
+    if (match[2] !== undefined)
+      fencedBlocks.push(match[2])
     match = fencedPattern.exec(text)
   }
 
@@ -167,37 +312,48 @@ export function extractProposalsFromText(
     const block = fencedBlocks[i]
     if (block === undefined)
       continue
-    const proposals = extractProposalsArrayFromJson(block)
-    if (proposals !== null) {
-      rawProposals = proposals
+    const parsed = parseProposalsJsonWithRecovery(block)
+    if (parsed !== null) {
+      extracted = parsed
       break
     }
   }
 
   // 2. Fallback: scan for the last valid JSON object containing `"proposals": [...]`.
-  if (rawProposals === null) {
+  if (extracted === null) {
     const jsonCandidates = extractBalancedJsonObjects(text)
     for (let i = jsonCandidates.length - 1; i >= 0; i--) {
       const candidate = jsonCandidates[i]
       if (candidate === undefined || !candidate.includes('"proposals"'))
         continue
-      const proposals = extractProposalsArrayFromJson(candidate)
-      if (proposals !== null) {
-        rawProposals = proposals
+      const parsed = parseProposalsJsonWithRecovery(candidate)
+      if (parsed !== null) {
+        extracted = parsed
         break
       }
     }
   }
 
-  if (rawProposals === null)
-    return []
+  // 3. Fallback for standalone raw JSON with stray closing brace where balanced scan split early.
+  if (extracted === null) {
+    const fenceMatch = WHOLE_GENERIC_FENCE_REGEX.exec(trimmed)
+    const standaloneCandidate = fenceMatch?.[2]?.trim() ?? trimmed
+    if (standaloneCandidate.startsWith('{') && standaloneCandidate.includes('"proposals"'))
+      extracted = parseProposalsJsonWithRecovery(standaloneCandidate)
+  }
+
+  if (extracted === null) {
+    if (containsRawProposalsPayload(text))
+      return { _tag: 'Malformed', reason: MALFORMED_PROPOSALS_DIAGNOSTIC }
+    return { _tag: 'Empty', hadProposalsBlock: false }
+  }
 
   const workspaceDiff = options?.workspaceDiff && options.workspaceDiff.trim().length > 0
     ? options.workspaceDiff
     : undefined
   const validated: SafeOutputProposal[] = []
 
-  for (const item of rawProposals) {
+  for (const item of extracted.proposals) {
     let candidate: unknown = item
     if (
       workspaceDiff
@@ -213,7 +369,23 @@ export function extractProposalsFromText(
       validated.push(parsed.value)
   }
 
-  return validated
+  if (validated.length === 0)
+    return { _tag: 'Empty', hadProposalsBlock: true }
+
+  return {
+    _tag: 'Extracted',
+    proposals: validated,
+    recovered: extracted.recovered,
+  }
+}
+
+export function extractProposalsFromText(
+  text: string,
+  allowedOutputs: readonly SafeOutputType[],
+  options?: { workspaceDiff?: string },
+): SafeOutputProposal[] {
+  const result = parseProposalsFromText(text, allowedOutputs, options)
+  return result._tag === 'Extracted' ? result.proposals : []
 }
 
 export function formatVerifyFeedbackPrompt(feedback: VerifyFeedback): string {
