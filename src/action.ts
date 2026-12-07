@@ -175,6 +175,7 @@ export interface RunActionOptions {
   timeoutSec?: number
   maxTurns?: number
   waitForDaemonSec?: number
+  queueWaitSec?: number
   priority?: number
   stateKey?: string
   idempotencyKey?: string
@@ -214,7 +215,7 @@ export interface RunActionOptions {
 export interface ActionRunResult {
   jobId: string
   status: JobTerminalStatus | 'neutral'
-  neutralReason?: 'daemon_offline' | 'relay_unconfigured' | 'no_op'
+  neutralReason?: 'daemon_offline' | 'daemon_busy' | 'relay_unconfigured' | 'no_op'
   backend?: ConcreteAgentBackend
   model?: string
   message?: string
@@ -3615,16 +3616,31 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       relayErrorPrivateDetails.push(toolClientToken)
     }
   }
+  const relayConnectedWorkers = isPlainObject(registerJson) && typeof registerJson.connectedWorkers === 'number'
+    ? registerJson.connectedWorkers
+    : isPlainObject(relayJob) && typeof relayJob.connectedWorkers === 'number'
+      ? relayJob.connectedWorkers
+      : undefined
+  const daemonOnlineAtQueue = relayConnectedWorkers !== undefined && relayConnectedWorkers > 0
+  const offlineWaitSec = options.waitForDaemonSec ?? 30
+  const effectiveClaimWaitSec = daemonOnlineAtQueue
+    ? (options.queueWaitSec ?? Math.min(options.timeoutSec ?? 900, Math.max(offlineWaitSec, 300)))
+    : offlineWaitSec
+
   const effectiveJobId = isPlainObject(registerJson) && typeof registerJson.id === 'string'
     ? registerJson.id
     : isPlainObject(registerJson) && isPlainObject(registerJson.job) && typeof registerJson.job.id === 'string'
       ? registerJson.job.id
       : jobId
-  log(`[pulld] system: Dispatched job ${effectiveJobId} (${trigger}, ${trustTier}); streaming events...`)
+  log(
+    daemonOnlineAtQueue
+      ? `[pulld] system: Dispatched job ${effectiveJobId} (${trigger}, ${trustTier}; ${relayConnectedWorkers} daemon(s) online, waiting up to ${effectiveClaimWaitSec}s for a slot); streaming events...`
+      : `[pulld] system: Dispatched job ${effectiveJobId} (${trigger}, ${trustTier}); streaming events...`,
+  )
 
   // 4. Stream job events over WebSocket with afterSeq reconnect + warm in-runner verify loop.
   const createWs = options.createWebSocket ?? ((url: string) => new WebSocket(url) as unknown as ActionWebSocket)
-  const waitForDaemonMs = Math.max(100, (options.waitForDaemonSec ?? 30) * 1000)
+  const waitForDaemonMs = Math.max(100, effectiveClaimWaitSec * 1000)
   const maxReconnects = options.maxReconnects ?? 5
   const reconnectDelayMs = options.reconnectDelayMs ?? 500
   const verifyCommand = effectiveVerifyCommand
@@ -4246,12 +4262,24 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   if (neutralOffline) {
-    await cleanupPreFlightFailure('⚪ **Waiting** · no Pulld daemon online', 'Waiting for daemon', `No Pulld daemon claimed job within ${options.waitForDaemonSec ?? 30}s.`)
+    const neutralReason = daemonOnlineAtQueue ? 'daemon_busy' : 'daemon_offline'
+    const waitingBanner = daemonOnlineAtQueue
+      ? `⚪ **Waiting** · Pulld daemon busy (queue timeout after ${effectiveClaimWaitSec}s)`
+      : '⚪ **Waiting** · no Pulld daemon online'
+    const checkTitle = daemonOnlineAtQueue ? 'Daemon busy' : 'Waiting for daemon'
+    const checkSummary = daemonOnlineAtQueue
+      ? `Pulld daemon was online but all slots remained busy for ${effectiveClaimWaitSec}s.`
+      : `No Pulld daemon claimed job within ${offlineWaitSec}s.`
+    const neutralMessage = daemonOnlineAtQueue
+      ? `Pulld daemon is online but busy; job was not claimed within ${effectiveClaimWaitSec}s. Exiting neutrally.`
+      : `No Pulld daemon claimed job within ${offlineWaitSec}s. Exiting neutrally.`
+
+    await cleanupPreFlightFailure(waitingBanner, checkTitle, checkSummary)
     const neutral: ActionRunResult = {
       jobId: effectiveJobId,
       status: 'neutral',
-      neutralReason: 'daemon_offline',
-      message: `No Pulld daemon claimed job within ${options.waitForDaemonSec ?? 30}s. Exiting neutrally.`,
+      neutralReason,
+      message: neutralMessage,
       verifyRounds,
       proposals: [],
       published: [],
@@ -4819,6 +4847,7 @@ export async function runActionFromEnv(
   const verifyCommand = overrides.verifyCommand ?? (env.INPUT_VERIFY?.trim() || undefined)
   const maxVerifyRounds = overrides.maxVerifyRounds ?? parseOptionalInt(env.INPUT_MAX_VERIFY_ROUNDS) ?? 2
   const waitForDaemonSec = overrides.waitForDaemonSec ?? parseOptionalInt(env.INPUT_WAIT_FOR_DAEMON_SEC ?? env.INPUT_WAIT_FOR_DAEMON) ?? 30
+  const queueWaitSec = overrides.queueWaitSec ?? parseOptionalInt(env.INPUT_QUEUE_WAIT_SEC)
   const timeoutSec = overrides.timeoutSec ?? parseOptionalInt(env.INPUT_TIMEOUT_SEC) ?? 900
   const dryRun = overrides.dryRun ?? (env.INPUT_DRY_RUN === 'true')
   const inlineFollowUps = overrides.inlineFollowUps ?? (env.INPUT_INLINE_FOLLOW_UPS === 'true' ? true : undefined)
@@ -4938,6 +4967,7 @@ export async function runActionFromEnv(
     skipSnapshot,
     maxVerifyRounds,
     waitForDaemonSec,
+    ...(queueWaitSec !== undefined ? { queueWaitSec } : {}),
     timeoutSec,
     dryRun,
     postWorkingComment,
