@@ -6,6 +6,7 @@ import {
   createPulldToolRegistry,
   defaultToolProcessRunner,
   definePulldTool,
+  parseToolArgsWithSchema,
 } from '../src/tools.ts'
 import { err, ok } from '../src/types.ts'
 
@@ -304,5 +305,187 @@ describe('createBuiltinReadTools', () => {
     })
     expect(tailRes.stdoutTruncated).toBe(true)
     expect(tailRes.stdout).toContain('FINAL_MARKER')
+  })
+
+  it('exposes declarative args schemas on all 4 built-in read tools', () => {
+    const registry = createPulldToolRegistry(createBuiltinReadTools())
+    const summaries = new Map(registry.list().map(s => [s.name, s]))
+
+    expect(summaries.get('ci-run-log')?.args).toEqual({
+      runId: {
+        type: 'int',
+        required: true,
+        min: 1,
+        description: 'GitHub Actions workflow run ID.',
+      },
+    })
+    expect(summaries.get('pr-list')?.args?.state?.values).toEqual(['open', 'closed', 'all'])
+    expect(summaries.get('pr-list')?.args?.limit).toMatchObject({ type: 'int', min: 1, max: 100, default: 20 })
+    expect(summaries.get('issue-get')?.args?.number).toMatchObject({ type: 'int', required: true, min: 1 })
+    expect(summaries.get('deps-outdated')?.args).toEqual({})
+  })
+})
+
+describe('declarative tool schemas, ergonomic definePulldTool, and scoped secrets', () => {
+  it('parses camelCase and kebab-case args, preserves leading-zero strings, applies defaults, and rejects invalid inputs', () => {
+    const schema = {
+      issueId: { type: 'string' as const, required: true, description: 'Sentry issue ID.' },
+      limit: { type: 'int' as const, min: 1, max: 50, default: 10 },
+      includeEvents: { type: 'boolean' as const, default: false },
+      state: { type: 'enum' as const, values: ['open', 'closed'] as const, default: 'open' },
+    }
+
+    // Kebab-case input with leading-zero string preserved
+    const kebab = parseToolArgsWithSchema({ 'issue-id': '00123', 'limit': '25', 'include-events': 'true' }, schema)
+    expect(kebab).toEqual({
+      _tag: 'Ok',
+      value: { issueId: '00123', limit: 25, includeEvents: true, state: 'open' },
+    })
+
+    // Numeric CLI-coerced value coerced back to string for type: 'string'
+    const numericString = parseToolArgsWithSchema({ issueId: 98765 }, schema)
+    expect(numericString).toEqual({
+      _tag: 'Ok',
+      value: { issueId: '98765', limit: 10, includeEvents: false, state: 'open' },
+    })
+
+    // Rejects missing required, out-of-range int, invalid enum, duplicate aliases, unknown flags
+    expect(parseToolArgsWithSchema({}, schema)._tag).toBe('Err')
+    expect(parseToolArgsWithSchema({ issueId: '1', limit: 99 }, schema)._tag).toBe('Err')
+    expect(parseToolArgsWithSchema({ issueId: '1', state: 'invalid' }, schema)._tag).toBe('Err')
+    expect(parseToolArgsWithSchema({ 'issueId': '1', 'issue-id': '2' }, schema)._tag).toBe('Err')
+    expect(parseToolArgsWithSchema({ issueId: '1', bogusFlag: true }, schema)._tag).toBe('Err')
+  })
+
+  it('defaults access to read, auto-serializes plain JsonValue, catches thrown errors, scopes secrets, and flags validationError', async () => {
+    const customTool = definePulldTool<{ issueId: string, limit: number }>({
+      name: 'sentry-lookup',
+      description: 'Lookup a Sentry issue.',
+      args: {
+        issueId: { type: 'string', required: true },
+        limit: { type: 'int', min: 1, max: 20, default: 5 },
+      },
+      secrets: ['SENTRY_AUTH_TOKEN'],
+      timeoutMs: 5_000,
+      run: async (input, ctx) => ({
+        issueId: input.issueId,
+        limit: input.limit,
+        hasSentry: Boolean(ctx.secrets?.SENTRY_AUTH_TOKEN),
+        hasOther: Boolean(ctx.secrets?.OTHER_SECRET),
+        leaked: `sntrys_${ctx.secrets?.SENTRY_AUTH_TOKEN ?? ''} other=super-other-secret`,
+      }),
+    })
+
+    expect(customTool.access).toBe('read')
+    expect(() => definePulldTool({
+      name: 'bad-secret',
+      description: 'Cannot request GITHUB_TOKEN.',
+      secrets: ['GITHUB_TOKEN'],
+      run: async () => 'ok',
+    })).toThrow(/reserved/i)
+
+    const throwingTool = definePulldTool({
+      name: 'throw-test',
+      description: 'Throws with secret value.',
+      secrets: ['SENTRY_AUTH_TOKEN'],
+      run: async (_input, ctx) => {
+        throw new Error(`boom ${ctx.secrets?.SENTRY_AUTH_TOKEN}`)
+      },
+    })
+
+    const registry = createPulldToolRegistry([customTool, throwingTool])
+
+    // Validation error sets validationError: true without requiring secrets to exist
+    const invalidRes = await registry.execute('sentry-lookup', {}, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+    })
+    expect(invalidRes.ok).toBe(false)
+    if (!invalidRes.ok) {
+      expect(invalidRes.validationError).toBe(true)
+      expect(invalidRes.error).toContain('issueId')
+    }
+
+    // Missing declared secret fails fast with validationError undefined
+    const missingSecret = await registry.execute('sentry-lookup', { issueId: '00123' }, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      env: {},
+    })
+    expect(missingSecret.ok).toBe(false)
+    if (!missingSecret.ok) {
+      expect(missingSecret.validationError).toBeUndefined()
+      expect(missingSecret.error).toContain('SENTRY_AUTH_TOKEN')
+    }
+
+    // Scoped secret injection + auto-scrubbing of both declared and undeclared toolSecrets
+    const okRes = await registry.execute('sentry-lookup', { 'issue-id': '00123' }, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      env: {},
+      toolSecrets: {
+        SENTRY_AUTH_TOKEN: 'secret-sentry-value-9999',
+        OTHER_SECRET: 'super-other-secret',
+      },
+    })
+    expect(okRes.ok).toBe(true)
+    if (okRes.ok) {
+      const parsed = JSON.parse(okRes.output) as Record<string, unknown>
+      expect(parsed.issueId).toBe('00123')
+      expect(parsed.limit).toBe(5)
+      expect(parsed.hasSentry).toBe(true)
+      expect(parsed.hasOther).toBe(false)
+      expect(okRes.output).not.toContain('secret-sentry-value-9999')
+      expect(okRes.output).not.toContain('super-other-secret')
+    }
+
+    // Thrown error is caught cleanly and scrubs secret value
+    const errRes = await registry.execute('throw-test', {}, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      env: {},
+      toolSecrets: { SENTRY_AUTH_TOKEN: 'secret-sentry-value-9999' },
+    })
+    expect(errRes.ok).toBe(false)
+    if (!errRes.ok) {
+      expect(errRes.validationError).toBeUndefined()
+      expect(errRes.error).toContain('boom')
+      expect(errRes.error).not.toContain('secret-sentry-value-9999')
+    }
+
+    // strictToolSecrets refuses env fallback when secret is absent from toolSecrets
+    const strictBlocked = await registry.execute('sentry-lookup', { issueId: '1' }, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      env: { SENTRY_AUTH_TOKEN: 'env-only-secret-1234' },
+      strictToolSecrets: true,
+    })
+    expect(strictBlocked.ok).toBe(false)
+    if (!strictBlocked.ok)
+      expect(strictBlocked.error).toContain('SENTRY_AUTH_TOKEN')
+
+    // Structured JSON outputs scrub secrets with quotes, backslashes, and newlines BEFORE JSON.stringify
+    const trickySecret = 'my"secret\\with\nnewline-9999'
+    const trickyTool = definePulldTool({
+      name: 'tricky-json',
+      description: 'Returns structured JSON containing a tricky secret.',
+      secrets: ['TRICKY_SECRET'],
+      run: async (_input, ctx) => ({
+        nested: [{ raw: `prefix ${ctx.secrets?.TRICKY_SECRET ?? ''} suffix` }],
+      }),
+    })
+    const trickyRegistry = createPulldToolRegistry([trickyTool])
+    const trickyRes = await trickyRegistry.execute('tricky-json', {}, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      toolSecrets: { TRICKY_SECRET: trickySecret },
+      strictToolSecrets: true,
+    })
+    expect(trickyRes.ok).toBe(true)
+    if (trickyRes.ok) {
+      expect(trickyRes.output).not.toContain('my\\"secret')
+      expect(trickyRes.output).not.toContain('newline-9999')
+      expect(trickyRes.output).toContain('[REDACTED_PRIVATE]')
+    }
   })
 })

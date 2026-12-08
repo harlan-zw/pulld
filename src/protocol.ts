@@ -19,7 +19,12 @@ export const MAX_TOOL_OUTPUT_CHARS = 16_384
 export const MAX_TOOL_ERROR_CHARS = 2_000
 export const MAX_TOOL_CALL_ID_CHARS = 128
 export const MAX_TOOL_ARGS_BYTES = 16_384
+export const MAX_TOOL_DESCRIPTION_CHARS = 512
+export const MAX_TOOL_ARG_DESCRIPTION_CHARS = 256
+export const MAX_TOOL_ARGS_PER_DESCRIPTOR = 32
+export const MAX_TOOL_ARG_ENUM_VALUES = 32
 export const TOOL_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/
+export const TOOL_ARG_NAME_PATTERN = /^[a-z0-9][\w-]{0,63}$/i
 export const TOOL_CALL_ID_PATTERN = /^[\w.:-]{1,128}$/
 
 export type TrustTier = 'untrusted' | 'trusted'
@@ -73,6 +78,24 @@ export function isValidToolName(value: string): boolean {
   return TOOL_NAME_PATTERN.test(value)
 }
 
+export type ToolArgType = 'string' | 'int' | 'boolean' | 'enum'
+
+export interface ToolArgSpec {
+  readonly type: ToolArgType
+  readonly required?: boolean
+  readonly default?: string | number | boolean
+  readonly values?: readonly string[]
+  readonly min?: number
+  readonly max?: number
+  readonly description?: string
+}
+
+export interface ToolDescriptor {
+  readonly name: string
+  readonly description: string
+  readonly args?: Readonly<Record<string, ToolArgSpec>>
+}
+
 export interface JobRepoContext {
   owner: string
   name: string
@@ -86,6 +109,7 @@ export interface JobLimits {
   timeoutSec: number
   maxTurns?: number
   maxVerifyRounds?: number
+  maxToolCalls?: number
 }
 
 export interface JobSpec {
@@ -101,6 +125,8 @@ export interface JobSpec {
   allowedOutputs: SafeOutputType[]
   /** Optional allowlisted brokered read-only tool names (always clamped to [] for untrusted jobs). */
   allowedTools?: string[]
+  /** Optional declarative descriptors for allowlisted brokered tools (always clamped to [] for untrusted jobs). */
+  toolDescriptors?: ToolDescriptor[]
   limits: JobLimits
   /** Optional scheduling priority (higher claimed first; default 0). */
   priority?: number
@@ -453,6 +479,195 @@ export function clampAllowedToolsForTrustTier(
     }
   }
   return unique
+}
+
+const VALID_TOOL_ARG_TYPES = new Set<ToolArgType>(['string', 'int', 'boolean', 'enum'])
+const FORBIDDEN_ARG_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+export const RESERVED_TOOL_CLI_FLAGS: ReadonlySet<string> = new Set([
+  'help',
+  'h',
+  'json',
+  'local',
+  'tools',
+  'env-file',
+  'version',
+])
+
+function toolArgNameToKebab(name: string): string {
+  return name.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()
+}
+
+export function parseToolArgSpec(raw: unknown, argName: string): Result<ToolArgSpec, TaskFailure> {
+  if (!TOOL_ARG_NAME_PATTERN.test(argName) || FORBIDDEN_ARG_KEYS.has(argName))
+    return err({ _tag: 'Configuration', message: `Invalid tool arg name: "${argName}".` })
+  const kebabFlag = toolArgNameToKebab(argName)
+  if (RESERVED_TOOL_CLI_FLAGS.has(kebabFlag))
+    return err({ _tag: 'Configuration', message: `Tool arg "${argName}" (--${kebabFlag}) collides with a reserved pulld tool CLI flag.` })
+  if (!isPlainObject(raw))
+    return err({ _tag: 'Configuration', message: `Tool arg "${argName}" spec must be an object.` })
+
+  if (typeof raw.type !== 'string' || !VALID_TOOL_ARG_TYPES.has(raw.type as ToolArgType))
+    return err({ _tag: 'Configuration', message: `Tool arg "${argName}" type must be "string", "int", "boolean", or "enum".` })
+  const type = raw.type as ToolArgType
+
+  if (raw.required !== undefined && typeof raw.required !== 'boolean')
+    return err({ _tag: 'Configuration', message: `Tool arg "${argName}" required must be a boolean.` })
+
+  let description: string | undefined
+  if (raw.description !== undefined) {
+    if (typeof raw.description !== 'string' || raw.description.trim().length === 0 || raw.description.length > MAX_TOOL_ARG_DESCRIPTION_CHARS)
+      return err({ _tag: 'Configuration', message: `Tool arg "${argName}" description must be a non-empty string up to ${MAX_TOOL_ARG_DESCRIPTION_CHARS} chars.` })
+    description = raw.description.trim()
+  }
+
+  let values: string[] | undefined
+  if (type === 'enum') {
+    if (!Array.isArray(raw.values) || raw.values.length === 0 || raw.values.length > MAX_TOOL_ARG_ENUM_VALUES)
+      return err({ _tag: 'Configuration', message: `Tool enum arg "${argName}" requires a non-empty values array (1 to ${MAX_TOOL_ARG_ENUM_VALUES} items).` })
+    values = []
+    for (const item of raw.values) {
+      if (typeof item !== 'string' || item.length === 0 || item.length > 128)
+        return err({ _tag: 'Configuration', message: `Tool enum arg "${argName}" values must be non-empty strings up to 128 chars.` })
+      if (!values.includes(item))
+        values.push(item)
+    }
+  }
+  else if (raw.values !== undefined) {
+    return err({ _tag: 'Configuration', message: `Tool arg "${argName}" values is only valid for type "enum".` })
+  }
+
+  let min: number | undefined
+  let max: number | undefined
+  if (raw.min !== undefined || raw.max !== undefined) {
+    if (type !== 'int')
+      return err({ _tag: 'Configuration', message: `Tool arg "${argName}" min/max is only valid for type "int".` })
+    if (raw.min !== undefined) {
+      if (typeof raw.min !== 'number' || !Number.isSafeInteger(raw.min))
+        return err({ _tag: 'Configuration', message: `Tool arg "${argName}" min must be a safe integer.` })
+      min = raw.min
+    }
+    if (raw.max !== undefined) {
+      if (typeof raw.max !== 'number' || !Number.isSafeInteger(raw.max))
+        return err({ _tag: 'Configuration', message: `Tool arg "${argName}" max must be a safe integer.` })
+      max = raw.max
+    }
+    if (min !== undefined && max !== undefined && min > max)
+      return err({ _tag: 'Configuration', message: `Tool arg "${argName}" min (${min}) cannot exceed max (${max}).` })
+  }
+
+  let defaultValue: string | number | boolean | undefined
+  if (raw.default !== undefined) {
+    if (type === 'string') {
+      if (typeof raw.default !== 'string')
+        return err({ _tag: 'Configuration', message: `Tool arg "${argName}" default must be a string.` })
+      defaultValue = raw.default
+    }
+    else if (type === 'int') {
+      if (typeof raw.default !== 'number' || !Number.isSafeInteger(raw.default))
+        return err({ _tag: 'Configuration', message: `Tool arg "${argName}" default must be a safe integer.` })
+      if (min !== undefined && raw.default < min)
+        return err({ _tag: 'Configuration', message: `Tool arg "${argName}" default (${raw.default}) is below min (${min}).` })
+      if (max !== undefined && raw.default > max)
+        return err({ _tag: 'Configuration', message: `Tool arg "${argName}" default (${raw.default}) exceeds max (${max}).` })
+      defaultValue = raw.default
+    }
+    else if (type === 'boolean') {
+      if (typeof raw.default !== 'boolean')
+        return err({ _tag: 'Configuration', message: `Tool arg "${argName}" default must be a boolean.` })
+      defaultValue = raw.default
+    }
+    else if (type === 'enum') {
+      if (typeof raw.default !== 'string' || !values?.includes(raw.default))
+        return err({ _tag: 'Configuration', message: `Tool enum arg "${argName}" default must be one of: ${(values ?? []).join(', ')}.` })
+      defaultValue = raw.default
+    }
+  }
+
+  return ok({
+    type,
+    ...(raw.required !== undefined ? { required: raw.required } : {}),
+    ...(defaultValue !== undefined ? { default: defaultValue } : {}),
+    ...(values !== undefined ? { values } : {}),
+    ...(min !== undefined ? { min } : {}),
+    ...(max !== undefined ? { max } : {}),
+    ...(description !== undefined ? { description } : {}),
+  })
+}
+
+export function parseToolDescriptor(raw: unknown): Result<ToolDescriptor, TaskFailure> {
+  if (!isPlainObject(raw))
+    return err({ _tag: 'Configuration', message: 'Tool descriptor must be a JSON object.' })
+  if (typeof raw.name !== 'string' || !TOOL_NAME_PATTERN.test(raw.name))
+    return err({ _tag: 'Configuration', message: `Invalid tool descriptor name: "${String(raw.name)}".` })
+  if (typeof raw.description !== 'string' || raw.description.trim().length === 0 || raw.description.length > MAX_TOOL_DESCRIPTION_CHARS)
+    return err({ _tag: 'Configuration', message: `Tool "${raw.name}" description must be a non-empty string up to ${MAX_TOOL_DESCRIPTION_CHARS} chars.` })
+
+  let args: Record<string, ToolArgSpec> | undefined
+  if (raw.args !== undefined) {
+    if (!isPlainObject(raw.args))
+      return err({ _tag: 'Configuration', message: `Tool "${raw.name}" args must be a plain object.` })
+    const entries = Object.entries(raw.args)
+    if (entries.length > MAX_TOOL_ARGS_PER_DESCRIPTOR)
+      return err({ _tag: 'Configuration', message: `Tool "${raw.name}" declares more than ${MAX_TOOL_ARGS_PER_DESCRIPTOR} args.` })
+    args = {}
+    const seenKebabFlags = new Set<string>()
+    for (const [argName, argRaw] of entries) {
+      const parsedArg = parseToolArgSpec(argRaw, argName)
+      if (parsedArg._tag === 'Err')
+        return parsedArg
+      const kebabFlag = toolArgNameToKebab(argName)
+      if (seenKebabFlags.has(kebabFlag))
+        return err({ _tag: 'Configuration', message: `Tool "${raw.name}" has duplicate CLI flag "--${kebabFlag}".` })
+      seenKebabFlags.add(kebabFlag)
+      args[argName] = parsedArg.value
+    }
+  }
+
+  return ok({
+    name: raw.name,
+    description: raw.description.trim(),
+    ...(args !== undefined ? { args } : {}),
+  })
+}
+
+export function parseToolDescriptors(raw: unknown): Result<ToolDescriptor[], TaskFailure> {
+  if (!Array.isArray(raw) || raw.length > MAX_ALLOWED_TOOLS)
+    return err({ _tag: 'Configuration', message: `toolDescriptors must be an array of at most ${MAX_ALLOWED_TOOLS} items.` })
+  const out: ToolDescriptor[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    const parsed = parseToolDescriptor(item)
+    if (parsed._tag === 'Err')
+      return parsed
+    if (seen.has(parsed.value.name))
+      return err({ _tag: 'Configuration', message: `Duplicate toolDescriptor name: "${parsed.value.name}".` })
+    seen.add(parsed.value.name)
+    out.push(parsed.value)
+  }
+  return ok(out)
+}
+
+export function clampToolDescriptorsForTrustTier(
+  descriptors: readonly ToolDescriptor[] | undefined,
+  allowedTools: readonly string[] | undefined,
+  trustTier: TrustTier,
+): ToolDescriptor[] {
+  if (trustTier !== 'trusted' || !descriptors || descriptors.length === 0)
+    return []
+  const allowedSet = allowedTools !== undefined ? new Set(allowedTools) : null
+  const out: ToolDescriptor[] = []
+  const seen = new Set<string>()
+  for (const descriptor of descriptors) {
+    if (!TOOL_NAME_PATTERN.test(descriptor.name) || seen.has(descriptor.name))
+      continue
+    if (allowedSet !== null && !allowedSet.has(descriptor.name))
+      continue
+    seen.add(descriptor.name)
+    out.push(descriptor)
+    if (out.length >= MAX_ALLOWED_TOOLS)
+      break
+  }
+  return out
 }
 
 export function parseToolRequestFrame(raw: unknown): Result<ToolRequestFrame, TaskFailure> {
@@ -950,12 +1165,22 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     allowedTools = clampAllowedToolsForTrustTier(parsedTools, raw.trustTier as TrustTier)
   }
 
+  let toolDescriptors: ToolDescriptor[] | undefined
+  if (raw.toolDescriptors !== undefined) {
+    const parsedDescriptors = parseToolDescriptors(raw.toolDescriptors)
+    if (parsedDescriptors._tag === 'Err')
+      return parsedDescriptors
+    toolDescriptors = clampToolDescriptorsForTrustTier(parsedDescriptors.value, allowedTools, raw.trustTier as TrustTier)
+  }
+
   if (!isPlainObject(raw.limits) || !isPositiveInt(raw.limits.timeoutSec, 7200))
     return err({ _tag: 'Configuration', message: 'limits.timeoutSec must be between 1 and 7200.' })
   if (raw.limits.maxTurns !== undefined && !isPositiveInt(raw.limits.maxTurns, 100))
     return err({ _tag: 'Configuration', message: 'limits.maxTurns must be between 1 and 100.' })
   if (raw.limits.maxVerifyRounds !== undefined && !isNonNegativeInt(raw.limits.maxVerifyRounds, 5))
     return err({ _tag: 'Configuration', message: 'limits.maxVerifyRounds must be between 0 and 5.' })
+  if (raw.limits.maxToolCalls !== undefined && !isPositiveInt(raw.limits.maxToolCalls, 100))
+    return err({ _tag: 'Configuration', message: 'limits.maxToolCalls must be between 1 and 100.' })
 
   if (raw.priority !== undefined && (typeof raw.priority !== 'number' || !Number.isSafeInteger(raw.priority) || raw.priority < -1000 || raw.priority > 1000))
     return err({ _tag: 'Configuration', message: 'priority must be an integer between -1000 and 1000.' })
@@ -983,10 +1208,12 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     ...(modelTier !== undefined ? { modelTier } : {}),
     allowedOutputs,
     ...(allowedTools !== undefined ? { allowedTools } : {}),
+    ...(toolDescriptors !== undefined ? { toolDescriptors } : {}),
     limits: {
       timeoutSec: raw.limits.timeoutSec,
       ...(raw.limits.maxTurns !== undefined ? { maxTurns: raw.limits.maxTurns } : {}),
       ...(raw.limits.maxVerifyRounds !== undefined ? { maxVerifyRounds: raw.limits.maxVerifyRounds } : {}),
+      ...(raw.limits.maxToolCalls !== undefined ? { maxToolCalls: raw.limits.maxToolCalls } : {}),
     },
     ...(raw.priority !== undefined ? { priority: raw.priority } : {}),
     ...(raw.idempotencyKey !== undefined ? { idempotencyKey: raw.idempotencyKey } : {}),

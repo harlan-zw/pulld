@@ -1252,8 +1252,8 @@ describe('startPulldDaemon', () => {
         const listRes = await fetch(`${ctx.toolBroker!.url}/tools`, {
           headers: { authorization: `Bearer ${ctx.toolBroker!.token}` },
         })
-        const listJson = await listRes.json() as { ok: boolean, tools: string[] }
-        expect(listJson).toEqual({ ok: true, tools: ['pr-list'] })
+        const listJson = await listRes.json() as { ok: boolean, tools: string[], descriptors: unknown[] }
+        expect(listJson).toEqual({ ok: true, tools: ['pr-list'], descriptors: [] })
 
         const disallowedRes = await fetch(`${ctx.toolBroker!.url}/call`, {
           method: 'POST',
@@ -1379,6 +1379,79 @@ describe('startPulldDaemon', () => {
         expect(observedUnixCallOutput).toContain('Brokered PR')
         expect(existsSync(observedTrustedBrokerSocketPath!)).toBe(false)
       }
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it('serves toolDescriptors from GET /tools and renders flag signatures and maxToolCalls into systemPrompt', async () => {
+    const sockets: MockWebSocket[] = []
+    let observedListJson: unknown
+    let observedSystemPrompt = ''
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx: DriverRunContext) => {
+        observedSystemPrompt = ctx.systemPrompt
+        const listRes = await fetch(`${ctx.toolBroker!.url}/tools`, {
+          headers: { authorization: `Bearer ${ctx.toolBroker!.token}` },
+        })
+        observedListJson = await listRes.json()
+        return ok({ finalText: 'done', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-tool-descriptors',
+      profile: { ...DEFAULT_DAEMON_PROFILE, concurrency: 1 },
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+      fetch: async () => new Response('not needed', { status: 404 }),
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      const descriptor = {
+        name: 'sentry-issue',
+        description: 'Fetch one Sentry issue.',
+        args: {
+          issueId: { type: 'string' as const, required: true, description: 'Sentry issue ID.' },
+        },
+      }
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-tool-desc-01',
+          trustTier: 'trusted',
+          allowedTools: ['sentry-issue'],
+          toolDescriptors: [descriptor],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0, maxToolCalls: 15 },
+        }),
+      })
+
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-tool-desc-01' && f.event.type === 'job.completed'),
+      )
+
+      expect(observedListJson).toEqual({
+        ok: true,
+        tools: ['sentry-issue'],
+        descriptors: [descriptor],
+      })
+      expect(observedSystemPrompt).toContain('- `sentry-issue --issue-id <string>`: Fetch one Sentry issue.')
+      expect(observedSystemPrompt).toContain('Tool call budget: up to 15 calls for this job.')
     }
     finally {
       await handle.stop()

@@ -1,8 +1,9 @@
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -104,39 +105,89 @@ export async function probeBwrapAvailable(): Promise<boolean> {
   ).then(() => true, () => false)
 }
 
+const MINIMAL_BWRAP_OS_RO_BINDS = [
+  '/usr',
+  '/etc',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+  '/nix',
+] as const
+
+function tryRealpath(targetPath: string): string {
+  try {
+    return realpathSync(targetPath)
+  }
+  catch {
+    return resolve(targetPath)
+  }
+}
+
+function isWithinDirectory(candidate: string, root: string): boolean {
+  return candidate === root || candidate.startsWith(`${root}/`)
+}
+
 export function buildReadOnlyBwrapCommand(
   command: string,
   args: readonly string[],
   workspaceDir: string,
   bwrapAvailable: boolean,
+  extraReadOnlyBinds: readonly string[] = [],
 ): { command: string, args: string[] } {
   if (!bwrapAvailable)
     return { command, args: [...args] }
+
   const resolvedWorkspace = resolve(workspaceDir)
+  const resolvedHome = resolve(homedir())
+  const bwrapArgs: string[] = [
+    '--die-with-parent',
+    '--unshare-pid',
+    '--unshare-ipc',
+    '--proc',
+    '/proc',
+    '--dev',
+    '/dev',
+    '--tmpfs',
+    '/tmp',
+  ]
+
+  const mountedPrefixes: string[] = []
+  const seenBinds = new Set<string>()
+  const addRoBind = (rawPath: string): void => {
+    const resolvedPath = resolve(rawPath)
+    if (resolvedPath === '/' || resolvedPath === resolvedHome)
+      return
+    if (seenBinds.has(resolvedPath))
+      return
+    seenBinds.add(resolvedPath)
+    bwrapArgs.push('--ro-bind', resolvedPath, resolvedPath)
+    mountedPrefixes.push(resolvedPath)
+  }
+
+  // Mount only minimal OS runtime directories (never `/` or host `$HOME`).
+  for (const osDir of MINIMAL_BWRAP_OS_RO_BINDS) {
+    if (existsSync(osDir))
+      addRoBind(osDir)
+  }
+
+  // Ensure the Node runtime directory is readable when installed outside `/usr`
+  // (e.g. nvm, mise, volta, toolcache), without mounting arbitrary caller command paths or `$HOME`.
+  const runtimeDirs: string[] = [dirname(resolve(process.execPath)), dirname(tryRealpath(process.execPath))]
+  for (const runtimeDir of runtimeDirs) {
+    if (!mountedPrefixes.some(prefix => isWithinDirectory(runtimeDir, prefix)) && existsSync(runtimeDir))
+      addRoBind(runtimeDir)
+  }
+
+  addRoBind(resolvedWorkspace)
+  for (const bindPath of extraReadOnlyBinds)
+    addRoBind(bindPath)
+
+  bwrapArgs.push('--chdir', resolvedWorkspace, '--', command, ...args)
+
   return {
     command: 'bwrap',
-    args: [
-      '--die-with-parent',
-      '--unshare-pid',
-      '--unshare-ipc',
-      '--ro-bind',
-      '/',
-      '/',
-      '--proc',
-      '/proc',
-      '--dev',
-      '/dev',
-      '--tmpfs',
-      '/tmp',
-      '--ro-bind',
-      resolvedWorkspace,
-      resolvedWorkspace,
-      '--chdir',
-      resolvedWorkspace,
-      '--',
-      command,
-      ...args,
-    ],
+    args: bwrapArgs,
   }
 }
 
@@ -330,7 +381,24 @@ export async function runOutdatedDepsCheck(
   const bwrapAvailable = options.bwrapAvailable !== undefined
     ? options.bwrapAvailable
     : (exec === runBoundedProcess ? await probeBwrapAvailable() : false)
-  const wrapped = buildReadOnlyBwrapCommand(baseCommand, baseArgs, options.workspaceDir, bwrapAvailable)
+  const pkgManagerBinds: string[] = []
+  if (bwrapAvailable) {
+    const searchPaths = [
+      ...(sourceEnv.PNPM_HOME ? [sourceEnv.PNPM_HOME] : []),
+      ...(sourceEnv.PATH ? sourceEnv.PATH.split(':') : []),
+    ]
+    for (const rawDir of searchPaths) {
+      const dir = rawDir.trim()
+      if (!dir)
+        continue
+      const candidate = join(dir, baseCommand)
+      if (existsSync(candidate)) {
+        pkgManagerBinds.push(resolve(dir), dirname(tryRealpath(candidate)))
+        break
+      }
+    }
+  }
+  const wrapped = buildReadOnlyBwrapCommand(baseCommand, baseArgs, options.workspaceDir, bwrapAvailable, pkgManagerBinds)
 
   // Deliberately omit GH_TOKEN and disable lifecycle scripts / packageManager downloads.
   const execRes = await exec({

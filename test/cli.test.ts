@@ -810,4 +810,164 @@ describe('cli onboard command', () => {
       }
     }
   })
+
+  it('supports formatted pulld tool list, per-tool --help, leading-zero string args, and --local developer testing', async () => {
+    const descriptors = [
+      {
+        name: 'sentry-issue',
+        description: 'Fetch one Sentry issue.',
+        args: {
+          issueId: { type: 'string' as const, required: true, description: 'Sentry issue ID.' },
+          limit: { type: 'int' as const, min: 1, max: 50, default: 10, description: 'Max events.' },
+        },
+      },
+      {
+        name: 'pr-list',
+        description: 'List pull requests.',
+        args: {
+          state: { type: 'enum' as const, values: ['open', 'closed', 'all'] as const, default: 'open' },
+        },
+      },
+    ]
+
+    const calls: Array<{ url: string, body: unknown }> = []
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      calls.push({ url, body })
+      if (url.endsWith('/tools'))
+        return jsonResponse({ ok: true, tools: ['sentry-issue', 'pr-list'], descriptors })
+      return jsonResponse({ ok: true, output: JSON.stringify(body) })
+    }
+
+    const brokerEnv = {
+      PULLD_TOOL_BROKER_URL: 'http://127.0.0.1:43210',
+      PULLD_TOOL_TOKEN: 'tok-disc',
+    }
+
+    // 1. Formatted table for `pulld tool list`
+    let tableOut = ''
+    const tableCode = await runCli(['tool', 'list'], {
+      env: brokerEnv,
+      fetch: mockFetch,
+      stdout: (chunk) => {
+        tableOut += chunk
+      },
+      stderr: () => {},
+    })
+    expect(tableCode).toBe(0)
+    expect(tableOut).toContain('sentry-issue --issue-id <string> [--limit <int>]')
+    expect(tableOut).toContain('Fetch one Sentry issue.')
+    expect(tableOut).toContain('pr-list [--state <open|closed|all>]')
+
+    // 2. Per-tool `--help` prints descriptor usage instead of global CLI_HELP_TEXT
+    let helpOut = ''
+    const helpCode = await runCli(['tool', 'sentry-issue', '--help'], {
+      env: brokerEnv,
+      fetch: mockFetch,
+      stdout: (chunk) => {
+        helpOut += chunk
+      },
+      stderr: () => {},
+    })
+    expect(helpCode).toBe(0)
+    expect(helpOut).toContain('Usage: pulld tool sentry-issue --issue-id <string> [--limit <int>] [--json]')
+    expect(helpOut).toContain('--issue-id')
+    expect(helpOut).toContain('required')
+    expect(helpOut).toContain('default: 10')
+    expect(helpOut).toContain('min: 1, max: 50')
+    expect(helpOut).not.toContain('pulld onboard')
+
+    // 3. Leading-zero numeric string `--issue-id 00123` is preserved as string "00123"
+    let callOut = ''
+    const callCode = await runCli(['tool', 'sentry-issue', '--issue-id', '00123', '--limit', '5', '--json'], {
+      env: brokerEnv,
+      fetch: mockFetch,
+      stdout: (chunk) => {
+        callOut += chunk
+      },
+      stderr: () => {},
+    })
+    expect(callCode).toBe(0)
+    expect(calls[calls.length - 1]?.body).toEqual({
+      tool: 'sentry-issue',
+      args: { issueId: '00123', limit: 5 },
+    })
+    expect(JSON.parse(callOut).ok).toBe(true)
+
+    // 4. Local developer mode: `--local --tools <path> --env-file <path>` runs through real registry + scrubber
+    const localDir = await mkdtemp(join(tmpdir(), 'pulld-cli-local-tool-'))
+    tempDirs.push(localDir)
+    await writeFile(
+      join(localDir, 'local-tool.ts'),
+      `export const tools = {
+  'local-echo': {
+    description: 'Echoes an ID and confirms scoped secret without leaking it.',
+    args: {
+      issueId: { type: 'string', required: true, description: 'String ID.' },
+    },
+    secrets: ['DEMO_API_TOKEN'],
+    async run(args: { issueId: string }, ctx: { secrets?: Readonly<Record<string, string>> }) {
+      return {
+        issueId: args.issueId,
+        tokenPresent: Boolean(ctx.secrets?.DEMO_API_TOKEN),
+        leakedAttempt: 'secret=' + (ctx.secrets?.DEMO_API_TOKEN ?? ''),
+        parentGhLeak: process.env.GITHUB_TOKEN ?? null,
+      }
+    },
+  },
+}
+`,
+      'utf8',
+    )
+    await writeFile(join(localDir, '.env.tools'), 'DEMO_API_TOKEN=super-local-secret-8888\n', 'utf8')
+
+    let localListOut = ''
+    const localListCode = await runCli(['tool', 'list', '--local', '--tools', 'local-tool.ts', '--json'], {
+      cwd: localDir,
+      env: { PATH: process.env.PATH },
+      stdout: (chunk) => {
+        localListOut += chunk
+      },
+      stderr: () => {},
+    })
+    expect(localListCode).toBe(0)
+    const parsedLocalList = JSON.parse(localListOut) as { ok: boolean, tools: string[] }
+    expect(parsedLocalList.ok).toBe(true)
+    expect(parsedLocalList.tools).toContain('ci-run-log')
+    expect(parsedLocalList.tools).toContain('local-echo')
+
+    let localHelpOut = ''
+    const localHelpCode = await runCli(['tool', 'local-echo', '-h', '--local', '--tools', 'local-tool.ts'], {
+      cwd: localDir,
+      env: { PATH: process.env.PATH },
+      stdout: (chunk) => {
+        localHelpOut += chunk
+      },
+      stderr: () => {},
+    })
+    expect(localHelpCode).toBe(0)
+    expect(localHelpOut).toContain('Usage: pulld tool local-echo --issue-id <string> [--json]')
+
+    let localRunOut = ''
+    const localRunCode = await runCli(
+      ['tool', 'local-echo', '--local', '--tools', 'local-tool.ts', '--env-file', '.env.tools', '--issue-id', '00123', '--json'],
+      {
+        cwd: localDir,
+        env: { PATH: process.env.PATH, GITHUB_TOKEN: 'ghp_parent_secret_never_exposed_1234' },
+        stdout: (chunk) => {
+          localRunOut += chunk
+        },
+        stderr: () => {},
+      },
+    )
+    expect(localRunCode).toBe(0)
+    const parsedLocalRun = JSON.parse(localRunOut) as { ok: boolean, output: string }
+    expect(parsedLocalRun.ok).toBe(true)
+    expect(parsedLocalRun.output).not.toContain('super-local-secret-8888')
+    const toolPayload = JSON.parse(parsedLocalRun.output) as Record<string, unknown>
+    expect(toolPayload.issueId).toBe('00123')
+    expect(toolPayload.tokenPresent).toBe(true)
+    expect(toolPayload.parentGhLeak).toBeNull()
+  })
 })

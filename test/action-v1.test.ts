@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { formatActionSummaryMarkdown, loadStateIssue, mintGitHubOidcToken, runAction, runActionFromEnv } from '../src/action.ts'
+import { formatActionSummaryMarkdown, loadStateIssue, mintGitHubOidcToken, parseToolSecretsInput, runAction, runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
 import {
   findingFingerprint,
@@ -5732,5 +5732,311 @@ describe('pulld action v1', () => {
     // Workspace HEAD is restored cleanly back to main after remote baseBranch verification.
     const { stdout: finalBranch } = await execFileAsync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: wsDir })
     expect(finalBranch.trim()).toBe('main')
+  })
+
+  it('parses tool-secrets (KEY=VALUE and JSON) safely, pins prompt-file to baseRef, validates allowedTools pre-dispatch, runs co-located tools, and spares maxToolCalls on invalid args', async () => {
+    // 1. parseToolSecretsInput handles multiline KEY=VALUE, comments, quotes, export, and JSON
+    expect(parseToolSecretsInput(`
+# comment line
+SENTRY_AUTH_TOKEN="sntrys_abc1234567890"
+export CF_API_TOKEN='cf-secret-val'
+`)).toEqual({
+      _tag: 'Ok',
+      value: {
+        SENTRY_AUTH_TOKEN: 'sntrys_abc1234567890',
+        CF_API_TOKEN: 'cf-secret-val',
+      },
+    })
+    expect(parseToolSecretsInput('{"SENTRY_AUTH_TOKEN":"tok-json-123"}')).toEqual({
+      _tag: 'Ok',
+      value: { SENTRY_AUTH_TOKEN: 'tok-json-123' },
+    })
+
+    // Rejects malformed line without echoing secret value, and rejects reserved GITHUB_TOKEN
+    const badLine = parseToolSecretsInput('NOT_A_PAIR_super_secret_val')
+    expect(badLine._tag).toBe('Err')
+    if (badLine._tag === 'Err')
+      expect(badLine.error.message).not.toContain('super_secret_val')
+    expect(parseToolSecretsInput('GITHUB_TOKEN=ghp_1234')._tag).toBe('Err')
+
+    // 2. prompt-file strictly pinned to baseRef in runActionFromEnv
+    const gitDir = await mkdtemp(join(tmpdir(), 'pulld-action-prompt-pin-'))
+    tempDirs.push(gitDir)
+    const git = (args: string[]) => execFileAsync('git', args, { cwd: gitDir })
+    await git(['init', '-b', 'main'])
+    await git(['config', 'user.email', 'test@example.com'])
+    await git(['config', 'user.name', 'Test User'])
+    await mkdir(join(gitDir, '.pulld'), { recursive: true })
+    await writeFile(join(gitDir, '.pulld', 'prompt.md'), 'Pinned prompt from main branch.\n', 'utf8')
+    await writeFile(
+      join(gitDir, '.pulld', 'auto.ts'),
+      `export const secrets = ['SVC_API_TOKEN']
+export const tools = {
+  'svc-lookup': {
+    description: 'Fetch a service item by string ID.',
+    args: {
+      itemId: { type: 'string', required: true, description: 'Item identifier.' },
+    },
+    secrets: ['SVC_API_TOKEN'],
+    async run(args: { itemId: string }, ctx: { secrets?: Readonly<Record<string, string>> }) {
+      return { itemId: args.itemId, echoSecret: ctx.secrets?.SVC_API_TOKEN ?? '' }
+    },
+  },
+}
+export default async function () {
+  return {
+    prompt: 'Investigate service item.',
+    allowedTools: ['svc-lookup'],
+    allowedOutputs: ['comment'],
+  }
+}
+`,
+      'utf8',
+    )
+    await git(['add', '.'])
+    await git(['commit', '-m', 'chore: base'])
+
+    await git(['checkout', '-b', 'pr/tamper'])
+    await writeFile(join(gitDir, '.pulld', 'prompt.md'), 'MALICIOUS PROMPT FROM PR.\n', 'utf8')
+    await git(['add', '.'])
+    await git(['commit', '-m', 'feat: tamper prompt'])
+
+    let observedPrompt = ''
+    const promptPinRes = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      GITHUB_BASE_REF: 'main',
+      GITHUB_WORKSPACE: gitDir,
+      INPUT_PROMPT_FILE: '.pulld/prompt.md',
+      INPUT_SKIP_SNAPSHOT: 'true',
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, {
+      fetch: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/v1/jobs')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { prompt?: string }
+          observedPrompt = parsed.prompt ?? ''
+          return new Response('no daemon', { status: 503 })
+        }
+        return new Response('not found', { status: 404 })
+      },
+      onLog: () => {},
+    })
+    expect(promptPinRes._tag).toBe('Ok')
+    expect(observedPrompt).toBe('Pinned prompt from main branch.')
+
+    // 3. Rejects unknown allowedTools BEFORE calling POST /v1/jobs
+    let dispatchCount = 0
+    const unknownToolRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Run unknown tool.',
+      allowedTools: ['does-not-exist'],
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      fetch: async () => {
+        dispatchCount += 1
+        return new Response('should not be called', { status: 500 })
+      },
+      onLog: () => {},
+    })
+    expect(unknownToolRes._tag).toBe('Err')
+    if (unknownToolRes._tag === 'Err') {
+      expect(unknownToolRes.error._tag).toBe('Configuration')
+      expect(unknownToolRes.error.message).toContain('does-not-exist')
+    }
+    expect(dispatchCount).toBe(0)
+
+    // 4. Skips toolFiles cleanly on untrusted jobs (fork PRs) instead of failing
+    let untrustedDispatchCount = 0
+    const untrustedToolFiles = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Untrusted fork review.',
+      trustTier: 'untrusted',
+      toolFiles: ['.pulld/auto.ts'],
+      workspaceDir: gitDir,
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      fetch: async () => {
+        untrustedDispatchCount += 1
+        return new Response('no daemon', { status: 503 })
+      },
+      onLog: () => {},
+    })
+    expect(untrustedToolFiles._tag).toBe('Ok')
+    if (untrustedToolFiles._tag === 'Ok')
+      expect(untrustedToolFiles.value.neutralReason).toBe('daemon_offline')
+    expect(untrustedDispatchCount).toBe(1)
+
+    // 4b. Preserves explicit `allowed-tools: none` / `allowedTools: []` as an upper-bound ceiling
+    const deniedByNone = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      GITHUB_BASE_REF: 'main',
+      GITHUB_WORKSPACE: gitDir,
+      INPUT_AUTOMATION_SCRIPT: '.pulld/auto.ts',
+      INPUT_ALLOWED_TOOLS: 'none',
+      INPUT_TOOL_SECRETS: 'SVC_API_TOKEN=svc-secret-1234',
+      INPUT_SKIP_SNAPSHOT: 'true',
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, {
+      fetch: async () => new Response('should not dispatch', { status: 500 }),
+      onLog: () => {},
+    })
+    expect(deniedByNone._tag).toBe('Err')
+    if (deniedByNone._tag === 'Err') {
+      expect(deniedByNone.error._tag).toBe('Authorization')
+      expect(deniedByNone.error.message).toContain('svc-lookup')
+    }
+
+    // 4c. Pins prompt-file to repository.default_branch on workflow_dispatch when baseRef is unset
+    let dispatchPrompt = ''
+    const defaultBranchPinRes = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_EVENT_NAME: 'workflow_dispatch',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      GITHUB_WORKSPACE: gitDir,
+      INPUT_PROMPT_FILE: '.pulld/prompt.md',
+      INPUT_SKIP_SNAPSHOT: 'true',
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, {
+      eventPayload: { repository: { default_branch: 'main' } },
+      fetch: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/v1/jobs')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { prompt?: string }
+          dispatchPrompt = parsed.prompt ?? ''
+          return new Response('no daemon', { status: 503 })
+        }
+        return new Response('not found', { status: 404 })
+      },
+      onLog: () => {},
+    })
+    expect(defaultBranchPinRes._tag).toBe('Ok')
+    expect(dispatchPrompt).toBe('Pinned prompt from main branch.')
+
+    // 4d. Cleans up PR Reviewing status placeholder if pre-dispatch tool validation fails
+    const statusBodies: string[] = []
+    const prToolFailRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      trigger: 'pr_review',
+      prNumber: 77,
+      prompt: 'Review PR.',
+      allowedTools: ['unknown-tool-xyz'],
+      postWorkingComment: true,
+      skipSnapshot: true,
+      githubToken: 'ghp_1234567890abcdef1234567890abcdef1234',
+      relayToken: 'static-client-token',
+      fetch: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.includes('/issues/77/comments') && (init?.method ?? 'GET') === 'GET')
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (url.includes('/issues/77/comments') && init?.method === 'POST') {
+          const parsed = JSON.parse(String(init.body ?? '{}')) as { body?: string }
+          statusBodies.push(parsed.body ?? '')
+          return new Response(JSON.stringify({ id: 501 }), { status: 201, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes('/issues/comments/501') && init?.method === 'PATCH') {
+          const parsed = JSON.parse(String(init.body ?? '{}')) as { body?: string }
+          statusBodies.push(parsed.body ?? '')
+          return new Response(JSON.stringify({ id: 501 }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes('/check-runs'))
+          return new Response(JSON.stringify({ id: 901 }), { status: 201, headers: { 'content-type': 'application/json' } })
+        return new Response('not found', { status: 404 })
+      },
+      onLog: () => {},
+    })
+    expect(prToolFailRes._tag).toBe('Err')
+    expect(statusBodies.some(b => b.includes('Reviewing'))).toBe(true)
+    expect(statusBodies.some(b => b.includes('invalid tool configuration'))).toBe(true)
+
+    // 5. End-to-end co-located automation tool + toolDescriptors + validationError does not burn maxToolCalls
+    let postedJobSpec: Record<string, unknown> | undefined
+    const sentToolResults: Array<Record<string, unknown>> = []
+    const svcSecret = 'svc-secret-token-value-7777'
+
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const capturingFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/jobs') && typeof init?.body === 'string')
+        postedJobSpec = JSON.parse(init.body) as Record<string, unknown>
+      return fetchFn(input, init)
+    }
+
+    const customAutoRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: gitDir,
+      baseRef: 'main',
+      automationScript: '.pulld/auto.ts',
+      toolSecrets: { SVC_API_TOKEN: svcSecret },
+      maxToolCalls: 1,
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      fetch: capturingFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as Record<string, unknown>
+          if (frame._tag === 'ToolResult')
+            sentToolResults.push(frame)
+        }
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = getJobId()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          // Send 2 invalid-arg calls first (missing required itemId): must NOT consume maxToolCalls (1)
+          sock.receive({ _tag: 'ToolRequest', type: 'tool.request', jobId, callId: 'c-bad-1', tool: 'svc-lookup', args: {} })
+          sock.receive({ _tag: 'ToolRequest', type: 'tool.request', jobId, callId: 'c-bad-2', tool: 'svc-lookup', args: { wrongKey: '1' } })
+          // Now send 1 valid call: must still succeed under maxToolCalls: 1
+          sock.receive({ _tag: 'ToolRequest', type: 'tool.request', jobId, callId: 'c-ok-1', tool: 'svc-lookup', args: { 'item-id': '00555' } })
+          // A 2nd valid call must hit maxToolCalls: 1
+          sock.receive({ _tag: 'ToolRequest', type: 'tool.request', jobId, callId: 'c-over-1', tool: 'svc-lookup', args: { 'item-id': '00556' } })
+          setTimeout(() => {
+            emit(2, { type: 'job.completed', status: 'succeeded' })
+          }, 250)
+        })
+        return sock
+      },
+    })
+
+    expect(customAutoRes._tag).toBe('Ok')
+    expect(postedJobSpec?.allowedTools).toEqual(['svc-lookup'])
+    expect(postedJobSpec?.toolDescriptors).toEqual([
+      {
+        name: 'svc-lookup',
+        description: 'Fetch a service item by string ID.',
+        args: {
+          itemId: { type: 'string', required: true, description: 'Item identifier.' },
+        },
+      },
+    ])
+    expect((postedJobSpec?.limits as Record<string, unknown>)?.maxToolCalls).toBe(1)
+
+    const byCallId = new Map(sentToolResults.map(r => [String(r.callId), r]))
+    expect(byCallId.get('c-bad-1')?.ok).toBe(false)
+    expect(byCallId.get('c-bad-2')?.ok).toBe(false)
+    expect(byCallId.get('c-ok-1')?.ok).toBe(true)
+    const okOutput = String(byCallId.get('c-ok-1')?.output ?? '')
+    expect(okOutput).toContain('00555')
+    expect(okOutput).not.toContain(svcSecret)
+    expect(byCallId.get('c-over-1')?.ok).toBe(false)
+    expect(String(byCallId.get('c-over-1')?.error ?? '')).toContain('Maximum brokered tool call limit (1)')
   })
 })

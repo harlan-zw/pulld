@@ -21,6 +21,7 @@ import { DurableObject } from 'cloudflare:workers'
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
+  clampToolDescriptorsForTrustTier,
   MAX_SNAPSHOT_BYTES,
   parseClientFrame,
   parseDaemonFrame,
@@ -1070,16 +1071,21 @@ export class BridgeRelay extends DurableObject<Env> {
           trustTier: 'untrusted',
           allowedOutputs: clampAllowedOutputsForTrustTier(spec.allowedOutputs, 'untrusted'),
           ...(spec.allowedTools !== undefined ? { allowedTools: [] } : {}),
+          ...(spec.toolDescriptors !== undefined ? { toolDescriptors: [] } : {}),
         }
       }
     }
 
     const effectiveAllowedTools = clampAllowedToolsForTrustTier(spec.allowedTools, spec.trustTier)
+    const effectiveToolDescriptors = clampToolDescriptorsForTrustTier(spec.toolDescriptors, effectiveAllowedTools, spec.trustTier)
     spec = {
       ...spec,
       allowedOutputs: clampAllowedOutputsForTrustTier(spec.allowedOutputs, spec.trustTier),
       ...(spec.allowedTools !== undefined || effectiveAllowedTools.length > 0
         ? { allowedTools: effectiveAllowedTools }
+        : {}),
+      ...(spec.toolDescriptors !== undefined
+        ? { toolDescriptors: effectiveToolDescriptors }
         : {}),
     }
 

@@ -63,6 +63,11 @@ on:
         required: false
         default: ''
         type: string
+      tools:
+        description: Comma-separated repo-relative TS/JS custom read-only tool files (e.g. .pulld/tools/sentry.ts).
+        required: false
+        default: ''
+        type: string
       state-key:
         description: GitHub Issue state key for cross-run memory; defaults to script basename or routine name, or set to none to disable.
         required: false
@@ -120,6 +125,9 @@ on:
         required: false
       PULLD_GITHUB_TOKEN:
         description: Optional repository or organization GitHub token fallback for user-bot attribution (used with secrets inherit).
+        required: false
+      tool-secrets:
+        description: Optional multiline KEY=VALUE lines or JSON object of secrets scoped only to declared automation scripts and custom tools.
         required: false
 
 jobs:
@@ -227,7 +235,7 @@ jobs:
 
           EFFECTIVE_ALLOWED_TOOLS=""
           if [ "$ALLOWED_TOOLS" = "none" ]; then
-            EFFECTIVE_ALLOWED_TOOLS=""
+            EFFECTIVE_ALLOWED_TOOLS="none"
           elif [ -n "$ALLOWED_TOOLS" ]; then
             EFFECTIVE_ALLOWED_TOOLS="$ALLOWED_TOOLS"
           else
@@ -380,6 +388,8 @@ jobs:
           model: ${{ inputs.model }}
           allowed-outputs: ${{ inputs.allowed-outputs }}
           allowed-tools: ${{ steps.prepare.outputs.allowed_tools }}
+          tools: ${{ inputs.tools }}
+          tool-secrets: ${{ secrets.tool-secrets }}
           verify: ${{ inputs.verify }}
           max-verify-rounds: ${{ inputs.max-verify-rounds }}
           wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
