@@ -304,6 +304,78 @@ describe('buildBwrapCommand', () => {
       await rm(tempRoot, { recursive: true, force: true })
     }
   })
+
+  it('binds PULLD_TOOL_SOCKET read-write and resolves symlinked pulld targets in PATH inside bwrap', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'pulld-bwrap-sock-'))
+    const workspaceDir = join(tempRoot, 'workspace')
+    const agentConfigDir = join(tempRoot, 'agent-config')
+    const binDir = join(tempRoot, 'local-bin')
+    const pkgRoot = join(tempRoot, 'pulld-pkg')
+    const distDir = join(pkgRoot, 'dist')
+    const sockFile = join(tempRoot, 'tool-broker.sock')
+
+    await mkdir(workspaceDir, { recursive: true })
+    await mkdir(agentConfigDir, { recursive: true })
+    await mkdir(binDir, { recursive: true })
+    await mkdir(distDir, { recursive: true })
+    await writeFile(join(pkgRoot, 'package.json'), '{"name":"pulld"}\n', 'utf8')
+    const realCli = join(distDir, 'cli.mjs')
+    await writeFile(realCli, '#!/usr/bin/env sh\necho "pulld-symlink-ok"\n', 'utf8')
+    await chmod(realCli, 0o755)
+    await symlink(realCli, join(binDir, 'pulld'))
+    await writeFile(sockFile, '', 'utf8')
+
+    try {
+      const wrapped = buildBwrapCommand(
+        {
+          workspaceDir,
+          agentConfigDir,
+          trustTier: 'trusted',
+        },
+        'pulld',
+        ['--version'],
+        {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          PULLD_TOOL_SOCKET: sockFile,
+        },
+      )
+
+      const bindIdx = wrapped.args.indexOf(sockFile)
+      expect(bindIdx).toBeGreaterThan(0)
+      expect(wrapped.args[bindIdx - 1]).toBe('--bind')
+
+      const distIdx = wrapped.args.indexOf(distDir)
+      expect(distIdx).toBeGreaterThan(0)
+      expect(wrapped.args[distIdx - 1]).toBe('--ro-bind')
+
+      const pkgJsonPath = join(pkgRoot, 'package.json')
+      const pkgJsonIdx = wrapped.args.indexOf(pkgJsonPath)
+      expect(pkgJsonIdx).toBeGreaterThan(0)
+      expect(wrapped.args[pkgJsonIdx - 1]).toBe('--ro-bind')
+
+      // Never mount the whole host checkout root when resolving symlinked pulld.
+      expect(wrapped.args).not.toContain(pkgRoot)
+
+      // Without broker env vars, do not mount symlinked pulld runtime files at all.
+      const withoutBroker = buildBwrapCommand(
+        {
+          workspaceDir,
+          agentConfigDir,
+          trustTier: 'untrusted',
+        },
+        'pulld',
+        ['--version'],
+        {
+          PATH: `${binDir}:/usr/bin:/bin`,
+        },
+      )
+      expect(withoutBroker.args).not.toContain(distDir)
+      expect(withoutBroker.args).not.toContain(pkgJsonPath)
+    }
+    finally {
+      await rm(tempRoot, { recursive: true, force: true })
+    }
+  })
 })
 
 function createSyntheticTarGz(entries: ReadonlyArray<{ name: string, content?: string, typeFlag?: string, linkName?: string }>): Buffer {

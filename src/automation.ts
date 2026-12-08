@@ -1,10 +1,10 @@
 import type { StateIssueContext } from './action.ts'
 import type { AgentBackend, SafeOutputType } from './protocol.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure } from './types.ts'
-import { spawn } from 'node:child_process'
 import { realpath, stat } from 'node:fs/promises'
 import { extname, isAbsolute, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { runBoundedProcess } from './process-runner.ts'
 import { MAX_PROMPT_CHARS, VALID_BACKENDS, VALID_SAFE_OUTPUTS } from './protocol.ts'
 import { redactSecrets, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
@@ -533,108 +533,22 @@ function createAbortError(message: string): Error {
   return error
 }
 
-function spawnAutomationProcess(request: AutomationProcessRequest): Promise<AutomationProcessOutput> {
-  if (request.signal.aborted)
-    return Promise.reject(createAbortError('Process aborted before start.'))
-
-  return new Promise<AutomationProcessOutput>((resolvePromise, rejectPromise) => {
-    const child = spawn(request.command, [...request.args], {
-      cwd: request.cwd,
-      env: request.env,
-      shell: false,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-
-    const stdoutChunks: Buffer[] = []
-    const stderrChunks: Buffer[] = []
-    let stdoutBytes = 0
-    let stderrBytes = 0
-    let stdoutTruncated = false
-    let stderrTruncated = false
-    let settled = false
-    let killTimer: ReturnType<typeof setTimeout> | undefined
-
-    const cleanup = () => {
-      request.signal.removeEventListener('abort', onAbort)
-      if (killTimer !== undefined) {
-        clearTimeout(killTimer)
-        killTimer = undefined
-      }
-    }
-
-    const onAbort = () => {
-      if (settled)
-        return
-      settled = true
-      cleanup()
-      child.kill('SIGTERM')
-      killTimer = setTimeout(() => {
-        child.kill('SIGKILL')
-      }, 2_000)
-      killTimer.unref()
-      rejectPromise(createAbortError('Automation subprocess aborted.'))
-    }
-
-    request.signal.addEventListener('abort', onAbort, { once: true })
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdoutBytes >= request.maxOutputBytes) {
-        stdoutTruncated = true
-        return
-      }
-      const remaining = request.maxOutputBytes - stdoutBytes
-      if (chunk.length > remaining) {
-        stdoutChunks.push(chunk.subarray(0, remaining))
-        stdoutBytes += remaining
-        stdoutTruncated = true
-      }
-      else {
-        stdoutChunks.push(chunk)
-        stdoutBytes += chunk.length
-      }
-    })
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderrBytes >= request.maxOutputBytes) {
-        stderrTruncated = true
-        return
-      }
-      const remaining = request.maxOutputBytes - stderrBytes
-      if (chunk.length > remaining) {
-        stderrChunks.push(chunk.subarray(0, remaining))
-        stderrBytes += remaining
-        stderrTruncated = true
-      }
-      else {
-        stderrChunks.push(chunk)
-        stderrBytes += chunk.length
-      }
-    })
-
-    child.on('error', (error) => {
-      if (settled)
-        return
-      settled = true
-      cleanup()
-      rejectPromise(error)
-    })
-
-    child.on('close', (code) => {
-      if (settled)
-        return
-      settled = true
-      cleanup()
-      const rawStdout = Buffer.concat(stdoutChunks).toString('utf8')
-      const rawStderr = Buffer.concat(stderrChunks).toString('utf8')
-      resolvePromise({
-        exitCode: code ?? 1,
-        stdout: stdoutTruncated ? truncateOutput(rawStdout, request.maxOutputBytes) : rawStdout,
-        stderr: stderrTruncated ? truncateOutput(rawStderr, request.maxOutputBytes) : rawStderr,
-        stdoutTruncated,
-        stderrTruncated,
-      })
-    })
+async function spawnAutomationProcess(request: AutomationProcessRequest): Promise<AutomationProcessOutput> {
+  const output = await runBoundedProcess({
+    command: request.command,
+    args: request.args,
+    cwd: request.cwd,
+    env: request.env,
+    maxOutputBytes: request.maxOutputBytes,
+    signal: request.signal,
   })
+  return {
+    exitCode: output.exitCode,
+    stdout: output.stdoutTruncated ? truncateOutput(output.stdout, request.maxOutputBytes) : output.stdout,
+    stderr: output.stderrTruncated ? truncateOutput(output.stderr, request.maxOutputBytes) : output.stderr,
+    stdoutTruncated: output.stdoutTruncated,
+    stderrTruncated: output.stderrTruncated,
+  }
 }
 
 function createAutomationGhClient(options: {

@@ -2,6 +2,7 @@ import type { OnboardExecFn, OnboardExecOptions, OnboardRepoResult } from '../sr
 import type { GitHubAppAuth } from '../src/github-auth.ts'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -732,5 +733,81 @@ describe('cli onboard command', () => {
     expect(JSON.parse(callOut)).toEqual({ ok: true, tool: 'ci-run-log', output: 'failed test output' })
     expect(brokerRequests[1]?.auth).toBe('Bearer tok123')
     expect(brokerRequests[1]?.body).toEqual({ tool: 'ci-run-log', args: { runId: 42 } })
+
+    // Human stdout mode (without --json) wraps tool output as untrusted XML
+    let humanOut = ''
+    const humanCode = await runCli(['tool', 'ci-run-log', '--run-id', '42'], {
+      env: {
+        PULLD_TOOL_BROKER_URL: 'http://127.0.0.1:43210',
+        PULLD_TOOL_TOKEN: 'tok123',
+      },
+      fetch: mockFetch,
+      stdout: (chunk) => {
+        humanOut += chunk
+      },
+      stderr: () => {},
+    })
+    expect(humanCode).toBe(0)
+    expect(humanOut).toBe('<tool_output tool="ci-run-log" untrusted="true">\nfailed test output\n</tool_output>\n')
+
+    // Unix domain socket transport via PULLD_TOOL_SOCKET works without PULLD_TOOL_BROKER_URL
+    if (process.platform !== 'win32') {
+      const sockDir = await mkdtemp(join(tmpdir(), 'pulld-cli-sock-'))
+      tempDirs.push(sockDir)
+      const socketPath = join(sockDir, 'tool-broker.sock')
+      const unixBroker = createServer((req, res) => {
+        const auth = req.headers.authorization
+        if (auth !== 'Bearer unix-tok-99') {
+          res.writeHead(401, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Unauthorized.' }))
+          return
+        }
+        if (req.url === '/tools') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, tools: ['pr-list'] }))
+          return
+        }
+        const chunks: Buffer[] = []
+        req.on('data', (chunk: Buffer) => chunks.push(chunk))
+        req.on('end', () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { tool: string, args: Record<string, unknown> }
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, output: `unix:${parsed.tool}:${JSON.stringify(parsed.args)}` }))
+        })
+      })
+      await new Promise<void>(resolveListen => unixBroker.listen(socketPath, resolveListen))
+      try {
+        let unixListOut = ''
+        const unixListCode = await runCli(['tool', 'list', '--json'], {
+          env: {
+            PULLD_TOOL_SOCKET: socketPath,
+            PULLD_TOOL_TOKEN: 'unix-tok-99',
+          },
+          stdout: (chunk) => {
+            unixListOut += chunk
+          },
+          stderr: () => {},
+        })
+        expect(unixListCode).toBe(0)
+        expect(JSON.parse(unixListOut)).toEqual({ ok: true, tools: ['pr-list'] })
+
+        let unixCallOut = ''
+        const unixCallCode = await runCli(['tool', 'pr-list', '--state', 'open'], {
+          env: {
+            PULLD_TOOL_SOCKET: socketPath,
+            PULLD_TOOL_TOKEN: 'unix-tok-99',
+          },
+          stdout: (chunk) => {
+            unixCallOut += chunk
+          },
+          stderr: () => {},
+        })
+        expect(unixCallCode).toBe(0)
+        expect(unixCallOut).toBe('<tool_output tool="pr-list" untrusted="true">\nunix:pr-list:{"state":"open"}\n</tool_output>\n')
+      }
+      finally {
+        await new Promise<void>(resolveClose => unixBroker.close(() => resolveClose()))
+      }
+    }
   })
 })

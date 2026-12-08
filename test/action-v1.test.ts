@@ -19,7 +19,7 @@ import {
   renderInlineFindingComment,
 } from '../src/publisher.ts'
 import { createPulldToolRegistry, definePulldTool } from '../src/tools.ts'
-import { ok } from '../src/types.ts'
+import { err, ok } from '../src/types.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -5096,9 +5096,12 @@ describe('pulld action v1', () => {
 
     const results = socket.sent.filter(f => f._tag === 'ToolResult')
     const byCall = new Map(results.map(r => [r.callId, r]))
-    expect(byCall.get('c1')?.ok).toBe(true)
-    expect(byCall.get('c1')?.output).toContain('pr=10')
-    expect(byCall.get('c1')?.output).not.toContain('ghp_1234567890abcdef')
+    const c1 = byCall.get('c1')
+    expect(c1?.ok).toBe(true)
+    if (c1?.ok) {
+      expect(c1.output).toContain('pr=10')
+      expect(c1.output).not.toContain('ghp_1234567890abcdef')
+    }
     expect(byCall.get('c2')).toMatchObject({ ok: false, error: expect.stringContaining('not allowed') })
     expect(byCall.get('c3')?.ok).toBe(true)
     expect(byCall.get('c4')).toMatchObject({ ok: false, error: expect.stringContaining('limit') })
@@ -5170,6 +5173,260 @@ describe('pulld action v1', () => {
       ok: false,
       error: expect.stringContaining('untrusted'),
     })
+  })
+
+  it('runs lock-free network tools concurrently with verify while serializing workspace-locked tools, retries failed App token mints, scrubs verify/agent logs, and awaits in-flight tools', async () => {
+    const order: string[] = []
+    let releaseVerify!: () => void
+    const verifyGate = new Promise<void>((resolve) => {
+      releaseVerify = resolve
+    })
+    let verifyStarted!: () => void
+    const verifyStartedPromise = new Promise<void>((resolve) => {
+      verifyStarted = resolve
+    })
+    let appTokenAttempts = 0
+    const observedTokens: Array<string | undefined> = []
+    let slowToolSettled = false
+
+    const registry = createPulldToolRegistry([
+      definePulldTool({
+        name: 'pr-list',
+        description: 'Lock-free network tool',
+        access: 'read',
+        requiresWorkspaceLock: false,
+        parseInput: () => ok({}),
+        run: async (_input, ctx) => {
+          order.push('pr-list:start')
+          observedTokens.push(ctx.githubToken)
+          order.push('pr-list:end')
+          return ok('prs-ok')
+        },
+      }),
+      definePulldTool({
+        name: 'deps-outdated',
+        description: 'Workspace-locked tool',
+        access: 'read',
+        requiresWorkspaceLock: true,
+        parseInput: () => ok({}),
+        run: async (_input, ctx) => {
+          order.push('deps-outdated:start')
+          observedTokens.push(ctx.githubToken)
+          order.push('deps-outdated:end')
+          return ok('deps-ok')
+        },
+      }),
+      definePulldTool({
+        name: 'ci-run-log',
+        description: 'Slow tool aborted on completion',
+        access: 'read',
+        requiresWorkspaceLock: false,
+        parseInput: () => ok({}),
+        run: async (_input, ctx) => {
+          await new Promise<void>((resolve) => {
+            ctx.signal.addEventListener('abort', () => {
+              slowToolSettled = true
+              resolve()
+            }, { once: true })
+          })
+          return ok('never')
+        },
+      }),
+    ])
+
+    const logs: string[] = []
+    let socket!: MockActionSocket
+    const sampleDiff = 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n'
+    const fakeAppKey = 'app-private-key-secret-material-987654'
+    const fakeRelayTok = 'relay-auth-secret-token-11223344'
+    const fakeToolClientTok = 'tool-client-secret-token-55667788'
+
+    const actionPromise = runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      trigger: 'manual',
+      trustTier: 'trusted',
+      prompt: 'Run concurrent tool test.',
+      allowedOutputs: ['propose_patch'],
+      allowedTools: ['pr-list', 'deps-outdated', 'ci-run-log'],
+      toolRegistry: registry,
+      verifyCommand: 'pnpm test',
+      workspaceDir: '/tmp/fake-workspace',
+      skipSnapshot: true,
+      dryRun: true,
+      relayToken: fakeRelayTok,
+      appPrivateKey: fakeAppKey,
+      privateDetails: ['custom-host-detail-secret'],
+      appAuth: {
+        appId: 42,
+        identity: async () => ok({ id: 42, slug: 'pulld', actorLogin: 'pulld[bot]', gitName: 'pulld[bot]', gitEmail: '42+pulld[bot]@users.noreply.github.com' }),
+        invalidate: () => {},
+        token: async () => {
+          appTokenAttempts += 1
+          if (appTokenAttempts === 1)
+            return err({ _tag: 'Transient', message: 'temporary GitHub API 502' })
+          return ok({ token: 'ghs_minted_after_retry_99887766', expiresAt: '2099-01-01T00:00:00Z', installationId: 99 })
+        },
+      },
+      runVerify: async () => {
+        order.push('verify:start')
+        verifyStarted()
+        await verifyGate
+        order.push('verify:end')
+        return {
+          passed: false,
+          output: `verify failed: key=${fakeAppKey} relay=${fakeRelayTok} tool=${fakeToolClientTok} host=custom-host-detail-secret dsn=https://abcdef0123456789@o12.ingest.sentry.io/99`,
+        }
+      },
+      onLog: line => logs.push(line),
+      fetch: async () => new Response(JSON.stringify({
+        ok: true,
+        id: 'job_action_concurrency_1',
+        trustTier: 'trusted',
+        allowedOutputs: ['propose_patch'],
+        allowedTools: ['pr-list', 'deps-outdated', 'ci-run-log'],
+        toolClientToken: fakeToolClientTok,
+      }), { status: 201, headers: { 'content-type': 'application/json' } }),
+      createWebSocket: (url) => {
+        socket = new MockActionSocket(url)
+        queueMicrotask(async () => {
+          socket.open()
+          socket.receive({
+            _tag: 'RelayEvent',
+            event: { seq: 1, ts: 1, jobId: 'job_action_concurrency_1', type: 'job.claimed', daemonId: 'd1', backend: 'claude' },
+          })
+          // Emit an agent.log containing action secrets -> must be scrubbed
+          socket.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 2,
+              ts: 2,
+              jobId: 'job_action_concurrency_1',
+              type: 'agent.log',
+              stream: 'text',
+              summary: `leaked ${fakeRelayTok} and ${fakeToolClientTok} and ${fakeAppKey}`,
+            },
+          })
+          // Trigger verify so it acquires the workspace lock
+          socket.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 3,
+              ts: 3,
+              jobId: 'job_action_concurrency_1',
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'propose_patch', title: 'Fix', body: 'Fix', diff: sampleDiff, baseBranch: 'main' },
+            },
+          })
+          await verifyStartedPromise
+
+          // While verify holds the workspace lock:
+          // 1) pr-list (lock-free) must execute immediately; first App token attempt fails transiently
+          socket.receive({
+            _tag: 'ToolRequest',
+            type: 'tool.request',
+            jobId: 'job_action_concurrency_1',
+            callId: 'net-1',
+            tool: 'pr-list',
+            args: {},
+          })
+          // 2) deps-outdated (workspace-locked) must wait for verify to finish
+          socket.receive({
+            _tag: 'ToolRequest',
+            type: 'tool.request',
+            jobId: 'job_action_concurrency_1',
+            callId: 'ws-1',
+            tool: 'deps-outdated',
+            args: {},
+          })
+
+          // Wait briefly for lock-free pr-list to finish while verify is still blocked
+          await new Promise(resolve => setTimeout(resolve, 40))
+          expect(order).toContain('pr-list:end')
+          expect(order).not.toContain('deps-outdated:start')
+
+          // Release verify -> deps-outdated runs after verify:end
+          releaseVerify()
+          await new Promise(resolve => setTimeout(resolve, 40))
+
+          // 3) Next call retries App token minting after the transient failure and succeeds
+          socket.receive({
+            _tag: 'ToolRequest',
+            type: 'tool.request',
+            jobId: 'job_action_concurrency_1',
+            callId: 'net-2',
+            tool: 'pr-list',
+            args: {},
+          })
+          await new Promise(resolve => setTimeout(resolve, 25))
+
+          // 4) Subsequent call reuses the cached minted token (no 3rd mint attempt)
+          socket.receive({
+            _tag: 'ToolRequest',
+            type: 'tool.request',
+            jobId: 'job_action_concurrency_1',
+            callId: 'net-3',
+            tool: 'pr-list',
+            args: {},
+          })
+          await new Promise(resolve => setTimeout(resolve, 25))
+
+          // 5) Start a slow in-flight tool and immediately complete the job -> runAction must await settlement
+          socket.receive({
+            _tag: 'ToolRequest',
+            type: 'tool.request',
+            jobId: 'job_action_concurrency_1',
+            callId: 'slow-1',
+            tool: 'ci-run-log',
+            args: {},
+          })
+          await new Promise(resolve => setTimeout(resolve, 10))
+          socket.receive({
+            _tag: 'RelayEvent',
+            event: { seq: 4, ts: 4, jobId: 'job_action_concurrency_1', type: 'job.completed', status: 'succeeded' },
+          })
+        })
+        return socket
+      },
+    })
+
+    const res = await actionPromise
+    expect(res._tag).toBe('Ok')
+    expect(slowToolSettled).toBe(true)
+
+    // Verify ordering: pr-list finished BEFORE verify:end; deps-outdated started AFTER verify:end
+    expect(order.indexOf('pr-list:end')).toBeLessThan(order.indexOf('verify:end'))
+    expect(order.indexOf('deps-outdated:start')).toBeGreaterThan(order.indexOf('verify:end'))
+
+    // Verify App token retry: concurrent first wave shared failing attempt 1 (undefined), retried and succeeded on attempt 2, cached on attempt 3
+    expect(appTokenAttempts).toBe(2)
+    expect(observedTokens).toEqual([
+      undefined,
+      undefined,
+      'ghs_minted_after_retry_99887766',
+      'ghs_minted_after_retry_99887766',
+    ])
+
+    // Verify ClientVerifyResult.outputTail scrubbed all secrets before sending over WS
+    const verifyFrame = socket.sent.find(f => f._tag === 'ClientVerifyResult')
+    expect(verifyFrame).toBeDefined()
+    if (verifyFrame && verifyFrame._tag === 'ClientVerifyResult') {
+      expect(verifyFrame.outputTail).not.toContain(fakeAppKey)
+      expect(verifyFrame.outputTail).not.toContain(fakeRelayTok)
+      expect(verifyFrame.outputTail).not.toContain(fakeToolClientTok)
+      expect(verifyFrame.outputTail).not.toContain('custom-host-detail-secret')
+      expect(verifyFrame.outputTail).not.toContain('abcdef0123456789')
+      expect(verifyFrame.outputTail).toContain('[REDACTED_PRIVATE]')
+    }
+
+    // Verify agent.log scrubbed all action secrets before logging
+    const agentLogLine = logs.find(line => line.startsWith('[pulld] text:'))
+    expect(agentLogLine).toBeDefined()
+    expect(agentLogLine).not.toContain(fakeRelayTok)
+    expect(agentLogLine).not.toContain(fakeToolClientTok)
+    expect(agentLogLine).not.toContain(fakeAppKey)
   })
 
   it('verifies stacked propose_patch proposals in order with ancestor patches applied and publishes both cleanly', async () => {

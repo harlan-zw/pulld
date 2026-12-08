@@ -11,6 +11,7 @@ export function toolBrokerEnv(ctx: DriverRunContext): Record<string, string> {
     return {}
   return {
     PULLD_TOOL_BROKER_URL: ctx.toolBroker.url,
+    ...(ctx.toolBroker.socketPath ? { PULLD_TOOL_SOCKET: ctx.toolBroker.socketPath } : {}),
     PULLD_TOOL_TOKEN: ctx.toolBroker.token,
     PULLD_ALLOWED_TOOLS: allowedTools.join(','),
   }

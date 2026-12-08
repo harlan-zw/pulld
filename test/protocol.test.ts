@@ -8,6 +8,7 @@ import {
   parseClientFrame,
   parseDaemonFrame,
   parseJobSpec,
+  parseRelayToClientFrame,
   parseSafeOutputProposal,
   parseToolRequestFrame,
   parseToolResultFrame,
@@ -231,6 +232,100 @@ describe('parseJobSpec', () => {
       ok: false,
       error: 'e'.repeat(MAX_TOOL_ERROR_CHARS + 1),
     })._tag).toBe('Err')
+
+    // Strict discriminated union checks on ToolResultFrame
+    expect(parseToolResultFrame({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: 'job-proto-01',
+      callId: 'call-1',
+      ok: true,
+    })._tag).toBe('Err')
+
+    expect(parseToolResultFrame({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: 'job-proto-01',
+      callId: 'call-1',
+      ok: true,
+      output: 'ok',
+      error: 'illegal',
+    })._tag).toBe('Err')
+
+    expect(parseToolResultFrame({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: 'job-proto-01',
+      callId: 'call-1',
+      ok: false,
+    })._tag).toBe('Err')
+
+    expect(parseToolResultFrame({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: 'job-proto-01',
+      callId: 'call-1',
+      ok: false,
+      error: 'failed',
+      output: 'illegal',
+    })._tag).toBe('Err')
+  })
+
+  it('strictly validates RelayToClientFrame shapes in parseRelayToClientFrame', () => {
+    expect(parseRelayToClientFrame({
+      _tag: 'RelayEvent',
+      event: { seq: 1, ts: 1000, jobId: 'job-1', type: 'job.completed', status: 'succeeded' },
+    })).toEqual({
+      _tag: 'RelayEvent',
+      event: { seq: 1, ts: 1000, jobId: 'job-1', type: 'job.completed', status: 'succeeded' },
+    })
+
+    expect(parseRelayToClientFrame({
+      _tag: 'RelayReplayDone',
+      jobId: 'job-1',
+      lastSeq: 5,
+      state: 'running',
+    })).toEqual({
+      _tag: 'RelayReplayDone',
+      jobId: 'job-1',
+      lastSeq: 5,
+      state: 'running',
+    })
+
+    expect(parseRelayToClientFrame({
+      _tag: 'RelayError',
+      message: 'something broke',
+      jobId: 'job-1',
+    })).toEqual({
+      _tag: 'RelayError',
+      message: 'something broke',
+      jobId: 'job-1',
+    })
+
+    expect(parseRelayToClientFrame({
+      type: 'tool.request',
+      jobId: 'job-proto-01',
+      callId: 'call-1',
+      tool: 'pr-list',
+      args: { state: 'open' },
+    })).toEqual({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job-proto-01',
+      callId: 'call-1',
+      tool: 'pr-list',
+      args: { state: 'open' },
+    })
+
+    // Malformed frames must return null
+    expect(parseRelayToClientFrame(null)).toBeNull()
+    expect(parseRelayToClientFrame({ _tag: 'RelayEvent', event: { seq: 'bad', ts: 1, jobId: 'job-1', type: 'job.completed', status: 'succeeded' } })).toBeNull()
+    expect(parseRelayToClientFrame({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId: 'job-1', type: 'unknown' } })).toBeNull()
+    expect(parseRelayToClientFrame({ _tag: 'RelayReplayDone', jobId: 'job-1', lastSeq: -1, state: 'running' })).toBeNull()
+    expect(parseRelayToClientFrame({ _tag: 'RelayReplayDone', jobId: 'job-1', lastSeq: 1, state: 'bogus' })).toBeNull()
+    expect(parseRelayToClientFrame({ _tag: 'RelayError', message: 123 })).toBeNull()
+    expect(parseRelayToClientFrame({ _tag: 'RelayPong', ts: 'nope' })).toBeNull()
+    expect(parseRelayToClientFrame({ _tag: 'UnknownFrame' })).toBeNull()
   })
 
   it('validates propose_patch baseBranch refs, preserves baseBranch through scrubProposal, and documents stacking in driver prompt', () => {

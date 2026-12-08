@@ -451,11 +451,38 @@ describe('cloudflare DO Relay v1', () => {
     const createJson = await createRes.json() as { ok: boolean, connectedWorkers?: number }
     expect(createJson.connectedWorkers).toBe(1)
 
+    // Backend-incompatible job sees connectedWorkers === 0 even though claude daemon is online
+    const codexRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_health_codex_01', backend: 'codex' })),
+    })
+    expect(codexRes.status).toBe(201)
+    const codexJson = await codexRes.json() as { ok: boolean, state?: string, connectedWorkers?: number }
+    expect(codexJson.state).toBe('queued')
+    expect(codexJson.connectedWorkers).toBe(0)
+
+    // Auto backend sees the claude-ready daemon as compatible (connectedWorkers === 1)
+    const autoRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_health_auto_01', backend: 'auto' })),
+    })
+    expect(autoRes.status).toBe(201)
+    const autoJson = await autoRes.json() as { ok: boolean, connectedWorkers?: number }
+    expect(autoJson.connectedWorkers).toBe(1)
+
     const runningHealth = await h.fetch('/health')
     const healthJson = await runningHealth.json() as { ok: boolean, connectedWorkers: number, activeJobs: number }
     expect(healthJson.ok).toBe(true)
     expect(healthJson.connectedWorkers).toBe(1)
-    expect(healthJson.activeJobs).toBe(1)
+    expect(healthJson.activeJobs).toBe(2)
 
     const psRes = await h.fetch('/v1/ps', {
       headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
@@ -465,10 +492,36 @@ describe('cloudflare DO Relay v1', () => {
     expect(ps.ok).toBe(true)
     expect(ps.daemons).toHaveLength(1)
     expect(ps.daemons[0]!.daemonId).toBe('daemon-1')
-    expect(ps.daemons[0]!.activeJobs).toBe(1)
-    expect(ps.jobs).toHaveLength(1)
-    expect(ps.jobs[0]!.id).toBe('job_health_01')
-    expect(ps.jobs[0]!.state).toBe('running')
+    expect(ps.daemons[0]!.activeJobs).toBe(2)
+    expect(ps.jobs).toHaveLength(3)
+    expect(ps.jobs.find(j => j.id === 'job_health_01')?.state).toBe('running')
+    expect(ps.jobs.find(j => j.id === 'job_health_codex_01')?.state).toBe('queued')
+    expect(ps.jobs.find(j => j.id === 'job_health_auto_01')?.state).toBe('running')
+  })
+
+  it('reports connectedWorkers === 0 for auto jobs when connected daemons have no ready drivers', async () => {
+    const h = await createRelayHarness()
+    await h.connectDaemon({
+      daemonId: 'daemon-unready',
+      maxConcurrency: 2,
+      drivers: [
+        { kind: 'claude', id: 'claude-code', ready: false, detail: 'auth expired' },
+        { kind: 'codex', id: 'codex-cli', ready: false, detail: 'not logged in' },
+      ],
+    })
+
+    const res = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_no_ready_01', backend: 'auto' })),
+    })
+    expect(res.status).toBe(201)
+    const body = await res.json() as { ok: boolean, state?: string, connectedWorkers?: number }
+    expect(body.state).toBe('queued')
+    expect(body.connectedWorkers).toBe(0)
   })
 
   it('stores and retrieves chunked SQLite snapshots, enforces 15m TTL expiry, and supports optional R2 bucket', async () => {

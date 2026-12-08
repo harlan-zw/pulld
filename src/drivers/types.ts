@@ -30,6 +30,7 @@ export interface DriverSandboxPaths {
 
 export interface DriverToolBrokerConfig {
   url: string
+  socketPath?: string
   token: string
   allowedTools: readonly string[]
 }

@@ -1,11 +1,15 @@
 import type { ScrubberOptions } from './scrubber.ts'
 import type { PulldToolProcessRunner } from './tools.ts'
-import type { JsonObject, JsonValue, Result, TaskFailure } from './types.ts'
+import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  extractAuthorLogin,
+  runBoundedProcess,
+  runOutdatedDepsCheck,
+} from './process-runner.ts'
+import {
   buildSanitizedToolEnv,
-  defaultToolProcessRunner,
   isValidRepoSlug,
   scrubToolText,
 } from './tools.ts'
@@ -24,6 +28,8 @@ export interface CollectorDeps {
   workspaceDir?: string
   githubToken?: string
   privateDetails?: readonly string[]
+  env?: NodeJS.ProcessEnv
+  bwrapAvailable?: boolean
   now?: () => number
   exec?: PulldToolProcessRunner
   fileExists?: (path: string) => boolean
@@ -68,6 +74,7 @@ export interface CiReviewCollection {
   routine: 'ci-review'
   collectedAt: string
   failedRuns: CollectedFailedRun[]
+  warnings?: string[]
 }
 
 export interface DependencyUpdatesCollection {
@@ -100,14 +107,6 @@ export interface FilterFailedRunsInput {
 
 function asNonEmptyString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
-}
-
-function extractAuthorLogin(raw: unknown): string {
-  if (typeof raw === 'string')
-    return raw
-  if (isPlainObject(raw) && typeof raw.login === 'string')
-    return raw.login
-  return ''
 }
 
 function parseCollectedPullRequests(raw: unknown): CollectedPullRequest[] {
@@ -234,8 +233,8 @@ export function filterActiveFailedRuns(input: FilterFailedRunsInput): CollectedF
   return active
 }
 
-function buildCollectorGhEnv(githubToken?: string): Record<string, string> {
-  return buildSanitizedToolEnv(process.env, {
+function buildCollectorGhEnv(sourceEnv: NodeJS.ProcessEnv, githubToken?: string): Record<string, string> {
+  return buildSanitizedToolEnv(sourceEnv, {
     ...(githubToken ? { GH_TOKEN: githubToken } : {}),
   })
 }
@@ -243,15 +242,16 @@ function buildCollectorGhEnv(githubToken?: string): Record<string, string> {
 async function execGhJson(
   args: readonly string[],
   deps: CollectorDeps,
+  sourceEnv: NodeJS.ProcessEnv,
 ): Promise<Result<unknown, TaskFailure>> {
-  const exec = deps.exec ?? defaultToolProcessRunner
+  const exec = deps.exec ?? runBoundedProcess
   const cwd = deps.workspaceDir ?? process.cwd()
 
   const runResult = await exec({
     command: 'gh',
     args,
     cwd,
-    env: buildCollectorGhEnv(deps.githubToken),
+    env: buildCollectorGhEnv(sourceEnv, deps.githubToken),
     timeoutMs: 30_000,
     ...(deps.signal ? { signal: deps.signal } : {}),
   }).then(ok, (error: unknown): Result<never, TaskFailure> => {
@@ -280,8 +280,9 @@ export async function collectCiReview(deps: CollectorDeps): Promise<Result<CiRev
 
   const now = deps.now ?? Date.now
   const defaultBranch = deps.defaultBranch?.trim() || 'main'
-  const exec = deps.exec ?? defaultToolProcessRunner
+  const exec = deps.exec ?? runBoundedProcess
   const cwd = deps.workspaceDir ?? process.cwd()
+  const sourceEnv = deps.env ?? process.env
   const scrubPrivateDetails = [
     ...(deps.privateDetails ?? []),
     ...(deps.githubToken && deps.githubToken.trim().length >= 4 ? [deps.githubToken.trim()] : []),
@@ -300,7 +301,7 @@ export async function collectCiReview(deps: CollectorDeps): Promise<Result<CiRev
       '30',
       '--json',
       'databaseId,name,workflowName,headBranch,headSha,event,conclusion,createdAt,url',
-    ], deps),
+    ], deps, sourceEnv),
     execGhJson([
       'run',
       'list',
@@ -312,7 +313,7 @@ export async function collectCiReview(deps: CollectorDeps): Promise<Result<CiRev
       '30',
       '--json',
       'databaseId,workflowName,headBranch,createdAt',
-    ], deps),
+    ], deps, sourceEnv),
     execGhJson([
       'pr',
       'list',
@@ -324,20 +325,34 @@ export async function collectCiReview(deps: CollectorDeps): Promise<Result<CiRev
       '50',
       '--json',
       'headRefName',
-    ], deps),
+    ], deps, sourceEnv),
   ])
 
   if (failedRes._tag === 'Err')
     return failedRes
 
+  const warnings: string[] = []
   const failedList = Array.isArray(failedRes.value) ? failedRes.value : []
-  const successList = successRes._tag === 'Ok' && Array.isArray(successRes.value) ? successRes.value : []
+  let successList: unknown[] = []
+  if (successRes._tag === 'Ok') {
+    if (Array.isArray(successRes.value))
+      successList = successRes.value
+  }
+  else {
+    warnings.push(`Failed to list recent successful runs; superseded failure filtering may be incomplete: ${scrubToolText(successRes.error.message, scrubOpts)}`)
+  }
+
   const openPrBranches: string[] = []
-  if (openPrsRes._tag === 'Ok' && Array.isArray(openPrsRes.value)) {
-    for (const item of openPrsRes.value) {
-      if (isPlainObject(item) && typeof item.headRefName === 'string' && item.headRefName.trim().length > 0)
-        openPrBranches.push(item.headRefName.trim())
+  if (openPrsRes._tag === 'Ok') {
+    if (Array.isArray(openPrsRes.value)) {
+      for (const item of openPrsRes.value) {
+        if (isPlainObject(item) && typeof item.headRefName === 'string' && item.headRefName.trim().length > 0)
+          openPrBranches.push(item.headRefName.trim())
+      }
     }
+  }
+  else {
+    warnings.push(`Failed to list open pull requests; failures on open PR branches may be omitted: ${scrubToolText(openPrsRes.error.message, scrubOpts)}`)
   }
 
   const nowMs = now()
@@ -359,7 +374,7 @@ export async function collectCiReview(deps: CollectorDeps): Promise<Result<CiRev
       deps.repository,
       '--json',
       'jobs',
-    ], deps)
+    ], deps, sourceEnv)
     if (jobsRes._tag === 'Ok' && isPlainObject(jobsRes.value) && Array.isArray(jobsRes.value.jobs)) {
       if (jobsRes.value.jobs.length === 0) {
         zeroJobIds.add(run.databaseId)
@@ -371,7 +386,7 @@ export async function collectCiReview(deps: CollectorDeps): Promise<Result<CiRev
       command: 'gh',
       args: ['run', 'view', String(run.databaseId), '--repo', deps.repository, '--log-failed'],
       cwd,
-      env: buildCollectorGhEnv(deps.githubToken),
+      env: buildCollectorGhEnv(sourceEnv, deps.githubToken),
       maxOutputBytes: 256 * 1024,
       captureTail: true,
       timeoutMs: 30_000,
@@ -393,6 +408,7 @@ export async function collectCiReview(deps: CollectorDeps): Promise<Result<CiRev
     routine: 'ci-review',
     collectedAt: new Date(nowMs).toISOString(),
     failedRuns: finalRuns,
+    ...(warnings.length > 0 ? { warnings } : {}),
   })
 }
 
@@ -402,8 +418,10 @@ export async function collectDependencyUpdates(deps: CollectorDeps): Promise<Res
 
   const now = deps.now ?? Date.now
   const cwd = deps.workspaceDir ?? process.cwd()
-  const exec = deps.exec ?? defaultToolProcessRunner
+  const exec = deps.exec ?? runBoundedProcess
   const checkExists = deps.fileExists ?? existsSync
+  const sourceEnv = deps.env ?? process.env
+  const scrubOpts: ScrubberOptions = deps.privateDetails ? { privateDetails: deps.privateDetails } : {}
 
   const prsRes = await execGhJson([
     'pr',
@@ -416,7 +434,7 @@ export async function collectDependencyUpdates(deps: CollectorDeps): Promise<Res
     '50',
     '--json',
     'number,title,author,isDraft,createdAt,updatedAt,headRefName,baseRefName,mergeable,reviewDecision,url',
-  ], deps)
+  ], deps, sourceEnv)
 
   if (prsRes._tag === 'Err')
     return prsRes
@@ -430,50 +448,20 @@ export async function collectDependencyUpdates(deps: CollectorDeps): Promise<Res
   let outdatedError: string | undefined
 
   if (usePnpm || hasNpm) {
-    const command = usePnpm ? 'pnpm' : 'npm'
-    const args = usePnpm
-      ? ['outdated', '--recursive', '--format', 'json']
-      : ['outdated', '--json', '--ignore-scripts']
-
-    // Deliberately omit GH_TOKEN and disable scripts on package manager invocations.
-    const outdatedRes = await exec({
-      command,
-      args,
-      cwd,
-      env: buildSanitizedToolEnv(process.env, {
-        npm_config_ignore_scripts: 'true',
-        PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS: 'false',
-      }),
+    const outdatedRes = await runOutdatedDepsCheck({
+      workspaceDir: cwd,
+      exec,
+      fileExists: checkExists,
+      env: sourceEnv,
+      ...(deps.bwrapAvailable !== undefined ? { bwrapAvailable: deps.bwrapAvailable } : {}),
       timeoutMs: 30_000,
       ...(deps.signal ? { signal: deps.signal } : {}),
-    }).then(ok, (error: unknown): Result<never, TaskFailure> => {
-      const message = error instanceof Error ? error.message : String(error)
-      return err({ _tag: 'Transient', message })
     })
 
-    if (outdatedRes._tag === 'Err') {
-      outdatedError = scrubToolText(outdatedRes.error.message, deps.privateDetails ? { privateDetails: deps.privateDetails } : {})
-    }
-    else if (outdatedRes.value.exitCode !== 0 && outdatedRes.value.exitCode !== 1) {
-      outdatedError = scrubToolText(
-        outdatedRes.value.stderr.trim() || `${command} outdated exited with status ${outdatedRes.value.exitCode}.`,
-        deps.privateDetails ? { privateDetails: deps.privateDetails } : {},
-      )
-    }
-    else {
-      const trimmed = outdatedRes.value.stdout.trim()
-      if (trimmed.length === 0) {
-        outdatedDependencies = {}
-      }
-      else {
-        try {
-          outdatedDependencies = JSON.parse(trimmed) as JsonValue
-        }
-        catch {
-          outdatedError = `${command} outdated returned invalid JSON.`
-        }
-      }
-    }
+    if (outdatedRes._tag === 'Err')
+      outdatedError = scrubToolText(outdatedRes.error.message, scrubOpts)
+    else
+      outdatedDependencies = outdatedRes.value
   }
 
   return ok({
@@ -490,6 +478,7 @@ export async function collectStalePrs(deps: CollectorDeps): Promise<Result<Stale
     return err({ _tag: 'Configuration', message: `Invalid repository slug: "${deps.repository}".` })
 
   const now = deps.now ?? Date.now
+  const sourceEnv = deps.env ?? process.env
   const prsRes = await execGhJson([
     'pr',
     'list',
@@ -501,7 +490,7 @@ export async function collectStalePrs(deps: CollectorDeps): Promise<Result<Stale
     '20',
     '--json',
     'number,title,author,isDraft,createdAt,updatedAt,headRefName,baseRefName,mergeable,reviewDecision,url',
-  ], deps)
+  ], deps, sourceEnv)
 
   if (prsRes._tag === 'Err')
     return prsRes
@@ -525,8 +514,4 @@ export function collectRoutineContext(
     case 'stale-prs':
       return collectStalePrs(deps)
   }
-}
-
-export function collectionToJsonObject(collection: RoutineCollection): JsonObject {
-  return collection as unknown as JsonObject
 }

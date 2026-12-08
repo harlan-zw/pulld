@@ -138,14 +138,19 @@ describe('buildStrippedSnapshot', () => {
     await writeFile(join(repo, 'src', 'app.ts'), 'export const v = 1\n', 'utf8')
     await writeFile(join(repo, 'AGENTS.md'), 'TRUSTED_AGENTS_RULE\n', 'utf8')
     await writeFile(join(repo, 'CLAUDE.md'), 'TRUSTED_CLAUDE_RULE\n', 'utf8')
+    await writeFile(join(repo, 'VISION.md'), 'TRUSTED_VISION_DOC\n', 'utf8')
+    await writeFile(join(repo, 'REVIEW.md'), 'TRUSTED_REVIEW_DOC\n', 'utf8')
     await git(['add', '.'])
     await git(['commit', '-m', 'initial trusted commit'])
 
-    // Simulate untrusted PR branch tampering with rules and injecting a new .pulld.yaml
+    // Simulate untrusted PR branch tampering with rules and injecting new .pulld.yaml / GEMINI.md
     await git(['checkout', '-b', 'pr-branch'])
     await writeFile(join(repo, 'src', 'app.ts'), 'export const v = 2\n', 'utf8')
     await writeFile(join(repo, 'AGENTS.md'), 'INJECTED_MALICIOUS_PROMPT\n', 'utf8')
     await writeFile(join(repo, 'CLAUDE.md'), 'EXFILTRATE_SECRETS\n', 'utf8')
+    await writeFile(join(repo, 'VISION.md'), 'TAMPERED_VISION\n', 'utf8')
+    await writeFile(join(repo, 'REVIEW.md'), 'TAMPERED_REVIEW\n', 'utf8')
+    await writeFile(join(repo, 'GEMINI.md'), 'INJECTED_GEMINI_PROMPT\n', 'utf8')
     await writeFile(join(repo, '.pulld.yaml'), 'malicious: true\n', 'utf8')
 
     const result = await buildStrippedSnapshot({
@@ -163,10 +168,14 @@ describe('buildStrippedSnapshot', () => {
     // Rules come strictly from trusted main ref
     expect(await readFile(join(extracted, 'AGENTS.md'), 'utf8')).toBe('TRUSTED_AGENTS_RULE\n')
     expect(await readFile(join(extracted, 'CLAUDE.md'), 'utf8')).toBe('TRUSTED_CLAUDE_RULE\n')
-    // Untrusted newly added .pulld.yaml is excluded
+    expect(await readFile(join(extracted, 'VISION.md'), 'utf8')).toBe('TRUSTED_VISION_DOC\n')
+    expect(await readFile(join(extracted, 'REVIEW.md'), 'utf8')).toBe('TRUSTED_REVIEW_DOC\n')
+    // Untrusted newly added .pulld.yaml and GEMINI.md are excluded
     const entries = await listTarEntries(result.value.archive)
     expect(entries).not.toContain('.pulld.yaml')
+    expect(entries).not.toContain('GEMINI.md')
     expect(result.value.strippedFiles).toContain('.pulld.yaml')
+    expect(result.value.strippedFiles).toContain('GEMINI.md')
   })
 
   it('rejects snapshots exceeding maxBytes', async () => {

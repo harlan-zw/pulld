@@ -3,7 +3,7 @@ import type { DaemonProfile } from './profile.ts'
 import type { JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import {
   chmod,
   copyFile,
@@ -421,15 +421,45 @@ function collectPermittedToolRoBinds(
   coveredPrefixes: readonly string[],
   protectedRoots: readonly string[],
 ): string[] {
-  const candidates: string[] = []
+  const rawDirs: string[] = []
   const rawPnpmHome = env.PNPM_HOME?.trim()
   if (rawPnpmHome)
-    candidates.push(resolve(rawPnpmHome))
+    rawDirs.push(resolve(rawPnpmHome))
   if (env.PATH) {
     for (const entry of env.PATH.split(':')) {
       const trimmed = entry.trim()
       if (trimmed.length > 0)
-        candidates.push(resolve(trimmed))
+        rawDirs.push(resolve(trimmed))
+    }
+  }
+
+  const hasToolBroker = Boolean(env.PULLD_TOOL_SOCKET?.trim() || env.PULLD_TOOL_BROKER_URL?.trim())
+  const candidates: string[] = []
+  for (const dir of rawDirs) {
+    candidates.push(dir)
+    if (!hasToolBroker)
+      continue
+    const pulldBin = join(dir, 'pulld')
+    if (existsSync(pulldBin)) {
+      try {
+        const realPulld = realpathSync(pulldBin)
+        const realDir = dirname(realPulld)
+        const parentDir = dirname(realDir)
+        candidates.push(realDir)
+        if (
+          (basename(realDir) === 'dist' || basename(realDir) === 'bin')
+          && existsSync(join(parentDir, 'package.json'))
+          && isPermittedHostPath(parentDir)
+        ) {
+          candidates.push(join(parentDir, 'package.json'))
+          const runtimeNodeModules = join(parentDir, 'node_modules')
+          if (existsSync(runtimeNodeModules))
+            candidates.push(runtimeNodeModules)
+        }
+      }
+      catch {
+        // Broken pulld symlink is safe to ignore; PATH resolution will skip it.
+      }
     }
   }
 
@@ -517,6 +547,20 @@ export function buildBwrapCommand(
       coveredPrefixes.push(resolvedAuth)
       protectedRoots.push(resolvedAuth)
     }
+  }
+
+  const toolSocketPath = env.PULLD_TOOL_SOCKET?.trim()
+  if (
+    toolSocketPath
+    && !toolSocketPath.includes('\0')
+    && isAbsolute(toolSocketPath)
+    && isPermittedHostPath(toolSocketPath)
+    && existsSync(toolSocketPath)
+  ) {
+    const resolvedSocket = resolve(toolSocketPath)
+    bwrapArgs.push('--bind', resolvedSocket, resolvedSocket)
+    coveredPrefixes.push(resolvedSocket)
+    protectedRoots.push(resolvedSocket)
   }
 
   for (const toolDir of collectPermittedToolRoBinds(env, coveredPrefixes, protectedRoots))

@@ -2,7 +2,8 @@ import type { AgentDriver, DriverRunContext, VerifyFeedback } from '../src/drive
 import type { DaemonProfile, PulldPlugin } from '../src/profile.ts'
 import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
 import { existsSync } from 'node:fs'
-import { writeFile } from 'node:fs/promises'
+import { stat, writeFile } from 'node:fs/promises'
+import { request as httpRequest } from 'node:http'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
@@ -1193,11 +1194,35 @@ describe('startPulldDaemon', () => {
   it('hosts an ephemeral local tool broker for trusted jobs, forwards calls over WS, scrubs broker token, and withholds broker on untrusted jobs', async () => {
     const sockets: MockWebSocket[] = []
     let observedTrustedBrokerUrl = ''
+    let observedTrustedBrokerSocketPath: string | undefined
+    let observedSocketMode = 0
+    let observedUnixCallOutput = ''
     let observedTrustedBrokerToken = ''
     let observedToolOutput = ''
     let observedUnauthorizedStatus = 0
     let observedDisallowedStatus = 0
     let observedUntrustedBroker: unknown = 'unset'
+
+    const callUnixSocket = (socketPath: string, path: string, token: string, body?: string): Promise<{ status: number, body: string }> =>
+      new Promise((resolvePromise, rejectPromise) => {
+        const req = httpRequest({
+          socketPath,
+          path,
+          method: body !== undefined ? 'POST' : 'GET',
+          headers: {
+            authorization: `Bearer ${token}`,
+            ...(body !== undefined ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body, 'utf8')) } : {}),
+          },
+        }, (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (chunk: Buffer) => chunks.push(chunk))
+          res.on('end', () => resolvePromise({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }))
+        })
+        req.on('error', rejectPromise)
+        if (body !== undefined)
+          req.write(body)
+        req.end()
+      })
 
     const driver: AgentDriver = {
       id: 'claude',
@@ -1210,6 +1235,7 @@ describe('startPulldDaemon', () => {
 
         expect(ctx.toolBroker).toBeDefined()
         observedTrustedBrokerUrl = ctx.toolBroker!.url
+        observedTrustedBrokerSocketPath = ctx.toolBroker!.socketPath
         observedTrustedBrokerToken = ctx.toolBroker!.token
         expect(ctx.systemPrompt).toContain('Brokered read-only tools: pr-list.')
 
@@ -1250,6 +1276,21 @@ describe('startPulldDaemon', () => {
         const callJson = await callRes.json() as { ok: boolean, output?: string }
         expect(callJson.ok).toBe(true)
         observedToolOutput = callJson.output ?? ''
+
+        if (process.platform !== 'win32' && ctx.toolBroker!.socketPath) {
+          const sockStat = await stat(ctx.toolBroker!.socketPath)
+          observedSocketMode = sockStat.mode & 0o777
+          const unixRes = await callUnixSocket(
+            ctx.toolBroker!.socketPath,
+            '/call',
+            ctx.toolBroker!.token,
+            JSON.stringify({ tool: 'pr-list', args: { state: 'open' } }),
+          )
+          expect(unixRes.status).toBe(200)
+          const unixJson = JSON.parse(unixRes.body) as { ok: boolean, output?: string }
+          expect(unixJson.ok).toBe(true)
+          observedUnixCallOutput = unixJson.output ?? ''
+        }
 
         return ok({ finalText: 'trusted ok', proposals: [] })
       },
@@ -1330,8 +1371,14 @@ describe('startPulldDaemon', () => {
         expect(leakedLog.event.summary).toContain('[REDACTED_PRIVATE]')
       }
 
-      // Broker server is closed after job finishes
+      // Broker server and Unix socket are closed and cleaned up after job finishes
       await expect(fetch(`${observedTrustedBrokerUrl}/tools`)).rejects.toThrow()
+      if (process.platform !== 'win32') {
+        expect(observedTrustedBrokerSocketPath).toBeDefined()
+        expect(observedSocketMode).toBe(0o600)
+        expect(observedUnixCallOutput).toContain('Brokered PR')
+        expect(existsSync(observedTrustedBrokerSocketPath!)).toBe(false)
+      }
     }
     finally {
       await handle.stop()

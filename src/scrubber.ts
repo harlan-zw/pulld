@@ -15,7 +15,11 @@ const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/\b(sk-)[\w-]{16,}\b/g, '$1***'],
   [/\b(Bearer\s+)[\w.-]{16,}\b/gi, '$1***'],
   [/\b(eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,})\b/g, '[REDACTED_JWT]'],
+  [/\b(sntrys_)[\w.-]{20,}/g, '$1***'],
+  [/\b(sntryu_)[\w.-]{20,}/g, '$1***'],
+  [/(https:\/\/)[a-f0-9]{16,}(?::[a-f0-9]{16,})?(@[^\s/]*sentry\.io\/\d+)/gi, '$1***$2'],
   [/("?(?:access_token|refresh_token|oauth_token|api_key|private_key|client_secret)"?\s*[:=]\s*"?)([^"\s,}]{12,})("?)/gi, '$1***$3'],
+  [/("?\b\w*_(?:AUTH|API)_TOKEN"?\s*[:=]\s*["']?)([^\s"'`,;}]{8,})(["']?)/gi, '$1***$3'],
 ]
 
 function escapeRegex(value: string): string {
