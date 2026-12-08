@@ -1,157 +1,97 @@
 # Operate Pulld
 
-One controller owns each state directory.
-Use dedicated state and backup directories owned by the controller.
-Pulld sets their permissions to `700` and database file permissions to `600`.
-The default directory is `$XDG_STATE_HOME/pulld`.
-If `XDG_STATE_HOME` is unset, it uses `~/.local/state/pulld`.
-A relative `stateDir` resolves beside the operator configuration file.
+Pulld splits operation across three stateless or lightweight components: GitHub Actions (job dispatch and safe publication), your Cloudflare Durable Object relay (OIDC auth and WebSocket queue), and your self-hosted daemon (`pulld start` inside Bubblewrap or Docker).
 
-`serve` exposes signed webhook ingestion, liveness, and readiness over HTTP.
-Operator commands use a private Unix socket in the state directory.
-The socket has mode `600`, and its directory has mode `700`.
-Run operator commands as the controller's filesystem owner.
+## Check live health
 
-## Inspect and control work
+Check connected daemons, active jobs, and provider readiness on the relay:
 
 ```bash
-pulld status
-pulld inspect
-pulld inspect RUN_ID
-pulld logs RUN_ID --limit 100
-pulld cancel RUN_ID
+curl -sS https://pulld-relay.<your-subdomain>.workers.dev/health
 ```
 
-Use the run ID returned by `run` or listed by `inspect`.
-`cancel` records cancellation before signalling active task execution.
-A cancelled run cannot dispatch new GitHub writes.
-A GitHub request already in flight may still complete and requires reconciliation.
-
-Pause and resume automatic admission for a repository:
+Inspect active daemons and recent jobs from the CLI:
 
 ```bash
-pulld pause --repository your-org/your-repository
-pulld resume --repository your-org/your-repository
+export PULLD_CLIENT_TOKEN="<your-daemon-token>"
+pulld ps --relay https://pulld-relay.<your-subdomain>.workers.dev
 ```
 
-Use `--pr 7` to pause one pull request.
-Use `--target TARGET_KEY` for another target reported by inspection.
-A target pause holds automatic work that has not started.
-It does not cancel an active run.
-Use `cancel` when you need to stop a specific active run.
+Check local agent CLI authentication without starting a job:
 
 ```bash
-pulld drain
+pulld auth
 ```
 
-Drain pauses new task admission across the controller.
-Active attempts finish, while queued tasks and later tasks remain held.
-Use it before stopping the controller or transferring ownership.
-Check `status` and `inspect` for unfinished work.
-Stop `serve` with SIGTERM or Ctrl+C.
-The controller closes its HTTP server, private socket, and durable state.
-The admission pause survives restart.
+## Submit, watch, and cancel jobs
 
-To resume queued work after drain, run:
+Enqueue a manual job, stream live events with reconnect replay, or cancel a running job:
 
 ```bash
-pulld resume
+pulld submit --relay https://pulld-relay.<your-subdomain>.workers.dev \
+  --repo owner/repo \
+  --prompt "Inspect the latest CI failure and summarize root causes."
+
+pulld watch <job-id> --relay https://pulld-relay.<your-subdomain>.workers.dev
+pulld cancel <job-id> --relay https://pulld-relay.<your-subdomain>.workers.dev
 ```
 
-Without `--repository`, `pause` and `resume` control admission across the controller.
-Repository and target pauses remain separate.
-If a repository still has a pause, resume that scope too.
+Cancelling a job aborts the running provider process on the daemon and prevents new GitHub publications. Any GitHub write already in flight may still complete.
 
-## Back up and restore
+## Test collectors and brokered tools locally
 
-Create a backup while the controller owns the state:
+Run built-in pre-flight collectors or test brokered read tools locally before pushing changes to GitHub Actions:
 
 ```bash
-mkdir -p "$HOME/pulld-backups"
-pulld backup "$HOME/pulld-backups/state.sqlite"
+pulld collect ci-review --repo owner/repo --out /tmp/context.json
+pulld tool list --local
+pulld tool sentry-issue --issue-id 123 --local --tools examples/automations/sentry.ts --env-file .env
 ```
 
-Keep backups outside the state directory's retention area.
-Backups include accepted events, run identities, outputs, and GitHub publication identities.
-Store credentials separately in your secret manager.
+`--local` runs tools through the same registry, secret scrubber, and output size cap used inside GitHub Actions.
 
-If you need to restore, stop the controller first:
+## Manage the daemon service
+
+On Linux hosts running [examples/sandbox/pulld-daemon-bwrap.service](../../examples/sandbox/pulld-daemon-bwrap.service):
 
 ```bash
-pulld restore "$HOME/pulld-backups/state.sqlite"
-pulld serve
+systemctl --user status pulld-bridge.service
+journalctl --user -u pulld-bridge.service -n 100 --no-pager
+systemctl --user restart pulld-bridge.service
 ```
 
-Restore refuses a running controller.
-It checks the backup schema before replacing state.
-Do not run two controllers against the same repository and workflow during an ownership transfer.
-See the [cutover design](../ideas/extraction.md#cutover) for legacy service migration constraints.
+Sending `SIGTERM` drains active jobs up to `TimeoutStopSec` before exiting. While a daemon is restarting, GitHub Actions jobs wait up to `wait-for-daemon-sec` (30s default) when zero daemons are connected, or up to `queueWaitSec` (300s default) when a connected daemon has all concurrency slots busy.
 
-## Retain completed evidence
+## Handle provider limits and auth failures
+
+Set `driverOrder` in `~/.config/pulld/profile.yaml` so Pulld fails over automatically when a provider hits usage or rate limits:
+
+```yaml
+driverOrder:
+  - codex
+  - claude
+  - agy
+  - opencode
+```
+
+When a provider returns a capacity or rate-limit error on turn 1, the daemon places it on a 15-minute cooldown and retries the job on the next ready provider.
+
+If a local CLI login expires, re-authenticate on the daemon host as the daemon user:
 
 ```bash
-pulld prune --before 2026-01-01T00:00:00Z
+claude auth login
+codex login
+pulld auth
 ```
 
-The command removes eligible completed evidence older than the supplied timestamp.
-It scrubs embedded event data, task outputs, and confirmed GitHub comment, review, and check text.
-It keeps run identities, usage, configuration, and GitHub result identities.
-Active runs remain available for recovery.
-Expired review context is unavailable for later finding conversations.
-Choose a retention interval that supports your audit and recovery needs.
+Restart `pulld-bridge.service` after updating `~/.config/pulld/profile.yaml` or upgrading the installed `pulld` package.
 
-## Diagnose a hold or failure
+## Fleet digest and queue triage
 
-`inspect` shows the run state and each task's state.
-A waiting task records its reason and wake time.
-Admission holds do not consume execution attempts.
-A configuration or authorization failure needs an operator change.
-Transient failures retry within the configured task and workflow limits.
-
-If App permissions changed, run `doctor --online`.
-If credentials expired or were rotated, update the referenced environment values and restart the controller.
-If a provider rejects a model or endpoint, check `provider.model` and `provider.baseUrl`.
-For Claude, run `doctor` to check the executable and login without starting a paid turn.
-If login expired, run `claude auth login` as the controller user.
-Use the same `HOME`, `PATH`, and Claude configuration directory as the serving process.
-Authentication checks and turns inherit only stored-login paths, locale, platform, proxy, and certificate settings.
-They exclude controller credentials, injected Node options, API tokens, OAuth tokens, and backend overrides.
-HTTP diagnostics check configuration and credential references, without authenticating against the HTTP provider.
-Use `--json` with any command to collect machine-readable output.
-Error output excludes credential values.
-
-Accepted tasks pin the provider, endpoint, model, timeout, input limit, and response limit.
-Before changing these settings, drain the controller and inspect unfinished runs.
-Finish or cancel waiting work before changing the configuration.
-API key rotation does not change this pin.
-Changing `provider._tag` also changes the pin.
-For Claude, changing inherited environment settings also changes the pin.
-Each provider captures these settings when it starts.
-
-After a restart, incompatible pending tasks fail with a configuration error.
-If inspection reports an unavailable task implementation, check for changed provider settings or a changed package version.
-Choose the required settings and restart the controller.
-If you drained admission, run `pulld resume` before submitting a new manual run.
-A failed run keeps its original result.
-Do not reuse its manual request ID for the new run.
+Run the zero-LLM fleet digest to summarize pull requests needing human attention into one pinned tracking issue (`<!-- pulld:state:fleet-needs-you -->`):
 
 ```bash
-pulld run --repository your-org/your-repository --pr 7
+pulld digest --repos owner/repo-a,owner/repo-b --target owner/control-repo
 ```
 
-The command creates a new request ID when you omit `--request-id`.
-For scripts, `run` exits with code 1 for Failed, Cancelled, or Superseded results.
-Waiting work exits with code 0 because the controller accepted it.
-Read the output state before treating acceptance as completion.
-
-Before a paid request, Pulld records a conservative token reservation in SQLite.
-Confirmed provider usage replaces that reservation.
-A timeout or crash can leave the provider's actual usage unknown.
-That reservation remains charged against the run's budget after restart.
-Inspect the run's usage and the provider's request history before authorizing another attempt.
-If the remaining budget cannot cover another request, submit a new manual run only when you authorize a separate budget.
-The previous run remains part of your usage history.
-
-If the binary rejects the database schema, use a compatible binary or restore a compatible backup.
-Keep the current state copy before attempting recovery.
-The controller does not silently discard incompatible state.
+See [examples/workflows/pulld-fleet-digest.yml](../../examples/workflows/pulld-fleet-digest.yml) and [examples/workflows/pulld-fleet-automations.yml](../../examples/workflows/pulld-fleet-automations.yml) to automate daily digests and weekly fleet runs.
