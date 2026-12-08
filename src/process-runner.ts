@@ -171,6 +171,20 @@ export function buildReadOnlyBwrapCommand(
       addRoBind(osDir)
   }
 
+  // On systemd-resolved hosts (including Ubuntu 24.04 GitHub Actions runners),
+  // `/etc/resolv.conf` is a symlink into `/run/systemd/resolve/stub-resolv.conf`.
+  // Bind the resolved target file read-only so DNS resolution works inside `bwrap`.
+  if (existsSync('/etc/resolv.conf')) {
+    const resolvedResolv = tryRealpath('/etc/resolv.conf')
+    if (
+      resolvedResolv !== '/etc/resolv.conf'
+      && !mountedPrefixes.some(prefix => isWithinDirectory(resolvedResolv, prefix))
+      && existsSync(resolvedResolv)
+    ) {
+      addRoBind(resolvedResolv)
+    }
+  }
+
   // Ensure the Node runtime directory is readable when installed outside `/usr`
   // (e.g. nvm, mise, volta, toolcache), without mounting arbitrary caller command paths or `$HOME`.
   const runtimeDirs: string[] = [dirname(resolve(process.execPath)), dirname(tryRealpath(process.execPath))]
