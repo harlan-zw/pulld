@@ -1,7 +1,7 @@
 # Configure workflows
 
 Pulld separates GitHub Actions plumbing from repository policy.
-Install one zero-touch GitHub Actions workflow, then configure review roles, presets, and gates in `.pulld.yaml` on your default branch.
+Install one zero-touch GitHub Actions workflow, then configure review roles, presets, and gates in `.pulld.yaml` on your default branch (and any other base branch that receives pull requests).
 
 ## Zero-touch GitHub Actions workflow
 
@@ -31,7 +31,9 @@ jobs:
   pulld:
     if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
-    secrets: inherit
+    secrets:
+      PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}
 ```
 
 This single caller handles four event groups:
@@ -43,25 +45,26 @@ This single caller handles four event groups:
 | `pull_request_review_comment` | `review_comment` | Replies inline inside review threads via `reply_review_comment`. |
 | `issues` | `issue_opened` | Runs issue triage or implementation when configured. |
 
-## Zero-touch bot identity
+## Bot identity
 
-Keep `secrets: inherit` on each caller job to publish under a custom bot without changing workflow files.
-Reusable workflows (`pulld.yml@v0`, `automations.yml@v0`, and `run-fork-review.yml@v0`) resolve credentials in this order:
+Pass only `PULLD_APP_PRIVATE_KEY` and `PULLD_GITHUB_TOKEN` explicitly under `secrets:` instead of `secrets: inherit`, so unrelated repository secrets never enter the workflow.
+Reusable GitHub Actions workflows (`pulld.yml@v0`, `automations.yml@v0`, and `run-fork-review.yml@v0`) resolve credentials in this order:
 
-1. **GitHub App bot:** Pass explicit `app-id` and `app-private-key`, or set repository/organization variable `PULLD_APP_ID` and secret `PULLD_APP_PRIVATE_KEY`.
-2. **User bot:** Pass explicit `github-token`, or set repository/organization secret `PULLD_GITHUB_TOKEN`.
-3. **Default fallback:** When no custom credentials are configured, Pulld uses `GITHUB_TOKEN`.
+1. **GitHub App bot:** Pass explicit `app-id` and `app-private-key`, or set repository or organization variable `PULLD_APP_ID` and secret `PULLD_APP_PRIVATE_KEY`.
+2. **User bot:** Pass explicit `github-token`, or set repository or organization secret `PULLD_GITHUB_TOKEN`.
+3. **Default fallback:** When neither secret is configured, Pulld publishes with `GITHUB_TOKEN`.
 
-## Configure `.pulld.yaml` on the default branch
+## Configure `.pulld.yaml` on the base branch
 
 Keep repository review rules declarative in `.pulld.yaml` at the repository root.
-Pulld loads `.pulld.yaml` from the trusted base or default branch so a pull request cannot weaken its own review policy.
+Pulld reads `.pulld.yaml` strictly from the target base branch (or default branch) so a pull request cannot weaken its own review policy.
 On fork pull request comments, `pulld.yml@v0` checks out only the trusted base branch with `fetch-depth: 1`, `skip-snapshot: 'true'`, and `trust-tier: 'untrusted'`.
 
 ```yaml
 preset: balanced
 verify: pnpm check
 autoMerge: false
+prConformance: true
 reviewers:
   - correctness
   - security
@@ -85,8 +88,9 @@ Supported `.pulld.yaml` fields:
 | Field | Purpose |
 | --- | --- |
 | `preset` | Starter preset (`strict`, `balanced`, `frugal`, or `rapid`). Defaults to `balanced`. |
-| `verify` | In-runner shell command executed inside Bubblewrap before publishing patches. |
+| `verify` | In-runner shell command executed inside Bubblewrap when available (falling back to sanitized Bash) before publishing patches. |
 | `autoMerge` | Enable opt-in auto-merge for verified low-risk pull requests (`true` or `false`). |
+| `prConformance` | Auto-fix non-conforming pull request titles and descriptions for the repository owner (`true`) or an explicit `{ authors: [...] }` list. |
 | `reviewers` | Specialist review roles (`correctness`, `security`, `regression`, `perf`). |
 | `mergeRisk.sensitivePaths` | Glob patterns that elevate merge risk and require flagship review. |
 | `mergeRisk.ignorePaths` | Glob patterns ignored during merge-risk scoring. |
@@ -107,7 +111,6 @@ Use one of four built-in presets in `.pulld.yaml` or programmatically through `p
 | `rapid` | Maximum ship speed | `correctness` | `fast` |
 
 High-risk changes (sensitive paths, external forks, or low ease scores) always elevate to the `flagship` model tier.
-See [examples/presets/](../../examples/presets/) for complete YAML examples.
 
 ```ts
 import { resolveReviewPolicy } from 'pulld/presets'
@@ -119,24 +122,24 @@ if (resolved._tag === 'Ok')
 
 ## Opt-in fork pull request reviews
 
-If you want label-triggered reviews on external fork pull requests, add [examples/workflows/pulld-commands.yml](../../examples/workflows/pulld-commands.yml) to `.github/workflows/pulld-commands.yml`.
+To enable label-triggered reviews on external fork pull requests, add [examples/workflows/pulld-commands.yml](../../examples/workflows/pulld-commands.yml) to `.github/workflows/pulld-commands.yml`.
 It listens only to `pull_request_target` (`types: [labeled]`) for the `pulld:review` label and calls `harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0` with zero checkout and `trust-tier: untrusted`.
 Comment commands and thread replies stay in `pulld.yml`, so the two workflows never double-run.
 
-## Automations and post-release verification
+## Automations and isolated read tools
 
-- **Repository automations:** Call `harlan-zw/pulld/.github/workflows/automations.yml@v0` with a built-in `routine` (`ci-review`, `dependency-updates`, `stale-prs`), a custom prompt, or a codemode `script` (see [pulld-automations.yml](../../examples/workflows/pulld-automations.yml)).
-  Cross-run state persists in a single open GitHub issue marked with `<!-- pulld:state:<key> -->`.
-  By default, `state-key` uses the `script` basename without extension or the `routine` name.
-- **Codemode automations:** Pass `script: examples/automations/ci-watch.ts` to run a local TypeScript or JavaScript gate before waking the daemon.
-  Return `null` to skip with zero tokens, `{ closeStateIssue: true }` to close the state issue with zero tokens, or `{ prompt, context }` to wake the agent with targeted evidence.
+Call `harlan-zw/pulld/.github/workflows/automations.yml@v0` for scheduled maintenance with zero-token pre-flight gates and single-issue cross-run state (`<!-- pulld:state:<key> -->`):
+
+- **Built-in maintenance:** Pass `routine: ci-review`, `dependency-updates`, or `stale-prs` (see [pulld-automations.yml](../../examples/workflows/pulld-automations.yml)). `dependency-updates` creates stacked pull requests (minor and patch first, majors stacked on top) and skips waking the daemon when packages are current.
+- **Custom isolated scripts and read tools:** Pass `script:` (for example [examples/automations/sentry.ts](../../examples/automations/sentry.ts)) and `tool-secrets` (multiline `KEY=VALUE` lines). Pulld pins scripts and standalone `tools:` files to the resolved base or default branch commit SHA, runs them inside a read-only Bubblewrap child process that hides `$HOME` and parent GitHub tokens, injects only declared `secrets`, and scrubs secret values before tool outputs return to the daemon.
+- **Agent tool discovery:** Brokered tools declare typed `args` schemas surfaced via `pulld tool list` and `pulld tool <name> --help`. Test custom tools locally before shipping with `pulld tool <name> --local --tools <path> --env-file .env`.
 - **Post-release checks:** Call `harlan-zw/pulld/.github/workflows/verify-release.yml@v0` on `release: [published]` to run a live `smoke-command` and wake the daemon only if verification fails (see [pulld-verify-release.yml](../../examples/workflows/pulld-verify-release.yml)).
-- **Branch repair:** Call `harlan-zw/pulld/.github/workflows/pulld.yml@v0` with `secrets: inherit`, `allow-push-to-pr-branch: true`, and a `verify` command to push verified repair commits directly to same-repo pull request branches (see [pulld-repair.yml](../../examples/workflows/pulld-repair.yml)).
+- **Branch repair:** Call `harlan-zw/pulld/.github/workflows/run.yml@v0` with explicit `app-private-key` or `github-token`, `allow-push-to-pr-branch: true`, and `verify` to push verified repair commits directly to same-repo pull request branches (see [pulld-repair.yml](../../examples/workflows/pulld-repair.yml)).
 
-## Extend Pulld with a plugin
+## Extend the daemon with a plugin
 
-Use `definePulldPlugin` to set a custom GitHub App bot identity, authorize jobs from `job.metadata`, or filter safe output proposals before publication.
-See [examples/custom-task.ts](../../examples/custom-task.ts) for the full example:
+Use `definePulldPlugin` when starting `startPulldDaemon` programmatically to configure custom bot identity, authorize jobs from `job.metadata`, or filter proposals before publication.
+See [examples/custom-task.ts](../../examples/custom-task.ts):
 
 ```ts
 import { definePulldPlugin, err, ok } from 'pulld'
