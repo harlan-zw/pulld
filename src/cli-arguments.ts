@@ -95,6 +95,18 @@ export type CliCommand
     _tag: 'Tool'
     action: 'list'
     json: boolean
+    local?: boolean
+    toolsPaths?: string[]
+    envFile?: string
+  }
+  | {
+    _tag: 'Tool'
+    action: 'help'
+    tool: string
+    json: boolean
+    local?: boolean
+    toolsPaths?: string[]
+    envFile?: string
   }
   | {
     _tag: 'Tool'
@@ -102,6 +114,9 @@ export type CliCommand
     tool: string
     args: JsonObject
     json: boolean
+    local?: boolean
+    toolsPaths?: string[]
+    envFile?: string
   }
   | {
     _tag: 'Auth'
@@ -205,7 +220,8 @@ function coerceToolArgValue(raw: string): JsonValue {
     return true
   if (raw === 'false')
     return false
-  if (/^-?\d+$/.test(raw)) {
+  // Only coerce canonical integer literals so leading-zero IDs like "00123" remain exact strings.
+  if (/^(?:0|-?[1-9]\d*)$/.test(raw)) {
     const num = Number(raw)
     if (Number.isSafeInteger(num))
       return num
@@ -213,10 +229,33 @@ function coerceToolArgValue(raw: string): JsonValue {
   return raw
 }
 
-function parseDynamicToolArgs(args: readonly string[]): Result<{ toolArgs: JsonObject, json: boolean, help: boolean }, TaskFailure> {
+interface ParsedToolCliOptions {
+  toolArgs: JsonObject
+  json: boolean
+  help: boolean
+  local: boolean
+  toolsPaths: string[]
+  envFile?: string
+}
+
+function appendToolPaths(target: string[], rawValue: string): void {
+  for (const part of rawValue.split(',')) {
+    const trimmed = part.trim()
+    if (trimmed.length > 0 && !target.includes(trimmed))
+      target.push(trimmed)
+  }
+}
+
+function parseDynamicToolArgs(
+  args: readonly string[],
+  options: { allowDynamicFlags: boolean },
+): Result<ParsedToolCliOptions, TaskFailure> {
   const toolArgs: JsonObject = {}
+  const toolsPaths: string[] = []
   let json = false
   let help = false
+  let local = false
+  let envFile: string | undefined
 
   for (let i = 0; i < args.length; i++) {
     const token = args[i]!
@@ -228,6 +267,44 @@ function parseDynamicToolArgs(args: readonly string[]): Result<{ toolArgs: JsonO
       json = true
       continue
     }
+    if (token === '--local') {
+      local = true
+      continue
+    }
+    if (token === '--tools') {
+      const next = args[i + 1]
+      if (next === undefined || next.startsWith('--'))
+        return err({ _tag: 'Configuration', message: 'Option --tools requires a file path.' })
+      appendToolPaths(toolsPaths, next)
+      i += 1
+      continue
+    }
+    if (token.startsWith('--tools=')) {
+      const val = token.slice('--tools='.length)
+      if (!val.trim())
+        return err({ _tag: 'Configuration', message: 'Option --tools requires a file path.' })
+      appendToolPaths(toolsPaths, val)
+      continue
+    }
+    if (token === '--env-file') {
+      const next = args[i + 1]
+      if (next === undefined || next.startsWith('--'))
+        return err({ _tag: 'Configuration', message: 'Option --env-file requires a file path.' })
+      envFile = next
+      i += 1
+      continue
+    }
+    if (token.startsWith('--env-file=')) {
+      const val = token.slice('--env-file='.length)
+      if (!val.trim())
+        return err({ _tag: 'Configuration', message: 'Option --env-file requires a file path.' })
+      envFile = val
+      continue
+    }
+
+    if (!options.allowDynamicFlags)
+      return err({ _tag: 'Configuration', message: `Unknown option: ${token}.` })
+
     if (!token.startsWith('--') || token.length <= 2)
       return err({ _tag: 'Configuration', message: `Unexpected tool argument: "${token}". Use --key value flags.` })
 
@@ -258,7 +335,14 @@ function parseDynamicToolArgs(args: readonly string[]): Result<{ toolArgs: JsonO
     toolArgs[key] = rawVal === undefined ? true : coerceToolArgValue(rawVal)
   }
 
-  return ok({ toolArgs, json, help })
+  return ok({
+    toolArgs,
+    json,
+    help,
+    local,
+    toolsPaths,
+    ...(envFile !== undefined ? { envFile } : {}),
+  })
 }
 
 export function parseCliArguments(argv: readonly string[]): Result<CliCommand, TaskFailure> {
@@ -582,30 +666,45 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       if (!sub || sub === '-h' || sub === '--help')
         return ok({ _tag: 'Help' })
       if (sub === 'list') {
-        const tokens = tokenizeArgs(rest.slice(1), new Set(), new Set(['--json']))
-        if (tokens._tag === 'Err')
-          return tokens
-        if (tokens.value.booleans.has('--help'))
+        const parsedList = parseDynamicToolArgs(rest.slice(1), { allowDynamicFlags: false })
+        if (parsedList._tag === 'Err')
+          return parsedList
+        if (parsedList.value.help)
           return ok({ _tag: 'Help' })
         return ok({
           _tag: 'Tool',
           action: 'list',
-          json: tokens.value.booleans.has('--json'),
+          json: parsedList.value.json,
+          ...(parsedList.value.local ? { local: true } : {}),
+          ...(parsedList.value.toolsPaths.length > 0 ? { toolsPaths: parsedList.value.toolsPaths } : {}),
+          ...(parsedList.value.envFile !== undefined ? { envFile: parsedList.value.envFile } : {}),
         })
       }
       if (!isValidToolName(sub))
         return err({ _tag: 'Configuration', message: `Invalid tool name: "${sub}".` })
-      const parsedDynamic = parseDynamicToolArgs(rest.slice(1))
+      const parsedDynamic = parseDynamicToolArgs(rest.slice(1), { allowDynamicFlags: true })
       if (parsedDynamic._tag === 'Err')
         return parsedDynamic
-      if (parsedDynamic.value.help)
-        return ok({ _tag: 'Help' })
+      if (parsedDynamic.value.help) {
+        return ok({
+          _tag: 'Tool',
+          action: 'help',
+          tool: sub,
+          json: parsedDynamic.value.json,
+          ...(parsedDynamic.value.local ? { local: true } : {}),
+          ...(parsedDynamic.value.toolsPaths.length > 0 ? { toolsPaths: parsedDynamic.value.toolsPaths } : {}),
+          ...(parsedDynamic.value.envFile !== undefined ? { envFile: parsedDynamic.value.envFile } : {}),
+        })
+      }
       return ok({
         _tag: 'Tool',
         action: 'call',
         tool: sub,
         args: parsedDynamic.value.toolArgs,
         json: parsedDynamic.value.json,
+        ...(parsedDynamic.value.local ? { local: true } : {}),
+        ...(parsedDynamic.value.toolsPaths.length > 0 ? { toolsPaths: parsedDynamic.value.toolsPaths } : {}),
+        ...(parsedDynamic.value.envFile !== undefined ? { envFile: parsedDynamic.value.envFile } : {}),
       })
     }
 
@@ -636,7 +735,7 @@ Usage:
   pulld watch <job-id> [--after-seq N] [--relay URL] [--token TOKEN]
   pulld cancel <job-id> [--reason TEXT] [--relay URL] [--token TOKEN]
   pulld collect <ci-review|dependency-updates|stale-prs> [--repo owner/name] [--default-branch main] [--out FILE] [--json]
-  pulld tool <list|name> [--key value ...] [--json]
+  pulld tool <list|name> [--key value ...] [--local] [--tools PATH] [--env-file PATH] [--json] [--help]
   pulld auth [--json]
   pulld version [--json]
 `

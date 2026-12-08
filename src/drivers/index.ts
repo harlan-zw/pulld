@@ -20,6 +20,7 @@ export {
   buildDriverSystemPrompt,
   containsRawProposalsPayload,
   extractProposalsFromText,
+  formatToolSignature,
   formatVerifyFeedbackPrompt,
   MALFORMED_PROPOSALS_DIAGNOSTIC,
   parseProposalsFromText,

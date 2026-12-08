@@ -3,6 +3,7 @@ import { buildDriverSystemPrompt, extractProposalsFromText } from '../src/driver
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
+  clampToolDescriptorsForTrustTier,
   MAX_TOOL_ERROR_CHARS,
   MAX_TOOL_OUTPUT_CHARS,
   parseClientFrame,
@@ -10,6 +11,8 @@ import {
   parseJobSpec,
   parseRelayToClientFrame,
   parseSafeOutputProposal,
+  parseToolDescriptor,
+  parseToolDescriptors,
   parseToolRequestFrame,
   parseToolResultFrame,
   UNTRUSTED_ALLOWED_OUTPUTS,
@@ -420,5 +423,80 @@ describe('parseJobSpec', () => {
       expect(prompt).toContain('"baseBranch":"<parent-branch>"')
       expect(prompt).toContain('To stack PR #2 on top of PR #1')
     }
+  })
+
+  it('validates ToolDescriptor / ToolArgSpec schemas and clamps JobSpec.toolDescriptors by trustTier and allowedTools', () => {
+    const validDescriptor = parseToolDescriptor({
+      name: 'sentry-issue',
+      description: 'Fetch one Sentry issue.',
+      args: {
+        issueId: { type: 'string', required: true, description: 'Sentry issue ID.' },
+        limit: { type: 'int', min: 1, max: 50, default: 10 },
+        includeEvents: { type: 'boolean', default: true },
+        status: { type: 'enum', values: ['unresolved', 'resolved'], default: 'unresolved' },
+      },
+    })
+    expect(validDescriptor._tag).toBe('Ok')
+
+    const badDescriptors: unknown[] = [
+      { name: 'BAD_NAME', description: 'Invalid' },
+      { name: 'ok-name', description: '' },
+      { name: 'ok-name', description: 'Bad enum', args: { state: { type: 'enum' } } },
+      { name: 'ok-name', description: 'Bad range', args: { count: { type: 'int', min: 10, max: 5 } } },
+      { name: 'ok-name', description: 'Min on string', args: { id: { type: 'string', min: 1 } } },
+      { name: 'ok-name', description: 'Bad default', args: { limit: { type: 'int', min: 1, max: 10, default: 25 } } },
+      { name: 'ok-name', description: 'Bad enum default', args: { state: { type: 'enum', values: ['open'], default: 'closed' } } },
+      { name: 'ok-name', description: 'Proto key', args: Object.assign(Object.create(null), { constructor: { type: 'string' } }) },
+    ]
+    for (const bad of badDescriptors)
+      expect(parseToolDescriptor(bad)._tag).toBe('Err')
+
+    // Reject duplicate descriptor names
+    expect(parseToolDescriptors([
+      { name: 'dup-tool', description: 'First.' },
+      { name: 'dup-tool', description: 'Second.' },
+    ])._tag).toBe('Err')
+
+    // Trusted job filters toolDescriptors to allowedTools and validates limits.maxToolCalls
+    const trustedJob = parseJobSpec(baseJob({
+      trustTier: 'trusted',
+      allowedTools: ['sentry-issue'],
+      toolDescriptors: [
+        {
+          name: 'sentry-issue',
+          description: 'Fetch one Sentry issue.',
+          args: { issueId: { type: 'string', required: true } },
+        },
+        {
+          name: 'other-tool',
+          description: 'Should be filtered out because not in allowedTools.',
+        },
+      ],
+      limits: { timeoutSec: 300, maxToolCalls: 15 },
+    }))
+    expect(trustedJob._tag).toBe('Ok')
+    if (trustedJob._tag === 'Ok') {
+      expect(trustedJob.value.toolDescriptors).toEqual([
+        {
+          name: 'sentry-issue',
+          description: 'Fetch one Sentry issue.',
+          args: { issueId: { type: 'string', required: true } },
+        },
+      ])
+      expect(trustedJob.value.limits.maxToolCalls).toBe(15)
+    }
+
+    // Untrusted job always clamps toolDescriptors to []
+    const untrustedJob = parseJobSpec(baseJob({
+      trustTier: 'untrusted',
+      allowedTools: ['sentry-issue'],
+      toolDescriptors: [
+        { name: 'sentry-issue', description: 'Fetch one Sentry issue.' },
+      ],
+    }))
+    expect(untrustedJob._tag).toBe('Ok')
+    if (untrustedJob._tag === 'Ok')
+      expect(untrustedJob.value.toolDescriptors).toEqual([])
+    expect(clampToolDescriptorsForTrustTier([{ name: 'sentry-issue', description: 'd' }], ['sentry-issue'], 'untrusted')).toEqual([])
   })
 })

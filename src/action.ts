@@ -12,13 +12,14 @@ import type {
   RelayToClientFrame,
   SafeOutputProposal,
   SafeOutputType,
+  ToolDescriptor,
   ToolRequestFrame,
   TrustTier,
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
 import type { RepoPulldConfig } from './repo-policy.ts'
 import type { ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
-import type { PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
+import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
@@ -27,7 +28,12 @@ import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { evaluateBuiltInRoutineGate, runAutomationScript } from './automation.ts'
+import {
+  evaluateBuiltInRoutineGate,
+  loadRepoToolModule,
+  readRepoFilePinnedToBaseRef,
+  runAutomationModule,
+} from './automation.ts'
 import { containsRawProposalsPayload, MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectRevertTarget } from './finding-scope.ts'
 import {
@@ -101,7 +107,14 @@ import {
 } from './review-format.ts'
 import { redactSecrets, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
-import { createBuiltinReadTools, createPulldToolRegistry, scrubToolText } from './tools.ts'
+import {
+  createBuiltinReadTools,
+  createPulldToolRegistry,
+  isReservedPlatformSecretKey,
+  isValidToolSecretKey,
+  scrubToolText,
+  toToolDescriptor,
+} from './tools.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -158,12 +171,15 @@ export interface RunActionOptions {
   repository: string
   headSha: string
   prompt?: string
+  promptFile?: string
   trigger?: JobTrigger
   trustTier?: TrustTier
   agent?: AgentBackend
   model?: string
   allowedOutputs?: readonly SafeOutputType[]
   allowedTools?: readonly string[]
+  toolFiles?: readonly string[]
+  toolSecrets?: Readonly<Record<string, string>>
   toolRegistry?: PulldToolRegistry
   maxToolCalls?: number
   baseRef?: string
@@ -2202,6 +2218,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   addActionPrivateDetail(options.identity?.privateKey)
   addActionPrivateDetail(options.relayToken)
   addActionPrivateDetail(options.oidcRequestToken)
+  if (options.toolSecrets) {
+    for (const secretValue of Object.values(options.toolSecrets))
+      addActionPrivateDetail(secretValue)
+  }
   const currentScrubOpts = () => (actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {})
   const apiBase = (options.githubApiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
   const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
@@ -2748,6 +2768,21 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   const automationScript = options.automationScript?.trim() || undefined
   const routineName = options.routine?.trim() || undefined
+  const promptFile = options.promptFile?.trim() || undefined
+
+  if (effectivePrompt.length === 0 && promptFile) {
+    if (!options.workspaceDir)
+      return err({ _tag: 'Configuration', message: 'workspaceDir is required to read prompt-file.' })
+    const pinnedPrompt = await readRepoFilePinnedToBaseRef(
+      options.workspaceDir,
+      promptFile,
+      options.baseRef,
+      { label: 'prompt-file' },
+    )
+    if (pinnedPrompt._tag === 'Err')
+      return pinnedPrompt
+    effectivePrompt = pinnedPrompt.value.content.trim()
+  }
 
   if (effectivePrompt.length === 0 && !automationScript && !routineName)
     return err({ _tag: 'Configuration', message: 'prompt or prompt-file is required.' })
@@ -2906,6 +2941,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   // Codemode automation script or built-in zero-token routine gate.
+  const workflowAllowedTools: readonly string[] | undefined = options.allowedTools && options.allowedTools.length > 0
+    ? clampAllowedToolsForTrustTier(options.allowedTools, trustTier)
+    : undefined
+  let resolvedAllowedTools: readonly string[] | undefined = options.allowedTools
+  const customLoadedTools: AnyPulldTool[] = []
+
   if (automationScript) {
     if (trustTier !== 'trusted')
       return err({ _tag: 'Authorization', message: 'automationScript requires trustTier "trusted".' })
@@ -2919,21 +2960,26 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         automationToken = cred.value.token
     }
 
-    const scriptRes = await runAutomationScript({
+    const scriptRes = await runAutomationModule({
       workspaceDir: options.workspaceDir,
       scriptPath: automationScript,
       repository: options.repository,
       headSha: options.headSha,
+      ...(options.baseRef ? { baseRef: options.baseRef } : {}),
       ...(stateKey ? { stateKey } : {}),
       stateIssue,
       ...(automationToken ? { githubToken: automationToken } : {}),
+      ...(options.toolSecrets ? { toolSecrets: options.toolSecrets } : {}),
+      ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
+      ...(options.fetch ? { fetch: options.fetch } : {}),
       log: msg => log(`[pulld] automation: ${msg}`),
       ...(options.signal ? { signal: options.signal } : {}),
     })
     if (scriptRes._tag === 'Err')
       return scriptRes
 
-    const decision = scriptRes.value
+    customLoadedTools.push(...scriptRes.value.tools)
+    const decision = scriptRes.value.decision
     if (decision._tag === 'Skip')
       return returnNeutralNoOp(decision.reason ? `Automation skipped: ${decision.reason}` : 'Automation script returned skip. Exiting neutrally.')
     if (decision._tag === 'CloseStateIssue')
@@ -2960,6 +3006,21 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       else {
         resolvedOutputs = decision.allowedOutputs
+      }
+    }
+    if (decision.allowedTools !== undefined) {
+      if (workflowAllowedTools !== undefined) {
+        const disallowedTools = decision.allowedTools.filter(tool => !workflowAllowedTools.includes(tool))
+        if (disallowedTools.length > 0) {
+          return err({
+            _tag: 'Authorization',
+            message: `automationScript requested disallowed tool(s): ${disallowedTools.join(', ')}.`,
+          })
+        }
+        resolvedAllowedTools = decision.allowedTools
+      }
+      else {
+        resolvedAllowedTools = decision.allowedTools
       }
     }
     if (decision.priority !== undefined)
@@ -3493,8 +3554,77 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     log(`[pulld] system: Uploaded stripped snapshot (${built.value.includedFiles} files, ${built.value.bytes} bytes, ${built.value.strippedFiles.length} stripped).`)
   }
 
+  if (options.toolFiles && options.toolFiles.length > 0) {
+    if (trustTier !== 'trusted')
+      return err({ _tag: 'Authorization', message: 'Custom tool files require trustTier "trusted".' })
+    if (!options.workspaceDir)
+      return err({ _tag: 'Configuration', message: 'workspaceDir is required to load custom tool files.' })
+    for (const toolFile of options.toolFiles) {
+      const trimmedFile = toolFile.trim()
+      if (!trimmedFile)
+        continue
+      const loaded = await loadRepoToolModule({
+        scriptPath: trimmedFile,
+        workspaceDir: options.workspaceDir,
+        ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      if (loaded._tag === 'Err')
+        return loaded
+      customLoadedTools.push(...loaded.value.tools)
+    }
+  }
+
   // 3. Register job via POST /v1/jobs.
-  let allowedTools = clampAllowedToolsForTrustTier(options.allowedTools, trustTier)
+  const maxToolCalls = options.maxToolCalls ?? 20
+  let allowedTools = clampAllowedToolsForTrustTier(resolvedAllowedTools, trustTier)
+  let resolvedToolRegistry: PulldToolRegistry | null = options.toolRegistry ?? null
+
+  if (trustTier === 'trusted' && (customLoadedTools.length > 0 || allowedTools.length > 0)) {
+    if (!resolvedToolRegistry) {
+      try {
+        resolvedToolRegistry = createPulldToolRegistry([
+          ...createBuiltinReadTools(),
+          ...customLoadedTools,
+        ])
+      }
+      catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error)
+        return err({ _tag: 'Configuration', message })
+      }
+    }
+    else if (customLoadedTools.length > 0) {
+      const existingTools = resolvedToolRegistry.list()
+        .map(summary => resolvedToolRegistry!.get(summary.name))
+        .filter((tool): tool is AnyPulldTool => tool !== undefined)
+      try {
+        resolvedToolRegistry = createPulldToolRegistry([
+          ...existingTools,
+          ...customLoadedTools,
+        ])
+      }
+      catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error)
+        return err({ _tag: 'Configuration', message })
+      }
+    }
+  }
+
+  let toolDescriptors: ToolDescriptor[] = []
+  if (allowedTools.length > 0 && resolvedToolRegistry) {
+    const missingTools = allowedTools.filter(toolName => !resolvedToolRegistry!.get(toolName))
+    if (missingTools.length > 0) {
+      return err({
+        _tag: 'Configuration',
+        message: `Unknown allowed tool(s): ${missingTools.join(', ')}. Register them via automation tools or the tools input.`,
+      })
+    }
+    const summariesByName = new Map(resolvedToolRegistry.list().map(summary => [summary.name, summary]))
+    toolDescriptors = allowedTools.flatMap((toolName) => {
+      const summary = summariesByName.get(toolName)
+      return summary ? [toToolDescriptor(summary)] : []
+    })
+  }
 
   const jobSpec: JobSpec = {
     id: jobId,
@@ -3515,10 +3645,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(effectiveModelTier ? { modelTier: effectiveModelTier } : {}),
     allowedOutputs,
     ...(allowedTools.length > 0 ? { allowedTools } : {}),
+    ...(toolDescriptors.length > 0 ? { toolDescriptors } : {}),
     limits: {
       timeoutSec: options.timeoutSec ?? 900,
       ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
       ...(options.maxVerifyRounds !== undefined ? { maxVerifyRounds: options.maxVerifyRounds } : {}),
+      ...(allowedTools.length > 0 ? { maxToolCalls } : {}),
     },
     ...(effectivePriority !== undefined ? { priority: effectivePriority } : {}),
     ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
@@ -3658,9 +3790,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       activeSocket.send(JSON.stringify(frame))
   }
 
-  const maxToolCalls = options.maxToolCalls ?? 20
+  const maxInvalidToolCalls = 20
   let toolCallCount = 0
-  let resolvedToolRegistry: PulldToolRegistry | null = options.toolRegistry ?? null
+  let invalidToolCallCount = 0
   let cachedToolGithubToken: string | undefined = options.githubToken?.trim() || undefined
   let resolvedToolTokenOnce = cachedToolGithubToken !== undefined
   let inFlightToolToken: Promise<string | undefined> | null = null
@@ -3752,21 +3884,37 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       sendToolResult({ ok: false, error: `Tool "${frame.tool}" is not allowed for this job.` })
       return
     }
+
+    if (!resolvedToolRegistry)
+      resolvedToolRegistry = createPulldToolRegistry(createBuiltinReadTools())
+
+    const toolDef = resolvedToolRegistry.get(frame.tool)
+    if (toolDef) {
+      const validation = toolDef.validateInput(frame.args)
+      if (validation._tag === 'Err') {
+        if (invalidToolCallCount >= maxInvalidToolCalls) {
+          sendToolResult({ ok: false, error: `Maximum invalid tool argument attempts (${maxInvalidToolCalls}) exceeded for this job.` })
+          return
+        }
+        invalidToolCallCount += 1
+        sendToolResult({ ok: false, error: validation.error.message, validationError: true })
+        return
+      }
+    }
+
     if (toolCallCount >= maxToolCalls) {
       sendToolResult({ ok: false, error: `Maximum brokered tool call limit (${maxToolCalls}) exceeded for this job.` })
       return
     }
     toolCallCount += 1
 
-    if (!resolvedToolRegistry)
-      resolvedToolRegistry = createPulldToolRegistry(createBuiltinReadTools())
-
     const toolGithubToken = await resolveToolGithubToken()
-    const toolDef = resolvedToolRegistry.get(frame.tool)
     const executeTool = (): Promise<PulldToolExecutionResult> => resolvedToolRegistry!.execute(frame.tool, frame.args, {
       repository: options.repository,
       workspaceDir: options.workspaceDir ?? process.cwd(),
       ...(toolGithubToken ? { githubToken: toolGithubToken } : {}),
+      ...(options.toolSecrets ? { toolSecrets: options.toolSecrets } : {}),
+      ...(options.fetch ? { fetch: options.fetch } : {}),
       ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
       signal: toolAbortController.signal,
     })
@@ -3774,6 +3922,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const result = toolDef?.requiresWorkspaceLock !== false
       ? await withWorkspaceLock(executeTool)
       : await executeTool()
+
+    if (!result.ok && result.validationError === true) {
+      toolCallCount = Math.max(0, toolCallCount - 1)
+      invalidToolCallCount += 1
+    }
 
     sendToolResult(result)
   }
@@ -4608,6 +4761,80 @@ function parseToolsList(raw: string | undefined): Result<string[], TaskFailure> 
   return ok(out)
 }
 
+function parseToolFilesList(raw: string | undefined): string[] {
+  if (!raw || raw.trim().length === 0)
+    return []
+  const out: string[] = []
+  for (const part of raw.split(/[\n,]/)) {
+    const trimmed = part.trim()
+    if (trimmed.length > 0 && !out.includes(trimmed))
+      out.push(trimmed)
+  }
+  return out
+}
+
+/**
+ * Parses `tool-secrets` input (multiline KEY=VALUE lines or a JSON object) into a scoped secret map.
+ * Never logs raw secret values in error messages.
+ */
+export function parseToolSecretsInput(raw: string | undefined): Result<Record<string, string>, TaskFailure> {
+  if (!raw || raw.trim().length === 0)
+    return ok({})
+
+  const trimmed = raw.trim()
+  const out: Record<string, string> = {}
+
+  if (trimmed.startsWith('{')) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    }
+    catch {
+      return err({ _tag: 'Configuration', message: 'tool-secrets JSON input is invalid.' })
+    }
+    if (!isPlainObject(parsed))
+      return err({ _tag: 'Configuration', message: 'tool-secrets JSON input must be a flat object mapping secret names to strings.' })
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!isValidToolSecretKey(key))
+        return err({ _tag: 'Configuration', message: `Invalid tool-secrets key name: "${key}".` })
+      if (isReservedPlatformSecretKey(key))
+        return err({ _tag: 'Authorization', message: `Secret key "${key}" is reserved and cannot be set via tool-secrets.` })
+      if (typeof value !== 'string')
+        return err({ _tag: 'Configuration', message: `tool-secrets value for "${key}" must be a string.` })
+      if (value.trim().length > 0)
+        out[key] = value
+    }
+    return ok(out)
+  }
+
+  const lines = raw.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim()
+    if (line.length === 0 || line.startsWith('#'))
+      continue
+    const normalizedLine = line.startsWith('export ') ? line.slice('export '.length).trim() : line
+    const eqIdx = normalizedLine.indexOf('=')
+    if (eqIdx === -1)
+      return err({ _tag: 'Configuration', message: `Invalid tool-secrets entry on line ${i + 1}: expected KEY=VALUE.` })
+    const key = normalizedLine.slice(0, eqIdx).trim()
+    if (!isValidToolSecretKey(key))
+      return err({ _tag: 'Configuration', message: `Invalid tool-secrets key name on line ${i + 1}: "${key}".` })
+    if (isReservedPlatformSecretKey(key))
+      return err({ _tag: 'Authorization', message: `Secret key "${key}" is reserved and cannot be set via tool-secrets.` })
+    let val = normalizedLine.slice(eqIdx + 1).trim()
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2)
+      || (val.startsWith('\'') && val.endsWith('\'') && val.length >= 2)
+    ) {
+      val = val.slice(1, -1)
+    }
+    if (val.length > 0)
+      out[key] = val
+  }
+
+  return ok(out)
+}
+
 function inferTriggerFromEvent(eventName: string | undefined): JobTrigger {
   switch (eventName) {
     case 'pull_request':
@@ -4778,17 +5005,18 @@ export async function runActionFromEnv(
   if (!headSha.trim())
     return err({ _tag: 'Configuration', message: 'GITHUB_SHA is required.' })
 
+  const baseRef = overrides.baseRef ?? (env.INPUT_BASE_REF?.trim() || env.PULLD_BASE_REF?.trim() || env.GITHUB_BASE_REF?.trim() || eventMeta.baseRef)
+  const workspaceDir = overrides.workspaceDir ?? env.GITHUB_WORKSPACE ?? process.cwd()
+
   let prompt = overrides.prompt ?? env.INPUT_PROMPT ?? ''
-  const promptFile = env.INPUT_PROMPT_FILE?.trim()
+  const promptFile = overrides.promptFile ?? (env.INPUT_PROMPT_FILE?.trim() || undefined)
   if (!prompt.trim() && promptFile) {
-    const workspaceBase = overrides.workspaceDir ?? env.GITHUB_WORKSPACE ?? process.cwd()
-    const fileRes = await readFile(resolve(workspaceBase, promptFile), 'utf8').then(ok, () => err<TaskFailure>({
-      _tag: 'Configuration',
-      message: `Cannot read prompt-file: ${promptFile}.`,
-    }))
-    if (fileRes._tag === 'Err')
-      return fileRes
-    prompt = fileRes.value
+    const pinnedPrompt = await readRepoFilePinnedToBaseRef(workspaceDir, promptFile, baseRef, {
+      label: 'prompt-file',
+    })
+    if (pinnedPrompt._tag === 'Err')
+      return pinnedPrompt
+    prompt = pinnedPrompt.value.content
   }
   const automationScript = overrides.automationScript ?? (env.INPUT_AUTOMATION_SCRIPT?.trim() || undefined)
   const routine = overrides.routine ?? (env.INPUT_ROUTINE?.trim() || undefined)
@@ -4829,6 +5057,19 @@ export async function runActionFromEnv(
     explicitAllowedTools = clampAllowedToolsForTrustTier(parsedTools.value, trustTier)
   }
 
+  const explicitToolFiles = overrides.toolFiles
+    ? [...overrides.toolFiles]
+    : parseToolFilesList(env.INPUT_TOOLS)
+
+  let parsedToolSecrets: Readonly<Record<string, string>> | undefined = overrides.toolSecrets
+  if (parsedToolSecrets === undefined && env.INPUT_TOOL_SECRETS?.trim()) {
+    const parsed = parseToolSecretsInput(env.INPUT_TOOL_SECRETS)
+    if (parsed._tag === 'Err')
+      return parsed
+    if (Object.keys(parsed.value).length > 0)
+      parsedToolSecrets = parsed.value
+  }
+
   const parseOptionalInt = (raw: string | undefined): number | undefined => {
     if (!raw || raw.trim().length === 0)
       return undefined
@@ -4860,8 +5101,6 @@ export async function runActionFromEnv(
     })
   }
 
-  const baseRef = overrides.baseRef ?? (env.INPUT_BASE_REF?.trim() || env.PULLD_BASE_REF?.trim() || env.GITHUB_BASE_REF?.trim() || eventMeta.baseRef)
-  const workspaceDir = overrides.workspaceDir ?? env.GITHUB_WORKSPACE ?? process.cwd()
   const skipSnapshot = overrides.skipSnapshot ?? (env.INPUT_SKIP_SNAPSHOT === 'true')
   const verifyCommand = overrides.verifyCommand ?? (env.INPUT_VERIFY?.trim() || undefined)
   const maxVerifyRounds = overrides.maxVerifyRounds ?? parseOptionalInt(env.INPUT_MAX_VERIFY_ROUNDS) ?? 2
@@ -4982,6 +5221,8 @@ export async function runActionFromEnv(
     ...(rawAgent !== undefined ? { agent: rawAgent as AgentBackend } : {}),
     ...(explicitAllowedOutputs !== undefined ? { allowedOutputs: explicitAllowedOutputs } : {}),
     ...(explicitAllowedTools !== undefined && explicitAllowedTools.length > 0 ? { allowedTools: explicitAllowedTools } : {}),
+    ...(explicitToolFiles.length > 0 ? { toolFiles: explicitToolFiles } : {}),
+    ...(parsedToolSecrets !== undefined ? { toolSecrets: parsedToolSecrets } : {}),
     workspaceDir,
     skipSnapshot,
     maxVerifyRounds,

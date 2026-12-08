@@ -31,7 +31,15 @@ inputs:
     required: false
     default: ''
   allowed-tools:
-    description: Comma-separated brokered read-only tools (ci-run-log,pr-list,issue-get,deps-outdated). Ignored on untrusted jobs.
+    description: Comma-separated brokered read-only tools (ci-run-log,pr-list,issue-get,deps-outdated, or custom tools). Ignored on untrusted jobs.
+    required: false
+    default: ''
+  tools:
+    description: Comma-separated repo-relative TS/JS custom read-only tool files (e.g. .pulld/tools/sentry.ts). Ignored on untrusted jobs.
+    required: false
+    default: ''
+  tool-secrets:
+    description: Optional multiline KEY=VALUE lines or JSON object of secrets scoped only to declared automation scripts and custom tools.
     required: false
     default: ''
   trust-tier:
@@ -142,6 +150,8 @@ runs:
         INPUT_MODEL: ${{ inputs.model }}
         INPUT_ALLOWED_OUTPUTS: ${{ inputs.allowed-outputs }}
         INPUT_ALLOWED_TOOLS: ${{ inputs.allowed-tools }}
+        INPUT_TOOLS: ${{ inputs.tools }}
+        INPUT_TOOL_SECRETS: ${{ inputs.tool-secrets }}
         INPUT_TRUST_TIER: ${{ inputs.trust-tier }}
         INPUT_VERIFY: ${{ inputs.verify }}
         INPUT_MAX_VERIFY_ROUNDS: ${{ inputs.max-verify-rounds }}

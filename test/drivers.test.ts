@@ -12,6 +12,7 @@ import {
   createCodexDriver,
   createOpenCodeDriver,
   extractProposalsFromText,
+  formatToolSignature,
   formatVerifyFeedbackPrompt,
   parseProposalsFromText,
   probeAllDrivers,
@@ -1110,5 +1111,48 @@ describe('driver registry & failover selection', () => {
       { kind: 'claude', id: 'claude', ready: true, detail: 'Authenticated.' },
       { kind: 'agy', id: 'agy', ready: false, detail: 'Unexpected spawn explosion' },
     ])
+  })
+
+  it('renders per-tool flag signatures and call budget in buildDriverSystemPrompt for trusted jobs only', () => {
+    const signature = formatToolSignature({
+      name: 'sentry-issue',
+      description: 'Fetch one Sentry issue.',
+      args: {
+        issueId: { type: 'string', required: true },
+        limit: { type: 'int', min: 1, max: 50 },
+        state: { type: 'enum', values: ['open', 'closed'] },
+      },
+    })
+    expect(signature).toBe('sentry-issue --issue-id <string> [--limit <int>] [--state <open|closed>]')
+
+    const trustedJob: JobSpec = {
+      id: 'job-tools-prompt',
+      repo: { owner: 'acme', name: 'widget', headSha: 'abcdef1234567' },
+      trigger: 'schedule',
+      trustTier: 'trusted',
+      prompt: 'Triage Sentry issues.',
+      backend: 'auto',
+      allowedOutputs: ['upsert_issue'],
+      allowedTools: ['sentry-issue'],
+      toolDescriptors: [
+        {
+          name: 'sentry-issue',
+          description: 'Fetch one Sentry issue.',
+          args: {
+            issueId: { type: 'string', required: true },
+            limit: { type: 'int' },
+          },
+        },
+      ],
+      limits: { timeoutSec: 300, maxToolCalls: 12 },
+    }
+    const trustedPrompt = buildDriverSystemPrompt(trustedJob)
+    expect(trustedPrompt).toContain('## Brokered Read-Only Tools')
+    expect(trustedPrompt).toContain('- `sentry-issue --issue-id <string> [--limit <int>]`: Fetch one Sentry issue.')
+    expect(trustedPrompt).toContain('Tool call budget: up to 12 calls for this job.')
+
+    const untrustedPrompt = buildDriverSystemPrompt({ ...trustedJob, trustTier: 'untrusted' })
+    expect(untrustedPrompt).not.toContain('## Brokered Read-Only Tools')
+    expect(untrustedPrompt).not.toContain('sentry-issue')
   })
 })

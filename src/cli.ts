@@ -4,10 +4,10 @@ import type { GitHubAccess, GitHubAppAuth } from './github-auth.ts'
 import type { EaseTier, PullRequestFile } from './presets/merge-risk.ts'
 import type { PresetBucket } from './presets/policy.ts'
 import type { WorthTier } from './presets/scoring.ts'
-import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary } from './protocol.ts'
+import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, ToolDescriptor } from './protocol.ts'
 import type { TrustedStateAuthorOptions } from './publisher.ts'
 import type { NeedsYouPullRequestInput } from './repo-policy.ts'
-import type { PulldToolProcessRunner } from './tools.ts'
+import type { AnyPulldTool, PulldToolProcessRunner, PulldToolRegistry } from './tools.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFileSync, spawn } from 'node:child_process'
@@ -18,11 +18,13 @@ import { request as httpRequest } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { runActionFromEnv } from './action.ts'
+import { parseToolSecretsInput, runActionFromEnv } from './action.ts'
+import { loadRepoToolModule } from './automation.ts'
 import { CLI_HELP_TEXT, parseCliArguments } from './cli-arguments.ts'
 import { collectRoutineContext } from './collectors.ts'
 import { startPulldDaemon } from './daemon.ts'
 import { createDefaultDrivers, probeAllDrivers } from './drivers/index.ts'
+import { formatToolSignature } from './drivers/proposals.ts'
 import {
   createGitHubAppAuth,
   githubHttpFailure,
@@ -36,7 +38,7 @@ import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
 import { assessPullRequest } from './presets/scoring.ts'
 import { loadDaemonProfile } from './profile.ts'
-import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame } from './protocol.ts'
+import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDescriptors } from './protocol.ts'
 import {
   isTrustedBotAuthor,
   isTrustedStateAuthor,
@@ -51,6 +53,12 @@ import {
   renderFleetNeedsYouDigest,
 } from './repo-policy.ts'
 import { extractStatusHeadline, formatOverviewMarker } from './review-format.ts'
+import {
+  camelToKebab,
+  createBuiltinReadTools,
+  createPulldToolRegistry,
+  toToolDescriptor,
+} from './tools.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 export interface CliDeps {
@@ -2240,11 +2248,170 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Tool': {
+      const formatToolListTable = (tools: readonly string[], descriptors: readonly ToolDescriptor[]): string => {
+        if (tools.length === 0)
+          return '(no brokered tools enabled)\n'
+        if (descriptors.length === 0)
+          return `${tools.join('\n')}\n`
+        const byName = new Map(descriptors.map(d => [d.name, d]))
+        const rows = tools.map((toolName) => {
+          const descriptor = byName.get(toolName)
+          const signature = descriptor ? formatToolSignature(descriptor) : toolName
+          const description = descriptor?.description ?? ''
+          return { signature, description }
+        })
+        const width = rows.reduce((max, row) => Math.max(max, row.signature.length), 0)
+        return `${rows.map(row => (row.description ? `${row.signature.padEnd(width + 2)}${row.description}` : row.signature)).join('\n')}\n`
+      }
+
+      const formatToolHelpText = (descriptor: ToolDescriptor): string => {
+        const lines: string[] = [
+          `Usage: pulld tool ${formatToolSignature(descriptor)} [--json]`,
+          '',
+          descriptor.description,
+        ]
+        const entries = descriptor.args ? Object.entries(descriptor.args) : []
+        if (entries.length === 0) {
+          lines.push('', 'Flags: none')
+          return `${lines.join('\n')}\n`
+        }
+        lines.push('', 'Flags:')
+        const rendered = entries.map(([argName, spec]) => {
+          const flag = `--${camelToKebab(argName)}`
+          const typeLabel = spec.type === 'enum' && spec.values ? `enum(${spec.values.join('|')})` : spec.type
+          const meta: string[] = [typeLabel, spec.required === true ? 'required' : 'optional']
+          if (spec.default !== undefined)
+            meta.push(`default: ${String(spec.default)}`)
+          if (spec.min !== undefined)
+            meta.push(`min: ${spec.min}`)
+          if (spec.max !== undefined)
+            meta.push(`max: ${spec.max}`)
+          const detail = spec.description ? `${spec.description} (${meta.join(', ')})` : `(${meta.join(', ')})`
+          return { flag, detail }
+        })
+        const flagWidth = rendered.reduce((max, row) => Math.max(max, row.flag.length), 0)
+        for (const row of rendered)
+          lines.push(`  ${row.flag.padEnd(flagWidth + 2)}${row.detail}`)
+        return `${lines.join('\n')}\n`
+      }
+
+      const buildLocalToolRegistry = async (): Promise<Result<PulldToolRegistry, TaskFailure>> => {
+        const allTools: AnyPulldTool[] = [...createBuiltinReadTools()]
+        for (const toolPath of command.toolsPaths ?? []) {
+          const loaded = await loadRepoToolModule({
+            scriptPath: toolPath,
+            workspaceDir: cwd,
+            env,
+          })
+          if (loaded._tag === 'Err')
+            return loaded
+          allTools.push(...loaded.value.tools)
+        }
+        try {
+          return ok(createPulldToolRegistry(allTools))
+        }
+        catch (error: unknown) {
+          const message = error instanceof Error ? error.message : String(error)
+          return err({ _tag: 'Configuration', message })
+        }
+      }
+
+      if (command.local) {
+        const registryRes = await buildLocalToolRegistry()
+        if (registryRes._tag === 'Err')
+          return emitError(registryRes.error, command.json)
+        const registry = registryRes.value
+        const descriptors = registry.list().map(toToolDescriptor)
+
+        if (command.action === 'list') {
+          const tools = descriptors.map(d => d.name)
+          if (command.json)
+            stdout(`${JSON.stringify({ ok: true, tools, descriptors })}\n`)
+          else
+            stdout(formatToolListTable(tools, descriptors))
+          return 0
+        }
+
+        if (command.action === 'help') {
+          const descriptor = descriptors.find(d => d.name === command.tool)
+          if (!descriptor)
+            return emitError({ _tag: 'Configuration', message: `Unknown tool: "${command.tool}".` }, command.json)
+          if (command.json)
+            stdout(`${JSON.stringify({ ok: true, tool: command.tool, descriptor })}\n`)
+          else
+            stdout(formatToolHelpText(descriptor))
+          return 0
+        }
+
+        let toolSecrets: Record<string, string> | undefined
+        if (command.envFile) {
+          const resolvedEnvPath = isAbsolute(command.envFile) ? command.envFile : resolve(cwd, command.envFile)
+          const rawEnvRes = await readFile(resolvedEnvPath, 'utf8').then(ok, () => err<TaskFailure>({
+            _tag: 'Configuration',
+            message: `Cannot read --env-file: ${command.envFile}.`,
+          }))
+          if (rawEnvRes._tag === 'Err')
+            return emitError(rawEnvRes.error, command.json)
+          const parsedSecrets = parseToolSecretsInput(rawEnvRes.value)
+          if (parsedSecrets._tag === 'Err')
+            return emitError(parsedSecrets.error, command.json)
+          toolSecrets = parsedSecrets.value
+        }
+
+        let repository = env.GITHUB_REPOSITORY?.trim() || ''
+        if (!repository) {
+          try {
+            const remoteUrl = execFileSync('git', ['remote', 'get-url', 'origin'], {
+              cwd,
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'ignore'],
+            }).trim()
+            const match = /[:/]([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100}?)(?:\.git)?$/i.exec(remoteUrl)
+            if (match?.[1])
+              repository = match[1]
+          }
+          catch {
+            // Non-git local directories default to a placeholder repository slug.
+          }
+        }
+        if (!repository)
+          repository = 'local/workspace'
+
+        const githubToken = env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || undefined
+        const result = await registry.execute(command.tool, command.args, {
+          repository,
+          workspaceDir: cwd,
+          ...(githubToken ? { githubToken } : {}),
+          ...(toolSecrets ? { toolSecrets } : {}),
+          env,
+          ...(deps.toolExec ? { exec: deps.toolExec } : {}),
+          fetch: fetchFn,
+        })
+
+        if (!result.ok) {
+          if (command.json) {
+            stdout(`${JSON.stringify({ ok: false, tool: command.tool, error: result.error })}\n`)
+            return 1
+          }
+          return emitError({ _tag: 'Permanent', message: result.error }, false)
+        }
+
+        if (command.json) {
+          stdout(`${JSON.stringify({ ok: true, tool: command.tool, output: result.output })}\n`)
+        }
+        else {
+          const bodyText = (result.output.endsWith('\n') ? result.output.slice(0, -1) : result.output)
+            .replace(/<\/tool_output>/gi, '&lt;/tool_output&gt;')
+          stdout(`<tool_output tool="${command.tool}" untrusted="true">\n${bodyText}\n</tool_output>\n`)
+        }
+        return 0
+      }
+
       const brokerToken = env.PULLD_TOOL_TOKEN?.trim() ?? ''
       if (!brokerToken)
         return emitError({ _tag: 'Configuration', message: 'PULLD_TOOL_TOKEN is not set.' }, command.json)
 
-      if (command.action === 'list') {
+      if (command.action === 'list' || command.action === 'help') {
         const response = await requestLocalToolBroker({
           env,
           fetchFn,
@@ -2264,10 +2431,32 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         }
 
         const tools = body.tools.filter((item): item is string => typeof item === 'string')
+        const hasDescriptorsField = Array.isArray(body.descriptors)
+        let descriptors: ToolDescriptor[] = []
+        if (hasDescriptorsField) {
+          const parsedDescriptors = parseToolDescriptors(body.descriptors)
+          if (parsedDescriptors._tag === 'Ok')
+            descriptors = parsedDescriptors.value
+        }
+
+        if (command.action === 'help') {
+          if (!tools.includes(command.tool))
+            return emitError({ _tag: 'Configuration', message: `Tool "${command.tool}" is not enabled for this job.` }, command.json)
+          const builtinFallback = createPulldToolRegistry(createBuiltinReadTools()).list().map(toToolDescriptor)
+          const descriptor = descriptors.find(d => d.name === command.tool)
+            ?? builtinFallback.find(d => d.name === command.tool)
+            ?? { name: command.tool, description: 'Brokered read-only tool.' }
+          if (command.json)
+            stdout(`${JSON.stringify({ ok: true, tool: command.tool, descriptor })}\n`)
+          else
+            stdout(formatToolHelpText(descriptor))
+          return 0
+        }
+
         if (command.json)
-          stdout(`${JSON.stringify({ ok: true, tools })}\n`)
+          stdout(`${JSON.stringify({ ok: true, tools, ...(hasDescriptorsField ? { descriptors } : {}) })}\n`)
         else
-          stdout(tools.length > 0 ? `${tools.join('\n')}\n` : '(no brokered tools enabled)\n')
+          stdout(formatToolListTable(tools, descriptors))
         return 0
       }
 

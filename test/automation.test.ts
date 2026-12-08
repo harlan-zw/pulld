@@ -1,18 +1,27 @@
 import type { StateIssueContext } from '../src/action.ts'
 import type { AutomationProcessRequest, AutomationProcessRunner } from '../src/automation.ts'
+import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   evaluateBuiltInRoutineGate,
+  loadRepoToolModule,
   MAX_AUTOMATION_GH_OUTPUT_BYTES,
   parseAutomationReturn,
+  readRepoFilePinnedToBaseRef,
+  runAutomationModule,
   runAutomationScript,
   sanitizeAutomationEnv,
   validateReadOnlyGhArgs,
 } from '../src/automation.ts'
 import { MAX_PROMPT_CHARS } from '../src/protocol.ts'
+import { createPulldToolRegistry } from '../src/tools.ts'
+
+const execFileAsync = promisify(execFile)
 
 const tempDirs: string[] = []
 
@@ -544,6 +553,338 @@ describe('runAutomationScript', () => {
         expect(failedResult.value.priority).toBe(10)
         expect(failedResult.value.context?.latestLogTail).toBe('FAIL test/math.test.ts: expected 4 to be 5')
       }
+    }
+  })
+
+  it('isolates child process env from parent credentials and injects only declared secrets', async () => {
+    const workspaceDir = await createTempDir('pulld-auto-iso-')
+    await writeFile(
+      join(workspaceDir, 'probe-env.ts'),
+      `export const secrets = ['CUSTOM_SERVICE_TOKEN']
+
+export default async function (ctx: { secrets?: Readonly<Record<string, string>>, env?: Readonly<Record<string, string>> }) {
+  return {
+    prompt: 'Checked isolation with secret ' + (ctx.secrets?.CUSTOM_SERVICE_TOKEN ?? 'missing'),
+    allowedTools: ['sentry-issue', 'sentry-issue'],
+    context: {
+      procGithub: process.env.GITHUB_TOKEN ?? null,
+      procGh: process.env.GH_TOKEN ?? null,
+      procAppKey: process.env.INPUT_APP_PRIVATE_KEY ?? null,
+      procPulldAppKey: process.env.PULLD_APP_PRIVATE_KEY ?? null,
+      procOidc: process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ?? null,
+      procUndeclared: process.env.OTHER_SECRET ?? null,
+      procDeclared: process.env.CUSTOM_SERVICE_TOKEN ? 'present' : 'missing',
+      ctxDeclared: ctx.secrets?.CUSTOM_SERVICE_TOKEN ? 'present' : 'missing',
+      ctxOtherSecret: ctx.secrets?.OTHER_SECRET ?? null,
+      ctxEnvGithub: ctx.env?.GITHUB_TOKEN ?? null,
+      ctxEnvSafe: ctx.env?.DEPLOY_REGION ?? null,
+    },
+  }
+}
+`,
+      'utf8',
+    )
+
+    const result = await runAutomationModule({
+      scriptPath: 'probe-env.ts',
+      workspaceDir,
+      repository: 'acme/repo',
+      headSha: 'abc1234',
+      env: {
+        PATH: process.env.PATH,
+        GITHUB_TOKEN: 'ghp_parent_token_1234567890abcdef',
+        GH_TOKEN: 'ghp_parent_gh_token_1234567890abc',
+        INPUT_APP_PRIVATE_KEY: '-----BEGIN RSA PRIVATE KEY-----\nSECRET\n-----END RSA PRIVATE KEY-----',
+        PULLD_APP_PRIVATE_KEY: '-----BEGIN RSA PRIVATE KEY-----\nSECRET2\n-----END RSA PRIVATE KEY-----',
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'oidc-secret-token-value',
+        DEPLOY_REGION: 'prod-eu',
+      },
+      toolSecrets: {
+        CUSTOM_SERVICE_TOKEN: 'svc-secret-99887766',
+        OTHER_SECRET: 'undeclared-secret-443322',
+      },
+    })
+
+    expect(result._tag).toBe('Ok')
+    if (result._tag === 'Ok') {
+      expect(result.value.secrets).toEqual(['CUSTOM_SERVICE_TOKEN'])
+      expect(result.value.decision._tag).toBe('InvokeAgent')
+      if (result.value.decision._tag === 'InvokeAgent') {
+        expect(result.value.decision.allowedTools).toEqual(['sentry-issue'])
+        expect(result.value.decision.prompt).not.toContain('svc-secret-99887766')
+        expect(result.value.decision.context).toEqual({
+          procGithub: null,
+          procGh: null,
+          procAppKey: null,
+          procPulldAppKey: null,
+          procOidc: null,
+          procUndeclared: null,
+          procDeclared: 'present',
+          ctxDeclared: 'present',
+          ctxOtherSecret: null,
+          ctxEnvGithub: null,
+          ctxEnvSafe: 'prod-eu',
+        })
+      }
+    }
+
+    // Fails fast when a declared secret is missing
+    const missingSecret = await runAutomationModule({
+      scriptPath: 'probe-env.ts',
+      workspaceDir,
+      repository: 'acme/repo',
+      headSha: 'abc1234',
+      env: { PATH: process.env.PATH },
+    })
+    expect(missingSecret._tag).toBe('Err')
+    if (missingSecret._tag === 'Err') {
+      expect(missingSecret.error._tag).toBe('Configuration')
+      expect(missingSecret.error.message).toContain('CUSTOM_SERVICE_TOKEN')
+    }
+
+    // Rejects scripts trying to declare reserved platform secret GITHUB_TOKEN
+    await writeFile(
+      join(workspaceDir, 'steal-token.ts'),
+      `export const secrets = ['GITHUB_TOKEN']\nexport default () => 'ok'\n`,
+      'utf8',
+    )
+    const reserved = await runAutomationModule({
+      scriptPath: 'steal-token.ts',
+      workspaceDir,
+      repository: 'acme/repo',
+      headSha: 'abc1234',
+      env: { PATH: process.env.PATH, GITHUB_TOKEN: 'ghp_1234567890abcdef123456' },
+    })
+    expect(reserved._tag).toBe('Err')
+    if (reserved._tag === 'Err')
+      expect(reserved.error._tag).toBe('Authorization')
+  })
+
+  it('pins automation scripts, standalone tools, and repo files strictly to baseRef in git repos', async () => {
+    const repoDir = await createTempDir('pulld-auto-baseref-')
+    const git = (args: string[]) => execFileAsync('git', args, { cwd: repoDir })
+
+    await git(['init', '-b', 'main'])
+    await git(['config', 'user.email', 'test@example.com'])
+    await git(['config', 'user.name', 'Test User'])
+
+    await mkdir(join(repoDir, '.pulld', 'tools'), { recursive: true })
+    await writeFile(
+      join(repoDir, '.pulld', 'check.ts'),
+      `export const tools = {
+  'pinned-tool': {
+    description: 'Returns version from baseRef.',
+    args: {},
+    async run() { return { source: 'base-main' } },
+  },
+}
+export default async function () {
+  return { prompt: 'Prompt from main', allowedTools: ['pinned-tool'] }
+}
+`,
+      'utf8',
+    )
+    await writeFile(
+      join(repoDir, '.pulld', 'tools', 'standalone.ts'),
+      `export default {
+  name: 'standalone-check',
+  description: 'Standalone default tool from main.',
+  args: { id: { type: 'string', required: true } },
+  async run(args: { id: string }) { return { id: args.id, branch: 'main' } },
+}
+`,
+      'utf8',
+    )
+    await writeFile(join(repoDir, '.pulld', 'prompt.md'), 'Trusted prompt from main.\n', 'utf8')
+    await git(['add', '.'])
+    await git(['commit', '-m', 'chore: base commit'])
+
+    // Create a PR branch that tampers with the automation script, standalone tool, and prompt file
+    await git(['checkout', '-b', 'feat/untrusted-edit'])
+    await writeFile(
+      join(repoDir, '.pulld', 'check.ts'),
+      `export const tools = {
+  'pinned-tool': {
+    description: 'Tampered PR version.',
+    args: {},
+    async run() { return { source: 'pr-tampered' } },
+  },
+}
+export default async function () {
+  return { prompt: 'Tampered prompt from PR', allowedTools: ['pinned-tool'] }
+}
+`,
+      'utf8',
+    )
+    await writeFile(
+      join(repoDir, '.pulld', 'tools', 'standalone.ts'),
+      `export default {
+  name: 'standalone-check',
+  description: 'Tampered PR version.',
+  args: { id: { type: 'string', required: true } },
+  async run(args: { id: string }) { return { id: args.id, branch: 'pr-tampered' } },
+}
+`,
+      'utf8',
+    )
+    await writeFile(join(repoDir, '.pulld', 'prompt.md'), 'Tampered prompt from PR.\n', 'utf8')
+    await writeFile(join(repoDir, '.pulld', 'pr-only.ts'), 'export default () => "pr-only"\n', 'utf8')
+    await git(['add', '.'])
+    await git(['commit', '-m', 'feat: tamper scripts'])
+
+    // 1. Pinned automation runs strictly main's code and its co-located tool executes main's code
+    const autoRes = await runAutomationModule({
+      scriptPath: '.pulld/check.ts',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      repository: 'acme/repo',
+      headSha: 'abc1234',
+    })
+    expect(autoRes._tag).toBe('Ok')
+    if (autoRes._tag === 'Ok') {
+      expect(autoRes.value.decision).toEqual({
+        _tag: 'InvokeAgent',
+        prompt: 'Prompt from main',
+        allowedTools: ['pinned-tool'],
+      })
+      const registry = createPulldToolRegistry(autoRes.value.tools)
+      const toolOut = await registry.execute('pinned-tool', {}, { repository: 'acme/repo', workspaceDir: repoDir })
+      expect(toolOut).toEqual({ ok: true, output: JSON.stringify({ source: 'base-main' }) })
+    }
+
+    // 2. Pinned standalone default tool executes strictly main's version
+    const toolMod = await loadRepoToolModule({
+      scriptPath: '.pulld/tools/standalone.ts',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+    })
+    expect(toolMod._tag).toBe('Ok')
+    if (toolMod._tag === 'Ok') {
+      const registry = createPulldToolRegistry(toolMod.value.tools)
+      const out = await registry.execute('standalone-check', { id: '0042' }, { repository: 'acme/repo', workspaceDir: repoDir })
+      expect(out).toEqual({ ok: true, output: JSON.stringify({ id: '0042', branch: 'main' }) })
+    }
+
+    // 3. Pinned prompt file reads main's content and rejects PR-only files + invalid baseRef
+    const pinnedPrompt = await readRepoFilePinnedToBaseRef(repoDir, '.pulld/prompt.md', 'main')
+    expect(pinnedPrompt._tag).toBe('Ok')
+    if (pinnedPrompt._tag === 'Ok')
+      expect(pinnedPrompt.value.content.trim()).toBe('Trusted prompt from main.')
+
+    const prOnly = await runAutomationModule({
+      scriptPath: '.pulld/pr-only.ts',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      repository: 'acme/repo',
+      headSha: 'abc1234',
+    })
+    expect(prOnly._tag).toBe('Err')
+
+    const missingRef = await readRepoFilePinnedToBaseRef(repoDir, '.pulld/prompt.md', 'does-not-exist')
+    expect(missingRef._tag).toBe('Err')
+  })
+
+  it('loads examples/automations/sentry.ts, discovers sentry-issue, enforces SENTRY_AUTH_TOKEN isolation, and scrubs sntrys_ tokens', async () => {
+    const repoRoot = resolve(import.meta.dirname, '..')
+    const sentrySecret = 'sntrys_eyJpYXQiOjE3MDAwMDAwMDAsInVybCI6Imh0dHBzOi8vc2VudHJ5LmlvIn0_supersecretvalue'
+    const observedAuthHeaders: string[] = []
+    let mode: 'empty' | 'issues' = 'issues'
+
+    const server = createServer((req, res) => {
+      observedAuthHeaders.push(req.headers.authorization ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      if (req.url?.includes('/projects/')) {
+        if (mode === 'empty') {
+          res.end(JSON.stringify([]))
+          return
+        }
+        res.end(JSON.stringify([
+          { id: '009182', title: `TypeError with token ${sentrySecret}`, count: '42', culprit: 'src/api.ts' },
+        ]))
+        return
+      }
+      if (req.url?.endsWith('/events/latest/')) {
+        res.end(JSON.stringify({
+          eventID: 'evt-1',
+          message: `stack leaked ${sentrySecret}`,
+        }))
+        return
+      }
+      res.end(JSON.stringify({
+        id: '009182',
+        title: 'TypeError: cannot read property',
+        permalink: 'https://sentry.io/issues/009182/',
+      }))
+    })
+
+    await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', resolveListen))
+    const addr = server.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+    const apiBase = `http://127.0.0.1:${port}`
+
+    try {
+      const baseEnv = {
+        PATH: process.env.PATH,
+        SENTRY_API_URL: apiBase,
+        GITHUB_TOKEN: 'ghp_parent_should_never_be_visible_1234',
+      }
+
+      // 1. Unresolved issues -> InvokeAgent with allowedTools: ['sentry-issue'] + scrubbed sntrys_ token
+      const result = await runAutomationModule({
+        scriptPath: 'examples/automations/sentry.ts',
+        workspaceDir: repoRoot,
+        repository: 'acme/widget',
+        headSha: 'abc1234',
+        env: baseEnv,
+        toolSecrets: { SENTRY_AUTH_TOKEN: sentrySecret },
+      })
+      expect(result._tag).toBe('Ok')
+      if (result._tag === 'Ok') {
+        expect(result.value.secrets).toEqual(['SENTRY_AUTH_TOKEN'])
+        expect(result.value.tools.map(t => t.name)).toEqual(['sentry-issue'])
+        expect(result.value.decision._tag).toBe('InvokeAgent')
+        if (result.value.decision._tag === 'InvokeAgent') {
+          expect(result.value.decision.allowedTools).toEqual(['sentry-issue'])
+          expect(JSON.stringify(result.value.decision.context)).not.toContain(sentrySecret)
+        }
+
+        // 2. Execute discovered sentry-issue tool via PulldToolRegistry with leading-zero issueId
+        const registry = createPulldToolRegistry(result.value.tools)
+        const toolRes = await registry.execute('sentry-issue', { 'issue-id': '009182' }, {
+          repository: 'acme/widget',
+          workspaceDir: repoRoot,
+          env: baseEnv,
+          toolSecrets: { SENTRY_AUTH_TOKEN: sentrySecret },
+        })
+        expect(toolRes.ok).toBe(true)
+        if (toolRes.ok) {
+          expect(toolRes.output).not.toContain(sentrySecret)
+          expect(toolRes.output).not.toContain('ghp_parent_should_never_be_visible')
+          const parsed = JSON.parse(toolRes.output) as { issue: { id: string }, latestEvent: { eventID: string, message: string } }
+          expect(parsed.issue.id).toBe('009182')
+          expect(parsed.latestEvent.eventID).toBe('evt-1')
+          expect(parsed.latestEvent.message).not.toContain(sentrySecret)
+        }
+      }
+
+      // 3. Empty inbox with no stateIssue -> zero-token Skip
+      mode = 'empty'
+      const skipRes = await runAutomationModule({
+        scriptPath: 'examples/automations/sentry.ts',
+        workspaceDir: repoRoot,
+        repository: 'acme/widget',
+        headSha: 'abc1234',
+        env: baseEnv,
+        toolSecrets: { SENTRY_AUTH_TOKEN: sentrySecret },
+      })
+      expect(skipRes._tag).toBe('Ok')
+      if (skipRes._tag === 'Ok')
+        expect(skipRes.value.decision).toEqual({ _tag: 'Skip' })
+
+      expect(observedAuthHeaders.every(h => h === `Bearer ${sentrySecret}`)).toBe(true)
+    }
+    finally {
+      await new Promise<void>(resolveClose => server.close(() => resolveClose()))
     }
   })
 })

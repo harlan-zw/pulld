@@ -1,6 +1,7 @@
-import type { JobSpec, SafeOutputProposal, SafeOutputType } from '../protocol.ts'
+import type { JobSpec, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
-import { clampAllowedToolsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
+import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
+import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
 
 export function toolBrokerEnv(ctx: DriverRunContext): Record<string, string> {
@@ -30,9 +31,32 @@ const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   update_pr: '{"type":"update_pr","prNumber":<int>,"title":"<optional single-line title>","body":"<optional markdown body>"}',
 }
 
-export function buildDriverSystemPrompt(job: JobSpec, extraRules?: string): string {
+function formatToolArgTypePlaceholder(spec: ToolArgSpec): string {
+  if (spec.type === 'enum' && spec.values && spec.values.length > 0)
+    return `<${spec.values.join('|')}>`
+  return `<${spec.type}>`
+}
+
+export function formatToolSignature(descriptor: ToolDescriptor): string {
+  const entries = descriptor.args ? Object.entries(descriptor.args) : []
+  if (entries.length === 0)
+    return descriptor.name
+  const flagParts = entries.map(([argName, spec]) => {
+    const flag = `--${camelToKebab(argName)} ${formatToolArgTypePlaceholder(spec)}`
+    return spec.required === true ? flag : `[${flag}]`
+  })
+  return `${descriptor.name} ${flagParts.join(' ')}`
+}
+
+export function buildDriverSystemPrompt(
+  job: JobSpec,
+  extraRules?: string,
+  options?: { maxToolCalls?: number },
+): string {
   const allowed = [...new Set(job.allowedOutputs)]
   const allowedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
+  const toolDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, allowedTools, job.trustTier)
+  const effectiveMaxToolCalls = options?.maxToolCalls ?? job.limits.maxToolCalls
   const repoFullName = `${job.repo.owner}/${job.repo.name}`
 
   const contextLines = [
@@ -44,7 +68,7 @@ export function buildDriverSystemPrompt(job: JobSpec, extraRules?: string): stri
     `- Trigger: ${job.trigger}`,
     `- Trust tier: ${job.trustTier}`,
     ...(job.trustTier === 'trusted' && allowedTools.length > 0
-      ? [`- Brokered read-only tools: ${allowedTools.join(', ')}. Run \`pulld tool <name> --key value --json\` (or \`pulld tool list\`) to query live data without local credentials.`]
+      ? [`- Brokered read-only tools: ${allowedTools.join(', ')}. Run \`pulld tool <name> --key value --json\` (or \`pulld tool list\`, \`pulld tool <name> --help\`) to query live data without local credentials.`]
       : []),
   ]
 
@@ -61,6 +85,21 @@ export function buildDriverSystemPrompt(job: JobSpec, extraRules?: string): stri
     '## Job Context',
     ...contextLines,
     '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
+  ]
+
+  if (job.trustTier === 'trusted' && allowedTools.length > 0 && toolDescriptors.length > 0) {
+    sections.push(
+      '',
+      '## Brokered Read-Only Tools',
+      'Invoke tools via `pulld tool <name> [flags] [--json]` (or `pulld tool <name> --help` for full flag details).',
+      ...(effectiveMaxToolCalls !== undefined
+        ? [`Tool call budget: up to ${effectiveMaxToolCalls} calls for this job.`]
+        : []),
+      ...toolDescriptors.map(descriptor => `- \`${formatToolSignature(descriptor)}\`: ${descriptor.description}`),
+    )
+  }
+
+  sections.push(
     '',
     '## Required Structured Safe Outputs',
     `Allowed output types for this job: ${allowed.join(', ')}.`,
@@ -80,7 +119,7 @@ export function buildDriverSystemPrompt(job: JobSpec, extraRules?: string): stri
     '- Never use em dashes or hyphens as dashes.',
     '- For `post_review`, emit ONLY the `pulld-proposals` block (no pre-JSON narrative summary or test-running apologies), always populate `findings` (use `[]` when clean), and keep `body` empty (`""`) or a single sentence under 160 chars; Pulld renders the canonical status comment and inline cards automatically.',
     '- Score each finding with `severity` (`critical|high|medium|low`) and `confidence` (0 to 100): `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` is hidden as noise. Populate `worth`, `visionFit`, and `scopeFit` when reviewing PRs; do not explain scores in prose.',
-  ]
+  )
 
   if (allowed.includes('propose_patch')) {
     sections.push(

@@ -10,6 +10,7 @@ import type {
   RelayToDaemonFrame,
   SafeOutputProposal,
   SafeOutputType,
+  ToolDescriptor,
 } from './protocol.ts'
 import type { PreparedSandbox } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
@@ -25,6 +26,7 @@ import { mergeDaemonProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
+  clampToolDescriptorsForTrustTier,
   isValidToolName,
   MAX_SNAPSHOT_BYTES,
   MAX_TOOL_ARGS_BYTES,
@@ -364,12 +366,19 @@ function buildSystemPrompt(
   job: JobSpec,
   allowedOutputs: readonly SafeOutputType[],
   allowedTools: readonly string[],
+  toolDescriptors: readonly ToolDescriptor[],
+  maxToolCalls?: number,
 ): string {
-  return buildDriverSystemPrompt({
-    ...job,
-    allowedOutputs: [...allowedOutputs],
-    ...(allowedTools.length > 0 ? { allowedTools: [...allowedTools] } : {}),
-  })
+  return buildDriverSystemPrompt(
+    {
+      ...job,
+      allowedOutputs: [...allowedOutputs],
+      ...(allowedTools.length > 0 ? { allowedTools: [...allowedTools] } : {}),
+      ...(toolDescriptors.length > 0 ? { toolDescriptors: [...toolDescriptors] } : {}),
+    },
+    undefined,
+    maxToolCalls !== undefined ? { maxToolCalls } : undefined,
+  )
 }
 
 function timingSafeSecretEqual(provided: string, expected: string): boolean {
@@ -522,6 +531,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const startLocalToolBroker = async (
     entry: ActiveJobEntry,
     allowedTools: readonly string[],
+    toolDescriptors: readonly ToolDescriptor[] = [],
     socketDir?: string,
   ): Promise<LocalToolBrokerHandle> => {
     const token = randomBytes(32).toString('hex')
@@ -542,7 +552,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           writeJsonResponse(res, 405, { ok: false, error: 'Method not allowed.' })
           return
         }
-        writeJsonResponse(res, 200, { ok: true, tools: [...allowedTools] })
+        writeJsonResponse(res, 200, { ok: true, tools: [...allowedTools], descriptors: [...toolDescriptors] })
         return
       }
 
@@ -1025,11 +1035,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
       const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
-      const systemPrompt = buildSystemPrompt(job, clampedOutputs, clampedTools)
+      const clampedDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, clampedTools, job.trustTier)
+      const systemPrompt = buildSystemPrompt(job, clampedOutputs, clampedTools, clampedDescriptors, job.limits.maxToolCalls)
       const maxVerifyRounds = job.limits.maxVerifyRounds ?? 0
 
       if (job.trustTier === 'trusted' && clampedTools.length > 0)
-        localToolBroker = await startLocalToolBroker(entry, clampedTools)
+        localToolBroker = await startLocalToolBroker(entry, clampedTools, clampedDescriptors)
 
       timeoutTimer = setTimeout(() => {
         entry.timedOut = true
