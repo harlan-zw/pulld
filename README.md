@@ -26,7 +26,7 @@ Self-hosted, zero-API-key, agent-agnostic pull request daemon for GitHub Actions
 
 AI pull request review in GitHub Actions usually means paying for a hosted SaaS, storing provider API keys in GitHub secrets, or locking into one model.
 
-Pulld keeps your local `claude`, `codex`, `agy`, and `opencode` logins on your own machine behind an outbound daemon. GitHub Actions authenticates to your Cloudflare relay with short-lived OIDC tokens, uploads a stripped snapshot, verifies proposed patches inside Bubblewrap, and publishes policy-checked outputs so repository secrets never reach the daemon.
+Pulld keeps your local `claude`, `codex`, `agy`, and `opencode` logins on your own machine behind an outbound daemon. GitHub Actions authenticates to your Cloudflare relay with short-lived OIDC tokens, uploads a stripped snapshot, verifies proposed patches in-runner (inside Bubblewrap when available), and publishes policy-checked outputs so repository secrets never reach the daemon.
 
 ## Features
 
@@ -41,7 +41,7 @@ Pulld keeps your local `claude`, `codex`, `agy`, and `opencode` logins on your o
 
 Requires Node.js 24+, one signed-in local CLI (`claude`, `codex`, `agy`, or `opencode`), a Cloudflare account, and `gh` for onboarding.
 
-Reusable GitHub Actions workflows run directly from GitHub (`@v0`). The CLI is not on npm yet; build it from source to run the daemon locally:
+Reusable GitHub Actions workflows run directly from GitHub (`@v0`). The CLI is not on npm yet; build from source and run `node dist/cli.mjs` (shown as `pulld` below):
 
 ```bash
 git clone https://github.com/harlan-zw/pulld.git
@@ -69,7 +69,7 @@ Wrap `pulld start` in Bubblewrap or Docker so agent CLIs cannot see host files (
 
 ### 3. Add Pulld to a repository
 
-Use `pulld onboard owner/repo --relay-url <url> --dry-run`, or add `.github/workflows/pulld.yml` with repo variable `PULLD_RELAY_URL`:
+Preview setup with `pulld onboard owner/repo --relay-url <url> --dry-run` (rerun without `--dry-run` to apply), or add `.github/workflows/pulld.yml` with repo variable `PULLD_RELAY_URL`:
 
 ```yaml
 name: Pulld
@@ -124,7 +124,7 @@ reviewers: [correctness, security]
 | Workflow | Purpose | Example |
 | --- | --- | --- |
 | `harlan-zw/pulld/.github/workflows/pulld.yml@v0` | Reviews, `@pulld` commands, threads, and issues. | [pulld.yml](./examples/workflows/pulld.yml) |
-| `harlan-zw/pulld/.github/workflows/run.yml@v0` | Same-repo jobs with queue priority and branch repair. | [pulld-repair.yml](./examples/workflows/pulld-repair.yml) |
+| `harlan-zw/pulld/.github/workflows/run.yml@v0` | Same-repo jobs with queue priority and branch repair. | [pulld-review.yml](./examples/workflows/pulld-review.yml) |
 | `harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0` | Zero-checkout fork review (`untrusted`, read-only outputs). | [pulld-commands.yml](./examples/workflows/pulld-commands.yml) |
 | `harlan-zw/pulld/.github/workflows/automations.yml@v0` | Scheduled maintenance with `verify`, `state-key`, and scripts. | [pulld-automations.yml](./examples/workflows/pulld-automations.yml) |
 | `harlan-zw/pulld/.github/workflows/verify-release.yml@v0` | Post-release smoke checks that wake the daemon on failure. | [pulld-verify-release.yml](./examples/workflows/pulld-verify-release.yml) |
