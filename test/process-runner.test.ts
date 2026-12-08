@@ -1,3 +1,4 @@
+import { existsSync, realpathSync } from 'node:fs'
 import { readFile, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -142,6 +143,11 @@ describe('process-runner', () => {
     }
     expect(narrowed.args).toContain('/tmp/workspace')
     expect(narrowed.args).toContain('/tmp/pinned-script')
+    if (existsSync('/etc/resolv.conf')) {
+      const resolvedResolv = realpathSync('/etc/resolv.conf')
+      if (!resolvedResolv.startsWith('/etc/'))
+        expect(narrowed.args).toContain(resolvedResolv)
+    }
 
     const bwrapAvailable = await probeBwrapAvailable()
     expect(typeof bwrapAvailable).toBe('boolean')
