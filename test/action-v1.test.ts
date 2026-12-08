@@ -5849,23 +5849,115 @@ export default async function () {
     }
     expect(dispatchCount).toBe(0)
 
-    // 4. Rejects toolFiles on untrusted jobs
+    // 4. Skips toolFiles cleanly on untrusted jobs (fork PRs) instead of failing
+    let untrustedDispatchCount = 0
     const untrustedToolFiles = await runAction({
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
-      prompt: 'Untrusted.',
+      prompt: 'Untrusted fork review.',
       trustTier: 'untrusted',
       toolFiles: ['.pulld/auto.ts'],
       workspaceDir: gitDir,
       skipSnapshot: true,
       relayToken: 'static-client-token',
-      fetch: async () => new Response('unused', { status: 503 }),
+      fetch: async () => {
+        untrustedDispatchCount += 1
+        return new Response('no daemon', { status: 503 })
+      },
       onLog: () => {},
     })
-    expect(untrustedToolFiles._tag).toBe('Err')
-    if (untrustedToolFiles._tag === 'Err')
-      expect(untrustedToolFiles.error._tag).toBe('Authorization')
+    expect(untrustedToolFiles._tag).toBe('Ok')
+    if (untrustedToolFiles._tag === 'Ok')
+      expect(untrustedToolFiles.value.neutralReason).toBe('daemon_offline')
+    expect(untrustedDispatchCount).toBe(1)
+
+    // 4b. Preserves explicit `allowed-tools: none` / `allowedTools: []` as an upper-bound ceiling
+    const deniedByNone = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      GITHUB_BASE_REF: 'main',
+      GITHUB_WORKSPACE: gitDir,
+      INPUT_AUTOMATION_SCRIPT: '.pulld/auto.ts',
+      INPUT_ALLOWED_TOOLS: 'none',
+      INPUT_TOOL_SECRETS: 'SVC_API_TOKEN=svc-secret-1234',
+      INPUT_SKIP_SNAPSHOT: 'true',
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, {
+      fetch: async () => new Response('should not dispatch', { status: 500 }),
+      onLog: () => {},
+    })
+    expect(deniedByNone._tag).toBe('Err')
+    if (deniedByNone._tag === 'Err') {
+      expect(deniedByNone.error._tag).toBe('Authorization')
+      expect(deniedByNone.error.message).toContain('svc-lookup')
+    }
+
+    // 4c. Pins prompt-file to repository.default_branch on workflow_dispatch when baseRef is unset
+    let dispatchPrompt = ''
+    const defaultBranchPinRes = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_EVENT_NAME: 'workflow_dispatch',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      GITHUB_WORKSPACE: gitDir,
+      INPUT_PROMPT_FILE: '.pulld/prompt.md',
+      INPUT_SKIP_SNAPSHOT: 'true',
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, {
+      eventPayload: { repository: { default_branch: 'main' } },
+      fetch: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/v1/jobs')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { prompt?: string }
+          dispatchPrompt = parsed.prompt ?? ''
+          return new Response('no daemon', { status: 503 })
+        }
+        return new Response('not found', { status: 404 })
+      },
+      onLog: () => {},
+    })
+    expect(defaultBranchPinRes._tag).toBe('Ok')
+    expect(dispatchPrompt).toBe('Pinned prompt from main branch.')
+
+    // 4d. Cleans up PR Reviewing status placeholder if pre-dispatch tool validation fails
+    const statusBodies: string[] = []
+    const prToolFailRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      trigger: 'pr_review',
+      prNumber: 77,
+      prompt: 'Review PR.',
+      allowedTools: ['unknown-tool-xyz'],
+      postWorkingComment: true,
+      skipSnapshot: true,
+      githubToken: 'ghp_1234567890abcdef1234567890abcdef1234',
+      relayToken: 'static-client-token',
+      fetch: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.includes('/issues/77/comments') && (init?.method ?? 'GET') === 'GET')
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (url.includes('/issues/77/comments') && init?.method === 'POST') {
+          const parsed = JSON.parse(String(init.body ?? '{}')) as { body?: string }
+          statusBodies.push(parsed.body ?? '')
+          return new Response(JSON.stringify({ id: 501 }), { status: 201, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes('/issues/comments/501') && init?.method === 'PATCH') {
+          const parsed = JSON.parse(String(init.body ?? '{}')) as { body?: string }
+          statusBodies.push(parsed.body ?? '')
+          return new Response(JSON.stringify({ id: 501 }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes('/check-runs'))
+          return new Response(JSON.stringify({ id: 901 }), { status: 201, headers: { 'content-type': 'application/json' } })
+        return new Response('not found', { status: 404 })
+      },
+      onLog: () => {},
+    })
+    expect(prToolFailRes._tag).toBe('Err')
+    expect(statusBodies.some(b => b.includes('Reviewing'))).toBe(true)
+    expect(statusBodies.some(b => b.includes('invalid tool configuration'))).toBe(true)
 
     // 5. End-to-end co-located automation tool + toolDescriptors + validationError does not burn maxToolCalls
     let postedJobSpec: Record<string, unknown> | undefined

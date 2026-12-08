@@ -8,9 +8,9 @@ import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { chmod, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { buildSanitizedSubprocessEnv, runBoundedProcess } from './process-runner.ts'
+import { buildReadOnlyBwrapCommand, buildSanitizedSubprocessEnv, probeBwrapAvailable, runBoundedProcess } from './process-runner.ts'
 import {
   isValidToolName,
   MAX_ALLOWED_TOOLS,
@@ -177,6 +177,10 @@ export interface RunAutomationScriptOptions {
   githubToken?: string
   env?: NodeJS.ProcessEnv
   toolSecrets?: Readonly<Record<string, string>>
+  /** When true (Action mode), declared secrets resolve ONLY from `toolSecrets` and never fall back to `env`/`process.env`. */
+  strictToolSecrets?: boolean
+  /** Override bubblewrap availability detection for read-only child sandboxing. */
+  bwrapAvailable?: boolean
   privateDetails?: readonly string[]
   timeoutMs?: number
   signal?: AbortSignal
@@ -196,6 +200,8 @@ export interface LoadRepoToolModuleOptions {
   workspaceDir: string
   baseRef?: string
   env?: NodeJS.ProcessEnv
+  /** Override bubblewrap availability detection for read-only child sandboxing. */
+  bwrapAvailable?: boolean
   timeoutMs?: number
   signal?: AbortSignal
 }
@@ -907,14 +913,26 @@ async function materializeScriptForExecution(pinned: PinnedRepoFile): Promise<Re
   }
 }
 
-// Self-contained ESM bootstrap run in an isolated child Node process via --input-type=module -e
-// so both Vitest and single-file dist/action.mjs bundles work with zero external worker files.
+const WORKER_RPC_PREFIX = '\x00__PULLD_RPC__:'
+const NULL_BODY_FETCH_STATUSES = new Set([101, 204, 205, 304])
+
+// Self-contained ESM bootstrap run in an isolated child Node process via --input-type=module -e.
+// Communicates via newline-delimited JSON-RPC over stdin/stdout so it traverses read-only bwrap
+// namespaces cleanly and works inside both Vitest and single-file dist/action.mjs bundles.
 const ISOLATED_MODULE_WORKER_SOURCE = `
+import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 
+const RPC_PREFIX = '\\x00__PULLD_RPC__:'
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
+const rawStdoutWrite = process.stdout.write.bind(process.stdout)
+
+// Redirect script console output away from stdout so user logging never corrupts JSON-RPC frames.
+console.log = (...args) => { process.stderr.write(args.map(String).join(' ') + '\\n') }
+console.info = console.log
+
 const send = (msg) => {
-  if (typeof process.send === 'function')
-    process.send(msg)
+  rawStdoutWrite(RPC_PREFIX + JSON.stringify(msg) + '\\n')
 }
 
 let loadedModule = null
@@ -945,7 +963,8 @@ const createBoundFetch = (proxyFetch) => {
     }
     const body = typeof init?.body === 'string' ? init.body : undefined
     const res = await rpcCall('fetch', { url, method, headers: headersObj, ...(body !== undefined ? { body } : {}) })
-    return new Response(res.bodyText, {
+    const resBody = NULL_BODY_STATUSES.has(res.status) || res.bodyText === null ? null : res.bodyText
+    return new Response(resBody, {
       status: res.status,
       statusText: res.statusText,
       headers: res.headers,
@@ -1007,7 +1026,7 @@ const sendSafeResult = (raw) => {
   }
 }
 
-process.on('message', async (msg) => {
+const handleMessage = async (msg) => {
   if (!msg || typeof msg !== 'object')
     return
 
@@ -1146,6 +1165,24 @@ process.on('message', async (msg) => {
       send({ _ipc: 'result', ok: false, errorTag: 'Permanent', error: message })
     }
   }
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', (line) => {
+  if (!line)
+    return
+  let parsed
+  try {
+    parsed = JSON.parse(line)
+  }
+  catch {
+    return
+  }
+  void handleMessage(parsed)
+})
+rl.on('close', () => {
+  workerAbort.abort()
+  process.exit(0)
 })
 
 send({ _ipc: 'ready' })
@@ -1237,13 +1274,18 @@ function resolveScopedSecrets(
   toolSecrets: Readonly<Record<string, string>> | undefined,
   sourceEnv: NodeJS.ProcessEnv,
   ownerLabel: string,
+  strictToolSecrets = false,
 ): Result<Record<string, string>, TaskFailure> {
   const resolved: Record<string, string> = {}
   for (const key of declaredKeys) {
     if (isReservedPlatformSecretKey(key))
       return err({ _tag: 'Authorization', message: `Secret "${key}" is reserved and cannot be accessed by ${ownerLabel}.` })
     const fromScoped = toolSecrets?.[key]?.trim()
-    const fromEnv = fromScoped === undefined ? sourceEnv[key]?.trim() : undefined
+    const fromEnv = strictToolSecrets
+      ? undefined
+      : fromScoped === undefined
+        ? sourceEnv[key]?.trim()
+        : undefined
     const value = fromScoped && fromScoped.length > 0
       ? fromScoped
       : fromEnv && fromEnv.length > 0
@@ -1256,20 +1298,41 @@ function resolveScopedSecrets(
   return ok(resolved)
 }
 
+interface IsolatedWorkerHandle {
+  child: ChildProcess
+  send: (payload: Record<string, unknown>) => void
+  onMessage: (listener: (msg: unknown) => void) => void
+  getStderr: () => string
+}
+
 function spawnIsolatedWorker(
   workspaceDir: string,
   childEnv: Record<string, string>,
-): { child: ChildProcess, getStderr: () => string } {
-  const child = spawn(
+  options: { bwrapAvailable: boolean, extraReadOnlyBinds?: readonly string[] },
+): IsolatedWorkerHandle {
+  const nodeArgs = ['--experimental-strip-types', '--input-type=module', '-e', ISOLATED_MODULE_WORKER_SOURCE]
+  const launched = buildReadOnlyBwrapCommand(
     process.execPath,
-    ['--experimental-strip-types', '--input-type=module', '-e', ISOLATED_MODULE_WORKER_SOURCE],
+    nodeArgs,
+    workspaceDir,
+    options.bwrapAvailable,
+    options.extraReadOnlyBinds ?? [],
+  )
+
+  const child = spawn(
+    launched.command,
+    launched.args,
     {
       cwd: workspaceDir,
       env: childEnv,
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     },
   )
+
+  child.stdin?.on('error', () => {
+    // Ignore EPIPE when child exits before receiving a late RPC/finish line.
+  })
 
   let stderrChunks = ''
   child.stderr?.setEncoding('utf8')
@@ -1277,10 +1340,41 @@ function spawnIsolatedWorker(
     if (stderrChunks.length < CHILD_STDERR_CAP_BYTES)
       stderrChunks += chunk.slice(0, CHILD_STDERR_CAP_BYTES - stderrChunks.length)
   })
-  child.stdout?.resume()
+
+  let messageListener: ((msg: unknown) => void) | null = null
+  let stdoutBuffer = ''
+  child.stdout?.setEncoding('utf8')
+  child.stdout?.on('data', (chunk: string) => {
+    stdoutBuffer += chunk
+    let newlineIdx = stdoutBuffer.indexOf('\n')
+    while (newlineIdx !== -1) {
+      const line = stdoutBuffer.slice(0, newlineIdx)
+      stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1)
+      if (line.startsWith(WORKER_RPC_PREFIX) && messageListener) {
+        const rawJson = line.slice(WORKER_RPC_PREFIX.length)
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(rawJson)
+        }
+        catch {
+          parsed = undefined
+        }
+        if (parsed !== undefined)
+          messageListener(parsed)
+      }
+      newlineIdx = stdoutBuffer.indexOf('\n')
+    }
+  })
 
   return {
     child,
+    send: (payload: Record<string, unknown>) => {
+      if (child.stdin && !child.stdin.destroyed && child.stdin.writable)
+        child.stdin.write(`${JSON.stringify(payload)}\n`)
+    },
+    onMessage: (listener: (msg: unknown) => void) => {
+      messageListener = listener
+    },
     getStderr: () => stderrChunks.trim(),
   }
 }
@@ -1399,7 +1493,12 @@ async function runIsolatedRepoTool(options: {
     getScrubOpts,
   })
 
-  const { child, getStderr } = spawnIsolatedWorker(ctx.workspaceDir, childEnv)
+  const bwrapAvailable = ctx.bwrapAvailable !== undefined ? ctx.bwrapAvailable : await probeBwrapAvailable()
+  const worker = spawnIsolatedWorker(ctx.workspaceDir, childEnv, {
+    bwrapAvailable,
+    extraReadOnlyBinds: [dirname(materialized.value.execPath)],
+  })
+  const { child, getStderr } = worker
   let killGraceTimer: ReturnType<typeof setTimeout> | undefined
   let settled = false
 
@@ -1434,20 +1533,14 @@ async function runIsolatedRepoTool(options: {
           clearTimeout(killGraceTimer)
           killGraceTimer = undefined
         }
-        try {
-          if (child.connected)
-            child.send({ _ipc: 'finish' })
-        }
-        catch {
-          // Child IPC channel already closed.
-        }
+        worker.send({ _ipc: 'finish' })
         terminateChild()
         resolvePromise(result)
       }
 
       const sendIpc = (payload: Record<string, unknown>): void => {
-        if (child.connected && !settled)
-          child.send(payload)
+        if (!settled)
+          worker.send(payload)
       }
 
       child.on('error', (error: Error) => {
@@ -1465,7 +1558,7 @@ async function runIsolatedRepoTool(options: {
         finish(err({ _tag: 'Permanent', message: `Tool "${toolMeta.name}" failed: ${redactSecrets(detail, getScrubOpts())}` }))
       })
 
-      child.on('message', (rawMsg: unknown) => {
+      worker.onMessage((rawMsg: unknown) => {
         if (!isPlainObject(rawMsg) || typeof rawMsg._ipc !== 'string')
           return
 
@@ -1502,7 +1595,7 @@ async function runIsolatedRepoTool(options: {
         if (kind === 'result') {
           if (rawMsg.ok === true) {
             const rawVal = rawMsg.isUndefined === true ? '' : rawMsg.value
-            finish(normalizePulldToolRunReturn(rawVal))
+            finish(normalizePulldToolRunReturn(rawVal, getScrubOpts()))
             return
           }
           const msg = typeof rawMsg.error === 'string' ? rawMsg.error : `Tool "${toolMeta.name}" failed.`
@@ -1574,30 +1667,27 @@ async function runIsolatedRepoTool(options: {
             ...(headers ? { headers } : {}),
             ...(body !== undefined ? { body } : {}),
             signal: ctx.signal,
-          }).then(
-            async (res) => {
-              const bodyText = await res.text()
-              const resHeaders: Record<string, string> = {}
-              res.headers.forEach((v, k) => {
-                resHeaders[k] = v
-              })
-              sendIpc({
-                _ipc: 'rpc-res',
-                id,
-                ok: true,
-                value: {
-                  status: res.status,
-                  statusText: res.statusText,
-                  headers: resHeaders,
-                  bodyText,
-                },
-              })
-            },
-            (error: unknown) => {
-              const message = error instanceof Error ? error.message : String(error)
-              sendIpc({ _ipc: 'rpc-res', id, ok: false, error: redactSecrets(message, getScrubOpts()) })
-            },
-          )
+          }).then(async (res) => {
+            const bodyText = NULL_BODY_FETCH_STATUSES.has(res.status) ? null : await res.text()
+            const resHeaders: Record<string, string> = {}
+            res.headers.forEach((v, k) => {
+              resHeaders[k] = v
+            })
+            sendIpc({
+              _ipc: 'rpc-res',
+              id,
+              ok: true,
+              value: {
+                status: res.status,
+                statusText: res.statusText,
+                headers: resHeaders,
+                bodyText,
+              },
+            })
+          }).catch((error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error)
+            sendIpc({ _ipc: 'rpc-res', id, ok: false, error: redactSecrets(message, getScrubOpts()) })
+          })
         }
       })
     })
@@ -1689,7 +1779,12 @@ export async function loadRepoToolModule(
   }, timeoutMs)
 
   const childEnv = buildSanitizedSubprocessEnv(options.env ?? process.env)
-  const { child, getStderr } = spawnIsolatedWorker(workspaceReal.value, childEnv)
+  const bwrapAvailable = options.bwrapAvailable !== undefined ? options.bwrapAvailable : await probeBwrapAvailable()
+  const worker = spawnIsolatedWorker(workspaceReal.value, childEnv, {
+    bwrapAvailable,
+    extraReadOnlyBinds: [dirname(materialized.value.execPath)],
+  })
+  const { child, getStderr } = worker
   let killGraceTimer: ReturnType<typeof setTimeout> | undefined
   let settled = false
 
@@ -1718,13 +1813,7 @@ export async function loadRepoToolModule(
           clearTimeout(killGraceTimer)
           killGraceTimer = undefined
         }
-        try {
-          if (child.connected)
-            child.send({ _ipc: 'finish' })
-        }
-        catch {
-          // IPC already closed.
-        }
+        worker.send({ _ipc: 'finish' })
         terminateChild()
         resolvePromise(result)
       }
@@ -1748,13 +1837,13 @@ export async function loadRepoToolModule(
         finish(err({ _tag: 'Permanent', message: `Failed to inspect tool module "${options.scriptPath}": ${redactSecrets(detail)}` }))
       })
 
-      child.on('message', (rawMsg: unknown) => {
+      worker.onMessage((rawMsg: unknown) => {
         if (!isPlainObject(rawMsg) || typeof rawMsg._ipc !== 'string')
           return
 
         if (rawMsg._ipc === 'ready') {
-          if (child.connected)
-            child.send({ _ipc: 'load', scriptPath: materialized.value.execPath })
+          if (!settled)
+            worker.send({ _ipc: 'load', scriptPath: materialized.value.execPath })
           return
         }
 
@@ -1889,9 +1978,15 @@ export async function runAutomationModule(
     getScrubOpts,
   })
 
-  // Phase 1 child process boots with strictly allowlisted baseline env and ZERO secrets.
+  // Phase 1 child process boots with strictly allowlisted baseline env and ZERO secrets,
+  // wrapped in a read-only bubblewrap sandbox when available.
   const childEnv = buildSanitizedSubprocessEnv(sourceEnv)
-  const { child, getStderr } = spawnIsolatedWorker(workspaceReal.value, childEnv)
+  const bwrapAvailable = options.bwrapAvailable !== undefined ? options.bwrapAvailable : await probeBwrapAvailable()
+  const worker = spawnIsolatedWorker(workspaceReal.value, childEnv, {
+    bwrapAvailable,
+    extraReadOnlyBinds: [dirname(materialized.value.execPath)],
+  })
+  const { child, getStderr } = worker
   let killGraceTimer: ReturnType<typeof setTimeout> | undefined
   let settled = false
   let discoveredTools: AnyPulldTool[] = []
@@ -1922,20 +2017,14 @@ export async function runAutomationModule(
           clearTimeout(killGraceTimer)
           killGraceTimer = undefined
         }
-        try {
-          if (child.connected)
-            child.send({ _ipc: 'finish' })
-        }
-        catch {
-          // IPC already closed.
-        }
+        worker.send({ _ipc: 'finish' })
         terminateChild()
         resolvePromise(result)
       }
 
       const sendIpc = (payload: Record<string, unknown>): void => {
-        if (child.connected && !settled)
-          child.send(payload)
+        if (!settled)
+          worker.send(payload)
       }
 
       child.on('error', (error: Error) => {
@@ -1957,7 +2046,7 @@ export async function runAutomationModule(
         finish(err({ _tag: 'Permanent', message: `Automation script failed: ${redactSecrets(detail, getScrubOpts())}` }))
       })
 
-      child.on('message', (rawMsg: unknown) => {
+      worker.onMessage((rawMsg: unknown) => {
         if (!isPlainObject(rawMsg) || typeof rawMsg._ipc !== 'string')
           return
 
@@ -2008,6 +2097,7 @@ export async function runAutomationModule(
             options.toolSecrets,
             sourceEnv,
             `Automation script "${options.scriptPath}"`,
+            options.strictToolSecrets === true,
           )
           if (resolvedSecretsRes._tag === 'Err') {
             finish(resolvedSecretsRes)
@@ -2117,30 +2207,27 @@ export async function runAutomationModule(
             ...(headers ? { headers } : {}),
             ...(body !== undefined ? { body } : {}),
             signal: controller.signal,
-          }).then(
-            async (res) => {
-              const bodyText = await res.text()
-              const resHeaders: Record<string, string> = {}
-              res.headers.forEach((v, k) => {
-                resHeaders[k] = v
-              })
-              sendIpc({
-                _ipc: 'rpc-res',
-                id,
-                ok: true,
-                value: {
-                  status: res.status,
-                  statusText: res.statusText,
-                  headers: resHeaders,
-                  bodyText,
-                },
-              })
-            },
-            (error: unknown) => {
-              const message = error instanceof Error ? error.message : String(error)
-              sendIpc({ _ipc: 'rpc-res', id, ok: false, error: redactSecrets(message, getScrubOpts()) })
-            },
-          )
+          }).then(async (res) => {
+            const bodyText = NULL_BODY_FETCH_STATUSES.has(res.status) ? null : await res.text()
+            const resHeaders: Record<string, string> = {}
+            res.headers.forEach((v, k) => {
+              resHeaders[k] = v
+            })
+            sendIpc({
+              _ipc: 'rpc-res',
+              id,
+              ok: true,
+              value: {
+                status: res.status,
+                statusText: res.statusText,
+                headers: resHeaders,
+                bodyText,
+              },
+            })
+          }).catch((error: unknown) => {
+            const message = error instanceof Error ? error.message : String(error)
+            sendIpc({ _ipc: 'rpc-res', id, ok: false, error: redactSecrets(message, getScrubOpts()) })
+          })
         }
       })
     })

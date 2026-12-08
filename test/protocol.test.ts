@@ -447,6 +447,13 @@ describe('parseJobSpec', () => {
       { name: 'ok-name', description: 'Bad default', args: { limit: { type: 'int', min: 1, max: 10, default: 25 } } },
       { name: 'ok-name', description: 'Bad enum default', args: { state: { type: 'enum', values: ['open'], default: 'closed' } } },
       { name: 'ok-name', description: 'Proto key', args: Object.assign(Object.create(null), { constructor: { type: 'string' } }) },
+      { name: 'ok-name', description: 'Reserved help flag', args: { help: { type: 'boolean' } } },
+      { name: 'ok-name', description: 'Reserved json flag', args: { json: { type: 'boolean' } } },
+      { name: 'ok-name', description: 'Reserved local flag', args: { local: { type: 'boolean' } } },
+      { name: 'ok-name', description: 'Reserved tools flag', args: { tools: { type: 'string' } } },
+      { name: 'ok-name', description: 'Reserved env-file camel flag', args: { envFile: { type: 'string' } } },
+      { name: 'ok-name', description: 'Reserved version flag', args: { version: { type: 'string' } } },
+      { name: 'ok-name', description: 'Duplicate kebab flags', args: { 'issueId': { type: 'string' }, 'issue-id': { type: 'string' } } },
     ]
     for (const bad of badDescriptors)
       expect(parseToolDescriptor(bad)._tag).toBe('Err')

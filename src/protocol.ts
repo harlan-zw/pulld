@@ -483,10 +483,26 @@ export function clampAllowedToolsForTrustTier(
 
 const VALID_TOOL_ARG_TYPES = new Set<ToolArgType>(['string', 'int', 'boolean', 'enum'])
 const FORBIDDEN_ARG_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+export const RESERVED_TOOL_CLI_FLAGS: ReadonlySet<string> = new Set([
+  'help',
+  'h',
+  'json',
+  'local',
+  'tools',
+  'env-file',
+  'version',
+])
+
+function toolArgNameToKebab(name: string): string {
+  return name.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()
+}
 
 export function parseToolArgSpec(raw: unknown, argName: string): Result<ToolArgSpec, TaskFailure> {
   if (!TOOL_ARG_NAME_PATTERN.test(argName) || FORBIDDEN_ARG_KEYS.has(argName))
     return err({ _tag: 'Configuration', message: `Invalid tool arg name: "${argName}".` })
+  const kebabFlag = toolArgNameToKebab(argName)
+  if (RESERVED_TOOL_CLI_FLAGS.has(kebabFlag))
+    return err({ _tag: 'Configuration', message: `Tool arg "${argName}" (--${kebabFlag}) collides with a reserved pulld tool CLI flag.` })
   if (!isPlainObject(raw))
     return err({ _tag: 'Configuration', message: `Tool arg "${argName}" spec must be an object.` })
 
@@ -594,10 +610,15 @@ export function parseToolDescriptor(raw: unknown): Result<ToolDescriptor, TaskFa
     if (entries.length > MAX_TOOL_ARGS_PER_DESCRIPTOR)
       return err({ _tag: 'Configuration', message: `Tool "${raw.name}" declares more than ${MAX_TOOL_ARGS_PER_DESCRIPTOR} args.` })
     args = {}
+    const seenKebabFlags = new Set<string>()
     for (const [argName, argRaw] of entries) {
       const parsedArg = parseToolArgSpec(argRaw, argName)
       if (parsedArg._tag === 'Err')
         return parsedArg
+      const kebabFlag = toolArgNameToKebab(argName)
+      if (seenKebabFlags.has(kebabFlag))
+        return err({ _tag: 'Configuration', message: `Tool "${raw.name}" has duplicate CLI flag "--${kebabFlag}".` })
+      seenKebabFlags.add(kebabFlag)
       args[argName] = parsedArg.value
     }
   }

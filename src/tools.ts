@@ -135,6 +135,8 @@ export interface PulldToolExecuteContext {
   privateDetails?: readonly string[]
   env?: NodeJS.ProcessEnv
   toolSecrets?: Readonly<Record<string, string>>
+  /** When true (Action mode), declared secrets resolve ONLY from `toolSecrets` and never fall back to `env`/`process.env`. */
+  strictToolSecrets?: boolean
   fetch?: typeof globalThis.fetch
   signal?: AbortSignal
   exec?: PulldToolProcessRunner
@@ -325,13 +327,27 @@ const VALID_FAILURE_TAGS = new Set<TaskFailure['_tag']>([
   'Permanent',
 ])
 
-export function normalizePulldToolRunReturn(value: unknown): Result<string, TaskFailure> {
+function scrubJsonValue(value: JsonValue, scrubOpts: ScrubberOptions): JsonValue {
   if (typeof value === 'string')
-    return ok(value)
+    return scrubToolText(value, scrubOpts)
+  if (Array.isArray(value))
+    return value.map(item => scrubJsonValue(item, scrubOpts))
+  if (value !== null && typeof value === 'object') {
+    const out: JsonObject = {}
+    for (const [key, item] of Object.entries(value))
+      out[key] = scrubJsonValue(item, scrubOpts)
+    return out
+  }
+  return value
+}
+
+export function normalizePulldToolRunReturn(value: unknown, scrubOpts: ScrubberOptions = {}): Result<string, TaskFailure> {
+  if (typeof value === 'string')
+    return ok(scrubToolText(value, scrubOpts))
 
   if (isPlainObject(value)) {
     if (value._tag === 'Ok' && typeof value.value === 'string' && Object.keys(value).length === 2)
-      return ok(value.value)
+      return ok(scrubToolText(value.value, scrubOpts))
     if (
       value._tag === 'Err'
       && isPlainObject(value.error)
@@ -339,12 +355,15 @@ export function normalizePulldToolRunReturn(value: unknown): Result<string, Task
       && VALID_FAILURE_TAGS.has(value.error._tag as TaskFailure['_tag'])
       && typeof value.error.message === 'string'
     ) {
-      return err(value.error as unknown as TaskFailure)
+      return err({
+        ...(value.error as unknown as TaskFailure),
+        message: scrubToolText(value.error.message, scrubOpts),
+      })
     }
   }
 
   if (isJsonValue(value))
-    return ok(JSON.stringify(value))
+    return ok(JSON.stringify(scrubJsonValue(value, scrubOpts)))
 
   return err({ _tag: 'Permanent', message: 'Tool returned a non-JSON-serializable value.' })
 }
@@ -417,13 +436,16 @@ export function definePulldTool<Input = JsonObject>(spec: PulldToolDefinition<In
       const parsed = parseInput(raw)
       if (parsed._tag === 'Err')
         return parsed
+      const scrubOpts: ScrubberOptions = ctx.privateDetails && ctx.privateDetails.length > 0
+        ? { privateDetails: ctx.privateDetails }
+        : {}
       try {
         const result = await spec.run(parsed.value, ctx)
-        return normalizePulldToolRunReturn(result)
+        return normalizePulldToolRunReturn(result, scrubOpts)
       }
       catch (error: unknown) {
         const msg = error instanceof Error ? error.message : String(error)
-        return err({ _tag: 'Permanent', message: `Tool "${spec.name}" failed: ${msg}` })
+        return err({ _tag: 'Permanent', message: `Tool "${spec.name}" failed: ${scrubToolText(msg, scrubOpts)}` })
       }
     },
   }
@@ -521,7 +543,11 @@ export function createPulldToolRegistry(
             }
           }
           const fromToolSecrets = ctx.toolSecrets?.[key]?.trim()
-          const fromEnv = fromToolSecrets === undefined ? sourceEnv[key]?.trim() : undefined
+          const fromEnv = ctx.strictToolSecrets === true
+            ? undefined
+            : fromToolSecrets === undefined
+              ? sourceEnv[key]?.trim()
+              : undefined
           const resolvedValue = fromToolSecrets && fromToolSecrets.length > 0
             ? fromToolSecrets
             : fromEnv && fromEnv.length > 0

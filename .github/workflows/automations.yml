@@ -235,7 +235,7 @@ jobs:
 
           EFFECTIVE_ALLOWED_TOOLS=""
           if [ "$ALLOWED_TOOLS" = "none" ]; then
-            EFFECTIVE_ALLOWED_TOOLS=""
+            EFFECTIVE_ALLOWED_TOOLS="none"
           elif [ -n "$ALLOWED_TOOLS" ]; then
             EFFECTIVE_ALLOWED_TOOLS="$ALLOWED_TOOLS"
           else

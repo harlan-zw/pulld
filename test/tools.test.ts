@@ -452,5 +452,40 @@ describe('declarative tool schemas, ergonomic definePulldTool, and scoped secret
       expect(errRes.error).toContain('boom')
       expect(errRes.error).not.toContain('secret-sentry-value-9999')
     }
+
+    // strictToolSecrets refuses env fallback when secret is absent from toolSecrets
+    const strictBlocked = await registry.execute('sentry-lookup', { issueId: '1' }, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      env: { SENTRY_AUTH_TOKEN: 'env-only-secret-1234' },
+      strictToolSecrets: true,
+    })
+    expect(strictBlocked.ok).toBe(false)
+    if (!strictBlocked.ok)
+      expect(strictBlocked.error).toContain('SENTRY_AUTH_TOKEN')
+
+    // Structured JSON outputs scrub secrets with quotes, backslashes, and newlines BEFORE JSON.stringify
+    const trickySecret = 'my"secret\\with\nnewline-9999'
+    const trickyTool = definePulldTool({
+      name: 'tricky-json',
+      description: 'Returns structured JSON containing a tricky secret.',
+      secrets: ['TRICKY_SECRET'],
+      run: async (_input, ctx) => ({
+        nested: [{ raw: `prefix ${ctx.secrets?.TRICKY_SECRET ?? ''} suffix` }],
+      }),
+    })
+    const trickyRegistry = createPulldToolRegistry([trickyTool])
+    const trickyRes = await trickyRegistry.execute('tricky-json', {}, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      toolSecrets: { TRICKY_SECRET: trickySecret },
+      strictToolSecrets: true,
+    })
+    expect(trickyRes.ok).toBe(true)
+    if (trickyRes.ok) {
+      expect(trickyRes.output).not.toContain('my\\"secret')
+      expect(trickyRes.output).not.toContain('newline-9999')
+      expect(trickyRes.output).toContain('[REDACTED_PRIVATE]')
+    }
   })
 })

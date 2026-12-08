@@ -2769,6 +2769,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const automationScript = options.automationScript?.trim() || undefined
   const routineName = options.routine?.trim() || undefined
   const promptFile = options.promptFile?.trim() || undefined
+  const eventDefaultBranch = isPlainObject(eventPayload?.repository) && typeof eventPayload.repository.default_branch === 'string'
+    ? eventPayload.repository.default_branch.trim() || undefined
+    : undefined
+  const trustedModuleRef = await resolveTrustedModuleRef(options.workspaceDir, options.baseRef, eventDefaultBranch)
+
+  let sessionBwrapAvailable: boolean | undefined
+  const resolveSessionBwrapAvailable = async (): Promise<boolean> => {
+    if (sessionBwrapAvailable === undefined)
+      sessionBwrapAvailable = await probeBwrapAvailable()
+    return sessionBwrapAvailable
+  }
 
   if (effectivePrompt.length === 0 && promptFile) {
     if (!options.workspaceDir)
@@ -2776,7 +2787,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const pinnedPrompt = await readRepoFilePinnedToBaseRef(
       options.workspaceDir,
       promptFile,
-      options.baseRef,
+      trustedModuleRef,
       { label: 'prompt-file' },
     )
     if (pinnedPrompt._tag === 'Err')
@@ -2941,7 +2952,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   // Codemode automation script or built-in zero-token routine gate.
-  const workflowAllowedTools: readonly string[] | undefined = options.allowedTools && options.allowedTools.length > 0
+  const workflowAllowedTools: readonly string[] | undefined = options.allowedTools !== undefined
     ? clampAllowedToolsForTrustTier(options.allowedTools, trustTier)
     : undefined
   let resolvedAllowedTools: readonly string[] | undefined = options.allowedTools
@@ -2960,16 +2971,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         automationToken = cred.value.token
     }
 
+    const scriptBwrap = await resolveSessionBwrapAvailable()
     const scriptRes = await runAutomationModule({
       workspaceDir: options.workspaceDir,
       scriptPath: automationScript,
       repository: options.repository,
       headSha: options.headSha,
-      ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+      ...(trustedModuleRef ? { baseRef: trustedModuleRef } : {}),
       ...(stateKey ? { stateKey } : {}),
       stateIssue,
       ...(automationToken ? { githubToken: automationToken } : {}),
       ...(options.toolSecrets ? { toolSecrets: options.toolSecrets } : {}),
+      strictToolSecrets: true,
+      bwrapAvailable: scriptBwrap,
       ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
       ...(options.fetch ? { fetch: options.fetch } : {}),
       log: msg => log(`[pulld] automation: ${msg}`),
@@ -3555,23 +3569,33 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   if (options.toolFiles && options.toolFiles.length > 0) {
-    if (trustTier !== 'trusted')
-      return err({ _tag: 'Authorization', message: 'Custom tool files require trustTier "trusted".' })
-    if (!options.workspaceDir)
-      return err({ _tag: 'Configuration', message: 'workspaceDir is required to load custom tool files.' })
-    for (const toolFile of options.toolFiles) {
-      const trimmedFile = toolFile.trim()
-      if (!trimmedFile)
-        continue
-      const loaded = await loadRepoToolModule({
-        scriptPath: trimmedFile,
-        workspaceDir: options.workspaceDir,
-        ...(options.baseRef ? { baseRef: options.baseRef } : {}),
-        ...(options.signal ? { signal: options.signal } : {}),
-      })
-      if (loaded._tag === 'Err')
-        return loaded
-      customLoadedTools.push(...loaded.value.tools)
+    if (trustTier !== 'trusted') {
+      log('[pulld] system: Skipping custom tool files for untrusted job.')
+    }
+    else {
+      if (!options.workspaceDir) {
+        const failure: TaskFailure = { _tag: 'Configuration', message: 'workspaceDir is required to load custom tool files.' }
+        await cleanupPreFlightFailure('⚪ **Error** · invalid tool configuration', 'Review failed', failure.message)
+        return err(failure)
+      }
+      const toolBwrap = await resolveSessionBwrapAvailable()
+      for (const toolFile of options.toolFiles) {
+        const trimmedFile = toolFile.trim()
+        if (!trimmedFile)
+          continue
+        const loaded = await loadRepoToolModule({
+          scriptPath: trimmedFile,
+          workspaceDir: options.workspaceDir,
+          ...(trustedModuleRef ? { baseRef: trustedModuleRef } : {}),
+          bwrapAvailable: toolBwrap,
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+        if (loaded._tag === 'Err') {
+          await cleanupPreFlightFailure('⚪ **Error** · failed to load custom tool', 'Review failed', loaded.error.message)
+          return loaded
+        }
+        customLoadedTools.push(...loaded.value.tools)
+      }
     }
   }
 
@@ -3590,6 +3614,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error)
+        await cleanupPreFlightFailure('⚪ **Error** · invalid tool configuration', 'Review failed', message)
         return err({ _tag: 'Configuration', message })
       }
     }
@@ -3605,6 +3630,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error)
+        await cleanupPreFlightFailure('⚪ **Error** · invalid tool configuration', 'Review failed', message)
         return err({ _tag: 'Configuration', message })
       }
     }
@@ -3614,10 +3640,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (allowedTools.length > 0 && resolvedToolRegistry) {
     const missingTools = allowedTools.filter(toolName => !resolvedToolRegistry!.get(toolName))
     if (missingTools.length > 0) {
-      return err({
+      const failure: TaskFailure = {
         _tag: 'Configuration',
         message: `Unknown allowed tool(s): ${missingTools.join(', ')}. Register them via automation tools or the tools input.`,
-      })
+      }
+      await cleanupPreFlightFailure('⚪ **Error** · invalid tool configuration', 'Review failed', failure.message)
+      return err(failure)
     }
     const summariesByName = new Map(resolvedToolRegistry.list().map(summary => [summary.name, summary]))
     toolDescriptors = allowedTools.flatMap((toolName) => {
@@ -3796,7 +3824,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let cachedToolGithubToken: string | undefined = options.githubToken?.trim() || undefined
   let resolvedToolTokenOnce = cachedToolGithubToken !== undefined
   let inFlightToolToken: Promise<string | undefined> | null = null
-  let sessionBwrapAvailable: boolean | undefined
   const toolAbortController = new AbortController()
   const pendingToolRequests = new Set<Promise<void>>()
   // Serialize verification patch checkout mutations against workspace-reading tools
@@ -3909,11 +3936,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     toolCallCount += 1
 
     const toolGithubToken = await resolveToolGithubToken()
+    const toolBwrap = await resolveSessionBwrapAvailable()
     const executeTool = (): Promise<PulldToolExecutionResult> => resolvedToolRegistry!.execute(frame.tool, frame.args, {
       repository: options.repository,
       workspaceDir: options.workspaceDir ?? process.cwd(),
       ...(toolGithubToken ? { githubToken: toolGithubToken } : {}),
       ...(options.toolSecrets ? { toolSecrets: options.toolSecrets } : {}),
+      strictToolSecrets: true,
+      bwrapAvailable: toolBwrap,
       ...(options.fetch ? { fetch: options.fetch } : {}),
       ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
       signal: toolAbortController.signal,
@@ -4875,11 +4905,30 @@ async function readEventPayload(eventPath: string | undefined): Promise<JsonObje
   return parsed as JsonObject
 }
 
+async function resolveTrustedModuleRef(
+  workspaceDir: string | undefined,
+  baseRef: string | undefined,
+  defaultBranch: string | undefined,
+): Promise<string | undefined> {
+  const trimmedBase = baseRef?.trim()
+  if (trimmedBase)
+    return trimmedBase
+  const trimmedDefault = defaultBranch?.trim()
+  if (!trimmedDefault || !workspaceDir)
+    return undefined
+  const inGitRepo = await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], {
+    cwd: workspaceDir,
+    maxBuffer: 16 * 1024,
+  }).then(res => res.stdout.trim() === 'true', () => false)
+  return inGitRepo ? trimmedDefault : undefined
+}
+
 function extractEventMetadata(parsed: JsonObject | undefined): {
   prNumber?: number
   issueNumber?: number
   headSha?: string
   baseRef?: string
+  defaultBranch?: string
   isFork?: boolean
   prTitle?: string
   prBody?: string
@@ -4910,6 +4959,9 @@ function extractEventMetadata(parsed: JsonObject | undefined): {
     : undefined
   const headSha = typeof prHead?.sha === 'string' ? prHead.sha : undefined
   const baseRef = typeof prBase?.ref === 'string' ? prBase.ref : undefined
+  const defaultBranch = typeof repo?.default_branch === 'string' && repo.default_branch.trim().length > 0
+    ? repo.default_branch.trim()
+    : undefined
   const repoFull = typeof repo?.full_name === 'string' && repo.full_name.trim().length > 0
     ? repo.full_name.trim().toLowerCase()
     : undefined
@@ -4933,6 +4985,7 @@ function extractEventMetadata(parsed: JsonObject | undefined): {
     ...(issueNumber !== undefined ? { issueNumber } : {}),
     ...(headSha ? { headSha } : {}),
     ...(baseRef ? { baseRef } : {}),
+    ...(defaultBranch ? { defaultBranch } : {}),
     ...(isFork ? { isFork } : {}),
     ...(prTitle ? { prTitle } : {}),
     ...(prBody ? { prBody } : {}),
@@ -5007,11 +5060,12 @@ export async function runActionFromEnv(
 
   const baseRef = overrides.baseRef ?? (env.INPUT_BASE_REF?.trim() || env.PULLD_BASE_REF?.trim() || env.GITHUB_BASE_REF?.trim() || eventMeta.baseRef)
   const workspaceDir = overrides.workspaceDir ?? env.GITHUB_WORKSPACE ?? process.cwd()
+  const trustedPromptRef = await resolveTrustedModuleRef(workspaceDir, baseRef, eventMeta.defaultBranch)
 
   let prompt = overrides.prompt ?? env.INPUT_PROMPT ?? ''
   const promptFile = overrides.promptFile ?? (env.INPUT_PROMPT_FILE?.trim() || undefined)
   if (!prompt.trim() && promptFile) {
-    const pinnedPrompt = await readRepoFilePinnedToBaseRef(workspaceDir, promptFile, baseRef, {
+    const pinnedPrompt = await readRepoFilePinnedToBaseRef(workspaceDir, promptFile, trustedPromptRef, {
       label: 'prompt-file',
     })
     if (pinnedPrompt._tag === 'Err')
@@ -5220,7 +5274,7 @@ export async function runActionFromEnv(
     trustTier,
     ...(rawAgent !== undefined ? { agent: rawAgent as AgentBackend } : {}),
     ...(explicitAllowedOutputs !== undefined ? { allowedOutputs: explicitAllowedOutputs } : {}),
-    ...(explicitAllowedTools !== undefined && explicitAllowedTools.length > 0 ? { allowedTools: explicitAllowedTools } : {}),
+    ...(explicitAllowedTools !== undefined ? { allowedTools: explicitAllowedTools } : {}),
     ...(explicitToolFiles.length > 0 ? { toolFiles: explicitToolFiles } : {}),
     ...(parsedToolSecrets !== undefined ? { toolSecrets: parsedToolSecrets } : {}),
     workspaceDir,

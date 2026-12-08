@@ -109,10 +109,20 @@ export function buildReadOnlyBwrapCommand(
   args: readonly string[],
   workspaceDir: string,
   bwrapAvailable: boolean,
+  extraReadOnlyBinds: readonly string[] = [],
 ): { command: string, args: string[] } {
   if (!bwrapAvailable)
     return { command, args: [...args] }
   const resolvedWorkspace = resolve(workspaceDir)
+  const extraBindArgs: string[] = []
+  const seenBinds = new Set<string>([resolvedWorkspace])
+  for (const bindPath of extraReadOnlyBinds) {
+    const resolvedBind = resolve(bindPath)
+    if (!seenBinds.has(resolvedBind)) {
+      seenBinds.add(resolvedBind)
+      extraBindArgs.push('--ro-bind', resolvedBind, resolvedBind)
+    }
+  }
   return {
     command: 'bwrap',
     args: [
@@ -131,6 +141,7 @@ export function buildReadOnlyBwrapCommand(
       '--ro-bind',
       resolvedWorkspace,
       resolvedWorkspace,
+      ...extraBindArgs,
       '--chdir',
       resolvedWorkspace,
       '--',

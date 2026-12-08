@@ -18,6 +18,7 @@ import {
   sanitizeAutomationEnv,
   validateReadOnlyGhArgs,
 } from '../src/automation.ts'
+import { probeBwrapAvailable } from '../src/process-runner.ts'
 import { MAX_PROMPT_CHARS } from '../src/protocol.ts'
 import { createPulldToolRegistry } from '../src/tools.ts'
 
@@ -885,6 +886,113 @@ export default async function () {
     }
     finally {
       await new Promise<void>(resolveClose => server.close(() => resolveClose()))
+    }
+  })
+
+  it('enforces strictToolSecrets, read-only bwrap sandboxing, and fetch null-body + body-read error handling', async () => {
+    const workspaceDir = await createTempDir('pulld-auto-hardening-')
+
+    // 1. strictToolSecrets blocks fallback to env/process.env
+    await writeFile(
+      join(workspaceDir, 'strict-secret.ts'),
+      `export const secrets = ['RUNNER_ONLY_SECRET']\nexport default () => 'ok'\n`,
+      'utf8',
+    )
+    const strictBlocked = await runAutomationModule({
+      scriptPath: 'strict-secret.ts',
+      workspaceDir,
+      repository: 'acme/repo',
+      headSha: 'abc1234',
+      env: { PATH: process.env.PATH, RUNNER_ONLY_SECRET: 'should-never-be-read' },
+      strictToolSecrets: true,
+    })
+    expect(strictBlocked._tag).toBe('Err')
+    if (strictBlocked._tag === 'Err') {
+      expect(strictBlocked.error._tag).toBe('Configuration')
+      expect(strictBlocked.error.message).toContain('RUNNER_ONLY_SECRET')
+    }
+
+    // 2. fetch bridge handles 204/304 null-body responses cleanly and surfaces body-read failures
+    await writeFile(
+      join(workspaceDir, 'fetch-edge.ts'),
+      `export default async function (ctx: { fetch?: typeof globalThis.fetch }) {
+  const noContent = await ctx.fetch!('https://api.example.test/empty')
+  let bodyError: string | null = null
+  try {
+    await ctx.fetch!('https://api.example.test/broken-body')
+  }
+  catch (err) {
+    bodyError = err instanceof Error ? err.message : String(err)
+  }
+  return {
+    prompt: 'Checked fetch edge cases.',
+    context: { status: noContent.status, text: await noContent.text(), bodyError },
+  }
+}
+`,
+      'utf8',
+    )
+    const fetchEdgeRes = await runAutomationModule({
+      scriptPath: 'fetch-edge.ts',
+      workspaceDir,
+      repository: 'acme/repo',
+      headSha: 'abc1234',
+      fetch: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/empty'))
+          return new Response(null, { status: 204 })
+        return {
+          status: 200,
+          statusText: 'OK',
+          headers: new Headers(),
+          text: async () => {
+            throw new Error('stream aborted mid-body')
+          },
+        } as unknown as Response
+      },
+    })
+    expect(fetchEdgeRes._tag).toBe('Ok')
+    if (fetchEdgeRes._tag === 'Ok' && fetchEdgeRes.value.decision._tag === 'InvokeAgent') {
+      expect(fetchEdgeRes.value.decision.context).toEqual({
+        status: 204,
+        text: '',
+        bodyError: 'stream aborted mid-body',
+      })
+    }
+
+    // 3. When bubblewrap is available, child process cannot write to the workspace filesystem
+    const hasBwrap = await probeBwrapAvailable()
+    if (hasBwrap) {
+      await writeFile(
+        join(workspaceDir, 'write-attempt.ts'),
+        `import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+export default async function (ctx: { workspaceDir: string }) {
+  try {
+    writeFileSync(join(ctx.workspaceDir, 'pwn.txt'), 'nope', 'utf8')
+    return { prompt: 'UNEXPECTED_WRITE_SUCCEEDED' }
+  }
+  catch (err: unknown) {
+    const code = (err as { code?: string })?.code ?? 'ERR'
+    return { prompt: 'Write blocked', context: { code } }
+  }
+}
+`,
+        'utf8',
+      )
+      const bwrapRes = await runAutomationModule({
+        scriptPath: 'write-attempt.ts',
+        workspaceDir,
+        repository: 'acme/repo',
+        headSha: 'abc1234',
+        bwrapAvailable: true,
+      })
+      expect(bwrapRes._tag).toBe('Ok')
+      if (bwrapRes._tag === 'Ok' && bwrapRes.value.decision._tag === 'InvokeAgent') {
+        expect(bwrapRes.value.decision.prompt).toBe('Write blocked')
+        expect(bwrapRes.value.decision.context?.code).toBe('EROFS')
+      }
     }
   })
 })
