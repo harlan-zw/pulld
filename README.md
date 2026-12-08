@@ -7,7 +7,7 @@ Self-hosted, zero-API-key, agent-agnostic pull request daemon for GitHub Actions
 <p align="center">
 <a href="https://github.com/harlan-zw/pulld/releases"><img alt="GitHub release" src="https://img.shields.io/github/v/release/harlan-zw/pulld?style=flat&color=555b66&labelColor=1b2130"></a>
 <a href="https://github.com/harlan-zw/pulld/blob/main/LICENSE.md"><img alt="license" src="https://img.shields.io/github/license/harlan-zw/pulld?style=flat&color=555b66&labelColor=1b2130"></a>
-<img alt="Node.js >=24" src="https://img.shields.io/badge/node-%3E%3D24-555b66?style=flat&labelColor=1b2130">
+<img alt="Node.js 24+" src="https://img.shields.io/badge/node-%3E%3D24-555b66?style=flat&labelColor=1b2130">
 </p>
 
 <div align="center">
@@ -30,13 +30,13 @@ Pulld keeps your local `claude`, `codex`, `agy`, and `opencode` logins on your o
 
 ## Features
 
-- 🔐 **Zero-API-key OIDC relay:** authenticates via `id-token: write`, keeping provider logins off GitHub runners.
+- 🔐 **Zero API keys:** GitHub Actions authenticates over OIDC (`id-token: write`), keeping provider logins off runners.
 - 🔁 **Multi-provider failover:** rotates `claude`, `codex`, `agy`, and `opencode` automatically on rate limits.
-- ⚡ **One reusable caller:** handles pull request reviews, `@pulld` commands, thread replies, and issue triage.
-- 📜 **Base-branch `.pulld.yaml`:** reads presets, reviewers, and protected paths from the base branch.
-- 🧪 **Bubblewrap verify loop:** runs your tests on proposed patches and streams failures back to the agent.
-- 🧭 **Fleet CLI:** onboard repos with `pulld onboard` and track blockers via zero-LLM `pulld digest`.
-- ⏱️ **Scheduled automations & isolated tools:** run zero-token pre-flight gates and brokered read tools (CI logs, deps, Sentry) with secrets kept off the daemon.
+- 🛡️ **Local sandboxing:** isolates agent runs on your machine and verifies proposed patches inside Bubblewrap before publishing.
+- ⚡ **One reusable workflow:** handles pull request reviews, `@pulld` commands, thread replies, and issue triage.
+- 📜 **Base-branch policy:** reads presets, reviewers, and protected paths from `.pulld.yaml` on the base branch.
+- ⏱️ **Scheduled automations & isolated tools:** runs zero-token pre-flight gates and brokered read tools (CI logs, deps, Sentry) with secrets kept off the daemon.
+- 🧭 **Fleet management:** onboard repositories with `pulld onboard` and track blockers via zero-LLM `pulld digest`.
 
 ## Setup
 
