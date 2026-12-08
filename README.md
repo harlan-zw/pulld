@@ -114,6 +114,13 @@ reviewers: [correctness, security]
 Run scheduled maintenance through `harlan-zw/pulld/.github/workflows/automations.yml@v0` with zero-token pre-flight gates and single-issue state tracking:
 
 ```yaml
+permissions:
+  id-token: write
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: read
+
 jobs:
   deps:
     uses: harlan-zw/pulld/.github/workflows/automations.yml@v0
@@ -137,7 +144,7 @@ secrets:
   tool-secrets: 'SENTRY_AUTH_TOKEN=${{ secrets.SENTRY_AUTH_TOKEN }}'
 ```
 
-Test custom tools locally before shipping: `pulld tool sentry-issue --issue-id 123 --local --tools examples/automations/sentry.ts`.
+Test custom tools locally with `SENTRY_AUTH_TOKEN` in `.env.local`: `pulld tool sentry-issue --issue-id 123 --local --tools examples/automations/sentry.ts --env-file .env.local`.
 
 ## Guides
 

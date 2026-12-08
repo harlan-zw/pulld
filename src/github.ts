@@ -179,6 +179,10 @@ export function createGitHubRestHelper(options: GitHubRestHelperOptions): GitHub
   }
 
   const request: GitHubRestHelper['request'] = async (access, path, init = {}) => {
+    const validatedPath = toSameOriginApiPath(path, apiBase)
+    if (!validatedPath)
+      return err({ _tag: 'Configuration', message: `Refused cross-origin or invalid GitHub API path: "${path}".` })
+
     const effectiveSignal = init.signal ?? options.signal
     const tokenRes = await resolveToken(access, {
       ...(init.repository !== undefined ? { repository: init.repository } : {}),
@@ -189,7 +193,7 @@ export function createGitHubRestHelper(options: GitHubRestHelperOptions): GitHub
 
     const timeoutSignal = AbortSignal.timeout(15_000)
     const signal = effectiveSignal ? AbortSignal.any([effectiveSignal, timeoutSignal]) : timeoutSignal
-    const response = await Promise.resolve().then(() => fetchFn(`${apiBase}${path}`, {
+    const response = await Promise.resolve().then(() => fetchFn(`${apiBase}${validatedPath}`, {
       method: init.method ?? 'GET',
       headers: {
         'accept': 'application/vnd.github+json',
