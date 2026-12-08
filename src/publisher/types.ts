@@ -1,0 +1,202 @@
+import type { GitHubAccess, GitHubAppAuth } from '../github-auth.ts'
+import type { GitHubRestHelper } from '../github.ts'
+import type { MergeRiskPolicy } from '../presets/merge-risk.ts'
+import type { ReviewPolicy } from '../presets/policy.ts'
+import type { PublisherIdentity } from '../profile.ts'
+import type { SafeOutputProposal, SafeOutputType } from '../protocol.ts'
+import type { ReviewRiskFlag, ReviewScoreBreakdown } from '../review-format.ts'
+import type { Result, TaskFailure } from '../types.ts'
+import { githubId, githubObject } from '../github-auth.ts'
+import { normalizeStateKey } from '../protocol.ts'
+
+export const MAX_STATE_ISSUE_PAGES = 10
+
+const TRUSTED_AUTHOR_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
+const BUILTIN_TRUSTED_BOT_LOGINS = new Set(['github-actions[bot]'])
+
+export interface SafePublisherOptions {
+  repository: string
+  allowedOutputs: readonly SafeOutputType[]
+  token?: string
+  appAuth?: GitHubAppAuth
+  identity?: PublisherIdentity
+  protectedPaths?: readonly string[]
+  privateDetails?: readonly string[]
+  /** Required when publishing `upsert_issue`: binds the job to one normalized stateKey. */
+  allowedStateKey?: string
+  /** Optional target PR/issue numbers permitted for comment, post_review, reply_review_comment, set_labels, enable_auto_merge, triage_issue, and update_pr proposals. */
+  allowedTargetNumbers?: readonly number[]
+  workspaceDir?: string
+  baseRef?: string
+  /** Optional map of remote baseBranch names to exact commit SHAs verified during the warm verify loop. */
+  verifiedBaseCommits?: ReadonlyMap<string, string>
+  /** Optional map of patch head branch names to the exact base branch resolved during verification. */
+  verifiedExpectedBaseBranches?: ReadonlyMap<string, string>
+  headSha?: string
+  backend?: string
+  model?: string
+  /** Optional HTTPS GitHub Actions run URL linked in review comment footers. */
+  runUrl?: string
+  /** Optional HTTPS AI policy URL linked in comment footers. */
+  policyUrl?: string
+  /** Allowed GitHub author logins for `update_pr` PR conformance edits (required when publishing `update_pr`). */
+  allowedPrConformanceAuthors?: readonly string[]
+  idempotencyKey?: string
+  jobId?: string
+  /** Whether post_review is allowed to emit event: 'APPROVE' (default false; clamped to COMMENT). */
+  allowApprove?: boolean
+  /** Whether post_review posts inline review threads for non-blocking follow-up findings (default false; blocking only). */
+  inlineFollowUps?: boolean
+  /** Whether propose_patch with targetPrNumber may push verified commits directly to a same-repo PR head branch (default false). */
+  allowPushToPrBranch?: boolean
+  /** Optional unified diff text used to deterministically classify finding.scope on post_review. */
+  diffText?: string
+  /** Optional dismissed finding fingerprints suppressed from canonical review comments and inline threads. */
+  dismissedFingerprints?: ReadonlySet<string>
+  /** Whether structured PR overview comments render 1-click follow-up action checkboxes (default true). */
+  showControls?: boolean
+  /** Optional accepted `@pulld` commands rendered in the review comment footer. */
+  commands?: readonly string[]
+  /** Optional risk flag displayed in canonical PR overview headlines when zero blocking findings exist. */
+  riskFlag?: ReviewRiskFlag
+  /** Optional score breakdown rendered in a collapsed `<details>` block above the review comment footer. */
+  scoreBreakdown?: ReviewScoreBreakdown
+  /** True when auto-merge is enabled for this pull request review. */
+  autoMergeEnabled?: boolean
+  /** Optional merge risk policy enforced on direct `enable_auto_merge` publication. */
+  mergeRiskPolicy?: MergeRiskPolicy
+  /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
+  reviewPolicy?: ReviewPolicy
+  fetch?: typeof globalThis.fetch
+  graphql?: (query: string, variables?: Record<string, unknown>, signal?: AbortSignal) => Promise<Result<unknown, TaskFailure>>
+  apiUrl?: string
+  runGit?: (args: string[], cwd: string) => Promise<Result<string, TaskFailure>>
+}
+
+export type PublishedOutput
+  = | { type: 'comment', id: number, url?: string, updated: boolean }
+    | { type: 'post_review', id: number, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
+    | { type: 'reply_review_comment', id: number, prNumber: number, commentId: number, url?: string }
+    | { type: 'set_labels', number: number, added: string[], removed: string[] }
+    | { type: 'create_issue', number: number, url?: string, created: boolean }
+    | { type: 'upsert_issue', number: number, stateKey: string, url?: string, action: 'created' | 'updated' | 'closed' | 'noop' }
+    | { type: 'propose_patch', branch: string, baseBranch?: string, prNumber: number, url?: string, created: boolean, draft: boolean, pushedToPrBranch?: boolean }
+    | { type: 'enable_auto_merge', prNumber: number, mergeMethod: 'SQUASH' | 'MERGE' | 'REBASE', enabled: boolean }
+    | { type: 'triage_issue', issueNumber: number, commentId: number, url?: string, updated: boolean, labels: string[] }
+    | { type: 'update_pr', prNumber: number, url?: string, updated: boolean }
+
+export interface SafeOutputsPublisher {
+  publish: (proposal: SafeOutputProposal, signal?: AbortSignal) => Promise<Result<PublishedOutput, TaskFailure>>
+  publishAll: (proposals: readonly SafeOutputProposal[], signal?: AbortSignal) => Promise<Result<PublishedOutput[], TaskFailure>>
+}
+
+export interface TrustedStateAuthorOptions {
+  actorLogin?: string
+  appId?: number
+}
+
+export interface PublisherContext {
+  readonly options: SafePublisherOptions
+  readonly owner: string
+  readonly name: string
+  readonly repoPath: string
+  readonly marker: string | undefined
+  readonly github: GitHubRestHelper
+  readonly githubGraphql: (
+    access: GitHubAccess,
+    query: string,
+    variables?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) => Promise<Result<Record<string, unknown> | null, TaskFailure>>
+  readonly resolveTrustOptions: (signal?: AbortSignal) => Promise<TrustedStateAuthorOptions>
+  readonly publishedBranchAliases: Map<string, string>
+  readonly publishedLocalBranches: Set<string>
+}
+
+export function formatIdempotencyMarker(key: string): string {
+  return `<!-- pulld:idempotency:${key} -->`
+}
+
+export function formatStateMarker(stateKey: string): string {
+  return `<!-- pulld:state:${normalizeStateKey(stateKey)} -->`
+}
+
+export function isTrustedMaintainerAuthor(item: Record<string, unknown>): boolean {
+  return typeof item.author_association === 'string' && TRUSTED_AUTHOR_ASSOCIATIONS.has(item.author_association.toUpperCase())
+}
+
+export function isTrustedBotAuthor(
+  item: Record<string, unknown>,
+  options: TrustedStateAuthorOptions = {},
+): boolean {
+  const user = githubObject(item.user)
+  if (typeof user?.login === 'string') {
+    const login = user.login.trim().toLowerCase()
+    if (BUILTIN_TRUSTED_BOT_LOGINS.has(login))
+      return true
+    const configuredLogin = options.actorLogin?.trim().toLowerCase()
+    if (configuredLogin && login === configuredLogin)
+      return true
+  }
+
+  if (options.appId !== undefined && githubId(options.appId)) {
+    const performedVia = githubObject(item.performed_via_github_app)
+    if (performedVia && githubId(performedVia.id) && performedVia.id === options.appId)
+      return true
+  }
+
+  return false
+}
+
+export function isTrustedStateAuthor(
+  item: Record<string, unknown>,
+  options: TrustedStateAuthorOptions = {},
+): boolean {
+  if (isTrustedMaintainerAuthor(item))
+    return true
+  return isTrustedBotAuthor(item, options)
+}
+
+function formatSubtleDisclosure(disclosure: string): string {
+  const trimmed = disclosure.trim()
+  if (!trimmed)
+    return ''
+  if (/^<sub\b[^>]*>[\s\S]*<\/sub>$/i.test(trimmed))
+    return trimmed
+  return `<sub>${trimmed}</sub>`
+}
+
+export function decorateBody(body: string, markers: readonly (string | undefined)[], disclosure?: string): string {
+  const parts: string[] = [body.trimEnd()]
+  const rawDisclosure = disclosure?.trim()
+  const formattedDisclosure = rawDisclosure ? formatSubtleDisclosure(rawDisclosure) : ''
+  if (formattedDisclosure && rawDisclosure && !body.includes(rawDisclosure) && !body.includes(formattedDisclosure))
+    parts.push(formattedDisclosure)
+  const seen = new Set<string>()
+  for (const marker of markers) {
+    if (marker && !seen.has(marker) && !body.includes(marker)) {
+      seen.add(marker)
+      parts.push(marker)
+    }
+  }
+  return parts.filter(part => part.length > 0).join('\n\n')
+}
+
+export function normalizeBaseBranch(baseRef?: string): string {
+  const trimmed = baseRef?.trim()
+  if (!trimmed)
+    return 'main'
+  return trimmed
+    .replace(/^refs\/remotes\/origin\//, '')
+    .replace(/^refs\/heads\//, '')
+    .replace(/^origin\//, '')
+}
+
+export function isUnsafeRawDiffPath(filePath: string): boolean {
+  if (filePath.length === 0 || filePath.includes('\0'))
+    return true
+  if (filePath.startsWith('/') || filePath.startsWith('\\') || /^[a-z]:/i.test(filePath))
+    return true
+  const segments = filePath.replace(/\\/g, '/').split('/')
+  return segments.includes('..')
+}

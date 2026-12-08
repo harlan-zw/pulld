@@ -1,0 +1,460 @@
+import type { SafeOutputProposal } from '../protocol.ts'
+import { Buffer } from 'node:buffer'
+import { execFile } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
+import { parseRepositoryName } from '../github-auth.ts'
+import { probeBwrapAvailable } from '../process-runner.ts'
+import { isValidGitBranchRef } from '../protocol.ts'
+import { resolvePatchBranchName } from '../publisher.ts'
+import { err, ok } from '../types.ts'
+
+const execFileAsync = promisify(execFile)
+
+export interface VerifyRoundSummary {
+  round: number
+  passed: boolean
+  outputTail: string
+}
+
+export interface VerifyExecutionInput {
+  round: number
+  proposal: Extract<SafeOutputProposal, { type: 'propose_patch' }>
+  /** Earlier patches in the same round forming the ancestor chain when `proposal.baseBranch` stacks on them. */
+  ancestorProposals?: readonly Extract<SafeOutputProposal, { type: 'propose_patch' }>[]
+  /** Remote base branch to fetch and check out before applying patches when stacking on an existing remote branch. */
+  baseRef?: string
+  /** Exact commit SHA already resolved for `baseRef` earlier in this verification batch (prevents re-fetching). */
+  pinnedBaseSha?: string
+  /** Repository slug (`owner/name`) used to construct the canonical HTTPS GitHub fetch URL when `gitAuthToken` is set. */
+  repository?: string
+  /** GitHub server origin (defaults to `https://github.com`) used to scope authenticated fetches. */
+  githubServerUrl?: string
+  /** Optional read-only GitHub auth token used only for authenticated `git fetch` of private remote base branches. */
+  gitAuthToken?: string
+  verifyCommand: string
+  workspaceDir: string
+  bwrapAvailable?: boolean
+  signal?: AbortSignal
+}
+
+export interface VerifyExecutionResult {
+  passed: boolean
+  output: string
+  /** Resolved commit SHA of `baseRef` when verifying against a remote stack base. */
+  resolvedBaseSha?: string
+}
+
+export interface BuildVerifyEnvOptions {
+  /** When true (bwrap read-only rootfs), redirect cache/store/state dirs to writable /tmp. */
+  isolated?: boolean
+}
+
+const SAFE_VERIFY_ENV_EXACT = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TERM',
+  'LANG',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'CI',
+  'NODE_ENV',
+  'NODE_OPTIONS',
+  'PNPM_HOME',
+  'CARGO_HOME',
+  'RUSTUP_HOME',
+  'GOPATH',
+  'GOROOT',
+  'VIRTUAL_ENV',
+  'TZ',
+])
+
+const SAFE_VERIFY_ENV_PREFIXES = ['LC_', 'XDG_', 'COREPACK_']
+
+export async function runGitResetClean(workspaceDir: string): Promise<void> {
+  await execFileAsync('git', ['reset', '--hard', 'HEAD'], { cwd: workspaceDir, maxBuffer: 1024 * 1024 }).catch(() => {
+    // Best-effort reset before/after verify round.
+  })
+  await execFileAsync('git', ['clean', '-fd'], { cwd: workspaceDir, maxBuffer: 1024 * 1024 }).catch(() => {
+    // Best-effort clean before/after verify round.
+  })
+}
+
+/**
+ * Returns a minimal sanitized environment for in-runner `verify` commands so
+ * agent-edited test scripts cannot exfiltrate GITHUB_TOKEN, OIDC tokens, or app keys.
+ */
+export function buildVerifyEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  options: BuildVerifyEnvOptions = {},
+): Record<string, string> {
+  const safe: Record<string, string> = {}
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined)
+      continue
+    if (/TOKEN|SECRET|KEY|PASSWORD|CREDENTIAL|AUTH/i.test(key))
+      continue
+    if (SAFE_VERIFY_ENV_EXACT.has(key) || SAFE_VERIFY_ENV_PREFIXES.some(prefix => key.startsWith(prefix)))
+      safe[key] = value
+  }
+  const pnpmHome = safe.PNPM_HOME?.trim()
+  if (pnpmHome) {
+    const pathEntries = (safe.PATH ?? '').split(':').filter(Boolean)
+    if (!pathEntries.includes(pnpmHome))
+      safe.PATH = [pnpmHome, ...pathEntries].join(':')
+  }
+  if (options.isolated) {
+    safe.TMPDIR = '/tmp'
+    safe.XDG_CACHE_HOME = '/tmp/pulld-verify-cache'
+    safe.XDG_STATE_HOME = '/tmp/pulld-verify-state'
+    safe.XDG_DATA_HOME = '/tmp/pulld-verify-data'
+    safe.COREPACK_HOME = '/tmp/pulld-verify-corepack'
+    safe.npm_config_cache = '/tmp/pulld-verify-npm-cache'
+    safe.pnpm_config_store_dir = '/tmp/pulld-verify-pnpm-store'
+    safe.pnpm_config_manage_package_manager_versions = 'false'
+    safe.pnpm_config_verify_deps_before_run = 'false'
+  }
+  return safe
+}
+
+export function buildVerifyInvocation(
+  verifyCommand: string,
+  workspaceDir: string,
+  useBwrap: boolean,
+): { command: string, args: string[] } {
+  if (!useBwrap) {
+    return {
+      command: 'bash',
+      args: ['-lc', verifyCommand],
+    }
+  }
+  const resolvedWorkspace = resolve(workspaceDir)
+  // Mount --ro-bind / / before --proc /proc and --dev /dev so the new PID
+  // namespace's /proc hides the parent node process's /proc/$PPID/environ, and
+  // mount --tmpfs /tmp before --bind workspaceDir so workspaces under /tmp remain visible.
+  return {
+    command: 'bwrap',
+    args: [
+      '--die-with-parent',
+      '--unshare-pid',
+      '--unshare-ipc',
+      '--ro-bind',
+      '/',
+      '/',
+      '--proc',
+      '/proc',
+      '--dev',
+      '/dev',
+      '--tmpfs',
+      '/tmp',
+      '--bind',
+      resolvedWorkspace,
+      resolvedWorkspace,
+      '--chdir',
+      resolvedWorkspace,
+      '--',
+      'bash',
+      '-lc',
+      verifyCommand,
+    ],
+  }
+}
+
+export function resolveTrustedGitHubServerOrigin(githubServerUrl?: string, githubApiUrl?: string): string | undefined {
+  const rawServer = githubServerUrl?.trim()
+  if (rawServer) {
+    try {
+      const parsed = new URL(rawServer)
+      if (parsed.protocol === 'https:' && parsed.hostname.length > 0 && !parsed.username && !parsed.password)
+        return parsed.origin
+      return undefined
+    }
+    catch {
+      return undefined
+    }
+  }
+  const rawApi = githubApiUrl?.trim()
+  if (rawApi) {
+    try {
+      const parsed = new URL(rawApi)
+      if (parsed.protocol !== 'https:' || parsed.hostname.length === 0 || parsed.username || parsed.password)
+        return undefined
+      if (parsed.hostname.toLowerCase() === 'api.github.com')
+        return 'https://github.com'
+      if (parsed.pathname.replace(/\/+$/, '').toLowerCase() === '/api/v3')
+        return parsed.origin
+      // Unknown custom API URL without explicit githubServerUrl: do not guess github.com and risk leaking Enterprise tokens.
+      return undefined
+    }
+    catch {
+      return undefined
+    }
+  }
+  return 'https://github.com'
+}
+
+export function normalizeActionBaseBranch(baseRef?: string): string {
+  const trimmed = baseRef?.trim()
+  if (!trimmed)
+    return 'main'
+  return trimmed
+    .replace(/^refs\/remotes\/origin\//, '')
+    .replace(/^refs\/heads\//, '')
+    .replace(/^origin\//, '')
+}
+
+type PatchProposal = Extract<SafeOutputProposal, { type: 'propose_patch' }>
+
+export function resolvePatchVerifyChain(
+  patches: readonly PatchProposal[],
+  index: number,
+  defaultBaseBranch: string,
+  jobId: string,
+  exactBaseRefIndices?: ReadonlySet<number>,
+  destinationBranchByIndex?: ReadonlyMap<number, string>,
+): { ancestorProposals: PatchProposal[], remoteBaseRef?: string } {
+  const findPrecedingParent = (cursor: number, requestedBase: string): number | undefined => {
+    const exactOnly = exactBaseRefIndices?.has(cursor) === true
+    let aliasMatch: number | undefined
+    for (let j = cursor - 1; j >= 0; j--) {
+      const earlier = patches[j]!
+      const explicitDest = destinationBranchByIndex?.get(j)
+      const resolved = explicitDest ?? resolvePatchBranchName(earlier.branchName, earlier.title, jobId)
+      if (resolved === requestedBase)
+        return j
+      if (!exactOnly && !explicitDest && aliasMatch === undefined && earlier.branchName?.trim() === requestedBase)
+        aliasMatch = j
+    }
+    return aliasMatch
+  }
+
+  const ancestorsReversed: PatchProposal[] = []
+  const visited = new Set<number>([index])
+  let cursor = index
+  while (true) {
+    const requestedBase = patches[cursor]?.baseBranch?.trim()
+    if (!requestedBase)
+      break
+    const parentIdx = findPrecedingParent(cursor, requestedBase)
+    if (parentIdx === undefined || visited.has(parentIdx))
+      break
+    visited.add(parentIdx)
+    ancestorsReversed.push(patches[parentIdx]!)
+    cursor = parentIdx
+  }
+
+  const rootBase = patches[cursor]?.baseBranch?.trim()
+  const matchedEarlier = rootBase ? findPrecedingParent(cursor, rootBase) !== undefined : false
+  const remoteBaseRef = rootBase && rootBase !== defaultBaseBranch && !matchedEarlier
+    ? rootBase
+    : undefined
+
+  return {
+    ancestorProposals: ancestorsReversed.reverse(),
+    ...(remoteBaseRef ? { remoteBaseRef } : {}),
+  }
+}
+
+export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<VerifyExecutionResult> {
+  const tempDir = await mkdtemp(join(tmpdir(), 'pulld-verify-'))
+  const originalHeadBranch = await execFileAsync('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+    cwd: input.workspaceDir,
+    maxBuffer: 1024 * 1024,
+  }).then(({ stdout }) => stdout.trim(), () => '')
+  const originalHeadRef = originalHeadBranch || await execFileAsync('git', ['rev-parse', 'HEAD'], {
+    cwd: input.workspaceDir,
+    maxBuffer: 1024 * 1024,
+  }).then(({ stdout }) => stdout.trim(), () => '')
+  let switchedBaseRef = false
+  let resolvedBaseSha: string | undefined
+  await runGitResetClean(input.workspaceDir)
+  try {
+    if (input.baseRef) {
+      if (!isValidGitBranchRef(input.baseRef)) {
+        return {
+          passed: false,
+          output: `Invalid baseBranch "${input.baseRef}" in verify round ${input.round}.`,
+        }
+      }
+      if (input.pinnedBaseSha) {
+        const pinnedCheck = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${input.pinnedBaseSha}^{commit}`], {
+          cwd: input.workspaceDir,
+          maxBuffer: 1024 * 1024,
+        }).then(({ stdout }) => ok(stdout.trim()), (error: unknown) => {
+          const detail = error instanceof Error ? error.message : String(error)
+          return err(detail)
+        })
+        if (pinnedCheck._tag === 'Err') {
+          return {
+            passed: false,
+            output: `Pinned base commit "${input.pinnedBaseSha}" for baseBranch "${input.baseRef}" is unavailable:\n${pinnedCheck.error}`,
+          }
+        }
+        resolvedBaseSha = pinnedCheck.value
+      }
+      else {
+        const serverOrigin = input.githubServerUrl ? resolveTrustedGitHubServerOrigin(input.githubServerUrl) : undefined
+        const parsedRepo = input.repository ? parseRepositoryName(input.repository) : null
+        const canonicalRepoUrl = input.gitAuthToken && serverOrigin && parsedRepo && parsedRepo._tag === 'Ok'
+          ? `${serverOrigin}/${parsedRepo.value.owner}/${parsedRepo.value.name}.git`
+          : undefined
+        const fetchEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+        }
+        const fetchArgs = canonicalRepoUrl
+          ? [
+              '-c',
+              'protocol.allow=never',
+              '-c',
+              'protocol.https.allow=always',
+              '-c',
+              'credential.helper=',
+              'fetch',
+              '--no-tags',
+              '--',
+              canonicalRepoUrl,
+              `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`,
+            ]
+          : ['fetch', '--no-tags', 'origin', `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`]
+        if (canonicalRepoUrl && input.gitAuthToken) {
+          const encoded = Buffer.from(`x-access-token:${input.gitAuthToken}`, 'utf8').toString('base64')
+          fetchEnv.GIT_CONFIG_COUNT = '1'
+          fetchEnv.GIT_CONFIG_KEY_0 = `http.${serverOrigin}/.extraheader`
+          fetchEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${encoded}`
+        }
+        const fetched = await execFileAsync(
+          'git',
+          fetchArgs,
+          { cwd: input.workspaceDir, env: fetchEnv, maxBuffer: 2 * 1024 * 1024 },
+        ).then(() => ok(`refs/remotes/origin/${input.baseRef}`), async (fetchError: unknown) => {
+          const remoteTrackingExists = await execFileAsync(
+            'git',
+            ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${input.baseRef}`],
+            { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
+          ).then(() => true, () => false)
+          if (remoteTrackingExists)
+            return ok(`refs/remotes/origin/${input.baseRef}`)
+          const localExists = await execFileAsync(
+            'git',
+            ['rev-parse', '--verify', '--quiet', `refs/heads/${input.baseRef}`],
+            { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
+          ).then(() => true, () => false)
+          if (localExists)
+            return ok(`refs/heads/${input.baseRef}`)
+          const detail = typeof fetchError === 'object' && fetchError !== null && 'stderr' in fetchError
+            ? String(fetchError.stderr)
+            : fetchError instanceof Error
+              ? fetchError.message
+              : String(fetchError)
+          return err(detail)
+        })
+        if (fetched._tag === 'Err') {
+          return {
+            passed: false,
+            output: `Failed to fetch baseBranch "${input.baseRef}" in verify round ${input.round}:\n${fetched.error}`,
+          }
+        }
+        resolvedBaseSha = await execFileAsync('git', ['rev-parse', '--verify', `${fetched.value}^{commit}`], {
+          cwd: input.workspaceDir,
+          maxBuffer: 1024 * 1024,
+        }).then(({ stdout }) => stdout.trim() || undefined, () => undefined)
+      }
+      const checkedOut = await execFileAsync('git', ['checkout', '--detach', resolvedBaseSha ?? `refs/remotes/origin/${input.baseRef}`], {
+        cwd: input.workspaceDir,
+        maxBuffer: 2 * 1024 * 1024,
+      }).then(() => ok(undefined), (error: unknown) => {
+        const detail = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr)
+          : error instanceof Error
+            ? error.message
+            : String(error)
+        return err(detail)
+      })
+      if (checkedOut._tag === 'Err') {
+        return {
+          passed: false,
+          output: `Failed to checkout baseBranch "${input.baseRef}" in verify round ${input.round}:\n${checkedOut.error}`,
+        }
+      }
+      switchedBaseRef = true
+    }
+
+    const patchChain = [...(input.ancestorProposals ?? []), input.proposal]
+    for (let step = 0; step < patchChain.length; step++) {
+      const currentPatch = patchChain[step]!
+      const patchPath = join(tempDir, `round-${input.round}-step-${step}.patch`)
+      await writeFile(patchPath, currentPatch.diff, 'utf8')
+      const applied = await execFileAsync('git', ['apply', patchPath], {
+        cwd: input.workspaceDir,
+        maxBuffer: 2 * 1024 * 1024,
+      }).then(() => ok(undefined), (error: unknown) => {
+        const detail = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr)
+          : error instanceof Error
+            ? error.message
+            : String(error)
+        return err(detail)
+      })
+      if (applied._tag === 'Err') {
+        const isAncestor = step < patchChain.length - 1
+        return {
+          passed: false,
+          output: isAncestor
+            ? `Failed to apply ancestor patch "${currentPatch.title}" in verify round ${input.round}:\n${applied.error}`
+            : `Failed to apply patch in verify round ${input.round}:\n${applied.error}`,
+        }
+      }
+    }
+
+    const useBwrap = input.bwrapAvailable ?? await probeBwrapAvailable()
+    const invocation = buildVerifyInvocation(input.verifyCommand, input.workspaceDir, useBwrap)
+    const verifyOutcome = await execFileAsync(invocation.command, invocation.args, {
+      cwd: input.workspaceDir,
+      env: buildVerifyEnv(process.env, { isolated: useBwrap }),
+      maxBuffer: 4 * 1024 * 1024,
+      ...(input.signal ? { signal: input.signal } : {}),
+    }).then(
+      ({ stdout, stderr }) => ({
+        passed: true,
+        output: `${stdout}${stderr}`.trim(),
+        ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+      }),
+      (error: unknown) => {
+        const stdout = typeof error === 'object' && error !== null && 'stdout' in error ? String(error.stdout) : ''
+        const stderr = typeof error === 'object' && error !== null && 'stderr' in error ? String(error.stderr) : ''
+        const fallback = error instanceof Error ? error.message : String(error)
+        const combined = `${stdout}${stderr}`.trim()
+        return {
+          passed: false,
+          output: combined.length > 0 ? combined : fallback,
+          ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+        }
+      },
+    )
+    return verifyOutcome
+  }
+  finally {
+    await runGitResetClean(input.workspaceDir)
+    if (switchedBaseRef && originalHeadRef) {
+      await execFileAsync('git', ['checkout', '--force', originalHeadRef], {
+        cwd: input.workspaceDir,
+        maxBuffer: 1024 * 1024,
+      }).catch(() => {
+        // Best-effort restore of original HEAD after checking out remote baseBranch.
+      })
+      await runGitResetClean(input.workspaceDir)
+    }
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {
+      // Best-effort cleanup of temp verify patch directory.
+    })
+  }
+}

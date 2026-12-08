@@ -36,18 +36,19 @@ Pulld keeps your local `claude`, `codex`, `agy`, and `opencode` logins on your o
 - 📜 **Base-branch `.pulld.yaml`:** reads presets, reviewers, and protected paths from the base branch.
 - 🧪 **Bubblewrap verify loop:** runs your tests on proposed patches and streams failures back to the agent.
 - 🧭 **Fleet CLI:** onboard repos with `pulld onboard` and track blockers via zero-LLM `pulld digest`.
+- ⏱️ **Scheduled automations & isolated tools:** run zero-token pre-flight gates and brokered read tools (CI logs, deps, Sentry) with secrets kept off the daemon.
 
 ## Setup
 
 Requires Node.js 24+, one signed-in local CLI (`claude`, `codex`, `agy`, or `opencode`), a Cloudflare account, and `gh` for onboarding.
 
-Reusable GitHub Actions workflows run directly from GitHub (`@v0`). The CLI is not on npm yet; build from source and run `node dist/cli.mjs` (shown as `pulld` below):
+Reusable GitHub Actions workflows run directly from GitHub (`@v0`). The CLI is not on npm yet; build from source and run `node bin/pulld.mjs` (shown as `pulld` below):
 
 ```bash
 git clone https://github.com/harlan-zw/pulld.git
 cd pulld
 pnpm install && pnpm build
-node dist/cli.mjs --help
+node bin/pulld.mjs --help
 ```
 
 ### 1. Deploy the relay
@@ -108,6 +109,36 @@ prConformance: true
 reviewers: [correctness, security]
 ```
 
+## Automations
+
+Run scheduled maintenance through `harlan-zw/pulld/.github/workflows/automations.yml@v0` with zero-token pre-flight gates and single-issue state tracking:
+
+```yaml
+jobs:
+  deps:
+    uses: harlan-zw/pulld/.github/workflows/automations.yml@v0
+    with:
+      routine: dependency-updates # or ci-review, stale-prs
+      verify: pnpm check
+    secrets:
+      PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}
+```
+
+`dependency-updates` opens stacked pull requests (minor/patch first, majors stacked on top) and `ci-review` skips waking the daemon when recent runs are green.
+
+For custom checks with isolated credentials (see [examples/automations/sentry.ts](./examples/automations/sentry.ts)), pass `script:` and `tool-secrets` so `SENTRY_AUTH_TOKEN` stays inside the runner and never reaches the daemon:
+
+```yaml
+with:
+  script: examples/automations/sentry.ts
+  verify: pnpm check
+secrets:
+  tool-secrets: 'SENTRY_AUTH_TOKEN=${{ secrets.SENTRY_AUTH_TOKEN }}'
+```
+
+Test custom tools locally before shipping: `pulld tool sentry-issue --issue-id 123 --local --tools examples/automations/sentry.ts`.
+
 ## Guides
 
 | Guide | Covers |
@@ -135,7 +166,7 @@ Fleet companions ([fleet automations](./examples/workflows/pulld-fleet-automatio
 
 Core commands: `pulld init`, `pulld start`, `pulld auth`, `pulld onboard <owner/repo>`, `pulld digest`, `pulld ps`, `pulld submit`, `pulld watch`, `pulld cancel`, `pulld collect`, and `pulld tool`. Run `pulld --help` for flags.
 
-Entry points: `pulld`, `pulld/presets`, `pulld/protocol`, `pulld/profile`, `pulld/daemon`, `pulld/drivers`, `pulld/publisher`, and `pulld/github`.
+Entry points: `pulld`, `pulld/presets`, `pulld/protocol`, `pulld/profile`, `pulld/daemon`, `pulld/drivers`, `pulld/publisher`, `pulld/github`, `pulld/tools`, and `pulld/automation`.
 
 ## License
 

@@ -1,0 +1,486 @@
+import type { GitHubRestHelper } from '../github.ts'
+import type { MergeRiskFloorResult } from '../presets/merge-risk.ts'
+import type { AgentBackend, JobTrigger, SafeOutputProposal, TrustTier } from '../protocol.ts'
+import type { RepoPulldConfig } from '../repo-policy.ts'
+import type { ReviewRiskFlag } from '../review-format.ts'
+import type { JsonObject } from '../types.ts'
+import { readFile } from 'node:fs/promises'
+import { githubObject } from '../github-auth.ts'
+import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding } from '../presets/scoring.ts'
+import { isTrustedMaintainerAuthor } from '../publisher.ts'
+import {
+  extractStatusHeadline,
+  findingFingerprint,
+  formatOverviewMarker,
+  formatReviewedShaMarker,
+  formatReviewFooter,
+} from '../review-format.ts'
+import { isJsonValue, isPlainObject } from '../types.ts'
+
+export const ZERO_TOUCH_EVENTS = new Set([
+  'pull_request',
+  'pull_request_target',
+  'pull_request_review_comment',
+  'issue_comment',
+  'issues',
+  'workflow_run',
+  'release',
+])
+
+const PREVIOUS_HEADLINE_SUB_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
+const PULLD_STATE_MARKER_PATTERN = /<!--\s*pulld:state:[^>]+-->/i
+
+export function extractEffectivePreviousHeadline(overviewBody: string): string | undefined {
+  const headline = extractStatusHeadline(overviewBody)
+  if (!headline)
+    return undefined
+  if (/^(?:Reviewing|Waiting|Skipped|Error)\b/i.test(headline)) {
+    const prevMatch = PREVIOUS_HEADLINE_SUB_REGEX.exec(overviewBody)
+    return prevMatch?.[1]?.trim() || undefined
+  }
+  return headline
+}
+
+export function renderWorkingStatusComment(input: {
+  prNumber: number
+  statusText: string
+  lastReviewedSha?: string
+  previousHeadline?: string
+  runUrl?: string
+  policyUrl?: string
+  disclosure?: string
+}): string {
+  const lines: string[] = [
+    formatOverviewMarker(input.prNumber),
+    ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
+    input.statusText,
+  ]
+  if (input.previousHeadline)
+    lines.push('', `<sub>Previous: ${input.previousHeadline}</sub>`)
+  lines.push(
+    '',
+    formatReviewFooter({
+      ...(input.runUrl ? { runUrl: input.runUrl } : {}),
+      ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
+      ...(input.disclosure ? { disclosure: input.disclosure } : {}),
+      includeMergeNote: false,
+    }),
+  )
+  return lines.join('\n')
+}
+
+export function renderDeterministicCommandReply(
+  commandTag: 'Help' | 'Status' | 'Configuration',
+  details: {
+    repoConfig: RepoPulldConfig
+    agent: AgentBackend
+    model?: string
+    verifyCommand?: string
+    inlineFollowUps: boolean
+    allowPushToPrBranch: boolean
+    protectedPaths?: readonly string[]
+    runUrl?: string
+    policyUrl?: string
+    disclosure?: string
+  },
+): string {
+  const footer = formatReviewFooter({
+    disclosure: details.disclosure ?? 'pulld command response',
+    ...(details.runUrl ? { runUrl: details.runUrl } : {}),
+    ...(details.policyUrl ? { policyUrl: details.policyUrl } : {}),
+    includeMergeNote: false,
+  })
+
+  if (commandTag === 'Help') {
+    return [
+      '⚪ **Pulld commands**',
+      '',
+      '- `@pulld review`: run an incremental pull request review',
+      '- `@pulld review full`: run a full pull request diff review',
+      '- `@pulld repair <finding>`: propose a verified fix patch',
+      '- `@pulld status`: show active repository settings',
+      '- `@pulld configuration`: show loaded `.pulld.yaml` policy',
+      '- `@pulld help`: list available commands',
+      '',
+      footer,
+    ].join('\n')
+  }
+
+  const lines: string[] = [
+    commandTag === 'Status' ? '🟢 **Pulld status**' : '⚪ **Pulld configuration**',
+    '',
+    `- Policy preset: \`${details.repoConfig.policy.name}\``,
+    `- Agent: \`${details.agent}\`${details.model ? ` (\`${details.model}\`)` : ''}`,
+    `- Verify command: ${details.verifyCommand ? `\`${details.verifyCommand}\`` : 'none'}`,
+    `- Inline follow-ups: ${details.inlineFollowUps ? 'enabled' : 'disabled'}`,
+    `- Direct PR branch push: ${details.allowPushToPrBranch ? 'enabled' : 'disabled'}`,
+  ]
+  if (commandTag === 'Configuration') {
+    const labels = details.repoConfig.policy.labels
+    lines.push(
+      `- Labels: \`${labels.ready}\`, \`${labels.spec}\`, \`${labels.needsInfo}\``,
+      `- Protected paths: ${details.protectedPaths?.length ?? 0} extra rule(s)`,
+    )
+  }
+  lines.push('', footer)
+  return lines.join('\n')
+}
+
+export function hasPulldStateMarker(body: unknown): boolean {
+  return typeof body === 'string' && PULLD_STATE_MARKER_PATTERN.test(body)
+}
+
+export function isBotGitHubActor(actor: Record<string, unknown> | null): boolean {
+  if (!actor)
+    return false
+  const actorType = typeof actor.type === 'string' ? actor.type.trim().toLowerCase() : ''
+  if (actorType === 'bot')
+    return true
+  const login = typeof actor.login === 'string' ? actor.login.trim().toLowerCase() : ''
+  return login.endsWith('[bot]')
+}
+
+export function isTrustedCommentAuthor(eventPayload: JsonObject | undefined, ownerLogin: string): boolean {
+  if (!eventPayload)
+    return false
+  const comment = githubObject(eventPayload.comment)
+  if (comment && isTrustedMaintainerAuthor(comment))
+    return true
+  const sender = githubObject(eventPayload.sender)
+  const senderLogin = typeof sender?.login === 'string' ? sender.login.trim() : undefined
+  if (senderLogin && senderLogin.toLowerCase() === ownerLogin.toLowerCase())
+    return true
+  if (sender && isTrustedMaintainerAuthor(sender))
+    return true
+  return false
+}
+
+export async function isTrustedCheckboxEditor(
+  eventPayload: JsonObject,
+  ownerLogin: string,
+  repoPath: string,
+  hasGitHubAuth: boolean,
+  github: GitHubRestHelper,
+): Promise<boolean> {
+  const sender = githubObject(eventPayload.sender)
+  const comment = githubObject(eventPayload.comment)
+  const senderLogin = typeof sender?.login === 'string' ? sender.login.trim() : undefined
+  const commentUser = githubObject(comment?.user)
+  const commentUserLogin = typeof commentUser?.login === 'string' ? commentUser.login.trim() : undefined
+
+  if (senderLogin && senderLogin.toLowerCase() === ownerLogin.toLowerCase())
+    return true
+  if (sender && isTrustedMaintainerAuthor(sender))
+    return true
+  if (sender && typeof sender.author_association === 'string')
+    return false
+  if (comment && isTrustedMaintainerAuthor(comment) && (!senderLogin || (commentUserLogin !== undefined && commentUserLogin.toLowerCase() === senderLogin.toLowerCase())))
+    return true
+  if (senderLogin && hasGitHubAuth) {
+    const permRes = await github.request('read', `${repoPath}/collaborators/${encodeURIComponent(senderLogin)}/permission`)
+    if (permRes._tag === 'Ok') {
+      const permission = githubObject(permRes.value.data)?.permission
+      if (permission === 'admin' || permission === 'maintain' || permission === 'write')
+        return true
+    }
+  }
+  return false
+}
+
+export async function isTrustedIssueLabeler(
+  eventPayload: JsonObject | undefined,
+  ownerLogin: string,
+  repoPath: string,
+  hasGitHubAuth: boolean,
+  github: GitHubRestHelper,
+): Promise<boolean> {
+  if (!eventPayload)
+    return false
+  const sender = githubObject(eventPayload.sender)
+  if (!sender || isBotGitHubActor(sender))
+    return false
+  const senderLogin = typeof sender.login === 'string' ? sender.login.trim() : undefined
+  if (senderLogin && senderLogin.toLowerCase() === ownerLogin.toLowerCase())
+    return true
+  if (isTrustedMaintainerAuthor(sender))
+    return true
+  if (typeof sender.author_association === 'string')
+    return false
+  const issue = githubObject(eventPayload.issue)
+  const issueUser = githubObject(issue?.user)
+  const issueUserLogin = typeof issueUser?.login === 'string' ? issueUser.login.trim() : undefined
+  if (issue && isTrustedMaintainerAuthor(issue) && senderLogin && issueUserLogin && issueUserLogin.toLowerCase() === senderLogin.toLowerCase())
+    return true
+  if (senderLogin && hasGitHubAuth) {
+    const permRes = await github.request('read', `${repoPath}/collaborators/${encodeURIComponent(senderLogin)}/permission`)
+    if (permRes._tag === 'Ok') {
+      const permission = githubObject(permRes.value.data)?.permission
+      if (permission === 'admin' || permission === 'maintain' || permission === 'write')
+        return true
+    }
+  }
+  return false
+}
+
+export function evaluatePostReviewGovernance(input: {
+  postReview: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
+  floor: MergeRiskFloorResult | undefined
+  trustTier: TrustTier
+  dismissedFingerprints: ReadonlySet<string>
+  repoConfig: RepoPulldConfig
+}): {
+  riskFlag: ReviewRiskFlag | undefined
+  autoMergeAllowed: boolean
+  autoMergeDenyReason: string | undefined
+} {
+  const { postReview, floor, trustTier, dismissedFingerprints, repoConfig } = input
+  const activeFindings = postReview?.findings !== undefined
+    ? (dismissedFingerprints.size > 0
+        ? postReview.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
+        : postReview.findings)
+    : undefined
+  const blockingCount = activeFindings !== undefined
+    ? activeFindings.filter(isBlockingFinding).length
+    : postReview?.event === 'REQUEST_CHANGES'
+      ? 1
+      : 0
+  const advisoryRisk = activeFindings !== undefined ? hasAdvisoryFindingRisk(activeFindings) : false
+  const worth = postReview?.worth
+  const visionFit = postReview?.visionFit
+  const scopeFit = postReview?.scopeFit
+  const isHardReject = worth === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise'
+
+  if (floor) {
+    assessPullRequest({
+      worth: worth ?? 3,
+      ...(visionFit !== undefined ? { visionFit } : {}),
+      ...(scopeFit !== undefined ? { scopeFit } : {}),
+      floor,
+      ciStatus: 'pending',
+      ...(activeFindings !== undefined ? { findings: activeFindings } : {}),
+      isUntrustedAuthor: trustTier === 'untrusted',
+      isFork: trustTier === 'untrusted',
+      isProseOnly: floor.isProseOnly,
+      hasTargetedTest: floor.testFiles > 0,
+      policy: repoConfig.policy,
+    })
+  }
+
+  let riskFlag: ReviewRiskFlag | undefined
+  if (blockingCount === 0 && !isHardReject) {
+    if (floor?.hasProtectedPaths) {
+      riskFlag = {
+        kind: 'delicate',
+        label: 'protected path',
+        ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
+      }
+    }
+    else if (floor?.hasSensitivePaths) {
+      riskFlag = {
+        kind: 'delicate',
+        label: 'sensitive path',
+        ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
+      }
+    }
+    else if (worth === 5) {
+      riskFlag = {
+        kind: 'delicate',
+        label: 'critical change',
+        reason: 'Critical-worth change requires human sign-off.',
+      }
+    }
+    else if (trustTier === 'untrusted') {
+      riskFlag = {
+        kind: 'review',
+        label: 'fork PR',
+        reason: 'External fork pull request requires maintainer review.',
+      }
+    }
+    else if (scopeFit === 'ScopeCreep') {
+      riskFlag = {
+        kind: 'review',
+        label: 'scope creep',
+        reason: 'Pull request scope extends beyond its stated goal.',
+      }
+    }
+    else if (visionFit === 'Reconsider') {
+      riskFlag = {
+        kind: 'review',
+        label: 'vision check',
+        reason: 'Alignment with repository direction needs confirmation.',
+      }
+    }
+    else if (floor && (floor.risk._tag === 'Sensitive' || floor.easeFloor <= 2)) {
+      riskFlag = {
+        kind: 'delicate',
+        label: 'high risk',
+        ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
+      }
+    }
+  }
+
+  let autoMergeDenyReason: string | undefined
+  if (!floor)
+    autoMergeDenyReason = 'merge risk floor could not be verified'
+  else if (floor.risk._tag !== 'Contained')
+    autoMergeDenyReason = `merge risk is ${floor.risk._tag} (${floor.reasons[0] ?? floor.risk.reason})`
+  else if (floor.hasProtectedPaths)
+    autoMergeDenyReason = 'pull request touches protected paths'
+  else if (floor.hasSensitivePaths)
+    autoMergeDenyReason = 'pull request touches sensitive paths'
+  else if (trustTier === 'untrusted')
+    autoMergeDenyReason = 'untrusted or external fork pull requests are not eligible'
+  else if (blockingCount > 0)
+    autoMergeDenyReason = `${blockingCount} blocking finding(s) remain`
+  else if (advisoryRisk)
+    autoMergeDenyReason = 'advisory finding risk requires human review'
+  else if (visionFit !== undefined && visionFit !== 'Aligned')
+    autoMergeDenyReason = `visionFit is ${visionFit}`
+  else if (scopeFit !== undefined && scopeFit !== 'Focused')
+    autoMergeDenyReason = `scopeFit is ${scopeFit}`
+  else if (worth !== undefined && (worth <= 1 || worth >= 5))
+    autoMergeDenyReason = `worth ${worth} is outside auto-merge range (2 to 4)`
+  else if (floor.easeFloor < repoConfig.policy.fastMerge.minEase)
+    autoMergeDenyReason = `ease floor ${floor.easeFloor} is below fastMerge.minEase ${repoConfig.policy.fastMerge.minEase}`
+
+  return {
+    riskFlag,
+    autoMergeAllowed: autoMergeDenyReason === undefined,
+    autoMergeDenyReason,
+  }
+}
+
+export function hasBlockingReviewOutcome(
+  proposals: readonly SafeOutputProposal[],
+  dismissedFingerprints?: ReadonlySet<string>,
+): boolean {
+  for (const proposal of proposals) {
+    if (proposal.type !== 'post_review')
+      continue
+    if (proposal.worth === 0 || proposal.visionFit === 'Misaligned' || proposal.scopeFit === 'WrongPremise')
+      return true
+    if (proposal.findings !== undefined) {
+      const active = dismissedFingerprints && dismissedFingerprints.size > 0
+        ? proposal.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
+        : proposal.findings
+      if (active.some(isBlockingFinding))
+        return true
+    }
+    else if (proposal.event === 'REQUEST_CHANGES') {
+      return true
+    }
+  }
+  return false
+}
+
+export function inferTriggerFromEvent(eventName: string | undefined): JobTrigger {
+  switch (eventName) {
+    case 'pull_request':
+    case 'pull_request_target':
+      return 'pr_review'
+    case 'pull_request_review_comment':
+      return 'review_comment'
+    case 'issue_comment':
+      return 'issue_comment'
+    case 'issues':
+      return 'issue_opened'
+    case 'workflow_run':
+      return 'ci_failure'
+    case 'schedule':
+      return 'schedule'
+    case 'release':
+      return 'post_release'
+    default:
+      return 'manual'
+  }
+}
+
+export async function readEventPayload(eventPath: string | undefined): Promise<JsonObject | undefined> {
+  if (!eventPath)
+    return undefined
+  const raw = await readFile(eventPath, 'utf8').catch(() => '')
+  if (!raw)
+    return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  }
+  catch {
+    return undefined
+  }
+  if (!isPlainObject(parsed) || !isJsonValue(parsed))
+    return undefined
+  return parsed as JsonObject
+}
+
+export function extractEventMetadata(parsed: JsonObject | undefined): {
+  prNumber?: number
+  issueNumber?: number
+  headSha?: string
+  baseRef?: string
+  defaultBranch?: string
+  isFork?: boolean
+  prTitle?: string
+  prBody?: string
+  issueTitle?: string
+  issueBody?: string
+  commentBody?: string
+} {
+  if (!parsed)
+    return {}
+
+  const pr = isPlainObject(parsed.pull_request) ? parsed.pull_request : null
+  const issue = isPlainObject(parsed.issue) ? parsed.issue : null
+  const comment = isPlainObject(parsed.comment) ? parsed.comment : null
+  const repo = isPlainObject(parsed.repository) ? parsed.repository : null
+  const workflowRun = isPlainObject(parsed.workflow_run) ? parsed.workflow_run : null
+  const prHead = pr && isPlainObject(pr.head) ? pr.head : null
+  const prBase = pr && isPlainObject(pr.base) ? pr.base : null
+  const prHeadRepo = prHead && isPlainObject(prHead.repo) ? prHead.repo : null
+  const wfHeadRepo = workflowRun && isPlainObject(workflowRun.head_repository) ? workflowRun.head_repository : null
+
+  const prNumber = typeof pr?.number === 'number'
+    ? pr.number
+    : typeof issue?.number === 'number' && isPlainObject(issue.pull_request)
+      ? issue.number
+      : undefined
+  const issueNumber = typeof issue?.number === 'number' && !isPlainObject(issue.pull_request)
+    ? issue.number
+    : undefined
+  const headSha = typeof prHead?.sha === 'string' ? prHead.sha : undefined
+  const baseRef = typeof prBase?.ref === 'string' ? prBase.ref : undefined
+  const defaultBranch = typeof repo?.default_branch === 'string' && repo.default_branch.trim().length > 0
+    ? repo.default_branch.trim()
+    : undefined
+  const repoFull = typeof repo?.full_name === 'string' && repo.full_name.trim().length > 0
+    ? repo.full_name.trim().toLowerCase()
+    : undefined
+  const headRepoFull = typeof prHeadRepo?.full_name === 'string' && prHeadRepo.full_name.trim().length > 0
+    ? prHeadRepo.full_name.trim().toLowerCase()
+    : undefined
+  const wfHeadRepoFull = typeof wfHeadRepo?.full_name === 'string' && wfHeadRepo.full_name.trim().length > 0
+    ? wfHeadRepo.full_name.trim().toLowerCase()
+    : undefined
+  const isPrFork = pr !== null && (!repoFull || !headRepoFull || repoFull !== headRepoFull)
+  const isWorkflowRunFork = workflowRun !== null && (!repoFull || !wfHeadRepoFull || repoFull !== wfHeadRepoFull)
+  const isFork = isPrFork || isWorkflowRunFork
+  const prTitle = typeof pr?.title === 'string' ? pr.title : undefined
+  const prBody = typeof pr?.body === 'string' ? pr.body.slice(0, 16_000) : undefined
+  const issueTitle = typeof issue?.title === 'string' ? issue.title : undefined
+  const issueBody = typeof issue?.body === 'string' ? issue.body.slice(0, 16_000) : undefined
+  const commentBody = typeof comment?.body === 'string' ? comment.body.slice(0, 16_000) : undefined
+
+  return {
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(issueNumber !== undefined ? { issueNumber } : {}),
+    ...(headSha ? { headSha } : {}),
+    ...(baseRef ? { baseRef } : {}),
+    ...(defaultBranch ? { defaultBranch } : {}),
+    ...(isFork ? { isFork } : {}),
+    ...(prTitle ? { prTitle } : {}),
+    ...(prBody ? { prBody } : {}),
+    ...(issueTitle ? { issueTitle } : {}),
+    ...(issueBody ? { issueBody } : {}),
+    ...(commentBody ? { commentBody } : {}),
+  }
+}

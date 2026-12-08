@@ -1,3 +1,4 @@
+import type { AutomationContext, AutomationScriptReturn, RunAutomationScriptOptions } from 'pulld/automation'
 import type { PulldDaemonOptions } from 'pulld/daemon'
 import type { ClaudeAuthenticationOptions } from 'pulld/drivers'
 import type { GitHubClient } from 'pulld/github'
@@ -5,13 +6,16 @@ import type { ReviewPolicy } from 'pulld/presets'
 import type { PulldPlugin } from 'pulld/profile'
 import type { JobSpec } from 'pulld/protocol'
 import type { SafePublisherOptions } from 'pulld/publisher'
-import { createBuiltinReadTools, createPulldToolRegistry, definePulldPlugin, definePulldTool, ok } from 'pulld'
+import type { PulldToolRegistry } from 'pulld/tools'
+import { definePulldPlugin, ok } from 'pulld'
+import { loadRepoToolModule, runAutomationModule, runAutomationScript } from 'pulld/automation'
 import { startPulldDaemon } from 'pulld/daemon'
 import { checkClaudeAuthentication, createDefaultDrivers } from 'pulld/drivers'
 import { createGitHubClient } from 'pulld/github'
 import { assessPullRequest, evaluateMergeRiskFloor, parseReviewPolicyYaml, selectEffectiveModelTier } from 'pulld/presets'
 import { parseJobSpec } from 'pulld/protocol'
 import { createSafeOutputsPublisher } from 'pulld/publisher'
+import { createBuiltinReadTools, createPulldToolRegistry, definePulldTool } from 'pulld/tools'
 
 const plugin: PulldPlugin = definePulldPlugin({
   name: 'public-type-consumer',
@@ -71,7 +75,7 @@ export function evaluatePreset(yamlText: string): ReviewPolicy | null {
   return policy
 }
 
-export function createTools() {
+export function createTools(): PulldToolRegistry {
   const custom = definePulldTool<{ tag: string }>({
     name: 'custom-read',
     description: 'Read custom metadata.',
@@ -80,6 +84,22 @@ export function createTools() {
     run: async input => ok(input.tag),
   })
   return createPulldToolRegistry([...createBuiltinReadTools(), custom])
+}
+
+export function runAutomation(options: RunAutomationScriptOptions) {
+  return runAutomationScript(options)
+}
+
+export function runAutomationMod(options: RunAutomationScriptOptions) {
+  return runAutomationModule(options)
+}
+
+export function loadToolsModule(workspaceDir: string, scriptPath: string) {
+  return loadRepoToolModule({ workspaceDir, scriptPath })
+}
+
+export function checkAutomationHandler(ctx: AutomationContext): AutomationScriptReturn {
+  return ctx.stateIssue ? null : { prompt: 'Inspect repository.' }
 }
 
 void invalidPlugin

@@ -4,6 +4,7 @@
   "version": "0.15.0",
   "description": "Self-hosted, zero-API-key, agent-agnostic pull request daemon for GitHub primitives.",
   "license": "MIT",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./dist/types/index.d.ts",
@@ -36,16 +37,25 @@
     "./presets": {
       "types": "./dist/types/presets/index.d.ts",
       "import": "./dist/presets/index.mjs"
+    },
+    "./tools": {
+      "types": "./dist/types/tools.d.ts",
+      "import": "./dist/tools.mjs"
+    },
+    "./automation": {
+      "types": "./dist/types/automation.d.ts",
+      "import": "./dist/automation.mjs"
     }
   },
   "bin": {
-    "pulld": "./dist/cli.mjs"
+    "pulld": "./bin/pulld.mjs"
   },
   "files": [
     "COMPLIANCE.md",
     "GLOSSARY.md",
     "LICENSE.md",
     "README.md",
+    "bin",
     "dist",
     "docs",
     "examples"

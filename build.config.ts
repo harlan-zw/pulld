@@ -16,6 +16,8 @@ export default defineBuildConfig({
         './src/publisher.ts',
         './src/github.ts',
         './src/presets/index.ts',
+        './src/tools.ts',
+        './src/automation.ts',
       ],
       dts: false,
     },

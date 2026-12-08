@@ -1,5 +1,7 @@
-import type { GitHubAccess, GitHubAppAuth } from './github-auth.ts'
-import type { EaseTier, MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
+import type { LoadStateIssueOptions, StateIssueComment, StateIssueContext } from './action/state.ts'
+import type { BuildVerifyEnvOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
+import type { GitHubAppAuth } from './github-auth.ts'
+import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
 import type { PublisherIdentity } from './profile.ts'
 import type {
   AgentBackend,
@@ -17,17 +19,53 @@ import type {
   TrustTier,
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
-import type { RepoPulldConfig } from './repo-policy.ts'
 import type { ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
 import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { appendFile, readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { promisify } from 'node:util'
+import {
+  evaluatePostReviewGovernance,
+  extractEffectivePreviousHeadline,
+  extractEventMetadata,
+  hasBlockingReviewOutcome,
+  hasPulldStateMarker,
+  inferTriggerFromEvent,
+  isBotGitHubActor,
+  isTrustedCheckboxEditor,
+  isTrustedCommentAuthor,
+  isTrustedIssueLabeler,
+  readEventPayload,
+  renderDeterministicCommandReply,
+  renderWorkingStatusComment,
+  ZERO_TOUCH_EVENTS,
+} from './action/router.ts'
+import {
+  buildPatchPullRequestFiles,
+  buildPullRequestDiffContext,
+  capturePullRequestDiffText,
+  collectPullRequestFilesFromGit,
+  computeIncrementalReviewDiff,
+  fetchIssueTriageEase,
+  fetchOpenBotPriorFindings,
+  fetchPullRequestFiles,
+  formatStatePromptInstructions,
+  inspectBotPrComments,
+  loadStateIssue,
+  toStateIssueJson,
+} from './action/state.ts'
+import {
+  buildVerifyEnv,
+  buildVerifyInvocation,
+  defaultVerifyPatch,
+  normalizeActionBaseBranch,
+  resolvePatchVerifyChain,
+  resolveTrustedGitHubServerOrigin,
+} from './action/verify.ts'
 import {
   evaluateBuiltInRoutineGate,
   loadRepoToolModule,
@@ -39,14 +77,12 @@ import { containsRawProposalsPayload, MALFORMED_PROPOSALS_DIAGNOSTIC } from './d
 import { detectRevertTarget } from './finding-scope.ts'
 import {
   createGitHubAppAuth,
-  githubHttpFailure,
   githubId,
   githubObject,
-  githubTransportFailure,
   parseRepositoryName,
-  readGitHubJson,
 } from './github-auth.ts'
 import { parseGitHubCommand } from './github-commands.ts'
+import { createGitHubRestHelper } from './github.ts'
 import { detectCheckedControls, renderWorkingReviewComment } from './interactive-controls.ts'
 import {
   checkPrConformance,
@@ -56,7 +92,7 @@ import {
 } from './pr-conformance.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
-import { assessPullRequest, detectImplementationDrift, hasAdvisoryFindingRisk, isBlockingFinding, worthToValue } from './presets/scoring.ts'
+import { detectImplementationDrift, worthToValue } from './presets/scoring.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -77,15 +113,8 @@ import {
 } from './protocol.ts'
 import {
   createSafeOutputsPublisher,
-  extractPatchPaths,
-  formatStateMarker,
   isTrustedBotAuthor,
-  isTrustedMaintainerAuthor,
-  isTrustedStateAuthor,
-  MAX_STATE_ISSUE_PAGES,
-  parseGitHubLinkHeader,
   resolvePatchBranchName,
-  toSameOriginApiPath,
   validateProposalPolicy,
 } from './publisher.ts'
 import {
@@ -94,17 +123,10 @@ import {
   resolveZeroTouchDefaults,
 } from './repo-policy.ts'
 import {
-  extractDismissedFingerprints,
-  extractFindingFingerprints,
   extractFindingSummaryByFingerprint,
   extractReviewedSha,
-  extractStatusHeadline,
-  findingFingerprint,
   formatDismissedMarker,
-  formatOverviewMarker,
-  formatReviewedShaMarker,
   formatReviewFooter,
-  formatTriageMarker,
 } from './review-format.ts'
 import { redactSecrets, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
@@ -118,7 +140,20 @@ import {
 } from './tools.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
+export { buildVerifyEnv, buildVerifyInvocation, loadStateIssue }
+export type {
+  BuildVerifyEnvOptions,
+  LoadStateIssueOptions,
+  StateIssueComment,
+  StateIssueContext,
+  VerifyExecutionInput,
+  VerifyExecutionResult,
+  VerifyRoundSummary,
+}
+
 const execFileAsync = promisify(execFile)
+
+type PatchProposal = Extract<SafeOutputProposal, { type: 'propose_patch' }>
 
 export interface ActionWebSocket {
   readonly readyState: number
@@ -128,43 +163,9 @@ export interface ActionWebSocket {
   removeEventListener?: (type: 'open' | 'message' | 'close' | 'error', listener: (event: unknown) => void) => void
 }
 
-export interface VerifyRoundSummary {
-  round: number
-  passed: boolean
-  outputTail: string
-}
-
 export interface AgentTraceEntry {
   stream: string
   summary: string
-}
-
-export interface VerifyExecutionInput {
-  round: number
-  proposal: Extract<SafeOutputProposal, { type: 'propose_patch' }>
-  /** Earlier patches in the same round forming the ancestor chain when `proposal.baseBranch` stacks on them. */
-  ancestorProposals?: readonly Extract<SafeOutputProposal, { type: 'propose_patch' }>[]
-  /** Remote base branch to fetch and check out before applying patches when stacking on an existing remote branch. */
-  baseRef?: string
-  /** Exact commit SHA already resolved for `baseRef` earlier in this verification batch (prevents re-fetching). */
-  pinnedBaseSha?: string
-  /** Repository slug (`owner/name`) used to construct the canonical HTTPS GitHub fetch URL when `gitAuthToken` is set. */
-  repository?: string
-  /** GitHub server origin (defaults to `https://github.com`) used to scope authenticated fetches. */
-  githubServerUrl?: string
-  /** Optional read-only GitHub auth token used only for authenticated `git fetch` of private remote base branches. */
-  gitAuthToken?: string
-  verifyCommand: string
-  workspaceDir: string
-  bwrapAvailable?: boolean
-  signal?: AbortSignal
-}
-
-export interface VerifyExecutionResult {
-  passed: boolean
-  output: string
-  /** Resolved commit SHA of `baseRef` when verifying against a remote stack base. */
-  resolvedBaseSha?: string
 }
 
 export interface RunActionOptions {
@@ -244,262 +245,6 @@ export interface ActionRunResult {
   proposals: SafeOutputProposal[]
   published: PublishedOutput[]
   shouldFail: boolean
-}
-
-export interface LoadStateIssueOptions {
-  repository: string
-  stateKey: string
-  token?: string
-  appAuth?: GitHubAppAuth
-  identity?: PublisherIdentity
-  appId?: number
-  githubApiUrl?: string
-  fetch?: typeof globalThis.fetch
-  signal?: AbortSignal
-}
-
-export interface StateIssueComment {
-  id: number
-  author: string
-  authorAssociation: string
-  createdAt: string
-  body: string
-}
-
-export interface StateIssueContext {
-  stateKey: string
-  number: number
-  title: string
-  state: 'open'
-  url: string
-  updatedAt: string
-  labels: string[]
-  body: string
-  comments: StateIssueComment[]
-}
-
-function toStateIssueJson(stateIssue: StateIssueContext): JsonObject {
-  return {
-    stateKey: stateIssue.stateKey,
-    number: stateIssue.number,
-    title: stateIssue.title,
-    state: stateIssue.state,
-    url: stateIssue.url,
-    updatedAt: stateIssue.updatedAt,
-    labels: [...stateIssue.labels],
-    body: stateIssue.body,
-    comments: stateIssue.comments.map(comment => ({
-      id: comment.id,
-      author: comment.author,
-      authorAssociation: comment.authorAssociation,
-      createdAt: comment.createdAt,
-      body: comment.body,
-    })),
-  }
-}
-
-const MAX_STATE_ISSUE_BODY_CHARS = 12_000
-const MAX_STATE_COMMENT_BODY_CHARS = 2_000
-const MAX_STATE_COMMENTS = 20
-
-export async function loadStateIssue(options: LoadStateIssueOptions): Promise<Result<StateIssueContext | null, TaskFailure>> {
-  const parsedRepo = parseRepositoryName(options.repository)
-  if (parsedRepo._tag === 'Err')
-    return parsedRepo
-  const stateKey = normalizeStateKey(options.stateKey)
-  if (!isValidStateKey(stateKey))
-    return err({ _tag: 'Configuration', message: `Invalid stateKey: "${options.stateKey}".` })
-
-  let authToken: string | undefined
-  if (options.appAuth) {
-    const credential = await options.appAuth.token(options.repository, 'comment', options.signal)
-    if (credential._tag === 'Err')
-      return credential
-    authToken = credential.value.token
-  }
-  else if (options.token && options.token.trim().length > 0) {
-    authToken = options.token.trim()
-  }
-  if (!authToken)
-    return ok(null)
-
-  const fetchFn = options.fetch ?? globalThis.fetch
-  const apiBase = (options.githubApiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
-  const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
-  const trustAppId = options.appAuth?.appId ?? options.identity?.appId ?? options.appId
-  const trustOptions: TrustedStateAuthorOptions = {
-    ...(options.identity?.actorLogin ? { actorLogin: options.identity.actorLogin } : {}),
-    ...(trustAppId !== undefined ? { appId: trustAppId } : {}),
-  }
-
-  const githubGet = async (path: string): Promise<Result<{ data: unknown, linkHeader: string | null }, TaskFailure>> => {
-    const response = await Promise.resolve().then(() => fetchFn(`${apiBase}${path}`, {
-      method: 'GET',
-      headers: {
-        'authorization': `Bearer ${authToken}`,
-        'accept': 'application/vnd.github+json',
-        'user-agent': 'pulld',
-        'x-github-api-version': '2022-11-28',
-      },
-      signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
-      redirect: 'error',
-    })).then(ok, () => err<TaskFailure>(githubTransportFailure(options.signal)))
-
-    if (response._tag === 'Err')
-      return response
-    if (!response.value.ok) {
-      const failure = githubHttpFailure(response.value, Date.now())
-      await response.value.body?.cancel().catch(() => {
-        // Response already failed with an HTTP status; cancel errors cannot change the failure.
-      })
-      return err(failure)
-    }
-    const linkHeader = response.value.headers.get('link')
-    const json = await readGitHubJson(response.value, undefined, options.signal)
-    if (json._tag === 'Err')
-      return json
-    return ok({ data: json.value, linkHeader })
-  }
-
-  const stateMarker = formatStateMarker(stateKey)
-  let existing: Record<string, unknown> | undefined
-  let nextPath: string | null = `${repoPath}/issues?state=open&per_page=100`
-  for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextPath; page++) {
-    const listed = await githubGet(nextPath)
-    if (listed._tag === 'Err')
-      return listed
-
-    if (Array.isArray(listed.value.data)) {
-      existing = listed.value.data
-        .map(githubObject)
-        .find(item =>
-          item !== null
-          && !('pull_request' in item)
-          && githubId(item.number)
-          && typeof item.body === 'string'
-          && item.body.includes(stateMarker)
-          && isTrustedStateAuthor(item, trustOptions),
-        ) ?? undefined
-    }
-    if (existing)
-      break
-
-    const links = parseGitHubLinkHeader(listed.value.linkHeader)
-    nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
-  }
-
-  if (!existing || !githubId(existing.number))
-    return ok(null)
-
-  const extractTrustedComments = (rawData: unknown): StateIssueComment[] => {
-    if (!Array.isArray(rawData))
-      return []
-    const parsed: StateIssueComment[] = []
-    for (const rawComment of rawData) {
-      const commentObj = githubObject(rawComment)
-      // Only human maintainer comments (OWNER/MEMBER/COLLABORATOR) may steer trusted state runs;
-      // bot comments (including untrusted fork-review outputs) are excluded to prevent cross-tier injection.
-      if (!commentObj || !githubId(commentObj.id) || !isTrustedMaintainerAuthor(commentObj))
-        continue
-      const userObj = githubObject(commentObj.user)
-      parsed.push({
-        id: commentObj.id,
-        author: typeof userObj?.login === 'string' ? userObj.login : 'unknown',
-        authorAssociation: typeof commentObj.author_association === 'string' ? commentObj.author_association : 'NONE',
-        createdAt: typeof commentObj.created_at === 'string' ? commentObj.created_at : '',
-        body: typeof commentObj.body === 'string' ? truncateOutput(commentObj.body, MAX_STATE_COMMENT_BODY_CHARS) : '',
-      })
-    }
-    return parsed
-  }
-
-  const commentsPage1 = await githubGet(`${repoPath}/issues/${existing.number}/comments?per_page=100`)
-  if (commentsPage1._tag === 'Err')
-    return commentsPage1
-
-  let comments: StateIssueComment[]
-  const commentLinks = parseGitHubLinkHeader(commentsPage1.value.linkHeader)
-  const lastLinkPath = commentLinks.last ? toSameOriginApiPath(commentLinks.last, apiBase) : null
-  const lastPageNumber = commentLinks.last
-    ? (() => {
-        try {
-          return Number(new URL(commentLinks.last, apiBase).searchParams.get('page'))
-        }
-        catch {
-          return Number.NaN
-        }
-      })()
-    : Number.NaN
-
-  if (lastLinkPath && Number.isSafeInteger(lastPageNumber) && lastPageNumber > 1) {
-    const lastPageRes = await githubGet(lastLinkPath)
-    if (lastPageRes._tag === 'Err')
-      return lastPageRes
-    const lastTrusted = extractTrustedComments(lastPageRes.value.data)
-    if (lastTrusted.length >= MAX_STATE_COMMENTS) {
-      comments = lastTrusted.slice(-MAX_STATE_COMMENTS)
-    }
-    else if (lastPageNumber === 2) {
-      comments = [...extractTrustedComments(commentsPage1.value.data), ...lastTrusted].slice(-MAX_STATE_COMMENTS)
-    }
-    else {
-      const prevPageRes = await githubGet(`${repoPath}/issues/${existing.number}/comments?per_page=100&page=${lastPageNumber - 1}`)
-      if (prevPageRes._tag === 'Err')
-        return prevPageRes
-      comments = [...extractTrustedComments(prevPageRes.value.data), ...lastTrusted].slice(-MAX_STATE_COMMENTS)
-    }
-  }
-  else {
-    comments = extractTrustedComments(commentsPage1.value.data).slice(-MAX_STATE_COMMENTS)
-  }
-
-  const labels: string[] = []
-  if (Array.isArray(existing.labels)) {
-    for (const rawLabel of existing.labels) {
-      if (typeof rawLabel === 'string' && rawLabel.trim().length > 0) {
-        labels.push(rawLabel.trim())
-      }
-      else {
-        const labelObj = githubObject(rawLabel)
-        if (typeof labelObj?.name === 'string' && labelObj.name.trim().length > 0)
-          labels.push(labelObj.name.trim())
-      }
-    }
-  }
-
-  return ok({
-    stateKey,
-    number: existing.number,
-    title: typeof existing.title === 'string' ? existing.title : '',
-    state: 'open',
-    url: typeof existing.html_url === 'string' ? existing.html_url : '',
-    updatedAt: typeof existing.updated_at === 'string' ? existing.updated_at : '',
-    labels,
-    body: truncateOutput(typeof existing.body === 'string' ? existing.body : '', MAX_STATE_ISSUE_BODY_CHARS),
-    comments,
-  })
-}
-
-function formatStatePromptInstructions(stateKey: string, stateIssue: StateIssueContext | null, canUpsert: boolean): string {
-  if (stateIssue) {
-    return [
-      '## Persistent Issue State',
-      `State key: \`${stateKey}\`.`,
-      `An open tracking issue exists: #${stateIssue.number} (${stateIssue.title}).`,
-      'Read `.pulld-context.json` (`stateIssue`) before acting, including any maintainer comments (`authorAssociation` of `OWNER`, `MEMBER`, or `COLLABORATOR`).',
-      ...(canUpsert
-        ? [`Use \`upsert_issue\` with \`stateKey: "${stateKey}"\` to update issue #${stateIssue.number} in place, or set \`state: "closed"\` when all findings are resolved.`]
-        : []),
-    ].join('\n')
-  }
-  return [
-    '## Persistent Issue State',
-    `State key: \`${stateKey}\`.`,
-    'No open tracking issue exists yet for this state key.',
-    ...(canUpsert
-      ? [`Use \`upsert_issue\` with \`stateKey: "${stateKey}"\` only if actionable findings remain. If everything is clean, omit \`upsert_issue\` or emit \`state: "closed"\`.`]
-      : []),
-  ].join('\n')
 }
 
 export async function mintGitHubOidcToken(options: {
@@ -594,418 +339,6 @@ function deduplicateFinalProposals(proposals: readonly SafeOutputProposal[]): Sa
     const key = normalizeStateKey(proposal.stateKey) || proposal.stateKey.trim()
     return lastUpsertIndexByKey.get(key) === index
   })
-}
-
-async function runGitResetClean(workspaceDir: string): Promise<void> {
-  await execFileAsync('git', ['reset', '--hard', 'HEAD'], { cwd: workspaceDir, maxBuffer: 1024 * 1024 }).catch(() => {
-    // Best-effort reset before/after verify round.
-  })
-  await execFileAsync('git', ['clean', '-fd'], { cwd: workspaceDir, maxBuffer: 1024 * 1024 }).catch(() => {
-    // Best-effort clean before/after verify round.
-  })
-}
-
-const SAFE_VERIFY_ENV_EXACT = new Set([
-  'PATH',
-  'HOME',
-  'USER',
-  'LOGNAME',
-  'SHELL',
-  'TERM',
-  'LANG',
-  'TMPDIR',
-  'TMP',
-  'TEMP',
-  'CI',
-  'NODE_ENV',
-  'NODE_OPTIONS',
-  'PNPM_HOME',
-  'CARGO_HOME',
-  'RUSTUP_HOME',
-  'GOPATH',
-  'GOROOT',
-  'VIRTUAL_ENV',
-  'TZ',
-])
-
-const SAFE_VERIFY_ENV_PREFIXES = ['LC_', 'XDG_', 'COREPACK_']
-
-export interface BuildVerifyEnvOptions {
-  /** When true (bwrap read-only rootfs), redirect cache/store/state dirs to writable /tmp. */
-  isolated?: boolean
-}
-
-/**
- * Returns a minimal sanitized environment for in-runner `verify` commands so
- * agent-edited test scripts cannot exfiltrate GITHUB_TOKEN, OIDC tokens, or app keys.
- */
-export function buildVerifyEnv(
-  sourceEnv: NodeJS.ProcessEnv = process.env,
-  options: BuildVerifyEnvOptions = {},
-): Record<string, string> {
-  const safe: Record<string, string> = {}
-  for (const [key, value] of Object.entries(sourceEnv)) {
-    if (value === undefined)
-      continue
-    if (/TOKEN|SECRET|KEY|PASSWORD|CREDENTIAL|AUTH/i.test(key))
-      continue
-    if (SAFE_VERIFY_ENV_EXACT.has(key) || SAFE_VERIFY_ENV_PREFIXES.some(prefix => key.startsWith(prefix)))
-      safe[key] = value
-  }
-  const pnpmHome = safe.PNPM_HOME?.trim()
-  if (pnpmHome) {
-    const pathEntries = (safe.PATH ?? '').split(':').filter(Boolean)
-    if (!pathEntries.includes(pnpmHome))
-      safe.PATH = [pnpmHome, ...pathEntries].join(':')
-  }
-  if (options.isolated) {
-    safe.TMPDIR = '/tmp'
-    safe.XDG_CACHE_HOME = '/tmp/pulld-verify-cache'
-    safe.XDG_STATE_HOME = '/tmp/pulld-verify-state'
-    safe.XDG_DATA_HOME = '/tmp/pulld-verify-data'
-    safe.COREPACK_HOME = '/tmp/pulld-verify-corepack'
-    safe.npm_config_cache = '/tmp/pulld-verify-npm-cache'
-    safe.pnpm_config_store_dir = '/tmp/pulld-verify-pnpm-store'
-    safe.pnpm_config_manage_package_manager_versions = 'false'
-    safe.pnpm_config_verify_deps_before_run = 'false'
-  }
-  return safe
-}
-
-export function buildVerifyInvocation(
-  verifyCommand: string,
-  workspaceDir: string,
-  useBwrap: boolean,
-): { command: string, args: string[] } {
-  if (!useBwrap) {
-    return {
-      command: 'bash',
-      args: ['-lc', verifyCommand],
-    }
-  }
-  const resolvedWorkspace = resolve(workspaceDir)
-  // Mount --ro-bind / / before --proc /proc and --dev /dev so the new PID
-  // namespace's /proc hides the parent node process's /proc/$PPID/environ, and
-  // mount --tmpfs /tmp before --bind workspaceDir so workspaces under /tmp remain visible.
-  return {
-    command: 'bwrap',
-    args: [
-      '--die-with-parent',
-      '--unshare-pid',
-      '--unshare-ipc',
-      '--ro-bind',
-      '/',
-      '/',
-      '--proc',
-      '/proc',
-      '--dev',
-      '/dev',
-      '--tmpfs',
-      '/tmp',
-      '--bind',
-      resolvedWorkspace,
-      resolvedWorkspace,
-      '--chdir',
-      resolvedWorkspace,
-      '--',
-      'bash',
-      '-lc',
-      verifyCommand,
-    ],
-  }
-}
-
-function resolveTrustedGitHubServerOrigin(githubServerUrl?: string, githubApiUrl?: string): string | undefined {
-  const rawServer = githubServerUrl?.trim()
-  if (rawServer) {
-    try {
-      const parsed = new URL(rawServer)
-      if (parsed.protocol === 'https:' && parsed.hostname.length > 0 && !parsed.username && !parsed.password)
-        return parsed.origin
-      return undefined
-    }
-    catch {
-      return undefined
-    }
-  }
-  const rawApi = githubApiUrl?.trim()
-  if (rawApi) {
-    try {
-      const parsed = new URL(rawApi)
-      if (parsed.protocol !== 'https:' || parsed.hostname.length === 0 || parsed.username || parsed.password)
-        return undefined
-      if (parsed.hostname.toLowerCase() === 'api.github.com')
-        return 'https://github.com'
-      if (parsed.pathname.replace(/\/+$/, '').toLowerCase() === '/api/v3')
-        return parsed.origin
-      // Unknown custom API URL without explicit githubServerUrl: do not guess github.com and risk leaking Enterprise tokens.
-      return undefined
-    }
-    catch {
-      return undefined
-    }
-  }
-  return 'https://github.com'
-}
-
-function normalizeActionBaseBranch(baseRef?: string): string {
-  const trimmed = baseRef?.trim()
-  if (!trimmed)
-    return 'main'
-  return trimmed
-    .replace(/^refs\/remotes\/origin\//, '')
-    .replace(/^refs\/heads\//, '')
-    .replace(/^origin\//, '')
-}
-
-type PatchProposal = Extract<SafeOutputProposal, { type: 'propose_patch' }>
-
-function resolvePatchVerifyChain(
-  patches: readonly PatchProposal[],
-  index: number,
-  defaultBaseBranch: string,
-  jobId: string,
-  exactBaseRefIndices?: ReadonlySet<number>,
-  destinationBranchByIndex?: ReadonlyMap<number, string>,
-): { ancestorProposals: PatchProposal[], remoteBaseRef?: string } {
-  const findPrecedingParent = (cursor: number, requestedBase: string): number | undefined => {
-    const exactOnly = exactBaseRefIndices?.has(cursor) === true
-    let aliasMatch: number | undefined
-    for (let j = cursor - 1; j >= 0; j--) {
-      const earlier = patches[j]!
-      const explicitDest = destinationBranchByIndex?.get(j)
-      const resolved = explicitDest ?? resolvePatchBranchName(earlier.branchName, earlier.title, jobId)
-      if (resolved === requestedBase)
-        return j
-      if (!exactOnly && !explicitDest && aliasMatch === undefined && earlier.branchName?.trim() === requestedBase)
-        aliasMatch = j
-    }
-    return aliasMatch
-  }
-
-  const ancestorsReversed: PatchProposal[] = []
-  const visited = new Set<number>([index])
-  let cursor = index
-  while (true) {
-    const requestedBase = patches[cursor]?.baseBranch?.trim()
-    if (!requestedBase)
-      break
-    const parentIdx = findPrecedingParent(cursor, requestedBase)
-    if (parentIdx === undefined || visited.has(parentIdx))
-      break
-    visited.add(parentIdx)
-    ancestorsReversed.push(patches[parentIdx]!)
-    cursor = parentIdx
-  }
-
-  const rootBase = patches[cursor]?.baseBranch?.trim()
-  const matchedEarlier = rootBase ? findPrecedingParent(cursor, rootBase) !== undefined : false
-  const remoteBaseRef = rootBase && rootBase !== defaultBaseBranch && !matchedEarlier
-    ? rootBase
-    : undefined
-
-  return {
-    ancestorProposals: ancestorsReversed.reverse(),
-    ...(remoteBaseRef ? { remoteBaseRef } : {}),
-  }
-}
-
-async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<VerifyExecutionResult> {
-  const tempDir = await mkdtemp(join(tmpdir(), 'pulld-verify-'))
-  const originalHeadBranch = await execFileAsync('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
-    cwd: input.workspaceDir,
-    maxBuffer: 1024 * 1024,
-  }).then(({ stdout }) => stdout.trim(), () => '')
-  const originalHeadRef = originalHeadBranch || await execFileAsync('git', ['rev-parse', 'HEAD'], {
-    cwd: input.workspaceDir,
-    maxBuffer: 1024 * 1024,
-  }).then(({ stdout }) => stdout.trim(), () => '')
-  let switchedBaseRef = false
-  let resolvedBaseSha: string | undefined
-  await runGitResetClean(input.workspaceDir)
-  try {
-    if (input.baseRef) {
-      if (!isValidGitBranchRef(input.baseRef)) {
-        return {
-          passed: false,
-          output: `Invalid baseBranch "${input.baseRef}" in verify round ${input.round}.`,
-        }
-      }
-      if (input.pinnedBaseSha) {
-        const pinnedCheck = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${input.pinnedBaseSha}^{commit}`], {
-          cwd: input.workspaceDir,
-          maxBuffer: 1024 * 1024,
-        }).then(({ stdout }) => ok(stdout.trim()), (error: unknown) => {
-          const detail = error instanceof Error ? error.message : String(error)
-          return err(detail)
-        })
-        if (pinnedCheck._tag === 'Err') {
-          return {
-            passed: false,
-            output: `Pinned base commit "${input.pinnedBaseSha}" for baseBranch "${input.baseRef}" is unavailable:\n${pinnedCheck.error}`,
-          }
-        }
-        resolvedBaseSha = pinnedCheck.value
-      }
-      else {
-        const serverOrigin = input.githubServerUrl ? resolveTrustedGitHubServerOrigin(input.githubServerUrl) : undefined
-        const parsedRepo = input.repository ? parseRepositoryName(input.repository) : null
-        const canonicalRepoUrl = input.gitAuthToken && serverOrigin && parsedRepo && parsedRepo._tag === 'Ok'
-          ? `${serverOrigin}/${parsedRepo.value.owner}/${parsedRepo.value.name}.git`
-          : undefined
-        const fetchEnv: NodeJS.ProcessEnv = {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: '0',
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_GLOBAL: '/dev/null',
-        }
-        const fetchArgs = canonicalRepoUrl
-          ? [
-              '-c',
-              'protocol.allow=never',
-              '-c',
-              'protocol.https.allow=always',
-              '-c',
-              'credential.helper=',
-              'fetch',
-              '--no-tags',
-              '--',
-              canonicalRepoUrl,
-              `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`,
-            ]
-          : ['fetch', '--no-tags', 'origin', `refs/heads/${input.baseRef}:refs/remotes/origin/${input.baseRef}`]
-        if (canonicalRepoUrl && input.gitAuthToken) {
-          const encoded = Buffer.from(`x-access-token:${input.gitAuthToken}`, 'utf8').toString('base64')
-          fetchEnv.GIT_CONFIG_COUNT = '1'
-          fetchEnv.GIT_CONFIG_KEY_0 = `http.${serverOrigin}/.extraheader`
-          fetchEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${encoded}`
-        }
-        const fetched = await execFileAsync(
-          'git',
-          fetchArgs,
-          { cwd: input.workspaceDir, env: fetchEnv, maxBuffer: 2 * 1024 * 1024 },
-        ).then(() => ok(`refs/remotes/origin/${input.baseRef}`), async (fetchError: unknown) => {
-          const remoteTrackingExists = await execFileAsync(
-            'git',
-            ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${input.baseRef}`],
-            { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
-          ).then(() => true, () => false)
-          if (remoteTrackingExists)
-            return ok(`refs/remotes/origin/${input.baseRef}`)
-          const localExists = await execFileAsync(
-            'git',
-            ['rev-parse', '--verify', '--quiet', `refs/heads/${input.baseRef}`],
-            { cwd: input.workspaceDir, maxBuffer: 1024 * 1024 },
-          ).then(() => true, () => false)
-          if (localExists)
-            return ok(`refs/heads/${input.baseRef}`)
-          const detail = typeof fetchError === 'object' && fetchError !== null && 'stderr' in fetchError
-            ? String(fetchError.stderr)
-            : fetchError instanceof Error
-              ? fetchError.message
-              : String(fetchError)
-          return err(detail)
-        })
-        if (fetched._tag === 'Err') {
-          return {
-            passed: false,
-            output: `Failed to fetch baseBranch "${input.baseRef}" in verify round ${input.round}:\n${fetched.error}`,
-          }
-        }
-        resolvedBaseSha = await execFileAsync('git', ['rev-parse', '--verify', `${fetched.value}^{commit}`], {
-          cwd: input.workspaceDir,
-          maxBuffer: 1024 * 1024,
-        }).then(({ stdout }) => stdout.trim() || undefined, () => undefined)
-      }
-      const checkedOut = await execFileAsync('git', ['checkout', '--detach', resolvedBaseSha ?? `refs/remotes/origin/${input.baseRef}`], {
-        cwd: input.workspaceDir,
-        maxBuffer: 2 * 1024 * 1024,
-      }).then(() => ok(undefined), (error: unknown) => {
-        const detail = typeof error === 'object' && error !== null && 'stderr' in error
-          ? String(error.stderr)
-          : error instanceof Error
-            ? error.message
-            : String(error)
-        return err(detail)
-      })
-      if (checkedOut._tag === 'Err') {
-        return {
-          passed: false,
-          output: `Failed to checkout baseBranch "${input.baseRef}" in verify round ${input.round}:\n${checkedOut.error}`,
-        }
-      }
-      switchedBaseRef = true
-    }
-
-    const patchChain = [...(input.ancestorProposals ?? []), input.proposal]
-    for (let step = 0; step < patchChain.length; step++) {
-      const currentPatch = patchChain[step]!
-      const patchPath = join(tempDir, `round-${input.round}-step-${step}.patch`)
-      await writeFile(patchPath, currentPatch.diff, 'utf8')
-      const applied = await execFileAsync('git', ['apply', patchPath], {
-        cwd: input.workspaceDir,
-        maxBuffer: 2 * 1024 * 1024,
-      }).then(() => ok(undefined), (error: unknown) => {
-        const detail = typeof error === 'object' && error !== null && 'stderr' in error
-          ? String(error.stderr)
-          : error instanceof Error
-            ? error.message
-            : String(error)
-        return err(detail)
-      })
-      if (applied._tag === 'Err') {
-        const isAncestor = step < patchChain.length - 1
-        return {
-          passed: false,
-          output: isAncestor
-            ? `Failed to apply ancestor patch "${currentPatch.title}" in verify round ${input.round}:\n${applied.error}`
-            : `Failed to apply patch in verify round ${input.round}:\n${applied.error}`,
-        }
-      }
-    }
-
-    const useBwrap = input.bwrapAvailable ?? await probeBwrapAvailable()
-    const invocation = buildVerifyInvocation(input.verifyCommand, input.workspaceDir, useBwrap)
-    const verifyOutcome = await execFileAsync(invocation.command, invocation.args, {
-      cwd: input.workspaceDir,
-      env: buildVerifyEnv(process.env, { isolated: useBwrap }),
-      maxBuffer: 4 * 1024 * 1024,
-      ...(input.signal ? { signal: input.signal } : {}),
-    }).then(
-      ({ stdout, stderr }) => ({
-        passed: true,
-        output: `${stdout}${stderr}`.trim(),
-        ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
-      }),
-      (error: unknown) => {
-        const stdout = typeof error === 'object' && error !== null && 'stdout' in error ? String(error.stdout) : ''
-        const stderr = typeof error === 'object' && error !== null && 'stderr' in error ? String(error.stderr) : ''
-        const fallback = error instanceof Error ? error.message : String(error)
-        const combined = `${stdout}${stderr}`.trim()
-        return {
-          passed: false,
-          output: combined.length > 0 ? combined : fallback,
-          ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
-        }
-      },
-    )
-    return verifyOutcome
-  }
-  finally {
-    await runGitResetClean(input.workspaceDir)
-    if (switchedBaseRef && originalHeadRef) {
-      await execFileAsync('git', ['checkout', '--force', originalHeadRef], {
-        cwd: input.workspaceDir,
-        maxBuffer: 1024 * 1024,
-      }).catch(() => {
-        // Best-effort restore of original HEAD after checking out remote baseBranch.
-      })
-      await runGitResetClean(input.workspaceDir)
-    }
-    await rm(tempDir, { recursive: true, force: true }).catch(() => {
-      // Best-effort cleanup of temp verify patch directory.
-    })
-  }
 }
 
 function decodeWsMessageData(data: unknown): string | null {
@@ -1205,334 +538,8 @@ const STRUCTURED_REVIEW_PROMPT_ADDENDUM = [
   'Write plain, direct prose with short lines, zero filler intros, and no em dashes or hyphens as dashes.',
 ].join('\n')
 
-const ZERO_TOUCH_EVENTS = new Set([
-  'pull_request',
-  'pull_request_target',
-  'pull_request_review_comment',
-  'issue_comment',
-  'issues',
-  'workflow_run',
-  'release',
-])
-
-const PREVIOUS_HEADLINE_SUB_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
-const GIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i
-
-interface GitHubRestResponse {
-  status: number
-  data: unknown
-  linkHeader: string | null
-}
-
-type GitHubRestFn = (
-  access: GitHubAccess,
-  path: string,
-  init?: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE', body?: unknown },
-) => Promise<Result<GitHubRestResponse, TaskFailure>>
-
-function extractEffectivePreviousHeadline(overviewBody: string): string | undefined {
-  const headline = extractStatusHeadline(overviewBody)
-  if (!headline)
-    return undefined
-  if (/^(?:Reviewing|Waiting|Skipped|Error)\b/i.test(headline)) {
-    const prevMatch = PREVIOUS_HEADLINE_SUB_REGEX.exec(overviewBody)
-    return prevMatch?.[1]?.trim() || undefined
-  }
-  return headline
-}
-
-function renderWorkingStatusComment(input: {
-  prNumber: number
-  statusText: string
-  lastReviewedSha?: string
-  previousHeadline?: string
-  runUrl?: string
-  policyUrl?: string
-  disclosure?: string
-}): string {
-  const lines: string[] = [
-    formatOverviewMarker(input.prNumber),
-    ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
-    input.statusText,
-  ]
-  if (input.previousHeadline)
-    lines.push('', `<sub>Previous: ${input.previousHeadline}</sub>`)
-  lines.push(
-    '',
-    formatReviewFooter({
-      ...(input.runUrl ? { runUrl: input.runUrl } : {}),
-      ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
-      ...(input.disclosure ? { disclosure: input.disclosure } : {}),
-      includeMergeNote: false,
-    }),
-  )
-  return lines.join('\n')
-}
-
-function renderDeterministicCommandReply(
-  commandTag: 'Help' | 'Status' | 'Configuration',
-  details: {
-    repoConfig: RepoPulldConfig
-    agent: AgentBackend
-    model?: string
-    verifyCommand?: string
-    inlineFollowUps: boolean
-    allowPushToPrBranch: boolean
-    protectedPaths?: readonly string[]
-    runUrl?: string
-    policyUrl?: string
-    disclosure?: string
-  },
-): string {
-  const footer = formatReviewFooter({
-    disclosure: details.disclosure ?? 'pulld command response',
-    ...(details.runUrl ? { runUrl: details.runUrl } : {}),
-    ...(details.policyUrl ? { policyUrl: details.policyUrl } : {}),
-    includeMergeNote: false,
-  })
-
-  if (commandTag === 'Help') {
-    return [
-      '⚪ **Pulld commands**',
-      '',
-      '- `@pulld review`: run an incremental pull request review',
-      '- `@pulld review full`: run a full pull request diff review',
-      '- `@pulld repair <finding>`: propose a verified fix patch',
-      '- `@pulld status`: show active repository settings',
-      '- `@pulld configuration`: show loaded `.pulld.yaml` policy',
-      '- `@pulld help`: list available commands',
-      '',
-      footer,
-    ].join('\n')
-  }
-
-  const lines: string[] = [
-    commandTag === 'Status' ? '🟢 **Pulld status**' : '⚪ **Pulld configuration**',
-    '',
-    `- Policy preset: \`${details.repoConfig.policy.name}\``,
-    `- Agent: \`${details.agent}\`${details.model ? ` (\`${details.model}\`)` : ''}`,
-    `- Verify command: ${details.verifyCommand ? `\`${details.verifyCommand}\`` : 'none'}`,
-    `- Inline follow-ups: ${details.inlineFollowUps ? 'enabled' : 'disabled'}`,
-    `- Direct PR branch push: ${details.allowPushToPrBranch ? 'enabled' : 'disabled'}`,
-  ]
-  if (commandTag === 'Configuration') {
-    const labels = details.repoConfig.policy.labels
-    lines.push(
-      `- Labels: \`${labels.ready}\`, \`${labels.spec}\`, \`${labels.needsInfo}\``,
-      `- Protected paths: ${details.protectedPaths?.length ?? 0} extra rule(s)`,
-    )
-  }
-  lines.push('', footer)
-  return lines.join('\n')
-}
-
-const INCREMENTAL_DIFF_DEFAULT_EXCLUDES: readonly string[] = [
-  ':!dist/action.mjs',
-  ':(exclude,glob)dist/**',
-  ':(exclude,glob)**/dist/**',
-  ':(exclude,glob)**/pnpm-lock.yaml',
-  ':(exclude,glob)**/pnpm-lock.yml',
-  ':(exclude,glob)**/package-lock.json',
-  ':(exclude,glob)**/yarn.lock',
-  ':(exclude,glob)**/bun.lock',
-  ':(exclude,glob)**/bun.lockb',
-  ':(exclude,glob)**/Cargo.lock',
-  ':(exclude,glob)**/composer.lock',
-  ':(exclude,glob)**/Gemfile.lock',
-  ':(exclude,glob)**/poetry.lock',
-  ':(exclude,glob)**/uv.lock',
-]
-
-type IncrementalReviewDiffResult
-  = | { _tag: 'Diff', diff: string }
-    | { _tag: 'NoReviewableChanges' }
-    | { _tag: 'Unavailable' }
-
-function buildIncrementalExcludePathspecs(ignorePaths?: readonly string[]): string[] {
-  const specs = [...INCREMENTAL_DIFF_DEFAULT_EXCLUDES]
-  if (ignorePaths) {
-    for (const rawPattern of ignorePaths) {
-      const pattern = rawPattern.trim()
-      if (!pattern || pattern.startsWith(':') || pattern.startsWith('-') || pattern.includes('\0'))
-        continue
-      specs.push(`:(exclude,glob)${pattern}`)
-    }
-  }
-  return specs
-}
-
-async function capturePullRequestDiffText(workspaceDir: string, baseRef: string | undefined): Promise<string | undefined> {
-  if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
-    return undefined
-  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
-    ? [baseRef]
-    : [`origin/${baseRef}`, baseRef]
-  for (const candidate of candidates) {
-    const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`, '--', '.', ':!dist/action.mjs'], {
-      cwd: workspaceDir,
-      encoding: 'utf8',
-      maxBuffer: 8 * 1024 * 1024,
-    }).then(r => r.stdout, () => null)
-    if (diff !== null)
-      return diff.length > 0 ? diff.slice(0, 200_000) : undefined
-  }
-  return undefined
-}
-
-async function computeIncrementalReviewDiff(
-  workspaceDir: string,
-  sinceHeadSha: string,
-  options?: { ignorePaths?: readonly string[] },
-): Promise<IncrementalReviewDiffResult> {
-  if (!GIT_SHA_PATTERN.test(sinceHeadSha))
-    return { _tag: 'Unavailable' }
-  const isAncestor = await execFileAsync('git', ['merge-base', '--is-ancestor', sinceHeadSha, 'HEAD'], {
-    cwd: workspaceDir,
-    maxBuffer: 64 * 1024,
-  }).then(() => true, () => false)
-  if (!isAncestor)
-    return { _tag: 'Unavailable' }
-  const excludeSpecs = buildIncrementalExcludePathspecs(options?.ignorePaths)
-  return execFileAsync('git', ['diff', '--no-color', `${sinceHeadSha}..HEAD`, '--', '.', ...excludeSpecs], {
-    cwd: workspaceDir,
-    encoding: 'utf8',
-    maxBuffer: 8 * 1024 * 1024,
-  }).then(
-    (r): IncrementalReviewDiffResult => r.stdout.trim().length > 0
-      ? { _tag: 'Diff', diff: r.stdout.slice(0, 80_000) }
-      : { _tag: 'NoReviewableChanges' },
-    (): IncrementalReviewDiffResult => ({ _tag: 'Unavailable' }),
-  )
-}
-
-const INLINE_FINDING_SUMMARY_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*/u
-
-interface PriorFindingEntry {
-  fingerprint: string
-  path?: string
-  line?: number
-  summary?: string
-}
-
-function extractInlineFindingSummary(body: string): string | undefined {
-  let inFence = false
-  for (const rawLine of body.replaceAll('\r\n', '\n').split('\n')) {
-    const trimmed = rawLine.trim()
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = !inFence
-      continue
-    }
-    if (inFence)
-      continue
-    const match = INLINE_FINDING_SUMMARY_REGEX.exec(trimmed)
-    if (match?.[1]) {
-      const cleaned = match[1].trim()
-      if (cleaned.length > 0)
-        return cleaned
-    }
-  }
-  return extractStatusHeadline(body)
-}
-
-async function inspectBotPrComments(
-  repoPath: string,
-  prNumber: number,
-  trustOptions: TrustedStateAuthorOptions,
-  apiBase: string,
-  githubRest: GitHubRestFn,
-): Promise<Result<{ overview: { id: number, body: string } | null, dismissedFingerprints: Set<string> }, TaskFailure>> {
-  const overviewMarker = formatOverviewMarker(prNumber)
-  let overview: { id: number, body: string } | null = null
-  const botCommentBodies: string[] = []
-  let nextPath: string | null = `${repoPath}/issues/${prNumber}/comments?per_page=100`
-  for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextPath; page++) {
-    const listed = await githubRest('comment', nextPath)
-    if (listed._tag === 'Err')
-      return listed
-    if (Array.isArray(listed.value.data)) {
-      for (const rawItem of listed.value.data) {
-        const item = githubObject(rawItem)
-        if (!item || !githubId(item.id) || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
-          continue
-        botCommentBodies.push(item.body)
-        if (overview === null && item.body.trimStart().startsWith(overviewMarker))
-          overview = { id: item.id, body: item.body }
-      }
-    }
-    const links = parseGitHubLinkHeader(listed.value.linkHeader)
-    nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
-  }
-  return ok({
-    overview,
-    dismissedFingerprints: extractDismissedFingerprints(botCommentBodies),
-  })
-}
-
-async function fetchOpenBotPriorFindings(
-  repoPath: string,
-  prNumber: number,
-  trustOptions: TrustedStateAuthorOptions,
-  dismissedFingerprints: ReadonlySet<string>,
-  apiBase: string,
-  githubRest: GitHubRestFn,
-): Promise<Result<PriorFindingEntry[], TaskFailure>> {
-  const findings: PriorFindingEntry[] = []
-  const seen = new Set<string>()
-  let nextPath: string | null = `${repoPath}/pulls/${prNumber}/comments?per_page=100`
-  for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextPath; page++) {
-    const listed = await githubRest('review', nextPath)
-    if (listed._tag === 'Err')
-      return listed
-    if (Array.isArray(listed.value.data)) {
-      for (const rawItem of listed.value.data) {
-        const item = githubObject(rawItem)
-        if (!item || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
-          continue
-        if (extractStatusHeadline(item.body)?.startsWith('Fixed in '))
-          continue
-        const fps = extractFindingFingerprints(item.body)
-        const fingerprint = fps[0]
-        if (!fingerprint || seen.has(fingerprint) || dismissedFingerprints.has(fingerprint))
-          continue
-        seen.add(fingerprint)
-        const path = typeof item.path === 'string' && item.path.trim().length > 0 ? item.path.trim() : undefined
-        const line = typeof item.line === 'number' && Number.isSafeInteger(item.line) && item.line > 0
-          ? item.line
-          : typeof item.original_line === 'number' && Number.isSafeInteger(item.original_line) && item.original_line > 0
-            ? item.original_line
-            : undefined
-        const summary = extractInlineFindingSummary(item.body)
-        findings.push({
-          fingerprint,
-          ...(path ? { path } : {}),
-          ...(line !== undefined ? { line } : {}),
-          ...(summary ? { summary } : {}),
-        })
-      }
-    }
-    const links = parseGitHubLinkHeader(listed.value.linkHeader)
-    nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
-  }
-  return ok(findings)
-}
-
-const PULLD_STATE_MARKER_PATTERN = /<!--\s*pulld:state:[^>]+-->/i
 const MAX_RELAY_ERROR_DETAIL_CHARS = 300
 const MAX_RELAY_ERROR_BODY_BYTES = 64 * 1024
-
-function hasPulldStateMarker(body: unknown): boolean {
-  return typeof body === 'string' && PULLD_STATE_MARKER_PATTERN.test(body)
-}
-
-function isBotGitHubActor(actor: Record<string, unknown> | null): boolean {
-  if (!actor)
-    return false
-  const actorType = typeof actor.type === 'string' ? actor.type.trim().toLowerCase() : ''
-  if (actorType === 'bot')
-    return true
-  const login = typeof actor.login === 'string' ? actor.login.trim().toLowerCase() : ''
-  return login.endsWith('[bot]')
-}
 
 async function readRelayErrorDetail(
   response: Response,
@@ -1581,594 +588,6 @@ async function readRelayErrorDetail(
   if (scrubbed.length <= MAX_RELAY_ERROR_DETAIL_CHARS)
     return scrubbed
   return `${scrubbed.slice(0, MAX_RELAY_ERROR_DETAIL_CHARS - 1).trimEnd()}…`
-}
-
-function isTrustedCommentAuthor(eventPayload: JsonObject | undefined, ownerLogin: string): boolean {
-  if (!eventPayload)
-    return false
-  const comment = githubObject(eventPayload.comment)
-  if (comment && isTrustedMaintainerAuthor(comment))
-    return true
-  const sender = githubObject(eventPayload.sender)
-  const senderLogin = typeof sender?.login === 'string' ? sender.login.trim() : undefined
-  if (senderLogin && senderLogin.toLowerCase() === ownerLogin.toLowerCase())
-    return true
-  if (sender && isTrustedMaintainerAuthor(sender))
-    return true
-  return false
-}
-
-async function isTrustedCheckboxEditor(
-  eventPayload: JsonObject,
-  ownerLogin: string,
-  repoPath: string,
-  hasGitHubAuth: boolean,
-  githubRest: GitHubRestFn,
-): Promise<boolean> {
-  const sender = githubObject(eventPayload.sender)
-  const comment = githubObject(eventPayload.comment)
-  const senderLogin = typeof sender?.login === 'string' ? sender.login.trim() : undefined
-  const commentUser = githubObject(comment?.user)
-  const commentUserLogin = typeof commentUser?.login === 'string' ? commentUser.login.trim() : undefined
-
-  if (senderLogin && senderLogin.toLowerCase() === ownerLogin.toLowerCase())
-    return true
-  if (sender && isTrustedMaintainerAuthor(sender))
-    return true
-  if (sender && typeof sender.author_association === 'string')
-    return false
-  if (comment && isTrustedMaintainerAuthor(comment) && (!senderLogin || (commentUserLogin !== undefined && commentUserLogin.toLowerCase() === senderLogin.toLowerCase())))
-    return true
-  if (senderLogin && hasGitHubAuth) {
-    const permRes = await githubRest('read', `${repoPath}/collaborators/${encodeURIComponent(senderLogin)}/permission`)
-    if (permRes._tag === 'Ok') {
-      const permission = githubObject(permRes.value.data)?.permission
-      if (permission === 'admin' || permission === 'maintain' || permission === 'write')
-        return true
-    }
-  }
-  return false
-}
-
-async function isTrustedIssueLabeler(
-  eventPayload: JsonObject | undefined,
-  ownerLogin: string,
-  repoPath: string,
-  hasGitHubAuth: boolean,
-  githubRest: GitHubRestFn,
-): Promise<boolean> {
-  if (!eventPayload)
-    return false
-  const sender = githubObject(eventPayload.sender)
-  if (!sender || isBotGitHubActor(sender))
-    return false
-  const senderLogin = typeof sender.login === 'string' ? sender.login.trim() : undefined
-  if (senderLogin && senderLogin.toLowerCase() === ownerLogin.toLowerCase())
-    return true
-  if (isTrustedMaintainerAuthor(sender))
-    return true
-  if (typeof sender.author_association === 'string')
-    return false
-  const issue = githubObject(eventPayload.issue)
-  const issueUser = githubObject(issue?.user)
-  const issueUserLogin = typeof issueUser?.login === 'string' ? issueUser.login.trim() : undefined
-  if (issue && isTrustedMaintainerAuthor(issue) && senderLogin && issueUserLogin && issueUserLogin.toLowerCase() === senderLogin.toLowerCase())
-    return true
-  if (senderLogin && hasGitHubAuth) {
-    const permRes = await githubRest('read', `${repoPath}/collaborators/${encodeURIComponent(senderLogin)}/permission`)
-    if (permRes._tag === 'Ok') {
-      const permission = githubObject(permRes.value.data)?.permission
-      if (permission === 'admin' || permission === 'maintain' || permission === 'write')
-        return true
-    }
-  }
-  return false
-}
-
-const MAX_PR_FILES_PAGES = 5
-const VALID_PR_FILE_STATUSES = new Set<PullRequestFile['status']>([
-  'added',
-  'removed',
-  'modified',
-  'renamed',
-  'copied',
-  'changed',
-  'unchanged',
-])
-const TRIAGE_EASE_REGEX = /\bease\s+([0-5])\/5\b/i
-
-async function fetchPullRequestFiles(
-  repoPath: string,
-  prNumber: number,
-  apiBase: string,
-  githubRest: GitHubRestFn,
-): Promise<Result<{ files: PullRequestFile[], hasBinaryFiles: boolean }, TaskFailure>> {
-  const files: PullRequestFile[] = []
-  let hasBinaryFiles = false
-  let nextPath: string | null = `${repoPath}/pulls/${prNumber}/files?per_page=100`
-  let pages = 0
-  while (nextPath && pages < MAX_PR_FILES_PAGES) {
-    pages++
-    const res = await githubRest('read', nextPath)
-    if (res._tag === 'Err')
-      return res
-    if (!Array.isArray(res.value.data)) {
-      return err({
-        _tag: 'Permanent',
-        message: `GitHub returned an invalid file list for PR #${prNumber}.`,
-      })
-    }
-    for (const rawFile of res.value.data) {
-      const fileObj = githubObject(rawFile)
-      const filename = typeof fileObj?.filename === 'string' && fileObj.filename.trim().length > 0
-        ? fileObj.filename.trim()
-        : undefined
-      if (!filename)
-        continue
-      const rawStatus = typeof fileObj?.status === 'string' ? fileObj.status.trim().toLowerCase() : 'modified'
-      const status: PullRequestFile['status'] = VALID_PR_FILE_STATUSES.has(rawStatus as PullRequestFile['status'])
-        ? (rawStatus as PullRequestFile['status'])
-        : 'modified'
-      const additions = typeof fileObj?.additions === 'number' && Number.isFinite(fileObj.additions) && fileObj.additions >= 0
-        ? Math.trunc(fileObj.additions)
-        : 0
-      const deletions = typeof fileObj?.deletions === 'number' && Number.isFinite(fileObj.deletions) && fileObj.deletions >= 0
-        ? Math.trunc(fileObj.deletions)
-        : 0
-      const previousFilename = typeof fileObj?.previous_filename === 'string' && fileObj.previous_filename.trim().length > 0
-        ? fileObj.previous_filename.trim()
-        : null
-      files.push({
-        path: filename,
-        status,
-        additions,
-        deletions,
-        previousFilename,
-      })
-    }
-    const links = parseGitHubLinkHeader(res.value.linkHeader)
-    nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
-  }
-  if (nextPath !== null) {
-    // Fail closed when PR exceeds 5 file pages so risk floor never underestimates.
-    hasBinaryFiles = true
-    files.push({
-      path: '__pulld_truncated_pr_files__',
-      status: 'modified',
-      additions: 1000,
-      deletions: 0,
-      previousFilename: null,
-    })
-  }
-  return ok({ files, hasBinaryFiles })
-}
-
-function mapGitStatusCode(rawCode: string): PullRequestFile['status'] {
-  const code = rawCode.charAt(0).toUpperCase()
-  switch (code) {
-    case 'A':
-      return 'added'
-    case 'D':
-      return 'removed'
-    case 'R':
-      return 'renamed'
-    case 'C':
-      return 'copied'
-    default:
-      return 'modified'
-  }
-}
-
-async function collectPullRequestFilesFromGit(
-  workspaceDir: string,
-  baseRef: string | undefined,
-): Promise<{ files: PullRequestFile[], hasBinaryFiles: boolean } | null> {
-  if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
-    return null
-  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
-    ? [baseRef]
-    : [`origin/${baseRef}`, baseRef]
-  let resolvedBase: string | null = null
-  for (const candidate of candidates) {
-    const verified = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], {
-      cwd: workspaceDir,
-      maxBuffer: 64 * 1024,
-    }).then(() => candidate, () => null)
-    if (verified !== null) {
-      resolvedBase = verified
-      break
-    }
-  }
-  if (!resolvedBase)
-    return null
-
-  const nameStatusRes = await execFileAsync('git', ['diff', '--name-status', '-z', `${resolvedBase}...HEAD`], {
-    cwd: workspaceDir,
-    encoding: 'utf8',
-    maxBuffer: 4 * 1024 * 1024,
-  }).then(r => r.stdout, () => null)
-  const numstatRes = await execFileAsync('git', ['diff', '--numstat', '-z', `${resolvedBase}...HEAD`], {
-    cwd: workspaceDir,
-    encoding: 'utf8',
-    maxBuffer: 4 * 1024 * 1024,
-  }).then(r => r.stdout, () => null)
-  if (nameStatusRes === null || numstatRes === null)
-    return null
-
-  const statusByPath = new Map<string, { status: PullRequestFile['status'], previousFilename: string | null }>()
-  const nsTokens = nameStatusRes.split('\0')
-  for (let i = 0; i < nsTokens.length; i++) {
-    const code = nsTokens[i]
-    if (!code)
-      continue
-    const upper = code.charAt(0).toUpperCase()
-    if (upper === 'R' || upper === 'C') {
-      const oldPath = nsTokens[i + 1] ?? ''
-      const newPath = nsTokens[i + 2] ?? ''
-      i += 2
-      if (newPath)
-        statusByPath.set(newPath, { status: mapGitStatusCode(code), previousFilename: oldPath || null })
-    }
-    else {
-      const filePath = nsTokens[i + 1] ?? ''
-      i += 1
-      if (filePath)
-        statusByPath.set(filePath, { status: mapGitStatusCode(code), previousFilename: null })
-    }
-  }
-
-  const files: PullRequestFile[] = []
-  let hasBinaryFiles = false
-  const numTokens = numstatRes.split('\0')
-  for (let i = 0; i < numTokens.length; i++) {
-    const entry = numTokens[i]
-    if (!entry)
-      continue
-    const tabParts = entry.split('\t')
-    if (tabParts.length < 3)
-      continue
-    const rawAdd = tabParts[0] ?? '0'
-    const rawDel = tabParts[1] ?? '0'
-    let filePath = tabParts.slice(2).join('\t')
-    let previousFilename: string | null = null
-    if (filePath === '') {
-      previousFilename = (numTokens[i + 1] ?? '') || null
-      filePath = numTokens[i + 2] ?? ''
-      i += 2
-    }
-    if (!filePath)
-      continue
-    if (rawAdd === '-' || rawDel === '-')
-      hasBinaryFiles = true
-    const additions = rawAdd === '-' ? 0 : Math.max(0, Number.parseInt(rawAdd, 10) || 0)
-    const deletions = rawDel === '-' ? 0 : Math.max(0, Number.parseInt(rawDel, 10) || 0)
-    const statusInfo = statusByPath.get(filePath)
-    files.push({
-      path: filePath,
-      status: statusInfo?.status ?? 'modified',
-      additions,
-      deletions,
-      previousFilename: statusInfo?.previousFilename ?? previousFilename,
-    })
-  }
-
-  return { files, hasBinaryFiles }
-}
-
-function buildPatchPullRequestFiles(diff: string): PullRequestFile[] {
-  const filesByPath = new Map<string, PullRequestFile>()
-  const lines = diff.replace(/\r\n/g, '\n').split('\n')
-
-  let currentPath: string | null = null
-  let currentPrev: string | null = null
-  let currentStatus: PullRequestFile['status'] = 'modified'
-  let currentAdditions = 0
-  let currentDeletions = 0
-
-  const flush = () => {
-    if (!currentPath)
-      return
-    const existing = filesByPath.get(currentPath)
-    if (existing) {
-      existing.additions += currentAdditions
-      existing.deletions += currentDeletions
-      if (existing.previousFilename === null && currentPrev !== null)
-        existing.previousFilename = currentPrev
-    }
-    else {
-      filesByPath.set(currentPath, {
-        path: currentPath,
-        status: currentStatus,
-        additions: currentAdditions,
-        deletions: currentDeletions,
-        previousFilename: currentPrev,
-      })
-    }
-    currentPath = null
-    currentPrev = null
-    currentStatus = 'modified'
-    currentAdditions = 0
-    currentDeletions = 0
-  }
-
-  const stripDiffPrefix = (raw: string, prefix: 'a/' | 'b/'): string => {
-    const trimmed = raw.trim().replace(/^"(.*)"$/, '$1')
-    if (trimmed === '/dev/null')
-      return ''
-    return trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed
-  }
-
-  for (const line of lines) {
-    if (line.startsWith('diff --git ')) {
-      flush()
-      const sectionPaths = extractPatchPaths(line)
-      if (sectionPaths.length >= 2) {
-        currentPrev = sectionPaths[0] !== sectionPaths[1] ? sectionPaths[0]! : null
-        currentPath = sectionPaths[1]!
-      }
-      else if (sectionPaths.length === 1) {
-        currentPath = sectionPaths[0]!
-      }
-      continue
-    }
-    if (line.startsWith('new file mode ')) {
-      currentStatus = 'added'
-      continue
-    }
-    if (line.startsWith('deleted file mode ')) {
-      currentStatus = 'removed'
-      continue
-    }
-    if (line.startsWith('rename from ')) {
-      currentStatus = 'renamed'
-      const fromPath = stripDiffPrefix(line.slice('rename from '.length), 'a/')
-      if (fromPath)
-        currentPrev = fromPath
-      continue
-    }
-    if (line.startsWith('rename to ')) {
-      currentStatus = 'renamed'
-      const toPath = stripDiffPrefix(line.slice('rename to '.length), 'b/')
-      if (toPath)
-        currentPath = toPath
-      continue
-    }
-    if (line.startsWith('--- ')) {
-      const raw = (line.slice(4).split('\t')[0] ?? '').trim()
-      if (raw === '/dev/null') {
-        currentStatus = 'added'
-      }
-      else if (!currentPath) {
-        const stripped = stripDiffPrefix(raw, 'a/')
-        if (stripped)
-          currentPath = stripped
-      }
-      continue
-    }
-    if (line.startsWith('+++ ')) {
-      const raw = (line.slice(4).split('\t')[0] ?? '').trim()
-      if (raw === '/dev/null') {
-        currentStatus = 'removed'
-      }
-      else {
-        const stripped = stripDiffPrefix(raw, 'b/')
-        if (stripped) {
-          if (currentPath && currentPath !== stripped && currentPrev === null)
-            currentPrev = currentPath
-          currentPath = stripped
-        }
-      }
-      continue
-    }
-    if (line.startsWith('+') && !line.startsWith('+++'))
-      currentAdditions++
-    else if (line.startsWith('-') && !line.startsWith('---'))
-      currentDeletions++
-  }
-  flush()
-
-  const coveredPaths = new Set<string>()
-  for (const file of filesByPath.values()) {
-    coveredPaths.add(file.path)
-    if (file.previousFilename)
-      coveredPaths.add(file.previousFilename)
-  }
-  for (const extractedPath of extractPatchPaths(diff)) {
-    if (!coveredPaths.has(extractedPath)) {
-      coveredPaths.add(extractedPath)
-      filesByPath.set(extractedPath, {
-        path: extractedPath,
-        status: 'modified',
-        additions: 1,
-        deletions: 0,
-        previousFilename: null,
-      })
-    }
-  }
-
-  return [...filesByPath.values()]
-}
-
-async function fetchIssueTriageEase(
-  repoPath: string,
-  issueNumber: number,
-  trustOptions: TrustedStateAuthorOptions,
-  apiBase: string,
-  githubRest: GitHubRestFn,
-): Promise<Result<EaseTier | null, TaskFailure>> {
-  const triageMarker = formatTriageMarker(issueNumber)
-  let nextPath: string | null = `${repoPath}/issues/${issueNumber}/comments?per_page=100`
-  for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextPath; page++) {
-    const listed = await githubRest('comment', nextPath)
-    if (listed._tag === 'Err')
-      return listed
-    if (Array.isArray(listed.value.data)) {
-      for (const rawItem of listed.value.data) {
-        const item = githubObject(rawItem)
-        if (!item || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
-          continue
-        if (!item.body.trimStart().startsWith(triageMarker))
-          continue
-        const match = TRIAGE_EASE_REGEX.exec(item.body)
-        if (match?.[1])
-          return ok(Number(match[1]) as EaseTier)
-      }
-    }
-    const links = parseGitHubLinkHeader(listed.value.linkHeader)
-    nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
-  }
-  return ok(null)
-}
-
-function evaluatePostReviewGovernance(input: {
-  postReview: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
-  floor: MergeRiskFloorResult | undefined
-  trustTier: TrustTier
-  dismissedFingerprints: ReadonlySet<string>
-  repoConfig: RepoPulldConfig
-}): {
-  riskFlag: ReviewRiskFlag | undefined
-  autoMergeAllowed: boolean
-  autoMergeDenyReason: string | undefined
-} {
-  const { postReview, floor, trustTier, dismissedFingerprints, repoConfig } = input
-  const activeFindings = postReview?.findings !== undefined
-    ? (dismissedFingerprints.size > 0
-        ? postReview.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
-        : postReview.findings)
-    : undefined
-  const blockingCount = activeFindings !== undefined
-    ? activeFindings.filter(isBlockingFinding).length
-    : postReview?.event === 'REQUEST_CHANGES'
-      ? 1
-      : 0
-  const advisoryRisk = activeFindings !== undefined ? hasAdvisoryFindingRisk(activeFindings) : false
-  const worth = postReview?.worth
-  const visionFit = postReview?.visionFit
-  const scopeFit = postReview?.scopeFit
-  const isHardReject = worth === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise'
-
-  if (floor) {
-    assessPullRequest({
-      worth: worth ?? 3,
-      ...(visionFit !== undefined ? { visionFit } : {}),
-      ...(scopeFit !== undefined ? { scopeFit } : {}),
-      floor,
-      ciStatus: 'pending',
-      ...(activeFindings !== undefined ? { findings: activeFindings } : {}),
-      isUntrustedAuthor: trustTier === 'untrusted',
-      isFork: trustTier === 'untrusted',
-      isProseOnly: floor.isProseOnly,
-      hasTargetedTest: floor.testFiles > 0,
-      policy: repoConfig.policy,
-    })
-  }
-
-  let riskFlag: ReviewRiskFlag | undefined
-  if (blockingCount === 0 && !isHardReject) {
-    if (floor?.hasProtectedPaths) {
-      riskFlag = {
-        kind: 'delicate',
-        label: 'protected path',
-        ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
-      }
-    }
-    else if (floor?.hasSensitivePaths) {
-      riskFlag = {
-        kind: 'delicate',
-        label: 'sensitive path',
-        ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
-      }
-    }
-    else if (worth === 5) {
-      riskFlag = {
-        kind: 'delicate',
-        label: 'critical change',
-        reason: 'Critical-worth change requires human sign-off.',
-      }
-    }
-    else if (trustTier === 'untrusted') {
-      riskFlag = {
-        kind: 'review',
-        label: 'fork PR',
-        reason: 'External fork pull request requires maintainer review.',
-      }
-    }
-    else if (scopeFit === 'ScopeCreep') {
-      riskFlag = {
-        kind: 'review',
-        label: 'scope creep',
-        reason: 'Pull request scope extends beyond its stated goal.',
-      }
-    }
-    else if (visionFit === 'Reconsider') {
-      riskFlag = {
-        kind: 'review',
-        label: 'vision check',
-        reason: 'Alignment with repository direction needs confirmation.',
-      }
-    }
-    else if (floor && (floor.risk._tag === 'Sensitive' || floor.easeFloor <= 2)) {
-      riskFlag = {
-        kind: 'delicate',
-        label: 'high risk',
-        ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
-      }
-    }
-  }
-
-  let autoMergeDenyReason: string | undefined
-  if (!floor)
-    autoMergeDenyReason = 'merge risk floor could not be verified'
-  else if (floor.risk._tag !== 'Contained')
-    autoMergeDenyReason = `merge risk is ${floor.risk._tag} (${floor.reasons[0] ?? floor.risk.reason})`
-  else if (floor.hasProtectedPaths)
-    autoMergeDenyReason = 'pull request touches protected paths'
-  else if (floor.hasSensitivePaths)
-    autoMergeDenyReason = 'pull request touches sensitive paths'
-  else if (trustTier === 'untrusted')
-    autoMergeDenyReason = 'untrusted or external fork pull requests are not eligible'
-  else if (blockingCount > 0)
-    autoMergeDenyReason = `${blockingCount} blocking finding(s) remain`
-  else if (advisoryRisk)
-    autoMergeDenyReason = 'advisory finding risk requires human review'
-  else if (visionFit !== undefined && visionFit !== 'Aligned')
-    autoMergeDenyReason = `visionFit is ${visionFit}`
-  else if (scopeFit !== undefined && scopeFit !== 'Focused')
-    autoMergeDenyReason = `scopeFit is ${scopeFit}`
-  else if (worth !== undefined && (worth <= 1 || worth >= 5))
-    autoMergeDenyReason = `worth ${worth} is outside auto-merge range (2 to 4)`
-  else if (floor.easeFloor < repoConfig.policy.fastMerge.minEase)
-    autoMergeDenyReason = `ease floor ${floor.easeFloor} is below fastMerge.minEase ${repoConfig.policy.fastMerge.minEase}`
-
-  return {
-    riskFlag,
-    autoMergeAllowed: autoMergeDenyReason === undefined,
-    autoMergeDenyReason,
-  }
-}
-
-function hasBlockingReviewOutcome(
-  proposals: readonly SafeOutputProposal[],
-  dismissedFingerprints?: ReadonlySet<string>,
-): boolean {
-  for (const proposal of proposals) {
-    if (proposal.type !== 'post_review')
-      continue
-    if (proposal.worth === 0 || proposal.visionFit === 'Misaligned' || proposal.scopeFit === 'WrongPremise')
-      return true
-    if (proposal.findings !== undefined) {
-      const active = dismissedFingerprints && dismissedFingerprints.size > 0
-        ? proposal.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
-        : proposal.findings
-      if (active.some(isBlockingFinding))
-        return true
-    }
-    else if (proposal.event === 'REQUEST_CHANGES') {
-      return true
-    }
-  }
-  return false
 }
 
 export async function runAction(options: RunActionOptions): Promise<Result<ActionRunResult, TaskFailure>> {
@@ -2224,54 +643,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       addActionPrivateDetail(secretValue)
   }
   const currentScrubOpts = () => (actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {})
-  const apiBase = (options.githubApiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
   const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
   const hasGitHubAuth = Boolean(derivedAppAuth || options.githubToken?.trim())
-
-  const githubRest: GitHubRestFn = async (access, path, init = {}) => {
-    let authToken: string | undefined
-    if (derivedAppAuth) {
-      const credential = await derivedAppAuth.token(options.repository, access, options.signal)
-      if (credential._tag === 'Err')
-        return credential
-      authToken = credential.value.token
-    }
-    else if (options.githubToken && options.githubToken.trim().length > 0) {
-      authToken = options.githubToken.trim()
-    }
-    if (!authToken)
-      return err({ _tag: 'Authorization', message: 'GitHub credentials are required for this request.' })
-
-    const response = await Promise.resolve().then(() => fetchFn(`${apiBase}${path}`, {
-      method: init.method ?? 'GET',
-      headers: {
-        'authorization': `Bearer ${authToken}`,
-        'accept': 'application/vnd.github+json',
-        'content-type': 'application/json',
-        'user-agent': 'pulld',
-        'x-github-api-version': '2022-11-28',
-      },
-      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-      signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
-      redirect: 'error',
-    })).then(ok, () => err<TaskFailure>(githubTransportFailure(options.signal)))
-    if (response._tag === 'Err')
-      return response
-    if (!response.value.ok) {
-      const failure = githubHttpFailure(response.value, Date.now())
-      await response.value.body?.cancel().catch(() => {
-        // Response already failed with an HTTP status; cancel errors cannot change the failure.
-      })
-      return err(failure)
-    }
-    const linkHeader = response.value.headers.get('link')
-    if (response.value.status === 204)
-      return ok({ status: 204, data: null, linkHeader })
-    const json = await readGitHubJson(response.value, undefined, options.signal)
-    if (json._tag === 'Err')
-      return json
-    return ok({ status: response.value.status, data: json.value, linkHeader })
-  }
+  const githubHelper = createGitHubRestHelper({
+    repository: options.repository,
+    ...(options.githubToken ? { token: options.githubToken } : {}),
+    ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
+    ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
+    fetch: fetchFn,
+    ...(options.signal ? { signal: options.signal } : {}),
+  })
+  const githubRest = githubHelper.request
 
   let resolvedIdentity: PublisherIdentity | undefined = options.identity
   let botIdentityLookupAttempted = false
@@ -2388,7 +770,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         return returnNeutralNoOp('Ignoring edited comment not owned by Pulld bot. Exiting neutrally.')
 
       const trustedEditor = eventPayload
-        ? await isTrustedCheckboxEditor(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubRest)
+        ? await isTrustedCheckboxEditor(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubHelper)
         : false
       if (!trustedEditor)
         return returnNeutralNoOp('Ignoring interactive control check from non-maintainer actor. Exiting neutrally.')
@@ -2752,7 +1134,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (normalizedEventName === 'issues' && eventAction === 'labeled' && effectivePrompt.length === 0) {
         if ((options.trustTier ?? 'trusted') !== 'trusted')
           return returnNeutralNoOp('Ignoring issues labeled event with untrusted trustTier. Exiting neutrally.')
-        const trustedLabeler = await isTrustedIssueLabeler(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubRest)
+        const trustedLabeler = await isTrustedIssueLabeler(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubHelper)
         if (!trustedLabeler)
           return returnNeutralNoOp('Ignoring issues labeled event from non-maintainer actor. Exiting neutrally.')
       }
@@ -3100,7 +1482,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (isPrPreFlight) {
     let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean } | null = null
     if (hasGitHubAuth && effectivePrNumber !== undefined) {
-      const filesRes = await fetchPullRequestFiles(repoPath, effectivePrNumber, apiBase, githubRest)
+      const filesRes = await fetchPullRequestFiles(repoPath, effectivePrNumber, githubHelper)
       if (filesRes._tag === 'Ok')
         collectedFiles = filesRes.value
       else
@@ -3285,7 +1667,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth) {
-    const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, apiBase, githubRest)
+    const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, githubHelper)
     let existingOverview: { id: number, body: string } | null = null
     if (inspectedRes._tag === 'Ok') {
       existingOverview = inspectedRes.value.overview
@@ -3300,8 +1682,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       effectivePrNumber,
       trustOptions,
       dismissedFingerprints,
-      apiBase,
-      githubRest,
+      githubHelper,
     )
     if (priorFindingsRes._tag === 'Ok') {
       if (priorFindingsRes.value.length > 0) {
@@ -4502,7 +2883,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // Issue-to-PR implementation drift guard: force draft PR if diff risk dropped sharply from triaged ease.
   if (finalStatus === 'succeeded' && effectiveIssueNumber !== undefined && hasGitHubAuth && finalProposals.some(p => p.type === 'propose_patch')) {
-    const easeRes = await fetchIssueTriageEase(repoPath, effectiveIssueNumber, trustOptions, apiBase, githubRest)
+    const easeRes = await fetchIssueTriageEase(repoPath, effectiveIssueNumber, trustOptions, githubHelper)
     if (easeRes._tag === 'Err') {
       log(`[pulld] system: Warning: failed to inspect issue #${effectiveIssueNumber} triage comments for drift guard: ${easeRes.error.message}`)
     }
@@ -4866,46 +3247,6 @@ export function parseToolSecretsInput(raw: string | undefined): Result<Record<st
   return ok(out)
 }
 
-function inferTriggerFromEvent(eventName: string | undefined): JobTrigger {
-  switch (eventName) {
-    case 'pull_request':
-    case 'pull_request_target':
-      return 'pr_review'
-    case 'pull_request_review_comment':
-      return 'review_comment'
-    case 'issue_comment':
-      return 'issue_comment'
-    case 'issues':
-      return 'issue_opened'
-    case 'workflow_run':
-      return 'ci_failure'
-    case 'schedule':
-      return 'schedule'
-    case 'release':
-      return 'post_release'
-    default:
-      return 'manual'
-  }
-}
-
-async function readEventPayload(eventPath: string | undefined): Promise<JsonObject | undefined> {
-  if (!eventPath)
-    return undefined
-  const raw = await readFile(eventPath, 'utf8').catch(() => '')
-  if (!raw)
-    return undefined
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  }
-  catch {
-    return undefined
-  }
-  if (!isPlainObject(parsed) || !isJsonValue(parsed))
-    return undefined
-  return parsed as JsonObject
-}
-
 async function resolveTrustedModuleRef(
   workspaceDir: string | undefined,
   baseRef: string | undefined,
@@ -4929,105 +3270,6 @@ async function resolveTrustedModuleRef(
     return undefined
   const resolved = await resolveGitBaseRefCommit(workspaceDir, trimmedDefault)
   return resolved._tag === 'Ok' ? resolved.value : trimmedDefault
-}
-
-function extractEventMetadata(parsed: JsonObject | undefined): {
-  prNumber?: number
-  issueNumber?: number
-  headSha?: string
-  baseRef?: string
-  defaultBranch?: string
-  isFork?: boolean
-  prTitle?: string
-  prBody?: string
-  issueTitle?: string
-  issueBody?: string
-  commentBody?: string
-} {
-  if (!parsed)
-    return {}
-
-  const pr = isPlainObject(parsed.pull_request) ? parsed.pull_request : null
-  const issue = isPlainObject(parsed.issue) ? parsed.issue : null
-  const comment = isPlainObject(parsed.comment) ? parsed.comment : null
-  const repo = isPlainObject(parsed.repository) ? parsed.repository : null
-  const workflowRun = isPlainObject(parsed.workflow_run) ? parsed.workflow_run : null
-  const prHead = pr && isPlainObject(pr.head) ? pr.head : null
-  const prBase = pr && isPlainObject(pr.base) ? pr.base : null
-  const prHeadRepo = prHead && isPlainObject(prHead.repo) ? prHead.repo : null
-  const wfHeadRepo = workflowRun && isPlainObject(workflowRun.head_repository) ? workflowRun.head_repository : null
-
-  const prNumber = typeof pr?.number === 'number'
-    ? pr.number
-    : typeof issue?.number === 'number' && isPlainObject(issue.pull_request)
-      ? issue.number
-      : undefined
-  const issueNumber = typeof issue?.number === 'number' && !isPlainObject(issue.pull_request)
-    ? issue.number
-    : undefined
-  const headSha = typeof prHead?.sha === 'string' ? prHead.sha : undefined
-  const baseRef = typeof prBase?.ref === 'string' ? prBase.ref : undefined
-  const defaultBranch = typeof repo?.default_branch === 'string' && repo.default_branch.trim().length > 0
-    ? repo.default_branch.trim()
-    : undefined
-  const repoFull = typeof repo?.full_name === 'string' && repo.full_name.trim().length > 0
-    ? repo.full_name.trim().toLowerCase()
-    : undefined
-  const headRepoFull = typeof prHeadRepo?.full_name === 'string' && prHeadRepo.full_name.trim().length > 0
-    ? prHeadRepo.full_name.trim().toLowerCase()
-    : undefined
-  const wfHeadRepoFull = typeof wfHeadRepo?.full_name === 'string' && wfHeadRepo.full_name.trim().length > 0
-    ? wfHeadRepo.full_name.trim().toLowerCase()
-    : undefined
-  const isPrFork = pr !== null && (!repoFull || !headRepoFull || repoFull !== headRepoFull)
-  const isWorkflowRunFork = workflowRun !== null && (!repoFull || !wfHeadRepoFull || repoFull !== wfHeadRepoFull)
-  const isFork = isPrFork || isWorkflowRunFork
-  const prTitle = typeof pr?.title === 'string' ? pr.title : undefined
-  const prBody = typeof pr?.body === 'string' ? pr.body.slice(0, 16_000) : undefined
-  const issueTitle = typeof issue?.title === 'string' ? issue.title : undefined
-  const issueBody = typeof issue?.body === 'string' ? issue.body.slice(0, 16_000) : undefined
-  const commentBody = typeof comment?.body === 'string' ? comment.body.slice(0, 16_000) : undefined
-
-  return {
-    ...(prNumber !== undefined ? { prNumber } : {}),
-    ...(issueNumber !== undefined ? { issueNumber } : {}),
-    ...(headSha ? { headSha } : {}),
-    ...(baseRef ? { baseRef } : {}),
-    ...(defaultBranch ? { defaultBranch } : {}),
-    ...(isFork ? { isFork } : {}),
-    ...(prTitle ? { prTitle } : {}),
-    ...(prBody ? { prBody } : {}),
-    ...(issueTitle ? { issueTitle } : {}),
-    ...(issueBody ? { issueBody } : {}),
-    ...(commentBody ? { commentBody } : {}),
-  }
-}
-
-async function buildPullRequestDiffContext(workspaceDir: string, baseRef: string | undefined): Promise<{ diffStat?: string, diff?: string }> {
-  if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
-    return {}
-  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
-    ? [baseRef]
-    : [`origin/${baseRef}`, baseRef]
-  for (const candidate of candidates) {
-    const stat = await execFileAsync('git', ['diff', '--stat', `${candidate}...HEAD`], {
-      cwd: workspaceDir,
-      encoding: 'utf8',
-      maxBuffer: 2 * 1024 * 1024,
-    }).then(r => r.stdout, () => null)
-    if (stat && stat.trim().length > 0) {
-      const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`, '--', '.', ':!dist/action.mjs'], {
-        cwd: workspaceDir,
-        encoding: 'utf8',
-        maxBuffer: 8 * 1024 * 1024,
-      }).then(r => r.stdout.slice(0, 120_000), () => undefined)
-      return {
-        diffStat: stat.slice(0, 16_000),
-        ...(diff ? { diff } : {}),
-      }
-    }
-  }
-  return {}
 }
 
 export async function runActionFromEnv(
