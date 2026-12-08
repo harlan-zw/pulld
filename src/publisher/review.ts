@@ -1,0 +1,824 @@
+import type { SafeOutputProposal } from '../protocol.ts'
+import type { Result, TaskFailure } from '../types.ts'
+import type { PublishedOutput, PublisherContext } from './types.ts'
+import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
+import { githubId, githubObject } from '../github-auth.ts'
+import { mapGitHubPullRequestFiles } from '../github.ts'
+import { evaluateMergeRiskFloor } from '../presets/merge-risk.ts'
+import { isBlockingFinding } from '../presets/scoring.ts'
+import { isProtectedPath } from '../profile.ts'
+import {
+  cleanFindingSummary,
+  extractBlockingSummaries,
+  extractFindingFingerprints,
+  findingFingerprint,
+  formatFindingMarker,
+  formatOverviewMarker,
+  formatReviewFooter,
+  isListedFollowUpFinding,
+  renderCanonicalReviewComment,
+  renderInlineFindingComment,
+  renderLegacyReviewComment,
+  renderResolvedThreadBody,
+} from '../review-format.ts'
+import { err, ok } from '../types.ts'
+import {
+  decorateBody,
+  isTrustedBotAuthor,
+  MAX_STATE_ISSUE_PAGES,
+  normalizeBaseBranch,
+} from './types.ts'
+
+const AI_DISCLOSURE_LINE_REGEX = /^\s*>\s*🤖\s*AI disclosure:/i
+const LEADING_PULLD_MARKER_LINE = /^<!--\s*pulld:[^>]+-->$/
+const RESOLVED_FINDING_LINE = /^🟢\s+\*\*Fixed in /u
+
+const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100) {
+        nodes {
+          id
+          isResolved
+          comments(first: 1) {
+            nodes {
+              databaseId
+              body
+              author {
+                __typename
+                login
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+const RESOLVE_REVIEW_THREAD_MUTATION = `mutation($threadId: ID!) {
+  resolveReviewThread(input: { threadId: $threadId }) {
+    thread {
+      id
+      isResolved
+    }
+  }
+}`
+
+const ENABLE_AUTO_MERGE_MUTATION = `mutation($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod!) {
+  enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: $mergeMethod }) {
+    pullRequest {
+      id
+      autoMergeRequest {
+        enabledAt
+        mergeMethod
+      }
+    }
+  }
+}`
+
+/**
+ * Deterministically deduplicates multiple `> 🤖 AI disclosure:` lines outside fenced code blocks,
+ * preserving only the first existing disclosure line.
+ */
+function deduplicateAiDisclosureLines(body: string): string {
+  const normalized = body.replaceAll('\r\n', '\n')
+  const lines = normalized.split('\n')
+  const kept: string[] = []
+  let inFence = false
+  let seenDisclosure = false
+
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence
+      kept.push(line)
+      continue
+    }
+    if (!inFence && AI_DISCLOSURE_LINE_REGEX.test(line)) {
+      if (seenDisclosure) {
+        // Collapse an extra blank line left immediately before the dropped duplicate disclosure.
+        if (kept.length > 0 && kept[kept.length - 1]!.trim() === '')
+          kept.pop()
+        continue
+      }
+      seenDisclosure = true
+    }
+    kept.push(line)
+  }
+
+  return kept.join('\n')
+}
+
+function applyFooterCommands(
+  renderedBody: string,
+  options: {
+    backend?: string
+    model?: string
+    runUrl?: string
+    policyUrl?: string
+    disclosure?: string
+    commands?: readonly string[]
+  },
+): string {
+  if (!options.commands || options.commands.length === 0)
+    return renderedBody
+  const baseFooter = formatReviewFooter({
+    ...(options.backend ? { backend: options.backend } : {}),
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+    ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
+    ...(options.disclosure ? { disclosure: options.disclosure } : {}),
+  })
+  const footerWithCommands = formatReviewFooter({
+    ...(options.backend ? { backend: options.backend } : {}),
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+    ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
+    ...(options.disclosure ? { disclosure: options.disclosure } : {}),
+    commands: options.commands,
+  })
+  if (footerWithCommands === baseFooter || !renderedBody.endsWith(baseFooter))
+    return renderedBody
+  return `${renderedBody.slice(0, renderedBody.length - baseFooter.length)}${footerWithCommands}`
+}
+
+function normalizeGraphqlAuthorLogin(author: Record<string, unknown> | null): string | undefined {
+  if (!author || typeof author.login !== 'string')
+    return undefined
+  const trimmed = author.login.trim()
+  if (!trimmed)
+    return undefined
+  const typename = typeof author.__typename === 'string' ? author.__typename.trim() : ''
+  if (typename === 'Bot' && !trimmed.toLowerCase().endsWith('[bot]'))
+    return `${trimmed}[bot]`
+  return trimmed
+}
+
+function isResolvedFindingBody(body: string): boolean {
+  const lines = body.replaceAll('\r\n', '\n').split('\n')
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (trimmed === '' || LEADING_PULLD_MARKER_LINE.test(trimmed))
+      continue
+    return RESOLVED_FINDING_LINE.test(trimmed)
+  }
+  return false
+}
+
+function normalizeInlinePath(rawPath: string): string {
+  let normalized = rawPath.trim().replaceAll('\\', '/')
+  while (normalized.startsWith('./'))
+    normalized = normalized.slice(2)
+  while (normalized.startsWith('/'))
+    normalized = normalized.slice(1)
+  return normalized
+}
+
+export async function publishPostReview(
+  ctx: PublisherContext,
+  proposal: Extract<SafeOutputProposal, { type: 'post_review' }>,
+  signal?: AbortSignal,
+): Promise<Result<PublishedOutput, TaskFailure>> {
+  const { options, repoPath, github, githubGraphql } = ctx
+  const trustOptions = await ctx.resolveTrustOptions(signal)
+  const overviewMarker = formatOverviewMarker(proposal.prNumber)
+  const baseBranch = options.baseRef ? normalizeBaseBranch(options.baseRef) : undefined
+
+  const addedLines = options.diffText ? parseAddedDiffLines(options.diffText) : undefined
+  const scopedFindings = proposal.findings !== undefined
+    ? (addedLines
+        ? proposal.findings.map(finding => ({
+            ...finding,
+            scope: classifyFindingScope(finding, addedLines),
+          }))
+        : proposal.findings)
+    : undefined
+  const dismissed = options.dismissedFingerprints
+  const activeScopedFindings = scopedFindings !== undefined && dismissed && dismissed.size > 0
+    ? scopedFindings.filter(finding => !dismissed.has(findingFingerprint(finding)))
+    : scopedFindings
+
+  // 1. Find existing bot-owned canonical PR overview comment (never overwrite a human comment).
+  let existingOverview: Record<string, unknown> | undefined
+  const overviewSearch = await github.paginate(
+    'comment',
+    `${repoPath}/issues/${proposal.prNumber}/comments?per_page=100`,
+    {
+      maxPages: MAX_STATE_ISSUE_PAGES,
+      signal,
+      onPage: (items) => {
+        existingOverview = items
+          .map(githubObject)
+          .find(item =>
+            item !== null
+            && githubId(item.id)
+            && typeof item.body === 'string'
+            && item.body.trimStart().startsWith(overviewMarker)
+            && isTrustedBotAuthor(item, trustOptions),
+          ) ?? undefined
+        return existingOverview === undefined
+      },
+    },
+  )
+  if (overviewSearch._tag === 'Err')
+    return overviewSearch
+
+  let previousFixedSummaries: string[] | undefined
+  if (activeScopedFindings !== undefined && existingOverview && typeof existingOverview.body === 'string') {
+    const previousBlocking = extractBlockingSummaries(existingOverview.body)
+    if (previousBlocking.length > 0) {
+      const currentBlocking = new Set(
+        activeScopedFindings
+          .filter(isBlockingFinding)
+          .map(f => cleanFindingSummary(f.summary).toLowerCase()),
+      )
+      const fixed = previousBlocking.filter(summary => !currentBlocking.has(summary.toLowerCase()))
+      if (fixed.length > 0)
+        previousFixedSummaries = fixed
+    }
+  }
+
+  const renderedOverviewBody = scopedFindings !== undefined
+    ? renderCanonicalReviewComment({
+        repository: options.repository,
+        ...(options.headSha ? { headSha: options.headSha } : {}),
+        ...(baseBranch ? { baseRef: baseBranch } : {}),
+        prNumber: proposal.prNumber,
+        findings: scopedFindings,
+        ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
+        ...(proposal.visionFit !== undefined ? { visionFit: proposal.visionFit } : {}),
+        ...(proposal.scopeFit !== undefined ? { scopeFit: proposal.scopeFit } : {}),
+        ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
+        ...(options.scoreBreakdown ? { scoreBreakdown: options.scoreBreakdown } : {}),
+        ...(options.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
+        ...(proposal.body.trim() ? { summaryNote: proposal.body.trim() } : {}),
+        ...(options.backend ? { backend: options.backend } : {}),
+        ...(options.model ? { model: options.model } : {}),
+        ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+        ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
+        ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+        ...(previousFixedSummaries ? { previousFixedSummaries } : {}),
+        showControls: options.showControls ?? true,
+        ...(dismissed ? { dismissedFingerprints: dismissed } : {}),
+      })
+    : renderLegacyReviewComment({
+        repository: options.repository,
+        ...(options.headSha ? { headSha: options.headSha } : {}),
+        prNumber: proposal.prNumber,
+        event: proposal.event,
+        body: proposal.body,
+        comments: proposal.comments,
+        ...(options.backend ? { backend: options.backend } : {}),
+        ...(options.model ? { model: options.model } : {}),
+        ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+        ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
+        ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+      })
+  const overviewBody = applyFooterCommands(renderedOverviewBody, {
+    ...(options.backend ? { backend: options.backend } : {}),
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+    ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
+    ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+    ...(options.commands ? { commands: options.commands } : {}),
+  })
+
+  let overviewId = 0
+  let overviewUrl: string | undefined
+  let overviewUpdated = false
+  if (existingOverview && githubId(existingOverview.id)) {
+    const updated = await github.request('comment', `${repoPath}/issues/comments/${existingOverview.id}`, {
+      method: 'PATCH',
+      body: { body: overviewBody },
+      signal,
+    })
+    if (updated._tag === 'Err')
+      return updated
+    const obj = githubObject(updated.value.data)
+    overviewId = existingOverview.id
+    overviewUrl = typeof obj?.html_url === 'string'
+      ? obj.html_url
+      : typeof existingOverview.html_url === 'string'
+        ? existingOverview.html_url
+        : undefined
+    overviewUpdated = true
+  }
+  else {
+    const created = await github.request('comment', `${repoPath}/issues/${proposal.prNumber}/comments`, {
+      method: 'POST',
+      body: { body: overviewBody },
+      signal,
+    })
+    if (created._tag === 'Err')
+      return created
+    const obj = githubObject(created.value.data)
+    overviewId = githubId(obj?.id) ? obj.id : 0
+    overviewUrl = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+  }
+
+  // 2. Post deduplicated inline finding threads with an empty review body (zero duplicate timeline boxes).
+  interface CandidateInlineComment {
+    fingerprint: string
+    path: string
+    line: number
+    side?: 'LEFT' | 'RIGHT'
+    body: string
+  }
+  const candidates: CandidateInlineComment[] = []
+  const seenBatchFingerprints = new Set<string>()
+  const isInDiffForInline = (path: string, line: number, side?: 'LEFT' | 'RIGHT'): boolean => {
+    if (addedLines === undefined || side === 'LEFT')
+      return true
+    const fileLines = addedLines.get(normalizeInlinePath(path))
+    return fileLines !== undefined && fileLines.has(line)
+  }
+  if (activeScopedFindings !== undefined) {
+    for (const finding of activeScopedFindings) {
+      const shouldThread = isBlockingFinding(finding)
+        || (options.inlineFollowUps === true && isListedFollowUpFinding(finding))
+      if (!shouldThread)
+        continue
+      if (finding.path === undefined || finding.line === undefined)
+        continue
+      if (!isInDiffForInline(finding.path, finding.line, finding.side))
+        continue
+      const fp = findingFingerprint(finding)
+      if (seenBatchFingerprints.has(fp))
+        continue
+      seenBatchFingerprints.add(fp)
+      const body = renderInlineFindingComment(finding, {
+        ...(options.headSha ? { headSha: options.headSha } : {}),
+        ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+      })
+      candidates.push({
+        fingerprint: fp,
+        path: finding.path,
+        line: finding.line,
+        ...(finding.side !== undefined ? { side: finding.side } : {}),
+        body,
+      })
+    }
+  }
+  else {
+    for (const comment of proposal.comments) {
+      if (!isInDiffForInline(comment.path, comment.line, comment.side))
+        continue
+      const fp = findingFingerprint({ path: comment.path, summary: comment.body })
+      if (seenBatchFingerprints.has(fp))
+        continue
+      seenBatchFingerprints.add(fp)
+      const markerLine = formatFindingMarker(fp)
+      const body = comment.body.includes(markerLine) ? comment.body : `${markerLine}\n${comment.body}`
+      candidates.push({
+        fingerprint: fp,
+        path: comment.path,
+        line: comment.line,
+        ...(comment.side !== undefined ? { side: comment.side } : {}),
+        body,
+      })
+    }
+  }
+
+  const resolvedRootCommentIds = new Set<number>()
+  let reviewThreadNodes: unknown[] | undefined
+  if (candidates.length > 0 || (scopedFindings !== undefined && Boolean(options.headSha))) {
+    const threadsRes = await githubGraphql(
+      'review',
+      PR_REVIEW_THREADS_QUERY,
+      {
+        owner: ctx.owner,
+        name: ctx.name,
+        number: proposal.prNumber,
+      },
+      signal,
+    )
+    if (threadsRes._tag === 'Ok') {
+      const repoObj = githubObject(threadsRes.value?.repository)
+      const prObj = githubObject(repoObj?.pullRequest)
+      const reviewThreadsObj = githubObject(prObj?.reviewThreads)
+      reviewThreadNodes = Array.isArray(reviewThreadsObj?.nodes) ? reviewThreadsObj.nodes : []
+      for (const rawThread of reviewThreadNodes) {
+        const thread = githubObject(rawThread)
+        if (!thread || thread.isResolved !== true)
+          continue
+        const commentsObj = githubObject(thread.comments)
+        const firstComment = Array.isArray(commentsObj?.nodes) ? githubObject(commentsObj.nodes[0]) : null
+        if (firstComment && githubId(firstComment.databaseId))
+          resolvedRootCommentIds.add(firstComment.databaseId)
+      }
+    }
+    // Best-effort GraphQL query errors (e.g. insufficient scope or mocks without /graphql) must never block posting the verdict.
+  }
+
+  let reviewId: number | undefined
+  if (candidates.length > 0) {
+    const existingFingerprints = new Set<string>()
+    const existingBotLocations: Array<{ path: string, line: number }> = []
+    const commentsPageRes = await github.paginate(
+      'review',
+      `${repoPath}/pulls/${proposal.prNumber}/comments?per_page=100`,
+      {
+        maxPages: MAX_STATE_ISSUE_PAGES,
+        signal,
+        onPage: (items) => {
+          for (const rawItem of items) {
+            const item = githubObject(rawItem)
+            if (!item || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
+              continue
+            if (item.in_reply_to_id != null)
+              continue
+            if (githubId(item.id) && resolvedRootCommentIds.has(item.id))
+              continue
+            if (isResolvedFindingBody(item.body))
+              continue
+            const fingerprints = extractFindingFingerprints(item.body)
+            if (fingerprints.length === 0)
+              continue
+            for (const fp of fingerprints)
+              existingFingerprints.add(fp)
+            const activeLine = typeof item.line === 'number' && Number.isSafeInteger(item.line) && item.line > 0
+              ? item.line
+              : undefined
+            if (typeof item.path === 'string' && item.path.trim().length > 0 && activeLine !== undefined)
+              existingBotLocations.push({ path: normalizeInlinePath(item.path), line: activeLine })
+          }
+        },
+      },
+    )
+    if (commentsPageRes._tag === 'Err')
+      return commentsPageRes
+
+    const toPost = candidates
+      .filter((candidate) => {
+        if (existingFingerprints.has(candidate.fingerprint))
+          return false
+        const candidatePath = normalizeInlinePath(candidate.path)
+        return !existingBotLocations.some(
+          existing => existing.path === candidatePath && Math.abs(existing.line - candidate.line) <= 5,
+        )
+      })
+      .map(({ path, line, side, body }) => ({
+        path,
+        line,
+        ...(side !== undefined ? { side } : {}),
+        body,
+      }))
+
+    if (toPost.length > 0) {
+      const reviewRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}/reviews`, {
+        method: 'POST',
+        body: {
+          ...(options.headSha ? { commit_id: options.headSha } : {}),
+          event: 'COMMENT',
+          body: '',
+          comments: toPost,
+        },
+        signal,
+      })
+      if (reviewRes._tag === 'Ok') {
+        const obj = githubObject(reviewRes.value.data)
+        if (githubId(obj?.id))
+          reviewId = obj.id
+      }
+      else if (reviewRes.error.message.includes('HTTP 422')) {
+        // One or more lines sit outside the diff hunk. Try posting valid comments one by one
+        // and skip out-of-diff items cleanly: every finding is already listed in the canonical overview.
+        if (toPost.length > 1) {
+          for (const single of toPost) {
+            const singleRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}/reviews`, {
+              method: 'POST',
+              body: {
+                ...(options.headSha ? { commit_id: options.headSha } : {}),
+                event: 'COMMENT',
+                body: '',
+                comments: [single],
+              },
+              signal,
+            })
+            if (singleRes._tag === 'Ok') {
+              const obj = githubObject(singleRes.value.data)
+              if (reviewId === undefined && githubId(obj?.id))
+                reviewId = obj.id
+            }
+            else if (!singleRes.error.message.includes('HTTP 422')) {
+              return singleRes
+            }
+          }
+        }
+      }
+      else {
+        return reviewRes
+      }
+    }
+  }
+
+  // 3. Best-effort GraphQL auto-resolve of fixed or dismissed bot-owned inline threads.
+  let resolvedThreads = 0
+  if (activeScopedFindings !== undefined && options.headSha && reviewThreadNodes !== undefined) {
+    const activeFingerprints = new Set<string>(
+      activeScopedFindings
+        .filter(finding => isBlockingFinding(finding) || isListedFollowUpFinding(finding))
+        .map(finding => findingFingerprint(finding)),
+    )
+    for (const rawThread of reviewThreadNodes) {
+      const thread = githubObject(rawThread)
+      if (!thread || thread.isResolved === true || typeof thread.id !== 'string' || thread.id.trim().length === 0)
+        continue
+      const commentsObj = githubObject(thread.comments)
+      const firstComment = Array.isArray(commentsObj?.nodes) ? githubObject(commentsObj.nodes[0]) : null
+      if (!firstComment || typeof firstComment.body !== 'string')
+        continue
+      const authorLogin = normalizeGraphqlAuthorLogin(githubObject(firstComment.author))
+      if (!authorLogin || !isTrustedBotAuthor({ user: { login: authorLogin } }, trustOptions))
+        continue
+      const threadFingerprints = extractFindingFingerprints(firstComment.body)
+      if (threadFingerprints.length === 0 || threadFingerprints.some(fp => activeFingerprints.has(fp)))
+        continue
+
+      if (githubId(firstComment.databaseId)) {
+        const resolvedBody = renderResolvedThreadBody(firstComment.body, options.headSha, options.repository)
+        if (resolvedBody !== firstComment.body) {
+          const patched = await github.request('review', `${repoPath}/pulls/comments/${firstComment.databaseId}`, {
+            method: 'PATCH',
+            body: { body: resolvedBody },
+            signal,
+          })
+          if (patched._tag === 'Err') {
+            // Best-effort thread body update must never block publishing the review verdict.
+          }
+        }
+      }
+
+      const resolved = await githubGraphql(
+        'review',
+        RESOLVE_REVIEW_THREAD_MUTATION,
+        { threadId: thread.id },
+        signal,
+      )
+      if (resolved._tag === 'Ok')
+        resolvedThreads++
+      // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication.
+    }
+  }
+
+  // 4. Submit explicit APPROVE review only when allowApprove is enabled and zero blocking findings or hard rejections remain.
+  const hasBlockingFindings = activeScopedFindings?.some(isBlockingFinding) === true
+  const hasHardReject = proposal.worth === 0 || proposal.visionFit === 'Misaligned' || proposal.scopeFit === 'WrongPremise'
+  if (options.allowApprove === true && proposal.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
+    const approveRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}/reviews`, {
+      method: 'POST',
+      body: {
+        ...(options.headSha ? { commit_id: options.headSha } : {}),
+        event: 'APPROVE',
+        body: '',
+      },
+      signal,
+    })
+    if (approveRes._tag === 'Err')
+      return approveRes
+    const obj = githubObject(approveRes.value.data)
+    if (githubId(obj?.id))
+      reviewId = obj.id
+  }
+
+  return ok({
+    type: 'post_review',
+    id: overviewId,
+    ...(overviewUrl ? { url: overviewUrl } : {}),
+    ...(reviewId !== undefined ? { reviewId } : {}),
+    updated: overviewUpdated,
+    ...(resolvedThreads > 0 ? { resolvedThreads } : {}),
+  })
+}
+
+export async function publishReplyReviewComment(
+  ctx: PublisherContext,
+  proposal: Extract<SafeOutputProposal, { type: 'reply_review_comment' }>,
+  signal?: AbortSignal,
+): Promise<Result<PublishedOutput, TaskFailure>> {
+  const body = decorateBody(proposal.body, [ctx.marker], ctx.options.identity?.disclosure)
+  const created = await ctx.github.request(
+    'review',
+    `${ctx.repoPath}/pulls/${proposal.prNumber}/comments/${proposal.commentId}/replies`,
+    {
+      method: 'POST',
+      body: { body },
+      signal,
+    },
+  )
+  if (created._tag === 'Err')
+    return created
+  const obj = githubObject(created.value.data)
+  const id = githubId(obj?.id) ? obj.id : 0
+  const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+  return ok({
+    type: 'reply_review_comment',
+    id,
+    prNumber: proposal.prNumber,
+    commentId: proposal.commentId,
+    ...(url ? { url } : {}),
+  })
+}
+
+export async function publishEnableAutoMerge(
+  ctx: PublisherContext,
+  proposal: Extract<SafeOutputProposal, { type: 'enable_auto_merge' }>,
+  signal?: AbortSignal,
+): Promise<Result<PublishedOutput, TaskFailure>> {
+  const { options, repoPath, github, githubGraphql } = ctx
+  const prRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}`, { signal })
+  if (prRes._tag === 'Err')
+    return prRes
+  const prObj = githubObject(prRes.value.data)
+  if (!prObj) {
+    return err({
+      _tag: 'Permanent',
+      message: `GitHub returned an invalid pull request payload for PR #${proposal.prNumber}.`,
+    })
+  }
+  if (prObj.state !== 'open') {
+    return err({
+      _tag: 'Permanent',
+      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: pull request is not open.`,
+    })
+  }
+  const nodeId = typeof prObj.node_id === 'string' ? prObj.node_id.trim() : ''
+  if (!nodeId) {
+    return err({
+      _tag: 'Permanent',
+      message: `GitHub did not return a node_id for PR #${proposal.prNumber}.`,
+    })
+  }
+  const headObj = githubObject(prObj.head)
+  const headRepoObj = githubObject(headObj?.repo)
+  const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
+  if (headRepoFullName.toLowerCase() !== options.repository.toLowerCase()) {
+    return err({
+      _tag: 'Authorization',
+      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: fork pull requests are not eligible.`,
+    })
+  }
+
+  const filesRes = await github.paginate(
+    'review',
+    `${repoPath}/pulls/${proposal.prNumber}/files?per_page=100`,
+    {
+      maxPages: MAX_STATE_ISSUE_PAGES,
+      signal,
+      requireArray: true,
+    },
+  )
+  if (filesRes._tag === 'Err') {
+    if (filesRes.error.message === 'GitHub returned an invalid paginated response.') {
+      return err({
+        _tag: 'Permanent',
+        message: `GitHub returned an invalid file list for PR #${proposal.prNumber}.`,
+      })
+    }
+    return filesRes
+  }
+  if (filesRes.value.truncated) {
+    return err({
+      _tag: 'Authorization',
+      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: pull request exceeds maximum inspectable file pages.`,
+    })
+  }
+
+  const prFiles = mapGitHubPullRequestFiles(filesRes.value.items)
+  const blockedPaths: string[] = []
+  for (const file of prFiles) {
+    for (const filePath of [file.path, file.previousFilename ?? undefined]) {
+      if (filePath && isProtectedPath(filePath, options.protectedPaths) && !blockedPaths.includes(filePath))
+        blockedPaths.push(filePath)
+    }
+  }
+  if (blockedPaths.length > 0) {
+    return err({
+      _tag: 'Authorization',
+      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: touches protected path(s): ${blockedPaths.join(', ')}.`,
+    })
+  }
+
+  if (options.mergeRiskPolicy) {
+    const hasMergeConflicts = prObj.mergeable_state === 'dirty'
+    const floor = evaluateMergeRiskFloor(prFiles, options.mergeRiskPolicy, {
+      ...(options.protectedPaths ? { extraProtectedPaths: options.protectedPaths } : {}),
+      ...(options.mergeRiskPolicy.ignorePaths ? { ignorePaths: options.mergeRiskPolicy.ignorePaths } : {}),
+      ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
+    })
+    if (floor.risk._tag !== 'Contained' || floor.hasProtectedPaths || floor.hasSensitivePaths || hasMergeConflicts) {
+      const detail = floor.reasons[0] ?? (floor.risk._tag !== 'Contained' ? floor.risk.reason : 'Pull request is not contained.')
+      return err({
+        _tag: 'Authorization',
+        message: `Cannot enable auto-merge on PR #${proposal.prNumber}: ${detail}`,
+      })
+    }
+  }
+
+  const mergeMethod = proposal.mergeMethod ?? 'SQUASH'
+  const gqlRes = await githubGraphql(
+    'review',
+    ENABLE_AUTO_MERGE_MUTATION,
+    { pullRequestId: nodeId, mergeMethod },
+    signal,
+  )
+  if (gqlRes._tag === 'Err')
+    return gqlRes
+
+  return ok({
+    type: 'enable_auto_merge',
+    prNumber: proposal.prNumber,
+    mergeMethod,
+    enabled: true,
+  })
+}
+
+export async function publishUpdatePr(
+  ctx: PublisherContext,
+  proposal: Extract<SafeOutputProposal, { type: 'update_pr' }>,
+  signal?: AbortSignal,
+): Promise<Result<PublishedOutput, TaskFailure>> {
+  const { options, repoPath, github } = ctx
+  const allowedAuthors = (options.allowedPrConformanceAuthors ?? [])
+    .map(author => author.trim().replace(/^@+/, '').toLowerCase())
+    .filter(author => author.length > 0)
+  if (allowedAuthors.length === 0) {
+    return err({
+      _tag: 'Authorization',
+      message: 'update_pr requires allowedPrConformanceAuthors to be configured for this job.',
+    })
+  }
+
+  const prRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}`, { signal })
+  if (prRes._tag === 'Err')
+    return prRes
+  const prObj = githubObject(prRes.value.data)
+  if (!prObj) {
+    return err({
+      _tag: 'Permanent',
+      message: `GitHub returned an invalid pull request payload for PR #${proposal.prNumber}.`,
+    })
+  }
+  if (prObj.state !== 'open') {
+    return err({
+      _tag: 'Permanent',
+      message: `Cannot update PR #${proposal.prNumber}: pull request is not open.`,
+    })
+  }
+  const headObj = githubObject(prObj.head)
+  const headRepoObj = githubObject(headObj?.repo)
+  const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
+  if (!headRepoFullName || headRepoFullName.toLowerCase() !== options.repository.toLowerCase()) {
+    return err({
+      _tag: 'Authorization',
+      message: `Cannot update PR #${proposal.prNumber}: fork pull requests are not eligible.`,
+    })
+  }
+  const userObj = githubObject(prObj.user)
+  const rawAuthor = typeof userObj?.login === 'string' ? userObj.login.trim() : ''
+  const prAuthorLogin = rawAuthor.replace(/^@+/, '').toLowerCase()
+  if (!prAuthorLogin || !allowedAuthors.includes(prAuthorLogin)) {
+    return err({
+      _tag: 'Authorization',
+      message: `Cannot update PR #${proposal.prNumber}: author "${rawAuthor || 'unknown'}" is not in allowedPrConformanceAuthors.`,
+    })
+  }
+
+  const currentTitle = typeof prObj.title === 'string' ? prObj.title : ''
+  const currentBody = typeof prObj.body === 'string' ? prObj.body : ''
+  const nextTitle = proposal.title !== undefined ? proposal.title.trim() : undefined
+  const nextBody = proposal.body !== undefined ? deduplicateAiDisclosureLines(proposal.body) : undefined
+
+  const patchPayload: { title?: string, body?: string } = {}
+  if (nextTitle !== undefined && nextTitle.length > 0 && nextTitle !== currentTitle)
+    patchPayload.title = nextTitle
+  if (nextBody !== undefined && nextBody !== currentBody)
+    patchPayload.body = nextBody
+
+  const prUrl = typeof prObj.html_url === 'string' ? prObj.html_url : undefined
+  if (patchPayload.title === undefined && patchPayload.body === undefined) {
+    return ok({
+      type: 'update_pr',
+      prNumber: proposal.prNumber,
+      ...(prUrl ? { url: prUrl } : {}),
+      updated: false,
+    })
+  }
+
+  const updatedRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}`, {
+    method: 'PATCH',
+    body: patchPayload,
+    signal,
+  })
+  if (updatedRes._tag === 'Err')
+    return updatedRes
+  const updatedObj = githubObject(updatedRes.value.data)
+  const finalUrl = typeof updatedObj?.html_url === 'string' ? updatedObj.html_url : prUrl
+  return ok({
+    type: 'update_pr',
+    prNumber: proposal.prNumber,
+    ...(finalUrl ? { url: finalUrl } : {}),
+    updated: true,
+  })
+}

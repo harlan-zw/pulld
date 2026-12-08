@@ -1,5 +1,6 @@
 import type { GitHubAccess, GitHubAppAuth } from './github-auth.ts'
 import type { RepositoryPermission } from './github-commands.ts'
+import type { PullRequestFile } from './presets/merge-risk.ts'
 import type { Actor, RepositoryRef, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
@@ -8,6 +9,282 @@ import { err, ok } from './types.ts'
 
 export { createGitHubAppAuth } from './github-auth.ts'
 export { authorizeGitHubCommand, parseGitHubCommand } from './github-commands.ts'
+
+export const DEFAULT_GITHUB_MAX_PAGES = 10
+
+const VALID_PR_FILE_STATUSES = new Set<PullRequestFile['status']>([
+  'added',
+  'removed',
+  'modified',
+  'renamed',
+  'copied',
+  'changed',
+  'unchanged',
+])
+
+export function parseGitHubLinkHeader(header: string | null): Partial<Record<'next' | 'last' | 'prev' | 'first', string>> {
+  if (!header)
+    return {}
+  const links: Partial<Record<'next' | 'last' | 'prev' | 'first', string>> = {}
+  for (const part of header.split(',')) {
+    const match = /<([^>]+)>[^,]*;\s*rel="(next|last|prev|first)"/i.exec(part.trim())
+    if (match?.[1] && match[2]) {
+      const rel = match[2].toLowerCase() as 'next' | 'last' | 'prev' | 'first'
+      links[rel] = match[1]
+    }
+  }
+  return links
+}
+
+export function toSameOriginApiPath(linkUrl: string, apiBase: string): string | null {
+  try {
+    const base = new URL(apiBase)
+    const target = new URL(linkUrl, base)
+    if (target.origin !== base.origin)
+      return null
+    const basePath = base.pathname.replace(/\/+$/, '')
+    if (basePath && !target.pathname.startsWith(`${basePath}/`) && target.pathname !== basePath)
+      return null
+    const relativePath = basePath ? target.pathname.slice(basePath.length) : target.pathname
+    return `${relativePath}${target.search}`
+  }
+  catch {
+    return null
+  }
+}
+
+export function mapGitHubPullRequestFiles(rawFiles: unknown): PullRequestFile[] {
+  if (!Array.isArray(rawFiles))
+    return []
+  const files: PullRequestFile[] = []
+  for (const entry of rawFiles) {
+    const obj = githubObject(entry)
+    const filename = typeof obj?.filename === 'string' && obj.filename.trim().length > 0
+      ? obj.filename.trim()
+      : undefined
+    if (!filename)
+      continue
+    const rawStatus = typeof obj?.status === 'string' ? obj.status.trim().toLowerCase() : 'modified'
+    const status: PullRequestFile['status'] = VALID_PR_FILE_STATUSES.has(rawStatus as PullRequestFile['status'])
+      ? (rawStatus as PullRequestFile['status'])
+      : 'modified'
+    const additions = typeof obj?.additions === 'number' && Number.isFinite(obj.additions) && obj.additions >= 0
+      ? Math.trunc(obj.additions)
+      : 0
+    const deletions = typeof obj?.deletions === 'number' && Number.isFinite(obj.deletions) && obj.deletions >= 0
+      ? Math.trunc(obj.deletions)
+      : 0
+    const previousFilename = typeof obj?.previous_filename === 'string' && obj.previous_filename.trim().length > 0
+      ? obj.previous_filename.trim()
+      : null
+    files.push({
+      path: filename,
+      status,
+      additions,
+      deletions,
+      previousFilename,
+    })
+  }
+  return files
+}
+
+export interface GitHubRestResponse {
+  status: number
+  data: unknown
+  linkHeader: string | null
+}
+
+export type GitHubRestFailure = TaskFailure & { status?: number }
+
+export interface GitHubRestRequestInit {
+  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+  body?: unknown
+  signal?: AbortSignal | undefined
+  repository?: string | null
+}
+
+export interface GitHubRestPaginateOptions {
+  maxPages?: number
+  signal?: AbortSignal | undefined
+  repository?: string | null
+  requireArray?: boolean
+  onPage?: (items: readonly unknown[], page: number) => boolean | void
+}
+
+export interface GitHubRestHelperOptions {
+  repository?: string
+  token?: string
+  appAuth?: GitHubAppAuth
+  apiUrl?: string
+  fetch?: typeof globalThis.fetch
+  now?: () => number
+  signal?: AbortSignal
+  allowAnonymousRead?: boolean
+  fallbackToTokenOnReadError?: boolean
+  missingCredentialsMessage?: string
+}
+
+export interface GitHubRestHelper {
+  readonly apiBase: string
+  resolveToken: (
+    access: GitHubAccess,
+    options?: { repository?: string | null, signal?: AbortSignal | undefined },
+  ) => Promise<Result<string | undefined, TaskFailure>>
+  request: (
+    access: GitHubAccess,
+    path: string,
+    init?: GitHubRestRequestInit,
+  ) => Promise<Result<GitHubRestResponse, GitHubRestFailure>>
+  paginate: (
+    access: GitHubAccess,
+    initialPath: string,
+    options?: GitHubRestPaginateOptions,
+  ) => Promise<Result<{ items: unknown[], truncated: boolean }, GitHubRestFailure>>
+}
+
+export function createGitHubRestHelper(options: GitHubRestHelperOptions): GitHubRestHelper {
+  const fetchFn = options.fetch ?? globalThis.fetch
+  const now = options.now ?? Date.now
+  const apiBase = (options.apiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
+  const fallbackToken = options.token?.trim() || undefined
+  const missingMessage = options.missingCredentialsMessage ?? 'GitHub credentials are required for this request.'
+
+  const resolveToken: GitHubRestHelper['resolveToken'] = async (access, callOptions = {}) => {
+    const effectiveRepo = callOptions.repository !== undefined ? callOptions.repository : options.repository
+    const effectiveSignal = callOptions.signal ?? options.signal
+
+    if (options.appAuth && effectiveRepo) {
+      const credential = await options.appAuth.token(effectiveRepo, access, effectiveSignal).catch((error: unknown) =>
+        err<TaskFailure>({
+          _tag: 'Authorization',
+          message: `GitHub App token minting failed: ${error instanceof Error ? error.message : String(error)}`,
+        }),
+      )
+      if (credential._tag === 'Ok')
+        return ok(credential.value.token)
+      if (access === 'read' && !effectiveSignal?.aborted) {
+        if (options.fallbackToTokenOnReadError && fallbackToken)
+          return ok(fallbackToken)
+        if (options.allowAnonymousRead)
+          return ok(undefined)
+      }
+      return credential
+    }
+
+    if (fallbackToken)
+      return ok(fallbackToken)
+    if (options.allowAnonymousRead && access === 'read')
+      return ok(undefined)
+    return err({ _tag: 'Authorization', message: missingMessage })
+  }
+
+  const resolveRequestUrl = (path: string): string | null => {
+    if (!path.startsWith('/') || path.startsWith('//'))
+      return null
+    let baseUrl: URL
+    let targetUrl: URL
+    try {
+      baseUrl = new URL(apiBase)
+      targetUrl = new URL(`${apiBase}${path}`)
+    }
+    catch {
+      return null
+    }
+    if (targetUrl.origin !== baseUrl.origin)
+      return null
+    const basePrefix = baseUrl.pathname.replace(/\/+$/, '')
+    if (basePrefix.length > 0 && targetUrl.pathname !== basePrefix && !targetUrl.pathname.startsWith(`${basePrefix}/`))
+      return null
+    return targetUrl.toString()
+  }
+
+  const request: GitHubRestHelper['request'] = async (access, path, init = {}) => {
+    const requestUrl = resolveRequestUrl(path)
+    if (!requestUrl)
+      return err({ _tag: 'Configuration', message: `Refused cross-origin or invalid GitHub API path: "${path}".` })
+
+    const effectiveSignal = init.signal ?? options.signal
+    const tokenRes = await resolveToken(access, {
+      ...(init.repository !== undefined ? { repository: init.repository } : {}),
+      ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+    })
+    if (tokenRes._tag === 'Err')
+      return tokenRes
+
+    const timeoutSignal = AbortSignal.timeout(15_000)
+    const signal = effectiveSignal ? AbortSignal.any([effectiveSignal, timeoutSignal]) : timeoutSignal
+    const response = await Promise.resolve().then(() => fetchFn(requestUrl, {
+      method: init.method ?? 'GET',
+      headers: {
+        'accept': 'application/vnd.github+json',
+        'content-type': 'application/json',
+        'user-agent': 'pulld',
+        'x-github-api-version': '2022-11-28',
+        ...(tokenRes.value ? { authorization: `Bearer ${tokenRes.value}` } : {}),
+      },
+      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+      signal,
+      redirect: 'error',
+    })).then(ok, () => err<GitHubRestFailure>(githubTransportFailure(effectiveSignal)))
+    if (response._tag === 'Err')
+      return response
+
+    if (!response.value.ok) {
+      const failure = githubHttpFailure(response.value, now())
+      await response.value.body?.cancel().catch(() => {
+        // Response already failed with an HTTP status; cancel errors cannot change the failure.
+      })
+      return err({ ...failure, status: response.value.status })
+    }
+
+    const linkHeader = response.value.headers.get('link')
+    if (response.value.status === 204)
+      return ok({ status: 204, data: null, linkHeader })
+    const json = await readGitHubJson(response.value, undefined, effectiveSignal)
+    if (json._tag === 'Err')
+      return json
+    return ok({ status: response.value.status, data: json.value, linkHeader })
+  }
+
+  const paginate: GitHubRestHelper['paginate'] = async (access, initialPath, paginateOptions = {}) => {
+    const maxPages = paginateOptions.maxPages ?? DEFAULT_GITHUB_MAX_PAGES
+    const items: unknown[] = []
+    let nextPath: string | null = initialPath
+
+    for (let page = 1; page <= maxPages && nextPath; page++) {
+      const res = await request(access, nextPath, {
+        ...(paginateOptions.signal ? { signal: paginateOptions.signal } : {}),
+        ...(paginateOptions.repository !== undefined ? { repository: paginateOptions.repository } : {}),
+      })
+      if (res._tag === 'Err')
+        return res
+
+      if (!Array.isArray(res.value.data)) {
+        if (paginateOptions.requireArray)
+          return err({ _tag: 'Permanent', message: 'GitHub returned an invalid paginated response.' })
+      }
+      else if (paginateOptions.onPage) {
+        if (paginateOptions.onPage(res.value.data, page) === false)
+          return ok({ items, truncated: false })
+      }
+      else {
+        items.push(...res.value.data)
+      }
+
+      const links = parseGitHubLinkHeader(res.value.linkHeader)
+      nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+    }
+
+    return ok({ items, truncated: nextPath !== null })
+  }
+
+  return {
+    apiBase,
+    resolveToken,
+    request,
+    paginate,
+  }
+}
 
 export interface PullRequestSnapshot {
   repository: RepositoryRef

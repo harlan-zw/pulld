@@ -10,6 +10,12 @@
     "paths": {
       "pulld": [
         "./src/index.ts"
+      ],
+      "pulld/tools": [
+        "./src/tools.ts"
+      ],
+      "pulld/automation": [
+        "./src/automation.ts"
       ]
     },
     "types": [

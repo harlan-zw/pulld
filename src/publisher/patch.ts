@@ -1,0 +1,668 @@
+import type { SafeOutputProposal } from '../protocol.ts'
+import type { Result, TaskFailure } from '../types.ts'
+import type { PublishedOutput, PublisherContext } from './types.ts'
+import { Buffer } from 'node:buffer'
+import { execFile } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import { githubId, githubObject } from '../github-auth.ts'
+import { isProtectedPath } from '../profile.ts'
+import { isValidGitBranchRef } from '../protocol.ts'
+import { err, ok } from '../types.ts'
+import { decorateBody, isUnsafeRawDiffPath, normalizeBaseBranch } from './types.ts'
+
+const execFileAsync = promisify(execFile)
+
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"'))
+    return trimmed
+
+  const inner = trimmed.slice(1, -1)
+  const bytes: number[] = []
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!
+    if (ch === '\\' && i + 1 < inner.length) {
+      const oct = inner.slice(i + 1, i + 4)
+      if (/^[0-7]{3}$/.test(oct)) {
+        bytes.push(Number.parseInt(oct, 8) & 0xFF)
+        i += 3
+        continue
+      }
+      const next = inner[i + 1]!
+      switch (next) {
+        case 'a':
+          bytes.push(0x07)
+          i++
+          continue
+        case 'b':
+          bytes.push(0x08)
+          i++
+          continue
+        case 'f':
+          bytes.push(0x0C)
+          i++
+          continue
+        case 'n':
+          bytes.push(0x0A)
+          i++
+          continue
+        case 'r':
+          bytes.push(0x0D)
+          i++
+          continue
+        case 't':
+          bytes.push(0x09)
+          i++
+          continue
+        case 'v':
+          bytes.push(0x0B)
+          i++
+          continue
+        case '\\':
+          bytes.push(0x5C)
+          i++
+          continue
+        case '"':
+          bytes.push(0x22)
+          i++
+          continue
+        case '\'':
+          bytes.push(0x27)
+          i++
+          continue
+        default: {
+          for (const b of Buffer.from(next, 'utf8'))
+            bytes.push(b)
+          i++
+          continue
+        }
+      }
+    }
+    const code = inner.codePointAt(i)!
+    const charStr = code > 0xFFFF ? inner.slice(i, i + 2) : ch
+    if (code > 0xFFFF)
+      i++
+    for (const b of Buffer.from(charStr, 'utf8'))
+      bytes.push(b)
+  }
+  return Buffer.from(bytes).toString('utf8')
+}
+
+function extractDiffCandidatePaths(rawPath: string, prefixes: readonly string[], allowP1Strip = true): string[] {
+  const unquoted = unquoteGitPath(rawPath)
+  if (unquoted.length === 0 || unquoted === '/dev/null')
+    return []
+  const candidates: string[] = []
+  let matchedExplicit = false
+  for (const prefix of prefixes) {
+    if (unquoted.startsWith(prefix)) {
+      candidates.push(unquoted.slice(prefix.length))
+      matchedExplicit = true
+      break
+    }
+  }
+  if (!matchedExplicit) {
+    candidates.push(unquoted)
+    // `git apply` defaults to `-p1` on diff/---/+++ headers, stripping ANY first path component (e.g. `z/.pulld.yaml` -> `.pulld.yaml`).
+    if (allowP1Strip) {
+      const slashIdx = unquoted.indexOf('/')
+      if (slashIdx > 0 && slashIdx < unquoted.length - 1) {
+        const p1Stripped = unquoted.slice(slashIdx + 1)
+        if (!candidates.includes(p1Stripped))
+          candidates.push(p1Stripped)
+      }
+    }
+  }
+  return candidates
+}
+
+function splitDiffGitPaths(rest: string): [string, string] | null {
+  const tokens: string[] = []
+  let i = 0
+  while (i < rest.length && tokens.length < 2) {
+    while (i < rest.length && rest[i] === ' ')
+      i++
+    if (i >= rest.length)
+      break
+    if (rest[i] === '"') {
+      let end = i + 1
+      while (end < rest.length) {
+        if (rest[end] === '\\') {
+          end += 2
+          continue
+        }
+        if (rest[end] === '"') {
+          end++
+          break
+        }
+        end++
+      }
+      tokens.push(rest.slice(i, end))
+      i = end
+    }
+    else {
+      const nextSpace = rest.indexOf(' ', i)
+      if (nextSpace === -1) {
+        tokens.push(rest.slice(i))
+        i = rest.length
+      }
+      else {
+        tokens.push(rest.slice(i, nextSpace))
+        i = nextSpace + 1
+      }
+    }
+  }
+  if (tokens.length === 2)
+    return [tokens[0]!, tokens[1]!]
+  return null
+}
+
+/**
+ * Extracts every file path referenced by a unified diff (`diff --git`, `---`, `+++`,
+ * `rename from/to`, `copy from/to`).
+ */
+export function extractPatchPaths(diff: string): string[] {
+  const paths: string[] = []
+  const seen = new Set<string>()
+  const addAll = (candidates: readonly string[]) => {
+    for (const candidate of candidates) {
+      if (!candidate || seen.has(candidate))
+        continue
+      seen.add(candidate)
+      paths.push(candidate)
+    }
+  }
+
+  for (const rawLine of diff.replace(/\r\n/g, '\n').split('\n')) {
+    if (rawLine.startsWith('diff --git ')) {
+      const pair = splitDiffGitPaths(rawLine.slice('diff --git '.length).trim())
+      if (pair) {
+        addAll(extractDiffCandidatePaths(pair[0], ['a/']))
+        addAll(extractDiffCandidatePaths(pair[1], ['b/']))
+      }
+      continue
+    }
+    if (rawLine.startsWith('--- ')) {
+      const value = rawLine.slice(4).split('\t')[0] ?? ''
+      addAll(extractDiffCandidatePaths(value, ['a/']))
+      continue
+    }
+    if (rawLine.startsWith('+++ ')) {
+      const value = rawLine.slice(4).split('\t')[0] ?? ''
+      addAll(extractDiffCandidatePaths(value, ['b/']))
+      continue
+    }
+    if (rawLine.startsWith('rename from ')) {
+      addAll(extractDiffCandidatePaths(rawLine.slice('rename from '.length), ['a/'], false))
+      continue
+    }
+    if (rawLine.startsWith('rename to ')) {
+      addAll(extractDiffCandidatePaths(rawLine.slice('rename to '.length), ['b/'], false))
+      continue
+    }
+    if (rawLine.startsWith('copy from ')) {
+      addAll(extractDiffCandidatePaths(rawLine.slice('copy from '.length), ['a/'], false))
+      continue
+    }
+    if (rawLine.startsWith('copy to ')) {
+      addAll(extractDiffCandidatePaths(rawLine.slice('copy to '.length), ['b/'], false))
+    }
+  }
+
+  return paths
+}
+
+export function resolvePatchBranchName(branchName: string | undefined, title: string, jobId?: string): string {
+  const raw = branchName?.trim() || title.trim()
+  const withoutPrefix = raw.replace(/^pulld\//i, '')
+  const slug = withoutPrefix
+    .toLowerCase()
+    .replace(/[^a-z0-9/_-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-/]+|[-/]+$/g, '')
+    .slice(0, 64)
+  if (slug.length > 0)
+    return `pulld/${slug}`
+  const fallback = (jobId ?? 'change').toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 32)
+  return `pulld/patch-${fallback || 'change'}`
+}
+
+function createDefaultGitRunner(authToken?: string): (args: string[], cwd: string) => Promise<Result<string, TaskFailure>> {
+  return async (args, cwd) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+    if (authToken) {
+      const encoded = Buffer.from(`x-access-token:${authToken}`, 'utf8').toString('base64')
+      env.GIT_CONFIG_COUNT = '1'
+      env.GIT_CONFIG_KEY_0 = 'http.extraheader'
+      env.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${encoded}`
+    }
+    return execFileAsync('git', args, {
+      cwd,
+      env,
+      maxBuffer: 4 * 1024 * 1024,
+    }).then(
+      ({ stdout }) => ok(stdout.trim()),
+      (error: unknown) => {
+        const stderr = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr).trim()
+          : error instanceof Error
+            ? error.message
+            : String(error)
+        return err<TaskFailure>({
+          _tag: 'Permanent',
+          message: `git ${args[0] ?? ''} failed: ${stderr || 'unknown error'}.`,
+        })
+      },
+    )
+  }
+}
+
+export async function publishProposePatch(
+  ctx: PublisherContext,
+  proposal: Extract<SafeOutputProposal, { type: 'propose_patch' }>,
+  signal?: AbortSignal,
+): Promise<Result<PublishedOutput, TaskFailure>> {
+  const { options, owner, repoPath, marker, github, publishedBranchAliases, publishedLocalBranches } = ctx
+  if (!options.workspaceDir) {
+    return err({
+      _tag: 'Configuration',
+      message: 'workspaceDir is required to publish propose_patch outputs.',
+    })
+  }
+  const tokenResult = await github.resolveToken('contents_write', { signal })
+  if (tokenResult._tag === 'Err')
+    return tokenResult
+  if (!tokenResult.value) {
+    return err({
+      _tag: 'Authorization',
+      message: 'GitHub credentials are required to publish safe outputs.',
+    })
+  }
+
+  const runGit = options.runGit ?? createDefaultGitRunner(tokenResult.value)
+  const baseBranch = normalizeBaseBranch(options.baseRef)
+  const gitName = options.identity?.gitName ?? options.identity?.actorLogin ?? 'pulld[bot]'
+  const gitEmail = options.identity?.gitEmail ?? `${gitName.replace(/[^\w.+-]/g, '-')}@users.noreply.github.com`
+
+  const applyAndStage = async (): Promise<Result<void, TaskFailure>> => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'pulld-patch-'))
+    const patchFile = join(tempDir, 'proposal.patch')
+    try {
+      await writeFile(patchFile, proposal.diff, 'utf8')
+      const applied = await runGit(['apply', '--index', patchFile], options.workspaceDir!)
+      if (applied._tag === 'Err')
+        return applied
+    }
+    finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {
+        // Best-effort cleanup of temp patch file.
+      })
+    }
+
+    const staged = await runGit(['diff', '--cached', '--name-only', '-z'], options.workspaceDir!)
+    if (staged._tag === 'Err') {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+      return staged
+    }
+    const stagedPaths = staged.value.split('\0').filter(path => path.length > 0)
+    const blockedStaged = stagedPaths.filter(path => isUnsafeRawDiffPath(path) || isProtectedPath(path, options.protectedPaths))
+    if (blockedStaged.length > 0) {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+      return err({
+        _tag: 'Authorization',
+        message: `Staged patch touches protected path(s): ${blockedStaged.join(', ')}.`,
+      })
+    }
+    return ok(undefined)
+  }
+
+  const commitAndPush = async (targetBranch: string): Promise<Result<void, TaskFailure>> => {
+    const committed = await runGit(
+      ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'commit', '-m', proposal.title],
+      options.workspaceDir!,
+    )
+    if (committed._tag === 'Err')
+      return committed
+
+    const pushed = await runGit(
+      ['push', '--force-with-lease', 'origin', `HEAD:refs/heads/${targetBranch}`],
+      options.workspaceDir!,
+    )
+    if (pushed._tag === 'Err')
+      return pushed
+
+    return ok(undefined)
+  }
+
+  const applyCommitAndPush = async (targetBranch: string): Promise<Result<void, TaskFailure>> => {
+    const stagedResult = await applyAndStage()
+    if (stagedResult._tag === 'Err')
+      return stagedResult
+    return commitAndPush(targetBranch)
+  }
+
+  if (proposal.targetPrNumber !== undefined && options.allowPushToPrBranch === true) {
+    const prRes = await github.request('contents_write', `${repoPath}/pulls/${proposal.targetPrNumber}`, { signal })
+    if (prRes._tag === 'Err')
+      return prRes
+    const prObj = githubObject(prRes.value.data)
+    if (!prObj) {
+      return err({
+        _tag: 'Permanent',
+        message: `GitHub returned an invalid pull request payload for PR #${proposal.targetPrNumber}.`,
+      })
+    }
+    if (prObj.state !== 'open') {
+      return err({
+        _tag: 'Permanent',
+        message: `Cannot push patch to PR #${proposal.targetPrNumber}: pull request is not open.`,
+      })
+    }
+    const headObj = githubObject(prObj.head)
+    const headRepoObj = githubObject(headObj?.repo)
+    const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
+    if (headRepoFullName.toLowerCase() !== options.repository.toLowerCase()) {
+      return err({
+        _tag: 'Authorization',
+        message: `Cannot push patch to PR #${proposal.targetPrNumber}: fork pull requests cannot be pushed to.`,
+      })
+    }
+    const headRef = typeof headObj?.ref === 'string' ? headObj.ref.trim() : ''
+    const prBaseObj = githubObject(prObj.base)
+    const prBaseRef = typeof prBaseObj?.ref === 'string' ? normalizeBaseBranch(prBaseObj.ref) : undefined
+    const forbiddenBranches = new Set(
+      ['main', 'master', baseBranch, prBaseRef]
+        .filter((ref): ref is string => Boolean(ref))
+        .map(ref => ref.toLowerCase()),
+    )
+    if (!headRef || headRef.startsWith('-') || headRef.includes('..') || /\s/.test(headRef)) {
+      return err({
+        _tag: 'Authorization',
+        message: `Cannot push patch to PR #${proposal.targetPrNumber}: invalid head branch ref.`,
+      })
+    }
+    if (forbiddenBranches.has(headRef.toLowerCase())) {
+      return err({
+        _tag: 'Authorization',
+        message: `Cannot push patch to PR #${proposal.targetPrNumber}: refusing to push directly to protected branch "${headRef}".`,
+      })
+    }
+
+    const fetched = await runGit(
+      ['fetch', 'origin', `refs/heads/${headRef}:refs/remotes/origin/${headRef}`],
+      options.workspaceDir,
+    )
+    if (fetched._tag === 'Err')
+      return fetched
+
+    const pinnedTargetSha = options.verifiedBaseCommits?.get(headRef)
+    let checkoutTarget = `origin/${headRef}`
+    if (pinnedTargetSha) {
+      const remoteHeadSha = await runGit(['rev-parse', '--verify', `refs/remotes/origin/${headRef}^{commit}`], options.workspaceDir)
+      if (remoteHeadSha._tag === 'Err' || remoteHeadSha.value.trim() !== pinnedTargetSha) {
+        return err({
+          _tag: 'Permanent',
+          message: `PR #${proposal.targetPrNumber} head branch "${headRef}" moved since verification; aborting direct push.`,
+        })
+      }
+      checkoutTarget = pinnedTargetSha
+    }
+
+    const checkout = await runGit(['checkout', '-B', headRef, checkoutTarget], options.workspaceDir)
+    if (checkout._tag === 'Err')
+      return checkout
+
+    const pushedResult = await applyCommitAndPush(headRef)
+    if (pushedResult._tag === 'Err')
+      return pushedResult
+
+    publishedLocalBranches.add(headRef)
+
+    const url = typeof prObj.html_url === 'string' ? prObj.html_url : undefined
+    return ok({
+      type: 'propose_patch',
+      branch: headRef,
+      prNumber: proposal.targetPrNumber,
+      ...(url ? { url } : {}),
+      created: false,
+      draft: Boolean(prObj.draft),
+      pushedToPrBranch: true,
+    })
+  }
+
+  const branchName = resolvePatchBranchName(proposal.branchName, proposal.title, options.jobId)
+  const rawBaseBranch = proposal.baseBranch?.trim()
+  if (rawBaseBranch !== undefined && !isValidGitBranchRef(rawBaseBranch)) {
+    return err({
+      _tag: 'Configuration',
+      message: `Invalid propose_patch baseBranch ref: "${rawBaseBranch}".`,
+    })
+  }
+
+  const checkoutBranchFromBase = async (targetBaseBranch: string): Promise<Result<void, TaskFailure>> => {
+    if (!isValidGitBranchRef(targetBaseBranch)) {
+      return err({
+        _tag: 'Configuration',
+        message: `Invalid propose_patch baseBranch ref: "${targetBaseBranch}".`,
+      })
+    }
+    if (branchName === targetBaseBranch) {
+      return err({
+        _tag: 'Configuration',
+        message: `propose_patch branchName "${branchName}" cannot equal baseBranch "${targetBaseBranch}".`,
+      })
+    }
+    let checkoutArgs: string[]
+    if (targetBaseBranch === baseBranch) {
+      if (options.baseRef) {
+        checkoutArgs = ['checkout', '-B', branchName, options.baseRef]
+      }
+      else if (publishedLocalBranches.size > 0) {
+        const localDefaultRef = await runGit(
+          ['rev-parse', '--verify', '--quiet', `refs/heads/${baseBranch}`],
+          options.workspaceDir!,
+        )
+        checkoutArgs = localDefaultRef._tag === 'Ok'
+          ? ['checkout', '-B', branchName, `refs/heads/${baseBranch}`]
+          : ['checkout', '-B', branchName]
+      }
+      else {
+        checkoutArgs = ['checkout', '-B', branchName]
+      }
+    }
+    else if (publishedLocalBranches.has(targetBaseBranch)) {
+      checkoutArgs = ['checkout', '-B', branchName, `refs/heads/${targetBaseBranch}`]
+    }
+    else {
+      const verifiedBaseSha = options.verifiedBaseCommits?.get(targetBaseBranch)
+      if (verifiedBaseSha) {
+        const verifiedCommit = await runGit(
+          ['rev-parse', '--verify', '--quiet', `${verifiedBaseSha}^{commit}`],
+          options.workspaceDir!,
+        )
+        if (verifiedCommit._tag === 'Err') {
+          return err({
+            _tag: 'Permanent',
+            message: `Verified base commit "${verifiedBaseSha}" for baseBranch "${targetBaseBranch}" is no longer available locally.`,
+          })
+        }
+        checkoutArgs = ['checkout', '-B', branchName, verifiedBaseSha]
+      }
+      else {
+        const fetchedBase = await runGit(
+          ['fetch', 'origin', `refs/heads/${targetBaseBranch}:refs/remotes/origin/${targetBaseBranch}`],
+          options.workspaceDir!,
+        )
+        if (fetchedBase._tag === 'Ok') {
+          checkoutArgs = ['checkout', '-B', branchName, `refs/remotes/origin/${targetBaseBranch}`]
+        }
+        else {
+          const remoteTrackingRef = await runGit(
+            ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${targetBaseBranch}`],
+            options.workspaceDir!,
+          )
+          if (remoteTrackingRef._tag === 'Ok') {
+            checkoutArgs = ['checkout', '-B', branchName, `refs/remotes/origin/${targetBaseBranch}`]
+          }
+          else {
+            const localBaseRef = await runGit(
+              ['rev-parse', '--verify', '--quiet', `refs/heads/${targetBaseBranch}`],
+              options.workspaceDir!,
+            )
+            if (localBaseRef._tag === 'Ok')
+              checkoutArgs = ['checkout', '-B', branchName, `refs/heads/${targetBaseBranch}`]
+            else
+              return fetchedBase
+          }
+        }
+      }
+    }
+    const checkoutRes = await runGit(checkoutArgs, options.workspaceDir!)
+    return checkoutRes._tag === 'Err' ? checkoutRes : ok(undefined)
+  }
+
+  const lookupExistingOpenPr = async (): Promise<Result<Record<string, unknown> | undefined, TaskFailure>> => {
+    const existingPrs = await github.request(
+      'contents_write',
+      `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branchName}`)}`,
+      { signal },
+    )
+    if (existingPrs._tag === 'Err')
+      return existingPrs
+    const found = Array.isArray(existingPrs.value.data)
+      ? existingPrs.value.data
+          .map(githubObject)
+          .find(item => item !== null && githubId(item.number))
+      : undefined
+    return ok(found ?? undefined)
+  }
+
+  let effectiveBaseBranch = rawBaseBranch !== undefined
+    ? (publishedLocalBranches.has(rawBaseBranch)
+        ? rawBaseBranch
+        : (publishedBranchAliases.get(rawBaseBranch) ?? rawBaseBranch))
+    : baseBranch
+
+  let existingPr: Record<string, unknown> | undefined
+  if (rawBaseBranch !== undefined) {
+    const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
+    if (checkedOut._tag === 'Err')
+      return checkedOut
+    const pushedResult = await applyCommitAndPush(branchName)
+    if (pushedResult._tag === 'Err')
+      return pushedResult
+    const lookupRes = await lookupExistingOpenPr()
+    if (lookupRes._tag === 'Err')
+      return lookupRes
+    existingPr = lookupRes.value
+  }
+  else {
+    const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
+    if (checkedOut._tag === 'Err')
+      return checkedOut
+    const stagedOnDefault = await applyAndStage()
+    if (stagedOnDefault._tag === 'Err' && stagedOnDefault.error._tag === 'Authorization')
+      return stagedOnDefault
+
+    const lookupRes = await lookupExistingOpenPr()
+    if (lookupRes._tag === 'Err') {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir)
+      return lookupRes
+    }
+    existingPr = lookupRes.value
+    const existingBaseObj = existingPr ? githubObject(existingPr.base) : null
+    const existingPrBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
+      ? existingBaseObj.ref.trim()
+      : undefined
+    const verifiedExpectedBase = options.verifiedExpectedBaseBranches?.get(branchName)
+    const observedBase = existingPrBaseRef ?? baseBranch
+    if (verifiedExpectedBase !== undefined && observedBase !== verifiedExpectedBase) {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir)
+      return err({
+        _tag: 'Permanent',
+        message: `PR base branch for "${branchName}" changed from verified "${verifiedExpectedBase}" to "${observedBase}"; aborting publish.`,
+      })
+    }
+
+    if (existingPrBaseRef && existingPrBaseRef !== effectiveBaseBranch) {
+      effectiveBaseBranch = existingPrBaseRef
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir)
+      const checkedOutStack = await checkoutBranchFromBase(effectiveBaseBranch)
+      if (checkedOutStack._tag === 'Err')
+        return checkedOutStack
+      const pushedResult = await applyCommitAndPush(branchName)
+      if (pushedResult._tag === 'Err')
+        return pushedResult
+    }
+    else {
+      if (stagedOnDefault._tag === 'Err')
+        return stagedOnDefault
+      const pushedResult = await commitAndPush(branchName)
+      if (pushedResult._tag === 'Err')
+        return pushedResult
+    }
+  }
+
+  publishedLocalBranches.add(branchName)
+  if (proposal.branchName?.trim() && proposal.branchName.trim() !== branchName)
+    publishedBranchAliases.set(proposal.branchName.trim(), branchName)
+
+  const body = decorateBody(proposal.body, [marker], options.identity?.disclosure)
+  const draft = proposal.draft ?? true
+
+  if (existingPr && githubId(existingPr.number)) {
+    const updated = await github.request('contents_write', `${repoPath}/pulls/${existingPr.number}`, {
+      method: 'PATCH',
+      body: {
+        title: proposal.title,
+        body,
+        ...(rawBaseBranch !== undefined ? { base: effectiveBaseBranch } : {}),
+      },
+      signal,
+    })
+    if (updated._tag === 'Err')
+      return updated
+    const obj = githubObject(updated.value.data)
+    const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+    const isDraft = typeof obj?.draft === 'boolean' ? obj.draft : draft
+    return ok({
+      type: 'propose_patch',
+      branch: branchName,
+      baseBranch: effectiveBaseBranch,
+      prNumber: existingPr.number,
+      ...(url ? { url } : {}),
+      created: false,
+      draft: isDraft,
+    })
+  }
+
+  const opened = await github.request('contents_write', `${repoPath}/pulls`, {
+    method: 'POST',
+    body: {
+      title: proposal.title,
+      body,
+      head: branchName,
+      base: effectiveBaseBranch,
+      draft,
+    },
+    signal,
+  })
+  if (opened._tag === 'Err')
+    return opened
+  const obj = githubObject(opened.value.data)
+  const prNumber = githubId(obj?.number) ? obj.number : 0
+  const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+  return ok({
+    type: 'propose_patch',
+    branch: branchName,
+    baseBranch: effectiveBaseBranch,
+    prNumber,
+    ...(url ? { url } : {}),
+    created: true,
+    draft,
+  })
+}

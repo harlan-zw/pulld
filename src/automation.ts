@@ -1,5 +1,5 @@
 import type { ChildProcess } from 'node:child_process'
-import type { StateIssueContext } from './action.ts'
+import type { StateIssueContext } from './action/state.ts'
 import type { AgentBackend, SafeOutputType, ToolArgSpec } from './protocol.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { AnyPulldTool, PulldToolContext } from './tools.ts'

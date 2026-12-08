@@ -722,6 +722,133 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
   }
 }
 
+export interface ParsedDigestArgs {
+  repos?: string
+  digestRepo?: string
+  dryRun: boolean
+  json: boolean
+  help: boolean
+}
+
+export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigestArgs, TaskFailure> {
+  const tokens = tokenizeArgs(
+    args,
+    new Set(['--repos', '--digest-repo']),
+    new Set(['--dry-run', '--json']),
+  )
+  if (tokens._tag === 'Err')
+    return tokens
+  if (tokens.value.positionals.length > 0)
+    return err({ _tag: 'Configuration', message: `Unexpected argument for digest: ${tokens.value.positionals[0]}.` })
+
+  const repos = tokens.value.values.get('--repos')
+  const digestRepo = tokens.value.values.get('--digest-repo')
+  return ok({
+    ...(repos !== undefined ? { repos } : {}),
+    ...(digestRepo !== undefined ? { digestRepo } : {}),
+    dryRun: tokens.value.booleans.has('--dry-run'),
+    json: tokens.value.booleans.has('--json'),
+    help: tokens.value.booleans.has('--help'),
+  })
+}
+
+export interface ParsedOnboardArgs {
+  repo?: string
+  relayUrl?: string
+  appId?: string
+  botHandle?: string
+  appPrivateKeyFile?: string
+  githubTokenFile?: string
+  aiPolicyUrl?: string
+  preset?: string
+  prConformance: boolean
+  forkCommands: boolean
+  varsOnly: boolean
+  dir?: string
+  force: boolean
+  dryRun: boolean
+  json: boolean
+  help: boolean
+}
+
+export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboardArgs, TaskFailure> {
+  const tokens = tokenizeArgs(
+    args,
+    new Set([
+      '--relay-url',
+      '--app-id',
+      '--bot-handle',
+      '--app-private-key-file',
+      '--github-token-file',
+      '--ai-policy-url',
+      '--preset',
+      '--dir',
+    ]),
+    new Set(['--pr-conformance', '--fork-commands', '--vars-only', '--force', '--dry-run', '--json']),
+  )
+  if (tokens._tag === 'Err')
+    return tokens
+  if (tokens.value.positionals.length > 1)
+    return err({ _tag: 'Configuration', message: `Unexpected argument for onboard: ${tokens.value.positionals[1]}.` })
+
+  const repo = tokens.value.positionals[0]
+  const relayUrl = tokens.value.values.get('--relay-url')
+  const appId = tokens.value.values.get('--app-id')
+  const botHandle = tokens.value.values.get('--bot-handle')
+  const appPrivateKeyFile = tokens.value.values.get('--app-private-key-file')
+  const githubTokenFile = tokens.value.values.get('--github-token-file')
+  const aiPolicyUrl = tokens.value.values.get('--ai-policy-url')
+  const preset = tokens.value.values.get('--preset')
+  const dir = tokens.value.values.get('--dir')
+
+  return ok({
+    ...(repo !== undefined ? { repo } : {}),
+    ...(relayUrl !== undefined ? { relayUrl } : {}),
+    ...(appId !== undefined ? { appId } : {}),
+    ...(botHandle !== undefined ? { botHandle } : {}),
+    ...(appPrivateKeyFile !== undefined ? { appPrivateKeyFile } : {}),
+    ...(githubTokenFile !== undefined ? { githubTokenFile } : {}),
+    ...(aiPolicyUrl !== undefined ? { aiPolicyUrl } : {}),
+    ...(preset !== undefined ? { preset } : {}),
+    prConformance: tokens.value.booleans.has('--pr-conformance'),
+    forkCommands: tokens.value.booleans.has('--fork-commands'),
+    varsOnly: tokens.value.booleans.has('--vars-only'),
+    ...(dir !== undefined ? { dir } : {}),
+    force: tokens.value.booleans.has('--force'),
+    dryRun: tokens.value.booleans.has('--dry-run'),
+    json: tokens.value.booleans.has('--json'),
+    help: tokens.value.booleans.has('--help'),
+  })
+}
+
+export const DIGEST_HELP_TEXT = `pulld digest: Update the pinned cross-repo Needs You fleet digest issue
+
+Usage:
+  pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
+`
+
+export const ONBOARD_HELP_TEXT = `pulld onboard: Configure GitHub Actions variables, secrets, and zero-touch workflows for a repository
+
+Usage:
+  pulld onboard <owner/repo> --relay-url <url> [options]
+
+Options:
+  --relay-url <url>               HTTPS URL of the Pulld relay (required, or PULLD_RELAY_URL)
+  --app-id <id>                   Optional GitHub App ID (sets PULLD_APP_ID variable)
+  --bot-handle <handle>           Optional custom bot handle without @ (sets PULLD_BOT_HANDLE variable)
+  --app-private-key-file <path>   Optional PEM key file piped via stdin to PULLD_APP_PRIVATE_KEY
+  --github-token-file <path>      Optional token file piped via stdin to PULLD_GITHUB_TOKEN
+  --ai-policy-url <url>           Optional HTTPS URL (sets PULLD_AI_POLICY_URL variable)
+  --preset <name>                 Starter preset for .pulld.yaml (strict|balanced|frugal|rapid)
+  --pr-conformance                Enable prConformance: true in .pulld.yaml
+  --fork-commands                 Also generate pulld-commands.yml (requires pull_request_target enabled)
+  --vars-only                     Only configure GitHub variables/secrets (skip workflow files)
+  --dir <path>                    Local workspace directory to write workflows and .pulld.yaml
+  --force                         Overwrite existing files when --dir is provided
+  --dry-run                       Validate inputs and print the ready-to-apply plan without mutating
+  --json                          Emit machine-readable JSON output
+`
+
 export const CLI_HELP_TEXT = `pulld — Headless AI Daemon for GitHub Actions
 
 Usage:

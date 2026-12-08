@@ -16,15 +16,17 @@ import {
 import {
   createSafeOutputsPublisher,
   extractPatchPaths,
-  findingFingerprint,
-  formatFindingMarker,
   formatIdempotencyMarker,
-  formatOverviewMarker,
   formatStateMarker,
-  formatTriageMarker,
   isTrustedStateAuthor,
   validateProposalPolicy,
 } from '../src/publisher.ts'
+import {
+  findingFingerprint,
+  formatFindingMarker,
+  formatOverviewMarker,
+  formatTriageMarker,
+} from '../src/review-format.ts'
 import { err, ok } from '../src/types.ts'
 
 const CLEAN_DIFF = `diff --git a/src/fix.ts b/src/fix.ts

@@ -9,15 +9,15 @@ import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { formatActionSummaryMarkdown, loadStateIssue, mintGitHubOidcToken, parseToolSecretsInput, runAction, runActionFromEnv } from '../src/action.ts'
 import { runCli } from '../src/cli.ts'
+import { formatStateMarker } from '../src/publisher.ts'
 import {
   findingFingerprint,
   formatDismissedMarker,
   formatOverviewMarker,
-  formatStateMarker,
   formatTriageMarker,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
-} from '../src/publisher.ts'
+} from '../src/review-format.ts'
 import { createPulldToolRegistry, definePulldTool } from '../src/tools.ts'
 import { err, ok } from '../src/types.ts'
 
