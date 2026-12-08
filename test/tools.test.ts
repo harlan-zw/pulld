@@ -70,12 +70,14 @@ describe('definePulldTool and createPulldToolRegistry', () => {
     // Input validation error
     const badInput = await registry.execute('echo-test', {}, baseCtx)
     expect(badInput.ok).toBe(false)
-    expect(badInput.error).toContain('msg must be a non-empty string')
+    if (!badInput.ok)
+      expect(badInput.error).toContain('msg must be a non-empty string')
 
     // Unknown tool
     const missing = await registry.execute('nope', {}, baseCtx)
     expect(missing.ok).toBe(false)
-    expect(missing.error).toContain('Unknown tool')
+    if (!missing.ok)
+      expect(missing.error).toContain('Unknown tool')
 
     // Secret scrubbing (token regex + githubToken + privateDetails + PEM)
     const scrubbed = await registry.execute('echo-test', {
@@ -87,23 +89,28 @@ describe('definePulldTool and createPulldToolRegistry', () => {
       ].join('\n'),
     }, baseCtx)
     expect(scrubbed.ok).toBe(true)
-    expect(scrubbed.output).not.toContain('ghp_1234567890abcdef')
-    expect(scrubbed.output).not.toContain('secret-host.internal')
-    expect(scrubbed.output).not.toContain('custom-secret-val')
-    expect(scrubbed.output).not.toContain('MIIEvAIBADANBgkqhkiG9w0BAQ')
-    expect(scrubbed.output).toContain('[REDACTED_PRIVATE]')
-    expect(scrubbed.output).toContain('[REDACTED_PRIVATE_KEY]')
+    if (scrubbed.ok) {
+      expect(scrubbed.output).not.toContain('ghp_1234567890abcdef')
+      expect(scrubbed.output).not.toContain('secret-host.internal')
+      expect(scrubbed.output).not.toContain('custom-secret-val')
+      expect(scrubbed.output).not.toContain('MIIEvAIBADANBgkqhkiG9w0BAQ')
+      expect(scrubbed.output).toContain('[REDACTED_PRIVATE]')
+      expect(scrubbed.output).toContain('[REDACTED_PRIVATE_KEY]')
+    }
 
     // 16 KB output truncation
     const huge = await registry.execute('echo-test', { msg: 'x'.repeat(25_000) }, baseCtx)
     expect(huge.ok).toBe(true)
-    expect(huge.output!.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_CHARS)
-    expect(huge.output).toContain('...[truncated]')
+    if (huge.ok) {
+      expect(huge.output.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_CHARS)
+      expect(huge.output).toContain('...[truncated]')
+    }
 
     // Timeout enforcement
     const timedOut = await registry.execute('echo-test', { msg: 'slow', delayMs: 500 }, baseCtx)
     expect(timedOut.ok).toBe(false)
-    expect(timedOut.error).toContain('timed out')
+    if (!timedOut.ok)
+      expect(timedOut.error).toContain('timed out')
 
     // Error truncation (2 KB cap)
     const failTool = definePulldTool({
@@ -116,7 +123,8 @@ describe('definePulldTool and createPulldToolRegistry', () => {
     const errRegistry = createPulldToolRegistry([failTool])
     const bigErr = await errRegistry.execute('big-err', {}, baseCtx)
     expect(bigErr.ok).toBe(false)
-    expect(bigErr.error!.length).toBeLessThanOrEqual(MAX_TOOL_ERROR_CHARS)
+    if (!bigErr.ok)
+      expect(bigErr.error.length).toBeLessThanOrEqual(MAX_TOOL_ERROR_CHARS)
   })
 })
 
@@ -195,10 +203,16 @@ describe('createBuiltinReadTools', () => {
     }
 
     const registry = createPulldToolRegistry(createBuiltinReadTools())
+    expect(registry.get('deps-outdated')?.requiresWorkspaceLock).toBe(true)
+    expect(registry.get('ci-run-log')?.requiresWorkspaceLock).toBeUndefined()
+    expect(registry.get('pr-list')?.requiresWorkspaceLock).toBeUndefined()
+    expect(registry.get('issue-get')?.requiresWorkspaceLock).toBeUndefined()
+
     const ctx = {
       repository: 'acme/widget',
       workspaceDir: '/tmp/repo',
       githubToken: 'ghs_runner_secret_token_1234567890',
+      env: { PATH: '/custom/bin', SECRET_LEAK: 'should-not-pass' },
       exec: mockExec,
       fileExists: (p: string) => p.endsWith('pnpm-lock.yaml'),
     }
@@ -206,41 +220,50 @@ describe('createBuiltinReadTools', () => {
     // 1. ci-run-log keeps failure tail and redacts token
     const logRes = await registry.execute('ci-run-log', { runId: 12345 }, ctx)
     expect(logRes.ok).toBe(true)
-    expect(logRes.output).toContain('FAIL src/foo.test.ts')
-    expect(logRes.output).not.toContain('ghp_9999999999abcdef')
-    expect(logRes.output!.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_CHARS)
+    if (logRes.ok) {
+      expect(logRes.output).toContain('FAIL src/foo.test.ts')
+      expect(logRes.output).not.toContain('ghp_9999999999abcdef')
+      expect(logRes.output.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_CHARS)
+    }
     expect(calls[0]?.env?.GH_TOKEN).toBe('ghs_runner_secret_token_1234567890')
+    expect(calls[0]?.env?.PATH).toBe('/custom/bin')
+    expect(calls[0]?.env?.SECRET_LEAK).toBeUndefined()
 
     // 2. pr-list returns compact JSON
     const prRes = await registry.execute('pr-list', { state: 'open', base: 'main', limit: 5 }, ctx)
     expect(prRes.ok).toBe(true)
-    expect(JSON.parse(prRes.output!)).toEqual([
-      {
-        number: 42,
-        title: 'feat: add tools',
-        headRefName: 'feat/tools',
-        baseRefName: 'main',
-        author: 'harlan-zw',
-        isDraft: false,
-        url: 'https://github.com/acme/widget/pull/42',
-      },
-    ])
+    if (prRes.ok) {
+      expect(JSON.parse(prRes.output)).toEqual([
+        {
+          number: 42,
+          title: 'feat: add tools',
+          headRefName: 'feat/tools',
+          baseRefName: 'main',
+          author: 'harlan-zw',
+          isDraft: false,
+          url: 'https://github.com/acme/widget/pull/42',
+        },
+      ])
+    }
 
     // 3. issue-get returns normalized issue with scrubbed body
     const issueRes = await registry.execute('issue-get', { number: 17 }, ctx)
     expect(issueRes.ok).toBe(true)
-    const issueJson = JSON.parse(issueRes.output!) as Record<string, unknown>
-    expect(issueJson.number).toBe(17)
-    expect(issueJson.labels).toEqual(['ci'])
-    expect(issueJson.body).not.toContain('supersecrettoken1234567890')
-    expect(issueJson.comments).toEqual([
-      { author: 'harlan-zw', createdAt: '2026-12-07T00:00:00Z', body: 'Please inspect' },
-    ])
+    if (issueRes.ok) {
+      const issueJson = JSON.parse(issueRes.output) as Record<string, unknown>
+      expect(issueJson.number).toBe(17)
+      expect(issueJson.labels).toEqual(['ci'])
+      expect(issueJson.body).not.toContain('supersecrettoken1234567890')
+      expect(issueJson.comments).toEqual([
+        { author: 'harlan-zw', createdAt: '2026-12-07T00:00:00Z', body: 'Please inspect' },
+      ])
+    }
 
     // 4. deps-outdated uses pnpm when pnpm-lock.yaml exists, succeeds on exit code 1, omits GH_TOKEN, disables scripts
     const pnpmRes = await registry.execute('deps-outdated', {}, ctx)
     expect(pnpmRes.ok).toBe(true)
-    expect(JSON.parse(pnpmRes.output!)).toEqual({ yaml: { current: '2.8.0', latest: '2.9.1' } })
+    if (pnpmRes.ok)
+      expect(JSON.parse(pnpmRes.output)).toEqual({ yaml: { current: '2.8.0', latest: '2.9.1' } })
     const pnpmCall = calls.find(c => c.command === 'pnpm')
     expect(pnpmCall?.env?.GH_TOKEN).toBeUndefined()
     expect(pnpmCall?.env?.npm_config_ignore_scripts).toBe('true')
@@ -268,7 +291,8 @@ describe('createBuiltinReadTools', () => {
       fileExists: () => false,
     })
     expect(npmRes.ok).toBe(true)
-    expect(JSON.parse(npmRes.output!)).toEqual({ vitest: { current: '4.0.0', latest: '5.0.3' } })
+    if (npmRes.ok)
+      expect(JSON.parse(npmRes.output)).toEqual({ vitest: { current: '4.0.0', latest: '5.0.3' } })
 
     // 7. Rolling tail buffer retains the actual end of long process stdout
     const tailRes = await defaultToolProcessRunner({

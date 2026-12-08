@@ -71,6 +71,35 @@ describe('redactSecrets', () => {
     expect(out).not.toContain('/home/harlan-private')
     expect(out).not.toContain('internal.lan.box')
   })
+
+  it('redacts Sentry auth tokens, Sentry DSN credentials, and generic *_AUTH_TOKEN / *_API_TOKEN env leaks', () => {
+    const input = [
+      'org=sntrys_eyJpYXQiOjE3MDAwMDAwMDAsInVybCI6Imh0dHBzOi8vc2VudHJ5LmlvIn0_secret1234',
+      'user=sntryu_0123456789abcdef0123456789abcdef',
+      'dsn=https://abcdef0123456789abcdef0123456789@o123456.ingest.us.sentry.io/789012',
+      'dsn2=https://1234567890abcdef:fedcba0987654321@sentry.io/42',
+      'SENTRY_AUTH_TOKEN=plain_secret_token_987654321',
+      'CLOUDFLARE_API_TOKEN="cf_super_secret_token_value"',
+      'CUSTOM_AUTH_TOKEN=\'my-secret-auth-val\'',
+    ].join('\n')
+
+    const out = redactSecrets(input)
+
+    expect(out).toContain('org=sntrys_***')
+    expect(out).toContain('user=sntryu_***')
+    expect(out).toContain('dsn=https://***@o123456.ingest.us.sentry.io/789012')
+    expect(out).toContain('dsn2=https://***@sentry.io/42')
+    expect(out).toContain('SENTRY_AUTH_TOKEN=***')
+    expect(out).toContain('CLOUDFLARE_API_TOKEN="***"')
+    expect(out).toContain('CUSTOM_AUTH_TOKEN=\'***\'')
+    expect(out).not.toContain('eyJpYXQiOjE3')
+    expect(out).not.toContain('0123456789abcdef0123456789abcdef')
+    expect(out).not.toContain('abcdef0123456789abcdef0123456789')
+    expect(out).not.toContain('fedcba0987654321')
+    expect(out).not.toContain('plain_secret_token_987654321')
+    expect(out).not.toContain('cf_super_secret_token_value')
+    expect(out).not.toContain('my-secret-auth-val')
+  })
 })
 
 describe('scrubProposal', () => {

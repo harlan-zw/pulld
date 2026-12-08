@@ -1,9 +1,15 @@
+import type { BoundedProcessOutput, BoundedProcessRequest, BoundedProcessRunner } from './process-runner.ts'
 import type { ScrubberOptions } from './scrubber.ts'
-import type { JsonObject, JsonValue, Result, TaskFailure } from './types.ts'
-import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { join, resolve } from 'node:path'
-import { promisify } from 'node:util'
+import type { JsonObject, Result, TaskFailure } from './types.ts'
+import {
+  buildReadOnlyBwrapCommand,
+  buildSanitizedSubprocessEnv,
+  DEFAULT_MAX_PROCESS_OUTPUT_BYTES,
+  extractAuthorLogin,
+  probeBwrapAvailable,
+  runBoundedProcess,
+  runOutdatedDepsCheck,
+} from './process-runner.ts'
 import {
   isValidToolName,
   MAX_TOOL_ERROR_CHARS,
@@ -13,68 +19,24 @@ import { redactSecrets, truncateOutput } from './scrubber.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 export const DEFAULT_TOOL_TIMEOUT_MS = 30_000
-export const DEFAULT_TOOL_MAX_PROCESS_OUTPUT_BYTES = 256 * 1024
+export const DEFAULT_TOOL_MAX_PROCESS_OUTPUT_BYTES = DEFAULT_MAX_PROCESS_OUTPUT_BYTES
 
 const REPO_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100}$/i
 const SAFE_GIT_REF_PATTERN = /^[a-z0-9][\w./-]{0,255}$/i
 const PARTIAL_PRIVATE_KEY_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g
 
-const SAFE_TOOL_ENV_KEYS = [
-  'PATH',
-  'HOME',
-  'USER',
-  'LOGNAME',
-  'LANG',
-  'LC_ALL',
-  'TZ',
-  'TMPDIR',
-  'TMP',
-  'TEMP',
-  'HTTP_PROXY',
-  'HTTPS_PROXY',
-  'ALL_PROXY',
-  'NO_PROXY',
-  'http_proxy',
-  'https_proxy',
-  'all_proxy',
-  'no_proxy',
-  'NODE_EXTRA_CA_CERTS',
-  'SSL_CERT_FILE',
-  'SSL_CERT_DIR',
-  'COREPACK_HOME',
-  'PNPM_HOME',
-  'XDG_CACHE_HOME',
-  'XDG_CONFIG_HOME',
-] as const
-
 export type PulldToolAccess = 'read'
 
-export interface PulldToolExecRequest {
-  command: string
-  args: readonly string[]
-  cwd: string
-  env?: Record<string, string>
-  maxOutputBytes?: number
-  captureTail?: boolean
-  timeoutMs?: number
-  signal?: AbortSignal
-}
-
-export interface PulldToolExecOutput {
-  exitCode: number
-  stdout: string
-  stderr: string
-  stdoutTruncated: boolean
-  stderrTruncated: boolean
-}
-
-export type PulldToolProcessRunner = (request: PulldToolExecRequest) => Promise<PulldToolExecOutput>
+export type PulldToolExecRequest = BoundedProcessRequest
+export type PulldToolExecOutput = BoundedProcessOutput
+export type PulldToolProcessRunner = BoundedProcessRunner
 
 export interface PulldToolContext {
   repository: string
   workspaceDir: string
   githubToken?: string
   privateDetails?: readonly string[]
+  env?: NodeJS.ProcessEnv
   signal: AbortSignal
   exec: PulldToolProcessRunner
   fileExists?: (path: string) => boolean
@@ -85,6 +47,7 @@ export interface PulldToolDefinition<Input = JsonObject> {
   readonly name: string
   readonly description: string
   readonly access: PulldToolAccess
+  readonly requiresWorkspaceLock?: boolean
   readonly parseInput: (raw: JsonObject) => Result<Input, TaskFailure>
   readonly run: (input: Input, ctx: PulldToolContext) => Promise<Result<string, TaskFailure>>
 }
@@ -93,6 +56,7 @@ export interface AnyPulldTool {
   readonly name: string
   readonly description: string
   readonly access: PulldToolAccess
+  readonly requiresWorkspaceLock?: boolean
   readonly invoke: (raw: JsonObject, ctx: PulldToolContext) => Promise<Result<string, TaskFailure>>
 }
 
@@ -104,11 +68,9 @@ export interface PulldToolSummary {
   access: PulldToolAccess
 }
 
-export interface PulldToolExecutionResult {
-  ok: boolean
-  output?: string
-  error?: string
-}
+export type PulldToolExecutionResult
+  = | { ok: true, output: string }
+    | { ok: false, error: string }
 
 export interface PulldToolRegistryOptions {
   timeoutMs?: number
@@ -121,6 +83,7 @@ export interface PulldToolExecuteContext {
   workspaceDir: string
   githubToken?: string
   privateDetails?: readonly string[]
+  env?: NodeJS.ProcessEnv
   signal?: AbortSignal
   exec?: PulldToolProcessRunner
   fileExists?: (path: string) => boolean
@@ -153,192 +116,14 @@ export function buildSanitizedToolEnv(
   source: NodeJS.ProcessEnv = process.env,
   extra: Record<string, string> = {},
 ): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const key of SAFE_TOOL_ENV_KEYS) {
-    const val = source[key]
-    if (val !== undefined)
-      out[key] = val
-  }
-  for (const [key, value] of Object.entries(extra))
-    out[key] = value
-  return out
+  return buildSanitizedSubprocessEnv(source, extra)
 }
 
-const execFileAsync = promisify(execFile)
-let toolBwrapAvailableCache: boolean | undefined
+export const probeToolBwrapAvailable = probeBwrapAvailable
 
-export async function probeToolBwrapAvailable(): Promise<boolean> {
-  if (toolBwrapAvailableCache !== undefined)
-    return toolBwrapAvailableCache
-  toolBwrapAvailableCache = await execFileAsync(
-    'bwrap',
-    ['--unshare-pid', '--ro-bind', '/', '/', 'true'],
-    { timeout: 2000 },
-  ).then(() => true, () => false)
-  return toolBwrapAvailableCache
-}
+export const buildReadOnlyToolSandboxCommand = buildReadOnlyBwrapCommand
 
-export function buildReadOnlyToolSandboxCommand(
-  command: string,
-  args: readonly string[],
-  workspaceDir: string,
-  bwrapAvailable: boolean,
-): { command: string, args: string[] } {
-  if (!bwrapAvailable)
-    return { command, args: [...args] }
-  const resolvedWorkspace = resolve(workspaceDir)
-  return {
-    command: 'bwrap',
-    args: [
-      '--die-with-parent',
-      '--unshare-pid',
-      '--unshare-ipc',
-      '--ro-bind',
-      '/',
-      '/',
-      '--proc',
-      '/proc',
-      '--dev',
-      '/dev',
-      '--tmpfs',
-      '/tmp',
-      '--ro-bind',
-      resolvedWorkspace,
-      resolvedWorkspace,
-      '--chdir',
-      resolvedWorkspace,
-      '--',
-      command,
-      ...args,
-    ],
-  }
-}
-
-export function defaultToolProcessRunner(request: PulldToolExecRequest): Promise<PulldToolExecOutput> {
-  const maxBytes = request.maxOutputBytes ?? DEFAULT_TOOL_MAX_PROCESS_OUTPUT_BYTES
-  const captureTail = request.captureTail === true
-  return new Promise<PulldToolExecOutput>((resolvePromise, rejectPromise) => {
-    if (request.signal?.aborted) {
-      rejectPromise(new Error('Tool command aborted before starting.'))
-      return
-    }
-
-    const child = spawn(request.command, [...request.args], {
-      cwd: request.cwd,
-      env: request.env ?? buildSanitizedToolEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-
-    const stdoutChunks: Buffer[] = []
-    const stderrChunks: Buffer[] = []
-    let stdoutBytes = 0
-    let stderrBytes = 0
-    let stdoutTruncated = false
-    let stderrTruncated = false
-    let settled = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-
-    const finish = (outcome: { ok: true, value: PulldToolExecOutput } | { ok: false, error: Error }): void => {
-      if (settled)
-        return
-      settled = true
-      if (timer !== undefined)
-        clearTimeout(timer)
-      request.signal?.removeEventListener('abort', onAbort)
-      if (outcome.ok)
-        resolvePromise(outcome.value)
-      else
-        rejectPromise(outcome.error)
-    }
-
-    const killChild = (): void => {
-      try {
-        child.kill('SIGTERM')
-      }
-      catch {
-        // Child may already have exited; kill error is ignorable.
-      }
-    }
-
-    const onAbort = (): void => {
-      killChild()
-      finish({ ok: false, error: new Error('Tool command aborted.') })
-    }
-
-    request.signal?.addEventListener('abort', onAbort, { once: true })
-
-    if (request.timeoutMs !== undefined && request.timeoutMs > 0) {
-      timer = setTimeout(() => {
-        killChild()
-        finish({ ok: false, error: new Error(`Tool command timed out after ${request.timeoutMs}ms.`) })
-      }, request.timeoutMs)
-    }
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (captureTail) {
-        stdoutChunks.push(chunk)
-        stdoutBytes += chunk.byteLength
-        if (stdoutBytes > maxBytes) {
-          stdoutTruncated = true
-          const combined = Buffer.concat(stdoutChunks, stdoutBytes)
-          const tail = combined.subarray(combined.byteLength - maxBytes)
-          stdoutChunks.length = 0
-          stdoutChunks.push(Buffer.from(tail))
-          stdoutBytes = tail.byteLength
-        }
-        return
-      }
-      if (stdoutBytes >= maxBytes) {
-        stdoutTruncated = true
-        return
-      }
-      const remaining = maxBytes - stdoutBytes
-      if (chunk.byteLength > remaining) {
-        stdoutChunks.push(chunk.subarray(0, remaining))
-        stdoutBytes += remaining
-        stdoutTruncated = true
-      }
-      else {
-        stdoutChunks.push(chunk)
-        stdoutBytes += chunk.byteLength
-      }
-    })
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderrBytes >= maxBytes) {
-        stderrTruncated = true
-        return
-      }
-      const remaining = maxBytes - stderrBytes
-      if (chunk.byteLength > remaining) {
-        stderrChunks.push(chunk.subarray(0, remaining))
-        stderrBytes += remaining
-        stderrTruncated = true
-      }
-      else {
-        stderrChunks.push(chunk)
-        stderrBytes += chunk.byteLength
-      }
-    })
-
-    child.on('error', (error: Error) => {
-      finish({ ok: false, error })
-    })
-
-    child.on('close', (code: number | null) => {
-      finish({
-        ok: true,
-        value: {
-          exitCode: code ?? 1,
-          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-          stderr: Buffer.concat(stderrChunks).toString('utf8'),
-          stdoutTruncated,
-          stderrTruncated,
-        },
-      })
-    })
-  })
-}
+export const defaultToolProcessRunner: PulldToolProcessRunner = runBoundedProcess
 
 export function definePulldTool<Input = JsonObject>(spec: PulldToolDefinition<Input>): PulldTool<Input> {
   if (!isValidToolName(spec.name))
@@ -350,6 +135,7 @@ export function definePulldTool<Input = JsonObject>(spec: PulldToolDefinition<In
     name: spec.name,
     description: spec.description,
     access: spec.access,
+    ...(spec.requiresWorkspaceLock !== undefined ? { requiresWorkspaceLock: spec.requiresWorkspaceLock } : {}),
     parseInput: spec.parseInput,
     run: spec.run,
     invoke: async (raw: JsonObject, ctx: PulldToolContext): Promise<Result<string, TaskFailure>> => {
@@ -448,6 +234,7 @@ export function createPulldToolRegistry(
         workspaceDir: ctx.workspaceDir,
         ...(ctx.githubToken !== undefined ? { githubToken: ctx.githubToken } : {}),
         ...(privateDetails.length > 0 ? { privateDetails } : {}),
+        env: ctx.env ?? process.env,
         signal: controller.signal,
         exec: ctx.exec ?? defaultToolProcessRunner,
         ...(ctx.fileExists !== undefined ? { fileExists: ctx.fileExists } : {}),
@@ -483,7 +270,7 @@ export function createPulldToolRegistry(
 }
 
 function buildGhToolEnv(ctx: PulldToolContext): Record<string, string> {
-  return buildSanitizedToolEnv(process.env, {
+  return buildSanitizedToolEnv(ctx.env ?? {}, {
     ...(ctx.githubToken ? { GH_TOKEN: ctx.githubToken } : {}),
   })
 }
@@ -494,14 +281,6 @@ function formatTailWithBudget(raw: string, maxChars: number): string {
   const prefix = '...[truncated head]\n'
   const keep = Math.max(0, maxChars - prefix.length)
   return `${prefix}${raw.slice(-keep)}`
-}
-
-function extractAuthorLogin(raw: unknown): string {
-  if (typeof raw === 'string')
-    return raw
-  if (isPlainObject(raw) && typeof raw.login === 'string')
-    return raw.login
-  return ''
 }
 
 function extractLabelNames(raw: unknown): string[] {
@@ -722,67 +501,24 @@ export function createBuiltinReadTools(): AnyPulldTool[] {
     name: 'deps-outdated',
     description: 'Check outdated package dependencies using pnpm or npm and return parsed JSON.',
     access: 'read',
+    requiresWorkspaceLock: true,
     parseInput: (raw) => {
       if (!isPlainObject(raw))
         return err({ _tag: 'Configuration', message: 'deps-outdated expects an empty JSON object.' })
       return ok({})
     },
     run: async (_input, ctx) => {
-      const checkExists = ctx.fileExists ?? existsSync
-      const usePnpm = checkExists(join(ctx.workspaceDir, 'pnpm-lock.yaml'))
-      const baseCommand = usePnpm ? 'pnpm' : 'npm'
-      const baseArgs = usePnpm
-        ? ['outdated', '--recursive', '--format', 'json']
-        : ['outdated', '--json', '--ignore-scripts']
-
-      const bwrapAvailable = ctx.bwrapAvailable !== undefined
-        ? ctx.bwrapAvailable
-        : (ctx.exec === defaultToolProcessRunner ? await probeToolBwrapAvailable() : false)
-      const wrapped = buildReadOnlyToolSandboxCommand(baseCommand, baseArgs, ctx.workspaceDir, bwrapAvailable)
-
-      // Deliberately omit GH_TOKEN and disable lifecycle scripts / packageManager downloads.
-      const res = await ctx.exec({
-        command: wrapped.command,
-        args: wrapped.args,
-        cwd: ctx.workspaceDir,
-        env: buildSanitizedToolEnv(process.env, {
-          npm_config_ignore_scripts: 'true',
-          PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS: 'false',
-          ...(bwrapAvailable
-            ? {
-                HOME: '/tmp/pulld-tool-home',
-                XDG_CACHE_HOME: '/tmp/pulld-tool-cache',
-                XDG_CONFIG_HOME: '/tmp/pulld-tool-config',
-                npm_config_cache: '/tmp/pulld-tool-npm-cache',
-              }
-            : {}),
-        }),
+      const outdatedRes = await runOutdatedDepsCheck({
+        workspaceDir: ctx.workspaceDir,
+        exec: ctx.exec,
+        ...(ctx.fileExists !== undefined ? { fileExists: ctx.fileExists } : {}),
+        ...(ctx.env !== undefined ? { env: ctx.env } : {}),
+        ...(ctx.bwrapAvailable !== undefined ? { bwrapAvailable: ctx.bwrapAvailable } : {}),
         signal: ctx.signal,
       })
-
-      // Both pnpm outdated and npm outdated exit 1 when outdated dependencies exist.
-      if (res.exitCode !== 0 && res.exitCode !== 1) {
-        const detail = res.stderr.trim() || res.stdout.trim() || `${baseCommand} outdated exited with status ${res.exitCode}.`
-        return err({ _tag: 'Transient', message: detail })
-      }
-
-      const trimmed = res.stdout.trim()
-      if (trimmed.length === 0)
-        return ok('{}')
-
-      let parsed: JsonValue
-      try {
-        parsed = JSON.parse(trimmed) as JsonValue
-      }
-      catch {
-        if (res.exitCode !== 0) {
-          const detail = res.stderr.trim() || `${baseCommand} outdated returned non-JSON output.`
-          return err({ _tag: 'Transient', message: detail })
-        }
-        return ok('{}')
-      }
-
-      return ok(JSON.stringify(parsed))
+      if (outdatedRes._tag === 'Err')
+        return outdatedRes
+      return ok(JSON.stringify(outdatedRes.value))
     },
   })
 

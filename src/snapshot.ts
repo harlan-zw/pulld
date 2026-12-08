@@ -13,8 +13,11 @@ const execFileAsync = promisify(execFile)
 export const TRUSTED_REPO_RULE_FILES = [
   'AGENTS.md',
   'CLAUDE.md',
+  'GEMINI.md',
   'GLOSSARY.md',
   'COPY.md',
+  'VISION.md',
+  'REVIEW.md',
   '.pulld.yaml',
 ] as const
 

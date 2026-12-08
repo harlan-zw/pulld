@@ -170,7 +170,6 @@ jobs:
 
       - name: Collect built-in automation context
         if: ${{ inputs.routine == 'ci-review' || inputs.routine == 'dependency-updates' || inputs.routine == 'stale-prs' }}
-        continue-on-error: true
         uses: harlan-zw/pulld/collect@v0
         with:
           routine: ${{ inputs.routine }}

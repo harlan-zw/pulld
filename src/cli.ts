@@ -4,7 +4,7 @@ import type { GitHubAccess, GitHubAppAuth } from './github-auth.ts'
 import type { EaseTier, PullRequestFile } from './presets/merge-risk.ts'
 import type { PresetBucket } from './presets/policy.ts'
 import type { WorthTier } from './presets/scoring.ts'
-import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, RelayToClientFrame } from './protocol.ts'
+import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary } from './protocol.ts'
 import type { TrustedStateAuthorOptions } from './publisher.ts'
 import type { NeedsYouPullRequestInput } from './repo-policy.ts'
 import type { PulldToolProcessRunner } from './tools.ts'
@@ -14,8 +14,9 @@ import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { request as httpRequest } from 'node:http'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runActionFromEnv } from './action.ts'
 import { CLI_HELP_TEXT, parseCliArguments } from './cli-arguments.ts'
@@ -35,7 +36,7 @@ import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
 import { assessPullRequest } from './presets/scoring.ts'
 import { loadDaemonProfile } from './profile.ts'
-import { clampAllowedOutputsForTrustTier } from './protocol.ts'
+import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame } from './protocol.ts'
 import {
   isTrustedBotAuthor,
   isTrustedStateAuthor,
@@ -88,6 +89,116 @@ function resolveLoopbackBrokerUrl(raw: string | undefined): Result<string, TaskF
   if (parsed.protocol !== 'http:' || (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost' && parsed.hostname !== '[::1]'))
     return err({ _tag: 'Authorization', message: 'PULLD_TOOL_BROKER_URL must point to a local loopback http:// address.' })
   return ok(trimmed)
+}
+
+function resolveBrokerSocketPath(raw: string | undefined): Result<string, TaskFailure> {
+  const trimmed = raw?.trim() ?? ''
+  if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed))
+    return err({ _tag: 'Authorization', message: 'PULLD_TOOL_SOCKET must be an absolute Unix socket path.' })
+  return ok(trimmed)
+}
+
+function httpRequestOverUnixSocket(options: {
+  socketPath: string
+  path: string
+  method: 'GET' | 'POST'
+  headers: Record<string, string>
+  body?: string
+}): Promise<Result<{ status: number, text: string }, TaskFailure>> {
+  return new Promise((resolvePromise) => {
+    const req = httpRequest(
+      {
+        socketPath: options.socketPath,
+        path: options.path,
+        method: options.method,
+        headers: {
+          ...options.headers,
+          ...(options.body !== undefined ? { 'content-length': String(Buffer.byteLength(options.body, 'utf8')) } : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk: Buffer) => chunks.push(chunk))
+        res.on('end', () => {
+          resolvePromise(ok({
+            status: res.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString('utf8'),
+          }))
+        })
+        res.on('error', () => {
+          resolvePromise(err({ _tag: 'Transient', message: 'Failed to read response from local Pulld tool broker.' }))
+        })
+      },
+    )
+    req.on('error', () => {
+      resolvePromise(err({ _tag: 'Transient', message: 'Failed to reach local Pulld tool broker.' }))
+    })
+    if (options.body !== undefined)
+      req.write(options.body)
+    req.end()
+  })
+}
+
+async function requestLocalToolBroker(options: {
+  env: NodeJS.ProcessEnv
+  fetchFn: typeof globalThis.fetch
+  path: '/tools' | '/call'
+  method: 'GET' | 'POST'
+  token: string
+  body?: string
+}): Promise<Result<{ status: number, ok: boolean, json: unknown }, TaskFailure>> {
+  const headers: Record<string, string> = {
+    accept: 'application/json',
+    authorization: `Bearer ${options.token}`,
+    ...(options.body !== undefined ? { 'content-type': 'application/json' } : {}),
+  }
+
+  const rawSocket = options.env.PULLD_TOOL_SOCKET?.trim()
+  if (rawSocket) {
+    const socketRes = resolveBrokerSocketPath(rawSocket)
+    if (socketRes._tag === 'Err')
+      return socketRes
+    const res = await httpRequestOverUnixSocket({
+      socketPath: socketRes.value,
+      path: options.path,
+      method: options.method,
+      headers,
+      ...(options.body !== undefined ? { body: options.body } : {}),
+    })
+    if (res._tag === 'Err')
+      return res
+    let parsedJson: unknown = null
+    try {
+      parsedJson = JSON.parse(res.value.text)
+    }
+    catch {
+      parsedJson = null
+    }
+    return ok({
+      status: res.value.status,
+      ok: res.value.status >= 200 && res.value.status < 300,
+      json: parsedJson,
+    })
+  }
+
+  const brokerUrlRes = resolveLoopbackBrokerUrl(options.env.PULLD_TOOL_BROKER_URL)
+  if (brokerUrlRes._tag === 'Err')
+    return brokerUrlRes
+
+  const response = await Promise.resolve().then(() => options.fetchFn(`${brokerUrlRes.value}${options.path}`, {
+    method: options.method,
+    headers,
+    ...(options.body !== undefined ? { body: options.body } : {}),
+  })).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'Failed to reach local Pulld tool broker.' }))
+  if (response._tag === 'Err')
+    return response
+
+  const parsedJson = await response.value.json().catch(() => null)
+  return ok({
+    status: response.value.status,
+    ok: response.value.ok,
+    json: parsedJson,
+  })
 }
 
 function resolveRelayUrl(explicit: string | undefined, env: NodeJS.ProcessEnv): Result<string, TaskFailure> {
@@ -381,9 +492,9 @@ export async function watchJobStream(options: {
       catch {
         return
       }
-      if (!isPlainObject(parsed) || typeof parsed._tag !== 'string')
+      const frame = parseRelayToClientFrame(parsed)
+      if (!frame)
         return
-      const frame = parsed as unknown as RelayToClientFrame
       if (frame._tag === 'RelayEvent') {
         if (frame.event.seq <= lastSeq)
           return
@@ -2129,25 +2240,22 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Tool': {
-      const brokerUrlRes = resolveLoopbackBrokerUrl(env.PULLD_TOOL_BROKER_URL)
-      if (brokerUrlRes._tag === 'Err')
-        return emitError(brokerUrlRes.error, command.json)
       const brokerToken = env.PULLD_TOOL_TOKEN?.trim() ?? ''
       if (!brokerToken)
         return emitError({ _tag: 'Configuration', message: 'PULLD_TOOL_TOKEN is not set.' }, command.json)
 
       if (command.action === 'list') {
-        const response = await Promise.resolve().then(() => fetchFn(`${brokerUrlRes.value}/tools`, {
+        const response = await requestLocalToolBroker({
+          env,
+          fetchFn,
+          path: '/tools',
           method: 'GET',
-          headers: {
-            accept: 'application/json',
-            authorization: `Bearer ${brokerToken}`,
-          },
-        })).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'Failed to reach local Pulld tool broker.' }))
+          token: brokerToken,
+        })
         if (response._tag === 'Err')
           return emitError(response.error, command.json)
 
-        const body = await response.value.json().catch(() => null)
+        const body = response.value.json
         if (!response.value.ok || !isPlainObject(body) || body.ok !== true || !Array.isArray(body.tools)) {
           const message = isPlainObject(body) && typeof body.error === 'string'
             ? body.error
@@ -2163,22 +2271,21 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         return 0
       }
 
-      const response = await Promise.resolve().then(() => fetchFn(`${brokerUrlRes.value}/call`, {
+      const response = await requestLocalToolBroker({
+        env,
+        fetchFn,
+        path: '/call',
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'accept': 'application/json',
-          'authorization': `Bearer ${brokerToken}`,
-        },
+        token: brokerToken,
         body: JSON.stringify({
           tool: command.tool,
           args: command.args,
         }),
-      })).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'Failed to reach local Pulld tool broker.' }))
+      })
       if (response._tag === 'Err')
         return emitError(response.error, command.json)
 
-      const body = await response.value.json().catch(() => null)
+      const body = response.value.json
       if (!isPlainObject(body))
         return emitError({ _tag: 'Transient', message: `Tool broker returned invalid JSON (HTTP ${response.value.status}).` }, command.json)
 
@@ -2198,7 +2305,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         stdout(`${JSON.stringify({ ok: true, tool: command.tool, output })}\n`)
       }
       else {
-        stdout(output.endsWith('\n') ? output : `${output}\n`)
+        const bodyText = output.endsWith('\n') ? output.slice(0, -1) : output
+        stdout(`<tool_output tool="${command.tool}" untrusted="true">\n${bodyText}\n</tool_output>\n`)
       }
       return 0
     }

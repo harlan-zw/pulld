@@ -39,6 +39,7 @@ export const VALID_MODEL_TIERS = new Set<ModelTier>(MODEL_TIERS)
 export const VALID_FINDING_SEVERITIES = new Set<ReviewFindingSeverity>(['critical', 'high', 'medium', 'low'])
 export const VALID_VISION_FITS = new Set<ReviewVisionFit>(['Aligned', 'Reconsider', 'Misaligned'])
 export const VALID_SCOPE_FITS = new Set<ReviewScopeFit>(['Focused', 'BatchedFollowUp', 'ScopeCreep', 'WrongPremise'])
+export const VALID_JOB_STATES = new Set<JobState>(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
 
 export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review', 'reply_review_comment', 'triage_issue']
 export const STATE_KEY_PATTERN = /^[a-z0-9][\w.:-]{0,63}$/i
@@ -286,15 +287,23 @@ export interface ToolRequestFrame {
   args: JsonObject
 }
 
-export interface ToolResultFrame {
-  _tag: 'ToolResult'
-  type: 'tool.result'
-  jobId: string
-  callId: string
-  ok: boolean
-  output?: string
-  error?: string
-}
+export type ToolResultFrame
+  = | {
+    _tag: 'ToolResult'
+    type: 'tool.result'
+    jobId: string
+    callId: string
+    ok: true
+    output: string
+  }
+  | {
+    _tag: 'ToolResult'
+    type: 'tool.result'
+    jobId: string
+    callId: string
+    ok: false
+    error: string
+  }
 
 export type DaemonToRelayFrame
   = | {
@@ -487,18 +496,31 @@ export function parseToolResultFrame(raw: unknown): Result<ToolResultFrame, Task
     return err({ _tag: 'Configuration', message: 'Invalid tool.result callId.' })
   if (typeof raw.ok !== 'boolean')
     return err({ _tag: 'Configuration', message: 'tool.result ok must be boolean.' })
-  if (raw.output !== undefined && (typeof raw.output !== 'string' || raw.output.length > MAX_TOOL_OUTPUT_CHARS))
-    return err({ _tag: 'Configuration', message: `tool.result output must be a string up to ${MAX_TOOL_OUTPUT_CHARS} chars.` })
-  if (raw.error !== undefined && (typeof raw.error !== 'string' || raw.error.length > MAX_TOOL_ERROR_CHARS))
+  if (raw.ok) {
+    if (raw.error !== undefined)
+      return err({ _tag: 'Configuration', message: 'Successful tool.result frame must not include error.' })
+    if (typeof raw.output !== 'string' || raw.output.length > MAX_TOOL_OUTPUT_CHARS)
+      return err({ _tag: 'Configuration', message: `tool.result output must be a string up to ${MAX_TOOL_OUTPUT_CHARS} chars.` })
+    return ok({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: raw.jobId,
+      callId: raw.callId,
+      ok: true,
+      output: raw.output,
+    })
+  }
+  if (raw.output !== undefined)
+    return err({ _tag: 'Configuration', message: 'Failed tool.result frame must not include output.' })
+  if (typeof raw.error !== 'string' || raw.error.length > MAX_TOOL_ERROR_CHARS)
     return err({ _tag: 'Configuration', message: `tool.result error must be a string up to ${MAX_TOOL_ERROR_CHARS} chars.` })
   return ok({
     _tag: 'ToolResult',
     type: 'tool.result',
     jobId: raw.jobId,
     callId: raw.callId,
-    ok: raw.ok,
-    ...(raw.output !== undefined ? { output: raw.output } : {}),
-    ...(raw.error !== undefined ? { error: raw.error } : {}),
+    ok: false,
+    error: raw.error,
   })
 }
 
@@ -1142,6 +1164,69 @@ export function parseClientFrame(raw: unknown): Result<ClientToRelayFrame, TaskF
     }
     default:
       return err({ _tag: 'Configuration', message: `Unsupported client frame: ${raw._tag}.` })
+  }
+}
+
+export function parseRelayToClientFrame(raw: unknown): RelayToClientFrame | null {
+  if (!isPlainObject(raw))
+    return null
+  if (raw._tag === 'ToolRequest' || (raw._tag === undefined && raw.type === 'tool.request')) {
+    const parsedToolReq = parseToolRequestFrame(raw)
+    return parsedToolReq._tag === 'Ok' ? parsedToolReq.value : null
+  }
+  if (typeof raw._tag !== 'string')
+    return null
+
+  switch (raw._tag) {
+    case 'RelayEvent': {
+      if (!isPlainObject(raw.event))
+        return null
+      const { seq, ts, jobId } = raw.event
+      if (!isNonNegativeInt(seq) || typeof ts !== 'number' || !Number.isFinite(ts) || !isNonEmptyString(jobId, 128))
+        return null
+      const payload = parseJobEventPayload(raw.event)
+      if (payload._tag === 'Err')
+        return null
+      return {
+        _tag: 'RelayEvent',
+        event: {
+          ...payload.value,
+          seq,
+          ts,
+          jobId,
+        },
+      }
+    }
+    case 'RelayReplayDone': {
+      if (!isNonEmptyString(raw.jobId, 128) || !isNonNegativeInt(raw.lastSeq))
+        return null
+      if (typeof raw.state !== 'string' || !VALID_JOB_STATES.has(raw.state as JobState))
+        return null
+      return {
+        _tag: 'RelayReplayDone',
+        jobId: raw.jobId,
+        lastSeq: raw.lastSeq,
+        state: raw.state as JobState,
+      }
+    }
+    case 'RelayPong': {
+      if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts))
+        return null
+      return { _tag: 'RelayPong', ts: raw.ts }
+    }
+    case 'RelayError': {
+      if (typeof raw.message !== 'string')
+        return null
+      if (raw.jobId !== undefined && typeof raw.jobId !== 'string')
+        return null
+      return {
+        _tag: 'RelayError',
+        message: raw.message,
+        ...(raw.jobId !== undefined ? { jobId: raw.jobId } : {}),
+      }
+    }
+    default:
+      return null
   }
 }
 

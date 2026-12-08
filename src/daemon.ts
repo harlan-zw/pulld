@@ -15,9 +15,10 @@ import type { PreparedSandbox } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { chmod, mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { hostname as osHostname } from 'node:os'
-import { dirname } from 'node:path'
+import { hostname as osHostname, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { buildDriverSystemPrompt, containsRawProposalsPayload, parseProposalsFromText } from './drivers/proposals.ts'
 import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { mergeDaemonProfile } from './profile.ts'
@@ -69,12 +70,9 @@ export interface PulldDaemonHandle {
   activeJobIds: () => string[]
 }
 
-interface ToolBrokerCallResponse {
-  ok: boolean
-  output?: string
-  error?: string
-  timedOut?: boolean
-}
+type ToolBrokerCallResponse
+  = | { ok: true, output: string }
+    | { ok: false, error: string, timedOut?: boolean }
 
 interface PendingToolCall {
   resolve: (res: ToolBrokerCallResponse) => void
@@ -524,12 +522,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const startLocalToolBroker = async (
     entry: ActiveJobEntry,
     allowedTools: readonly string[],
+    socketDir?: string,
   ): Promise<LocalToolBrokerHandle> => {
     const token = randomBytes(32).toString('hex')
     entry.toolBrokerToken = token
     const allowedSet = new Set(allowedTools)
 
-    const server: Server = createServer((req, res) => {
+    const handleRequest = (req: IncomingMessage, res: ServerResponse): void => {
       const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : ''
       const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authHeader)
       if (!bearerMatch?.[1] || !timingSafeSecretEqual(bearerMatch[1], token)) {
@@ -615,15 +614,18 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         })
 
         void responsePromise.then((outcome) => {
-          const status = outcome.timedOut ? 504 : 200
-          writeJsonResponse(res, status, {
-            ok: outcome.ok,
-            ...(outcome.output !== undefined ? { output: outcome.output } : {}),
-            ...(outcome.error !== undefined ? { error: outcome.error } : {}),
-          })
+          if (outcome.ok) {
+            writeJsonResponse(res, 200, { ok: true, output: outcome.output })
+          }
+          else {
+            const status = outcome.timedOut ? 504 : 200
+            writeJsonResponse(res, status, { ok: false, error: outcome.error })
+          }
         })
       })
-    })
+    }
+
+    const server: Server = createServer(handleRequest)
 
     await new Promise<void>((resolveListen, rejectListen) => {
       server.once('error', rejectListen)
@@ -639,16 +641,78 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       throw new Error('Failed to bind local tool broker on loopback port.')
     }
 
+    let unixServer: Server | null = null
+    let socketPath: string | undefined
+    let fallbackSocketDir: string | undefined
+
+    if (process.platform !== 'win32' && socketDir) {
+      const preferredSocketPath = join(socketDir, 'tool-broker.sock')
+      if (Buffer.byteLength(preferredSocketPath, 'utf8') <= 96) {
+        socketPath = preferredSocketPath
+      }
+      else {
+        fallbackSocketDir = await mkdtemp(join(tmpdir(), 'pulld-tb-'))
+        await chmod(fallbackSocketDir, 0o700)
+        socketPath = join(fallbackSocketDir, 'tool-broker.sock')
+      }
+
+      const candidateUnixServer = createServer(handleRequest)
+      try {
+        await new Promise<void>((resolveListen, rejectListen) => {
+          candidateUnixServer.once('error', rejectListen)
+          candidateUnixServer.listen(socketPath, () => {
+            candidateUnixServer.off('error', rejectListen)
+            resolveListen()
+          })
+        })
+        await chmod(socketPath, 0o600)
+        unixServer = candidateUnixServer
+      }
+      catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error)
+        log(`Failed to bind Unix domain socket tool broker at ${socketPath}; falling back to loopback HTTP: ${message}`)
+        await rm(socketPath, { force: true }).catch(() => {
+          // Best-effort cleanup of failed Unix socket path.
+        })
+        if (fallbackSocketDir) {
+          await rm(fallbackSocketDir, { recursive: true, force: true }).catch(() => {
+            // Best-effort cleanup of fallback Unix socket directory.
+          })
+          fallbackSocketDir = undefined
+        }
+        socketPath = undefined
+      }
+    }
+
+    const closeServer = (srv: Server): Promise<void> =>
+      new Promise<void>((resolveClose) => {
+        srv.closeAllConnections?.()
+        srv.close(() => resolveClose())
+      })
+
     return {
       config: {
         url: `http://127.0.0.1:${addr.port}`,
+        ...(socketPath !== undefined ? { socketPath } : {}),
         token,
         allowedTools: [...allowedTools],
       },
-      close: () => new Promise<void>((resolveClose) => {
-        server.closeAllConnections?.()
-        server.close(() => resolveClose())
-      }),
+      close: async () => {
+        const closing: Array<Promise<void>> = [closeServer(server)]
+        if (unixServer)
+          closing.push(closeServer(unixServer))
+        await Promise.all(closing)
+        if (socketPath) {
+          await rm(socketPath, { force: true }).catch(() => {
+            // Best-effort cleanup of Unix domain socket file.
+          })
+        }
+        if (fallbackSocketDir) {
+          await rm(fallbackSocketDir, { recursive: true, force: true }).catch(() => {
+            // Best-effort cleanup of fallback Unix socket directory.
+          })
+        }
+      },
     }
   }
 
@@ -965,7 +1029,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const maxVerifyRounds = job.limits.maxVerifyRounds ?? 0
 
       if (job.trustTier === 'trusted' && clampedTools.length > 0)
-        localToolBroker = await startLocalToolBroker(entry, clampedTools)
+        localToolBroker = await startLocalToolBroker(entry, clampedTools, dirname(sandbox.paths.workspaceDir))
 
       timeoutTimer = setTimeout(() => {
         entry.timedOut = true
@@ -1277,11 +1341,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           return
         clearTimeout(pending.timer)
         entry.pendingToolCalls.delete(frame.callId)
-        pending.resolve({
-          ok: frame.ok,
-          ...(frame.output !== undefined ? { output: frame.output } : {}),
-          ...(frame.error !== undefined ? { error: frame.error } : {}),
-        })
+        pending.resolve(
+          frame.ok
+            ? { ok: true, output: frame.output }
+            : { ok: false, error: frame.error },
+        )
         return
       }
       case 'JobCancel': {

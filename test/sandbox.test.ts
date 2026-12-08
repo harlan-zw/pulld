@@ -304,6 +304,54 @@ describe('buildBwrapCommand', () => {
       await rm(tempRoot, { recursive: true, force: true })
     }
   })
+
+  it('binds PULLD_TOOL_SOCKET read-write and resolves symlinked pulld targets in PATH inside bwrap', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'pulld-bwrap-sock-'))
+    const workspaceDir = join(tempRoot, 'workspace')
+    const agentConfigDir = join(tempRoot, 'agent-config')
+    const binDir = join(tempRoot, 'local-bin')
+    const pkgRoot = join(tempRoot, 'pulld-pkg')
+    const distDir = join(pkgRoot, 'dist')
+    const sockFile = join(tempRoot, 'tool-broker.sock')
+
+    await mkdir(workspaceDir, { recursive: true })
+    await mkdir(agentConfigDir, { recursive: true })
+    await mkdir(binDir, { recursive: true })
+    await mkdir(distDir, { recursive: true })
+    await writeFile(join(pkgRoot, 'package.json'), '{"name":"pulld"}\n', 'utf8')
+    const realCli = join(distDir, 'cli.mjs')
+    await writeFile(realCli, '#!/usr/bin/env sh\necho "pulld-symlink-ok"\n', 'utf8')
+    await chmod(realCli, 0o755)
+    await symlink(realCli, join(binDir, 'pulld'))
+    await writeFile(sockFile, '', 'utf8')
+
+    try {
+      const wrapped = buildBwrapCommand(
+        {
+          workspaceDir,
+          agentConfigDir,
+          trustTier: 'trusted',
+        },
+        'pulld',
+        ['--version'],
+        {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          PULLD_TOOL_SOCKET: sockFile,
+        },
+      )
+
+      const bindIdx = wrapped.args.indexOf(sockFile)
+      expect(bindIdx).toBeGreaterThan(0)
+      expect(wrapped.args[bindIdx - 1]).toBe('--bind')
+
+      const pkgIdx = wrapped.args.indexOf(pkgRoot)
+      expect(pkgIdx).toBeGreaterThan(0)
+      expect(wrapped.args[pkgIdx - 1]).toBe('--ro-bind')
+    }
+    finally {
+      await rm(tempRoot, { recursive: true, force: true })
+    }
+  })
 })
 
 function createSyntheticTarGz(entries: ReadonlyArray<{ name: string, content?: string, typeFlag?: string, linkName?: string }>): Buffer {

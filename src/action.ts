@@ -18,7 +18,7 @@ import type {
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
 import type { RepoPulldConfig } from './repo-policy.ts'
 import type { ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
-import type { PulldToolRegistry } from './tools.ts'
+import type { PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
@@ -50,6 +50,7 @@ import {
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
 import { assessPullRequest, detectImplementationDrift, hasAdvisoryFindingRisk, isBlockingFinding, worthToValue } from './presets/scoring.ts'
+import { probeBwrapAvailable } from './process-runner.ts'
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
@@ -61,7 +62,7 @@ import {
   MAX_TOOL_OUTPUT_CHARS,
   MAX_VERIFY_OUTPUT_CHARS,
   normalizeStateKey,
-  parseToolRequestFrame,
+  parseRelayToClientFrame,
   VALID_BACKENDS,
   VALID_SAFE_OUTPUTS,
   VALID_TRIGGERS,
@@ -141,6 +142,7 @@ export interface VerifyExecutionInput {
   gitAuthToken?: string
   verifyCommand: string
   workspaceDir: string
+  bwrapAvailable?: boolean
   signal?: AbortSignal
 }
 
@@ -197,6 +199,7 @@ export interface RunActionOptions {
   oidcRequestToken?: string
   oidcAudience?: string
   githubToken?: string
+  appPrivateKey?: string
   githubApiUrl?: string
   githubServerUrl?: string
   appAuth?: GitHubAppAuth
@@ -695,19 +698,6 @@ export function buildVerifyInvocation(
   }
 }
 
-let verifyBwrapAvailableCache: boolean | undefined
-
-async function probeVerifyBwrapAvailable(): Promise<boolean> {
-  if (verifyBwrapAvailableCache !== undefined)
-    return verifyBwrapAvailableCache
-  verifyBwrapAvailableCache = await execFileAsync(
-    'bwrap',
-    ['--unshare-pid', '--ro-bind', '/', '/', 'true'],
-    { timeout: 2000 },
-  ).then(() => true, () => false)
-  return verifyBwrapAvailableCache
-}
-
 function resolveTrustedGitHubServerOrigin(githubServerUrl?: string, githubApiUrl?: string): string | undefined {
   const rawServer = githubServerUrl?.trim()
   if (rawServer) {
@@ -957,7 +947,7 @@ async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<VerifyEx
       }
     }
 
-    const useBwrap = await probeVerifyBwrapAvailable()
+    const useBwrap = input.bwrapAvailable ?? await probeBwrapAvailable()
     const invocation = buildVerifyInvocation(input.verifyCommand, input.workspaceDir, useBwrap)
     const verifyOutcome = await execFileAsync(invocation.command, invocation.args, {
       cwd: input.workspaceDir,
@@ -1021,23 +1011,7 @@ function parseRelayClientFrame(raw: string): RelayToClientFrame | null {
   catch {
     return null
   }
-  if (!isPlainObject(parsed))
-    return null
-  if (parsed._tag === 'ToolRequest' || (parsed._tag === undefined && parsed.type === 'tool.request')) {
-    const parsedToolReq = parseToolRequestFrame(parsed)
-    return parsedToolReq._tag === 'Ok' ? parsedToolReq.value : null
-  }
-  if (typeof parsed._tag !== 'string')
-    return null
-  switch (parsed._tag) {
-    case 'RelayEvent':
-    case 'RelayReplayDone':
-    case 'RelayPong':
-    case 'RelayError':
-      return parsed as unknown as RelayToClientFrame
-    default:
-      return null
-  }
+  return parseRelayToClientFrame(parsed)
 }
 
 const MAX_AGENT_TRACE_ENTRIES = 100
@@ -2215,6 +2189,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         })
       : undefined
   )
+  const actionPrivateDetails: string[] = []
+  const addActionPrivateDetail = (value: string | undefined): void => {
+    const trimmed = value?.trim()
+    if (trimmed && trimmed.length >= 4 && !actionPrivateDetails.includes(trimmed))
+      actionPrivateDetails.push(trimmed)
+  }
+  for (const detail of options.privateDetails ?? [])
+    addActionPrivateDetail(detail)
+  addActionPrivateDetail(options.githubToken)
+  addActionPrivateDetail(options.appPrivateKey)
+  addActionPrivateDetail(options.identity?.privateKey)
+  addActionPrivateDetail(options.relayToken)
+  addActionPrivateDetail(options.oidcRequestToken)
+  const currentScrubOpts = () => (actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {})
   const apiBase = (options.githubApiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
   const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
   const hasGitHubAuth = Boolean(derivedAppAuth || options.githubToken?.trim())
@@ -2437,7 +2425,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(options.githubToken ? { token: options.githubToken } : {}),
             ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
             ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
-            ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
+            ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
             idempotencyKey: `followup-${control.fingerprint}`,
             fetch: fetchFn,
             ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
@@ -2886,7 +2874,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.githubToken ? { token: options.githubToken } : {}),
         ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
         ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
-        ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
+        ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
         allowedStateKey: stateKey,
         fetch: fetchFn,
         ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
@@ -3390,7 +3378,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const fullSummary = telemetryParts.length > 0
       ? `${summary}\n\n${telemetryParts.join(' · ')}`
       : summary
-    const traceText = renderAgentTraceDetails(agentTrace, options.privateDetails)
+    const traceText = renderAgentTraceDetails(agentTrace, actionPrivateDetails.length > 0 ? actionPrivateDetails : undefined)
     const patched = await githubRest('check', `${repoPath}/check-runs/${checkRunId}`, {
       method: 'PATCH',
       body: {
@@ -3450,10 +3438,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const relayHeaders: Record<string, string> = {
     ...(relayAuthToken ? { authorization: `Bearer ${relayAuthToken}` } : {}),
   }
-  const relayErrorPrivateDetails = [
-    ...(options.privateDetails ?? []),
-    ...(relayAuthToken ? [relayAuthToken] : []),
-  ]
+  addActionPrivateDetail(relayAuthToken)
 
   // 2. Build and upload stripped snapshot unless skipped.
   let snapshotUrl: string | undefined
@@ -3488,7 +3473,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return uploadRes
     }
     if (!uploadRes.value.ok) {
-      const detail = await readRelayErrorDetail(uploadRes.value, relayErrorPrivateDetails)
+      const detail = await readRelayErrorDetail(uploadRes.value, actionPrivateDetails)
       const failure: TaskFailure = {
         _tag: uploadRes.value.status >= 500 ? 'Transient' : uploadRes.value.status === 401 || uploadRes.value.status === 403 ? 'Authorization' : 'Permanent',
         message: detail
@@ -3575,7 +3560,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   if (!registerRes.value.ok) {
-    const detail = await readRelayErrorDetail(registerRes.value, relayErrorPrivateDetails)
+    const detail = await readRelayErrorDetail(registerRes.value, actionPrivateDetails)
     const failure: TaskFailure = {
       _tag: registerRes.value.status >= 500 ? 'Transient' : registerRes.value.status === 401 || registerRes.value.status === 403 ? 'Authorization' : 'Permanent',
       message: detail
@@ -3613,7 +3598,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
     if (typeof relayJob.toolClientToken === 'string' && relayJob.toolClientToken.trim().length > 0 && trustTier === 'trusted') {
       toolClientToken = relayJob.toolClientToken.trim()
-      relayErrorPrivateDetails.push(toolClientToken)
+      addActionPrivateDetail(toolClientToken)
     }
   }
   const relayConnectedWorkers = isPlainObject(registerJson) && typeof registerJson.connectedWorkers === 'number'
@@ -3678,9 +3663,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let resolvedToolRegistry: PulldToolRegistry | null = options.toolRegistry ?? null
   let cachedToolGithubToken: string | undefined = options.githubToken?.trim() || undefined
   let resolvedToolTokenOnce = cachedToolGithubToken !== undefined
+  let inFlightToolToken: Promise<string | undefined> | null = null
+  let sessionBwrapAvailable: boolean | undefined
   const toolAbortController = new AbortController()
-  // Serialize verification patch checkout mutations against brokered tool executions
-  // so read-only tools (especially deps-outdated) always see a clean checkout.
+  const pendingToolRequests = new Set<Promise<void>>()
+  // Serialize verification patch checkout mutations against workspace-reading tools
+  // (such as deps-outdated) while letting network-only tools run lock-free.
   let workspaceLockTail: Promise<void> = Promise.resolve()
   const withWorkspaceLock = async <T>(fn: () => Promise<T>): Promise<T> => {
     const prev = workspaceLockTail
@@ -3700,53 +3688,72 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const resolveToolGithubToken = async (): Promise<string | undefined> => {
     if (resolvedToolTokenOnce)
       return cachedToolGithubToken
-    resolvedToolTokenOnce = true
-    if (derivedAppAuth) {
-      const cred = await derivedAppAuth.token(options.repository, 'read', toolAbortController.signal)
-      if (cred._tag === 'Ok')
-        cachedToolGithubToken = cred.value.token
+    if (!derivedAppAuth) {
+      resolvedToolTokenOnce = true
+      return cachedToolGithubToken
     }
-    return cachedToolGithubToken
+    if (inFlightToolToken)
+      return inFlightToolToken
+    inFlightToolToken = derivedAppAuth
+      .token(options.repository, 'read', toolAbortController.signal)
+      .then((cred) => {
+        if (cred._tag === 'Ok') {
+          cachedToolGithubToken = cred.value.token
+          resolvedToolTokenOnce = true
+          addActionPrivateDetail(cred.value.token)
+          return cachedToolGithubToken
+        }
+        return undefined
+      })
+      .catch(() => {
+        // Transient token mint failure must not be permanently cached so later tool calls can retry.
+        return undefined
+      })
+      .finally(() => {
+        inFlightToolToken = null
+      })
+    return inFlightToolToken
   }
 
   const handleToolRequest = async (frame: ToolRequestFrame): Promise<void> => {
     if (frame.jobId !== effectiveJobId)
       return
 
-    const sendToolResult = (okFlag: boolean, output?: string, errorMsg?: string): void => {
-      const privateList = [
-        ...relayErrorPrivateDetails,
-        ...(cachedToolGithubToken ? [cachedToolGithubToken] : []),
-      ]
-      const scrubOpts = privateList.length > 0 ? { privateDetails: privateList } : {}
-      const cleanOutput = output !== undefined
-        ? truncateOutput(scrubToolText(output, scrubOpts), MAX_TOOL_OUTPUT_CHARS)
-        : undefined
-      const cleanError = errorMsg !== undefined
-        ? truncateOutput(scrubToolText(errorMsg, scrubOpts), MAX_TOOL_ERROR_CHARS)
-        : undefined
-      log(`[pulld] tool-broker: ${frame.tool} -> ${okFlag ? 'ok' : 'err'}`)
-      sendFrame({
-        _tag: 'ToolResult',
-        type: 'tool.result',
-        jobId: effectiveJobId,
-        callId: frame.callId,
-        ok: okFlag,
-        ...(cleanOutput !== undefined ? { output: cleanOutput } : {}),
-        ...(cleanError !== undefined ? { error: cleanError } : {}),
-      })
+    const sendToolResult = (result: PulldToolExecutionResult): void => {
+      const scrubOpts = currentScrubOpts()
+      log(`[pulld] tool-broker: ${frame.tool} -> ${result.ok ? 'ok' : 'err'}`)
+      if (result.ok) {
+        sendFrame({
+          _tag: 'ToolResult',
+          type: 'tool.result',
+          jobId: effectiveJobId,
+          callId: frame.callId,
+          ok: true,
+          output: truncateOutput(scrubToolText(result.output, scrubOpts), MAX_TOOL_OUTPUT_CHARS),
+        })
+      }
+      else {
+        sendFrame({
+          _tag: 'ToolResult',
+          type: 'tool.result',
+          jobId: effectiveJobId,
+          callId: frame.callId,
+          ok: false,
+          error: truncateOutput(scrubToolText(result.error, scrubOpts), MAX_TOOL_ERROR_CHARS),
+        })
+      }
     }
 
     if (trustTier !== 'trusted') {
-      sendToolResult(false, undefined, 'Brokered tools are disabled for untrusted jobs.')
+      sendToolResult({ ok: false, error: 'Brokered tools are disabled for untrusted jobs.' })
       return
     }
     if (!allowedTools.includes(frame.tool)) {
-      sendToolResult(false, undefined, `Tool "${frame.tool}" is not allowed for this job.`)
+      sendToolResult({ ok: false, error: `Tool "${frame.tool}" is not allowed for this job.` })
       return
     }
     if (toolCallCount >= maxToolCalls) {
-      sendToolResult(false, undefined, `Maximum brokered tool call limit (${maxToolCalls}) exceeded for this job.`)
+      sendToolResult({ ok: false, error: `Maximum brokered tool call limit (${maxToolCalls}) exceeded for this job.` })
       return
     }
     toolCallCount += 1
@@ -3755,20 +3762,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       resolvedToolRegistry = createPulldToolRegistry(createBuiltinReadTools())
 
     const toolGithubToken = await resolveToolGithubToken()
-    const privateList = [
-      ...relayErrorPrivateDetails,
-      ...(toolGithubToken ? [toolGithubToken] : []),
-    ]
-
-    const result = await withWorkspaceLock(() => resolvedToolRegistry!.execute(frame.tool, frame.args, {
+    const toolDef = resolvedToolRegistry.get(frame.tool)
+    const executeTool = (): Promise<PulldToolExecutionResult> => resolvedToolRegistry!.execute(frame.tool, frame.args, {
       repository: options.repository,
       workspaceDir: options.workspaceDir ?? process.cwd(),
       ...(toolGithubToken ? { githubToken: toolGithubToken } : {}),
-      ...(privateList.length > 0 ? { privateDetails: privateList } : {}),
+      ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
       signal: toolAbortController.signal,
-    }))
+    })
 
-    sendToolResult(result.ok, result.output, result.error)
+    const result = toolDef?.requiresWorkspaceLock === true
+      ? await withWorkspaceLock(executeTool)
+      : await executeTool()
+
+    sendToolResult(result)
   }
 
   let eventQueue: Promise<void> = Promise.resolve()
@@ -3798,7 +3805,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const seenDestinationBranches = new Set<string>()
     const resolvedBatch: PatchProposal[] = []
     const failVerifyRound = (message: string): void => {
-      const outputTail = truncateOutput(message, MAX_VERIFY_OUTPUT_CHARS)
+      const outputTail = truncateOutput(scrubToolText(message, currentScrubOpts()), MAX_VERIFY_OUTPUT_CHARS)
       patchVerified = false
       verifiedPatchProposals = []
       verifiedBaseCommits.clear()
@@ -3902,7 +3909,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         const message = resolvedBatch.length === 1
           ? `Blocked by protected path policy: ${policy.error.message}`
           : `Patch ${i + 1} ("${patch.title}") failed verify: blocked by protected path policy: ${policy.error.message}`
-        const outputTail = truncateOutput(message, MAX_VERIFY_OUTPUT_CHARS)
+        const outputTail = truncateOutput(scrubToolText(message, currentScrubOpts()), MAX_VERIFY_OUTPUT_CHARS)
         patchVerified = false
         verifiedPatchProposals = []
         verifiedBaseCommits.clear()
@@ -3920,7 +3927,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
       if (!options.workspaceDir) {
         const outputTail = truncateOutput(
-          'Cannot run verify command without workspaceDir.',
+          scrubToolText('Cannot run verify command without workspaceDir.', currentScrubOpts()),
           MAX_VERIFY_OUTPUT_CHARS,
         )
         patchVerified = false
@@ -3943,13 +3950,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (chain.remoteBaseRef && !existingPinnedSha && trustedGitHubServerOrigin) {
         if (derivedAppAuth) {
           const cred = await derivedAppAuth.token(options.repository, 'read', options.signal)
-          if (cred._tag === 'Ok')
+          if (cred._tag === 'Ok') {
             verifyGitAuthToken = cred.value.token
+            addActionPrivateDetail(verifyGitAuthToken)
+          }
         }
         else if (options.githubToken?.trim()) {
           verifyGitAuthToken = options.githubToken.trim()
         }
       }
+      if (verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable === undefined)
+        sessionBwrapAvailable = await probeBwrapAvailable()
       const label = resolvedBatch.length > 1 ? ` (patch ${i + 1}/${resolvedBatch.length}: ${patch.title})` : ''
       log(`[pulld] system: Running verify round ${round}${label}: ${verifyCommand}`)
       const outcome = await withWorkspaceLock(() => verifyExecutor({
@@ -3963,13 +3974,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(verifyGitAuthToken ? { gitAuthToken: verifyGitAuthToken } : {}),
         verifyCommand,
         workspaceDir: options.workspaceDir!,
+        ...(verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable !== undefined ? { bwrapAvailable: sessionBwrapAvailable } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       }))
       if (!outcome.passed) {
         const detail = resolvedBatch.length === 1
           ? outcome.output
           : `Patch ${i + 1} ("${patch.title}") failed verify:\n${outcome.output}`
-        const outputTail = truncateOutput(detail, MAX_VERIFY_OUTPUT_CHARS)
+        const outputTail = truncateOutput(scrubToolText(detail, currentScrubOpts()), MAX_VERIFY_OUTPUT_CHARS)
         patchVerified = false
         verifiedPatchProposals = []
         verifiedBaseCommits.clear()
@@ -3990,7 +4002,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       passedOutputs.push(resolvedBatch.length === 1 ? outcome.output : `Patch ${i + 1} ("${patch.title}"):\n${outcome.output}`)
     }
 
-    const outputTail = truncateOutput(passedOutputs.join('\n\n'), MAX_VERIFY_OUTPUT_CHARS)
+    const outputTail = truncateOutput(scrubToolText(passedOutputs.join('\n\n'), currentScrubOpts()), MAX_VERIFY_OUTPUT_CHARS)
     verifiedBaseCommits.clear()
     for (const [branch, sha] of batchPinnedBaseCommits)
       verifiedBaseCommits.set(branch, sha)
@@ -4034,10 +4046,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
       case 'agent.log': {
         claimed = true
-        const scrubbedSummary = redactSecrets(
-          event.summary,
-          options.privateDetails ? { privateDetails: options.privateDetails } : {},
-        )
+        const scrubbedSummary = scrubToolText(event.summary, currentScrubOpts())
         if (agentTrace.length < MAX_AGENT_TRACE_ENTRIES) {
           const cleaned = cleanAgentTraceEntry({ stream: event.stream, summary: scrubbedSummary })
           if (cleaned.summary.length > 0) {
@@ -4221,7 +4230,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           }
         }
         else if (frame._tag === 'ToolRequest') {
-          void handleToolRequest(frame)
+          const reqPromise = handleToolRequest(frame)
+            .catch((error: unknown) => {
+              const msg = error instanceof Error ? error.message : String(error)
+              log(`[pulld] tool-broker: unexpected error handling ${frame.tool}: ${scrubToolText(msg, currentScrubOpts())}`)
+            })
+            .finally(() => {
+              pendingToolRequests.delete(reqPromise)
+            })
+          pendingToolRequests.add(reqPromise)
         }
         else if (frame._tag === 'RelayError') {
           log(`[pulld] system: Relay error: ${frame.message}`)
@@ -4255,6 +4272,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   })
 
   await eventQueue
+  if (pendingToolRequests.size > 0)
+    await Promise.allSettled([...pendingToolRequests])
 
   if (streamResult._tag === 'Err') {
     await cleanupPreFlightFailure('⚪ **Error** · lost connection to Pulld relay', 'Review incomplete', streamResult.error.message)
@@ -4396,7 +4415,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
         ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
         ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
-        ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
+        ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
         ...(stateKey ? { allowedStateKey: stateKey } : {}),
         ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
@@ -4987,6 +5006,7 @@ export async function runActionFromEnv(
     ...(env.ACTIONS_ID_TOKEN_REQUEST_URL ? { oidcRequestUrl: env.ACTIONS_ID_TOKEN_REQUEST_URL } : {}),
     ...(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ? { oidcRequestToken: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN } : {}),
     ...(githubToken ? { githubToken } : {}),
+    ...(appPrivateKey ? { appPrivateKey } : {}),
     ...(githubApiUrl ? { githubApiUrl } : {}),
     ...(githubServerUrl ? { githubServerUrl } : {}),
     ...(appAuth ? { appAuth } : {}),

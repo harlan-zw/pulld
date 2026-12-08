@@ -221,6 +221,61 @@ describe('filterActiveFailedRuns and collectCiReview', () => {
       expect(res.value.failedRuns[0]?.databaseId).toBe(501)
       expect(res.value.failedRuns[0]?.logTail).toContain('AssertionError')
       expect(res.value.failedRuns[0]?.logTail).not.toContain('ghp_secret1234567890')
+      expect(res.value.warnings).toBeUndefined()
+    }
+  })
+
+  it('records warnings in collectCiReview when auxiliary gh queries fail instead of silently swallowing them', async () => {
+    const exec = async (req: PulldToolExecRequest) => {
+      if (req.command === 'gh' && req.args[0] === 'run' && req.args[1] === 'list') {
+        if (req.args.includes('failure')) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                databaseId: 601,
+                name: 'CI',
+                workflowName: 'CI',
+                headBranch: 'main',
+                headSha: 'abc1234',
+                event: 'push',
+                conclusion: 'failure',
+                createdAt: '2026-12-07T10:00:00Z',
+                url: 'https://github.com/acme/widget/actions/runs/601',
+              },
+            ]),
+            stderr: '',
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          }
+        }
+        return { exitCode: 1, stdout: '', stderr: 'rate limit exceeded for success runs', stdoutTruncated: false, stderrTruncated: false }
+      }
+      if (req.command === 'gh' && req.args[0] === 'pr' && req.args[1] === 'list') {
+        return { exitCode: 1, stdout: '', stderr: 'pr list unavailable', stdoutTruncated: false, stderrTruncated: false }
+      }
+      if (req.command === 'gh' && req.args[0] === 'run' && req.args[1] === 'view') {
+        if (req.args.includes('jobs'))
+          return { exitCode: 0, stdout: JSON.stringify({ jobs: [{ name: 'test' }] }), stderr: '', stdoutTruncated: false, stderrTruncated: false }
+        return { exitCode: 0, stdout: 'test failure output', stderr: '', stdoutTruncated: false, stderrTruncated: false }
+      }
+      return { exitCode: 1, stdout: '', stderr: 'unexpected', stdoutTruncated: false, stderrTruncated: false }
+    }
+
+    const res = await collectCiReview({
+      repository: 'acme/widget',
+      defaultBranch: 'main',
+      now: () => nowMs,
+      env: { PATH: '/usr/bin' },
+      exec,
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value.failedRuns).toHaveLength(1)
+      expect(res.value.warnings).toHaveLength(2)
+      expect(res.value.warnings?.[0]).toContain('rate limit exceeded for success runs')
+      expect(res.value.warnings?.[1]).toContain('pr list unavailable')
     }
   })
 })
@@ -307,5 +362,30 @@ describe('collectDependencyUpdates and collectStalePrs', () => {
       expect(failedDepRes.value.outdatedDependencies).toBeUndefined()
       expect(failedDepRes.value.outdatedError).toContain('registry unavailable')
     }
+
+    // Wraps package manager outdated invocation in read-only bwrap when bwrapAvailable is true
+    const bwrapCalls: PulldToolExecRequest[] = []
+    const bwrapDepRes = await collectDependencyUpdates({
+      repository: 'acme/widget',
+      workspaceDir: '/tmp/repo',
+      githubToken: 'ghs_secret_token_999999',
+      bwrapAvailable: true,
+      env: { PATH: '/custom/bin' },
+      exec: async (req) => {
+        bwrapCalls.push(req)
+        if (req.command === 'gh')
+          return { exitCode: 0, stdout: '[]', stderr: '', stdoutTruncated: false, stderrTruncated: false }
+        return { exitCode: 0, stdout: '{}', stderr: '', stdoutTruncated: false, stderrTruncated: false }
+      },
+      fileExists: p => p.endsWith('pnpm-lock.yaml'),
+    })
+    expect(bwrapDepRes._tag).toBe('Ok')
+    const bwrapCall = bwrapCalls.find(c => c.command === 'bwrap')
+    expect(bwrapCall).toBeDefined()
+    expect(bwrapCall?.args).toContain('--ro-bind')
+    expect(bwrapCall?.args).toContain('pnpm')
+    expect(bwrapCall?.env?.GH_TOKEN).toBeUndefined()
+    expect(bwrapCall?.env?.npm_config_ignore_scripts).toBe('true')
+    expect(bwrapCall?.env?.PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS).toBe('false')
   })
 })
