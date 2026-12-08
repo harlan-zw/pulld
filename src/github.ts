@@ -178,9 +178,29 @@ export function createGitHubRestHelper(options: GitHubRestHelperOptions): GitHub
     return err({ _tag: 'Authorization', message: missingMessage })
   }
 
+  const resolveRequestUrl = (path: string): string | null => {
+    if (!path.startsWith('/') || path.startsWith('//'))
+      return null
+    let baseUrl: URL
+    let targetUrl: URL
+    try {
+      baseUrl = new URL(apiBase)
+      targetUrl = new URL(`${apiBase}${path}`)
+    }
+    catch {
+      return null
+    }
+    if (targetUrl.origin !== baseUrl.origin)
+      return null
+    const basePrefix = baseUrl.pathname.replace(/\/+$/, '')
+    if (basePrefix.length > 0 && targetUrl.pathname !== basePrefix && !targetUrl.pathname.startsWith(`${basePrefix}/`))
+      return null
+    return targetUrl.toString()
+  }
+
   const request: GitHubRestHelper['request'] = async (access, path, init = {}) => {
-    const validatedPath = toSameOriginApiPath(path, apiBase)
-    if (!validatedPath)
+    const requestUrl = resolveRequestUrl(path)
+    if (!requestUrl)
       return err({ _tag: 'Configuration', message: `Refused cross-origin or invalid GitHub API path: "${path}".` })
 
     const effectiveSignal = init.signal ?? options.signal
@@ -193,7 +213,7 @@ export function createGitHubRestHelper(options: GitHubRestHelperOptions): GitHub
 
     const timeoutSignal = AbortSignal.timeout(15_000)
     const signal = effectiveSignal ? AbortSignal.any([effectiveSignal, timeoutSignal]) : timeoutSignal
-    const response = await Promise.resolve().then(() => fetchFn(`${apiBase}${validatedPath}`, {
+    const response = await Promise.resolve().then(() => fetchFn(requestUrl, {
       method: init.method ?? 'GET',
       headers: {
         'accept': 'application/vnd.github+json',

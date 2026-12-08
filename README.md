@@ -144,7 +144,7 @@ secrets:
   tool-secrets: 'SENTRY_AUTH_TOKEN=${{ secrets.SENTRY_AUTH_TOKEN }}'
 ```
 
-Test custom tools locally with `SENTRY_AUTH_TOKEN` in `.env.local`: `pulld tool sentry-issue --issue-id 123 --local --tools examples/automations/sentry.ts --env-file .env.local`.
+Test custom tools locally with `SENTRY_AUTH_TOKEN` in `.env`: `pulld tool sentry-issue --issue-id 123 --local --tools examples/automations/sentry.ts --env-file .env`.
 
 ## Guides
 
