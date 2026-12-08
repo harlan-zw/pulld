@@ -615,24 +615,33 @@ export async function resolveAutomationScriptPath(
   return ok(resolvedReal.value)
 }
 
+const FULL_COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/i
+
 function isValidGitBaseRef(ref: string): boolean {
   return ref.length > 0 && ref.length <= 256 && !ref.startsWith('-') && !/[\s\0~^:?*[\\]/.test(ref) && !ref.includes('..')
 }
 
-async function resolveGitBaseRefCommit(workspaceRoot: string, baseRef: string): Promise<Result<string, TaskFailure>> {
-  if (!isValidGitBaseRef(baseRef))
+export async function resolveGitBaseRefCommit(workspaceRoot: string, baseRef: string): Promise<Result<string, TaskFailure>> {
+  const trimmed = baseRef.trim()
+  if (!isValidGitBaseRef(trimmed))
     return err({ _tag: 'Configuration', message: `Invalid baseRef: "${baseRef}".` })
 
-  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
-    ? [baseRef]
-    : [baseRef, `origin/${baseRef}`]
+  const candidates = trimmed.startsWith('refs/')
+    ? [trimmed]
+    : trimmed.startsWith('origin/')
+      ? [`refs/remotes/${trimmed}`, trimmed]
+      : FULL_COMMIT_SHA_PATTERN.test(trimmed)
+        ? [trimmed]
+        : [`refs/remotes/origin/${trimmed}`, `refs/heads/${trimmed}`, trimmed]
+
   for (const candidate of candidates) {
-    const resolved = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], {
+    const resolvedSha = await execFileAsync('git', ['rev-parse', '--verify', '--end-of-options', `${candidate}^{commit}`], {
       cwd: workspaceRoot,
+      encoding: 'utf8',
       maxBuffer: 64 * 1024,
-    }).then(() => candidate, () => null)
-    if (resolved !== null)
-      return ok(resolved)
+    }).then(res => res.stdout.trim(), () => null)
+    if (resolvedSha && FULL_COMMIT_SHA_PATTERN.test(resolvedSha))
+      return ok(resolvedSha)
   }
 
   return err({ _tag: 'Configuration', message: `Cannot resolve baseRef "${baseRef}" in workspace.` })
@@ -1612,9 +1621,12 @@ async function runIsolatedRepoTool(options: {
             sendIpc({ _ipc: 'rpc-res', id, ok: false, error: 'Tool exec command must be non-empty.' })
             return
           }
+          const execCmd = spawnProcess === spawnAutomationProcess && bwrapAvailable
+            ? buildReadOnlyBwrapCommand(command, args, ctx.workspaceDir, true)
+            : { command, args }
           void spawnProcess({
-            command,
-            args,
+            command: execCmd.command,
+            args: execCmd.args,
             cwd: ctx.workspaceDir,
             env: { ...sanitizedExecEnv },
             maxOutputBytes: MAX_AUTOMATION_EXEC_OUTPUT_BYTES,
@@ -2152,9 +2164,12 @@ export async function runAutomationModule(
             sendIpc({ _ipc: 'rpc-res', id, ok: false, error: 'Automation exec command must be non-empty.' })
             return
           }
+          const execCmd = spawnProcess === spawnAutomationProcess && bwrapAvailable
+            ? buildReadOnlyBwrapCommand(trimmedCommand, args, workspaceReal.value, true)
+            : { command: trimmedCommand, args }
           void spawnProcess({
-            command: trimmedCommand,
-            args,
+            command: execCmd.command,
+            args: execCmd.args,
             cwd: workspaceReal.value,
             env: { ...sanitizedEnv },
             maxOutputBytes: MAX_AUTOMATION_EXEC_OUTPUT_BYTES,

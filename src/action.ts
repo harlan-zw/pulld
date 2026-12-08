@@ -32,6 +32,7 @@ import {
   evaluateBuiltInRoutineGate,
   loadRepoToolModule,
   readRepoFilePinnedToBaseRef,
+  resolveGitBaseRefCommit,
   runAutomationModule,
 } from './automation.ts'
 import { containsRawProposalsPayload, MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
@@ -4911,8 +4912,12 @@ async function resolveTrustedModuleRef(
   defaultBranch: string | undefined,
 ): Promise<string | undefined> {
   const trimmedBase = baseRef?.trim()
-  if (trimmedBase)
-    return trimmedBase
+  if (trimmedBase) {
+    if (!workspaceDir)
+      return trimmedBase
+    const resolved = await resolveGitBaseRefCommit(workspaceDir, trimmedBase)
+    return resolved._tag === 'Ok' ? resolved.value : trimmedBase
+  }
   const trimmedDefault = defaultBranch?.trim()
   if (!trimmedDefault || !workspaceDir)
     return undefined
@@ -4920,7 +4925,10 @@ async function resolveTrustedModuleRef(
     cwd: workspaceDir,
     maxBuffer: 16 * 1024,
   }).then(res => res.stdout.trim() === 'true', () => false)
-  return inGitRepo ? trimmedDefault : undefined
+  if (!inGitRepo)
+    return undefined
+  const resolved = await resolveGitBaseRefCommit(workspaceDir, trimmedDefault)
+  return resolved._tag === 'Ok' ? resolved.value : trimmedDefault
 }
 
 function extractEventMetadata(parsed: JsonObject | undefined): {

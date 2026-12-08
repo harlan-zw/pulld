@@ -13,6 +13,7 @@ import {
   MAX_AUTOMATION_GH_OUTPUT_BYTES,
   parseAutomationReturn,
   readRepoFilePinnedToBaseRef,
+  resolveGitBaseRefCommit,
   runAutomationModule,
   runAutomationScript,
   sanitizeAutomationEnv,
@@ -767,6 +768,21 @@ export default async function () {
     }
 
     // 3. Pinned prompt file reads main's content and rejects PR-only files + invalid baseRef
+    const resolvedMainSha = await resolveGitBaseRefCommit(repoDir, 'main')
+    expect(resolvedMainSha._tag).toBe('Ok')
+    if (resolvedMainSha._tag === 'Ok')
+      expect(resolvedMainSha.value).toMatch(/^[0-9a-f]{40}$/i)
+
+    // Prefers refs/remotes/origin/<branch> over a moved local branch ref
+    const baseMainSha = resolvedMainSha._tag === 'Ok' ? resolvedMainSha.value : ''
+    await git(['update-ref', 'refs/remotes/origin/main', baseMainSha])
+    const prHeadSha = (await git(['rev-parse', 'HEAD'])).stdout.trim()
+    await git(['update-ref', 'refs/heads/main', prHeadSha])
+    const resolvedOriginMain = await resolveGitBaseRefCommit(repoDir, 'main')
+    expect(resolvedOriginMain).toEqual({ _tag: 'Ok', value: baseMainSha })
+    // Restore local main to original base SHA
+    await git(['update-ref', 'refs/heads/main', baseMainSha])
+
     const pinnedPrompt = await readRepoFilePinnedToBaseRef(repoDir, '.pulld/prompt.md', 'main')
     expect(pinnedPrompt._tag).toBe('Ok')
     if (pinnedPrompt._tag === 'Ok')
@@ -960,22 +976,36 @@ export default async function () {
       })
     }
 
-    // 3. When bubblewrap is available, child process cannot write to the workspace filesystem
+    // 3. When bubblewrap is available, child process and ctx.exec cannot write to workspace or read host $HOME
     const hasBwrap = await probeBwrapAvailable()
     if (hasBwrap) {
       await writeFile(
         join(workspaceDir, 'write-attempt.ts'),
-        `import { writeFileSync } from 'node:fs'
+        `import { existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-export default async function (ctx: { workspaceDir: string }) {
+export default async function (ctx: { workspaceDir: string, exec: (cmd: string, args?: readonly string[]) => Promise<{ exitCode: number, stdout: string, stderr: string }> }) {
+  let directCode = 'UNEXPECTED_WRITE_SUCCEEDED'
   try {
     writeFileSync(join(ctx.workspaceDir, 'pwn.txt'), 'nope', 'utf8')
-    return { prompt: 'UNEXPECTED_WRITE_SUCCEEDED' }
   }
   catch (err: unknown) {
-    const code = (err as { code?: string })?.code ?? 'ERR'
-    return { prompt: 'Write blocked', context: { code } }
+    directCode = (err as { code?: string })?.code ?? 'ERR'
+  }
+  const execRes = await ctx.exec(process.execPath, [
+    '-e',
+    'const fs = require("node:fs"); try { fs.writeFileSync(process.argv[1], "nope"); console.log("WRITE_OK") } catch (e) { console.log(e.code || "ERR") }',
+    join(ctx.workspaceDir, 'pwn-exec.txt'),
+  ])
+  const hostHome = process.env.HOME || ''
+  const hostSshVisible = hostHome ? existsSync(join(hostHome, '.ssh')) : false
+  return {
+    prompt: 'Write blocked',
+    context: {
+      code: directCode,
+      execCode: execRes.stdout.trim(),
+      hostSshVisible,
+    },
   }
 }
 `,
@@ -992,6 +1022,8 @@ export default async function (ctx: { workspaceDir: string }) {
       if (bwrapRes._tag === 'Ok' && bwrapRes.value.decision._tag === 'InvokeAgent') {
         expect(bwrapRes.value.decision.prompt).toBe('Write blocked')
         expect(bwrapRes.value.decision.context?.code).toBe('EROFS')
+        expect(bwrapRes.value.decision.context?.execCode).toBe('EROFS')
+        expect(bwrapRes.value.decision.context?.hostSshVisible).toBe(false)
       }
     }
   })

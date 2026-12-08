@@ -1,8 +1,9 @@
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -104,6 +105,29 @@ export async function probeBwrapAvailable(): Promise<boolean> {
   ).then(() => true, () => false)
 }
 
+const MINIMAL_BWRAP_OS_RO_BINDS = [
+  '/usr',
+  '/etc',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+  '/nix',
+] as const
+
+function tryRealpath(targetPath: string): string {
+  try {
+    return realpathSync(targetPath)
+  }
+  catch {
+    return resolve(targetPath)
+  }
+}
+
+function isWithinDirectory(candidate: string, root: string): boolean {
+  return candidate === root || candidate.startsWith(`${root}/`)
+}
+
 export function buildReadOnlyBwrapCommand(
   command: string,
   args: readonly string[],
@@ -113,41 +137,60 @@ export function buildReadOnlyBwrapCommand(
 ): { command: string, args: string[] } {
   if (!bwrapAvailable)
     return { command, args: [...args] }
+
   const resolvedWorkspace = resolve(workspaceDir)
-  const extraBindArgs: string[] = []
-  const seenBinds = new Set<string>([resolvedWorkspace])
-  for (const bindPath of extraReadOnlyBinds) {
-    const resolvedBind = resolve(bindPath)
-    if (!seenBinds.has(resolvedBind)) {
-      seenBinds.add(resolvedBind)
-      extraBindArgs.push('--ro-bind', resolvedBind, resolvedBind)
-    }
+  const resolvedHome = resolve(homedir())
+  const bwrapArgs: string[] = [
+    '--die-with-parent',
+    '--unshare-pid',
+    '--unshare-ipc',
+    '--proc',
+    '/proc',
+    '--dev',
+    '/dev',
+    '--tmpfs',
+    '/tmp',
+  ]
+
+  const mountedPrefixes: string[] = []
+  const seenBinds = new Set<string>()
+  const addRoBind = (rawPath: string): void => {
+    const resolvedPath = resolve(rawPath)
+    if (resolvedPath === '/' || resolvedPath === resolvedHome)
+      return
+    if (seenBinds.has(resolvedPath))
+      return
+    seenBinds.add(resolvedPath)
+    bwrapArgs.push('--ro-bind', resolvedPath, resolvedPath)
+    mountedPrefixes.push(resolvedPath)
   }
+
+  // Mount only minimal OS runtime directories (never `/` or host `$HOME`).
+  for (const osDir of MINIMAL_BWRAP_OS_RO_BINDS) {
+    if (existsSync(osDir))
+      addRoBind(osDir)
+  }
+
+  // Ensure the Node runtime directory (and explicit absolute command directory) is readable
+  // when installed outside `/usr` (e.g. nvm, mise, volta, pnpm-managed node), without exposing `$HOME`.
+  const runtimeDirs: string[] = [dirname(resolve(process.execPath)), dirname(tryRealpath(process.execPath))]
+  if (isAbsolute(command)) {
+    runtimeDirs.push(dirname(resolve(command)), dirname(tryRealpath(command)))
+  }
+  for (const runtimeDir of runtimeDirs) {
+    if (!mountedPrefixes.some(prefix => isWithinDirectory(runtimeDir, prefix)) && existsSync(runtimeDir))
+      addRoBind(runtimeDir)
+  }
+
+  addRoBind(resolvedWorkspace)
+  for (const bindPath of extraReadOnlyBinds)
+    addRoBind(bindPath)
+
+  bwrapArgs.push('--chdir', resolvedWorkspace, '--', command, ...args)
+
   return {
     command: 'bwrap',
-    args: [
-      '--die-with-parent',
-      '--unshare-pid',
-      '--unshare-ipc',
-      '--ro-bind',
-      '/',
-      '/',
-      '--proc',
-      '/proc',
-      '--dev',
-      '/dev',
-      '--tmpfs',
-      '/tmp',
-      '--ro-bind',
-      resolvedWorkspace,
-      resolvedWorkspace,
-      ...extraBindArgs,
-      '--chdir',
-      resolvedWorkspace,
-      '--',
-      command,
-      ...args,
-    ],
+    args: bwrapArgs,
   }
 }
 

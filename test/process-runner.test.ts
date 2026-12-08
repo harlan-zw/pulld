@@ -1,6 +1,6 @@
 import { readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   buildReadOnlyBwrapCommand,
@@ -129,6 +129,19 @@ describe('process-runner', () => {
 
     const nonBwrap = buildReadOnlyBwrapCommand('npm', ['outdated'], '/tmp/workspace', false)
     expect(nonBwrap).toEqual({ command: 'npm', args: ['outdated'] })
+
+    // Narrow bwrap mounts NEVER bind '/' or host $HOME
+    const hostHome = resolve(homedir())
+    const narrowed = buildReadOnlyBwrapCommand('node', ['-v'], '/tmp/workspace', true, ['/tmp/pinned-script', hostHome, '/'])
+    expect(narrowed.command).toBe('bwrap')
+    for (let i = 0; i < narrowed.args.length; i++) {
+      if (narrowed.args[i] === '--ro-bind') {
+        expect(narrowed.args[i + 1]).not.toBe('/')
+        expect(narrowed.args[i + 1]).not.toBe(hostHome)
+      }
+    }
+    expect(narrowed.args).toContain('/tmp/workspace')
+    expect(narrowed.args).toContain('/tmp/pinned-script')
 
     const bwrapAvailable = await probeBwrapAvailable()
     expect(typeof bwrapAvailable).toBe('boolean')
