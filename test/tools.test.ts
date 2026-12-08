@@ -204,9 +204,9 @@ describe('createBuiltinReadTools', () => {
 
     const registry = createPulldToolRegistry(createBuiltinReadTools())
     expect(registry.get('deps-outdated')?.requiresWorkspaceLock).toBe(true)
-    expect(registry.get('ci-run-log')?.requiresWorkspaceLock).toBeUndefined()
-    expect(registry.get('pr-list')?.requiresWorkspaceLock).toBeUndefined()
-    expect(registry.get('issue-get')?.requiresWorkspaceLock).toBeUndefined()
+    expect(registry.get('ci-run-log')?.requiresWorkspaceLock).toBe(false)
+    expect(registry.get('pr-list')?.requiresWorkspaceLock).toBe(false)
+    expect(registry.get('issue-get')?.requiresWorkspaceLock).toBe(false)
 
     const ctx = {
       repository: 'acme/widget',

@@ -197,13 +197,13 @@ export function runBoundedProcess(request: BoundedProcessRequest): Promise<Bound
     }
 
     const terminateProcessTree = (): void => {
-      if (exited)
+      if (exited && !detached)
         return
       sendSignalToTree('SIGTERM')
       clearKillTimer()
       killTimer = setTimeout(() => {
         killTimer = undefined
-        if (!exited)
+        if (!exited || detached)
           sendSignalToTree('SIGKILL')
       }, killGraceMs)
       killTimer.unref()
@@ -287,7 +287,8 @@ export function runBoundedProcess(request: BoundedProcessRequest): Promise<Bound
 
     child.once('exit', () => {
       exited = true
-      clearKillTimer()
+      if (!detached)
+        clearKillTimer()
     })
 
     child.on('error', (error: Error) => {
@@ -298,7 +299,8 @@ export function runBoundedProcess(request: BoundedProcessRequest): Promise<Bound
 
     child.on('close', (code: number | null) => {
       exited = true
-      clearKillTimer()
+      if (!detached)
+        clearKillTimer()
       finish({
         ok: true,
         value: {
@@ -365,8 +367,12 @@ export async function runOutdatedDepsCheck(
   }
 
   const trimmed = res.stdout.trim()
-  if (trimmed.length === 0)
-    return ok({})
+  if (trimmed.length === 0) {
+    if (res.exitCode === 0)
+      return ok({})
+    const detail = res.stderr.trim() || `${baseCommand} outdated exited with status ${res.exitCode} without JSON output.`
+    return err({ _tag: 'Transient', message: detail })
+  }
 
   try {
     return ok(JSON.parse(trimmed) as JsonValue)

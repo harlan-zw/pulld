@@ -3771,7 +3771,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       signal: toolAbortController.signal,
     })
 
-    const result = toolDef?.requiresWorkspaceLock === true
+    const result = toolDef?.requiresWorkspaceLock !== false
       ? await withWorkspaceLock(executeTool)
       : await executeTool()
 

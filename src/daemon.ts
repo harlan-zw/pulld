@@ -645,9 +645,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     let socketPath: string | undefined
     let fallbackSocketDir: string | undefined
 
-    if (process.platform !== 'win32' && socketDir) {
-      const preferredSocketPath = join(socketDir, 'tool-broker.sock')
-      if (Buffer.byteLength(preferredSocketPath, 'utf8') <= 96) {
+    if (process.platform !== 'win32') {
+      const preferredSocketPath = socketDir ? join(socketDir, 'tool-broker.sock') : undefined
+      if (preferredSocketPath && Buffer.byteLength(preferredSocketPath, 'utf8') <= 96) {
         socketPath = preferredSocketPath
       }
       else {
@@ -1029,7 +1029,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const maxVerifyRounds = job.limits.maxVerifyRounds ?? 0
 
       if (job.trustTier === 'trusted' && clampedTools.length > 0)
-        localToolBroker = await startLocalToolBroker(entry, clampedTools, dirname(sandbox.paths.workspaceDir))
+        localToolBroker = await startLocalToolBroker(entry, clampedTools)
 
       timeoutTimer = setTimeout(() => {
         entry.timedOut = true

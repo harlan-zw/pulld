@@ -433,23 +433,29 @@ function collectPermittedToolRoBinds(
     }
   }
 
+  const hasToolBroker = Boolean(env.PULLD_TOOL_SOCKET?.trim() || env.PULLD_TOOL_BROKER_URL?.trim())
   const candidates: string[] = []
   for (const dir of rawDirs) {
     candidates.push(dir)
+    if (!hasToolBroker)
+      continue
     const pulldBin = join(dir, 'pulld')
     if (existsSync(pulldBin)) {
       try {
         const realPulld = realpathSync(pulldBin)
         const realDir = dirname(realPulld)
         const parentDir = dirname(realDir)
+        candidates.push(realDir)
         if (
           (basename(realDir) === 'dist' || basename(realDir) === 'bin')
           && existsSync(join(parentDir, 'package.json'))
           && isPermittedHostPath(parentDir)
         ) {
-          candidates.push(parentDir)
+          candidates.push(join(parentDir, 'package.json'))
+          const runtimeNodeModules = join(parentDir, 'node_modules')
+          if (existsSync(runtimeNodeModules))
+            candidates.push(runtimeNodeModules)
         }
-        candidates.push(realDir)
       }
       catch {
         // Broken pulld symlink is safe to ignore; PATH resolution will skip it.

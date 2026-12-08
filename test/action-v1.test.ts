@@ -5194,6 +5194,7 @@ describe('pulld action v1', () => {
         name: 'pr-list',
         description: 'Lock-free network tool',
         access: 'read',
+        requiresWorkspaceLock: false,
         parseInput: () => ok({}),
         run: async (_input, ctx) => {
           order.push('pr-list:start')
@@ -5219,6 +5220,7 @@ describe('pulld action v1', () => {
         name: 'ci-run-log',
         description: 'Slow tool aborted on completion',
         access: 'read',
+        requiresWorkspaceLock: false,
         parseInput: () => ok({}),
         run: async (_input, ctx) => {
           await new Promise<void>((resolve) => {

@@ -344,9 +344,33 @@ describe('buildBwrapCommand', () => {
       expect(bindIdx).toBeGreaterThan(0)
       expect(wrapped.args[bindIdx - 1]).toBe('--bind')
 
-      const pkgIdx = wrapped.args.indexOf(pkgRoot)
-      expect(pkgIdx).toBeGreaterThan(0)
-      expect(wrapped.args[pkgIdx - 1]).toBe('--ro-bind')
+      const distIdx = wrapped.args.indexOf(distDir)
+      expect(distIdx).toBeGreaterThan(0)
+      expect(wrapped.args[distIdx - 1]).toBe('--ro-bind')
+
+      const pkgJsonPath = join(pkgRoot, 'package.json')
+      const pkgJsonIdx = wrapped.args.indexOf(pkgJsonPath)
+      expect(pkgJsonIdx).toBeGreaterThan(0)
+      expect(wrapped.args[pkgJsonIdx - 1]).toBe('--ro-bind')
+
+      // Never mount the whole host checkout root when resolving symlinked pulld.
+      expect(wrapped.args).not.toContain(pkgRoot)
+
+      // Without broker env vars, do not mount symlinked pulld runtime files at all.
+      const withoutBroker = buildBwrapCommand(
+        {
+          workspaceDir,
+          agentConfigDir,
+          trustTier: 'untrusted',
+        },
+        'pulld',
+        ['--version'],
+        {
+          PATH: `${binDir}:/usr/bin:/bin`,
+        },
+      )
+      expect(withoutBroker.args).not.toContain(distDir)
+      expect(withoutBroker.args).not.toContain(pkgJsonPath)
     }
     finally {
       await rm(tempRoot, { recursive: true, force: true })

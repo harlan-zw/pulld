@@ -2305,7 +2305,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         stdout(`${JSON.stringify({ ok: true, tool: command.tool, output })}\n`)
       }
       else {
-        const bodyText = output.endsWith('\n') ? output.slice(0, -1) : output
+        const bodyText = (output.endsWith('\n') ? output.slice(0, -1) : output)
+          .replace(/<\/tool_output>/gi, '&lt;/tool_output&gt;')
         stdout(`<tool_output tool="${command.tool}" untrusted="true">\n${bodyText}\n</tool_output>\n`)
       }
       return 0

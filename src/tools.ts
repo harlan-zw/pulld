@@ -307,6 +307,7 @@ export function createBuiltinReadTools(): AnyPulldTool[] {
     name: 'ci-run-log',
     description: 'Fetch the scrubbed failed job log tail for a GitHub Actions workflow run.',
     access: 'read',
+    requiresWorkspaceLock: false,
     parseInput: (raw) => {
       const runId = assertPositiveSafeInt(raw.runId, 'runId')
       if (runId._tag === 'Err')
@@ -341,6 +342,7 @@ export function createBuiltinReadTools(): AnyPulldTool[] {
     name: 'pr-list',
     description: 'List pull requests in the current repository as compact JSON.',
     access: 'read',
+    requiresWorkspaceLock: false,
     parseInput: (raw) => {
       const stateRaw = raw.state ?? 'open'
       if (stateRaw !== 'open' && stateRaw !== 'closed' && stateRaw !== 'all')
@@ -427,6 +429,7 @@ export function createBuiltinReadTools(): AnyPulldTool[] {
     name: 'issue-get',
     description: 'Fetch a GitHub issue with metadata, body, and recent comments.',
     access: 'read',
+    requiresWorkspaceLock: false,
     parseInput: (raw) => {
       const num = assertPositiveSafeInt(raw.number, 'number')
       if (num._tag === 'Err')
