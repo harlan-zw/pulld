@@ -628,11 +628,9 @@ export async function resolveGitBaseRefCommit(workspaceRoot: string, baseRef: st
 
   const candidates = trimmed.startsWith('refs/')
     ? [trimmed]
-    : trimmed.startsWith('origin/')
-      ? [`refs/remotes/${trimmed}`, trimmed]
-      : FULL_COMMIT_SHA_PATTERN.test(trimmed)
-        ? [trimmed]
-        : [`refs/remotes/origin/${trimmed}`, `refs/heads/${trimmed}`, trimmed]
+    : FULL_COMMIT_SHA_PATTERN.test(trimmed)
+      ? [trimmed]
+      : [`refs/remotes/origin/${trimmed}`, `refs/heads/${trimmed}`]
 
   for (const candidate of candidates) {
     const resolvedSha = await execFileAsync('git', ['rev-parse', '--verify', '--end-of-options', `${candidate}^{commit}`], {

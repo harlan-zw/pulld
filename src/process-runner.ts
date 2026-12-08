@@ -3,7 +3,7 @@ import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -171,12 +171,9 @@ export function buildReadOnlyBwrapCommand(
       addRoBind(osDir)
   }
 
-  // Ensure the Node runtime directory (and explicit absolute command directory) is readable
-  // when installed outside `/usr` (e.g. nvm, mise, volta, pnpm-managed node), without exposing `$HOME`.
+  // Ensure the Node runtime directory is readable when installed outside `/usr`
+  // (e.g. nvm, mise, volta, toolcache), without mounting arbitrary caller command paths or `$HOME`.
   const runtimeDirs: string[] = [dirname(resolve(process.execPath)), dirname(tryRealpath(process.execPath))]
-  if (isAbsolute(command)) {
-    runtimeDirs.push(dirname(resolve(command)), dirname(tryRealpath(command)))
-  }
   for (const runtimeDir of runtimeDirs) {
     if (!mountedPrefixes.some(prefix => isWithinDirectory(runtimeDir, prefix)) && existsSync(runtimeDir))
       addRoBind(runtimeDir)
@@ -384,7 +381,24 @@ export async function runOutdatedDepsCheck(
   const bwrapAvailable = options.bwrapAvailable !== undefined
     ? options.bwrapAvailable
     : (exec === runBoundedProcess ? await probeBwrapAvailable() : false)
-  const wrapped = buildReadOnlyBwrapCommand(baseCommand, baseArgs, options.workspaceDir, bwrapAvailable)
+  const pkgManagerBinds: string[] = []
+  if (bwrapAvailable) {
+    const searchPaths = [
+      ...(sourceEnv.PNPM_HOME ? [sourceEnv.PNPM_HOME] : []),
+      ...(sourceEnv.PATH ? sourceEnv.PATH.split(':') : []),
+    ]
+    for (const rawDir of searchPaths) {
+      const dir = rawDir.trim()
+      if (!dir)
+        continue
+      const candidate = join(dir, baseCommand)
+      if (existsSync(candidate)) {
+        pkgManagerBinds.push(resolve(dir), dirname(tryRealpath(candidate)))
+        break
+      }
+    }
+  }
+  const wrapped = buildReadOnlyBwrapCommand(baseCommand, baseArgs, options.workspaceDir, bwrapAvailable, pkgManagerBinds)
 
   // Deliberately omit GH_TOKEN and disable lifecycle scripts / packageManager downloads.
   const execRes = await exec({
