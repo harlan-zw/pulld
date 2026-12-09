@@ -72,20 +72,84 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      - name: Run fork-safe Pulld review (zero checkout, OIDC only)
-        uses: harlan-zw/pulld@v0
+      - name: Setup Node.js 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          relay-url: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
-          prompt: ${{ inputs.prompt }}
-          agent: ${{ inputs.agent }}
-          model: ${{ inputs.model }}
-          allowed-outputs: post_review,comment
-          trust-tier: untrusted
-          skip-snapshot: 'true'
-          wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
-          app-id: ${{ inputs.app-id || vars.PULLD_APP_ID }}
-          app-private-key: ${{ secrets.app-private-key || secrets.PULLD_APP_PRIVATE_KEY }}
-          bot-name: ${{ inputs.bot-name }}
-          oidc-audience: ${{ inputs.oidc-audience }}
-          ai-policy-url: ${{ inputs.ai-policy-url || vars.PULLD_AI_POLICY_URL }}
-          github-token: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
+          node-version: 24
+      - name: Checkout Pulld runtime at pinned workflow SHA
+        id: pulld-runtime
+        shell: bash
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$WORKFLOW_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid job.workflow_repository: ${WORKFLOW_REPO}"
+            exit 1
+          fi
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid job.workflow_sha: ${WORKFLOW_SHA}"
+            exit 1
+          fi
+          SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+          SERVER_URL="${SERVER_URL%/}"
+          if [[ ! "$SERVER_URL" =~ ^https://[^/@[:space:]]+$ ]]; then
+            echo "::error::Invalid GITHUB_SERVER_URL: ${SERVER_URL}"
+            exit 1
+          fi
+          PULLD_ACTION_DIR="${RUNNER_TEMP}/pulld-action"
+          if [ -d "$PULLD_ACTION_DIR" ]; then
+            chmod -R u+w "$PULLD_ACTION_DIR" || true
+            rm -rf "$PULLD_ACTION_DIR"
+          fi
+          mkdir -p "$PULLD_ACTION_DIR"
+          GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" init -q
+          GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" \
+            -c protocol.allow=never \
+            -c protocol.https.allow=always \
+            -c credential.helper= \
+            fetch --depth 1 --no-tags -- "${SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$PULLD_ACTION_DIR" checkout -q --detach FETCH_HEAD
+          if [ "$(git -C "$PULLD_ACTION_DIR" rev-parse HEAD)" != "$WORKFLOW_SHA" ]; then
+            echo "::error::Checked out SHA does not match job.workflow_sha"
+            exit 1
+          fi
+          test -f "${PULLD_ACTION_DIR}/dist/action.mjs"
+          NODE_BIN=$(command -v node)
+          BUNDLE_SHA256=$(/usr/bin/sha256sum "${PULLD_ACTION_DIR}/dist/action.mjs" | /usr/bin/awk '{print $1}')
+          echo "node_bin=${NODE_BIN}" >> "$GITHUB_OUTPUT"
+          echo "bundle_sha256=${BUNDLE_SHA256}" >> "$GITHUB_OUTPUT"
+          chmod -R a-w "$PULLD_ACTION_DIR"
+      - name: Run fork-safe Pulld review (zero checkout, OIDC only)
+        shell: bash
+        env:
+          PINNED_NODE_BIN: ${{ steps.pulld-runtime.outputs.node_bin }}
+          EXPECTED_BUNDLE_SHA256: ${{ steps.pulld-runtime.outputs.bundle_sha256 }}
+          GITHUB_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
+          INPUT_RELAY_URL: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
+          INPUT_PROMPT: ${{ inputs.prompt }}
+          INPUT_AGENT: ${{ inputs.agent }}
+          INPUT_MODEL: ${{ inputs.model }}
+          INPUT_ALLOWED_OUTPUTS: post_review,comment
+          INPUT_TRUST_TIER: untrusted
+          INPUT_SKIP_SNAPSHOT: 'true'
+          INPUT_WAIT_FOR_DAEMON_SEC: ${{ inputs.wait-for-daemon }}
+          INPUT_APP_ID: ${{ inputs.app-id || vars.PULLD_APP_ID }}
+          INPUT_APP_PRIVATE_KEY: ${{ secrets.app-private-key || secrets.PULLD_APP_PRIVATE_KEY }}
+          INPUT_BOT_NAME: ${{ inputs.bot-name }}
+          INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+          INPUT_AI_POLICY_URL: ${{ inputs.ai-policy-url || vars.PULLD_AI_POLICY_URL }}
+        run: |
+          set -euo pipefail
+          BUNDLE_PATH="${RUNNER_TEMP}/pulld-action/dist/action.mjs"
+          ACTUAL_SHA256=$(/usr/bin/sha256sum "$BUNDLE_PATH" | /usr/bin/awk '{print $1}')
+          if [ -z "$EXPECTED_BUNDLE_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_BUNDLE_SHA256" ]; then
+            echo "::error::Pulld runtime bundle integrity check failed before execution."
+            exit 1
+          fi
+          if [ -z "$PINNED_NODE_BIN" ] || [ ! -x "$PINNED_NODE_BIN" ]; then
+            echo "::error::Pinned Node.js runtime binary is unavailable."
+            exit 1
+          fi
+          /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD "$PINNED_NODE_BIN" "$BUNDLE_PATH"

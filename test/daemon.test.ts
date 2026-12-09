@@ -244,12 +244,14 @@ describe('startPulldDaemon', () => {
       expect(resumeCalls[0]).toEqual({
         sessionId: 'sess-round-1',
         round: 2,
-        feedback: {
+        feedback: expect.objectContaining({
           round: 1,
+          maxRounds: 2,
           passed: false,
           outputTail: 'AssertionError: expected fixed',
-        },
+        }),
       })
+      expect(resumeCalls[0]!.feedback.remainingSec).toBeGreaterThanOrEqual(0)
 
       // Send passing verification feedback for round 2 -> completes with succeeded
       ws.receiveFromRelay({

@@ -21,6 +21,11 @@ on:
         required: false
         default: ''
         type: string
+      stagger-sec:
+        description: Seconds to wait between dispatched repositories so jobs pace cleanly into daemon slots.
+        required: false
+        default: '20'
+        type: string
 
 concurrency:
   group: pulld-fleet-automations
@@ -32,7 +37,7 @@ permissions:
 jobs:
   dispatch:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -49,6 +54,7 @@ jobs:
           FLEET_DISPATCH_TOKEN: ${{ secrets.FLEET_DISPATCH_TOKEN }}
           PULLD_WORKFLOW_FILE: pulld-automations.yml
           PULLD_ROUTINE: ${{ inputs.routine }}
+          PULLD_STAGGER_SEC: ${{ inputs.stagger-sec || '20' }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           node --experimental-strip-types --input-type=module <<'EOF'
@@ -65,6 +71,8 @@ jobs:
           const hasReposOverride = reposOverride.length > 0
           const rawRepos = hasReposOverride ? reposOverride : (process.env.PULLD_FLEET_REPOS ?? '')
           const eventName = (process.env.GITHUB_EVENT_NAME ?? 'schedule').trim().toLowerCase()
+          const rawStagger = Number.parseInt((process.env.PULLD_STAGGER_SEC ?? '20').trim(), 10)
+          const staggerSec = Number.isFinite(rawStagger) && rawStagger >= 0 ? Math.min(rawStagger, 120) : 20
           const RECENT_RUN_WINDOW_MS = 6 * 24 * 60 * 60 * 1000
           const seen = new Set()
           const repos = []
@@ -261,6 +269,8 @@ jobs:
               })
               console.log(`Dispatched ${workflowFile} on ${repo}@${defaultBranch}${routine ? ` (routine=${routine})` : ''}`)
               dispatched++
+              if (staggerSec > 0)
+                await new Promise(resolve => setTimeout(resolve, staggerSec * 1000))
               continue
             }
 

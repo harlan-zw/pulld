@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process'
 import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { err, isPlainObject, ok } from '../types.ts'
-import { formatVerifyFeedbackPrompt, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
+import { formatVerifyFeedbackPrompt, modelTierToEffort, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
 
 export interface ClaudeDriverOptions {
   binary?: string
@@ -177,6 +177,9 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
 
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
+    const effort = modelTierToEffort(ctx.job.modelTier)
+    if (effort)
+      args.push('--effort', effort)
     if (ctx.job.limits.maxTurns !== undefined)
       args.push('--max-turns', String(ctx.job.limits.maxTurns))
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)

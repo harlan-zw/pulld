@@ -329,11 +329,9 @@ jobs:
           fi
           if [ -n "${VERIFY_CMD//[[:space:]]/}" ]; then
             NEEDS_PNPM_SETUP="true"
-            # Custom scripts without collect-command install verify dependencies lazily inside the action only when propose_patch runs.
-            if [ -n "${SCRIPT//[[:space:]]/}" ] && [ -z "${COLLECT_CMD//[[:space:]]/}" ]; then
+            # Without collect-command, install verify dependencies lazily inside Bubblewrap only when propose_patch runs.
+            if [ -z "${COLLECT_CMD//[[:space:]]/}" ]; then
               LAZY_VERIFY_DEPS="true"
-            else
-              NEEDS_VERIFY_DEPS="true"
               if [ "$ROUTINE" = "ci-review" ] && [ -z "${SCRIPT//[[:space:]]/}" ] && [ -f "$CONTEXT_PATH" ]; then
                 ACTIONABLE_COUNT=$(CONTEXT_PATH="$CONTEXT_PATH" node -e '
                   const fs = require("node:fs")
@@ -346,27 +344,11 @@ jobs:
                   }
                 ')
                 if [ "$ACTIONABLE_COUNT" = "0" ]; then
-                  NEEDS_VERIFY_DEPS="false"
                   NEEDS_PNPM_SETUP="false"
                 fi
-              elif [ "$ROUTINE" = "dependency-updates" ] && [ -z "${SCRIPT//[[:space:]]/}" ] && [ -f "$CONTEXT_PATH" ]; then
-                OUTDATED_COUNT=$(CONTEXT_PATH="$CONTEXT_PATH" node -e '
-                  const fs = require("node:fs")
-                  try {
-                    const ctx = JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
-                    const data = ctx.outdatedDependencies
-                    if (Array.isArray(data)) console.log(data.length)
-                    else if (data && typeof data === "object") console.log(Object.keys(data).length)
-                    else console.log(-1)
-                  }
-                  catch {
-                    console.log(-1)
-                  }
-                ')
-                if [ "$OUTDATED_COUNT" = "0" ]; then
-                  NEEDS_VERIFY_DEPS="false"
-                fi
               fi
+            else
+              NEEDS_VERIFY_DEPS="true"
             fi
           fi
           echo "needs_bwrap=${NEEDS_BWRAP}" >> "$GITHUB_OUTPUT"
@@ -380,6 +362,9 @@ jobs:
         run: |
           if ! command -v bwrap >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
+          fi
+          if command -v bwrap >/dev/null 2>&1 && ! bwrap --ro-bind / / /bin/true >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
           fi
 
       - name: Setup pnpm for verify
