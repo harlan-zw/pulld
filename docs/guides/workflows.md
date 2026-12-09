@@ -89,6 +89,8 @@ Supported `.pulld.yaml` fields:
 | --- | --- |
 | `preset` | Starter preset (`strict`, `balanced`, `frugal`, or `rapid`). Defaults to `balanced`. |
 | `verify` | In-runner shell command executed inside Bubblewrap when available (falling back to sanitized Bash) before publishing patches. |
+| `allowPushToPrBranch` | Allow verified `propose_patch` fixes to push directly to same-repo pull request branches (`true` or `false`). |
+| `autoRepair` | Automatically hand off blocking pull request findings to a separate Repair run (requires `allowPushToPrBranch: true`, a `verify` command, a same-repo trusted PR, and stays within `policy.repairMaxRounds`). |
 | `autoMerge` | Enable opt-in auto-merge for verified low-risk pull requests (`true` or `false`). |
 | `prConformance` | Auto-fix non-conforming pull request titles and descriptions for the repository owner (`true`) or an explicit `{ authors: [...] }` list. |
 | `reviewers` | Specialist review roles (`correctness`, `security`, `regression`, `perf`). |

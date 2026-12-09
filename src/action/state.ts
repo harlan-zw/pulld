@@ -400,7 +400,7 @@ export async function inspectBotPrComments(
   prNumber: number,
   trustOptions: TrustedStateAuthorOptions,
   github: GitHubRestHelper,
-): Promise<Result<{ overview: { id: number, body: string } | null, dismissedFingerprints: Set<string> }, TaskFailure>> {
+): Promise<Result<{ overview: { id: number, body: string } | null, dismissedFingerprints: Set<string>, truncated: boolean }, TaskFailure>> {
   const overviewMarker = formatOverviewMarker(prNumber)
   let overview: { id: number, body: string } | null = null
   const botCommentBodies: string[] = []
@@ -426,6 +426,7 @@ export async function inspectBotPrComments(
   return ok({
     overview,
     dismissedFingerprints: extractDismissedFingerprints(botCommentBodies),
+    truncated: listedRes.value.truncated,
   })
 }
 

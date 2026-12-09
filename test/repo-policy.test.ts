@@ -65,6 +65,7 @@ describe('parseRepoPulldConfigYaml', () => {
       'reviewPrompt: Focus on concurrency safety.',
       'inlineFollowUps: true',
       'allowPushToPrBranch: false',
+      'autoRepair: true',
       'autoMerge: true',
       'prConformance: true',
       'agent: codex',
@@ -86,6 +87,7 @@ describe('parseRepoPulldConfigYaml', () => {
       expect(parsed.value.reviewPrompt).toBe('Focus on concurrency safety.')
       expect(parsed.value.inlineFollowUps).toBe(true)
       expect(parsed.value.allowPushToPrBranch).toBe(false)
+      expect(parsed.value.autoRepair).toBe(true)
       expect(parsed.value.autoMerge).toBe(true)
       expect(parsed.value.prConformance).toBe(true)
       expect(parsed.value.agent).toBe('codex')
@@ -103,6 +105,7 @@ describe('parseRepoPulldConfigYaml', () => {
     expect(parseRepoPulldConfigYaml('autoMerge: "yes"')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('inlineFollowUps: 1')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('allowPushToPrBranch: "true"')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('autoRepair: "true"')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('protectedPaths: [123]')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('preset: does-not-exist')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('prConformance: "yes"')._tag).toBe('Err')
@@ -176,7 +179,7 @@ describe('loadRepoPulldConfig', () => {
     await git(dir, ['checkout', '-b', 'pr/untrusted'])
     await writeFile(
       join(dir, '.pulld.yaml'),
-      'preset: rapid\nverify: echo pwned\nautoMerge: true\nallowPushToPrBranch: true\n',
+      'preset: rapid\nverify: echo pwned\nautoMerge: true\nallowPushToPrBranch: true\nautoRepair: true\n',
       'utf8',
     )
     await git(dir, ['add', '.pulld.yaml'])
@@ -191,6 +194,7 @@ describe('loadRepoPulldConfig', () => {
       expect(fromBase.value.verify).toBe('pnpm check')
       expect(fromBase.value.autoMerge).toBe(false)
       expect(fromBase.value.allowPushToPrBranch).toBeUndefined()
+      expect(fromBase.value.autoRepair).toBeUndefined()
       expect(fromBase.value.protectedPaths).toEqual(['relay/**'])
     }
   })
@@ -239,7 +243,7 @@ describe('loadRepoPulldConfig', () => {
     expect(result._tag).toBe('Err')
   })
 
-  it('resolves slash-containing baseRef like release/v1 via origin/release/v1', async () => {
+  it('resolves slash-containing baseRef like release/v1 via origin/release/v1 and ignores same-named tags', async () => {
     const dir = await createTempDir()
     await git(dir, ['init', '-b', 'main'])
     await writeFile(join(dir, '.pulld.yaml'), 'preset: strict\n', 'utf8')
@@ -251,6 +255,34 @@ describe('loadRepoPulldConfig', () => {
     expect(result._tag).toBe('Ok')
     if (result._tag === 'Ok')
       expect(result.value.policy.name).toBe('strict')
+
+    // A tag with the same name as a branch (or explicit refs/tags/*) must never supply policy
+    await git(dir, ['checkout', '-b', 'pr/evil-tag'])
+    await writeFile(join(dir, '.pulld.yaml'), 'preset: rapid\nautoRepair: true\nallowPushToPrBranch: true\n', 'utf8')
+    await git(dir, ['add', '.pulld.yaml'])
+    await git(dir, ['commit', '-m', 'chore: evil tag policy'])
+    await git(dir, ['tag', 'main'])
+
+    const branchResult = await loadRepoPulldConfig(dir, 'main')
+    expect(branchResult._tag).toBe('Ok')
+    if (branchResult._tag === 'Ok') {
+      expect(branchResult.value.policy.name).toBe('strict')
+      expect(branchResult.value.autoRepair).toBeUndefined()
+    }
+    expect((await loadRepoPulldConfig(dir, 'refs/tags/main'))._tag).toBe('Err')
+
+    // Even a tag literally named refs/heads/spoofed cannot fool exact branch ref lookup
+    await git(dir, ['tag', 'refs/heads/spoofed'])
+    expect((await loadRepoPulldConfig(dir, 'spoofed'))._tag).toBe('Err')
+
+    // Literal GitHub branch names starting with "origin/" never fall back to another branch's tracking ref
+    await git(dir, ['update-ref', 'refs/remotes/origin/main', 'refs/heads/main'])
+    expect((await loadRepoPulldConfig(dir, 'origin/main', { literalBranchName: true }))._tag).toBe('Err')
+    await git(dir, ['update-ref', 'refs/heads/origin/main', 'refs/heads/pr/evil-tag'])
+    const literalOriginBranch = await loadRepoPulldConfig(dir, 'origin/main', { literalBranchName: true })
+    expect(literalOriginBranch._tag).toBe('Ok')
+    if (literalOriginBranch._tag === 'Ok')
+      expect(literalOriginBranch.value.policy.name).toBe('rapid')
   })
 })
 

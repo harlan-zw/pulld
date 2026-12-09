@@ -66,6 +66,7 @@ export function validateProposalPolicy(
     protectedPaths?: readonly string[]
     allowedStateKey?: string
     allowedTargetNumbers?: readonly number[]
+    requirePatchTargetPrNumber?: number
   },
 ): Result<void, TaskFailure> {
   if (proposal.type !== 'report_harness_issue' && !options.allowedOutputs.includes(proposal.type)) {
@@ -186,6 +187,15 @@ export function validateProposalPolicy(
     }
   }
 
+  if (options.requirePatchTargetPrNumber !== undefined && proposal.type === 'propose_patch') {
+    if (proposal.targetPrNumber !== options.requirePatchTargetPrNumber) {
+      return err({
+        _tag: 'Authorization',
+        message: `propose_patch must set targetPrNumber to #${options.requirePatchTargetPrNumber} for automatic repair.`,
+      })
+    }
+  }
+
   return ok(undefined)
 }
 
@@ -302,6 +312,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       ...(options.protectedPaths ? { protectedPaths: options.protectedPaths } : {}),
       ...(options.allowedStateKey ? { allowedStateKey: options.allowedStateKey } : {}),
       ...(options.allowedTargetNumbers !== undefined ? { allowedTargetNumbers: options.allowedTargetNumbers } : {}),
+      ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
     }
 
     const rawPolicy = validateProposalPolicy(rawProposal, policyOptions)

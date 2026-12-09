@@ -320,7 +320,7 @@ export async function publishProposePatch(
     return ok(undefined)
   }
 
-  const commitAndPush = async (targetBranch: string): Promise<Result<void, TaskFailure>> => {
+  const commitAndPush = async (targetBranch: string, expectedRemoteSha?: string): Promise<Result<void, TaskFailure>> => {
     const committed = await runGit(
       ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'commit', '-m', proposal.title],
       options.workspaceDir!,
@@ -328,8 +328,11 @@ export async function publishProposePatch(
     if (committed._tag === 'Err')
       return committed
 
+    const leaseArg = expectedRemoteSha
+      ? `--force-with-lease=refs/heads/${targetBranch}:${expectedRemoteSha}`
+      : '--force-with-lease'
     const pushed = await runGit(
-      ['push', '--force-with-lease', 'origin', `HEAD:refs/heads/${targetBranch}`],
+      ['push', leaseArg, 'origin', `HEAD:refs/heads/${targetBranch}`],
       options.workspaceDir!,
     )
     if (pushed._tag === 'Err')
@@ -338,11 +341,11 @@ export async function publishProposePatch(
     return ok(undefined)
   }
 
-  const applyCommitAndPush = async (targetBranch: string): Promise<Result<void, TaskFailure>> => {
+  const applyCommitAndPush = async (targetBranch: string, expectedRemoteSha?: string): Promise<Result<void, TaskFailure>> => {
     const stagedResult = await applyAndStage()
     if (stagedResult._tag === 'Err')
       return stagedResult
-    return commitAndPush(targetBranch)
+    return commitAndPush(targetBranch, expectedRemoteSha)
   }
 
   if (proposal.targetPrNumber !== undefined && options.allowPushToPrBranch === true) {
@@ -416,7 +419,7 @@ export async function publishProposePatch(
     if (checkout._tag === 'Err')
       return checkout
 
-    const pushedResult = await applyCommitAndPush(headRef)
+    const pushedResult = await applyCommitAndPush(headRef, pinnedTargetSha)
     if (pushedResult._tag === 'Err')
       return pushedResult
 

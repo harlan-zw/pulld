@@ -1,20 +1,25 @@
 import type { GitHubRestHelper } from '../github.ts'
 import type { MergeRiskFloorResult } from '../presets/merge-risk.ts'
-import type { CiEvidenceStatus } from '../presets/scoring.ts'
-import type { AgentBackend, JobTrigger, SafeOutputProposal, TrustTier } from '../protocol.ts'
+import type { CiEvidenceStatus, PullRequestAssessment } from '../presets/scoring.ts'
+import type { AgentBackend, JobTrigger, ReviewFindingProposal, SafeOutputProposal, SafeOutputType, TrustTier } from '../protocol.ts'
 import type { RepoPulldConfig } from '../repo-policy.ts'
-import type { ReviewRiskFlag } from '../review-format.ts'
+import type { RepairLineageState, ReviewRiskFlag } from '../review-format.ts'
 import type { JsonObject } from '../types.ts'
 import { readFile } from 'node:fs/promises'
 import { githubId, githubObject } from '../github-auth.ts'
-import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding } from '../presets/scoring.ts'
+import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding, sanitizeConfidence, sortReviewFindings } from '../presets/scoring.ts'
+import { isProtectedPath } from '../profile.ts'
 import { isTrustedMaintainerAuthor } from '../publisher.ts'
 import {
+  cleanFindingSummary,
   extractStatusHeadline,
   findingFingerprint,
   formatOverviewMarker,
+  formatRepairLineageMarker,
   formatReviewedShaMarker,
   formatReviewFooter,
+  hasRepairLineage,
+  MAX_REPAIR_LINEAGE_FINGERPRINTS,
 } from '../review-format.ts'
 import { isJsonValue, isPlainObject } from '../types.ts'
 
@@ -192,6 +197,7 @@ export function renderWorkingStatusComment(input: {
   prNumber: number
   statusText: string
   lastReviewedSha?: string
+  repairLineage?: RepairLineageState
   previousHeadline?: string
   runUrl?: string
   policyUrl?: string
@@ -200,6 +206,7 @@ export function renderWorkingStatusComment(input: {
   const lines: string[] = [
     formatOverviewMarker(input.prNumber),
     ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
+    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
     input.statusText,
   ]
   if (input.previousHeadline)
@@ -225,6 +232,7 @@ export function renderDeterministicCommandReply(
     verifyCommand?: string
     inlineFollowUps: boolean
     allowPushToPrBranch: boolean
+    autoRepair?: boolean
     protectedPaths?: readonly string[]
     runUrl?: string
     policyUrl?: string
@@ -261,6 +269,7 @@ export function renderDeterministicCommandReply(
     `- Verify command: ${details.verifyCommand ? `\`${details.verifyCommand}\`` : 'none'}`,
     `- Inline follow-ups: ${details.inlineFollowUps ? 'enabled' : 'disabled'}`,
     `- Direct PR branch push: ${details.allowPushToPrBranch ? 'enabled' : 'disabled'}`,
+    ...(details.autoRepair !== undefined ? [`- Auto-repair: ${details.autoRepair ? 'enabled' : 'disabled'}`] : []),
   ]
   if (commandTag === 'Configuration') {
     const labels = details.repoConfig.policy.labels
@@ -377,6 +386,74 @@ function mapGovernanceCiStatus(status: GovernanceCiStatus): CiEvidenceStatus {
   return 'pending'
 }
 
+export interface AutoRepairHandoffInput {
+  postReview: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
+  prNumber: number | undefined
+  trustTier: TrustTier
+  isFork?: boolean
+  repoConfig: RepoPulldConfig
+  autoRepair?: boolean
+  allowPushToPrBranch?: boolean
+  verifyCommand?: string
+  workflowAllowedOutputs?: readonly SafeOutputType[]
+  dismissedFingerprints?: ReadonlySet<string>
+  repairLineage?: RepairLineageState
+  repairHistoryUnavailable?: boolean
+  protectedPaths?: readonly string[]
+}
+
+export type AutoRepairHandoffDecision
+  = | { _tag: 'Skip', reason: string }
+    | {
+      _tag: 'Dispatch'
+      prNumber: number
+      round: number
+      maxRounds: number
+      blockingFindings: ReviewFindingProposal[]
+      blockingFingerprints: string[]
+      repeatedFingerprints: string[]
+    }
+
+function sortBlockingFindings(findings: readonly ReviewFindingProposal[]): ReviewFindingProposal[] {
+  return sortReviewFindings(
+    findings.map(finding => ({
+      finding,
+      severity: finding.severity,
+      confidence: finding.confidence,
+      path: finding.path ?? '',
+      line: finding.line ?? 0,
+    })),
+  ).map(entry => entry.finding)
+}
+
+function collectBlockingLineageStats(
+  activeFindings: readonly ReviewFindingProposal[] | undefined,
+  repairLineage: RepairLineageState | undefined,
+): {
+  blockingFindings: ReviewFindingProposal[]
+  blockingFingerprints: string[]
+  repairRound: number
+  repeatedFingerprints: string[]
+  repeatedBlockingFindings: number
+} {
+  const repairRound = Math.max(0, Math.trunc(repairLineage?.repairRound ?? 0))
+  const blockingFindings = activeFindings !== undefined
+    ? sortBlockingFindings(activeFindings.filter(isBlockingFinding))
+    : []
+  const blockingFingerprints = [...new Set(blockingFindings.map(findingFingerprint))]
+  const priorSet = new Set((repairLineage?.priorBlockingFingerprints ?? []).map(fp => fp.trim().toLowerCase()))
+  const repeatedFingerprints = repairRound > 0
+    ? blockingFingerprints.filter(fp => priorSet.has(fp))
+    : []
+  return {
+    blockingFindings,
+    blockingFingerprints,
+    repairRound,
+    repeatedFingerprints,
+    repeatedBlockingFindings: repeatedFingerprints.length,
+  }
+}
+
 export function evaluatePostReviewGovernance(input: {
   postReview: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
   floor: MergeRiskFloorResult | undefined
@@ -386,11 +463,17 @@ export function evaluatePostReviewGovernance(input: {
   ciStatus?: GovernanceCiStatus
   prLabels?: readonly string[]
   autoMergeLabel?: string
+  repairLineage?: RepairLineageState
 }): {
   riskFlag: ReviewRiskFlag | undefined
   autoMergeAllowed: boolean
   autoMergeDenyReason: string | undefined
   autoMergeOptIn: boolean
+  assessment: PullRequestAssessment | undefined
+  blockingCount: number
+  repairRound: number
+  repeatedBlockingFindings: number
+  repeatedFingerprints: string[]
 } {
   const { postReview, floor, trustTier, dismissedFingerprints, repoConfig } = input
   const ciStatus: GovernanceCiStatus = input.ciStatus ?? 'pending'
@@ -401,8 +484,9 @@ export function evaluatePostReviewGovernance(input: {
         ? postReview.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
         : postReview.findings)
     : undefined
+  const lineageStats = collectBlockingLineageStats(activeFindings, input.repairLineage)
   const blockingCount = activeFindings !== undefined
-    ? activeFindings.filter(isBlockingFinding).length
+    ? lineageStats.blockingFindings.length
     : postReview?.event === 'REQUEST_CHANGES'
       ? 1
       : 0
@@ -423,6 +507,8 @@ export function evaluatePostReviewGovernance(input: {
         isFork: trustTier === 'untrusted',
         isProseOnly: floor.isProseOnly,
         hasTargetedTest: floor.testFiles > 0,
+        repairRound: lineageStats.repairRound,
+        repeatedBlockingFindings: lineageStats.repeatedBlockingFindings,
         policy: repoConfig.policy,
       }
     : undefined
@@ -529,7 +615,195 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeAllowed: autoMergeDenyReason === undefined,
     autoMergeDenyReason,
     autoMergeOptIn,
+    assessment,
+    blockingCount,
+    repairRound: lineageStats.repairRound,
+    repeatedBlockingFindings: lineageStats.repeatedBlockingFindings,
+    repeatedFingerprints: lineageStats.repeatedFingerprints,
   }
+}
+
+/**
+ * Pure policy-gated decision for handing off blocking PR review findings to a fresh Repair session.
+ * Never dispatches on external forks, untrusted tiers, disabled policy flags, protected paths,
+ * exhausted round budgets, or repeated blocking findings.
+ */
+export function evaluateAutoRepairHandoff(input: AutoRepairHandoffInput): AutoRepairHandoffDecision {
+  const autoRepairEnabled = input.autoRepair ?? input.repoConfig.autoRepair ?? false
+  if (!autoRepairEnabled)
+    return { _tag: 'Skip', reason: 'autoRepair is disabled in repository policy.' }
+
+  const allowPush = input.allowPushToPrBranch ?? input.repoConfig.allowPushToPrBranch ?? false
+  if (!allowPush)
+    return { _tag: 'Skip', reason: 'allowPushToPrBranch must be enabled for automatic repair.' }
+
+  const effectiveVerify = (input.verifyCommand ?? input.repoConfig.verify ?? '').trim()
+  if (effectiveVerify.length === 0)
+    return { _tag: 'Skip', reason: 'A verify command is required for automatic repair.' }
+
+  if (input.trustTier !== 'trusted' || input.isFork === true)
+    return { _tag: 'Skip', reason: 'Automatic repair is disabled for untrusted or external fork pull requests.' }
+
+  if (input.workflowAllowedOutputs !== undefined && !input.workflowAllowedOutputs.includes('propose_patch'))
+    return { _tag: 'Skip', reason: 'Workflow allowedOutputs does not permit propose_patch.' }
+
+  if (input.prNumber === undefined || !Number.isSafeInteger(input.prNumber) || input.prNumber <= 0)
+    return { _tag: 'Skip', reason: 'No target pull request number available for automatic repair.' }
+
+  if (!input.postReview)
+    return { _tag: 'Skip', reason: 'No post_review proposal available for automatic repair.' }
+
+  const { worth, visionFit, scopeFit } = input.postReview
+  if (worth === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise')
+    return { _tag: 'Skip', reason: 'Pull request violates repository vision or premise; skipping automatic repair.' }
+
+  if (visionFit === 'Reconsider')
+    return { _tag: 'Skip', reason: 'Pull request visionFit is Reconsider; skipping automatic repair.' }
+
+  const rawFindings = input.postReview.findings ?? []
+  const activeFindings = input.dismissedFingerprints && input.dismissedFingerprints.size > 0
+    ? rawFindings.filter(f => !input.dismissedFingerprints!.has(findingFingerprint(f)))
+    : rawFindings
+  const stats = collectBlockingLineageStats(activeFindings, input.repairLineage)
+  if (stats.blockingFindings.length === 0)
+    return { _tag: 'Skip', reason: 'No blocking findings require repair.' }
+
+  const extraProtected = [
+    ...(input.repoConfig.protectedPaths ?? []),
+    ...(input.protectedPaths ?? []),
+  ]
+  const protectedFindingPaths = [...new Set(
+    stats.blockingFindings
+      .map(f => f.path?.trim())
+      .filter((path): path is string => typeof path === 'string' && path.length > 0 && isProtectedPath(path, extraProtected)),
+  )]
+  if (protectedFindingPaths.length > 0) {
+    return {
+      _tag: 'Skip',
+      reason: `Blocking finding(s) target protected path(s): ${protectedFindingPaths.join(', ')}.`,
+    }
+  }
+
+  if (input.repairHistoryUnavailable === true)
+    return { _tag: 'Skip', reason: 'Prior repair history could not be read; skipping automatic repair.' }
+
+  const maxRounds = Math.max(0, Math.trunc(input.repoConfig.policy.repairMaxRounds))
+  const nextRound = stats.repairRound + 1
+  if (maxRounds <= 0 || nextRound > maxRounds) {
+    return {
+      _tag: 'Skip',
+      reason: `Automatic repair budget exhausted (${stats.repairRound}/${maxRounds} rounds used).`,
+    }
+  }
+
+  if (stats.repeatedBlockingFindings > 0) {
+    return {
+      _tag: 'Skip',
+      reason: `Automatic repair stopped because ${stats.repeatedBlockingFindings} blocking finding(s) repeated after round ${stats.repairRound}.`,
+    }
+  }
+
+  return {
+    _tag: 'Dispatch',
+    prNumber: input.prNumber,
+    round: nextRound,
+    maxRounds,
+    blockingFindings: stats.blockingFindings,
+    blockingFingerprints: stats.blockingFingerprints,
+    repeatedFingerprints: stats.repeatedFingerprints,
+  }
+}
+
+/** Computes the next repair lineage state to persist in the canonical review overview comment. */
+export function computeNextRepairLineage(input: {
+  prior: RepairLineageState
+  handoff: AutoRepairHandoffDecision
+  blockingCount: number
+}): RepairLineageState {
+  if (input.handoff._tag === 'Dispatch') {
+    const mergedFingerprints = [...new Set([
+      ...input.prior.priorBlockingFingerprints,
+      ...input.handoff.blockingFingerprints,
+    ])].slice(0, MAX_REPAIR_LINEAGE_FINGERPRINTS)
+    return {
+      repairRound: input.handoff.round,
+      priorBlockingFingerprints: mergedFingerprints,
+    }
+  }
+  if (input.blockingCount === 0 && input.prior.repairRound > 0) {
+    return {
+      repairRound: input.prior.repairRound,
+      priorBlockingFingerprints: [],
+    }
+  }
+  return {
+    repairRound: input.prior.repairRound,
+    priorBlockingFingerprints: [...input.prior.priorBlockingFingerprints],
+  }
+}
+
+function cleanPromptText(value: string, maxChars = 400): string {
+  return value
+    // eslint-disable-next-line no-control-regex
+    .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, ' ')
+    .replaceAll(/[\r\n]+/g, ' ')
+    .replaceAll(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxChars)
+}
+
+/** Builds a focused prompt for a fresh Repair session handed off from a read-only PR review. */
+export function buildAutoRepairPrompt(input: {
+  prNumber: number
+  round: number
+  maxRounds: number
+  blockingFindings: readonly ReviewFindingProposal[]
+  priorBlockingFingerprints?: readonly string[]
+  repeatedFingerprints?: readonly string[]
+  verifyCommand?: string
+}): string {
+  const lines: string[] = [
+    `Automatic repair round ${input.round} of ${input.maxRounds} for pull request #${input.prNumber}.`,
+    'Fix only the blocking review findings listed below with the smallest clean change.',
+    'Add or update targeted tests for each fix. Never modify protected paths.',
+  ]
+
+  const priorRounds = Math.max(0, input.round - 1)
+  if (priorRounds > 0) {
+    const priorCount = input.priorBlockingFingerprints?.length ?? 0
+    lines.push(
+      `Prior automatic repair history: ${priorRounds} of ${input.maxRounds} round(s) already completed (${priorCount} prior blocking finding fingerprint(s) tracked). Fix the remaining findings without reintroducing earlier issues.`,
+    )
+  }
+
+  if (input.repeatedFingerprints && input.repeatedFingerprints.length > 0) {
+    lines.push(
+      `Recurring finding fingerprints from prior round(s): ${input.repeatedFingerprints.map(fp => fp.slice(0, 12)).join(', ')}.`,
+    )
+  }
+
+  lines.push('', 'Blocking findings to fix:')
+  input.blockingFindings.forEach((finding, idx) => {
+    const summary = cleanFindingSummary(finding.summary)
+    const confidence = sanitizeConfidence(finding.confidence)
+    const fpShort = findingFingerprint(finding).slice(0, 12)
+    const location = finding.path
+      ? `${cleanPromptText(finding.path, 200)}${finding.line !== undefined ? `:${finding.line}` : ''}`
+      : 'unspecified location'
+    lines.push(`${idx + 1}. [${finding.severity}, ${confidence}%] ${summary} (${location}, fingerprint ${fpShort})`)
+    const proof = cleanPromptText(finding.proof, 360)
+    if (proof)
+      lines.push(`   Proof: ${proof}`)
+    const fix = finding.fix ? cleanPromptText(finding.fix, 360) : ''
+    if (fix)
+      lines.push(`   Fix: ${fix}`)
+  })
+
+  lines.push('')
+  if (input.verifyCommand)
+    lines.push(`Verify with "${input.verifyCommand}".`)
+  lines.push(`Emit the verified patch using propose_patch with targetPrNumber: ${input.prNumber}, or explain any blocker using comment.`)
+  return lines.join('\n')
 }
 
 export function hasBlockingReviewOutcome(

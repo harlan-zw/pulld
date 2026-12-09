@@ -45,6 +45,10 @@ const SHA_PATTERN = /^[a-f\d]{6,64}$/i
 const FINDING_MARKER_REGEX = /<!--\s*pulld:finding:([a-f\d]{64})\s*-->/gi
 const DISMISSED_MARKER_REGEX = /<!--\s*pulld:dismissed:([a-f\d]{64})\s*-->/gi
 const REVIEWED_SHA_MARKER_REGEX = /<!--\s*pulld:reviewed-sha:([0-9a-f]{7,40})\s*-->/i
+const REPAIR_LINEAGE_MARKER_REGEX = /<!--\s*pulld:repair-round:(\d{1,4})(?::([a-f\d,]*))?\s*-->/i
+const SHA256_HEX_REGEX = /^[a-f\d]{64}$/i
+export const MAX_REPAIR_LINEAGE_FINGERPRINTS = 50
+export const MAX_REPAIR_LINEAGE_ROUND = 1000
 const ACTION_FINGERPRINT_LINE_REGEX = /<!--\s*pulld:action:(?:fix|file-issue|dismiss):([\w.-]{1,128})\s*-->/i
 const ACTION_MARKER_ANY_REGEX = /<!--\s*pulld:action:/i
 const INDENTED_CHECKBOX_PREFIX_REGEX = /^\s*[-*]\s+\[[ x]\]\s/i
@@ -113,6 +117,13 @@ export interface ReviewScoreBreakdown {
   runUrl?: string
 }
 
+export interface RepairLineageState {
+  /** Number of automatic repair rounds already dispatched for this pull request. */
+  repairRound: number
+  /** Normalized 64-char sha256 fingerprints of blocking findings from prior repair rounds. */
+  priorBlockingFingerprints: string[]
+}
+
 export interface CanonicalReviewInput {
   repository?: string
   headSha?: string
@@ -134,6 +145,7 @@ export interface CanonicalReviewInput {
   previousFixedSummaries?: readonly string[]
   showControls?: boolean
   dismissedFingerprints?: ReadonlySet<string>
+  repairLineage?: RepairLineageState
 }
 
 export interface LegacyReviewInput {
@@ -148,6 +160,7 @@ export interface LegacyReviewInput {
   runUrl?: string
   policyUrl?: string
   disclosure?: string
+  repairLineage?: RepairLineageState
 }
 
 export interface InlineFindingRenderOptions {
@@ -292,6 +305,64 @@ export function formatFindingMarker(fingerprint: string): string {
 
 export function formatReviewedShaMarker(headSha: string): string {
   return `<!-- pulld:reviewed-sha:${headSha} -->`
+}
+
+function normalizeRepairLineageState(state: RepairLineageState): RepairLineageState {
+  const repairRound = Number.isSafeInteger(state.repairRound) && state.repairRound > 0
+    ? Math.min(state.repairRound, MAX_REPAIR_LINEAGE_ROUND)
+    : 0
+  const priorBlockingFingerprints: string[] = []
+  const seen = new Set<string>()
+  for (const rawFp of state.priorBlockingFingerprints) {
+    const trimmed = rawFp.trim().toLowerCase()
+    if (!SHA256_HEX_REGEX.test(trimmed) || seen.has(trimmed))
+      continue
+    seen.add(trimmed)
+    priorBlockingFingerprints.push(trimmed)
+    if (priorBlockingFingerprints.length >= MAX_REPAIR_LINEAGE_FINGERPRINTS)
+      break
+  }
+  return { repairRound, priorBlockingFingerprints }
+}
+
+/** True when repair lineage holds a non-zero round count or prior blocking fingerprints. */
+export function hasRepairLineage(state: RepairLineageState | undefined): state is RepairLineageState {
+  if (!state)
+    return false
+  const normalized = normalizeRepairLineageState(state)
+  return normalized.repairRound > 0 || normalized.priorBlockingFingerprints.length > 0
+}
+
+/** Formats the compact HTML comment marker storing automatic repair round count and prior blocking fingerprints. */
+export function formatRepairLineageMarker(state: RepairLineageState): string {
+  const normalized = normalizeRepairLineageState(state)
+  if (normalized.priorBlockingFingerprints.length === 0)
+    return `<!-- pulld:repair-round:${normalized.repairRound} -->`
+  return `<!-- pulld:repair-round:${normalized.repairRound}:${normalized.priorBlockingFingerprints.join(',')} -->`
+}
+
+/** Extracts automatic repair round lineage from a canonical PR overview comment, ignoring fenced code blocks. */
+export function extractRepairLineage(overviewBody: string): RepairLineageState {
+  let inFence = false
+  for (const rawLine of overviewBody.replaceAll('\r\n', '\n').split('\n')) {
+    const trimmed = rawLine.trim()
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence)
+      continue
+    const match = REPAIR_LINEAGE_MARKER_REGEX.exec(rawLine)
+    if (!match?.[1])
+      continue
+    const parsedRound = Number.parseInt(match[1], 10)
+    const rawList = match[2] ? match[2].split(',') : []
+    return normalizeRepairLineageState({
+      repairRound: Number.isSafeInteger(parsedRound) ? parsedRound : 0,
+      priorBlockingFingerprints: rawList,
+    })
+  }
+  return { repairRound: 0, priorBlockingFingerprints: [] }
 }
 
 export function formatTriageMarker(issueNumber: number): string {
@@ -843,6 +914,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
     ...(input.headSha && input.headSha.trim().length > 0 ? [formatReviewedShaMarker(input.headSha.trim())] : []),
+    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
   ]
 
   const fixedLines = (input.previousFixedSummaries ?? [])
@@ -944,6 +1016,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
     ...(input.headSha && input.headSha.trim().length > 0 ? [formatReviewedShaMarker(input.headSha.trim())] : []),
+    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
   ]
 
   const footer = formatReviewFooter({

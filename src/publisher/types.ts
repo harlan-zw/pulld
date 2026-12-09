@@ -4,7 +4,7 @@ import type { MergeRiskPolicy } from '../presets/merge-risk.ts'
 import type { ReviewPolicy } from '../presets/policy.ts'
 import type { PublisherIdentity } from '../profile.ts'
 import type { HarnessIssueCategory, SafeOutputProposal, SafeOutputType } from '../protocol.ts'
-import type { ReviewRiskFlag, ReviewScoreBreakdown } from '../review-format.ts'
+import type { RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown } from '../review-format.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { normalizeStateKey } from '../protocol.ts'
@@ -26,6 +26,8 @@ export interface SafePublisherOptions {
   allowedStateKey?: string
   /** Optional target PR/issue numbers permitted for comment, post_review, reply_review_comment, set_labels, enable_auto_merge, triage_issue, and update_pr proposals. */
   allowedTargetNumbers?: readonly number[]
+  /** When set, every `propose_patch` proposal must explicitly set `targetPrNumber` to this PR number (prevents opening or updating unrelated PRs during automatic repair). */
+  requirePatchTargetPrNumber?: number
   workspaceDir?: string
   baseRef?: string
   /** Optional map of remote baseBranch names to exact commit SHAs verified during the warm verify loop. */
@@ -53,6 +55,8 @@ export interface SafePublisherOptions {
   diffText?: string
   /** Optional dismissed finding fingerprints suppressed from canonical review comments and inline threads. */
   dismissedFingerprints?: ReadonlySet<string>
+  /** Optional automatic repair round lineage persisted in the canonical PR overview comment. */
+  repairLineage?: RepairLineageState
   /** Whether structured PR overview comments render 1-click follow-up action checkboxes (default true). */
   showControls?: boolean
   /** Optional accepted `@pulld` commands rendered in the review comment footer. */

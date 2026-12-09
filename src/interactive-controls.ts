@@ -1,8 +1,11 @@
+import type { RepairLineageState } from './review-format.ts'
 import {
   commitLink,
   formatOverviewMarker,
+  formatRepairLineageMarker,
   formatReviewedShaMarker,
   formatReviewFooter,
+  hasRepairLineage,
 } from './review-format.ts'
 
 export type InteractiveAction
@@ -22,6 +25,7 @@ export interface WorkingReviewCommentInput {
   repository?: string
   headSha: string
   lastReviewedSha?: string
+  repairLineage?: RepairLineageState
   prNumber: number
   runUrl?: string
   policyUrl?: string
@@ -194,6 +198,7 @@ export function renderWorkingReviewComment(input: WorkingReviewCommentInput): st
   const lines: string[] = [
     formatOverviewMarker(input.prNumber),
     ...(trimmedLastReviewedSha ? [formatReviewedShaMarker(trimmedLastReviewedSha)] : []),
+    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
     status,
   ]
 
