@@ -404,7 +404,6 @@ process.exit(0)
 export interface BwrapOptions {
   workspaceDir: string
   agentConfigDir: string
-  sessionDir?: string
   trustTier: TrustTier
   extraRoBinds?: ReadonlyArray<{ host: string, guest?: string }>
   writableAuthDirs?: ReadonlyArray<string>
@@ -526,15 +525,6 @@ export function buildBwrapCommand(
 
   const coveredPrefixes = [...boundRoPrefixes, resolvedWorkspace, resolvedAgentConfig]
   const protectedRoots = [resolvedWorkspace, resolvedAgentConfig]
-
-  if (options.sessionDir) {
-    const resolvedSession = resolve(options.sessionDir)
-    if (resolvedSession !== '/' && resolvedSession !== resolvedHome) {
-      bwrapArgs.push('--bind', resolvedSession, resolvedSession)
-      coveredPrefixes.push(resolvedSession)
-      protectedRoots.push(resolvedSession)
-    }
-  }
 
   if (options.extraRoBinds) {
     for (const bind of options.extraRoBinds) {
@@ -726,7 +716,6 @@ export async function prepareJobSandbox(
   const rootDir = await mkdtemp(join(baseTemp, 'pulld-job-'))
   const workspaceDir = join(rootDir, 'workspace')
   const agentConfigDir = join(rootDir, 'agent-config')
-  const sessionDir = join(rootDir, 'session')
 
   const cleanup = async (): Promise<void> => {
     await rm(rootDir, { recursive: true, force: true })
@@ -735,7 +724,6 @@ export async function prepareJobSandbox(
   const setup = async (): Promise<Result<PreparedSandbox, TaskFailure>> => {
     await mkdir(workspaceDir, { recursive: true, mode: 0o700 })
     await mkdir(agentConfigDir, { recursive: true, mode: 0o700 })
-    await mkdir(sessionDir, { recursive: true, mode: 0o700 })
 
     if (options.snapshotArchive && options.snapshotArchive.length > 0) {
       if (options.snapshotArchive.length > MAX_SNAPSHOT_BYTES) {
@@ -797,7 +785,6 @@ export async function prepareJobSandbox(
           buildBwrapCommand({
             workspaceDir,
             agentConfigDir,
-            sessionDir,
             trustTier: options.job.trustTier,
           }, command, args, env)
       : undefined
@@ -805,7 +792,6 @@ export async function prepareJobSandbox(
     const paths: DriverSandboxPaths = {
       workspaceDir,
       agentConfigDir,
-      sessionDir,
       guardScriptPath,
       mcpConfigPath,
       mcps,

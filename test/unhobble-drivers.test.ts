@@ -2,8 +2,12 @@ import type { ChildProcess } from 'node:child_process'
 import type { DriverRunContext } from '../src/drivers/types.ts'
 import type { JobSpec } from '../src/protocol.ts'
 import { EventEmitter } from 'node:events'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
+import { defaultVerifyPatch } from '../src/action/verify.ts'
 import { createClaudeDriver } from '../src/drivers/claude.ts'
 import { createCodexDriver } from '../src/drivers/codex.ts'
 import { buildDriverSystemPrompt, formatVerifyFeedbackPrompt, modelTierToEffort } from '../src/drivers/proposals.ts'
@@ -125,6 +129,47 @@ describe('unhobbling harness signals and driver calibration', () => {
     expect(res._tag).toBe('Ok')
     expect(calls[0]!.args).toContain('--ephemeral')
     expect(calls[0]!.args).toContain('model_reasoning_effort="low"')
+  })
+
+  it('codex keeps --ephemeral and omits sessionId when per-job bwrap wrapCommand is active', async () => {
+    const { calls, spawn } = makeFakeSpawn([
+      JSON.stringify({ type: 'thread.started', thread_id: 'thr_wrapped' }),
+      JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '```pulld-proposals\n{"proposals":[]}\n```' } }),
+    ])
+    const driver = createCodexDriver({ spawn })
+    const job = makeJob({ modelTier: 'standard' })
+    const ctx = makeCtx(job)
+    ctx.sandbox.wrapCommand = (command, args, env) => ({ command, args, env })
+
+    const res = await driver.run(ctx)
+    expect(res._tag).toBe('Ok')
+    expect(calls[0]!.args).toContain('--ephemeral')
+    if (res._tag === 'Ok')
+      expect(res.value.sessionId).toBeUndefined()
+  })
+
+  it('defaultVerifyPatch fails closed when requireBwrap is true and bwrapAvailable is false', async () => {
+    const tempWorkspace = await mkdtemp(join(tmpdir(), 'pulld-verify-bwrap-'))
+    try {
+      const res = await defaultVerifyPatch({
+        round: 1,
+        proposal: {
+          type: 'propose_patch',
+          title: 'Test patch',
+          body: 'Test body',
+          diff: 'diff --git a/a b/a\n',
+        },
+        verifyCommand: 'echo ok',
+        workspaceDir: tempWorkspace,
+        bwrapAvailable: false,
+        requireBwrap: true,
+      })
+      expect(res.passed).toBe(false)
+      expect(res.output).toContain('Bubblewrap PID namespace isolation is required')
+    }
+    finally {
+      await rm(tempWorkspace, { recursive: true, force: true })
+    }
   })
 
   it('claude passes --effort mapped from modelTier', async () => {

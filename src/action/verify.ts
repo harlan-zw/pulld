@@ -40,6 +40,8 @@ export interface VerifyExecutionInput {
   verifyCommand: string
   workspaceDir: string
   bwrapAvailable?: boolean
+  /** Fail closed when Bubblewrap PID namespace isolation is unavailable (enabled by GitHub Actions workflows). */
+  requireBwrap?: boolean
   /** Install JS workspace dependencies lazily on the clean base commit when `node_modules` is missing. Defaults to false. */
   ensureDeps?: boolean
   onLog?: (line: string) => void
@@ -503,10 +505,10 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
     }
 
     const useBwrap = input.bwrapAvailable ?? await probeBwrapAvailable()
-    if (!useBwrap && process.env.GITHUB_ACTIONS === 'true') {
+    if (!useBwrap && input.requireBwrap === true) {
       return {
         passed: false,
-        output: `Bubblewrap PID namespace isolation is required for patch verification in GitHub Actions (round ${input.round}).`,
+        output: `Bubblewrap PID namespace isolation is required for patch verification (round ${input.round}).`,
         ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
       }
     }

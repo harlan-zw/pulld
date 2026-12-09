@@ -127,7 +127,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Ensure bubblewrap for isolated verify
-        if: ${{ inputs.verify != '' }}
         shell: bash
         run: |
           if ! command -v bwrap >/dev/null 2>&1; then
@@ -202,6 +201,7 @@ jobs:
           INPUT_MODEL: ${{ inputs.model }}
           INPUT_ALLOWED_OUTPUTS: ${{ inputs.allowed-outputs }}
           INPUT_VERIFY: ${{ inputs.verify }}
+          INPUT_REQUIRE_BWRAP: 'true'
           INPUT_MAX_VERIFY_ROUNDS: ${{ inputs.max-verify-rounds }}
           INPUT_TRUST_TIER: ${{ inputs.trust-tier }}
           INPUT_WAIT_FOR_DAEMON_SEC: ${{ inputs.wait-for-daemon }}

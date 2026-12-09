@@ -194,6 +194,7 @@ export interface RunActionOptions {
   contextJson?: JsonObject
   verifyCommand?: string
   lazyVerifyDeps?: boolean
+  requireBwrap?: boolean
   maxVerifyRounds?: number
   timeoutSec?: number
   maxTurns?: number
@@ -2530,7 +2531,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable === undefined)
         sessionBwrapAvailable = await probeBwrapAvailable()
       const label = resolvedBatch.length > 1 ? ` (patch ${i + 1}/${resolvedBatch.length}: ${patch.title})` : ''
-      log(`[pulld] system: Running verify round ${round}${label}: ${verifyCommand}`)
+      const safeLabel = label.replace(/\r?\n/g, ' ').replaceAll('::', ': :')
+      log(`[pulld] system: Running verify round ${round}${safeLabel}: ${verifyCommand}`)
       const outcome = await withWorkspaceLock(() => verifyExecutor({
         round,
         proposal: patch,
@@ -2543,6 +2545,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         verifyCommand,
         workspaceDir: options.workspaceDir!,
         ...(verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable !== undefined ? { bwrapAvailable: sessionBwrapAvailable } : {}),
+        ...(verifyExecutor === defaultVerifyPatch && options.requireBwrap === true ? { requireBwrap: true } : {}),
         ...(verifyExecutor === defaultVerifyPatch && options.lazyVerifyDeps === true ? { ensureDeps: true } : {}),
         ...(verifyExecutor === defaultVerifyPatch ? { onLog: log } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
@@ -2557,7 +2560,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         verifiedBaseCommits.clear()
         verifiedExpectedBaseBranches.clear()
         verifyRounds.push({ round, passed: false, outputTail })
-        const safeLabel = label.replace(/\r?\n/g, ' ').replaceAll('::', ': :')
         const preview = outputTail
           .split(/\r?\n/)
           .map(line => line.trim())
@@ -3422,6 +3424,7 @@ export async function runActionFromEnv(
   const skipSnapshot = overrides.skipSnapshot ?? (env.INPUT_SKIP_SNAPSHOT === 'true')
   const verifyCommand = overrides.verifyCommand ?? (env.INPUT_VERIFY?.trim() || undefined)
   const lazyVerifyDeps = overrides.lazyVerifyDeps ?? (env.INPUT_LAZY_VERIFY_DEPS?.trim().toLowerCase() === 'true')
+  const requireBwrap = overrides.requireBwrap ?? (env.INPUT_REQUIRE_BWRAP?.trim().toLowerCase() === 'true')
   const maxVerifyRounds = overrides.maxVerifyRounds ?? parseOptionalInt(env.INPUT_MAX_VERIFY_ROUNDS) ?? 2
   const waitForDaemonSec = overrides.waitForDaemonSec ?? parseOptionalInt(env.INPUT_WAIT_FOR_DAEMON_SEC ?? env.INPUT_WAIT_FOR_DAEMON) ?? 30
   const queueWaitSec = overrides.queueWaitSec ?? parseOptionalInt(env.INPUT_QUEUE_WAIT_SEC)
@@ -3562,6 +3565,7 @@ export async function runActionFromEnv(
     ...(model ? { model } : {}),
     ...(verifyCommand ? { verifyCommand } : {}),
     ...(lazyVerifyDeps ? { lazyVerifyDeps: true } : {}),
+    ...(requireBwrap ? { requireBwrap: true } : {}),
     ...(oidcAudience ? { oidcAudience } : {}),
     ...(relayToken ? { relayToken } : {}),
     ...(env.ACTIONS_ID_TOKEN_REQUEST_URL ? { oidcRequestUrl: env.ACTIONS_ID_TOKEN_REQUEST_URL } : {}),

@@ -3,8 +3,6 @@ import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
 import { err, isPlainObject, ok } from '../types.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
 
@@ -219,8 +217,9 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       : 'read-only'
 
     const sanitizedEnv = sanitizeCodexEnv(baseEnv)
-    const canPersistSession = !ctx.sandbox.wrapCommand || Boolean(sanitizedEnv.OPENAI_API_KEY && ctx.sandbox.sessionDir)
-    const canResumeVerify = canPersistSession && (ctx.job.limits.maxVerifyRounds ?? 0) > 0 && ctx.job.allowedOutputs.includes('propose_patch')
+    const canResumeVerify = !ctx.sandbox.wrapCommand
+      && (ctx.job.limits.maxVerifyRounds ?? 0) > 0
+      && ctx.job.allowedOutputs.includes('propose_patch')
     const args: string[] = resumeSessionId !== undefined && resumeSessionId.trim().length > 0
       ? ['exec', 'resume', resumeSessionId.trim(), '--json', '--skip-git-repo-check']
       : [
@@ -246,14 +245,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     args.push('-')
 
-    let jobCodexHome: string | undefined
-    if (canResumeVerify && ctx.sandbox.wrapCommand && ctx.sandbox.sessionDir && sanitizedEnv.OPENAI_API_KEY) {
-      jobCodexHome = join(ctx.sandbox.sessionDir, 'codex-home')
-      mkdirSync(jobCodexHome, { recursive: true, mode: 0o700 })
-    }
     const env: Record<string, string> = {
       ...sanitizedEnv,
-      ...(jobCodexHome ? { CODEX_HOME: jobCodexHome } : {}),
       ...toolBrokerEnv(ctx),
     }
     const wrapped = ctx.sandbox.wrapCommand
@@ -467,7 +460,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     const proposals = extracted._tag === 'Extracted' ? extracted.proposals : []
 
     return ok({
-      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(!ctx.sandbox.wrapCommand && sessionId !== undefined ? { sessionId } : {}),
       proposals,
       finalText,
       ...(usage !== undefined ? { usage } : {}),

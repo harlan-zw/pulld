@@ -14,8 +14,6 @@ export interface DriverSandboxPaths {
   workspaceDir: string
   /** Read-only directory containing projected global rules and skills. */
   agentConfigDir: string
-  /** Job-scoped writable session directory persisted across verify rounds and removed on cleanup. */
-  sessionDir?: string
   /** Optional path to a generated PreToolUse / path-guard hook or settings JSON. */
   guardScriptPath?: string
   /** Optional path to strict MCP JSON config (populated only for trusted jobs with allowlisted MCPs). */

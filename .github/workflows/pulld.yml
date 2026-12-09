@@ -157,7 +157,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: Ensure bubblewrap for isolated verify
-        if: ${{ inputs.verify != '' && steps.pr_meta.outputs.is_fork != 'true' && github.event_name != 'pull_request_target' && github.event_name != 'workflow_run' }}
+        if: ${{ steps.pr_meta.outputs.is_fork != 'true' && github.event_name != 'pull_request_target' && github.event_name != 'workflow_run' }}
         shell: bash
         run: |
           if ! command -v bwrap >/dev/null 2>&1; then
@@ -233,6 +233,7 @@ jobs:
           INPUT_TRUST_TIER: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'workflow_run' || steps.pr_meta.outputs.is_fork == 'true' || (github.event_name == 'pull_request_review_comment' && github.event.pull_request.head.repo.full_name != github.repository)) && 'untrusted' || 'trusted' }}
           INPUT_SKIP_SNAPSHOT: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'workflow_run' || steps.pr_meta.outputs.is_fork == 'true') && 'true' || 'false' }}
           INPUT_VERIFY: ${{ inputs.verify }}
+          INPUT_REQUIRE_BWRAP: ${{ (steps.pr_meta.outputs.is_fork != 'true' && github.event_name != 'pull_request_target' && github.event_name != 'workflow_run') && 'true' || 'false' }}
           INPUT_PRIORITY: ${{ inputs.priority }}
           INPUT_STATE_KEY: ${{ inputs.state-key }}
           INPUT_INLINE_FOLLOW_UPS: ${{ inputs.inline-follow-ups }}
