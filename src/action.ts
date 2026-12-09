@@ -3424,7 +3424,11 @@ export async function runActionFromEnv(
   const skipSnapshot = overrides.skipSnapshot ?? (env.INPUT_SKIP_SNAPSHOT === 'true')
   const verifyCommand = overrides.verifyCommand ?? (env.INPUT_VERIFY?.trim() || undefined)
   const lazyVerifyDeps = overrides.lazyVerifyDeps ?? (env.INPUT_LAZY_VERIFY_DEPS?.trim().toLowerCase() === 'true')
-  const requireBwrap = overrides.requireBwrap ?? (env.INPUT_REQUIRE_BWRAP?.trim().toLowerCase() === 'true')
+  const requireBwrap = overrides.requireBwrap ?? (
+    env.INPUT_REQUIRE_BWRAP !== undefined && env.INPUT_REQUIRE_BWRAP.trim().length > 0
+      ? env.INPUT_REQUIRE_BWRAP.trim().toLowerCase() === 'true'
+      : env.GITHUB_ACTIONS === 'true'
+  )
   const maxVerifyRounds = overrides.maxVerifyRounds ?? parseOptionalInt(env.INPUT_MAX_VERIFY_ROUNDS) ?? 2
   const waitForDaemonSec = overrides.waitForDaemonSec ?? parseOptionalInt(env.INPUT_WAIT_FOR_DAEMON_SEC ?? env.INPUT_WAIT_FOR_DAEMON) ?? 30
   const queueWaitSec = overrides.queueWaitSec ?? parseOptionalInt(env.INPUT_QUEUE_WAIT_SEC)
