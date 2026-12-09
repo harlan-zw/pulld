@@ -274,6 +274,15 @@ describe('loadRepoPulldConfig', () => {
     // Even a tag literally named refs/heads/spoofed cannot fool exact branch ref lookup
     await git(dir, ['tag', 'refs/heads/spoofed'])
     expect((await loadRepoPulldConfig(dir, 'spoofed'))._tag).toBe('Err')
+
+    // Literal GitHub branch names starting with "origin/" never fall back to another branch's tracking ref
+    await git(dir, ['update-ref', 'refs/remotes/origin/main', 'refs/heads/main'])
+    expect((await loadRepoPulldConfig(dir, 'origin/main', { literalBranchName: true }))._tag).toBe('Err')
+    await git(dir, ['update-ref', 'refs/heads/origin/main', 'refs/heads/pr/evil-tag'])
+    const literalOriginBranch = await loadRepoPulldConfig(dir, 'origin/main', { literalBranchName: true })
+    expect(literalOriginBranch._tag).toBe('Ok')
+    if (literalOriginBranch._tag === 'Ok')
+      expect(literalOriginBranch.value.policy.name).toBe('rapid')
   })
 })
 

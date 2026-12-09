@@ -268,18 +268,25 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
   })
 }
 
-async function resolveGitBaseRef(workspaceRoot: string, baseRef: string): Promise<Result<string, TaskFailure>> {
+async function resolveGitBaseRef(
+  workspaceRoot: string,
+  baseRef: string,
+  options?: { literalBranchName?: boolean },
+): Promise<Result<string, TaskFailure>> {
   if (!isValidGitRef(baseRef))
     return err(configError(`Invalid baseRef for repository policy: ${baseRef}.`))
 
-  if (baseRef.startsWith('refs/') && !baseRef.startsWith('refs/heads/') && !baseRef.startsWith('refs/remotes/'))
+  const literal = options?.literalBranchName === true
+  if (!literal && baseRef.startsWith('refs/') && !baseRef.startsWith('refs/heads/') && !baseRef.startsWith('refs/remotes/'))
     return err(configError(`baseRef for repository policy must be a branch ref, got "${baseRef}".`))
 
-  const candidates = baseRef.startsWith('refs/')
-    ? [baseRef]
-    : baseRef.startsWith('origin/')
-      ? [`refs/remotes/${baseRef}`]
-      : [`refs/remotes/origin/${baseRef}`, `refs/heads/${baseRef}`]
+  const candidates = literal
+    ? [`refs/remotes/origin/${baseRef}`, `refs/heads/${baseRef}`]
+    : baseRef.startsWith('refs/')
+      ? [baseRef]
+      : baseRef.startsWith('origin/')
+        ? [`refs/remotes/origin/${baseRef}`, `refs/heads/${baseRef}`, `refs/remotes/${baseRef}`]
+        : [`refs/remotes/origin/${baseRef}`, `refs/heads/${baseRef}`]
   for (const candidate of candidates) {
     // Use `git show-ref --verify` so lookup matches only exact branch refs and never falls back to refs/tags/*.
     const exactRefOid = await execFileAsync('git', ['show-ref', '--verify', '--hash', '--', candidate], {
@@ -337,6 +344,7 @@ async function readGitConfigFile(workspaceRoot: string, resolvedBaseRef: string)
 export async function loadRepoPulldConfig(
   workspaceDir: string,
   baseRef?: string,
+  options?: { literalBranchName?: boolean },
 ): Promise<Result<RepoPulldConfig, TaskFailure>> {
   const workspaceRoot = resolve(workspaceDir)
 
@@ -345,7 +353,7 @@ export async function loadRepoPulldConfig(
     if (trimmedBaseRef.length === 0)
       return err(configError('baseRef must be a non-empty git ref when provided.'))
 
-    const resolvedRef = await resolveGitBaseRef(workspaceRoot, trimmedBaseRef)
+    const resolvedRef = await resolveGitBaseRef(workspaceRoot, trimmedBaseRef, options)
     if (resolvedRef._tag === 'Err')
       return resolvedRef
 

@@ -775,11 +775,21 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const payloadDefaultBranch = isPlainObject(options.eventPayload?.repository) && typeof options.eventPayload.repository.default_branch === 'string'
     ? options.eventPayload.repository.default_branch.trim() || undefined
     : undefined
-  const effectivePolicyBaseRef = options.baseRef?.trim() || payloadBaseRef || payloadDefaultBranch
+  const trimmedOptionsBaseRef = options.baseRef?.trim() || undefined
+  const effectivePolicyBaseRef = trimmedOptionsBaseRef || payloadBaseRef || payloadDefaultBranch
+  const policyBaseRefIsLiteralBranch = effectivePolicyBaseRef !== undefined && (
+    trimmedOptionsBaseRef === undefined
+    || trimmedOptionsBaseRef === payloadBaseRef
+    || trimmedOptionsBaseRef === payloadDefaultBranch
+  )
   let repoConfig = defaultRepoPulldConfig()
   let repoConfigPinnedToBaseRef = false
   if (options.workspaceDir) {
-    const loadedConfig = await loadRepoPulldConfig(options.workspaceDir, effectivePolicyBaseRef)
+    const loadedConfig = await loadRepoPulldConfig(
+      options.workspaceDir,
+      effectivePolicyBaseRef,
+      policyBaseRefIsLiteralBranch ? { literalBranchName: true } : undefined,
+    )
     if (loadedConfig._tag === 'Ok') {
       repoConfig = loadedConfig.value
       repoConfigPinnedToBaseRef = effectivePolicyBaseRef !== undefined
@@ -1821,7 +1831,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (inspectedRes._tag === 'Ok') {
       existingOverview = inspectedRes.value.overview
       dismissedFingerprints = inspectedRes.value.dismissedFingerprints
-      if (existingOverview === null && inspectedRes.value.truncated)
+      if (inspectedRes.value.truncated)
         priorOverviewLookupFailed = true
     }
     else {
