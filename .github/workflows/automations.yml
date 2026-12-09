@@ -209,7 +209,9 @@ jobs:
             exit 1
           fi
           test -f "${PULLD_ACTION_DIR}/dist/action.mjs"
-          BUNDLE_SHA256=$(sha256sum "${PULLD_ACTION_DIR}/dist/action.mjs" | awk '{print $1}')
+          NODE_BIN=$(command -v node)
+          BUNDLE_SHA256=$(/usr/bin/sha256sum "${PULLD_ACTION_DIR}/dist/action.mjs" | /usr/bin/awk '{print $1}')
+          echo "node_bin=${NODE_BIN}" >> "$GITHUB_OUTPUT"
           echo "bundle_sha256=${BUNDLE_SHA256}" >> "$GITHUB_OUTPUT"
           chmod -R a-w "$PULLD_ACTION_DIR"
 
@@ -389,6 +391,9 @@ jobs:
       - name: Install verify dependencies
         if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && steps.pkg-manager.outputs.manager != 'none' }}
         shell: bash
+        env:
+          GITHUB_ENV: /dev/null
+          GITHUB_PATH: /dev/null
         run: |
           if [ "${{ steps.pkg-manager.outputs.manager }}" = "pnpm" ]; then
             if ! pnpm install --frozen-lockfile; then
@@ -404,6 +409,8 @@ jobs:
         shell: bash
         env:
           COLLECT_COMMAND: ${{ inputs.collect-command }}
+          GITHUB_ENV: /dev/null
+          GITHUB_PATH: /dev/null
         run: |
           set -euo pipefail
           CONTEXT_PATH="/tmp/pulld-schedule-context.json"
@@ -438,6 +445,7 @@ jobs:
       - name: Run Pulld Automation Action
         shell: bash
         env:
+          PINNED_NODE_BIN: ${{ steps.pulld-runtime.outputs.node_bin }}
           EXPECTED_BUNDLE_SHA256: ${{ steps.pulld-runtime.outputs.bundle_sha256 }}
           GITHUB_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
           INPUT_RELAY_URL: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
@@ -470,9 +478,13 @@ jobs:
         run: |
           set -euo pipefail
           BUNDLE_PATH="${RUNNER_TEMP}/pulld-action/dist/action.mjs"
-          ACTUAL_SHA256=$(sha256sum "$BUNDLE_PATH" | awk '{print $1}')
+          ACTUAL_SHA256=$(/usr/bin/sha256sum "$BUNDLE_PATH" | /usr/bin/awk '{print $1}')
           if [ -z "$EXPECTED_BUNDLE_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_BUNDLE_SHA256" ]; then
             echo "::error::Pulld runtime bundle integrity check failed before execution."
             exit 1
           fi
-          node "$BUNDLE_PATH"
+          if [ -z "$PINNED_NODE_BIN" ] || [ ! -x "$PINNED_NODE_BIN" ]; then
+            echo "::error::Pinned Node.js runtime binary is unavailable."
+            exit 1
+          fi
+          /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD "$PINNED_NODE_BIN" "$BUNDLE_PATH"
