@@ -220,9 +220,13 @@ export function buildVerifyEnv(
   }
   if (options.isolated) {
     safe.TMPDIR = '/tmp'
+    safe.TMP = '/tmp'
+    safe.TEMP = '/tmp'
     safe.XDG_CACHE_HOME = '/tmp/pulld-verify-cache'
+    safe.XDG_CONFIG_HOME = '/tmp/pulld-verify-config'
     safe.XDG_STATE_HOME = '/tmp/pulld-verify-state'
     safe.XDG_DATA_HOME = '/tmp/pulld-verify-data'
+    safe.XDG_RUNTIME_DIR = '/tmp/pulld-verify-runtime'
     safe.COREPACK_HOME = '/tmp/pulld-verify-corepack'
     safe.npm_config_cache = '/tmp/pulld-verify-npm-cache'
     safe.pnpm_config_store_dir = '/tmp/pulld-verify-pnpm-store'
@@ -268,6 +272,10 @@ export function buildVerifyInvocation(
       '/dev',
       '--tmpfs',
       '/tmp',
+      '--perms',
+      '0700',
+      '--dir',
+      '/tmp/pulld-verify-runtime',
       '--bind',
       resolvedWorkspace,
       resolvedWorkspace,
