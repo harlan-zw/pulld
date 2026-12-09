@@ -4,7 +4,7 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
 import { err, isPlainObject, ok } from '../types.ts'
-import { formatVerifyFeedbackPrompt, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
+import { formatVerifyFeedbackPrompt, modelTierToEffort, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
 
 export interface CodexDriverOptions {
   binary?: string
@@ -216,12 +216,29 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       ? (inOuterSandbox ? 'danger-full-access' : 'workspace-write')
       : 'read-only'
 
+    const sanitizedEnv = sanitizeCodexEnv(baseEnv)
+    const canResumeVerify = !ctx.sandbox.wrapCommand
+      && (ctx.job.limits.maxVerifyRounds ?? 0) > 0
+      && ctx.job.allowedOutputs.includes('propose_patch')
     const args: string[] = resumeSessionId !== undefined && resumeSessionId.trim().length > 0
-      ? ['exec', 'resume', resumeSessionId.trim(), '--json']
-      : ['exec', '-s', sandboxMode, '--ephemeral', '--json', '--skip-git-repo-check', '-C', ctx.sandbox.workspaceDir]
+      ? ['exec', 'resume', resumeSessionId.trim(), '--json', '--skip-git-repo-check']
+      : [
+          'exec',
+          '-s',
+          sandboxMode,
+          ...(canResumeVerify ? [] : ['--ephemeral']),
+          '--json',
+          '--skip-git-repo-check',
+          '-C',
+          ctx.sandbox.workspaceDir,
+        ]
 
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
+
+    const effort = modelTierToEffort(ctx.job.modelTier)
+    if (effort)
+      args.push('-c', `model_reasoning_effort="${effort}"`)
 
     if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0)
       args.push('-c', `mcp_servers=${JSON.stringify(ctx.sandbox.mcps)}`)
@@ -229,7 +246,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     args.push('-')
 
     const env: Record<string, string> = {
-      ...sanitizeCodexEnv(baseEnv),
+      ...sanitizedEnv,
       ...toolBrokerEnv(ctx),
     }
     const wrapped = ctx.sandbox.wrapCommand
@@ -443,7 +460,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     const proposals = extracted._tag === 'Extracted' ? extracted.proposals : []
 
     return ok({
-      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(!ctx.sandbox.wrapCommand && sessionId !== undefined ? { sessionId } : {}),
       proposals,
       finalText,
       ...(usage !== undefined ? { usage } : {}),

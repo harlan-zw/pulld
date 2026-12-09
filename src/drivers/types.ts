@@ -58,6 +58,8 @@ export interface DriverTurnResult {
 
 export interface VerifyFeedback {
   round: number
+  maxRounds?: number
+  remainingSec?: number
   passed: boolean
   outputTail: string
 }

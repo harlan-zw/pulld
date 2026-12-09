@@ -988,6 +988,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       sandbox = sandboxResult.value
       entry.workspaceDir = sandbox.paths.workspaceDir
 
+      const jobStartedAtMs = Date.now()
       const resolveDriverModel = (driverId: ConcreteAgentBackend): string | undefined => {
         const explicitModel = job.model?.trim()
         if (explicitModel)
@@ -1267,8 +1268,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
         if (round < maxVerifyRounds) {
           round += 1
+          const remainingSec = Math.max(0, Math.round((jobStartedAtMs + job.limits.timeoutSec * 1000 - Date.now()) / 1000))
+          const enrichedFeedback: VerifyFeedback = {
+            ...feedback,
+            maxRounds: maxVerifyRounds,
+            ...(job.limits.timeoutSec > 0 ? { remainingSec } : {}),
+          }
           turnOutcome = await raceWithAbort(
-            activeDriver.resume(makeContext(round, activeModel), activeSessionId, feedback),
+            activeDriver.resume(makeContext(round, activeModel), activeSessionId, enrichedFeedback),
             entry,
           )
           continue

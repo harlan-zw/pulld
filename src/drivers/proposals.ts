@@ -1,8 +1,20 @@
-import type { JobSpec, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
+import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
+
+export type DriverEffortLevel = 'low' | 'medium' | 'high'
+
+export function modelTierToEffort(tier?: ModelTier): DriverEffortLevel | undefined {
+  if (tier === 'fast')
+    return 'low'
+  if (tier === 'standard')
+    return 'medium'
+  if (tier === 'flagship')
+    return 'high'
+  return undefined
+}
 
 export function toolBrokerEnv(ctx: DriverRunContext): Record<string, string> {
   if (ctx.trustTier !== 'trusted' || !ctx.toolBroker || ctx.toolBroker.allowedTools.length === 0)
@@ -67,6 +79,11 @@ export function buildDriverSystemPrompt(
     ...(job.repo.issueNumber !== undefined ? [`- Issue: #${job.repo.issueNumber}`] : []),
     `- Trigger: ${job.trigger}`,
     `- Trust tier: ${job.trustTier}`,
+    ...(job.limits.timeoutSec > 0 ? [`- Time budget: ${job.limits.timeoutSec}s`] : []),
+    ...(job.limits.maxTurns !== undefined ? [`- Turn budget: up to ${job.limits.maxTurns} turns`] : []),
+    ...(allowed.includes('propose_patch') && (job.limits.maxVerifyRounds ?? 0) > 0
+      ? [`- Verify budget: up to ${job.limits.maxVerifyRounds} verification round(s)`]
+      : []),
     ...(job.trustTier === 'trusted' && allowedTools.length > 0
       ? [`- Brokered read-only tools: ${allowedTools.join(', ')}. Run \`pulld tool <name> --key value --json\` (or \`pulld tool list\`, \`pulld tool <name> --help\`) to query live data without local credentials.`]
       : []),
@@ -447,9 +464,15 @@ export function extractProposalsFromText(
 }
 
 export function formatVerifyFeedbackPrompt(feedback: VerifyFeedback): string {
+  const roundLabel = feedback.maxRounds !== undefined && feedback.maxRounds > 0
+    ? `${feedback.round} of ${feedback.maxRounds}`
+    : `${feedback.round}`
+  const timeLabel = feedback.remainingSec !== undefined
+    ? ` (~${Math.max(0, Math.round(feedback.remainingSec))}s remaining)`
+    : ''
   const statusLine = feedback.passed
-    ? `Verification round ${feedback.round} passed.`
-    : `Verification round ${feedback.round} failed.`
+    ? `Verification round ${roundLabel} passed${timeLabel}.`
+    : `Verification round ${roundLabel} failed${timeLabel}.`
 
   const tail = feedback.outputTail.trim()
   const lines = [

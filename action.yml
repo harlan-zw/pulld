@@ -134,6 +134,16 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Ensure bubblewrap for isolated verify
+      if: ${{ runner.os == 'Linux' && inputs.trust-tier == 'trusted' }}
+      shell: bash
+      run: |
+        if ! command -v bwrap >/dev/null 2>&1; then
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
+        fi
+        if command -v bwrap >/dev/null 2>&1 && ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+        fi
     - name: Setup Node.js 24
       uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
       with:

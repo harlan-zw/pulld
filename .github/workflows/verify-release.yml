@@ -117,14 +117,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Ensure bubblewrap for isolated verify
-        if: ${{ inputs.verify != '' }}
-        shell: bash
-        run: |
-          if ! command -v bwrap >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
-          fi
-
       - name: Run live smoke check and build release context
         id: smoke
         shell: bash
@@ -202,26 +194,108 @@ jobs:
 
           echo "should_run_agent=true" >> "$GITHUB_OUTPUT"
 
+      - name: Ensure bubblewrap for isolated verify
+        if: ${{ steps.smoke.outputs.should_run_agent == 'true' }}
+        shell: bash
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
+          fi
+          if command -v bwrap >/dev/null 2>&1 && ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+          fi
+          if ! command -v bwrap >/dev/null 2>&1 || ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
+            echo "::error::Bubblewrap PID namespace isolation is required for patch verification."
+            exit 1
+          fi
+
+      - name: Setup Node.js 24
+        if: ${{ steps.smoke.outputs.should_run_agent == 'true' }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+      - name: Checkout Pulld runtime at pinned workflow SHA
+        id: pulld-runtime
+        if: ${{ steps.smoke.outputs.should_run_agent == 'true' }}
+        shell: bash
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$WORKFLOW_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid job.workflow_repository: ${WORKFLOW_REPO}"
+            exit 1
+          fi
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid job.workflow_sha: ${WORKFLOW_SHA}"
+            exit 1
+          fi
+          SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+          SERVER_URL="${SERVER_URL%/}"
+          if [[ ! "$SERVER_URL" =~ ^https://[^/@[:space:]]+$ ]]; then
+            echo "::error::Invalid GITHUB_SERVER_URL: ${SERVER_URL}"
+            exit 1
+          fi
+          PULLD_ACTION_DIR="${RUNNER_TEMP}/pulld-action"
+          if [ -d "$PULLD_ACTION_DIR" ]; then
+            chmod -R u+w "$PULLD_ACTION_DIR" || true
+            rm -rf "$PULLD_ACTION_DIR"
+          fi
+          mkdir -p "$PULLD_ACTION_DIR"
+          GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" init -q
+          GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" \
+            -c protocol.allow=never \
+            -c protocol.https.allow=always \
+            -c credential.helper= \
+            fetch --depth 1 --no-tags -- "${SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$PULLD_ACTION_DIR" checkout -q --detach FETCH_HEAD
+          if [ "$(git -C "$PULLD_ACTION_DIR" rev-parse HEAD)" != "$WORKFLOW_SHA" ]; then
+            echo "::error::Checked out SHA does not match job.workflow_sha"
+            exit 1
+          fi
+          test -f "${PULLD_ACTION_DIR}/dist/action.mjs"
+          NODE_BIN=$(command -v node)
+          BUNDLE_SHA256=$(/usr/bin/sha256sum "${PULLD_ACTION_DIR}/dist/action.mjs" | /usr/bin/awk '{print $1}')
+          echo "node_bin=${NODE_BIN}" >> "$GITHUB_OUTPUT"
+          echo "bundle_sha256=${BUNDLE_SHA256}" >> "$GITHUB_OUTPUT"
+          chmod -R a-w "$PULLD_ACTION_DIR"
       - name: Run Pulld Post-Release Verification Action
         if: ${{ steps.smoke.outputs.should_run_agent == 'true' }}
-        uses: harlan-zw/pulld@v0
-        with:
-          relay-url: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
-          trigger: post_release
-          trust-tier: trusted
-          prompt: ${{ inputs.prompt }}
-          prompt-file: ${{ inputs.prompt-file }}
-          agent: ${{ inputs.agent }}
-          model: ${{ inputs.model }}
-          allowed-outputs: ${{ inputs.allowed-outputs }}
-          verify: ${{ inputs.verify }}
-          max-verify-rounds: ${{ inputs.max-verify-rounds }}
-          wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
-          context-file: /tmp/pulld-smoke-context.json
-          app-id: ${{ inputs.app-id }}
-          app-private-key: ${{ secrets.app-private-key }}
-          bot-name: ${{ inputs.bot-name }}
-          bot-email: ${{ inputs.bot-email }}
-          oidc-audience: ${{ inputs.oidc-audience }}
-          metadata-json: ${{ inputs.metadata-json }}
-          github-token: ${{ secrets.github-token || github.token }}
+        shell: bash
+        env:
+          PINNED_NODE_BIN: ${{ steps.pulld-runtime.outputs.node_bin }}
+          EXPECTED_BUNDLE_SHA256: ${{ steps.pulld-runtime.outputs.bundle_sha256 }}
+          GITHUB_TOKEN: ${{ secrets.github-token || github.token }}
+          INPUT_RELAY_URL: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
+          INPUT_TRIGGER: post_release
+          INPUT_TRUST_TIER: trusted
+          INPUT_PROMPT: ${{ inputs.prompt }}
+          INPUT_PROMPT_FILE: ${{ inputs.prompt-file }}
+          INPUT_AGENT: ${{ inputs.agent }}
+          INPUT_MODEL: ${{ inputs.model }}
+          INPUT_ALLOWED_OUTPUTS: ${{ inputs.allowed-outputs }}
+          INPUT_VERIFY: ${{ inputs.verify }}
+          INPUT_REQUIRE_BWRAP: 'true'
+          INPUT_MAX_VERIFY_ROUNDS: ${{ inputs.max-verify-rounds }}
+          INPUT_WAIT_FOR_DAEMON_SEC: ${{ inputs.wait-for-daemon }}
+          INPUT_CONTEXT_FILE: /tmp/pulld-smoke-context.json
+          INPUT_APP_ID: ${{ inputs.app-id }}
+          INPUT_APP_PRIVATE_KEY: ${{ secrets.app-private-key }}
+          INPUT_BOT_NAME: ${{ inputs.bot-name }}
+          INPUT_BOT_EMAIL: ${{ inputs.bot-email }}
+          INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+          INPUT_METADATA_JSON: ${{ inputs.metadata-json }}
+        run: |
+          set -euo pipefail
+          BUNDLE_PATH="${RUNNER_TEMP}/pulld-action/dist/action.mjs"
+          ACTUAL_SHA256=$(/usr/bin/sha256sum "$BUNDLE_PATH" | /usr/bin/awk '{print $1}')
+          if [ -z "$EXPECTED_BUNDLE_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_BUNDLE_SHA256" ]; then
+            echo "::error::Pulld runtime bundle integrity check failed before execution."
+            exit 1
+          fi
+          if [ -z "$PINNED_NODE_BIN" ] || [ ! -x "$PINNED_NODE_BIN" ]; then
+            echo "::error::Pinned Node.js runtime binary is unavailable."
+            exit 1
+          fi
+          /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD "$PINNED_NODE_BIN" "$BUNDLE_PATH"

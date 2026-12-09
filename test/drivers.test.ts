@@ -810,7 +810,7 @@ describe('codex driver', () => {
     const resumeResult = await driver.resume(ctx, 'thread-abc', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
     const resumeCall = calls[2]!
-    expect(resumeCall.args).toEqual(['exec', 'resume', 'thread-abc', '--json', '-'])
+    expect(resumeCall.args).toEqual(['exec', 'resume', 'thread-abc', '--json', '--skip-git-repo-check', '-'])
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
     const { ctx: trustedCtx } = makeContext({
