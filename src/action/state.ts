@@ -4,6 +4,7 @@ import type { EaseTier, PullRequestFile } from '../presets/merge-risk.ts'
 import type { PublisherIdentity } from '../profile.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import type { JsonObject, Result, TaskFailure } from '../types.ts'
+import type { GovernanceCiStatus, HeadCheckRunInput, HeadCommitStatusInput } from './router.ts'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { githubId, githubObject, parseRepositoryName } from '../github-auth.ts'
@@ -31,6 +32,7 @@ import {
 } from '../review-format.ts'
 import { truncateOutput } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
+import { computeHeadCiStatus } from './router.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -793,4 +795,75 @@ export async function fetchIssueTriageEase(
   if (listedRes._tag === 'Err')
     return listedRes
   return ok(foundEase)
+}
+
+export async function findOpenPullRequestByHeadSha(
+  repoPath: string,
+  headSha: string,
+  github: GitHubRestHelper,
+): Promise<Result<Record<string, unknown> | null, TaskFailure>> {
+  const res = await github.request('read', `${repoPath}/commits/${encodeURIComponent(headSha)}/pulls`)
+  if (res._tag === 'Err')
+    return res
+  if (!Array.isArray(res.value.data))
+    return ok(null)
+
+  const normalizedSha = headSha.trim().toLowerCase()
+  let fallbackOpen: Record<string, unknown> | null = null
+  for (const rawItem of res.value.data) {
+    const pr = githubObject(rawItem)
+    if (!pr || !githubId(pr.number) || pr.state !== 'open')
+      continue
+    const head = githubObject(pr.head)
+    const prHeadSha = typeof head?.sha === 'string' ? head.sha.trim().toLowerCase() : ''
+    if (prHeadSha === normalizedSha)
+      return ok(pr)
+    fallbackOpen ??= pr
+  }
+  return ok(fallbackOpen)
+}
+
+export async function fetchHeadCiStatus(
+  repoPath: string,
+  headSha: string,
+  github: GitHubRestHelper,
+): Promise<GovernanceCiStatus> {
+  const encodedSha = encodeURIComponent(headSha)
+  const [checkRunsRes, statusRes] = await Promise.all([
+    github.request('read', `${repoPath}/commits/${encodedSha}/check-runs?per_page=100`),
+    github.request('read', `${repoPath}/commits/${encodedSha}/status`),
+  ])
+
+  const checkRuns: HeadCheckRunInput[] = []
+  if (checkRunsRes._tag === 'Ok') {
+    const body = githubObject(checkRunsRes.value.data)
+    const rawRuns = Array.isArray(body?.check_runs) ? body.check_runs : []
+    for (const rawRun of rawRuns) {
+      const run = githubObject(rawRun)
+      if (!run || typeof run.name !== 'string' || typeof run.status !== 'string')
+        continue
+      checkRuns.push({
+        name: run.name,
+        status: run.status,
+        conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
+      })
+    }
+  }
+
+  const commitStatuses: HeadCommitStatusInput[] = []
+  if (statusRes._tag === 'Ok') {
+    const body = githubObject(statusRes.value.data)
+    const rawStatuses = Array.isArray(body?.statuses) ? body.statuses : []
+    for (const rawStatus of rawStatuses) {
+      const status = githubObject(rawStatus)
+      if (!status || typeof status.context !== 'string' || typeof status.state !== 'string')
+        continue
+      commitStatuses.push({
+        context: status.context,
+        state: status.state,
+      })
+    }
+  }
+
+  return computeHeadCiStatus({ checkRuns, commitStatuses })
 }

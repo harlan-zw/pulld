@@ -2960,6 +2960,30 @@ describe('createSafeOutputsPublisher', () => {
     expect(body).toContain(`<sub>pulld automated review · \`claude\` · \`claude-opus-5-5\` · [run logs](${runUrl}) · \`@pulld review\` · \`@pulld repair\` · a person merges</sub>`)
   })
 
+  it('publishes report_harness_issue with secret redaction and zero GitHub mutations', async () => {
+    const fetchSpy = vi.fn(async () => new Response('{}', { status: 500 })) as unknown as typeof globalThis.fetch
+    const pub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      privateDetails: ['/srv/private-runner'],
+      fetch: fetchSpy,
+    })
+
+    const res = await pub.publish({
+      type: 'report_harness_issue',
+      category: 'tool_failure',
+      summary: 'CLI crashed in /srv/private-runner with ghp_1234567890abcdef1234567890abcdef',
+      details: 'Auth header Bearer supersecrettokenvalue1234',
+    })
+    expect(res).toEqual(ok({
+      type: 'report_harness_issue',
+      category: 'tool_failure',
+      summary: 'CLI crashed in [REDACTED_PRIVATE] with ghp_***',
+      details: 'Auth header Bearer ***',
+    }))
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
   it('stacks propose_patch PR #2 on PR #1 in publishAll, updates base on existing PRs, fetches remote baseBranch, and rejects self-base', async () => {
     const execGit = promisify(execFile)
     const rootDir = await mkdtemp(join(tmpdir(), 'pulld-stacked-pub-'))

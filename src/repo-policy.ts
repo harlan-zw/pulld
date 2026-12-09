@@ -39,6 +39,7 @@ export interface RepoPulldConfig {
   inlineFollowUps?: boolean
   allowPushToPrBranch?: boolean
   autoMerge?: boolean
+  autoMergeLabel?: string
   prConformance?: boolean | { authors?: string[] }
   agent?: AgentBackend
   model?: string
@@ -149,6 +150,14 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     autoMerge = raw.autoMerge
   }
 
+  let autoMergeLabel: string | undefined
+  if (raw.autoMergeLabel !== undefined) {
+    // eslint-disable-next-line no-control-regex
+    if (typeof raw.autoMergeLabel !== 'string' || raw.autoMergeLabel.trim().length === 0 || raw.autoMergeLabel.length > 64 || /[\u0000-\u001F\u007F]/.test(raw.autoMergeLabel))
+      return err(configError('autoMergeLabel must be a non-empty string up to 64 chars.'))
+    autoMergeLabel = raw.autoMergeLabel.trim()
+  }
+
   let prConformance: boolean | { authors?: string[] } | undefined
   if (raw.prConformance !== undefined) {
     if (typeof raw.prConformance === 'boolean') {
@@ -241,6 +250,7 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     ...(inlineFollowUps !== undefined ? { inlineFollowUps } : {}),
     ...(allowPushToPrBranch !== undefined ? { allowPushToPrBranch } : {}),
     ...(autoMerge !== undefined ? { autoMerge } : {}),
+    ...(autoMergeLabel !== undefined ? { autoMergeLabel } : {}),
     ...(prConformance !== undefined ? { prConformance } : {}),
     ...(agent !== undefined ? { agent } : {}),
     ...(model !== undefined ? { model } : {}),
@@ -524,6 +534,18 @@ export function resolveZeroTouchDefaults(input: ZeroTouchEventInput): ResolvedEv
         priority: 5,
         allowedOutputs: ['propose_patch', 'create_issue', 'comment'],
         prompt: defaultPostReleasePrompt(),
+      }
+
+    case 'check_run':
+      if (eventAction !== 'rerequested')
+        return null
+      return {
+        trigger: 'pr_review',
+        priority: 15,
+        allowedOutputs: input.config.autoMerge === true
+          ? ['post_review', 'comment', 'enable_auto_merge']
+          : ['post_review', 'comment'],
+        prompt: input.config.reviewPrompt ?? defaultPullRequestReviewPrompt(input.config, true),
       }
 
     default:

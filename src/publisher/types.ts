@@ -3,7 +3,7 @@ import type { GitHubRestHelper } from '../github.ts'
 import type { MergeRiskPolicy } from '../presets/merge-risk.ts'
 import type { ReviewPolicy } from '../presets/policy.ts'
 import type { PublisherIdentity } from '../profile.ts'
-import type { SafeOutputProposal, SafeOutputType } from '../protocol.ts'
+import type { HarnessIssueCategory, SafeOutputProposal, SafeOutputType } from '../protocol.ts'
 import type { ReviewRiskFlag, ReviewScoreBreakdown } from '../review-format.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import { githubId, githubObject } from '../github-auth.ts'
@@ -84,6 +84,7 @@ export type PublishedOutput
     | { type: 'enable_auto_merge', prNumber: number, mergeMethod: 'SQUASH' | 'MERGE' | 'REBASE', enabled: boolean }
     | { type: 'triage_issue', issueNumber: number, commentId: number, url?: string, updated: boolean, labels: string[] }
     | { type: 'update_pr', prNumber: number, url?: string, updated: boolean }
+    | { type: 'report_harness_issue', category: HarnessIssueCategory, summary: string, details?: string }
 
 export interface SafeOutputsPublisher {
   publish: (proposal: SafeOutputProposal, signal?: AbortSignal) => Promise<Result<PublishedOutput, TaskFailure>>

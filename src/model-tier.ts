@@ -24,8 +24,8 @@ export const PROVIDER_MODEL_ENV_KEYS: Record<ConcreteAgentBackend, string> = {
 export const PROVIDER_TIER_MODELS: Record<ConcreteAgentBackend, Record<ModelTier, string | undefined>> = {
   claude: {
     flagship: 'claude-opus-5-5',
-    standard: 'claude-sonnet-4-6',
-    fast: 'claude-haiku-4-5',
+    standard: 'claude-sonnet-5-5',
+    fast: 'claude-haiku-5-5',
   },
   codex: {
     flagship: undefined,

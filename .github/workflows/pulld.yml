@@ -99,7 +99,8 @@ jobs:
       (github.event_name != 'pull_request' || (github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) &&
       (github.event_name != 'issue_comment' || (github.event.sender.type == 'User' && ((github.event.action == 'created' && !contains(github.event.comment.body || '', '<!-- pulld:') && (contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))) || (vars.PULLD_BOT_HANDLE == '' && (inputs.app-id != '' || vars.PULLD_APP_ID != '') && contains(github.event.comment.body || '', '@')))) || (github.event.action == 'edited' && contains(github.event.comment.body || '', '<!-- pulld:action:') && contains(github.event.changes.body.from || '', '<!-- pulld:action:') && contains(github.event.comment.body || '', '[x]'))))) &&
       (github.event_name != 'pull_request_review_comment' || (github.event.sender.type == 'User' && github.event.action == 'created' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (github.event.comment.in_reply_to_id != null || contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))) || (vars.PULLD_BOT_HANDLE == '' && (inputs.app-id != '' || vars.PULLD_APP_ID != '') && contains(github.event.comment.body || '', '@'))))) &&
-      (github.event_name != 'issues' || (github.event.sender.type == 'User' && !(github.event.action == 'opened' && github.event.issue.user.type == 'Bot') && !contains(github.event.issue.body || '', '<!-- pulld:state:') && (github.event.action == 'opened' || (github.event.action == 'labeled' && (github.event.label.name == 'pulld:implement' || github.event.label.name == 'ready')))))
+      (github.event_name != 'issues' || (github.event.sender.type == 'User' && !(github.event.action == 'opened' && github.event.issue.user.type == 'Bot') && !contains(github.event.issue.body || '', '<!-- pulld:state:') && (github.event.action == 'opened' || (github.event.action == 'labeled' && (github.event.label.name == 'pulld:implement' || github.event.label.name == 'ready'))))) &&
+      (github.event_name != 'check_run' || (github.event.action == 'rerequested' && startsWith(github.event.check_run.name || '', 'pulld')))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -110,14 +111,19 @@ jobs:
     steps:
       - name: Resolve pull request target
         id: pr_meta
-        if: ${{ (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) || github.event_name == 'pull_request_review_comment' }}
+        if: ${{ (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) || github.event_name == 'pull_request_review_comment' || github.event_name == 'check_run' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
           REPO: ${{ github.repository }}
-          PR_NUM: ${{ github.event.pull_request.number || github.event.issue.number }}
+          PR_NUM: ${{ github.event.pull_request.number || github.event.issue.number || github.event.check_run.pull_requests[0].number }}
+          CHECK_RUN_HEAD_SHA: ${{ github.event.check_run.head_sha }}
         run: |
           set -euo pipefail
+          if [[ ! "${PR_NUM}" =~ ^[0-9]+$ ]] && [[ "${CHECK_RUN_HEAD_SHA}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            pulls_json="$(gh api "repos/${REPO}/commits/${CHECK_RUN_HEAD_SHA}/pulls" 2>/dev/null || echo '[]')"
+            PR_NUM="$(printf '%s' "${pulls_json}" | jq -r --arg sha "${CHECK_RUN_HEAD_SHA}" '[.[] | select(.state == "open")] | (map(select((.head.sha // "" | ascii_downcase) == ($sha | ascii_downcase))) + .)[0].number // ""')"
+          fi
           if [[ ! "${PR_NUM}" =~ ^[0-9]+$ ]]; then
             echo "same_repo=false" >> "${GITHUB_OUTPUT}"
             echo "is_fork=true" >> "${GITHUB_OUTPUT}"

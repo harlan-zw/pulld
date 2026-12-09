@@ -598,7 +598,7 @@ describe('startPulldDaemon', () => {
       profileModels: { claude: 'claude-profile-1' },
       env: {},
     })
-    expect(claudeFast).toEqual({ claimedModel: 'claude-haiku-4-5', driverModel: 'claude-haiku-4-5' })
+    expect(claudeFast).toEqual({ claimedModel: 'claude-haiku-5-5', driverModel: 'claude-haiku-5-5' })
 
     // 4. Multi-provider failover (backend: 'auto') does NOT leak global PULLD_MODEL into fallback codex driver.
     const failoverCodex = await runScenario({

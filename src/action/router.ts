@@ -1,11 +1,12 @@
 import type { GitHubRestHelper } from '../github.ts'
 import type { MergeRiskFloorResult } from '../presets/merge-risk.ts'
+import type { CiEvidenceStatus } from '../presets/scoring.ts'
 import type { AgentBackend, JobTrigger, SafeOutputProposal, TrustTier } from '../protocol.ts'
 import type { RepoPulldConfig } from '../repo-policy.ts'
 import type { ReviewRiskFlag } from '../review-format.ts'
 import type { JsonObject } from '../types.ts'
 import { readFile } from 'node:fs/promises'
-import { githubObject } from '../github-auth.ts'
+import { githubId, githubObject } from '../github-auth.ts'
 import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding } from '../presets/scoring.ts'
 import { isTrustedMaintainerAuthor } from '../publisher.ts'
 import {
@@ -25,7 +26,153 @@ export const ZERO_TOUCH_EVENTS = new Set([
   'issues',
   'workflow_run',
   'release',
+  'check_run',
 ])
+
+export const DEFAULT_AUTO_MERGE_LABEL = 'harlan-agent-auto-merge'
+
+export type GovernanceCiStatus = 'passed' | 'failed' | 'pending'
+
+export interface HeadCheckRunInput {
+  name: string
+  status: string
+  conclusion: string | null
+}
+
+export interface HeadCommitStatusInput {
+  context: string
+  state: string
+}
+
+export type CheckRunRouteDecision
+  = | { _tag: 'Review', checkRunName: string, prNumber?: number, headSha?: string }
+    | { _tag: 'Ignore', reason: string }
+
+const PULLD_CHECK_RUN_NAME_PATTERN = /^pulld(?=$|[\s/:_-])/i
+const FAILING_CHECK_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale'])
+const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
+
+export function isPulldCheckRunName(name: string): boolean {
+  const trimmed = name.trim()
+  if (!trimmed)
+    return false
+  return PULLD_CHECK_RUN_NAME_PATTERN.test(trimmed)
+}
+
+export function routeCheckRunEvent(eventPayload: JsonObject | undefined): CheckRunRouteDecision {
+  const action = typeof eventPayload?.action === 'string' ? eventPayload.action.trim().toLowerCase() : ''
+  if (action !== 'rerequested') {
+    return {
+      _tag: 'Ignore',
+      reason: `Ignoring check_run "${action || 'unknown'}" event. Exiting neutrally.`,
+    }
+  }
+  const checkRun = githubObject(eventPayload?.check_run)
+  const checkRunName = typeof checkRun?.name === 'string' ? checkRun.name.trim() : ''
+  if (!checkRunName || !isPulldCheckRunName(checkRunName)) {
+    return {
+      _tag: 'Ignore',
+      reason: `Ignoring rerequested check_run "${checkRunName || 'unnamed'}" not owned by Pulld. Exiting neutrally.`,
+    }
+  }
+
+  let prNumber: number | undefined
+  if (Array.isArray(checkRun?.pull_requests)) {
+    for (const rawPr of checkRun.pull_requests) {
+      const prObj = githubObject(rawPr)
+      if (githubId(prObj?.number)) {
+        prNumber = prObj.number
+        break
+      }
+    }
+  }
+  const headSha = typeof checkRun?.head_sha === 'string' && checkRun.head_sha.trim().length > 0
+    ? checkRun.head_sha.trim()
+    : undefined
+
+  return {
+    _tag: 'Review',
+    checkRunName,
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(headSha ? { headSha } : {}),
+  }
+}
+
+export function computeHeadCiStatus(input: {
+  checkRuns: readonly HeadCheckRunInput[]
+  commitStatuses?: readonly HeadCommitStatusInput[]
+}): GovernanceCiStatus {
+  const externalCheckRuns = input.checkRuns.filter((run) => {
+    const normalized = run.name.trim().toLowerCase()
+    return normalized.length > 0 && !isPulldCheckRunName(normalized) && !normalized.endsWith('/ pulld')
+  })
+  const externalStatuses = (input.commitStatuses ?? []).filter((status) => {
+    const normalized = status.context.trim().toLowerCase()
+    return normalized.length > 0 && !isPulldCheckRunName(normalized)
+  })
+
+  if (externalCheckRuns.length === 0 && externalStatuses.length === 0)
+    return 'pending'
+
+  let hasPending = false
+  for (const run of externalCheckRuns) {
+    const status = run.status.trim().toLowerCase()
+    const conclusion = run.conclusion?.trim().toLowerCase() ?? ''
+    if (status === 'completed') {
+      if (FAILING_CHECK_CONCLUSIONS.has(conclusion))
+        return 'failed'
+      if (!PASSING_CHECK_CONCLUSIONS.has(conclusion))
+        hasPending = true
+    }
+    else {
+      hasPending = true
+    }
+  }
+
+  for (const status of externalStatuses) {
+    const state = status.state.trim().toLowerCase()
+    if (state === 'failure' || state === 'error')
+      return 'failed'
+    if (state !== 'success')
+      hasPending = true
+  }
+
+  return hasPending ? 'pending' : 'passed'
+}
+
+export function extractLabelNames(rawLabels: unknown): string[] {
+  if (!Array.isArray(rawLabels))
+    return []
+  const labels: string[] = []
+  for (const rawLabel of rawLabels) {
+    if (typeof rawLabel === 'string') {
+      const trimmed = rawLabel.trim()
+      if (trimmed.length > 0 && !labels.includes(trimmed))
+        labels.push(trimmed)
+    }
+    else {
+      const labelObj = githubObject(rawLabel)
+      if (typeof labelObj?.name === 'string') {
+        const trimmed = labelObj.name.trim()
+        if (trimmed.length > 0 && !labels.includes(trimmed))
+          labels.push(trimmed)
+      }
+    }
+  }
+  return labels
+}
+
+export function hasAutoMergeOptInLabel(
+  prLabels: readonly string[] | undefined,
+  autoMergeLabel: string = DEFAULT_AUTO_MERGE_LABEL,
+): boolean {
+  if (!prLabels || prLabels.length === 0)
+    return false
+  const target = autoMergeLabel.trim().toLowerCase()
+  if (!target)
+    return false
+  return prLabels.some(label => label.trim().toLowerCase() === target)
+}
 
 const PREVIOUS_HEADLINE_SUB_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
 const PULLD_STATE_MARKER_PATTERN = /<!--\s*pulld:state:[^>]+-->/i
@@ -222,18 +369,33 @@ export async function isTrustedIssueLabeler(
   return false
 }
 
+function mapGovernanceCiStatus(status: GovernanceCiStatus): CiEvidenceStatus {
+  if (status === 'passed')
+    return 'passing'
+  if (status === 'failed')
+    return 'failing'
+  return 'pending'
+}
+
 export function evaluatePostReviewGovernance(input: {
   postReview: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
   floor: MergeRiskFloorResult | undefined
   trustTier: TrustTier
   dismissedFingerprints: ReadonlySet<string>
   repoConfig: RepoPulldConfig
+  ciStatus?: GovernanceCiStatus
+  prLabels?: readonly string[]
+  autoMergeLabel?: string
 }): {
   riskFlag: ReviewRiskFlag | undefined
   autoMergeAllowed: boolean
   autoMergeDenyReason: string | undefined
+  autoMergeOptIn: boolean
 } {
   const { postReview, floor, trustTier, dismissedFingerprints, repoConfig } = input
+  const ciStatus: GovernanceCiStatus = input.ciStatus ?? 'pending'
+  const effectiveAutoMergeLabel = input.autoMergeLabel ?? repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
+  const autoMergeOptIn = hasAutoMergeOptInLabel(input.prLabels, effectiveAutoMergeLabel)
   const activeFindings = postReview?.findings !== undefined
     ? (dismissedFingerprints.size > 0
         ? postReview.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
@@ -250,21 +412,34 @@ export function evaluatePostReviewGovernance(input: {
   const scopeFit = postReview?.scopeFit
   const isHardReject = worth === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise'
 
-  if (floor) {
-    assessPullRequest({
-      worth: worth ?? 3,
-      ...(visionFit !== undefined ? { visionFit } : {}),
-      ...(scopeFit !== undefined ? { scopeFit } : {}),
-      floor,
-      ciStatus: 'pending',
-      ...(activeFindings !== undefined ? { findings: activeFindings } : {}),
-      isUntrustedAuthor: trustTier === 'untrusted',
-      isFork: trustTier === 'untrusted',
-      isProseOnly: floor.isProseOnly,
-      hasTargetedTest: floor.testFiles > 0,
-      policy: repoConfig.policy,
-    })
-  }
+  const baseAssessmentInput = floor
+    ? {
+        worth: worth ?? 3,
+        ...(visionFit !== undefined ? { visionFit } : {}),
+        ...(scopeFit !== undefined ? { scopeFit } : {}),
+        floor,
+        ...(activeFindings !== undefined ? { findings: activeFindings } : {}),
+        isUntrustedAuthor: trustTier === 'untrusted',
+        isFork: trustTier === 'untrusted',
+        isProseOnly: floor.isProseOnly,
+        hasTargetedTest: floor.testFiles > 0,
+        policy: repoConfig.policy,
+      }
+    : undefined
+
+  const assessment = baseAssessmentInput
+    ? assessPullRequest({
+        ...baseAssessmentInput,
+        ciStatus: mapGovernanceCiStatus(ciStatus),
+      })
+    : undefined
+  // GitHub native auto-merge waits for pending CI checks; evaluate confidence assuming pending CI passes
+  // while still blocking immediately when CI has already failed or lacks targeted test/prose proof.
+  const effectiveConfidence = baseAssessmentInput
+    ? (ciStatus === 'pending'
+        ? assessPullRequest({ ...baseAssessmentInput, ciStatus: 'passing' }).confidence
+        : (assessment?.confidence ?? 0))
+    : 0
 
   let riskFlag: ReviewRiskFlag | undefined
   if (blockingCount === 0 && !isHardReject) {
@@ -320,7 +495,9 @@ export function evaluatePostReviewGovernance(input: {
   }
 
   let autoMergeDenyReason: string | undefined
-  if (!floor)
+  if (repoConfig.autoMerge === false && !autoMergeOptIn)
+    autoMergeDenyReason = `repository autoMerge is disabled and pull request lacks "${effectiveAutoMergeLabel}" label`
+  else if (!floor)
     autoMergeDenyReason = 'merge risk floor could not be verified'
   else if (floor.risk._tag !== 'Contained')
     autoMergeDenyReason = `merge risk is ${floor.risk._tag} (${floor.reasons[0] ?? floor.risk.reason})`
@@ -330,6 +507,8 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason = 'pull request touches sensitive paths'
   else if (trustTier === 'untrusted')
     autoMergeDenyReason = 'untrusted or external fork pull requests are not eligible'
+  else if (ciStatus === 'failed')
+    autoMergeDenyReason = 'CI checks failed on pull request head'
   else if (blockingCount > 0)
     autoMergeDenyReason = `${blockingCount} blocking finding(s) remain`
   else if (advisoryRisk)
@@ -342,11 +521,14 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason = `worth ${worth} is outside auto-merge range (2 to 4)`
   else if (floor.easeFloor < repoConfig.policy.fastMerge.minEase)
     autoMergeDenyReason = `ease floor ${floor.easeFloor} is below fastMerge.minEase ${repoConfig.policy.fastMerge.minEase}`
+  else if (effectiveConfidence < repoConfig.policy.fastMerge.minConfidence)
+    autoMergeDenyReason = `confidence ${effectiveConfidence} is below fastMerge.minConfidence ${repoConfig.policy.fastMerge.minConfidence}`
 
   return {
     riskFlag,
     autoMergeAllowed: autoMergeDenyReason === undefined,
     autoMergeDenyReason,
+    autoMergeOptIn,
   }
 }
 
@@ -377,6 +559,7 @@ export function inferTriggerFromEvent(eventName: string | undefined): JobTrigger
   switch (eventName) {
     case 'pull_request':
     case 'pull_request_target':
+    case 'check_run':
       return 'pr_review'
     case 'pull_request_review_comment':
       return 'review_comment'
@@ -434,36 +617,62 @@ export function extractEventMetadata(parsed: JsonObject | undefined): {
   const comment = isPlainObject(parsed.comment) ? parsed.comment : null
   const repo = isPlainObject(parsed.repository) ? parsed.repository : null
   const workflowRun = isPlainObject(parsed.workflow_run) ? parsed.workflow_run : null
+  const checkRun = isPlainObject(parsed.check_run) ? parsed.check_run : null
+  const checkRunPr = checkRun && Array.isArray(checkRun.pull_requests)
+    ? (checkRun.pull_requests.find(item => isPlainObject(item) && githubId(item.number)) as Record<string, unknown> | undefined) ?? null
+    : null
   const prHead = pr && isPlainObject(pr.head) ? pr.head : null
   const prBase = pr && isPlainObject(pr.base) ? pr.base : null
   const prHeadRepo = prHead && isPlainObject(prHead.repo) ? prHead.repo : null
+  const checkRunPrHead = checkRunPr && isPlainObject(checkRunPr.head) ? checkRunPr.head : null
+  const checkRunPrBase = checkRunPr && isPlainObject(checkRunPr.base) ? checkRunPr.base : null
+  const checkRunPrHeadRepo = checkRunPrHead && isPlainObject(checkRunPrHead.repo) ? checkRunPrHead.repo : null
   const wfHeadRepo = workflowRun && isPlainObject(workflowRun.head_repository) ? workflowRun.head_repository : null
 
   const prNumber = typeof pr?.number === 'number'
     ? pr.number
     : typeof issue?.number === 'number' && isPlainObject(issue.pull_request)
       ? issue.number
-      : undefined
+      : typeof checkRunPr?.number === 'number'
+        ? checkRunPr.number
+        : undefined
   const issueNumber = typeof issue?.number === 'number' && !isPlainObject(issue.pull_request)
     ? issue.number
     : undefined
-  const headSha = typeof prHead?.sha === 'string' ? prHead.sha : undefined
-  const baseRef = typeof prBase?.ref === 'string' ? prBase.ref : undefined
+  const headSha = typeof prHead?.sha === 'string'
+    ? prHead.sha
+    : typeof checkRun?.head_sha === 'string' && checkRun.head_sha.trim().length > 0
+      ? checkRun.head_sha.trim()
+      : undefined
+  const baseRef = typeof prBase?.ref === 'string'
+    ? prBase.ref
+    : typeof checkRunPrBase?.ref === 'string'
+      ? checkRunPrBase.ref
+      : undefined
   const defaultBranch = typeof repo?.default_branch === 'string' && repo.default_branch.trim().length > 0
     ? repo.default_branch.trim()
     : undefined
   const repoFull = typeof repo?.full_name === 'string' && repo.full_name.trim().length > 0
     ? repo.full_name.trim().toLowerCase()
     : undefined
+  const repoId = githubId(repo?.id) ? repo.id : undefined
   const headRepoFull = typeof prHeadRepo?.full_name === 'string' && prHeadRepo.full_name.trim().length > 0
     ? prHeadRepo.full_name.trim().toLowerCase()
     : undefined
+  const checkRunHeadRepoFull = typeof checkRunPrHeadRepo?.full_name === 'string' && checkRunPrHeadRepo.full_name.trim().length > 0
+    ? checkRunPrHeadRepo.full_name.trim().toLowerCase()
+    : undefined
+  const checkRunHeadRepoId = githubId(checkRunPrHeadRepo?.id) ? checkRunPrHeadRepo.id : undefined
   const wfHeadRepoFull = typeof wfHeadRepo?.full_name === 'string' && wfHeadRepo.full_name.trim().length > 0
     ? wfHeadRepo.full_name.trim().toLowerCase()
     : undefined
   const isPrFork = pr !== null && (!repoFull || !headRepoFull || repoFull !== headRepoFull)
   const isWorkflowRunFork = workflowRun !== null && (!repoFull || !wfHeadRepoFull || repoFull !== wfHeadRepoFull)
-  const isFork = isPrFork || isWorkflowRunFork
+  const isCheckRunFork = checkRunPr !== null && (
+    (checkRunHeadRepoFull !== undefined && repoFull !== undefined && checkRunHeadRepoFull !== repoFull)
+    || (checkRunHeadRepoId !== undefined && repoId !== undefined && checkRunHeadRepoId !== repoId)
+  )
+  const isFork = isPrFork || isWorkflowRunFork || isCheckRunFork
   const prTitle = typeof pr?.title === 'string' ? pr.title : undefined
   const prBody = typeof pr?.body === 'string' ? pr.body.slice(0, 16_000) : undefined
   const issueTitle = typeof issue?.title === 'string' ? issue.title : undefined
