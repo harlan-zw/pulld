@@ -193,6 +193,7 @@ export interface RunActionOptions {
   skipSnapshot?: boolean
   contextJson?: JsonObject
   verifyCommand?: string
+  lazyVerifyDeps?: boolean
   maxVerifyRounds?: number
   timeoutSec?: number
   maxTurns?: number
@@ -2542,6 +2543,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         verifyCommand,
         workspaceDir: options.workspaceDir!,
         ...(verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable !== undefined ? { bwrapAvailable: sessionBwrapAvailable } : {}),
+        ...(verifyExecutor === defaultVerifyPatch && options.lazyVerifyDeps === true ? { ensureDeps: true } : {}),
         ...(verifyExecutor === defaultVerifyPatch ? { onLog: log } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       }))
@@ -3410,6 +3412,7 @@ export async function runActionFromEnv(
 
   const skipSnapshot = overrides.skipSnapshot ?? (env.INPUT_SKIP_SNAPSHOT === 'true')
   const verifyCommand = overrides.verifyCommand ?? (env.INPUT_VERIFY?.trim() || undefined)
+  const lazyVerifyDeps = overrides.lazyVerifyDeps ?? (env.INPUT_LAZY_VERIFY_DEPS?.trim().toLowerCase() === 'true')
   const maxVerifyRounds = overrides.maxVerifyRounds ?? parseOptionalInt(env.INPUT_MAX_VERIFY_ROUNDS) ?? 2
   const waitForDaemonSec = overrides.waitForDaemonSec ?? parseOptionalInt(env.INPUT_WAIT_FOR_DAEMON_SEC ?? env.INPUT_WAIT_FOR_DAEMON) ?? 30
   const queueWaitSec = overrides.queueWaitSec ?? parseOptionalInt(env.INPUT_QUEUE_WAIT_SEC)
@@ -3549,6 +3552,7 @@ export async function runActionFromEnv(
     ...(baseRef ? { baseRef } : {}),
     ...(model ? { model } : {}),
     ...(verifyCommand ? { verifyCommand } : {}),
+    ...(lazyVerifyDeps ? { lazyVerifyDeps: true } : {}),
     ...(oidcAudience ? { oidcAudience } : {}),
     ...(relayToken ? { relayToken } : {}),
     ...(env.ACTIONS_ID_TOKEN_REQUEST_URL ? { oidcRequestUrl: env.ACTIONS_ID_TOKEN_REQUEST_URL } : {}),

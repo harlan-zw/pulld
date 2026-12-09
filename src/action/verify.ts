@@ -39,7 +39,7 @@ export interface VerifyExecutionInput {
   verifyCommand: string
   workspaceDir: string
   bwrapAvailable?: boolean
-  /** Install JS workspace dependencies lazily on the clean base commit when `node_modules` is missing. Defaults to true. */
+  /** Install JS workspace dependencies lazily on the clean base commit when `node_modules` is missing. Defaults to false. */
   ensureDeps?: boolean
   onLog?: (line: string) => void
   signal?: AbortSignal
@@ -47,6 +47,7 @@ export interface VerifyExecutionInput {
 
 export interface EnsureVerifyDependenciesOptions {
   env?: NodeJS.ProcessEnv
+  bwrapAvailable?: boolean
   signal?: AbortSignal
   log?: (line: string) => void
   exec?: (
@@ -113,22 +114,27 @@ function formatExecFailure(error: unknown): string {
 
 /**
  * Lazily installs workspace dependencies on the clean base checkout before any
- * agent patch is applied, using a sanitized environment with zero secrets.
+ * agent patch is applied, sandboxed in Bubblewrap when available (hiding parent
+ * `/proc` and credentials) and falling back to `--ignore-scripts` otherwise.
  */
 export async function ensureVerifyDependencies(
   workspaceDir: string,
   options: EnsureVerifyDependenciesOptions = {},
 ): Promise<Result<boolean, string>> {
-  if (existsSync(join(workspaceDir, 'node_modules')))
-    return ok(false)
-
   const hasPnpmLock = existsSync(join(workspaceDir, 'pnpm-lock.yaml'))
   const hasNpmLock = !hasPnpmLock && existsSync(join(workspaceDir, 'package-lock.json'))
   if (!hasPnpmLock && !hasNpmLock)
     return ok(false)
 
+  // Check manager-specific completion markers so a partial or empty node_modules is not treated as ready.
+  if (hasPnpmLock && existsSync(join(workspaceDir, 'node_modules', '.modules.yaml')))
+    return ok(false)
+  if (hasNpmLock && existsSync(join(workspaceDir, 'node_modules', '.package-lock.json')))
+    return ok(false)
+
+  const useBwrap = options.bwrapAvailable ?? await probeBwrapAvailable()
   const runExec = options.exec ?? ((file, args, execOpts) => execFileAsync(file, [...args], execOpts))
-  const env = buildVerifyEnv(options.env ?? process.env, { isolated: false })
+  const env = buildVerifyEnv(options.env ?? process.env, { isolated: useBwrap })
   const execOpts = {
     cwd: workspaceDir,
     env,
@@ -136,23 +142,36 @@ export async function ensureVerifyDependencies(
     ...(options.signal ? { signal: options.signal } : {}),
   }
 
+  const runSandboxed = (shellCmd: string) => {
+    const invocation = buildVerifyInvocation(shellCmd, workspaceDir, useBwrap)
+    return runExec(invocation.command, invocation.args, execOpts)
+  }
+
   if (hasPnpmLock) {
-    options.log?.('[pulld] system: Installing verify dependencies lazily with pnpm install --frozen-lockfile...')
-    const first = await runExec('pnpm', ['install', '--frozen-lockfile'], execOpts).then(
+    if (!useBwrap) {
+      options.log?.('[pulld] system: Bubblewrap unavailable; installing verify dependencies with pnpm install --frozen-lockfile --ignore-scripts...')
+      return runSandboxed('pnpm install --frozen-lockfile --ignore-scripts').then(
+        () => ok(true),
+        (error: unknown) => err(`pnpm install failed:\n${formatExecFailure(error)}`),
+      )
+    }
+    options.log?.('[pulld] system: Installing verify dependencies lazily inside Bubblewrap with pnpm install --frozen-lockfile...')
+    const first = await runSandboxed('pnpm install --frozen-lockfile').then(
       () => ok(true),
       (error: unknown) => err(formatExecFailure(error)),
     )
     if (first._tag === 'Ok')
       return first
     options.log?.('[pulld] system: pnpm install --frozen-lockfile failed; retrying with --ignore-scripts...')
-    return runExec('pnpm', ['install', '--frozen-lockfile', '--ignore-scripts'], execOpts).then(
+    return runSandboxed('pnpm install --frozen-lockfile --ignore-scripts').then(
       () => ok(true),
       (error: unknown) => err(`pnpm install failed:\n${formatExecFailure(error)}`),
     )
   }
 
-  options.log?.('[pulld] system: Installing verify dependencies lazily with npm ci...')
-  return runExec('npm', ['ci'], execOpts).then(
+  const npmCmd = useBwrap ? 'npm ci' : 'npm ci --ignore-scripts'
+  options.log?.(`[pulld] system: Installing verify dependencies lazily with ${npmCmd}...`)
+  return runSandboxed(npmCmd).then(
     () => ok(true),
     (error: unknown) => err(`npm ci failed:\n${formatExecFailure(error)}`),
   )
@@ -460,8 +479,10 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       switchedBaseRef = true
     }
 
-    if (input.ensureDeps !== false) {
+    const useBwrap = input.bwrapAvailable ?? await probeBwrapAvailable()
+    if (input.ensureDeps === true) {
       const depsOutcome = await ensureVerifyDependencies(input.workspaceDir, {
+        bwrapAvailable: useBwrap,
         ...(input.onLog ? { log: input.onLog } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       })
@@ -501,7 +522,6 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       }
     }
 
-    const useBwrap = input.bwrapAvailable ?? await probeBwrapAvailable()
     const invocation = buildVerifyInvocation(input.verifyCommand, input.workspaceDir, useBwrap)
     const verifyOutcome = await execFileAsync(invocation.command, invocation.args, {
       cwd: input.workspaceDir,
