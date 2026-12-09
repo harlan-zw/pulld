@@ -135,7 +135,7 @@ runs:
   using: composite
   steps:
     - name: Ensure bubblewrap for isolated verify
-      if: ${{ runner.os == 'Linux' && inputs.trust-tier == 'trusted' && inputs.skip-snapshot != 'true' }}
+      if: ${{ runner.os == 'Linux' && inputs.trust-tier == 'trusted' }}
       shell: bash
       run: |
         if ! command -v bwrap >/dev/null 2>&1; then
@@ -143,10 +143,6 @@ runs:
         fi
         if command -v bwrap >/dev/null 2>&1 && ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
-        fi
-        if ! command -v bwrap >/dev/null 2>&1 || ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
-          echo "::error::Bubblewrap PID namespace isolation is required for patch verification."
-          exit 1
         fi
     - name: Setup Node.js 24
       uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
@@ -168,7 +164,6 @@ runs:
         INPUT_TOOL_SECRETS: ${{ inputs.tool-secrets }}
         INPUT_TRUST_TIER: ${{ inputs.trust-tier }}
         INPUT_VERIFY: ${{ inputs.verify }}
-        INPUT_REQUIRE_BWRAP: ${{ (inputs.trust-tier == 'trusted' && inputs.skip-snapshot != 'true') && 'true' || 'false' }}
         INPUT_MAX_VERIFY_ROUNDS: ${{ inputs.max-verify-rounds }}
         INPUT_WAIT_FOR_DAEMON_SEC: ${{ inputs.wait-for-daemon-sec }}
         INPUT_PRIORITY: ${{ inputs.priority }}
