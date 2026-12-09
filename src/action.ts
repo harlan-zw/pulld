@@ -2557,6 +2557,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         verifiedBaseCommits.clear()
         verifiedExpectedBaseBranches.clear()
         verifyRounds.push({ round, passed: false, outputTail })
+        const safeLabel = label.replace(/\r?\n/g, ' ').replaceAll('::', ': :')
         const preview = outputTail
           .split(/\r?\n/)
           .map(line => line.trim())
@@ -2565,7 +2566,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           .join(' | ')
           .replaceAll('::', ': :')
           .slice(0, 240)
-        log(`[pulld] system: Verify round ${round}${label} failed${preview ? `: ${preview}` : '.'}`)
+        log(`[pulld] system: Verify round ${round}${safeLabel} failed${preview ? `: ${preview}` : '.'}`)
         sendFrame({
           _tag: 'ClientVerifyResult',
           jobId: effectiveJobId,

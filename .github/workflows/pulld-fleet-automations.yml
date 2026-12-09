@@ -250,6 +250,9 @@ jobs:
               }
             }
 
+            if (dispatched > 0 && staggerSec > 0)
+              await new Promise(resolve => setTimeout(resolve, staggerSec * 1000))
+
             const dispatchBody = routine
               ? { ref: defaultBranch, inputs: { routine } }
               : { ref: defaultBranch }
@@ -274,8 +277,6 @@ jobs:
               })
               console.log(`Dispatched ${workflowFile} on ${repo}@${defaultBranch}${routine ? ` (routine=${routine})` : ''}`)
               dispatched++
-              if (staggerSec > 0)
-                await new Promise(resolve => setTimeout(resolve, staggerSec * 1000))
               continue
             }
 

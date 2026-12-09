@@ -323,10 +323,7 @@ jobs:
           NEEDS_VERIFY_DEPS="false"
           LAZY_VERIFY_DEPS="false"
           NEEDS_PNPM_SETUP="false"
-          NEEDS_BWRAP="false"
-          if [ -n "${SCRIPT//[[:space:]]/}" ] || [ -n "${TOOLS_INPUT//[[:space:]]/}" ] || [ -n "${VERIFY_CMD//[[:space:]]/}" ]; then
-            NEEDS_BWRAP="true"
-          fi
+          NEEDS_BWRAP="true"
           if [ -n "${VERIFY_CMD//[[:space:]]/}" ]; then
             NEEDS_PNPM_SETUP="true"
             # Without collect-command, install verify dependencies lazily inside Bubblewrap only when propose_patch runs.

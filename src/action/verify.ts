@@ -503,6 +503,13 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
     }
 
     const useBwrap = input.bwrapAvailable ?? await probeBwrapAvailable()
+    if (!useBwrap && process.env.GITHUB_ACTIONS === 'true') {
+      return {
+        passed: false,
+        output: `Bubblewrap PID namespace isolation is required for patch verification in GitHub Actions (round ${input.round}).`,
+        ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+      }
+    }
     if (input.ensureDeps === true) {
       const depsOutcome = await ensureVerifyDependencies(input.workspaceDir, {
         bwrapAvailable: useBwrap,

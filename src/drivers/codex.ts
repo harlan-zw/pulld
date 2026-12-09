@@ -3,8 +3,7 @@ import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { err, isPlainObject, ok } from '../types.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
@@ -196,19 +195,6 @@ function describeCodexItem(item: Record<string, unknown>): { stream: 'thought' |
   return null
 }
 
-function prepareJobCodexHome(sessionDir: string, baseEnv: NodeJS.ProcessEnv): string {
-  const codexHome = join(sessionDir, 'codex-home')
-  mkdirSync(codexHome, { recursive: true, mode: 0o700 })
-  const sourceHome = baseEnv.CODEX_HOME?.trim() || join(baseEnv.HOME?.trim() || homedir(), '.codex')
-  for (const name of ['auth.json', 'config.toml']) {
-    const src = join(sourceHome, name)
-    const dst = join(codexHome, name)
-    if (existsSync(src) && !existsSync(dst))
-      copyFileSync(src, dst)
-  }
-  return codexHome
-}
-
 export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver {
   const binary = options.binary ?? 'codex'
   const baseEnv = options.env ?? process.env
@@ -232,7 +218,9 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       ? (inOuterSandbox ? 'danger-full-access' : 'workspace-write')
       : 'read-only'
 
-    const canResumeVerify = (ctx.job.limits.maxVerifyRounds ?? 0) > 0 && ctx.job.allowedOutputs.includes('propose_patch')
+    const sanitizedEnv = sanitizeCodexEnv(baseEnv)
+    const canPersistSession = !ctx.sandbox.wrapCommand || Boolean(sanitizedEnv.OPENAI_API_KEY && ctx.sandbox.sessionDir)
+    const canResumeVerify = canPersistSession && (ctx.job.limits.maxVerifyRounds ?? 0) > 0 && ctx.job.allowedOutputs.includes('propose_patch')
     const args: string[] = resumeSessionId !== undefined && resumeSessionId.trim().length > 0
       ? ['exec', 'resume', resumeSessionId.trim(), '--json', '--skip-git-repo-check']
       : [
@@ -258,11 +246,13 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     args.push('-')
 
-    const jobCodexHome = canResumeVerify && ctx.sandbox.sessionDir
-      ? prepareJobCodexHome(ctx.sandbox.sessionDir, baseEnv)
-      : undefined
+    let jobCodexHome: string | undefined
+    if (canResumeVerify && ctx.sandbox.wrapCommand && ctx.sandbox.sessionDir && sanitizedEnv.OPENAI_API_KEY) {
+      jobCodexHome = join(ctx.sandbox.sessionDir, 'codex-home')
+      mkdirSync(jobCodexHome, { recursive: true, mode: 0o700 })
+    }
     const env: Record<string, string> = {
-      ...sanitizeCodexEnv(baseEnv),
+      ...sanitizedEnv,
       ...(jobCodexHome ? { CODEX_HOME: jobCodexHome } : {}),
       ...toolBrokerEnv(ctx),
     }
