@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { buildVerifyInvocation, ensureVerifyDependencies } from '../src/action/verify.ts'
+import { buildVerifyEnv, buildVerifyInvocation, ensureVerifyDependencies } from '../src/action/verify.ts'
+import { buildReadOnlyBwrapCommand, runOutdatedDepsCheck } from '../src/process-runner.ts'
 
 describe('ensureVerifyDependencies', () => {
   it('skips installation when pnpm completion marker already exists', async () => {
@@ -208,5 +209,44 @@ describe('ensureVerifyDependencies', () => {
     finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it('redirects XDG_RUNTIME_DIR and XDG_CONFIG_HOME to writable 0700 /tmp paths in isolated Bubblewrap', async () => {
+    const env = buildVerifyEnv({
+      PATH: '/usr/bin',
+      XDG_RUNTIME_DIR: '/run/user/1001',
+      XDG_CONFIG_HOME: '/home/runner/.config',
+      TMP: '/var/tmp',
+      TEMP: '/var/tmp',
+    }, { isolated: true })
+    expect(env.XDG_RUNTIME_DIR).toBe('/tmp/pulld-verify-runtime')
+    expect(env.XDG_CONFIG_HOME).toBe('/tmp/pulld-verify-config')
+    expect(env.TMP).toBe('/tmp')
+    expect(env.TEMP).toBe('/tmp')
+
+    const inv = buildVerifyInvocation('pnpm install --frozen-lockfile', '/tmp/ws', true)
+    const permsIdx = inv.args.indexOf('--perms')
+    expect(permsIdx).toBeGreaterThan(-1)
+    expect(inv.args.slice(permsIdx, permsIdx + 4)).toEqual(['--perms', '0700', '--dir', '/tmp/pulld-verify-runtime'])
+
+    const roInv = buildReadOnlyBwrapCommand('pnpm', ['outdated'], '/tmp/ws', true)
+    const roPermsIdx = roInv.args.indexOf('--perms')
+    expect(roPermsIdx).toBeGreaterThan(-1)
+    expect(roInv.args.slice(roPermsIdx, roPermsIdx + 4)).toEqual(['--perms', '0700', '--dir', '/tmp/pulld-runtime'])
+
+    let capturedEnv: Record<string, string> | undefined
+    await runOutdatedDepsCheck({
+      workspaceDir: '/tmp/ws',
+      bwrapAvailable: true,
+      fileExists: p => p.endsWith('pnpm-lock.yaml'),
+      env: { PATH: '/usr/bin', XDG_RUNTIME_DIR: '/run/user/1001' },
+      exec: async (req) => {
+        capturedEnv = req.env
+        return { exitCode: 0, stdout: '{}', stderr: '', stdoutTruncated: false, stderrTruncated: false }
+      },
+    })
+    expect(capturedEnv?.XDG_RUNTIME_DIR).toBe('/tmp/pulld-runtime')
+    expect(capturedEnv?.XDG_STATE_HOME).toBe('/tmp/pulld-tool-state')
+    expect(capturedEnv?.XDG_DATA_HOME).toBe('/tmp/pulld-tool-data')
   })
 })

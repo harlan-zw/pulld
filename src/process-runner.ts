@@ -150,6 +150,10 @@ export function buildReadOnlyBwrapCommand(
     '/dev',
     '--tmpfs',
     '/tmp',
+    '--perms',
+    '0700',
+    '--dir',
+    '/tmp/pulld-runtime',
   ]
 
   const mountedPrefixes: string[] = []
@@ -427,7 +431,11 @@ export async function runOutdatedDepsCheck(
             HOME: '/tmp/pulld-tool-home',
             XDG_CACHE_HOME: '/tmp/pulld-tool-cache',
             XDG_CONFIG_HOME: '/tmp/pulld-tool-config',
+            XDG_STATE_HOME: '/tmp/pulld-tool-state',
+            XDG_DATA_HOME: '/tmp/pulld-tool-data',
+            XDG_RUNTIME_DIR: '/tmp/pulld-runtime',
             npm_config_cache: '/tmp/pulld-tool-npm-cache',
+            pnpm_config_manage_package_manager_versions: 'false',
           }
         : {}),
     }),
