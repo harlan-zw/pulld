@@ -766,21 +766,35 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   // Load repository `.pulld.yaml` defaults (best-effort fallback to balanced defaults).
+  // Pin to baseRef (or PR base / default branch) whenever available so PR checkouts cannot self-authorize policy.
+  const payloadPrForPolicy = githubObject(options.eventPayload?.pull_request)
+  const payloadBaseRef = typeof githubObject(payloadPrForPolicy?.base)?.ref === 'string'
+    ? (githubObject(payloadPrForPolicy?.base)!.ref as string).trim() || undefined
+    : undefined
+  const payloadDefaultBranch = isPlainObject(options.eventPayload?.repository) && typeof options.eventPayload.repository.default_branch === 'string'
+    ? options.eventPayload.repository.default_branch.trim() || undefined
+    : undefined
+  const effectivePolicyBaseRef = options.baseRef?.trim() || payloadBaseRef || payloadDefaultBranch
   let repoConfig = defaultRepoPulldConfig()
+  let repoConfigPinnedToBaseRef = false
   if (options.workspaceDir) {
-    const loadedConfig = await loadRepoPulldConfig(options.workspaceDir, options.baseRef)
+    const loadedConfig = await loadRepoPulldConfig(options.workspaceDir, effectivePolicyBaseRef)
     if (loadedConfig._tag === 'Ok') {
       repoConfig = loadedConfig.value
+      repoConfigPinnedToBaseRef = effectivePolicyBaseRef !== undefined
     }
     else {
       log(`[pulld] system: Warning: failed to load .pulld.yaml (${loadedConfig.error.message}) Falling back to default policy.`)
     }
   }
 
+  const repoPolicyTrusted = !options.workspaceDir || repoConfigPinnedToBaseRef
   let effectiveVerifyCommand = options.verifyCommand?.trim() || repoConfig.verify || undefined
   const effectiveInlineFollowUps = options.inlineFollowUps ?? repoConfig.inlineFollowUps ?? false
   const effectiveAllowPushToPrBranch = options.allowPushToPrBranch ?? repoConfig.allowPushToPrBranch ?? false
-  const effectiveAutoRepair = options.autoRepair ?? repoConfig.autoRepair ?? false
+  const effectiveAutoRepair = options.autoRepair ?? (repoPolicyTrusted ? repoConfig.autoRepair : undefined) ?? false
+  const allowPushForAutoRepair = options.allowPushToPrBranch ?? (repoPolicyTrusted ? repoConfig.allowPushToPrBranch : undefined) ?? false
+  const verifyForAutoRepair = options.verifyCommand?.trim() || (repoPolicyTrusted ? repoConfig.verify : undefined) || undefined
   let effectiveAgent: AgentBackend = (options.agent && options.agent !== 'auto')
     ? options.agent
     : (repoConfig.agent ?? options.agent ?? 'auto')
@@ -1582,6 +1596,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const trigger: JobTrigger = resolvedTrigger ?? inferTriggerFromEvent(options.eventName)
+  // Keep PR reviews strictly read-only even when the workflow allowlist includes propose_patch for Repair handoff.
+  if (trigger === 'pr_review' && allowedOutputs.includes('propose_patch') && allowedOutputs.includes('post_review'))
+    allowedOutputs = allowedOutputs.filter(output => output !== 'propose_patch')
   const effectiveAutoMergeLabel = repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
   if (
     trigger === 'pr_review'
@@ -3124,9 +3141,29 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const payloadPrHead = githubObject(payloadPr?.head)
     const payloadHeadRepo = githubObject(payloadPrHead?.repo)
     const payloadHeadFullName = typeof payloadHeadRepo?.full_name === 'string' ? payloadHeadRepo.full_name.trim() : ''
-    const isForkPr = checkRunHeadIsFork
+    const checkRunHeadRepo = githubObject(githubObject(resolvedCheckRunPr?.head)?.repo)
+    const checkRunHeadFullName = typeof checkRunHeadRepo?.full_name === 'string' ? checkRunHeadRepo.full_name.trim() : ''
+    const knownHeadFullName = payloadHeadFullName || checkRunHeadFullName
+    let isForkPr = checkRunHeadIsFork
       || (payloadPrHead !== null && payloadPrHead.repo === null)
-      || (payloadHeadFullName.length > 0 && payloadHeadFullName.toLowerCase() !== options.repository.toLowerCase())
+      || (knownHeadFullName.length > 0 && knownHeadFullName.toLowerCase() !== options.repository.toLowerCase())
+
+    // Require positive same-repository evidence before dispatching automatic repair.
+    if (!isForkPr && knownHeadFullName.length === 0 && trigger === 'pr_review' && effectiveAutoRepair && trustTier === 'trusted') {
+      let verifiedSameRepo = false
+      if (hasGitHubAuth && effectivePrNumber !== undefined) {
+        const prMetaRes = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
+        if (prMetaRes._tag === 'Ok') {
+          const prObj = githubObject(prMetaRes.value.data)
+          const fetchedHeadRepo = githubObject(githubObject(prObj?.head)?.repo)
+          const fetchedHeadFullName = typeof fetchedHeadRepo?.full_name === 'string' ? fetchedHeadRepo.full_name.trim() : ''
+          if (prObj?.state === 'open' && fetchedHeadFullName.length > 0 && fetchedHeadFullName.toLowerCase() === options.repository.toLowerCase())
+            verifiedSameRepo = true
+        }
+      }
+      if (!verifiedSameRepo)
+        isForkPr = true
+    }
 
     const autoRepairHandoff = trigger === 'pr_review'
       ? evaluateAutoRepairHandoff({
@@ -3136,7 +3173,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           isFork: isForkPr,
           repoConfig,
           autoRepair: effectiveAutoRepair,
-          allowPushToPrBranch: effectiveAllowPushToPrBranch,
+          allowPushToPrBranch: allowPushForAutoRepair,
+          verifyCommand: verifyForAutoRepair ?? '',
           ...(workflowAllowedOutputs !== undefined ? { workflowAllowedOutputs } : {}),
           dismissedFingerprints,
           repairLineage: priorRepairLineage,
@@ -3308,6 +3346,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const postReviewPublished = published.some(item => item.type === 'post_review')
     if (postReviewPublished && autoRepairHandoff._tag === 'Dispatch') {
       log(`[pulld] system: Handing off ${autoRepairHandoff.blockingFindings.length} blocking finding(s) on PR #${autoRepairHandoff.prNumber} to fresh Repair job (round ${autoRepairHandoff.round}/${autoRepairHandoff.maxRounds})...`)
+      const repairAllowedOutputs: SafeOutputType[] = workflowAllowedOutputs !== undefined
+        ? (['propose_patch', 'comment'] as const).filter(output => workflowAllowedOutputs.includes(output))
+        : ['propose_patch', 'comment']
       const repairPrompt = buildAutoRepairPrompt({
         prNumber: autoRepairHandoff.prNumber,
         round: autoRepairHandoff.round,
@@ -3315,7 +3356,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         blockingFindings: autoRepairHandoff.blockingFindings,
         priorBlockingFingerprints: priorRepairLineage.priorBlockingFingerprints,
         repeatedFingerprints: autoRepairHandoff.repeatedFingerprints,
-        ...(effectiveVerifyCommand ? { verifyCommand: effectiveVerifyCommand } : {}),
+        ...(verifyForAutoRepair ? { verifyCommand: verifyForAutoRepair } : {}),
       })
       const repairContextJson: JsonObject = {
         ...(typeof effectiveContextJson?.prTitle === 'string' ? { prTitle: effectiveContextJson.prTitle } : {}),
@@ -3350,13 +3391,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         trustTier: 'trusted',
         agent: effectiveAgent,
         ...(effectiveModel ? { model: effectiveModel } : {}),
-        allowedOutputs: ['propose_patch', 'comment'],
-        ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+        allowedOutputs: repairAllowedOutputs,
+        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef } : {}),
         prNumber: autoRepairHandoff.prNumber,
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
         contextJson: repairContextJson,
-        ...(effectiveVerifyCommand ? { verifyCommand: effectiveVerifyCommand } : {}),
+        ...(verifyForAutoRepair ? { verifyCommand: verifyForAutoRepair } : {}),
         ...(options.lazyVerifyDeps !== undefined ? { lazyVerifyDeps: options.lazyVerifyDeps } : {}),
         ...(options.requireBwrap !== undefined ? { requireBwrap: options.requireBwrap } : {}),
         ...(options.maxVerifyRounds !== undefined ? { maxVerifyRounds: options.maxVerifyRounds } : {}),

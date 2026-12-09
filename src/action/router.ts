@@ -394,6 +394,7 @@ export interface AutoRepairHandoffInput {
   repoConfig: RepoPulldConfig
   autoRepair?: boolean
   allowPushToPrBranch?: boolean
+  verifyCommand?: string
   workflowAllowedOutputs?: readonly SafeOutputType[]
   dismissedFingerprints?: ReadonlySet<string>
   repairLineage?: RepairLineageState
@@ -634,6 +635,10 @@ export function evaluateAutoRepairHandoff(input: AutoRepairHandoffInput): AutoRe
   const allowPush = input.allowPushToPrBranch ?? input.repoConfig.allowPushToPrBranch ?? false
   if (!allowPush)
     return { _tag: 'Skip', reason: 'allowPushToPrBranch must be enabled for automatic repair.' }
+
+  const effectiveVerify = (input.verifyCommand ?? input.repoConfig.verify ?? '').trim()
+  if (effectiveVerify.length === 0)
+    return { _tag: 'Skip', reason: 'A verify command is required for automatic repair.' }
 
   if (input.trustTier !== 'trusted' || input.isFork === true)
     return { _tag: 'Skip', reason: 'Automatic repair is disabled for untrusted or external fork pull requests.' }

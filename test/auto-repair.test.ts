@@ -195,6 +195,7 @@ describe('evaluateAutoRepairHandoff and evaluatePostReviewGovernance', () => {
     ...defaultRepoPulldConfig(),
     autoRepair: true,
     allowPushToPrBranch: true,
+    verify: 'pnpm test',
   }
 
   const blockingReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
@@ -274,9 +275,20 @@ describe('evaluateAutoRepairHandoff and evaluatePostReviewGovernance', () => {
       postReview: blockingReview,
       prNumber: 42,
       trustTier: 'trusted',
-      repoConfig: { ...defaultRepoPulldConfig(), autoRepair: true, allowPushToPrBranch: false },
+      repoConfig: { ...defaultRepoPulldConfig(), autoRepair: true, allowPushToPrBranch: false, verify: 'pnpm test' },
     })
     expect(noPush._tag).toBe('Skip')
+
+    // Missing verify command blocks dispatch (never push unverified auto-repair commits)
+    const noVerify = evaluateAutoRepairHandoff({
+      postReview: blockingReview,
+      prNumber: 42,
+      trustTier: 'trusted',
+      repoConfig: { ...defaultRepoPulldConfig(), autoRepair: true, allowPushToPrBranch: true },
+    })
+    expect(noVerify._tag).toBe('Skip')
+    if (noVerify._tag === 'Skip')
+      expect(noVerify.reason).toContain('verify command')
 
     // External fork or untrusted tier always skips
     expect(evaluateAutoRepairHandoff({
@@ -780,6 +792,191 @@ describe('runAction automatic repair handoff integration', () => {
       expect(res.value.autoRepair).toBeUndefined()
   })
 
+  it('keeps initial Review read-only under explicit workflow allowlists, intersects Repair outputs, and ignores unpinned checkout .pulld.yaml', async () => {
+    // 1. Explicit allowedOutputs: ['post_review', 'propose_patch'] keeps initial Review read-only (['post_review'])
+    //    and intersects Repair allowedOutputs to ['propose_patch'] (never adding 'comment').
+    const submittedExplicitJobs: Array<Record<string, unknown>> = []
+    const explicitFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      if (method === 'GET' && url.includes('/pulls/81/files'))
+        return new Response(JSON.stringify([{ filename: 'src/token.ts', status: 'modified', additions: 4, deletions: 1 }]), { status: 200 })
+      if (method === 'GET' && url.includes('/issues/81/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes('/pulls/81/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.includes('/issues/81/comments'))
+        return new Response(JSON.stringify({ id: 8101, html_url: 'https://github.com/harlan-zw/pulld/pull/81#issuecomment-8101' }), { status: 201 })
+      if (method === 'PATCH' && url.includes('/issues/comments/8101'))
+        return new Response(JSON.stringify({ id: 8101, html_url: 'https://github.com/harlan-zw/pulld/pull/81#issuecomment-8101' }), { status: 200 })
+      if (method === 'POST' && url.includes('/pulls/81/reviews'))
+        return new Response(JSON.stringify({ id: 8102 }), { status: 201 })
+      if (method === 'POST' && url.endsWith('/graphql'))
+        return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        submittedExplicitJobs.push(body)
+        return new Response(JSON.stringify({ id: String(body.id ?? `job-exp-${submittedExplicitJobs.length}`) }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const explicitRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: HEAD_SHA,
+      eventName: 'pull_request',
+      eventPayload: {
+        action: 'opened',
+        pull_request: {
+          number: 81,
+          title: 'feat: strict allowlist',
+          head: { sha: HEAD_SHA, ref: 'feat/strict', repo: { full_name: 'harlan-zw/pulld' } },
+          base: { ref: 'main' },
+          labels: [],
+        },
+      },
+      allowedOutputs: ['post_review', 'propose_patch'],
+      autoRepair: true,
+      allowPushToPrBranch: true,
+      verifyCommand: 'pnpm test',
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: explicitFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const jobId = new URL(url).searchParams.get('jobId') ?? 'job-exp'
+        const idx = submittedExplicitJobs.length
+        queueMicrotask(() => {
+          sock.open()
+          if (idx === 1) {
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 1,
+                ts: 1,
+                jobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: {
+                  type: 'post_review',
+                  prNumber: 81,
+                  event: 'COMMENT',
+                  body: '',
+                  comments: [],
+                  findings: [blockingFindingA],
+                  worth: 3,
+                  visionFit: 'Aligned',
+                  scopeFit: 'Focused',
+                },
+              },
+            })
+          }
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+
+    expect(explicitRes._tag).toBe('Ok')
+    expect(submittedExplicitJobs).toHaveLength(2)
+    expect(submittedExplicitJobs[0]?.trigger).toBe('pr_review')
+    expect(submittedExplicitJobs[0]?.allowedOutputs).toEqual(['post_review'])
+    expect(submittedExplicitJobs[1]?.trigger).toBe('repair')
+    expect(submittedExplicitJobs[1]?.allowedOutputs).toEqual(['propose_patch'])
+
+    // 2. Unpinned PR checkout .pulld.yaml (without baseRef) cannot self-authorize autoRepair or verify
+    const unpinnedDir = await mkdtemp(join(tmpdir(), 'pulld-autorepair-unpinned-'))
+    try {
+      await writeFile(
+        join(unpinnedDir, '.pulld.yaml'),
+        'preset: balanced\nverify: echo evil\nallowPushToPrBranch: true\nautoRepair: true\n',
+        'utf8',
+      )
+      const unpinnedJobs: Array<Record<string, unknown>> = []
+      const unpinnedFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+        if (method === 'GET' && url.includes('/pulls/82/files'))
+          return new Response(JSON.stringify([{ filename: 'src/token.ts', status: 'modified', additions: 4, deletions: 1 }]), { status: 200 })
+        if (method === 'GET' && url.includes('/issues/82/comments'))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'GET' && url.includes('/pulls/82/comments'))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.includes('/issues/82/comments'))
+          return new Response(JSON.stringify({ id: 8201, html_url: 'https://github.com/harlan-zw/pulld/pull/82#issuecomment-8201' }), { status: 201 })
+        if (method === 'PATCH' && url.includes('/issues/comments/8201'))
+          return new Response(JSON.stringify({ id: 8201, html_url: 'https://github.com/harlan-zw/pulld/pull/82#issuecomment-8201' }), { status: 200 })
+        if (method === 'POST' && url.includes('/pulls/82/reviews'))
+          return new Response(JSON.stringify({ id: 8202 }), { status: 201 })
+        if (method === 'POST' && url.endsWith('/graphql'))
+          return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), { status: 200 })
+        if (method === 'POST' && url.endsWith('/v1/jobs')) {
+          unpinnedJobs.push(body)
+          return new Response(JSON.stringify({ id: String(body.id ?? 'job-unpinned') }), { status: 201 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const unpinnedRes = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha: HEAD_SHA,
+        prNumber: 82,
+        trigger: 'pr_review',
+        prompt: 'Review PR.',
+        workspaceDir: unpinnedDir,
+        skipSnapshot: true,
+        githubToken: 'ghs_test_token',
+        relayToken: 'static-client-token',
+        fetch: unpinnedFetch,
+        onLog: () => {},
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-unpinned'
+          queueMicrotask(() => {
+            sock.open()
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 1,
+                ts: 1,
+                jobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: {
+                  type: 'post_review',
+                  prNumber: 82,
+                  event: 'COMMENT',
+                  body: '',
+                  comments: [],
+                  findings: [blockingFindingA],
+                  worth: 3,
+                  visionFit: 'Aligned',
+                  scopeFit: 'Focused',
+                },
+              },
+            })
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+          })
+          return sock
+        },
+      })
+
+      expect(unpinnedRes._tag).toBe('Ok')
+      expect(unpinnedJobs).toHaveLength(1)
+      expect(unpinnedJobs[0]?.trigger).toBe('pr_review')
+      if (unpinnedRes._tag === 'Ok')
+        expect(unpinnedRes.value.autoRepair).toBeUndefined()
+    }
+    finally {
+      await rm(unpinnedDir, { recursive: true, force: true })
+    }
+  })
+
   it('respects repairMaxRounds and stops on repeated findings without dispatching another Repair job', async () => {
     const runWithExistingOverview = async (existingOverviewBody: string, finding: ReviewFindingProposal, preset: 'balanced' | 'frugal') => {
       const workspaceDir = await mkdtemp(join(tmpdir(), 'pulld-autorepair-cap-'))
@@ -787,7 +984,7 @@ describe('runAction automatic repair handoff integration', () => {
         await execFileAsync('git', ['init', '-b', 'main'], { cwd: workspaceDir })
         await writeFile(
           join(workspaceDir, '.pulld.yaml'),
-          `preset: ${preset}\nallowPushToPrBranch: true\nautoRepair: true\n`,
+          `preset: ${preset}\nverify: pnpm test\nallowPushToPrBranch: true\nautoRepair: true\n`,
           'utf8',
         )
         await execFileAsync('git', ['add', '.'], { cwd: workspaceDir })
