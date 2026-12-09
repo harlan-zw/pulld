@@ -170,6 +170,7 @@ jobs:
           node-version: 24
 
       - name: Checkout Pulld runtime at pinned workflow SHA
+        id: pulld-runtime
         shell: bash
         env:
           WORKFLOW_REPO: ${{ job.workflow_repository }}
@@ -191,7 +192,10 @@ jobs:
             exit 1
           fi
           PULLD_ACTION_DIR="${RUNNER_TEMP}/pulld-action"
-          rm -rf "$PULLD_ACTION_DIR"
+          if [ -d "$PULLD_ACTION_DIR" ]; then
+            chmod -R u+w "$PULLD_ACTION_DIR" || true
+            rm -rf "$PULLD_ACTION_DIR"
+          fi
           mkdir -p "$PULLD_ACTION_DIR"
           GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" init -q
           GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" \
@@ -205,6 +209,9 @@ jobs:
             exit 1
           fi
           test -f "${PULLD_ACTION_DIR}/dist/action.mjs"
+          BUNDLE_SHA256=$(sha256sum "${PULLD_ACTION_DIR}/dist/action.mjs" | awk '{print $1}')
+          echo "bundle_sha256=${BUNDLE_SHA256}" >> "$GITHUB_OUTPUT"
+          chmod -R a-w "$PULLD_ACTION_DIR"
 
       - name: Setup pnpm for dependency-updates
         if: ${{ inputs.routine == 'dependency-updates' && steps.pkg-manager.outputs.manager == 'pnpm' }}
@@ -431,6 +438,7 @@ jobs:
       - name: Run Pulld Automation Action
         shell: bash
         env:
+          EXPECTED_BUNDLE_SHA256: ${{ steps.pulld-runtime.outputs.bundle_sha256 }}
           GITHUB_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
           INPUT_RELAY_URL: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
           INPUT_TRIGGER: schedule
@@ -461,4 +469,10 @@ jobs:
           INPUT_AI_POLICY_URL: ${{ inputs.ai-policy-url || vars.PULLD_AI_POLICY_URL }}
         run: |
           set -euo pipefail
-          node "${RUNNER_TEMP}/pulld-action/dist/action.mjs"
+          BUNDLE_PATH="${RUNNER_TEMP}/pulld-action/dist/action.mjs"
+          ACTUAL_SHA256=$(sha256sum "$BUNDLE_PATH" | awk '{print $1}')
+          if [ -z "$EXPECTED_BUNDLE_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_BUNDLE_SHA256" ]; then
+            echo "::error::Pulld runtime bundle integrity check failed before execution."
+            exit 1
+          fi
+          node "$BUNDLE_PATH"

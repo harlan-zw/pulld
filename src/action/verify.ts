@@ -2,7 +2,8 @@ import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result } from '../types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -112,69 +113,84 @@ function formatExecFailure(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+const installedLockHashByWorkspace = new Map<string, string>()
+
+function hashLockfile(lockfilePath: string): string {
+  return createHash('sha256').update(readFileSync(lockfilePath)).digest('hex')
+}
+
 /**
  * Lazily installs workspace dependencies on the clean base checkout before any
- * agent patch is applied, sandboxed in Bubblewrap when available (hiding parent
- * `/proc` and credentials) and falling back to `--ignore-scripts` otherwise.
+ * agent patch is applied. Requires Bubblewrap so repository hooks and
+ * `.pnpmfile.cjs` cannot read parent `/proc` credentials or mutate `.git`.
  */
 export async function ensureVerifyDependencies(
   workspaceDir: string,
   options: EnsureVerifyDependenciesOptions = {},
 ): Promise<Result<boolean, string>> {
-  const hasPnpmLock = existsSync(join(workspaceDir, 'pnpm-lock.yaml'))
-  const hasNpmLock = !hasPnpmLock && existsSync(join(workspaceDir, 'package-lock.json'))
+  const resolvedWorkspace = resolve(workspaceDir)
+  const pnpmLockPath = join(resolvedWorkspace, 'pnpm-lock.yaml')
+  const npmLockPath = join(resolvedWorkspace, 'package-lock.json')
+  const hasPnpmLock = existsSync(pnpmLockPath)
+  const hasNpmLock = !hasPnpmLock && existsSync(npmLockPath)
   if (!hasPnpmLock && !hasNpmLock)
     return ok(false)
 
-  // Check manager-specific completion markers so a partial or empty node_modules is not treated as ready.
-  if (hasPnpmLock && existsSync(join(workspaceDir, 'node_modules', '.modules.yaml')))
-    return ok(false)
-  if (hasNpmLock && existsSync(join(workspaceDir, 'node_modules', '.package-lock.json')))
+  const lockHash = hashLockfile(hasPnpmLock ? pnpmLockPath : npmLockPath)
+  const priorHash = installedLockHashByWorkspace.get(resolvedWorkspace)
+  const markerReady = hasPnpmLock
+    ? existsSync(join(resolvedWorkspace, 'node_modules', '.modules.yaml'))
+    : existsSync(join(resolvedWorkspace, 'node_modules', '.package-lock.json'))
+  if (markerReady && (priorHash === undefined || priorHash === lockHash))
     return ok(false)
 
   const useBwrap = options.bwrapAvailable ?? await probeBwrapAvailable()
+  if (!useBwrap) {
+    return err('Lazy verify dependency installation requires Bubblewrap so repository hooks cannot access parent process credentials.')
+  }
+
   const runExec = options.exec ?? ((file, args, execOpts) => execFileAsync(file, [...args], execOpts))
-  const env = buildVerifyEnv(options.env ?? process.env, { isolated: useBwrap })
+  const env = buildVerifyEnv(options.env ?? process.env, { isolated: true })
   const execOpts = {
-    cwd: workspaceDir,
+    cwd: resolvedWorkspace,
     env,
     maxBuffer: 8 * 1024 * 1024,
     ...(options.signal ? { signal: options.signal } : {}),
   }
 
   const runSandboxed = (shellCmd: string) => {
-    const invocation = buildVerifyInvocation(shellCmd, workspaceDir, useBwrap)
+    const invocation = buildVerifyInvocation(shellCmd, resolvedWorkspace, true)
     return runExec(invocation.command, invocation.args, execOpts)
   }
 
   if (hasPnpmLock) {
-    if (!useBwrap) {
-      options.log?.('[pulld] system: Bubblewrap unavailable; installing verify dependencies with pnpm install --frozen-lockfile --ignore-scripts...')
-      return runSandboxed('pnpm install --frozen-lockfile --ignore-scripts').then(
-        () => ok(true),
-        (error: unknown) => err(`pnpm install failed:\n${formatExecFailure(error)}`),
-      )
-    }
     options.log?.('[pulld] system: Installing verify dependencies lazily inside Bubblewrap with pnpm install --frozen-lockfile...')
     const first = await runSandboxed('pnpm install --frozen-lockfile').then(
       () => ok(true),
       (error: unknown) => err(formatExecFailure(error)),
     )
-    if (first._tag === 'Ok')
+    if (first._tag === 'Ok') {
+      installedLockHashByWorkspace.set(resolvedWorkspace, lockHash)
       return first
+    }
     options.log?.('[pulld] system: pnpm install --frozen-lockfile failed; retrying with --ignore-scripts...')
-    return runSandboxed('pnpm install --frozen-lockfile --ignore-scripts').then(
+    const second = await runSandboxed('pnpm install --frozen-lockfile --ignore-scripts').then(
       () => ok(true),
       (error: unknown) => err(`pnpm install failed:\n${formatExecFailure(error)}`),
     )
+    if (second._tag === 'Ok')
+      installedLockHashByWorkspace.set(resolvedWorkspace, lockHash)
+    return second
   }
 
-  const npmCmd = useBwrap ? 'npm ci' : 'npm ci --ignore-scripts'
-  options.log?.(`[pulld] system: Installing verify dependencies lazily with ${npmCmd}...`)
-  return runSandboxed(npmCmd).then(
+  options.log?.('[pulld] system: Installing verify dependencies lazily inside Bubblewrap with npm ci...')
+  const npmResult = await runSandboxed('npm ci').then(
     () => ok(true),
     (error: unknown) => err(`npm ci failed:\n${formatExecFailure(error)}`),
   )
+  if (npmResult._tag === 'Ok')
+    installedLockHashByWorkspace.set(resolvedWorkspace, lockHash)
+  return npmResult
 }
 
 /**
@@ -226,9 +242,15 @@ export function buildVerifyInvocation(
     }
   }
   const resolvedWorkspace = resolve(workspaceDir)
+  const gitMetadataPath = join(resolvedWorkspace, '.git')
+  const gitRoBind = existsSync(gitMetadataPath)
+    ? ['--ro-bind', gitMetadataPath, gitMetadataPath]
+    : []
   // Mount --ro-bind / / before --proc /proc and --dev /dev so the new PID
   // namespace's /proc hides the parent node process's /proc/$PPID/environ, and
   // mount --tmpfs /tmp before --bind workspaceDir so workspaces under /tmp remain visible.
+  // Re-bind .git read-only after --bind workspaceDir so sandboxed install/test scripts
+  // cannot tamper with .git/hooks or .git/config executed by host git commands.
   return {
     command: 'bwrap',
     args: [
@@ -247,6 +269,7 @@ export function buildVerifyInvocation(
       '--bind',
       resolvedWorkspace,
       resolvedWorkspace,
+      ...gitRoBind,
       '--chdir',
       resolvedWorkspace,
       '--',
