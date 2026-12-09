@@ -1,5 +1,5 @@
 import type { LoadStateIssueOptions, StateIssueComment, StateIssueContext } from './action/state.ts'
-import type { BuildVerifyEnvOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
+import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
 import type { PublisherIdentity } from './profile.ts'
@@ -62,6 +62,7 @@ import {
   buildVerifyEnv,
   buildVerifyInvocation,
   defaultVerifyPatch,
+  ensureVerifyDependencies,
   normalizeActionBaseBranch,
   resolvePatchVerifyChain,
   resolveTrustedGitHubServerOrigin,
@@ -140,9 +141,10 @@ import {
 } from './tools.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
-export { buildVerifyEnv, buildVerifyInvocation, loadStateIssue }
+export { buildVerifyEnv, buildVerifyInvocation, ensureVerifyDependencies, loadStateIssue }
 export type {
   BuildVerifyEnvOptions,
+  EnsureVerifyDependenciesOptions,
   LoadStateIssueOptions,
   StateIssueComment,
   StateIssueContext,
@@ -2540,6 +2542,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         verifyCommand,
         workspaceDir: options.workspaceDir!,
         ...(verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable !== undefined ? { bwrapAvailable: sessionBwrapAvailable } : {}),
+        ...(verifyExecutor === defaultVerifyPatch ? { onLog: log } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       }))
       if (!outcome.passed) {

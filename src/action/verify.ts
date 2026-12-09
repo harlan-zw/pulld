@@ -1,6 +1,8 @@
 import type { SafeOutputProposal } from '../protocol.ts'
+import type { Result } from '../types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -37,7 +39,21 @@ export interface VerifyExecutionInput {
   verifyCommand: string
   workspaceDir: string
   bwrapAvailable?: boolean
+  /** Install JS workspace dependencies lazily on the clean base commit when `node_modules` is missing. Defaults to true. */
+  ensureDeps?: boolean
+  onLog?: (line: string) => void
   signal?: AbortSignal
+}
+
+export interface EnsureVerifyDependenciesOptions {
+  env?: NodeJS.ProcessEnv
+  signal?: AbortSignal
+  log?: (line: string) => void
+  exec?: (
+    file: string,
+    args: readonly string[],
+    options: { cwd: string, env: Record<string, string>, maxBuffer: number, signal?: AbortSignal },
+  ) => Promise<{ stdout: string, stderr: string }>
 }
 
 export interface VerifyExecutionResult {
@@ -84,6 +100,62 @@ export async function runGitResetClean(workspaceDir: string): Promise<void> {
   await execFileAsync('git', ['clean', '-fd'], { cwd: workspaceDir, maxBuffer: 1024 * 1024 }).catch(() => {
     // Best-effort clean before/after verify round.
   })
+}
+
+function formatExecFailure(error: unknown): string {
+  const stdout = typeof error === 'object' && error !== null && 'stdout' in error ? String(error.stdout) : ''
+  const stderr = typeof error === 'object' && error !== null && 'stderr' in error ? String(error.stderr) : ''
+  const combined = `${stdout}${stderr}`.trim()
+  if (combined.length > 0)
+    return combined
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Lazily installs workspace dependencies on the clean base checkout before any
+ * agent patch is applied, using a sanitized environment with zero secrets.
+ */
+export async function ensureVerifyDependencies(
+  workspaceDir: string,
+  options: EnsureVerifyDependenciesOptions = {},
+): Promise<Result<boolean, string>> {
+  if (existsSync(join(workspaceDir, 'node_modules')))
+    return ok(false)
+
+  const hasPnpmLock = existsSync(join(workspaceDir, 'pnpm-lock.yaml'))
+  const hasNpmLock = !hasPnpmLock && existsSync(join(workspaceDir, 'package-lock.json'))
+  if (!hasPnpmLock && !hasNpmLock)
+    return ok(false)
+
+  const runExec = options.exec ?? ((file, args, execOpts) => execFileAsync(file, [...args], execOpts))
+  const env = buildVerifyEnv(options.env ?? process.env, { isolated: false })
+  const execOpts = {
+    cwd: workspaceDir,
+    env,
+    maxBuffer: 8 * 1024 * 1024,
+    ...(options.signal ? { signal: options.signal } : {}),
+  }
+
+  if (hasPnpmLock) {
+    options.log?.('[pulld] system: Installing verify dependencies lazily with pnpm install --frozen-lockfile...')
+    const first = await runExec('pnpm', ['install', '--frozen-lockfile'], execOpts).then(
+      () => ok(true),
+      (error: unknown) => err(formatExecFailure(error)),
+    )
+    if (first._tag === 'Ok')
+      return first
+    options.log?.('[pulld] system: pnpm install --frozen-lockfile failed; retrying with --ignore-scripts...')
+    return runExec('pnpm', ['install', '--frozen-lockfile', '--ignore-scripts'], execOpts).then(
+      () => ok(true),
+      (error: unknown) => err(`pnpm install failed:\n${formatExecFailure(error)}`),
+    )
+  }
+
+  options.log?.('[pulld] system: Installing verify dependencies lazily with npm ci...')
+  return runExec('npm', ['ci'], execOpts).then(
+    () => ok(true),
+    (error: unknown) => err(`npm ci failed:\n${formatExecFailure(error)}`),
+  )
 }
 
 /**
@@ -386,6 +458,20 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         }
       }
       switchedBaseRef = true
+    }
+
+    if (input.ensureDeps !== false) {
+      const depsOutcome = await ensureVerifyDependencies(input.workspaceDir, {
+        ...(input.onLog ? { log: input.onLog } : {}),
+        ...(input.signal ? { signal: input.signal } : {}),
+      })
+      if (depsOutcome._tag === 'Err') {
+        return {
+          passed: false,
+          output: `Failed to install verify dependencies in round ${input.round}:\n${depsOutcome.error}`,
+          ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+        }
+      }
     }
 
     const patchChain = [...(input.ancestorProposals ?? []), input.proposal]

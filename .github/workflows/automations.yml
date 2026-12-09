@@ -196,6 +196,7 @@ jobs:
           PROMPT: ${{ inputs.prompt }}
           PROMPT_FILE: ${{ inputs.prompt-file }}
           VERIFY_CMD: ${{ inputs.verify }}
+          TOOLS_INPUT: ${{ inputs.tools }}
           ALLOWED_TOOLS: ${{ inputs.allowed-tools }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
         run: |
@@ -267,45 +268,57 @@ jobs:
           echo "state_key=${EFFECTIVE_STATE_KEY}" >> "$GITHUB_OUTPUT"
 
           NEEDS_VERIFY_DEPS="false"
+          NEEDS_PNPM_SETUP="false"
+          NEEDS_BWRAP="false"
+          if [ -n "${SCRIPT//[[:space:]]/}" ] || [ -n "${TOOLS_INPUT//[[:space:]]/}" ] || [ -n "${VERIFY_CMD//[[:space:]]/}" ]; then
+            NEEDS_BWRAP="true"
+          fi
           if [ -n "${VERIFY_CMD//[[:space:]]/}" ]; then
-            NEEDS_VERIFY_DEPS="true"
-            if [ "$ROUTINE" = "ci-review" ] && [ -z "$SCRIPT" ] && [ -f "$CONTEXT_PATH" ]; then
-              ACTIONABLE_COUNT=$(CONTEXT_PATH="$CONTEXT_PATH" node -e '
-                const fs = require("node:fs")
-                try {
-                  const ctx = JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
-                  console.log(Array.isArray(ctx.failedRuns) ? ctx.failedRuns.length : -1)
-                }
-                catch {
-                  console.log(-1)
-                }
-              ')
-              if [ "$ACTIONABLE_COUNT" = "0" ]; then
-                NEEDS_VERIFY_DEPS="false"
-              fi
-            elif [ "$ROUTINE" = "dependency-updates" ] && [ -z "$SCRIPT" ] && [ -f "$CONTEXT_PATH" ]; then
-              OUTDATED_COUNT=$(CONTEXT_PATH="$CONTEXT_PATH" node -e '
-                const fs = require("node:fs")
-                try {
-                  const ctx = JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
-                  const data = ctx.outdatedDependencies
-                  if (Array.isArray(data)) console.log(data.length)
-                  else if (data && typeof data === "object") console.log(Object.keys(data).length)
-                  else console.log(-1)
-                }
-                catch {
-                  console.log(-1)
-                }
-              ')
-              if [ "$OUTDATED_COUNT" = "0" ]; then
-                NEEDS_VERIFY_DEPS="false"
+            NEEDS_PNPM_SETUP="true"
+            # Custom scripts install verify dependencies lazily inside the action only when propose_patch runs.
+            if [ -z "${SCRIPT//[[:space:]]/}" ]; then
+              NEEDS_VERIFY_DEPS="true"
+              if [ "$ROUTINE" = "ci-review" ] && [ -f "$CONTEXT_PATH" ]; then
+                ACTIONABLE_COUNT=$(CONTEXT_PATH="$CONTEXT_PATH" node -e '
+                  const fs = require("node:fs")
+                  try {
+                    const ctx = JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
+                    console.log(Array.isArray(ctx.failedRuns) ? ctx.failedRuns.length : -1)
+                  }
+                  catch {
+                    console.log(-1)
+                  }
+                ')
+                if [ "$ACTIONABLE_COUNT" = "0" ]; then
+                  NEEDS_VERIFY_DEPS="false"
+                  NEEDS_PNPM_SETUP="false"
+                fi
+              elif [ "$ROUTINE" = "dependency-updates" ] && [ -f "$CONTEXT_PATH" ]; then
+                OUTDATED_COUNT=$(CONTEXT_PATH="$CONTEXT_PATH" node -e '
+                  const fs = require("node:fs")
+                  try {
+                    const ctx = JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
+                    const data = ctx.outdatedDependencies
+                    if (Array.isArray(data)) console.log(data.length)
+                    else if (data && typeof data === "object") console.log(Object.keys(data).length)
+                    else console.log(-1)
+                  }
+                  catch {
+                    console.log(-1)
+                  }
+                ')
+                if [ "$OUTDATED_COUNT" = "0" ]; then
+                  NEEDS_VERIFY_DEPS="false"
+                fi
               fi
             fi
           fi
+          echo "needs_bwrap=${NEEDS_BWRAP}" >> "$GITHUB_OUTPUT"
+          echo "needs_pnpm_setup=${NEEDS_PNPM_SETUP}" >> "$GITHUB_OUTPUT"
           echo "needs_verify_deps=${NEEDS_VERIFY_DEPS}" >> "$GITHUB_OUTPUT"
 
-      - name: Ensure bubblewrap for isolated verify
-        if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' }}
+      - name: Ensure bubblewrap for isolated automation and verify
+        if: ${{ steps.prepare.outputs.needs_bwrap == 'true' }}
         shell: bash
         run: |
           if ! command -v bwrap >/dev/null 2>&1; then
@@ -313,13 +326,13 @@ jobs:
           fi
 
       - name: Setup pnpm for verify
-        if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && inputs.routine != 'dependency-updates' && steps.pkg-manager.outputs.manager == 'pnpm' }}
+        if: ${{ steps.prepare.outputs.needs_pnpm_setup == 'true' && inputs.routine != 'dependency-updates' && steps.pkg-manager.outputs.manager == 'pnpm' }}
         uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
         with:
           version: ${{ steps.pkg-manager.outputs.pnpm_version }}
 
-      - name: Setup Node.js for verify
-        if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && !(inputs.routine == 'dependency-updates' && steps.pkg-manager.outputs.manager != 'none') }}
+      - name: Setup Node.js 24
+        if: ${{ !(inputs.routine == 'dependency-updates' && steps.pkg-manager.outputs.manager != 'none') }}
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 24
@@ -373,33 +386,73 @@ jobs:
             fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
           '
 
+      - name: Checkout Pulld runtime at pinned workflow SHA
+        shell: bash
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$WORKFLOW_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid job.workflow_repository: ${WORKFLOW_REPO}"
+            exit 1
+          fi
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid job.workflow_sha: ${WORKFLOW_SHA}"
+            exit 1
+          fi
+          SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+          SERVER_URL="${SERVER_URL%/}"
+          if [[ ! "$SERVER_URL" =~ ^https://[^/@[:space:]]+$ ]]; then
+            echo "::error::Invalid GITHUB_SERVER_URL: ${SERVER_URL}"
+            exit 1
+          fi
+          PULLD_ACTION_DIR="${RUNNER_TEMP}/pulld-action"
+          rm -rf "$PULLD_ACTION_DIR"
+          mkdir -p "$PULLD_ACTION_DIR"
+          GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" init -q
+          GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" \
+            -c protocol.allow=never \
+            -c protocol.https.allow=always \
+            -c credential.helper= \
+            fetch --depth 1 --no-tags -- "${SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$PULLD_ACTION_DIR" checkout -q --detach FETCH_HEAD
+          if [ "$(git -C "$PULLD_ACTION_DIR" rev-parse HEAD)" != "$WORKFLOW_SHA" ]; then
+            echo "::error::Checked out SHA does not match job.workflow_sha"
+            exit 1
+          fi
+          test -f "${PULLD_ACTION_DIR}/dist/action.mjs"
+
       - name: Run Pulld Automation Action
-        uses: harlan-zw/pulld@v0
-        with:
-          relay-url: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
-          trigger: schedule
-          trust-tier: trusted
-          priority: ${{ inputs.priority }}
-          routine: ${{ inputs.routine }}
-          automation-script: ${{ inputs.script }}
-          prompt: ${{ inputs.prompt || steps.prepare.outputs.default_prompt }}
-          prompt-file: ${{ inputs.prompt-file }}
-          agent: ${{ inputs.agent }}
-          model: ${{ inputs.model }}
-          allowed-outputs: ${{ inputs.allowed-outputs }}
-          allowed-tools: ${{ steps.prepare.outputs.allowed_tools }}
-          tools: ${{ inputs.tools }}
-          tool-secrets: ${{ secrets.tool-secrets }}
-          verify: ${{ inputs.verify }}
-          max-verify-rounds: ${{ inputs.max-verify-rounds }}
-          wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
-          context-file: /tmp/pulld-schedule-context.json
-          state-key: ${{ steps.prepare.outputs.state_key }}
-          app-id: ${{ inputs.app-id || vars.PULLD_APP_ID }}
-          app-private-key: ${{ secrets.app-private-key || secrets.PULLD_APP_PRIVATE_KEY }}
-          bot-name: ${{ inputs.bot-name }}
-          bot-email: ${{ inputs.bot-email }}
-          oidc-audience: ${{ inputs.oidc-audience }}
-          metadata-json: ${{ inputs.metadata-json }}
-          ai-policy-url: ${{ inputs.ai-policy-url || vars.PULLD_AI_POLICY_URL }}
-          github-token: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
+          INPUT_RELAY_URL: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
+          INPUT_TRIGGER: schedule
+          INPUT_TRUST_TIER: trusted
+          INPUT_PRIORITY: ${{ inputs.priority }}
+          INPUT_ROUTINE: ${{ inputs.routine }}
+          INPUT_AUTOMATION_SCRIPT: ${{ inputs.script }}
+          INPUT_PROMPT: ${{ inputs.prompt || steps.prepare.outputs.default_prompt }}
+          INPUT_PROMPT_FILE: ${{ inputs.prompt-file }}
+          INPUT_AGENT: ${{ inputs.agent }}
+          INPUT_MODEL: ${{ inputs.model }}
+          INPUT_ALLOWED_OUTPUTS: ${{ inputs.allowed-outputs }}
+          INPUT_ALLOWED_TOOLS: ${{ steps.prepare.outputs.allowed_tools }}
+          INPUT_TOOLS: ${{ inputs.tools }}
+          INPUT_TOOL_SECRETS: ${{ secrets.tool-secrets }}
+          INPUT_VERIFY: ${{ inputs.verify }}
+          INPUT_MAX_VERIFY_ROUNDS: ${{ inputs.max-verify-rounds }}
+          INPUT_WAIT_FOR_DAEMON_SEC: ${{ inputs.wait-for-daemon }}
+          INPUT_CONTEXT_FILE: /tmp/pulld-schedule-context.json
+          INPUT_STATE_KEY: ${{ steps.prepare.outputs.state_key }}
+          INPUT_APP_ID: ${{ inputs.app-id || vars.PULLD_APP_ID }}
+          INPUT_APP_PRIVATE_KEY: ${{ secrets.app-private-key || secrets.PULLD_APP_PRIVATE_KEY }}
+          INPUT_BOT_NAME: ${{ inputs.bot-name }}
+          INPUT_BOT_EMAIL: ${{ inputs.bot-email }}
+          INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+          INPUT_METADATA_JSON: ${{ inputs.metadata-json }}
+          INPUT_AI_POLICY_URL: ${{ inputs.ai-policy-url || vars.PULLD_AI_POLICY_URL }}
+        run: |
+          set -euo pipefail
+          node "${RUNNER_TEMP}/pulld-action/dist/action.mjs"
