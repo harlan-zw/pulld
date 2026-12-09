@@ -201,6 +201,7 @@ export interface RunActionOptions {
   toolRegistry?: PulldToolRegistry
   maxToolCalls?: number
   baseRef?: string
+  baseRefIsLiteralBranch?: boolean
   prNumber?: number
   issueNumber?: number
   workspaceDir?: string
@@ -777,10 +778,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     : undefined
   const trimmedOptionsBaseRef = options.baseRef?.trim() || undefined
   const effectivePolicyBaseRef = trimmedOptionsBaseRef || payloadBaseRef || payloadDefaultBranch
-  const policyBaseRefIsLiteralBranch = effectivePolicyBaseRef !== undefined && (
-    trimmedOptionsBaseRef === undefined
-    || trimmedOptionsBaseRef === payloadBaseRef
-    || trimmedOptionsBaseRef === payloadDefaultBranch
+  const policyBaseRefIsLiteralBranch = options.baseRefIsLiteralBranch ?? (
+    effectivePolicyBaseRef !== undefined && (
+      trimmedOptionsBaseRef === undefined
+      || trimmedOptionsBaseRef === payloadBaseRef
+      || trimmedOptionsBaseRef === payloadDefaultBranch
+    )
   )
   let repoConfig = defaultRepoPulldConfig()
   let repoConfigPinnedToBaseRef = false
@@ -3424,6 +3427,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(effectiveModel ? { model: effectiveModel } : {}),
         allowedOutputs: repairAllowedOutputs,
         ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef } : {}),
+        ...(policyBaseRefIsLiteralBranch ? { baseRefIsLiteralBranch: true } : {}),
         prNumber: autoRepairHandoff.prNumber,
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
@@ -3732,7 +3736,10 @@ export async function runActionFromEnv(
   if (!headSha.trim())
     return err({ _tag: 'Configuration', message: 'GITHUB_SHA is required.' })
 
-  const baseRef = overrides.baseRef ?? (env.INPUT_BASE_REF?.trim() || env.PULLD_BASE_REF?.trim() || env.GITHUB_BASE_REF?.trim() || eventMeta.baseRef)
+  const explicitBaseRefInput = overrides.baseRef?.trim() || env.INPUT_BASE_REF?.trim() || undefined
+  const githubBranchBaseRef = env.PULLD_BASE_REF?.trim() || env.GITHUB_BASE_REF?.trim() || eventMeta.baseRef
+  const baseRef = explicitBaseRefInput || githubBranchBaseRef
+  const baseRefIsLiteralBranch = overrides.baseRefIsLiteralBranch ?? (explicitBaseRefInput === undefined && githubBranchBaseRef !== undefined)
   const workspaceDir = overrides.workspaceDir ?? env.GITHUB_WORKSPACE ?? process.cwd()
   const trustedPromptRef = await resolveTrustedModuleRef(workspaceDir, baseRef, eventMeta.defaultBranch)
 
@@ -3976,6 +3983,7 @@ export async function runActionFromEnv(
     ...(automationScript ? { automationScript } : {}),
     ...(routine ? { routine } : {}),
     ...(baseRef ? { baseRef } : {}),
+    ...(baseRefIsLiteralBranch ? { baseRefIsLiteralBranch: true } : {}),
     ...(model ? { model } : {}),
     ...(verifyCommand ? { verifyCommand } : {}),
     ...(lazyVerifyDeps ? { lazyVerifyDeps: true } : {}),
