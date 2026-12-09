@@ -72,7 +72,8 @@ jobs:
           const rawRepos = hasReposOverride ? reposOverride : (process.env.PULLD_FLEET_REPOS ?? '')
           const eventName = (process.env.GITHUB_EVENT_NAME ?? 'schedule').trim().toLowerCase()
           const rawStagger = Number.parseInt((process.env.PULLD_STAGGER_SEC ?? '20').trim(), 10)
-          const staggerSec = Number.isFinite(rawStagger) && rawStagger >= 0 ? Math.min(rawStagger, 120) : 20
+          const requestedStaggerSec = Number.isFinite(rawStagger) && rawStagger >= 0 ? Math.min(rawStagger, 120) : 20
+          const MAX_STAGGER_BUDGET_SEC = 1200
           const RECENT_RUN_WINDOW_MS = 6 * 24 * 60 * 60 * 1000
           const seen = new Set()
           const repos = []
@@ -91,6 +92,10 @@ jobs:
             console.error('::error::PULLD_FLEET_REPOS is empty.')
             process.exit(1)
           }
+
+          const staggerSec = repos.length > 1
+            ? Math.min(requestedStaggerSec, Math.floor(MAX_STAGGER_BUDGET_SEC / (repos.length - 1)))
+            : 0
 
           const workflowFile = (process.env.PULLD_WORKFLOW_FILE ?? 'pulld-automations.yml').trim()
           const routine = (process.env.PULLD_ROUTINE ?? '').trim()

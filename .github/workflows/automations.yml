@@ -359,12 +359,20 @@ jobs:
       - name: Ensure bubblewrap for isolated automation and verify
         if: ${{ steps.prepare.outputs.needs_bwrap == 'true' }}
         shell: bash
+        env:
+          VERIFY_CMD: ${{ inputs.verify }}
         run: |
           if ! command -v bwrap >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
           fi
-          if command -v bwrap >/dev/null 2>&1 && ! bwrap --ro-bind / / /bin/true >/dev/null 2>&1; then
+          if command -v bwrap >/dev/null 2>&1 && ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+          fi
+          if [ -n "${VERIFY_CMD//[[:space:]]/}" ]; then
+            if ! command -v bwrap >/dev/null 2>&1 || ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
+              echo "::error::Bubblewrap PID namespace isolation is required for patch verification."
+              exit 1
+            fi
           fi
 
       - name: Setup pnpm for verify

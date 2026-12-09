@@ -2557,7 +2557,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         verifiedBaseCommits.clear()
         verifiedExpectedBaseBranches.clear()
         verifyRounds.push({ round, passed: false, outputTail })
-        const preview = outputTail.split(/\r?\n/).map(line => line.trim()).filter(Boolean).slice(0, 2).join(' | ').slice(0, 240)
+        const preview = outputTail
+          .split(/\r?\n/)
+          .map(line => line.trim())
+          .filter(Boolean)
+          .slice(0, 2)
+          .join(' | ')
+          .replaceAll('::', ': :')
+          .slice(0, 240)
         log(`[pulld] system: Verify round ${round}${label} failed${preview ? `: ${preview}` : '.'}`)
         sendFrame({
           _tag: 'ClientVerifyResult',
