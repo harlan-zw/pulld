@@ -1,0 +1,657 @@
+import type { ActionWebSocket } from '../src/action.ts'
+import type { SafeOutputProposal } from '../src/protocol.ts'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import { formatActionSummaryMarkdown, runAction } from '../src/action.ts'
+import {
+  computeHeadCiStatus,
+  DEFAULT_AUTO_MERGE_LABEL,
+  evaluatePostReviewGovernance,
+  extractEventMetadata,
+  routeCheckRunEvent,
+  ZERO_TOUCH_EVENTS,
+} from '../src/action/router.ts'
+import { evaluateMergeRiskFloor } from '../src/presets/merge-risk.ts'
+import { BUILTIN_REVIEW_POLICIES } from '../src/presets/policy.ts'
+import { defaultRepoPulldConfig, resolveZeroTouchDefaults } from '../src/repo-policy.ts'
+import { ok } from '../src/types.ts'
+
+class MockActionSocket implements ActionWebSocket {
+  readyState = 1
+  sent: string[] = []
+  private listeners = new Map<string, Array<(event: unknown) => void>>()
+
+  constructor(public readonly url: string) {}
+
+  send(data: string): void {
+    this.sent.push(data)
+  }
+
+  close(): void {
+    this.readyState = 3
+    this.emit('close', {})
+  }
+
+  addEventListener(type: 'open' | 'message' | 'close' | 'error', listener: (event: unknown) => void): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(listener)
+    this.listeners.set(type, list)
+  }
+
+  open(): void {
+    this.emit('open', {})
+  }
+
+  receive(frame: unknown): void {
+    this.emit('message', { data: JSON.stringify(frame) })
+  }
+
+  private emit(type: string, event: unknown): void {
+    for (const listener of this.listeners.get(type) ?? [])
+      listener(event)
+  }
+}
+
+describe('check_run.rerequested routing', () => {
+  it('routes rerequested pulld check runs and ignores non-pulld or non-rerequested events', () => {
+    expect(ZERO_TOUCH_EVENTS.has('check_run')).toBe(true)
+
+    const matched = routeCheckRunEvent({
+      action: 'rerequested',
+      check_run: {
+        name: 'pulld / review',
+        head_sha: '1111111222222233333334444444555555566666',
+        pull_requests: [{ number: 42 }],
+      },
+    })
+    expect(matched).toEqual({
+      _tag: 'Review',
+      checkRunName: 'pulld / review',
+      prNumber: 42,
+      headSha: '1111111222222233333334444444555555566666',
+    })
+
+    const noPrInPayload = routeCheckRunEvent({
+      action: 'rerequested',
+      check_run: {
+        name: 'Pulld Review',
+        head_sha: 'abcdef1234567890abcdef1234567890abcdef12',
+        pull_requests: [],
+      },
+    })
+    expect(noPrInPayload).toEqual({
+      _tag: 'Review',
+      checkRunName: 'Pulld Review',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+    })
+
+    expect(routeCheckRunEvent({
+      action: 'rerequested',
+      check_run: { name: 'CI / unit-tests', head_sha: 'abcdef1234567890abcdef1234567890abcdef12' },
+    })._tag).toBe('Ignore')
+
+    expect(routeCheckRunEvent({
+      action: 'completed',
+      check_run: { name: 'pulld / review', head_sha: 'abcdef1234567890abcdef1234567890abcdef12' },
+    })._tag).toBe('Ignore')
+
+    const meta = extractEventMetadata({
+      action: 'rerequested',
+      repository: { full_name: 'harlan-zw/pulld', id: 100 },
+      check_run: {
+        name: 'pulld / review',
+        head_sha: 'abcdef1234567890abcdef1234567890abcdef12',
+        pull_requests: [{
+          number: 77,
+          base: { ref: 'main' },
+          head: { repo: { id: 100 } },
+        }],
+      },
+    })
+    expect(meta).toMatchObject({
+      prNumber: 77,
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      baseRef: 'main',
+    })
+    expect(meta.isFork).toBeUndefined()
+
+    const defaults = resolveZeroTouchDefaults({
+      eventName: 'check_run',
+      eventAction: 'rerequested',
+      config: defaultRepoPulldConfig(),
+    })
+    expect(defaults?.trigger).toBe('pr_review')
+    expect(resolveZeroTouchDefaults({
+      eventName: 'check_run',
+      eventAction: 'completed',
+      config: defaultRepoPulldConfig(),
+    })).toBeNull()
+  })
+
+  it('resolves open PR by check_run.head_sha and forces a fresh review even when head was already reviewed', async () => {
+    const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+    let submittedJob: Record<string, unknown> | null = null
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      if (method === 'GET' && url.includes(`/commits/${headSha}/pulls`)) {
+        return new Response(JSON.stringify([
+          {
+            number: 88,
+            state: 'open',
+            head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+            base: { ref: 'main' },
+            labels: [],
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/88/files'))
+        return new Response(JSON.stringify([{ filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1 }]), { status: 200 })
+      if (method === 'GET' && url.includes('/issues/88/comments')) {
+        return new Response(JSON.stringify([
+          {
+            id: 1,
+            user: { login: 'github-actions[bot]' },
+            body: `<!-- pulld:overview:pr-88 -->\n<!-- pulld:reviewed-sha:${headSha} -->\n🟢 **Ready**`,
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/88/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'PATCH' && url.includes('/issues/comments/1'))
+        return new Response(JSON.stringify({ id: 1, html_url: 'https://github.com/harlan-zw/pulld/pull/88#issuecomment-1' }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/graphql'))
+        return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        submittedJob = body
+        return new Response(JSON.stringify({ id: String(body.id ?? 'job-rereq') }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      eventName: 'check_run',
+      eventPayload: {
+        action: 'rerequested',
+        check_run: {
+          name: 'pulld / review',
+          head_sha: headSha,
+          pull_requests: [],
+        },
+      },
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-rereq'
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 1,
+              ts: 1,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'post_review', prNumber: 88, event: 'COMMENT', body: '', comments: [], findings: [], worth: 3 },
+            },
+          })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok')
+      expect(res.value.status).toBe('succeeded')
+    expect(submittedJob).toMatchObject({
+      trigger: 'pr_review',
+      repo: { prNumber: 88 },
+    })
+
+    // Non-pulld check run exits neutrally with zero job submission
+    const ignoredRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      eventName: 'check_run',
+      eventPayload: {
+        action: 'rerequested',
+        check_run: { name: 'Check / test', head_sha: headSha, pull_requests: [{ number: 88 }] },
+      },
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(ignoredRes._tag).toBe('Ok')
+    if (ignoredRes._tag === 'Ok') {
+      expect(ignoredRes.value.status).toBe('neutral')
+      expect(ignoredRes.value.neutralReason).toBe('no_op')
+    }
+  })
+})
+
+describe('real CI status and harlan-agent-auto-merge governance', () => {
+  const containedFloor = evaluateMergeRiskFloor([
+    { path: 'src/util.ts', status: 'modified', additions: 8, deletions: 2, previousFilename: null },
+    { path: 'test/util.test.ts', status: 'modified', additions: 12, deletions: 0, previousFilename: null },
+  ], BUILTIN_REVIEW_POLICIES.balanced.mergeRisk)
+
+  const sensitiveFloor = evaluateMergeRiskFloor([
+    { path: 'src/auth/session.ts', status: 'modified', additions: 6, deletions: 1, previousFilename: null },
+    { path: 'test/session.test.ts', status: 'modified', additions: 8, deletions: 0, previousFilename: null },
+  ], BUILTIN_REVIEW_POLICIES.balanced.mergeRisk)
+
+  const protectedFloor = evaluateMergeRiskFloor([
+    { path: '.github/workflows/ci.yml', status: 'modified', additions: 4, deletions: 1, previousFilename: null },
+  ], BUILTIN_REVIEW_POLICIES.balanced.mergeRisk)
+
+  const cleanReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
+    type: 'post_review',
+    prNumber: 42,
+    event: 'COMMENT',
+    body: '',
+    comments: [],
+    findings: [],
+    worth: 3,
+    visionFit: 'Aligned',
+    scopeFit: 'Focused',
+  }
+
+  it('computes real head CI status while ignoring Pulld check runs', () => {
+    expect(computeHeadCiStatus({
+      checkRuns: [
+        { name: 'pulld / review', status: 'in_progress', conclusion: null },
+        { name: 'Check / test', status: 'completed', conclusion: 'success' },
+      ],
+    })).toBe('passed')
+
+    expect(computeHeadCiStatus({
+      checkRuns: [
+        { name: 'pulld / review', status: 'completed', conclusion: 'failure' },
+        { name: 'Check / test', status: 'completed', conclusion: 'success' },
+      ],
+    })).toBe('passed')
+
+    expect(computeHeadCiStatus({
+      checkRuns: [
+        { name: 'Check / test', status: 'completed', conclusion: 'failure' },
+        { name: 'Check / lint', status: 'completed', conclusion: 'success' },
+      ],
+    })).toBe('failed')
+
+    expect(computeHeadCiStatus({
+      checkRuns: [{ name: 'Check / test', status: 'in_progress', conclusion: null }],
+    })).toBe('pending')
+
+    expect(computeHeadCiStatus({
+      checkRuns: [{ name: 'pulld / review', status: 'completed', conclusion: 'success' }],
+    })).toBe('pending')
+
+    expect(computeHeadCiStatus({
+      checkRuns: [{ name: 'Check / test', status: 'completed', conclusion: 'success' }],
+      commitStatuses: [{ context: 'vercel', state: 'failure' }],
+    })).toBe('failed')
+  })
+
+  it('enforces real ciStatus and harlan-agent-auto-merge per-PR opt-in with strict safety fences', () => {
+    const repoDisabledConfig = { ...defaultRepoPulldConfig(), autoMerge: false }
+
+    // Repo autoMerge: false blocks without opt-in label
+    const withoutLabel = evaluatePostReviewGovernance({
+      postReview: cleanReview,
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoDisabledConfig,
+      ciStatus: 'passed',
+      prLabels: ['enhancement'],
+    })
+    expect(withoutLabel.autoMergeAllowed).toBe(false)
+    expect(withoutLabel.autoMergeOptIn).toBe(false)
+
+    // PR with harlan-agent-auto-merge qualifies when safe and CI passed
+    const withLabelPassed = evaluatePostReviewGovernance({
+      postReview: cleanReview,
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoDisabledConfig,
+      ciStatus: 'passed',
+      prLabels: [DEFAULT_AUTO_MERGE_LABEL],
+    })
+    expect(withLabelPassed.autoMergeAllowed).toBe(true)
+    expect(withLabelPassed.autoMergeOptIn).toBe(true)
+
+    // Failed CI blocks auto-merge even with harlan-agent-auto-merge label
+    const failedCi = evaluatePostReviewGovernance({
+      postReview: cleanReview,
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoDisabledConfig,
+      ciStatus: 'failed',
+      prLabels: [DEFAULT_AUTO_MERGE_LABEL],
+    })
+    expect(failedCi.autoMergeAllowed).toBe(false)
+    expect(failedCi.autoMergeDenyReason).toContain('CI checks failed')
+
+    // Sensitive paths still block even with harlan-agent-auto-merge label
+    expect(evaluatePostReviewGovernance({
+      postReview: cleanReview,
+      floor: sensitiveFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoDisabledConfig,
+      ciStatus: 'passed',
+      prLabels: [DEFAULT_AUTO_MERGE_LABEL],
+    }).autoMergeAllowed).toBe(false)
+
+    // Protected paths still block even with harlan-agent-auto-merge label
+    expect(evaluatePostReviewGovernance({
+      postReview: cleanReview,
+      floor: protectedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoDisabledConfig,
+      ciStatus: 'passed',
+      prLabels: [DEFAULT_AUTO_MERGE_LABEL],
+    }).autoMergeAllowed).toBe(false)
+
+    // Untrusted/fork PRs still block even with harlan-agent-auto-merge label
+    expect(evaluatePostReviewGovernance({
+      postReview: cleanReview,
+      floor: containedFloor,
+      trustTier: 'untrusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoDisabledConfig,
+      ciStatus: 'passed',
+      prLabels: [DEFAULT_AUTO_MERGE_LABEL],
+    }).autoMergeAllowed).toBe(false)
+
+    // Blocking findings still block even with harlan-agent-auto-merge label
+    expect(evaluatePostReviewGovernance({
+      postReview: {
+        ...cleanReview,
+        findings: [{ summary: 'Crash on null', proof: 'Dereferences null.', severity: 'high', confidence: 90 }],
+      },
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoDisabledConfig,
+      ciStatus: 'passed',
+      prLabels: [DEFAULT_AUTO_MERGE_LABEL],
+    }).autoMergeAllowed).toBe(false)
+  })
+
+  it('blocks enable_auto_merge in runAction when head CI check runs failed and allows when CI passed with opt-in label', async () => {
+    const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+
+    const runWithCi = async (ciConclusion: 'success' | 'failure') => {
+      let gqlAutoMergeCalls = 0
+      const logs: string[] = []
+      const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+        if (method === 'GET' && url.includes('/pulls/71/files')) {
+          return new Response(JSON.stringify([
+            { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 1 },
+            { filename: 'test/util.test.ts', status: 'modified', additions: 10, deletions: 0 },
+          ]), { status: 200 })
+        }
+        if (method === 'GET' && url.includes(`/commits/${headSha}/check-runs`)) {
+          return new Response(JSON.stringify({
+            check_runs: [
+              { name: 'pulld / review', status: 'in_progress', conclusion: null },
+              { name: 'Check / check', status: 'completed', conclusion: ciConclusion },
+            ],
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.includes(`/commits/${headSha}/status`))
+          return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+        if (method === 'GET' && url.includes('/pulls/71')) {
+          return new Response(JSON.stringify({
+            number: 71,
+            state: 'open',
+            node_id: 'PR_kwDO_71',
+            mergeable_state: 'clean',
+            head: { repo: { full_name: 'harlan-zw/pulld' } },
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.includes('/issues/71/comments'))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.includes('/issues/71/comments'))
+          return new Response(JSON.stringify({ id: 7101, html_url: 'https://github.com/harlan-zw/pulld/pull/71#issuecomment-7101' }), { status: 201 })
+        if (method === 'PATCH' && url.includes('/issues/comments/7101'))
+          return new Response(JSON.stringify({ id: 7101, html_url: 'https://github.com/harlan-zw/pulld/pull/71#issuecomment-7101' }), { status: 200 })
+        if (method === 'POST' && url.endsWith('/graphql')) {
+          if (String(body.query ?? '').includes('enablePullRequestAutoMerge')) {
+            gqlAutoMergeCalls++
+            return new Response(JSON.stringify({ data: { enablePullRequestAutoMerge: { pullRequest: { id: 'PR_kwDO_71', autoMergeRequest: { enabledAt: '2026-12-09T00:00:00Z' } } } } }), { status: 200 })
+          }
+          return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), { status: 200 })
+        }
+        if (method === 'POST' && url.endsWith('/v1/jobs'))
+          return new Response(JSON.stringify({ id: String(body.id ?? 'job-ci') }), { status: 201 })
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const res = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha,
+        eventName: 'pull_request',
+        eventPayload: {
+          action: 'opened',
+          pull_request: {
+            number: 71,
+            title: 'chore: update helper',
+            head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+            base: { ref: 'main' },
+            labels: [{ name: DEFAULT_AUTO_MERGE_LABEL }],
+          },
+        },
+        skipSnapshot: true,
+        githubToken: 'ghs_test_token',
+        relayToken: 'static-client-token',
+        fetch: fetchFn,
+        onLog: line => logs.push(line),
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = new URL(url).searchParams.get('jobId') ?? 'job-ci'
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 1,
+                ts: 1,
+                jobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: { type: 'post_review', prNumber: 71, event: 'COMMENT', body: '', comments: [], findings: [], worth: 3, visionFit: 'Aligned', scopeFit: 'Focused' },
+              },
+            })
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 2,
+                ts: 2,
+                jobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: { type: 'enable_auto_merge', prNumber: 71, mergeMethod: 'SQUASH' },
+              },
+            })
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 3, ts: 3, jobId, type: 'job.completed', status: 'succeeded' } })
+          })
+          return sock
+        },
+      })
+      return { res, gqlAutoMergeCalls, logs }
+    }
+
+    const failed = await runWithCi('failure')
+    expect(failed.res._tag).toBe('Ok')
+    expect(failed.gqlAutoMergeCalls).toBe(0)
+    expect(failed.logs.some(line => line.includes('CI checks failed'))).toBe(true)
+
+    const passed = await runWithCi('success')
+    expect(passed.res._tag).toBe('Ok')
+    expect(passed.gqlAutoMergeCalls).toBe(1)
+  })
+})
+
+describe('report_harness_issue handling in runAction', () => {
+  it('logs redacted telemetry, writes run summary and check run details, and succeeds without mutating repo state', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-harness-issue-'))
+    const summaryPath = join(dir, 'summary.md')
+    const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+    const logs: string[] = []
+    const checkRunPatches: Array<Record<string, unknown>> = []
+
+    try {
+      const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+        if (method === 'POST' && url.includes('/check-runs'))
+          return new Response(JSON.stringify({ id: 9901 }), { status: 201 })
+        if (method === 'PATCH' && url.includes('/check-runs/9901')) {
+          checkRunPatches.push(body)
+          return new Response(JSON.stringify({ id: 9901 }), { status: 200 })
+        }
+        if (method === 'GET' && url.includes('/pulls/99/files'))
+          return new Response(JSON.stringify([{ filename: 'src/app.ts', status: 'modified', additions: 3, deletions: 1 }]), { status: 200 })
+        if (method === 'GET' && url.includes('/issues/99/comments'))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.includes('/issues/99/comments'))
+          return new Response(JSON.stringify({ id: 9902, html_url: 'https://github.com/harlan-zw/pulld/pull/99#issuecomment-9902' }), { status: 201 })
+        if (method === 'PATCH' && url.includes('/issues/comments/9902'))
+          return new Response(JSON.stringify({ id: 9902, html_url: 'https://github.com/harlan-zw/pulld/pull/99#issuecomment-9902' }), { status: 200 })
+        if (method === 'GET' && url.includes('/pulls/99/comments'))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.endsWith('/graphql'))
+          return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), { status: 200 })
+        if (method === 'POST' && url.endsWith('/v1/jobs'))
+          return new Response(JSON.stringify({ id: String(body.id ?? 'job-harness') }), { status: 201 })
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const mockAppAuth = {
+        appId: 42,
+        token: vi.fn(async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 })),
+        identity: vi.fn(async () => ok({ id: 42, slug: 'pulld-bot' })),
+        invalidate: vi.fn(),
+      }
+
+      const res = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha,
+        prNumber: 99,
+        trigger: 'pr_review',
+        trustTier: 'untrusted',
+        prompt: 'Review PR.',
+        allowedOutputs: ['post_review', 'report_harness_issue'],
+        privateDetails: ['/home/secret-daemon'],
+        skipSnapshot: true,
+        relayToken: 'static-client-token',
+        appAuth: mockAppAuth,
+        summaryPath,
+        fetch: fetchFn,
+        onLog: line => logs.push(line),
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = new URL(url).searchParams.get('jobId') ?? 'job-harness'
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 1,
+                ts: 1,
+                jobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: { type: 'post_review', prNumber: 99, event: 'COMMENT', body: '', comments: [], findings: [], worth: 3 },
+              },
+            })
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 2,
+                ts: 2,
+                jobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: {
+                  type: 'report_harness_issue',
+                  category: 'sandbox',
+                  summary: 'Missing resolv.conf inside /home/secret-daemon',
+                  details: 'Failed with token ghp_1234567890abcdef1234567890abcdef',
+                },
+              },
+            })
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 3, ts: 3, jobId, type: 'job.completed', status: 'succeeded' } })
+          })
+          return sock
+        },
+      })
+
+      expect(res._tag).toBe('Ok')
+      if (res._tag === 'Ok') {
+        expect(res.value.status).toBe('succeeded')
+        expect(res.value.shouldFail).toBe(false)
+        expect(res.value.published).toContainEqual({
+          type: 'report_harness_issue',
+          category: 'sandbox',
+          summary: 'Missing resolv.conf inside [REDACTED_PRIVATE]',
+          details: 'Failed with token ghp_***',
+        })
+      }
+
+      expect(logs.some(line => line.includes('[pulld] harness-issue: [sandbox] Missing resolv.conf inside [REDACTED_PRIVATE] (Failed with token ghp_***)'))).toBe(true)
+      expect(logs.some(line => line.includes('ghp_1234567890abcdef'))).toBe(false)
+
+      const summaryMd = await readFile(summaryPath, 'utf8')
+      expect(summaryMd).toContain('Harness issue (`sandbox`): Missing resolv.conf inside [REDACTED_PRIVATE]: Failed with token ghp_***')
+      expect(summaryMd).not.toContain('ghp_1234567890abcdef')
+
+      expect(checkRunPatches).toHaveLength(1)
+      const checkOutput = checkRunPatches[0]?.output as { summary?: string, text?: string } | undefined
+      expect(checkOutput?.summary).toContain('Reported 1 harness issue(s).')
+      expect(checkOutput?.text).toContain('### Harness Issues')
+      expect(checkOutput?.text).toContain('Missing resolv.conf inside [REDACTED_PRIVATE]')
+      expect(checkOutput?.text).not.toContain('ghp_1234567890abcdef')
+
+      const dryRunSummary = formatActionSummaryMarkdown({
+        jobId: 'job-dry',
+        status: 'succeeded',
+        verifyRounds: [],
+        proposals: [{ type: 'report_harness_issue', category: 'config', summary: 'Bad YAML' }],
+        published: [],
+        shouldFail: false,
+      })
+      expect(dryRunSummary).toContain('### Harness Issues')
+      expect(dryRunSummary).toContain('- `config`: Bad YAML')
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})

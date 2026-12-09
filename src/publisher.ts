@@ -68,7 +68,7 @@ export function validateProposalPolicy(
     allowedTargetNumbers?: readonly number[]
   },
 ): Result<void, TaskFailure> {
-  if (!options.allowedOutputs.includes(proposal.type)) {
+  if (proposal.type !== 'report_harness_issue' && !options.allowedOutputs.includes(proposal.type)) {
     return err({
       _tag: 'Authorization',
       message: `Output type "${proposal.type}" is not permitted by allowedOutputs.`,
@@ -351,6 +351,13 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         return publishUpsertIssue(ctx, scrubbed, signal)
       case 'propose_patch':
         return publishProposePatch(ctx, scrubbed, signal)
+      case 'report_harness_issue':
+        return ok({
+          type: 'report_harness_issue',
+          category: scrubbed.category,
+          summary: scrubbed.summary,
+          ...(scrubbed.details !== undefined ? { details: scrubbed.details } : {}),
+        })
     }
   }
 

@@ -122,6 +122,12 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
         ...(proposal.title !== undefined ? { title: clean(proposal.title) } : {}),
         ...(proposal.body !== undefined ? { body: cleanBody(proposal.body) } : {}),
       }
+    case 'report_harness_issue':
+      return {
+        ...proposal,
+        summary: cleanBody(proposal.summary),
+        ...(proposal.details !== undefined ? { details: cleanBody(proposal.details) } : {}),
+      }
   }
 }
 

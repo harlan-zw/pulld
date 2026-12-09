@@ -1,3 +1,4 @@
+import type { GovernanceCiStatus } from './action/router.ts'
 import type { LoadStateIssueOptions, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
@@ -29,9 +30,12 @@ import { appendFile, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import {
+  DEFAULT_AUTO_MERGE_LABEL,
   evaluatePostReviewGovernance,
   extractEffectivePreviousHeadline,
   extractEventMetadata,
+  extractLabelNames,
+  hasAutoMergeOptInLabel,
   hasBlockingReviewOutcome,
   hasPulldStateMarker,
   inferTriggerFromEvent,
@@ -42,6 +46,7 @@ import {
   readEventPayload,
   renderDeterministicCommandReply,
   renderWorkingStatusComment,
+  routeCheckRunEvent,
   ZERO_TOUCH_EVENTS,
 } from './action/router.ts'
 import {
@@ -50,9 +55,11 @@ import {
   capturePullRequestDiffText,
   collectPullRequestFilesFromGit,
   computeIncrementalReviewDiff,
+  fetchHeadCiStatus,
   fetchIssueTriageEase,
   fetchOpenBotPriorFindings,
   fetchPullRequestFiles,
+  findOpenPullRequestByHeadSha,
   formatStatePromptInstructions,
   inspectBotPrComments,
   loadStateIssue,
@@ -129,7 +136,7 @@ import {
   formatDismissedMarker,
   formatReviewFooter,
 } from './review-format.ts'
-import { redactSecrets, truncateOutput } from './scrubber.ts'
+import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
 import {
   createBuiltinReadTools,
@@ -156,6 +163,7 @@ export type {
 const execFileAsync = promisify(execFile)
 
 type PatchProposal = Extract<SafeOutputProposal, { type: 'propose_patch' }>
+type HarnessIssueProposal = Extract<SafeOutputProposal, { type: 'report_harness_issue' }>
 
 export interface ActionWebSocket {
   readonly readyState: number
@@ -441,6 +449,36 @@ function renderAgentTraceDetails(
   return `<details><summary>Agent trace (${stepLabel})</summary>\n\n\`\`\`\`text\n${lines.join('\n')}${footer}`
 }
 
+function sanitizeHarnessIssueText(text: string, privateDetails?: readonly string[], maxChars = 1_000): string {
+  const scrubbed = redactSecrets(
+    text,
+    privateDetails && privateDetails.length > 0 ? { privateDetails } : {},
+  )
+  return scrubbed
+    // eslint-disable-next-line no-control-regex
+    .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+    .replaceAll(/[\r\n]+/g, ' ')
+    .replaceAll(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxChars)
+}
+
+function renderHarnessIssuesDetails(
+  issues: readonly HarnessIssueProposal[],
+  privateDetails?: readonly string[],
+): string | undefined {
+  if (issues.length === 0)
+    return undefined
+  const lines = issues.map((issue) => {
+    const summary = sanitizeHarnessIssueText(issue.summary, privateDetails, 500)
+    const details = issue.details ? sanitizeHarnessIssueText(issue.details, privateDetails, 1_000) : ''
+    return details
+      ? `- \`${issue.category}\`: ${summary} (${details})`
+      : `- \`${issue.category}\`: ${summary}`
+  })
+  return `### Harness Issues\n\n${lines.join('\n')}`
+}
+
 export function formatActionSummaryMarkdown(
   result: ActionRunResult,
   trace?: readonly AgentTraceEntry[],
@@ -510,8 +548,23 @@ export function formatActionSummaryMarkdown(
         case 'update_pr':
           lines.push(`- PR #${item.prNumber} metadata (${item.updated ? 'updated' : 'unchanged'})${item.url ? `: ${item.url}` : ''}`)
           break
+        case 'report_harness_issue': {
+          const summary = sanitizeHarnessIssueText(item.summary, undefined, 500)
+          const details = item.details ? sanitizeHarnessIssueText(item.details, undefined, 1_000) : ''
+          lines.push(`- Harness issue (\`${item.category}\`): ${summary}${details ? `: ${details}` : ''}`)
+          break
+        }
       }
     }
+  }
+  const publishedHarnessCount = result.published.filter(item => item.type === 'report_harness_issue').length
+  if (publishedHarnessCount === 0) {
+    const harnessProposals = result.proposals.filter(
+      (proposal): proposal is HarnessIssueProposal => proposal.type === 'report_harness_issue',
+    )
+    const harnessBlock = renderHarnessIssuesDetails(harnessProposals)
+    if (harnessBlock)
+      lines.push('', harnessBlock)
   }
   if (result.message)
     lines.push('', result.message)
@@ -726,9 +779,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const payloadComment = githubObject(eventPayload?.comment)
   const payloadIssueNumber = githubId(payloadIssue?.number) ? payloadIssue.number : undefined
   const isPayloadPrComment = Boolean(payloadIssue && githubObject(payloadIssue.pull_request))
-  const effectivePrNumber = options.prNumber ?? (githubId(payloadPr?.number) ? payloadPr.number : (isPayloadPrComment ? payloadIssueNumber : undefined))
+  let effectivePrNumber = options.prNumber ?? (githubId(payloadPr?.number) ? payloadPr.number : (isPayloadPrComment ? payloadIssueNumber : undefined))
   const effectiveIssueNumber = options.issueNumber ?? (!isPayloadPrComment ? payloadIssueNumber : undefined)
   const commentTargetNumber = effectivePrNumber ?? effectiveIssueNumber ?? payloadIssueNumber
+  let resolvedCheckRunPr: Record<string, unknown> | null = null
+  let checkRunHeadIsFork = false
 
   const returnNeutralNoOp = async (message: string): Promise<Result<ActionRunResult, TaskFailure>> => {
     const neutral: ActionRunResult = {
@@ -1073,6 +1128,34 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
   else if (normalizedEventName && ZERO_TOUCH_EVENTS.has(normalizedEventName) && (effectivePrompt.length === 0 || resolvedOutputs === undefined)) {
+    if (normalizedEventName === 'check_run') {
+      const checkDecision = routeCheckRunEvent(eventPayload)
+      if (checkDecision._tag === 'Ignore')
+        return returnNeutralNoOp(checkDecision.reason)
+
+      forceFullReview = true
+      if (effectivePrNumber === undefined && checkDecision.prNumber !== undefined)
+        effectivePrNumber = checkDecision.prNumber
+
+      if (effectivePrNumber === undefined && hasGitHubAuth) {
+        const lookupSha = checkDecision.headSha ?? options.headSha
+        const prRes = await findOpenPullRequestByHeadSha(repoPath, lookupSha, githubHelper)
+        if (prRes._tag === 'Err') {
+          log(`[pulld] system: Warning: failed to resolve open PR for check_run head ${lookupSha.slice(0, 7)}: ${prRes.error.message}`)
+        }
+        else if (prRes.value && githubId(prRes.value.number)) {
+          resolvedCheckRunPr = prRes.value
+          effectivePrNumber = prRes.value.number
+          const headRepo = githubObject(githubObject(prRes.value.head)?.repo)
+          const headFullName = typeof headRepo?.full_name === 'string' ? headRepo.full_name.trim() : ''
+          if (headFullName.length > 0 && headFullName.toLowerCase() !== options.repository.toLowerCase())
+            checkRunHeadIsFork = true
+        }
+      }
+
+      if (effectivePrNumber === undefined)
+        return returnNeutralNoOp('No open pull request found for rerequested Pulld check run. Exiting neutrally.')
+    }
     if (normalizedEventName === 'issues' && effectivePrompt.length === 0) {
       if (hasPulldStateMarker(payloadIssue?.body) || hasPulldStateMarker(effectiveContextJson?.issueBody))
         return returnNeutralNoOp('Ignoring Pulld state tracking issue. Exiting neutrally.')
@@ -1245,7 +1328,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
-  let trustTier: TrustTier = options.trustTier ?? 'trusted'
+  let trustTier: TrustTier = checkRunHeadIsFork ? 'untrusted' : (options.trustTier ?? 'trusted')
+  const effectivePrLabels = extractLabelNames(
+    payloadPr?.labels ?? resolvedCheckRunPr?.labels ?? (isPayloadPrComment ? payloadIssue?.labels : undefined),
+  )
   const workflowAllowedOutputs: readonly SafeOutputType[] | undefined = options.allowedOutputs && options.allowedOutputs.length > 0
     ? clampAllowedOutputsForTrustTier(options.allowedOutputs, trustTier)
     : undefined
@@ -1471,6 +1557,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const trigger: JobTrigger = resolvedTrigger ?? inferTriggerFromEvent(options.eventName)
+  const effectiveAutoMergeLabel = repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
+  if (
+    trigger === 'pr_review'
+    && trustTier === 'trusted'
+    && effectivePrNumber !== undefined
+    && workflowAllowedOutputs === undefined
+    && hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel)
+  ) {
+    if (!allowedOutputs.includes('enable_auto_merge'))
+      allowedOutputs = [...allowedOutputs, 'enable_auto_merge']
+    if (!/\benable_auto_merge\b/i.test(effectivePrompt))
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\nEmit enable_auto_merge only when zero findings exist and mergeRiskFloor is Contained.`
+  }
   if (trigger === 'pr_review' && allowedOutputs.includes('post_review') && !/\bfindings\b/i.test(effectivePrompt)) {
     effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${STRUCTURED_REVIEW_PROMPT_ADDENDUM}`
   }
@@ -1647,6 +1746,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let backend: ConcreteAgentBackend | undefined
   let model: string | undefined
   let terminalUsage: Usage | undefined
+  let reportedHarnessIssues: HarnessIssueProposal[] = []
 
   const postNoReviewableChangesCheckRun = async (sinceSha: string): Promise<void> => {
     if (!derivedAppAuth || options.dryRun)
@@ -1836,10 +1936,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const cost = terminalUsage.costUsd !== null ? ` ($${terminalUsage.costUsd.toFixed(4)})` : ''
       telemetryParts.push(`${terminalUsage.inputTokens} in / ${terminalUsage.outputTokens} out${cost}`)
     }
-    const fullSummary = telemetryParts.length > 0
-      ? `${summary}\n\n${telemetryParts.join(' · ')}`
-      : summary
+    const summaryParts: string[] = [summary]
+    if (reportedHarnessIssues.length > 0)
+      summaryParts.push(`Reported ${reportedHarnessIssues.length} harness issue(s).`)
+    if (telemetryParts.length > 0)
+      summaryParts.push(telemetryParts.join(' · '))
+    const fullSummary = summaryParts.join('\n\n')
+    const harnessText = renderHarnessIssuesDetails(
+      reportedHarnessIssues,
+      actionPrivateDetails.length > 0 ? actionPrivateDetails : undefined,
+    )
     const traceText = renderAgentTraceDetails(agentTrace, actionPrivateDetails.length > 0 ? actionPrivateDetails : undefined)
+    const combinedCheckText = [harnessText, traceText].filter((part): part is string => Boolean(part)).join('\n\n')
     const patched = await githubRest('check', `${repoPath}/check-runs/${checkRunId}`, {
       method: 'PATCH',
       body: {
@@ -1850,7 +1958,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         output: {
           title,
           summary: fullSummary,
-          ...(traceText ? { text: traceText } : {}),
+          ...(combinedCheckText ? { text: combinedCheckText } : {}),
         },
       },
     })
@@ -2935,16 +3043,41 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let postReviewGovernance: ReturnType<typeof evaluatePostReviewGovernance> | undefined
   let postReviewScoreBreakdown: ReviewScoreBreakdown | undefined
 
+  const rawHarnessIssues = finalProposals.filter(
+    (proposal): proposal is HarnessIssueProposal => proposal.type === 'report_harness_issue',
+  )
+  reportedHarnessIssues = rawHarnessIssues.map((proposal) => {
+    const scrubbed = scrubProposal(proposal, currentScrubOpts()) as HarnessIssueProposal
+    const cleanSummary = sanitizeHarnessIssueText(scrubbed.summary, actionPrivateDetails, 500)
+    const cleanDetails = scrubbed.details ? sanitizeHarnessIssueText(scrubbed.details, actionPrivateDetails, 1_000) : undefined
+    log(`[pulld] harness-issue: [${scrubbed.category}] ${cleanSummary}${cleanDetails ? ` (${cleanDetails})` : ''}`)
+    return {
+      type: 'report_harness_issue',
+      category: scrubbed.category,
+      summary: cleanSummary,
+      ...(cleanDetails ? { details: cleanDetails } : {}),
+    }
+  })
+
   if (finalStatus === 'succeeded' && !options.dryRun && finalProposals.length > 0) {
     const postReviewProposal = finalProposals.find(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
     )
+    const autoMergeProposals = finalProposals.filter(
+      (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
+    )
+    const headCiStatus: GovernanceCiStatus = autoMergeProposals.length > 0 && hasGitHubAuth
+      ? await fetchHeadCiStatus(repoPath, options.headSha, githubHelper)
+      : 'pending'
     const governance = evaluatePostReviewGovernance({
       postReview: postReviewProposal,
       floor: mergeRiskFloor,
       trustTier,
       dismissedFingerprints,
       repoConfig,
+      ciStatus: headCiStatus,
+      ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
+      ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
     })
     postReviewGovernance = governance
 
@@ -2979,13 +3112,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     postReviewScoreBreakdown = reviewScoreBreakdown
 
     const mainProposals = finalProposals.filter(
-      proposal => proposal.type !== 'enable_auto_merge' && proposal.type !== 'update_pr',
+      proposal => proposal.type !== 'enable_auto_merge' && proposal.type !== 'update_pr' && proposal.type !== 'report_harness_issue',
     )
     const updatePrProposals = finalProposals.filter(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'update_pr' }> => proposal.type === 'update_pr',
-    )
-    const autoMergeProposals = finalProposals.filter(
-      (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
     )
 
     const buildPublisher = (extra: { riskFlag?: ReviewRiskFlag, scoreBreakdown?: ReviewScoreBreakdown, autoMergeEnabled?: boolean } = {}): SafeOutputsPublisher =>
@@ -3080,6 +3210,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
     published.push(...autoMergePublished)
+    for (const issue of reportedHarnessIssues)
+      published.push(issue)
 
     if (autoMergeEnabled) {
       const postReviewProposal = mainProposals.find((item): item is Extract<SafeOutputProposal, { type: 'post_review' }> => item.type === 'post_review')

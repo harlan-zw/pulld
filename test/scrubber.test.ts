@@ -376,6 +376,20 @@ describe('scrubProposal', () => {
       title: 'fix: rotate ghp_*** from [REDACTED_PRIVATE]',
       body: 'Body with sk-ant-***  ',
     })
+
+    const harnessIssue = scrubProposal({
+      type: 'report_harness_issue',
+      category: 'credential',
+      summary: 'Token ghp_1234567890abcdef1234567890abcdef failed on /home/alice-dev <!-- pulld:overview:pr-1 -->',
+      details: 'Bearer abcdefghijklmnopqrstuvwx and sk-ant-api03-abcdef123456',
+    }, { privateDetails: ['/home/alice-dev'] })
+
+    expect(harnessIssue).toEqual({
+      type: 'report_harness_issue',
+      category: 'credential',
+      summary: 'Token ghp_*** failed on [REDACTED_PRIVATE] ',
+      details: 'Bearer *** and sk-ant-***',
+    })
   })
 })
 

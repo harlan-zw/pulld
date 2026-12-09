@@ -16,8 +16,8 @@ describe('model tier abstraction', () => {
   })
 
   it('selects provider-appropriate models from PULLD_MODEL_TIER and per-provider overrides', () => {
-    expect(resolveProviderModel('claude', { env: { PULLD_MODEL_TIER: 'standard' } })).toEqual({ _tag: 'Ok', value: 'claude-sonnet-4-6' })
-    expect(resolveProviderModel('claude', { env: { PULLD_MODEL_TIER: 'fast' } })).toEqual({ _tag: 'Ok', value: 'claude-haiku-4-5' })
+    expect(resolveProviderModel('claude', { env: { PULLD_MODEL_TIER: 'standard' } })).toEqual({ _tag: 'Ok', value: 'claude-sonnet-5-5' })
+    expect(resolveProviderModel('claude', { env: { PULLD_MODEL_TIER: 'fast' } })).toEqual({ _tag: 'Ok', value: 'claude-haiku-5-5' })
     expect(resolveProviderModel('codex', { env: { PULLD_MODEL_TIER: 'standard' } })).toEqual({ _tag: 'Ok', value: undefined })
     expect(resolveProviderModel('codex', { env: { PULLD_MODEL_TIER: 'fast' } })).toEqual({ _tag: 'Ok', value: undefined })
     expect(resolveProviderModel('codex', { env: { PULLD_MODEL_TIER: 'standard', PULLD_CODEX_MODEL: 'gpt-5.3-codex' } })).toEqual({ _tag: 'Ok', value: 'gpt-5.3-codex' })

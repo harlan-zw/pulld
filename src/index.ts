@@ -36,6 +36,7 @@ export { definePulldPlugin } from './profile.ts'
 export type { DaemonProfile, PublisherIdentity, PulldPlugin } from './profile.ts'
 export type {
   AgentBackend,
+  HarnessIssueCategory,
   JobSpec,
   JobTrigger,
   SafeOutputProposal,

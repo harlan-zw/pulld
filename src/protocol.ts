@@ -28,7 +28,8 @@ export const TOOL_ARG_NAME_PATTERN = /^[a-z0-9][\w-]{0,63}$/i
 export const TOOL_CALL_ID_PATTERN = /^[\w.:-]{1,128}$/
 
 export type TrustTier = 'untrusted' | 'trusted'
-export type SafeOutputType = 'comment' | 'post_review' | 'reply_review_comment' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue' | 'enable_auto_merge' | 'triage_issue' | 'update_pr'
+export type HarnessIssueCategory = 'missing_file' | 'tool_failure' | 'credential' | 'sandbox' | 'config' | 'other'
+export type SafeOutputType = 'comment' | 'post_review' | 'reply_review_comment' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue' | 'enable_auto_merge' | 'triage_issue' | 'update_pr' | 'report_harness_issue'
 export type JobTrigger = 'pr_review' | 'issue_comment' | 'review_comment' | 'issue_opened' | 'ci_failure' | 'repair' | 'schedule' | 'post_release' | 'manual'
 export type AgentBackend = 'auto' | 'claude' | 'codex' | 'agy' | 'opencode'
 export type ConcreteAgentBackend = Exclude<AgentBackend, 'auto'>
@@ -36,7 +37,8 @@ export type JobTerminalStatus = 'succeeded' | 'failed' | 'cancelled'
 export type JobState = 'queued' | 'running' | JobTerminalStatus
 
 export const VALID_TRUST_TIERS = new Set<TrustTier>(['untrusted', 'trusted'])
-export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'reply_review_comment', 'set_labels', 'propose_patch', 'create_issue', 'upsert_issue', 'enable_auto_merge', 'triage_issue', 'update_pr'])
+export const VALID_HARNESS_ISSUE_CATEGORIES = new Set<HarnessIssueCategory>(['missing_file', 'tool_failure', 'credential', 'sandbox', 'config', 'other'])
+export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'reply_review_comment', 'set_labels', 'propose_patch', 'create_issue', 'upsert_issue', 'enable_auto_merge', 'triage_issue', 'update_pr', 'report_harness_issue'])
 export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'review_comment', 'issue_opened', 'ci_failure', 'repair', 'schedule', 'post_release', 'manual'])
 export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode'])
 export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode'])
@@ -46,7 +48,7 @@ export const VALID_VISION_FITS = new Set<ReviewVisionFit>(['Aligned', 'Reconside
 export const VALID_SCOPE_FITS = new Set<ReviewScopeFit>(['Focused', 'BatchedFollowUp', 'ScopeCreep', 'WrongPremise'])
 export const VALID_JOB_STATES = new Set<JobState>(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
 
-export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review', 'reply_review_comment', 'triage_issue']
+export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review', 'reply_review_comment', 'triage_issue', 'report_harness_issue']
 export const STATE_KEY_PATTERN = /^[a-z0-9][\w.:-]{0,63}$/i
 export const MAX_GIT_BRANCH_REF_CHARS = 200
 
@@ -231,6 +233,12 @@ export type SafeOutputProposal
     prNumber: number
     title?: string
     body?: string
+  }
+  | {
+    type: 'report_harness_issue'
+    category: HarnessIssueCategory
+    summary: string
+    details?: string
   }
 
 export type JobEventPayload
@@ -1093,6 +1101,26 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         ...(body !== undefined ? { body } : {}),
       })
     }
+    case 'report_harness_issue': {
+      if (typeof raw.category !== 'string' || !VALID_HARNESS_ISSUE_CATEGORIES.has(raw.category as HarnessIssueCategory))
+        return err({ _tag: 'Configuration', message: 'report_harness_issue category must be missing_file, tool_failure, credential, sandbox, config, or other.' })
+      if (!isNonEmptyString(raw.summary, 500))
+        return err({ _tag: 'Configuration', message: 'report_harness_issue summary must be a non-empty string up to 500 chars.' })
+      let details: string | undefined
+      if (raw.details !== undefined) {
+        if (typeof raw.details !== 'string' || raw.details.length > 4_000)
+          return err({ _tag: 'Configuration', message: 'report_harness_issue details must be a string up to 4000 chars.' })
+        const trimmed = raw.details.trim()
+        if (trimmed.length > 0)
+          details = trimmed
+      }
+      return ok({
+        type: 'report_harness_issue',
+        category: raw.category as HarnessIssueCategory,
+        summary: raw.summary.trim(),
+        ...(details !== undefined ? { details } : {}),
+      })
+    }
     default:
       return err({ _tag: 'Configuration', message: `Unsupported proposal type: ${raw.type}.` })
   }
@@ -1141,7 +1169,7 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     modelTier = raw.modelTier as ModelTier
   }
 
-  if (!Array.isArray(raw.allowedOutputs) || raw.allowedOutputs.length === 0 || raw.allowedOutputs.length > 10)
+  if (!Array.isArray(raw.allowedOutputs) || raw.allowedOutputs.length === 0 || raw.allowedOutputs.length > VALID_SAFE_OUTPUTS.size)
     return err({ _tag: 'Configuration', message: 'allowedOutputs must be a non-empty array of SafeOutputType.' })
   const allowedOutputs: SafeOutputType[] = []
   for (const item of raw.allowedOutputs) {

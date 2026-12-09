@@ -506,4 +506,75 @@ describe('parseJobSpec', () => {
       expect(untrustedJob.value.toolDescriptors).toEqual([])
     expect(clampToolDescriptorsForTrustTier([{ name: 'sentry-issue', description: 'd' }], ['sentry-issue'], 'untrusted')).toEqual([])
   })
+
+  it('validates report_harness_issue across trusted and untrusted runs and documents it in system prompts', () => {
+    expect(UNTRUSTED_ALLOWED_OUTPUTS).toContain('report_harness_issue')
+    expect(clampAllowedOutputsForTrustTier(['post_review', 'report_harness_issue', 'propose_patch'], 'untrusted')).toEqual([
+      'post_review',
+      'report_harness_issue',
+    ])
+
+    for (const category of ['missing_file', 'tool_failure', 'credential', 'sandbox', 'config', 'other'] as const) {
+      const parsed = parseSafeOutputProposal({
+        type: 'report_harness_issue',
+        category,
+        summary: `  Broken ${category} path  `,
+        details: '  Observed exit code 127  ',
+      })
+      expect(parsed).toEqual({
+        _tag: 'Ok',
+        value: {
+          type: 'report_harness_issue',
+          category,
+          summary: `Broken ${category} path`,
+          details: 'Observed exit code 127',
+        },
+      })
+    }
+
+    const withoutDetails = parseSafeOutputProposal({
+      type: 'report_harness_issue',
+      category: 'sandbox',
+      summary: 'bwrap unavailable',
+      details: '   ',
+    })
+    expect(withoutDetails).toEqual({
+      _tag: 'Ok',
+      value: {
+        type: 'report_harness_issue',
+        category: 'sandbox',
+        summary: 'bwrap unavailable',
+      },
+    })
+
+    for (const invalid of [
+      { type: 'report_harness_issue', category: 'unknown', summary: 'bad category' },
+      { type: 'report_harness_issue', category: 'sandbox', summary: '   ' },
+      { type: 'report_harness_issue', category: 'sandbox', summary: 'x'.repeat(501) },
+      { type: 'report_harness_issue', category: 'sandbox', summary: 'ok', details: 123 },
+      { type: 'report_harness_issue', category: 'sandbox', summary: 'ok', details: 'd'.repeat(4_001) },
+    ]) {
+      expect(parseSafeOutputProposal(invalid)._tag, JSON.stringify(invalid)).toBe('Err')
+    }
+
+    const jobResult = parseJobSpec(baseJob({ allowedOutputs: ['post_review'] }))
+    expect(jobResult._tag).toBe('Ok')
+    if (jobResult._tag === 'Ok') {
+      const prompt = buildDriverSystemPrompt(jobResult.value)
+      expect(prompt).toContain('- report_harness_issue: {"type":"report_harness_issue"')
+      expect(prompt).toContain('never include secret values or raw credentials')
+    }
+
+    const extracted = extractProposalsFromText(
+      '```pulld-proposals\n{"proposals":[{"type":"report_harness_issue","category":"missing_file","summary":"Missing .pulld-diff.patch"}]}\n```',
+      ['post_review'],
+    )
+    expect(extracted).toEqual([
+      {
+        type: 'report_harness_issue',
+        category: 'missing_file',
+        summary: 'Missing .pulld-diff.patch',
+      },
+    ])
+  })
 })

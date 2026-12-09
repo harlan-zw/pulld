@@ -41,6 +41,7 @@ const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   enable_auto_merge: '{"type":"enable_auto_merge","prNumber":<int>,"mergeMethod":"SQUASH"|"MERGE"|"REBASE"}',
   triage_issue: '{"type":"triage_issue","issueNumber":<int>,"outcome":"ready"|"needs_info"|"needs_spec"|"duplicate","duplicateOf":<optional int>,"worth":<0-5>,"ease":<0-5>,"summary":"<optional summary>","questions":["<optional question>"],"plan":"<optional markdown plan>","labels":["<optional label>"],"showImplementCheckbox":false}',
   update_pr: '{"type":"update_pr","prNumber":<int>,"title":"<optional single-line title>","body":"<optional markdown body>"}',
+  report_harness_issue: '{"type":"report_harness_issue","category":"missing_file"|"tool_failure"|"credential"|"sandbox"|"config"|"other","summary":"<name what is broken>","details":"<optional diagnostic details; never include secret values or raw credentials>"}',
 }
 
 function formatToolArgTypePlaceholder(spec: ToolArgSpec): string {
@@ -89,7 +90,10 @@ export function buildDriverSystemPrompt(
       : []),
   ]
 
-  const schemaLines = allowed.map(type => `- ${type}: ${OUTPUT_SCHEMAS[type]}`)
+  const schemaTypes: SafeOutputType[] = allowed.includes('report_harness_issue')
+    ? allowed
+    : [...allowed, 'report_harness_issue']
+  const schemaLines = schemaTypes.map(type => `- ${type}: ${OUTPUT_SCHEMAS[type]}`)
 
   const sections: string[] = [
     'You are running inside an isolated Pulld job sandbox.',
@@ -119,7 +123,7 @@ export function buildDriverSystemPrompt(
   sections.push(
     '',
     '## Required Structured Safe Outputs',
-    `Allowed output types for this job: ${allowed.join(', ')}.`,
+    `Allowed output types for this job: ${schemaTypes.join(', ')}.`,
     'Do not emit any output type outside this allowlist.',
     'At the end of your response, emit a fenced `pulld-proposals` JSON block containing `{"proposals":[...]}`:',
     '',
@@ -136,6 +140,7 @@ export function buildDriverSystemPrompt(
     '- Never use em dashes or hyphens as dashes.',
     '- For `post_review`, emit ONLY the `pulld-proposals` block (no pre-JSON narrative summary or test-running apologies), always populate `findings` (use `[]` when clean), and keep `body` empty (`""`) or a single sentence under 160 chars; Pulld renders the canonical status comment and inline cards automatically.',
     '- Score each finding with `severity` (`critical|high|medium|low`) and `confidence` (0 to 100): `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` is hidden as noise. Populate `worth`, `visionFit`, and `scopeFit` when reviewing PRs; do not explain scores in prose.',
+    '- Use `report_harness_issue` if the Pulld harness or sandbox breaks; name what is broken and never include secret values or raw credentials.',
   )
 
   if (allowed.includes('propose_patch')) {
@@ -440,7 +445,7 @@ export function parseProposalsFromText(
     }
 
     const parsed = parseSafeOutputProposal(candidate)
-    if (parsed._tag === 'Ok' && allowedSet.has(parsed.value.type))
+    if (parsed._tag === 'Ok' && (allowedSet.has(parsed.value.type) || parsed.value.type === 'report_harness_issue'))
       validated.push(parsed.value)
   }
 
