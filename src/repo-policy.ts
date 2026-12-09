@@ -285,7 +285,7 @@ async function resolveGitBaseRef(
     : baseRef.startsWith('refs/')
       ? [baseRef]
       : baseRef.startsWith('origin/')
-        ? [`refs/remotes/origin/${baseRef}`, `refs/heads/${baseRef}`, `refs/remotes/${baseRef}`]
+        ? [`refs/remotes/${baseRef}`]
         : [`refs/remotes/origin/${baseRef}`, `refs/heads/${baseRef}`]
   for (const candidate of candidates) {
     // Use `git show-ref --verify` so lookup matches only exact branch refs and never falls back to refs/tags/*.
