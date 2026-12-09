@@ -1,6 +1,9 @@
 import type { SafeOutputProposal } from '../protocol.ts'
+import type { Result } from '../types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -37,7 +40,22 @@ export interface VerifyExecutionInput {
   verifyCommand: string
   workspaceDir: string
   bwrapAvailable?: boolean
+  /** Install JS workspace dependencies lazily on the clean base commit when `node_modules` is missing. Defaults to false. */
+  ensureDeps?: boolean
+  onLog?: (line: string) => void
   signal?: AbortSignal
+}
+
+export interface EnsureVerifyDependenciesOptions {
+  env?: NodeJS.ProcessEnv
+  bwrapAvailable?: boolean
+  signal?: AbortSignal
+  log?: (line: string) => void
+  exec?: (
+    file: string,
+    args: readonly string[],
+    options: { cwd: string, env: Record<string, string>, maxBuffer: number, signal?: AbortSignal },
+  ) => Promise<{ stdout: string, stderr: string }>
 }
 
 export interface VerifyExecutionResult {
@@ -84,6 +102,95 @@ export async function runGitResetClean(workspaceDir: string): Promise<void> {
   await execFileAsync('git', ['clean', '-fd'], { cwd: workspaceDir, maxBuffer: 1024 * 1024 }).catch(() => {
     // Best-effort clean before/after verify round.
   })
+}
+
+function formatExecFailure(error: unknown): string {
+  const stdout = typeof error === 'object' && error !== null && 'stdout' in error ? String(error.stdout) : ''
+  const stderr = typeof error === 'object' && error !== null && 'stderr' in error ? String(error.stderr) : ''
+  const combined = `${stdout}${stderr}`.trim()
+  if (combined.length > 0)
+    return combined
+  return error instanceof Error ? error.message : String(error)
+}
+
+const installedLockHashByWorkspace = new Map<string, string>()
+
+function hashLockfile(lockfilePath: string): string {
+  return createHash('sha256').update(readFileSync(lockfilePath)).digest('hex')
+}
+
+/**
+ * Lazily installs workspace dependencies on the clean base checkout before any
+ * agent patch is applied. Requires Bubblewrap so repository hooks and
+ * `.pnpmfile.cjs` cannot read parent `/proc` credentials or mutate `.git`.
+ */
+export async function ensureVerifyDependencies(
+  workspaceDir: string,
+  options: EnsureVerifyDependenciesOptions = {},
+): Promise<Result<boolean, string>> {
+  const resolvedWorkspace = resolve(workspaceDir)
+  const pnpmLockPath = join(resolvedWorkspace, 'pnpm-lock.yaml')
+  const npmLockPath = join(resolvedWorkspace, 'package-lock.json')
+  const hasPnpmLock = existsSync(pnpmLockPath)
+  const hasNpmLock = !hasPnpmLock && existsSync(npmLockPath)
+  if (!hasPnpmLock && !hasNpmLock)
+    return ok(false)
+
+  const lockHash = hashLockfile(hasPnpmLock ? pnpmLockPath : npmLockPath)
+  const priorHash = installedLockHashByWorkspace.get(resolvedWorkspace)
+  const markerReady = hasPnpmLock
+    ? existsSync(join(resolvedWorkspace, 'node_modules', '.modules.yaml'))
+    : existsSync(join(resolvedWorkspace, 'node_modules', '.package-lock.json'))
+  if (markerReady && (priorHash === undefined || priorHash === lockHash))
+    return ok(false)
+
+  const useBwrap = options.bwrapAvailable ?? await probeBwrapAvailable()
+  if (!useBwrap) {
+    return err('Lazy verify dependency installation requires Bubblewrap so repository hooks cannot access parent process credentials.')
+  }
+
+  const runExec = options.exec ?? ((file, args, execOpts) => execFileAsync(file, [...args], execOpts))
+  const env = buildVerifyEnv(options.env ?? process.env, { isolated: true })
+  const execOpts = {
+    cwd: resolvedWorkspace,
+    env,
+    maxBuffer: 8 * 1024 * 1024,
+    ...(options.signal ? { signal: options.signal } : {}),
+  }
+
+  const runSandboxed = (shellCmd: string) => {
+    const invocation = buildVerifyInvocation(shellCmd, resolvedWorkspace, true)
+    return runExec(invocation.command, invocation.args, execOpts)
+  }
+
+  if (hasPnpmLock) {
+    options.log?.('[pulld] system: Installing verify dependencies lazily inside Bubblewrap with pnpm install --frozen-lockfile...')
+    const first = await runSandboxed('pnpm install --frozen-lockfile').then(
+      () => ok(true),
+      (error: unknown) => err(formatExecFailure(error)),
+    )
+    if (first._tag === 'Ok') {
+      installedLockHashByWorkspace.set(resolvedWorkspace, lockHash)
+      return first
+    }
+    options.log?.('[pulld] system: pnpm install --frozen-lockfile failed; retrying with --ignore-scripts...')
+    const second = await runSandboxed('pnpm install --frozen-lockfile --ignore-scripts').then(
+      () => ok(true),
+      (error: unknown) => err(`pnpm install failed:\n${formatExecFailure(error)}`),
+    )
+    if (second._tag === 'Ok')
+      installedLockHashByWorkspace.set(resolvedWorkspace, lockHash)
+    return second
+  }
+
+  options.log?.('[pulld] system: Installing verify dependencies lazily inside Bubblewrap with npm ci...')
+  const npmResult = await runSandboxed('npm ci').then(
+    () => ok(true),
+    (error: unknown) => err(`npm ci failed:\n${formatExecFailure(error)}`),
+  )
+  if (npmResult._tag === 'Ok')
+    installedLockHashByWorkspace.set(resolvedWorkspace, lockHash)
+  return npmResult
 }
 
 /**
@@ -135,9 +242,15 @@ export function buildVerifyInvocation(
     }
   }
   const resolvedWorkspace = resolve(workspaceDir)
+  const gitMetadataPath = join(resolvedWorkspace, '.git')
+  const gitRoBind = existsSync(gitMetadataPath)
+    ? ['--ro-bind', gitMetadataPath, gitMetadataPath]
+    : []
   // Mount --ro-bind / / before --proc /proc and --dev /dev so the new PID
   // namespace's /proc hides the parent node process's /proc/$PPID/environ, and
   // mount --tmpfs /tmp before --bind workspaceDir so workspaces under /tmp remain visible.
+  // Re-bind .git read-only after --bind workspaceDir so sandboxed install/test scripts
+  // cannot tamper with .git/hooks or .git/config executed by host git commands.
   return {
     command: 'bwrap',
     args: [
@@ -156,6 +269,7 @@ export function buildVerifyInvocation(
       '--bind',
       resolvedWorkspace,
       resolvedWorkspace,
+      ...gitRoBind,
       '--chdir',
       resolvedWorkspace,
       '--',
@@ -388,6 +502,22 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       switchedBaseRef = true
     }
 
+    const useBwrap = input.bwrapAvailable ?? await probeBwrapAvailable()
+    if (input.ensureDeps === true) {
+      const depsOutcome = await ensureVerifyDependencies(input.workspaceDir, {
+        bwrapAvailable: useBwrap,
+        ...(input.onLog ? { log: input.onLog } : {}),
+        ...(input.signal ? { signal: input.signal } : {}),
+      })
+      if (depsOutcome._tag === 'Err') {
+        return {
+          passed: false,
+          output: `Failed to install verify dependencies in round ${input.round}:\n${depsOutcome.error}`,
+          ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+        }
+      }
+    }
+
     const patchChain = [...(input.ancestorProposals ?? []), input.proposal]
     for (let step = 0; step < patchChain.length; step++) {
       const currentPatch = patchChain[step]!
@@ -415,7 +545,6 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       }
     }
 
-    const useBwrap = input.bwrapAvailable ?? await probeBwrapAvailable()
     const invocation = buildVerifyInvocation(input.verifyCommand, input.workspaceDir, useBwrap)
     const verifyOutcome = await execFileAsync(invocation.command, invocation.args, {
       cwd: input.workspaceDir,
