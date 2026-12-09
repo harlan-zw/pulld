@@ -65,6 +65,7 @@ describe('parseRepoPulldConfigYaml', () => {
       'reviewPrompt: Focus on concurrency safety.',
       'inlineFollowUps: true',
       'allowPushToPrBranch: false',
+      'autoRepair: true',
       'autoMerge: true',
       'prConformance: true',
       'agent: codex',
@@ -86,6 +87,7 @@ describe('parseRepoPulldConfigYaml', () => {
       expect(parsed.value.reviewPrompt).toBe('Focus on concurrency safety.')
       expect(parsed.value.inlineFollowUps).toBe(true)
       expect(parsed.value.allowPushToPrBranch).toBe(false)
+      expect(parsed.value.autoRepair).toBe(true)
       expect(parsed.value.autoMerge).toBe(true)
       expect(parsed.value.prConformance).toBe(true)
       expect(parsed.value.agent).toBe('codex')
@@ -103,6 +105,7 @@ describe('parseRepoPulldConfigYaml', () => {
     expect(parseRepoPulldConfigYaml('autoMerge: "yes"')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('inlineFollowUps: 1')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('allowPushToPrBranch: "true"')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('autoRepair: "true"')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('protectedPaths: [123]')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('preset: does-not-exist')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('prConformance: "yes"')._tag).toBe('Err')
@@ -176,7 +179,7 @@ describe('loadRepoPulldConfig', () => {
     await git(dir, ['checkout', '-b', 'pr/untrusted'])
     await writeFile(
       join(dir, '.pulld.yaml'),
-      'preset: rapid\nverify: echo pwned\nautoMerge: true\nallowPushToPrBranch: true\n',
+      'preset: rapid\nverify: echo pwned\nautoMerge: true\nallowPushToPrBranch: true\nautoRepair: true\n',
       'utf8',
     )
     await git(dir, ['add', '.pulld.yaml'])
@@ -191,6 +194,7 @@ describe('loadRepoPulldConfig', () => {
       expect(fromBase.value.verify).toBe('pnpm check')
       expect(fromBase.value.autoMerge).toBe(false)
       expect(fromBase.value.allowPushToPrBranch).toBeUndefined()
+      expect(fromBase.value.autoRepair).toBeUndefined()
       expect(fromBase.value.protectedPaths).toEqual(['relay/**'])
     }
   })

@@ -11,10 +11,12 @@ import {
   cleanFindingSummary,
   extractBlockingSummaries,
   extractFindingFingerprints,
+  extractRepairLineage,
   findingFingerprint,
   formatFindingMarker,
   formatOverviewMarker,
   formatReviewFooter,
+  hasRepairLineage,
   isListedFollowUpFinding,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
@@ -239,6 +241,12 @@ export async function publishPostReview(
     }
   }
 
+  const effectiveRepairLineage = options.repairLineage !== undefined
+    ? options.repairLineage
+    : (existingOverview && typeof existingOverview.body === 'string'
+        ? extractRepairLineage(existingOverview.body)
+        : undefined)
+
   const renderedOverviewBody = scopedFindings !== undefined
     ? renderCanonicalReviewComment({
         repository: options.repository,
@@ -261,6 +269,7 @@ export async function publishPostReview(
         ...(previousFixedSummaries ? { previousFixedSummaries } : {}),
         showControls: options.showControls ?? true,
         ...(dismissed ? { dismissedFingerprints: dismissed } : {}),
+        ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
       })
     : renderLegacyReviewComment({
         repository: options.repository,
@@ -274,6 +283,7 @@ export async function publishPostReview(
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
         ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+        ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
       })
   const overviewBody = applyFooterCommands(renderedOverviewBody, {
     ...(options.backend ? { backend: options.backend } : {}),

@@ -20,7 +20,7 @@ import type {
   TrustTier,
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
-import type { ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
+import type { RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
 import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
@@ -30,7 +30,10 @@ import { appendFile, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import {
+  buildAutoRepairPrompt,
+  computeNextRepairLineage,
   DEFAULT_AUTO_MERGE_LABEL,
+  evaluateAutoRepairHandoff,
   evaluatePostReviewGovernance,
   extractEffectivePreviousHeadline,
   extractEventMetadata,
@@ -132,9 +135,12 @@ import {
 } from './repo-policy.ts'
 import {
   extractFindingSummaryByFingerprint,
+  extractRepairLineage,
   extractReviewedSha,
+  findingFingerprint,
   formatDismissedMarker,
   formatReviewFooter,
+  hasRepairLineage,
 } from './review-format.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
@@ -215,6 +221,7 @@ export interface RunActionOptions {
   dryRun?: boolean
   inlineFollowUps?: boolean
   allowPushToPrBranch?: boolean
+  autoRepair?: boolean
   postWorkingComment?: boolean
   eventName?: string
   eventPayload?: JsonObject
@@ -245,6 +252,17 @@ export interface RunActionOptions {
   signal?: AbortSignal
 }
 
+export interface AutoRepairRunSummary {
+  jobId: string
+  round: number
+  maxRounds: number
+  status: JobTerminalStatus | 'neutral' | 'error'
+  pushedToPrBranch: boolean
+  message?: string
+  published: PublishedOutput[]
+  verifyRounds: VerifyRoundSummary[]
+}
+
 export interface ActionRunResult {
   jobId: string
   status: JobTerminalStatus | 'neutral'
@@ -256,6 +274,7 @@ export interface ActionRunResult {
   verifyRounds: VerifyRoundSummary[]
   proposals: SafeOutputProposal[]
   published: PublishedOutput[]
+  autoRepair?: AutoRepairRunSummary
   shouldFail: boolean
 }
 
@@ -496,6 +515,10 @@ export function formatActionSummaryMarkdown(
   if (result.verifyRounds.length > 0) {
     const passed = result.verifyRounds.filter(r => r.passed).length
     lines.push(`| Verify rounds | ${result.verifyRounds.length} (${passed} passed) |`)
+  }
+  if (result.autoRepair) {
+    const pushedNote = result.autoRepair.pushedToPrBranch ? ', pushed fix to PR branch' : ''
+    lines.push(`| Auto-repair | Round ${result.autoRepair.round}/${result.autoRepair.maxRounds} (**${result.autoRepair.status}**${pushedNote}) |`)
   }
   if (result.usage) {
     const cost = result.usage.costUsd !== null ? ` ($${result.usage.costUsd.toFixed(4)})` : ''
@@ -757,6 +780,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let effectiveVerifyCommand = options.verifyCommand?.trim() || repoConfig.verify || undefined
   const effectiveInlineFollowUps = options.inlineFollowUps ?? repoConfig.inlineFollowUps ?? false
   const effectiveAllowPushToPrBranch = options.allowPushToPrBranch ?? repoConfig.allowPushToPrBranch ?? false
+  const effectiveAutoRepair = options.autoRepair ?? repoConfig.autoRepair ?? false
   let effectiveAgent: AgentBackend = (options.agent && options.agent !== 'auto')
     ? options.agent
     : (repoConfig.agent ?? options.agent ?? 'auto')
@@ -1050,6 +1074,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(effectiveVerifyCommand ? { verifyCommand: effectiveVerifyCommand } : {}),
             inlineFollowUps: effectiveInlineFollowUps,
             allowPushToPrBranch: effectiveAllowPushToPrBranch,
+            autoRepair: effectiveAutoRepair,
             ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
             ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
             ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
@@ -1739,6 +1764,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   // PR review pre-flight: lookup prior overview, dismissed fingerprints, open inline findings, incremental diff, live Reviewing placeholder, and Check Run mirror.
   let lastReviewedSha: string | undefined
   let previousHeadline: string | undefined
+  let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let workingCommentId: number | undefined
   let checkRunId: number | undefined
   let dismissedFingerprints: Set<string> = new Set()
@@ -1809,6 +1835,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (existingOverview) {
       lastReviewedSha = extractReviewedSha(existingOverview.body)
       previousHeadline = extractEffectivePreviousHeadline(existingOverview.body)
+      priorRepairLineage = extractRepairLineage(existingOverview.body)
+      if (hasRepairLineage(priorRepairLineage)) {
+        effectiveContextJson = {
+          ...(effectiveContextJson ?? {}),
+          repairLineage: {
+            repairRound: priorRepairLineage.repairRound,
+            priorBlockingFingerprints: [...priorRepairLineage.priorBlockingFingerprints],
+          },
+        }
+      }
     }
 
     const isAutomaticPrEvent = normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'
@@ -1849,6 +1885,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         repository: options.repository,
         headSha: options.headSha,
         ...(lastReviewedSha ? { lastReviewedSha } : {}),
+        ...(hasRepairLineage(priorRepairLineage) ? { repairLineage: priorRepairLineage } : {}),
         prNumber: effectivePrNumber,
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
         ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
@@ -1913,6 +1950,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       prNumber: effectivePrNumber,
       statusText,
       ...(lastReviewedSha ? { lastReviewedSha } : {}),
+      ...(hasRepairLineage(priorRepairLineage) ? { repairLineage: priorRepairLineage } : {}),
       ...(previousHeadline ? { previousHeadline } : {}),
       ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
       ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
@@ -3042,6 +3080,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const published: PublishedOutput[] = []
   let postReviewGovernance: ReturnType<typeof evaluatePostReviewGovernance> | undefined
   let postReviewScoreBreakdown: ReviewScoreBreakdown | undefined
+  let autoRepairSummary: AutoRepairRunSummary | undefined
 
   const rawHarnessIssues = finalProposals.filter(
     (proposal): proposal is HarnessIssueProposal => proposal.type === 'report_harness_issue',
@@ -3078,8 +3117,38 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ciStatus: headCiStatus,
       ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
       ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
+      repairLineage: priorRepairLineage,
     })
     postReviewGovernance = governance
+
+    const payloadPrHead = githubObject(payloadPr?.head)
+    const payloadHeadRepo = githubObject(payloadPrHead?.repo)
+    const payloadHeadFullName = typeof payloadHeadRepo?.full_name === 'string' ? payloadHeadRepo.full_name.trim() : ''
+    const isForkPr = checkRunHeadIsFork
+      || (payloadPrHead !== null && payloadPrHead.repo === null)
+      || (payloadHeadFullName.length > 0 && payloadHeadFullName.toLowerCase() !== options.repository.toLowerCase())
+
+    const autoRepairHandoff = trigger === 'pr_review'
+      ? evaluateAutoRepairHandoff({
+          postReview: postReviewProposal,
+          prNumber: effectivePrNumber,
+          trustTier,
+          isFork: isForkPr,
+          repoConfig,
+          autoRepair: effectiveAutoRepair,
+          allowPushToPrBranch: effectiveAllowPushToPrBranch,
+          ...(workflowAllowedOutputs !== undefined ? { workflowAllowedOutputs } : {}),
+          dismissedFingerprints,
+          repairLineage: priorRepairLineage,
+          ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+        })
+      : { _tag: 'Skip' as const, reason: `Trigger "${trigger}" does not hand off to automatic repair.` }
+
+    const nextRepairLineage = computeNextRepairLineage({
+      prior: priorRepairLineage,
+      handoff: autoRepairHandoff,
+      blockingCount: governance.blockingCount,
+    })
 
     const reviewScoreBreakdown: ReviewScoreBreakdown | undefined = postReviewProposal
       ? (() => {
@@ -3118,7 +3187,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'update_pr' }> => proposal.type === 'update_pr',
     )
 
-    const buildPublisher = (extra: { riskFlag?: ReviewRiskFlag, scoreBreakdown?: ReviewScoreBreakdown, autoMergeEnabled?: boolean } = {}): SafeOutputsPublisher =>
+    const buildPublisher = (extra: {
+      riskFlag?: ReviewRiskFlag
+      scoreBreakdown?: ReviewScoreBreakdown
+      autoMergeEnabled?: boolean
+      repairLineage?: RepairLineageState
+    } = {}): SafeOutputsPublisher =>
       options.publisher ?? createSafeOutputsPublisher({
         repository: options.repository,
         allowedOutputs,
@@ -3144,6 +3218,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         allowPushToPrBranch: effectiveAllowPushToPrBranch,
         ...(diffText ? { diffText } : {}),
         ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints } : {}),
+        ...(hasRepairLineage(extra.repairLineage) ? { repairLineage: extra.repairLineage } : {}),
         ...(trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review', '@pulld repair'] } : {}),
         ...(extra.riskFlag ? { riskFlag: extra.riskFlag } : {}),
         ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
@@ -3160,6 +3235,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const mainPublisher = buildPublisher({
         ...(governance.riskFlag ? { riskFlag: governance.riskFlag } : {}),
         ...(reviewScoreBreakdown ? { scoreBreakdown: reviewScoreBreakdown } : {}),
+        ...(hasRepairLineage(nextRepairLineage) ? { repairLineage: nextRepairLineage } : {}),
       })
       const publishRes = await mainPublisher.publishAll(mainProposals, options.signal)
       if (publishRes._tag === 'Err') {
@@ -3219,12 +3295,131 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         const badgePublisher = buildPublisher({
           ...(governance.riskFlag ? { riskFlag: governance.riskFlag } : {}),
           ...(reviewScoreBreakdown ? { scoreBreakdown: reviewScoreBreakdown } : {}),
+          ...(hasRepairLineage(nextRepairLineage) ? { repairLineage: nextRepairLineage } : {}),
           autoMergeEnabled: true,
         })
         const badgeRes = await badgePublisher.publish(postReviewProposal, options.signal)
         if (badgeRes._tag === 'Err')
           log(`[pulld] system: Warning: failed to update overview comment with auto-merge badge: ${badgeRes.error.message}`)
       }
+    }
+
+    // Automatic Repair handoff: dispatch a separate, fresh Repair session strictly after the read-only Review completes.
+    const postReviewPublished = published.some(item => item.type === 'post_review')
+    if (postReviewPublished && autoRepairHandoff._tag === 'Dispatch') {
+      log(`[pulld] system: Handing off ${autoRepairHandoff.blockingFindings.length} blocking finding(s) on PR #${autoRepairHandoff.prNumber} to fresh Repair job (round ${autoRepairHandoff.round}/${autoRepairHandoff.maxRounds})...`)
+      const repairPrompt = buildAutoRepairPrompt({
+        prNumber: autoRepairHandoff.prNumber,
+        round: autoRepairHandoff.round,
+        maxRounds: autoRepairHandoff.maxRounds,
+        blockingFindings: autoRepairHandoff.blockingFindings,
+        priorBlockingFingerprints: priorRepairLineage.priorBlockingFingerprints,
+        repeatedFingerprints: autoRepairHandoff.repeatedFingerprints,
+        ...(effectiveVerifyCommand ? { verifyCommand: effectiveVerifyCommand } : {}),
+      })
+      const repairContextJson: JsonObject = {
+        ...(typeof effectiveContextJson?.prTitle === 'string' ? { prTitle: effectiveContextJson.prTitle } : {}),
+        ...(typeof effectiveContextJson?.prBody === 'string' ? { prBody: effectiveContextJson.prBody } : {}),
+        ...(typeof effectiveContextJson?.diffStat === 'string' ? { diffStat: effectiveContextJson.diffStat } : {}),
+        ...(typeof effectiveContextJson?.diff === 'string' ? { diff: effectiveContextJson.diff } : {}),
+        autoRepair: {
+          prNumber: autoRepairHandoff.prNumber,
+          round: autoRepairHandoff.round,
+          maxRounds: autoRepairHandoff.maxRounds,
+          priorRepairRounds: priorRepairLineage.repairRound,
+          priorBlockingFingerprints: [...priorRepairLineage.priorBlockingFingerprints],
+          repeatedFingerprints: [...autoRepairHandoff.repeatedFingerprints],
+          blockingFindings: autoRepairHandoff.blockingFindings.map(finding => ({
+            fingerprint: findingFingerprint(finding),
+            severity: finding.severity,
+            confidence: finding.confidence,
+            summary: finding.summary,
+            proof: finding.proof,
+            ...(finding.fix ? { fix: finding.fix } : {}),
+            ...(finding.path ? { path: finding.path } : {}),
+            ...(finding.line !== undefined ? { line: finding.line } : {}),
+          })),
+        },
+      }
+      const repairRes = await runAction({
+        relayUrl: options.relayUrl,
+        repository: options.repository,
+        headSha: options.headSha,
+        prompt: repairPrompt,
+        trigger: 'repair',
+        trustTier: 'trusted',
+        agent: effectiveAgent,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        allowedOutputs: ['propose_patch', 'comment'],
+        ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+        prNumber: autoRepairHandoff.prNumber,
+        ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
+        ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
+        contextJson: repairContextJson,
+        ...(effectiveVerifyCommand ? { verifyCommand: effectiveVerifyCommand } : {}),
+        ...(options.lazyVerifyDeps !== undefined ? { lazyVerifyDeps: options.lazyVerifyDeps } : {}),
+        ...(options.requireBwrap !== undefined ? { requireBwrap: options.requireBwrap } : {}),
+        ...(options.maxVerifyRounds !== undefined ? { maxVerifyRounds: options.maxVerifyRounds } : {}),
+        ...(options.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec } : {}),
+        ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
+        ...(options.waitForDaemonSec !== undefined ? { waitForDaemonSec: options.waitForDaemonSec } : {}),
+        ...(options.queueWaitSec !== undefined ? { queueWaitSec: options.queueWaitSec } : {}),
+        priority: Math.max(effectivePriority ?? 10, 15),
+        allowPushToPrBranch: true,
+        autoRepair: false,
+        postWorkingComment: false,
+        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+        ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
+        ...(options.relayToken ? { relayToken: options.relayToken } : {}),
+        ...(options.oidcRequestUrl ? { oidcRequestUrl: options.oidcRequestUrl } : {}),
+        ...(options.oidcRequestToken ? { oidcRequestToken: options.oidcRequestToken } : {}),
+        ...(options.oidcAudience ? { oidcAudience: options.oidcAudience } : {}),
+        ...(options.githubToken ? { githubToken: options.githubToken } : {}),
+        ...(options.appPrivateKey ? { appPrivateKey: options.appPrivateKey } : {}),
+        ...(options.githubApiUrl ? { githubApiUrl: options.githubApiUrl } : {}),
+        ...(options.githubServerUrl ? { githubServerUrl: options.githubServerUrl } : {}),
+        ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
+        ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
+        ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+        ...(effectivePolicyUrl ? { aiPolicyUrl: effectivePolicyUrl } : {}),
+        ...(options.maxReconnects !== undefined ? { maxReconnects: options.maxReconnects } : {}),
+        ...(options.reconnectDelayMs !== undefined ? { reconnectDelayMs: options.reconnectDelayMs } : {}),
+        fetch: fetchFn,
+        ...(options.createWebSocket ? { createWebSocket: options.createWebSocket } : {}),
+        ...(options.runVerify ? { runVerify: options.runVerify } : {}),
+        onLog: log,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      if (repairRes._tag === 'Err') {
+        log(`[pulld] system: Warning: automatic repair round ${autoRepairHandoff.round}/${autoRepairHandoff.maxRounds} failed (non-fatal): ${repairRes.error.message}`)
+        autoRepairSummary = {
+          jobId: 'error',
+          round: autoRepairHandoff.round,
+          maxRounds: autoRepairHandoff.maxRounds,
+          status: 'error',
+          pushedToPrBranch: false,
+          message: repairRes.error.message,
+          published: [],
+          verifyRounds: [],
+        }
+      }
+      else {
+        const pushed = repairRes.value.published.some(item => item.type === 'propose_patch' && item.pushedToPrBranch === true)
+        autoRepairSummary = {
+          jobId: repairRes.value.jobId,
+          round: autoRepairHandoff.round,
+          maxRounds: autoRepairHandoff.maxRounds,
+          status: repairRes.value.status,
+          pushedToPrBranch: pushed,
+          ...(repairRes.value.message ? { message: repairRes.value.message } : {}),
+          published: repairRes.value.published,
+          verifyRounds: repairRes.value.verifyRounds,
+        }
+        log(`[pulld] system: Automatic repair round ${autoRepairHandoff.round}/${autoRepairHandoff.maxRounds} finished (${repairRes.value.status}${pushed ? ', pushed fix to PR branch' : ''}).`)
+      }
+    }
+    else if (trigger === 'pr_review' && effectiveAutoRepair && governance.blockingCount > 0 && autoRepairHandoff._tag === 'Skip') {
+      log(`[pulld] system: Skipping automatic repair: ${autoRepairHandoff.reason}`)
     }
   }
 
@@ -3241,7 +3436,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       )
     }
     else if (blocked) {
-      await completeCheckRun('neutral', 'Changes needed', 'Blocking review findings remain.')
+      const blockedSummary = autoRepairSummary
+        ? (autoRepairSummary.pushedToPrBranch
+            ? `Blocking review findings remain. Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds} pushed a verified fix to PR #${effectivePrNumber}.`
+            : `Blocking review findings remain. Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds} finished with status "${autoRepairSummary.status}".`)
+        : (postReviewGovernance?.assessment?.verdict === 'Delicate' && postReviewGovernance.blockingCount > 0
+            ? 'Blocking review findings remain. Repair budget exhausted; escalated for human review.'
+            : 'Blocking review findings remain.')
+      await completeCheckRun('neutral', 'Changes needed', blockedSummary)
     }
     else if (postReviewGovernance?.riskFlag) {
       const riskWord = postReviewGovernance.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review'
@@ -3274,6 +3476,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     verifyRounds,
     proposals: finalProposals,
     published,
+    ...(autoRepairSummary ? { autoRepair: autoRepairSummary } : {}),
     shouldFail: finalStatus === 'failed',
   }
 
@@ -3568,6 +3771,7 @@ export async function runActionFromEnv(
   const dryRun = overrides.dryRun ?? (env.INPUT_DRY_RUN === 'true')
   const inlineFollowUps = overrides.inlineFollowUps ?? (env.INPUT_INLINE_FOLLOW_UPS === 'true' ? true : undefined)
   const allowPushToPrBranch = overrides.allowPushToPrBranch ?? (env.INPUT_ALLOW_PUSH_TO_PR_BRANCH === 'true' ? true : undefined)
+  const autoRepair = overrides.autoRepair ?? (env.INPUT_AUTO_REPAIR === 'true' ? true : undefined)
   const postWorkingComment = overrides.postWorkingComment ?? (env.INPUT_POST_WORKING_COMMENT !== 'false')
   const model = overrides.model ?? (env.INPUT_MODEL?.trim() || undefined)
   const oidcAudience = overrides.oidcAudience ?? (env.INPUT_OIDC_AUDIENCE?.trim() || undefined)
@@ -3691,6 +3895,7 @@ export async function runActionFromEnv(
     postWorkingComment,
     ...(inlineFollowUps !== undefined ? { inlineFollowUps } : {}),
     ...(allowPushToPrBranch !== undefined ? { allowPushToPrBranch } : {}),
+    ...(autoRepair !== undefined ? { autoRepair } : {}),
     ...(eventName ? { eventName } : {}),
     ...(eventPayload ? { eventPayload } : {}),
     ...(runUrl ? { runUrl } : {}),

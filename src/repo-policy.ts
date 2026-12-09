@@ -38,6 +38,7 @@ export interface RepoPulldConfig {
   reviewPrompt?: string
   inlineFollowUps?: boolean
   allowPushToPrBranch?: boolean
+  autoRepair?: boolean
   autoMerge?: boolean
   autoMergeLabel?: string
   prConformance?: boolean | { authors?: string[] }
@@ -141,6 +142,13 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     if (typeof raw.allowPushToPrBranch !== 'boolean')
       return err(configError('allowPushToPrBranch must be a boolean.'))
     allowPushToPrBranch = raw.allowPushToPrBranch
+  }
+
+  let autoRepair: boolean | undefined
+  if (raw.autoRepair !== undefined) {
+    if (typeof raw.autoRepair !== 'boolean')
+      return err(configError('autoRepair must be a boolean.'))
+    autoRepair = raw.autoRepair
   }
 
   let autoMerge: boolean | undefined
@@ -249,6 +257,7 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     ...(reviewPrompt !== undefined ? { reviewPrompt } : {}),
     ...(inlineFollowUps !== undefined ? { inlineFollowUps } : {}),
     ...(allowPushToPrBranch !== undefined ? { allowPushToPrBranch } : {}),
+    ...(autoRepair !== undefined ? { autoRepair } : {}),
     ...(autoMerge !== undefined ? { autoMerge } : {}),
     ...(autoMergeLabel !== undefined ? { autoMergeLabel } : {}),
     ...(prConformance !== undefined ? { prConformance } : {}),
