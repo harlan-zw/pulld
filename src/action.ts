@@ -1821,6 +1821,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (inspectedRes._tag === 'Ok') {
       existingOverview = inspectedRes.value.overview
       dismissedFingerprints = inspectedRes.value.dismissedFingerprints
+      if (existingOverview === null && inspectedRes.value.truncated)
+        priorOverviewLookupFailed = true
     }
     else {
       priorOverviewLookupFailed = true

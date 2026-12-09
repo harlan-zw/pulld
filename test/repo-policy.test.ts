@@ -270,6 +270,10 @@ describe('loadRepoPulldConfig', () => {
       expect(branchResult.value.autoRepair).toBeUndefined()
     }
     expect((await loadRepoPulldConfig(dir, 'refs/tags/main'))._tag).toBe('Err')
+
+    // Even a tag literally named refs/heads/spoofed cannot fool exact branch ref lookup
+    await git(dir, ['tag', 'refs/heads/spoofed'])
+    expect((await loadRepoPulldConfig(dir, 'spoofed'))._tag).toBe('Err')
   })
 })
 

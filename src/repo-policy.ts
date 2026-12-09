@@ -281,13 +281,21 @@ async function resolveGitBaseRef(workspaceRoot: string, baseRef: string): Promis
       ? [`refs/remotes/${baseRef}`]
       : [`refs/remotes/origin/${baseRef}`, `refs/heads/${baseRef}`]
   for (const candidate of candidates) {
-    const resolved = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], {
+    // Use `git show-ref --verify` so lookup matches only exact branch refs and never falls back to refs/tags/*.
+    const exactRefOid = await execFileAsync('git', ['show-ref', '--verify', '--hash', '--', candidate], {
       cwd: workspaceRoot,
       encoding: 'utf8',
       maxBuffer: 64 * 1024,
     }).then(res => res.stdout.trim(), () => null)
-    if (resolved && /^[0-9a-f]{40}$/i.test(resolved))
-      return ok(resolved)
+    if (!exactRefOid || !/^[0-9a-f]{40}$/i.test(exactRefOid))
+      continue
+    const verifiedCommit = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${exactRefOid}^{commit}`], {
+      cwd: workspaceRoot,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024,
+    }).then(res => res.stdout.trim(), () => null)
+    if (verifiedCommit && /^[0-9a-f]{40}$/i.test(verifiedCommit))
+      return ok(verifiedCommit)
   }
 
   return err(configError(`Cannot resolve baseRef "${baseRef}" in workspace.`))

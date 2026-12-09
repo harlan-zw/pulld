@@ -17,7 +17,7 @@ import {
 import { renderWorkingReviewComment } from '../src/interactive-controls.ts'
 import { evaluateMergeRiskFloor } from '../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../src/presets/policy.ts'
-import { validateProposalPolicy } from '../src/publisher.ts'
+import { createSafeOutputsPublisher, validateProposalPolicy } from '../src/publisher.ts'
 import { defaultRepoPulldConfig } from '../src/repo-policy.ts'
 import {
   extractRepairLineage,
@@ -28,6 +28,7 @@ import {
   MAX_REPAIR_LINEAGE_FINGERPRINTS,
   renderCanonicalReviewComment,
 } from '../src/review-format.ts'
+import { ok } from '../src/types.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -1107,6 +1108,47 @@ describe('runAction automatic repair handoff integration', () => {
       expect(movedHead.res.value.verifyRounds[0]?.passed).toBe(false)
       expect(movedHead.res.value.verifyRounds[0]?.outputTail).toContain('head moved from reviewed commit')
     }
+
+    // 3. Direct push with verifiedBaseCommits uses an explicit --force-with-lease=<ref>:<sha>
+    const gitCalls: string[][] = []
+    const pubFetch = vi.fn(async () => new Response(JSON.stringify({
+      number: 83,
+      state: 'open',
+      draft: false,
+      html_url: 'https://github.com/harlan-zw/pulld/pull/83',
+      head: { ref: 'feat/repair-check', sha: HEAD_SHA, repo: { full_name: 'harlan-zw/pulld' } },
+      base: { ref: 'main' },
+    }), { status: 200 })) as unknown as typeof globalThis.fetch
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token',
+      workspaceDir: tmpdir(),
+      allowPushToPrBranch: true,
+      requirePatchTargetPrNumber: 83,
+      verifiedBaseCommits: new Map([['feat/repair-check', HEAD_SHA]]),
+      fetch: pubFetch,
+      runGit: async (args) => {
+        gitCalls.push(args)
+        if (args[0] === 'rev-parse')
+          return ok(HEAD_SHA)
+        if (args[0] === 'diff')
+          return ok('src/a.ts\0')
+        return ok('')
+      },
+    })
+    const pubRes = await publisher.publish({
+      type: 'propose_patch',
+      title: 'fix: explicit lease',
+      body: 'body',
+      diff: patchDiff,
+      targetPrNumber: 83,
+    })
+    expect(pubRes._tag).toBe('Ok')
+    expect(gitCalls.some(args =>
+      args[0] === 'push'
+      && args[1] === `--force-with-lease=refs/heads/feat/repair-check:${HEAD_SHA}`,
+    )).toBe(true)
   })
 
   it('respects repairMaxRounds and stops on repeated findings without dispatching another Repair job', async () => {
