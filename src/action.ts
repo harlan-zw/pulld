@@ -222,6 +222,7 @@ export interface RunActionOptions {
   inlineFollowUps?: boolean
   allowPushToPrBranch?: boolean
   autoRepair?: boolean
+  requirePatchTargetPrNumber?: number
   postWorkingComment?: boolean
   eventName?: string
   eventPayload?: JsonObject
@@ -1782,6 +1783,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let lastReviewedSha: string | undefined
   let previousHeadline: string | undefined
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
+  let priorOverviewLookupFailed = false
   let workingCommentId: number | undefined
   let checkRunId: number | undefined
   let dismissedFingerprints: Set<string> = new Set()
@@ -1821,6 +1823,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       dismissedFingerprints = inspectedRes.value.dismissedFingerprints
     }
     else {
+      priorOverviewLookupFailed = true
       log(`[pulld] system: Warning: failed to inspect prior review comments: ${inspectedRes.error.message}`)
     }
 
@@ -2548,6 +2551,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     for (let i = 0; i < batch.length; i++) {
       const rawPatch = batch[i]!
       let effectivePatch = rawPatch
+      if (options.requirePatchTargetPrNumber !== undefined && rawPatch.targetPrNumber !== options.requirePatchTargetPrNumber) {
+        failVerifyRound(`Blocked by policy: propose_patch must set targetPrNumber to #${options.requirePatchTargetPrNumber} for automatic repair.`)
+        return
+      }
       const resolvedBranch = resolvePatchBranchName(rawPatch.branchName, rawPatch.title, effectiveJobId)
       const isDirectPush = rawPatch.targetPrNumber !== undefined && effectiveAllowPushToPrBranch
       // If pushing directly to a PR head branch, authorize targetPrNumber and resolve its exact head ref before verification.
@@ -2585,6 +2592,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           if (!targetHeadRef) {
             failVerifyRound(`Target PR #${rawPatch.targetPrNumber} did not return a valid head branch ref.`)
             return
+          }
+          if (options.requirePatchTargetPrNumber !== undefined) {
+            const targetHeadSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
+            if (!targetHeadSha || targetHeadSha.toLowerCase() !== options.headSha.toLowerCase()) {
+              failVerifyRound(`Target PR #${rawPatch.targetPrNumber} head moved from reviewed commit ${options.headSha.slice(0, 7)}; aborting automatic repair.`)
+              return
+            }
+            batchPinnedBaseCommits.set(targetHeadRef, targetHeadSha)
           }
           destinationBranchByIndex.set(i, targetHeadRef)
           exactBaseRefIndices.add(i)
@@ -2636,6 +2651,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const policy = validateProposalPolicy(patch, {
         allowedOutputs,
         ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+        ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
       })
       if (policy._tag === 'Err') {
         const message = resolvedBatch.length === 1
@@ -2833,6 +2849,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             const policy = validateProposalPolicy(proposal, {
               allowedOutputs,
               ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+              ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
             })
             if (policy._tag === 'Ok') {
               roundPatchProposals.push(proposal)
@@ -3178,6 +3195,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(workflowAllowedOutputs !== undefined ? { workflowAllowedOutputs } : {}),
           dismissedFingerprints,
           repairLineage: priorRepairLineage,
+          ...(priorOverviewLookupFailed ? { repairHistoryUnavailable: true } : {}),
           ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
         })
       : { _tag: 'Skip' as const, reason: `Trigger "${trigger}" does not hand off to automatic repair.` }
@@ -3241,6 +3259,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
         ...(stateKey ? { allowedStateKey: stateKey } : {}),
         ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
+        ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(options.baseRef ? { baseRef: options.baseRef } : {}),
@@ -3408,6 +3427,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         priority: Math.max(effectivePriority ?? 10, 15),
         allowPushToPrBranch: true,
         autoRepair: false,
+        requirePatchTargetPrNumber: autoRepairHandoff.prNumber,
         postWorkingComment: false,
         ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
         ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),

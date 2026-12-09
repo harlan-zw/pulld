@@ -272,15 +272,21 @@ async function resolveGitBaseRef(workspaceRoot: string, baseRef: string): Promis
   if (!isValidGitRef(baseRef))
     return err(configError(`Invalid baseRef for repository policy: ${baseRef}.`))
 
-  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+  if (baseRef.startsWith('refs/') && !baseRef.startsWith('refs/heads/') && !baseRef.startsWith('refs/remotes/'))
+    return err(configError(`baseRef for repository policy must be a branch ref, got "${baseRef}".`))
+
+  const candidates = baseRef.startsWith('refs/')
     ? [baseRef]
-    : [baseRef, `origin/${baseRef}`]
+    : baseRef.startsWith('origin/')
+      ? [`refs/remotes/${baseRef}`]
+      : [`refs/remotes/origin/${baseRef}`, `refs/heads/${baseRef}`]
   for (const candidate of candidates) {
     const resolved = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], {
       cwd: workspaceRoot,
+      encoding: 'utf8',
       maxBuffer: 64 * 1024,
-    }).then(() => candidate, () => null)
-    if (resolved !== null)
+    }).then(res => res.stdout.trim(), () => null)
+    if (resolved && /^[0-9a-f]{40}$/i.test(resolved))
       return ok(resolved)
   }
 

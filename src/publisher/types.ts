@@ -26,6 +26,8 @@ export interface SafePublisherOptions {
   allowedStateKey?: string
   /** Optional target PR/issue numbers permitted for comment, post_review, reply_review_comment, set_labels, enable_auto_merge, triage_issue, and update_pr proposals. */
   allowedTargetNumbers?: readonly number[]
+  /** When set, every `propose_patch` proposal must explicitly set `targetPrNumber` to this PR number (prevents opening or updating unrelated PRs during automatic repair). */
+  requirePatchTargetPrNumber?: number
   workspaceDir?: string
   baseRef?: string
   /** Optional map of remote baseBranch names to exact commit SHAs verified during the warm verify loop. */

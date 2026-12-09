@@ -17,6 +17,7 @@ import {
 import { renderWorkingReviewComment } from '../src/interactive-controls.ts'
 import { evaluateMergeRiskFloor } from '../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../src/presets/policy.ts'
+import { validateProposalPolicy } from '../src/publisher.ts'
 import { defaultRepoPulldConfig } from '../src/repo-policy.ts'
 import {
   extractRepairLineage,
@@ -390,6 +391,38 @@ describe('evaluateAutoRepairHandoff and evaluatePostReviewGovernance', () => {
     expect(repeated._tag).toBe('Skip')
     if (repeated._tag === 'Skip')
       expect(repeated.reason).toContain('repeated')
+
+    // Unavailable prior history fails closed instead of resetting repair budget
+    const unavailable = evaluateAutoRepairHandoff({
+      postReview: blockingReview,
+      prNumber: 42,
+      trustTier: 'trusted',
+      repoConfig: autoRepairConfig,
+      repairHistoryUnavailable: true,
+    })
+    expect(unavailable._tag).toBe('Skip')
+    if (unavailable._tag === 'Skip')
+      expect(unavailable.reason).toContain('Prior repair history')
+
+    // Automatic repair policy rejects propose_patch missing targetPrNumber or targeting another PR
+    const samplePatch: Extract<SafeOutputProposal, { type: 'propose_patch' }> = {
+      type: 'propose_patch',
+      title: 'fix: guard null',
+      body: 'body',
+      diff: 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+b\n',
+    }
+    expect(validateProposalPolicy(samplePatch, {
+      allowedOutputs: ['propose_patch'],
+      requirePatchTargetPrNumber: 42,
+    })._tag).toBe('Err')
+    expect(validateProposalPolicy({ ...samplePatch, targetPrNumber: 99 }, {
+      allowedOutputs: ['propose_patch'],
+      requirePatchTargetPrNumber: 42,
+    })._tag).toBe('Err')
+    expect(validateProposalPolicy({ ...samplePatch, targetPrNumber: 42 }, {
+      allowedOutputs: ['propose_patch'],
+      requirePatchTargetPrNumber: 42,
+    })._tag).toBe('Ok')
   })
 
   it('wires real repairRound and repeatedBlockingFindings into assessPullRequest inside evaluatePostReviewGovernance', () => {
@@ -974,6 +1007,105 @@ describe('runAction automatic repair handoff integration', () => {
     }
     finally {
       await rm(unpinnedDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects automatic repair patches missing targetPrNumber and aborts if PR head moved past reviewed SHA', async () => {
+    const movedSha = '9999999888888877777776666666555555544444'
+    const patchDiff = 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+b\n'
+
+    const runRepairCase = async (proposal: Extract<SafeOutputProposal, { type: 'propose_patch' }>, remoteHeadSha: string) => {
+      let createdPrCalls = 0
+      const verifyFrames: string[] = []
+      const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+        if (method === 'GET' && url.endsWith('/pulls/83')) {
+          return new Response(JSON.stringify({
+            number: 83,
+            state: 'open',
+            head: { ref: 'feat/repair-check', sha: remoteHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
+            base: { ref: 'main' },
+          }), { status: 200 })
+        }
+        if (method === 'POST' && url.endsWith('/pulls')) {
+          createdPrCalls++
+          return new Response(JSON.stringify({ number: 999 }), { status: 201 })
+        }
+        if (method === 'POST' && url.endsWith('/v1/jobs'))
+          return new Response(JSON.stringify({ id: String(body.id ?? 'job-repair-guard') }), { status: 201 })
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const res = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha: HEAD_SHA,
+        prNumber: 83,
+        trigger: 'repair',
+        prompt: 'Fix PR #83.',
+        allowedOutputs: ['propose_patch', 'comment'],
+        allowPushToPrBranch: true,
+        requirePatchTargetPrNumber: 83,
+        verifyCommand: 'pnpm test',
+        skipSnapshot: true,
+        githubToken: 'ghs_test_token',
+        relayToken: 'static-client-token',
+        fetch: fetchFn,
+        onLog: () => {},
+        runVerify: async () => ({ passed: true, output: 'ok' }),
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          const origSend = sock.send.bind(sock)
+          sock.send = (data: string) => {
+            origSend(data)
+            verifyFrames.push(data)
+          }
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-repair-guard'
+          queueMicrotask(() => {
+            sock.open()
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: { seq: 1, ts: 1, jobId, type: 'job.proposal', round: 1, proposal },
+            })
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+          })
+          return sock
+        },
+      })
+      return { res, createdPrCalls, verifyFrames }
+    }
+
+    // 1. Omitting targetPrNumber is rejected before verify/publish (never opens a pulld/* branch PR)
+    const missingTarget = await runRepairCase({
+      type: 'propose_patch',
+      title: 'fix: missing target',
+      body: 'body',
+      diff: patchDiff,
+    }, HEAD_SHA)
+    expect(missingTarget.res._tag).toBe('Ok')
+    expect(missingTarget.createdPrCalls).toBe(0)
+    if (missingTarget.res._tag === 'Ok') {
+      expect(missingTarget.res.value.published).toHaveLength(0)
+      expect(missingTarget.res.value.verifyRounds[0]?.passed).toBe(false)
+      expect(missingTarget.res.value.verifyRounds[0]?.outputTail).toContain('targetPrNumber to #83')
+    }
+
+    // 2. Remote PR head moved past reviewed SHA -> aborts before verify/publish
+    const movedHead = await runRepairCase({
+      type: 'propose_patch',
+      title: 'fix: stale head',
+      body: 'body',
+      diff: patchDiff,
+      targetPrNumber: 83,
+    }, movedSha)
+    expect(movedHead.res._tag).toBe('Ok')
+    expect(movedHead.createdPrCalls).toBe(0)
+    if (movedHead.res._tag === 'Ok') {
+      expect(movedHead.res.value.published).toHaveLength(0)
+      expect(movedHead.res.value.verifyRounds[0]?.passed).toBe(false)
+      expect(movedHead.res.value.verifyRounds[0]?.outputTail).toContain('head moved from reviewed commit')
     }
   })
 

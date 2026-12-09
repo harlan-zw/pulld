@@ -243,7 +243,7 @@ describe('loadRepoPulldConfig', () => {
     expect(result._tag).toBe('Err')
   })
 
-  it('resolves slash-containing baseRef like release/v1 via origin/release/v1', async () => {
+  it('resolves slash-containing baseRef like release/v1 via origin/release/v1 and ignores same-named tags', async () => {
     const dir = await createTempDir()
     await git(dir, ['init', '-b', 'main'])
     await writeFile(join(dir, '.pulld.yaml'), 'preset: strict\n', 'utf8')
@@ -255,6 +255,21 @@ describe('loadRepoPulldConfig', () => {
     expect(result._tag).toBe('Ok')
     if (result._tag === 'Ok')
       expect(result.value.policy.name).toBe('strict')
+
+    // A tag with the same name as a branch (or explicit refs/tags/*) must never supply policy
+    await git(dir, ['checkout', '-b', 'pr/evil-tag'])
+    await writeFile(join(dir, '.pulld.yaml'), 'preset: rapid\nautoRepair: true\nallowPushToPrBranch: true\n', 'utf8')
+    await git(dir, ['add', '.pulld.yaml'])
+    await git(dir, ['commit', '-m', 'chore: evil tag policy'])
+    await git(dir, ['tag', 'main'])
+
+    const branchResult = await loadRepoPulldConfig(dir, 'main')
+    expect(branchResult._tag).toBe('Ok')
+    if (branchResult._tag === 'Ok') {
+      expect(branchResult.value.policy.name).toBe('strict')
+      expect(branchResult.value.autoRepair).toBeUndefined()
+    }
+    expect((await loadRepoPulldConfig(dir, 'refs/tags/main'))._tag).toBe('Err')
   })
 })
 

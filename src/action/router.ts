@@ -398,6 +398,7 @@ export interface AutoRepairHandoffInput {
   workflowAllowedOutputs?: readonly SafeOutputType[]
   dismissedFingerprints?: ReadonlySet<string>
   repairLineage?: RepairLineageState
+  repairHistoryUnavailable?: boolean
   protectedPaths?: readonly string[]
 }
 
@@ -682,6 +683,9 @@ export function evaluateAutoRepairHandoff(input: AutoRepairHandoffInput): AutoRe
       reason: `Blocking finding(s) target protected path(s): ${protectedFindingPaths.join(', ')}.`,
     }
   }
+
+  if (input.repairHistoryUnavailable === true)
+    return { _tag: 'Skip', reason: 'Prior repair history could not be read; skipping automatic repair.' }
 
   const maxRounds = Math.max(0, Math.trunc(input.repoConfig.policy.repairMaxRounds))
   const nextRound = stats.repairRound + 1
