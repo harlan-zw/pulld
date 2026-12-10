@@ -313,19 +313,25 @@ function findTrailingSuspect(
   source: string | null,
   persistenceCount: number,
   bridgedGaps: ReadonlySet<string>,
+  allowAtOrAbovePersistence = false,
 ): PerfSuspect | null {
-  if (series.length === 0 || persistenceCount <= 1)
+  if (series.length === 0 || (!allowAtOrAbovePersistence && persistenceCount <= 1))
     return null
 
   const latest = series[series.length - 1]!
-  const searchStart = Math.max(0, series.length - (persistenceCount - 1))
+  const searchStart = allowAtOrAbovePersistence
+    ? 0
+    : Math.max(0, series.length - (persistenceCount - 1))
   for (let i = searchStart; i < series.length; i++) {
     const onset = series[i]!
     if (!clearsSlowdownThreshold(onset))
       continue
 
     const { consecutive, cumulativeDeltaPercent } = evaluateTrailingSlowdownRun(series, i, bridgedGaps)
-    if (consecutive >= 1 && consecutive < persistenceCount && i + consecutive === series.length) {
+    const withinSuspectRange = allowAtOrAbovePersistence
+      ? consecutive >= 1
+      : (consecutive >= 1 && consecutive < persistenceCount)
+    if (withinSuspectRange && i + consecutive === series.length) {
       const threshold = thresholdForPoint(onset)
       return {
         benchmarkId,
@@ -361,7 +367,7 @@ function evaluateBenchmarkSeries(
   if (series.length < minMeasurements) {
     return {
       regression: null,
-      suspect: findTrailingSuspect(benchmarkId, series, source, persistenceCount, bridgedGaps),
+      suspect: findTrailingSuspect(benchmarkId, series, source, persistenceCount, bridgedGaps, true),
       opportunity: null,
       judged: false,
     }
@@ -500,7 +506,14 @@ function formatSignedPercent(value: number): string {
 }
 
 function escapeTableCell(value: string): string {
-  return value.replaceAll('|', '\\|').replaceAll(/[\r\n]+/g, ' ')
+  return value
+    // eslint-disable-next-line no-control-regex
+    .replaceAll(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('`', '\'')
+    .replaceAll('|', '\\|')
+    .trim()
 }
 
 function extractOpportunityCooldownMarkers(stateIssueBody: string | undefined): string[] {
@@ -508,7 +521,7 @@ function extractOpportunityCooldownMarkers(stateIssueBody: string | undefined): 
     return []
   const markers: string[] = []
   const seen = new Set<string>()
-  const pattern = /<!--\s*pulld:perf-opportunity:([^:\s>]+):([^\s>]+)\s*-->/gi
+  const pattern = /<!--\s*pulld:perf-opportunity:([^:\s<>]+):(\d{4}-\d{2}-\d{2}T[\d:.+-]+Z?)\s*-->/gi
   for (const match of stateIssueBody.matchAll(pattern)) {
     const benchmarkId = match[1]?.trim()
     const rawDate = match[2]?.trim()
@@ -545,24 +558,35 @@ function buildSuspectStateIssueBody(options: {
   } = options
   const suspectIds = new Set(suspects.map(item => item.benchmarkId))
   const shortSha = latestCommit.slice(0, 7)
-  const footer = preservedMarkers.length > 0 ? `\n\n${preservedMarkers.join('\n')}` : ''
-  const maxContentChars = Math.max(1_000, MAX_SUSPECT_ISSUE_BODY_CHARS - footer.length)
 
   const lines: string[] = [
     `Detected ${suspects.length} suspect slowdown${suspects.length === 1 ? '' : 's'} at \`${shortSha}\`. Waiting for ${persistenceCount} consecutive runs before waking the agent.`,
+  ]
+
+  // Place preserved optimization cooldown markers before the tables so state-issue body truncation never drops them.
+  if (preservedMarkers.length > 0) {
+    lines.push('')
+    for (const marker of preservedMarkers) {
+      if (lines.join('\n').length + marker.length + 1 > 2_000)
+        break
+      lines.push(marker)
+    }
+  }
+
+  lines.push(
     '',
     '### Suspects',
     '',
     '| Benchmark | Attributed | Delta | Cumulative | Control | Consecutive | Latest |',
     '| --- | --- | --- | --- | --- | --- | --- |',
-  ]
+  )
 
   let usedChars = lines.join('\n').length
   let omittedSuspects = 0
   for (let idx = 0; idx < suspects.length; idx++) {
     const item = suspects[idx]!
     const row = `| \`${escapeTableCell(item.benchmarkId)}\` | \`${item.attributedCommit.slice(0, 7)}\` | ${formatSignedPercent(item.deltaPercent)} | ${formatSignedPercent(item.cumulativeDeltaPercent)} | ±${Math.abs(item.controlPercent).toFixed(2)}% | ${item.consecutiveCount}/${item.persistenceCount} | ${escapeTableCell(formatMetricValue(item.latestMin, item.unit))} |`
-    if (usedChars + row.length + 1 > maxContentChars - 256) {
+    if (usedChars + row.length + 1 > MAX_SUSPECT_ISSUE_BODY_CHARS - 256) {
       omittedSuspects = suspects.length - idx
       break
     }
@@ -583,7 +607,7 @@ function buildSuspectStateIssueBody(options: {
     '| --- | --- | --- | --- | --- | --- | --- |',
   ]
   const statusHeaderText = statusHeader.join('\n')
-  if (usedChars + statusHeaderText.length + 128 < maxContentChars) {
+  if (usedChars + statusHeaderText.length + 128 < MAX_SUSPECT_ISSUE_BODY_CHARS) {
     lines.push(...statusHeader)
     usedChars += statusHeaderText.length + 1
 
@@ -610,7 +634,7 @@ function buildSuspectStateIssueBody(options: {
                   : 'unjudged'
             return `| \`${escapeTableCell(id)}\` | ${escapeTableCell(latest.kind)} | ${escapeTableCell(formatMetricValue(latest.headMin, latest.unit))} | ${formatSignedPercent(latest.deltaPercent)} | ±${Math.abs(latest.controlPercent).toFixed(2)}% | ${series.length}/${minMeasurements} | ${status} |`
           })()
-      if (usedChars + row.length + 1 > maxContentChars - 96) {
+      if (usedChars + row.length + 1 > MAX_SUSPECT_ISSUE_BODY_CHARS - 96) {
         omittedStatuses = sortedIds.length - idx
         break
       }
@@ -621,7 +645,7 @@ function buildSuspectStateIssueBody(options: {
       lines.push(`\n_${omittedStatuses} additional benchmark(s) omitted to stay within GitHub issue limits._`)
   }
 
-  return `${lines.join('\n')}${footer}`.slice(0, MAX_SUSPECT_ISSUE_BODY_CHARS)
+  return lines.join('\n').slice(0, MAX_SUSPECT_ISSUE_BODY_CHARS)
 }
 
 function benchmarkSlug(benchmarkId: string): string {
@@ -1063,6 +1087,13 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
         }),
       }
     }
+
+    // Keep stateIssue open while any optimization cooldown marker remains active.
+    const activeCooldowns = parseOpportunityCooldownTimestamps(ctx.stateIssue?.body)
+    const nowMs = resolveNowMs(ctx.env?.PERF_AS_OF_DATE)
+    const hasActiveCooldown = [...activeCooldowns.values()].some(ts => nowMs - ts < cooldownDays * DAY_MS)
+    if (hasActiveCooldown)
+      return null
 
     return ctx.stateIssue && allBenchmarksJudged
       ? {

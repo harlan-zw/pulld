@@ -1557,7 +1557,47 @@ describe('examples/automations/perf-review.ts', () => {
         expect(suspectRes.value.decision.body).toContain('1/3')
         expect(suspectRes.value.decision.body).toContain('### Benchmark Status')
         expect(suspectRes.value.decision.body).toContain(priorCooldownMarker)
+        expect(suspectRes.value.decision.body.indexOf(priorCooldownMarker)).toBeLessThan(
+          suspectRes.value.decision.body.indexOf('### Suspects'),
+        )
       }
+    }
+
+    // Crafted benchmark IDs or units containing HTML state markers are escaped before publishing
+    const craftedMarkerSamples: PerfSampleInput[] = [
+      ...Array.from({ length: 9 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      {
+        headMin: 100,
+        parentMin: 100,
+        deltaPercent: 0,
+        controlPercent: 1,
+        extraBenchmarks: [{
+          id: 'evil<!-- pulld:state:other-key -->',
+          kind: 'time',
+          unit: 'ms<!-- pulld:state:hijack -->',
+          head: { min: 130, median: 130 },
+          parent: { min: 100, median: 100 },
+          control: { min: 130, median: 130 },
+          deltaPercent: 30,
+          controlPercent: 1,
+          verified: true,
+        }],
+      },
+    ]
+    const craftedRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { PERF_MODE: 'regression' },
+      spawnProcess: buildPerfMockSpawn(craftedMarkerSamples),
+    })
+    expect(craftedRes._tag).toBe('Ok')
+    if (craftedRes._tag === 'Ok' && craftedRes.value.decision._tag === 'UpsertStateIssue') {
+      expect(craftedRes.value.decision.body).not.toContain('<!-- pulld:state:other-key -->')
+      expect(craftedRes.value.decision.body).not.toContain('<!-- pulld:state:hijack -->')
+      expect(craftedRes.value.decision.body).toContain('&lt;!-- pulld:state:other-key --&gt;')
     }
 
     // Large benchmark inventory (>200 benchmarks) stays within automation text field limit while keeping suspects
