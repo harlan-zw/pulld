@@ -260,20 +260,31 @@ function stripSqlLiterals(rawQuery: string): string {
       continue
     }
 
-    // Numeric literal: 0xHEX, decimals, scientific notation
+    // Numeric literal: 0xHEX, decimals, scientific notation, and SQLite underscore separators
     if (isDigit(ch) || (ch === '.' && isDigit(next))) {
+      const consumeDigits = (predicate: (c: string) => boolean): void => {
+        while (i < len) {
+          const cur = rawQuery[i]!
+          if (predicate(cur)) {
+            i++
+            continue
+          }
+          if (cur === '_' && predicate(rawQuery[i + 1] ?? '')) {
+            i += 2
+            continue
+          }
+          break
+        }
+      }
       if (ch === '0' && (next === 'x' || next === 'X')) {
         i += 2
-        while (i < len && isHex(rawQuery[i]!))
-          i++
+        consumeDigits(isHex)
       }
       else {
-        while (i < len && isDigit(rawQuery[i]!))
-          i++
+        consumeDigits(isDigit)
         if (rawQuery[i] === '.' && isDigit(rawQuery[i + 1] ?? '')) {
           i++
-          while (i < len && isDigit(rawQuery[i]!))
-            i++
+          consumeDigits(isDigit)
         }
         if (rawQuery[i] === 'e' || rawQuery[i] === 'E') {
           let expIdx = i + 1
@@ -281,8 +292,7 @@ function stripSqlLiterals(rawQuery: string): string {
             expIdx++
           if (isDigit(rawQuery[expIdx] ?? '')) {
             i = expIdx
-            while (i < len && isDigit(rawQuery[i]!))
-              i++
+            consumeDigits(isDigit)
           }
         }
       }
@@ -490,10 +500,22 @@ export const tools = {
         end: formatUtcDate(new Date(todayUtcMs - 86_400_000)),
       }
       const aggregated = await collectDatabaseQueries(apiBase, accountId, [matched], headers, fetchFn, window, 100)
-      const rows = [...aggregated.values()]
-        .sort((a, b) => (b.rowsRead - a.rowsRead) || (b.durationMs - a.durationMs))
-        .slice(0, 25)
-      return { databaseId: matched.uuid, databaseName: matched.name, window, queries: rows }
+      const allRows = [...aggregated.values()]
+      // Reserve top slots across reads, writes, and duration so write/duration leaders are never truncated.
+      const selected = new Map<string, AggregatedQuery>()
+      const addLeaders = (sorted: AggregatedQuery[], quota: number): void => {
+        for (const row of sorted.slice(0, quota))
+          selected.set(row.queryPattern, row)
+      }
+      addLeaders([...allRows].sort((a, b) => b.rowsRead - a.rowsRead), 9)
+      addLeaders([...allRows].sort((a, b) => b.rowsWritten - a.rowsWritten), 8)
+      addLeaders([...allRows].sort((a, b) => b.durationMs - a.durationMs), 8)
+      for (const row of [...allRows].sort((a, b) => (b.rowsRead - a.rowsRead) || (b.rowsWritten - a.rowsWritten) || (b.durationMs - a.durationMs))) {
+        if (selected.size >= 25)
+          break
+        selected.set(row.queryPattern, row)
+      }
+      return { databaseId: matched.uuid, databaseName: matched.name, window, queries: [...selected.values()] }
     },
   },
 } as const

@@ -53,13 +53,15 @@ function isCoverageComplete(coverage: CheckinReport['coverage']): boolean {
   }
   if (Array.isArray(coverage.missing) && coverage.missing.length > 0)
     return false
-  if (coverage.complete === true)
-    return true
-  if (typeof coverage.status === 'string') {
-    const normalized = coverage.status.trim().toLowerCase()
-    return normalized === 'complete' || normalized === 'full'
+  if (coverage.complete === false)
+    return false
+  const hasStatus = typeof coverage.status === 'string' && coverage.status.trim().length > 0
+  if (hasStatus) {
+    const normalized = coverage.status!.trim().toLowerCase()
+    if (normalized !== 'complete' && normalized !== 'full')
+      return false
   }
-  return false
+  return coverage.complete === true || hasStatus
 }
 
 function isNonPassingResult(item: CheckinResultItem): boolean {

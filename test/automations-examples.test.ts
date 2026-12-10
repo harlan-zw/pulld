@@ -83,6 +83,8 @@ describe('parseScriptEnvInput', () => {
       'API_SECRET=abc',
       'PATH=/tmp/evil',
       'NODE_OPTIONS=--require=evil.js',
+      'LD_AUDIT=/tmp/evil.so',
+      'GH_CONFIG_DIR=/tmp/gh',
       'GITHUB_TOKEN=ghp_1234',
       'INPUT_RELAY_URL=https://evil.example',
     ]) {
@@ -122,6 +124,39 @@ describe('parseScriptEnvInput', () => {
     expect(res._tag).toBe('Ok')
     if (res._tag === 'Ok')
       expect(res.value.status).toBe('neutral')
+  })
+
+  it('keeps scriptEnv on ctx.env without leaking it into gh subprocess environments', async () => {
+    const wsDir = await createTempDir('pulld-script-env-iso-')
+    await writeFile(
+      join(wsDir, 'gh-iso.ts'),
+      `export default async function (ctx: { env?: Readonly<Record<string, string>>, gh: { json: <T>(args: readonly string[]) => Promise<T> } }) {
+  if (ctx.env?.CUSTOM_SCRIPT_SETTING !== 'visible-in-ctx')
+    throw new Error('Expected scriptEnv on ctx.env')
+  await ctx.gh.json(['run', 'list', '--limit', '1'])
+  return null
+}
+`,
+      'utf8',
+    )
+
+    let observedGhEnv: Record<string, string> | undefined
+    const res = await runAutomationModule({
+      scriptPath: 'gh-iso.ts',
+      workspaceDir: wsDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { CUSTOM_SCRIPT_SETTING: 'visible-in-ctx' },
+      spawnProcess: async (req) => {
+        observedGhEnv = req.env
+        return { exitCode: 0, stdout: '[]', stderr: '', stdoutTruncated: false, stderrTruncated: false }
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(observedGhEnv).toBeDefined()
+    expect(observedGhEnv?.CUSTOM_SCRIPT_SETTING).toBeUndefined()
   })
 })
 
@@ -614,7 +649,7 @@ describe('examples/automations/d1-query-review.ts', () => {
                 d1QueriesAdaptiveGroups: [{
                   dimensions: {
                     databaseId: 'db-prod-1',
-                    query: `SELECT * FROM users /* pii-comment */ WHERE email = 'alice@example.com' AND tenant_id = 42 AND hash = X'DEADBEEF' -- tail-secret`,
+                    query: `SELECT * FROM users /* pii-comment */ WHERE email = 'alice@example.com' AND tenant_id = 42 AND balance = 1_000_000 AND hash = X'DEADBEEF' -- tail-secret`,
                   },
                   count: 250,
                   sum: {
@@ -691,6 +726,8 @@ describe('examples/automations/d1-query-review.ts', () => {
         expect(serialized).not.toContain('customer-note-secret')
         expect(serialized).not.toContain('inline-pii')
         expect(serialized).not.toContain('DEADBEEF')
+        expect(serialized).not.toContain('1_000_000')
+        expect(serialized).not.toContain('000_000')
         expect(serialized).not.toContain(cfToken)
         expect(serialized).toContain('email = \'?\'')
         expect(serialized).toContain('tenant_id = ?')
@@ -1107,5 +1144,22 @@ describe('examples/automations/daily-checkin.ts', () => {
       if (emptyRes.value.decision._tag === 'InvokeAgent')
         expect(emptyRes.value.decision.context?.incompleteCoverage).toBe(true)
     }
+
+    const conflictingDir = await createCheckinWorkspace({
+      severity: 'green',
+      exitCode: 0,
+      coverage: { complete: true, status: 'partial' },
+      results: [{ id: 'uptime', status: 'pass' }],
+    })
+    const conflictingRes = await runAutomationModule({
+      scriptPath: 'examples/automations/daily-checkin.ts',
+      workspaceDir: conflictingDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('daily-checkin'),
+    })
+    expect(conflictingRes._tag).toBe('Ok')
+    if (conflictingRes._tag === 'Ok')
+      expect(conflictingRes.value.decision._tag).toBe('InvokeAgent')
   })
 })

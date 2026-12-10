@@ -1485,16 +1485,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let resolvedAllowedTools: readonly string[] | undefined = options.allowedTools
   const customLoadedTools: AnyPulldTool[] = []
 
-  let scriptRuntimeEnv: NodeJS.ProcessEnv | undefined
+  let validatedScriptEnv: Readonly<Record<string, string>> | undefined
   if (options.scriptEnv && Object.keys(options.scriptEnv).length > 0) {
-    const validatedScriptEnv: Record<string, string> = {}
+    const out: Record<string, string> = {}
     for (const [key, value] of Object.entries(options.scriptEnv)) {
       const checked = validateScriptEnvKey(key)
       if (checked._tag === 'Err')
         return checked
-      validatedScriptEnv[key] = value
+      out[key] = value
     }
-    scriptRuntimeEnv = { ...process.env, ...validatedScriptEnv }
+    validatedScriptEnv = out
   }
 
   if (automationScript) {
@@ -1520,7 +1520,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(stateKey ? { stateKey } : {}),
       stateIssue,
       ...(automationToken ? { githubToken: automationToken } : {}),
-      ...(scriptRuntimeEnv ? { env: scriptRuntimeEnv } : {}),
+      ...(validatedScriptEnv ? { scriptEnv: validatedScriptEnv } : {}),
       ...(options.toolSecrets ? { toolSecrets: options.toolSecrets } : {}),
       strictToolSecrets: true,
       bwrapAvailable: scriptBwrap,
@@ -2522,7 +2522,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       repository: options.repository,
       workspaceDir: options.workspaceDir ?? process.cwd(),
       ...(toolGithubToken ? { githubToken: toolGithubToken } : {}),
-      ...(scriptRuntimeEnv ? { env: scriptRuntimeEnv } : {}),
+      ...(validatedScriptEnv ? { scriptEnv: validatedScriptEnv } : {}),
       ...(options.toolSecrets ? { toolSecrets: options.toolSecrets } : {}),
       strictToolSecrets: true,
       bwrapAvailable: toolBwrap,
@@ -3712,11 +3712,29 @@ const SCRIPT_ENV_RESERVED_RUNTIME_KEYS = new Set([
   'SSL_CERT_DIR',
 ])
 
+const SCRIPT_ENV_RESERVED_PREFIXES = [
+  'INPUT_',
+  'ACTIONS_',
+  'LD_',
+  'DYLD_',
+  'GH_',
+  'GIT_',
+  'NODE_',
+  'OPENSSL_',
+  'PYTHON',
+] as const
+
 function validateScriptEnvKey(key: string): Result<string, TaskFailure> {
   if (!isValidToolSecretKey(key))
     return err({ _tag: 'Configuration', message: `Invalid script-env key name: "${key}".` })
-  if (isReservedPlatformSecretKey(key) || SCRIPT_ENV_RESERVED_RUNTIME_KEYS.has(key.toUpperCase()) || key.startsWith('INPUT_') || key.startsWith('ACTIONS_'))
+  const upper = key.toUpperCase()
+  if (
+    isReservedPlatformSecretKey(key)
+    || SCRIPT_ENV_RESERVED_RUNTIME_KEYS.has(upper)
+    || SCRIPT_ENV_RESERVED_PREFIXES.some(prefix => upper.startsWith(prefix))
+  ) {
     return err({ _tag: 'Authorization', message: `Environment key "${key}" is reserved and cannot be set via script-env.` })
+  }
   if (SCRIPT_ENV_SECRET_KEY_PATTERN.test(key))
     return err({ _tag: 'Authorization', message: `Secret-like key "${key}" must be passed via tool-secrets, not script-env.` })
   return ok(key)
