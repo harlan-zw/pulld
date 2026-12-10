@@ -148,7 +148,7 @@ export function buildDriverSystemPrompt(
       '',
       'If you edited files inside the workspace for a `propose_patch` proposal, you may include an explicit unified `diff` or omit `diff` so the daemon can capture `git diff` from the workspace.',
       'To stack PR #2 on top of PR #1, set `baseBranch` on PR #2 to PR #1\'s `branchName` (or an existing open same-repo PR\'s `headRefName`) and emit PR #1 before PR #2 in `proposals`.',
-      'The daemon sandbox has no `node_modules` or `gh` credentials; emitted `propose_patch` diffs are verified in GitHub Actions by the runner\'s `verify` loop.',
+      'The daemon sandbox starts without `node_modules` or `gh` credentials. Do not download Node or pnpm tarballs or run full project builds inside scratch directories; emit `propose_patch` directly so GitHub Actions installs dependencies and runs the authoritative `verify` loop (with warm retry rounds). Only run lightweight local checks when the required binary is already on `PATH`.',
     )
   }
 
