@@ -1,4 +1,5 @@
 import type { GitHubAppAuth } from './github-auth.ts'
+import type { CircuitBreakerPolicy, CircuitBreakerStatus, DxFunnelMetrics, OutcomeRecord } from './outcomes.ts'
 import type { EaseTier } from './presets/merge-risk.ts'
 import type { WorthTier } from './presets/scoring.ts'
 import type { TrustedStateAuthorOptions } from './publisher.ts'
@@ -12,6 +13,11 @@ import {
   parseRepositoryName,
 } from './github-auth.ts'
 import { createGitHubRestHelper, mapGitHubPullRequestFiles } from './github.ts'
+import {
+  computeDxFunnelMetrics,
+  evaluateOutcomeCircuitBreaker,
+  renderOutcomeHealthSection,
+} from './outcomes.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { assessPullRequest } from './presets/scoring.ts'
 import {
@@ -45,6 +51,8 @@ export interface FleetDigestOptions {
   actorLogin?: string
   githubApiUrl?: string
   updatedAt?: string
+  outcomes?: readonly OutcomeRecord[]
+  circuitBreakerPolicy?: Partial<CircuitBreakerPolicy>
   fetch?: typeof globalThis.fetch
   signal?: AbortSignal
 }
@@ -62,6 +70,8 @@ export interface FleetDigestResult {
   needsYouPrs: NeedsYouPullRequestInput[]
   trackingIssues: FleetTrackingIssue[]
   warnings: string[]
+  dxFunnel?: DxFunnelMetrics
+  circuitBreaker?: CircuitBreakerStatus
   issueNumber?: number
   issueUrl?: string
   action: 'created' | 'updated' | 'dry_run'
@@ -140,9 +150,13 @@ function renderFleetDigestWithExtras(
   trackingIssues: readonly FleetTrackingIssue[],
   warnings: readonly string[],
   updatedAt: string,
+  outcomeHealthMarkdown?: string,
 ): string {
   const baseBody = renderFleetNeedsYouDigest(needsYouPrs, { updatedAt })
   const extraSections: string[] = []
+
+  if (outcomeHealthMarkdown)
+    extraSections.push(outcomeHealthMarkdown)
 
   if (trackingIssues.length > 0) {
     const sorted = [...trackingIssues].sort((left, right) => {
@@ -419,7 +433,15 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
   }
 
   const updatedAt = options.updatedAt ?? new Date().toISOString()
-  const body = renderFleetDigestWithExtras(needsYouPrs, trackingIssues, warnings, updatedAt)
+  let dxFunnel: DxFunnelMetrics | undefined
+  let circuitBreaker: CircuitBreakerStatus | undefined
+  let outcomeHealthMarkdown: string | undefined
+  if (options.outcomes && options.outcomes.length > 0) {
+    dxFunnel = computeDxFunnelMetrics(options.outcomes)
+    circuitBreaker = evaluateOutcomeCircuitBreaker(options.outcomes, options.circuitBreakerPolicy)
+    outcomeHealthMarkdown = renderOutcomeHealthSection(dxFunnel, circuitBreaker)
+  }
+  const body = renderFleetDigestWithExtras(needsYouPrs, trackingIssues, warnings, updatedAt, outcomeHealthMarkdown)
 
   if (dryRun) {
     return ok({
@@ -427,6 +449,8 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
       needsYouPrs,
       trackingIssues,
       warnings,
+      ...(dxFunnel ? { dxFunnel } : {}),
+      ...(circuitBreaker ? { circuitBreaker } : {}),
       action: 'dry_run',
     })
   }
@@ -483,6 +507,8 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
       needsYouPrs,
       trackingIssues,
       warnings,
+      ...(dxFunnel ? { dxFunnel } : {}),
+      ...(circuitBreaker ? { circuitBreaker } : {}),
       issueNumber: existing.number,
       ...(issueUrl ? { issueUrl } : {}),
       action: 'updated',
@@ -507,6 +533,8 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     needsYouPrs,
     trackingIssues,
     warnings,
+    ...(dxFunnel ? { dxFunnel } : {}),
+    ...(circuitBreaker ? { circuitBreaker } : {}),
     ...(issueNumber !== undefined ? { issueNumber } : {}),
     ...(issueUrl ? { issueUrl } : {}),
     action: 'created',
