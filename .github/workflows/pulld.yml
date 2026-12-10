@@ -215,7 +215,8 @@ jobs:
             -c credential.helper= \
             fetch --depth 1 --no-tags -- "${SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
           git -C "$PULLD_ACTION_DIR" checkout -q --detach FETCH_HEAD
-          if [ "$(git -C "$PULLD_ACTION_DIR" rev-parse HEAD)" != "$WORKFLOW_SHA" ]; then
+          EXPECTED_COMMIT=$(git -C "$PULLD_ACTION_DIR" rev-parse "${WORKFLOW_SHA}^{commit}" 2>/dev/null || true)
+          if [ -z "$EXPECTED_COMMIT" ] || [ "$(git -C "$PULLD_ACTION_DIR" rev-parse HEAD)" != "$EXPECTED_COMMIT" ]; then
             echo "::error::Checked out SHA does not match job.workflow_sha"
             exit 1
           fi
