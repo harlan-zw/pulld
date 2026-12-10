@@ -104,6 +104,8 @@ permissions:
   contents: write
   pull-requests: write
   issues: write
+  checks: read
+  statuses: read
 
 jobs:
   pulld:
@@ -141,6 +143,8 @@ permissions:
   contents: read
   pull-requests: write
   issues: write
+  checks: read
+  statuses: read
 
 jobs:
   command:

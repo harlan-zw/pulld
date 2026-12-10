@@ -20,6 +20,8 @@ permissions:
   contents: write
   pull-requests: write
   issues: write
+  checks: read
+  statuses: read
 
 jobs:
   repair:

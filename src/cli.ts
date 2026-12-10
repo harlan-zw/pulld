@@ -1,4 +1,4 @@
-import type { ActionWebSocket } from './action.ts'
+import type { ActionWebSocket, ActionWebSocketOptions } from './action.ts'
 import type { FleetDigestOptions, FleetDigestResult, FleetTrackingIssue } from './fleet.ts'
 import type {
   OnboardExecFn,
@@ -81,7 +81,7 @@ export interface CliDeps {
   stdout?: (chunk: string) => void
   stderr?: (chunk: string) => void
   fetch?: typeof globalThis.fetch
-  createWebSocket?: (url: string) => ActionWebSocket
+  createWebSocket?: (url: string, options?: ActionWebSocketOptions) => ActionWebSocket
   exec?: OnboardExecFn
   toolExec?: PulldToolProcessRunner
   readFile?: OnboardReadFileFn
@@ -337,16 +337,17 @@ export async function watchJobStream(options: {
   token?: string
   json: boolean
   stdout: (chunk: string) => void
-  createWebSocket?: (url: string) => ActionWebSocket
+  createWebSocket?: (url: string, options?: ActionWebSocketOptions) => ActionWebSocket
 }): Promise<Result<{ status: string, lastSeq: number }, TaskFailure>> {
-  const createWs = options.createWebSocket ?? ((url: string) => new WebSocket(url) as unknown as ActionWebSocket)
+  const createWs = options.createWebSocket ?? ((url: string, wsOptions?: ActionWebSocketOptions) => {
+    const NodeWebSocket = WebSocket as unknown as new (targetUrl: string, init?: ActionWebSocketOptions) => ActionWebSocket
+    return wsOptions?.headers ? new NodeWebSocket(url, wsOptions) : new NodeWebSocket(url)
+  })
   const params = new URLSearchParams({
     jobId: options.jobId,
     afterSeq: String(options.afterSeq),
     cancelOnDisconnect: '0',
   })
-  if (options.token)
-    params.set('token', options.token)
 
   const wsUrl = `${toWsBase(options.relayUrl)}/ws/client?${params.toString()}`
   let lastSeq = options.afterSeq
@@ -367,7 +368,9 @@ export async function watchJobStream(options: {
       resolveWatch(result)
     }
 
-    const socket = createWs(wsUrl)
+    const socket = options.token
+      ? createWs(wsUrl, { headers: { authorization: `Bearer ${options.token}` } })
+      : createWs(wsUrl)
 
     socket.addEventListener('open', () => {
       socket.send(JSON.stringify({

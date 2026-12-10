@@ -645,6 +645,65 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     )
     expect(untrustedAttach.status).toBe(403)
 
+    // Untrusted workflow run in same repo cannot cancel or subscribe to trusted run's job
+    const untrustedCancelTrusted = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/jobs/job_trusted_oidc/cancel`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${untrustedJwt}` },
+      }),
+      env as never,
+    )
+    expect(untrustedCancelTrusted.status).toBe(403)
+
+    const untrustedWsUpgrade = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/ws/client?jobId=job_trusted_oidc`, {
+        method: 'GET',
+        headers: {
+          upgrade: 'websocket',
+          authorization: `Bearer ${untrustedJwt}`,
+        },
+      }),
+      env as never,
+    )
+    expect(untrustedWsUpgrade.status).toBe(403)
+
+    // Different trusted workflow run in same repo also cannot cancel another run's job
+    const otherRunCancel = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/jobs/job_trusted_oidc/cancel`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${validJwt}` },
+      }),
+      env as never,
+    )
+    expect(otherRunCancel.status).toBe(403)
+
+    // Submitting workflow run CAN cancel its own trusted job
+    const ownerCancel = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/jobs/job_trusted_oidc/cancel`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${trustedJwt}` },
+      }),
+      env as never,
+    )
+    expect(ownerCancel.status).toBe(200)
+
+    // Mismatched pool in snapshotUrl is rejected before sealing
+    const wrongPoolSnapRes = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/jobs`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'authorization': `Bearer ${validJwt}`,
+        },
+        body: JSON.stringify({
+          ...makeJobSpec('harlan-zw', 'pulld', 'job_wrong_pool'),
+          snapshotUrl: `${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01?pool=other-pool`,
+        }),
+      }),
+      env as never,
+    )
+    expect(wrongPoolSnapRes.status).toBe(400)
+
     // Uploading run queues job with snapshot (sealing it); second job cannot reuse the sealed snapshot
     const sealedJobRes = await workerHandler.fetch(
       new Request(`${RELAY_ORIGIN}/v1/jobs`, {
@@ -662,6 +721,16 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     )
     expect(sealedJobRes.status).toBe(201)
 
+    // Sealed snapshot rejects mismatched jobId query parameter
+    const wrongJobSnapGet = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01?jobId=job_other`, {
+        method: 'GET',
+        headers: { authorization: 'Bearer bridge-secret' },
+      }),
+      env as never,
+    )
+    expect(wrongJobSnapGet.status).toBe(403)
+
     const reuseSealedRes = await workerHandler.fetch(
       new Request(`${RELAY_ORIGIN}/v1/jobs`, {
         method: 'POST',
@@ -678,9 +747,9 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     )
     expect(reuseSealedRes.status).toBe(409)
 
-    // Bridge-secret daemon can still fetch the sealed snapshot cleanly
+    // Bridge-secret daemon can still fetch the sealed snapshot cleanly with bound jobId
     const daemonGetRes = await workerHandler.fetch(
-      new Request(`${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01`, {
+      new Request(`${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01?jobId=job_sealed_01`, {
         method: 'GET',
         headers: { authorization: 'Bearer bridge-secret' },
       }),

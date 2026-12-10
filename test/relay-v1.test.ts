@@ -749,8 +749,12 @@ describe('cloudflare DO Relay v1', () => {
     })
     expect(daemon.frames().map(f => f._tag)).toEqual(['RelayWelcome', 'JobAssign'])
 
-    // 3. Client 1 subscribes via query param token -> gets seq 1 (job.queued) + RelayReplayDone
-    const client1 = await h.connectClient(`/ws/client?jobId=job_stream_01&token=${encodeURIComponent(BRIDGE_SECRET)}`)
+    // 3. Query-string token is rejected (401); Client 1 subscribes via Authorization header -> gets seq 1 (job.queued) + RelayReplayDone
+    const rejectedQueryToken = await h.connectClient(`/ws/client?jobId=job_stream_01&token=${encodeURIComponent(BRIDGE_SECRET)}`)
+    expect(rejectedQueryToken.res.status).toBe(401)
+    const client1 = await h.connectClient('/ws/client?jobId=job_stream_01', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
     expect(client1.res.status).toBe(101)
     expect(client1.frames!()).toHaveLength(2)
     expect(client1.frames!()[0]).toMatchObject({
@@ -877,7 +881,8 @@ describe('cloudflare DO Relay v1', () => {
     })
 
     const actionsClient = await h.connectClient(
-      `/ws/client?jobId=job_cancel_drop&cancelOnDisconnect=true&token=${encodeURIComponent(BRIDGE_SECRET)}`,
+      '/ws/client?jobId=job_cancel_drop&cancelOnDisconnect=true',
+      { authorization: `Bearer ${BRIDGE_SECRET}` },
     )
     expect(actionsClient.res.status).toBe(101)
 
@@ -900,7 +905,8 @@ describe('cloudflare DO Relay v1', () => {
       body: JSON.stringify(makeJobSpec({ id: 'job_http_cancel' })),
     })
     const watcher = await h.connectClient(
-      `/ws/client?jobId=job_http_cancel&token=${encodeURIComponent(BRIDGE_SECRET)}`,
+      '/ws/client?jobId=job_http_cancel',
+      { authorization: `Bearer ${BRIDGE_SECRET}` },
     )
 
     const cancelRes = await h.fetch('/v1/jobs/job_http_cancel/cancel', {
@@ -934,7 +940,8 @@ describe('cloudflare DO Relay v1', () => {
       body: JSON.stringify(makeJobSpec({ id: 'job_daemon_drop' })),
     })
     const observer = await h.connectClient(
-      `/ws/client?jobId=job_daemon_drop&token=${encodeURIComponent(BRIDGE_SECRET)}`,
+      '/ws/client?jobId=job_daemon_drop',
+      { authorization: `Bearer ${BRIDGE_SECRET}` },
     )
 
     vi.useFakeTimers()
@@ -971,7 +978,8 @@ describe('cloudflare DO Relay v1', () => {
     })
 
     const observer = await h.connectClient(
-      `/ws/client?jobId=job_survives_ws_recycle&token=${encodeURIComponent(BRIDGE_SECRET)}`,
+      '/ws/client?jobId=job_survives_ws_recycle',
+      { authorization: `Bearer ${BRIDGE_SECRET}` },
     )
 
     // Brief WS recycle: daemon disconnects while client sends verify feedback.
@@ -1016,7 +1024,8 @@ describe('cloudflare DO Relay v1', () => {
       body: JSON.stringify(makeJobSpec({ id: 'job_lost_on_restart' })),
     })
     const observer2 = await h.connectClient(
-      `/ws/client?jobId=job_lost_on_restart&token=${encodeURIComponent(BRIDGE_SECRET)}`,
+      '/ws/client?jobId=job_lost_on_restart',
+      { authorization: `Bearer ${BRIDGE_SECRET}` },
     )
     await daemon2.close(1006, 'Daemon restarted')
 
@@ -1042,7 +1051,8 @@ describe('cloudflare DO Relay v1', () => {
       body: JSON.stringify(makeJobSpec({ id: 'job_legacy_orphan' })),
     })
     const observer3 = await h.connectClient(
-      `/ws/client?jobId=job_legacy_orphan&token=${encodeURIComponent(BRIDGE_SECRET)}`,
+      '/ws/client?jobId=job_legacy_orphan',
+      { authorization: `Bearer ${BRIDGE_SECRET}` },
     )
     await daemon4.close(1006, 'Legacy drop')
     const daemon4b = await h.connectDaemon({ daemonId: 'worker-legacy', maxConcurrency: 1 })
@@ -1144,7 +1154,9 @@ describe('cloudflare DO Relay v1', () => {
     const assignedBefore = daemon.frames().filter(f => f._tag === 'JobAssign').map(f => f.job.id)
     expect(assignedBefore).toEqual(['job_conc_01', 'job_conc_02'])
 
-    const client3 = await h.connectClient(`/ws/client?jobId=job_conc_03&token=${encodeURIComponent(BRIDGE_SECRET)}`)
+    const client3 = await h.connectClient('/ws/client?jobId=job_conc_03', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
     expect(client3.res.status).toBe(101)
 
     // Completing job #1 frees one slot and immediately dispatches job #3.
@@ -1203,7 +1215,9 @@ describe('cloudflare DO Relay v1', () => {
     await createJob('job_requeue_01')
     await createJob('job_requeue_02')
 
-    const client2 = await h.connectClient(`/ws/client?jobId=job_requeue_02&token=${encodeURIComponent(BRIDGE_SECRET)}`)
+    const client2 = await h.connectClient('/ws/client?jobId=job_requeue_02', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
     expect(client2.res.status).toBe(101)
 
     // Simulate a race where the daemon still rejects job #2 at max concurrency.

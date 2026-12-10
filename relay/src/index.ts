@@ -90,6 +90,8 @@ interface ClientSocketAttachment {
   authKind: 'secret' | 'oidc'
   socketId: string
   repo?: string
+  ownerRun?: string
+  maxTrustTier?: TrustTier
   jobId?: string
   cancelOnDisconnect: boolean
   supportsTools?: boolean
@@ -119,6 +121,7 @@ interface JobRow extends Record<string, SqlStorageValue> {
   backend: string
   state: string
   daemon_id: string | null
+  owner_run: string | null
   spec_json: string
   created_at: number
   updated_at: number
@@ -343,6 +346,8 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
       authKind,
       socketId: isNonEmptyString(raw.socketId) ? raw.socketId : '',
       ...(isNonEmptyString(raw.repo) ? { repo: raw.repo } : {}),
+      ...(isNonEmptyString(raw.ownerRun) ? { ownerRun: raw.ownerRun } : {}),
+      ...(raw.maxTrustTier === 'trusted' || raw.maxTrustTier === 'untrusted' ? { maxTrustTier: raw.maxTrustTier } : {}),
       ...(isNonEmptyString(raw.jobId) ? { jobId: raw.jobId } : {}),
       cancelOnDisconnect: raw.cancelOnDisconnect === true,
       ...(raw.supportsTools === true ? { supportsTools: true } : {}),
@@ -520,12 +525,16 @@ export class BridgeRelay extends DurableObject<Env> {
         backend TEXT NOT NULL,
         state TEXT NOT NULL,
         daemon_id TEXT,
+        owner_run TEXT,
         spec_json TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         last_seq INTEGER NOT NULL DEFAULT 0
       )
     `)
+    const jobColumns = sql.exec<{ name: string }>('PRAGMA table_info(jobs)').toArray()
+    if (!jobColumns.some(col => col.name === 'owner_run'))
+      sql.exec('ALTER TABLE jobs ADD COLUMN owner_run TEXT')
     sql.exec(`
       CREATE TABLE IF NOT EXISTS events (
         job_id TEXT NOT NULL,
@@ -827,15 +836,9 @@ export class BridgeRelay extends DurableObject<Env> {
 
   private async authenticateRequest(
     request: Request,
-    options?: { allowQueryToken?: boolean },
   ): Promise<Result<CallerIdentity, Response>> {
     const url = new URL(request.url)
-    let token = parseBearerToken(request.headers.get('authorization'))
-    if (!token && options?.allowQueryToken) {
-      const queryToken = url.searchParams.get('token')?.trim()
-      if (queryToken)
-        token = queryToken
-    }
+    const token = parseBearerToken(request.headers.get('authorization'))
 
     if (!token)
       return err(errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.'))
@@ -896,15 +899,17 @@ export class BridgeRelay extends DurableObject<Env> {
       ? (deriveMaxTrustTier(auth.value.identity, auth.value.policy) === 'untrusted'
           ? this.ctx.storage.sql
               .exec<JobRow>(
-                'SELECT * FROM jobs WHERE LOWER(repo) = ? AND trust_tier = \'untrusted\' ORDER BY created_at DESC LIMIT ?',
+                'SELECT * FROM jobs WHERE LOWER(repo) = ? AND owner_run = ? AND trust_tier = \'untrusted\' ORDER BY created_at DESC LIMIT ?',
                 auth.value.identity.repository.toLowerCase(),
+                this.oidcOwnerRun(auth.value.identity),
                 MAX_PS_JOBS,
               )
               .toArray()
           : this.ctx.storage.sql
               .exec<JobRow>(
-                'SELECT * FROM jobs WHERE LOWER(repo) = ? ORDER BY created_at DESC LIMIT ?',
+                'SELECT * FROM jobs WHERE LOWER(repo) = ? AND owner_run = ? ORDER BY created_at DESC LIMIT ?',
                 auth.value.identity.repository.toLowerCase(),
+                this.oidcOwnerRun(auth.value.identity),
                 MAX_PS_JOBS,
               )
               .toArray())
@@ -995,12 +1000,19 @@ export class BridgeRelay extends DurableObject<Env> {
       return errorResponse(409, 'conflict', 'Snapshot already exists and is immutable.')
     }
 
+    const requestUrl = new URL(request.url)
+    const poolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? requestUrl.searchParams.get('pool'))
+    if (poolResult._tag === 'Err')
+      return errorResponse(400, 'invalid_request_error', poolResult.error)
+    const requestPool = poolResult.value
+
     if (this.env.SNAPSHOTS) {
       try {
         await this.env.SNAPSHOTS.put(snapshotId, bytes, {
           httpMetadata: { contentType },
           customMetadata: {
             expiresAt: String(expiresAt),
+            pool: requestPool,
             ...(ownerRepo !== null ? { repo: ownerRepo } : {}),
             ...(ownerRun !== null ? { ownerRun } : {}),
           },
@@ -1060,18 +1072,34 @@ export class BridgeRelay extends DurableObject<Env> {
     if (!ID_PATTERN.test(snapshotId))
       return errorResponse(400, 'invalid_request_error', 'Invalid snapshot id.')
 
+    const requestUrl = new URL(request.url)
+    const poolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? requestUrl.searchParams.get('pool'))
+    if (poolResult._tag === 'Err')
+      return errorResponse(400, 'invalid_request_error', poolResult.error)
+    const requestPool = poolResult.value
+    const requestedJobId = requestUrl.searchParams.get('jobId')?.trim() || undefined
+
     const now = Date.now()
 
     const binding = this.ctx.storage.sql
-      .exec<{ repo: string | null, owner_run: string | null, expires_at: number }>(
-        'SELECT repo, owner_run, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
+      .exec<{ job_id: string | null, repo: string | null, owner_run: string | null, sealed: number, expires_at: number }>(
+        'SELECT job_id, repo, owner_run, sealed, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
         snapshotId,
       )
       .toArray()[0]
 
+    if (requestedJobId !== undefined && (!binding || binding.sealed !== 1 || binding.job_id !== requestedJobId))
+      return errorResponse(403, 'authorization_error', 'Snapshot is not bound to the requested job.')
+
     if (this.env.SNAPSHOTS) {
       const obj = await this.env.SNAPSHOTS.get(snapshotId)
       if (!obj)
+        return errorResponse(404, 'not_found', 'Snapshot not found.')
+
+      const storedPool = obj.customMetadata?.pool
+      if (storedPool !== undefined && storedPool !== requestPool)
+        return errorResponse(404, 'not_found', 'Snapshot not found.')
+      if (!binding && requestPool !== DEFAULT_POOL_NAME && storedPool === undefined)
         return errorResponse(404, 'not_found', 'Snapshot not found.')
 
       const expiresAt = Number(obj.customMetadata?.expiresAt ?? '0')
@@ -1142,7 +1170,7 @@ export class BridgeRelay extends DurableObject<Env> {
   private async readR2SnapshotMeta(
     bucket: R2Bucket,
     snapshotId: string,
-  ): Promise<{ repo: string | null, ownerRun: string | null, expiresAt: number } | null> {
+  ): Promise<{ repo: string | null, ownerRun: string | null, pool: string | null, expiresAt: number } | null> {
     const obj = typeof bucket.head === 'function'
       ? await bucket.head(snapshotId)
       : await bucket.get(snapshotId)
@@ -1151,6 +1179,7 @@ export class BridgeRelay extends DurableObject<Env> {
     return {
       repo: obj.customMetadata?.repo?.toLowerCase() ?? null,
       ownerRun: obj.customMetadata?.ownerRun ?? null,
+      pool: obj.customMetadata?.pool ?? null,
       expiresAt: Number(obj.customMetadata?.expiresAt ?? '0'),
     }
   }
@@ -1164,6 +1193,31 @@ export class BridgeRelay extends DurableObject<Env> {
       return false
     return storedRepo.toLowerCase() === identity.repository.toLowerCase()
       && storedOwnerRun === this.oidcOwnerRun(identity)
+  }
+
+  private oidcCanAccessJob(
+    caller: { repo: string, ownerRun: string, maxTrustTier: TrustTier },
+    job: JobRow,
+  ): boolean {
+    if (job.repo.toLowerCase() !== caller.repo.toLowerCase())
+      return false
+    if (job.trust_tier === 'trusted' && caller.maxTrustTier !== 'trusted')
+      return false
+    if (job.owner_run === null || job.owner_run !== caller.ownerRun)
+      return false
+    return true
+  }
+
+  private attachmentCanAccessJob(attachment: ClientSocketAttachment, job: JobRow): boolean {
+    if (attachment.authKind !== 'oidc')
+      return true
+    if (!attachment.repo || !attachment.ownerRun || !attachment.maxTrustTier)
+      return false
+    return this.oidcCanAccessJob({
+      repo: attachment.repo,
+      ownerRun: attachment.ownerRun,
+      maxTrustTier: attachment.maxTrustTier,
+    }, job)
   }
 
   private async handleCreateJob(request: Request): Promise<Response> {
@@ -1223,19 +1277,30 @@ export class BridgeRelay extends DurableObject<Env> {
     let boundSnapshotRepo: string | null = null
     let boundSnapshotOwnerRun: string | null = null
     let boundSnapshotExpiresAt = Date.now() + SNAPSHOT_TTL_MS
+    const requestUrl = new URL(request.url)
+    const requestPoolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? requestUrl.searchParams.get('pool'))
+    if (requestPoolResult._tag === 'Err')
+      return errorResponse(400, 'invalid_request_error', requestPoolResult.error)
+    const requestPool = requestPoolResult.value
+
     if (spec.snapshotUrl !== undefined) {
       let parsedSnapUrl: URL
-      let requestOrigin: string
+      const requestOrigin = requestUrl.origin
       try {
         parsedSnapUrl = new URL(spec.snapshotUrl)
-        requestOrigin = new URL(request.url).origin
       }
       catch {
         return errorResponse(400, 'invalid_request_error', 'snapshotUrl must be a valid URL.')
       }
       const snapMatch = /^\/v1\/snapshots\/([\w-]{4,128})$/.exec(parsedSnapUrl.pathname)
-      if (parsedSnapUrl.origin !== requestOrigin || !snapMatch) {
+      if (parsedSnapUrl.origin !== requestOrigin || !snapMatch || parsedSnapUrl.hash !== '') {
         return errorResponse(400, 'invalid_request_error', 'snapshotUrl must point to /v1/snapshots/<id> on this relay.')
+      }
+      const requestedSnapPool = parsedSnapUrl.searchParams.get('pool')
+      if (requestedSnapPool !== null) {
+        const parsedSnapPool = parsePoolName(requestedSnapPool)
+        if (parsedSnapPool._tag === 'Err' || parsedSnapPool.value !== requestPool)
+          return errorResponse(400, 'invalid_request_error', 'snapshotUrl pool must match the authorized relay pool.')
       }
       const snapshotId = snapMatch[1]!
       const nowSnap = Date.now()
@@ -1256,6 +1321,8 @@ export class BridgeRelay extends DurableObject<Env> {
       if (this.env.SNAPSHOTS) {
         const head = await this.readR2SnapshotMeta(this.env.SNAPSHOTS, snapshotId)
         if (!head)
+          return errorResponse(404, 'not_found', 'Referenced snapshot was not found.')
+        if (head.pool !== null && head.pool !== requestPool)
           return errorResponse(404, 'not_found', 'Referenced snapshot was not found.')
         storedRepo = head.repo ?? storedRepo
         storedOwnerRun = head.ownerRun ?? storedOwnerRun
@@ -1280,6 +1347,15 @@ export class BridgeRelay extends DurableObject<Env> {
       boundSnapshotRepo = storedRepo?.toLowerCase() ?? (auth.value._tag === 'Oidc' ? repoFull.toLowerCase() : null)
       boundSnapshotOwnerRun = storedOwnerRun ?? (auth.value._tag === 'Oidc' ? this.oidcOwnerRun(auth.value.identity) : null)
       boundSnapshotExpiresAt = storedExpiresAt > nowSnap ? storedExpiresAt : nowSnap + SNAPSHOT_TTL_MS
+
+      // Construct canonical download URL server-side from the authorized pool, snapshot ID, and job ID.
+      const canonicalSnapParams = new URLSearchParams({ jobId: spec.id })
+      if (requestPool !== DEFAULT_POOL_NAME)
+        canonicalSnapParams.set('pool', requestPool)
+      spec = {
+        ...spec,
+        snapshotUrl: `${requestOrigin}/v1/snapshots/${encodeURIComponent(snapshotId)}?${canonicalSnapParams.toString()}`,
+      }
     }
 
     const existing = this.getJob(spec.id)
@@ -1338,14 +1414,17 @@ export class BridgeRelay extends DurableObject<Env> {
       trustTier: spec.trustTier,
     }
 
+    const jobOwnerRun = auth.value._tag === 'Oidc' ? this.oidcOwnerRun(auth.value.identity) : null
+
     this.ctx.storage.sql.exec(
-      `INSERT INTO jobs (id, repo, trigger, trust_tier, backend, state, daemon_id, spec_json, created_at, updated_at, last_seq)
-       VALUES (?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, 1)`,
+      `INSERT INTO jobs (id, repo, trigger, trust_tier, backend, state, daemon_id, owner_run, spec_json, created_at, updated_at, last_seq)
+       VALUES (?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, 1)`,
       spec.id,
       repoFull,
       spec.trigger,
       spec.trustTier,
       spec.backend,
+      jobOwnerRun,
       JSON.stringify(spec),
       now,
       now,
@@ -1407,8 +1486,15 @@ export class BridgeRelay extends DurableObject<Env> {
     if (!job)
       return errorResponse(404, 'not_found', 'Job not found.')
 
-    if (auth.value._tag === 'Oidc' && job.repo.toLowerCase() !== auth.value.identity.repository.toLowerCase())
-      return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to cancel this job.')
+    if (auth.value._tag === 'Oidc') {
+      const allowed = this.oidcCanAccessJob({
+        repo: auth.value.identity.repository.toLowerCase(),
+        ownerRun: this.oidcOwnerRun(auth.value.identity),
+        maxTrustTier: deriveMaxTrustTier(auth.value.identity, auth.value.policy),
+      }, job)
+      if (!allowed)
+        return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to cancel this job.')
+    }
 
     let reason = 'Cancelled by client.'
     if (request.body) {
@@ -1462,7 +1548,7 @@ export class BridgeRelay extends DurableObject<Env> {
     if (upgrade?.toLowerCase() !== 'websocket')
       return errorResponse(426, 'upgrade_required', 'Expected WebSocket upgrade.')
 
-    const auth = await this.authenticateRequest(request, { allowQueryToken: true })
+    const auth = await this.authenticateRequest(request)
     if (auth._tag === 'Err')
       return auth.error
 
@@ -1482,6 +1568,14 @@ export class BridgeRelay extends DurableObject<Env> {
     const cancelOnDisconnect = url.searchParams.get('cancelOnDisconnect') === 'true'
       || url.searchParams.get('cancelOnDisconnect') === '1'
 
+    const oidcCaller = auth.value._tag === 'Oidc'
+      ? {
+          repo: auth.value.identity.repository.toLowerCase(),
+          ownerRun: this.oidcOwnerRun(auth.value.identity),
+          maxTrustTier: deriveMaxTrustTier(auth.value.identity, auth.value.policy),
+        }
+      : undefined
+
     let initialJob: JobRow | null = null
     if (jobId !== undefined) {
       if (!ID_PATTERN.test(jobId))
@@ -1489,7 +1583,7 @@ export class BridgeRelay extends DurableObject<Env> {
       initialJob = this.getJob(jobId)
       if (!initialJob)
         return errorResponse(404, 'not_found', 'Job not found.')
-      if (auth.value._tag === 'Oidc' && initialJob.repo.toLowerCase() !== auth.value.identity.repository.toLowerCase())
+      if (oidcCaller && !this.oidcCanAccessJob(oidcCaller, initialJob))
         return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to subscribe to this job.')
     }
 
@@ -1503,7 +1597,7 @@ export class BridgeRelay extends DurableObject<Env> {
       authenticated: true,
       authKind: auth.value._tag === 'Oidc' ? 'oidc' : 'secret',
       socketId: crypto.randomUUID(),
-      ...(auth.value._tag === 'Oidc' ? { repo: auth.value.identity.repository.toLowerCase() } : {}),
+      ...(oidcCaller !== undefined ? { repo: oidcCaller.repo, ownerRun: oidcCaller.ownerRun, maxTrustTier: oidcCaller.maxTrustTier } : {}),
       ...(jobId !== undefined ? { jobId } : {}),
       cancelOnDisconnect,
     }
@@ -1779,7 +1873,7 @@ export class BridgeRelay extends DurableObject<Env> {
           sendClientFrame(ws, { _tag: 'RelayError', message: 'Job not found.', jobId: frame.jobId })
           return
         }
-        if (attachment.authKind === 'oidc' && attachment.repo !== job.repo.toLowerCase()) {
+        if (!this.attachmentCanAccessJob(attachment, job)) {
           sendClientFrame(ws, { _tag: 'RelayError', message: 'Not authorized for this job.', jobId: frame.jobId })
           return
         }
@@ -1809,6 +1903,8 @@ export class BridgeRelay extends DurableObject<Env> {
           authKind: attachment.authKind,
           socketId: attachment.socketId || crypto.randomUUID(),
           ...(attachment.repo !== undefined ? { repo: attachment.repo } : {}),
+          ...(attachment.ownerRun !== undefined ? { ownerRun: attachment.ownerRun } : {}),
+          ...(attachment.maxTrustTier !== undefined ? { maxTrustTier: attachment.maxTrustTier } : {}),
           jobId: frame.jobId,
           cancelOnDisconnect: frame.cancelOnDisconnect ?? attachment.cancelOnDisconnect,
           ...(supportsTools ? { supportsTools: true } : {}),
@@ -1823,7 +1919,7 @@ export class BridgeRelay extends DurableObject<Env> {
           sendClientFrame(ws, { _tag: 'RelayError', message: 'Job not found.', jobId: frame.jobId })
           return
         }
-        if (attachment.authKind === 'oidc' && attachment.repo !== job.repo.toLowerCase()) {
+        if (!this.attachmentCanAccessJob(attachment, job)) {
           sendClientFrame(ws, { _tag: 'RelayError', message: 'Not authorized for this job.', jobId: frame.jobId })
           return
         }
@@ -1865,7 +1961,7 @@ export class BridgeRelay extends DurableObject<Env> {
           sendClientFrame(ws, { _tag: 'RelayError', message: 'Job not found.', jobId: frame.jobId })
           return
         }
-        if (attachment.authKind === 'oidc' && attachment.repo !== job.repo.toLowerCase()) {
+        if (!this.attachmentCanAccessJob(attachment, job)) {
           sendClientFrame(ws, { _tag: 'RelayError', message: 'Not authorized for this job.', jobId: frame.jobId })
           return
         }
@@ -1900,7 +1996,7 @@ export class BridgeRelay extends DurableObject<Env> {
           sendClientFrame(ws, { _tag: 'RelayError', message: 'Job not found.', jobId: frame.jobId })
           return
         }
-        if (attachment.authKind === 'oidc' && attachment.repo !== job.repo.toLowerCase()) {
+        if (!this.attachmentCanAccessJob(attachment, job)) {
           sendClientFrame(ws, { _tag: 'RelayError', message: 'Not authorized for this job.', jobId: frame.jobId })
           return
         }
