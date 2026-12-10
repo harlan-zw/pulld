@@ -86,6 +86,7 @@ export type {
   CollectGitHubOutcomesOptions,
   CollectGitHubOutcomesResult,
   DxFunnelMetrics,
+  ObserveShadowDelta,
   OutcomeKind,
   OutcomeRecord,
 } from './outcomes.ts'

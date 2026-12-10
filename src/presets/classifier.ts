@@ -290,3 +290,38 @@ export function buildFourAxisClassifierPrompt(
     lines.push('Classifier policy mode is observe (shadow): report classification objectively without forcing extra findings.')
   return lines.join(' ')
 }
+
+/**
+ * Extracts a structured 4-axis classification from a Pulld observe-mode review summary.
+ * Only invoke when the repository is explicitly configured for classifier observe mode.
+ */
+export function parseClassifierSummaryFromBody(body: string): FourAxisClassification | undefined {
+  const trimmed = body.trim()
+  if (!trimmed)
+    return undefined
+  const hasRiskCue = /\b(?:risk\s+(?:is\s+)?(?:low|medium|high)|(?:low|medium|high)\s+risk)\b/i.test(trimmed)
+  const hasAxisCue = /\b(?:architecture|break[\s-]?glass)\b/i.test(trimmed)
+  if (!hasRiskCue || !hasAxisCue)
+    return undefined
+
+  const level: RiskLevel = /\b(?:risk\s+(?:is\s+)?high|high\s+risk)\b/i.test(trimmed)
+    ? 'high'
+    : /\b(?:risk\s+(?:is\s+)?medium|medium\s+risk)\b/i.test(trimmed)
+      ? 'medium'
+      : 'low'
+
+  const archStatus: ArchitectureStatus = /\barchitecture[^.\n]*violat/i.test(trimmed)
+    ? 'violated'
+    : /\barchitecture[^.\n]*concern/i.test(trimmed)
+      ? 'concern'
+      : 'preserved'
+
+  const noDecision = /\b(?:no\s+(?:human\s+)?decision|decisions?\s+(?:not\s+required|none))\b/i.test(trimmed)
+  const needsHuman = !noDecision && /\b(?:human\s+decision|decision\s+required|product\s+decision|policy\s+decision)\b/i.test(trimmed)
+
+  return {
+    risk: { level, reason: `Classifier summary rated risk ${level}.` },
+    architecture: { status: archStatus, reason: `Classifier summary rated architecture ${archStatus}.` },
+    decisions: { needsHuman },
+  }
+}

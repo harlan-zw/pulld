@@ -1,10 +1,14 @@
 import type { GitHubRestHelper } from './github.ts'
+import type { TrustedStateAuthorOptions } from './publisher/types.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
 import { githubId, githubObject, parseRepositoryName } from './github-auth.ts'
+import { isTrustedBotAuthor, isTrustedStateAuthor } from './publisher/types.ts'
+import { extractObserveShadowMarker, extractRepairLineage } from './review-format.ts'
 import { ok } from './types.ts'
 
 export type OutcomeKind = 'clean' | 'reverted' | 'fix_forward' | 'incident' | 'smoke_failed'
+export type ObserveShadowDelta = 'agree' | 'would_relax' | 'would_escalate'
 
 export interface OutcomeRecord {
   repo: string
@@ -19,6 +23,8 @@ export interface OutcomeRecord {
   approvedAt?: string
   /** Paths or floor reasons that prevented Contained / Fast auto-merge. */
   blockedBy?: readonly string[]
+  /** Classifier observe-mode comparison against the deterministic risk floor when observed in a Pulld overview comment. */
+  observeShadow?: ObserveShadowDelta
   outcome: OutcomeKind
   linkedIncidentRef?: string
 }
@@ -75,6 +81,9 @@ export interface DxFunnelMetrics {
   firstPushToMergeMedianHours: number | null
   zeroHumanMergeShare: number | null
   topAutoMergeBlockers: BlockerCount[]
+  observeReviewedCount?: number
+  observeWouldRelaxCount?: number
+  observeWouldEscalateCount?: number
 }
 
 function round1(value: number): number {
@@ -248,6 +257,19 @@ export function computeDxFunnelMetrics(
   const waitP50 = percentile(approvalHours, 0.5)
   const mergeP50 = percentile(pushToMergeHours, 0.5)
 
+  let observeReviewedCount = 0
+  let observeWouldRelaxCount = 0
+  let observeWouldEscalateCount = 0
+  for (const record of records) {
+    if (!record.observeShadow)
+      continue
+    observeReviewedCount++
+    if (record.observeShadow === 'would_relax')
+      observeWouldRelaxCount++
+    else if (record.observeShadow === 'would_escalate')
+      observeWouldEscalateCount++
+  }
+
   return {
     mergedCount,
     reviewRoundsMean: roundsMean,
@@ -257,6 +279,9 @@ export function computeDxFunnelMetrics(
     firstPushToMergeMedianHours: mergeP50 !== null ? round2(mergeP50) : null,
     zeroHumanMergeShare: round2(autoMergedCount / mergedCount),
     topAutoMergeBlockers,
+    ...(observeReviewedCount > 0
+      ? { observeReviewedCount, observeWouldRelaxCount, observeWouldEscalateCount }
+      : {}),
   }
 }
 
@@ -293,6 +318,16 @@ export function renderOutcomeHealthSection(
     )
   }
 
+  if (metrics.observeReviewedCount && metrics.observeReviewedCount > 0) {
+    const relax = metrics.observeWouldRelaxCount ?? 0
+    const escalate = metrics.observeWouldEscalateCount ?? 0
+    const agree = Math.max(0, metrics.observeReviewedCount - relax - escalate)
+    lines.push(
+      '',
+      `**Classifier observe shadow:** \`${metrics.observeReviewedCount}\` reviewed · \`${agree}\` agreed · \`${relax}\` would relax · \`${escalate}\` would escalate`,
+    )
+  }
+
   if (metrics.topAutoMergeBlockers.length > 0) {
     lines.push('', '**Top auto-merge blockers (isolation candidates):**')
     for (const entry of metrics.topAutoMergeBlockers)
@@ -308,6 +343,8 @@ export interface CollectGitHubOutcomesOptions {
   windowDays?: number
   maxPages?: number
   autoMergeLabel?: string
+  /** Trusted actor/app options used to authenticate canonical Pulld overview comments and bot reviews. */
+  trustOptions?: TrustedStateAuthorOptions
   now?: Date
   signal?: AbortSignal
 }
@@ -321,11 +358,232 @@ export interface CollectGitHubOutcomesResult {
 const DEFAULT_OUTCOME_WINDOW_DAYS = 30
 const DEFAULT_OUTCOME_MAX_PAGES = 5
 
+const OUTCOMES_GRAPHQL_QUERY = `
+query PulldFleetOutcomes($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: MERGED, first: 100, after: $cursor, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        number
+        title
+        body
+        createdAt
+        mergedAt
+        updatedAt
+        headRefOid
+        mergeCommit {
+          oid
+        }
+        autoMergeRequest {
+          enabledAt
+        }
+        author {
+          login
+        }
+        reviews(first: 50) {
+          pageInfo {
+            hasNextPage
+          }
+          nodes {
+            state
+            submittedAt
+            author {
+              __typename
+              login
+            }
+          }
+        }
+        comments(first: 20) {
+          pageInfo {
+            hasNextPage
+          }
+          nodes {
+            body
+            authorAssociation
+            author {
+              __typename
+              login
+            }
+          }
+        }
+        tailComments: comments(last: 10) {
+          nodes {
+            body
+            authorAssociation
+            author {
+              __typename
+              login
+            }
+          }
+        }
+      }
+    }
+  }
+}
+`.trim()
+
+const KNOWN_BLOCKER_LABELS = [
+  'protected path',
+  'sensitive path',
+  'critical change',
+  'high risk',
+  'fork PR',
+  'scope creep',
+  'vision check',
+] as const
+
+const RISK_RANK: Record<'Contained' | 'Reviewable' | 'Sensitive', number> = {
+  Contained: 0,
+  Reviewable: 1,
+  Sensitive: 2,
+}
+
+function graphqlItemToRestTrustItem(item: Record<string, unknown>): Record<string, unknown> {
+  const authorObj = githubObject(item.author)
+  const typename = typeof authorObj?.__typename === 'string' ? authorObj.__typename : ''
+  const rawLogin = typeof authorObj?.login === 'string' ? authorObj.login.trim() : ''
+  const restLogin = rawLogin.length > 0
+    ? (typename === 'Bot' && !rawLogin.toLowerCase().endsWith('[bot]') ? `${rawLogin}[bot]` : rawLogin)
+    : undefined
+  return {
+    ...(typeof item.authorAssociation === 'string' ? { author_association: item.authorAssociation } : {}),
+    ...(restLogin ? { user: { login: restLogin } } : {}),
+  }
+}
+
+function isTrustedPulldOverviewComment(
+  comment: Record<string, unknown>,
+  prNumber: number,
+  trustOptions?: TrustedStateAuthorOptions,
+): boolean {
+  const body = typeof comment.body === 'string' ? comment.body : ''
+  if (!body.includes(`<!-- pulld:overview:pr-${prNumber} -->`))
+    return false
+  return isTrustedStateAuthor(graphqlItemToRestTrustItem(comment), trustOptions)
+}
+
+function classifyRiskFloorBlockerReason(rawReason: string): string | undefined {
+  const lower = rawReason.trim().toLowerCase()
+  if (!lower)
+    return undefined
+  if (lower.includes('protected path'))
+    return 'protected path'
+  if (lower.includes('sensitive path'))
+    return 'sensitive path'
+  if (lower.includes('merge conflict'))
+    return 'merge conflicts'
+  if (lower.includes('binary'))
+    return 'binary file'
+  if (lower.includes('delet') && lower.includes('test'))
+    return 'test deletion'
+  if (lower.includes('no test') || lower.includes('without a test') || lower.includes('missing test'))
+    return 'no tests changed'
+  if (/\b\d+\s+lines?\b/.test(lower) || (lower.includes('above ') && lower.includes('line')))
+    return 'diff size'
+  if (/\b\d+\s+files?\b/.test(lower) || (lower.includes('above ') && lower.includes('file')))
+    return 'many files'
+  if (lower.includes('contained'))
+    return 'uncontained path'
+  return 'risk floor'
+}
+
+interface ParsedPulldOverviewTelemetry {
+  verdict: OutcomeRecord['reviewVerdict']
+  mergeRisk: OutcomeRecord['mergeRisk']
+  pulldRounds: number
+  blockedBy: string[]
+  observeShadow?: ObserveShadowDelta
+}
+
+function parsePulldOverviewTelemetry(body: string): ParsedPulldOverviewTelemetry {
+  let verdict: OutcomeRecord['reviewVerdict'] = 'Unknown'
+  const blockedBySet = new Set<string>()
+  const headlineMatch = /\*\*(Ready|Fast|Review|Delicate|Blocked|Pending)\*\*([^\r\n]*)/i.exec(body)
+  if (headlineMatch) {
+    const rawVerdict = headlineMatch[1]!.toLowerCase()
+    if (rawVerdict === 'ready')
+      verdict = 'Ready'
+    else if (rawVerdict === 'fast')
+      verdict = 'Fast'
+    else if (rawVerdict === 'review')
+      verdict = 'Review'
+    else if (rawVerdict === 'delicate')
+      verdict = 'Delicate'
+
+    const suffixLower = (headlineMatch[2] ?? '').toLowerCase()
+    for (const label of KNOWN_BLOCKER_LABELS) {
+      if (suffixLower.includes(label.toLowerCase()))
+        blockedBySet.add(label)
+    }
+  }
+
+  const repairLineage = extractRepairLineage(body)
+  const pulldRounds = repairLineage.repairRound + 1
+
+  let mergeRisk: OutcomeRecord['mergeRisk'] = 'Unknown'
+  const floorLineMatch = /\*\*Risk floor:\*\*\s*`(Contained|Reviewable|Sensitive)`([^\r\n]*)/i.exec(body)
+  if (floorLineMatch?.[1]) {
+    const normalized = floorLineMatch[1].toLowerCase()
+    mergeRisk = normalized === 'contained' ? 'Contained' : normalized === 'reviewable' ? 'Reviewable' : 'Sensitive'
+    const floorSuffix = floorLineMatch[2] ?? ''
+    if (mergeRisk !== 'Contained') {
+      const parenMatch = /\(([^)]+)\)/.exec(floorSuffix)
+      if (parenMatch?.[1]) {
+        for (const segment of parenMatch[1].split(';')) {
+          const category = classifyRiskFloorBlockerReason(segment)
+          if (category)
+            blockedBySet.add(category)
+        }
+      }
+      else {
+        const floorLower = floorSuffix.toLowerCase()
+        if (floorLower.includes('protected path'))
+          blockedBySet.add('protected path')
+        if (floorLower.includes('sensitive path'))
+          blockedBySet.add('sensitive path')
+      }
+    }
+  }
+  const blockedBy = [...blockedBySet]
+
+  // Only count explicit classifier observe-mode telemetry (canonical marker or explicit observe line), never free-form review prose.
+  let observeShadow: ObserveShadowDelta | undefined
+  const observeMarker = extractObserveShadowMarker(body)
+  if (observeMarker) {
+    observeShadow = observeMarker.delta
+  }
+  else {
+    const explicitDelta = /Classifier observe mode: would change merge risk from (Contained|Reviewable|Sensitive) to (Contained|Reviewable|Sensitive)/i.exec(body)
+    if (explicitDelta?.[1] && explicitDelta[2]) {
+      const fromKey = (explicitDelta[1][0]!.toUpperCase() + explicitDelta[1].slice(1).toLowerCase()) as keyof typeof RISK_RANK
+      const toKey = (explicitDelta[2][0]!.toUpperCase() + explicitDelta[2].slice(1).toLowerCase()) as keyof typeof RISK_RANK
+      if (RISK_RANK[toKey] < RISK_RANK[fromKey])
+        observeShadow = 'would_relax'
+      else if (RISK_RANK[toKey] > RISK_RANK[fromKey])
+        observeShadow = 'would_escalate'
+      else
+        observeShadow = 'agree'
+    }
+  }
+
+  return {
+    verdict,
+    mergeRisk,
+    pulldRounds,
+    blockedBy,
+    ...(observeShadow !== undefined ? { observeShadow } : {}),
+  }
+}
+
 /**
  * Collects merged PR outcome records from GitHub over a rolling window (zero LLM spend).
  *
- * Detects post-merge reverts and fix-forward regression PRs via title/body lineage markers
- * so `pulld digest` and outer-loop retros can evaluate the circuit breaker and DX funnel live.
+ * Uses GitHub GraphQL to collect merged PRs together with review rounds, approval timestamps,
+ * and Pulld overview/observe-shadow telemetry in one paginated pass, falling back cleanly
+ * to REST `/pulls?state=closed` when GraphQL is unavailable.
  */
 export async function collectGitHubOutcomeRecords(
   options: CollectGitHubOutcomesOptions,
@@ -350,53 +608,227 @@ export async function collectGitHubOutcomeRecords(
     headSha: string
     mergeCommitSha: string
     autoMerged: boolean
+    reviewRounds?: number
+    approvedAt?: string
+    reviewVerdict?: OutcomeRecord['reviewVerdict']
+    mergeRisk?: OutcomeRecord['mergeRisk']
+    blockedBy?: string[]
+    observeShadow?: ObserveShadowDelta
   }
 
   const allMerged: RawMergedPr[] = []
-  const pageRes = await options.github.paginate(
-    'read',
-    `${repoPath}/pulls?state=closed&sort=updated&direction=desc&per_page=100`,
-    {
-      maxPages,
+  const seenPrNumbers = new Set<number>()
+  let truncated = false
+  let usedGraphql = false
+
+  // Try GraphQL first so review rounds, approval latency, blockers, and observe shadow telemetry come in one pass.
+  let cursor: string | null = null
+  for (let page = 1; page <= maxPages; page++) {
+    const gqlRes = await options.github.request('read', '/graphql', {
+      method: 'POST',
       repository: options.repo,
       ...(options.signal ? { signal: options.signal } : {}),
-      onPage: (items) => {
-        let sawWithinWindow = false
-        for (const raw of items) {
-          const obj = githubObject(raw)
-          if (!obj || !githubId(obj.number))
-            continue
-          const updatedAt = typeof obj.updated_at === 'string' ? Date.parse(obj.updated_at) : Number.NaN
-          if (Number.isFinite(updatedAt) && updatedAt >= cutoffMs)
-            sawWithinWindow = true
-          if (typeof obj.merged_at !== 'string')
-            continue
-          const mergedMs = Date.parse(obj.merged_at)
-          if (!Number.isFinite(mergedMs) || mergedMs < cutoffMs)
-            continue
-          const headObj = githubObject(obj.head)
-          const headSha = typeof headObj?.sha === 'string' ? headObj.sha.trim().toLowerCase() : ''
-          const mergeCommitSha = typeof obj.merge_commit_sha === 'string' ? obj.merge_commit_sha.trim().toLowerCase() : ''
-          // Require GitHub's recorded auto_merge payload; an opt-in label alone can be merged manually by a human.
-          const autoMerged = obj.auto_merge !== null && obj.auto_merge !== undefined
-          allMerged.push({
-            number: obj.number,
-            title: typeof obj.title === 'string' ? obj.title : '',
-            body: typeof obj.body === 'string' ? obj.body : '',
-            ...(typeof obj.created_at === 'string' ? { createdAt: obj.created_at } : {}),
-            mergedAt: obj.merged_at,
-            mergedMs,
-            headSha,
-            mergeCommitSha,
-            autoMerged,
-          })
-        }
-        return sawWithinWindow
+      body: {
+        query: OUTCOMES_GRAPHQL_QUERY,
+        variables: {
+          owner: parsedRepo.value.owner,
+          name: parsedRepo.value.name,
+          cursor,
+        },
       },
-    },
-  )
-  if (pageRes._tag === 'Err')
-    return pageRes
+    })
+    const gqlData = gqlRes._tag === 'Ok' ? githubObject(gqlRes.value.data) : null
+    const gqlErrors = Array.isArray(gqlData?.errors) && gqlData.errors.length > 0
+    const prConn = !gqlErrors ? githubObject(githubObject(githubObject(gqlData?.data)?.repository)?.pullRequests) : null
+    const nodes = Array.isArray(prConn?.nodes) ? prConn.nodes : null
+
+    if (gqlRes._tag === 'Err' || gqlErrors || !nodes) {
+      if (page === 1) {
+        // Fall back to REST when GraphQL is unavailable or unmocked.
+        allMerged.length = 0
+        seenPrNumbers.clear()
+        usedGraphql = false
+        break
+      }
+      // Mid-pagination GraphQL failure: fail closed rather than returning partial window coverage.
+      return gqlRes._tag === 'Err'
+        ? gqlRes
+        : { _tag: 'Err', error: { _tag: 'Transient', message: 'GitHub GraphQL pagination returned an invalid response.' } }
+    }
+
+    usedGraphql = true
+    let sawWithinWindow = false
+    for (const raw of nodes) {
+      const obj = githubObject(raw)
+      if (!obj || !githubId(obj.number))
+        continue
+      const updatedAt = typeof obj.updatedAt === 'string' ? Date.parse(obj.updatedAt) : Number.NaN
+      if (Number.isFinite(updatedAt) && updatedAt >= cutoffMs)
+        sawWithinWindow = true
+      if (typeof obj.mergedAt !== 'string')
+        continue
+      const mergedMs = Date.parse(obj.mergedAt)
+      if (!Number.isFinite(mergedMs) || mergedMs < cutoffMs)
+        continue
+      if (seenPrNumbers.has(obj.number))
+        continue
+      seenPrNumbers.add(obj.number)
+
+      const createdAt = typeof obj.createdAt === 'string' ? obj.createdAt : undefined
+      const createdMs = createdAt ? Date.parse(createdAt) : Number.NaN
+      const headSha = typeof obj.headRefOid === 'string' ? obj.headRefOid.trim().toLowerCase() : ''
+      const mergeCommitObj = githubObject(obj.mergeCommit)
+      const mergeCommitSha = typeof mergeCommitObj?.oid === 'string' ? mergeCommitObj.oid.trim().toLowerCase() : ''
+      const autoMerged = obj.autoMergeRequest !== null && obj.autoMergeRequest !== undefined
+      const prAuthor = typeof githubObject(obj.author)?.login === 'string'
+        ? String(githubObject(obj.author)?.login).trim().toLowerCase()
+        : ''
+
+      const reviewsConn = githubObject(obj.reviews)
+      const reviewsHasNextPage = githubObject(reviewsConn?.pageInfo)?.hasNextPage === true
+      const reviewNodes = Array.isArray(reviewsConn?.nodes) ? reviewsConn.nodes : []
+      let reviewPassRounds = 0
+      const lastBotCommentMsByLogin = new Map<string, number>()
+      let earliestApprovedMs = Number.POSITIVE_INFINITY
+      let earliestApprovedIso: string | undefined
+      for (const rawReview of reviewNodes) {
+        const rev = githubObject(rawReview)
+        if (!rev)
+          continue
+        const state = typeof rev.state === 'string' ? rev.state.toUpperCase() : ''
+        const submittedAt = typeof rev.submittedAt === 'string' ? rev.submittedAt : ''
+        const submittedMs = Date.parse(submittedAt)
+        const reviewerObj = githubObject(rev.author)
+        const reviewer = typeof reviewerObj?.login === 'string'
+          ? reviewerObj.login.trim().toLowerCase()
+          : ''
+        if (reviewer.length > 0 && reviewer === prAuthor)
+          continue
+        if (state === 'CHANGES_REQUESTED' || state === 'APPROVED') {
+          reviewPassRounds++
+        }
+        else if (state === 'COMMENTED' && isTrustedBotAuthor(graphqlItemToRestTrustItem(rev), options.trustOptions)) {
+          const prevMs = lastBotCommentMsByLogin.get(reviewer)
+          if (prevMs === undefined || !Number.isFinite(submittedMs) || Math.abs(submittedMs - prevMs) >= 60_000) {
+            reviewPassRounds++
+            if (Number.isFinite(submittedMs))
+              lastBotCommentMsByLogin.set(reviewer, submittedMs)
+          }
+        }
+        if (
+          state === 'APPROVED'
+          && Number.isFinite(submittedMs)
+          && (!Number.isFinite(createdMs) || submittedMs >= createdMs)
+          && submittedMs < earliestApprovedMs
+        ) {
+          earliestApprovedMs = submittedMs
+          earliestApprovedIso = submittedAt
+        }
+      }
+
+      const commentsConn = githubObject(obj.comments)
+      const commentsHasNextPage = githubObject(commentsConn?.pageInfo)?.hasNextPage === true
+      const commentNodes = Array.isArray(commentsConn?.nodes) ? commentsConn.nodes : []
+      const tailCommentsConn = githubObject(obj.tailComments)
+      const tailCommentNodes = commentsHasNextPage && Array.isArray(tailCommentsConn?.nodes) ? tailCommentsConn.nodes : []
+      let overviewTelemetry: ParsedPulldOverviewTelemetry | undefined
+      for (const rawComment of [...commentNodes, ...tailCommentNodes]) {
+        const comment = githubObject(rawComment)
+        if (!comment || !isTrustedPulldOverviewComment(comment, obj.number, options.trustOptions))
+          continue
+        overviewTelemetry = parsePulldOverviewTelemetry(String(comment.body ?? ''))
+      }
+
+      const pulldRounds = overviewTelemetry?.pulldRounds ?? 0
+      // Omit review-pass counts when the GraphQL reviews connection was truncated to avoid silent undercounting.
+      const reviewRounds = reviewsHasNextPage
+        ? undefined
+        : (reviewPassRounds > 0 || pulldRounds > 0 ? Math.max(reviewPassRounds, pulldRounds) : undefined)
+
+      allMerged.push({
+        number: obj.number,
+        title: typeof obj.title === 'string' ? obj.title : '',
+        body: typeof obj.body === 'string' ? obj.body : '',
+        ...(createdAt ? { createdAt } : {}),
+        mergedAt: obj.mergedAt,
+        mergedMs,
+        headSha,
+        mergeCommitSha,
+        autoMerged,
+        ...(reviewRounds !== undefined ? { reviewRounds } : {}),
+        ...(earliestApprovedIso ? { approvedAt: earliestApprovedIso } : {}),
+        ...(overviewTelemetry ? { reviewVerdict: overviewTelemetry.verdict, mergeRisk: overviewTelemetry.mergeRisk } : {}),
+        ...(overviewTelemetry && overviewTelemetry.blockedBy.length > 0 ? { blockedBy: overviewTelemetry.blockedBy } : {}),
+        ...(overviewTelemetry?.observeShadow ? { observeShadow: overviewTelemetry.observeShadow } : {}),
+      })
+    }
+
+    const pageInfo = githubObject(prConn?.pageInfo)
+    const hasNextPage = pageInfo?.hasNextPage === true
+    const endCursor = typeof pageInfo?.endCursor === 'string' && pageInfo.endCursor.length > 0
+      ? pageInfo.endCursor
+      : null
+    if (!sawWithinWindow || !hasNextPage || !endCursor) {
+      truncated = false
+      break
+    }
+    if (page === maxPages) {
+      truncated = true
+      break
+    }
+    cursor = endCursor
+  }
+
+  if (!usedGraphql) {
+    const pageRes = await options.github.paginate(
+      'read',
+      `${repoPath}/pulls?state=closed&sort=updated&direction=desc&per_page=100`,
+      {
+        maxPages,
+        repository: options.repo,
+        ...(options.signal ? { signal: options.signal } : {}),
+        onPage: (items) => {
+          let sawWithinWindow = false
+          for (const raw of items) {
+            const obj = githubObject(raw)
+            if (!obj || !githubId(obj.number))
+              continue
+            const updatedAt = typeof obj.updated_at === 'string' ? Date.parse(obj.updated_at) : Number.NaN
+            if (Number.isFinite(updatedAt) && updatedAt >= cutoffMs)
+              sawWithinWindow = true
+            if (typeof obj.merged_at !== 'string')
+              continue
+            const mergedMs = Date.parse(obj.merged_at)
+            if (!Number.isFinite(mergedMs) || mergedMs < cutoffMs)
+              continue
+            if (seenPrNumbers.has(obj.number))
+              continue
+            seenPrNumbers.add(obj.number)
+            const headObj = githubObject(obj.head)
+            const headSha = typeof headObj?.sha === 'string' ? headObj.sha.trim().toLowerCase() : ''
+            const mergeCommitSha = typeof obj.merge_commit_sha === 'string' ? obj.merge_commit_sha.trim().toLowerCase() : ''
+            // Require GitHub's recorded auto_merge payload; an opt-in label alone can be merged manually by a human.
+            const autoMerged = obj.auto_merge !== null && obj.auto_merge !== undefined
+            allMerged.push({
+              number: obj.number,
+              title: typeof obj.title === 'string' ? obj.title : '',
+              body: typeof obj.body === 'string' ? obj.body : '',
+              ...(typeof obj.created_at === 'string' ? { createdAt: obj.created_at } : {}),
+              mergedAt: obj.merged_at,
+              mergedMs,
+              headSha,
+              mergeCommitSha,
+              autoMerged,
+            })
+          }
+          return sawWithinWindow
+        },
+      },
+    )
+    if (pageRes._tag === 'Err')
+      return pageRes
+    truncated = pageRes.value.truncated
+  }
 
   const normalizedRepo = `${parsedRepo.value.owner}/${parsedRepo.value.name}`.toLowerCase()
   const byNumber = new Map<number, RawMergedPr>()
@@ -479,10 +911,14 @@ export async function collectGitHubOutcomeRecords(
       prNumber: pr.number,
       headSha: pr.headSha,
       mergedAt: pr.mergedAt,
-      reviewVerdict: pr.autoMerged ? 'Fast' : 'Unknown',
-      mergeRisk: 'Unknown',
+      reviewVerdict: pr.reviewVerdict ?? (pr.autoMerged ? 'Fast' : 'Unknown'),
+      mergeRisk: pr.mergeRisk ?? 'Unknown',
       autoMerged: pr.autoMerged,
+      ...(pr.reviewRounds !== undefined ? { reviewRounds: pr.reviewRounds } : {}),
       ...(pr.createdAt ? { firstPushAt: pr.createdAt } : {}),
+      ...(pr.approvedAt ? { approvedAt: pr.approvedAt } : {}),
+      ...(pr.blockedBy ? { blockedBy: pr.blockedBy } : {}),
+      ...(pr.observeShadow ? { observeShadow: pr.observeShadow } : {}),
       outcome,
       ...(linkedIncidentRef ? { linkedIncidentRef } : {}),
     }
@@ -490,8 +926,8 @@ export async function collectGitHubOutcomeRecords(
 
   return ok({
     records,
-    complete: !pageRes.value.truncated,
-    truncated: pageRes.value.truncated,
+    complete: !truncated,
+    truncated,
   })
 }
 
@@ -510,8 +946,19 @@ export function formatOutcomeSummaryMarker(
     fixForwards: breaker.fixForwards,
     autoMergedEscapes: breaker.autoMergedEscapes,
     revertsPerThousand: breaker.revertsPerThousand,
+    reviewRoundsMean: metrics.reviewRoundsMean,
+    reviewRoundsP50: metrics.reviewRoundsP50,
+    reviewRoundsP95: metrics.reviewRoundsP95,
+    waitForApprovalMedianHours: metrics.waitForApprovalMedianHours,
     zeroHumanMergeShare: metrics.zeroHumanMergeShare,
     firstPushToMergeMedianHours: metrics.firstPushToMergeMedianHours,
+    ...(metrics.observeReviewedCount !== undefined
+      ? {
+          observeReviewedCount: metrics.observeReviewedCount,
+          observeWouldRelaxCount: metrics.observeWouldRelaxCount ?? 0,
+          observeWouldEscalateCount: metrics.observeWouldEscalateCount ?? 0,
+        }
+      : {}),
   }
   const safeJson = JSON.stringify(payload).replaceAll('-->', '--\\u003e')
   return `<!-- pulld:outcomes-summary:${safeJson} -->`

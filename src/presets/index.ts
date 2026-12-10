@@ -5,6 +5,7 @@ export {
   evaluateClassifierPolicy,
   mergeSystemRiskProfiles,
   parseClassifierMode,
+  parseClassifierSummaryFromBody,
   parseSystemRiskProfile,
 } from './classifier.ts'
 export type {

@@ -47,6 +47,7 @@ const DISMISSED_MARKER_REGEX = /<!--\s*pulld:dismissed:([a-f\d]{64})\s*-->/gi
 const REVIEWED_SHA_MARKER_REGEX = /<!--\s*pulld:reviewed-sha:([0-9a-f]{7,40})\s*-->/i
 const REVIEWED_BASE_MARKER_REGEX = /<!--\s*pulld:reviewed-base:([^\s<>]+)\s*-->/i
 const REPAIR_LINEAGE_MARKER_REGEX = /<!--\s*pulld:repair-round:(\d{1,4})(?::([a-f\d,]*))?\s*-->/i
+const OBSERVE_SHADOW_MARKER_REGEX = /<!--\s*pulld:observe-shadow:(\{[^>]+\})\s*-->/i
 const SHA256_HEX_REGEX = /^[a-f\d]{64}$/i
 export const MAX_REPAIR_LINEAGE_FINGERPRINTS = 50
 export const MAX_REPAIR_LINEAGE_ROUND = 1000
@@ -147,6 +148,7 @@ export interface CanonicalReviewInput {
   showControls?: boolean
   dismissedFingerprints?: ReadonlySet<string>
   repairLineage?: RepairLineageState
+  observeShadow?: ObserveShadowMarkerState
 }
 
 export interface LegacyReviewInput {
@@ -376,6 +378,64 @@ export function extractRepairLineage(overviewBody: string): RepairLineageState {
     })
   }
   return { repairRound: 0, priorBlockingFingerprints: [] }
+}
+
+export interface ObserveShadowMarkerState {
+  mode: 'observe'
+  floor: 'Contained' | 'Reviewable' | 'Sensitive'
+  shadow: 'Contained' | 'Reviewable' | 'Sensitive'
+  delta: 'agree' | 'would_relax' | 'would_escalate'
+}
+
+const VALID_OBSERVE_RISK_TAGS = new Set(['Contained', 'Reviewable', 'Sensitive'])
+const VALID_OBSERVE_DELTAS = new Set(['agree', 'would_relax', 'would_escalate'])
+
+/** Formats the canonical HTML comment marker storing explicit classifier observe-mode shadow results. */
+export function formatObserveShadowMarker(state: ObserveShadowMarkerState): string {
+  const payload = JSON.stringify({
+    mode: 'observe',
+    floor: state.floor,
+    shadow: state.shadow,
+    delta: state.delta,
+  }).replaceAll('-->', '--\\u003e')
+  return `<!-- pulld:observe-shadow:${payload} -->`
+}
+
+/** Extracts an explicit classifier observe-mode shadow marker from a canonical PR overview comment, ignoring fenced code blocks. */
+export function extractObserveShadowMarker(overviewBody: string): ObserveShadowMarkerState | undefined {
+  let inFence = false
+  for (const rawLine of overviewBody.replaceAll('\r\n', '\n').split('\n')) {
+    const trimmed = rawLine.trim()
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence)
+      continue
+    const match = OBSERVE_SHADOW_MARKER_REGEX.exec(rawLine)
+    if (!match?.[1])
+      continue
+    try {
+      const parsed = JSON.parse(match[1]) as Record<string, unknown>
+      if (
+        parsed.mode === 'observe'
+        && typeof parsed.floor === 'string' && VALID_OBSERVE_RISK_TAGS.has(parsed.floor)
+        && typeof parsed.shadow === 'string' && VALID_OBSERVE_RISK_TAGS.has(parsed.shadow)
+        && typeof parsed.delta === 'string' && VALID_OBSERVE_DELTAS.has(parsed.delta)
+      ) {
+        return {
+          mode: 'observe',
+          floor: parsed.floor as ObserveShadowMarkerState['floor'],
+          shadow: parsed.shadow as ObserveShadowMarkerState['shadow'],
+          delta: parsed.delta as ObserveShadowMarkerState['delta'],
+        }
+      }
+    }
+    catch {
+      // Ignore malformed marker JSON.
+    }
+  }
+  return undefined
 }
 
 export function formatTriageMarker(issueNumber: number): string {
@@ -935,6 +995,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     ...(input.headSha && input.headSha.trim().length > 0 ? [formatReviewedShaMarker(input.headSha.trim())] : []),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
+    ...(input.observeShadow ? [formatObserveShadowMarker(input.observeShadow)] : []),
   ]
 
   const fixedLines = (input.previousFixedSummaries ?? [])

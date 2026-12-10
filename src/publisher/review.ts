@@ -304,6 +304,7 @@ export async function publishPostReview(
         showControls: options.showControls ?? true,
         ...(dismissed ? { dismissedFingerprints: dismissed } : {}),
         ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
+        ...(options.observeShadow ? { observeShadow: options.observeShadow } : {}),
       })
     : renderLegacyReviewComment({
         repository: options.repository,
