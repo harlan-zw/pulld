@@ -45,7 +45,7 @@ interface GitCompareFile {
 
 interface GitCompareResponse {
   status?: string
-  files?: GitCompareFile[]
+  files?: GitCompareFile[] | null
 }
 
 interface OpenPullRequestItem {
@@ -973,7 +973,7 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
         'api',
         `repos/${ctx.repository}/compare/${prevCommit}...${nextParentCommit}`,
         '--jq',
-        '{status, files: [.files[]? | {filename, previous_filename}]}',
+        '{status, files: (if (.files | type) == "array" then [.files[] | {filename, previous_filename}] else null end)}',
       ])
       const isIdentical = compare.status === 'identical'
       const isDocsOnlyAhead = compare.status === 'ahead'

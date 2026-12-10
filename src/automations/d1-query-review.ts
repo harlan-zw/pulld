@@ -17,6 +17,10 @@ const DEFAULT_GRAPHQL_MAX_REQUESTS_PER_WINDOW = 240
 const DEFAULT_GRAPHQL_WINDOW_MS = 300_000
 const MAX_GRAPHQL_RETRIES = 5
 const MAX_RETRY_DELAY_MS = 60_000
+const DEFAULT_FLEET_TIME_BUDGET_MS = 45_000
+const D1_CURSOR_MARKER_PREFIX = '<!-- pulld:d1-cursor:'
+const D1_BATCH_CLEAN_MARKER = '<!-- pulld:d1-batch-clean -->'
+const MAX_STATE_ISSUE_BODY_CHARS = 15_000
 
 const D1_GROUP_FIELDS = `
         dimensions {
@@ -542,7 +546,7 @@ interface D1InventoryResult {
 }
 
 interface GraphqlPacer {
-  waitTurn: () => Promise<void>
+  waitTurn: (deadlineMs?: number) => Promise<boolean>
 }
 
 interface CloudflareGraphqlAccountPayload {
@@ -577,6 +581,30 @@ function parseRetryAfterMs(headerValue: string | null, attempt: number): number 
   return fallback
 }
 
+function parseD1Cursor(body: string | undefined): string | null {
+  if (!body)
+    return null
+  const matches = [...body.matchAll(/<!--\s*pulld:d1-cursor:([\w.-]+)\s*-->/gi)]
+  const last = matches[matches.length - 1]
+  return last?.[1]?.trim() || null
+}
+
+function hasD1BatchCleanMarker(body: string | undefined): boolean {
+  return Boolean(body && body.includes(D1_BATCH_CLEAN_MARKER))
+}
+
+function stripD1BatchMarkers(body: string): string {
+  return body
+    .replace(/<!--\s*pulld:d1-cursor:[\w.-]+\s*-->/gi, '')
+    .replaceAll(D1_BATCH_CLEAN_MARKER, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+function sanitizeCursorToken(raw: string): string {
+  return raw.replace(/[^\w.-]/g, '')
+}
+
 function createGraphqlPacer(env?: Readonly<Record<string, string>>): GraphqlPacer {
   const maxRequests = Math.max(1, Math.floor(parsePositiveNumber(env?.D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW, DEFAULT_GRAPHQL_MAX_REQUESTS_PER_WINDOW)))
   const windowMs = Math.max(1, Math.floor(parsePositiveNumber(env?.D1_GRAPHQL_WINDOW_MS, DEFAULT_GRAPHQL_WINDOW_MS)))
@@ -587,22 +615,35 @@ function createGraphqlPacer(env?: Readonly<Record<string, string>>): GraphqlPace
   let lastRequestAt = 0
 
   return {
-    async waitTurn(): Promise<void> {
+    async waitTurn(deadlineMs?: number): Promise<boolean> {
       const now = Date.now()
+      if (deadlineMs !== undefined && now >= deadlineMs)
+        return false
+
       if (minIntervalMs > 0 && lastRequestAt > 0) {
         const sinceLast = now - lastRequestAt
-        if (sinceLast < minIntervalMs)
-          await sleep(minIntervalMs - sinceLast)
+        if (sinceLast < minIntervalMs) {
+          const intervalWaitMs = minIntervalMs - sinceLast
+          if (deadlineMs !== undefined && now + intervalWaitMs >= deadlineMs)
+            return false
+          await sleep(intervalWaitMs)
+        }
       }
 
       const afterInterval = Date.now()
+      if (deadlineMs !== undefined && afterInterval >= deadlineMs)
+        return false
       while (timestamps.length > 0 && afterInterval - timestamps[0]! >= windowMs)
         timestamps.shift()
 
       if (timestamps.length >= maxRequests) {
         const waitMs = Math.max(0, windowMs - (afterInterval - timestamps[0]!) + 50)
+        if (deadlineMs !== undefined && afterInterval + waitMs >= deadlineMs)
+          return false
         await sleep(waitMs)
         const afterWait = Date.now()
+        if (deadlineMs !== undefined && afterWait >= deadlineMs)
+          return false
         while (timestamps.length > 0 && afterWait - timestamps[0]! >= windowMs)
           timestamps.shift()
       }
@@ -610,6 +651,7 @@ function createGraphqlPacer(env?: Readonly<Record<string, string>>): GraphqlPace
       const stamped = Date.now()
       lastRequestAt = stamped
       timestamps.push(stamped)
+      return true
     },
   }
 }
@@ -623,6 +665,7 @@ async function listD1Databases(
   const databases: CloudflareD1Database[] = []
   const seenUuids = new Set<string>()
   let truncated = false
+  let expectedTotalCount: number | null = null
 
   for (let page = 1; page <= MAX_D1_LIST_PAGES; page++) {
     const res = await fetchFn(
@@ -656,6 +699,8 @@ async function listD1Databases(
     const info = payload.result_info
     const perPage = typeof info?.per_page === 'number' && info.per_page > 0 ? info.per_page : D1_LIST_PER_PAGE
     const totalCount = typeof info?.total_count === 'number' && info.total_count >= 0 ? info.total_count : null
+    if (totalCount !== null)
+      expectedTotalCount = totalCount
     const totalPages = typeof info?.total_pages === 'number' && info.total_pages > 0
       ? info.total_pages
       : totalCount !== null
@@ -675,6 +720,9 @@ async function listD1Databases(
       break
     }
   }
+
+  if (expectedTotalCount !== null && databases.length < expectedTotalCount)
+    truncated = true
 
   return { databases, truncated }
 }
@@ -705,6 +753,10 @@ async function resolveScopedDatabases(
   return { databases: scoped, truncated }
 }
 
+type GraphqlExecuteResult
+  = | { status: 'ok', account: CloudflareGraphqlAccountPayload }
+    | { status: 'budget_exceeded' }
+
 async function executeD1Graphql(
   apiBase: string,
   headers: Record<string, string>,
@@ -712,18 +764,25 @@ async function executeD1Graphql(
   pacer: GraphqlPacer,
   query: string,
   variables: Record<string, unknown>,
-): Promise<CloudflareGraphqlAccountPayload> {
+  deadlineMs?: number,
+): Promise<GraphqlExecuteResult> {
   for (let attempt = 0; attempt <= MAX_GRAPHQL_RETRIES; attempt++) {
-    await pacer.waitTurn()
+    const hasTurn = await pacer.waitTurn(deadlineMs)
+    if (!hasTurn)
+      return { status: 'budget_exceeded' }
+
     const res = await fetchFn(`${apiBase}/graphql`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({ query, variables }),
     })
 
-    if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
+    if (res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504) {
       if (attempt < MAX_GRAPHQL_RETRIES) {
-        await sleep(parseRetryAfterMs(res.headers?.get?.('retry-after') ?? null, attempt))
+        const delayMs = parseRetryAfterMs(res.headers?.get?.('retry-after') ?? null, attempt)
+        if (deadlineMs !== undefined && Date.now() + delayMs >= deadlineMs)
+          return { status: 'budget_exceeded' }
+        await sleep(delayMs)
         continue
       }
       throw new Error(`Cloudflare D1 GraphQL query failed with HTTP ${res.status} after ${MAX_GRAPHQL_RETRIES + 1} attempts.`)
@@ -743,12 +802,15 @@ async function executeD1Graphql(
     if (Array.isArray(payload.errors) && payload.errors.length > 0) {
       const firstMessage = payload.errors[0]?.message ?? 'unknown error'
       if (attempt < MAX_GRAPHQL_RETRIES && /rate\s*limit|too\s*many\s*requests|quota/i.test(firstMessage)) {
-        await sleep(parseRetryAfterMs(res.headers?.get?.('retry-after') ?? null, attempt))
+        const delayMs = parseRetryAfterMs(res.headers?.get?.('retry-after') ?? null, attempt)
+        if (deadlineMs !== undefined && Date.now() + delayMs >= deadlineMs)
+          return { status: 'budget_exceeded' }
+        await sleep(delayMs)
         continue
       }
       throw new Error(`Cloudflare D1 GraphQL error: ${firstMessage}.`)
     }
-    return payload.data?.viewer?.accounts?.[0] ?? {}
+    return { status: 'ok', account: payload.data?.viewer?.accounts?.[0] ?? {} }
   }
 
   throw new Error('Cloudflare D1 GraphQL query exhausted retries.')
@@ -813,13 +875,16 @@ async function collectSingleWindowDatabaseQueries(
   limit = 100,
 ): Promise<Map<string, AggregatedQuery>> {
   const map = new Map<string, AggregatedQuery>()
-  const account = await executeD1Graphql(apiBase, headers, fetchFn, pacer, D1_SINGLE_WINDOW_GRAPHQL, {
+  const result = await executeD1Graphql(apiBase, headers, fetchFn, pacer, D1_SINGLE_WINDOW_GRAPHQL, {
     accountTag: accountId,
     databaseId: db.uuid,
     dateStart: window.start,
     dateEnd: window.end,
     limit,
   })
+  if (result.status !== 'ok')
+    throw new Error('Cloudflare D1 GraphQL query exceeded time budget.')
+  const account = result.account
   mergeRankedGroups(map, db, [
     account.byRowsRead ?? account.d1QueriesAdaptiveGroups ?? [],
     account.byRowsWritten ?? [],
@@ -836,14 +901,22 @@ async function collectDualWindowFleetQueries(
   fetchFn: typeof globalThis.fetch,
   pacer: GraphqlPacer,
   windows: { current: { start: string, end: string }, prior: { start: string, end: string } },
+  deadlineMs: number,
   limit = 100,
-): Promise<{ currentMap: Map<string, AggregatedQuery>, priorMap: Map<string, AggregatedQuery> }> {
+): Promise<{
+  currentMap: Map<string, AggregatedQuery>
+  priorMap: Map<string, AggregatedQuery>
+  scannedDatabases: CloudflareD1Database[]
+  fleetTruncated: boolean
+}> {
   const currentMap = new Map<string, AggregatedQuery>()
   const priorMap = new Map<string, AggregatedQuery>()
+  const scannedDatabases: CloudflareD1Database[] = []
+  let fleetTruncated = false
 
-  // Query each database sequentially with combined aliases (1 GraphQL request per DB) to respect Cloudflare quota.
+  // Query each database sequentially with combined aliases (1 GraphQL request per DB) and stop before the runner deadline.
   for (const db of databases) {
-    const account = await executeD1Graphql(apiBase, headers, fetchFn, pacer, D1_DUAL_WINDOW_GRAPHQL, {
+    const result = await executeD1Graphql(apiBase, headers, fetchFn, pacer, D1_DUAL_WINDOW_GRAPHQL, {
       accountTag: accountId,
       databaseId: db.uuid,
       currentStart: windows.current.start,
@@ -851,7 +924,12 @@ async function collectDualWindowFleetQueries(
       priorStart: windows.prior.start,
       priorEnd: windows.prior.end,
       limit,
-    })
+    }, deadlineMs)
+    if (result.status === 'budget_exceeded') {
+      fleetTruncated = true
+      break
+    }
+    const account = result.account
     mergeRankedGroups(currentMap, db, [
       account.currentByRowsRead ?? account.d1QueriesAdaptiveGroups ?? [],
       account.currentByRowsWritten ?? [],
@@ -862,9 +940,10 @@ async function collectDualWindowFleetQueries(
       account.priorByRowsWritten ?? [],
       account.priorByDuration ?? [],
     ])
+    scannedDatabases.push(db)
   }
 
-  return { currentMap, priorMap }
+  return { currentMap, priorMap, scannedDatabases, fleetTruncated }
 }
 
 export const tools = {
@@ -937,17 +1016,33 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
       : null
   }
 
+  const sortedScoped = [...scopedDatabases].sort((a, b) => a.uuid.localeCompare(b.uuid))
+  const priorCursor = parseD1Cursor(ctx.stateIssue?.body)
+  let batchStartIndex = 0
+  let resumedFromCursor = false
+  if (priorCursor) {
+    const nextIdx = sortedScoped.findIndex(db => db.uuid.localeCompare(priorCursor) > 0)
+    if (nextIdx >= 0) {
+      batchStartIndex = nextIdx
+      resumedFromCursor = true
+    }
+  }
+  const batchDatabases = sortedScoped.slice(batchStartIndex)
+
   const windows = buildUtcDateWindows(ctx.env?.D1_AS_OF_DATE)
   const pacer = createGraphqlPacer(ctx.env)
+  const timeBudgetMs = parsePositiveNumber(ctx.env?.D1_TIME_BUDGET_MS, DEFAULT_FLEET_TIME_BUDGET_MS)
+  const deadlineMs = Date.now() + timeBudgetMs
 
-  const { currentMap, priorMap } = await collectDualWindowFleetQueries(
+  const { currentMap, priorMap, scannedDatabases, fleetTruncated } = await collectDualWindowFleetQueries(
     apiBase,
     accountId,
-    scopedDatabases,
+    batchDatabases,
     headers,
     fetchFn,
     pacer,
     windows,
+    deadlineMs,
   )
 
   const flagged: FlaggedD1Query[] = []
@@ -1000,28 +1095,87 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
 
   flagged.sort((a, b) => (b.current.rowsRead - a.current.rowsRead) || (b.current.durationMs - a.current.durationMs))
 
-  if (flagged.length === 0 && !inventoryTruncated) {
-    return ctx.stateIssue
-      ? {
-          closeStateIssue: true,
-          title: 'D1 query review: query costs healthy',
-          body: `All ${scopedDatabases.length} scoped D1 databases are within cost and 7-day regression thresholds.`,
-        }
-      : null
+  const advancedCursor = scannedDatabases.length > 0
+    ? sanitizeCursorToken(scannedDatabases[scannedDatabases.length - 1]!.uuid)
+    : ''
+  const safeCursor = advancedCursor || (priorCursor ? sanitizeCursorToken(priorCursor) : '')
+  const completedCount = batchStartIndex + scannedDatabases.length
+  const remainingCount = Math.max(0, batchDatabases.length - scannedDatabases.length)
+
+  if (flagged.length === 0 && !inventoryTruncated && !fleetTruncated) {
+    if (!ctx.stateIssue)
+      return null
+    if (!resumedFromCursor || hasD1BatchCleanMarker(ctx.stateIssue.body)) {
+      return {
+        closeStateIssue: true,
+        title: 'D1 query review: query costs healthy',
+        body: `All ${sortedScoped.length} scoped D1 databases are within cost and 7-day regression thresholds.`,
+      }
+    }
+    const cleanedBody = stripD1BatchMarkers(ctx.stateIssue.body).slice(0, MAX_STATE_ISSUE_BODY_CHARS)
+      || `Completed remaining D1 fleet batch (${sortedScoped.length} scoped databases); prior findings remain open.`
+    return {
+      upsertStateIssue: true,
+      reason: 'Completed remaining D1 fleet batch with no new findings; cleared resume cursor for next full sweep.',
+      title: ctx.stateIssue.title || 'D1 query review',
+      body: cleanedBody,
+    }
+  }
+
+  if (flagged.length === 0 && fleetTruncated && !inventoryTruncated && advancedCursor) {
+    const priorWasClean = !ctx.stateIssue || hasD1BatchCleanMarker(ctx.stateIssue.body)
+    if (priorWasClean) {
+      return {
+        upsertStateIssue: true,
+        reason: `Scanned ${completedCount}/${sortedScoped.length} scoped D1 databases within runner budget; saved resume cursor for next batch.`,
+        title: `D1 query review: batch in progress (${completedCount}/${sortedScoped.length} databases)`,
+        body: [
+          `Scanned ${scannedDatabases.length} scoped D1 databases (${completedCount}/${sortedScoped.length} total) within the runner time and rate-limit budget with no flagged queries so far.`,
+          `${remainingCount} databases remain and will resume automatically on the next run.`,
+          '',
+          `${D1_CURSOR_MARKER_PREFIX}${advancedCursor} -->`,
+          D1_BATCH_CLEAN_MARKER,
+        ].join('\n'),
+      }
+    }
+    const preservedBody = stripD1BatchMarkers(ctx.stateIssue!.body).slice(0, MAX_STATE_ISSUE_BODY_CHARS - 200).trim()
+    return {
+      upsertStateIssue: true,
+      reason: `Scanned ${completedCount}/${sortedScoped.length} scoped D1 databases within runner budget; advanced resume cursor.`,
+      title: ctx.stateIssue!.title || 'D1 query review',
+      body: `${preservedBody}\n\n${D1_CURSOR_MARKER_PREFIX}${advancedCursor} -->`,
+    }
+  }
+
+  let prompt: string
+  if (flagged.length === 0 && inventoryTruncated) {
+    prompt = 'Cloudflare D1 database inventory reached the pagination limit or returned fewer databases than total_count; inspect remaining coverage and update the tracking issue without closing it.'
+  }
+  else if (flagged.length === 0 && fleetTruncated) {
+    prompt = 'Cloudflare D1 fleet scan hit the runner time or GraphQL rate-limit budget before completing a database query; inspect quota settings and update the tracking issue without closing it.'
+  }
+  else {
+    const promptParts = [
+      'Review the high-cost and regressed Cloudflare D1 queries in `.pulld-context.json` (SQL literals and comments have been stripped; keep production read-only).',
+      'Use `pulld tool cf-d1-query-summary --database-id <uuid>` to drill into a scoped database if needed.',
+      'Trace expensive queries to source code, schema, and indexes, verify improved plans locally with fixtures, propose a minimal verified fix PR when practical, and update the tracking issue.',
+    ]
+    if (fleetTruncated && safeCursor)
+      promptParts.push(`This run scanned ${completedCount}/${sortedScoped.length} scoped databases before hitting the runner budget; preserve \`${D1_CURSOR_MARKER_PREFIX}${safeCursor} -->\` in the tracking issue so the next run resumes the remaining ${remainingCount} databases.`)
+    prompt = promptParts.join(' ')
   }
 
   return {
-    prompt: inventoryTruncated && flagged.length === 0
-      ? 'Cloudflare D1 database inventory reached the pagination limit before covering all databases; inspect remaining coverage and update the tracking issue without closing it.'
-      : [
-          'Review the high-cost and regressed Cloudflare D1 queries in `.pulld-context.json` (SQL literals and comments have been stripped; keep production read-only).',
-          'Use `pulld tool cf-d1-query-summary --database-id <uuid>` to drill into a scoped database if needed.',
-          'Trace expensive queries to source code, schema, and indexes, verify improved plans locally with fixtures, propose a minimal verified fix PR when practical, and update the tracking issue.',
-        ].join(' '),
+    prompt,
     context: {
       windows,
       inventoryTruncated,
-      databases: scopedDatabases.map(db => ({ uuid: db.uuid, name: db.name })),
+      fleetTruncated,
+      scannedDatabaseCount: scannedDatabases.length,
+      totalScopedDatabaseCount: sortedScoped.length,
+      remainingDatabaseCount: remainingCount,
+      resumeCursor: fleetTruncated ? (safeCursor || null) : null,
+      databases: scannedDatabases.map(db => ({ uuid: db.uuid, name: db.name })),
       flaggedQueries: flagged.slice(0, 20).map(item => ({
         databaseId: item.databaseId,
         databaseName: item.databaseName,
