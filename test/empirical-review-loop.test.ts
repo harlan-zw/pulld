@@ -1,10 +1,13 @@
+import type { ActionWebSocket } from '../src/action.ts'
 import type { OutcomeRecord } from '../src/outcomes.ts'
 import type { PullRequestFile } from '../src/presets/merge-risk.ts'
+import type { JobEvent, JobEventPayload, RelayToClientFrame } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { runAction } from '../src/action.ts'
 import { evaluateMainHealthGate, fetchDefaultBranchHealth } from '../src/action/baseline.ts'
 import { runCli } from '../src/cli.ts'
 import {
@@ -40,6 +43,7 @@ import {
   mergeNestedRepoPulldConfig,
   parseRepoPulldConfigYaml,
 } from '../src/repo-policy.ts'
+import { ok } from '../src/types.ts'
 
 const tempDirs: string[] = []
 
@@ -664,5 +668,303 @@ describe('fix-forward detection, outcome circuit breaker, DX funnel metrics, and
       { incidentRecall: 0.8, cleanNoiseRate: 0.1, zeroHumanPrecision: 0.95 },
     )
     expect(regressed.baselineDiff?.regressed).toBe(true)
+  })
+})
+
+class MockReviewSocket implements ActionWebSocket {
+  readyState = 0
+  readonly url: string
+  private readonly listeners = new Map<string, Array<(event: unknown) => void>>()
+
+  constructor(url: string) {
+    this.url = url
+  }
+
+  addEventListener(type: 'open' | 'message' | 'close' | 'error', listener: (event: unknown) => void): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(listener)
+    this.listeners.set(type, list)
+  }
+
+  send(_data: string): void {}
+
+  close(): void {
+    this.readyState = 3
+    this.emit('close', {})
+  }
+
+  open(): void {
+    this.readyState = 1
+    this.emit('open', {})
+  }
+
+  receive(frame: RelayToClientFrame): void {
+    this.emit('message', { data: JSON.stringify(frame) })
+  }
+
+  private emit(type: string, event: unknown): void {
+    for (const listener of this.listeners.get(type) ?? [])
+      listener(event)
+  }
+}
+
+async function makeStrictPulldRepo(): Promise<string> {
+  const dir = await makeTempDir('pulld-sec-pass-')
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' })
+  await writeFile(join(dir, '.pulld.yaml'), 'preset: strict\n', 'utf8')
+  execFileSync('git', ['add', '.pulld.yaml'], { cwd: dir, stdio: 'ignore' })
+  execFileSync('git', ['commit', '-m', 'chore: add strict policy'], { cwd: dir, stdio: 'ignore' })
+  return dir
+}
+
+function makeMockAppAuth() {
+  return {
+    appId: 42,
+    token: async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 }),
+    identity: async () => ok({ id: 42, slug: 'pulld-bot' }),
+    invalidate: () => {},
+  }
+}
+
+describe('incomplete required security pass fails closed', () => {
+  it('blocks publishing Ready and check-run success when primary review emits a legacy post_review without structured findings', async () => {
+    const repoDir = await makeStrictPulldRepo()
+    let lastJobId = ''
+    const postedComments: string[] = []
+    const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
+    let autoMergeAttempted = false
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        lastJobId = body.id
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.includes('/pulls/7/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/auth/session.ts', status: 'modified', additions: 15, deletions: 2 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'GET' && url.includes('/issues/7/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/7/comments')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        postedComments.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 501, html_url: 'https://github.com/harlan-zw/pulld/pull/7#issuecomment-501' }), { status: 201, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'PATCH' && url.includes('/issues/comments/501')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        postedComments.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 501, html_url: 'https://github.com/harlan-zw/pulld/pull/7#issuecomment-501' }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 901 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'PATCH' && url.includes('/check-runs/901')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string, summary?: string } }
+        completedCheckRuns.push({
+          ...(body.conclusion ? { conclusion: body.conclusion } : {}),
+          ...(body.output?.title ? { title: body.output.title } : {}),
+          ...(body.output?.summary ? { summary: body.output.summary } : {}),
+        })
+        return new Response(JSON.stringify({ id: 901 }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/graphql')) {
+        const body = String(init?.body ?? '')
+        if (body.includes('enablePullRequestAutoMerge'))
+          autoMergeAttempted = true
+        return new Response(JSON.stringify({ data: {} }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/commits/') && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ check_runs: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/commits/') && url.includes('/status'))
+        return new Response(JSON.stringify({ state: 'success', statuses: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 7,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = lastJobId
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'post_review',
+              prNumber: 7,
+              event: 'COMMENT',
+              body: 'Looks good to me.',
+              comments: [],
+            },
+          })
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'enable_auto_merge',
+              prNumber: 7,
+            },
+          })
+          emit(4, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(autoMergeAttempted).toBe(false)
+    expect(postedComments.some(body => body.includes('Required security pass incomplete'))).toBe(true)
+    expect(postedComments.some(body => body.includes('Ready'))).toBe(false)
+    expect(completedCheckRuns.length).toBeGreaterThan(0)
+    const finalCheck = completedCheckRuns.at(-1)
+    expect(finalCheck?.conclusion).toBe('neutral')
+    expect(finalCheck?.title).not.toContain('Ready')
+  })
+
+  it('blocks publishing Ready and check-run success when the dedicated security pass fails', async () => {
+    const repoDir = await makeStrictPulldRepo()
+    let lastJobId = ''
+    let jobCount = 0
+    const postedComments: string[] = []
+    const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
+    let autoMergeAttempted = false
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        lastJobId = body.id
+        jobCount += 1
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.includes('/pulls/8/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/auth/token.ts', status: 'modified', additions: 15, deletions: 2 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'GET' && url.includes('/issues/8/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/8/comments')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        postedComments.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 502, html_url: 'https://github.com/harlan-zw/pulld/pull/8#issuecomment-502' }), { status: 201, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 902 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'PATCH' && url.includes('/check-runs/902')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string, summary?: string } }
+        completedCheckRuns.push({
+          ...(body.conclusion ? { conclusion: body.conclusion } : {}),
+          ...(body.output?.title ? { title: body.output.title } : {}),
+          ...(body.output?.summary ? { summary: body.output.summary } : {}),
+        })
+        return new Response(JSON.stringify({ id: 902 }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/graphql')) {
+        const body = String(init?.body ?? '')
+        if (body.includes('enablePullRequestAutoMerge'))
+          autoMergeAttempted = true
+        return new Response(JSON.stringify({ data: {} }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/commits/') && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ check_runs: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/commits/') && url.includes('/status'))
+        return new Response(JSON.stringify({ state: 'success', statuses: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 8,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        const currentJobNumber = jobCount
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = lastJobId
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          if (currentJobNumber === 1) {
+            emit(2, {
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'post_review',
+                prNumber: 8,
+                event: 'COMMENT',
+                body: '',
+                comments: [],
+                findings: [],
+              },
+            })
+            emit(3, {
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'enable_auto_merge',
+                prNumber: 8,
+              },
+            })
+            emit(4, { type: 'job.completed', status: 'succeeded' })
+          }
+          else {
+            emit(2, { type: 'job.completed', status: 'failed', message: 'security pass timed out' })
+          }
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(jobCount).toBe(2)
+    expect(autoMergeAttempted).toBe(false)
+    expect(postedComments.some(body => body.includes('Required security pass incomplete'))).toBe(true)
+    expect(postedComments.some(body => body.includes('Ready'))).toBe(false)
+    expect(completedCheckRuns.length).toBeGreaterThan(0)
+    const finalCheck = completedCheckRuns.at(-1)
+    expect(finalCheck?.conclusion).toBe('neutral')
+    expect(finalCheck?.title).not.toContain('Ready')
   })
 })

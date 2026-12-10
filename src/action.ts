@@ -3372,6 +3372,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   })
 
+  let securityPassIncompleteReason: string | undefined
   if (finalStatus === 'succeeded' && !options.dryRun && finalProposals.length > 0) {
     let postReviewProposal = finalProposals.find(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
@@ -3379,118 +3380,116 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     // Risk-gated dedicated second security turn: runs in an isolated turn when primary review
     // passed with zero blocking findings, merging any discovered security findings before governance/auto-merge.
-    let securityPassIncompleteReason: string | undefined
     const securityPassRequired = trigger === 'pr_review'
       && pendingSecurityPass !== undefined
       && !options.isSecurityPass
       && options.dedicatedSecurityPass !== false
-    if (securityPassRequired && (postReviewProposal === undefined || postReviewProposal.findings === undefined)) {
-      securityPassIncompleteReason = 'primary review emitted no structured post_review verdict before required security pass'
-      log(`[pulld] system: Warning: ${securityPassIncompleteReason}; holding auto-merge.`)
-    }
-    if (
-      securityPassRequired
-      && pendingSecurityPass !== undefined
-      && postReviewProposal !== undefined
-      && postReviewProposal.findings !== undefined
-      && !hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
-    ) {
-      log(`[pulld] system: Running dedicated security pass (${pendingSecurityPass.reasons.join(', ')})...`)
-      const securityRes = await runAction({
-        relayUrl: options.relayUrl,
-        repository: options.repository,
-        headSha: options.headSha,
-        prompt: `${pendingSecurityPass.prompt}\n\nEmit a structured post_review proposal containing only concrete, verifiable security findings (or an empty findings array if no security vulnerability exists).`,
-        trigger: 'pr_review',
-        trustTier,
-        agent: effectiveAgent,
-        ...(effectiveModel ? { model: effectiveModel } : {}),
-        allowedOutputs: ['post_review', 'comment'],
-        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
-        ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
-        ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
-        ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
-        ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
-        dryRun: true,
-        isSecurityPass: true,
-        dedicatedSecurityPass: false,
-        postWorkingComment: false,
-        autoRepair: false,
-        ...(options.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec } : {}),
-        ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
-        ...(options.waitForDaemonSec !== undefined ? { waitForDaemonSec: options.waitForDaemonSec } : {}),
-        ...(options.queueWaitSec !== undefined ? { queueWaitSec: options.queueWaitSec } : {}),
-        priority: Math.max(effectivePriority ?? 10, 15),
-        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
-        ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
-        ...(options.relayToken ? { relayToken: options.relayToken } : {}),
-        ...(options.oidcRequestUrl ? { oidcRequestUrl: options.oidcRequestUrl } : {}),
-        ...(options.oidcRequestToken ? { oidcRequestToken: options.oidcRequestToken } : {}),
-        ...(options.oidcAudience ? { oidcAudience: options.oidcAudience } : {}),
-        ...(options.githubToken ? { githubToken: options.githubToken } : {}),
-        ...(options.appPrivateKey ? { appPrivateKey: options.appPrivateKey } : {}),
-        ...(options.githubApiUrl ? { githubApiUrl: options.githubApiUrl } : {}),
-        ...(options.githubServerUrl ? { githubServerUrl: options.githubServerUrl } : {}),
-        ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
-        ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
-        ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
-        ...(effectivePolicyUrl ? { aiPolicyUrl: effectivePolicyUrl } : {}),
-        ...(options.maxReconnects !== undefined ? { maxReconnects: options.maxReconnects } : {}),
-        ...(options.reconnectDelayMs !== undefined ? { reconnectDelayMs: options.reconnectDelayMs } : {}),
-        fetch: fetchFn,
-        ...(options.createWebSocket ? { createWebSocket: options.createWebSocket } : {}),
-        onLog: log,
-        ...(options.signal ? { signal: options.signal } : {}),
-      })
-      if (securityRes._tag === 'Err') {
-        securityPassIncompleteReason = `dedicated security pass failed: ${securityRes.error.message}`
-        log(`[pulld] system: Warning: ${securityPassIncompleteReason}; holding auto-merge.`)
-      }
-      else if (securityRes.value.status !== 'succeeded') {
-        securityPassIncompleteReason = `dedicated security pass ended with status "${securityRes.value.status}"`
+    const primaryAlreadyBlocked = postReviewProposal !== undefined
+      && hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
+    if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked) {
+      if (postReviewProposal === undefined || postReviewProposal.findings === undefined) {
+        securityPassIncompleteReason = 'primary review emitted no structured post_review verdict before required security pass'
         log(`[pulld] system: Warning: ${securityPassIncompleteReason}; holding auto-merge.`)
       }
       else {
-        const secReview = securityRes.value.proposals.find(
-          (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
-        )
-        if (!secReview || secReview.findings === undefined) {
-          securityPassIncompleteReason = 'dedicated security pass returned no structured post_review verdict'
+        log(`[pulld] system: Running dedicated security pass (${pendingSecurityPass.reasons.join(', ')})...`)
+        const securityRes = await runAction({
+          relayUrl: options.relayUrl,
+          repository: options.repository,
+          headSha: options.headSha,
+          prompt: `${pendingSecurityPass.prompt}\n\nEmit a structured post_review proposal containing only concrete, verifiable security findings (or an empty findings array if no security vulnerability exists).`,
+          trigger: 'pr_review',
+          trustTier,
+          agent: effectiveAgent,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          allowedOutputs: ['post_review', 'comment'],
+          ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
+          ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
+          ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
+          ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
+          ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
+          dryRun: true,
+          isSecurityPass: true,
+          dedicatedSecurityPass: false,
+          postWorkingComment: false,
+          autoRepair: false,
+          ...(options.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec } : {}),
+          ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
+          ...(options.waitForDaemonSec !== undefined ? { waitForDaemonSec: options.waitForDaemonSec } : {}),
+          ...(options.queueWaitSec !== undefined ? { queueWaitSec: options.queueWaitSec } : {}),
+          priority: Math.max(effectivePriority ?? 10, 15),
+          ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+          ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
+          ...(options.relayToken ? { relayToken: options.relayToken } : {}),
+          ...(options.oidcRequestUrl ? { oidcRequestUrl: options.oidcRequestUrl } : {}),
+          ...(options.oidcRequestToken ? { oidcRequestToken: options.oidcRequestToken } : {}),
+          ...(options.oidcAudience ? { oidcAudience: options.oidcAudience } : {}),
+          ...(options.githubToken ? { githubToken: options.githubToken } : {}),
+          ...(options.appPrivateKey ? { appPrivateKey: options.appPrivateKey } : {}),
+          ...(options.githubApiUrl ? { githubApiUrl: options.githubApiUrl } : {}),
+          ...(options.githubServerUrl ? { githubServerUrl: options.githubServerUrl } : {}),
+          ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
+          ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
+          ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+          ...(effectivePolicyUrl ? { aiPolicyUrl: effectivePolicyUrl } : {}),
+          ...(options.maxReconnects !== undefined ? { maxReconnects: options.maxReconnects } : {}),
+          ...(options.reconnectDelayMs !== undefined ? { reconnectDelayMs: options.reconnectDelayMs } : {}),
+          fetch: fetchFn,
+          ...(options.createWebSocket ? { createWebSocket: options.createWebSocket } : {}),
+          onLog: log,
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+        if (securityRes._tag === 'Err') {
+          securityPassIncompleteReason = `dedicated security pass failed: ${securityRes.error.message}`
           log(`[pulld] system: Warning: ${securityPassIncompleteReason}; holding auto-merge.`)
         }
-        else if (secReview.findings.length > 0) {
-          const merged = mergeFindingsPreferringStricter(postReviewProposal.findings ?? [], secReview.findings)
-          if (merged.addedOrUpgraded > 0) {
-            const idx = finalProposals.indexOf(postReviewProposal)
-            const updatedReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
-              ...postReviewProposal,
-              findings: merged.findings,
+        else if (securityRes.value.status !== 'succeeded') {
+          securityPassIncompleteReason = `dedicated security pass ended with status "${securityRes.value.status}"`
+          log(`[pulld] system: Warning: ${securityPassIncompleteReason}; holding auto-merge.`)
+        }
+        else {
+          const secReview = securityRes.value.proposals.find(
+            (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
+          )
+          if (!secReview || secReview.findings === undefined) {
+            securityPassIncompleteReason = 'dedicated security pass returned no structured post_review verdict'
+            log(`[pulld] system: Warning: ${securityPassIncompleteReason}; holding auto-merge.`)
+          }
+          else if (secReview.findings.length > 0) {
+            const merged = mergeFindingsPreferringStricter(postReviewProposal.findings ?? [], secReview.findings)
+            if (merged.addedOrUpgraded > 0) {
+              const idx = finalProposals.indexOf(postReviewProposal)
+              const updatedReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
+                ...postReviewProposal,
+                findings: merged.findings,
+              }
+              if (idx >= 0)
+                finalProposals[idx] = updatedReview
+              postReviewProposal = updatedReview
+              log(`[pulld] system: Dedicated security pass added or upgraded ${merged.addedOrUpgraded} finding(s) before governance and auto-merge.`)
             }
-            if (idx >= 0)
-              finalProposals[idx] = updatedReview
-            postReviewProposal = updatedReview
-            log(`[pulld] system: Dedicated security pass added or upgraded ${merged.addedOrUpgraded} finding(s) before governance and auto-merge.`)
           }
         }
       }
-      // Fail closed: an incomplete required security pass must never publish Ready or auto-merge.
-      if (securityPassIncompleteReason && postReviewProposal) {
-        const incompleteFinding = {
-          summary: 'Required security pass incomplete',
-          proof: securityPassIncompleteReason,
-          fix: 'Re-run `@pulld review` once the dedicated security pass can complete.',
-          severity: 'high' as const,
-          confidence: 99,
-        }
-        const idx = finalProposals.indexOf(postReviewProposal)
-        const updatedReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
-          ...postReviewProposal,
-          findings: [...(postReviewProposal.findings ?? []), incompleteFinding],
-        }
-        if (idx >= 0)
-          finalProposals[idx] = updatedReview
-        postReviewProposal = updatedReview
+    }
+    // Fail closed: apply any incomplete required security pass verdict before governance, publishing, or check-run completion.
+    if (securityPassIncompleteReason && postReviewProposal) {
+      const incompleteFinding = {
+        summary: 'Required security pass incomplete',
+        proof: securityPassIncompleteReason,
+        fix: 'Re-run `@pulld review` once the dedicated security pass can complete.',
+        severity: 'high' as const,
+        confidence: 99,
       }
+      const idx = finalProposals.indexOf(postReviewProposal)
+      const updatedReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
+        ...postReviewProposal,
+        event: 'REQUEST_CHANGES',
+        findings: [...(postReviewProposal.findings ?? []), incompleteFinding],
+      }
+      if (idx >= 0)
+        finalProposals[idx] = updatedReview
+      postReviewProposal = updatedReview
     }
     const autoMergeProposals = securityPassIncompleteReason
       ? []
@@ -3846,22 +3845,24 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const postReviewPublished = published.some(item => item.type === 'post_review')
     if (workingCommentId !== undefined && !postReviewPublished)
       await updateWorkingCommentStatus('⚪ **Skipped** · review produced no output')
-    const blocked = hasBlockingReviewOutcome(finalProposals, dismissedFingerprints)
+    const blocked = hasBlockingReviewOutcome(finalProposals, dismissedFingerprints) || securityPassIncompleteReason !== undefined
     if (trigger === 'pr_review' && !postReviewPublished) {
       await completeCheckRun(
         'neutral',
-        'Skipped',
-        malformedProposalsSummary ?? 'Review produced no post_review output.',
+        securityPassIncompleteReason ? 'Security pass incomplete' : 'Skipped',
+        securityPassIncompleteReason ?? malformedProposalsSummary ?? 'Review produced no post_review output.',
       )
     }
     else if (blocked) {
-      const blockedSummary = autoRepairSummary
-        ? (autoRepairSummary.pushedToPrBranch
-            ? `Blocking review findings remain. Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds} pushed a verified fix to PR #${effectivePrNumber}.`
-            : `Blocking review findings remain. Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds} finished with status "${autoRepairSummary.status}".`)
-        : (postReviewGovernance?.assessment?.verdict === 'Delicate' && postReviewGovernance.blockingCount > 0
-            ? 'Blocking review findings remain. Repair budget exhausted; escalated for human review.'
-            : 'Blocking review findings remain.')
+      const blockedSummary = securityPassIncompleteReason
+        ? `Required security pass incomplete: ${securityPassIncompleteReason}`
+        : autoRepairSummary
+          ? (autoRepairSummary.pushedToPrBranch
+              ? `Blocking review findings remain. Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds} pushed a verified fix to PR #${effectivePrNumber}.`
+              : `Blocking review findings remain. Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds} finished with status "${autoRepairSummary.status}".`)
+          : (postReviewGovernance?.assessment?.verdict === 'Delicate' && postReviewGovernance.blockingCount > 0
+              ? 'Blocking review findings remain. Repair budget exhausted; escalated for human review.'
+              : 'Blocking review findings remain.')
       await completeCheckRun('neutral', 'Changes needed', blockedSummary)
     }
     else if (postReviewGovernance?.riskFlag) {
