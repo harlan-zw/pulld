@@ -1610,7 +1610,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (decision._tag === 'UpsertStateIssue')
       return handleUpsertStateIssueDecision(decision)
 
-    effectivePrompt = decision.prompt
+    effectivePrompt = automationScript
+      ? decision.prompt
+      : (effectivePrompt.length > 0 ? effectivePrompt : decision.prompt)
     if (decision.context) {
       effectiveContextJson = {
         ...(effectiveContextJson ?? {}),

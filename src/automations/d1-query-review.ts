@@ -21,7 +21,6 @@ const D1_ORDER_BY_CLAUSES = [
 type D1OrderByClause = (typeof D1_ORDER_BY_CLAUSES)[number]
 
 const UNAMBIGUOUS_IDENT_PREV_KEYWORDS = new Set([
-  'FROM',
   'JOIN',
   'INTO',
   'UPDATE',
@@ -32,10 +31,30 @@ const UNAMBIGUOUS_IDENT_PREV_KEYWORDS = new Set([
   'COLUMN',
   'CONSTRAINT',
   'REFERENCES',
-  'DATABASE',
-  'SCHEMA',
   'PRAGMA',
-  'TO',
+  'AS',
+])
+
+const SQL_CLAUSE_PAREN_PREFIXES = new Set([
+  'SELECT',
+  'WHERE',
+  'AND',
+  'OR',
+  'NOT',
+  'IN',
+  'EXISTS',
+  'FROM',
+  'JOIN',
+  'ON',
+  'USING',
+  'UNION',
+  'INTERSECT',
+  'EXCEPT',
+  'VALUES',
+  'CASE',
+  'WHEN',
+  'THEN',
+  'ELSE',
   'AS',
 ])
 
@@ -181,18 +200,40 @@ function buildUtcDateWindows(asOfRaw?: string): {
   }
 }
 
-function findNonSpaceToken(tokens: readonly SqlToken[], startIdx: number, step: -1 | 1): SqlToken | undefined {
+function findNonSpaceTokenIndex(tokens: readonly SqlToken[], startIdx: number, step: -1 | 1): number {
   for (let idx = startIdx; idx >= 0 && idx < tokens.length; idx += step) {
-    const token = tokens[idx]!
-    if (token.kind !== 'space')
-      return token
+    if (tokens[idx]!.kind !== 'space')
+      return idx
   }
-  return undefined
+  return -1
+}
+
+function isInsideFunctionCallArgs(tokens: readonly SqlToken[], index: number): boolean {
+  let depth = 0
+  for (let idx = index - 1; idx >= 0; idx--) {
+    const token = tokens[idx]!
+    if (token.kind === 'punct' && token.text === ')') {
+      depth++
+      continue
+    }
+    if (token.kind === 'punct' && token.text === '(') {
+      if (depth > 0) {
+        depth--
+        continue
+      }
+      const beforeParenIdx = findNonSpaceTokenIndex(tokens, idx - 1, -1)
+      const beforeParen = beforeParenIdx >= 0 ? tokens[beforeParenIdx] : undefined
+      return beforeParen?.kind === 'word' && !SQL_CLAUSE_PAREN_PREFIXES.has(beforeParen.upper)
+    }
+  }
+  return false
 }
 
 function isUnambiguousDoubleQuotedIdentifier(tokens: readonly SqlToken[], index: number): boolean {
-  const prev = findNonSpaceToken(tokens, index - 1, -1)
-  const next = findNonSpaceToken(tokens, index + 1, 1)
+  const prevIdx = findNonSpaceTokenIndex(tokens, index - 1, -1)
+  const nextIdx = findNonSpaceTokenIndex(tokens, index + 1, 1)
+  const prev = prevIdx >= 0 ? tokens[prevIdx] : undefined
+  const next = nextIdx >= 0 ? tokens[nextIdx] : undefined
 
   // Qualified identifiers: schema."table", table."col", "table".col
   if (prev?.kind === 'punct' && prev.text === '.')
@@ -204,14 +245,33 @@ function isUnambiguousDoubleQuotedIdentifier(tokens: readonly SqlToken[], index:
     if (UNAMBIGUOUS_IDENT_PREV_KEYWORDS.has(prev.upper))
       return true
 
+    // FROM "table" in SELECT/DELETE/UPDATE clauses, excluding IS [NOT] DISTINCT FROM "val" and function calls like TRIM(... FROM "val").
+    if (prev.upper === 'FROM') {
+      const prev2Idx = findNonSpaceTokenIndex(tokens, prevIdx - 1, -1)
+      const prev2 = prev2Idx >= 0 ? tokens[prev2Idx] : undefined
+      if (prev2?.kind === 'word' && prev2.upper === 'DISTINCT')
+        return false
+      if (isInsideFunctionCallArgs(tokens, prevIdx))
+        return false
+      return true
+    }
+
+    // ALTER TABLE ... RENAME TO "new_name"
+    if (prev.upper === 'TO') {
+      const prev2Idx = findNonSpaceTokenIndex(tokens, prevIdx - 1, -1)
+      const prev2 = prev2Idx >= 0 ? tokens[prev2Idx] : undefined
+      if (prev2?.kind === 'word' && prev2.upper === 'RENAME')
+        return true
+    }
+
     // UPDATE "t" SET "col" = ?
     if (prev.upper === 'SET' && next?.kind === 'punct' && next.text === '=')
       return true
 
     // CREATE/DROP TABLE IF [NOT] EXISTS "t"
     if (prev.upper === 'EXISTS') {
-      const prevIdx = tokens.lastIndexOf(prev, index - 1)
-      const prev2 = prevIdx > 0 ? findNonSpaceToken(tokens, prevIdx - 1, -1) : undefined
+      const prev2Idx = findNonSpaceTokenIndex(tokens, prevIdx - 1, -1)
+      const prev2 = prev2Idx >= 0 ? tokens[prev2Idx] : undefined
       if (prev2?.kind === 'word' && (prev2.upper === 'IF' || prev2.upper === 'NOT'))
         return true
     }

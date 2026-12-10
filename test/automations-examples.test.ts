@@ -1,9 +1,11 @@
 import type { StateIssueContext } from '../src/action.ts'
 import type { AutomationProcessRunner } from '../src/automation.ts'
 import { Buffer } from 'node:buffer'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseScriptEnvInput, runAction, runActionFromEnv } from '../src/action.ts'
 import { loadRepoToolModule, runAutomationModule, runBuiltinAutomationModule } from '../src/automation.ts'
@@ -11,6 +13,7 @@ import { stripSqlLiterals } from '../src/automations/d1-query-review.ts'
 import { BUILTIN_AUTOMATION_ROUTINES, resolveBuiltinAutomation } from '../src/automations/index.ts'
 import { createPulldToolRegistry } from '../src/tools.ts'
 
+const execFileAsync = promisify(execFile)
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const tempDirs: string[] = []
 
@@ -906,9 +909,21 @@ describe('examples/automations/d1-query-review.ts', () => {
       expect(blockedPreview.ok).toBe(false)
     }
 
-    // Direct SQL double-quote redaction cases
+    // Direct SQL double-quote redaction cases (including IS [NOT] DISTINCT FROM, function-call FROM, and ATTACH DATABASE)
     expect(stripSqlLiterals('SELECT "users"."email" AS "mail" FROM "users" JOIN "orgs" ON "users"."org_id" = "orgs"."id" WHERE email = "alice@example.com"')).toBe(
       'SELECT "users"."email" AS "mail" FROM "users" JOIN "orgs" ON "users"."org_id" = "orgs"."id" WHERE email = ?',
+    )
+    expect(stripSqlLiterals('SELECT * FROM "users" WHERE email IS DISTINCT FROM "alice@example.com" AND name IS NOT DISTINCT FROM "bob@example.com"')).toBe(
+      'SELECT * FROM "users" WHERE email IS DISTINCT FROM ? AND name IS NOT DISTINCT FROM ?',
+    )
+    expect(stripSqlLiterals('SELECT TRIM(\'x\' FROM "secret-value") FROM (SELECT * FROM "users")')).toBe(
+      'SELECT TRIM(\'?\' FROM ?) FROM (SELECT * FROM "users")',
+    )
+    expect(stripSqlLiterals('ATTACH DATABASE "/tmp/secret-tenant.db" AS "aux"')).toBe(
+      'ATTACH DATABASE ? AS "aux"',
+    )
+    expect(stripSqlLiterals('ALTER TABLE "users" RENAME TO "users_v2"')).toBe(
+      'ALTER TABLE "users" RENAME TO "users_v2"',
     )
     expect(stripSqlLiterals('UPDATE "users" SET "name" = "Alice" WHERE id = 7')).toBe(
       'UPDATE "users" SET "name" = ? WHERE id = ?',
@@ -1517,15 +1532,18 @@ describe('examples/automations/perf-review.ts', () => {
 
   it('supports PERF_MODE=regression zero-token Suspect stateIssue updates and immediate confirmed regression dispatch', async () => {
     // 1-run slowdown on latest commit (< persistenceCount 3) -> zero-token UpsertStateIssue with Suspect + status tables
+    // Also preserves existing optimization cooldown markers from stateIssue.body
     const oneRunSuspect = [
       ...Array.from({ length: 9 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
       { headMin: 118, parentMin: 100, deltaPercent: 18, controlPercent: 1 },
     ]
+    const priorCooldownMarker = '<!-- pulld:perf-opportunity:engine/parse-query:2026-12-09T00:00:00.000Z -->'
     const suspectRes = await runBuiltinAutomationModule({
       routine: 'perf-review',
       workspaceDir: REPO_ROOT,
       repository: 'acme/pkg',
       headSha: shaForIndex(9),
+      stateIssue: makeStateIssue('perf-review', `Prior optimization\n${priorCooldownMarker}`),
       githubToken: 'ghp_test_token_123456',
       scriptEnv: { PERF_MODE: 'regression' },
       spawnProcess: buildPerfMockSpawn(oneRunSuspect),
@@ -1538,6 +1556,40 @@ describe('examples/automations/perf-review.ts', () => {
         expect(suspectRes.value.decision.body).toContain('engine/decode-parquet')
         expect(suspectRes.value.decision.body).toContain('1/3')
         expect(suspectRes.value.decision.body).toContain('### Benchmark Status')
+        expect(suspectRes.value.decision.body).toContain(priorCooldownMarker)
+      }
+    }
+
+    // Large benchmark inventory (>200 benchmarks) stays within automation text field limit while keeping suspects
+    const hugeManifestDir = await createTempDir('pulld-perf-huge-')
+    await mkdir(join(hugeManifestDir, 'perf'), { recursive: true })
+    await writeFile(
+      join(hugeManifestDir, 'perf', 'benchmarks.json'),
+      JSON.stringify({
+        harness: 1,
+        benchmarks: [
+          { id: 'engine/decode-parquet', kind: 'time' },
+          ...Array.from({ length: 240 }, (_, i) => ({ id: `suite/very-long-benchmark-name-entry-${String(i).padStart(3, '0')}`, kind: 'time' })),
+        ],
+      }),
+      'utf8',
+    )
+    const hugeSuspectRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: hugeManifestDir,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { PERF_MODE: 'regression' },
+      spawnProcess: buildPerfMockSpawn(oneRunSuspect),
+    })
+    expect(hugeSuspectRes._tag).toBe('Ok')
+    if (hugeSuspectRes._tag === 'Ok') {
+      expect(hugeSuspectRes.value.decision._tag).toBe('UpsertStateIssue')
+      if (hugeSuspectRes.value.decision._tag === 'UpsertStateIssue') {
+        expect(hugeSuspectRes.value.decision.body.length).toBeLessThanOrEqual(15_000)
+        expect(hugeSuspectRes.value.decision.body).toContain('engine/decode-parquet')
+        expect(hugeSuspectRes.value.decision.body).toContain('omitted to stay within GitHub issue limits')
       }
     }
 
@@ -1674,6 +1726,7 @@ describe('examples/automations/perf-review.ts', () => {
     }))
 
     // 1. Picks highest-cost time benchmark (engine/parse-query: 180ms > engine/decode-parquet: 45ms)
+    // Keeps untrusted manifest build strings in context only (never interpolated into prompt commands)
     const largestRes = await runBuiltinAutomationModule({
       routine: 'perf-review',
       workspaceDir: manifestDir,
@@ -1690,6 +1743,7 @@ describe('examples/automations/perf-review.ts', () => {
         expect(largestRes.value.decision.prompt).toContain('scripts/perf/run.mjs')
         expect(largestRes.value.decision.prompt).toContain('perf/**')
         expect(largestRes.value.decision.prompt).toContain('ONE focused change')
+        expect(largestRes.value.decision.prompt).not.toContain('pnpm build:engine')
         expect(largestRes.value.decision.context?.opportunity).toMatchObject({
           kind: 'largest-cost',
           benchmarkId: 'engine/parse-query',
@@ -1703,6 +1757,25 @@ describe('examples/automations/perf-review.ts', () => {
         })
       }
     }
+
+    // Symlinked perf/benchmarks.json escaping workspaceDir is ignored
+    const symlinkWs = await createTempDir('pulld-perf-symlink-ws-')
+    const outsideManifestDir = await createTempDir('pulld-perf-symlink-outside-')
+    const outsideManifestPath = join(outsideManifestDir, 'benchmarks.json')
+    await writeFile(outsideManifestPath, JSON.stringify({ harness: 1, benchmarks: [{ id: 'engine/decode-parquet', kind: 'time' }] }), 'utf8')
+    await mkdir(join(symlinkWs, 'perf'), { recursive: true })
+    await symlink(outsideManifestPath, join(symlinkWs, 'perf', 'benchmarks.json'))
+    const symlinkRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: symlinkWs,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(steadyMulti),
+    })
+    expect(symlinkRes._tag).toBe('Ok')
+    if (symlinkRes._tag === 'Ok')
+      expect(symlinkRes.value.decision).toEqual({ _tag: 'Skip' })
 
     // 2. Open PR already targets engine/parse-query -> skips it and picks engine/decode-parquet next
     const dedupedPrRes = await runBuiltinAutomationModule({
@@ -2025,6 +2098,34 @@ describe('built-in routine resolution and action wiring', () => {
     expect(overrideRes._tag).toBe('Ok')
     if (overrideRes._tag === 'Ok')
       expect(overrideRes.value.message).toContain('custom script won')
+
+    // 4. Pinned baseRef execution of self-contained examples/automations/seo-review.ts succeeds in an isolated temp git repo
+    const pinnedRepo = await createTempDir('pulld-pinned-example-')
+    await mkdir(join(pinnedRepo, 'examples', 'automations'), { recursive: true })
+    await copyFile(
+      join(REPO_ROOT, 'examples', 'automations', 'seo-review.ts'),
+      join(pinnedRepo, 'examples', 'automations', 'seo-review.ts'),
+    )
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: pinnedRepo })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: pinnedRepo })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: pinnedRepo })
+    await execFileAsync('git', ['add', '.'], { cwd: pinnedRepo })
+    await execFileAsync('git', ['commit', '-m', 'add example'], { cwd: pinnedRepo })
+
+    const pinnedExampleRes = await runAutomationModule({
+      scriptPath: 'examples/automations/seo-review.ts',
+      workspaceDir: pinnedRepo,
+      baseRef: 'main',
+      repository: 'acme/site',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      scriptEnv: { NUXTSEO_SITE_ID: 'site_builtin' },
+      toolSecrets: { NUXTSEO_TOKEN: token },
+      strictToolSecrets: true,
+      fetch: mockFetch,
+    })
+    expect(pinnedExampleRes._tag).toBe('Ok')
+    if (pinnedExampleRes._tag === 'Ok')
+      expect(pinnedExampleRes.value.decision).toEqual({ _tag: 'Skip' })
   })
 
   it('publishes UpsertStateIssue with zero LLM calls and enforces workflow allowedOutputs ceiling', async () => {
