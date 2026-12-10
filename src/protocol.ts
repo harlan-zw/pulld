@@ -348,6 +348,7 @@ export type DaemonToRelayFrame
     hostname?: string
     maxConcurrency: number
     drivers: DaemonDriverStatus[]
+    activeJobIds?: string[]
   }
   | {
     _tag: 'DaemonEvent'
@@ -1341,6 +1342,23 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
       const drivers = parseDriverStatuses(raw.drivers)
       if (drivers._tag === 'Err')
         return drivers
+      let activeJobIds: string[] | undefined
+      if (raw.activeJobIds !== undefined) {
+        if (!Array.isArray(raw.activeJobIds) || raw.activeJobIds.length > 64)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello activeJobIds.' })
+        const seen = new Set<string>()
+        const parsedIds: string[] = []
+        for (const item of raw.activeJobIds) {
+          if (!isNonEmptyString(item, 128))
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello activeJobIds entry.' })
+          const trimmed = item.trim()
+          if (!seen.has(trimmed)) {
+            seen.add(trimmed)
+            parsedIds.push(trimmed)
+          }
+        }
+        activeJobIds = parsedIds
+      }
       return ok({
         _tag: 'DaemonHello',
         version: 1,
@@ -1349,6 +1367,7 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         ...(raw.hostname !== undefined ? { hostname: raw.hostname.trim() } : {}),
         maxConcurrency,
         drivers: drivers.value,
+        ...(activeJobIds !== undefined ? { activeJobIds } : {}),
       })
     }
     case 'DaemonEvent': {

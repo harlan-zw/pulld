@@ -52,6 +52,11 @@ const inheritedVariables = [
   'NODE_USE_ENV_PROXY',
   'SSL_CERT_FILE',
   'SSL_CERT_DIR',
+  'PNPM_HOME',
+  'PNPM_STORE_DIR',
+  'pnpm_config_store_dir',
+  'pnpm_config_manage_package_manager_versions',
+  'npm_config_cache',
 ] as const
 
 /** Keep stored-login settings. Exclude controller secrets, injected code, and alternate authentication or backend settings. */

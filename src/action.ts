@@ -2087,7 +2087,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (!options.skipSnapshot && options.workspaceDir) {
     const built = await buildStrippedSnapshot({
       workspaceDir: options.workspaceDir,
-      ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+      ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
       ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
       ...(Object.keys(snapshotExtraFiles).length > 0 ? { extraFiles: snapshotExtraFiles } : {}),
     })
@@ -3426,8 +3426,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         agent: effectiveAgent,
         ...(effectiveModel ? { model: effectiveModel } : {}),
         allowedOutputs: repairAllowedOutputs,
-        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef } : {}),
-        ...(policyBaseRefIsLiteralBranch ? { baseRefIsLiteralBranch: true } : {}),
+        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
         prNumber: autoRepairHandoff.prNumber,
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
@@ -3739,7 +3738,13 @@ export async function runActionFromEnv(
   const explicitBaseRefInput = overrides.baseRef?.trim() || env.INPUT_BASE_REF?.trim() || undefined
   const githubBranchBaseRef = env.PULLD_BASE_REF?.trim() || env.GITHUB_BASE_REF?.trim() || eventMeta.baseRef
   const baseRef = explicitBaseRefInput || githubBranchBaseRef
-  const baseRefIsLiteralBranch = overrides.baseRefIsLiteralBranch ?? (explicitBaseRefInput === undefined && githubBranchBaseRef !== undefined)
+  const baseRefIsLiteralBranch = overrides.baseRefIsLiteralBranch !== undefined
+    ? overrides.baseRefIsLiteralBranch
+    : explicitBaseRefInput !== undefined
+      ? false
+      : githubBranchBaseRef !== undefined
+        ? true
+        : undefined
   const workspaceDir = overrides.workspaceDir ?? env.GITHUB_WORKSPACE ?? process.cwd()
   const trustedPromptRef = await resolveTrustedModuleRef(workspaceDir, baseRef, eventMeta.defaultBranch)
 
@@ -3983,7 +3988,7 @@ export async function runActionFromEnv(
     ...(automationScript ? { automationScript } : {}),
     ...(routine ? { routine } : {}),
     ...(baseRef ? { baseRef } : {}),
-    ...(baseRefIsLiteralBranch ? { baseRefIsLiteralBranch: true } : {}),
+    ...(baseRefIsLiteralBranch !== undefined ? { baseRefIsLiteralBranch } : {}),
     ...(model ? { model } : {}),
     ...(verifyCommand ? { verifyCommand } : {}),
     ...(lazyVerifyDeps ? { lazyVerifyDeps: true } : {}),

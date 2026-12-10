@@ -165,10 +165,24 @@ interface ToolPendingCallRow extends Record<string, SqlStorageValue> {
   created_at: number
 }
 
+interface DaemonDisconnectRow extends Record<string, SqlStorageValue> {
+  daemon_id: string
+  expires_at: number
+}
+
+interface DaemonPendingFrameRow extends Record<string, SqlStorageValue> {
+  id: number
+  daemon_id: string
+  job_id: string
+  frame_json: string
+  created_at: number
+}
+
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024
 const COMPLETED_JOB_TTL_MS = 24 * 60 * 60 * 1000
 const CONCURRENCY_RETRY_DELAY_MS = 1_000
+export const DAEMON_DISCONNECT_GRACE_MS = 30_000
 const DEFAULT_POOL_NAME = 'default'
 const POOL_NAME_PATTERN = /^[\w.-]{1,64}$/
 const ID_PATTERN = /^[\w-]{4,128}$/
@@ -549,6 +563,22 @@ export class BridgeRelay extends DurableObject<Env> {
         PRIMARY KEY (job_id, call_id)
       )
     `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS daemon_disconnects (
+        daemon_id TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS daemon_pending_frames (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        daemon_id TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        frame_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      )
+    `)
+    sql.exec('CREATE INDEX IF NOT EXISTS idx_daemon_pending_frames_daemon ON daemon_pending_frames (daemon_id, id)')
     this.schemaReady = true
   }
 
@@ -645,7 +675,7 @@ export class BridgeRelay extends DurableObject<Env> {
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
       this.daemonBackoffUntil.delete(attachment.daemonId)
-      await this.failJobsForDaemon(attachment.daemonId, 'Daemon disconnected.')
+      await this.scheduleDaemonDisconnectGrace(attachment.daemonId, ws)
     }
     else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
       await this.cancelJob(attachment.jobId, 'Client disconnected.')
@@ -658,7 +688,7 @@ export class BridgeRelay extends DurableObject<Env> {
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
       this.daemonBackoffUntil.delete(attachment.daemonId)
-      await this.failJobsForDaemon(attachment.daemonId, 'Daemon disconnected.')
+      await this.scheduleDaemonDisconnectGrace(attachment.daemonId, ws)
     }
     else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
       await this.cancelJob(attachment.jobId, 'Client disconnected.')
@@ -669,6 +699,16 @@ export class BridgeRelay extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     this.ensureSchema()
     const now = Date.now()
+
+    // 0. Fail jobs for daemons whose reconnect grace window expired without reconnecting.
+    const expiredDisconnects = this.ctx.storage.sql
+      .exec<DaemonDisconnectRow>('SELECT daemon_id, expires_at FROM daemon_disconnects WHERE expires_at <= ?', now)
+      .toArray()
+    for (const row of expiredDisconnects) {
+      this.ctx.storage.sql.exec('DELETE FROM daemon_disconnects WHERE daemon_id = ?', row.daemon_id)
+      if (!this.findDaemonSocket(row.daemon_id))
+        await this.failJobsForDaemon(row.daemon_id, 'Daemon disconnected.')
+    }
 
     // 1. Purge expired SQLite snapshots.
     this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE expires_at <= ?', now)
@@ -687,13 +727,18 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ctx.storage.sql.exec('DELETE FROM events WHERE job_id NOT IN (SELECT id FROM jobs)')
     this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id NOT IN (SELECT id FROM jobs)')
     this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id NOT IN (SELECT id FROM jobs)')
+    this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id NOT IN (SELECT id FROM jobs)')
 
     // 4. Retry any queued jobs waiting on concurrency backoff or cleanup.
     this.dispatchQueuedJobs()
 
-    // 5. Reschedule next cleanup alarm if snapshots or completed jobs remain.
+    // 5. Reschedule next cleanup alarm if snapshots, disconnect graces, or completed jobs remain.
     const nextSnapshot = this.ctx.storage.sql
       .exec<MinTsRow>('SELECT MIN(expires_at) AS min_ts FROM snapshots')
+      .toArray()[0]
+      ?.min_ts ?? null
+    const nextDisconnectGrace = this.ctx.storage.sql
+      .exec<MinTsRow>('SELECT MIN(expires_at) AS min_ts FROM daemon_disconnects')
       .toArray()[0]
       ?.min_ts ?? null
     const nextCompletedJobUpdated = this.ctx.storage.sql
@@ -706,6 +751,8 @@ export class BridgeRelay extends DurableObject<Env> {
     const candidates: number[] = []
     if (nextSnapshot !== null)
       candidates.push(nextSnapshot)
+    if (nextDisconnectGrace !== null)
+      candidates.push(nextDisconnectGrace)
     if (nextR2Snapshot !== null)
       candidates.push(nextR2Snapshot)
     if (nextCompletedJobUpdated !== null)
@@ -1361,6 +1408,7 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
 
+      await this.reconcileReconnectedDaemon(ws, hello.daemonId, hello.activeJobIds)
       this.dispatchQueuedJobs()
       return
     }
@@ -1390,6 +1438,7 @@ export class BridgeRelay extends DurableObject<Env> {
           drivers: frame.drivers,
           connectedAt: attachment.connectedAt,
         } satisfies AuthenticatedDaemonAttachment)
+        await this.reconcileReconnectedDaemon(ws, frame.daemonId, frame.activeJobIds)
         this.dispatchQueuedJobs()
         return
       }
@@ -1549,6 +1598,7 @@ export class BridgeRelay extends DurableObject<Env> {
     if (payload.type === 'job.completed') {
       this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', jobId)
       this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', jobId)
+      this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', jobId)
       await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
       this.dispatchQueuedJobs()
     }
@@ -1652,11 +1702,8 @@ export class BridgeRelay extends DurableObject<Env> {
           frame.jobId,
           frame.callId,
         )
-        if (job.daemon_id !== null) {
-          const daemon = this.findDaemonSocket(job.daemon_id)
-          if (daemon)
-            sendDaemonFrame(daemon.socket, frame)
-        }
+        if (job.daemon_id !== null)
+          this.sendOrBufferDaemonFrame(job.daemon_id, frame.jobId, frame)
         return
       }
       case 'ClientVerifyResult': {
@@ -1684,16 +1731,13 @@ export class BridgeRelay extends DurableObject<Env> {
         this.broadcastToClients(frame.jobId, { _tag: 'RelayEvent', event })
 
         if (job.daemon_id !== null) {
-          const daemon = this.findDaemonSocket(job.daemon_id)
-          if (daemon) {
-            sendDaemonFrame(daemon.socket, {
-              _tag: 'JobVerifyFeedback',
-              jobId: frame.jobId,
-              round: frame.round,
-              passed: frame.passed,
-              outputTail: frame.outputTail,
-            })
-          }
+          this.sendOrBufferDaemonFrame(job.daemon_id, frame.jobId, {
+            _tag: 'JobVerifyFeedback',
+            jobId: frame.jobId,
+            round: frame.round,
+            passed: frame.passed,
+            outputTail: frame.outputTail,
+          })
         }
         return
       }
@@ -1804,9 +1848,122 @@ export class BridgeRelay extends DurableObject<Env> {
 
     this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', jobId)
     this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', jobId)
+    this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', jobId)
     await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
     this.dispatchQueuedJobs()
     return 'cancelled'
+  }
+
+  private sendOrBufferDaemonFrame(daemonId: string, jobId: string, frame: RelayToDaemonFrame): void {
+    const daemon = this.findDaemonSocket(daemonId)
+    if (daemon && sendDaemonFrame(daemon.socket, frame))
+      return
+    this.ctx.storage.sql.exec(
+      'INSERT INTO daemon_pending_frames (daemon_id, job_id, frame_json, created_at) VALUES (?, ?, ?, ?)',
+      daemonId,
+      jobId,
+      JSON.stringify(frame),
+      Date.now(),
+    )
+  }
+
+  private async scheduleDaemonDisconnectGrace(daemonId: string, closingWs: WebSocket): Promise<void> {
+    if (this.findDaemonSocket(daemonId, closingWs))
+      return
+    const runningCount = this.ctx.storage.sql
+      .exec<CountRow>('SELECT COUNT(*) AS count FROM jobs WHERE daemon_id = ? AND state = \'running\'', daemonId)
+      .toArray()[0]
+      ?.count ?? 0
+    if (runningCount === 0)
+      return
+    const expiresAt = Date.now() + DAEMON_DISCONNECT_GRACE_MS
+    this.ctx.storage.sql.exec(
+      'INSERT OR REPLACE INTO daemon_disconnects (daemon_id, expires_at) VALUES (?, ?)',
+      daemonId,
+      expiresAt,
+    )
+    await this.scheduleCleanupAlarm(expiresAt)
+  }
+
+  private async reconcileReconnectedDaemon(
+    ws: WebSocket,
+    daemonId: string,
+    activeJobIds?: readonly string[],
+  ): Promise<void> {
+    const hadDisconnectGrace = this.ctx.storage.sql
+      .exec<DaemonDisconnectRow>('SELECT daemon_id, expires_at FROM daemon_disconnects WHERE daemon_id = ? LIMIT 1', daemonId)
+      .toArray()
+      .length > 0
+    this.ctx.storage.sql.exec('DELETE FROM daemon_disconnects WHERE daemon_id = ?', daemonId)
+
+    // When activeJobIds is provided (or a legacy daemon reconnects after a disconnect without
+    // reporting an inventory), fail any running jobs no longer active on this daemon.
+    if (activeJobIds !== undefined || hadDisconnectGrace) {
+      const liveSet = new Set(activeJobIds ?? [])
+      const runningJobs = this.ctx.storage.sql
+        .exec<JobRow>('SELECT * FROM jobs WHERE daemon_id = ? AND state = \'running\'', daemonId)
+        .toArray()
+      const missingReason = activeJobIds === undefined
+        ? 'Daemon disconnected.'
+        : 'Daemon restarted without active job.'
+      let latestTs = 0
+      for (const job of runningJobs) {
+        if (liveSet.has(job.id))
+          continue
+        const event = this.appendJobEvent(
+          job,
+          { type: 'job.completed', status: 'failed', message: missingReason },
+          'failed',
+          job.daemon_id,
+        )
+        latestTs = event.ts
+        this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
+        this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', job.id)
+        this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', job.id)
+        this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', job.id)
+      }
+      if (latestTs > 0)
+        await this.scheduleCleanupAlarm(latestTs + COMPLETED_JOB_TTL_MS)
+
+      // Notify the daemon to abort any reported active job that became terminal (e.g. cancelled) during disconnect.
+      for (const reportedJobId of liveSet) {
+        const job = this.getJob(reportedJobId)
+        if (job && job.daemon_id === daemonId && isTerminalState(job.state)) {
+          sendDaemonFrame(ws, {
+            _tag: 'JobCancel',
+            jobId: job.id,
+            reason: job.state === 'cancelled'
+              ? 'Job was cancelled while daemon was disconnected.'
+              : 'Job already completed on relay.',
+          })
+        }
+      }
+    }
+
+    const pendingRows = this.ctx.storage.sql
+      .exec<DaemonPendingFrameRow>(
+        'SELECT id, daemon_id, job_id, frame_json, created_at FROM daemon_pending_frames WHERE daemon_id = ? ORDER BY id ASC',
+        daemonId,
+      )
+      .toArray()
+    for (const row of pendingRows) {
+      const job = this.getJob(row.job_id)
+      if (!job || isTerminalState(job.state) || job.daemon_id !== daemonId) {
+        this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE id = ?', row.id)
+        continue
+      }
+      let parsed: RelayToDaemonFrame | null = null
+      try {
+        parsed = JSON.parse(row.frame_json) as RelayToDaemonFrame
+      }
+      catch {
+        this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE id = ?', row.id)
+        continue
+      }
+      if (!sendDaemonFrame(ws, parsed))
+        break
+      this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE id = ?', row.id)
+    }
   }
 
   private async failJobsForDaemon(daemonId: string, message: string): Promise<void> {
@@ -1827,6 +1984,9 @@ export class BridgeRelay extends DurableObject<Env> {
       )
       latestTs = event.ts
       this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
+      this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', job.id)
+      this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', job.id)
+      this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', job.id)
     }
 
     await this.scheduleCleanupAlarm(latestTs + COMPLETED_JOB_TTL_MS)
@@ -1930,8 +2090,12 @@ export class BridgeRelay extends DurableObject<Env> {
     return daemons
   }
 
-  private findDaemonSocket(daemonId: string): DaemonCandidate | null {
+  private findDaemonSocket(daemonId: string, excludeSocket?: WebSocket): DaemonCandidate | null {
     for (const candidate of this.listAuthenticatedDaemons()) {
+      if (excludeSocket && candidate.socket === excludeSocket)
+        continue
+      if (candidate.socket.readyState !== WebSocket.OPEN)
+        continue
       if (candidate.attachment.daemonId === daemonId)
         return candidate
     }
