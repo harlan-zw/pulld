@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { formatActionSummaryMarkdown, runAction } from '../src/action.ts'
 import {
+  capWorthForNonProductionFloor,
   computeHeadCiStatus,
   DEFAULT_AUTO_MERGE_LABEL,
   evaluatePostReviewGovernance,
@@ -520,6 +521,71 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
       ciStatus: 'passed',
       prLabels: [DEFAULT_AUTO_MERGE_LABEL],
     }).autoMergeAllowed).toBe(false)
+  })
+
+  it('caps LLM worth 5 to 4 on pure test or prose Contained floors while preserving worth 5 on production or sensitive floors', () => {
+    const balanced = BUILTIN_REVIEW_POLICIES.balanced
+    const repoEnabledConfig = { ...defaultRepoPulldConfig(), autoMerge: true }
+    const pureTestsFloor = evaluateMergeRiskFloor([
+      { path: 'test/unit/fixture-a.test.ts', status: 'modified', additions: 40, deletions: 4, previousFilename: null },
+      { path: 'test/unit/fixture-b.test.ts', status: 'modified', additions: 12, deletions: 2, previousFilename: null },
+    ], balanced.mergeRisk)
+    const pureDocsFloor = evaluateMergeRiskFloor([
+      { path: 'docs/guide.md', status: 'modified', additions: 25, deletions: 5, previousFilename: null },
+    ], balanced.mergeRisk)
+    const prodFloor = evaluateMergeRiskFloor([
+      { path: 'src/util.ts', status: 'modified', additions: 5, deletions: 1, previousFilename: null },
+      { path: 'test/util.test.ts', status: 'modified', additions: 10, deletions: 0, previousFilename: null },
+    ], balanced.mergeRisk)
+    const deletedTestsFloor = evaluateMergeRiskFloor([
+      { path: 'test/unit/fixture-a.test.ts', status: 'removed', additions: 0, deletions: 50, previousFilename: null },
+    ], balanced.mergeRisk)
+    const protectedDocFloor = evaluateMergeRiskFloor([
+      { path: '.pulld.yaml', status: 'modified', additions: 2, deletions: 0, previousFilename: null },
+    ], balanced.mergeRisk)
+
+    expect(capWorthForNonProductionFloor(5, pureTestsFloor)).toBe(4)
+    expect(capWorthForNonProductionFloor(5, pureDocsFloor)).toBe(4)
+    expect(capWorthForNonProductionFloor(3, pureTestsFloor)).toBe(3)
+    expect(capWorthForNonProductionFloor(5, prodFloor)).toBe(5)
+    expect(capWorthForNonProductionFloor(5, deletedTestsFloor)).toBe(5)
+    expect(capWorthForNonProductionFloor(5, protectedDocFloor)).toBe(5)
+
+    const worthFiveReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
+      type: 'post_review',
+      prNumber: 1998,
+      event: 'COMMENT',
+      body: 'Clean test fixture update.',
+      comments: [],
+      findings: [],
+      worth: 5,
+    }
+
+    const pureTestGov = evaluatePostReviewGovernance({
+      postReview: worthFiveReview,
+      floor: pureTestsFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoEnabledConfig,
+      ciStatus: 'passed',
+    })
+    expect(pureTestGov.effectiveWorth).toBe(4)
+    expect(pureTestGov.riskFlag).toBeUndefined()
+    expect(pureTestGov.autoMergeAllowed).toBe(true)
+    expect(pureTestGov.autoMergeDenyReason).toBeUndefined()
+
+    const prodGov = evaluatePostReviewGovernance({
+      postReview: worthFiveReview,
+      floor: prodFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoEnabledConfig,
+      ciStatus: 'passed',
+    })
+    expect(prodGov.effectiveWorth).toBe(5)
+    expect(prodGov.riskFlag).toMatchObject({ kind: 'delicate', label: 'critical change' })
+    expect(prodGov.autoMergeAllowed).toBe(false)
+    expect(prodGov.autoMergeDenyReason).toContain('worth 5 is outside auto-merge range')
   })
 
   it('blocks enable_auto_merge in runAction when head CI check runs failed and allows when CI passed with opt-in label', async () => {

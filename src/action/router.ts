@@ -4,7 +4,7 @@ import type { CiEvidenceStatus, PullRequestAssessment } from '../presets/scoring
 import type { AgentBackend, JobTrigger, ReviewFindingProposal, SafeOutputProposal, SafeOutputType, TrustTier } from '../protocol.ts'
 import type { RepoPulldConfig } from '../repo-policy.ts'
 import type { RepairLineageState, ReviewRiskFlag } from '../review-format.ts'
-import type { JsonObject } from '../types.ts'
+import type { JsonObject, WorthTier } from '../types.ts'
 import { readFile } from 'node:fs/promises'
 import { githubId, githubObject } from '../github-auth.ts'
 import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding, sanitizeConfidence, sortReviewFindings } from '../presets/scoring.ts'
@@ -575,6 +575,24 @@ function collectBlockingLineageStats(
   }
 }
 
+/**
+ * Caps LLM `worth: 5` (V100 / critical change) down to `4` (V80) on Contained non-production PRs
+ * (pure test/fixture, pure prose/docs, or pure lockfile diffs with zero production source files
+ * and no protected/sensitive paths) so routine test fixtures do not escalate to `Delicate`.
+ */
+export function capWorthForNonProductionFloor(
+  worth: WorthTier | undefined,
+  floor: MergeRiskFloorResult | undefined,
+): WorthTier | undefined {
+  if (worth !== 5 || !floor)
+    return worth
+  const isNonProductionContained = floor.risk._tag === 'Contained'
+    && !floor.hasProtectedPaths
+    && !floor.hasSensitivePaths
+    && (floor.isProseOnly || floor.prodFiles === 0)
+  return isNonProductionContained ? 4 : worth
+}
+
 export function evaluatePostReviewGovernance(input: {
   postReview: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
   floor: MergeRiskFloorResult | undefined
@@ -592,6 +610,7 @@ export function evaluatePostReviewGovernance(input: {
   autoMergeAllowed: boolean
   autoMergeDenyReason: string | undefined
   autoMergeOptIn: boolean
+  effectiveWorth: WorthTier | undefined
   assessment: PullRequestAssessment | undefined
   blockingCount: number
   repairRound: number
@@ -614,7 +633,7 @@ export function evaluatePostReviewGovernance(input: {
       ? 1
       : 0
   const advisoryRisk = activeFindings !== undefined ? hasAdvisoryFindingRisk(activeFindings) : false
-  const worth = postReview?.worth
+  const worth = capWorthForNonProductionFloor(postReview?.worth, floor)
   const visionFit = postReview?.visionFit
   const scopeFit = postReview?.scopeFit
   const isHardReject = worth === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise'
@@ -740,6 +759,7 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeAllowed: autoMergeDenyReason === undefined,
     autoMergeDenyReason,
     autoMergeOptIn,
+    effectiveWorth: worth,
     assessment,
     blockingCount,
     repairRound: lineageStats.repairRound,

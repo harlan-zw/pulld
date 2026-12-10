@@ -26,6 +26,7 @@ import {
   collectGitHubOutcomeRecords,
   computeDxFunnelMetrics,
   evaluateOutcomeCircuitBreaker,
+  formatOutcomeSummaryMarker,
   renderOutcomeHealthSection,
 } from '../src/outcomes.ts'
 import {
@@ -2094,5 +2095,260 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
       expect(effective.value.systemProfile?.highCostFailureModes?.length).toBeGreaterThan(0)
       expect(effective.value.sourcePolicyFiles).toEqual(['.pulld.yaml', 'relay/.pulld.yaml'])
     }
+  })
+
+  it('collects GraphQL review rounds, approval wait, blockers, and observe shadow telemetry with pagination dedup and fail-closed paging', async () => {
+    const now = new Date('2026-12-11T00:00:00Z')
+    let pageCalls = 0
+
+    const gqlFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/graphql')) {
+        pageCalls++
+        const body = JSON.parse(String(init?.body ?? '{}')) as { variables?: { cursor?: string | null } }
+        if (!body.variables?.cursor) {
+          return new Response(JSON.stringify({
+            data: {
+              repository: {
+                pullRequests: {
+                  pageInfo: { hasNextPage: true, endCursor: 'cursor-p2' },
+                  nodes: [
+                    {
+                      number: 201,
+                      title: 'feat(oauth): tighten grant revocation',
+                      body: '',
+                      createdAt: '2026-12-10T08:00:00Z',
+                      mergedAt: '2026-12-10T12:00:00Z',
+                      updatedAt: '2026-12-10T12:00:00Z',
+                      headRefOid: 'sha201',
+                      mergeCommit: { oid: 'merge201' },
+                      autoMergeRequest: null,
+                      author: { login: 'dev-a' },
+                      reviews: {
+                        nodes: [
+                          // Author self-comment must be ignored
+                          { state: 'COMMENTED', submittedAt: '2026-12-10T08:30:00Z', author: { __typename: 'User', login: 'dev-a' } },
+                          // Two Pulld bot review passes >= 60s apart + one duplicate within 60s
+                          { state: 'COMMENTED', submittedAt: '2026-12-10T09:00:00Z', author: { __typename: 'Bot', login: 'harlan-github-agent' } },
+                          { state: 'COMMENTED', submittedAt: '2026-12-10T09:00:20Z', author: { __typename: 'Bot', login: 'harlan-github-agent' } },
+                          { state: 'COMMENTED', submittedAt: '2026-12-10T09:20:00Z', author: { __typename: 'Bot', login: 'harlan-github-agent' } },
+                          // Human approval after 2h wait
+                          { state: 'APPROVED', submittedAt: '2026-12-10T10:00:00Z', author: { __typename: 'User', login: 'harlan-zw' } },
+                        ],
+                      },
+                      comments: {
+                        nodes: [
+                          // Untrusted spoofed overview must be ignored
+                          {
+                            authorAssociation: 'NONE',
+                            author: { __typename: 'User', login: 'outsider' },
+                            body: '<!-- pulld:overview:pr-201 -->\n⚪ **Delicate** · scope creep · V20\n- **Risk floor:** `Contained`',
+                          },
+                          // Real trusted Pulld bot overview
+                          {
+                            authorAssociation: 'CONTRIBUTOR',
+                            author: { __typename: 'Bot', login: 'harlan-github-agent' },
+                            body: [
+                              '<!-- pulld:overview:pr-201 -->',
+                              '🟠 **Blocked** · 1 issue to fix before merge · V80',
+                              '',
+                              'Risk high, architecture concern, decision required on the 90-day idle window, breakGlass inactive.',
+                              '<details><summary>Score breakdown</summary>',
+                              '- **Risk floor:** `Sensitive` · ease 2/5 (`server/utils/mcp-oauth-grants.ts` is a sensitive path for this repository)',
+                              '</details>',
+                            ].join('\n'),
+                          },
+                        ],
+                      },
+                    },
+                    {
+                      number: 202,
+                      title: 'test: add fixture coverage',
+                      body: '',
+                      createdAt: '2026-12-10T10:00:00Z',
+                      mergedAt: '2026-12-10T10:30:00Z',
+                      updatedAt: '2026-12-10T10:30:00Z',
+                      headRefOid: 'sha202',
+                      mergeCommit: { oid: 'merge202' },
+                      autoMergeRequest: { enabledAt: '2026-12-10T10:20:00Z' },
+                      author: { login: 'dev-a' },
+                      reviews: { nodes: [] },
+                      comments: {
+                        nodes: [
+                          {
+                            authorAssociation: 'OWNER',
+                            author: { __typename: 'User', login: 'harlan-zw' },
+                            body: [
+                              '<!-- pulld:overview:pr-202 -->',
+                              '<!-- pulld:repair-lineage:{"repairRound":1} -->',
+                              '⚪ **Delicate** · critical change · V100',
+                              '',
+                              'Classifier observe mode: would change merge risk from Reviewable to Contained.',
+                              '<details><summary>Score breakdown</summary>',
+                              '- **Risk floor:** `Reviewable` · ease 4/5',
+                              '</details>',
+                            ].join('\n'),
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+
+        // Page 2 includes duplicate PR #202 (updated mid-pagination) + PR #203 with would_escalate
+        return new Response(JSON.stringify({
+          data: {
+            repository: {
+              pullRequests: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  {
+                    number: 202,
+                    title: 'test: add fixture coverage',
+                    body: '',
+                    createdAt: '2026-12-10T10:00:00Z',
+                    mergedAt: '2026-12-10T10:30:00Z',
+                    updatedAt: '2026-12-10T10:30:00Z',
+                    headRefOid: 'sha202',
+                    mergeCommit: { oid: 'merge202' },
+                    autoMergeRequest: { enabledAt: '2026-12-10T10:20:00Z' },
+                    author: { login: 'dev-a' },
+                    reviews: { nodes: [] },
+                    comments: { nodes: [] },
+                  },
+                  {
+                    number: 203,
+                    title: 'refactor: tighten cache invalidation',
+                    body: '',
+                    createdAt: '2026-12-09T10:00:00Z',
+                    mergedAt: '2026-12-09T14:00:00Z',
+                    updatedAt: '2026-12-09T14:00:00Z',
+                    headRefOid: 'sha203',
+                    mergeCommit: { oid: 'merge203' },
+                    autoMergeRequest: null,
+                    author: { login: 'dev-a' },
+                    reviews: {
+                      nodes: [
+                        { state: 'APPROVED', submittedAt: '2026-12-09T12:00:00Z', author: { __typename: 'User', login: 'reviewer-b' } },
+                      ],
+                    },
+                    comments: {
+                      nodes: [
+                        {
+                          authorAssociation: 'COLLABORATOR',
+                          author: { __typename: 'Bot', login: 'pulld[bot]' },
+                          body: [
+                            '<!-- pulld:overview:pr-203 -->',
+                            '🔵 **Review** · V60',
+                            '',
+                            'Low risk, architecture concern, no human decision, break-glass inactive.',
+                            '<details><summary>Score breakdown</summary>',
+                            '- **Risk floor:** `Contained` · ease 5/5',
+                            '</details>',
+                          ].join('\n'),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('[]', { status: 404 })
+    }
+
+    const github = createGitHubRestHelper({ token: 'tok', fetch: gqlFetch })
+    const collected = await collectGitHubOutcomeRecords({ repo: 'harlan-zw/gscdump.com', github, now, windowDays: 14, maxPages: 5 })
+    expect(pageCalls).toBe(2)
+    expect(collected._tag).toBe('Ok')
+    if (collected._tag !== 'Ok')
+      throw new Error('Expected Ok GraphQL collection')
+
+    // Deduplicated across page boundary: 3 unique PRs, not 4.
+    expect(collected.value.records.map(r => r.prNumber)).toEqual([201, 202, 203])
+    const pr201 = collected.value.records.find(r => r.prNumber === 201)!
+    expect(pr201.reviewRounds).toBe(3) // 2 deduped bot passes + 1 human approval
+    expect(pr201.approvedAt).toBe('2026-12-10T10:00:00Z')
+    expect(pr201.blockedBy).toEqual(['sensitive path']) // untrusted scope creep ignored
+    expect(pr201.observeShadow).toBe('agree')
+
+    const pr202 = collected.value.records.find(r => r.prNumber === 202)!
+    expect(pr202.autoMerged).toBe(true)
+    expect(pr202.reviewRounds).toBe(2) // repairRound: 1 -> 2 rounds
+    expect(pr202.blockedBy).toEqual(['critical change'])
+    expect(pr202.observeShadow).toBe('would_relax')
+
+    const pr203 = collected.value.records.find(r => r.prNumber === 203)!
+    expect(pr203.observeShadow).toBe('would_escalate')
+
+    const metrics = computeDxFunnelMetrics(collected.value.records)
+    expect(metrics.reviewRoundsMean).toBe(2)
+    expect(metrics.reviewRoundsP50).toBe(2)
+    expect(metrics.reviewRoundsP95).toBe(3)
+    expect(metrics.waitForApprovalMedianHours).toBe(2)
+    expect(metrics.observeReviewedCount).toBe(3)
+    expect(metrics.observeWouldRelaxCount).toBe(1)
+    expect(metrics.observeWouldEscalateCount).toBe(1)
+    expect(metrics.topAutoMergeBlockers).toEqual([
+      { blocker: 'critical change', count: 1 },
+      { blocker: 'sensitive path', count: 1 },
+    ])
+
+    const breaker = evaluateOutcomeCircuitBreaker(collected.value.records)
+    const rendered = renderOutcomeHealthSection(metrics, breaker)
+    expect(rendered).toContain('| 3 | 2 / 2 / 3 | 33% | 2h | 4h |')
+    expect(rendered).toContain('**Classifier observe shadow:** `3` reviewed · `1` agreed · `1` would relax · `1` would escalate')
+    expect(rendered).toContain('- `critical change` (1)')
+    expect(rendered).toContain('- `sensitive path` (1)')
+
+    const marker = formatOutcomeSummaryMarker(metrics, breaker, 14)
+    expect(marker).toContain('"observeReviewedCount":3')
+    expect(marker).toContain('"observeWouldRelaxCount":1')
+    expect(marker).toContain('"observeWouldEscalateCount":1')
+
+    // Mid-pagination GraphQL failure on page 2 must fail closed rather than falling back to partial data.
+    let failingPage = 0
+    const midFailFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/graphql')) {
+        failingPage++
+        if (failingPage === 1) {
+          return new Response(JSON.stringify({
+            data: {
+              repository: {
+                pullRequests: {
+                  pageInfo: { hasNextPage: true, endCursor: 'p2' },
+                  nodes: [{
+                    number: 301,
+                    title: 'feat: p1',
+                    body: '',
+                    createdAt: '2026-12-10T10:00:00Z',
+                    mergedAt: '2026-12-10T11:00:00Z',
+                    updatedAt: '2026-12-10T11:00:00Z',
+                    headRefOid: 'sha301',
+                    mergeCommit: { oid: 'm301' },
+                    autoMergeRequest: null,
+                    author: { login: 'dev-a' },
+                    reviews: { nodes: [] },
+                    comments: { nodes: [] },
+                  }],
+                },
+              },
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({ errors: [{ message: 'Something went wrong' }] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('[]', { status: 200 })
+    }
+    const midFailGithub = createGitHubRestHelper({ token: 'tok', fetch: midFailFetch })
+    const midFailRes = await collectGitHubOutcomeRecords({ repo: 'harlan-zw/pulld', github: midFailGithub, now, windowDays: 14, maxPages: 3 })
+    expect(midFailRes._tag).toBe('Err')
   })
 })

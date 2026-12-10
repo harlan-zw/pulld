@@ -637,7 +637,7 @@ const STRUCTURED_REVIEW_PROMPT_ADDENDUM = [
   '## Structured Review Output',
   'Emit one `post_review` proposal with a structured `findings` array (`[]` when clean) and keep `body` empty (`""`) or a single sentence under 160 chars.',
   'Each finding must include `summary`, `proof`, `fix`, `severity` (`"critical" | "high" | "medium" | "low"`), `confidence` (0 to 100), and when applicable `path`, `line`, `side`, `scope` (`"change" | "existing" | "unknown"`), and optional `suggestion`.',
-  'Thresholds: `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` confidence is hidden as noise. Populate PR-level `worth` (0 to 5), `visionFit`, and `scopeFit`; do not explain scores in prose.',
+  'Thresholds: `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` confidence is hidden as noise. Populate PR-level `worth` (0 to 5), `visionFit`, and `scopeFit`; do not explain scores in prose. Reserve `worth: 5` for major production, API, security, or architecture changes; pure test, fixture, or docs PRs are at most `4`.',
   'Write plain, direct prose with short lines, zero filler intros, and no em dashes or hyphens as dashes.',
 ].join('\n')
 
@@ -3735,7 +3735,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     const reviewScoreBreakdown: ReviewScoreBreakdown | undefined = postReviewProposal
       ? (() => {
-          const worth = postReviewProposal.worth
+          const worth = governance.effectiveWorth ?? postReviewProposal.worth
           const visionFit = postReviewProposal.visionFit
           const scopeFit = postReviewProposal.scopeFit
           const isHardReject = worth === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise'
@@ -3763,12 +3763,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       : undefined
     postReviewScoreBreakdown = reviewScoreBreakdown
 
-    const mainProposals = finalProposals.filter(
-      proposal => proposal.type !== 'enable_auto_merge'
-        && proposal.type !== 'update_pr'
-        && proposal.type !== 'report_harness_issue'
-        && (!securityPassIncompleteReason || proposal.type !== 'post_review'),
-    )
+    const mainProposals = finalProposals
+      .filter(
+        proposal => proposal.type !== 'enable_auto_merge'
+          && proposal.type !== 'update_pr'
+          && proposal.type !== 'report_harness_issue'
+          && (!securityPassIncompleteReason || proposal.type !== 'post_review'),
+      )
+      .map(proposal => (
+        proposal.type === 'post_review'
+        && governance.effectiveWorth !== undefined
+        && proposal.worth !== governance.effectiveWorth
+          ? { ...proposal, worth: governance.effectiveWorth }
+          : proposal
+      ))
     const updatePrProposals = finalProposals.filter(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'update_pr' }> => proposal.type === 'update_pr',
     )
