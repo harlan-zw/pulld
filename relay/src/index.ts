@@ -1288,6 +1288,8 @@ export class BridgeRelay extends DurableObject<Env> {
 
     const now = Date.now()
     if (boundSnapshotId !== undefined) {
+      if (boundSnapshotExpiresAt <= now)
+        return errorResponse(404, 'not_found', 'Referenced snapshot has expired.')
       // Re-verify and claim the snapshot seal synchronously after any async R2 lookup so concurrent requests cannot double-seal.
       const liveBinding = this.ctx.storage.sql
         .exec<{ job_id: string | null, sealed: number, expires_at: number }>(
@@ -1295,22 +1297,26 @@ export class BridgeRelay extends DurableObject<Env> {
           boundSnapshotId,
         )
         .toArray()[0]
-      if (liveBinding && liveBinding.expires_at > now && liveBinding.sealed === 1 && liveBinding.job_id !== spec.id) {
+      if (liveBinding && liveBinding.expires_at <= now)
+        return errorResponse(404, 'not_found', 'Referenced snapshot has expired.')
+      if (liveBinding && liveBinding.sealed === 1 && liveBinding.job_id !== spec.id) {
         return errorResponse(409, 'conflict', 'Referenced snapshot is already sealed to another job.')
       }
       if (liveBinding) {
-        const updated = this.ctx.storage.sql.exec(
-          `UPDATE snapshot_bindings
-           SET job_id = ?, sealed = 1, repo = COALESCE(repo, ?), owner_run = COALESCE(owner_run, ?), expires_at = ?
-           WHERE snapshot_id = ? AND (sealed = 0 OR expires_at <= ?)`,
-          spec.id,
-          boundSnapshotRepo,
-          boundSnapshotOwnerRun,
-          boundSnapshotExpiresAt,
-          boundSnapshotId,
-          now,
-        )
-        if (typeof updated.rowsWritten === 'number' && updated.rowsWritten !== 1)
+        const claimed = this.ctx.storage.sql
+          .exec<{ job_id: string }>(
+            `UPDATE snapshot_bindings
+             SET job_id = ?, sealed = 1, repo = COALESCE(repo, ?), owner_run = COALESCE(owner_run, ?)
+             WHERE snapshot_id = ? AND sealed = 0 AND expires_at > ?
+             RETURNING job_id`,
+            spec.id,
+            boundSnapshotRepo,
+            boundSnapshotOwnerRun,
+            boundSnapshotId,
+            now,
+          )
+          .toArray()
+        if (claimed.length !== 1 || claimed[0]?.job_id !== spec.id)
           return errorResponse(409, 'conflict', 'Referenced snapshot is already sealed to another job.')
       }
       else {

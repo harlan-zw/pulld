@@ -277,11 +277,15 @@ export async function publishPostReview(
         ? extractRepairLineage(existingOverview.body)
         : undefined)
 
+  const reviewedBaseBranch = options.baseRefIsLiteralBranch && options.baseRef?.trim()
+    ? options.baseRef.trim()
+    : baseBranch
+
   const renderedOverviewBody = scopedFindings !== undefined
     ? renderCanonicalReviewComment({
         repository: options.repository,
         ...(options.headSha ? { headSha: options.headSha } : {}),
-        ...(baseBranch ? { baseRef: baseBranch } : {}),
+        ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
         prNumber: proposal.prNumber,
         findings: scopedFindings,
         ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
@@ -304,7 +308,7 @@ export async function publishPostReview(
     : renderLegacyReviewComment({
         repository: options.repository,
         ...(options.headSha ? { headSha: options.headSha } : {}),
-        ...(baseBranch ? { baseRef: baseBranch } : {}),
+        ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
         prNumber: proposal.prNumber,
         event: proposal.event,
         body: proposal.body,
@@ -708,8 +712,10 @@ export async function publishEnableAutoMerge(
     })
   }
   const baseObj = githubObject(prObj.base)
-  const expectedBaseRef = options.baseRef ? normalizeBranchRefName(options.baseRef) : ''
-  const liveBaseRef = typeof baseObj?.ref === 'string' ? normalizeBranchRefName(baseObj.ref) : ''
+  const expectedBaseRef = options.baseRef
+    ? (options.baseRefIsLiteralBranch ? options.baseRef.trim() : normalizeBranchRefName(options.baseRef))
+    : ''
+  const liveBaseRef = typeof baseObj?.ref === 'string' ? baseObj.ref.trim() : ''
   const liveBaseSha = typeof baseObj?.sha === 'string' ? baseObj.sha.trim() : ''
   if (expectedBaseRef && liveBaseRef && liveBaseRef !== expectedBaseRef) {
     return err({
@@ -800,7 +806,7 @@ export async function publishEnableAutoMerge(
   const gqlData = githubObject(gqlRes.value)
   const gqlPayload = githubObject(gqlData?.enablePullRequestAutoMerge)
   const gqlPr = githubObject(gqlPayload?.pullRequest)
-  const returnedBaseRef = typeof gqlPr?.baseRefName === 'string' ? normalizeBranchRefName(gqlPr.baseRefName) : ''
+  const returnedBaseRef = typeof gqlPr?.baseRefName === 'string' ? gqlPr.baseRefName.trim() : ''
   const returnedBaseSha = typeof gqlPr?.baseRefOid === 'string' ? gqlPr.baseRefOid.trim() : ''
   const returnedHeadSha = typeof gqlPr?.headRefOid === 'string' ? gqlPr.headRefOid.trim() : ''
   const baseRefDrifted = Boolean(expectedBaseRef && returnedBaseRef && returnedBaseRef !== expectedBaseRef)

@@ -318,7 +318,7 @@ export function normalizeBranchRefName(baseRef: string): string {
 }
 
 export function formatReviewedBaseMarker(baseRef: string): string {
-  const safeBase = normalizeBranchRefName(baseRef).replace(/[\s<>]/g, '')
+  const safeBase = baseRef.trim().replace(/[\s<>]/g, '')
   return `<!-- pulld:reviewed-base:${safeBase} -->`
 }
 

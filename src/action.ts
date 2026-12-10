@@ -2159,10 +2159,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
 
     const isAutomaticPrEvent = normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'
-    const normalizedEffectiveBaseRef = effectivePolicyBaseRef ? normalizeBranchRefName(effectivePolicyBaseRef) : undefined
-    const normalizedLastReviewedBaseRef = lastReviewedBaseRef ? normalizeBranchRefName(lastReviewedBaseRef) : undefined
+    const expectedReviewedBaseRef = effectivePolicyBaseRef
+      ? (policyBaseRefIsLiteralBranch ? effectivePolicyBaseRef.trim() : normalizeBranchRefName(effectivePolicyBaseRef))
+      : undefined
     const prBaseTargetChanged = Boolean(
-      (normalizedEffectiveBaseRef && normalizedLastReviewedBaseRef && normalizedLastReviewedBaseRef !== normalizedEffectiveBaseRef)
+      (expectedReviewedBaseRef && lastReviewedBaseRef && lastReviewedBaseRef !== expectedReviewedBaseRef)
       || (options.eventPayload?.action === 'edited' && isPlainObject(options.eventPayload?.changes) && 'base' in options.eventPayload.changes),
     )
     if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged) {
@@ -3750,7 +3751,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
-        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef } : {}),
+        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
         ...(payloadBaseSha ? { baseSha: payloadBaseSha } : {}),
         ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
         ...(verifiedExpectedBaseBranches.size > 0 ? { verifiedExpectedBaseBranches } : {}),

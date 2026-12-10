@@ -2055,6 +2055,34 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
     })
     const res = await pub.publish({ type: 'enable_auto_merge', prNumber: 45 })
     expect(res._tag).toBe('Ok')
+
+    // Literal GitHub branch `origin/main` must NOT match reviewed literal branch `main`
+    const literalBranchMismatchFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/pulls/45')) {
+        return new Response(JSON.stringify({
+          number: 45,
+          state: 'open',
+          node_id: 'PR_kwDO_lit',
+          head: { sha: 'cafe1234', repo: { full_name: 'harlan-zw/pulld' } },
+          base: { ref: 'origin/main', sha: 'base1111' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return normalizedBaseFetch(input)
+    }
+    const literalPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      allowedTargetNumbers: [45],
+      headSha: 'cafe1234',
+      baseRef: 'main',
+      baseRefIsLiteralBranch: true,
+      baseSha: 'base1111',
+      token: 'tok',
+      fetch: literalBranchMismatchFetch,
+    })
+    const literalRes = await literalPub.publish({ type: 'enable_auto_merge', prNumber: 45 })
+    expect(literalRes._tag).toBe('Err')
   })
 
   it('parses repository .pulld.yaml and nested relay/.pulld.yaml with systemProfile and classifierMode observe', async () => {

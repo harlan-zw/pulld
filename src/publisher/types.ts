@@ -30,6 +30,8 @@ export interface SafePublisherOptions {
   requirePatchTargetPrNumber?: number
   workspaceDir?: string
   baseRef?: string
+  /** When true, `baseRef` is already a literal GitHub branch name and must not have `origin/` or `refs/` qualifiers stripped. */
+  baseRefIsLiteralBranch?: boolean
   baseSha?: string
   /** Optional map of remote baseBranch names to exact commit SHAs verified during the warm verify loop. */
   verifiedBaseCommits?: ReadonlyMap<string, string>
