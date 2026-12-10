@@ -1321,10 +1321,11 @@ describe('examples/automations/d1-query-review.ts', () => {
     if (nextDayResumeRes._tag === 'Ok')
       expect(nextDayResumeRes.value.decision._tag).toBe('CloseStateIssue')
 
-    // 3. Stale cursor check (>7 days old): 2026-12-18 invalidates the 2026-12-10 cursor and re-scans from db-01
+    // 3. Weekly/expired cursor (>7 days old): 2026-12-18 still advances round-robin to db-03..db-04 with fresh windows
+    // (never starves tail), and clears the cursor WITHOUT closing the stateIssue until a full coherent sweep passes.
     queriedDbs = []
     observedCurrentStarts = []
-    regressDbId = 'db-01'
+    regressDbId = null
     const expiredCursorRes = await runBuiltinAutomationModule({
       routine: 'd1-query-review',
       workspaceDir: REPO_ROOT,
@@ -1342,15 +1343,17 @@ describe('examples/automations/d1-query-review.ts', () => {
       strictToolSecrets: true,
       fetch: batchFetch,
     })
-    expect(queriedDbs).toEqual(['db-01', 'db-02', 'db-03', 'db-04'])
-    expect(observedCurrentStarts).toEqual(['2026-12-11', '2026-12-11', '2026-12-11', '2026-12-11'])
+    expect(queriedDbs).toEqual(['db-03', 'db-04'])
+    expect(observedCurrentStarts).toEqual(['2026-12-11', '2026-12-11'])
     expect(expiredCursorRes._tag).toBe('Ok')
-    if (expiredCursorRes._tag === 'Ok')
-      expect(expiredCursorRes.value.decision._tag).toBe('InvokeAgent')
+    if (expiredCursorRes._tag === 'Ok') {
+      expect(expiredCursorRes.value.decision._tag).toBe('UpsertStateIssue')
+      if (expiredCursorRes.value.decision._tag === 'UpsertStateIssue')
+        expect(expiredCursorRes.value.decision.body).not.toContain('pulld:d1-sweep:')
+    }
 
-    // 4. Stale cursor check: adding db-00 before db-02 invalidates fleetKey and scans db-00 instead of skipping it
+    // 4. Fleet membership change (adding db-00 before db-02): advances round-robin to db-03..db-04 without closing stateIssue
     queriedDbs = []
-    regressDbId = 'db-00'
     databases = [...databases, { uuid: 'db-00', name: 'tenant-0' }]
     const addedDbRes = await runBuiltinAutomationModule({
       routine: 'd1-query-review',
@@ -1369,10 +1372,13 @@ describe('examples/automations/d1-query-review.ts', () => {
       strictToolSecrets: true,
       fetch: batchFetch,
     })
-    expect(queriedDbs[0]).toBe('db-00')
+    expect(queriedDbs).toEqual(['db-03', 'db-04'])
     expect(addedDbRes._tag).toBe('Ok')
-    if (addedDbRes._tag === 'Ok')
-      expect(addedDbRes.value.decision._tag).toBe('InvokeAgent')
+    if (addedDbRes._tag === 'Ok') {
+      expect(addedDbRes.value.decision._tag).toBe('UpsertStateIssue')
+      if (addedDbRes.value.decision._tag === 'UpsertStateIssue')
+        expect(addedDbRes.value.decision.body).not.toContain('pulld:d1-sweep:')
+    }
 
     // 5. Issue state disabled (no stateKey and no stateIssue): never pretends to checkpoint; reports incomplete coverage via InvokeAgent
     databases = databases.filter(db => db.uuid !== 'db-00')

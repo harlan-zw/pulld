@@ -1210,18 +1210,27 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
   let resumedFromCursor = false
   let priorBatchClean = true
   let activePriorCursor: string | null = null
-  if (priorSweep && priorSweep.fleetKey === currentFleetKey) {
-    const priorAnchorUtcMs = resolveAnchorUtcMs(priorSweep.asOfDate)
-    const ageMs = todayUtcMs - priorAnchorUtcMs
-    const isFreshWindow = ageMs >= 0 && ageMs <= MAX_SWEEP_AGE_DAYS * 86_400_000
-    if (isFreshWindow) {
-      const nextIdx = sortedScoped.findIndex(db => db.uuid.localeCompare(priorSweep.cursor) > 0)
-      if (nextIdx >= 0) {
+  if (priorSweep) {
+    const nextIdx = sortedScoped.findIndex(db => db.uuid.localeCompare(priorSweep.cursor) > 0)
+    if (nextIdx >= 0) {
+      // Always advance round-robin from the prior cursor so large fleets never starve tail databases across weekly or drifting runs.
+      batchStartIndex = nextIdx
+      resumedFromCursor = true
+      activePriorCursor = priorSweep.cursor
+
+      const priorAnchorUtcMs = resolveAnchorUtcMs(priorSweep.asOfDate)
+      const ageMs = todayUtcMs - priorAnchorUtcMs
+      const isCoherentFreshSweep = priorSweep.fleetKey === currentFleetKey
+        && ageMs >= 0
+        && ageMs <= MAX_SWEEP_AGE_DAYS * 86_400_000
+      if (isCoherentFreshSweep) {
         activeAsOfDate = priorSweep.asOfDate
-        batchStartIndex = nextIdx
-        resumedFromCursor = true
         priorBatchClean = priorSweep.clean
-        activePriorCursor = priorSweep.cursor
+      }
+      else {
+        // Window expired or fleet membership changed mid-sweep: keep round-robin progress with fresh windows,
+        // but disallow closing the tracking issue until a full coherent sweep completes.
+        priorBatchClean = false
       }
     }
   }
@@ -1348,7 +1357,7 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
   }
 
   let prompt: string
-  const resumeMarker = fleetTruncated && hasStateTracking && safeCursor
+  const resumeMarker = !inventoryTruncated && fleetTruncated && hasStateTracking && safeCursor
     ? formatD1SweepMarker(activeAsOfDate, currentFleetKey, false, safeCursor)
     : null
   if (flagged.length === 0 && inventoryTruncated) {
@@ -1366,7 +1375,9 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
       'Use `pulld tool cf-d1-query-summary --database-id <uuid>` to drill into a scoped database if needed.',
       'Trace expensive queries to source code, schema, and indexes, verify improved plans locally with fixtures, propose a minimal verified fix PR when practical, and update the tracking issue.',
     ]
-    if (resumeMarker)
+    if (inventoryTruncated)
+      promptParts.push('Cloudflare D1 database inventory was incomplete (pagination limit, deadline, or short count); keep the tracking issue open and do not record a sweep checkpoint cursor.')
+    else if (resumeMarker)
       promptParts.push(`This run scanned ${completedCount}/${sortedScoped.length} scoped databases before hitting the runner budget; place \`${resumeMarker}\` at the top of the tracking issue so the next run resumes the remaining ${remainingCount} databases.`)
     else if (fleetTruncated)
       promptParts.push(`This run scanned ${completedCount}/${sortedScoped.length} scoped databases before hitting the runner budget (${remainingCount} databases unscanned).`)
