@@ -464,7 +464,6 @@ export function evaluatePostReviewGovernance(input: {
   prLabels?: readonly string[]
   autoMergeLabel?: string
   repairLineage?: RepairLineageState
-  cveFastTrackEligible?: boolean
 }): {
   riskFlag: ReviewRiskFlag | undefined
   autoMergeAllowed: boolean
@@ -507,7 +506,7 @@ export function evaluatePostReviewGovernance(input: {
         isUntrustedAuthor: trustTier === 'untrusted',
         isFork: trustTier === 'untrusted',
         isProseOnly: floor.isProseOnly,
-        hasTargetedTest: floor.testFiles > 0 || (input.cveFastTrackEligible === true && ciStatus === 'passed'),
+        hasTargetedTest: floor.testFiles > 0,
         repairRound: lineageStats.repairRound,
         repeatedBlockingFindings: lineageStats.repeatedBlockingFindings,
         policy: repoConfig.policy,

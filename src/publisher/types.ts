@@ -69,8 +69,6 @@ export interface SafePublisherOptions {
   autoMergeEnabled?: boolean
   /** Optional merge risk policy enforced on direct `enable_auto_merge` publication. */
   mergeRiskPolicy?: MergeRiskPolicy
-  /** True only when pre-flight verified CVE dependency fast-track eligibility (re-checked against live PR files). */
-  cveFastTrackEligible?: boolean
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
   reviewPolicy?: ReviewPolicy
   fetch?: typeof globalThis.fetch

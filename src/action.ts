@@ -96,7 +96,7 @@ import {
   parseRepositoryName,
 } from './github-auth.ts'
 import { parseGitHubCommand } from './github-commands.ts'
-import { createGitHubRestHelper, fetchVerifiedGitHubAdvisories } from './github.ts'
+import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls, renderWorkingReviewComment } from './interactive-controls.ts'
 import {
@@ -1766,7 +1766,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let mergeRiskFloor: MergeRiskFloorResult | undefined
   let breakGlassRelaxNonEssential = false
   let pendingSecurityPass: Extract<ReturnType<typeof shouldRunDedicatedSecurityPass>, { _tag: 'Run' }> | undefined
-  let isCveFastTrackEligible = false
   let effectiveModelTier: ModelTier | undefined
   let allowedPrConformanceAuthors: readonly string[] | undefined
   const agentTrace: AgentTraceEntry[] = []
@@ -1845,67 +1844,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         isTrustedAuthor: trustTier === 'trusted',
         hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
         ciPassing: true,
-        skipManifestContentCheck: true,
       })
-      let cveFastTrack: ReturnType<typeof evaluateCveDependencyFastTrack> = {
-        _tag: 'Ineligible',
-        reason: cveStructurePrecheck._tag === 'Ineligible' ? cveStructurePrecheck.reason : 'GitHub CI verification unavailable.',
-      }
-      if (cveStructurePrecheck._tag === 'Eligible' && hasGitHubAuth && trigger === 'pr_review') {
-        const baseShaForCve = typeof githubObject(payloadPr?.base)?.sha === 'string'
-          ? (githubObject(payloadPr?.base)!.sha as string).trim()
-          : ''
-        const fetchManifestContent = async (filePath: string, ref: string): Promise<string | undefined> => {
-          if (!ref)
-            return undefined
-          const encodedPath = filePath.split('/').map(segment => encodeURIComponent(segment)).join('/')
-          const res = await githubRest('read', `${repoPath}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`)
-          if (res._tag === 'Err')
-            return undefined
-          const obj = githubObject(res.value.data)
-          if (!obj || typeof obj.content !== 'string' || obj.encoding !== 'base64')
-            return undefined
-          return Buffer.from(obj.content.replaceAll('\n', ''), 'base64').toString('utf8')
-        }
-        const [ciStatusForCve, verifiedAdvisories, filesWithManifestContents] = await Promise.all([
-          fetchHeadCiStatus(repoPath, options.headSha, githubHelper),
-          fetchVerifiedGitHubAdvisories(cveStructurePrecheck.advisories, githubHelper, options.signal),
-          Promise.all(collectedFiles.files.map(async (file) => {
-            if (/(?:^|\/)(?:pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?)$/i.test(file.path))
-              return file
-            const [baseContent, headContent] = await Promise.all([
-              fetchManifestContent(file.path, baseShaForCve || (effectivePolicyBaseRef ?? '')),
-              fetchManifestContent(file.path, options.headSha),
-            ])
-            return {
-              ...file,
-              ...(baseContent !== undefined ? { baseContent } : {}),
-              ...(headContent !== undefined ? { headContent } : {}),
-            }
-          })),
-        ])
-        cveFastTrack = evaluateCveDependencyFastTrack({
-          title: prTitleForCve,
-          ...(prBodyForCve ? { body: prBodyForCve } : {}),
-          labels: effectivePrLabels,
-          files: filesWithManifestContents,
-          isTrustedAuthor: trustTier === 'trusted',
-          hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
-          ciPassing: ciStatusForCve === 'passed',
-          verifiedAdvisories,
-        })
-      }
-
-      if (cveFastTrack._tag === 'Eligible') {
-        isCveFastTrackEligible = true
-        mergeRiskFloor = evaluateMergeRiskFloor(collectedFiles.files, repoConfig.policy.mergeRisk, {
-          ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
-          ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
-          ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
-          ...(collectedFiles.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
-          allowCveDependencyFastTrack: true,
-        })
-      }
+      const cveFastTrack = cveStructurePrecheck._tag === 'Eligible' && hasGitHubAuth && trigger === 'pr_review'
+        ? evaluateCveDependencyFastTrack({
+            title: prTitleForCve,
+            ...(prBodyForCve ? { body: prBodyForCve } : {}),
+            labels: effectivePrLabels,
+            files: collectedFiles.files,
+            isTrustedAuthor: trustTier === 'trusted',
+            hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
+            ciPassing: (await fetchHeadCiStatus(repoPath, options.headSha, githubHelper)) === 'passed',
+          })
+        : { _tag: 'Ineligible' as const, reason: cveStructurePrecheck._tag === 'Ineligible' ? cveStructurePrecheck.reason : 'GitHub CI verification unavailable.' }
 
       if (
         trigger === 'pr_review'
@@ -1929,7 +1879,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           || repoConfig.autoMerge === true
           || autoMergeOptIn
         ),
-        isCveFastTrack: isCveFastTrackEligible,
+        isCveFastTrack: cveFastTrack._tag === 'Eligible',
         isExternalFork: trustTier === 'untrusted',
         ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
       })
@@ -3671,7 +3621,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
       ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
       repairLineage: priorRepairLineage,
-      ...(isCveFastTrackEligible ? { cveFastTrackEligible: true } : {}),
     })
     postReviewGovernance = governance
 
@@ -3804,7 +3753,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
         ...(extra.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
-        ...(isCveFastTrackEligible ? { cveFastTrackEligible: true } : {}),
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,
         fetch: fetchFn,

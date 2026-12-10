@@ -452,15 +452,10 @@ export function mergeNestedRepoPulldConfig(
   const folderPrefix = childDir === '.' ? '' : normalizeRepoRelativePath(childDir)
 
   const childSensitive = scopeNestedPatterns(child.policy.mergeRisk.sensitivePaths, folderPrefix)
-  const childExplicitSensitive = scopeNestedPatterns(child.policy.mergeRisk.explicitSensitivePaths, folderPrefix)
   const childContained = scopeNestedPatterns(child.policy.mergeRisk.containedPaths, folderPrefix)
   const childIgnore = scopeNestedPatterns(child.policy.mergeRisk.ignorePaths, folderPrefix)
   const childProtected = scopeNestedPatterns(child.protectedPaths, folderPrefix)
 
-  const explicitSensitivePaths = [...new Set([
-    ...(inherit ? (parent.policy.mergeRisk.explicitSensitivePaths ?? []) : []),
-    ...childExplicitSensitive,
-  ])]
   const sensitivePaths = [...new Set([
     ...BUILTIN_SENSITIVE_PATHS,
     ...(inherit ? parent.policy.mergeRisk.sensitivePaths : []),
@@ -524,7 +519,6 @@ export function mergeNestedRepoPulldConfig(
         ? Math.min(parent.policy.mergeRisk.maximumChangedLines, child.policy.mergeRisk.maximumChangedLines)
         : child.policy.mergeRisk.maximumChangedLines,
       sensitivePaths,
-      ...(explicitSensitivePaths.length > 0 ? { explicitSensitivePaths } : {}),
       containedPaths: mergedContainedPaths,
       ...(mergedContainedGroups.length > 0 ? { containedPathGroups: mergedContainedGroups } : {}),
       ignorePaths,
@@ -570,10 +564,6 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
     const stricterPreset = PRESET_STRICTNESS_RANK[next.policy.preset] > PRESET_STRICTNESS_RANK[acc.policy.preset]
       ? next.policy
       : acc.policy
-    const explicitSensitivePaths = [...new Set([
-      ...(acc.policy.mergeRisk.explicitSensitivePaths ?? []),
-      ...(next.policy.mergeRisk.explicitSensitivePaths ?? []),
-    ])]
     const sensitivePaths = [...new Set([
       ...BUILTIN_SENSITIVE_PATHS,
       ...acc.policy.mergeRisk.sensitivePaths,
@@ -647,7 +637,6 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
           maximumChangedFiles: Math.min(acc.policy.mergeRisk.maximumChangedFiles, next.policy.mergeRisk.maximumChangedFiles),
           maximumChangedLines: Math.min(acc.policy.mergeRisk.maximumChangedLines, next.policy.mergeRisk.maximumChangedLines),
           sensitivePaths,
-          ...(explicitSensitivePaths.length > 0 ? { explicitSensitivePaths } : {}),
           containedPaths: combinedContainedPaths,
           ...(combinedGroups.length > 0 ? { containedPathGroups: combinedGroups } : {}),
           ...(hasPerFileContained ? { perFileContainedPaths: mergedPerFileContained } : {}),

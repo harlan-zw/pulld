@@ -1,13 +1,11 @@
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
-import { Buffer } from 'node:buffer'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
-import { fetchVerifiedGitHubAdvisories, mapGitHubPullRequestFiles } from '../github.ts'
-import { evaluateMergeRiskFloor, isPureLockfile } from '../presets/merge-risk.ts'
+import { mapGitHubPullRequestFiles } from '../github.ts'
+import { evaluateMergeRiskFloor } from '../presets/merge-risk.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
-import { evaluateCveDependencyFastTrack } from '../presets/security.ts'
 import { isProtectedPath } from '../profile.ts'
 import {
   cleanFindingSummary,
@@ -92,23 +90,6 @@ const ENABLE_AUTO_MERGE_WITH_HEAD_MUTATION = `mutation($pullRequestId: ID!, $mer
     }
   }
 }`
-
-async function fetchGitHubFileContentAtRef(
-  github: PublisherContext['github'],
-  repoPath: string,
-  filePath: string,
-  ref: string,
-  signal?: AbortSignal,
-): Promise<string | undefined> {
-  const encodedPath = filePath.split('/').map(segment => encodeURIComponent(segment)).join('/')
-  const res = await github.request('read', `${repoPath}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`, { signal })
-  if (res._tag === 'Err')
-    return undefined
-  const obj = githubObject(res.value.data)
-  if (!obj || typeof obj.content !== 'string' || obj.encoding !== 'base64')
-    return undefined
-  return Buffer.from(obj.content.replaceAll('\n', ''), 'base64').toString('utf8')
-}
 
 /**
  * Deterministically deduplicates multiple `> 🤖 AI disclosure:` lines outside fenced code blocks,
@@ -741,76 +722,12 @@ export async function publishEnableAutoMerge(
     })
   }
 
-  const liveHeadSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
-  const baseObj = githubObject(prObj.base)
-  const liveBaseSha = typeof baseObj?.sha === 'string' ? baseObj.sha.trim() : ''
-  if (options.cveFastTrackEligible === true) {
-    if (!options.headSha || liveHeadSha.length === 0 || liveHeadSha !== options.headSha) {
-      return err({
-        _tag: 'Authorization',
-        message: `Cannot enable auto-merge on PR #${proposal.prNumber}: live head SHA does not match the reviewed head SHA for CVE fast-track.`,
-      })
-    }
-  }
-
   if (options.mergeRiskPolicy) {
     const hasMergeConflicts = prObj.mergeable_state === 'dirty'
-    const rawPrLabels = Array.isArray(prObj.labels) ? prObj.labels : []
-    const prLabelNames = rawPrLabels
-      .map(item => githubObject(item)?.name)
-      .filter((name): name is string => typeof name === 'string')
-    let verifiedCveFastTrack = false
-    if (options.cveFastTrackEligible === true && liveBaseSha.length > 0 && liveHeadSha.length > 0) {
-      const precheck = evaluateCveDependencyFastTrack({
-        title: typeof prObj.title === 'string' ? prObj.title : '',
-        ...(typeof prObj.body === 'string' ? { body: prObj.body } : {}),
-        labels: prLabelNames,
-        files: prFiles,
-        isTrustedAuthor: true,
-        hasProtectedPaths: blockedPaths.length > 0,
-        ciPassing: true,
-        skipManifestContentCheck: true,
-      })
-      if (precheck._tag === 'Eligible') {
-        const [verifiedAdvisories, filesWithContents] = await Promise.all([
-          fetchVerifiedGitHubAdvisories(precheck.advisories, github, signal),
-          Promise.all(prFiles.map(async (file) => {
-            if (isPureLockfile(file))
-              return file
-            const [baseContent, headContent] = await Promise.all([
-              fetchGitHubFileContentAtRef(github, repoPath, file.path, liveBaseSha, signal),
-              fetchGitHubFileContentAtRef(github, repoPath, file.path, liveHeadSha, signal),
-            ])
-            return {
-              ...file,
-              ...(baseContent !== undefined ? { baseContent } : {}),
-              ...(headContent !== undefined ? { headContent } : {}),
-            }
-          })),
-        ])
-        verifiedCveFastTrack = evaluateCveDependencyFastTrack({
-          title: typeof prObj.title === 'string' ? prObj.title : '',
-          ...(typeof prObj.body === 'string' ? { body: prObj.body } : {}),
-          labels: prLabelNames,
-          files: filesWithContents,
-          isTrustedAuthor: true,
-          hasProtectedPaths: blockedPaths.length > 0,
-          ciPassing: true,
-          verifiedAdvisories,
-        })._tag === 'Eligible'
-      }
-      if (!verifiedCveFastTrack) {
-        return err({
-          _tag: 'Authorization',
-          message: `Cannot enable auto-merge on PR #${proposal.prNumber}: live CVE fast-track verification failed.`,
-        })
-      }
-    }
     const floor = evaluateMergeRiskFloor(prFiles, options.mergeRiskPolicy, {
       ...(options.protectedPaths ? { extraProtectedPaths: options.protectedPaths } : {}),
       ...(options.mergeRiskPolicy.ignorePaths ? { ignorePaths: options.mergeRiskPolicy.ignorePaths } : {}),
       ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
-      ...(verifiedCveFastTrack ? { allowCveDependencyFastTrack: true } : {}),
     })
     if (floor.risk._tag !== 'Contained' || floor.hasProtectedPaths || floor.hasSensitivePaths || hasMergeConflicts) {
       const detail = floor.reasons[0] ?? (floor.risk._tag !== 'Contained' ? floor.risk.reason : 'Pull request is not contained.')

@@ -20,8 +20,6 @@ export interface MergeRiskPolicy {
   maximumChangedLines: number
   requireTestChange: boolean
   sensitivePaths: string[]
-  /** Repository/folder explicitly configured sensitive paths (never exempted by CVE fast-track). */
-  explicitSensitivePaths?: readonly string[]
   ignorePaths?: readonly string[]
 }
 
@@ -31,9 +29,6 @@ export interface PullRequestFile {
   additions: number
   deletions: number
   previousFilename: string | null
-  patch?: string
-  baseContent?: string
-  headContent?: string
 }
 
 export interface MergeRiskFloorOptions {
@@ -45,8 +40,6 @@ export interface MergeRiskFloorOptions {
   hasMergeConflicts?: boolean
   /** True when the diff includes binary files that cannot be line-audited. */
   hasBinaryFiles?: boolean
-  /** True only for verified CVE dependency manifest/lockfile bumps where CI passed with no source edits. */
-  allowCveDependencyFastTrack?: boolean
 }
 
 export interface MergeRiskFloorResult {
@@ -87,12 +80,6 @@ export function isProsePath(path: string, extraProtectedPaths: readonly string[]
   if (isProtectedPath(path, extraProtectedPaths) || NON_PROSE_TXT_PATTERN.test(path))
     return false
   return PROSE_FILE_PATTERN.test(path)
-}
-
-const CVE_DEPENDENCY_MANIFEST_PATTERN = /(?:^|\/)(?:package\.json|pnpm-workspace\.yaml|pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?)$/i
-
-function isCveDependencyManifestPath(path: string): boolean {
-  return CVE_DEPENDENCY_MANIFEST_PATTERN.test(path)
 }
 
 function touchedPaths(file: PullRequestFile): string[] {
@@ -149,29 +136,11 @@ export function evaluateMergeRiskFloor(
   const protectedPath = touched.find(path => isProtectedPath(path, extraProtected))
   const hasProtectedPaths = protectedPath !== undefined
 
-  const cveFastTrackApplies = options.allowCveDependencyFastTrack === true
-    && touched.length > 0
-    && touched.every(isCveDependencyManifestPath)
-
-  const matchesExplicitSensitive = (path: string): boolean =>
-    (policy.explicitSensitivePaths ?? []).some(pattern => matchesGlob(path, pattern))
-
-  const matchesEffectiveSensitive = (path: string): boolean => {
-    if (matchesExplicitSensitive(path))
-      return true
-    const exemptBuiltinManifest = cveFastTrackApplies && isCveDependencyManifestPath(path)
-    return policy.sensitivePaths.some((pattern) => {
-      if (exemptBuiltinManifest && pattern === '**/package.json')
-        return false
-      return matchesGlob(path, pattern)
-    })
-  }
-
-  const sensitivePath = touched.find(matchesEffectiveSensitive)
+  const sensitivePath = touched.find(path => policy.sensitivePaths.some(pattern => matchesGlob(path, pattern)))
   const hasSensitivePaths = sensitivePath !== undefined
 
   const isProtectedOrSensitive = (path: string): boolean =>
-    isProtectedPath(path, extraProtected) || matchesEffectiveSensitive(path)
+    isProtectedPath(path, extraProtected) || policy.sensitivePaths.some(pattern => matchesGlob(path, pattern))
 
   const effectiveFiles = (ignorePatterns.length > 0 || policy.perFileIgnorePaths !== undefined)
     ? files.filter((file) => {
@@ -263,7 +232,7 @@ export function evaluateMergeRiskFloor(
       risk = { _tag: 'Reviewable', reason }
       reasons.push(reason)
     }
-    if (risk._tag === 'Contained' && policy.requireTestChange && !isProseOnly && !cveFastTrackApplies && prodFileEntries.length > 0 && addedOrUpdatedTests.length === 0) {
+    if (risk._tag === 'Contained' && policy.requireTestChange && !isProseOnly && prodFileEntries.length > 0 && addedOrUpdatedTests.length === 0) {
       const reason = 'No test changed beside the change.'
       risk = { _tag: 'Reviewable', reason }
       reasons.push(reason)
