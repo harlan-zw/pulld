@@ -507,7 +507,7 @@ export function evaluatePostReviewGovernance(input: {
         isUntrustedAuthor: trustTier === 'untrusted',
         isFork: trustTier === 'untrusted',
         isProseOnly: floor.isProseOnly,
-        hasTargetedTest: floor.testFiles > 0 || input.cveFastTrackEligible === true,
+        hasTargetedTest: floor.testFiles > 0 || (input.cveFastTrackEligible === true && ciStatus === 'passed'),
         repairRound: lineageStats.repairRound,
         repeatedBlockingFindings: lineageStats.repeatedBlockingFindings,
         policy: repoConfig.policy,

@@ -2,6 +2,7 @@ import type { ReviewFindingProposal } from '../protocol.ts'
 import type { SystemRiskProfile } from './classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './merge-risk.ts'
 import type { SpecialistRole } from './policy.ts'
+import { parse as parseYaml } from 'yaml'
 import { findingFingerprint, FOLLOW_UP_CONFIDENCE_FLOOR } from '../review-format.ts'
 import { isPureLockfile, isPureTestFile } from './merge-risk.ts'
 import { hasAdvisoryFindingRisk, isBlockingFinding, sanitizeConfidence } from './scoring.ts'
@@ -32,6 +33,8 @@ export interface CveFastTrackInput {
   isTrustedAuthor: boolean
   hasProtectedPaths: boolean
   ciPassing: boolean
+  /** Structural pre-check mode before fetching full base/head manifest contents. Never use for final eligibility. */
+  skipManifestContentCheck?: boolean
 }
 
 const SECURITY_BOUNDARY_PATH_PATTERN = /(?:^|\/)(?:auth|oauth|oidc|jwt|session|token|secret|credential|crypto|cipher|hash|hmac|sign|verify|permission|rbac|acl|policy|sandbox|bwrap|relay|webhook|proxy|middleware|server\/api|api\/|routes\/|workers?\/|billing|payment|stripe|sql|query|migration|database|db\/|schema|exec|spawn|shell|process-runner)/i
@@ -40,50 +43,149 @@ const ADVISORY_ID_PATTERN = /\b(?:CVE-\d{4}-\d{4,7}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}
 const DEPENDENCY_MANIFEST_PATTERN = /(?:^|\/)(?:package\.json|pnpm-workspace\.yaml|pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?)$/i
 const PACKAGE_JSON_PATH_PATTERN = /(?:^|\/)package\.json$/i
 const PNPM_WORKSPACE_PATH_PATTERN = /(?:^|\/)pnpm-workspace\.yaml$/i
-const PACKAGE_JSON_SEMVER_LINE_PATTERN = /^"(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+"\s*:\s*"(?:\^|~|>=?|<=?)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?",?$/
-const PNPM_WORKSPACE_SEMVER_LINE_PATTERN = /^['"]?(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+['"]?\s*:\s*['"]?(?:\^|~|>=?|<=?)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?['"]?$/
-const FORBIDDEN_PACKAGE_JSON_SECTION_PATTERN = /"(?:scripts|preinstall|install|postinstall|prepare|prepublish|prepublishOnly|bin|main|module|exports|imports|engines|workspaces|patchedDependencies)"\s*:/i
-const FORBIDDEN_WORKSPACE_YAML_KEY_PATTERN = /^[+-]?\s*(?:packages|onlyBuiltDependencies|ignoredBuiltDependencies|patchedDependencies|pnpmfile|hooks)\s*:/i
+const STRICT_SEMVER_RANGE_PATTERN = /^(?:\^|~|>=?|<=?)?\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?$/i
+const ALLOWED_PACKAGE_JSON_DEP_SECTIONS = new Set([
+  'dependencies',
+  'devDependencies',
+  'peerDependencies',
+  'optionalDependencies',
+  'overrides',
+  'resolutions',
+])
+const ALLOWED_WORKSPACE_YAML_DEP_SECTIONS = new Set([
+  'catalog',
+  'catalogs',
+  'overrides',
+])
 
-function verifyManifestDependencyPatch(file: PullRequestFile): string | null {
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function deepJsonEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right))
+    return true
+  if (typeof left !== typeof right || left === null || right === null)
+    return false
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length)
+      return false
+    return left.every((item, idx) => deepJsonEqual(item, right[idx]))
+  }
+  if (isPlainRecord(left) && isPlainRecord(right)) {
+    const leftKeys = Object.keys(left)
+    const rightKeys = Object.keys(right)
+    if (leftKeys.length !== rightKeys.length)
+      return false
+    return leftKeys.every(key => Object.hasOwn(right, key) && deepJsonEqual(left[key], right[key]))
+  }
+  return false
+}
+
+function verifyFlatSemverMapDiff(
+  baseMap: unknown,
+  headMap: unknown,
+  label: string,
+): { ok: true, changedCount: number } | { ok: false, reason: string } {
+  const baseRec = baseMap === undefined ? {} : baseMap
+  const headRec = headMap === undefined ? {} : headMap
+  if (!isPlainRecord(baseRec) || !isPlainRecord(headRec))
+    return { ok: false, reason: `Section "${label}" must remain a key-to-semver object.` }
+
+  let changedCount = 0
+  const allKeys = new Set([...Object.keys(baseRec), ...Object.keys(headRec)])
+  for (const key of allKeys) {
+    const prev = baseRec[key]
+    const next = headRec[key]
+    if (deepJsonEqual(prev, next))
+      continue
+    if (next === undefined) {
+      changedCount++
+      continue
+    }
+    if (typeof next !== 'string' || !STRICT_SEMVER_RANGE_PATTERN.test(next.trim()))
+      return { ok: false, reason: `Section "${label}" entry "${key}" is not a strict semver range.` }
+    changedCount++
+  }
+  return { ok: true, changedCount }
+}
+
+function verifyParsedManifestDependencyDiff(file: PullRequestFile): string | null {
   if (isPureLockfile(file))
     return null
-  if (typeof file.patch !== 'string' || file.patch.trim().length === 0)
-    return `Dependency manifest "${file.path}" diff is missing or truncated; cannot verify dependency-only update.`
+  if (typeof file.baseContent !== 'string' || typeof file.headContent !== 'string')
+    return `Dependency manifest "${file.path}" base/head contents are unavailable; cannot verify dependency-only update.`
 
-  const lines = file.patch.split('\n')
   if (PACKAGE_JSON_PATH_PATTERN.test(file.path)) {
-    let sawDependencyChange = false
-    for (const line of lines) {
-      if (line.startsWith('@@') || line.startsWith('+++') || line.startsWith('---'))
-        continue
-      if (FORBIDDEN_PACKAGE_JSON_SECTION_PATTERN.test(line))
-        return `Dependency manifest "${file.path}" touches non-dependency fields (scripts/exports/entrypoint).`
-      if (line.startsWith('+')) {
-        const added = line.slice(1).trim()
-        if (!PACKAGE_JSON_SEMVER_LINE_PATTERN.test(added))
-          return `Dependency manifest "${file.path}" contains non-semver or non-dependency edit.`
-        sawDependencyChange = true
-      }
+    let baseObj: unknown
+    let headObj: unknown
+    try {
+      baseObj = JSON.parse(file.baseContent)
+      headObj = JSON.parse(file.headContent)
     }
-    return sawDependencyChange ? null : `Dependency manifest "${file.path}" contains no verifiable dependency version bump.`
+    catch {
+      return `Dependency manifest "${file.path}" could not be parsed as valid JSON.`
+    }
+    if (!isPlainRecord(baseObj) || !isPlainRecord(headObj))
+      return `Dependency manifest "${file.path}" root must be a JSON object.`
+
+    let totalChanges = 0
+    const allKeys = new Set([...Object.keys(baseObj), ...Object.keys(headObj)])
+    for (const key of allKeys) {
+      if (deepJsonEqual(baseObj[key], headObj[key]))
+        continue
+      if (!ALLOWED_PACKAGE_JSON_DEP_SECTIONS.has(key))
+        return `Dependency manifest "${file.path}" modifies non-dependency field "${key}".`
+      const diff = verifyFlatSemverMapDiff(baseObj[key], headObj[key], `${file.path}#${key}`)
+      if (!diff.ok)
+        return diff.reason
+      totalChanges += diff.changedCount
+    }
+    return totalChanges > 0 ? null : `Dependency manifest "${file.path}" contains no verifiable dependency version change.`
   }
 
   if (PNPM_WORKSPACE_PATH_PATTERN.test(file.path)) {
-    let sawDependencyChange = false
-    for (const line of lines) {
-      if (line.startsWith('@@') || line.startsWith('+++') || line.startsWith('---'))
+    let baseObj: unknown
+    let headObj: unknown
+    try {
+      baseObj = parseYaml(file.baseContent)
+      headObj = parseYaml(file.headContent)
+    }
+    catch {
+      return `Workspace manifest "${file.path}" could not be parsed as valid YAML.`
+    }
+    if (!isPlainRecord(baseObj) || !isPlainRecord(headObj))
+      return `Workspace manifest "${file.path}" root must be a YAML mapping.`
+
+    let totalChanges = 0
+    const allKeys = new Set([...Object.keys(baseObj), ...Object.keys(headObj)])
+    for (const key of allKeys) {
+      if (deepJsonEqual(baseObj[key], headObj[key]))
         continue
-      if (FORBIDDEN_WORKSPACE_YAML_KEY_PATTERN.test(line.trim()))
-        return `Workspace manifest "${file.path}" touches non-dependency configuration.`
-      if (line.startsWith('+')) {
-        const added = line.slice(1).trim()
-        if (!PNPM_WORKSPACE_SEMVER_LINE_PATTERN.test(added))
-          return `Workspace manifest "${file.path}" contains non-semver or non-dependency edit.`
-        sawDependencyChange = true
+      if (!ALLOWED_WORKSPACE_YAML_DEP_SECTIONS.has(key))
+        return `Workspace manifest "${file.path}" modifies non-dependency field "${key}".`
+      if (key === 'catalogs') {
+        const baseCats = baseObj[key] === undefined ? {} : baseObj[key]
+        const headCats = headObj[key] === undefined ? {} : headObj[key]
+        if (!isPlainRecord(baseCats) || !isPlainRecord(headCats))
+          return `Workspace manifest "${file.path}" catalogs must be a mapping.`
+        for (const catKey of new Set([...Object.keys(baseCats), ...Object.keys(headCats)])) {
+          if (deepJsonEqual(baseCats[catKey], headCats[catKey]))
+            continue
+          const diff = verifyFlatSemverMapDiff(baseCats[catKey], headCats[catKey], `${file.path}#catalogs.${catKey}`)
+          if (!diff.ok)
+            return diff.reason
+          totalChanges += diff.changedCount
+        }
+      }
+      else {
+        const diff = verifyFlatSemverMapDiff(baseObj[key], headObj[key], `${file.path}#${key}`)
+        if (!diff.ok)
+          return diff.reason
+        totalChanges += diff.changedCount
       }
     }
-    return sawDependencyChange ? null : `Workspace manifest "${file.path}" contains no verifiable dependency version bump.`
+    return totalChanges > 0 ? null : `Workspace manifest "${file.path}" contains no verifiable dependency version change.`
   }
 
   return `Unsupported manifest path "${file.path}" for CVE dependency fast-track.`
@@ -256,10 +358,12 @@ export function evaluateCveDependencyFastTrack(input: CveFastTrackInput): CveFas
   if (!hasLockfileChange)
     return { _tag: 'Ineligible', reason: 'CVE fast-track requires a verified lockfile resolution update.' }
 
-  for (const file of input.files) {
-    const manifestIssue = verifyManifestDependencyPatch(file)
-    if (manifestIssue !== null)
-      return { _tag: 'Ineligible', reason: manifestIssue }
+  if (!input.skipManifestContentCheck) {
+    for (const file of input.files) {
+      const manifestIssue = verifyParsedManifestDependencyDiff(file)
+      if (manifestIssue !== null)
+        return { _tag: 'Ineligible', reason: manifestIssue }
+    }
   }
 
   return {

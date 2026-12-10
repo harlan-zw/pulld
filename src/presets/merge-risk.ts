@@ -32,6 +32,8 @@ export interface PullRequestFile {
   deletions: number
   previousFilename: string | null
   patch?: string
+  baseContent?: string
+  headContent?: string
 }
 
 export interface MergeRiskFloorOptions {
@@ -154,15 +156,15 @@ export function evaluateMergeRiskFloor(
   const matchesExplicitSensitive = (path: string): boolean =>
     (policy.explicitSensitivePaths ?? []).some(pattern => matchesGlob(path, pattern))
 
-  const isExemptBuiltinManifestSensitive = (path: string): boolean =>
-    cveFastTrackApplies && isCveDependencyManifestPath(path) && !matchesExplicitSensitive(path)
-
   const matchesEffectiveSensitive = (path: string): boolean => {
     if (matchesExplicitSensitive(path))
       return true
-    if (isExemptBuiltinManifestSensitive(path))
-      return false
-    return policy.sensitivePaths.some(pattern => matchesGlob(path, pattern))
+    const exemptBuiltinManifest = cveFastTrackApplies && isCveDependencyManifestPath(path)
+    return policy.sensitivePaths.some((pattern) => {
+      if (exemptBuiltinManifest && pattern === '**/package.json')
+        return false
+      return matchesGlob(path, pattern)
+    })
   }
 
   const sensitivePath = touched.find(matchesEffectiveSensitive)

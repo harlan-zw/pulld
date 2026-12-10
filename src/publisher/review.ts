@@ -1,10 +1,11 @@
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
+import { Buffer } from 'node:buffer'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { mapGitHubPullRequestFiles } from '../github.ts'
-import { evaluateMergeRiskFloor } from '../presets/merge-risk.ts'
+import { evaluateMergeRiskFloor, isPureLockfile } from '../presets/merge-risk.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { evaluateCveDependencyFastTrack } from '../presets/security.ts'
 import { isProtectedPath } from '../profile.ts'
@@ -79,6 +80,35 @@ const ENABLE_AUTO_MERGE_MUTATION = `mutation($pullRequestId: ID!, $mergeMethod: 
     }
   }
 }`
+
+const ENABLE_AUTO_MERGE_WITH_HEAD_MUTATION = `mutation($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod!, $expectedHeadOid: GitObjectID!) {
+  enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: $mergeMethod, expectedHeadOid: $expectedHeadOid }) {
+    pullRequest {
+      id
+      autoMergeRequest {
+        enabledAt
+        mergeMethod
+      }
+    }
+  }
+}`
+
+async function fetchGitHubFileContentAtRef(
+  github: PublisherContext['github'],
+  repoPath: string,
+  filePath: string,
+  ref: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const encodedPath = filePath.split('/').map(segment => encodeURIComponent(segment)).join('/')
+  const res = await github.request('review', `${repoPath}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`, { signal })
+  if (res._tag === 'Err')
+    return undefined
+  const obj = githubObject(res.value.data)
+  if (!obj || typeof obj.content !== 'string' || obj.encoding !== 'base64')
+    return undefined
+  return Buffer.from(obj.content.replaceAll('\n', ''), 'base64').toString('utf8')
+}
 
 /**
  * Deterministically deduplicates multiple `> 🤖 AI disclosure:` lines outside fenced code blocks,
@@ -711,19 +741,27 @@ export async function publishEnableAutoMerge(
     })
   }
 
+  const liveHeadSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
+  const baseObj = githubObject(prObj.base)
+  const liveBaseSha = typeof baseObj?.sha === 'string' ? baseObj.sha.trim() : ''
+  if (options.cveFastTrackEligible === true) {
+    if (!options.headSha || liveHeadSha.length === 0 || liveHeadSha !== options.headSha) {
+      return err({
+        _tag: 'Authorization',
+        message: `Cannot enable auto-merge on PR #${proposal.prNumber}: live head SHA does not match the reviewed head SHA for CVE fast-track.`,
+      })
+    }
+  }
+
   if (options.mergeRiskPolicy) {
     const hasMergeConflicts = prObj.mergeable_state === 'dirty'
-    const liveHeadSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
-    const headMatchesReviewed = options.headSha !== undefined
-      && liveHeadSha.length > 0
-      && liveHeadSha === options.headSha
     const rawPrLabels = Array.isArray(prObj.labels) ? prObj.labels : []
     const prLabelNames = rawPrLabels
       .map(item => githubObject(item)?.name)
       .filter((name): name is string => typeof name === 'string')
-    const verifiedCveFastTrack = options.cveFastTrackEligible === true
-      && headMatchesReviewed
-      && evaluateCveDependencyFastTrack({
+    let verifiedCveFastTrack = false
+    if (options.cveFastTrackEligible === true && liveBaseSha.length > 0 && liveHeadSha.length > 0) {
+      const precheck = evaluateCveDependencyFastTrack({
         title: typeof prObj.title === 'string' ? prObj.title : '',
         ...(typeof prObj.body === 'string' ? { body: prObj.body } : {}),
         labels: prLabelNames,
@@ -731,7 +769,33 @@ export async function publishEnableAutoMerge(
         isTrustedAuthor: true,
         hasProtectedPaths: blockedPaths.length > 0,
         ciPassing: true,
-      })._tag === 'Eligible'
+        skipManifestContentCheck: true,
+      })
+      if (precheck._tag === 'Eligible') {
+        const filesWithContents = await Promise.all(prFiles.map(async (file) => {
+          if (isPureLockfile(file))
+            return file
+          const [baseContent, headContent] = await Promise.all([
+            fetchGitHubFileContentAtRef(github, repoPath, file.path, liveBaseSha, signal),
+            fetchGitHubFileContentAtRef(github, repoPath, file.path, liveHeadSha, signal),
+          ])
+          return {
+            ...file,
+            ...(baseContent !== undefined ? { baseContent } : {}),
+            ...(headContent !== undefined ? { headContent } : {}),
+          }
+        }))
+        verifiedCveFastTrack = evaluateCveDependencyFastTrack({
+          title: typeof prObj.title === 'string' ? prObj.title : '',
+          ...(typeof prObj.body === 'string' ? { body: prObj.body } : {}),
+          labels: prLabelNames,
+          files: filesWithContents,
+          isTrustedAuthor: true,
+          hasProtectedPaths: blockedPaths.length > 0,
+          ciPassing: true,
+        })._tag === 'Eligible'
+      }
+    }
     const floor = evaluateMergeRiskFloor(prFiles, options.mergeRiskPolicy, {
       ...(options.protectedPaths ? { extraProtectedPaths: options.protectedPaths } : {}),
       ...(options.mergeRiskPolicy.ignorePaths ? { ignorePaths: options.mergeRiskPolicy.ignorePaths } : {}),
@@ -748,12 +812,19 @@ export async function publishEnableAutoMerge(
   }
 
   const mergeMethod = proposal.mergeMethod ?? 'SQUASH'
-  const gqlRes = await githubGraphql(
-    'review',
-    ENABLE_AUTO_MERGE_MUTATION,
-    { pullRequestId: nodeId, mergeMethod },
-    signal,
-  )
+  const gqlRes = options.headSha
+    ? await githubGraphql(
+        'review',
+        ENABLE_AUTO_MERGE_WITH_HEAD_MUTATION,
+        { pullRequestId: nodeId, mergeMethod, expectedHeadOid: options.headSha },
+        signal,
+      )
+    : await githubGraphql(
+        'review',
+        ENABLE_AUTO_MERGE_MUTATION,
+        { pullRequestId: nodeId, mergeMethod },
+        signal,
+      )
   if (gqlRes._tag === 'Err')
     return gqlRes
 
