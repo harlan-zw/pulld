@@ -42,12 +42,24 @@ export interface HeadCheckRunInput {
   name: string
   status: string
   conclusion: string | null
+  appId?: number | null
 }
 
 export interface HeadCommitStatusInput {
   context: string
   state: string
 }
+
+export interface RequiredCheckSpec {
+  context: string
+  /** Positive GitHub App / integration ID when required check is pinned to a specific source; omitted means any source. */
+  appId?: number
+}
+
+/** Required status check contexts on the base branch. `Unknown` means the read failed, so CI can never read passed. */
+export type RequiredContextsRead
+  = | { _tag: 'Known', contexts: readonly string[], checks?: readonly RequiredCheckSpec[] }
+    | { _tag: 'Unknown', reason: string }
 
 export type CheckRunRouteDecision
   = | { _tag: 'Review', checkRunName: string, prNumber?: number, headSha?: string }
@@ -103,46 +115,155 @@ export function routeCheckRunEvent(eventPayload: JsonObject | undefined): CheckR
   }
 }
 
-export function computeHeadCiStatus(input: {
+const PULLD_OWNED_CI_CONTEXTS = new Set([
+  'pulld',
+  'pulld / review',
+  'pulld / repair',
+  'pulld / verify',
+  'review / pulld',
+])
+
+function isPulldOwnedCiContext(name: string): boolean {
+  return PULLD_OWNED_CI_CONTEXTS.has(name.trim().toLowerCase())
+}
+
+/** Required contexts that GitHub enforces on the base branch, without unpinned Pulld self-checks. */
+export function enforcedRequiredContexts(read: RequiredContextsRead): string[] {
+  return [...new Set(enforcedRequiredChecks(read).map(check => check.context))]
+}
+
+/** Required check specs that GitHub enforces on the base branch, preserving source app pinning when known. */
+export function enforcedRequiredChecks(read: RequiredContextsRead): RequiredCheckSpec[] {
+  if (read._tag === 'Unknown')
+    return []
+  const raw: readonly RequiredCheckSpec[] = read.checks
+    ?? read.contexts.map(context => ({ context }))
+  const seen = new Set<string>()
+  const out: RequiredCheckSpec[] = []
+  for (const item of raw) {
+    const context = item.context.trim()
+    if (context.length === 0)
+      continue
+    const appId = typeof item.appId === 'number' && Number.isInteger(item.appId) && item.appId > 0
+      ? item.appId
+      : undefined
+    // Exclude only exact Pulld self-checks; never drop similar names like `pulld-integration`.
+    if (isPulldOwnedCiContext(context))
+      continue
+    const key = `${context}\0${appId ?? ''}`
+    if (seen.has(key))
+      continue
+    seen.add(key)
+    out.push(appId !== undefined ? { context, appId } : { context })
+  }
+  return out
+}
+
+function checkRunMatchesSpec(run: { name: string, appId?: number | null }, spec: RequiredCheckSpec): boolean {
+  if (run.name.trim() !== spec.context)
+    return false
+  if (spec.appId === undefined)
+    return true
+  return typeof run.appId === 'number' && run.appId === spec.appId
+}
+
+function commitStatusMatchesSpec(status: { context: string }, spec: RequiredCheckSpec): boolean {
+  // Commit status API entries do not carry a GitHub App integration ID, so they cannot satisfy app-pinned checks.
+  return spec.appId === undefined && status.context.trim() === spec.context
+}
+
+export interface HeadCiAssessment {
+  status: GovernanceCiStatus
+  /** True only when CI is pending, GitHub enforces required contexts, and every unresolved check is required. */
+  pendingBlockedByGitHub: boolean
+}
+
+export function computeHeadCiAssessment(input: {
   checkRuns: readonly HeadCheckRunInput[]
   commitStatuses?: readonly HeadCommitStatusInput[]
-}): GovernanceCiStatus {
-  const externalCheckRuns = input.checkRuns.filter((run) => {
-    const normalized = run.name.trim().toLowerCase()
-    return normalized.length > 0 && !isPulldCheckRunName(normalized) && !normalized.endsWith('/ pulld')
-  })
-  const externalStatuses = (input.commitStatuses ?? []).filter((status) => {
-    const normalized = status.context.trim().toLowerCase()
-    return normalized.length > 0 && !isPulldCheckRunName(normalized)
-  })
+  requiredContexts: RequiredContextsRead
+}): HeadCiAssessment {
+  const enforcedChecks = enforcedRequiredChecks(input.requiredContexts)
+  const externalCheckRuns = input.checkRuns.filter(run => run.name.trim().length > 0 && !isPulldOwnedCiContext(run.name))
+  const externalStatuses = (input.commitStatuses ?? []).filter(status => status.context.trim().length > 0 && !isPulldOwnedCiContext(status.context))
+  const passingRuns: Array<{ name: string, appId?: number | null }> = []
+  const unresolvedRuns: Array<{ name: string, appId?: number | null }> = []
+  const passingStatuses: Array<{ context: string }> = []
+  const unresolvedStatuses: Array<{ context: string }> = []
 
+  let hasPending = input.requiredContexts._tag === 'Unknown'
   if (externalCheckRuns.length === 0 && externalStatuses.length === 0)
-    return 'pending'
+    hasPending = true
 
-  let hasPending = false
   for (const run of externalCheckRuns) {
     const status = run.status.trim().toLowerCase()
     const conclusion = run.conclusion?.trim().toLowerCase() ?? ''
     if (status === 'completed') {
       if (FAILING_CHECK_CONCLUSIONS.has(conclusion))
-        return 'failed'
-      if (!PASSING_CHECK_CONCLUSIONS.has(conclusion))
+        return { status: 'failed', pendingBlockedByGitHub: false }
+      if (PASSING_CHECK_CONCLUSIONS.has(conclusion)) {
+        passingRuns.push(run)
+      }
+      else {
         hasPending = true
+        unresolvedRuns.push(run)
+      }
     }
     else {
       hasPending = true
+      unresolvedRuns.push(run)
     }
   }
 
   for (const status of externalStatuses) {
     const state = status.state.trim().toLowerCase()
     if (state === 'failure' || state === 'error')
-      return 'failed'
-    if (state !== 'success')
+      return { status: 'failed', pendingBlockedByGitHub: false }
+    if (state === 'success') {
+      passingStatuses.push(status)
+    }
+    else {
       hasPending = true
+      unresolvedStatuses.push(status)
+    }
   }
 
-  return hasPending ? 'pending' : 'passed'
+  const isRequiredCheckPassing = (spec: RequiredCheckSpec): boolean => {
+    const hasPassing = passingRuns.some(run => checkRunMatchesSpec(run, spec))
+      || passingStatuses.some(status => commitStatusMatchesSpec(status, spec))
+    if (!hasPassing)
+      return false
+    const hasUnresolved = unresolvedRuns.some(run => checkRunMatchesSpec(run, spec))
+      || unresolvedStatuses.some(status => commitStatusMatchesSpec(status, spec))
+    return !hasUnresolved
+  }
+
+  const hasUnresolvedRequired = enforcedChecks.some(spec => !isRequiredCheckPassing(spec))
+  if (hasUnresolvedRequired)
+    hasPending = true
+
+  if (!hasPending)
+    return { status: 'passed', pendingBlockedByGitHub: false }
+
+  const hasUnresolvedNonRequired
+    = unresolvedRuns.some(run => !enforcedChecks.some(spec => checkRunMatchesSpec(run, spec)))
+      || unresolvedStatuses.some(status => !enforcedChecks.some(spec => commitStatusMatchesSpec(status, spec)))
+
+  return {
+    status: 'pending',
+    pendingBlockedByGitHub: input.requiredContexts._tag === 'Known'
+      && enforcedChecks.length > 0
+      && hasUnresolvedRequired
+      && !hasUnresolvedNonRequired,
+  }
+}
+
+export function computeHeadCiStatus(input: {
+  checkRuns: readonly HeadCheckRunInput[]
+  commitStatuses?: readonly HeadCommitStatusInput[]
+  requiredContexts: RequiredContextsRead
+}): GovernanceCiStatus {
+  return computeHeadCiAssessment(input).status
 }
 
 export function extractLabelNames(rawLabels: unknown): string[] {
@@ -461,6 +582,8 @@ export function evaluatePostReviewGovernance(input: {
   dismissedFingerprints: ReadonlySet<string>
   repoConfig: RepoPulldConfig
   ciStatus?: GovernanceCiStatus
+  /** True only when the base branch has readable required contexts, so GitHub holds the merge until they pass. */
+  requiredChecksEnforced?: boolean
   prLabels?: readonly string[]
   autoMergeLabel?: string
   repairLineage?: RepairLineageState
@@ -519,10 +642,10 @@ export function evaluatePostReviewGovernance(input: {
         ciStatus: mapGovernanceCiStatus(ciStatus),
       })
     : undefined
-  // GitHub native auto-merge waits for pending CI checks; evaluate confidence assuming pending CI passes
-  // while still blocking immediately when CI has already failed or lacks targeted test/prose proof.
+  // GitHub native auto-merge waits only for required checks. Score pending CI as passing only when the base
+  // branch enforces required contexts; otherwise nothing holds the merge, so pending CI keeps its real score.
   const effectiveConfidence = baseAssessmentInput
-    ? (ciStatus === 'pending'
+    ? (ciStatus === 'pending' && input.requiredChecksEnforced === true
         ? assessPullRequest({ ...baseAssessmentInput, ciStatus: 'passing' }).confidence
         : (assessment?.confidence ?? 0))
     : 0
@@ -595,6 +718,8 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason = 'untrusted or external fork pull requests are not eligible'
   else if (ciStatus === 'failed')
     autoMergeDenyReason = 'CI checks failed on pull request head'
+  else if (ciStatus !== 'passed' && !(ciStatus === 'pending' && input.requiredChecksEnforced === true))
+    autoMergeDenyReason = 'CI checks have not passed on pull request head'
   else if (blockingCount > 0)
     autoMergeDenyReason = `${blockingCount} blocking finding(s) remain`
   else if (advisoryRisk)

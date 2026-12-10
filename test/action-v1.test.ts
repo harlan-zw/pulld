@@ -3434,10 +3434,20 @@ describe('pulld action v1', () => {
             number: 70,
             state: 'open',
             node_id: 'PR_kwDO_70',
-            mergeable_state: 'clean',
-            head: { ref: 'feat/safe', repo: { full_name: 'harlan-zw/pulld' } },
+            mergeable_state: 'blocked',
+            head: { ref: 'feat/safe', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+            base: { ref: 'main' },
           }), { status: 200 })
         }
+        // GitHub enforces a required check on main, so native auto-merge waits for pending CI.
+        if (method === 'GET' && url.includes('/rules/branches/main'))
+          return new Response(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci / test' }] } }]), { status: 200 })
+        if (method === 'GET' && url.includes('/branches/main'))
+          return new Response(JSON.stringify({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } }), { status: 200 })
+        if (method === 'GET' && url.includes('/check-runs'))
+          return new Response(JSON.stringify({ total_count: 1, check_runs: [{ name: 'ci / test', status: 'in_progress', conclusion: null }] }), { status: 200 })
+        if (method === 'GET' && url.includes(`/commits/${headSha}/status`))
+          return new Response(JSON.stringify({ total_count: 0, statuses: [] }), { status: 200 })
         if (method === 'GET' && url.includes('/issues/70/comments')) {
           return new Response(JSON.stringify(
             postedComments.length > 0

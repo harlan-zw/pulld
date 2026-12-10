@@ -162,7 +162,8 @@ export function createGitHubRestHelper(options: GitHubRestHelperOptions): GitHub
       )
       if (credential._tag === 'Ok')
         return ok(credential.value.token)
-      if (access === 'read' && !effectiveSignal?.aborted) {
+      const isReadAccess = access === 'read' || access === 'statuses_read'
+      if (isReadAccess && !effectiveSignal?.aborted) {
         if (options.fallbackToTokenOnReadError && fallbackToken)
           return ok(fallbackToken)
         if (options.allowAnonymousRead)
@@ -173,7 +174,7 @@ export function createGitHubRestHelper(options: GitHubRestHelperOptions): GitHub
 
     if (fallbackToken)
       return ok(fallbackToken)
-    if (options.allowAnonymousRead && access === 'read')
+    if (options.allowAnonymousRead && (access === 'read' || access === 'statuses_read'))
       return ok(undefined)
     return err({ _tag: 'Authorization', message: missingMessage })
   }

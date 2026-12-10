@@ -158,9 +158,18 @@ describe('cli init and digest commands', () => {
           title: 'Fix sitemap robots directive',
           html_url: 'https://github.com/nuxt-modules/robots/pull/77',
           draft: false,
-          head: { repo: { full_name: 'nuxt-modules/robots' } },
+          head: { sha: 'sha77', repo: { full_name: 'nuxt-modules/robots' } },
+          base: { ref: 'main' },
         }])
       }
+      if (url.pathname === '/repos/nuxt-modules/robots/rules/branches/main')
+        return jsonResponse([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci / test' }] } }])
+      if (url.pathname === '/repos/nuxt-modules/robots/branches/main')
+        return jsonResponse({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } })
+      if (url.pathname === '/repos/nuxt-modules/robots/commits/sha77/check-runs')
+        return jsonResponse({ total_count: 1, check_runs: [{ name: 'ci / test', status: 'completed', conclusion: 'success' }] })
+      if (url.pathname === '/repos/nuxt-modules/robots/commits/sha77/status')
+        return jsonResponse({ statuses: [] })
       if (url.pathname === '/repos/nuxt-modules/robots/pulls/77/files')
         return jsonResponse([{ filename: '.github/workflows/ci.yml', status: 'modified', additions: 10, deletions: 2 }])
       if (url.pathname === '/repos/nuxt-modules/robots/issues/77/comments') {

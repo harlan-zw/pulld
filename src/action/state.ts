@@ -4,7 +4,7 @@ import type { EaseTier, PullRequestFile } from '../presets/merge-risk.ts'
 import type { PublisherIdentity } from '../profile.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import type { JsonObject, Result, TaskFailure } from '../types.ts'
-import type { GovernanceCiStatus, HeadCheckRunInput, HeadCommitStatusInput } from './router.ts'
+import type { GovernanceCiStatus, HeadCheckRunInput, HeadCiAssessment, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './router.ts'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { githubId, githubObject, parseRepositoryName } from '../github-auth.ts'
@@ -32,7 +32,7 @@ import {
 } from '../review-format.ts'
 import { truncateOutput } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
-import { computeHeadCiStatus } from './router.ts'
+import { computeHeadCiAssessment } from './router.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -824,38 +824,154 @@ export async function findOpenPullRequestByHeadSha(
   return ok(fallbackOpen)
 }
 
-export async function fetchHeadCiStatus(
+const MAX_CI_READ_PAGES = 10
+
+function parseRequiredAppId(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined
+}
+
+/**
+ * Reads the required status check contexts that GitHub enforces on `baseBranch`: active rulesets plus
+ * classic branch protection. Any failed or truncated read yields `Unknown`, so CI can never read passed.
+ */
+export async function fetchRequiredContexts(
+  repoPath: string,
+  baseBranch: string | undefined,
+  github: GitHubRestHelper,
+  repository?: string,
+): Promise<RequiredContextsRead> {
+  const branch = baseBranch?.trim()
+  if (!branch)
+    return { _tag: 'Unknown', reason: 'base branch is unknown' }
+  const encodedBranch = encodeURIComponent(branch)
+  const init = repository !== undefined ? { repository } : {}
+
+  const checks: RequiredCheckSpec[] = []
+  const seenChecks = new Set<string>()
+  const pushCheck = (context: string, appId?: number): void => {
+    const trimmed = context.trim()
+    if (!trimmed)
+      return
+    const key = `${trimmed}\0${appId ?? ''}`
+    if (seenChecks.has(key))
+      return
+    seenChecks.add(key)
+    checks.push(appId !== undefined ? { context: trimmed, appId } : { context: trimmed })
+  }
+
+  const rulesRes = await github.paginate('read', `${repoPath}/rules/branches/${encodedBranch}?per_page=100`, {
+    ...init,
+    maxPages: MAX_CI_READ_PAGES,
+    requireArray: true,
+    onPage: (items) => {
+      for (const rawRule of items) {
+        const rule = githubObject(rawRule)
+        if (rule?.type !== 'required_status_checks')
+          continue
+        const ruleChecks = githubObject(rule.parameters)?.required_status_checks
+        for (const rawCheck of Array.isArray(ruleChecks) ? ruleChecks : []) {
+          const checkObj = githubObject(rawCheck)
+          const context = checkObj?.context
+          if (typeof context === 'string')
+            pushCheck(context, parseRequiredAppId(checkObj?.integration_id))
+        }
+      }
+    },
+  })
+  if (rulesRes._tag === 'Err')
+    return { _tag: 'Unknown', reason: `ruleset read failed (${rulesRes.error.message})` }
+  if (rulesRes.value.truncated)
+    return { _tag: 'Unknown', reason: 'ruleset read exceeded the page limit' }
+
+  const branchRes = await github.request('read', `${repoPath}/branches/${encodedBranch}`, init)
+  if (branchRes._tag === 'Err')
+    return { _tag: 'Unknown', reason: `branch protection read failed (${branchRes.error.message})` }
+  const classic = githubObject(githubObject(githubObject(branchRes.value.data)?.protection)?.required_status_checks)
+  const classicCheckContexts = new Set<string>()
+  for (const rawCheck of Array.isArray(classic?.checks) ? classic.checks : []) {
+    const checkObj = githubObject(rawCheck)
+    const context = checkObj?.context
+    if (typeof context === 'string' && context.trim().length > 0) {
+      classicCheckContexts.add(context.trim())
+      pushCheck(context, parseRequiredAppId(checkObj?.app_id))
+    }
+  }
+  for (const context of Array.isArray(classic?.contexts) ? classic.contexts : []) {
+    if (typeof context === 'string' && !classicCheckContexts.has(context.trim()))
+      pushCheck(context)
+  }
+
+  const contexts = [...new Set(checks.map(check => check.context))]
+  return { _tag: 'Known', contexts, checks }
+}
+
+/**
+ * Reads the head CI assessment from every page of check runs and combined commit statuses.
+ * A failed or truncated read still preserves any observed failure, and never reads `passed`
+ * or `pendingBlockedByGitHub`.
+ */
+export async function fetchHeadCiAssessment(
   repoPath: string,
   headSha: string,
   github: GitHubRestHelper,
-): Promise<GovernanceCiStatus> {
+  requiredContexts: RequiredContextsRead,
+  repository?: string,
+): Promise<HeadCiAssessment> {
   const encodedSha = encodeURIComponent(headSha)
-  const [checkRunsRes, statusRes] = await Promise.all([
-    github.request('read', `${repoPath}/commits/${encodedSha}/check-runs?per_page=100`),
-    github.request('read', `${repoPath}/commits/${encodedSha}/status`),
-  ])
+  const init = repository !== undefined ? { repository } : {}
+  let readComplete = true
 
   const checkRuns: HeadCheckRunInput[] = []
-  if (checkRunsRes._tag === 'Ok') {
-    const body = githubObject(checkRunsRes.value.data)
-    const rawRuns = Array.isArray(body?.check_runs) ? body.check_runs : []
-    for (const rawRun of rawRuns) {
+  let checkRunsComplete = false
+  let seenCheckRuns = 0
+  for (let page = 1; page <= MAX_CI_READ_PAGES; page++) {
+    const pageRes = await github.request('read', `${repoPath}/commits/${encodedSha}/check-runs?per_page=100&page=${page}`, init)
+    if (pageRes._tag === 'Err')
+      break
+    const body = githubObject(pageRes.value.data)
+    if (!body || !Array.isArray(body.check_runs))
+      break
+    for (const rawRun of body.check_runs) {
       const run = githubObject(rawRun)
       if (!run || typeof run.name !== 'string' || typeof run.status !== 'string')
         continue
+      const runAppId = parseRequiredAppId(githubObject(run.app)?.id)
       checkRuns.push({
         name: run.name,
         status: run.status,
         conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
+        ...(runAppId !== undefined ? { appId: runAppId } : {}),
       })
     }
+    seenCheckRuns += body.check_runs.length
+    const totalCount = typeof body.total_count === 'number' ? body.total_count : undefined
+    if (totalCount !== undefined) {
+      if (seenCheckRuns >= totalCount) {
+        checkRunsComplete = true
+        break
+      }
+      if (body.check_runs.length === 0)
+        break
+    }
+    else if (body.check_runs.length < 100) {
+      checkRunsComplete = true
+      break
+    }
   }
+  if (!checkRunsComplete)
+    readComplete = false
 
   const commitStatuses: HeadCommitStatusInput[] = []
-  if (statusRes._tag === 'Ok') {
-    const body = githubObject(statusRes.value.data)
-    const rawStatuses = Array.isArray(body?.statuses) ? body.statuses : []
-    for (const rawStatus of rawStatuses) {
+  let statusesComplete = false
+  let seenStatuses = 0
+  for (let page = 1; page <= MAX_CI_READ_PAGES; page++) {
+    const statusRes = await github.request('statuses_read', `${repoPath}/commits/${encodedSha}/status?per_page=100&page=${page}`, init)
+    if (statusRes._tag === 'Err')
+      break
+    const statusBody = githubObject(statusRes.value.data)
+    if (!statusBody || !Array.isArray(statusBody.statuses))
+      break
+    for (const rawStatus of statusBody.statuses) {
       const status = githubObject(rawStatus)
       if (!status || typeof status.context !== 'string' || typeof status.state !== 'string')
         continue
@@ -864,7 +980,87 @@ export async function fetchHeadCiStatus(
         state: status.state,
       })
     }
+    seenStatuses += statusBody.statuses.length
+    const totalCount = typeof statusBody.total_count === 'number' ? statusBody.total_count : undefined
+    if (totalCount !== undefined) {
+      if (seenStatuses >= totalCount) {
+        statusesComplete = true
+        break
+      }
+      if (statusBody.statuses.length === 0)
+        break
+    }
+    else if (statusBody.statuses.length < 100) {
+      statusesComplete = true
+      break
+    }
+  }
+  if (!statusesComplete)
+    readComplete = false
+
+  const assessment = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts })
+  if (!readComplete) {
+    return {
+      status: assessment.status === 'failed' ? 'failed' : 'pending',
+      pendingBlockedByGitHub: false,
+    }
+  }
+  return assessment
+}
+
+/**
+ * Reads the head CI status from every page of check runs and combined commit statuses.
+ * A failed or truncated read can still prove `failed`, but never `passed`.
+ */
+export async function fetchHeadCiStatus(
+  repoPath: string,
+  headSha: string,
+  github: GitHubRestHelper,
+  requiredContexts: RequiredContextsRead,
+  repository?: string,
+): Promise<GovernanceCiStatus> {
+  return (await fetchHeadCiAssessment(repoPath, headSha, github, requiredContexts, repository)).status
+}
+
+/**
+ * Confirms that GitHub is actively blocking the pull request for the exact `headSha`
+ * and that the test merge commit (when distinct from `headSha`) has neither passed
+ * required checks nor failed CI.
+ */
+export async function verifyPendingCiBlockedByGitHub(
+  repoPath: string,
+  prNumber: number,
+  headSha: string,
+  github: GitHubRestHelper,
+  requiredContexts: RequiredContextsRead,
+  repository?: string,
+): Promise<{ blocked: boolean, failed: boolean }> {
+  const init = repository !== undefined ? { repository } : {}
+  const prRes = await github.request('read', `${repoPath}/pulls/${prNumber}`, init)
+  if (prRes._tag === 'Err')
+    return { blocked: false, failed: false }
+  const pr = githubObject(prRes.value.data)
+  if (!pr || pr.state !== 'open')
+    return { blocked: false, failed: false }
+
+  const prHeadSha = typeof githubObject(pr.head)?.sha === 'string'
+    ? String(githubObject(pr.head)?.sha).trim().toLowerCase()
+    : ''
+  if (prHeadSha.length > 0 && prHeadSha !== headSha.trim().toLowerCase())
+    return { blocked: false, failed: false }
+
+  const mergeableState = typeof pr.mergeable_state === 'string' ? pr.mergeable_state.trim().toLowerCase() : ''
+  if (mergeableState !== 'blocked')
+    return { blocked: false, failed: false }
+
+  const mergeCommitSha = typeof pr.merge_commit_sha === 'string' ? pr.merge_commit_sha.trim() : ''
+  if (GIT_SHA_PATTERN.test(mergeCommitSha) && mergeCommitSha.toLowerCase() !== headSha.trim().toLowerCase()) {
+    const mergeAssessment = await fetchHeadCiAssessment(repoPath, mergeCommitSha, github, requiredContexts, repository)
+    if (mergeAssessment.status === 'failed')
+      return { blocked: false, failed: true }
+    if (!mergeAssessment.pendingBlockedByGitHub)
+      return { blocked: false, failed: false }
   }
 
-  return computeHeadCiStatus({ checkRuns, commitStatuses })
+  return { blocked: true, failed: false }
 }

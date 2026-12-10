@@ -1,4 +1,4 @@
-import type { GovernanceCiStatus } from './action/router.ts'
+import type { RequiredContextsRead } from './action/router.ts'
 import type { LoadStateIssueOptions, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
@@ -59,15 +59,18 @@ import {
   capturePullRequestDiffText,
   collectPullRequestFilesFromGit,
   computeIncrementalReviewDiff,
+  fetchHeadCiAssessment,
   fetchHeadCiStatus,
   fetchIssueTriageEase,
   fetchOpenBotPriorFindings,
   fetchPullRequestFiles,
+  fetchRequiredContexts,
   findOpenPullRequestByHeadSha,
   formatStatePromptInstructions,
   inspectBotPrComments,
   loadStateIssue,
   toStateIssueJson,
+  verifyPendingCiBlockedByGitHub,
 } from './action/state.ts'
 import {
   buildVerifyEnv,
@@ -859,6 +862,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const commentTargetNumber = effectivePrNumber ?? effectiveIssueNumber ?? payloadIssueNumber
   let resolvedCheckRunPr: Record<string, unknown> | null = null
   let checkRunHeadIsFork = false
+  // Required status checks on the PR base branch gate head CI. An unknown base keeps CI pending.
+  const readCiRequiredContexts = async (): Promise<RequiredContextsRead> => {
+    let prBase = [payloadPr, resolvedCheckRunPr].map(pr => githubObject(pr?.base)?.ref).find(ref => typeof ref === 'string' && ref.trim().length > 0)
+    if (prBase === undefined && effectivePrNumber !== undefined) {
+      const prRes = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
+      prBase = prRes._tag === 'Ok' ? githubObject(githubObject(prRes.value.data)?.base)?.ref : undefined
+    }
+    return fetchRequiredContexts(repoPath, typeof prBase === 'string' ? prBase : undefined, githubHelper)
+  }
 
   const returnNeutralNoOp = async (message: string): Promise<Result<ActionRunResult, TaskFailure>> => {
     const neutral: ActionRunResult = {
@@ -1866,7 +1878,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             files: collectedFiles.files,
             isTrustedAuthor: trustTier === 'trusted',
             hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
-            ciPassing: (await fetchHeadCiStatus(repoPath, options.headSha, githubHelper)) === 'passed',
+            ciPassing: (await fetchHeadCiStatus(repoPath, options.headSha, githubHelper, await readCiRequiredContexts())) === 'passed',
           })
         : { _tag: 'Ineligible' as const, reason: cveStructurePrecheck._tag === 'Ineligible' ? cveStructurePrecheck.reason : 'GitHub CI verification unavailable.' }
 
@@ -3628,16 +3640,35 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       : finalProposals.filter(
           (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
         )
-    const headCiStatus: GovernanceCiStatus = autoMergeProposals.length > 0 && hasGitHubAuth
-      ? await fetchHeadCiStatus(repoPath, options.headSha, githubHelper)
-      : 'pending'
+    const headRequiredContexts: RequiredContextsRead = autoMergeProposals.length > 0 && hasGitHubAuth
+      ? await readCiRequiredContexts()
+      : { _tag: 'Unknown', reason: 'no auto-merge proposal' }
+    const headCiAssessment = autoMergeProposals.length > 0 && hasGitHubAuth
+      ? await fetchHeadCiAssessment(repoPath, options.headSha, githubHelper, headRequiredContexts)
+      : { status: 'pending' as const, pendingBlockedByGitHub: false }
+    let effectiveCiStatus = headCiAssessment.status
+    let effectiveRequiredChecksEnforced = false
+    if (effectiveCiStatus === 'pending' && headCiAssessment.pendingBlockedByGitHub && effectivePrNumber !== undefined && hasGitHubAuth) {
+      const verifiedBlock = await verifyPendingCiBlockedByGitHub(
+        repoPath,
+        effectivePrNumber,
+        options.headSha,
+        githubHelper,
+        headRequiredContexts,
+      )
+      if (verifiedBlock.failed)
+        effectiveCiStatus = 'failed'
+      else
+        effectiveRequiredChecksEnforced = verifiedBlock.blocked
+    }
     const governance = evaluatePostReviewGovernance({
       postReview: postReviewProposal,
       floor: mergeRiskFloor,
       trustTier,
       dismissedFingerprints,
       repoConfig,
-      ciStatus: headCiStatus,
+      ciStatus: effectiveCiStatus,
+      requiredChecksEnforced: effectiveRequiredChecksEnforced,
       ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
       ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
       repairLineage: priorRepairLineage,
