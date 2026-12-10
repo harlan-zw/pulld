@@ -52,8 +52,12 @@ pulld --help
 
 ### 1. Deploy the relay
 
+Clone the repository to deploy the Cloudflare relay Worker:
+
 ```bash
-(cd relay && pnpm install && pnpm exec wrangler deploy)
+git clone https://github.com/harlan-zw/pulld.git
+cd pulld/relay
+pnpm install && pnpm exec wrangler deploy
 ```
 
 Set `PULLD_DAEMON_TOKEN` and `PULLD_OIDC_ALLOWED_REPOS` (or `PULLD_OIDC_ALLOWED_OWNERS`). See [relay/README.md](./relay/README.md).
