@@ -810,6 +810,7 @@ export async function publishEnableAutoMerge(
     if (disableRes._tag === 'Err') {
       return err({
         _tag: 'Permanent',
+        unsafeState: true,
         message: `UNSAFE STATE on PR #${proposal.prNumber}: pull request target branch or head commit changed concurrently and rollback to disable auto-merge failed (${disableRes.error.message}). Disable auto-merge manually immediately.`,
       })
     }
@@ -819,6 +820,7 @@ export async function publishEnableAutoMerge(
     if (!disabledPr || (disabledPr.autoMergeRequest !== null && disabledPr.autoMergeRequest !== undefined)) {
       return err({
         _tag: 'Permanent',
+        unsafeState: true,
         message: `UNSAFE STATE on PR #${proposal.prNumber}: pull request target branch or head commit changed concurrently and GitHub did not confirm auto-merge was disabled. Disable auto-merge manually immediately.`,
       })
     }

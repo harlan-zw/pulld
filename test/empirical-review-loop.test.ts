@@ -1805,6 +1805,21 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
       isAutoMergeCandidate: false,
       isCveFastTrack: false,
     })._tag).toBe('Run')
+    // Auto-mergeable lockfile+test PR must also run dedicated security pass even when prodFiles === 0
+    const balanced = resolveReviewPolicy({ preset: 'balanced' })
+    if (balanced._tag !== 'Ok')
+      throw new Error('Expected balanced preset')
+    const lockTestFiles = [makeFile('pnpm-lock.yaml'), makeFile('test/helper.test.ts')]
+    const lockTestFloor = evaluateMergeRiskFloor(lockTestFiles, balanced.value.mergeRisk)
+    expect(lockTestFloor.prodFiles).toBe(0)
+    expect(shouldRunDedicatedSecurityPass({
+      reviewers: ['correctness', 'security'],
+      files: lockTestFiles,
+      floor: lockTestFloor,
+      isExternalFork: false,
+      isAutoMergeCandidate: true,
+      isCveFastTrack: false,
+    })._tag).toBe('Run')
   })
 
   it('rejects enable_auto_merge when PR base branch changed since review and rolls back on concurrent retargeting', async () => {
@@ -1928,6 +1943,7 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
     expect(unsafeRes._tag).toBe('Err')
     if (unsafeRes._tag === 'Err') {
       expect(unsafeRes.error._tag).toBe('Permanent')
+      expect(unsafeRes.error.unsafeState).toBe(true)
       expect(unsafeRes.error.message).toContain('UNSAFE STATE')
     }
   })

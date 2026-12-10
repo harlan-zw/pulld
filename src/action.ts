@@ -3453,6 +3453,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let postReviewGovernance: ReturnType<typeof evaluatePostReviewGovernance> | undefined
   let postReviewScoreBreakdown: ReviewScoreBreakdown | undefined
   let autoRepairSummary: AutoRepairRunSummary | undefined
+  let autoMergeUnsafeStateReason: string | undefined
 
   const rawHarnessIssues = finalProposals.filter(
     (proposal): proposal is HarnessIssueProposal => proposal.type === 'report_harness_issue',
@@ -3828,7 +3829,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         for (const autoMergeProposal of autoMergeProposals) {
           const autoMergeRes = await autoMergePublisher.publish(autoMergeProposal, options.signal)
           if (autoMergeRes._tag === 'Err') {
-            log(`[pulld] system: Warning: enable_auto_merge failed (non-fatal): ${autoMergeRes.error.message}`)
+            if (autoMergeRes.error.unsafeState === true) {
+              autoMergeUnsafeStateReason = autoMergeRes.error.message
+              log(`[pulld] system: Error: ${autoMergeRes.error.message}`)
+            }
+            else {
+              log(`[pulld] system: Warning: enable_auto_merge failed (non-fatal): ${autoMergeRes.error.message}`)
+            }
           }
           else {
             autoMergePublished.push(autoMergeRes.value)
@@ -3999,7 +4006,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (workingCommentId !== undefined && !postReviewPublished)
         await updateWorkingCommentStatus('⚪ **Skipped** · review produced no output')
       const blocked = hasBlockingReviewOutcome(finalProposals, dismissedFingerprints)
-      if (trigger === 'pr_review' && !postReviewPublished) {
+      if (autoMergeUnsafeStateReason) {
+        await completeCheckRun(
+          'failure',
+          'Auto-merge rollback unconfirmed',
+          autoMergeUnsafeStateReason,
+        )
+      }
+      else if (trigger === 'pr_review' && !postReviewPublished) {
         await completeCheckRun(
           'neutral',
           'Skipped',
@@ -4049,7 +4063,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     proposals: finalProposals,
     published,
     ...(autoRepairSummary ? { autoRepair: autoRepairSummary } : {}),
-    shouldFail: finalStatus === 'failed' || securityPassIncompleteReason !== undefined,
+    shouldFail: finalStatus === 'failed' || securityPassIncompleteReason !== undefined || autoMergeUnsafeStateReason !== undefined,
   }
 
   await writeSummaryIfConfigured(options.summaryPath, result, agentTrace)

@@ -143,8 +143,15 @@ export function shouldRunDedicatedSecurityPass(input: SecurityPassGateInput): Se
   if (input.floor.isProseOnly)
     return { _tag: 'Skip', reason: 'Pure prose/documentation pull request.' }
 
-  if (input.floor.prodFiles === 0 && !input.isCveFastTrack && !input.floor.hasProtectedPaths && !input.floor.hasSensitivePaths)
+  if (
+    input.floor.prodFiles === 0
+    && !input.isCveFastTrack
+    && !input.floor.hasProtectedPaths
+    && !input.floor.hasSensitivePaths
+    && !input.isAutoMergeCandidate
+  ) {
     return { _tag: 'Skip', reason: 'Only test or lockfile paths changed.' }
+  }
 
   const reasons: string[] = []
   if (input.isCveFastTrack)
