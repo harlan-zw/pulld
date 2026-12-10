@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { fetchHeadCiAssessment, fetchHeadCiStatus, fetchRequiredContexts } from '../src/action/state.ts'
+import { fetchHeadCiAssessment, fetchHeadCiStatus, fetchRequiredContexts, verifyPendingCiBlockedByGitHub } from '../src/action/state.ts'
 import { createGitHubRestHelper } from '../src/github.ts'
 
 const repoPath = '/repos/acme/app'
@@ -58,7 +58,114 @@ describe('fetchRequiredContexts', () => {
       return undefined
     })
     const read = await fetchRequiredContexts(repoPath, 'main', github)
-    expect(read).toEqual({ _tag: 'Known', contexts: ['ci / build', 'ci / lint'] })
+    expect(read._tag).toBe('Known')
+    if (read._tag === 'Known')
+      expect(read.contexts).toEqual(['ci / build', 'ci / lint'])
+  })
+
+  it('preserves required check app/integration IDs and enforces source matching', async () => {
+    const { github } = helperFor((url) => {
+      if (url.pathname === `${repoPath}/rules/branches/main`) {
+        return jsonResponse([
+          { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci / build', integration_id: 15368 }] } },
+        ])
+      }
+      if (url.pathname === `${repoPath}/branches/main`)
+        return jsonResponse(unprotectedBranch)
+      if (url.pathname === `${repoPath}/commits/${headSha}/check-runs`) {
+        // Wrong app ID (99999) reports passing for `ci / build` -> must NOT satisfy app 15368.
+        return jsonResponse({ total_count: 1, check_runs: [{ name: 'ci / build', status: 'completed', conclusion: 'success', app: { id: 99999 } }] })
+      }
+      if (url.pathname === `${repoPath}/commits/${headSha}/status`)
+        return jsonResponse({ total_count: 0, statuses: [] })
+      return undefined
+    })
+    const requiredRead = await fetchRequiredContexts(repoPath, 'main', github)
+    expect(requiredRead).toEqual({
+      _tag: 'Known',
+      contexts: ['ci / build'],
+      checks: [{ context: 'ci / build', appId: 15368 }],
+    })
+    expect(await fetchHeadCiAssessment(repoPath, headSha, github, requiredRead)).toEqual({
+      status: 'pending',
+      pendingBlockedByGitHub: true,
+    })
+
+    // Matching app ID (15368) satisfies the required check.
+    const matching = helperFor((url) => {
+      if (url.pathname === `${repoPath}/commits/${headSha}/check-runs`)
+        return jsonResponse({ total_count: 1, check_runs: [{ name: 'ci / build', status: 'completed', conclusion: 'success', app: { id: 15368 } }] })
+      if (url.pathname === `${repoPath}/commits/${headSha}/status`)
+        return jsonResponse({ total_count: 0, statuses: [] })
+      return undefined
+    })
+    expect(await fetchHeadCiAssessment(repoPath, headSha, matching.github, requiredRead)).toEqual({
+      status: 'passed',
+      pendingBlockedByGitHub: false,
+    })
+  })
+
+  it('requests statuses_read access when reading commit statuses with a GitHub App', async () => {
+    const requestedAccess: string[] = []
+    const github = createGitHubRestHelper({
+      repository: 'acme/app',
+      appAuth: {
+        appId: 42,
+        invalidate: () => {},
+        identity: async () => ({ _tag: 'Ok', value: { id: 42, slug: 'pulld-bot' } }),
+        token: async (_repo, access) => {
+          requestedAccess.push(access)
+          return { _tag: 'Ok', value: { token: `tok_${access}`, expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 } }
+        },
+      },
+      fetch: async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        if (url.pathname === `${repoPath}/commits/${headSha}/check-runs`)
+          return jsonResponse({ total_count: 1, check_runs: [{ name: 'ci / build', status: 'completed', conclusion: 'success' }] })
+        if (url.pathname === `${repoPath}/commits/${headSha}/status`)
+          return jsonResponse({ total_count: 0, statuses: [] })
+        return jsonResponse({ message: 'Not Found' }, 404)
+      },
+    })
+    expect(await fetchHeadCiStatus(repoPath, headSha, github, { _tag: 'Known', contexts: ['ci / build'] })).toBe('passed')
+    expect(requestedAccess).toContain('statuses_read')
+  })
+
+  it('verifies PR mergeable_state and test merge commit before trusting pending CI to block merge', async () => {
+    const req = { _tag: 'Known' as const, contexts: ['ci / build'] }
+    const mergeSha = 'deadbeef1234567890deadbeef1234567890dead'
+
+    // Clean PR (not blocked by GitHub) -> refuses to defer pending CI.
+    const cleanPr = helperFor((url) => {
+      if (url.pathname === `${repoPath}/pulls/12`)
+        return jsonResponse({ state: 'open', head: { sha: headSha }, mergeable_state: 'clean' })
+      return undefined
+    })
+    expect(await verifyPendingCiBlockedByGitHub(repoPath, 12, headSha, cleanPr.github, req)).toEqual({ blocked: false, failed: false })
+
+    // Blocked PR whose test merge commit already passed required checks -> refuses to defer pending head CI.
+    const passingMergeCommit = helperFor((url) => {
+      if (url.pathname === `${repoPath}/pulls/12`)
+        return jsonResponse({ state: 'open', head: { sha: headSha }, mergeable_state: 'blocked', merge_commit_sha: mergeSha })
+      if (url.pathname === `${repoPath}/commits/${mergeSha}/check-runs`)
+        return jsonResponse({ total_count: 1, check_runs: [{ name: 'ci / build', status: 'completed', conclusion: 'success' }] })
+      if (url.pathname === `${repoPath}/commits/${mergeSha}/status`)
+        return jsonResponse({ total_count: 0, statuses: [] })
+      return undefined
+    })
+    expect(await verifyPendingCiBlockedByGitHub(repoPath, 12, headSha, passingMergeCommit.github, req)).toEqual({ blocked: false, failed: false })
+
+    // Blocked PR whose test merge commit is also pending on required checks -> confirmed blocked.
+    const pendingMergeCommit = helperFor((url) => {
+      if (url.pathname === `${repoPath}/pulls/12`)
+        return jsonResponse({ state: 'open', head: { sha: headSha }, mergeable_state: 'blocked', merge_commit_sha: mergeSha })
+      if (url.pathname === `${repoPath}/commits/${mergeSha}/check-runs`)
+        return jsonResponse({ total_count: 1, check_runs: [{ name: 'ci / build', status: 'in_progress', conclusion: null }] })
+      if (url.pathname === `${repoPath}/commits/${mergeSha}/status`)
+        return jsonResponse({ total_count: 0, statuses: [] })
+      return undefined
+    })
+    expect(await verifyPendingCiBlockedByGitHub(repoPath, 12, headSha, pendingMergeCommit.github, req)).toEqual({ blocked: true, failed: false })
   })
 
   it('reads unknown when the ruleset read fails', async () => {

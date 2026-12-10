@@ -70,6 +70,7 @@ import {
   inspectBotPrComments,
   loadStateIssue,
   toStateIssueJson,
+  verifyPendingCiBlockedByGitHub,
 } from './action/state.ts'
 import {
   buildVerifyEnv,
@@ -3645,14 +3646,29 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const headCiAssessment = autoMergeProposals.length > 0 && hasGitHubAuth
       ? await fetchHeadCiAssessment(repoPath, options.headSha, githubHelper, headRequiredContexts)
       : { status: 'pending' as const, pendingBlockedByGitHub: false }
+    let effectiveCiStatus = headCiAssessment.status
+    let effectiveRequiredChecksEnforced = false
+    if (effectiveCiStatus === 'pending' && headCiAssessment.pendingBlockedByGitHub && effectivePrNumber !== undefined && hasGitHubAuth) {
+      const verifiedBlock = await verifyPendingCiBlockedByGitHub(
+        repoPath,
+        effectivePrNumber,
+        options.headSha,
+        githubHelper,
+        headRequiredContexts,
+      )
+      if (verifiedBlock.failed)
+        effectiveCiStatus = 'failed'
+      else
+        effectiveRequiredChecksEnforced = verifiedBlock.blocked
+    }
     const governance = evaluatePostReviewGovernance({
       postReview: postReviewProposal,
       floor: mergeRiskFloor,
       trustTier,
       dismissedFingerprints,
       repoConfig,
-      ciStatus: headCiAssessment.status,
-      requiredChecksEnforced: headCiAssessment.pendingBlockedByGitHub,
+      ciStatus: effectiveCiStatus,
+      requiredChecksEnforced: effectiveRequiredChecksEnforced,
       ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
       ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
       repairLineage: priorRepairLineage,

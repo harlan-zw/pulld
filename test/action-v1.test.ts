@@ -3434,8 +3434,8 @@ describe('pulld action v1', () => {
             number: 70,
             state: 'open',
             node_id: 'PR_kwDO_70',
-            mergeable_state: 'clean',
-            head: { ref: 'feat/safe', repo: { full_name: 'harlan-zw/pulld' } },
+            mergeable_state: 'blocked',
+            head: { ref: 'feat/safe', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
             base: { ref: 'main' },
           }), { status: 200 })
         }

@@ -42,6 +42,7 @@ export interface HeadCheckRunInput {
   name: string
   status: string
   conclusion: string | null
+  appId?: number | null
 }
 
 export interface HeadCommitStatusInput {
@@ -49,9 +50,15 @@ export interface HeadCommitStatusInput {
   state: string
 }
 
+export interface RequiredCheckSpec {
+  context: string
+  /** Positive GitHub App / integration ID when required check is pinned to a specific source; omitted means any source. */
+  appId?: number
+}
+
 /** Required status check contexts on the base branch. `Unknown` means the read failed, so CI can never read passed. */
 export type RequiredContextsRead
-  = | { _tag: 'Known', contexts: readonly string[] }
+  = | { _tag: 'Known', contexts: readonly string[], checks?: readonly RequiredCheckSpec[] }
     | { _tag: 'Unknown', reason: string }
 
 export type CheckRunRouteDecision
@@ -120,6 +127,43 @@ export function enforcedRequiredContexts(read: RequiredContextsRead): string[] {
   return [...new Set(read.contexts.map(context => context.trim()).filter(context => context.length > 0 && !isPulldCiContext(context)))]
 }
 
+/** Required check specs that GitHub enforces on the base branch, preserving source app pinning when known. */
+export function enforcedRequiredChecks(read: RequiredContextsRead): RequiredCheckSpec[] {
+  if (read._tag === 'Unknown')
+    return []
+  const raw: readonly RequiredCheckSpec[] = read.checks
+    ?? read.contexts.map(context => ({ context }))
+  const seen = new Set<string>()
+  const out: RequiredCheckSpec[] = []
+  for (const item of raw) {
+    const context = item.context.trim()
+    if (context.length === 0 || isPulldCiContext(context))
+      continue
+    const appId = typeof item.appId === 'number' && Number.isInteger(item.appId) && item.appId > 0
+      ? item.appId
+      : undefined
+    const key = `${context}\0${appId ?? ''}`
+    if (seen.has(key))
+      continue
+    seen.add(key)
+    out.push(appId !== undefined ? { context, appId } : { context })
+  }
+  return out
+}
+
+function checkRunMatchesSpec(run: { name: string, appId?: number | null }, spec: RequiredCheckSpec): boolean {
+  if (run.name.trim() !== spec.context)
+    return false
+  if (spec.appId === undefined)
+    return true
+  return typeof run.appId === 'number' && run.appId === spec.appId
+}
+
+function commitStatusMatchesSpec(status: { context: string }, spec: RequiredCheckSpec): boolean {
+  // Commit status API entries do not carry a GitHub App integration ID, so they cannot satisfy app-pinned checks.
+  return spec.appId === undefined && status.context.trim() === spec.context
+}
+
 export interface HeadCiAssessment {
   status: GovernanceCiStatus
   /** True only when CI is pending, GitHub enforces required contexts, and every unresolved check is required. */
@@ -134,61 +178,74 @@ export function computeHeadCiAssessment(input: {
   const externalCheckRuns = input.checkRuns.filter(run => run.name.trim().length > 0 && !isPulldCiContext(run.name))
   const externalStatuses = (input.commitStatuses ?? []).filter(status => status.context.trim().length > 0 && !isPulldCiContext(status.context))
 
-  const enforced = enforcedRequiredContexts(input.requiredContexts)
-  const enforcedSet = new Set(enforced)
-  const passingContexts = new Set<string>()
-  const unresolvedContexts = new Set<string>()
+  const enforcedChecks = enforcedRequiredChecks(input.requiredContexts)
+  const passingRuns: Array<{ name: string, appId?: number | null }> = []
+  const unresolvedRuns: Array<{ name: string, appId?: number | null }> = []
+  const passingStatuses: Array<{ context: string }> = []
+  const unresolvedStatuses: Array<{ context: string }> = []
 
-  const reported = new Set([...externalCheckRuns.map(run => run.name.trim()), ...externalStatuses.map(status => status.context.trim())])
   let hasPending = input.requiredContexts._tag === 'Unknown'
-    || enforced.some(context => !reported.has(context))
   if (externalCheckRuns.length === 0 && externalStatuses.length === 0)
     hasPending = true
 
   for (const run of externalCheckRuns) {
-    const context = run.name.trim()
     const status = run.status.trim().toLowerCase()
     const conclusion = run.conclusion?.trim().toLowerCase() ?? ''
     if (status === 'completed') {
       if (FAILING_CHECK_CONCLUSIONS.has(conclusion))
         return { status: 'failed', pendingBlockedByGitHub: false }
       if (PASSING_CHECK_CONCLUSIONS.has(conclusion)) {
-        passingContexts.add(context)
+        passingRuns.push(run)
       }
       else {
         hasPending = true
-        unresolvedContexts.add(context)
+        unresolvedRuns.push(run)
       }
     }
     else {
       hasPending = true
-      unresolvedContexts.add(context)
+      unresolvedRuns.push(run)
     }
   }
 
   for (const status of externalStatuses) {
-    const context = status.context.trim()
     const state = status.state.trim().toLowerCase()
     if (state === 'failure' || state === 'error')
       return { status: 'failed', pendingBlockedByGitHub: false }
     if (state === 'success') {
-      passingContexts.add(context)
+      passingStatuses.push(status)
     }
     else {
       hasPending = true
-      unresolvedContexts.add(context)
+      unresolvedStatuses.push(status)
     }
   }
+
+  const isRequiredCheckPassing = (spec: RequiredCheckSpec): boolean => {
+    const hasPassing = passingRuns.some(run => checkRunMatchesSpec(run, spec))
+      || passingStatuses.some(status => commitStatusMatchesSpec(status, spec))
+    if (!hasPassing)
+      return false
+    const hasUnresolved = unresolvedRuns.some(run => checkRunMatchesSpec(run, spec))
+      || unresolvedStatuses.some(status => commitStatusMatchesSpec(status, spec))
+    return !hasUnresolved
+  }
+
+  const hasUnresolvedRequired = enforcedChecks.some(spec => !isRequiredCheckPassing(spec))
+  if (hasUnresolvedRequired)
+    hasPending = true
 
   if (!hasPending)
     return { status: 'passed', pendingBlockedByGitHub: false }
 
-  const hasUnresolvedRequired = enforced.some(context => !passingContexts.has(context) || unresolvedContexts.has(context))
-  const hasUnresolvedNonRequired = [...unresolvedContexts].some(context => !enforcedSet.has(context))
+  const hasUnresolvedNonRequired
+    = unresolvedRuns.some(run => !enforcedChecks.some(spec => checkRunMatchesSpec(run, spec)))
+      || unresolvedStatuses.some(status => !enforcedChecks.some(spec => commitStatusMatchesSpec(status, spec)))
+
   return {
     status: 'pending',
     pendingBlockedByGitHub: input.requiredContexts._tag === 'Known'
-      && enforced.length > 0
+      && enforcedChecks.length > 0
       && hasUnresolvedRequired
       && !hasUnresolvedNonRequired,
   }
