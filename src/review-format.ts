@@ -312,9 +312,7 @@ export function formatReviewedShaMarker(headSha: string): string {
 export function normalizeBranchRefName(baseRef: string): string {
   return baseRef
     .trim()
-    .replace(/^refs\/heads\//, '')
-    .replace(/^refs\/remotes\/origin\//, '')
-    .replace(/^origin\//, '')
+    .replace(/^(?:refs\/remotes\/origin\/|refs\/heads\/|origin\/)/, '')
 }
 
 export function formatReviewedBaseMarker(baseRef: string): string {

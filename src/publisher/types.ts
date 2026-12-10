@@ -194,10 +194,7 @@ export function normalizeBaseBranch(baseRef?: string): string {
   const trimmed = baseRef?.trim()
   if (!trimmed)
     return 'main'
-  return trimmed
-    .replace(/^refs\/remotes\/origin\//, '')
-    .replace(/^refs\/heads\//, '')
-    .replace(/^origin\//, '')
+  return trimmed.replace(/^(?:refs\/remotes\/origin\/|refs\/heads\/|origin\/)/, '')
 }
 
 export function isUnsafeRawDiffPath(filePath: string): boolean {
