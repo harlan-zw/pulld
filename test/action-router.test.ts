@@ -364,7 +364,7 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
       ciStatus: 'pending',
     })
     expect(pendingUnenforced.autoMergeAllowed).toBe(false)
-    expect(pendingUnenforced.autoMergeDenyReason).toContain('confidence')
+    expect(pendingUnenforced.autoMergeDenyReason).toContain('CI checks have not passed')
 
     const pendingEnforced = evaluatePostReviewGovernance({
       postReview: cleanReview,
@@ -419,6 +419,40 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
     })
     expect(failedCi.autoMergeAllowed).toBe(false)
     expect(failedCi.autoMergeDenyReason).toContain('CI checks failed')
+
+    // Pending CI without GitHub-enforced required checks blocks auto-merge even with a low confidence threshold
+    const lowConfidenceConfig = {
+      ...repoDisabledConfig,
+      policy: {
+        ...repoDisabledConfig.policy,
+        fastMerge: { ...repoDisabledConfig.policy.fastMerge, minConfidence: 1 },
+      },
+    }
+    const pendingUnenforced = evaluatePostReviewGovernance({
+      postReview: cleanReview,
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: lowConfidenceConfig,
+      ciStatus: 'pending',
+      requiredChecksEnforced: false,
+      prLabels: [DEFAULT_AUTO_MERGE_LABEL],
+    })
+    expect(pendingUnenforced.autoMergeAllowed).toBe(false)
+    expect(pendingUnenforced.autoMergeDenyReason).toContain('CI checks have not passed')
+
+    // Pending CI with GitHub-enforced required checks covering all unresolved checks still allows auto-merge
+    const pendingEnforced = evaluatePostReviewGovernance({
+      postReview: cleanReview,
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoDisabledConfig,
+      ciStatus: 'pending',
+      requiredChecksEnforced: true,
+      prLabels: [DEFAULT_AUTO_MERGE_LABEL],
+    })
+    expect(pendingEnforced.autoMergeAllowed).toBe(true)
 
     // Sensitive paths still block even with harlan-agent-auto-merge label
     expect(evaluatePostReviewGovernance({

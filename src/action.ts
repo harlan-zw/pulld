@@ -1,4 +1,4 @@
-import type { GovernanceCiStatus, RequiredContextsRead } from './action/router.ts'
+import type { RequiredContextsRead } from './action/router.ts'
 import type { LoadStateIssueOptions, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
@@ -34,7 +34,6 @@ import {
   buildAutoRepairPrompt,
   computeNextRepairLineage,
   DEFAULT_AUTO_MERGE_LABEL,
-  enforcedRequiredContexts,
   evaluateAutoRepairHandoff,
   evaluatePostReviewGovernance,
   extractEffectivePreviousHeadline,
@@ -60,6 +59,7 @@ import {
   capturePullRequestDiffText,
   collectPullRequestFilesFromGit,
   computeIncrementalReviewDiff,
+  fetchHeadCiAssessment,
   fetchHeadCiStatus,
   fetchIssueTriageEase,
   fetchOpenBotPriorFindings,
@@ -3642,17 +3642,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const headRequiredContexts: RequiredContextsRead = autoMergeProposals.length > 0 && hasGitHubAuth
       ? await readCiRequiredContexts()
       : { _tag: 'Unknown', reason: 'no auto-merge proposal' }
-    const headCiStatus: GovernanceCiStatus = autoMergeProposals.length > 0 && hasGitHubAuth
-      ? await fetchHeadCiStatus(repoPath, options.headSha, githubHelper, headRequiredContexts)
-      : 'pending'
+    const headCiAssessment = autoMergeProposals.length > 0 && hasGitHubAuth
+      ? await fetchHeadCiAssessment(repoPath, options.headSha, githubHelper, headRequiredContexts)
+      : { status: 'pending' as const, pendingBlockedByGitHub: false }
     const governance = evaluatePostReviewGovernance({
       postReview: postReviewProposal,
       floor: mergeRiskFloor,
       trustTier,
       dismissedFingerprints,
       repoConfig,
-      ciStatus: headCiStatus,
-      requiredChecksEnforced: enforcedRequiredContexts(headRequiredContexts).length > 0,
+      ciStatus: headCiAssessment.status,
+      requiredChecksEnforced: headCiAssessment.pendingBlockedByGitHub,
       ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
       ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
       repairLineage: priorRepairLineage,

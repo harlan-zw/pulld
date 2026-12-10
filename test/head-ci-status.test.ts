@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { fetchHeadCiStatus, fetchRequiredContexts } from '../src/action/state.ts'
+import { fetchHeadCiAssessment, fetchHeadCiStatus, fetchRequiredContexts } from '../src/action/state.ts'
 import { createGitHubRestHelper } from '../src/github.ts'
 
 const repoPath = '/repos/acme/app'
@@ -119,5 +119,63 @@ describe('fetchHeadCiStatus', () => {
       return undefined
     })
     expect(await fetchHeadCiStatus(repoPath, headSha, github, { _tag: 'Known', contexts: [] })).toBe('pending')
+  })
+
+  it('preserves known commit status failures across partial or paginated status pages', async () => {
+    const { github, requested } = helperFor((url) => {
+      if (url.pathname === `${repoPath}/commits/${headSha}/check-runs`)
+        return jsonResponse({ total_count: 1, check_runs: [run('ci / build')] })
+      if (url.pathname === `${repoPath}/commits/${headSha}/status`) {
+        const page = url.searchParams.get('page') ?? '1'
+        return page === '1'
+          ? jsonResponse({ total_count: 101, statuses: [{ context: 'legacy / lint', state: 'failure' }] })
+          : jsonResponse({ message: 'Forbidden' }, 403)
+      }
+      return undefined
+    })
+    const assessment = await fetchHeadCiAssessment(repoPath, headSha, github, required)
+    expect(assessment).toEqual({ status: 'failed', pendingBlockedByGitHub: false })
+    expect(requested.filter(path => path.includes('/status'))).toHaveLength(2)
+  })
+
+  it('only marks pending CI blocked by GitHub when every unresolved check is required and reads completed', async () => {
+    // Required check pending, no unresolved non-required checks -> GitHub holds merge.
+    const requiredPending = helperFor((url) => {
+      if (url.pathname === `${repoPath}/commits/${headSha}/check-runs`)
+        return jsonResponse({ total_count: 1, check_runs: [{ name: 'ci / build', status: 'in_progress', conclusion: null }] })
+      if (url.pathname === `${repoPath}/commits/${headSha}/status`)
+        return jsonResponse({ total_count: 0, statuses: [] })
+      return undefined
+    })
+    expect(await fetchHeadCiAssessment(repoPath, headSha, requiredPending.github, required)).toEqual({
+      status: 'pending',
+      pendingBlockedByGitHub: true,
+    })
+
+    // Required check passed, non-required check still running -> GitHub would merge early.
+    const nonRequiredPending = helperFor((url) => {
+      if (url.pathname === `${repoPath}/commits/${headSha}/check-runs`)
+        return jsonResponse({ total_count: 2, check_runs: [run('ci / build'), { name: 'ci / e2e', status: 'in_progress', conclusion: null }] })
+      if (url.pathname === `${repoPath}/commits/${headSha}/status`)
+        return jsonResponse({ total_count: 0, statuses: [] })
+      return undefined
+    })
+    expect(await fetchHeadCiAssessment(repoPath, headSha, nonRequiredPending.github, required)).toEqual({
+      status: 'pending',
+      pendingBlockedByGitHub: false,
+    })
+
+    // Required check pending AND non-required check pending -> GitHub does not block on the non-required check.
+    const mixedPending = helperFor((url) => {
+      if (url.pathname === `${repoPath}/commits/${headSha}/check-runs`)
+        return jsonResponse({ total_count: 2, check_runs: [{ name: 'ci / build', status: 'in_progress', conclusion: null }, { name: 'ci / e2e', status: 'in_progress', conclusion: null }] })
+      if (url.pathname === `${repoPath}/commits/${headSha}/status`)
+        return jsonResponse({ total_count: 0, statuses: [] })
+      return undefined
+    })
+    expect(await fetchHeadCiAssessment(repoPath, headSha, mixedPending.github, required)).toEqual({
+      status: 'pending',
+      pendingBlockedByGitHub: false,
+    })
   })
 })

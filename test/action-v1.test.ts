@@ -3444,6 +3444,10 @@ describe('pulld action v1', () => {
           return new Response(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci / test' }] } }]), { status: 200 })
         if (method === 'GET' && url.includes('/branches/main'))
           return new Response(JSON.stringify({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } }), { status: 200 })
+        if (method === 'GET' && url.includes('/check-runs'))
+          return new Response(JSON.stringify({ total_count: 1, check_runs: [{ name: 'ci / test', status: 'in_progress', conclusion: null }] }), { status: 200 })
+        if (method === 'GET' && url.includes(`/commits/${headSha}/status`))
+          return new Response(JSON.stringify({ total_count: 0, statuses: [] }), { status: 200 })
         if (method === 'GET' && url.includes('/issues/70/comments')) {
           return new Response(JSON.stringify(
             postedComments.length > 0

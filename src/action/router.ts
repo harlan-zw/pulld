@@ -120,43 +120,86 @@ export function enforcedRequiredContexts(read: RequiredContextsRead): string[] {
   return [...new Set(read.contexts.map(context => context.trim()).filter(context => context.length > 0 && !isPulldCiContext(context)))]
 }
 
+export interface HeadCiAssessment {
+  status: GovernanceCiStatus
+  /** True only when CI is pending, GitHub enforces required contexts, and every unresolved check is required. */
+  pendingBlockedByGitHub: boolean
+}
+
+export function computeHeadCiAssessment(input: {
+  checkRuns: readonly HeadCheckRunInput[]
+  commitStatuses?: readonly HeadCommitStatusInput[]
+  requiredContexts: RequiredContextsRead
+}): HeadCiAssessment {
+  const externalCheckRuns = input.checkRuns.filter(run => run.name.trim().length > 0 && !isPulldCiContext(run.name))
+  const externalStatuses = (input.commitStatuses ?? []).filter(status => status.context.trim().length > 0 && !isPulldCiContext(status.context))
+
+  const enforced = enforcedRequiredContexts(input.requiredContexts)
+  const enforcedSet = new Set(enforced)
+  const passingContexts = new Set<string>()
+  const unresolvedContexts = new Set<string>()
+
+  const reported = new Set([...externalCheckRuns.map(run => run.name.trim()), ...externalStatuses.map(status => status.context.trim())])
+  let hasPending = input.requiredContexts._tag === 'Unknown'
+    || enforced.some(context => !reported.has(context))
+  if (externalCheckRuns.length === 0 && externalStatuses.length === 0)
+    hasPending = true
+
+  for (const run of externalCheckRuns) {
+    const context = run.name.trim()
+    const status = run.status.trim().toLowerCase()
+    const conclusion = run.conclusion?.trim().toLowerCase() ?? ''
+    if (status === 'completed') {
+      if (FAILING_CHECK_CONCLUSIONS.has(conclusion))
+        return { status: 'failed', pendingBlockedByGitHub: false }
+      if (PASSING_CHECK_CONCLUSIONS.has(conclusion)) {
+        passingContexts.add(context)
+      }
+      else {
+        hasPending = true
+        unresolvedContexts.add(context)
+      }
+    }
+    else {
+      hasPending = true
+      unresolvedContexts.add(context)
+    }
+  }
+
+  for (const status of externalStatuses) {
+    const context = status.context.trim()
+    const state = status.state.trim().toLowerCase()
+    if (state === 'failure' || state === 'error')
+      return { status: 'failed', pendingBlockedByGitHub: false }
+    if (state === 'success') {
+      passingContexts.add(context)
+    }
+    else {
+      hasPending = true
+      unresolvedContexts.add(context)
+    }
+  }
+
+  if (!hasPending)
+    return { status: 'passed', pendingBlockedByGitHub: false }
+
+  const hasUnresolvedRequired = enforced.some(context => !passingContexts.has(context) || unresolvedContexts.has(context))
+  const hasUnresolvedNonRequired = [...unresolvedContexts].some(context => !enforcedSet.has(context))
+  return {
+    status: 'pending',
+    pendingBlockedByGitHub: input.requiredContexts._tag === 'Known'
+      && enforced.length > 0
+      && hasUnresolvedRequired
+      && !hasUnresolvedNonRequired,
+  }
+}
+
 export function computeHeadCiStatus(input: {
   checkRuns: readonly HeadCheckRunInput[]
   commitStatuses?: readonly HeadCommitStatusInput[]
   requiredContexts: RequiredContextsRead
 }): GovernanceCiStatus {
-  const externalCheckRuns = input.checkRuns.filter(run => run.name.trim().length > 0 && !isPulldCiContext(run.name))
-  const externalStatuses = (input.commitStatuses ?? []).filter(status => status.context.trim().length > 0 && !isPulldCiContext(status.context))
-
-  const reported = new Set([...externalCheckRuns.map(run => run.name.trim()), ...externalStatuses.map(status => status.context.trim())])
-  let hasPending = input.requiredContexts._tag === 'Unknown'
-    || enforcedRequiredContexts(input.requiredContexts).some(context => !reported.has(context))
-  if (externalCheckRuns.length === 0 && externalStatuses.length === 0)
-    hasPending = true
-
-  for (const run of externalCheckRuns) {
-    const status = run.status.trim().toLowerCase()
-    const conclusion = run.conclusion?.trim().toLowerCase() ?? ''
-    if (status === 'completed') {
-      if (FAILING_CHECK_CONCLUSIONS.has(conclusion))
-        return 'failed'
-      if (!PASSING_CHECK_CONCLUSIONS.has(conclusion))
-        hasPending = true
-    }
-    else {
-      hasPending = true
-    }
-  }
-
-  for (const status of externalStatuses) {
-    const state = status.state.trim().toLowerCase()
-    if (state === 'failure' || state === 'error')
-      return 'failed'
-    if (state !== 'success')
-      hasPending = true
-  }
-
-  return hasPending ? 'pending' : 'passed'
+  return computeHeadCiAssessment(input).status
 }
 
 export function extractLabelNames(rawLabels: unknown): string[] {
@@ -611,6 +654,8 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason = 'untrusted or external fork pull requests are not eligible'
   else if (ciStatus === 'failed')
     autoMergeDenyReason = 'CI checks failed on pull request head'
+  else if (ciStatus !== 'passed' && !(ciStatus === 'pending' && input.requiredChecksEnforced === true))
+    autoMergeDenyReason = 'CI checks have not passed on pull request head'
   else if (blockingCount > 0)
     autoMergeDenyReason = `${blockingCount} blocking finding(s) remain`
   else if (advisoryRisk)
