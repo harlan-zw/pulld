@@ -14,8 +14,10 @@ import {
 } from './github-auth.ts'
 import { createGitHubRestHelper, mapGitHubPullRequestFiles } from './github.ts'
 import {
+  collectGitHubOutcomeRecords,
   computeDxFunnelMetrics,
   evaluateOutcomeCircuitBreaker,
+  formatOutcomeSummaryMarker,
   renderOutcomeHealthSection,
 } from './outcomes.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
@@ -52,6 +54,10 @@ export interface FleetDigestOptions {
   githubApiUrl?: string
   updatedAt?: string
   outcomes?: readonly OutcomeRecord[]
+  /** When true and `outcomes` is not supplied, collect merged PR outcomes live from GitHub across `repos`. */
+  collectOutcomes?: boolean
+  /** Rolling window in days for live outcome collection (default 30). */
+  outcomeWindowDays?: number
   circuitBreakerPolicy?: Partial<CircuitBreakerPolicy>
   fetch?: typeof globalThis.fetch
   signal?: AbortSignal
@@ -433,13 +439,48 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
   }
 
   const updatedAt = options.updatedAt ?? new Date().toISOString()
+  let effectiveOutcomes: readonly OutcomeRecord[] | undefined = options.outcomes
+  let outcomeCollectionComplete = true
+  const outcomeWindowDays = options.outcomeWindowDays ?? 30
+  if (effectiveOutcomes === undefined && options.collectOutcomes === true) {
+    const collected: OutcomeRecord[] = []
+    const nowDate = new Date(updatedAt)
+    for (const repo of repos) {
+      const outcomeRes = await collectGitHubOutcomeRecords({
+        repo,
+        github,
+        windowDays: outcomeWindowDays,
+        now: Number.isFinite(nowDate.getTime()) ? nowDate : new Date(),
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      if (outcomeRes._tag === 'Err') {
+        outcomeCollectionComplete = false
+        warnings.push(`\`${repo}\`: failed to collect merged PR outcomes (${outcomeRes.error.message})`)
+        continue
+      }
+      if (!outcomeRes.value.complete) {
+        outcomeCollectionComplete = false
+        warnings.push(`\`${repo}\`: merged PR outcome collection truncated before reaching window boundary`)
+      }
+      collected.push(...outcomeRes.value.records)
+    }
+    effectiveOutcomes = collected
+  }
   let dxFunnel: DxFunnelMetrics | undefined
   let circuitBreaker: CircuitBreakerStatus | undefined
   let outcomeHealthMarkdown: string | undefined
-  if (options.outcomes && options.outcomes.length > 0) {
-    dxFunnel = computeDxFunnelMetrics(options.outcomes)
-    circuitBreaker = evaluateOutcomeCircuitBreaker(options.outcomes, options.circuitBreakerPolicy)
-    outcomeHealthMarkdown = renderOutcomeHealthSection(dxFunnel, circuitBreaker)
+  if (effectiveOutcomes && effectiveOutcomes.length > 0 && outcomeCollectionComplete) {
+    dxFunnel = computeDxFunnelMetrics(effectiveOutcomes)
+    circuitBreaker = evaluateOutcomeCircuitBreaker(effectiveOutcomes, options.circuitBreakerPolicy)
+    outcomeHealthMarkdown = `${formatOutcomeSummaryMarker(dxFunnel, circuitBreaker, outcomeWindowDays)}\n${renderOutcomeHealthSection(dxFunnel, circuitBreaker)}`
+  }
+  else if (!outcomeCollectionComplete) {
+    const collectedCount = effectiveOutcomes?.length ?? 0
+    outcomeHealthMarkdown = [
+      '### Outer loop health & DX funnel',
+      '',
+      `⚠️ **Circuit breaker withheld (incomplete outcome coverage)** · collected \`${collectedCount}\` merged PRs across partial repository/window data. See warnings below before relying on fleet health.`,
+    ].join('\n')
   }
   const body = renderFleetDigestWithExtras(needsYouPrs, trackingIssues, warnings, updatedAt, outcomeHealthMarkdown)
 

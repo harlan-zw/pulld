@@ -13,6 +13,7 @@ export interface TaskFailure {
   message: string
   retryAt?: string
   usage?: Usage
+  unsafeState?: boolean
 }
 
 export type Result<T, E = TaskFailure> = { _tag: 'Ok', value: T } | { _tag: 'Err', error: E }

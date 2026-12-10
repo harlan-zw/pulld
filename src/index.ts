@@ -70,9 +70,11 @@ export type {
 export { classifyDeterministicIntentDelta } from './intent-delta.ts'
 export type { DeterministicIntentDeltaInput, DiffIntentClass, IntentDeltaDecision } from './intent-delta.ts'
 export {
+  collectGitHubOutcomeRecords,
   computeDxFunnelMetrics,
   DEFAULT_CIRCUIT_BREAKER_POLICY,
   evaluateOutcomeCircuitBreaker,
+  formatOutcomeSummaryMarker,
   renderOutcomeHealthSection,
 } from './outcomes.ts'
 export type {
@@ -80,6 +82,8 @@ export type {
   CircuitBreakerAction,
   CircuitBreakerPolicy,
   CircuitBreakerStatus,
+  CollectGitHubOutcomesOptions,
+  CollectGitHubOutcomesResult,
   DxFunnelMetrics,
   OutcomeKind,
   OutcomeRecord,

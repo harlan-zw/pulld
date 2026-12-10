@@ -1,3 +1,11 @@
+import type { GitHubRestHelper } from './github.ts'
+import type { Result, TaskFailure } from './types.ts'
+import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
+import { githubId, githubObject, parseRepositoryName } from './github-auth.ts'
+import { ok } from './types.ts'
+
+const DEFAULT_OUTCOME_AUTO_MERGE_LABEL = 'harlan-agent-auto-merge'
+
 export type OutcomeKind = 'clean' | 'reverted' | 'fix_forward' | 'incident' | 'smoke_failed'
 
 export interface OutcomeRecord {
@@ -290,4 +298,183 @@ export function renderOutcomeHealthSection(
   }
 
   return lines.join('\n')
+}
+
+export interface CollectGitHubOutcomesOptions {
+  repo: string
+  github: GitHubRestHelper
+  windowDays?: number
+  maxPages?: number
+  autoMergeLabel?: string
+  now?: Date
+  signal?: AbortSignal
+}
+
+export interface CollectGitHubOutcomesResult {
+  records: OutcomeRecord[]
+  complete: boolean
+  truncated: boolean
+}
+
+const DEFAULT_OUTCOME_WINDOW_DAYS = 30
+const DEFAULT_OUTCOME_MAX_PAGES = 2
+
+/**
+ * Collects merged PR outcome records from GitHub over a rolling window (zero LLM spend).
+ *
+ * Detects post-merge reverts and fix-forward regression PRs via title/body lineage markers
+ * so `pulld digest` and outer-loop retros can evaluate the circuit breaker and DX funnel live.
+ */
+export async function collectGitHubOutcomeRecords(
+  options: CollectGitHubOutcomesOptions,
+): Promise<Result<CollectGitHubOutcomesResult, TaskFailure>> {
+  const parsedRepo = parseRepositoryName(options.repo)
+  if (parsedRepo._tag === 'Err')
+    return parsedRepo
+
+  const windowDays = Math.max(1, Math.min(90, Math.round(options.windowDays ?? DEFAULT_OUTCOME_WINDOW_DAYS)))
+  const maxPages = Math.max(1, Math.min(5, Math.round(options.maxPages ?? DEFAULT_OUTCOME_MAX_PAGES)))
+  const nowMs = (options.now ?? new Date()).getTime()
+  const cutoffMs = nowMs - windowDays * 24 * 60 * 60 * 1000
+  const autoMergeLabel = (options.autoMergeLabel ?? DEFAULT_OUTCOME_AUTO_MERGE_LABEL).trim().toLowerCase()
+  const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
+
+  interface RawMergedPr {
+    number: number
+    title: string
+    body: string
+    createdAt?: string
+    mergedAt: string
+    headSha: string
+    autoMerged: boolean
+  }
+
+  const allMerged: RawMergedPr[] = []
+  const pageRes = await options.github.paginate(
+    'read',
+    `${repoPath}/pulls?state=closed&sort=updated&direction=desc&per_page=100`,
+    {
+      maxPages,
+      repository: options.repo,
+      ...(options.signal ? { signal: options.signal } : {}),
+      onPage: (items) => {
+        let sawWithinWindow = false
+        for (const raw of items) {
+          const obj = githubObject(raw)
+          if (!obj || !githubId(obj.number))
+            continue
+          const updatedAt = typeof obj.updated_at === 'string' ? Date.parse(obj.updated_at) : Number.NaN
+          if (Number.isFinite(updatedAt) && updatedAt >= cutoffMs)
+            sawWithinWindow = true
+          if (typeof obj.merged_at !== 'string')
+            continue
+          const mergedMs = Date.parse(obj.merged_at)
+          if (!Number.isFinite(mergedMs) || mergedMs < cutoffMs)
+            continue
+          const headObj = githubObject(obj.head)
+          const headSha = typeof headObj?.sha === 'string' ? headObj.sha : ''
+          const rawLabels = Array.isArray(obj.labels) ? obj.labels : []
+          const labelNames = rawLabels
+            .map(item => githubObject(item)?.name)
+            .filter((name): name is string => typeof name === 'string')
+            .map(name => name.trim().toLowerCase())
+          const hasAutoMergeObj = obj.auto_merge !== null && obj.auto_merge !== undefined
+          const autoMerged = hasAutoMergeObj || (autoMergeLabel.length > 0 && labelNames.includes(autoMergeLabel))
+          allMerged.push({
+            number: obj.number,
+            title: typeof obj.title === 'string' ? obj.title : '',
+            body: typeof obj.body === 'string' ? obj.body : '',
+            ...(typeof obj.created_at === 'string' ? { createdAt: obj.created_at } : {}),
+            mergedAt: obj.merged_at,
+            headSha,
+            autoMerged,
+          })
+        }
+        return sawWithinWindow
+      },
+    },
+  )
+  if (pageRes._tag === 'Err')
+    return pageRes
+
+  const normalizedRepo = `${parsedRepo.value.owner}/${parsedRepo.value.name}`.toLowerCase()
+  const revertedByPr = new Map<number, number>()
+  const fixForwardByPr = new Map<number, number>()
+  for (const pr of allMerged) {
+    const revertTarget = detectRevertTarget(pr.title, pr.body)
+    if (
+      revertTarget?.targetPrNumber !== undefined
+      && revertTarget.targetPrNumber !== pr.number
+      && (!revertTarget.targetRepo || revertTarget.targetRepo === normalizedRepo)
+      && !revertedByPr.has(revertTarget.targetPrNumber)
+    ) {
+      revertedByPr.set(revertTarget.targetPrNumber, pr.number)
+      continue
+    }
+    const fixTarget = detectFixForwardTarget(pr.title, pr.body)
+    if (
+      fixTarget?.targetPrNumber !== undefined
+      && fixTarget.targetPrNumber !== pr.number
+      && (!fixTarget.targetRepo || fixTarget.targetRepo === normalizedRepo)
+      && !fixForwardByPr.has(fixTarget.targetPrNumber)
+    ) {
+      fixForwardByPr.set(fixTarget.targetPrNumber, pr.number)
+    }
+  }
+
+  const records: OutcomeRecord[] = allMerged.map((pr) => {
+    const revertingPr = revertedByPr.get(pr.number)
+    const fixForwardPr = fixForwardByPr.get(pr.number)
+    const outcome: OutcomeKind = revertingPr !== undefined
+      ? 'reverted'
+      : fixForwardPr !== undefined
+        ? 'fix_forward'
+        : 'clean'
+    const linkedIncidentRef = revertingPr !== undefined
+      ? `#${revertingPr}`
+      : fixForwardPr !== undefined
+        ? `#${fixForwardPr}`
+        : undefined
+    return {
+      repo: options.repo,
+      prNumber: pr.number,
+      headSha: pr.headSha,
+      mergedAt: pr.mergedAt,
+      reviewVerdict: pr.autoMerged ? 'Fast' : 'Unknown',
+      mergeRisk: 'Unknown',
+      autoMerged: pr.autoMerged,
+      reviewRounds: 1,
+      ...(pr.createdAt ? { firstPushAt: pr.createdAt } : {}),
+      outcome,
+      ...(linkedIncidentRef ? { linkedIncidentRef } : {}),
+    }
+  })
+
+  return ok({
+    records,
+    complete: !pageRes.value.truncated,
+    truncated: pageRes.value.truncated,
+  })
+}
+
+/** Formats a compact machine-readable HTML marker with outer-loop telemetry for downstream consumers. */
+export function formatOutcomeSummaryMarker(
+  metrics: DxFunnelMetrics,
+  breaker: CircuitBreakerStatus,
+  windowDays = DEFAULT_OUTCOME_WINDOW_DAYS,
+): string {
+  const payload = {
+    windowDays,
+    status: breaker._tag,
+    recommendedAction: breaker.recommendedAction,
+    totalMerged: breaker.totalMerged,
+    reverts: breaker.reverts,
+    fixForwards: breaker.fixForwards,
+    autoMergedEscapes: breaker.autoMergedEscapes,
+    revertsPerThousand: breaker.revertsPerThousand,
+    zeroHumanMergeShare: metrics.zeroHumanMergeShare,
+    firstPushToMergeMedianHours: metrics.firstPushToMergeMedianHours,
+  }
+  const safeJson = JSON.stringify(payload).replaceAll('-->', '--\\u003e')
+  return `<!-- pulld:outcomes-summary:${safeJson} -->`
 }

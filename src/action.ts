@@ -143,6 +143,7 @@ import {
 import {
   extractFindingSummaryByFingerprint,
   extractRepairLineage,
+  extractReviewedBaseRef,
   extractReviewedSha,
   findingFingerprint,
   formatDismissedMarker,
@@ -784,6 +785,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const payloadPrForPolicy = githubObject(options.eventPayload?.pull_request)
   const payloadBaseRef = typeof githubObject(payloadPrForPolicy?.base)?.ref === 'string'
     ? (githubObject(payloadPrForPolicy?.base)!.ref as string).trim() || undefined
+    : undefined
+  const payloadBaseSha = typeof githubObject(payloadPrForPolicy?.base)?.sha === 'string'
+    ? (githubObject(payloadPrForPolicy?.base)!.sha as string).trim() || undefined
     : undefined
   const payloadDefaultBranch = isPlainObject(options.eventPayload?.repository) && typeof options.eventPayload.repository.default_branch === 'string'
     ? options.eventPayload.repository.default_branch.trim() || undefined
@@ -1747,7 +1751,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   // Keep PR reviews strictly read-only even when the workflow allowlist includes propose_patch for Repair handoff.
   if (trigger === 'pr_review' && allowedOutputs.includes('propose_patch') && allowedOutputs.includes('post_review'))
     allowedOutputs = allowedOutputs.filter(output => output !== 'propose_patch')
-  const effectiveAutoMergeLabel = repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
+  let effectiveAutoMergeLabel = repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
   if (
     trigger === 'pr_review'
     && trustTier === 'trusted'
@@ -1797,6 +1801,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         )
         if (nestedRes._tag === 'Ok') {
           repoConfig = nestedRes.value
+          if (repoConfig.autoMergeLabel)
+            effectiveAutoMergeLabel = repoConfig.autoMergeLabel
           const refreshedProtected = [...new Set([
             ...(options.protectedPaths ?? []),
             ...(repoConfig.protectedPaths ?? []),
@@ -1868,13 +1874,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         log(`[pulld] system: ${cveFastTrack.reason} Enabling CVE fast-track auto-merge.`)
       }
 
+      const autoMergeOptIn = hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel)
+      const repoAllowsAutoMerge = repoConfig.autoMerge !== false || autoMergeOptIn
       const securityDecision = shouldRunDedicatedSecurityPass({
         reviewers: repoConfig.policy.reviewers,
         files: collectedFiles.files,
         floor: mergeRiskFloor,
-        isAutoMergeCandidate: allowedOutputs.includes('enable_auto_merge')
+        isAutoMergeCandidate: repoAllowsAutoMerge && (
+          allowedOutputs.includes('enable_auto_merge')
           || repoConfig.autoMerge === true
-          || hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel),
+          || autoMergeOptIn
+        ),
+        isCveFastTrack: cveFastTrack._tag === 'Eligible',
         isExternalFork: trustTier === 'untrusted',
         ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
       })
@@ -2044,6 +2055,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // PR review pre-flight: lookup prior overview, dismissed fingerprints, open inline findings, incremental diff, live Reviewing placeholder, and Check Run mirror.
   let lastReviewedSha: string | undefined
+  let lastReviewedBaseRef: string | undefined
   let previousHeadline: string | undefined
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
@@ -2128,6 +2140,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     if (existingOverview) {
       lastReviewedSha = extractReviewedSha(existingOverview.body)
+      lastReviewedBaseRef = extractReviewedBaseRef(existingOverview.body)
       previousHeadline = extractEffectivePreviousHeadline(existingOverview.body)
       priorRepairLineage = extractRepairLineage(existingOverview.body)
       if (hasRepairLineage(priorRepairLineage)) {
@@ -2145,7 +2158,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
 
     const isAutomaticPrEvent = normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'
-    if (lastReviewedSha && !forceFullReview) {
+    const prBaseTargetChanged = Boolean(
+      (effectivePolicyBaseRef && lastReviewedBaseRef && lastReviewedBaseRef !== effectivePolicyBaseRef)
+      || (options.eventPayload?.action === 'edited' && isPlainObject(options.eventPayload?.changes) && 'base' in options.eventPayload.changes),
+    )
+    if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged) {
       if (isAutomaticPrEvent && lastReviewedSha.toLowerCase() === options.headSha.toLowerCase()) {
         await postNoReviewableChangesCheckRun(lastReviewedSha)
         return returnNeutralNoOp(`Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
@@ -3436,6 +3453,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let postReviewGovernance: ReturnType<typeof evaluatePostReviewGovernance> | undefined
   let postReviewScoreBreakdown: ReviewScoreBreakdown | undefined
   let autoRepairSummary: AutoRepairRunSummary | undefined
+  let autoMergeUnsafeStateReason: string | undefined
 
   const rawHarnessIssues = finalProposals.filter(
     (proposal): proposal is HarnessIssueProposal => proposal.type === 'report_harness_issue',
@@ -3729,7 +3747,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
-        ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef } : {}),
+        ...(payloadBaseSha ? { baseSha: payloadBaseSha } : {}),
         ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
         ...(verifiedExpectedBaseBranches.size > 0 ? { verifiedExpectedBaseBranches } : {}),
         headSha: options.headSha,
@@ -3810,7 +3829,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         for (const autoMergeProposal of autoMergeProposals) {
           const autoMergeRes = await autoMergePublisher.publish(autoMergeProposal, options.signal)
           if (autoMergeRes._tag === 'Err') {
-            log(`[pulld] system: Warning: enable_auto_merge failed (non-fatal): ${autoMergeRes.error.message}`)
+            if (autoMergeRes.error.unsafeState === true) {
+              autoMergeUnsafeStateReason = autoMergeRes.error.message
+              log(`[pulld] system: Error: ${autoMergeRes.error.message}`)
+            }
+            else {
+              log(`[pulld] system: Warning: enable_auto_merge failed (non-fatal): ${autoMergeRes.error.message}`)
+            }
           }
           else {
             autoMergePublished.push(autoMergeRes.value)
@@ -3981,7 +4006,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (workingCommentId !== undefined && !postReviewPublished)
         await updateWorkingCommentStatus('⚪ **Skipped** · review produced no output')
       const blocked = hasBlockingReviewOutcome(finalProposals, dismissedFingerprints)
-      if (trigger === 'pr_review' && !postReviewPublished) {
+      if (autoMergeUnsafeStateReason) {
+        await completeCheckRun(
+          'failure',
+          'Auto-merge rollback unconfirmed',
+          autoMergeUnsafeStateReason,
+        )
+      }
+      else if (trigger === 'pr_review' && !postReviewPublished) {
         await completeCheckRun(
           'neutral',
           'Skipped',
@@ -4031,7 +4063,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     proposals: finalProposals,
     published,
     ...(autoRepairSummary ? { autoRepair: autoRepairSummary } : {}),
-    shouldFail: finalStatus === 'failed' || securityPassIncompleteReason !== undefined,
+    shouldFail: finalStatus === 'failed' || securityPassIncompleteReason !== undefined || autoMergeUnsafeStateReason !== undefined,
   }
 
   await writeSummaryIfConfigured(options.summaryPath, result, agentTrace)

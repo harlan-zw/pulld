@@ -71,9 +71,38 @@ const ENABLE_AUTO_MERGE_MUTATION = `mutation($pullRequestId: ID!, $mergeMethod: 
   enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: $mergeMethod }) {
     pullRequest {
       id
+      baseRefName
+      baseRefOid
+      headRefOid
       autoMergeRequest {
         enabledAt
         mergeMethod
+      }
+    }
+  }
+}`
+
+const ENABLE_AUTO_MERGE_WITH_HEAD_MUTATION = `mutation($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod!, $expectedHeadOid: GitObjectID!) {
+  enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: $mergeMethod, expectedHeadOid: $expectedHeadOid }) {
+    pullRequest {
+      id
+      baseRefName
+      baseRefOid
+      headRefOid
+      autoMergeRequest {
+        enabledAt
+        mergeMethod
+      }
+    }
+  }
+}`
+
+const DISABLE_AUTO_MERGE_MUTATION = `mutation($pullRequestId: ID!) {
+  disablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId }) {
+    pullRequest {
+      id
+      autoMergeRequest {
+        enabledAt
       }
     }
   }
@@ -274,6 +303,7 @@ export async function publishPostReview(
     : renderLegacyReviewComment({
         repository: options.repository,
         ...(options.headSha ? { headSha: options.headSha } : {}),
+        ...(baseBranch ? { baseRef: baseBranch } : {}),
         prNumber: proposal.prNumber,
         event: proposal.event,
         body: proposal.body,
@@ -669,6 +699,28 @@ export async function publishEnableAutoMerge(
       message: `Cannot enable auto-merge on PR #${proposal.prNumber}: fork pull requests are not eligible.`,
     })
   }
+  const liveHeadSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
+  if (options.headSha && liveHeadSha && liveHeadSha.toLowerCase() !== options.headSha.toLowerCase()) {
+    return err({
+      _tag: 'Authorization',
+      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: head commit moved from ${options.headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)} since review.`,
+    })
+  }
+  const baseObj = githubObject(prObj.base)
+  const liveBaseRef = typeof baseObj?.ref === 'string' ? baseObj.ref.trim() : ''
+  const liveBaseSha = typeof baseObj?.sha === 'string' ? baseObj.sha.trim() : ''
+  if (options.baseRef && liveBaseRef && liveBaseRef !== options.baseRef) {
+    return err({
+      _tag: 'Authorization',
+      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: base branch changed from "${options.baseRef}" to "${liveBaseRef}" since review; fresh review required.`,
+    })
+  }
+  if (options.baseSha && liveBaseSha && liveBaseSha.toLowerCase() !== options.baseSha.toLowerCase()) {
+    return err({
+      _tag: 'Authorization',
+      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: base commit moved since review; fresh review required.`,
+    })
+  }
 
   const filesRes = await github.paginate(
     'review',
@@ -727,14 +779,56 @@ export async function publishEnableAutoMerge(
   }
 
   const mergeMethod = proposal.mergeMethod ?? 'SQUASH'
-  const gqlRes = await githubGraphql(
-    'review',
-    ENABLE_AUTO_MERGE_MUTATION,
-    { pullRequestId: nodeId, mergeMethod },
-    signal,
-  )
+  const gqlRes = options.headSha
+    ? await githubGraphql(
+        'review',
+        ENABLE_AUTO_MERGE_WITH_HEAD_MUTATION,
+        { pullRequestId: nodeId, mergeMethod, expectedHeadOid: options.headSha },
+        signal,
+      )
+    : await githubGraphql(
+        'review',
+        ENABLE_AUTO_MERGE_MUTATION,
+        { pullRequestId: nodeId, mergeMethod },
+        signal,
+      )
   if (gqlRes._tag === 'Err')
     return gqlRes
+
+  const gqlData = githubObject(gqlRes.value)
+  const gqlPayload = githubObject(gqlData?.enablePullRequestAutoMerge)
+  const gqlPr = githubObject(gqlPayload?.pullRequest)
+  const returnedBaseRef = typeof gqlPr?.baseRefName === 'string' ? gqlPr.baseRefName.trim() : ''
+  const returnedBaseSha = typeof gqlPr?.baseRefOid === 'string' ? gqlPr.baseRefOid.trim() : ''
+  const returnedHeadSha = typeof gqlPr?.headRefOid === 'string' ? gqlPr.headRefOid.trim() : ''
+  const baseRefDrifted = Boolean(options.baseRef && returnedBaseRef && returnedBaseRef !== options.baseRef)
+  const baseShaDrifted = Boolean(options.baseSha && returnedBaseSha && returnedBaseSha.toLowerCase() !== options.baseSha.toLowerCase())
+  const headShaDrifted = Boolean(options.headSha && returnedHeadSha && returnedHeadSha.toLowerCase() !== options.headSha.toLowerCase())
+  if (baseRefDrifted || baseShaDrifted || headShaDrifted) {
+    const rollbackSignal = AbortSignal.timeout(10_000)
+    const disableRes = await githubGraphql('review', DISABLE_AUTO_MERGE_MUTATION, { pullRequestId: nodeId }, rollbackSignal)
+    if (disableRes._tag === 'Err') {
+      return err({
+        _tag: 'Permanent',
+        unsafeState: true,
+        message: `UNSAFE STATE on PR #${proposal.prNumber}: pull request target branch or head commit changed concurrently and rollback to disable auto-merge failed (${disableRes.error.message}). Disable auto-merge manually immediately.`,
+      })
+    }
+    const disableData = githubObject(disableRes.value)
+    const disablePayload = githubObject(disableData?.disablePullRequestAutoMerge)
+    const disabledPr = githubObject(disablePayload?.pullRequest)
+    if (!disabledPr || (disabledPr.autoMergeRequest !== null && disabledPr.autoMergeRequest !== undefined)) {
+      return err({
+        _tag: 'Permanent',
+        unsafeState: true,
+        message: `UNSAFE STATE on PR #${proposal.prNumber}: pull request target branch or head commit changed concurrently and GitHub did not confirm auto-merge was disabled. Disable auto-merge manually immediately.`,
+      })
+    }
+    return err({
+      _tag: 'Authorization',
+      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: pull request target branch or head commit changed concurrently; auto-merge disabled.`,
+    })
+  }
 
   return ok({
     type: 'enable_auto_merge',
