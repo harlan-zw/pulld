@@ -1,4 +1,4 @@
-import type { AutomationContext, AutomationScriptReturn } from 'pulld'
+import type { AutomationContext, AutomationScriptReturn } from 'pulldemon'
 
 export const secrets = ['CLOUDFLARE_API_TOKEN'] as const
 

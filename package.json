@@ -1,5 +1,5 @@
 {
-  "name": "pulld",
+  "name": "pulldemon",
   "type": "module",
   "version": "0.17.2",
   "description": "Self-hosted, zero-API-key, agent-agnostic pull request daemon for GitHub primitives.",
@@ -48,7 +48,8 @@
     }
   },
   "bin": {
-    "pulld": "./bin/pulld.mjs"
+    "pulld": "./bin/pulld.mjs",
+    "pulldemon": "./bin/pulld.mjs"
   },
   "files": [
     "COMPLIANCE.md",

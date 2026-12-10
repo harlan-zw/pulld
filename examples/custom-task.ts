@@ -1,4 +1,4 @@
-import { definePulldPlugin, err, ok } from 'pulld'
+import { definePulldPlugin, err, ok } from 'pulldemon'
 
 export const customIdentityPlugin = definePulldPlugin({
   name: 'example-custom-bot',
