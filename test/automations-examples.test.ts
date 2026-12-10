@@ -789,13 +789,16 @@ describe('examples/automations/perf-review.ts', () => {
     controlPercent: number
     verified?: boolean
     kind?: string
+    commit?: string
     parentCommit?: string | null
+    gitParentCommit?: string | null
     rawPayload?: string | Record<string, unknown>
     extraBenchmarks?: Array<Record<string, unknown>>
   }
 
   interface PerfMockOptions {
     missingNotesRef?: boolean
+    trailingUnmeasuredCommits?: Array<{ sha: string, parentSha: string }>
     compareResponses?: Record<string, { status: string, files?: Array<{ filename?: string, previous_filename?: string }> } | 'error'>
   }
 
@@ -807,11 +810,25 @@ describe('examples/automations/perf-review.ts', () => {
     samples: PerfSampleInput[],
     options: PerfMockOptions = {},
   ): AutomationProcessRunner {
-    const commits = samples.map((_, idx) => ({
-      sha: shaForIndex(idx),
-    }))
+    const commits = samples.map((sample, idx) => {
+      const defaultParent = idx > 0 ? shaForIndex(idx - 1) : '0'.repeat(40)
+      const gitParent = sample.gitParentCommit !== undefined
+        ? sample.gitParentCommit
+        : (sample.parentCommit === undefined ? defaultParent : sample.parentCommit)
+      return {
+        sha: shaForIndex(idx),
+        parents: gitParent ? [{ sha: gitParent }] : [],
+      }
+    })
+    const allCommits = [
+      ...commits,
+      ...(options.trailingUnmeasuredCommits ?? []).map(item => ({
+        sha: item.sha,
+        parents: [{ sha: item.parentSha }],
+      })),
+    ]
     // GitHub commits API returns newest first
-    const newestFirst = [...commits].reverse()
+    const newestFirst = [...allCommits].reverse()
     const treeEntries = commits.map((c, idx) => ({
       path: `${c.sha.slice(0, 2)}/${c.sha.slice(2)}`,
       type: 'blob',
@@ -831,7 +848,7 @@ describe('examples/automations/perf-review.ts', () => {
         const defaultParent = i > 0 ? commits[i - 1]!.sha : '0'.repeat(40)
         const payload = {
           harness: 1,
-          commit: commits[i]!.sha,
+          commit: sample.commit ?? commits[i]!.sha,
           parentCommit: sample.parentCommit === undefined ? defaultParent : sample.parentCommit,
           measuredAt: `2026-12-${String(i + 1).padStart(2, '0')}T00:00:00Z`,
           benchmarks: [
@@ -1154,6 +1171,116 @@ describe('examples/automations/perf-review.ts', () => {
     expect(codeGap._tag).toBe('Ok')
     if (codeGap._tag === 'Ok')
       expect(codeGap.value.decision).toEqual({ _tag: 'Skip' })
+
+    // Regression before an unmeasured code gap followed by 10 consecutive 0% deltas must NOT close an open stateIssue
+    const postGapSteadySamples: PerfSampleInput[] = [
+      { headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 },
+      { headMin: 120, parentMin: 100, deltaPercent: 20, controlPercent: 1 },
+      { headMin: 120, parentMin: 120, deltaPercent: 0, controlPercent: 1, parentCommit: gapParent },
+      ...Array.from({ length: 9 }, () => ({ headMin: 120, parentMin: 120, deltaPercent: 0, controlPercent: 1 })),
+    ]
+    const postGapRes = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('perf-review'),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(postGapSteadySamples, {
+        compareResponses: {
+          [`${shaForIndex(1)}...${gapParent}`]: {
+            status: 'ahead',
+            files: [{ filename: 'src/engine.ts' }],
+          },
+        },
+      }),
+    })
+    expect(postGapRes._tag).toBe('Ok')
+    if (postGapRes._tag === 'Ok')
+      expect(postGapRes.value.decision).toEqual({ _tag: 'Skip' })
+
+    // Unmeasured code commit at HEAD (after latestMeasuredCommit) must NOT close an open stateIssue
+    const headCodeCommit = 'e'.repeat(40)
+    const steadySamples = Array.from({ length: 10 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 }))
+    const unmeasuredHeadRes = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: headCodeCommit,
+      stateIssue: makeStateIssue('perf-review'),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(steadySamples, {
+        trailingUnmeasuredCommits: [{ sha: headCodeCommit, parentSha: shaForIndex(9) }],
+        compareResponses: {
+          [`${shaForIndex(9)}...${headCodeCommit}`]: {
+            status: 'ahead',
+            files: [{ filename: 'src/query.ts' }],
+          },
+        },
+      }),
+    })
+    expect(unmeasuredHeadRes._tag).toBe('Ok')
+    if (unmeasuredHeadRes._tag === 'Ok')
+      expect(unmeasuredHeadRes.value.decision).toEqual({ _tag: 'Skip' })
+  })
+
+  it('rejects invalid delta factors and forged note commit/parent SHAs against Git history', async () => {
+    // Corrupted deltaPercent <= -100 produces an invalid factor and must NOT close an open stateIssue
+    const invalidFactorSamples: PerfSampleInput[] = [
+      ...Array.from({ length: 5 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      { headMin: 0, parentMin: 100, deltaPercent: -100, controlPercent: 1 },
+      ...Array.from({ length: 4 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+    ]
+    const invalidFactorRes = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('perf-review'),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(invalidFactorSamples),
+    })
+    expect(invalidFactorRes._tag).toBe('Ok')
+    if (invalidFactorRes._tag === 'Ok')
+      expect(invalidFactorRes.value.decision).toEqual({ _tag: 'Skip' })
+
+    // Note forging parentCommit to match prev commit while Git's real parent differs must NOT bridge continuity
+    const forgedParentSamples: PerfSampleInput[] = [
+      ...Array.from({ length: 7 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      { headMin: 120, parentMin: 100, deltaPercent: 20, controlPercent: 1 },
+      { headMin: 120, parentMin: 120, deltaPercent: 0, controlPercent: 1, parentCommit: shaForIndex(7), gitParentCommit: 'f'.repeat(40) },
+      { headMin: 120, parentMin: 120, deltaPercent: 0, controlPercent: 1 },
+    ]
+    const forgedParentRes = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('perf-review'),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(forgedParentSamples),
+    })
+    expect(forgedParentRes._tag).toBe('Ok')
+    if (forgedParentRes._tag === 'Ok')
+      expect(forgedParentRes.value.decision).toEqual({ _tag: 'Skip' })
+
+    // Note whose payload commit SHA disagrees with the Git note target commit is discarded
+    const mismatchedCommitSamples: PerfSampleInput[] = [
+      ...Array.from({ length: 9 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      { headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1, commit: 'a'.repeat(40) },
+    ]
+    const mismatchedCommitRes = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('perf-review'),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(mismatchedCommitSamples),
+    })
+    expect(mismatchedCommitRes._tag).toBe('Ok')
+    if (mismatchedCommitRes._tag === 'Ok')
+      expect(mismatchedCommitRes.value.decision).toEqual({ _tag: 'Skip' })
   })
 
   it('discards malformed notes or duplicate benchmark IDs and avoids premature stateIssue closure', async () => {

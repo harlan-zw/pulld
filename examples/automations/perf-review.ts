@@ -29,6 +29,7 @@ interface GitBlobResponse {
 
 interface RepoCommitItem {
   sha?: string
+  parents?: Array<{ sha?: string }>
 }
 
 interface GitCompareFile {
@@ -203,6 +204,7 @@ function evaluateBenchmarkSeries(
   // parent chain (bridging only verified perf-ignored docs/LICENSE gaps) and compound paired
   // deltas so neither runner speed nor unmeasured code commits can fabricate persistence or
   // hide a recovery.
+  let encounteredInvalidFactor = false
   for (let i = 0; i <= series.length - persistenceCount; i++) {
     const onset = series[i]!
     if (!clearsSlowdownThreshold(onset))
@@ -223,8 +225,10 @@ function evaluateBenchmarkSeries(
         if (!isContinuousLink(prev, next, bridgedGaps))
           break
         const nextFactor = 1 + next.deltaPercent / 100
-        if (!Number.isFinite(nextFactor) || nextFactor <= 0)
+        if (!Number.isFinite(nextFactor) || nextFactor <= 0) {
+          encounteredInvalidFactor = true
           break
+        }
         cumulativeFactor *= nextFactor
         const cumulativeDeltaPercent = (cumulativeFactor - 1) * 100
         stayedElevated = cumulativeDeltaPercent >= threshold
@@ -274,13 +278,15 @@ function evaluateBenchmarkSeries(
   else {
     let cumulativeFactor = 1
     let valid = true
-    for (let k = 1; k < driftSeries.length; k++) {
+    for (let k = 0; k < driftSeries.length; k++) {
       const factor = 1 + driftSeries[k]!.deltaPercent / 100
       if (!Number.isFinite(factor) || factor <= 0) {
         valid = false
+        encounteredInvalidFactor = true
         break
       }
-      cumulativeFactor *= factor
+      if (k > 0)
+        cumulativeFactor *= factor
     }
     if (valid)
       driftPercent = (cumulativeFactor - 1) * 100
@@ -309,7 +315,14 @@ function evaluateBenchmarkSeries(
     }
   }
 
-  return { regression: null, opportunity: null, judged: true }
+  // Only allow auto-closing a stateIssue when the entire inspected series was continuously
+  // evaluated with valid factors (no unbridged code gap that could hide an unresolved regression).
+  const isSeriesContinuous = isCountSeries || driftSeries.length === series.length
+  return {
+    regression: null,
+    opportunity: null,
+    judged: isSeriesContinuous && !encounteredInvalidFactor && driftPercent !== null,
+  }
 }
 
 export default async function perfReview(ctx: AutomationContext): Promise<AutomationScriptReturn> {
@@ -350,6 +363,21 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
     const normalizedSha = entry.path.replaceAll('/', '').toLowerCase()
     if (/^[0-9a-f]{40}$/.test(normalizedSha))
       blobByCommitSha.set(normalizedSha, entry.sha)
+  }
+
+  const gitFirstParentByCommit = new Map<string, string | null>()
+  let latestRepoCommit: string | null = null
+  for (const item of recentCommits) {
+    const sha = item.sha?.toLowerCase() ?? ''
+    if (!/^[0-9a-f]{40}$/.test(sha))
+      continue
+    if (latestRepoCommit === null)
+      latestRepoCommit = sha
+    const firstParentRaw = Array.isArray(item.parents) && typeof item.parents[0]?.sha === 'string'
+      ? item.parents[0].sha.trim().toLowerCase()
+      : null
+    const firstParent = firstParentRaw && /^[0-9a-f]{40}$/.test(firstParentRaw) ? firstParentRaw : null
+    gitFirstParentByCommit.set(sha, firstParent)
   }
 
   const orderedShas = recentCommits
@@ -393,6 +421,14 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
     }
     const measurement = parsedMeasurement as StoredMeasurement
 
+    if (
+      measurement.commit !== undefined
+      && (typeof measurement.commit !== 'string' || measurement.commit.trim().toLowerCase() !== commitSha)
+    ) {
+      discardedCount++
+      continue
+    }
+
     if (expectedHarness !== undefined && measurement.harness !== expectedHarness) {
       discardedCount++
       continue
@@ -427,14 +463,18 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
         continue
       }
 
-      const normalizedParentCommit = typeof measurement.parentCommit === 'string'
+      const noteParentCommit = typeof measurement.parentCommit === 'string'
         && /^[0-9a-f]{40}$/i.test(measurement.parentCommit.trim())
         ? measurement.parentCommit.trim().toLowerCase()
+        : null
+      const gitFirstParent = gitFirstParentByCommit.get(commitSha) ?? null
+      const verifiedParentCommit = noteParentCommit !== null && gitFirstParent !== null && noteParentCommit === gitFirstParent
+        ? noteParentCommit
         : null
 
       const point: UsablePoint = {
         commit: commitSha,
-        parentCommit: normalizedParentCommit,
+        parentCommit: verifiedParentCommit,
         kind: sample.kind ?? 'time',
         unit: sample.unit ?? null,
         headMin,
@@ -464,6 +504,13 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
       if (!gapPairs.has(key))
         gapPairs.set(key, { prevCommit: prev.commit, nextParentCommit: next.parentCommit })
     }
+  }
+
+  const latestMeasuredCommit = orderedShas[orderedShas.length - 1]!
+  if (latestRepoCommit && latestRepoCommit !== latestMeasuredCommit) {
+    const headGapKey = `${latestMeasuredCommit}->${latestRepoCommit}`
+    if (!gapPairs.has(headGapKey))
+      gapPairs.set(headGapKey, { prevCommit: latestMeasuredCommit, nextParentCommit: latestRepoCommit })
   }
 
   const bridgedGaps = new Set<string>()
@@ -512,12 +559,14 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
     ? opportunities.sort((a, b) => b.driftPercent - a.driftPercent)[0] ?? null
     : null
 
-  const latestMeasuredCommit = orderedShas[orderedShas.length - 1]!
+  const headIsMeasuredOrIgnored = latestRepoCommit !== null
+    && (latestMeasuredCommit === latestRepoCommit || bridgedGaps.has(`${latestMeasuredCommit}->${latestRepoCommit}`))
   const expectedBenchmarkIds = new Set<string>([
     ...(manifest?.benchmarks ?? []).map(item => item.id),
     ...seriesByBenchmark.keys(),
   ])
-  const allBenchmarksJudged = expectedBenchmarkIds.size > 0
+  const allBenchmarksJudged = headIsMeasuredOrIgnored
+    && expectedBenchmarkIds.size > 0
     && [...expectedBenchmarkIds].every((id) => {
       if (!judgedBenchmarks.has(id))
         return false
