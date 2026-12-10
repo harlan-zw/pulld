@@ -1,0 +1,123 @@
+import { describe, expect, it } from 'vitest'
+import { fetchHeadCiStatus, fetchRequiredContexts } from '../src/action/state.ts'
+import { createGitHubRestHelper } from '../src/github.ts'
+
+const repoPath = '/repos/acme/app'
+const headSha = 'abc123'
+
+function jsonResponse(payload: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json', ...headers } })
+}
+
+function helperFor(routes: (url: URL) => Response | undefined) {
+  const requested: string[] = []
+  const github = createGitHubRestHelper({
+    repository: 'acme/app',
+    token: 'ghs_test',
+    fetch: async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      requested.push(`${url.pathname}${url.search}`)
+      return routes(url) ?? jsonResponse({ message: `Unhandled ${url.pathname}` }, 500)
+    },
+  })
+  return { github, requested }
+}
+
+function rulesWith(contexts: string[]) {
+  return [
+    { type: 'deletion' },
+    { type: 'required_status_checks', parameters: { required_status_checks: contexts.map(context => ({ context })) } },
+  ]
+}
+const unprotectedBranch = { protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } }
+
+describe('fetchRequiredContexts', () => {
+  it('reads ruleset and classic protection contexts for the base branch', async () => {
+    const { github } = helperFor((url) => {
+      if (url.pathname === `${repoPath}/rules/branches/main`)
+        return jsonResponse(rulesWith(['ci / build', 'ci / test']))
+      if (url.pathname === `${repoPath}/branches/main`)
+        return jsonResponse({ protection: { enabled: true, required_status_checks: { contexts: ['legacy'], checks: [{ context: 'ci / test' }] } } })
+      return undefined
+    })
+    const read = await fetchRequiredContexts(repoPath, 'main', github)
+    expect(read._tag).toBe('Known')
+    if (read._tag === 'Known')
+      expect([...read.contexts].sort()).toEqual(['ci / build', 'ci / test', 'legacy'])
+  })
+
+  it('paginates rulesets', async () => {
+    const { github } = helperFor((url) => {
+      if (url.pathname === `${repoPath}/rules/branches/main`) {
+        return url.searchParams.get('page') === '2'
+          ? jsonResponse(rulesWith(['ci / lint']))
+          : jsonResponse(rulesWith(['ci / build']), 200, { link: `<https://api.github.com${repoPath}/rules/branches/main?per_page=100&page=2>; rel="next"` })
+      }
+      if (url.pathname === `${repoPath}/branches/main`)
+        return jsonResponse(unprotectedBranch)
+      return undefined
+    })
+    const read = await fetchRequiredContexts(repoPath, 'main', github)
+    expect(read).toEqual({ _tag: 'Known', contexts: ['ci / build', 'ci / lint'] })
+  })
+
+  it('reads unknown when the ruleset read fails', async () => {
+    const { github } = helperFor((url) => {
+      if (url.pathname === `${repoPath}/rules/branches/main`)
+        return jsonResponse({ message: 'Forbidden' }, 403)
+      if (url.pathname === `${repoPath}/branches/main`)
+        return jsonResponse(unprotectedBranch)
+      return undefined
+    })
+    expect((await fetchRequiredContexts(repoPath, 'main', github))._tag).toBe('Unknown')
+  })
+
+  it('reads unknown when the base branch is not known', async () => {
+    const { github, requested } = helperFor(() => undefined)
+    expect((await fetchRequiredContexts(repoPath, undefined, github))._tag).toBe('Unknown')
+    expect(requested).toEqual([])
+  })
+})
+
+describe('fetchHeadCiStatus', () => {
+  const required = { _tag: 'Known' as const, contexts: ['ci / build'] }
+  const run = (name: string, conclusion = 'success') => ({ name, status: 'completed', conclusion })
+
+  it('paginates check runs beyond the first 100', async () => {
+    const { github, requested } = helperFor((url) => {
+      if (url.pathname === `${repoPath}/commits/${headSha}/check-runs`) {
+        const page = url.searchParams.get('page') ?? '1'
+        return page === '1'
+          ? jsonResponse({ total_count: 101, check_runs: [run('ci / build'), ...Array.from({ length: 99 }, (_, i) => run(`matrix ${i}`))] })
+          : jsonResponse({ total_count: 101, check_runs: [run('ci / e2e', 'failure')] })
+      }
+      if (url.pathname === `${repoPath}/commits/${headSha}/status`)
+        return jsonResponse({ statuses: [] })
+      return undefined
+    })
+    expect(await fetchHeadCiStatus(repoPath, headSha, github, required)).toBe('failed')
+    expect(requested.filter(path => path.includes('/check-runs'))).toHaveLength(2)
+  })
+
+  it('reads pending when the check runs read fails', async () => {
+    const { github } = helperFor((url) => {
+      if (url.pathname === `${repoPath}/commits/${headSha}/check-runs`)
+        return jsonResponse({ message: 'Forbidden' }, 403)
+      if (url.pathname === `${repoPath}/commits/${headSha}/status`)
+        return jsonResponse({ statuses: [{ context: 'ci / build', state: 'success' }] })
+      return undefined
+    })
+    expect(await fetchHeadCiStatus(repoPath, headSha, github, required)).toBe('pending')
+  })
+
+  it('reads pending when the head has no runs', async () => {
+    const { github } = helperFor((url) => {
+      if (url.pathname === `${repoPath}/commits/${headSha}/check-runs`)
+        return jsonResponse({ total_count: 0, check_runs: [] })
+      if (url.pathname === `${repoPath}/commits/${headSha}/status`)
+        return jsonResponse({ statuses: [] })
+      return undefined
+    })
+    expect(await fetchHeadCiStatus(repoPath, headSha, github, { _tag: 'Known', contexts: [] })).toBe('pending')
+  })
+})

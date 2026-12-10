@@ -4,7 +4,7 @@ import type { EaseTier, PullRequestFile } from '../presets/merge-risk.ts'
 import type { PublisherIdentity } from '../profile.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import type { JsonObject, Result, TaskFailure } from '../types.ts'
-import type { GovernanceCiStatus, HeadCheckRunInput, HeadCommitStatusInput } from './router.ts'
+import type { GovernanceCiStatus, HeadCheckRunInput, HeadCommitStatusInput, RequiredContextsRead } from './router.ts'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { githubId, githubObject, parseRepositoryName } from '../github-auth.ts'
@@ -824,22 +824,90 @@ export async function findOpenPullRequestByHeadSha(
   return ok(fallbackOpen)
 }
 
+const MAX_CI_READ_PAGES = 10
+
+/**
+ * Reads the required status check contexts that GitHub enforces on `baseBranch`: active rulesets plus
+ * classic branch protection. Any failed or truncated read yields `Unknown`, so CI can never read passed.
+ */
+export async function fetchRequiredContexts(
+  repoPath: string,
+  baseBranch: string | undefined,
+  github: GitHubRestHelper,
+  repository?: string,
+): Promise<RequiredContextsRead> {
+  const branch = baseBranch?.trim()
+  if (!branch)
+    return { _tag: 'Unknown', reason: 'base branch is unknown' }
+  const encodedBranch = encodeURIComponent(branch)
+  const init = repository !== undefined ? { repository } : {}
+
+  const contexts: string[] = []
+  const rulesRes = await github.paginate('read', `${repoPath}/rules/branches/${encodedBranch}?per_page=100`, {
+    ...init,
+    maxPages: MAX_CI_READ_PAGES,
+    requireArray: true,
+    onPage: (items) => {
+      for (const rawRule of items) {
+        const rule = githubObject(rawRule)
+        if (rule?.type !== 'required_status_checks')
+          continue
+        const checks = githubObject(rule.parameters)?.required_status_checks
+        for (const rawCheck of Array.isArray(checks) ? checks : []) {
+          const context = githubObject(rawCheck)?.context
+          if (typeof context === 'string')
+            contexts.push(context)
+        }
+      }
+    },
+  })
+  if (rulesRes._tag === 'Err')
+    return { _tag: 'Unknown', reason: `ruleset read failed (${rulesRes.error.message})` }
+  if (rulesRes.value.truncated)
+    return { _tag: 'Unknown', reason: 'ruleset read exceeded the page limit' }
+
+  const branchRes = await github.request('read', `${repoPath}/branches/${encodedBranch}`, init)
+  if (branchRes._tag === 'Err')
+    return { _tag: 'Unknown', reason: `branch protection read failed (${branchRes.error.message})` }
+  const classic = githubObject(githubObject(githubObject(branchRes.value.data)?.protection)?.required_status_checks)
+  for (const context of Array.isArray(classic?.contexts) ? classic.contexts : []) {
+    if (typeof context === 'string')
+      contexts.push(context)
+  }
+  for (const rawCheck of Array.isArray(classic?.checks) ? classic.checks : []) {
+    const context = githubObject(rawCheck)?.context
+    if (typeof context === 'string')
+      contexts.push(context)
+  }
+
+  return { _tag: 'Known', contexts: [...new Set(contexts)] }
+}
+
+/**
+ * Reads the head CI status from every page of check runs and the combined commit status.
+ * A failed or truncated read can still prove `failed`, but never `passed`.
+ */
 export async function fetchHeadCiStatus(
   repoPath: string,
   headSha: string,
   github: GitHubRestHelper,
+  requiredContexts: RequiredContextsRead,
+  repository?: string,
 ): Promise<GovernanceCiStatus> {
   const encodedSha = encodeURIComponent(headSha)
-  const [checkRunsRes, statusRes] = await Promise.all([
-    github.request('read', `${repoPath}/commits/${encodedSha}/check-runs?per_page=100`),
-    github.request('read', `${repoPath}/commits/${encodedSha}/status`),
-  ])
+  const init = repository !== undefined ? { repository } : {}
+  let readComplete = true
 
   const checkRuns: HeadCheckRunInput[] = []
-  if (checkRunsRes._tag === 'Ok') {
-    const body = githubObject(checkRunsRes.value.data)
-    const rawRuns = Array.isArray(body?.check_runs) ? body.check_runs : []
-    for (const rawRun of rawRuns) {
+  let checkRunsComplete = false
+  for (let page = 1; page <= MAX_CI_READ_PAGES; page++) {
+    const pageRes = await github.request('read', `${repoPath}/commits/${encodedSha}/check-runs?per_page=100&page=${page}`, init)
+    if (pageRes._tag === 'Err')
+      break
+    const body = githubObject(pageRes.value.data)
+    if (!body || !Array.isArray(body.check_runs))
+      break
+    for (const rawRun of body.check_runs) {
       const run = githubObject(rawRun)
       if (!run || typeof run.name !== 'string' || typeof run.status !== 'string')
         continue
@@ -849,13 +917,24 @@ export async function fetchHeadCiStatus(
         conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
       })
     }
+    const totalCount = typeof body.total_count === 'number' ? body.total_count : undefined
+    if (body.check_runs.length < 100 || (totalCount !== undefined && page * 100 >= totalCount)) {
+      checkRunsComplete = true
+      break
+    }
   }
+  if (!checkRunsComplete)
+    readComplete = false
 
   const commitStatuses: HeadCommitStatusInput[] = []
-  if (statusRes._tag === 'Ok') {
-    const body = githubObject(statusRes.value.data)
-    const rawStatuses = Array.isArray(body?.statuses) ? body.statuses : []
-    for (const rawStatus of rawStatuses) {
+  const statusRes = await github.request('read', `${repoPath}/commits/${encodedSha}/status?per_page=100`, init)
+  const statusBody = statusRes._tag === 'Ok' ? githubObject(statusRes.value.data) : undefined
+  if (!statusBody || !Array.isArray(statusBody.statuses)
+    || (typeof statusBody.total_count === 'number' && statusBody.total_count > statusBody.statuses.length)) {
+    readComplete = false
+  }
+  else {
+    for (const rawStatus of statusBody.statuses) {
       const status = githubObject(rawStatus)
       if (!status || typeof status.context !== 'string' || typeof status.state !== 'string')
         continue
@@ -866,5 +945,6 @@ export async function fetchHeadCiStatus(
     }
   }
 
-  return computeHeadCiStatus({ checkRuns, commitStatuses })
+  const ciStatus = computeHeadCiStatus({ checkRuns, commitStatuses, requiredContexts })
+  return ciStatus === 'passed' && !readComplete ? 'pending' : ciStatus
 }

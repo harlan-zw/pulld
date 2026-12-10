@@ -31,6 +31,16 @@ describe('runFleetDigest', () => {
       if (method === 'GET' && url.endsWith('/user'))
         return jsonResponse({ message: 'Forbidden' }, 403)
 
+      // Every reviewed head has green required CI.
+      if (method === 'GET' && url.includes('/rules/branches/main'))
+        return jsonResponse([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci / build' }] } }])
+      if (method === 'GET' && url.includes('/branches/main'))
+        return jsonResponse({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } })
+      if (method === 'GET' && url.includes('/commits/headsha/check-runs'))
+        return jsonResponse({ total_count: 1, check_runs: [{ name: 'ci / build', status: 'completed', conclusion: 'success' }] })
+      if (method === 'GET' && url.includes('/commits/headsha/status'))
+        return jsonResponse({ statuses: [] })
+
       // Repo 1: harlan-zw/core (strict preset -> fleetPriority 3)
       if (method === 'GET' && url.endsWith('/repos/harlan-zw/core/contents/.pulld.yaml'))
         return jsonResponse(encodeContents('preset: strict\n'))
@@ -41,7 +51,8 @@ describe('runFleetDigest', () => {
             title: 'Rotate signing keys',
             html_url: 'https://github.com/harlan-zw/core/pull/11',
             draft: false,
-            head: { repo: { full_name: 'harlan-zw/core' } },
+            head: { sha: 'headsha', repo: { full_name: 'harlan-zw/core' } },
+            base: { ref: 'main' },
           },
         ])
       }
@@ -74,42 +85,48 @@ describe('runFleetDigest', () => {
             title: 'Clean contained helper with tests',
             html_url: 'https://github.com/harlan-zw/app/pull/21',
             draft: false,
-            head: { repo: { full_name: 'harlan-zw/app' } },
+            head: { sha: 'headsha', repo: { full_name: 'harlan-zw/app' } },
+            base: { ref: 'main' },
           },
           {
             number: 22,
             title: 'WIP draft PR',
             html_url: 'https://github.com/harlan-zw/app/pull/22',
             draft: true,
-            head: { repo: { full_name: 'harlan-zw/app' } },
+            head: { sha: 'headsha', repo: { full_name: 'harlan-zw/app' } },
+            base: { ref: 'main' },
           },
           {
             number: 23,
             title: 'Update auth middleware',
             html_url: 'https://github.com/harlan-zw/app/pull/23',
             draft: false,
-            head: { repo: { full_name: 'harlan-zw/app' } },
+            head: { sha: 'headsha', repo: { full_name: 'harlan-zw/app' } },
+            base: { ref: 'main' },
           },
           {
             number: 24,
             title: 'Routine refactor missing test',
             html_url: 'https://github.com/harlan-zw/app/pull/24',
             draft: false,
-            head: { repo: { full_name: 'harlan-zw/app' } },
+            head: { sha: 'headsha', repo: { full_name: 'harlan-zw/app' } },
+            base: { ref: 'main' },
           },
           {
             number: 25,
             title: 'External fork docs fix',
             html_url: 'https://github.com/harlan-zw/app/pull/25',
             draft: false,
-            head: { repo: { full_name: 'external-contributor/app' } },
+            head: { sha: 'headsha', repo: { full_name: 'external-contributor/app' } },
+            base: { ref: 'main' },
           },
           {
             number: 26,
             title: 'Fresh unreviewed PR',
             html_url: 'https://github.com/harlan-zw/app/pull/26',
             draft: false,
-            head: { repo: { full_name: 'harlan-zw/app' } },
+            head: { sha: 'headsha', repo: { full_name: 'harlan-zw/app' } },
+            base: { ref: 'main' },
           },
         ])
       }
@@ -587,7 +604,6 @@ describe('runFleetDigest', () => {
       },
     ])
   })
-
   it('parses --outcome-max-pages bounds and forwards outcomeMaxPages beyond the 5-page default', async () => {
     const valid = parseDigestCliArgs(['--outcomes', '--outcome-window-days', '7', '--outcome-max-pages', '10'])
     expect(valid._tag).toBe('Ok')
@@ -657,5 +673,69 @@ describe('runFleetDigest', () => {
     expect(result.value.warnings).toEqual([])
     expect(result.value.circuitBreaker).toBeDefined()
     expect(result.value.body).not.toContain('Circuit breaker withheld')
+  })
+
+  it('reads a reviewed PR as pending, never passing, while its required CI is absent', async () => {
+    const runDigest = async (checkRuns: Array<{ name: string, status: string, conclusion: string | null }>) => {
+      const mockFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = init?.method ?? 'GET'
+        if (method !== 'GET')
+          return jsonResponse({ message: `Unhandled ${method} ${url}` }, 500)
+        if (url.endsWith('/repos/harlan-zw/guarded/contents/.pulld.yaml'))
+          return jsonResponse({ message: 'Not Found' }, 404)
+        if (url.includes('/repos/harlan-zw/guarded/pulls?state=open')) {
+          return jsonResponse([{
+            number: 40,
+            title: 'Rotate session keys',
+            html_url: 'https://github.com/harlan-zw/guarded/pull/40',
+            draft: false,
+            head: { sha: 'sha40', repo: { full_name: 'harlan-zw/guarded' } },
+            base: { ref: 'main' },
+          }])
+        }
+        if (url.includes('/repos/harlan-zw/guarded/pulls/40/files')) {
+          return jsonResponse([
+            { filename: 'src/auth/keys.ts', status: 'modified', additions: 20, deletions: 4 },
+            { filename: 'test/keys.test.ts', status: 'modified', additions: 15, deletions: 0 },
+          ])
+        }
+        if (url.includes('/repos/harlan-zw/guarded/issues/40/comments')) {
+          return jsonResponse([{
+            id: 401,
+            user: { login: 'github-actions[bot]' },
+            author_association: 'NONE',
+            body: '<!-- pulld:overview:pr-40 -->\n🟢 **Ready** · V80\n\nNo issues found.',
+          }])
+        }
+        if (url.includes('/repos/harlan-zw/guarded/rules/branches/main'))
+          return jsonResponse([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci / build' }] } }])
+        if (url.includes('/repos/harlan-zw/guarded/branches/main'))
+          return jsonResponse({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } })
+        if (url.includes('/repos/harlan-zw/guarded/commits/sha40/check-runs'))
+          return jsonResponse({ total_count: checkRuns.length, check_runs: checkRuns })
+        if (url.includes('/repos/harlan-zw/guarded/commits/sha40/status'))
+          return jsonResponse({ statuses: [] })
+        if (url.includes('/repos/harlan-zw/guarded/issues?state=open'))
+          return jsonResponse([])
+        return jsonResponse({ message: `Unhandled ${method} ${url}` }, 500)
+      }
+      const result = await runFleetDigest({
+        repos: ['harlan-zw/guarded'],
+        dryRun: true,
+        token: 'ghs_test_token',
+        updatedAt: '2026-12-06T22:30:00Z',
+        fetch: mockFetch,
+      })
+      expect(result._tag).toBe('Ok')
+      return result._tag === 'Ok' ? result.value : undefined
+    }
+
+    const absent = await runDigest([{ name: 'comment / comment', status: 'completed', conclusion: 'success' }])
+    expect(absent?.needsYouPrs).toEqual([])
+
+    const green = await runDigest([{ name: 'ci / build', status: 'completed', conclusion: 'success' }])
+    expect(green?.needsYouPrs.map(item => `${item.repo}#${item.prNumber}`)).toEqual(['harlan-zw/guarded#40'])
+    expect(green?.needsYouPrs[0]?.assessment.verdict).toBe('Delicate')
   })
 })

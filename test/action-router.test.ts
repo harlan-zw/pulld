@@ -272,11 +272,13 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
   }
 
   it('computes real head CI status while ignoring Pulld check runs', () => {
+    const requiredContexts = { _tag: 'Known' as const, contexts: [] }
     expect(computeHeadCiStatus({
       checkRuns: [
         { name: 'pulld / review', status: 'in_progress', conclusion: null },
         { name: 'Check / test', status: 'completed', conclusion: 'success' },
       ],
+      requiredContexts,
     })).toBe('passed')
 
     expect(computeHeadCiStatus({
@@ -284,6 +286,7 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
         { name: 'pulld / review', status: 'completed', conclusion: 'failure' },
         { name: 'Check / test', status: 'completed', conclusion: 'success' },
       ],
+      requiredContexts,
     })).toBe('passed')
 
     expect(computeHeadCiStatus({
@@ -291,20 +294,88 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
         { name: 'Check / test', status: 'completed', conclusion: 'failure' },
         { name: 'Check / lint', status: 'completed', conclusion: 'success' },
       ],
+      requiredContexts,
     })).toBe('failed')
 
     expect(computeHeadCiStatus({
       checkRuns: [{ name: 'Check / test', status: 'in_progress', conclusion: null }],
+      requiredContexts,
     })).toBe('pending')
 
     expect(computeHeadCiStatus({
       checkRuns: [{ name: 'pulld / review', status: 'completed', conclusion: 'success' }],
+      requiredContexts,
     })).toBe('pending')
 
     expect(computeHeadCiStatus({
       checkRuns: [{ name: 'Check / test', status: 'completed', conclusion: 'success' }],
       commitStatuses: [{ context: 'vercel', state: 'failure' }],
+      requiredContexts,
     })).toBe('failed')
+  })
+
+  it('reads missing CI as pending, never passed', () => {
+    const required = { _tag: 'Known' as const, contexts: ['ci / build', 'ci / test'] }
+    const green = (name: string) => ({ name, status: 'completed', conclusion: 'success' })
+
+    // Zero runs on the head.
+    expect(computeHeadCiStatus({ checkRuns: [], requiredContexts: { _tag: 'Known', contexts: [] } })).toBe('pending')
+
+    // One unrelated green check while required contexts never reported.
+    expect(computeHeadCiStatus({ checkRuns: [green('comment / comment')], requiredContexts: required })).toBe('pending')
+
+    // One required context reported, one still missing.
+    expect(computeHeadCiStatus({ checkRuns: [green('ci / build')], requiredContexts: required })).toBe('pending')
+
+    // Required contexts could not be read.
+    expect(computeHeadCiStatus({
+      checkRuns: [green('ci / build'), green('ci / test')],
+      requiredContexts: { _tag: 'Unknown', reason: 'ruleset read failed' },
+    })).toBe('pending')
+
+    // A failed run still reads failed when required contexts are unknown.
+    expect(computeHeadCiStatus({
+      checkRuns: [{ name: 'ci / build', status: 'completed', conclusion: 'failure' }],
+      requiredContexts: { _tag: 'Unknown', reason: 'ruleset read failed' },
+    })).toBe('failed')
+
+    // Every required context reported green, through check runs or commit statuses.
+    expect(computeHeadCiStatus({
+      checkRuns: [green('ci / build')],
+      commitStatuses: [{ context: 'ci / test', state: 'success' }],
+      requiredContexts: required,
+    })).toBe('passed')
+
+    // A required Pulld context never blocks, because Pulld runs never count toward CI.
+    expect(computeHeadCiStatus({
+      checkRuns: [green('ci / build'), green('ci / test')],
+      requiredContexts: { _tag: 'Known', contexts: ['ci / build', 'ci / test', 'pulld / review'] },
+    })).toBe('passed')
+  })
+
+  it('scores pending CI as passing only when GitHub enforces required checks', () => {
+    const config = { ...defaultRepoPulldConfig(), autoMerge: true }
+    const pendingUnenforced = evaluatePostReviewGovernance({
+      postReview: cleanReview,
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: config,
+      ciStatus: 'pending',
+    })
+    expect(pendingUnenforced.autoMergeAllowed).toBe(false)
+    expect(pendingUnenforced.autoMergeDenyReason).toContain('confidence')
+
+    const pendingEnforced = evaluatePostReviewGovernance({
+      postReview: cleanReview,
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: config,
+      ciStatus: 'pending',
+      requiredChecksEnforced: true,
+    })
+    expect(pendingEnforced.autoMergeAllowed).toBe(true)
   })
 
   it('enforces real ciStatus and harlan-agent-auto-merge per-PR opt-in with strict safety fences', () => {
@@ -423,6 +494,10 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
         }
         if (method === 'GET' && url.includes(`/commits/${headSha}/status`))
           return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+        if (method === 'GET' && url.includes('/rules/branches/main'))
+          return new Response(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'Check / check' }] } }]), { status: 200 })
+        if (method === 'GET' && url.includes('/branches/main'))
+          return new Response(JSON.stringify({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } }), { status: 200 })
         if (method === 'GET' && url.includes('/pulls/71')) {
           return new Response(JSON.stringify({
             number: 71,

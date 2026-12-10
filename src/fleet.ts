@@ -1,11 +1,13 @@
+import type { GovernanceCiStatus, RequiredContextsRead } from './action/router.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
 import type { CircuitBreakerPolicy, CircuitBreakerStatus, DxFunnelMetrics, OutcomeRecord } from './outcomes.ts'
 import type { EaseTier } from './presets/merge-risk.ts'
-import type { WorthTier } from './presets/scoring.ts'
+import type { CiEvidenceStatus, WorthTier } from './presets/scoring.ts'
 import type { TrustedStateAuthorOptions } from './publisher.ts'
 import type { NeedsYouPullRequestInput } from './repo-policy.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
+import { fetchHeadCiStatus, fetchRequiredContexts } from './action/state.ts'
 import {
   createGitHubAppAuth,
   githubId,
@@ -83,6 +85,12 @@ export interface FleetDigestResult {
   issueNumber?: number
   issueUrl?: string
   action: 'created' | 'updated' | 'dry_run'
+}
+
+function fleetCiStatus(status: GovernanceCiStatus): CiEvidenceStatus {
+  if (status === 'passed')
+    return 'passing'
+  return status === 'failed' ? 'failing' : 'pending'
 }
 
 export function parseFleetReposList(raw: string | readonly string[] | undefined): string[] {
@@ -332,6 +340,23 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
       warnings.push(`\`${repo}\`: failed to load .pulld.yaml (${configRes.error.message}); using balanced defaults`)
     }
 
+    const requiredContextsByBase = new Map<string, RequiredContextsRead>()
+    const readHeadCiStatus = async (pr: Record<string, unknown>): Promise<CiEvidenceStatus> => {
+      const headSha = githubObject(pr.head)?.sha
+      const baseRef = githubObject(pr.base)?.ref
+      if (typeof headSha !== 'string' || headSha.trim().length === 0)
+        return 'pending'
+      const base = typeof baseRef === 'string' ? baseRef.trim() : ''
+      let requiredContexts = requiredContextsByBase.get(base)
+      if (!requiredContexts) {
+        requiredContexts = await fetchRequiredContexts(repoPath, base || undefined, github, repo)
+        requiredContextsByBase.set(base, requiredContexts)
+        if (requiredContexts._tag === 'Unknown')
+          warnings.push(`\`${repo}\`: required checks unknown for base \`${base || 'unknown'}\` (${requiredContexts.reason}); CI reads as pending`)
+      }
+      return fleetCiStatus(await fetchHeadCiStatus(repoPath, headSha.trim(), github, requiredContexts, repo))
+    }
+
     const pullsRes = await github.request('read', `${repoPath}/pulls?state=open&per_page=30`, { repository: repo })
     if (pullsRes._tag === 'Err') {
       warnings.push(`\`${repo}\`: ${pullsRes.error.message}`)
@@ -387,7 +412,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
         worth: overview ? (overview.isReject ? 0 : overview.worth) : 3,
         floor,
         ...(overview?.isDelicate ? { agentEase: Math.min(floor.easeFloor, repoConfig.policy.delicateMaxEase) as EaseTier } : {}),
-        ciStatus: overview ? 'passing' : 'pending',
+        ciStatus: overview ? await readHeadCiStatus(pr) : 'pending',
         hasTargetedTest: floor.testFiles > 0 || floor.prodFiles === 0 || !repoConfig.policy.fastMerge.requireTestChange,
         isProseOnly: floor.isProseOnly,
         ...(overview?.isBlocked ? { findings: [{ severity: 'high', confidence: 90 }] } : {}),

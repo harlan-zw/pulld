@@ -1,4 +1,4 @@
-import type { GovernanceCiStatus } from './action/router.ts'
+import type { GovernanceCiStatus, RequiredContextsRead } from './action/router.ts'
 import type { LoadStateIssueOptions, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
@@ -34,6 +34,7 @@ import {
   buildAutoRepairPrompt,
   computeNextRepairLineage,
   DEFAULT_AUTO_MERGE_LABEL,
+  enforcedRequiredContexts,
   evaluateAutoRepairHandoff,
   evaluatePostReviewGovernance,
   extractEffectivePreviousHeadline,
@@ -63,6 +64,7 @@ import {
   fetchIssueTriageEase,
   fetchOpenBotPriorFindings,
   fetchPullRequestFiles,
+  fetchRequiredContexts,
   findOpenPullRequestByHeadSha,
   formatStatePromptInstructions,
   inspectBotPrComments,
@@ -859,6 +861,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const commentTargetNumber = effectivePrNumber ?? effectiveIssueNumber ?? payloadIssueNumber
   let resolvedCheckRunPr: Record<string, unknown> | null = null
   let checkRunHeadIsFork = false
+  // Required status checks on the PR base branch gate head CI. An unknown base keeps CI pending.
+  const readCiRequiredContexts = async (): Promise<RequiredContextsRead> => {
+    let prBase = [payloadPr, resolvedCheckRunPr].map(pr => githubObject(pr?.base)?.ref).find(ref => typeof ref === 'string' && ref.trim().length > 0)
+    if (prBase === undefined && effectivePrNumber !== undefined) {
+      const prRes = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
+      prBase = prRes._tag === 'Ok' ? githubObject(githubObject(prRes.value.data)?.base)?.ref : undefined
+    }
+    return fetchRequiredContexts(repoPath, typeof prBase === 'string' ? prBase : undefined, githubHelper)
+  }
 
   const returnNeutralNoOp = async (message: string): Promise<Result<ActionRunResult, TaskFailure>> => {
     const neutral: ActionRunResult = {
@@ -1866,7 +1877,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             files: collectedFiles.files,
             isTrustedAuthor: trustTier === 'trusted',
             hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
-            ciPassing: (await fetchHeadCiStatus(repoPath, options.headSha, githubHelper)) === 'passed',
+            ciPassing: (await fetchHeadCiStatus(repoPath, options.headSha, githubHelper, await readCiRequiredContexts())) === 'passed',
           })
         : { _tag: 'Ineligible' as const, reason: cveStructurePrecheck._tag === 'Ineligible' ? cveStructurePrecheck.reason : 'GitHub CI verification unavailable.' }
 
@@ -3628,8 +3639,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       : finalProposals.filter(
           (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
         )
+    const headRequiredContexts: RequiredContextsRead = autoMergeProposals.length > 0 && hasGitHubAuth
+      ? await readCiRequiredContexts()
+      : { _tag: 'Unknown', reason: 'no auto-merge proposal' }
     const headCiStatus: GovernanceCiStatus = autoMergeProposals.length > 0 && hasGitHubAuth
-      ? await fetchHeadCiStatus(repoPath, options.headSha, githubHelper)
+      ? await fetchHeadCiStatus(repoPath, options.headSha, githubHelper, headRequiredContexts)
       : 'pending'
     const governance = evaluatePostReviewGovernance({
       postReview: postReviewProposal,
@@ -3638,6 +3652,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       dismissedFingerprints,
       repoConfig,
       ciStatus: headCiStatus,
+      requiredChecksEnforced: enforcedRequiredContexts(headRequiredContexts).length > 0,
       ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
       ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
       repairLineage: priorRepairLineage,

@@ -49,6 +49,11 @@ export interface HeadCommitStatusInput {
   state: string
 }
 
+/** Required status check contexts on the base branch. `Unknown` means the read failed, so CI can never read passed. */
+export type RequiredContextsRead
+  = | { _tag: 'Known', contexts: readonly string[] }
+    | { _tag: 'Unknown', reason: string }
+
 export type CheckRunRouteDecision
   = | { _tag: 'Review', checkRunName: string, prNumber?: number, headSha?: string }
     | { _tag: 'Ignore', reason: string }
@@ -103,23 +108,32 @@ export function routeCheckRunEvent(eventPayload: JsonObject | undefined): CheckR
   }
 }
 
+function isPulldCiContext(name: string): boolean {
+  const normalized = name.trim().toLowerCase()
+  return isPulldCheckRunName(normalized) || normalized.endsWith('/ pulld')
+}
+
+/** Required contexts that GitHub enforces on the base branch, without Pulld's own checks. */
+export function enforcedRequiredContexts(read: RequiredContextsRead): string[] {
+  if (read._tag === 'Unknown')
+    return []
+  return [...new Set(read.contexts.map(context => context.trim()).filter(context => context.length > 0 && !isPulldCiContext(context)))]
+}
+
 export function computeHeadCiStatus(input: {
   checkRuns: readonly HeadCheckRunInput[]
   commitStatuses?: readonly HeadCommitStatusInput[]
+  requiredContexts: RequiredContextsRead
 }): GovernanceCiStatus {
-  const externalCheckRuns = input.checkRuns.filter((run) => {
-    const normalized = run.name.trim().toLowerCase()
-    return normalized.length > 0 && !isPulldCheckRunName(normalized) && !normalized.endsWith('/ pulld')
-  })
-  const externalStatuses = (input.commitStatuses ?? []).filter((status) => {
-    const normalized = status.context.trim().toLowerCase()
-    return normalized.length > 0 && !isPulldCheckRunName(normalized)
-  })
+  const externalCheckRuns = input.checkRuns.filter(run => run.name.trim().length > 0 && !isPulldCiContext(run.name))
+  const externalStatuses = (input.commitStatuses ?? []).filter(status => status.context.trim().length > 0 && !isPulldCiContext(status.context))
 
+  const reported = new Set([...externalCheckRuns.map(run => run.name.trim()), ...externalStatuses.map(status => status.context.trim())])
+  let hasPending = input.requiredContexts._tag === 'Unknown'
+    || enforcedRequiredContexts(input.requiredContexts).some(context => !reported.has(context))
   if (externalCheckRuns.length === 0 && externalStatuses.length === 0)
-    return 'pending'
+    hasPending = true
 
-  let hasPending = false
   for (const run of externalCheckRuns) {
     const status = run.status.trim().toLowerCase()
     const conclusion = run.conclusion?.trim().toLowerCase() ?? ''
@@ -461,6 +475,8 @@ export function evaluatePostReviewGovernance(input: {
   dismissedFingerprints: ReadonlySet<string>
   repoConfig: RepoPulldConfig
   ciStatus?: GovernanceCiStatus
+  /** True only when the base branch has readable required contexts, so GitHub holds the merge until they pass. */
+  requiredChecksEnforced?: boolean
   prLabels?: readonly string[]
   autoMergeLabel?: string
   repairLineage?: RepairLineageState
@@ -519,10 +535,10 @@ export function evaluatePostReviewGovernance(input: {
         ciStatus: mapGovernanceCiStatus(ciStatus),
       })
     : undefined
-  // GitHub native auto-merge waits for pending CI checks; evaluate confidence assuming pending CI passes
-  // while still blocking immediately when CI has already failed or lacks targeted test/prose proof.
+  // GitHub native auto-merge waits only for required checks. Score pending CI as passing only when the base
+  // branch enforces required contexts; otherwise nothing holds the merge, so pending CI keeps its real score.
   const effectiveConfidence = baseAssessmentInput
-    ? (ciStatus === 'pending'
+    ? (ciStatus === 'pending' && input.requiredChecksEnforced === true
         ? assessPullRequest({ ...baseAssessmentInput, ciStatus: 'passing' }).confidence
         : (assessment?.confidence ?? 0))
     : 0
