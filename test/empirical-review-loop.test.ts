@@ -1948,6 +1948,143 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
     }
   })
 
+  it('requires auto_merge proof, resolves SHA-only earlier merges, and normalizes origin/ base refs', async () => {
+    const now = new Date('2026-12-10T12:00:00Z')
+    const outcomeFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/pulls?state=closed')) {
+        return new Response(JSON.stringify([
+          {
+            number: 82,
+            title: 'Revert "feat: commit-only revert"',
+            body: 'This reverts commit abcdef1234567890.',
+            created_at: '2026-12-09T11:00:00Z',
+            updated_at: '2026-12-09T12:00:00Z',
+            merged_at: '2026-12-09T12:00:00Z',
+            head: { sha: 'sha82' },
+            merge_commit_sha: 'merge82',
+            auto_merge: null,
+            labels: [],
+          },
+          {
+            number: 81,
+            title: 'feat: labeled but manually merged',
+            body: '',
+            created_at: '2026-12-08T10:00:00Z',
+            updated_at: '2026-12-08T12:00:00Z',
+            merged_at: '2026-12-08T12:00:00Z',
+            head: { sha: 'sha81' },
+            merge_commit_sha: 'abcdef1234567890abcdef1234567890abcdef12',
+            auto_merge: null,
+            labels: [{ name: 'harlan-agent-auto-merge' }],
+          },
+          {
+            number: 80,
+            title: 'Revert "future target"',
+            body: 'Reverts #81',
+            created_at: '2026-12-07T09:00:00Z',
+            updated_at: '2026-12-07T10:00:00Z',
+            merged_at: '2026-12-07T10:00:00Z',
+            head: { sha: 'sha80' },
+            merge_commit_sha: 'merge80',
+            auto_merge: null,
+            labels: [],
+          },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const github = createGitHubRestHelper({ token: 'tok', fetch: outcomeFetch })
+    const collected = await collectGitHubOutcomeRecords({ repo: 'harlan-zw/pulld', github, now, windowDays: 30 })
+    expect(collected._tag).toBe('Ok')
+    if (collected._tag === 'Ok') {
+      const pr81 = collected.value.records.find(r => r.prNumber === 81)
+      expect(pr81?.autoMerged).toBe(false)
+      expect(pr81?.outcome).toBe('reverted')
+      expect(pr81?.linkedIncidentRef).toBe('#82')
+      expect(pr81?.reviewRounds).toBeUndefined()
+      const funnel = computeDxFunnelMetrics(collected.value.records)
+      expect(funnel.reviewRoundsMean).toBeNull()
+      expect(funnel.zeroHumanMergeShare).toBe(0)
+    }
+
+    // Qualified baseRef `origin/main` must match GitHub's bare `main`
+    const normalizedBaseFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/pulls/45')) {
+        return new Response(JSON.stringify({
+          number: 45,
+          state: 'open',
+          node_id: 'PR_kwDO_norm',
+          head: { sha: 'cafe1234', repo: { full_name: 'harlan-zw/pulld' } },
+          base: { ref: 'main', sha: 'base1111' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/pulls/45/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/util.ts', status: 'modified', additions: 2, deletions: 1 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/graphql')) {
+        return new Response(JSON.stringify({
+          data: {
+            enablePullRequestAutoMerge: {
+              pullRequest: {
+                id: 'PR_kwDO_norm',
+                baseRefName: 'main',
+                baseRefOid: 'base1111',
+                headRefOid: 'cafe1234',
+                autoMergeRequest: { enabledAt: '2026-12-10T12:00:00Z', mergeMethod: 'SQUASH' },
+              },
+            },
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const pub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      allowedTargetNumbers: [45],
+      headSha: 'cafe1234',
+      baseRef: 'origin/main',
+      baseSha: 'base1111',
+      token: 'tok',
+      fetch: normalizedBaseFetch,
+    })
+    const res = await pub.publish({ type: 'enable_auto_merge', prNumber: 45 })
+    expect(res._tag).toBe('Ok')
+
+    // Literal GitHub branch `origin/main` must NOT match reviewed literal branch `main`
+    const literalBranchMismatchFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/pulls/45')) {
+        return new Response(JSON.stringify({
+          number: 45,
+          state: 'open',
+          node_id: 'PR_kwDO_lit',
+          head: { sha: 'cafe1234', repo: { full_name: 'harlan-zw/pulld' } },
+          base: { ref: 'origin/main', sha: 'base1111' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return normalizedBaseFetch(input)
+    }
+    const literalPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      allowedTargetNumbers: [45],
+      headSha: 'cafe1234',
+      baseRef: 'main',
+      baseRefIsLiteralBranch: true,
+      baseSha: 'base1111',
+      token: 'tok',
+      fetch: literalBranchMismatchFetch,
+    })
+    const literalRes = await literalPub.publish({ type: 'enable_auto_merge', prNumber: 45 })
+    expect(literalRes._tag).toBe('Err')
+  })
+
   it('parses repository .pulld.yaml and nested relay/.pulld.yaml with systemProfile and classifierMode observe', async () => {
     const effective = await loadEffectiveRepoPulldConfig(process.cwd(), undefined, ['relay/src/index.ts'])
     expect(effective._tag).toBe('Ok')

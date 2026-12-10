@@ -41,4 +41,4 @@ jobs:
           PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
           PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node --experimental-strip-types src/cli-entry.ts digest --outcomes
+        run: node --experimental-strip-types src/cli-entry.ts digest --outcomes --outcome-window-days 14

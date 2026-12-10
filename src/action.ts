@@ -149,6 +149,7 @@ import {
   formatDismissedMarker,
   formatReviewFooter,
   hasRepairLineage,
+  normalizeBranchRefName,
 } from './review-format.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
@@ -801,6 +802,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       || trimmedOptionsBaseRef === payloadDefaultBranch
     )
   )
+  const effectivePolicyBaseBranch = effectivePolicyBaseRef
+    ? (policyBaseRefIsLiteralBranch ? effectivePolicyBaseRef.trim() : normalizeBranchRefName(effectivePolicyBaseRef))
+    : undefined
+  const verifiedPayloadBaseSha = payloadBaseSha && (!payloadBaseRef || !effectivePolicyBaseBranch || payloadBaseRef === effectivePolicyBaseBranch)
+    ? payloadBaseSha
+    : undefined
   let repoConfig = defaultRepoPulldConfig()
   let repoConfigPinnedToBaseRef = false
   if (options.workspaceDir) {
@@ -2159,7 +2166,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     const isAutomaticPrEvent = normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'
     const prBaseTargetChanged = Boolean(
-      (effectivePolicyBaseRef && lastReviewedBaseRef && lastReviewedBaseRef !== effectivePolicyBaseRef)
+      (effectivePolicyBaseBranch && lastReviewedBaseRef && lastReviewedBaseRef !== effectivePolicyBaseBranch)
       || (options.eventPayload?.action === 'edited' && isPlainObject(options.eventPayload?.changes) && 'base' in options.eventPayload.changes),
     )
     if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged) {
@@ -3747,8 +3754,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
-        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef } : {}),
-        ...(payloadBaseSha ? { baseSha: payloadBaseSha } : {}),
+        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
+        ...(verifiedPayloadBaseSha ? { baseSha: verifiedPayloadBaseSha } : {}),
         ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
         ...(verifiedExpectedBaseBranches.size > 0 ? { verifiedExpectedBaseBranches } : {}),
         headSha: options.headSha,

@@ -18,6 +18,7 @@ import {
   formatReviewFooter,
   hasRepairLineage,
   isListedFollowUpFinding,
+  normalizeBranchRefName,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
   renderLegacyReviewComment,
@@ -276,11 +277,15 @@ export async function publishPostReview(
         ? extractRepairLineage(existingOverview.body)
         : undefined)
 
+  const reviewedBaseBranch = options.baseRefIsLiteralBranch && options.baseRef?.trim()
+    ? options.baseRef.trim()
+    : baseBranch
+
   const renderedOverviewBody = scopedFindings !== undefined
     ? renderCanonicalReviewComment({
         repository: options.repository,
         ...(options.headSha ? { headSha: options.headSha } : {}),
-        ...(baseBranch ? { baseRef: baseBranch } : {}),
+        ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
         prNumber: proposal.prNumber,
         findings: scopedFindings,
         ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
@@ -303,7 +308,7 @@ export async function publishPostReview(
     : renderLegacyReviewComment({
         repository: options.repository,
         ...(options.headSha ? { headSha: options.headSha } : {}),
-        ...(baseBranch ? { baseRef: baseBranch } : {}),
+        ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
         prNumber: proposal.prNumber,
         event: proposal.event,
         body: proposal.body,
@@ -707,12 +712,15 @@ export async function publishEnableAutoMerge(
     })
   }
   const baseObj = githubObject(prObj.base)
+  const expectedBaseRef = options.baseRef
+    ? (options.baseRefIsLiteralBranch ? options.baseRef.trim() : normalizeBranchRefName(options.baseRef))
+    : ''
   const liveBaseRef = typeof baseObj?.ref === 'string' ? baseObj.ref.trim() : ''
   const liveBaseSha = typeof baseObj?.sha === 'string' ? baseObj.sha.trim() : ''
-  if (options.baseRef && liveBaseRef && liveBaseRef !== options.baseRef) {
+  if (expectedBaseRef && liveBaseRef && liveBaseRef !== expectedBaseRef) {
     return err({
       _tag: 'Authorization',
-      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: base branch changed from "${options.baseRef}" to "${liveBaseRef}" since review; fresh review required.`,
+      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: base branch changed from "${expectedBaseRef}" to "${liveBaseRef}" since review; fresh review required.`,
     })
   }
   if (options.baseSha && liveBaseSha && liveBaseSha.toLowerCase() !== options.baseSha.toLowerCase()) {
@@ -801,7 +809,7 @@ export async function publishEnableAutoMerge(
   const returnedBaseRef = typeof gqlPr?.baseRefName === 'string' ? gqlPr.baseRefName.trim() : ''
   const returnedBaseSha = typeof gqlPr?.baseRefOid === 'string' ? gqlPr.baseRefOid.trim() : ''
   const returnedHeadSha = typeof gqlPr?.headRefOid === 'string' ? gqlPr.headRefOid.trim() : ''
-  const baseRefDrifted = Boolean(options.baseRef && returnedBaseRef && returnedBaseRef !== options.baseRef)
+  const baseRefDrifted = Boolean(expectedBaseRef && returnedBaseRef && returnedBaseRef !== expectedBaseRef)
   const baseShaDrifted = Boolean(options.baseSha && returnedBaseSha && returnedBaseSha.toLowerCase() !== options.baseSha.toLowerCase())
   const headShaDrifted = Boolean(options.headSha && returnedHeadSha && returnedHeadSha.toLowerCase() !== options.headSha.toLowerCase())
   if (baseRefDrifted || baseShaDrifted || headShaDrifted) {

@@ -30,6 +30,8 @@ export interface SafePublisherOptions {
   requirePatchTargetPrNumber?: number
   workspaceDir?: string
   baseRef?: string
+  /** When true, `baseRef` is already a literal GitHub branch name and must not have `origin/` or `refs/` qualifiers stripped. */
+  baseRefIsLiteralBranch?: boolean
   baseSha?: string
   /** Optional map of remote baseBranch names to exact commit SHAs verified during the warm verify loop. */
   verifiedBaseCommits?: ReadonlyMap<string, string>
@@ -192,10 +194,7 @@ export function normalizeBaseBranch(baseRef?: string): string {
   const trimmed = baseRef?.trim()
   if (!trimmed)
     return 'main'
-  return trimmed
-    .replace(/^refs\/remotes\/origin\//, '')
-    .replace(/^refs\/heads\//, '')
-    .replace(/^origin\//, '')
+  return trimmed.replace(/^(?:refs\/remotes\/origin\/|refs\/heads\/|origin\/)/, '')
 }
 
 export function isUnsafeRawDiffPath(filePath: string): boolean {

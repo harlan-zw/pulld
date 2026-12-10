@@ -4,8 +4,6 @@ import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
 import { githubId, githubObject, parseRepositoryName } from './github-auth.ts'
 import { ok } from './types.ts'
 
-const DEFAULT_OUTCOME_AUTO_MERGE_LABEL = 'harlan-agent-auto-merge'
-
 export type OutcomeKind = 'clean' | 'reverted' | 'fix_forward' | 'incident' | 'smoke_failed'
 
 export interface OutcomeRecord {
@@ -16,7 +14,7 @@ export interface OutcomeRecord {
   reviewVerdict: 'Fast' | 'Review' | 'Delicate' | 'Ready' | 'Unknown'
   mergeRisk: 'Contained' | 'Reviewable' | 'Sensitive' | 'Unknown'
   autoMerged: boolean
-  reviewRounds: number
+  reviewRounds?: number
   firstPushAt?: string
   approvedAt?: string
   /** Paths or floor reasons that prevented Contained / Fast auto-merge. */
@@ -210,9 +208,13 @@ export function computeDxFunnelMetrics(
   }
 
   const rounds = records
-    .map(record => Math.max(0, Math.round(record.reviewRounds)))
+    .map(record => record.reviewRounds)
+    .filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+    .map(value => Math.max(0, Math.round(value)))
     .sort((a, b) => a - b)
-  const roundsMean = round2(rounds.reduce((sum, value) => sum + value, 0) / rounds.length)
+  const roundsMean = rounds.length > 0
+    ? round2(rounds.reduce((sum, value) => sum + value, 0) / rounds.length)
+    : null
 
   const approvalHours = records
     .map(record => hoursBetween(record.firstPushAt, record.approvedAt))
@@ -317,7 +319,7 @@ export interface CollectGitHubOutcomesResult {
 }
 
 const DEFAULT_OUTCOME_WINDOW_DAYS = 30
-const DEFAULT_OUTCOME_MAX_PAGES = 2
+const DEFAULT_OUTCOME_MAX_PAGES = 5
 
 /**
  * Collects merged PR outcome records from GitHub over a rolling window (zero LLM spend).
@@ -333,10 +335,9 @@ export async function collectGitHubOutcomeRecords(
     return parsedRepo
 
   const windowDays = Math.max(1, Math.min(90, Math.round(options.windowDays ?? DEFAULT_OUTCOME_WINDOW_DAYS)))
-  const maxPages = Math.max(1, Math.min(5, Math.round(options.maxPages ?? DEFAULT_OUTCOME_MAX_PAGES)))
+  const maxPages = Math.max(1, Math.min(10, Math.round(options.maxPages ?? DEFAULT_OUTCOME_MAX_PAGES)))
   const nowMs = (options.now ?? new Date()).getTime()
   const cutoffMs = nowMs - windowDays * 24 * 60 * 60 * 1000
-  const autoMergeLabel = (options.autoMergeLabel ?? DEFAULT_OUTCOME_AUTO_MERGE_LABEL).trim().toLowerCase()
   const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
 
   interface RawMergedPr {
@@ -345,7 +346,9 @@ export async function collectGitHubOutcomeRecords(
     body: string
     createdAt?: string
     mergedAt: string
+    mergedMs: number
     headSha: string
+    mergeCommitSha: string
     autoMerged: boolean
   }
 
@@ -372,21 +375,19 @@ export async function collectGitHubOutcomeRecords(
           if (!Number.isFinite(mergedMs) || mergedMs < cutoffMs)
             continue
           const headObj = githubObject(obj.head)
-          const headSha = typeof headObj?.sha === 'string' ? headObj.sha : ''
-          const rawLabels = Array.isArray(obj.labels) ? obj.labels : []
-          const labelNames = rawLabels
-            .map(item => githubObject(item)?.name)
-            .filter((name): name is string => typeof name === 'string')
-            .map(name => name.trim().toLowerCase())
-          const hasAutoMergeObj = obj.auto_merge !== null && obj.auto_merge !== undefined
-          const autoMerged = hasAutoMergeObj || (autoMergeLabel.length > 0 && labelNames.includes(autoMergeLabel))
+          const headSha = typeof headObj?.sha === 'string' ? headObj.sha.trim().toLowerCase() : ''
+          const mergeCommitSha = typeof obj.merge_commit_sha === 'string' ? obj.merge_commit_sha.trim().toLowerCase() : ''
+          // Require GitHub's recorded auto_merge payload; an opt-in label alone can be merged manually by a human.
+          const autoMerged = obj.auto_merge !== null && obj.auto_merge !== undefined
           allMerged.push({
             number: obj.number,
             title: typeof obj.title === 'string' ? obj.title : '',
             body: typeof obj.body === 'string' ? obj.body : '',
             ...(typeof obj.created_at === 'string' ? { createdAt: obj.created_at } : {}),
             mergedAt: obj.merged_at,
+            mergedMs,
             headSha,
+            mergeCommitSha,
             autoMerged,
           })
         }
@@ -398,27 +399,65 @@ export async function collectGitHubOutcomeRecords(
     return pageRes
 
   const normalizedRepo = `${parsedRepo.value.owner}/${parsedRepo.value.name}`.toLowerCase()
+  const byNumber = new Map<number, RawMergedPr>()
+  for (const pr of allMerged)
+    byNumber.set(pr.number, pr)
+
+  const resolveEarlierTarget = (
+    source: RawMergedPr,
+    targetRepo: string | undefined,
+    targetPrNumber: number | undefined,
+    targetSha: string | undefined,
+  ): number | undefined => {
+    if (targetRepo && targetRepo !== normalizedRepo)
+      return undefined
+    if (targetSha) {
+      const shaLower = targetSha.toLowerCase()
+      const mergeMatches = allMerged.filter(candidate =>
+        candidate.number !== source.number
+        && candidate.mergedMs < source.mergedMs
+        && candidate.mergeCommitSha.length > 0
+        && candidate.mergeCommitSha.startsWith(shaLower),
+      )
+      if (mergeMatches.length === 1)
+        return mergeMatches[0]!.number
+      if (mergeMatches.length > 1)
+        return undefined
+      const headMatches = allMerged.filter(candidate =>
+        candidate.number !== source.number
+        && candidate.mergedMs < source.mergedMs
+        && candidate.headSha.length > 0
+        && candidate.headSha.startsWith(shaLower),
+      )
+      if (headMatches.length === 1)
+        return headMatches[0]!.number
+      if (headMatches.length > 1)
+        return undefined
+    }
+    if (targetPrNumber !== undefined) {
+      const target = byNumber.get(targetPrNumber)
+      if (target && target.number !== source.number && target.mergedMs < source.mergedMs)
+        return target.number
+    }
+    return undefined
+  }
+
   const revertedByPr = new Map<number, number>()
   const fixForwardByPr = new Map<number, number>()
   for (const pr of allMerged) {
     const revertTarget = detectRevertTarget(pr.title, pr.body)
-    if (
-      revertTarget?.targetPrNumber !== undefined
-      && revertTarget.targetPrNumber !== pr.number
-      && (!revertTarget.targetRepo || revertTarget.targetRepo === normalizedRepo)
-      && !revertedByPr.has(revertTarget.targetPrNumber)
-    ) {
-      revertedByPr.set(revertTarget.targetPrNumber, pr.number)
-      continue
+    if (revertTarget) {
+      const resolved = resolveEarlierTarget(pr, revertTarget.targetRepo, revertTarget.targetPrNumber, revertTarget.targetSha)
+      if (resolved !== undefined && !revertedByPr.has(resolved)) {
+        revertedByPr.set(resolved, pr.number)
+        continue
+      }
     }
     const fixTarget = detectFixForwardTarget(pr.title, pr.body)
-    if (
-      fixTarget?.targetPrNumber !== undefined
-      && fixTarget.targetPrNumber !== pr.number
-      && (!fixTarget.targetRepo || fixTarget.targetRepo === normalizedRepo)
-      && !fixForwardByPr.has(fixTarget.targetPrNumber)
-    ) {
-      fixForwardByPr.set(fixTarget.targetPrNumber, pr.number)
+    if (fixTarget) {
+      const resolved = resolveEarlierTarget(pr, fixTarget.targetRepo, fixTarget.targetPrNumber, fixTarget.targetSha)
+      if (resolved !== undefined && !fixForwardByPr.has(resolved))
+        fixForwardByPr.set(resolved, pr.number)
     }
   }
 
@@ -443,7 +482,6 @@ export async function collectGitHubOutcomeRecords(
       reviewVerdict: pr.autoMerged ? 'Fast' : 'Unknown',
       mergeRisk: 'Unknown',
       autoMerged: pr.autoMerged,
-      reviewRounds: 1,
       ...(pr.createdAt ? { firstPushAt: pr.createdAt } : {}),
       outcome,
       ...(linkedIncidentRef ? { linkedIncidentRef } : {}),
