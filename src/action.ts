@@ -794,11 +794,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ? options.eventPayload.repository.default_branch.trim() || undefined
     : undefined
   const trimmedOptionsBaseRef = options.baseRef?.trim() || undefined
-  const effectivePolicyBaseRef = trimmedOptionsBaseRef || payloadBaseRef || payloadDefaultBranch
+  const effectivePolicyBaseRef = payloadBaseRef || trimmedOptionsBaseRef || payloadDefaultBranch
   const policyBaseRefIsLiteralBranch = options.baseRefIsLiteralBranch ?? (
     effectivePolicyBaseRef !== undefined && (
-      trimmedOptionsBaseRef === undefined
-      || trimmedOptionsBaseRef === payloadBaseRef
+      payloadBaseRef !== undefined
+      || trimmedOptionsBaseRef === undefined
       || trimmedOptionsBaseRef === payloadDefaultBranch
     )
   )
@@ -2159,10 +2159,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
 
     const isAutomaticPrEvent = normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'
-    const actualPrBaseRef = payloadBaseRef ?? effectivePolicyBaseRef
-    const actualPrBaseIsLiteral = payloadBaseRef !== undefined ? true : policyBaseRefIsLiteralBranch
-    const expectedReviewedBaseRef = actualPrBaseRef
-      ? (actualPrBaseIsLiteral ? actualPrBaseRef.trim() : normalizeBranchRefName(actualPrBaseRef))
+    const expectedReviewedBaseRef = effectivePolicyBaseRef
+      ? (policyBaseRefIsLiteralBranch ? effectivePolicyBaseRef.trim() : normalizeBranchRefName(effectivePolicyBaseRef))
       : undefined
     const prBaseTargetChanged = Boolean(
       (expectedReviewedBaseRef && lastReviewedBaseRef && lastReviewedBaseRef !== expectedReviewedBaseRef)
@@ -3734,8 +3732,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'update_pr' }> => proposal.type === 'update_pr',
     )
 
-    const publisherBaseRef = payloadBaseRef ?? effectivePolicyBaseRef
-    const publisherBaseIsLiteral = payloadBaseRef !== undefined ? true : policyBaseRefIsLiteralBranch
     const buildPublisher = (extra: {
       riskFlag?: ReviewRiskFlag
       scoreBreakdown?: ReviewScoreBreakdown
@@ -3755,7 +3751,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
-        ...(publisherBaseRef ? { baseRef: publisherBaseRef, baseRefIsLiteralBranch: publisherBaseIsLiteral } : {}),
+        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
         ...(payloadBaseSha ? { baseSha: payloadBaseSha } : {}),
         ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
         ...(verifiedExpectedBaseBranches.size > 0 ? { verifiedExpectedBaseBranches } : {}),

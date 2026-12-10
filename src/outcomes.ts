@@ -421,6 +421,8 @@ export async function collectGitHubOutcomeRecords(
       )
       if (mergeMatches.length === 1)
         return mergeMatches[0]!.number
+      if (mergeMatches.length > 1)
+        return undefined
       const headMatches = allMerged.filter(candidate =>
         candidate.number !== source.number
         && candidate.mergedMs < source.mergedMs
@@ -429,6 +431,8 @@ export async function collectGitHubOutcomeRecords(
       )
       if (headMatches.length === 1)
         return headMatches[0]!.number
+      if (headMatches.length > 1)
+        return undefined
     }
     if (targetPrNumber !== undefined) {
       const target = byNumber.get(targetPrNumber)
