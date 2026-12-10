@@ -44,22 +44,21 @@ function resolveReportPath(workspaceDir: string, rawPath: string | undefined): s
   return resolved
 }
 
-function isCoverageIncomplete(coverage: CheckinReport['coverage']): boolean {
-  if (coverage === undefined)
+function isCoverageComplete(coverage: CheckinReport['coverage']): boolean {
+  if (coverage === undefined || coverage === null)
     return false
   if (typeof coverage === 'string') {
     const normalized = coverage.trim().toLowerCase()
-    return normalized !== '' && normalized !== 'complete' && normalized !== 'full'
+    return normalized === 'complete' || normalized === 'full'
   }
-  if (coverage.complete === false)
+  if (Array.isArray(coverage.missing) && coverage.missing.length > 0)
+    return false
+  if (coverage.complete === true)
     return true
   if (typeof coverage.status === 'string') {
     const normalized = coverage.status.trim().toLowerCase()
-    if (normalized !== '' && normalized !== 'complete' && normalized !== 'full')
-      return true
+    return normalized === 'complete' || normalized === 'full'
   }
-  if (Array.isArray(coverage.missing) && coverage.missing.length > 0)
-    return true
   return false
 }
 
@@ -108,13 +107,15 @@ export default async function dailyCheckin(ctx: AutomationContext): Promise<Auto
   }
 
   const normalizedSeverity = report.severity?.trim().toLowerCase() ?? ''
-  const severityGreen = normalizedSeverity === '' || GREEN_SEVERITIES.has(normalizedSeverity)
-  const incompleteCoverage = isCoverageIncomplete(report.coverage) || report.exitCode === 2
+  const severityGreen = normalizedSeverity !== '' && GREEN_SEVERITIES.has(normalizedSeverity)
+  const results = Array.isArray(report.results) ? report.results : []
+  const hasResults = results.length > 0
+  const incompleteCoverage = !isCoverageComplete(report.coverage) || !hasResults || report.exitCode === 2
   const nonZeroExit = typeof report.exitCode === 'number' && report.exitCode !== 0
-  const failingResults = (report.results ?? []).filter(isNonPassingResult)
+  const failingResults = results.filter(isNonPassingResult)
   const actionItemsCount = (report.actionItems?.length ?? 0) + (report.findings?.length ?? 0)
 
-  const isClean = severityGreen && !incompleteCoverage && !nonZeroExit && failingResults.length === 0 && actionItemsCount === 0
+  const isClean = severityGreen && hasResults && !incompleteCoverage && !nonZeroExit && failingResults.length === 0 && actionItemsCount === 0
 
   if (isClean) {
     return ctx.stateIssue

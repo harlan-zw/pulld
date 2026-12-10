@@ -5,6 +5,7 @@ import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { parseScriptEnvInput, runActionFromEnv } from '../src/action.ts'
 import { loadRepoToolModule, runAutomationModule } from '../src/automation.ts'
 import { createPulldToolRegistry } from '../src/tools.ts'
 
@@ -48,6 +49,81 @@ function jsonResponse(body: unknown, status = 200): Response {
 function requestUrl(input: string | URL | Request): string {
   return typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
 }
+
+describe('parseScriptEnvInput', () => {
+  it('parses multiline KEY=VALUE and JSON non-secret script settings', () => {
+    const multiline = parseScriptEnvInput(`
+      # Site settings
+      NUXTSEO_ORIGIN=https://example.com
+      EXCLUDE_VITALS="true"
+      CLOUDFLARE_ACCOUNT_ID=acc_123
+    `)
+    expect(multiline).toEqual({
+      _tag: 'Ok',
+      value: {
+        NUXTSEO_ORIGIN: 'https://example.com',
+        EXCLUDE_VITALS: 'true',
+        CLOUDFLARE_ACCOUNT_ID: 'acc_123',
+      },
+    })
+
+    const json = parseScriptEnvInput('{"SENTRY_PROJECTS":"web,worker","VITALS_MIN_VIEWS":"250"}')
+    expect(json).toEqual({
+      _tag: 'Ok',
+      value: {
+        SENTRY_PROJECTS: 'web,worker',
+        VITALS_MIN_VIEWS: '250',
+      },
+    })
+  })
+
+  it('rejects secret-like keys and reserved runtime variables', () => {
+    for (const bad of [
+      'NUXTSEO_TOKEN=abc',
+      'API_SECRET=abc',
+      'PATH=/tmp/evil',
+      'NODE_OPTIONS=--require=evil.js',
+      'GITHUB_TOKEN=ghp_1234',
+      'INPUT_RELAY_URL=https://evil.example',
+    ]) {
+      const res = parseScriptEnvInput(bad)
+      expect(res._tag).toBe('Err')
+      if (res._tag === 'Err')
+        expect(res.error._tag).toBe('Authorization')
+    }
+  })
+
+  it('forwards INPUT_SCRIPT_ENV through runActionFromEnv into automation ctx.env', async () => {
+    const wsDir = await createTempDir('pulld-script-env-')
+    await writeFile(
+      join(wsDir, 'env-check.ts'),
+      `export default async function (ctx: { env?: Readonly<Record<string, string>> }) {
+  if (ctx.env?.NUXTSEO_ORIGIN !== 'https://example.com' || ctx.env?.EXCLUDE_VITALS !== 'true')
+    throw new Error('Missing expected script-env values')
+  return null
+}
+`,
+      'utf8',
+    )
+
+    const res = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'acme/site',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      GITHUB_WORKSPACE: wsDir,
+      INPUT_AUTOMATION_SCRIPT: 'env-check.ts',
+      INPUT_SCRIPT_ENV: 'NUXTSEO_ORIGIN=https://example.com\nEXCLUDE_VITALS=true',
+      INPUT_SKIP_SNAPSHOT: 'true',
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, {
+      onLog: () => {},
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok')
+      expect(res.value.status).toBe('neutral')
+  })
+})
 
 describe('examples/automations/sentry.ts', () => {
   const secret = 'sntrys_multi_project_secret_token_987654321'
@@ -200,7 +276,7 @@ describe('examples/automations/seo-review.ts', () => {
       }
 
       const registry = createPulldToolRegistry(invokeRes.value.tools)
-      const toolOut = await registry.execute('nuxtseo-action-show', { 'action-id': 'act_404', 'site-id': 'site_123' }, {
+      const toolOut = await registry.execute('nuxtseo-action-show', { 'action-id': 'act_404' }, {
         repository: 'acme/site',
         workspaceDir: REPO_ROOT,
         env: { PATH: process.env.PATH, NUXTSEO_ORIGIN: 'https://example.com' },
@@ -211,6 +287,52 @@ describe('examples/automations/seo-review.ts', () => {
       if (toolOut.ok) {
         expect(toolOut.output).toContain('act_404')
         expect(toolOut.output).not.toContain(token)
+      }
+
+      // Rejects undeclared cross-site override argument
+      const crossSite = await registry.execute('nuxtseo-action-show', { 'action-id': 'act_404', 'site-id': 'site_other' }, {
+        repository: 'acme/site',
+        workspaceDir: REPO_ROOT,
+        env: { PATH: process.env.PATH, NUXTSEO_ORIGIN: 'https://example.com' },
+        toolSecrets: { NUXTSEO_TOKEN: token },
+        fetch: mockFetch,
+      })
+      expect(crossSite.ok).toBe(false)
+    }
+
+    // Paging past a page of excluded CWV actions finds page-2 SEO actions instead of closing the issue
+    const pagedRes = await runAutomationModule({
+      scriptPath: 'examples/automations/seo-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('seo-review'),
+      env: { PATH: process.env.PATH, NUXTSEO_SITE_ID: 'site_123', EXCLUDE_VITALS: 'true' },
+      toolSecrets: { NUXTSEO_TOKEN: token },
+      fetch: async (input) => {
+        const url = requestUrl(input)
+        if (url.includes('offset=0')) {
+          return jsonResponse({
+            data: {
+              rows: [{ id: 'act_cwv_only', findingType: 'cwv-poor', label: 'CWV' }],
+              page: { total: 2, hasMore: true },
+            },
+          })
+        }
+        return jsonResponse({
+          data: {
+            rows: [{ id: 'act_page2_seo', findingType: 'missing-canonical', label: 'Fix canonical' }],
+            page: { total: 2, hasMore: false },
+          },
+        })
+      },
+    })
+    expect(pagedRes._tag).toBe('Ok')
+    if (pagedRes._tag === 'Ok') {
+      expect(pagedRes.value.decision._tag).toBe('InvokeAgent')
+      if (pagedRes.value.decision._tag === 'InvokeAgent') {
+        const actions = pagedRes.value.decision.context?.actions as Array<{ id: string }>
+        expect(actions.map(a => a.id)).toEqual(['act_page2_seo'])
       }
     }
 
@@ -372,7 +494,7 @@ describe('examples/automations/vitals-review.ts', () => {
       }
 
       const registry = createPulldToolRegistry(invoke.value.tools)
-      const toolOut = await registry.execute('nuxtseo-scan-show', { 'scan-id': 's4_poor', 'site-id': 'site_123' }, {
+      const toolOut = await registry.execute('nuxtseo-scan-show', { 'scan-id': 's4_poor' }, {
         repository: 'acme/site',
         workspaceDir: REPO_ROOT,
         env: { PATH: process.env.PATH, NUXTSEO_SITE_ID: 'site_123' },
@@ -437,9 +559,11 @@ describe('examples/automations/vitals-review.ts', () => {
 describe('examples/automations/d1-query-review.ts', () => {
   const cfToken = 'cf_secret_d1_api_token_abcdef123456'
 
-  it('compares 7d vs prior 7d aggregates via HTTP, strips SQL literals, gates healthy runs, and exposes cf-d1-query-summary', async () => {
+  it('compares 7d vs prior 7d aggregates via HTTP with uint64 limit, strips SQL literals and comments, enforces database scope, and exposes cf-d1-query-summary', async () => {
     let currentRowsRead = 12_000
     const priorRowsRead = 11_000
+    let writeViolation = false
+    const observedGraphqlQueries: string[] = []
 
     const mockFetch: typeof globalThis.fetch = async (input, init) => {
       const url = requestUrl(input)
@@ -454,8 +578,35 @@ describe('examples/automations/d1-query-review.ts', () => {
         })
       }
       if (url.endsWith('/graphql')) {
-        const parsed = JSON.parse(String(init?.body ?? '{}')) as { variables?: { dateStart?: string } }
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { query?: string, variables?: { dateStart?: string, databaseId?: string } }
+        const queryText = parsed.query ?? ''
+        observedGraphqlQueries.push(queryText)
+        expect(queryText).toContain('$limit: uint64!')
+        expect(queryText).not.toContain('$limit: Int!')
+        expect(parsed.variables?.databaseId).toBe('db-prod-1')
         const isCurrent = parsed.variables?.dateStart === '2026-12-03'
+        if (writeViolation && queryText.includes('sum_rowsWritten_DESC')) {
+          return jsonResponse({
+            data: {
+              viewer: {
+                accounts: [{
+                  d1QueriesAdaptiveGroups: [{
+                    dimensions: {
+                      databaseId: 'db-prod-1',
+                      query: `INSERT INTO audit_log /* customer-note-secret */ VALUES ('bob@example.com', 99) -- inline-pii`,
+                    },
+                    count: 500,
+                    sum: {
+                      rowsRead: 100,
+                      rowsWritten: isCurrent ? 250_000 : 1_000,
+                      queryDurationMs: 500,
+                    },
+                  }],
+                }],
+              },
+            },
+          })
+        }
         return jsonResponse({
           data: {
             viewer: {
@@ -463,7 +614,7 @@ describe('examples/automations/d1-query-review.ts', () => {
                 d1QueriesAdaptiveGroups: [{
                   dimensions: {
                     databaseId: 'db-prod-1',
-                    query: `SELECT * FROM users WHERE email = 'alice@example.com' AND tenant_id = 42 AND hash = X'DEADBEEF'`,
+                    query: `SELECT * FROM users /* pii-comment */ WHERE email = 'alice@example.com' AND tenant_id = 42 AND hash = X'DEADBEEF' -- tail-secret`,
                   },
                   count: 250,
                   sum: {
@@ -513,8 +664,9 @@ describe('examples/automations/d1-query-review.ts', () => {
     if (closed._tag === 'Ok')
       expect(closed.value.decision._tag).toBe('CloseStateIssue')
 
-    // Now simulate a 3x rowsRead regression -> InvokeAgent with SQL literals stripped
+    // Simulate a 3x rowsRead regression + write-ranking-only violation -> InvokeAgent with SQL literals & comments stripped
     currentRowsRead = 35_000
+    writeViolation = true
     const regressed = await runAutomationModule({
       scriptPath: 'examples/automations/d1-query-review.ts',
       workspaceDir: REPO_ROOT,
@@ -533,10 +685,16 @@ describe('examples/automations/d1-query-review.ts', () => {
         expect(regressed.value.decision.allowedTools).toEqual(['cf-d1-query-summary'])
         const serialized = JSON.stringify(regressed.value.decision.context)
         expect(serialized).not.toContain('alice@example.com')
+        expect(serialized).not.toContain('bob@example.com')
+        expect(serialized).not.toContain('pii-comment')
+        expect(serialized).not.toContain('tail-secret')
+        expect(serialized).not.toContain('customer-note-secret')
+        expect(serialized).not.toContain('inline-pii')
         expect(serialized).not.toContain('DEADBEEF')
         expect(serialized).not.toContain(cfToken)
         expect(serialized).toContain('email = \'?\'')
         expect(serialized).toContain('tenant_id = ?')
+        expect(serialized).toContain('high-rows-written')
         expect(serialized).not.toContain('db-preview-1')
       }
 
@@ -552,9 +710,22 @@ describe('examples/automations/d1-query-review.ts', () => {
       if (toolOut.ok) {
         expect(toolOut.output).toContain('db-prod-1')
         expect(toolOut.output).not.toContain('alice@example.com')
+        expect(toolOut.output).not.toContain('pii-comment')
         expect(toolOut.output).not.toContain(cfToken)
       }
+
+      // Rejects out-of-scope preview database in brokered tool
+      const outOfScope = await registry.execute('cf-d1-query-summary', { 'database-id': 'db-preview-1', 'days': 7 }, {
+        repository: 'acme/site',
+        workspaceDir: REPO_ROOT,
+        env: baseEnv,
+        toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken },
+        fetch: mockFetch,
+      })
+      expect(outOfScope.ok).toBe(false)
     }
+    expect(observedGraphqlQueries.some(q => q.includes('sum_rowsWritten_DESC'))).toBe(true)
+    expect(observedGraphqlQueries.some(q => q.includes('sum_queryDurationMs_DESC'))).toBe(true)
   })
 
   it('fails without leaking CLOUDFLARE_API_TOKEN when API returns an error', async () => {
@@ -724,6 +895,25 @@ describe('examples/automations/perf-review.ts', () => {
   })
 
   it('skips recovered regressions and flags sustained drift opportunities', async () => {
+    // Regressed at index 7 (100 -> 120), then dropped below original floor at index 8 (80 -> 90, +12.5%) -> must NOT count as persistent
+    const recoveredBelowFloor = [
+      ...Array.from({ length: 7 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      { headMin: 120, parentMin: 100, deltaPercent: 20, controlPercent: 1 },
+      { headMin: 90, parentMin: 80, deltaPercent: 12.5, controlPercent: 1 },
+      { headMin: 98, parentMin: 90, deltaPercent: 8.9, controlPercent: 1 },
+    ]
+    const recoveredBelowRes = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: 'abc1234',
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(recoveredBelowFloor),
+    })
+    expect(recoveredBelowRes._tag).toBe('Ok')
+    if (recoveredBelowRes._tag === 'Ok')
+      expect(recoveredBelowRes.value.decision).toEqual({ _tag: 'Skip' })
+
     // Regressed for 3 commits then recovered -> Skip
     const recoveredSamples = [
       ...Array.from({ length: 4 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
@@ -881,7 +1071,7 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(symlinkEscape._tag).toBe('Err')
   })
 
-  it('invokes agent when coverage is incomplete even if severity is green', async () => {
+  it('invokes agent when coverage is incomplete or report is empty even if state issue is open', async () => {
     const dir = await createCheckinWorkspace({
       observedAt: '2026-12-10T00:00:00Z',
       severity: 'green',
@@ -901,6 +1091,21 @@ describe('examples/automations/daily-checkin.ts', () => {
       expect(res.value.decision._tag).toBe('InvokeAgent')
       if (res.value.decision._tag === 'InvokeAgent')
         expect(res.value.decision.context?.incompleteCoverage).toBe(true)
+    }
+
+    const emptyDir = await createCheckinWorkspace({})
+    const emptyRes = await runAutomationModule({
+      scriptPath: 'examples/automations/daily-checkin.ts',
+      workspaceDir: emptyDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('daily-checkin'),
+    })
+    expect(emptyRes._tag).toBe('Ok')
+    if (emptyRes._tag === 'Ok') {
+      expect(emptyRes.value.decision._tag).toBe('InvokeAgent')
+      if (emptyRes.value.decision._tag === 'InvokeAgent')
+        expect(emptyRes.value.decision.context?.incompleteCoverage).toBe(true)
     }
   })
 })

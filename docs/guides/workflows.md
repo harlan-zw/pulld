@@ -133,24 +133,39 @@ Comment commands and thread replies stay in `pulld.yml`, so the two workflows ne
 Call `harlan-zw/pulld/.github/workflows/automations.yml@v0` for scheduled maintenance with zero-token pre-flight gates and single-issue cross-run state (`<!-- pulld:state:<key> -->`):
 
 - **Built-in maintenance:** Pass `routine: ci-review`, `dependency-updates`, or `stale-prs` (see [pulld-automations.yml](../../examples/workflows/pulld-automations.yml)). `dependency-updates` creates stacked pull requests (minor and patch first, majors stacked on top) and skips waking the daemon when packages are current.
-- **Custom isolated scripts and read tools:** Pass `script:` (for example [examples/automations/sentry.ts](../../examples/automations/sentry.ts)) and `tool-secrets` (multiline `KEY=VALUE` lines). Pulld pins scripts and standalone `tools:` files to the resolved base or default branch commit SHA, runs them inside a read-only Bubblewrap child process that hides `$HOME` and parent GitHub tokens, injects only declared `secrets`, and scrubs secret values before tool outputs return to the daemon.
+- **Custom isolated scripts and read tools:** Pass `script:` (for example [examples/automations/sentry.ts](../../examples/automations/sentry.ts)), `script-env:` (multiline `KEY=VALUE` lines for non-secret settings such as `NUXTSEO_ORIGIN` or `CLOUDFLARE_ACCOUNT_ID`), and `tool-secrets` (multiline `KEY=VALUE` lines for credentials). Pulld pins scripts and standalone `tools:` files to the resolved base or default branch commit SHA, runs them inside a read-only Bubblewrap child process that hides `$HOME` and parent GitHub tokens, passes `script-env` into `ctx.env` for both scripts and brokered tools, injects only declared `secrets`, and scrubs secret values before tool outputs return to the daemon.
 - **Agent tool discovery:** Brokered tools declare typed `args` schemas surfaced via `pulld tool list` and `pulld tool <name> --help`. Test custom tools locally before shipping with `pulld tool <name> --local --tools <path> --env-file .env`.
 - **Post-release checks:** Call `harlan-zw/pulld/.github/workflows/verify-release.yml@v0` on `release: [published]` to run a live `smoke-command` and wake the daemon only if verification fails (see [pulld-verify-release.yml](../../examples/workflows/pulld-verify-release.yml)).
 - **Branch repair:** Call `harlan-zw/pulld/.github/workflows/run.yml@v0` with explicit `app-private-key` or `github-token`, `allow-push-to-pr-branch: true`, and `verify` to push verified repair commits directly to same-repo pull request branches (see [pulld-repair.yml](../../examples/workflows/pulld-repair.yml)).
 
 ### Example automation scripts
 
-Copy any script from [examples/automations/](../../examples/automations/) into your repository and pass it via `script:` in `automations.yml@v0`:
+Copy any script from [examples/automations/](../../examples/automations/) into your repository and pass it via `script:`, `script-env:`, and `tool-secrets:` in `automations.yml@v0`:
 
-| Script | Secrets | Brokered tools | Pre-flight gate |
-| --- | --- | --- | --- |
-| [ci-watch.ts](../../examples/automations/ci-watch.ts) | None (`GH_TOKEN`) | None | Skips or closes state issue when recent workflow runs are green. |
-| [sentry.ts](../../examples/automations/sentry.ts) | `SENTRY_AUTH_TOKEN` | `sentry-issue` | Scans one (`SENTRY_PROJECT`) or multiple (`SENTRY_PROJECTS`) projects; skips at inbox zero. |
-| [seo-review.ts](../../examples/automations/seo-review.ts) | `NUXTSEO_TOKEN` | `nuxtseo-action-show` | Fetches ranked NuxtSEO actions (optionally excluding CWV via `EXCLUDE_VITALS=true`); skips when clean. |
-| [vitals-review.ts](../../examples/automations/vitals-review.ts) | `NUXTSEO_TOKEN` | `nuxtseo-scan-show` | Wakes only on poor field metrics (`>= VITALS_MIN_VIEWS`, default `200`) or persistent `>= 2`-scan lab regressions. |
-| [d1-query-review.ts](../../examples/automations/d1-query-review.ts) | `CLOUDFLARE_API_TOKEN` | `cf-d1-query-summary` | Queries Cloudflare D1 REST + GraphQL over HTTP (7d vs prior 7d), strips SQL literals, and skips healthy budgets. |
-| [perf-review.ts](../../examples/automations/perf-review.ts) | None (`GH_TOKEN`) | None | Reads `refs/notes/perf` via GitHub Git Data API; wakes on `>= 3` consecutive regressions (`>= 10` samples) or drift. |
-| [daily-checkin.ts](../../examples/automations/daily-checkin.ts) | None | None | Reads pre-collected `.checkin.json`; skips on GREEN complete coverage or unchanged `headSha` (`CHECKIN_WHEN=changed`). |
+```yaml
+jobs:
+  seo-review:
+    uses: harlan-zw/pulld/.github/workflows/automations.yml@v0
+    with:
+      script: examples/automations/seo-review.ts
+      script-env: |
+        NUXTSEO_ORIGIN=https://example.com
+        EXCLUDE_VITALS=true
+      verify: pnpm check
+    secrets:
+      PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      tool-secrets: 'NUXTSEO_TOKEN=${{ secrets.NUXTSEO_TOKEN }}'
+```
+
+| Script | Secrets | `script-env` settings | Brokered tools | Pre-flight gate |
+| --- | --- | --- | --- | --- |
+| [ci-watch.ts](../../examples/automations/ci-watch.ts) | None (`GH_TOKEN`) | None | None | Skips or closes state issue when recent workflow runs are green. |
+| [sentry.ts](../../examples/automations/sentry.ts) | `SENTRY_AUTH_TOKEN` | `SENTRY_ORG`, `SENTRY_PROJECT` or `SENTRY_PROJECTS` | `sentry-issue` | Scans one or multiple projects; skips at inbox zero. |
+| [seo-review.ts](../../examples/automations/seo-review.ts) | `NUXTSEO_TOKEN` | `NUXTSEO_ORIGIN` (or `NUXTSEO_SITE_ID`), `EXCLUDE_VITALS` | `nuxtseo-action-show` | Fetches ranked NuxtSEO actions (paging past excluded CWV rows); skips when clean. |
+| [vitals-review.ts](../../examples/automations/vitals-review.ts) | `NUXTSEO_TOKEN` | `NUXTSEO_ORIGIN` (or `NUXTSEO_SITE_ID`), `VITALS_MIN_VIEWS` | `nuxtseo-scan-show` | Wakes only on poor field metrics (`>= 200` views) or persistent `>= 2`-scan lab regressions. |
+| [d1-query-review.ts](../../examples/automations/d1-query-review.ts) | `CLOUDFLARE_API_TOKEN` | `CLOUDFLARE_ACCOUNT_ID`, optional `D1_DATABASE_IDS` | `cf-d1-query-summary` | Queries Cloudflare D1 REST + GraphQL over HTTP (7d vs prior 7d), strips SQL literals/comments, and skips healthy budgets. |
+| [perf-review.ts](../../examples/automations/perf-review.ts) | None (`GH_TOKEN`) | Optional `PERF_MIN_MEASUREMENTS`, `PERF_PERSISTENCE_COUNT` | None | Reads `refs/notes/perf` via GitHub Git Data API; wakes on `>= 3` consecutive regressions (`>= 10` samples) or drift. |
+| [daily-checkin.ts](../../examples/automations/daily-checkin.ts) | None | Optional `CHECKIN_REPORT_PATH`, `CHECKIN_WHEN=changed` | None | Reads pre-collected `.checkin.json`; skips on explicit GREEN complete coverage or unchanged `headSha`. |
 
 ## Extend the daemon with a plugin
 

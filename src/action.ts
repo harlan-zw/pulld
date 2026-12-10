@@ -198,6 +198,7 @@ export interface RunActionOptions {
   allowedTools?: readonly string[]
   toolFiles?: readonly string[]
   toolSecrets?: Readonly<Record<string, string>>
+  scriptEnv?: Readonly<Record<string, string>>
   toolRegistry?: PulldToolRegistry
   maxToolCalls?: number
   baseRef?: string
@@ -1484,6 +1485,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let resolvedAllowedTools: readonly string[] | undefined = options.allowedTools
   const customLoadedTools: AnyPulldTool[] = []
 
+  let scriptRuntimeEnv: NodeJS.ProcessEnv | undefined
+  if (options.scriptEnv && Object.keys(options.scriptEnv).length > 0) {
+    const validatedScriptEnv: Record<string, string> = {}
+    for (const [key, value] of Object.entries(options.scriptEnv)) {
+      const checked = validateScriptEnvKey(key)
+      if (checked._tag === 'Err')
+        return checked
+      validatedScriptEnv[key] = value
+    }
+    scriptRuntimeEnv = { ...process.env, ...validatedScriptEnv }
+  }
+
   if (automationScript) {
     if (trustTier !== 'trusted')
       return err({ _tag: 'Authorization', message: 'automationScript requires trustTier "trusted".' })
@@ -1507,6 +1520,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(stateKey ? { stateKey } : {}),
       stateIssue,
       ...(automationToken ? { githubToken: automationToken } : {}),
+      ...(scriptRuntimeEnv ? { env: scriptRuntimeEnv } : {}),
       ...(options.toolSecrets ? { toolSecrets: options.toolSecrets } : {}),
       strictToolSecrets: true,
       bwrapAvailable: scriptBwrap,
@@ -2508,6 +2522,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       repository: options.repository,
       workspaceDir: options.workspaceDir ?? process.cwd(),
       ...(toolGithubToken ? { githubToken: toolGithubToken } : {}),
+      ...(scriptRuntimeEnv ? { env: scriptRuntimeEnv } : {}),
       ...(options.toolSecrets ? { toolSecrets: options.toolSecrets } : {}),
       strictToolSecrets: true,
       bwrapAvailable: toolBwrap,
@@ -3675,6 +3690,94 @@ export function parseToolSecretsInput(raw: string | undefined): Result<Record<st
   return ok(out)
 }
 
+const SCRIPT_ENV_SECRET_KEY_PATTERN = /TOKEN|SECRET|KEY|PASSWORD|CREDENTIAL|AUTH/i
+const SCRIPT_ENV_RESERVED_RUNTIME_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+])
+
+function validateScriptEnvKey(key: string): Result<string, TaskFailure> {
+  if (!isValidToolSecretKey(key))
+    return err({ _tag: 'Configuration', message: `Invalid script-env key name: "${key}".` })
+  if (isReservedPlatformSecretKey(key) || SCRIPT_ENV_RESERVED_RUNTIME_KEYS.has(key.toUpperCase()) || key.startsWith('INPUT_') || key.startsWith('ACTIONS_'))
+    return err({ _tag: 'Authorization', message: `Environment key "${key}" is reserved and cannot be set via script-env.` })
+  if (SCRIPT_ENV_SECRET_KEY_PATTERN.test(key))
+    return err({ _tag: 'Authorization', message: `Secret-like key "${key}" must be passed via tool-secrets, not script-env.` })
+  return ok(key)
+}
+
+export function parseScriptEnvInput(raw: string | undefined): Result<Record<string, string>, TaskFailure> {
+  if (!raw || raw.trim().length === 0)
+    return ok({})
+
+  const trimmed = raw.trim()
+  const out: Record<string, string> = {}
+
+  if (trimmed.startsWith('{')) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    }
+    catch {
+      return err({ _tag: 'Configuration', message: 'script-env JSON input is invalid.' })
+    }
+    if (!isPlainObject(parsed))
+      return err({ _tag: 'Configuration', message: 'script-env JSON input must be a flat object mapping variable names to strings.' })
+    for (const [key, value] of Object.entries(parsed)) {
+      const checked = validateScriptEnvKey(key)
+      if (checked._tag === 'Err')
+        return checked
+      if (typeof value !== 'string')
+        return err({ _tag: 'Configuration', message: `script-env value for "${key}" must be a string.` })
+      if (value.trim().length > 0)
+        out[key] = value
+    }
+    return ok(out)
+  }
+
+  const lines = raw.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim()
+    if (line.length === 0 || line.startsWith('#'))
+      continue
+    const normalizedLine = line.startsWith('export ') ? line.slice('export '.length).trim() : line
+    const eqIdx = normalizedLine.indexOf('=')
+    if (eqIdx === -1)
+      return err({ _tag: 'Configuration', message: `Invalid script-env entry on line ${i + 1}: expected KEY=VALUE.` })
+    const key = normalizedLine.slice(0, eqIdx).trim()
+    const checked = validateScriptEnvKey(key)
+    if (checked._tag === 'Err')
+      return checked
+    let val = normalizedLine.slice(eqIdx + 1).trim()
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2)
+      || (val.startsWith('\'') && val.endsWith('\'') && val.length >= 2)
+    ) {
+      val = val.slice(1, -1)
+    }
+    if (val.length > 0)
+      out[key] = val
+  }
+
+  return ok(out)
+}
+
 async function resolveTrustedModuleRef(
   workspaceDir: string | undefined,
   baseRef: string | undefined,
@@ -3803,6 +3906,15 @@ export async function runActionFromEnv(
       return parsed
     if (Object.keys(parsed.value).length > 0)
       parsedToolSecrets = parsed.value
+  }
+
+  let parsedScriptEnv: Readonly<Record<string, string>> | undefined = overrides.scriptEnv
+  if (parsedScriptEnv === undefined && env.INPUT_SCRIPT_ENV?.trim()) {
+    const parsed = parseScriptEnvInput(env.INPUT_SCRIPT_ENV)
+    if (parsed._tag === 'Err')
+      return parsed
+    if (Object.keys(parsed.value).length > 0)
+      parsedScriptEnv = parsed.value
   }
 
   const parseOptionalInt = (raw: string | undefined): number | undefined => {
@@ -3965,6 +4077,7 @@ export async function runActionFromEnv(
     ...(explicitAllowedTools !== undefined ? { allowedTools: explicitAllowedTools } : {}),
     ...(explicitToolFiles.length > 0 ? { toolFiles: explicitToolFiles } : {}),
     ...(parsedToolSecrets !== undefined ? { toolSecrets: parsedToolSecrets } : {}),
+    ...(parsedScriptEnv !== undefined ? { scriptEnv: parsedScriptEnv } : {}),
     workspaceDir,
     skipSnapshot,
     maxVerifyRounds,

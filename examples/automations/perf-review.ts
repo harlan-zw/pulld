@@ -161,7 +161,7 @@ function evaluateBenchmarkSeries(
       const stayedElevated = next.kind === 'count'
         ? next.headMin > elevatedFloor
         : next.headMin >= elevatedFloor
-      if (stayedElevated || clearsSlowdownThreshold(next))
+      if (stayedElevated)
         consecutive++
       else
         break
