@@ -16,7 +16,7 @@ import {
 } from './presets/classifier.ts'
 import { BUILTIN_REVIEW_POLICIES, BUILTIN_SENSITIVE_PATHS, parseReviewPolicyYaml } from './presets/policy.ts'
 import { rankNeedsYouPullRequests } from './presets/scoring.ts'
-import { matchesGlob, normalizeRepoRelativePath } from './profile.ts'
+import { normalizeRepoRelativePath } from './profile.ts'
 import { VALID_BACKENDS } from './protocol.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -473,23 +473,22 @@ export function mergeNestedRepoPulldConfig(
     ? [...new Set([...parent.policy.reviewers, ...child.policy.reviewers])]
     : [...child.policy.reviewers]
 
-  // Under nested: inherit, a child containedPaths list can narrow parent's allowlist, never widen it.
-  let mergedContainedPaths: string[]
-  if (inherit && parent.policy.mergeRisk.containedPaths.length > 0) {
-    if (childContained.length === 0) {
-      mergedContainedPaths = [...parent.policy.mergeRisk.containedPaths]
-    }
-    else {
-      const narrowed = childContained.filter(pattern =>
-        parent.policy.mergeRisk.containedPaths.some(parentPattern => matchesGlob(pattern, parentPattern) || pattern === parentPattern),
-      )
-      // Fail closed with a non-matching sentinel when child patterns fall completely outside parent's allowlist.
-      mergedContainedPaths = narrowed.length > 0 ? narrowed : ['__pulld_disjoint_contained_paths__']
-    }
-  }
-  else {
-    mergedContainedPaths = childContained.length > 0 ? childContained : [...parent.policy.mergeRisk.containedPaths]
-  }
+  // Under nested: inherit, every ancestor layer's containedPaths stays an AND constraint
+  // so a child glob can never widen an inherited containment allowlist.
+  const parentGroups: string[][] = parent.policy.mergeRisk.containedPathGroups && parent.policy.mergeRisk.containedPathGroups.length > 0
+    ? parent.policy.mergeRisk.containedPathGroups.map(group => [...group])
+    : parent.policy.mergeRisk.containedPaths.length > 0
+      ? [[...parent.policy.mergeRisk.containedPaths]]
+      : []
+  const childGroups: string[][] = childContained.length > 0 ? [childContained] : []
+  const mergedContainedGroups = inherit
+    ? [...parentGroups, ...childGroups]
+    : (childGroups.length > 0 ? childGroups : parentGroups)
+  const mergedContainedPaths = mergedContainedGroups.length === 1
+    ? [...mergedContainedGroups[0]!]
+    : childContained.length > 0
+      ? childContained
+      : [...parent.policy.mergeRisk.containedPaths]
 
   const mergedPolicy: ReviewPolicy = {
     ...child.policy,
@@ -521,6 +520,7 @@ export function mergeNestedRepoPulldConfig(
         : child.policy.mergeRisk.maximumChangedLines,
       sensitivePaths,
       containedPaths: mergedContainedPaths,
+      ...(mergedContainedGroups.length > 0 ? { containedPathGroups: mergedContainedGroups } : {}),
       ignorePaths,
       requireTestChange: inherit
         ? (parent.policy.mergeRisk.requireTestChange || child.policy.mergeRisk.requireTestChange)
@@ -588,7 +588,24 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
       ? false
       : (acc.reuseApprovalOnSameIntent ?? next.reuseApprovalOnSameIntent)
 
-    // Preserve folder containment restrictions: never drop a restricted folder's containedPaths when combined with an unrestricted folder.
+    // Preserve every folder's containment restrictions via per-file maps and AND-groups
+    // so sibling folders can never widen or undo another folder's containedPaths rules.
+    const accGroups = acc.policy.mergeRisk.containedPathGroups && acc.policy.mergeRisk.containedPathGroups.length > 0
+      ? acc.policy.mergeRisk.containedPathGroups.map(group => [...group])
+      : acc.policy.mergeRisk.containedPaths.length > 0
+        ? [[...acc.policy.mergeRisk.containedPaths]]
+        : []
+    const nextGroups = next.policy.mergeRisk.containedPathGroups && next.policy.mergeRisk.containedPathGroups.length > 0
+      ? next.policy.mergeRisk.containedPathGroups.map(group => [...group])
+      : next.policy.mergeRisk.containedPaths.length > 0
+        ? [[...next.policy.mergeRisk.containedPaths]]
+        : []
+    const combinedGroups = [...accGroups, ...nextGroups]
+    const mergedPerFileContained: Record<string, ReadonlyArray<readonly string[]>> = {
+      ...(acc.policy.mergeRisk.perFileContainedPaths ?? {}),
+      ...(next.policy.mergeRisk.perFileContainedPaths ?? {}),
+    }
+    const hasPerFileContained = Object.keys(mergedPerFileContained).length > 0
     const accContained = acc.policy.mergeRisk.containedPaths
     const nextContained = next.policy.mergeRisk.containedPaths
     const combinedContainedPaths = accContained.length > 0 && nextContained.length > 0
@@ -617,6 +634,8 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
           maximumChangedLines: Math.min(acc.policy.mergeRisk.maximumChangedLines, next.policy.mergeRisk.maximumChangedLines),
           sensitivePaths,
           containedPaths: combinedContainedPaths,
+          ...(combinedGroups.length > 0 ? { containedPathGroups: combinedGroups } : {}),
+          ...(hasPerFileContained ? { perFileContainedPaths: mergedPerFileContained } : {}),
           ignorePaths,
           requireTestChange: acc.policy.mergeRisk.requireTestChange || next.policy.mergeRisk.requireTestChange,
         },
@@ -728,8 +747,10 @@ export async function loadEffectiveRepoPulldConfig(
   if (parsedByDir.size === 0)
     return ok(rootConfig)
 
-  // Resolve effective config per touched file by walking root -> deepest ancestor.
+  // Resolve effective config per touched file by walking root -> deepest ancestor,
+  // preserving each file's own containment groups independently of sibling folders.
   const perFileConfigs: RepoPulldConfig[] = []
+  const perFileContainedPaths: Record<string, ReadonlyArray<readonly string[]>> = {}
   for (const raw of touchedPaths) {
     const normalized = normalizeRepoRelativePath(raw)
     const chain: string[] = []
@@ -745,10 +766,26 @@ export async function loadEffectiveRepoPulldConfig(
     let effective = rootConfig
     for (const folder of chain)
       effective = mergeNestedRepoPulldConfig(effective, parsedByDir.get(folder)!, folder)
+    const groups = effective.policy.mergeRisk.containedPathGroups && effective.policy.mergeRisk.containedPathGroups.length > 0
+      ? effective.policy.mergeRisk.containedPathGroups
+      : effective.policy.mergeRisk.containedPaths.length > 0
+        ? [effective.policy.mergeRisk.containedPaths]
+        : []
+    perFileContainedPaths[normalized] = groups
     perFileConfigs.push(effective)
   }
 
-  return ok(combineEffectiveRepoPulldConfigs(perFileConfigs))
+  const combined = combineEffectiveRepoPulldConfigs(perFileConfigs)
+  return ok({
+    ...combined,
+    policy: {
+      ...combined.policy,
+      mergeRisk: {
+        ...combined.policy.mergeRisk,
+        perFileContainedPaths,
+      },
+    },
+  })
 }
 
 /**

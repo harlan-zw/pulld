@@ -2085,6 +2085,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           const priorVerdictReady = Boolean(previousHeadline && /^(?:ready|fast)\b/i.test(previousHeadline))
           const intentDecision = classifyDeterministicIntentDelta({
             incrementalDiff: incrementalDiffText,
+            diffTruncated: incrementalResult.truncated,
             hasProtectedOrSensitivePaths: Boolean(mergeRiskFloor?.hasProtectedPaths || mergeRiskFloor?.hasSensitivePaths),
             priorVerdictReady,
             priorOpenFindingsCount,
@@ -2096,27 +2097,39 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             await postNoReviewableChangesCheckRun(lastReviewedSha)
             return returnNeutralNoOp(`${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
           }
-          const contextDiffPreview = incrementalDiffText.length <= 4_000
-            ? incrementalDiffText
-            : `${incrementalDiffText.slice(0, 4_000)}\n... (truncated; read .pulld-incremental.patch for full diff)`
-          effectiveContextJson = {
-            ...(effectiveContextJson ?? {}),
-            incrementalDiffFile: '.pulld-incremental.patch',
-            incrementalReview: {
-              sinceHeadSha: lastReviewedSha,
-              diffFile: '.pulld-incremental.patch',
-              diff: contextDiffPreview,
-            },
-            intentDelta: {
-              intentClass: intentDecision.intentClass,
-              decision: intentDecision._tag,
-              reason: intentDecision.reason,
-            },
+          if (intentDecision._tag === 'FullReviewRequired') {
+            effectiveContextJson = {
+              ...(effectiveContextJson ?? {}),
+              intentDelta: {
+                intentClass: intentDecision.intentClass,
+                decision: intentDecision._tag,
+                reason: intentDecision.reason,
+              },
+            }
           }
-          const carryForwardNote = intentDecision._tag === 'IncrementalWithCarryForward' && repoConfig.reuseApprovalOnSameIntent !== false
-            ? ' Verify whether this delta stays within prior review intent and scope so prior approval or auto-merge can carry forward without a new human round.'
-            : ''
-          effectivePrompt = `${effectivePrompt.trimEnd()}\n\nIncremental review: focus on changes since \`${lastReviewedSha.slice(0, 7)}\` (read \`.pulld-incremental.patch\` first, or see \`incrementalReview\` in \`.pulld-context.json\`) and re-verify prior findings.${carryForwardNote}`
+          else {
+            const contextDiffPreview = incrementalDiffText.length <= 4_000
+              ? incrementalDiffText
+              : `${incrementalDiffText.slice(0, 4_000)}\n... (truncated; read .pulld-incremental.patch for full diff)`
+            effectiveContextJson = {
+              ...(effectiveContextJson ?? {}),
+              incrementalDiffFile: '.pulld-incremental.patch',
+              incrementalReview: {
+                sinceHeadSha: lastReviewedSha,
+                diffFile: '.pulld-incremental.patch',
+                diff: contextDiffPreview,
+              },
+              intentDelta: {
+                intentClass: intentDecision.intentClass,
+                decision: intentDecision._tag,
+                reason: intentDecision.reason,
+              },
+            }
+            const carryForwardNote = intentDecision._tag === 'IncrementalWithCarryForward' && repoConfig.reuseApprovalOnSameIntent !== false
+              ? ' Verify whether this delta stays within prior review intent and scope so prior approval or auto-merge can carry forward without a new human round.'
+              : ''
+            effectivePrompt = `${effectivePrompt.trimEnd()}\n\nIncremental review: focus on changes since \`${lastReviewedSha.slice(0, 7)}\` (read \`.pulld-incremental.patch\` first, or see \`incrementalReview\` in \`.pulld-context.json\`) and re-verify prior findings.${carryForwardNote}`
+          }
         }
       }
     }
@@ -3448,6 +3461,24 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           }
         }
       }
+      // Fail closed: an incomplete required security pass must never publish Ready or auto-merge.
+      if (securityPassIncompleteReason && postReviewProposal) {
+        const incompleteFinding = {
+          summary: 'Required security pass incomplete',
+          proof: securityPassIncompleteReason,
+          fix: 'Re-run `@pulld review` once the dedicated security pass can complete.',
+          severity: 'high' as const,
+          confidence: 99,
+        }
+        const idx = finalProposals.indexOf(postReviewProposal)
+        const updatedReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
+          ...postReviewProposal,
+          findings: [...(postReviewProposal.findings ?? []), incompleteFinding],
+        }
+        if (idx >= 0)
+          finalProposals[idx] = updatedReview
+        postReviewProposal = updatedReview
+      }
     }
     const autoMergeProposals = securityPassIncompleteReason
       ? []
@@ -3678,7 +3709,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     // Automatic Repair handoff: dispatch a separate, fresh Repair session strictly after the read-only Review completes.
     const postReviewPublished = published.some(item => item.type === 'post_review')
-    if (postReviewPublished && autoRepairHandoff._tag === 'Dispatch') {
+    if (postReviewPublished && autoRepairHandoff._tag === 'Dispatch' && !securityPassIncompleteReason) {
       log(`[pulld] system: Handing off ${autoRepairHandoff.blockingFindings.length} blocking finding(s) on PR #${autoRepairHandoff.prNumber} to fresh Repair job (round ${autoRepairHandoff.round}/${autoRepairHandoff.maxRounds})...`)
       const repairAllowedOutputs: SafeOutputType[] = workflowAllowedOutputs !== undefined
         ? (['propose_patch', 'comment'] as const).filter(output => workflowAllowedOutputs.includes(output))

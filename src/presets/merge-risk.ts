@@ -10,6 +10,10 @@ export type MergeRisk
 
 export interface MergeRiskPolicy {
   containedPaths: string[]
+  /** Inherited AND-groups of contained path globs; each touched path must match every group. */
+  containedPathGroups?: ReadonlyArray<readonly string[]>
+  /** Per-file AND-groups resolved across nested folder policies so sibling folders cannot widen restrictions. */
+  perFileContainedPaths?: Readonly<Record<string, ReadonlyArray<readonly string[]>>>
   maximumChangedFiles: number
   maximumChangedLines: number
   requireTestChange: boolean
@@ -186,8 +190,23 @@ export function evaluateMergeRiskFloor(
       risk = { _tag: 'Reviewable', reason }
       reasons.push(reason)
     }
-    else if (policy.containedPaths.length > 0) {
-      const outsidePath = effectiveTouched.find(path => !policy.containedPaths.some(pattern => matchesGlob(path, pattern)))
+    else if (
+      policy.perFileContainedPaths !== undefined
+      || (policy.containedPathGroups !== undefined && policy.containedPathGroups.length > 0)
+      || policy.containedPaths.length > 0
+    ) {
+      const outsidePath = effectiveTouched.find((path) => {
+        const perFileGroups = policy.perFileContainedPaths?.[path]
+        if (perFileGroups !== undefined) {
+          return perFileGroups.some(group => group.length > 0 && !group.some(pattern => matchesGlob(path, pattern)))
+        }
+        if (policy.containedPathGroups !== undefined && policy.containedPathGroups.length > 0) {
+          return policy.containedPathGroups.some(group => group.length > 0 && !group.some(pattern => matchesGlob(path, pattern)))
+        }
+        if (policy.containedPaths.length > 0)
+          return !policy.containedPaths.some(pattern => matchesGlob(path, pattern))
+        return false
+      })
       if (outsidePath !== undefined) {
         const reason = `\`${outsidePath}\` is outside the paths this repository lets auto-merge cover.`
         risk = { _tag: 'Reviewable', reason }

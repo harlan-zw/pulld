@@ -262,19 +262,22 @@ describe('nested per-folder .pulld.yaml federation and protection', () => {
     }
   })
 
-  it('preserves inherited containedPaths and never drops restrictions when combining folders', () => {
+  it('preserves inherited containedPaths and enforces per-folder restrictions across siblings', () => {
     const parent = parseRepoPulldConfigYaml('preset: balanced\nnested: inherit\npolicy:\n  containedPaths:\n    - docs/**\n')
     const child = parseRepoPulldConfigYaml('preset: balanced\npolicy:\n  containedPaths:\n    - src/**\n')
     const unrestricted = parseRepoPulldConfigYaml('preset: balanced\n')
     if (parent._tag !== 'Ok' || child._tag !== 'Ok' || unrestricted._tag !== 'Ok')
       throw new Error('Failed to parse test policies')
 
+    // Child glob `packages/app/src/**` must NOT widen parent's `docs/**` allowlist.
     const merged = mergeNestedRepoPulldConfig(parent.value, child.value, 'packages/app')
-    expect(merged.policy.mergeRisk.containedPaths).not.toContain('packages/app/src/**')
-    expect(merged.policy.mergeRisk.containedPaths.length).toBeGreaterThan(0)
+    const mergedFloor = evaluateMergeRiskFloor([makeFile('packages/app/src/index.ts')], merged.policy.mergeRisk)
+    expect(mergedFloor.risk._tag).toBe('Reviewable')
 
+    // Sibling unrestricted folder must NOT undo a restricted folder's containedPaths.
     const combined = combineEffectiveRepoPulldConfigs([parent.value, unrestricted.value])
-    expect(combined.policy.mergeRisk.containedPaths).toEqual(['docs/**'])
+    const siblingFloor = evaluateMergeRiskFloor([makeFile('src/app.ts')], combined.policy.mergeRisk)
+    expect(siblingFloor.risk._tag).toBe('Reviewable')
   })
 })
 
@@ -359,18 +362,18 @@ describe('risk-gated dedicated security pass and CVE dependency fast-track', () 
 })
 
 describe('intent-delta reuse on follow-up pushes', () => {
-  it('short-circuits zero-delta and comment-only pushes after a Ready review', () => {
-    const commentDiff = [
+  it('short-circuits whitespace-only pushes but never short-circuits compiler directives or truncated diffs', () => {
+    const whitespaceDiff = [
       'diff --git a/src/foo.ts b/src/foo.ts',
       '--- a/src/foo.ts',
       '+++ b/src/foo.ts',
       '@@ -1,2 +1,3 @@',
       ' export const a = 1',
-      '+// Clarify intent per reviewer note',
+      '+   ',
     ].join('\n')
 
     const res = classifyDeterministicIntentDelta({
-      incrementalDiff: commentDiff,
+      incrementalDiff: whitespaceDiff,
       priorVerdictReady: true,
       priorOpenFindingsCount: 0,
       hasHumanApprovalOrAutoMergeLabel: true,
@@ -380,6 +383,30 @@ describe('intent-delta reuse on follow-up pushes', () => {
       expect(res.intentClass).toBe('trivial')
       expect(res.carryForwardApproval).toBe(true)
     }
+
+    const directiveDiff = [
+      'diff --git a/src/foo.ts b/src/foo.ts',
+      '--- a/src/foo.ts',
+      '+++ b/src/foo.ts',
+      '@@ -1,2 +1,3 @@',
+      ' export const a = 1',
+      '+// @ts-expect-error bypass type check',
+    ].join('\n')
+
+    expect(classifyDeterministicIntentDelta({
+      incrementalDiff: directiveDiff,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })._tag).toBe('IncrementalWithCarryForward')
+
+    expect(classifyDeterministicIntentDelta({
+      incrementalDiff: whitespaceDiff,
+      diffTruncated: true,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })._tag).toBe('FullReviewRequired')
   })
 
   it('carries forward approval on small same-scope code fix and forces full review on expanded scope', () => {
