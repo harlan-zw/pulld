@@ -156,6 +156,24 @@ export interface ReviewFindingProposal {
   suggestion?: string
 }
 
+export interface StateBodyMarkerUpdate {
+  key: string
+  value: string | null
+}
+
+export function applyStateBodyMarker(fullBody: string, update: StateBodyMarkerUpdate): string {
+  const escapedKey = update.key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const existingPattern = new RegExp(`<!--\\s*pulld:state-data:${escapedKey}:[^\\n>]*-->`, 'gi')
+  const stripped = fullBody
+    .replace(existingPattern, '')
+    .replace(/^\s+/, '')
+    .trimEnd()
+  if (update.value === null)
+    return stripped
+  const marker = `<!-- pulld:state-data:${update.key}:${update.value} -->`
+  return stripped.length > 0 ? `${marker}\n\n${stripped}` : marker
+}
+
 export type SafeOutputProposal
   = | {
     type: 'comment'
@@ -203,6 +221,7 @@ export type SafeOutputProposal
     body: string
     state?: 'open' | 'closed'
     labels?: string[]
+    preserveBodyWithMarker?: StateBodyMarkerUpdate
   }
   | {
     type: 'reply_review_comment'

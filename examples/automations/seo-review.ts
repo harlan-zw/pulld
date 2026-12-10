@@ -7,7 +7,6 @@ const DEFAULT_NUXTSEO_API = 'https://nuxtseo.com'
 const VITALS_ACTION_TYPES = new Set([
   'cwv-poor',
   'cwv-element',
-  'cwv-regression',
   'poor-cwv-pages',
   'poor-homepage-lighthouse',
   'lcp-not-preloaded',
