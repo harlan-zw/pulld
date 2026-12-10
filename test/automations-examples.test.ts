@@ -1189,43 +1189,52 @@ describe('examples/automations/d1-query-review.ts', () => {
     }
   })
 
-  it('batches D1 fleets resumable across runs when pacing exceeds the runner deadline and retries HTTP 500', async () => {
+  it('batches D1 fleets with window+fleet-bound cursors, closes prior resolved issues, aborts slow requests at budget, reports disabled state, and retries HTTP 500', async () => {
     const accountId = 'cf_account_batch_456'
-    const batch1Dbs: string[] = []
-    const batch2Dbs: string[] = []
+    let databases = [
+      { uuid: 'db-04', name: 'tenant-4' },
+      { uuid: 'db-02', name: 'tenant-2' },
+      { uuid: 'db-01', name: 'tenant-1' },
+      { uuid: 'db-03', name: 'tenant-3' },
+    ]
+    let queriedDbs: string[] = []
     let injected500 = false
-    let activeBatch = 1
+    let regressDbId: string | null = null
+    let stallDbId: string | null = null
 
     const batchFetch: typeof globalThis.fetch = async (input, init) => {
       const url = requestUrl(input)
       if (url.includes('/d1/database')) {
         return jsonResponse({
           success: true,
-          result: [
-            { uuid: 'db-04', name: 'tenant-4' },
-            { uuid: 'db-02', name: 'tenant-2' },
-            { uuid: 'db-01', name: 'tenant-1' },
-            { uuid: 'db-03', name: 'tenant-3' },
-          ],
-          result_info: { page: 1, per_page: 100, count: 4, total_count: 4, total_pages: 1 },
+          result: databases,
+          result_info: { page: 1, per_page: 100, count: databases.length, total_count: databases.length, total_pages: 1 },
         })
       }
       if (url.endsWith('/graphql')) {
         const parsed = JSON.parse(String(init?.body ?? '{}')) as { variables?: { databaseId?: string } }
         const dbId = parsed.variables?.databaseId ?? ''
+        if (dbId === stallDbId) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          })
+        }
         if (dbId === 'db-02' && !injected500) {
           injected500 = true
           return new Response('internal error', { status: 500, headers: { 'retry-after': '0' } })
         }
-        if (activeBatch === 1)
-          batch1Dbs.push(dbId)
-        else
-          batch2Dbs.push(dbId)
+        queriedDbs.push(dbId)
         return jsonResponse({
           data: {
             viewer: {
               accounts: [{
-                currentByRowsRead: [],
+                currentByRowsRead: dbId === regressDbId
+                  ? [{
+                      dimensions: { databaseId: dbId, query: 'SELECT * FROM sessions WHERE token = 1' },
+                      count: 10,
+                      sum: { rowsRead: 2_000_000, rowsWritten: 0, queryDurationMs: 100 },
+                    }]
+                  : [],
                 currentByRowsWritten: [],
                 currentByDuration: [],
                 priorByRowsRead: [],
@@ -1239,15 +1248,20 @@ describe('examples/automations/d1-query-review.ts', () => {
       return jsonResponse({ error: 'unexpected' }, 404)
     }
 
-    // Max 3 GraphQL requests per 5-minute window (db-01 = 1 req, db-02 = 2 reqs due to 500 retry -> db-03 hits 5-min wait > 1s budget)
+    // 1. Prior findings issue exists (long body); batch 1 scans db-01 & db-02 cleanly (retrying HTTP 500 on db-02),
+    // hits 5-min window on db-03, and places the bound sweep marker at the TOP of the preserved body.
+    const priorFindingsIssue = makeStateIssue('d1-query-review', `Old week findings\n${'x'.repeat(2000)}`)
     const startMs = Date.now()
     const batch1Res = await runBuiltinAutomationModule({
       routine: 'd1-query-review',
       workspaceDir: REPO_ROOT,
       repository: 'acme/site',
       headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: priorFindingsIssue,
       scriptEnv: {
         D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
         D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '3',
         D1_GRAPHQL_WINDOW_MS: '300000',
         D1_TIME_BUDGET_MS: '1000',
@@ -1258,28 +1272,82 @@ describe('examples/automations/d1-query-review.ts', () => {
     })
     expect(Date.now() - startMs).toBeLessThan(1500)
     expect(injected500).toBe(true)
-    expect(batch1Dbs).toEqual(['db-01', 'db-02'])
+    expect(queriedDbs).toEqual(['db-01', 'db-02'])
     expect(batch1Res._tag).toBe('Ok')
     let savedBody = ''
     if (batch1Res._tag === 'Ok') {
       expect(batch1Res.value.decision._tag).toBe('UpsertStateIssue')
       if (batch1Res.value.decision._tag === 'UpsertStateIssue') {
         savedBody = batch1Res.value.decision.body
-        expect(savedBody).toContain('<!-- pulld:d1-cursor:db-02 -->')
-        expect(savedBody).toContain('<!-- pulld:d1-batch-clean -->')
+        expect(savedBody).toMatch(/^<!-- pulld:d1-sweep:v1:[0-9a-f]{16}:clean:db-02 -->\n\nOld week findings/)
       }
     }
 
-    // Batch 2 resumes from the saved cursor, scans db-03 and db-04, and closes the clean state issue
-    activeBatch = 2
+    // 2. Stale cursor check: advancing D1_AS_OF_DATE invalidates the cursor, re-scans from db-01, and catches a regression in db-01
+    queriedDbs = []
+    regressDbId = 'db-01'
+    const newDayRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: makeStateIssue('d1-query-review', savedBody),
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-11',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '10',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(queriedDbs).toEqual(['db-01', 'db-02', 'db-03', 'db-04'])
+    expect(newDayRes._tag).toBe('Ok')
+    if (newDayRes._tag === 'Ok')
+      expect(newDayRes.value.decision._tag).toBe('InvokeAgent')
+
+    // 3. Stale cursor check: adding db-00 before db-02 invalidates the sweep key and scans db-00 instead of skipping it
+    queriedDbs = []
+    regressDbId = 'db-00'
+    databases = [...databases, { uuid: 'db-00', name: 'tenant-0' }]
+    const addedDbRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: makeStateIssue('d1-query-review', savedBody),
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '10',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(queriedDbs[0]).toBe('db-00')
+    expect(addedDbRes._tag).toBe('Ok')
+    if (addedDbRes._tag === 'Ok')
+      expect(addedDbRes.value.decision._tag).toBe('InvokeAgent')
+
+    // 4. Same window + same 4-DB fleet: batch 2 resumes at db-03..db-04 cleanly and CLOSES the resolved prior findings issue
+    databases = databases.filter(db => db.uuid !== 'db-00')
+    queriedDbs = []
+    regressDbId = null
     const batch2Res = await runBuiltinAutomationModule({
       routine: 'd1-query-review',
       workspaceDir: REPO_ROOT,
       repository: 'acme/site',
       headSha: 'abc1234',
+      stateKey: 'd1-query-review',
       stateIssue: makeStateIssue('d1-query-review', savedBody),
       scriptEnv: {
         D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
         D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '3',
         D1_GRAPHQL_WINDOW_MS: '300000',
         D1_TIME_BUDGET_MS: '1000',
@@ -1288,10 +1356,66 @@ describe('examples/automations/d1-query-review.ts', () => {
       strictToolSecrets: true,
       fetch: batchFetch,
     })
-    expect(batch2Dbs).toEqual(['db-03', 'db-04'])
+    expect(queriedDbs).toEqual(['db-03', 'db-04'])
     expect(batch2Res._tag).toBe('Ok')
     if (batch2Res._tag === 'Ok')
       expect(batch2Res.value.decision._tag).toBe('CloseStateIssue')
+
+    // 5. Issue state disabled (no stateKey and no stateIssue): never pretends to checkpoint; reports incomplete coverage via InvokeAgent
+    queriedDbs = []
+    const noStateRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '2',
+        D1_GRAPHQL_WINDOW_MS: '300000',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(noStateRes._tag).toBe('Ok')
+    if (noStateRes._tag === 'Ok') {
+      expect(noStateRes.value.decision._tag).toBe('InvokeAgent')
+      if (noStateRes.value.decision._tag === 'InvokeAgent') {
+        expect(noStateRes.value.decision.context?.fleetTruncated).toBe(true)
+        expect(noStateRes.value.decision.context?.resumeCursor).toBeNull()
+        expect(noStateRes.value.decision.prompt).toContain('issue state tracking is disabled')
+      }
+    }
+
+    // 6. Slow/stalled request on db-02 aborts at D1_TIME_BUDGET_MS and checkpoints progress for db-01 cleanly
+    queriedDbs = []
+    stallDbId = 'db-02'
+    const stallStart = Date.now()
+    const stalledRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
+        D1_TIME_BUDGET_MS: '80',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(Date.now() - stallStart).toBeLessThan(1000)
+    expect(queriedDbs).toEqual(['db-01'])
+    expect(stalledRes._tag).toBe('Ok')
+    if (stalledRes._tag === 'Ok') {
+      expect(stalledRes.value.decision._tag).toBe('UpsertStateIssue')
+      if (stalledRes.value.decision._tag === 'UpsertStateIssue')
+        expect(stalledRes.value.decision.body).toMatch(/^<!-- pulld:d1-sweep:v1:[0-9a-f]{16}:clean:db-01 -->/)
+    }
   })
 })
 
