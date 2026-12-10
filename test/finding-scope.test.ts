@@ -118,17 +118,17 @@ describe('detectRevertTarget', () => {
     expect(detectRevertTarget(
       'Revert "feat: add cache"',
       'Reverts harlan-zw/pulld#42',
-    )).toEqual({ targetPrNumber: 42 })
+    )).toEqual({ targetRepo: 'harlan-zw/pulld', targetPrNumber: 42 })
 
     expect(detectRevertTarget(
       'Revert "feat: add cache"',
       `Reverts harlan-zw/pulld#42\n\nThis reverts commit ${SHA.toUpperCase()}.`,
-    )).toEqual({ targetPrNumber: 42, targetSha: SHA })
+    )).toEqual({ targetRepo: 'harlan-zw/pulld', targetPrNumber: 42, targetSha: SHA })
 
     expect(detectRevertTarget(
       'Revert "feat: add cache"',
       'Reverts https://github.com/harlan-zw/pulld/pull/108',
-    )).toEqual({ targetPrNumber: 108 })
+    )).toEqual({ targetRepo: 'harlan-zw/pulld', targetPrNumber: 108 })
 
     expect(detectRevertTarget(
       'Revert "feat: add cache (#77)"',

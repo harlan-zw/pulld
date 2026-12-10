@@ -310,6 +310,12 @@ export interface CollectGitHubOutcomesOptions {
   signal?: AbortSignal
 }
 
+export interface CollectGitHubOutcomesResult {
+  records: OutcomeRecord[]
+  complete: boolean
+  truncated: boolean
+}
+
 const DEFAULT_OUTCOME_WINDOW_DAYS = 30
 const DEFAULT_OUTCOME_MAX_PAGES = 2
 
@@ -321,7 +327,7 @@ const DEFAULT_OUTCOME_MAX_PAGES = 2
  */
 export async function collectGitHubOutcomeRecords(
   options: CollectGitHubOutcomesOptions,
-): Promise<Result<OutcomeRecord[], TaskFailure>> {
+): Promise<Result<CollectGitHubOutcomesResult, TaskFailure>> {
   const parsedRepo = parseRepositoryName(options.repo)
   if (parsedRepo._tag === 'Err')
     return parsedRepo
@@ -391,17 +397,29 @@ export async function collectGitHubOutcomeRecords(
   if (pageRes._tag === 'Err')
     return pageRes
 
+  const normalizedRepo = `${parsedRepo.value.owner}/${parsedRepo.value.name}`.toLowerCase()
   const revertedByPr = new Map<number, number>()
   const fixForwardByPr = new Map<number, number>()
   for (const pr of allMerged) {
     const revertTarget = detectRevertTarget(pr.title, pr.body)
-    if (revertTarget?.targetPrNumber !== undefined && revertTarget.targetPrNumber !== pr.number && !revertedByPr.has(revertTarget.targetPrNumber)) {
+    if (
+      revertTarget?.targetPrNumber !== undefined
+      && revertTarget.targetPrNumber !== pr.number
+      && (!revertTarget.targetRepo || revertTarget.targetRepo === normalizedRepo)
+      && !revertedByPr.has(revertTarget.targetPrNumber)
+    ) {
       revertedByPr.set(revertTarget.targetPrNumber, pr.number)
       continue
     }
     const fixTarget = detectFixForwardTarget(pr.title, pr.body)
-    if (fixTarget?.targetPrNumber !== undefined && fixTarget.targetPrNumber !== pr.number && !fixForwardByPr.has(fixTarget.targetPrNumber))
+    if (
+      fixTarget?.targetPrNumber !== undefined
+      && fixTarget.targetPrNumber !== pr.number
+      && (!fixTarget.targetRepo || fixTarget.targetRepo === normalizedRepo)
+      && !fixForwardByPr.has(fixTarget.targetPrNumber)
+    ) {
       fixForwardByPr.set(fixTarget.targetPrNumber, pr.number)
+    }
   }
 
   const records: OutcomeRecord[] = allMerged.map((pr) => {
@@ -432,7 +450,11 @@ export async function collectGitHubOutcomeRecords(
     }
   })
 
-  return ok(records)
+  return ok({
+    records,
+    complete: !pageRes.value.truncated,
+    truncated: pageRes.value.truncated,
+  })
 }
 
 /** Formats a compact machine-readable HTML marker with outer-loop telemetry for downstream consumers. */

@@ -440,6 +440,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
 
   const updatedAt = options.updatedAt ?? new Date().toISOString()
   let effectiveOutcomes: readonly OutcomeRecord[] | undefined = options.outcomes
+  let outcomeCollectionComplete = true
   const outcomeWindowDays = options.outcomeWindowDays ?? 30
   if (effectiveOutcomes === undefined && options.collectOutcomes === true) {
     const collected: OutcomeRecord[] = []
@@ -453,20 +454,33 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
         ...(options.signal ? { signal: options.signal } : {}),
       })
       if (outcomeRes._tag === 'Err') {
+        outcomeCollectionComplete = false
         warnings.push(`\`${repo}\`: failed to collect merged PR outcomes (${outcomeRes.error.message})`)
         continue
       }
-      collected.push(...outcomeRes.value)
+      if (!outcomeRes.value.complete) {
+        outcomeCollectionComplete = false
+        warnings.push(`\`${repo}\`: merged PR outcome collection truncated before reaching window boundary`)
+      }
+      collected.push(...outcomeRes.value.records)
     }
     effectiveOutcomes = collected
   }
   let dxFunnel: DxFunnelMetrics | undefined
   let circuitBreaker: CircuitBreakerStatus | undefined
   let outcomeHealthMarkdown: string | undefined
-  if (effectiveOutcomes && effectiveOutcomes.length > 0) {
+  if (effectiveOutcomes && effectiveOutcomes.length > 0 && outcomeCollectionComplete) {
     dxFunnel = computeDxFunnelMetrics(effectiveOutcomes)
     circuitBreaker = evaluateOutcomeCircuitBreaker(effectiveOutcomes, options.circuitBreakerPolicy)
     outcomeHealthMarkdown = `${formatOutcomeSummaryMarker(dxFunnel, circuitBreaker, outcomeWindowDays)}\n${renderOutcomeHealthSection(dxFunnel, circuitBreaker)}`
+  }
+  else if (!outcomeCollectionComplete) {
+    const collectedCount = effectiveOutcomes?.length ?? 0
+    outcomeHealthMarkdown = [
+      '### Outer loop health & DX funnel',
+      '',
+      `⚠️ **Circuit breaker withheld (incomplete outcome coverage)** · collected \`${collectedCount}\` merged PRs across partial repository/window data. See warnings below before relying on fleet health.`,
+    ].join('\n')
   }
   const body = renderFleetDigestWithExtras(needsYouPrs, trackingIssues, warnings, updatedAt, outcomeHealthMarkdown)
 

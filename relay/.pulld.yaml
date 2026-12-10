@@ -4,9 +4,9 @@ systemProfile:
   productType: worker
   description: Cloudflare Worker and Durable Object relay brokering authenticated GitHub Actions jobs to local Pulld daemons.
   highCostFailureModes:
-    - Accepting forged or cross-repository OIDC JWTs or daemon tokens
-    - Cross-tenant job snapshot, WebSocket frame, or tool-call leakage between Durable Objects
-    - Unbounded snapshot uploads or unauthenticated control-plane endpoints
+    - Mismatched repository or OIDC token validation during job dispatch
+    - Cross-job state or snapshot mix-up across Durable Object instances
+    - Missing request size limits or access checks on relay endpoints
   invariants:
     - Every client job submission verifies GitHub Actions OIDC audience, repository, and head SHA before dispatch
     - Snapshot blobs expire cleanly and stay scoped to the owning job ID

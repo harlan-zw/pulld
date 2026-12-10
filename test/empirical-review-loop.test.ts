@@ -1656,9 +1656,11 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
     })
     expect(collected._tag).toBe('Ok')
     if (collected._tag === 'Ok') {
-      expect(collected.value).toHaveLength(4)
-      const pr50 = collected.value.find(r => r.prNumber === 50)
-      const pr49 = collected.value.find(r => r.prNumber === 49)
+      expect(collected.value.complete).toBe(true)
+      expect(collected.value.truncated).toBe(false)
+      expect(collected.value.records).toHaveLength(4)
+      const pr50 = collected.value.records.find(r => r.prNumber === 50)
+      const pr49 = collected.value.records.find(r => r.prNumber === 49)
       expect(pr50?.outcome).toBe('reverted')
       expect(pr50?.autoMerged).toBe(true)
       expect(pr49?.outcome).toBe('fix_forward')
@@ -1678,6 +1680,131 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
       expect(digest.value.body).toContain('Outer loop health & DX funnel')
       expect(digest.value.body).toContain('pulld:outcomes-summary:')
     }
+  })
+
+  it('ignores cross-repository revert/fix-forward references and withholds fleet breaker on incomplete collection', async () => {
+    const now = new Date('2026-12-10T12:00:00Z')
+    const crossRepoFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/contents/.pulld.yaml'))
+        return new Response('{}', { status: 404 })
+      if (url.includes('/pulls?state=open') || url.includes('/issues?state=open'))
+        return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/repos/harlan-zw/failing-repo/pulls?state=closed'))
+        return new Response('Internal Server Error', { status: 500 })
+      if (url.includes('/pulls?state=closed')) {
+        return new Response(JSON.stringify([
+          {
+            number: 60,
+            title: 'chore: sync upstream revert',
+            body: 'Reverts other-org/other-repo#50',
+            created_at: '2026-12-09T11:00:00Z',
+            updated_at: '2026-12-09T12:00:00Z',
+            merged_at: '2026-12-09T12:00:00Z',
+            head: { sha: 'sha60' },
+            auto_merge: null,
+            labels: [],
+          },
+          {
+            number: 59,
+            title: 'fix: upstream note',
+            body: 'Fixes regression from https://github.com/other-org/other-repo/pull/49',
+            created_at: '2026-12-08T11:00:00Z',
+            updated_at: '2026-12-08T12:00:00Z',
+            merged_at: '2026-12-08T12:00:00Z',
+            head: { sha: 'sha59' },
+            auto_merge: null,
+            labels: [],
+          },
+          {
+            number: 50,
+            title: 'feat: local pr 50',
+            body: '',
+            created_at: '2026-12-07T10:00:00Z',
+            updated_at: '2026-12-07T11:00:00Z',
+            merged_at: '2026-12-07T11:00:00Z',
+            head: { sha: 'sha50' },
+            auto_merge: { enabled_by: { login: 'pulld[bot]' } },
+            labels: [{ name: 'harlan-agent-auto-merge' }],
+          },
+          {
+            number: 49,
+            title: 'feat: local pr 49',
+            body: '',
+            created_at: '2026-12-06T10:00:00Z',
+            updated_at: '2026-12-06T11:00:00Z',
+            merged_at: '2026-12-06T11:00:00Z',
+            head: { sha: 'sha49' },
+            auto_merge: null,
+            labels: [],
+          },
+        ]), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            'link': '<https://api.github.com/repos/harlan-zw/pulld/pulls?state=closed&page=2>; rel="next"',
+          },
+        })
+      }
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const github = createGitHubRestHelper({ token: 'tok', fetch: crossRepoFetch })
+    const collected = await collectGitHubOutcomeRecords({
+      repo: 'harlan-zw/pulld',
+      github,
+      now,
+      windowDays: 30,
+      maxPages: 1,
+    })
+    expect(collected._tag).toBe('Ok')
+    if (collected._tag === 'Ok') {
+      expect(collected.value.complete).toBe(false)
+      expect(collected.value.truncated).toBe(true)
+      expect(collected.value.records.every(r => r.outcome === 'clean')).toBe(true)
+    }
+
+    const digest = await runFleetDigest({
+      repos: ['harlan-zw/pulld', 'harlan-zw/failing-repo'],
+      dryRun: true,
+      token: 'tok',
+      fetch: crossRepoFetch,
+      collectOutcomes: true,
+      updatedAt: now.toISOString(),
+    })
+    expect(digest._tag).toBe('Ok')
+    if (digest._tag === 'Ok') {
+      expect(digest.value.circuitBreaker).toBeUndefined()
+      expect(digest.value.body).toContain('Circuit breaker withheld (incomplete outcome coverage)')
+    }
+  })
+
+  it('runs dedicated security pass on protected or sensitive lockfile-only PRs even when CVE fast-track is ineligible', () => {
+    const strict = resolveReviewPolicy({ preset: 'strict' })
+    if (strict._tag !== 'Ok')
+      throw new Error('Expected strict preset')
+    const lockFiles = [makeFile('pnpm-lock.yaml')]
+    const sensitiveLockFloor = evaluateMergeRiskFloor(lockFiles, {
+      ...strict.value.mergeRisk,
+      sensitivePaths: ['pnpm-lock.yaml'],
+    })
+    expect(sensitiveLockFloor.hasSensitivePaths).toBe(true)
+    expect(shouldRunDedicatedSecurityPass({
+      reviewers: ['correctness', 'security'],
+      files: lockFiles,
+      floor: sensitiveLockFloor,
+      isExternalFork: false,
+      isAutoMergeCandidate: false,
+      isCveFastTrack: false,
+    })._tag).toBe('Run')
+    expect(shouldRunDedicatedSecurityPass({
+      reviewers: ['correctness', 'security'],
+      files: lockFiles,
+      floor: { ...sensitiveLockFloor, hasProtectedPaths: true, hasSensitivePaths: false },
+      isExternalFork: false,
+      isAutoMergeCandidate: false,
+      isCveFastTrack: false,
+    })._tag).toBe('Run')
   })
 
   it('parses repository .pulld.yaml and nested relay/.pulld.yaml with systemProfile and classifierMode observe', async () => {

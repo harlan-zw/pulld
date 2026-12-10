@@ -7,11 +7,13 @@ export interface ScopedFindingInput {
 }
 
 export interface RevertTarget {
+  targetRepo?: string
   targetPrNumber?: number
   targetSha?: string
 }
 
 export interface FixForwardTarget {
+  targetRepo?: string
   targetPrNumber?: number
   targetSha?: string
   matchedSignal: string
@@ -20,13 +22,13 @@ export interface FixForwardTarget {
 const HUNK_HEADER_PATTERN = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
 const GITHUB_REVERT_TITLE_PATTERN = /^Revert\s+["'\u201C].+["'\u201D]/
 const CONVENTIONAL_REVERT_TITLE_PATTERN = /^revert(?:\([^)\r\n]+\))?!?:\s*/i
-const REVERTS_PR_REF_PATTERN = /\bReverts\s+(?:[\w.-]+\/[\w.-]+)?#(\d+)\b/i
-const REVERTS_PR_URL_PATTERN = /\bReverts\s+https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)\b/i
+const REVERTS_PR_REF_PATTERN = /\bReverts\s+([\w.-]+\/[\w.-]+)?#(\d+)\b/i
+const REVERTS_PR_URL_PATTERN = /\bReverts\s+https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\b/i
 const TITLE_PR_NUMBER_PATTERN = /\(#(\d+)\)|#(\d+)\b/
 const REVERTS_COMMIT_SHA_PATTERN = /\bThis reverts commit\s+([0-9a-f]{7,40})\b/i
 const FIX_TITLE_PATTERN = /^fix(?:\([^)\r\n]+\))?!?:\s*/i
-const FIX_FORWARD_REF_PATTERN = /\b(?:fix(?:es|ed)?\s+(?:regression|bug|breakage)\s+(?:from|in|introduced\s+(?:by|in))|fix[- ]forward(?:\s+(?:for|of|from))?|follow[- ]up\s+fix\s+(?:for|to|from)|regression\s+(?:from|in|after))\s+(?:[\w.-]+\/[\w.-]+)?#(\d+)\b/i
-const FIX_FORWARD_URL_PATTERN = /\b(?:fix(?:es|ed)?\s+(?:regression|bug|breakage)\s+(?:from|in|introduced\s+(?:by|in))|fix[- ]forward(?:\s+(?:for|of|from))?|follow[- ]up\s+fix\s+(?:for|to|from)|regression\s+(?:from|in|after))\s+https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)\b/i
+const FIX_FORWARD_REF_PATTERN = /\b(?:fix(?:es|ed)?\s+(?:regression|bug|breakage)\s+(?:from|in|introduced\s+(?:by|in))|fix[- ]forward(?:\s+(?:for|of|from))?|follow[- ]up\s+fix\s+(?:for|to|from)|regression\s+(?:from|in|after))\s+([\w.-]+\/[\w.-]+)?#(\d+)\b/i
+const FIX_FORWARD_URL_PATTERN = /\b(?:fix(?:es|ed)?\s+(?:regression|bug|breakage)\s+(?:from|in|introduced\s+(?:by|in))|fix[- ]forward(?:\s+(?:for|of|from))?|follow[- ]up\s+fix\s+(?:for|to|from)|regression\s+(?:from|in|after))\s+https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\b/i
 const FIX_FORWARD_SHA_PATTERN = /\b(?:fix(?:es|ed)?\s+(?:regression|bug)\s+(?:from|in)|regression\s+(?:from|in|after)|fix[- ]forward\s+(?:for|of))\s+(?:commit\s+)?([0-9a-f]{7,40})\b/i
 
 function unquoteGitPath(raw: string): string {
@@ -201,7 +203,8 @@ export function detectRevertTarget(title: string, body?: string): RevertTarget |
 
   const bodyPrMatch = REVERTS_PR_REF_PATTERN.exec(textBody) ?? REVERTS_PR_URL_PATTERN.exec(textBody)
   const titlePrMatch = isRevertTitle ? TITLE_PR_NUMBER_PATTERN.exec(trimmedTitle) : null
-  const targetPrNumber = parsePositiveInt(bodyPrMatch?.[1] ?? titlePrMatch?.[1] ?? titlePrMatch?.[2])
+  const targetRepo = bodyPrMatch?.[1]?.toLowerCase()
+  const targetPrNumber = parsePositiveInt(bodyPrMatch?.[2] ?? titlePrMatch?.[1] ?? titlePrMatch?.[2])
 
   const shaMatch = REVERTS_COMMIT_SHA_PATTERN.exec(textBody)
   const targetSha = shaMatch?.[1]?.toLowerCase()
@@ -210,6 +213,7 @@ export function detectRevertTarget(title: string, body?: string): RevertTarget |
     return null
 
   return {
+    ...(targetRepo !== undefined ? { targetRepo } : {}),
     ...(targetPrNumber !== undefined ? { targetPrNumber } : {}),
     ...(targetSha !== undefined ? { targetSha } : {}),
   }
@@ -225,13 +229,15 @@ export function detectFixForwardTarget(title: string, body?: string): FixForward
   const combined = `${trimmedTitle}\n${textBody}`
 
   const prMatch = FIX_FORWARD_REF_PATTERN.exec(combined) ?? FIX_FORWARD_URL_PATTERN.exec(combined)
-  const targetPrNumber = parsePositiveInt(prMatch?.[1])
+  const targetRepo = prMatch?.[1]?.toLowerCase()
+  const targetPrNumber = parsePositiveInt(prMatch?.[2])
 
   const shaMatch = FIX_FORWARD_SHA_PATTERN.exec(combined)
   const targetSha = shaMatch?.[1]?.toLowerCase()
 
   if (targetPrNumber !== undefined || targetSha !== undefined) {
     return {
+      ...(targetRepo !== undefined ? { targetRepo } : {}),
       ...(targetPrNumber !== undefined ? { targetPrNumber } : {}),
       ...(targetSha !== undefined ? { targetSha } : {}),
       matchedSignal: (prMatch?.[0] ?? shaMatch?.[0] ?? 'fix-forward').trim(),

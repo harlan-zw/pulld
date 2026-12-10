@@ -83,6 +83,7 @@ export type {
   CircuitBreakerPolicy,
   CircuitBreakerStatus,
   CollectGitHubOutcomesOptions,
+  CollectGitHubOutcomesResult,
   DxFunnelMetrics,
   OutcomeKind,
   OutcomeRecord,

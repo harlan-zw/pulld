@@ -115,9 +115,9 @@ export function buildDedicatedSecurityPrompt(
 ): string {
   const boundaryFiles = touchesSecurityBoundaryPath(files).slice(0, 12)
   const parts = [
-    'Run an independent deep security review focused strictly on exploitable vulnerabilities and trust-boundary defects.',
-    'Check: authentication and authorization bypass, injection (SQL/command/template/XSS/header), secret or token exposure, SSRF and path traversal, untrusted input parsing, privilege escalation, and policy bypass.',
-    'Do not repeat general style or non-security correctness findings. Report one finding per vulnerability class with concrete exploit proof and fix.',
+    'Run an independent defensive security review focused on access control, input validation, and trust-boundary defects.',
+    'Check: missing authentication or authorization checks, unsafe query/command/template/HTML/header construction, credential or token exposure, URL/file-path validation, untrusted input parsing, and policy enforcement.',
+    'Do not repeat general style or non-security correctness findings. Report one finding per defect class with concrete code-path evidence and a fix.',
   ]
   if (boundaryFiles.length > 0)
     parts.push(`Prioritize boundary files: ${boundaryFiles.join(', ')}.`)
@@ -143,7 +143,7 @@ export function shouldRunDedicatedSecurityPass(input: SecurityPassGateInput): Se
   if (input.floor.isProseOnly)
     return { _tag: 'Skip', reason: 'Pure prose/documentation pull request.' }
 
-  if (input.floor.prodFiles === 0 && !input.isCveFastTrack)
+  if (input.floor.prodFiles === 0 && !input.isCveFastTrack && !input.floor.hasProtectedPaths && !input.floor.hasSensitivePaths)
     return { _tag: 'Skip', reason: 'Only test or lockfile paths changed.' }
 
   const reasons: string[] = []

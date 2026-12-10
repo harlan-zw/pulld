@@ -10,8 +10,8 @@ systemProfile:
   description: Local-first GitHub pull request review runner, safe-output publisher, bubblewrap sandbox, and Cloudflare Worker relay.
   highCostFailureModes:
     - Publishing Ready or enabling auto-merge when a required security pass or check is incomplete
-    - Allowing untrusted pull request code to self-authorize policy, mutate protected paths, or exfiltrate secrets
-    - Weakening bubblewrap sandbox isolation or safe-output target validation
+    - Loading policy overrides from pull request head instead of baseRef
+    - Weakening sandbox isolation or safe-output target repository validation
   invariants:
     - Policy files (.pulld.yaml and nested overrides) are always read from baseRef and never from pull request head
     - Protected paths (workflows, lockfiles, .pulld.yaml) cannot be relaxed by classifierMode or break glass
