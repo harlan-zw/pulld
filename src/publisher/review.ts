@@ -4,7 +4,7 @@ import type { PublishedOutput, PublisherContext } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
-import { mapGitHubPullRequestFiles } from '../github.ts'
+import { fetchVerifiedGitHubAdvisories, mapGitHubPullRequestFiles } from '../github.ts'
 import { evaluateMergeRiskFloor, isPureLockfile } from '../presets/merge-risk.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
 import { evaluateCveDependencyFastTrack } from '../presets/security.ts'
@@ -101,7 +101,7 @@ async function fetchGitHubFileContentAtRef(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   const encodedPath = filePath.split('/').map(segment => encodeURIComponent(segment)).join('/')
-  const res = await github.request('review', `${repoPath}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`, { signal })
+  const res = await github.request('read', `${repoPath}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`, { signal })
   if (res._tag === 'Err')
     return undefined
   const obj = githubObject(res.value.data)
@@ -772,19 +772,22 @@ export async function publishEnableAutoMerge(
         skipManifestContentCheck: true,
       })
       if (precheck._tag === 'Eligible') {
-        const filesWithContents = await Promise.all(prFiles.map(async (file) => {
-          if (isPureLockfile(file))
-            return file
-          const [baseContent, headContent] = await Promise.all([
-            fetchGitHubFileContentAtRef(github, repoPath, file.path, liveBaseSha, signal),
-            fetchGitHubFileContentAtRef(github, repoPath, file.path, liveHeadSha, signal),
-          ])
-          return {
-            ...file,
-            ...(baseContent !== undefined ? { baseContent } : {}),
-            ...(headContent !== undefined ? { headContent } : {}),
-          }
-        }))
+        const [verifiedAdvisories, filesWithContents] = await Promise.all([
+          fetchVerifiedGitHubAdvisories(precheck.advisories, github, signal),
+          Promise.all(prFiles.map(async (file) => {
+            if (isPureLockfile(file))
+              return file
+            const [baseContent, headContent] = await Promise.all([
+              fetchGitHubFileContentAtRef(github, repoPath, file.path, liveBaseSha, signal),
+              fetchGitHubFileContentAtRef(github, repoPath, file.path, liveHeadSha, signal),
+            ])
+            return {
+              ...file,
+              ...(baseContent !== undefined ? { baseContent } : {}),
+              ...(headContent !== undefined ? { headContent } : {}),
+            }
+          })),
+        ])
         verifiedCveFastTrack = evaluateCveDependencyFastTrack({
           title: typeof prObj.title === 'string' ? prObj.title : '',
           ...(typeof prObj.body === 'string' ? { body: prObj.body } : {}),
@@ -793,7 +796,14 @@ export async function publishEnableAutoMerge(
           isTrustedAuthor: true,
           hasProtectedPaths: blockedPaths.length > 0,
           ciPassing: true,
+          verifiedAdvisories,
         })._tag === 'Eligible'
+      }
+      if (!verifiedCveFastTrack) {
+        return err({
+          _tag: 'Authorization',
+          message: `Cannot enable auto-merge on PR #${proposal.prNumber}: live CVE fast-track verification failed.`,
+        })
       }
     }
     const floor = evaluateMergeRiskFloor(prFiles, options.mergeRiskPolicy, {

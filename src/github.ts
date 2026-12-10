@@ -1,6 +1,7 @@
 import type { GitHubAccess, GitHubAppAuth } from './github-auth.ts'
 import type { RepositoryPermission } from './github-commands.ts'
 import type { PullRequestFile } from './presets/merge-risk.ts'
+import type { VerifiedAdvisory, VerifiedAdvisoryPackage } from './presets/security.ts'
 import type { Actor, RepositoryRef, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
@@ -88,6 +89,48 @@ export function mapGitHubPullRequestFiles(rawFiles: unknown): PullRequestFile[] 
     })
   }
   return files
+}
+
+function parseGitHubAdvisoryEntries(raw: unknown, requestedId: string): VerifiedAdvisory | undefined {
+  const candidates = Array.isArray(raw) ? raw : (raw ? [raw] : [])
+  const packages: VerifiedAdvisoryPackage[] = []
+  for (const item of candidates) {
+    const obj = githubObject(item)
+    if (!obj)
+      continue
+    const vulns = Array.isArray(obj.vulnerabilities) ? obj.vulnerabilities : []
+    for (const rawVuln of vulns) {
+      const vuln = githubObject(rawVuln)
+      const pkg = githubObject(vuln?.package)
+      const ecosystem = typeof pkg?.ecosystem === 'string' ? pkg.ecosystem.trim().toLowerCase() : ''
+      const name = typeof pkg?.name === 'string' ? pkg.name.trim() : ''
+      const patched = typeof vuln?.first_patched_version === 'string' ? vuln.first_patched_version.trim() : ''
+      if (ecosystem === 'npm' && name.length > 0 && patched.length > 0)
+        packages.push({ name, firstPatchedVersion: patched })
+    }
+  }
+  return packages.length > 0 ? { id: requestedId.toUpperCase(), packages } : undefined
+}
+
+export async function fetchVerifiedGitHubAdvisories(
+  advisoryIds: readonly string[],
+  github: GitHubRestHelper,
+  signal?: AbortSignal,
+): Promise<VerifiedAdvisory[]> {
+  const uniqueIds = [...new Set(advisoryIds.map(id => id.trim().toUpperCase()).filter(Boolean))].slice(0, 5)
+  const verified: VerifiedAdvisory[] = []
+  for (const id of uniqueIds) {
+    const path = id.startsWith('GHSA-')
+      ? `/advisories/${encodeURIComponent(id)}`
+      : `/advisories?cve_id=${encodeURIComponent(id)}&ecosystem=npm`
+    const res = await github.request('read', path, { ...(signal ? { signal } : {}) })
+    if (res._tag === 'Err')
+      continue
+    const parsed = parseGitHubAdvisoryEntries(res.value.data, id)
+    if (parsed)
+      verified.push(parsed)
+  }
+  return verified
 }
 
 export interface GitHubRestResponse {

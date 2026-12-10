@@ -96,7 +96,7 @@ import {
   parseRepositoryName,
 } from './github-auth.ts'
 import { parseGitHubCommand } from './github-commands.ts'
-import { createGitHubRestHelper } from './github.ts'
+import { createGitHubRestHelper, fetchVerifiedGitHubAdvisories } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls, renderWorkingReviewComment } from './interactive-controls.ts'
 import {
@@ -1867,8 +1867,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             return undefined
           return Buffer.from(obj.content.replaceAll('\n', ''), 'base64').toString('utf8')
         }
-        const [ciStatusForCve, filesWithManifestContents] = await Promise.all([
+        const [ciStatusForCve, verifiedAdvisories, filesWithManifestContents] = await Promise.all([
           fetchHeadCiStatus(repoPath, options.headSha, githubHelper),
+          fetchVerifiedGitHubAdvisories(cveStructurePrecheck.advisories, githubHelper, options.signal),
           Promise.all(collectedFiles.files.map(async (file) => {
             if (/(?:^|\/)(?:pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?)$/i.test(file.path))
               return file
@@ -1891,6 +1892,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           isTrustedAuthor: trustTier === 'trusted',
           hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
           ciPassing: ciStatusForCve === 'passed',
+          verifiedAdvisories,
         })
       }
 

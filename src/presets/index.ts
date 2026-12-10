@@ -98,4 +98,6 @@ export type {
   CveFastTrackInput,
   SecurityPassDecision,
   SecurityPassGateInput,
+  VerifiedAdvisory,
+  VerifiedAdvisoryPackage,
 } from './security.ts'
