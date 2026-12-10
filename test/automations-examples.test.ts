@@ -782,12 +782,33 @@ describe('examples/automations/d1-query-review.ts', () => {
 })
 
 describe('examples/automations/perf-review.ts', () => {
+  interface PerfSampleInput {
+    headMin: number
+    parentMin: number
+    deltaPercent: number
+    controlPercent: number
+    verified?: boolean
+    kind?: string
+    parentCommit?: string | null
+    rawPayload?: string | Record<string, unknown>
+    extraBenchmarks?: Array<Record<string, unknown>>
+  }
+
+  interface PerfMockOptions {
+    missingNotesRef?: boolean
+    compareResponses?: Record<string, { status: string, files?: Array<{ filename?: string, previous_filename?: string }> } | 'error'>
+  }
+
+  function shaForIndex(idx: number): string {
+    return (idx + 1).toString(16).padStart(40, '0')
+  }
+
   function buildPerfMockSpawn(
-    samples: Array<{ headMin: number, parentMin: number, deltaPercent: number, controlPercent: number, verified?: boolean }>,
-    options: { missingNotesRef?: boolean } = {},
+    samples: PerfSampleInput[],
+    options: PerfMockOptions = {},
   ): AutomationProcessRunner {
     const commits = samples.map((_, idx) => ({
-      sha: (idx + 1).toString(16).padStart(40, '0'),
+      sha: shaForIndex(idx),
     }))
     // GitHub commits API returns newest first
     const newestFirst = [...commits].reverse()
@@ -799,26 +820,40 @@ describe('examples/automations/perf-review.ts', () => {
     const blobContentBySha = new Map<string, string>()
     for (let i = 0; i < samples.length; i++) {
       const sample = samples[i]!
-      const payload = {
-        harness: 1,
-        commit: commits[i]!.sha,
-        parentCommit: i > 0 ? commits[i - 1]!.sha : '0'.repeat(40),
-        measuredAt: `2026-12-${String(i + 1).padStart(2, '0')}T00:00:00Z`,
-        benchmarks: [{
-          id: 'engine/decode-parquet',
-          kind: 'time',
-          unit: 'ms',
-          head: { min: sample.headMin, median: sample.headMin },
-          parent: { min: sample.parentMin, median: sample.parentMin },
-          control: { min: sample.headMin, median: sample.headMin },
-          deltaPercent: sample.deltaPercent,
-          controlPercent: sample.controlPercent,
-          verified: sample.verified ?? true,
-        }],
+      let serialized: string
+      if (typeof sample.rawPayload === 'string') {
+        serialized = sample.rawPayload
+      }
+      else if (sample.rawPayload) {
+        serialized = JSON.stringify(sample.rawPayload)
+      }
+      else {
+        const defaultParent = i > 0 ? commits[i - 1]!.sha : '0'.repeat(40)
+        const payload = {
+          harness: 1,
+          commit: commits[i]!.sha,
+          parentCommit: sample.parentCommit === undefined ? defaultParent : sample.parentCommit,
+          measuredAt: `2026-12-${String(i + 1).padStart(2, '0')}T00:00:00Z`,
+          benchmarks: [
+            {
+              id: 'engine/decode-parquet',
+              kind: sample.kind ?? 'time',
+              unit: sample.kind === 'count' ? 'count' : 'ms',
+              head: { min: sample.headMin, median: sample.headMin },
+              parent: { min: sample.parentMin, median: sample.parentMin },
+              control: { min: sample.headMin, median: sample.headMin },
+              deltaPercent: sample.deltaPercent,
+              controlPercent: sample.controlPercent,
+              verified: sample.verified ?? true,
+            },
+            ...(sample.extraBenchmarks ?? []),
+          ],
+        }
+        serialized = JSON.stringify(payload)
       }
       blobContentBySha.set(
         treeEntries[i]!.sha,
-        Buffer.from(JSON.stringify(payload), 'utf8').toString('base64'),
+        Buffer.from(serialized, 'utf8').toString('base64'),
       )
     }
 
@@ -849,6 +884,20 @@ describe('examples/automations/perf-review.ts', () => {
           stderrTruncated: false,
         }
       }
+      if (endpoint.includes('/compare/')) {
+        const range = endpoint.split('/compare/')[1] ?? ''
+        const response = options.compareResponses?.[range]
+        if (!response || response === 'error') {
+          return { exitCode: 1, stdout: '', stderr: `compare failed for ${range}`, stdoutTruncated: false, stderrTruncated: false }
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(response),
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        }
+      }
       return { exitCode: 1, stdout: '', stderr: `unexpected endpoint ${endpoint}`, stdoutTruncated: false, stderrTruncated: false }
     }
   }
@@ -868,13 +917,14 @@ describe('examples/automations/perf-review.ts', () => {
       expect(missing.value.decision).toEqual({ _tag: 'Skip' })
     }
 
-    // Short series (< 10 measurements) -> Skip
+    // Short series (< 10 measurements) -> Skip without closing an open stateIssue
     const shortSamples = Array.from({ length: 6 }, () => ({ headMin: 120, parentMin: 100, deltaPercent: 20, controlPercent: 1 }))
     const shortRes = await runAutomationModule({
       scriptPath: 'examples/automations/perf-review.ts',
       workspaceDir: REPO_ROOT,
       repository: 'acme/pkg',
       headSha: 'abc1234',
+      stateIssue: makeStateIssue('perf-review'),
       githubToken: 'ghp_test_token_123456',
       spawnProcess: buildPerfMockSpawn(shortSamples),
     })
@@ -882,8 +932,13 @@ describe('examples/automations/perf-review.ts', () => {
     if (shortRes._tag === 'Ok')
       expect(shortRes.value.decision).toEqual({ _tag: 'Skip' })
 
-    // Noisy series (deltaPercent 8% <= 2 * controlPercent 6% = 12%) -> CloseStateIssue when stateIssue open
-    const noisySamples = Array.from({ length: 10 }, () => ({ headMin: 108, parentMin: 100, deltaPercent: 8, controlPercent: 6 }))
+    // Noisy oscillating series (|deltaPercent| <= 2 * controlPercent = 12% and zero net drift) -> CloseStateIssue when stateIssue open
+    const noisySamples = Array.from({ length: 10 }, (_, idx) => ({
+      headMin: idx % 2 === 0 ? 108 : 100,
+      parentMin: idx % 2 === 0 ? 100 : 108,
+      deltaPercent: idx % 2 === 0 ? 8 : -7.4,
+      controlPercent: 6,
+    }))
     const noisyRes = await runAutomationModule({
       scriptPath: 'examples/automations/perf-review.ts',
       workspaceDir: REPO_ROOT,
@@ -931,25 +986,51 @@ describe('examples/automations/perf-review.ts', () => {
     }
   })
 
-  it('skips recovered regressions and flags sustained drift opportunities', async () => {
-    // Regressed at index 7 (100 -> 120), then dropped below original floor at index 8 (80 -> 90, +12.5%) -> must NOT count as persistent
-    const recoveredBelowFloor = [
+  it('compounds paired deltas across runner speed changes for persistence, recovery, and drift', async () => {
+    // Regression persists on a faster runner (raw headMin 80 < onset parentMin 100, paired deltaPercent 0%) -> InvokeAgent
+    const persistentOnFasterRunner = [
       ...Array.from({ length: 7 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
       { headMin: 120, parentMin: 100, deltaPercent: 20, controlPercent: 1 },
-      { headMin: 90, parentMin: 80, deltaPercent: 12.5, controlPercent: 1 },
-      { headMin: 98, parentMin: 90, deltaPercent: 8.9, controlPercent: 1 },
+      { headMin: 80, parentMin: 80, deltaPercent: 0, controlPercent: 1 },
+      { headMin: 82, parentMin: 82, deltaPercent: 0, controlPercent: 1 },
     ]
-    const recoveredBelowRes = await runAutomationModule({
+    const fasterRunnerRes = await runAutomationModule({
       scriptPath: 'examples/automations/perf-review.ts',
       workspaceDir: REPO_ROOT,
       repository: 'acme/pkg',
       headSha: 'abc1234',
       githubToken: 'ghp_test_token_123456',
-      spawnProcess: buildPerfMockSpawn(recoveredBelowFloor),
+      spawnProcess: buildPerfMockSpawn(persistentOnFasterRunner),
     })
-    expect(recoveredBelowRes._tag).toBe('Ok')
-    if (recoveredBelowRes._tag === 'Ok')
-      expect(recoveredBelowRes.value.decision).toEqual({ _tag: 'Skip' })
+    expect(fasterRunnerRes._tag).toBe('Ok')
+    if (fasterRunnerRes._tag === 'Ok') {
+      expect(fasterRunnerRes.value.decision._tag).toBe('InvokeAgent')
+      if (fasterRunnerRes.value.decision._tag === 'InvokeAgent') {
+        const regressions = fasterRunnerRes.value.decision.context?.regressions as Array<{ attributedCommit: string, consecutiveCount: number }>
+        expect(regressions).toHaveLength(1)
+        expect(regressions[0]?.attributedCommit).toBe(shaForIndex(7))
+        expect(regressions[0]?.consecutiveCount).toBe(3)
+      }
+    }
+
+    // Recovery on a slower runner (raw headMin 120 > onset parentMin 100, paired deltaPercent -20% brings cumulative delta to -4%) -> Skip
+    const recoveredOnSlowerRunner = [
+      ...Array.from({ length: 7 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      { headMin: 120, parentMin: 100, deltaPercent: 20, controlPercent: 1 },
+      { headMin: 120, parentMin: 150, deltaPercent: -20, controlPercent: 1 },
+      { headMin: 125, parentMin: 125, deltaPercent: 0, controlPercent: 1 },
+    ]
+    const slowerRunnerRes = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: 'abc1234',
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(recoveredOnSlowerRunner),
+    })
+    expect(slowerRunnerRes._tag).toBe('Ok')
+    if (slowerRunnerRes._tag === 'Ok')
+      expect(slowerRunnerRes.value.decision).toEqual({ _tag: 'Skip' })
 
     // Regressed for 3 commits then recovered -> Skip
     const recoveredSamples = [
@@ -973,11 +1054,15 @@ describe('examples/automations/perf-review.ts', () => {
     if (recovered._tag === 'Ok')
       expect(recovered.value.decision).toEqual({ _tag: 'Skip' })
 
-    // Gradual 2% drift per commit (never clears per-commit 5% threshold) -> Opportunity
+    // Gradual 2% paired drift per commit even when raw runner timings drop from 100ms to 60ms -> Opportunity
     const driftSamples = Array.from({ length: 10 }, (_, idx) => {
-      const parentMin = Math.round(100 * 1.02 ** idx)
-      const headMin = Math.round(100 * 1.02 ** (idx + 1))
-      return { headMin, parentMin, deltaPercent: 2, controlPercent: 0.5 }
+      const scale = idx >= 5 ? 0.6 : 1
+      return {
+        headMin: Math.round(102 * scale),
+        parentMin: Math.round(100 * scale),
+        deltaPercent: 2,
+        controlPercent: 0.5,
+      }
     })
     const drift = await runAutomationModule({
       scriptPath: 'examples/automations/perf-review.ts',
@@ -992,8 +1077,169 @@ describe('examples/automations/perf-review.ts', () => {
       expect(drift.value.decision.context?.regressions).toEqual([])
       const opp = drift.value.decision.context?.opportunity as { benchmarkId: string, driftPercent: number } | null
       expect(opp?.benchmarkId).toBe('engine/decode-parquet')
-      expect(opp && opp.driftPercent >= 10).toBe(true)
+      expect(opp && opp.driftPercent >= 19).toBe(true)
     }
+
+    // Raw runner timings rise from 100ms to 150ms with 0% paired delta -> no fabricated drift
+    const runnerShiftOnly = Array.from({ length: 10 }, (_, idx) => {
+      const timing = idx < 5 ? 100 : 150
+      return { headMin: timing, parentMin: timing, deltaPercent: 0, controlPercent: 0.5 }
+    })
+    const runnerShiftRes = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: 'abc1234',
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(runnerShiftOnly),
+    })
+    expect(runnerShiftRes._tag).toBe('Ok')
+    if (runnerShiftRes._tag === 'Ok')
+      expect(runnerShiftRes.value.decision).toEqual({ _tag: 'Skip' })
+  })
+
+  it('bridges verified docs/LICENSE gaps and refuses unverified or code-changing gaps', async () => {
+    const gapParent = 'f'.repeat(40)
+    const gapSamples: PerfSampleInput[] = [
+      ...Array.from({ length: 7 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      { headMin: 118, parentMin: 100, deltaPercent: 18, controlPercent: 1 },
+      { headMin: 118, parentMin: 118, deltaPercent: 0, controlPercent: 1, parentCommit: gapParent },
+      { headMin: 118, parentMin: 118, deltaPercent: 0, controlPercent: 1 },
+    ]
+    const compareRange = `${shaForIndex(7)}...${gapParent}`
+
+    // Verified docs + LICENSE gap -> bridges continuity and confirms regression
+    const docsBridged = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: 'abc1234',
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(gapSamples, {
+        compareResponses: {
+          [compareRange]: {
+            status: 'ahead',
+            files: [{ filename: 'README.md' }, { filename: 'docs/guide.md' }, { filename: 'LICENSE' }],
+          },
+        },
+      }),
+    })
+    expect(docsBridged._tag).toBe('Ok')
+    if (docsBridged._tag === 'Ok') {
+      expect(docsBridged.value.decision._tag).toBe('InvokeAgent')
+      if (docsBridged.value.decision._tag === 'InvokeAgent') {
+        const regressions = docsBridged.value.decision.context?.regressions as Array<{ attributedCommit: string }>
+        expect(regressions).toHaveLength(1)
+        expect(regressions[0]?.attributedCommit).toBe(shaForIndex(7))
+      }
+    }
+
+    // Code-changing gap (or rename out of src/) -> breaks chain, does NOT fabricate persistence, does NOT close stateIssue
+    const codeGap = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('perf-review'),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(gapSamples, {
+        compareResponses: {
+          [compareRange]: {
+            status: 'ahead',
+            files: [{ filename: 'docs/notes.md', previous_filename: 'src/hot-path.ts' }],
+          },
+        },
+      }),
+    })
+    expect(codeGap._tag).toBe('Ok')
+    if (codeGap._tag === 'Ok')
+      expect(codeGap.value.decision).toEqual({ _tag: 'Skip' })
+  })
+
+  it('discards malformed notes or duplicate benchmark IDs and avoids premature stateIssue closure', async () => {
+    // Malformed note JSON and duplicate benchmark IDs are discarded; missing latest verified sample prevents closing stateIssue
+    const malformedAndDuplicate: PerfSampleInput[] = [
+      ...Array.from({ length: 10 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      { headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1, rawPayload: 'not-json{' },
+    ]
+    const missingLatestRes = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('perf-review'),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(malformedAndDuplicate),
+    })
+    expect(missingLatestRes._tag).toBe('Ok')
+    if (missingLatestRes._tag === 'Ok')
+      expect(missingLatestRes.value.decision).toEqual({ _tag: 'Skip' })
+
+    // Duplicate benchmark ID on the latest commit discards both entries and prevents closing stateIssue
+    const duplicateLatest: PerfSampleInput[] = [
+      ...Array.from({ length: 10 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      {
+        headMin: 100,
+        parentMin: 100,
+        deltaPercent: 0,
+        controlPercent: 1,
+        extraBenchmarks: [{
+          id: 'engine/decode-parquet',
+          kind: 'time',
+          unit: 'ms',
+          head: { min: 100, median: 100 },
+          parent: { min: 100, median: 100 },
+          deltaPercent: 0,
+          controlPercent: 1,
+          verified: true,
+        }],
+      },
+    ]
+    const duplicateRes = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('perf-review'),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(duplicateLatest),
+    })
+    expect(duplicateRes._tag).toBe('Ok')
+    if (duplicateRes._tag === 'Ok')
+      expect(duplicateRes.value.decision).toEqual({ _tag: 'Skip' })
+
+    // Checked-in manifest declaring an unmeasured benchmark prevents premature stateIssue closure
+    const manifestDir = await createTempDir('pulld-perf-manifest-')
+    await mkdir(join(manifestDir, 'examples', 'automations'), { recursive: true })
+    await mkdir(join(manifestDir, 'perf'), { recursive: true })
+    await copyFile(
+      join(REPO_ROOT, 'examples', 'automations', 'perf-review.ts'),
+      join(manifestDir, 'examples', 'automations', 'perf-review.ts'),
+    )
+    await writeFile(
+      join(manifestDir, 'perf', 'benchmarks.json'),
+      JSON.stringify({
+        harness: 1,
+        benchmarks: [
+          { id: 'engine/decode-parquet', kind: 'time' },
+          { id: 'engine/missing-bench', kind: 'time' },
+        ],
+      }),
+      'utf8',
+    )
+    const steadySamples = Array.from({ length: 10 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 }))
+    const incompleteManifestRes = await runAutomationModule({
+      scriptPath: 'examples/automations/perf-review.ts',
+      workspaceDir: manifestDir,
+      repository: 'acme/pkg',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('perf-review'),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(steadySamples),
+    })
+    expect(incompleteManifestRes._tag).toBe('Ok')
+    if (incompleteManifestRes._tag === 'Ok')
+      expect(incompleteManifestRes.value.decision).toEqual({ _tag: 'Skip' })
   })
 })
 
