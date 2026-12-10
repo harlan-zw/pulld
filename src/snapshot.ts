@@ -109,6 +109,7 @@ const MAX_REPORTED_STRIPPED_ENTRIES_PER_DIR = 128
 export interface BuildSnapshotOptions {
   workspaceDir: string
   baseRef?: string
+  baseRefIsLiteralBranch?: boolean
   contextJson?: JsonObject
   extraFiles?: Readonly<Record<string, string>>
   maxBytes?: number
@@ -201,12 +202,18 @@ function isValidGitRef(ref: string): boolean {
   return ref.length > 0 && ref.length <= 256 && !ref.startsWith('-') && !/[\s\0~^:?*[\\]/.test(ref) && !ref.includes('..')
 }
 
-async function resolveGitRef(workspaceDir: string, baseRef: string): Promise<Result<string, TaskFailure>> {
+async function resolveGitRef(
+  workspaceDir: string,
+  baseRef: string,
+  literalBranchName = false,
+): Promise<Result<string, TaskFailure>> {
   if (!isValidGitRef(baseRef))
     return err({ _tag: 'Configuration', message: `Invalid baseRef for trusted rules: ${baseRef}.` })
-  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
-    ? [baseRef]
-    : [baseRef, `origin/${baseRef}`]
+  const candidates = literalBranchName
+    ? [`refs/remotes/origin/${baseRef}`, `refs/heads/${baseRef}`]
+    : baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+      ? [baseRef]
+      : [baseRef, `origin/${baseRef}`]
   for (const candidate of candidates) {
     const resolved = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], {
       cwd: workspaceDir,
@@ -252,7 +259,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
   const rawBaseRef = options.baseRef?.trim()
   let baseRef: string | undefined
   if (rawBaseRef !== undefined && rawBaseRef.length > 0) {
-    const verified = await resolveGitRef(workspaceRoot, rawBaseRef)
+    const verified = await resolveGitRef(workspaceRoot, rawBaseRef, options.baseRefIsLiteralBranch === true)
     if (verified._tag === 'Err')
       return verified
     baseRef = verified.value

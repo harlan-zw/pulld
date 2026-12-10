@@ -338,6 +338,7 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
       maxConcurrency?: number
       drivers?: Array<{ kind: 'claude' | 'codex' | 'agy' | 'opencode', id: string, ready: boolean, detail?: string }>
       token?: string
+      activeJobIds?: string[]
     } = {}) {
       const res = await relayModule.default.fetch(
         new Request(`${RELAY_ORIGIN}/ws/daemon`, {
@@ -358,6 +359,7 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
         hostname: opts.hostname ?? 'mac-studio',
         maxConcurrency: opts.maxConcurrency ?? 2,
         drivers: opts.drivers ?? [{ kind: 'claude', id: 'claude-code', ready: true }],
+        ...(opts.activeJobIds !== undefined ? { activeJobIds: opts.activeJobIds } : {}),
       }))
 
       return {
@@ -922,7 +924,7 @@ describe('cloudflare DO Relay v1', () => {
       event: { type: 'job.completed', status: 'cancelled', message: 'Manual stop' },
     })
 
-    // Case C: Daemon disconnect marks running jobs failed and broadcasts to clients
+    // Case C: Daemon disconnect grants a 30s grace window, then fails jobs once the grace alarm expires
     await h.fetch('/v1/jobs', {
       method: 'POST',
       headers: {
@@ -935,11 +937,97 @@ describe('cloudflare DO Relay v1', () => {
       `/ws/client?jobId=job_daemon_drop&token=${encodeURIComponent(BRIDGE_SECRET)}`,
     )
 
-    await daemon.close(1006, 'Network lost')
+    vi.useFakeTimers()
+    try {
+      await daemon.close(1006, 'Network lost')
 
+      // Still alive during the 30s reconnect grace window.
+      expect(observer.frames!().some(f => f._tag === 'RelayEvent' && f.event.type === 'job.completed')).toBe(false)
+
+      vi.advanceTimersByTime(31_000)
+      await h.relay.alarm()
+
+      expect(observer.frames!().at(-1)).toMatchObject({
+        _tag: 'RelayEvent',
+        event: { type: 'job.completed', status: 'failed', message: 'Daemon disconnected.' },
+      })
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves running jobs across brief daemon reconnects, flushes buffered verify frames, and fails lost jobs on daemon restart', async () => {
+    const h = await createRelayHarness()
+    const daemon1 = await h.connectDaemon({ daemonId: 'worker-grace', maxConcurrency: 2 })
+
+    await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_survives_ws_recycle' })),
+    })
+
+    const observer = await h.connectClient(
+      `/ws/client?jobId=job_survives_ws_recycle&token=${encodeURIComponent(BRIDGE_SECRET)}`,
+    )
+
+    // Brief WS recycle: daemon disconnects while client sends verify feedback.
+    await daemon1.close(1006, 'Cloudflare WS recycle')
+    await observer.send!({
+      _tag: 'ClientVerifyResult',
+      jobId: 'job_survives_ws_recycle',
+      round: 1,
+      passed: false,
+      outputTail: 'AssertionError: expected 1 to be 2',
+    })
+
+    // Daemon reconnects with activeJobIds still containing the job.
+    const daemon2 = await h.connectDaemon({
+      daemonId: 'worker-grace',
+      maxConcurrency: 2,
+      activeJobIds: ['job_survives_ws_recycle'],
+    })
+
+    expect(daemon2.frames().some(
+      f => f._tag === 'JobVerifyFeedback' && f.jobId === 'job_survives_ws_recycle' && f.round === 1,
+    )).toBe(true)
+
+    // Daemon completes the job on the reconnected socket.
+    await daemon2.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_survives_ws_recycle',
+      event: { type: 'job.completed', status: 'succeeded' },
+    })
     expect(observer.frames!().at(-1)).toMatchObject({
       _tag: 'RelayEvent',
-      event: { type: 'job.completed', status: 'failed', message: 'Daemon disconnected.' },
+      event: { type: 'job.completed', status: 'succeeded' },
+    })
+
+    // Now simulate an actual daemon restart where activeJobIds is empty.
+    await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_lost_on_restart' })),
+    })
+    const observer2 = await h.connectClient(
+      `/ws/client?jobId=job_lost_on_restart&token=${encodeURIComponent(BRIDGE_SECRET)}`,
+    )
+    await daemon2.close(1006, 'Daemon restarted')
+
+    await h.connectDaemon({
+      daemonId: 'worker-grace',
+      maxConcurrency: 2,
+      activeJobIds: [],
+    })
+    expect(observer2.frames!().at(-1)).toMatchObject({
+      _tag: 'RelayEvent',
+      event: { type: 'job.completed', status: 'failed', message: 'Daemon restarted without active job.' },
     })
   })
 

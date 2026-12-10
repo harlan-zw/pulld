@@ -44,6 +44,8 @@ const RECONNECT_MAX_MS = 30_000
 const STOP_DRAIN_TIMEOUT_MS = 10_000
 const MAX_AGENT_LOG_CHARS = 8192
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 35_000
+const DEFAULT_RECONNECT_GRACE_MS = 30_000
+const MAX_PENDING_OUTBOUND_FRAMES = 256
 const MAX_LOCAL_BROKER_BODY_BYTES = MAX_TOOL_ARGS_BYTES + 2048
 
 export const RATE_LIMIT_COOLDOWN_MS = 15 * 60 * 1000
@@ -62,6 +64,7 @@ export interface PulldDaemonOptions {
   now?: () => number
   rateLimitCooldownMs?: number
   toolCallTimeoutMs?: number
+  reconnectGraceMs?: number
   fetch?: typeof globalThis.fetch
   createWebSocket?: (url: string) => WebSocket
   onLog?: (line: string) => void
@@ -462,24 +465,74 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const driverCooldownUntil = new Map<ConcreteAgentBackend, number>()
 
   let currentWs: WebSocket | null = null
+  let helloSent = false
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null
   let reconnectAttempt = 0
   let stopped = false
   let stopPromise: Promise<void> | null = null
+  const reconnectGraceMs = Math.max(0, options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS)
+  const pendingOutboundFrames: DaemonToRelayFrame[] = []
 
   const log = (message: string): void => {
     options.onLog?.(redactSecrets(message, scrubberOpts))
   }
 
-  const sendFrame = (frame: DaemonToRelayFrame): void => {
-    if (!currentWs || currentWs.readyState !== 1)
+  const clearDisconnectGraceTimer = (): void => {
+    if (disconnectGraceTimer !== null) {
+      clearTimeout(disconnectGraceTimer)
+      disconnectGraceTimer = null
+    }
+  }
+
+  const bufferOutboundFrame = (frame: DaemonToRelayFrame): void => {
+    if (stopped)
       return
+    if (frame._tag !== 'DaemonEvent' && frame._tag !== 'ToolRequest')
+      return
+    if (pendingOutboundFrames.length >= MAX_PENDING_OUTBOUND_FRAMES) {
+      const droppableIdx = pendingOutboundFrames.findIndex(
+        item => item._tag === 'DaemonEvent' && item.event.type === 'agent.log',
+      )
+      if (droppableIdx >= 0)
+        pendingOutboundFrames.splice(droppableIdx, 1)
+      else if (frame._tag === 'DaemonEvent' && frame.event.type === 'agent.log')
+        return
+    }
+    pendingOutboundFrames.push(frame)
+  }
+
+  const flushPendingOutboundFrames = (): void => {
+    const ws = currentWs
+    if (!ws || ws.readyState !== 1 || !helloSent)
+      return
+    while (pendingOutboundFrames.length > 0 && ws.readyState === 1) {
+      const next = pendingOutboundFrames[0]!
+      try {
+        ws.send(JSON.stringify(next))
+        pendingOutboundFrames.shift()
+      }
+      catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : String(error)
+        log(`Failed to flush buffered frame ${next._tag}: ${msg}`)
+        break
+      }
+    }
+  }
+
+  const sendFrame = (frame: DaemonToRelayFrame): void => {
+    const isHandshake = frame._tag === 'DaemonHello' || frame._tag === 'DaemonPong'
+    if (!currentWs || currentWs.readyState !== 1 || (!isHandshake && !helloSent)) {
+      bufferOutboundFrame(frame)
+      return
+    }
     try {
       currentWs.send(JSON.stringify(frame))
     }
     catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error)
       log(`Failed to send frame ${frame._tag}: ${msg}`)
+      bufferOutboundFrame(frame)
     }
   }
 
@@ -1320,9 +1373,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   }
 
   const handleRelayFrame = (frame: RelayToDaemonFrame): void => {
+    if (frame._tag !== 'RelayError')
+      clearDisconnectGraceTimer()
     switch (frame._tag) {
       case 'RelayWelcome': {
         log(`Connected to relay pool "${frame.pool}" as daemon "${frame.daemonId}".`)
+        flushPendingOutboundFrames()
         return
       }
       case 'RelayPing': {
@@ -1394,6 +1450,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     ws.addEventListener('open', () => {
       if (stopped || currentWs !== ws)
         return
+      helloSent = false
       reconnectAttempt = 0
       void probeAllDrivers().then((statuses) => {
         if (stopped || currentWs !== ws)
@@ -1406,7 +1463,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           hostname: host,
           maxConcurrency: effectiveProfile.concurrency,
           drivers: statuses,
+          activeJobIds: [...activeJobs.keys()],
         })
+        helloSent = true
+        flushPendingOutboundFrames()
       })
     })
 
@@ -1441,10 +1501,17 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     ws.addEventListener('close', () => {
       if (currentWs === ws) {
         currentWs = null
-        // The relay fails assigned jobs on daemon disconnect; abort orphaned local work
-        // so stale jobs do not hold concurrency slots across reconnects.
-        for (const jobId of [...activeJobs.keys()])
-          cancelJob(jobId, 'Relay connection closed.')
+        helloSent = false
+        if (!stopped && activeJobs.size > 0 && disconnectGraceTimer === null) {
+          disconnectGraceTimer = setTimeout(() => {
+            disconnectGraceTimer = null
+            if (!helloSent) {
+              for (const jobId of [...activeJobs.keys()])
+                cancelJob(jobId, 'Relay connection closed.')
+            }
+          }, reconnectGraceMs)
+          disconnectGraceTimer.unref()
+        }
       }
       if (!stopped)
         scheduleReconnect()
@@ -1457,6 +1524,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     if (stopPromise)
       return stopPromise
     stopped = true
+    helloSent = false
+    clearDisconnectGraceTimer()
+    pendingOutboundFrames.length = 0
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer)
       reconnectTimer = null

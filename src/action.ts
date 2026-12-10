@@ -2087,7 +2087,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (!options.skipSnapshot && options.workspaceDir) {
     const built = await buildStrippedSnapshot({
       workspaceDir: options.workspaceDir,
-      ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+      ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
       ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
       ...(Object.keys(snapshotExtraFiles).length > 0 ? { extraFiles: snapshotExtraFiles } : {}),
     })
@@ -3426,8 +3426,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         agent: effectiveAgent,
         ...(effectiveModel ? { model: effectiveModel } : {}),
         allowedOutputs: repairAllowedOutputs,
-        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef } : {}),
-        ...(policyBaseRefIsLiteralBranch ? { baseRefIsLiteralBranch: true } : {}),
+        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
         prNumber: autoRepairHandoff.prNumber,
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
@@ -3982,8 +3981,7 @@ export async function runActionFromEnv(
     ...(aiPolicyUrl ? { aiPolicyUrl } : {}),
     ...(automationScript ? { automationScript } : {}),
     ...(routine ? { routine } : {}),
-    ...(baseRef ? { baseRef } : {}),
-    ...(baseRefIsLiteralBranch ? { baseRefIsLiteralBranch: true } : {}),
+    ...(baseRef ? { baseRef, baseRefIsLiteralBranch } : {}),
     ...(model ? { model } : {}),
     ...(verifyCommand ? { verifyCommand } : {}),
     ...(lazyVerifyDeps ? { lazyVerifyDeps: true } : {}),
