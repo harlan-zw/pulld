@@ -1751,15 +1751,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       })
       breakGlassRelaxNonEssential = classifierDecision.relaxNonEssentialGates
 
-      const securityDecision = shouldRunDedicatedSecurityPass({
-        reviewers: repoConfig.policy.reviewers,
-        files: collectedFiles.files,
-        floor: mergeRiskFloor,
-        isAutoMergeCandidate: repoConfig.autoMerge === true || hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel),
-        isExternalFork: trustTier === 'untrusted',
-        ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
-      })
-
       const prTitleForCve = typeof payloadPr?.title === 'string'
         ? payloadPr.title
         : typeof effectiveContextJson?.prTitle === 'string'
@@ -1790,6 +1781,28 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ciPassing: (await fetchHeadCiStatus(repoPath, options.headSha, githubHelper)) === 'passed',
           })
         : { _tag: 'Ineligible' as const, reason: cveStructurePrecheck._tag === 'Ineligible' ? cveStructurePrecheck.reason : 'GitHub CI verification unavailable.' }
+
+      if (
+        trigger === 'pr_review'
+        && trustTier === 'trusted'
+        && cveFastTrack._tag === 'Eligible'
+        && workflowAllowedOutputs === undefined
+        && !allowedOutputs.includes('enable_auto_merge')
+      ) {
+        allowedOutputs = [...allowedOutputs, 'enable_auto_merge']
+        log(`[pulld] system: ${cveFastTrack.reason} Enabling CVE fast-track auto-merge.`)
+      }
+
+      const securityDecision = shouldRunDedicatedSecurityPass({
+        reviewers: repoConfig.policy.reviewers,
+        files: collectedFiles.files,
+        floor: mergeRiskFloor,
+        isAutoMergeCandidate: allowedOutputs.includes('enable_auto_merge')
+          || repoConfig.autoMerge === true
+          || hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel),
+        isExternalFork: trustTier === 'untrusted',
+        ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
+      })
 
       effectiveContextJson = {
         ...(effectiveContextJson ?? {}),
@@ -1832,16 +1845,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       if (trigger === 'pr_review' && securityDecision._tag === 'Run' && !options.isSecurityPass) {
         pendingSecurityPass = securityDecision
-      }
-      if (
-        trigger === 'pr_review'
-        && trustTier === 'trusted'
-        && cveFastTrack._tag === 'Eligible'
-        && workflowAllowedOutputs === undefined
-        && !allowedOutputs.includes('enable_auto_merge')
-      ) {
-        allowedOutputs = [...allowedOutputs, 'enable_auto_merge']
-        log(`[pulld] system: ${cveFastTrack.reason} Enabling CVE fast-track auto-merge.`)
       }
 
       if (trigger === 'pr_review' && !effectiveModel) {
@@ -3381,6 +3384,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     && options.dedicatedSecurityPass !== false
   let securityPassIncompleteReason: string | undefined
   let securityFailureCheckCompleted = false
+  let securityFailureStatusUpdated = false
   if (finalStatus === 'succeeded' && !options.dryRun && securityPassRequired && finalProposals.length === 0) {
     securityPassIncompleteReason = 'primary review emitted no structured post_review verdict before required security pass'
     log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
@@ -3509,8 +3513,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     // other publication and withhold all post_review and enable_auto_merge outputs.
     if (securityPassIncompleteReason) {
       postReviewProposal = undefined
-      if (workingCommentId !== undefined)
+      if (workingCommentId !== undefined) {
         await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
+        securityFailureStatusUpdated = true
+      }
       securityFailureCheckCompleted = await completeCheckRun(
         'failure',
         'Security pass incomplete',
@@ -3884,9 +3890,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (finalStatus === 'succeeded') {
     const postReviewPublished = published.some(item => item.type === 'post_review')
     if (securityPassIncompleteReason) {
+      if (!securityFailureStatusUpdated && workingCommentId !== undefined) {
+        await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
+        securityFailureStatusUpdated = true
+      }
       if (!securityFailureCheckCompleted) {
-        if (workingCommentId !== undefined)
-          await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
         await completeCheckRun(
           'failure',
           'Security pass incomplete',

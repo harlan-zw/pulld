@@ -362,6 +362,23 @@ describe('risk-gated dedicated security pass and CVE dependency fast-track', () 
     expect(merged.findings).toHaveLength(1)
     expect(merged.findings[0]?.severity).toBe('high')
     expect(merged.findings[0]?.confidence).toBe(95)
+
+    // Advisory merge veto (high 70% or medium 88%) must outrank non-advisory low-confidence critical/high findings.
+    const keepSoloAdvisory = mergeFindingsPreferringStricter(
+      [{ summary: 'Possible race', proof: 'advisory', severity: 'high', confidence: 70, path: 'src/a.ts', line: 5 }],
+      [{ summary: 'Possible race', proof: 'speculative', severity: 'critical', confidence: 40, path: 'src/a.ts', line: 5 }],
+    )
+    expect(keepSoloAdvisory.addedOrUpgraded).toBe(0)
+    expect(keepSoloAdvisory.findings[0]?.severity).toBe('high')
+    expect(keepSoloAdvisory.findings[0]?.confidence).toBe(70)
+
+    const upgradeToMediumAdvisory = mergeFindingsPreferringStricter(
+      [{ summary: 'Unchecked cast', proof: 'low-conf', severity: 'high', confidence: 45, path: 'src/b.ts', line: 9 }],
+      [{ summary: 'Unchecked cast', proof: 'high-conf', severity: 'medium', confidence: 88, path: 'src/b.ts', line: 9 }],
+    )
+    expect(upgradeToMediumAdvisory.addedOrUpgraded).toBe(1)
+    expect(upgradeToMediumAdvisory.findings[0]?.severity).toBe('medium')
+    expect(upgradeToMediumAdvisory.findings[0]?.confidence).toBe(88)
   })
 })
 
@@ -1376,5 +1393,62 @@ describe('incomplete required security pass fails closed', () => {
     expect(autoMergeC).toBe(false)
     expect(postedC).toHaveLength(1)
     expect(postedC[0]).toContain('worth 5/5')
+
+    // Case D: workflow-enabled enable_auto_merge triggers dedicated security pass even on non-boundary prod files
+    let jobIdD = ''
+    let jobCountD = 0
+    const mockFetchD: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        jobIdD = body.id
+        jobCountD += 1
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.includes('/pulls/13/files'))
+        return new Response(JSON.stringify([{ filename: 'src/utils/format.ts', status: 'modified', additions: 5, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'GET' && url.includes('/issues/13/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/13/comments'))
+        return new Response(JSON.stringify({ id: 513 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 913 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const resD = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 13,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'enable_auto_merge'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetchD,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: jobIdD } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 13, event: 'COMMENT', body: '', comments: [], findings: [] } })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+    expect(resD._tag).toBe('Ok')
+    expect(jobCountD).toBe(2)
   })
 })

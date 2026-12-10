@@ -4,7 +4,7 @@ import type { MergeRiskFloorResult, PullRequestFile } from './merge-risk.ts'
 import type { SpecialistRole } from './policy.ts'
 import { findingFingerprint } from '../review-format.ts'
 import { isPureLockfile, isPureTestFile } from './merge-risk.ts'
-import { isBlockingFinding, sanitizeConfidence } from './scoring.ts'
+import { hasAdvisoryFindingRisk, isBlockingFinding, sanitizeConfidence } from './scoring.ts'
 
 export type SecurityPassDecision
   = | { _tag: 'Run', reasons: string[], prompt: string }
@@ -45,11 +45,20 @@ const FINDING_SEVERITY_RANK: Record<ReviewFindingProposal['severity'], number> =
   low: 1,
 }
 
+function findingMergeImpactRank(finding: ReviewFindingProposal): number {
+  if (isBlockingFinding(finding))
+    return 4
+  if (hasAdvisoryFindingRisk([finding]))
+    return 3
+  if (finding.severity === 'medium' && sanitizeConfidence(finding.confidence) >= 80)
+    return 2
+  return 1
+}
+
 function isStricterFinding(candidate: ReviewFindingProposal, existing: ReviewFindingProposal): boolean {
-  const candidateBlocking = isBlockingFinding(candidate)
-  const existingBlocking = isBlockingFinding(existing)
-  if (candidateBlocking !== existingBlocking)
-    return candidateBlocking
+  const impactDelta = findingMergeImpactRank(candidate) - findingMergeImpactRank(existing)
+  if (impactDelta !== 0)
+    return impactDelta > 0
   const severityDelta = FINDING_SEVERITY_RANK[candidate.severity] - FINDING_SEVERITY_RANK[existing.severity]
   if (severityDelta !== 0)
     return severityDelta > 0
