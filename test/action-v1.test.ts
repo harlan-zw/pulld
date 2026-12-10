@@ -3047,6 +3047,7 @@ describe('pulld action v1', () => {
     expect(workflowYaml).not.toContain('relay-url:')
 
     let watchedWsUrl = ''
+    let watchedWsHeaders: Record<string, string> | undefined
     const watchCode = await runCli(['watch', 'job-watch-1'], {
       env: {
         PULLD_RELAY_URL: 'https://relay.pulld.dev',
@@ -3054,8 +3055,9 @@ describe('pulld action v1', () => {
       },
       stdout: () => {},
       stderr: () => {},
-      createWebSocket: (url) => {
+      createWebSocket: (url, wsOptions) => {
         watchedWsUrl = url
+        watchedWsHeaders = wsOptions?.headers
         const sock = new MockActionSocket(url)
         queueMicrotask(() => {
           sock.open()
@@ -3065,7 +3067,8 @@ describe('pulld action v1', () => {
       },
     })
     expect(watchCode).toBe(0)
-    expect(watchedWsUrl).toContain('token=daemon-secret-tok')
+    expect(watchedWsUrl).not.toContain('token=')
+    expect(watchedWsHeaders).toEqual({ authorization: 'Bearer daemon-secret-tok' })
   })
 
   it('auto-resolves user bot PAT identity via GET /user for upserts and 1-click checkboxes, ignoring 403 fallback', async () => {

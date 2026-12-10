@@ -183,6 +183,10 @@ const execFileAsync = promisify(execFile)
 type PatchProposal = Extract<SafeOutputProposal, { type: 'propose_patch' }>
 type HarnessIssueProposal = Extract<SafeOutputProposal, { type: 'report_harness_issue' }>
 
+export interface ActionWebSocketOptions {
+  headers?: Record<string, string>
+}
+
 export interface ActionWebSocket {
   readonly readyState: number
   send: (data: string) => void
@@ -265,7 +269,7 @@ export interface RunActionOptions {
   maxReconnects?: number
   reconnectDelayMs?: number
   fetch?: typeof globalThis.fetch
-  createWebSocket?: (url: string) => ActionWebSocket
+  createWebSocket?: (url: string, options?: ActionWebSocketOptions) => ActionWebSocket
   runVerify?: (input: VerifyExecutionInput) => Promise<VerifyExecutionResult>
   onLog?: (line: string) => void
   signal?: AbortSignal
@@ -2692,7 +2696,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   )
 
   // 4. Stream job events over WebSocket with afterSeq reconnect + warm in-runner verify loop.
-  const createWs = options.createWebSocket ?? ((url: string) => new WebSocket(url) as unknown as ActionWebSocket)
+  const createWs = options.createWebSocket ?? ((url: string, wsOptions?: ActionWebSocketOptions) => {
+    const NodeWebSocket = WebSocket as unknown as new (targetUrl: string, init?: ActionWebSocketOptions) => ActionWebSocket
+    return wsOptions?.headers ? new NodeWebSocket(url, wsOptions) : new NodeWebSocket(url)
+  })
   const waitForDaemonMs = Math.max(100, effectiveClaimWaitSec * 1000)
   const maxReconnects = options.maxReconnects ?? 5
   const reconnectDelayMs = options.reconnectDelayMs ?? 500
@@ -3294,11 +3301,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         afterSeq: String(lastSeq),
         cancelOnDisconnect: '1',
       })
-      if (relayAuthToken)
-        params.set('token', relayAuthToken)
 
       const wsUrl = `${wsBaseResult.value}/ws/client?${params.toString()}`
-      const socket = createWs(wsUrl)
+      const socket = relayAuthToken
+        ? createWs(wsUrl, { headers: { authorization: `Bearer ${relayAuthToken}` } })
+        : createWs(wsUrl)
       activeSocket = socket
 
       socket.addEventListener('open', () => {

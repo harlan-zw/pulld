@@ -2,6 +2,7 @@ export { runAction, runActionFromEnv } from './action.ts'
 export type {
   ActionRunResult,
   ActionWebSocket,
+  ActionWebSocketOptions,
   AutoRepairRunSummary,
   RunActionOptions,
   StateIssueComment,

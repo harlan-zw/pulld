@@ -979,4 +979,46 @@ describe('cli onboard command', () => {
     expect(toolPayload.tokenPresent).toBe(true)
     expect(toolPayload.parentGhLeak).toBeNull()
   })
+
+  it('sends bearer credentials in WebSocket headers instead of query params on pulld watch', async () => {
+    const seenUrls: string[] = []
+    const seenHeaders: Array<Record<string, string> | undefined> = []
+    const code = await runCli(['watch', 'job_watch_01', '--relay', 'https://relay.example.dev', '--token', 'bridge-secret-xyz'], {
+      stdout: () => {},
+      stderr: () => {},
+      createWebSocket: (url, wsOptions) => {
+        seenUrls.push(url)
+        seenHeaders.push(wsOptions?.headers)
+        const listeners = new Map<string, Array<(event: unknown) => void>>()
+        const socket = {
+          readyState: 1,
+          send: () => {},
+          close: () => {},
+          addEventListener: (type: string, listener: (event: unknown) => void) => {
+            const list = listeners.get(type) ?? []
+            list.push(listener)
+            listeners.set(type, list)
+          },
+        }
+        queueMicrotask(() => {
+          for (const fn of listeners.get('open') ?? [])
+            fn({})
+          for (const fn of listeners.get('message') ?? []) {
+            fn({
+              data: JSON.stringify({
+                _tag: 'RelayEvent',
+                event: { seq: 1, ts: 1, jobId: 'job_watch_01', type: 'job.completed', status: 'succeeded' },
+              }),
+            })
+          }
+        })
+        return socket
+      },
+    })
+    expect(code).toBe(0)
+    expect(seenUrls).toHaveLength(1)
+    expect(seenUrls[0]).not.toContain('token=')
+    expect(seenUrls[0]).not.toContain('bridge-secret-xyz')
+    expect(seenHeaders[0]).toEqual({ authorization: 'Bearer bridge-secret-xyz' })
+  })
 })
