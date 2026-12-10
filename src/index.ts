@@ -7,7 +7,7 @@ export type {
   StateIssueComment,
   StateIssueContext,
 } from './action.ts'
-export { loadRepoToolModule, runAutomationModule, runAutomationScript } from './automation.ts'
+export { loadRepoToolModule, runAutomationModule, runAutomationScript, runBuiltinAutomationModule } from './automation.ts'
 export type {
   AutomationContext,
   AutomationDecision,
@@ -19,7 +19,19 @@ export type {
   LoadedRepoToolModule,
   LoadRepoToolModuleOptions,
   RunAutomationScriptOptions,
+  RunBuiltinAutomationOptions,
 } from './automation.ts'
+export {
+  BUILTIN_AUTOMATION_ROUTINES,
+  BUILTIN_AUTOMATIONS,
+  isBuiltinAutomationRoutine,
+  resolveBuiltinAutomation,
+} from './automations/index.ts'
+export type {
+  BuiltinAutomationModule,
+  BuiltinAutomationRoutineName,
+  BuiltinAutomationToolDefinition,
+} from './automations/index.ts'
 export { startPulldDaemon } from './daemon.ts'
 export type { PulldDaemonHandle, PulldDaemonOptions } from './daemon.ts'
 export type { GitHubAccess, GitHubAppAuth, GitHubCredential } from './github-auth.ts'

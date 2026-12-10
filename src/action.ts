@@ -83,7 +83,9 @@ import {
   readRepoFilePinnedToBaseRef,
   resolveGitBaseRefCommit,
   runAutomationModule,
+  runBuiltinAutomationModule,
 } from './automation.ts'
+import { resolveBuiltinAutomation } from './automations/index.ts'
 import { containsRawProposalsPayload, MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectRevertTarget } from './finding-scope.ts'
 import {
@@ -1478,7 +1480,60 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     return ok(result)
   }
 
-  // Codemode automation script or built-in zero-token routine gate.
+  const handleUpsertStateIssueDecision = async (decision: {
+    reason?: string
+    title: string
+    body: string
+  }): Promise<Result<ActionRunResult, TaskFailure>> => {
+    if (workflowAllowedOutputs !== undefined && !workflowAllowedOutputs.includes('upsert_issue')) {
+      return err({
+        _tag: 'Authorization',
+        message: 'Updating state issue requires "upsert_issue" in workflow allowedOutputs.',
+      })
+    }
+    if (!stateKey)
+      return returnNeutralNoOp(decision.reason ?? 'No stateKey configured for state issue update. Exiting neutrally.')
+
+    const upsertedOutputs: PublishedOutput[] = []
+    if (!options.dryRun) {
+      const statePublisher = options.publisher ?? createSafeOutputsPublisher({
+        repository: options.repository,
+        allowedOutputs: ['upsert_issue'],
+        ...(options.githubToken ? { token: options.githubToken } : {}),
+        ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
+        ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
+        ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
+        allowedStateKey: stateKey,
+        fetch: fetchFn,
+        ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
+      })
+      const upsertedRes = await statePublisher.publish({
+        type: 'upsert_issue',
+        stateKey,
+        title: decision.title,
+        body: decision.body,
+        state: 'open',
+      }, options.signal)
+      if (upsertedRes._tag === 'Err')
+        return upsertedRes
+      upsertedOutputs.push(upsertedRes.value)
+    }
+
+    const result: ActionRunResult = {
+      jobId,
+      status: 'succeeded',
+      message: decision.reason ?? `Updated state issue for "${stateKey}" without LLM spend.`,
+      verifyRounds: [],
+      proposals: [],
+      published: upsertedOutputs,
+      shouldFail: false,
+    }
+    log(`[pulld] system: ${result.message}`)
+    await writeSummaryIfConfigured(options.summaryPath, result)
+    return ok(result)
+  }
+
+  // Codemode automation script, built-in script routine, or built-in zero-token routine gate.
   const workflowAllowedTools: readonly string[] | undefined = options.allowedTools !== undefined
     ? clampAllowedToolsForTrustTier(options.allowedTools, trustTier)
     : undefined
@@ -1497,11 +1552,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     validatedScriptEnv = out
   }
 
-  if (automationScript) {
+  const builtinAutomation = !automationScript && routineName
+    ? resolveBuiltinAutomation(routineName)
+    : undefined
+
+  if (automationScript || builtinAutomation) {
+    const automationLabel = automationScript ? 'automationScript' : `built-in routine "${builtinAutomation!.name}"`
     if (trustTier !== 'trusted')
-      return err({ _tag: 'Authorization', message: 'automationScript requires trustTier "trusted".' })
+      return err({ _tag: 'Authorization', message: `${automationLabel} requires trustTier "trusted".` })
     if (!options.workspaceDir)
-      return err({ _tag: 'Configuration', message: 'workspaceDir is required to execute automationScript.' })
+      return err({ _tag: 'Configuration', message: `workspaceDir is required to execute ${automationLabel}.` })
 
     let automationToken = options.githubToken?.trim() || undefined
     if (!automationToken && derivedAppAuth) {
@@ -1511,12 +1571,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
 
     const scriptBwrap = await resolveSessionBwrapAvailable()
-    const scriptRes = await runAutomationModule({
+    const commonAutomationOptions = {
       workspaceDir: options.workspaceDir,
-      scriptPath: automationScript,
       repository: options.repository,
       headSha: options.headSha,
-      ...(trustedModuleRef ? { baseRef: trustedModuleRef } : {}),
       ...(stateKey ? { stateKey } : {}),
       stateIssue,
       ...(automationToken ? { githubToken: automationToken } : {}),
@@ -1526,18 +1584,31 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       bwrapAvailable: scriptBwrap,
       ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
       ...(options.fetch ? { fetch: options.fetch } : {}),
-      log: msg => log(`[pulld] automation: ${msg}`),
+      log: (msg: string) => log(`[pulld] automation: ${msg}`),
       ...(options.signal ? { signal: options.signal } : {}),
-    })
+    }
+    const scriptRes = automationScript
+      ? await runAutomationModule({
+          ...commonAutomationOptions,
+          scriptPath: automationScript,
+          ...(trustedModuleRef ? { baseRef: trustedModuleRef } : {}),
+        })
+      : await runBuiltinAutomationModule({
+          ...commonAutomationOptions,
+          routine: builtinAutomation!.name,
+          module: builtinAutomation!,
+        })
     if (scriptRes._tag === 'Err')
       return scriptRes
 
     customLoadedTools.push(...scriptRes.value.tools)
     const decision = scriptRes.value.decision
     if (decision._tag === 'Skip')
-      return returnNeutralNoOp(decision.reason ? `Automation skipped: ${decision.reason}` : 'Automation script returned skip. Exiting neutrally.')
+      return returnNeutralNoOp(decision.reason ? `Automation skipped: ${decision.reason}` : `${automationScript ? 'Automation script' : `Built-in routine "${builtinAutomation!.name}"`} returned skip. Exiting neutrally.`)
     if (decision._tag === 'CloseStateIssue')
       return handleCloseStateIssueDecision(decision)
+    if (decision._tag === 'UpsertStateIssue')
+      return handleUpsertStateIssueDecision(decision)
 
     effectivePrompt = decision.prompt
     if (decision.context) {
@@ -1553,7 +1624,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         if (disallowed.length > 0 || intersected.length === 0) {
           return err({
             _tag: 'Authorization',
-            message: `automationScript requested disallowed output(s): ${disallowed.length > 0 ? disallowed.join(', ') : 'none'}.`,
+            message: `${automationLabel} requested disallowed output(s): ${disallowed.length > 0 ? disallowed.join(', ') : 'none'}.`,
           })
         }
         resolvedOutputs = intersected
@@ -1568,7 +1639,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         if (disallowedTools.length > 0) {
           return err({
             _tag: 'Authorization',
-            message: `automationScript requested disallowed tool(s): ${disallowedTools.join(', ')}.`,
+            message: `${automationLabel} requested disallowed tool(s): ${disallowedTools.join(', ')}.`,
           })
         }
         resolvedAllowedTools = decision.allowedTools

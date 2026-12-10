@@ -1,5 +1,6 @@
 import type { ChildProcess } from 'node:child_process'
 import type { StateIssueContext } from './action/state.ts'
+import type { BuiltinAutomationModule, BuiltinAutomationToolDefinition } from './automations/index.ts'
 import type { AgentBackend, SafeOutputType, ToolArgSpec } from './protocol.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { AnyPulldTool, PulldToolContext } from './tools.ts'
@@ -10,6 +11,7 @@ import { chmod, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs
 import { tmpdir } from 'node:os'
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { resolveBuiltinAutomation } from './automations/index.ts'
 import { buildReadOnlyBwrapCommand, buildSanitizedSubprocessEnv, probeBwrapAvailable, runBoundedProcess } from './process-runner.ts'
 import {
   isValidToolName,
@@ -115,6 +117,7 @@ export interface AutomationContext {
 export type AutomationDecision
   = | { _tag: 'Skip', reason?: string }
     | { _tag: 'CloseStateIssue', reason?: string, title?: string, body?: string }
+    | { _tag: 'UpsertStateIssue', reason?: string, title: string, body: string }
     | {
       _tag: 'InvokeAgent'
       prompt: string
@@ -134,6 +137,7 @@ export type AutomationScriptReturn
     | string
     | { skip: true, reason?: string }
     | { closeStateIssue: true, reason?: string, title?: string, body?: string }
+    | { upsertStateIssue: true, reason?: string, title: string, body: string }
     | {
       prompt: string
       context?: JsonObject
@@ -189,6 +193,11 @@ export interface RunAutomationScriptOptions {
   log?: (message: string) => void
   spawnProcess?: AutomationProcessRunner
   fetch?: typeof globalThis.fetch
+}
+
+export interface RunBuiltinAutomationOptions extends Omit<RunAutomationScriptOptions, 'scriptPath' | 'baseRef'> {
+  routine: string
+  module?: BuiltinAutomationModule
 }
 
 export interface AutomationModuleResult {
@@ -306,9 +315,12 @@ export function parseAutomationReturn(raw: unknown, scrubOpts: ScrubberOptions =
   if (raw.closeStateIssue !== undefined && typeof raw.closeStateIssue !== 'boolean')
     return err({ _tag: 'Configuration', message: 'Automation closeStateIssue must be a boolean.' })
 
+  if (raw.upsertStateIssue !== undefined && typeof raw.upsertStateIssue !== 'boolean')
+    return err({ _tag: 'Configuration', message: 'Automation upsertStateIssue must be a boolean.' })
+
   if (raw.skip === true) {
-    if (raw.closeStateIssue === true || raw.prompt !== undefined)
-      return err({ _tag: 'Configuration', message: 'Automation return cannot combine skip with closeStateIssue or prompt.' })
+    if (raw.closeStateIssue === true || raw.upsertStateIssue === true || raw.prompt !== undefined)
+      return err({ _tag: 'Configuration', message: 'Automation return cannot combine skip with closeStateIssue, upsertStateIssue, or prompt.' })
     const reason = parseOptionalStringField(raw.reason, 'reason', MAX_AUTOMATION_TEXT_FIELD_CHARS, { allowEmpty: true, scrubOpts })
     if (reason._tag === 'Err')
       return reason
@@ -319,8 +331,8 @@ export function parseAutomationReturn(raw: unknown, scrubOpts: ScrubberOptions =
   }
 
   if (raw.closeStateIssue === true) {
-    if (raw.prompt !== undefined)
-      return err({ _tag: 'Configuration', message: 'Automation return cannot combine closeStateIssue with prompt.' })
+    if (raw.upsertStateIssue === true || raw.prompt !== undefined)
+      return err({ _tag: 'Configuration', message: 'Automation return cannot combine closeStateIssue with upsertStateIssue or prompt.' })
     const reason = parseOptionalStringField(raw.reason, 'reason', MAX_AUTOMATION_TEXT_FIELD_CHARS, { allowEmpty: true, scrubOpts })
     if (reason._tag === 'Err')
       return reason
@@ -338,8 +350,32 @@ export function parseAutomationReturn(raw: unknown, scrubOpts: ScrubberOptions =
     })
   }
 
+  if (raw.upsertStateIssue === true) {
+    if (raw.prompt !== undefined)
+      return err({ _tag: 'Configuration', message: 'Automation return cannot combine upsertStateIssue with prompt.' })
+    const reason = parseOptionalStringField(raw.reason, 'reason', MAX_AUTOMATION_TEXT_FIELD_CHARS, { allowEmpty: true, scrubOpts })
+    if (reason._tag === 'Err')
+      return reason
+    if (raw.title === undefined)
+      return err({ _tag: 'Configuration', message: 'Automation upsertStateIssue requires a non-empty title.' })
+    const title = parseOptionalStringField(raw.title, 'title', 256, { allowEmpty: false, scrubOpts })
+    if (title._tag === 'Err')
+      return title
+    if (raw.body === undefined)
+      return err({ _tag: 'Configuration', message: 'Automation upsertStateIssue requires a non-empty body.' })
+    const body = parseOptionalStringField(raw.body, 'body', MAX_AUTOMATION_TEXT_FIELD_CHARS, { allowEmpty: false, scrubOpts })
+    if (body._tag === 'Err')
+      return body
+    return ok({
+      _tag: 'UpsertStateIssue',
+      ...(reason.value !== undefined ? { reason: reason.value } : {}),
+      title: title.value!,
+      body: body.value!,
+    })
+  }
+
   if (raw.prompt === undefined)
-    return err({ _tag: 'Configuration', message: 'Automation decision object must specify skip: true, closeStateIssue: true, or a prompt string.' })
+    return err({ _tag: 'Configuration', message: 'Automation decision object must specify skip: true, closeStateIssue: true, upsertStateIssue: true, or a prompt string.' })
 
   if (typeof raw.prompt !== 'string')
     return err({ _tag: 'Configuration', message: 'Automation prompt must be a string.' })
@@ -2260,6 +2296,294 @@ export async function runAutomationModule(
     options.signal?.removeEventListener('abort', onExternalAbort)
     controller.signal.removeEventListener('abort', onControllerAbort)
     await materialized.value.cleanup()
+  }
+}
+
+function buildBuiltinPulldTools(
+  routineName: string,
+  toolsMap: Readonly<Record<string, BuiltinAutomationToolDefinition>> | undefined,
+  moduleSecrets: readonly string[],
+  spawnProcess?: AutomationProcessRunner,
+): Result<AnyPulldTool[], TaskFailure> {
+  if (!toolsMap)
+    return ok([])
+
+  const rawTools = Object.entries(toolsMap).map(([name, def]) => ({
+    name,
+    description: def.description,
+    ...(def.access !== undefined ? { access: def.access } : {}),
+    ...(def.args !== undefined ? { args: def.args } : {}),
+    ...(def.secrets !== undefined ? { secrets: def.secrets } : {}),
+    ...(def.timeoutMs !== undefined ? { timeoutMs: def.timeoutMs } : {}),
+    ...(def.requiresWorkspaceLock !== undefined ? { requiresWorkspaceLock: def.requiresWorkspaceLock } : {}),
+    hasRun: typeof def.run === 'function',
+    source: 'named' as const,
+  }))
+
+  const validated = validateDiscoveredToolMetas(rawTools, moduleSecrets, `builtin:${routineName}`)
+  if (validated._tag === 'Err')
+    return validated
+
+  const effectiveSpawn = spawnProcess ?? spawnAutomationProcess
+  const out = validated.value.map((meta) => {
+    const def = toolsMap[meta.name]!
+    return definePulldTool<JsonObject>({
+      name: meta.name,
+      description: meta.description,
+      access: 'read',
+      ...(meta.args !== undefined ? { args: meta.args } : {}),
+      ...(meta.secrets !== undefined ? { secrets: meta.secrets } : {}),
+      ...(meta.timeoutMs !== undefined ? { timeoutMs: meta.timeoutMs } : {}),
+      requiresWorkspaceLock: meta.requiresWorkspaceLock ?? false,
+      run: async (input, ctx) => {
+        const sourceEnv = ctx.env ?? process.env
+        const sanitizedExecEnv = sanitizeAutomationEnv(sourceEnv)
+        const nonSecretCtxEnv = buildContextNonSecretEnv(sourceEnv, ctx.scriptEnv)
+        const getScrubOpts = (): ScrubberOptions => (ctx.privateDetails && ctx.privateDetails.length > 0 ? { privateDetails: ctx.privateDetails } : {})
+        const bwrapAvailable = ctx.bwrapAvailable !== undefined ? ctx.bwrapAvailable : await probeBwrapAvailable()
+        const ghClient = createAutomationGhClient({
+          repository: ctx.repository,
+          workspaceDir: ctx.workspaceDir,
+          sanitizedEnv: sanitizedExecEnv,
+          githubToken: ctx.githubToken,
+          signal: ctx.signal,
+          spawnProcess: effectiveSpawn,
+          getScrubOpts,
+        })
+        const execFn = async (command: string, args: readonly string[] = []): Promise<AutomationExecResult> => {
+          const trimmedCommand = command.trim()
+          if (trimmedCommand.length === 0)
+            throw new Error('Tool exec command must be non-empty.')
+          const execCmd = effectiveSpawn === spawnAutomationProcess && bwrapAvailable
+            ? buildReadOnlyBwrapCommand(trimmedCommand, args, ctx.workspaceDir, true)
+            : { command: trimmedCommand, args }
+          const outRes = await effectiveSpawn({
+            command: execCmd.command,
+            args: execCmd.args,
+            cwd: ctx.workspaceDir,
+            env: { ...sanitizedExecEnv },
+            maxOutputBytes: MAX_AUTOMATION_EXEC_OUTPUT_BYTES,
+            signal: ctx.signal,
+          })
+          return {
+            exitCode: outRes.exitCode,
+            stdout: redactSecrets(outRes.stdout, getScrubOpts()),
+            stderr: redactSecrets(outRes.stderr, getScrubOpts()),
+          }
+        }
+        const runtimeCtx = Object.freeze({
+          repository: ctx.repository,
+          workspaceDir: ctx.workspaceDir,
+          secrets: Object.freeze({ ...(ctx.secrets ?? {}) }),
+          env: Object.freeze({ ...nonSecretCtxEnv }),
+          fetch: ctx.fetch ?? globalThis.fetch,
+          exec: execFn,
+          gh: ghClient,
+          log: () => {},
+          signal: ctx.signal,
+        })
+        try {
+          const raw = await def.run(input, runtimeCtx)
+          return normalizePulldToolRunReturn(raw === undefined ? '' : raw, getScrubOpts())
+        }
+        catch (error: unknown) {
+          const message = error instanceof Error ? error.message : String(error)
+          return err({ _tag: 'Permanent', message: redactSecrets(message, getScrubOpts()) })
+        }
+      },
+    })
+  })
+
+  return ok(out)
+}
+
+/**
+ * Executes a bundled built-in Pulld automation routine through the trusted automation contract:
+ * scoped secrets, non-secret `ctx.env`, brokered read-only tools, read-only `gh`/`exec`,
+ * secret scrubbing, and zero-token Skip / UpsertStateIssue / CloseStateIssue exits.
+ */
+export async function runBuiltinAutomationModule(
+  options: RunBuiltinAutomationOptions,
+): Promise<Result<AutomationModuleResult, TaskFailure>> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_AUTOMATION_TIMEOUT_MS
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000)
+    return err({ _tag: 'Configuration', message: 'Automation timeoutMs must be between 1 and 600000.' })
+
+  const mod = options.module ?? resolveBuiltinAutomation(options.routine)
+  if (!mod)
+    return err({ _tag: 'Configuration', message: `Unknown built-in automation routine: "${options.routine}".` })
+
+  const workspaceReal = await realpath(options.workspaceDir).then(
+    value => ok(value),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      return err<TaskFailure>({ _tag: 'Configuration', message: `Failed to resolve workspace directory: ${message}` })
+    },
+  )
+  if (workspaceReal._tag === 'Err')
+    return workspaceReal
+
+  const secretsRes = validateDeclaredSecretsList(mod.secrets, `built-in routine "${mod.name}"`)
+  if (secretsRes._tag === 'Err')
+    return secretsRes
+  const declaredSecrets = secretsRes.value
+
+  const toolsRes = buildBuiltinPulldTools(mod.name, mod.tools, declaredSecrets, options.spawnProcess)
+  if (toolsRes._tag === 'Err')
+    return toolsRes
+  const discoveredTools = toolsRes.value
+
+  const sourceEnv = options.env ?? process.env
+  const resolvedSecretsRes = resolveScopedSecrets(
+    declaredSecrets,
+    options.toolSecrets,
+    sourceEnv,
+    `Built-in routine "${mod.name}"`,
+    options.strictToolSecrets === true,
+  )
+  if (resolvedSecretsRes._tag === 'Err')
+    return resolvedSecretsRes
+
+  const controller = new AbortController()
+  let timedOut = false
+  let externallyAborted = false
+
+  const onExternalAbort = (): void => {
+    externallyAborted = true
+    controller.abort(options.signal?.reason)
+  }
+
+  if (options.signal) {
+    if (options.signal.aborted)
+      return err({ _tag: 'Transient', message: `Built-in routine "${mod.name}" was aborted before execution.` })
+    options.signal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort(createAbortError(`Built-in routine "${mod.name}" timed out after ${timeoutMs}ms.`))
+  }, timeoutMs)
+
+  const sanitizedEnv = sanitizeAutomationEnv(sourceEnv)
+  const nonSecretCtxEnv = buildContextNonSecretEnv(sourceEnv, options.scriptEnv)
+  const githubToken = options.githubToken ?? sourceEnv.GH_TOKEN ?? sourceEnv.GITHUB_TOKEN
+  const spawnProcess = options.spawnProcess ?? spawnAutomationProcess
+  const log = options.log ?? (() => {})
+  const bwrapAvailable = options.bwrapAvailable !== undefined ? options.bwrapAvailable : await probeBwrapAvailable()
+
+  const privateDetails: string[] = []
+  const addPrivateDetail = (value: string | undefined): void => {
+    const trimmed = value?.trim()
+    if (trimmed && trimmed.length >= 4 && !privateDetails.includes(trimmed))
+      privateDetails.push(trimmed)
+  }
+  for (const detail of options.privateDetails ?? [])
+    addPrivateDetail(detail)
+  addPrivateDetail(githubToken)
+  if (options.toolSecrets) {
+    for (const secretVal of Object.values(options.toolSecrets))
+      addPrivateDetail(secretVal)
+  }
+  for (const secretVal of Object.values(resolvedSecretsRes.value))
+    addPrivateDetail(secretVal)
+  const getScrubOpts = (): ScrubberOptions => (privateDetails.length > 0 ? { privateDetails } : {})
+
+  const ghClient = createAutomationGhClient({
+    repository: options.repository,
+    workspaceDir: workspaceReal.value,
+    sanitizedEnv,
+    githubToken,
+    signal: controller.signal,
+    spawnProcess,
+    getScrubOpts,
+  })
+
+  const baseFetch = options.fetch ?? globalThis.fetch
+  const boundFetch: typeof globalThis.fetch = (input, init) => {
+    const mergedSignal = init?.signal
+      ? AbortSignal.any([controller.signal, init.signal])
+      : controller.signal
+    return baseFetch(input, { ...init, signal: mergedSignal })
+  }
+
+  const execFn = async (command: string, args: readonly string[] = []): Promise<AutomationExecResult> => {
+    const trimmedCommand = command.trim()
+    if (trimmedCommand.length === 0)
+      throw new Error('Automation exec command must be non-empty.')
+    const execCmd = spawnProcess === spawnAutomationProcess && bwrapAvailable
+      ? buildReadOnlyBwrapCommand(trimmedCommand, args, workspaceReal.value, true)
+      : { command: trimmedCommand, args }
+    const output = await spawnProcess({
+      command: execCmd.command,
+      args: execCmd.args,
+      cwd: workspaceReal.value,
+      env: { ...sanitizedEnv },
+      maxOutputBytes: MAX_AUTOMATION_EXEC_OUTPUT_BYTES,
+      signal: controller.signal,
+    })
+    return {
+      exitCode: output.exitCode,
+      stdout: redactSecrets(output.stdout, getScrubOpts()),
+      stderr: redactSecrets(output.stderr, getScrubOpts()),
+    }
+  }
+
+  const ctx: AutomationContext = Object.freeze({
+    repository: options.repository,
+    headSha: options.headSha,
+    workspaceDir: workspaceReal.value,
+    ...(options.stateKey !== undefined ? { stateKey: options.stateKey } : {}),
+    stateIssue: options.stateIssue ?? null,
+    secrets: Object.freeze({ ...resolvedSecretsRes.value }),
+    env: Object.freeze({ ...nonSecretCtxEnv }),
+    fetch: boundFetch,
+    exec: execFn,
+    gh: ghClient,
+    log: (message: string) => {
+      log(redactSecrets(String(message), getScrubOpts()))
+    },
+  })
+
+  const abortPromise = new Promise<Result<AutomationScriptReturn, TaskFailure>>((resolveAbort) => {
+    controller.signal.addEventListener('abort', () => {
+      resolveAbort(err({
+        _tag: 'Transient',
+        message: timedOut
+          ? `Built-in routine "${mod.name}" timed out after ${timeoutMs}ms.`
+          : `Built-in routine "${mod.name}" was aborted.`,
+      }))
+    }, { once: true })
+  })
+
+  try {
+    const runPromise = Promise.resolve()
+      .then(() => mod.default(ctx))
+      .then(raw => ok(raw), (error: unknown): Result<AutomationScriptReturn, TaskFailure> => {
+        const message = error instanceof Error ? error.message : String(error)
+        return err({ _tag: 'Permanent', message: `Built-in routine "${mod.name}" failed: ${redactSecrets(message, getScrubOpts())}` })
+      })
+
+    const outcome = await Promise.race([runPromise, abortPromise])
+    if (timedOut)
+      return err({ _tag: 'Transient', message: `Built-in routine "${mod.name}" timed out after ${timeoutMs}ms.` })
+    if (externallyAborted)
+      return err({ _tag: 'Transient', message: `Built-in routine "${mod.name}" was aborted.` })
+    if (outcome._tag === 'Err')
+      return outcome
+
+    const parsedDecision = parseAutomationReturn(outcome.value, getScrubOpts())
+    if (parsedDecision._tag === 'Err')
+      return parsedDecision
+
+    return ok({
+      decision: parsedDecision.value,
+      tools: discoveredTools,
+      secrets: declaredSecrets,
+    })
+  }
+  finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onExternalAbort)
   }
 }
 
