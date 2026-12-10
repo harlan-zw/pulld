@@ -713,11 +713,16 @@ export async function publishEnableAutoMerge(
 
   if (options.mergeRiskPolicy) {
     const hasMergeConflicts = prObj.mergeable_state === 'dirty'
+    const liveHeadSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
+    const headMatchesReviewed = options.headSha !== undefined
+      && liveHeadSha.length > 0
+      && liveHeadSha === options.headSha
     const rawPrLabels = Array.isArray(prObj.labels) ? prObj.labels : []
     const prLabelNames = rawPrLabels
       .map(item => githubObject(item)?.name)
       .filter((name): name is string => typeof name === 'string')
     const verifiedCveFastTrack = options.cveFastTrackEligible === true
+      && headMatchesReviewed
       && evaluateCveDependencyFastTrack({
         title: typeof prObj.title === 'string' ? prObj.title : '',
         ...(typeof prObj.body === 'string' ? { body: prObj.body } : {}),

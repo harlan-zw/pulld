@@ -1745,7 +1745,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   // Keep PR reviews strictly read-only even when the workflow allowlist includes propose_patch for Repair handoff.
   if (trigger === 'pr_review' && allowedOutputs.includes('propose_patch') && allowedOutputs.includes('post_review'))
     allowedOutputs = allowedOutputs.filter(output => output !== 'propose_patch')
-  const effectiveAutoMergeLabel = repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
+  let effectiveAutoMergeLabel = repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
   if (
     trigger === 'pr_review'
     && trustTier === 'trusted'
@@ -1796,6 +1796,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         )
         if (nestedRes._tag === 'Ok') {
           repoConfig = nestedRes.value
+          if (repoConfig.autoMergeLabel)
+            effectiveAutoMergeLabel = repoConfig.autoMergeLabel
           const refreshedProtected = [...new Set([
             ...(options.protectedPaths ?? []),
             ...(repoConfig.protectedPaths ?? []),

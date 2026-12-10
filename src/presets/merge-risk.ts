@@ -20,6 +20,8 @@ export interface MergeRiskPolicy {
   maximumChangedLines: number
   requireTestChange: boolean
   sensitivePaths: string[]
+  /** Repository/folder explicitly configured sensitive paths (never exempted by CVE fast-track). */
+  explicitSensitivePaths?: readonly string[]
   ignorePaths?: readonly string[]
 }
 
@@ -29,6 +31,7 @@ export interface PullRequestFile {
   additions: number
   deletions: number
   previousFilename: string | null
+  patch?: string
 }
 
 export interface MergeRiskFloorOptions {
@@ -148,15 +151,25 @@ export function evaluateMergeRiskFloor(
     && touched.length > 0
     && touched.every(isCveDependencyManifestPath)
 
-  const sensitivePath = touched.find(path =>
-    !(cveFastTrackApplies && isCveDependencyManifestPath(path))
-    && policy.sensitivePaths.some(pattern => matchesGlob(path, pattern)),
-  )
+  const matchesExplicitSensitive = (path: string): boolean =>
+    (policy.explicitSensitivePaths ?? []).some(pattern => matchesGlob(path, pattern))
+
+  const isExemptBuiltinManifestSensitive = (path: string): boolean =>
+    cveFastTrackApplies && isCveDependencyManifestPath(path) && !matchesExplicitSensitive(path)
+
+  const matchesEffectiveSensitive = (path: string): boolean => {
+    if (matchesExplicitSensitive(path))
+      return true
+    if (isExemptBuiltinManifestSensitive(path))
+      return false
+    return policy.sensitivePaths.some(pattern => matchesGlob(path, pattern))
+  }
+
+  const sensitivePath = touched.find(matchesEffectiveSensitive)
   const hasSensitivePaths = sensitivePath !== undefined
 
   const isProtectedOrSensitive = (path: string): boolean =>
-    isProtectedPath(path, extraProtected)
-    || (!(cveFastTrackApplies && isCveDependencyManifestPath(path)) && policy.sensitivePaths.some(pattern => matchesGlob(path, pattern)))
+    isProtectedPath(path, extraProtected) || matchesEffectiveSensitive(path)
 
   const effectiveFiles = (ignorePatterns.length > 0 || policy.perFileIgnorePaths !== undefined)
     ? files.filter((file) => {

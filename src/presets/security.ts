@@ -38,6 +38,56 @@ const SECURITY_BOUNDARY_PATH_PATTERN = /(?:^|\/)(?:auth|oauth|oidc|jwt|session|t
 
 const ADVISORY_ID_PATTERN = /\b(?:CVE-\d{4}-\d{4,7}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})\b/gi
 const DEPENDENCY_MANIFEST_PATTERN = /(?:^|\/)(?:package\.json|pnpm-workspace\.yaml|pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?)$/i
+const PACKAGE_JSON_PATH_PATTERN = /(?:^|\/)package\.json$/i
+const PNPM_WORKSPACE_PATH_PATTERN = /(?:^|\/)pnpm-workspace\.yaml$/i
+const PACKAGE_JSON_SEMVER_LINE_PATTERN = /^"(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+"\s*:\s*"(?:\^|~|>=?|<=?)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?",?$/
+const PNPM_WORKSPACE_SEMVER_LINE_PATTERN = /^['"]?(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+['"]?\s*:\s*['"]?(?:\^|~|>=?|<=?)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?['"]?$/
+const FORBIDDEN_PACKAGE_JSON_SECTION_PATTERN = /"(?:scripts|preinstall|install|postinstall|prepare|prepublish|prepublishOnly|bin|main|module|exports|imports|engines|workspaces|patchedDependencies)"\s*:/i
+const FORBIDDEN_WORKSPACE_YAML_KEY_PATTERN = /^[+-]?\s*(?:packages|onlyBuiltDependencies|ignoredBuiltDependencies|patchedDependencies|pnpmfile|hooks)\s*:/i
+
+function verifyManifestDependencyPatch(file: PullRequestFile): string | null {
+  if (isPureLockfile(file))
+    return null
+  if (typeof file.patch !== 'string' || file.patch.trim().length === 0)
+    return `Dependency manifest "${file.path}" diff is missing or truncated; cannot verify dependency-only update.`
+
+  const lines = file.patch.split('\n')
+  if (PACKAGE_JSON_PATH_PATTERN.test(file.path)) {
+    let sawDependencyChange = false
+    for (const line of lines) {
+      if (line.startsWith('@@') || line.startsWith('+++') || line.startsWith('---'))
+        continue
+      if (FORBIDDEN_PACKAGE_JSON_SECTION_PATTERN.test(line))
+        return `Dependency manifest "${file.path}" touches non-dependency fields (scripts/exports/entrypoint).`
+      if (line.startsWith('+')) {
+        const added = line.slice(1).trim()
+        if (!PACKAGE_JSON_SEMVER_LINE_PATTERN.test(added))
+          return `Dependency manifest "${file.path}" contains non-semver or non-dependency edit.`
+        sawDependencyChange = true
+      }
+    }
+    return sawDependencyChange ? null : `Dependency manifest "${file.path}" contains no verifiable dependency version bump.`
+  }
+
+  if (PNPM_WORKSPACE_PATH_PATTERN.test(file.path)) {
+    let sawDependencyChange = false
+    for (const line of lines) {
+      if (line.startsWith('@@') || line.startsWith('+++') || line.startsWith('---'))
+        continue
+      if (FORBIDDEN_WORKSPACE_YAML_KEY_PATTERN.test(line.trim()))
+        return `Workspace manifest "${file.path}" touches non-dependency configuration.`
+      if (line.startsWith('+')) {
+        const added = line.slice(1).trim()
+        if (!PNPM_WORKSPACE_SEMVER_LINE_PATTERN.test(added))
+          return `Workspace manifest "${file.path}" contains non-semver or non-dependency edit.`
+        sawDependencyChange = true
+      }
+    }
+    return sawDependencyChange ? null : `Workspace manifest "${file.path}" contains no verifiable dependency version bump.`
+  }
+
+  return `Unsupported manifest path "${file.path}" for CVE dependency fast-track.`
+}
 
 const FINDING_SEVERITY_RANK: Record<ReviewFindingProposal['severity'], number> = {
   critical: 4,
@@ -205,6 +255,12 @@ export function evaluateCveDependencyFastTrack(input: CveFastTrackInput): CveFas
   const hasLockfileChange = input.files.some(file => isPureLockfile(file) && (file.additions > 0 || file.deletions > 0))
   if (!hasLockfileChange)
     return { _tag: 'Ineligible', reason: 'CVE fast-track requires a verified lockfile resolution update.' }
+
+  for (const file of input.files) {
+    const manifestIssue = verifyManifestDependencyPatch(file)
+    if (manifestIssue !== null)
+      return { _tag: 'Ineligible', reason: manifestIssue }
+  }
 
   return {
     _tag: 'Eligible',

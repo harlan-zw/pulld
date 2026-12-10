@@ -77,12 +77,14 @@ export function mapGitHubPullRequestFiles(rawFiles: unknown): PullRequestFile[] 
     const previousFilename = typeof obj?.previous_filename === 'string' && obj.previous_filename.trim().length > 0
       ? obj.previous_filename.trim()
       : null
+    const patch = typeof obj?.patch === 'string' ? obj.patch : undefined
     files.push({
       path: filename,
       status,
       additions,
       deletions,
       previousFilename,
+      ...(patch !== undefined ? { patch } : {}),
     })
   }
   return files
