@@ -46,22 +46,26 @@ export interface DeterministicIntentDeltaInput {
   maxSameIntentLines?: number
 }
 
-const SINGLE_LINE_COMMENT_PATTERN = /^(?:\/\/|#|<!--|\*(?!\/)|\/\*.*\*\/$)/
+const SLASH_COMMENT_EXT_PATTERN = /\.(?:[cm]?[jt]sx?|go|rs|java|c|cc|cpp|h|hpp|cs|swift|kt|scala)$/i
+const SLASH_SINGLE_LINE_COMMENT_PATTERN = /^\s*\/\/.*$/
 const PURE_WHITESPACE_ONLY_PATTERN = /^\s*$/
+const UNCERTAIN_DIFF_LINE_PATTERN = /^(?:old mode |new mode |Binary files |GIT binary patch|rename from |rename to |copy from |copy to |new file mode |deleted file mode |Subproject commit )/
 
 interface ParsedIncrementalStats {
   files: string[]
   semanticAddedLines: number
   semanticRemovedLines: number
   commentOrWhitespaceOnlyChanges: number
-  hasNewOrDeletedFile: boolean
+  hasUncertainDiffMetadata: boolean
+  hasHunk: boolean
 }
 
-function isCommentOrWhitespaceLine(content: string): boolean {
-  const trimmed = content.trim()
-  if (PURE_WHITESPACE_ONLY_PATTERN.test(trimmed))
+function isSafeCommentOrWhitespaceLine(content: string, filePath: string | null): boolean {
+  if (PURE_WHITESPACE_ONLY_PATTERN.test(content))
     return true
-  return SINGLE_LINE_COMMENT_PATTERN.test(trimmed)
+  if (filePath && SLASH_COMMENT_EXT_PATTERN.test(filePath) && SLASH_SINGLE_LINE_COMMENT_PATTERN.test(content))
+    return true
+  return false
 }
 
 function parseIncrementalDiffStats(
@@ -73,8 +77,10 @@ function parseIncrementalDiffStats(
   let semanticAddedLines = 0
   let semanticRemovedLines = 0
   let commentOrWhitespaceOnlyChanges = 0
-  let hasNewOrDeletedFile = false
+  let hasUncertainDiffMetadata = false
+  let hasHunk = false
 
+  let currentFile: string | null = null
   let currentFileIgnored = false
   let inHunk = false
 
@@ -82,10 +88,12 @@ function parseIncrementalDiffStats(
   for (const line of lines) {
     if (line.startsWith('diff --git ')) {
       inHunk = false
+      currentFile = null
       currentFileIgnored = false
       const match = /^diff --git a\/.+? b\/(.+)$/.exec(line)
       if (match?.[1]) {
         const normalized = normalizeRepoRelativePath(match[1].replace(/^"|"$/g, ''))
+        currentFile = normalized
         const isProtected = isProtectedPath(normalized, extraProtectedPaths)
         currentFileIgnored = !isProtected && ignorePaths.some(pattern => matchesGlob(normalized, pattern))
         if (!currentFileIgnored && !files.includes(normalized))
@@ -97,13 +105,14 @@ function parseIncrementalDiffStats(
     if (currentFileIgnored)
       continue
 
-    if (line.startsWith('new file mode ') || line.startsWith('deleted file mode ')) {
-      hasNewOrDeletedFile = true
+    if (UNCERTAIN_DIFF_LINE_PATTERN.test(line)) {
+      hasUncertainDiffMetadata = true
       continue
     }
 
     if (line.startsWith('@@ ')) {
       inHunk = true
+      hasHunk = true
       continue
     }
 
@@ -115,7 +124,7 @@ function parseIncrementalDiffStats(
 
     if (line.startsWith('+')) {
       const content = line.slice(1)
-      if (isCommentOrWhitespaceLine(content))
+      if (isSafeCommentOrWhitespaceLine(content, currentFile))
         commentOrWhitespaceOnlyChanges++
       else
         semanticAddedLines++
@@ -124,7 +133,7 @@ function parseIncrementalDiffStats(
 
     if (line.startsWith('-')) {
       const content = line.slice(1)
-      if (isCommentOrWhitespaceLine(content))
+      if (isSafeCommentOrWhitespaceLine(content, currentFile))
         commentOrWhitespaceOnlyChanges++
       else
         semanticRemovedLines++
@@ -136,15 +145,16 @@ function parseIncrementalDiffStats(
     semanticAddedLines,
     semanticRemovedLines,
     commentOrWhitespaceOnlyChanges,
-    hasNewOrDeletedFile,
+    hasUncertainDiffMetadata,
+    hasHunk,
   }
 }
 
 /**
  * Deterministic intent-delta classifier for follow-up pushes (`pull_request.synchronize`).
  *
- * - `zero_delta` / `trivial`: short-circuits redundant re-review when the previous review
- *   was Ready with zero open findings and the push adds no semantic risk.
+ * - `zero_delta` / `trivial`: short-circuits redundant re-review only when the diff is
+ *   complete, has no mode/binary/rename/file-lifecycle changes, and proves unchanged semantics.
  * - `same_intent`: runs incremental review and carries forward human approval / auto-merge
  *   when the push stays inside prior scope without touching protected or sensitive paths.
  * - `different`: requires full review and fresh approval.
@@ -170,39 +180,64 @@ export function classifyDeterministicIntentDelta(input: DeterministicIntentDelta
     }
   }
 
+  if (stats.hasUncertainDiffMetadata) {
+    return {
+      _tag: 'FullReviewRequired',
+      intentClass: 'different',
+      reason: 'Follow-up push contains binary, mode, rename, or file add/delete changes; requires full review.',
+    }
+  }
+
+  if (touchedPaths.length > 0 && !stats.hasHunk) {
+    return {
+      _tag: 'FullReviewRequired',
+      intentClass: 'different',
+      reason: 'Follow-up push touched files without inspectable text diff hunks; requires full review.',
+    }
+  }
+
   const totalSemanticLines = stats.semanticAddedLines + stats.semanticRemovedLines
 
-  if (touchedPaths.length === 0 || (totalSemanticLines === 0 && stats.commentOrWhitespaceOnlyChanges === 0)) {
+  if (touchedPaths.length === 0 && input.incrementalDiff.trim().length === 0) {
     if (input.priorVerdictReady && input.priorOpenFindingsCount === 0) {
       return {
         _tag: 'ShortCircuitReview',
         intentClass: 'zero_delta',
-        reason: 'Follow-up push has zero semantic diff since last Ready review; reusing prior verdict.',
+        reason: 'Follow-up push has zero diff since last Ready review; reusing prior verdict.',
         carryForwardApproval: input.hasHumanApprovalOrAutoMergeLabel,
       }
     }
     return {
       _tag: 'IncrementalWithCarryForward',
       intentClass: 'same_intent',
-      reason: 'Follow-up push has zero semantic diff, but prior review was not Ready; running incremental verification.',
+      reason: 'Follow-up push has zero diff, but prior review was not Ready; running incremental verification.',
       preserveAutoMergeOnPass: input.hasHumanApprovalOrAutoMergeLabel,
     }
   }
 
+  if (touchedPaths.length === 0 && input.incrementalDiff.trim().length > 0) {
+    return {
+      _tag: 'FullReviewRequired',
+      intentClass: 'different',
+      reason: 'Follow-up push contains unparsed diff content without recognized file headers; requires full review.',
+    }
+  }
+
   const allProse = touchedPaths.length > 0 && touchedPaths.every(path => isProsePath(path, extraProtectedPaths))
-  if ((totalSemanticLines === 0 || (allProse && totalSemanticLines <= 20)) && !stats.hasNewOrDeletedFile && input.priorVerdictReady && input.priorOpenFindingsCount === 0) {
+  if ((totalSemanticLines === 0 || (allProse && totalSemanticLines <= 20)) && input.priorVerdictReady && input.priorOpenFindingsCount === 0) {
     return {
       _tag: 'ShortCircuitReview',
       intentClass: 'trivial',
       reason: totalSemanticLines === 0
-        ? 'Follow-up push changes only comments or whitespace since last Ready review; reusing prior verdict.'
+        ? 'Follow-up push changes only single-line // comments or whitespace since last Ready review; reusing prior verdict.'
         : 'Follow-up push makes a small prose-only edit since last Ready review; reusing prior verdict.',
       carryForwardApproval: input.hasHumanApprovalOrAutoMergeLabel,
     }
   }
 
-  const hasAddedOrRemovedFile = stats.hasNewOrDeletedFile
-    || (input.incrementalFiles?.some(file => file.status === 'added' || file.status === 'removed' || file.status === 'renamed') ?? false)
+  const hasAddedOrRemovedFile = input.incrementalFiles?.some(
+    file => file.status === 'added' || file.status === 'removed' || file.status === 'renamed',
+  ) ?? false
 
   if (hasAddedOrRemovedFile) {
     return {

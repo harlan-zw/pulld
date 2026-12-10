@@ -107,7 +107,7 @@ import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy } from './prese
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, worthToValue } from './presets/scoring.ts'
-import { evaluateCveDependencyFastTrack, shouldRunDedicatedSecurityPass } from './presets/security.ts'
+import { evaluateCveDependencyFastTrack, mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -827,7 +827,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(options.protectedPaths ?? []),
     ...(repoConfig.protectedPaths ?? []),
   ])]
-  const effectiveProtectedPaths = mergedProtectedPaths.length > 0 ? mergedProtectedPaths : undefined
+  let effectiveProtectedPaths = mergedProtectedPaths.length > 0 ? mergedProtectedPaths : undefined
   const effectivePostWorkingComment = options.postWorkingComment !== false
   const safeRunUrl = sanitizeHttpsRunUrl(options.runUrl)
   const effectivePolicyUrl = options.aiPolicyUrl?.trim() || repoConfig.aiPolicyUrl || undefined
@@ -1720,8 +1720,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           collectedFiles.files.map(file => file.path),
           { literalBranchName: policyBaseRefIsLiteralBranch },
         )
-        if (nestedRes._tag === 'Ok')
+        if (nestedRes._tag === 'Ok') {
           repoConfig = nestedRes.value
+          const refreshedProtected = [...new Set([
+            ...(options.protectedPaths ?? []),
+            ...(repoConfig.protectedPaths ?? []),
+          ])]
+          effectiveProtectedPaths = refreshedProtected.length > 0 ? refreshedProtected : undefined
+        }
       }
 
       const hasMergeConflicts = payloadPr?.mergeable_state === 'dirty'
@@ -1764,7 +1770,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         : typeof effectiveContextJson?.prBody === 'string'
           ? effectiveContextJson.prBody
           : undefined
-      const cveFastTrack = evaluateCveDependencyFastTrack({
+      const cveStructurePrecheck = evaluateCveDependencyFastTrack({
         title: prTitleForCve,
         ...(prBodyForCve ? { body: prBodyForCve } : {}),
         labels: effectivePrLabels,
@@ -1773,6 +1779,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
         ciPassing: true,
       })
+      const cveFastTrack = cveStructurePrecheck._tag === 'Eligible' && hasGitHubAuth && trigger === 'pr_review'
+        ? evaluateCveDependencyFastTrack({
+            title: prTitleForCve,
+            ...(prBodyForCve ? { body: prBodyForCve } : {}),
+            labels: effectivePrLabels,
+            files: collectedFiles.files,
+            isTrustedAuthor: trustTier === 'trusted',
+            hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
+            ciPassing: (await fetchHeadCiStatus(repoPath, options.headSha, githubHelper)) === 'passed',
+          })
+        : { _tag: 'Ineligible' as const, reason: cveStructurePrecheck._tag === 'Ineligible' ? cveStructurePrecheck.reason : 'GitHub CI verification unavailable.' }
 
       effectiveContextJson = {
         ...(effectiveContextJson ?? {}),
@@ -3344,6 +3361,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     // Risk-gated dedicated second security turn: runs in an isolated turn when primary review
     // passed with zero blocking findings, merging any discovered security findings before governance/auto-merge.
+    let securityPassIncompleteReason: string | undefined
     if (
       trigger === 'pr_review'
       && pendingSecurityPass !== undefined
@@ -3400,43 +3418,42 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.signal ? { signal: options.signal } : {}),
       })
       if (securityRes._tag === 'Err') {
-        log(`[pulld] system: Warning: dedicated security pass failed (non-fatal): ${securityRes.error.message}`)
+        securityPassIncompleteReason = `dedicated security pass failed: ${securityRes.error.message}`
+        log(`[pulld] system: Warning: ${securityPassIncompleteReason}; holding auto-merge.`)
       }
-      else if (securityRes.value.status === 'succeeded') {
+      else if (securityRes.value.status !== 'succeeded') {
+        securityPassIncompleteReason = `dedicated security pass ended with status "${securityRes.value.status}"`
+        log(`[pulld] system: Warning: ${securityPassIncompleteReason}; holding auto-merge.`)
+      }
+      else {
         const secReview = securityRes.value.proposals.find(
           (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
         )
-        const secFindings = secReview?.findings ?? []
-        if (secFindings.length > 0) {
-          const existingFindings = postReviewProposal.findings ?? []
-          const seen = new Set(existingFindings.map(finding => findingFingerprint(finding)))
-          const mergedFindings = [...existingFindings]
-          let added = 0
-          for (const finding of secFindings) {
-            const fp = findingFingerprint(finding)
-            if (!seen.has(fp)) {
-              seen.add(fp)
-              mergedFindings.push(finding)
-              added++
-            }
-          }
-          if (added > 0) {
+        if (!secReview || secReview.findings === undefined) {
+          securityPassIncompleteReason = 'dedicated security pass returned no structured post_review verdict'
+          log(`[pulld] system: Warning: ${securityPassIncompleteReason}; holding auto-merge.`)
+        }
+        else if (secReview.findings.length > 0) {
+          const merged = mergeFindingsPreferringStricter(postReviewProposal.findings ?? [], secReview.findings)
+          if (merged.addedOrUpgraded > 0) {
             const idx = finalProposals.indexOf(postReviewProposal)
             const updatedReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
               ...postReviewProposal,
-              findings: mergedFindings,
+              findings: merged.findings,
             }
             if (idx >= 0)
               finalProposals[idx] = updatedReview
             postReviewProposal = updatedReview
-            log(`[pulld] system: Dedicated security pass added ${added} finding(s) before governance and auto-merge.`)
+            log(`[pulld] system: Dedicated security pass added or upgraded ${merged.addedOrUpgraded} finding(s) before governance and auto-merge.`)
           }
         }
       }
     }
-    const autoMergeProposals = finalProposals.filter(
-      (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
-    )
+    const autoMergeProposals = securityPassIncompleteReason
+      ? []
+      : finalProposals.filter(
+          (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
+        )
     const headCiStatus: GovernanceCiStatus = autoMergeProposals.length > 0 && hasGitHubAuth
       ? await fetchHeadCiStatus(repoPath, options.headSha, githubHelper)
       : 'pending'

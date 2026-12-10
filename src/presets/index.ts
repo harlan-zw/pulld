@@ -89,6 +89,7 @@ export type {
 export {
   buildDedicatedSecurityPrompt,
   evaluateCveDependencyFastTrack,
+  mergeFindingsPreferringStricter,
   shouldRunDedicatedSecurityPass,
   touchesSecurityBoundaryPath,
 } from './security.ts'

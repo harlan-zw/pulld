@@ -1,7 +1,10 @@
+import type { ReviewFindingProposal } from '../protocol.ts'
 import type { SystemRiskProfile } from './classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './merge-risk.ts'
 import type { SpecialistRole } from './policy.ts'
+import { findingFingerprint } from '../review-format.ts'
 import { isPureLockfile, isPureTestFile } from './merge-risk.ts'
+import { isBlockingFinding, sanitizeConfidence } from './scoring.ts'
 
 export type SecurityPassDecision
   = | { _tag: 'Run', reasons: string[], prompt: string }
@@ -34,7 +37,54 @@ const SECURITY_BOUNDARY_PATH_PATTERN = /(?:^|\/)(?:auth|oauth|oidc|jwt|session|t
 
 const ADVISORY_ID_PATTERN = /\b(?:CVE-\d{4}-\d{4,7}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})\b/gi
 const DEPENDENCY_MANIFEST_PATTERN = /(?:^|\/)(?:package\.json|pnpm-workspace\.yaml|pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?)$/i
-const SECURITY_LABEL_PATTERN = /^(?:security|cve|vulnerability|ghsa|dependencies:security)$/i
+
+const FINDING_SEVERITY_RANK: Record<ReviewFindingProposal['severity'], number> = {
+  critical: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+}
+
+function isStricterFinding(candidate: ReviewFindingProposal, existing: ReviewFindingProposal): boolean {
+  const candidateBlocking = isBlockingFinding(candidate)
+  const existingBlocking = isBlockingFinding(existing)
+  if (candidateBlocking !== existingBlocking)
+    return candidateBlocking
+  const severityDelta = FINDING_SEVERITY_RANK[candidate.severity] - FINDING_SEVERITY_RANK[existing.severity]
+  if (severityDelta !== 0)
+    return severityDelta > 0
+  return sanitizeConfidence(candidate.confidence) > sanitizeConfidence(existing.confidence)
+}
+
+/**
+ * Merges findings from a secondary pass (such as a dedicated security review) into primary findings,
+ * keeping the stricter/blocking finding whenever two entries share a fingerprint.
+ */
+export function mergeFindingsPreferringStricter(
+  primary: readonly ReviewFindingProposal[],
+  secondary: readonly ReviewFindingProposal[],
+): { findings: ReviewFindingProposal[], addedOrUpgraded: number } {
+  const merged = [...primary]
+  const indexByFingerprint = new Map<string, number>()
+  for (let i = 0; i < merged.length; i++)
+    indexByFingerprint.set(findingFingerprint(merged[i]!), i)
+
+  let addedOrUpgraded = 0
+  for (const candidate of secondary) {
+    const fp = findingFingerprint(candidate)
+    const existingIdx = indexByFingerprint.get(fp)
+    if (existingIdx === undefined) {
+      indexByFingerprint.set(fp, merged.length)
+      merged.push(candidate)
+      addedOrUpgraded++
+    }
+    else if (isStricterFinding(candidate, merged[existingIdx]!)) {
+      merged[existingIdx] = candidate
+      addedOrUpgraded++
+    }
+  }
+  return { findings: merged, addedOrUpgraded }
+}
 
 export function touchesSecurityBoundaryPath(files: readonly PullRequestFile[]): string[] {
   const matched: string[] = []
@@ -126,25 +176,26 @@ export function evaluateCveDependencyFastTrack(input: CveFastTrackInput): CveFas
 
   const combinedText = `${input.title}\n${input.body ?? ''}`
   const advisoryMatches = [...new Set((combinedText.match(ADVISORY_ID_PATTERN) ?? []).map(id => id.toUpperCase()))]
-  const hasSecurityLabel = (input.labels ?? []).some(label => SECURITY_LABEL_PATTERN.test(label.trim()))
 
-  if (advisoryMatches.length === 0 && !hasSecurityLabel)
-    return { _tag: 'Ineligible', reason: 'No CVE/GHSA advisory identifier or security label found.' }
+  if (advisoryMatches.length === 0)
+    return { _tag: 'Ineligible', reason: 'A verified CVE or GHSA advisory identifier is required for security fast-track.' }
 
   const nonManifestFile = input.files.find(file =>
-    file.status === 'removed'
+    file.status !== 'modified'
     || !DEPENDENCY_MANIFEST_PATTERN.test(file.path)
     || (file.previousFilename !== null && !DEPENDENCY_MANIFEST_PATTERN.test(file.previousFilename)),
   )
   if (nonManifestFile)
-    return { _tag: 'Ineligible', reason: `Changed non-manifest or removed file \`${nonManifestFile.path}\`.` }
+    return { _tag: 'Ineligible', reason: `Changed non-manifest or non-modified file \`${nonManifestFile.path}\`.` }
+
+  const hasLockfileChange = input.files.some(file => isPureLockfile(file) && (file.additions > 0 || file.deletions > 0))
+  if (!hasLockfileChange)
+    return { _tag: 'Ineligible', reason: 'CVE fast-track requires a verified lockfile resolution update.' }
 
   return {
     _tag: 'Eligible',
     advisories: advisoryMatches,
     files: input.files.map(file => file.path),
-    reason: advisoryMatches.length > 0
-      ? `Verified security dependency update (${advisoryMatches.join(', ')}) changing manifests/lockfiles only with green CI.`
-      : 'Verified security-labelled dependency manifest update with green CI.',
+    reason: `Verified security dependency update (${advisoryMatches.join(', ')}) changing manifests and lockfile only with green CI.`,
   }
 }

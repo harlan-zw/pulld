@@ -28,12 +28,18 @@ import {
   evaluateClassifierPolicy,
   evaluateCveDependencyFastTrack,
   evaluateMergeRiskFloor,
+  mergeFindingsPreferringStricter,
   parseSystemRiskProfile,
   resolveReviewPolicy,
   shouldRunDedicatedSecurityPass,
 } from '../src/presets/index.ts'
 import { isProtectedPath } from '../src/profile.ts'
-import { loadEffectiveRepoPulldConfig, parseRepoPulldConfigYaml } from '../src/repo-policy.ts'
+import {
+  combineEffectiveRepoPulldConfigs,
+  loadEffectiveRepoPulldConfig,
+  mergeNestedRepoPulldConfig,
+  parseRepoPulldConfigYaml,
+} from '../src/repo-policy.ts'
 
 const tempDirs: string[] = []
 
@@ -255,6 +261,21 @@ describe('nested per-folder .pulld.yaml federation and protection', () => {
       expect(parsed.value.reuseApprovalOnSameIntent).toBe(true)
     }
   })
+
+  it('preserves inherited containedPaths and never drops restrictions when combining folders', () => {
+    const parent = parseRepoPulldConfigYaml('preset: balanced\nnested: inherit\npolicy:\n  containedPaths:\n    - docs/**\n')
+    const child = parseRepoPulldConfigYaml('preset: balanced\npolicy:\n  containedPaths:\n    - src/**\n')
+    const unrestricted = parseRepoPulldConfigYaml('preset: balanced\n')
+    if (parent._tag !== 'Ok' || child._tag !== 'Ok' || unrestricted._tag !== 'Ok')
+      throw new Error('Failed to parse test policies')
+
+    const merged = mergeNestedRepoPulldConfig(parent.value, child.value, 'packages/app')
+    expect(merged.policy.mergeRisk.containedPaths).not.toContain('packages/app/src/**')
+    expect(merged.policy.mergeRisk.containedPaths.length).toBeGreaterThan(0)
+
+    const combined = combineEffectiveRepoPulldConfigs([parent.value, unrestricted.value])
+    expect(combined.policy.mergeRisk.containedPaths).toEqual(['docs/**'])
+  })
 })
 
 describe('risk-gated dedicated security pass and CVE dependency fast-track', () => {
@@ -305,6 +326,35 @@ describe('risk-gated dedicated security pass and CVE dependency fast-track', () 
       ciPassing: true,
     })
     expect(rejected._tag).toBe('Ineligible')
+
+    // Rejects bare security label without CVE/GHSA advisory ID or missing lockfile change.
+    expect(evaluateCveDependencyFastTrack({
+      title: 'chore(deps): bump deps',
+      labels: ['security'],
+      files: [makeFile('package.json'), makeFile('pnpm-lock.yaml')],
+      isTrustedAuthor: true,
+      hasProtectedPaths: false,
+      ciPassing: true,
+    })._tag).toBe('Ineligible')
+
+    expect(evaluateCveDependencyFastTrack({
+      title: 'chore(deps): patch CVE-2026-12345',
+      files: [makeFile('package.json')],
+      isTrustedAuthor: true,
+      hasProtectedPaths: false,
+      ciPassing: true,
+    })._tag).toBe('Ineligible')
+  })
+
+  it('upgrades colliding finding fingerprints to the blocking security version', () => {
+    const merged = mergeFindingsPreferringStricter(
+      [{ summary: 'Missing auth check', proof: 'weak', severity: 'medium', confidence: 70, path: 'src/api.ts', line: 12 }],
+      [{ summary: 'Missing auth check', proof: 'exploit', severity: 'high', confidence: 95, path: 'src/api.ts', line: 12 }],
+    )
+    expect(merged.addedOrUpgraded).toBe(1)
+    expect(merged.findings).toHaveLength(1)
+    expect(merged.findings[0]?.severity).toBe('high')
+    expect(merged.findings[0]?.confidence).toBe(95)
   })
 })
 
@@ -359,6 +409,46 @@ describe('intent-delta reuse on follow-up pushes', () => {
       hasHumanApprovalOrAutoMergeLabel: true,
     })
     expect(expanded._tag).toBe('FullReviewRequired')
+  })
+
+  it('requires full review for mode-only, binary, or non-JS syntax diffs', () => {
+    const modeOnlyDiff = [
+      'diff --git a/scripts/run.sh b/scripts/run.sh',
+      'old mode 100644',
+      'new mode 100755',
+    ].join('\n')
+    expect(classifyDeterministicIntentDelta({
+      incrementalDiff: modeOnlyDiff,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })._tag).toBe('FullReviewRequired')
+
+    const binaryDiff = [
+      'diff --git a/assets/logo.png b/assets/logo.png',
+      'Binary files a/assets/logo.png and b/assets/logo.png differ',
+    ].join('\n')
+    expect(classifyDeterministicIntentDelta({
+      incrementalDiff: binaryDiff,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })._tag).toBe('FullReviewRequired')
+
+    const nonJsHashDiff = [
+      'diff --git a/src/query.sql b/src/query.sql',
+      '--- a/src/query.sql',
+      '+++ b/src/query.sql',
+      '@@ -1,1 +1,2 @@',
+      ' SELECT 1;',
+      '+#pragma unsafe',
+    ].join('\n')
+    expect(classifyDeterministicIntentDelta({
+      incrementalDiff: nonJsHashDiff,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })._tag).toBe('IncrementalWithCarryForward')
   })
 })
 
