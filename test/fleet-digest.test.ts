@@ -676,7 +676,7 @@ describe('runFleetDigest', () => {
   })
 
   it('reads a reviewed PR as pending, never passing, while its required CI is absent', async () => {
-    const runDigest = async (checkRuns: Array<{ name: string, status: string, conclusion: string | null }>) => {
+    const runDigest = async (checkRuns: Array<{ name: string, status: string, conclusion: string | null }>, rulesReadable = true) => {
       const mockFetch: typeof globalThis.fetch = async (input, init) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         const method = init?.method ?? 'GET'
@@ -708,6 +708,8 @@ describe('runFleetDigest', () => {
             body: '<!-- pulld:overview:pr-40 -->\n🟢 **Ready** · V80\n\nNo issues found.',
           }])
         }
+        if (url.includes('/repos/harlan-zw/guarded/rules/branches/main') && !rulesReadable)
+          return jsonResponse({ message: 'Forbidden' }, 403)
         if (url.includes('/repos/harlan-zw/guarded/rules/branches/main'))
           return jsonResponse([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci / build' }] } }])
         if (url.includes('/repos/harlan-zw/guarded/branches/main'))
@@ -737,5 +739,10 @@ describe('runFleetDigest', () => {
     const green = await runDigest([{ name: 'ci / build', status: 'completed', conclusion: 'success' }])
     expect(green?.needsYouPrs.map(item => `${item.repo}#${item.prNumber}`)).toEqual(['harlan-zw/guarded#40'])
     expect(green?.needsYouPrs[0]?.assessment.verdict).toBe('Delicate')
+    expect(green?.warnings).toEqual([])
+
+    const unreadable = await runDigest([{ name: 'ci / build', status: 'completed', conclusion: 'success' }], false)
+    expect(unreadable?.needsYouPrs).toEqual([])
+    expect(unreadable?.warnings).toEqual([expect.stringContaining('`harlan-zw/guarded`: required checks unknown for base `main`')])
   })
 })
