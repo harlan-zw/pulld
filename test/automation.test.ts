@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   evaluateBuiltInRoutineGate,
   loadRepoToolModule,
+  MAX_AUTOMATION_GH_JSON_OUTPUT_BYTES,
   MAX_AUTOMATION_GH_OUTPUT_BYTES,
   parseAutomationReturn,
   readRepoFilePinnedToBaseRef,
@@ -468,6 +469,95 @@ describe('runAutomationScript', () => {
       expect(logText as string).toContain('Error with sk-ant-***')
       expect(logText as string).not.toContain('supersecret')
     }
+  })
+
+  it('allows gh.json payloads above 64 KiB up to 1 MiB and rejects payloads exceeding 1 MiB', async () => {
+    expect(MAX_AUTOMATION_GH_JSON_OUTPUT_BYTES).toBe(1024 * 1024)
+    const workspaceDir = await createTempDir('pulld-auto-gh-json-cap-')
+    await writeFile(
+      join(workspaceDir, 'large-gh-json.mjs'),
+      `export default async function (ctx) {
+  const data = await ctx.gh.json(['api', 'repos/acme/repo/git/trees/abc?recursive=1'])
+  return {
+    prompt: 'Loaded tree',
+    context: { count: data.tree.length },
+  }
+}
+`,
+      'utf8',
+    )
+
+    const observedMaxBytes: number[] = []
+    const largeTree = Array.from({ length: 1_200 }, (_, i) => ({
+      path: `${String(i).padStart(2, '0')}/${String(i).padStart(38, 'a')}`,
+      type: 'blob',
+      sha: String(i).padStart(40, 'b'),
+    }))
+    const largeJson = JSON.stringify({ tree: largeTree })
+    expect(largeJson.length).toBeGreaterThan(MAX_AUTOMATION_GH_OUTPUT_BYTES)
+    expect(largeJson.length).toBeLessThan(MAX_AUTOMATION_GH_JSON_OUTPUT_BYTES)
+
+    const okResult = await runAutomationScript({
+      scriptPath: 'large-gh-json.mjs',
+      workspaceDir,
+      repository: 'acme/repo',
+      headSha: 'abc1234',
+      githubToken: 'ghp_1234567890abcdef123456',
+      spawnProcess: async (request) => {
+        observedMaxBytes.push(request.maxOutputBytes)
+        return {
+          exitCode: 0,
+          stdout: largeJson,
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        }
+      },
+    })
+
+    expect(observedMaxBytes).toEqual([MAX_AUTOMATION_GH_JSON_OUTPUT_BYTES])
+    expect(okResult._tag).toBe('Ok')
+    if (okResult._tag === 'Ok' && okResult.value._tag === 'InvokeAgent')
+      expect(okResult.value.context).toEqual({ count: 1_200 })
+
+    // Payloads exceeding 1 MiB are still rejected
+    const oversizedJson = JSON.stringify({ blob: 'x'.repeat(MAX_AUTOMATION_GH_JSON_OUTPUT_BYTES + 16) })
+    const errResult = await runAutomationScript({
+      scriptPath: 'large-gh-json.mjs',
+      workspaceDir,
+      repository: 'acme/repo',
+      headSha: 'abc1234',
+      githubToken: 'ghp_1234567890abcdef123456',
+      spawnProcess: async () => ({
+        exitCode: 0,
+        stdout: oversizedJson,
+        stderr: '',
+        stdoutTruncated: false,
+        stderrTruncated: false,
+      }),
+    })
+    expect(errResult._tag).toBe('Err')
+    if (errResult._tag === 'Err')
+      expect(errResult.error.message).toContain(`gh json output exceeded ${MAX_AUTOMATION_GH_JSON_OUTPUT_BYTES} byte limit.`)
+
+    // Truncated stdout is also rejected
+    const truncatedResult = await runAutomationScript({
+      scriptPath: 'large-gh-json.mjs',
+      workspaceDir,
+      repository: 'acme/repo',
+      headSha: 'abc1234',
+      githubToken: 'ghp_1234567890abcdef123456',
+      spawnProcess: async () => ({
+        exitCode: 0,
+        stdout: '{"tree":[]}',
+        stderr: '',
+        stdoutTruncated: true,
+        stderrTruncated: false,
+      }),
+    })
+    expect(truncatedResult._tag).toBe('Err')
+    if (truncatedResult._tag === 'Err')
+      expect(truncatedResult.error.message).toContain(`gh json output exceeded ${MAX_AUTOMATION_GH_JSON_OUTPUT_BYTES} byte limit.`)
   })
 
   it('enforces timeoutMs guard on hung scripts', async () => {

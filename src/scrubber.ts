@@ -101,6 +101,14 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
         ...proposal,
         title: clean(proposal.title),
         body: cleanBody(proposal.body),
+        ...(proposal.preserveBodyWithMarker !== undefined
+          ? {
+              preserveBodyWithMarker: {
+                key: proposal.preserveBodyWithMarker.key,
+                value: proposal.preserveBodyWithMarker.value === null ? null : clean(proposal.preserveBodyWithMarker.value),
+              },
+            }
+          : {}),
       }
     case 'reply_review_comment':
       return {

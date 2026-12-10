@@ -1510,6 +1510,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     reason?: string
     title: string
     body: string
+    preserveBodyWithMarker?: { key: string, value: string | null }
   }): Promise<Result<ActionRunResult, TaskFailure>> => {
     if (workflowAllowedOutputs !== undefined && !workflowAllowedOutputs.includes('upsert_issue')) {
       return err({
@@ -1539,6 +1540,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         title: decision.title,
         body: decision.body,
         state: 'open',
+        ...(decision.preserveBodyWithMarker ? { preserveBodyWithMarker: decision.preserveBodyWithMarker } : {}),
       }, options.signal)
       if (upsertedRes._tag === 'Err')
         return upsertedRes

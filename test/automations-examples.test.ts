@@ -406,6 +406,49 @@ describe('examples/automations/seo-review.ts', () => {
       expect(closeRes.value.decision._tag).toBe('CloseStateIssue')
   })
 
+  it('preserves cwv-regression when EXCLUDE_VITALS=true while filtering covered vitals types', async () => {
+    const rows = [
+      { id: 'act_cwv_poor', findingType: 'cwv-poor', label: 'Fix poor LCP', effort: 'M' },
+      { id: 'act_cwv_reg', findingType: 'cwv-regression', label: 'CrUX CWV regression', diagnosis: 'p75 regressed', effort: 'M' },
+    ]
+    const mockFetch: typeof globalThis.fetch = async () => jsonResponse({
+      data: { rows, page: { total: rows.length, hasMore: false } },
+    })
+
+    for (const res of [
+      await runAutomationModule({
+        scriptPath: 'examples/automations/seo-review.ts',
+        workspaceDir: REPO_ROOT,
+        repository: 'acme/site',
+        headSha: 'abc1234',
+        env: { PATH: process.env.PATH, NUXTSEO_SITE_ID: 'site_123', EXCLUDE_VITALS: 'true' },
+        toolSecrets: { NUXTSEO_TOKEN: token },
+        fetch: mockFetch,
+      }),
+      await runBuiltinAutomationModule({
+        routine: 'seo-review',
+        workspaceDir: REPO_ROOT,
+        repository: 'acme/site',
+        headSha: 'abc1234',
+        scriptEnv: { NUXTSEO_SITE_ID: 'site_123', EXCLUDE_VITALS: 'true' },
+        toolSecrets: { NUXTSEO_TOKEN: token },
+        strictToolSecrets: true,
+        fetch: mockFetch,
+      }),
+    ]) {
+      expect(res._tag).toBe('Ok')
+      if (res._tag === 'Ok') {
+        expect(res.value.decision._tag).toBe('InvokeAgent')
+        if (res.value.decision._tag === 'InvokeAgent') {
+          expect(res.value.decision.context?.excludedVitalsCount).toBe(1)
+          const actions = res.value.decision.context?.actions as Array<{ id: string, findingType: string }>
+          expect(actions.map(a => a.id)).toEqual(['act_cwv_reg'])
+          expect(actions[0]?.findingType).toBe('cwv-regression')
+        }
+      }
+    }
+  })
+
   it('scrubs secrets on NuxtSEO API error', async () => {
     const errRes = await runAutomationModule({
       scriptPath: 'examples/automations/seo-review.ts',
@@ -618,51 +661,66 @@ describe('examples/automations/d1-query-review.ts', () => {
         })
       }
       if (url.endsWith('/graphql')) {
-        const parsed = JSON.parse(String(init?.body ?? '{}')) as { query?: string, variables?: { dateStart?: string, databaseId?: string } }
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+          query?: string
+          variables?: { currentStart?: string, priorStart?: string, dateStart?: string, databaseId?: string }
+        }
         const queryText = parsed.query ?? ''
         observedGraphqlQueries.push(queryText)
         expect(queryText).toContain('$limit: uint64!')
         expect(queryText).not.toContain('$limit: Int!')
         expect(parsed.variables?.databaseId).toBe('db-prod-1')
-        const isCurrent = parsed.variables?.dateStart === '2026-12-03'
-        if (writeViolation && queryText.includes('sum_rowsWritten_DESC')) {
+        const readGroup = (rowsRead: number, durationMs: number) => ({
+          dimensions: {
+            databaseId: 'db-prod-1',
+            query: `SELECT * FROM users /* pii-comment */ WHERE email = 'alice@example.com' AND tenant_id = 42 AND balance = 1_000_000 AND hash = X'DEADBEEF' -- tail-secret`,
+          },
+          count: 250,
+          sum: {
+            rowsRead,
+            rowsWritten: 50,
+            queryDurationMs: durationMs,
+          },
+        })
+        const writeGroup = (rowsWritten: number) => ({
+          dimensions: {
+            databaseId: 'db-prod-1',
+            query: `INSERT INTO audit_log /* customer-note-secret */ VALUES ('bob@example.com', 99) -- inline-pii`,
+          },
+          count: 500,
+          sum: {
+            rowsRead: 100,
+            rowsWritten,
+            queryDurationMs: 500,
+          },
+        })
+
+        if (queryText.includes('D1QueriesDualWindow')) {
+          expect(parsed.variables?.currentStart).toBe('2026-12-03')
+          expect(parsed.variables?.priorStart).toBe('2026-11-26')
           return jsonResponse({
             data: {
               viewer: {
                 accounts: [{
-                  d1QueriesAdaptiveGroups: [{
-                    dimensions: {
-                      databaseId: 'db-prod-1',
-                      query: `INSERT INTO audit_log /* customer-note-secret */ VALUES ('bob@example.com', 99) -- inline-pii`,
-                    },
-                    count: 500,
-                    sum: {
-                      rowsRead: 100,
-                      rowsWritten: isCurrent ? 250_000 : 1_000,
-                      queryDurationMs: 500,
-                    },
-                  }],
+                  currentByRowsRead: [readGroup(currentRowsRead, 900)],
+                  currentByRowsWritten: writeViolation ? [writeGroup(250_000)] : [],
+                  currentByDuration: [readGroup(currentRowsRead, 900)],
+                  priorByRowsRead: [readGroup(priorRowsRead, 850)],
+                  priorByRowsWritten: writeViolation ? [writeGroup(1_000)] : [],
+                  priorByDuration: [readGroup(priorRowsRead, 850)],
                 }],
               },
             },
           })
         }
+
         return jsonResponse({
           data: {
             viewer: {
               accounts: [{
-                d1QueriesAdaptiveGroups: [{
-                  dimensions: {
-                    databaseId: 'db-prod-1',
-                    query: `SELECT * FROM users /* pii-comment */ WHERE email = 'alice@example.com' AND tenant_id = 42 AND balance = 1_000_000 AND hash = X'DEADBEEF' -- tail-secret`,
-                  },
-                  count: 250,
-                  sum: {
-                    rowsRead: isCurrent ? currentRowsRead : priorRowsRead,
-                    rowsWritten: 50,
-                    queryDurationMs: isCurrent ? 900 : 850,
-                  },
-                }],
+                byRowsRead: [readGroup(currentRowsRead, 900)],
+                byRowsWritten: writeViolation ? [writeGroup(250_000)] : [],
+                byDuration: [readGroup(currentRowsRead, 900)],
               }],
             },
           },
@@ -808,26 +866,47 @@ describe('examples/automations/d1-query-review.ts', () => {
         })
       }
       if (url.endsWith('/graphql')) {
-        const parsed = JSON.parse(String(init?.body ?? '{}')) as { variables?: { databaseId?: string, dateStart?: string } }
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+          query?: string
+          variables?: { databaseId?: string, currentStart?: string }
+        }
         const dbId = parsed.variables?.databaseId ?? ''
         queriedDbIds.add(dbId)
-        const isCurrent = parsed.variables?.dateStart === '2026-12-03'
+        const group = (rowsRead: number) => ({
+          dimensions: {
+            databaseId: dbId,
+            query: 'SELECT "users"."email", "secret-val" FROM "users" WHERE email = "alice@example.com" AND "bob@example.com" = name AND tag IN ("vip", "enterprise")',
+          },
+          count: 10,
+          sum: {
+            rowsRead,
+            rowsWritten: 0,
+            queryDurationMs: 500,
+          },
+        })
+        if (parsed.query?.includes('D1QueriesDualWindow')) {
+          return jsonResponse({
+            data: {
+              viewer: {
+                accounts: [{
+                  currentByRowsRead: [group(dbId === 'db-user-1' ? 2_000_000 : 100)],
+                  currentByRowsWritten: [],
+                  currentByDuration: [],
+                  priorByRowsRead: [group(100)],
+                  priorByRowsWritten: [],
+                  priorByDuration: [],
+                }],
+              },
+            },
+          })
+        }
         return jsonResponse({
           data: {
             viewer: {
               accounts: [{
-                d1QueriesAdaptiveGroups: [{
-                  dimensions: {
-                    databaseId: dbId,
-                    query: 'SELECT "users"."email", "secret-val" FROM "users" WHERE email = "alice@example.com" AND "bob@example.com" = name AND tag IN ("vip", "enterprise")',
-                  },
-                  count: 10,
-                  sum: {
-                    rowsRead: isCurrent && dbId === 'db-user-1' ? 2_000_000 : 100,
-                    rowsWritten: 0,
-                    queryDurationMs: 500,
-                  },
-                }],
+                byRowsRead: [group(100)],
+                byRowsWritten: [],
+                byDuration: [],
               }],
             },
           },
@@ -935,6 +1014,721 @@ describe('examples/automations/d1-query-review.ts', () => {
       'CREATE TABLE IF NOT EXISTS "events" (id INT)',
     )
   })
+
+  it('paginates D1 inventory via total_count, uses 1 dual-window aliased GraphQL request per DB, retries 429/rate-limit with Retry-After, and guards against truncation', async () => {
+    const accountId = 'cf_account_paginated_123'
+    const graphqlCallsByDb = new Map<string, number>()
+    let injected429 = false
+    let injectedGqlRateLimit = false
+
+    const paginatedFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = requestUrl(input)
+      if (url.includes('/d1/database')) {
+        const page = Number(new URL(url).searchParams.get('page') ?? '1')
+        // Cloudflare D1 inventory returns total_count + per_page without total_pages
+        if (page === 1) {
+          return jsonResponse({
+            success: true,
+            result: [
+              { uuid: 'db-1', name: 'tenant-1' },
+              { uuid: 'db-2', name: 'tenant-2' },
+            ],
+            result_info: { page: 1, per_page: 2, count: 2, total_count: 3 },
+          })
+        }
+        return jsonResponse({
+          success: true,
+          result: [
+            // Duplicate uuid from page 1 must be deduplicated cleanly
+            { uuid: 'db-2', name: 'tenant-2' },
+            { uuid: 'db-3', name: 'tenant-3' },
+          ],
+          result_info: { page: 2, per_page: 2, count: 2, total_count: 3 },
+        })
+      }
+      if (url.endsWith('/graphql')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+          query?: string
+          variables?: { databaseId?: string }
+        }
+        const dbId = parsed.variables?.databaseId ?? ''
+        expect(parsed.query).toContain('D1QueriesDualWindow')
+        expect(parsed.query).toContain('currentByRowsRead:')
+        expect(parsed.query).toContain('priorByDuration:')
+        graphqlCallsByDb.set(dbId, (graphqlCallsByDb.get(dbId) ?? 0) + 1)
+
+        if (dbId === 'db-2' && !injected429) {
+          injected429 = true
+          return new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } })
+        }
+        if (dbId === 'db-3' && !injectedGqlRateLimit) {
+          injectedGqlRateLimit = true
+          return jsonResponse({ errors: [{ message: 'Rate limit exceeded, retry later' }] })
+        }
+
+        return jsonResponse({
+          data: {
+            viewer: {
+              accounts: [{
+                currentByRowsRead: [{
+                  dimensions: { databaseId: dbId, query: 'SELECT * FROM items WHERE id = 1' },
+                  count: 20,
+                  sum: { rowsRead: dbId === 'db-3' ? 2_000_000 : 500, rowsWritten: 0, queryDurationMs: 120 },
+                }],
+                currentByRowsWritten: [],
+                currentByDuration: [],
+                priorByRowsRead: [],
+                priorByRowsWritten: [],
+                priorByDuration: [],
+              }],
+            },
+          },
+        })
+      }
+      return jsonResponse({ error: 'unexpected' }, 404)
+    }
+
+    const pagedRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '2',
+        D1_GRAPHQL_WINDOW_MS: '10',
+        D1_GRAPHQL_MIN_INTERVAL_MS: '1',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: paginatedFetch,
+    })
+
+    expect(pagedRes._tag).toBe('Ok')
+    expect(injected429).toBe(true)
+    expect(injectedGqlRateLimit).toBe(true)
+    // 1 initial GraphQL call per DB + 1 retry each for db-2 (429) and db-3 (GraphQL rate limit)
+    expect(graphqlCallsByDb.get('db-1')).toBe(1)
+    expect(graphqlCallsByDb.get('db-2')).toBe(2)
+    expect(graphqlCallsByDb.get('db-3')).toBe(2)
+    if (pagedRes._tag === 'Ok') {
+      expect(pagedRes.value.decision._tag).toBe('InvokeAgent')
+      if (pagedRes.value.decision._tag === 'InvokeAgent') {
+        expect(pagedRes.value.decision.context?.inventoryTruncated).toBe(false)
+        const dbs = pagedRes.value.decision.context?.databases as Array<{ uuid: string }>
+        expect(dbs.map(d => d.uuid)).toEqual(['db-1', 'db-2', 'db-3'])
+        const flagged = pagedRes.value.decision.context?.flaggedQueries as Array<{ databaseId: string }>
+        expect(flagged.map(f => f.databaseId)).toEqual(['db-3'])
+      }
+    }
+
+    // Truncation guard: hitting the 50-page ceiling must NOT close an open state issue
+    let inventoryPagesFetched = 0
+    const truncatedFetch: typeof globalThis.fetch = async (input) => {
+      const url = requestUrl(input)
+      if (url.includes('/d1/database')) {
+        inventoryPagesFetched++
+        return jsonResponse({
+          success: true,
+          result: [{ uuid: `db-page-${inventoryPagesFetched}`, name: `other-${inventoryPagesFetched}` }],
+          result_info: { page: inventoryPagesFetched, per_page: 1, count: 1, total_count: 60 },
+        })
+      }
+      return jsonResponse({ data: { viewer: { accounts: [{}] } } })
+    }
+
+    const truncatedRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('d1-query-review'),
+      scriptEnv: { D1_DATABASE_PREFIXES: 'tenant-' },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: truncatedFetch,
+    })
+    expect(inventoryPagesFetched).toBe(50)
+    expect(truncatedRes._tag).toBe('Ok')
+    if (truncatedRes._tag === 'Ok') {
+      expect(truncatedRes.value.decision._tag).toBe('InvokeAgent')
+      if (truncatedRes.value.decision._tag === 'InvokeAgent') {
+        expect(truncatedRes.value.decision.context?.inventoryTruncated).toBe(true)
+        expect(truncatedRes.value.decision.prompt).toContain('pagination limit')
+      }
+    }
+
+    // Incomplete inventory when pagination ends with fewer unique databases than reported total_count -> inventoryTruncated: true
+    const shortInventoryRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('d1-query-review'),
+      scriptEnv: { D1_DATABASE_PREFIXES: 'tenant-' },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: async (input) => {
+        const url = requestUrl(input)
+        if (url.includes('/d1/database')) {
+          return jsonResponse({
+            success: true,
+            result: [{ uuid: 'db-only-1', name: 'other-1' }],
+            result_info: { page: 1, per_page: 100, count: 1, total_count: 5, total_pages: 1 },
+          })
+        }
+        return jsonResponse({ data: { viewer: { accounts: [{}] } } })
+      },
+    })
+    expect(shortInventoryRes._tag).toBe('Ok')
+    if (shortInventoryRes._tag === 'Ok') {
+      expect(shortInventoryRes.value.decision._tag).toBe('InvokeAgent')
+      if (shortInventoryRes.value.decision._tag === 'InvokeAgent')
+        expect(shortInventoryRes.value.decision.context?.inventoryTruncated).toBe(true)
+    }
+  })
+
+  it('batches D1 fleets with window+fleet-bound cursors, closes prior resolved issues, aborts slow requests at budget, reports disabled state, and retries HTTP 500', async () => {
+    const accountId = 'cf_account_batch_456'
+    let databases = [
+      { uuid: 'db-04', name: 'tenant-4' },
+      { uuid: 'db-02', name: 'tenant-2' },
+      { uuid: 'db-01', name: 'tenant-1' },
+      { uuid: 'db-03', name: 'tenant-3' },
+    ]
+    let queriedDbs: string[] = []
+    let observedCurrentStarts: string[] = []
+    let injected500 = false
+    let regressDbId: string | null = null
+    let stallDbId: string | null = null
+    let stallInventory = false
+
+    const batchFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = requestUrl(input)
+      if (url.includes('/d1/database')) {
+        if (stallInventory) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          })
+        }
+        return jsonResponse({
+          success: true,
+          result: databases,
+          result_info: { page: 1, per_page: 100, count: databases.length, total_count: databases.length, total_pages: 1 },
+        })
+      }
+      if (url.endsWith('/graphql')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { variables?: { databaseId?: string, currentStart?: string } }
+        const dbId = parsed.variables?.databaseId ?? ''
+        if (dbId === stallDbId) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          })
+        }
+        if (dbId === 'db-02' && !injected500) {
+          injected500 = true
+          return new Response('internal error', { status: 500, headers: { 'retry-after': '0' } })
+        }
+        queriedDbs.push(dbId)
+        if (parsed.variables?.currentStart)
+          observedCurrentStarts.push(parsed.variables.currentStart)
+        return jsonResponse({
+          data: {
+            viewer: {
+              accounts: [{
+                currentByRowsRead: dbId === regressDbId
+                  ? [{
+                      dimensions: { databaseId: dbId, query: 'SELECT * FROM sessions WHERE token = 1' },
+                      count: 10,
+                      sum: { rowsRead: 2_000_000, rowsWritten: 0, queryDurationMs: 100 },
+                    }]
+                  : [],
+                currentByRowsWritten: [],
+                currentByDuration: [],
+                priorByRowsRead: [],
+                priorByRowsWritten: [],
+                priorByDuration: [],
+              }],
+            },
+          },
+        })
+      }
+      return jsonResponse({ error: 'unexpected' }, 404)
+    }
+
+    // 1. Prior findings issue exists (long body); batch 1 scans db-01 & db-02 cleanly (retrying HTTP 500 on db-02),
+    // hits 5-min window on db-03, and returns UpsertStateIssue with preserveBodyWithMarker so the full body is preserved.
+    const priorFindingsIssue = makeStateIssue('d1-query-review', `Old week findings\n${'x'.repeat(2000)}`)
+    const startMs = Date.now()
+    const batch1Res = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: priorFindingsIssue,
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '3',
+        D1_GRAPHQL_WINDOW_MS: '300000',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(Date.now() - startMs).toBeLessThan(1500)
+    expect(injected500).toBe(true)
+    expect(queriedDbs).toEqual(['db-01', 'db-02'])
+    expect(observedCurrentStarts).toEqual(['2026-12-03', '2026-12-03'])
+    expect(batch1Res._tag).toBe('Ok')
+    let savedBody = ''
+    if (batch1Res._tag === 'Ok') {
+      expect(batch1Res.value.decision._tag).toBe('UpsertStateIssue')
+      if (batch1Res.value.decision._tag === 'UpsertStateIssue') {
+        expect(batch1Res.value.decision.preserveBodyWithMarker?.key).toBe('d1-sweep')
+        const val = batch1Res.value.decision.preserveBodyWithMarker?.value ?? ''
+        expect(val).toMatch(/^v2:2026-12-10:[0-9a-f]{16}:clean:db-02$/)
+        savedBody = `<!-- pulld:state-data:d1-sweep:${val} -->\n\n${priorFindingsIssue.body}`
+      }
+    }
+
+    // 1b. Final batch with findings instructs the agent to clear the sweep cursor
+    queriedDbs = []
+    regressDbId = 'db-04'
+    const finalBatchWithFindingsRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: makeStateIssue('d1-query-review', savedBody),
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '10',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(queriedDbs).toEqual(['db-03', 'db-04'])
+    expect(finalBatchWithFindingsRes._tag).toBe('Ok')
+    if (finalBatchWithFindingsRes._tag === 'Ok' && finalBatchWithFindingsRes.value.decision._tag === 'InvokeAgent') {
+      expect(finalBatchWithFindingsRes.value.decision.context?.clearSweepCursor).toBe(true)
+      expect(finalBatchWithFindingsRes.value.decision.prompt).toContain('pulld:state-data:d1-sweep')
+    }
+    regressDbId = null
+
+    // 2. Next-day daily run (2026-12-11): reuses 2026-12-10 sweep windows, resumes db-03..db-04 (never starves tail),
+    // and closes the resolved prior findings issue once the full 2026-12-10 sweep completes cleanly.
+    queriedDbs = []
+    observedCurrentStarts = []
+    const nextDayResumeRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: makeStateIssue('d1-query-review', savedBody),
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-11',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '3',
+        D1_GRAPHQL_WINDOW_MS: '300000',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(queriedDbs).toEqual(['db-03', 'db-04'])
+    expect(observedCurrentStarts).toEqual(['2026-12-03', '2026-12-03'])
+    expect(nextDayResumeRes._tag).toBe('Ok')
+    if (nextDayResumeRes._tag === 'Ok')
+      expect(nextDayResumeRes.value.decision._tag).toBe('CloseStateIssue')
+
+    // 3. Weekly/expired cursor (>7 days old): 2026-12-18 still advances round-robin to db-03..db-04 with fresh windows
+    // (never starves tail), and clears the cursor WITHOUT closing the stateIssue until a full coherent sweep passes.
+    queriedDbs = []
+    observedCurrentStarts = []
+    regressDbId = null
+    const expiredCursorRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: makeStateIssue('d1-query-review', savedBody),
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-18',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '10',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(queriedDbs).toEqual(['db-03', 'db-04'])
+    expect(observedCurrentStarts).toEqual(['2026-12-11', '2026-12-11'])
+    expect(expiredCursorRes._tag).toBe('Ok')
+    if (expiredCursorRes._tag === 'Ok') {
+      expect(expiredCursorRes.value.decision._tag).toBe('UpsertStateIssue')
+      if (expiredCursorRes.value.decision._tag === 'UpsertStateIssue')
+        expect(expiredCursorRes.value.decision.preserveBodyWithMarker).toEqual({ key: 'd1-sweep', value: null })
+    }
+
+    // 4. Fleet membership change (adding db-00 before db-02): advances round-robin to db-03..db-04 without closing stateIssue
+    queriedDbs = []
+    databases = [...databases, { uuid: 'db-00', name: 'tenant-0' }]
+    const addedDbRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: makeStateIssue('d1-query-review', savedBody),
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '10',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(queriedDbs).toEqual(['db-03', 'db-04'])
+    expect(addedDbRes._tag).toBe('Ok')
+    if (addedDbRes._tag === 'Ok') {
+      expect(addedDbRes.value.decision._tag).toBe('UpsertStateIssue')
+      if (addedDbRes.value.decision._tag === 'UpsertStateIssue')
+        expect(addedDbRes.value.decision.preserveBodyWithMarker).toEqual({ key: 'd1-sweep', value: null })
+    }
+
+    // 5. Issue state disabled (no stateKey and no stateIssue): never pretends to checkpoint; reports incomplete coverage via InvokeAgent
+    databases = databases.filter(db => db.uuid !== 'db-00')
+    queriedDbs = []
+    regressDbId = null
+    const noStateRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '2',
+        D1_GRAPHQL_WINDOW_MS: '300000',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(noStateRes._tag).toBe('Ok')
+    if (noStateRes._tag === 'Ok') {
+      expect(noStateRes.value.decision._tag).toBe('InvokeAgent')
+      if (noStateRes.value.decision._tag === 'InvokeAgent') {
+        expect(noStateRes.value.decision.context?.fleetTruncated).toBe(true)
+        expect(noStateRes.value.decision.context?.resumeCursor).toBeNull()
+        expect(noStateRes.value.decision.prompt).toContain('issue state tracking is disabled')
+      }
+    }
+
+    // 6. Slow/stalled GraphQL request on db-02 aborts at D1_TIME_BUDGET_MS and checkpoints progress for db-01 cleanly
+    queriedDbs = []
+    stallDbId = 'db-02'
+    const stallStart = Date.now()
+    const stalledRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
+        D1_TIME_BUDGET_MS: '80',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(Date.now() - stallStart).toBeLessThan(1000)
+    expect(queriedDbs).toEqual(['db-01'])
+    expect(stalledRes._tag).toBe('Ok')
+    if (stalledRes._tag === 'Ok') {
+      expect(stalledRes.value.decision._tag).toBe('UpsertStateIssue')
+      if (stalledRes.value.decision._tag === 'UpsertStateIssue')
+        expect(stalledRes.value.decision.preserveBodyWithMarker?.value).toMatch(/^v2:2026-12-10:[0-9a-f]{16}:clean:db-01$/)
+    }
+
+    // 7. Early empty inventory page before advertised total_pages (without total_count) marks inventoryTruncated: true
+    stallDbId = null
+    const earlyEmptyRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: makeStateIssue('d1-query-review'),
+      scriptEnv: { D1_DATABASE_PREFIXES: 'tenant-' },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: async (input) => {
+        const url = requestUrl(input)
+        if (url.includes('/d1/database')) {
+          const page = Number(new URL(url).searchParams.get('page') ?? '1')
+          if (page === 1) {
+            return jsonResponse({
+              success: true,
+              result: [{ uuid: 'db-other-1', name: 'other-1' }],
+              result_info: { page: 1, per_page: 1, count: 1, total_pages: 3 },
+            })
+          }
+          return jsonResponse({
+            success: true,
+            result: [],
+            result_info: { page: 2, per_page: 1, count: 0, total_pages: 3 },
+          })
+        }
+        return jsonResponse({ data: { viewer: { accounts: [{}] } } })
+      },
+    })
+    expect(earlyEmptyRes._tag).toBe('Ok')
+    if (earlyEmptyRes._tag === 'Ok') {
+      expect(earlyEmptyRes.value.decision._tag).toBe('InvokeAgent')
+      if (earlyEmptyRes.value.decision._tag === 'InvokeAgent')
+        expect(earlyEmptyRes.value.decision.context?.inventoryTruncated).toBe(true)
+    }
+
+    // 8. Slow/stalled inventory request aborts at D1_TIME_BUDGET_MS and marks inventoryTruncated: true without closing stateIssue
+    stallDbId = null
+    stallInventory = true
+    const invStart = Date.now()
+    const stalledInvRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: makeStateIssue('d1-query-review'),
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
+        D1_TIME_BUDGET_MS: '80',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(Date.now() - invStart).toBeLessThan(1000)
+    expect(stalledInvRes._tag).toBe('Ok')
+    if (stalledInvRes._tag === 'Ok') {
+      expect(stalledInvRes.value.decision._tag).toBe('InvokeAgent')
+      if (stalledInvRes.value.decision._tag === 'InvokeAgent')
+        expect(stalledInvRes.value.decision.context?.inventoryTruncated).toBe(true)
+    }
+
+    // 9. cf-d1-query-summary aborts immediately during 429 Retry-After wait when tool signal cancels
+    const summaryLoaded = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      scriptEnv: { D1_DATABASE_PREFIXES: 'tenant-' },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: async (input) => {
+        const url = requestUrl(input)
+        if (url.includes('/d1/database')) {
+          return jsonResponse({
+            success: true,
+            result: [],
+            result_info: { page: 1, per_page: 100, count: 0, total_count: 0, total_pages: 1 },
+          })
+        }
+        return jsonResponse({ data: { viewer: { accounts: [{}] } } })
+      },
+    })
+    expect(summaryLoaded._tag).toBe('Ok')
+    if (summaryLoaded._tag === 'Ok') {
+      const registry = createPulldToolRegistry(summaryLoaded.value.tools)
+      const abortController = new AbortController()
+      let gqlAttempts = 0
+      const abortStart = Date.now()
+      const cancelledOut = await registry.execute('cf-d1-query-summary', { 'database-id': 'db-01' }, {
+        repository: 'acme/site',
+        workspaceDir: REPO_ROOT,
+        scriptEnv: { D1_DATABASE_PREFIXES: 'tenant-' },
+        toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+        strictToolSecrets: true,
+        signal: abortController.signal,
+        fetch: async (input) => {
+          const url = requestUrl(input)
+          if (url.includes('/d1/database')) {
+            return jsonResponse({
+              success: true,
+              result: [{ uuid: 'db-01', name: 'tenant-1' }],
+              result_info: { page: 1, per_page: 100, count: 1, total_count: 1, total_pages: 1 },
+            })
+          }
+          gqlAttempts++
+          setTimeout(() => abortController.abort(), 20)
+          return new Response('rate limited', { status: 429, headers: { 'retry-after': '60' } })
+        },
+      })
+      expect(Date.now() - abortStart).toBeLessThan(1000)
+      expect(gqlAttempts).toBe(1)
+      expect(cancelledOut.ok).toBe(false)
+    }
+  })
+
+  it('persists and reloads D1 checkpoints losslessly across >12 KiB state issues under github-actions[bot] for both built-in and example routines', async () => {
+    const accountId = 'cf_account_e2e_789'
+    const tailSentinel = 'TAIL_FINDING_PRESERVED_PAST_20KB'
+    const initialLongBody = `Existing triage summary\n\n${'A'.repeat(20_000)}\n\n${tailSentinel}\n\n<!-- pulld:state:d1-query-review -->`
+
+    for (const mode of ['builtin', 'example'] as const) {
+      let liveIssueBody = initialLongBody
+      let liveIssueTitle = 'D1 query review findings'
+      let liveIssueState: 'open' | 'closed' = 'open'
+      let openIssuesReads = 0
+      let patchSentTitle: string | undefined
+      let queriedDbs: string[] = []
+      let relayCalls = 0
+      const concurrentEditSentinel = 'CONCURRENT_MAINTAINER_EDIT_DURING_RUN'
+
+      const mockFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = requestUrl(input)
+        const method = init?.method ?? 'GET'
+        if (url.includes('relay.pulld.dev')) {
+          relayCalls++
+          return jsonResponse({ error: 'unexpected relay call' }, 500)
+        }
+        if (url.endsWith('/user'))
+          return jsonResponse({ login: 'github-actions[bot]' })
+        if (url.includes('/issues?state=open')) {
+          openIssuesReads++
+          // Simulate a concurrent edit to both title and body after run 1's initial loadStateIssue and before publishUpsertIssue
+          if (openIssuesReads === 2) {
+            liveIssueTitle = 'D1 query review findings (maintainer updated title)'
+            liveIssueBody = `${liveIssueBody}\n\n${concurrentEditSentinel}`
+          }
+          return jsonResponse(liveIssueState === 'open'
+            ? [{
+                number: 77,
+                title: liveIssueTitle,
+                state: 'open',
+                html_url: 'https://github.com/acme/site/issues/77',
+                updated_at: '2026-12-10T00:00:00Z',
+                labels: [{ name: 'pulld' }],
+                user: { login: 'github-actions[bot]', type: 'Bot' },
+                author_association: 'NONE',
+                body: liveIssueBody,
+              }]
+            : [])
+        }
+        if (url.includes('/issues/77/comments'))
+          return jsonResponse([])
+        if (url.endsWith('/issues/77') && method === 'PATCH') {
+          const patch = JSON.parse(String(init?.body ?? '{}')) as { title?: string, body?: string, state?: 'open' | 'closed' }
+          patchSentTitle = patch.title
+          if (typeof patch.body === 'string')
+            liveIssueBody = patch.body
+          if (patch.state === 'closed' || patch.state === 'open')
+            liveIssueState = patch.state
+          return jsonResponse({ number: 77, html_url: 'https://github.com/acme/site/issues/77' })
+        }
+        if (url.includes('/d1/database')) {
+          return jsonResponse({
+            success: true,
+            result: [
+              { uuid: 'db-01', name: 'tenant-1' },
+              { uuid: 'db-02', name: 'tenant-2' },
+              { uuid: 'db-03', name: 'tenant-3' },
+              { uuid: 'db-04', name: 'tenant-4' },
+            ],
+            result_info: { page: 1, per_page: 100, count: 4, total_count: 4, total_pages: 1 },
+          })
+        }
+        if (url.endsWith('/graphql')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { variables?: { databaseId?: string } }
+          queriedDbs.push(parsed.variables?.databaseId ?? '')
+          return jsonResponse({
+            data: {
+              viewer: {
+                accounts: [{
+                  currentByRowsRead: [],
+                  currentByRowsWritten: [],
+                  currentByDuration: [],
+                  priorByRowsRead: [],
+                  priorByRowsWritten: [],
+                  priorByDuration: [],
+                }],
+              },
+            },
+          })
+        }
+        return jsonResponse({}, 404)
+      }
+
+      const baseActionOpts = {
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'acme/site',
+        headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+        workspaceDir: REPO_ROOT,
+        stateKey: 'd1-query-review',
+        ...(mode === 'builtin'
+          ? { routine: 'd1-query-review' }
+          : { automationScript: 'examples/automations/d1-query-review.ts' }),
+        allowedOutputs: ['propose_patch', 'upsert_issue', 'comment'] as const,
+        scriptEnv: {
+          D1_DATABASE_PREFIXES: 'tenant-',
+          D1_AS_OF_DATE: '2026-12-10',
+          D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '2',
+          D1_GRAPHQL_WINDOW_MS: '300000',
+          D1_TIME_BUDGET_MS: '1000',
+        },
+        toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+        githubToken: 'ghs_test_token',
+        relayToken: 'static-client-token',
+        skipSnapshot: true,
+        fetch: mockFetch,
+        onLog: () => {},
+      }
+
+      // Run 1: checkpoints db-02 on the live 20KB issue at publish time WITHOUT overwriting concurrent body/title edits
+      const run1 = await runAction(baseActionOpts)
+      expect(run1._tag).toBe('Ok')
+      expect(queriedDbs).toEqual(['db-01', 'db-02'])
+      expect(liveIssueState).toBe('open')
+      expect(patchSentTitle).toBeUndefined()
+      expect(liveIssueBody).toMatch(/^<!-- pulld:state-data:d1-sweep:v2:2026-12-10:[0-9a-f]{16}:clean:db-02 -->/)
+      expect(liveIssueBody).toContain(tailSentinel)
+      expect(liveIssueBody).toContain(concurrentEditSentinel)
+      expect(liveIssueBody.length).toBeGreaterThan(20_000)
+
+      // Run 2 (next day): real loadStateIssue reloads the github-actions[bot] issue, resumes at db-03..db-04, and closes it
+      queriedDbs = []
+      const run2 = await runAction({
+        ...baseActionOpts,
+        scriptEnv: {
+          ...baseActionOpts.scriptEnv,
+          D1_AS_OF_DATE: '2026-12-11',
+        },
+      })
+      expect(run2._tag).toBe('Ok')
+      expect(queriedDbs).toEqual(['db-03', 'db-04'])
+      expect(liveIssueState).toBe('closed')
+      expect(relayCalls).toBe(0)
+    }
+  })
 })
 
 describe('examples/automations/perf-review.ts', () => {
@@ -955,7 +1749,7 @@ describe('examples/automations/perf-review.ts', () => {
   interface PerfMockOptions {
     missingNotesRef?: boolean
     trailingUnmeasuredCommits?: Array<{ sha: string, parentSha: string }>
-    compareResponses?: Record<string, { status: string, files?: Array<{ filename?: string, previous_filename?: string }> } | 'error'>
+    compareResponses?: Record<string, { status: string, files?: Array<{ filename?: string, previous_filename?: string | null }> | null } | 'error'>
     openPullRequests?: Array<{ number: number, title: string, headRefName: string, body?: string }>
   }
 
@@ -1890,6 +2684,83 @@ describe('examples/automations/perf-review.ts', () => {
     expect(allCooldownRes._tag).toBe('Ok')
     if (allCooldownRes._tag === 'Ok')
       expect(allCooldownRes.value.decision).toEqual({ _tag: 'Skip' })
+  })
+
+  it('uses --jq projections for trees, commits, and compare and handles >64 KiB notes trees cleanly', async () => {
+    const samples = Array.from({ length: 10 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0.1, controlPercent: 1.0 }))
+    const baseSpawn = buildPerfMockSpawn(samples, {
+      trailingUnmeasuredCommits: [{ sha: shaForIndex(99), parentSha: shaForIndex(9) }],
+      compareResponses: {
+        [`${shaForIndex(9)}...${shaForIndex(99)}`]: {
+          status: 'ahead',
+          files: [{ filename: 'README.md' }],
+        },
+      },
+    })
+
+    const observedArgs: Array<readonly string[]> = []
+    const extraTreeEntries = Array.from({ length: 800 }, (_, idx) => {
+      const sha = (idx + 500).toString(16).padStart(40, '0')
+      return {
+        path: `${sha.slice(0, 2)}/${sha.slice(2)}`,
+        type: 'blob',
+        sha: `e${idx}`.padEnd(40, 'f'),
+      }
+    })
+
+    const res = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(99),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: async (req) => {
+        observedArgs.push(req.args)
+        const baseOut = await baseSpawn(req)
+        if ((req.args[1] ?? '').includes('/git/trees/')) {
+          const parsed = JSON.parse(baseOut.stdout) as { tree: unknown[] }
+          const oversizedTree = JSON.stringify({ truncated: false, tree: [...parsed.tree, ...extraTreeEntries] })
+          expect(oversizedTree.length).toBeGreaterThan(64 * 1024)
+          return { ...baseOut, stdout: oversizedTree }
+        }
+        return baseOut
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok')
+      expect(res.value.decision).toEqual({ _tag: 'Skip' })
+
+    const treeCall = observedArgs.find(args => (args[1] ?? '').includes('/git/trees/'))
+    const commitsCall = observedArgs.find(args => (args[1] ?? '').includes('/commits?per_page='))
+    const compareCall = observedArgs.find(args => (args[1] ?? '').includes('/compare/'))
+    expect(treeCall).toContain('--jq')
+    expect(commitsCall).toContain('--jq')
+    expect(compareCall).toContain('--jq')
+    const compareJq = compareCall?.[compareCall.indexOf('--jq') + 1] ?? ''
+    expect(compareJq).toContain('else null end')
+
+    // Missing/null compare files on status: 'ahead' must NOT bridge the gap and close an open stateIssue
+    const nullFilesRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(99),
+      stateIssue: makeStateIssue('perf-review'),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(samples, {
+        trailingUnmeasuredCommits: [{ sha: shaForIndex(99), parentSha: shaForIndex(9) }],
+        compareResponses: {
+          [`${shaForIndex(9)}...${shaForIndex(99)}`]: {
+            status: 'ahead',
+            files: null,
+          },
+        },
+      }),
+    })
+    expect(nullFilesRes._tag).toBe('Ok')
+    if (nullFilesRes._tag === 'Ok')
+      expect(nullFilesRes.value.decision).toEqual({ _tag: 'Skip' })
   })
 })
 

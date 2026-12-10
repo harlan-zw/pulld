@@ -24,6 +24,7 @@ interface GitCommitResponse {
 }
 
 interface GitTreeResponse {
+  truncated?: boolean
   tree?: Array<{ path?: string, type?: string, sha?: string }>
 }
 
@@ -39,12 +40,12 @@ interface RepoCommitItem {
 
 interface GitCompareFile {
   filename?: string
-  previous_filename?: string
+  previous_filename?: string | null
 }
 
 interface GitCompareResponse {
   status?: string
-  files?: GitCompareFile[]
+  files?: GitCompareFile[] | null
 }
 
 interface OpenPullRequestItem {
@@ -789,8 +790,18 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
     return null
 
   const [notesTree, recentCommits, manifest] = await Promise.all([
-    ctx.gh.json<GitTreeResponse>(['api', `repos/${ctx.repository}/git/trees/${notesTreeSha}?recursive=1`]),
-    ctx.gh.json<RepoCommitItem[]>(['api', `repos/${ctx.repository}/commits?per_page=${MAX_COMMITS_TO_INSPECT}`]),
+    ctx.gh.json<GitTreeResponse>([
+      'api',
+      `repos/${ctx.repository}/git/trees/${notesTreeSha}?recursive=1`,
+      '--jq',
+      '{truncated: (.truncated // false), tree: [.tree[]? | select(.type == "blob") | {path, type, sha}]}',
+    ]),
+    ctx.gh.json<RepoCommitItem[]>([
+      'api',
+      `repos/${ctx.repository}/commits?per_page=${MAX_COMMITS_TO_INSPECT}`,
+      '--jq',
+      '[.[] | {sha, parents: [.parents[]? | {sha}]}]',
+    ]),
     readPerfManifest(ctx.workspaceDir),
   ])
 
@@ -961,6 +972,8 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
       const compare = await ctx.gh.json<GitCompareResponse>([
         'api',
         `repos/${ctx.repository}/compare/${prevCommit}...${nextParentCommit}`,
+        '--jq',
+        '{status, files: (if (.files | type) == "array" then [.files[] | {filename, previous_filename}] else null end)}',
       ])
       const isIdentical = compare.status === 'identical'
       const isDocsOnlyAhead = compare.status === 'ahead'
@@ -1015,7 +1028,8 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
     ...(manifest?.benchmarks ?? []).map(item => item.id),
     ...seriesByBenchmark.keys(),
   ])
-  const allBenchmarksJudged = headIsMeasuredOrIgnored
+  const allBenchmarksJudged = notesTree.truncated !== true
+    && headIsMeasuredOrIgnored
     && expectedBenchmarkIds.size > 0
     && [...expectedBenchmarkIds].every((id) => {
       if (!judgedBenchmarks.has(id))
