@@ -1459,4 +1459,84 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
   })
+
+  it('forwards report_harness_issue proposals even when not explicitly listed in job.allowedOutputs', async () => {
+    const sockets: MockWebSocket[] = []
+    const driver: AgentDriver = {
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
+      run: async () => ok({
+        finalText: 'done',
+        proposals: [
+          {
+            type: 'report_harness_issue',
+            category: 'sandbox',
+            summary: 'Read-only runtime dir blocked lock file.',
+            details: 'XDG_RUNTIME_DIR pointed to /run/user/1001.',
+          },
+          {
+            type: 'propose_patch',
+            title: 'Should be dropped',
+            body: 'Not in allowedOutputs',
+            diff: 'diff --git a/a b/a\n',
+          },
+        ],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-harness-issue',
+      profile: { ...DEFAULT_DAEMON_PROFILE, concurrency: 1 },
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+      fetch: async () => new Response('not needed', { status: 404 }),
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-harness-01',
+          backend: 'codex',
+          trustTier: 'trusted',
+          allowedOutputs: ['upsert_issue', 'comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-harness-01' && f.event.type === 'job.completed'),
+      )
+
+      const emittedProposals = ws.sentFrames.filter(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === 'job-harness-01' && f.event.type === 'job.proposal',
+      )
+      expect(emittedProposals).toHaveLength(1)
+      expect(emittedProposals[0]?.event).toEqual({
+        type: 'job.proposal',
+        round: 1,
+        proposal: {
+          type: 'report_harness_issue',
+          category: 'sandbox',
+          summary: 'Read-only runtime dir blocked lock file.',
+          details: 'XDG_RUNTIME_DIR pointed to /run/user/1001.',
+        },
+      })
+    }
+    finally {
+      await handle.stop()
+    }
+  })
 })

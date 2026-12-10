@@ -1079,7 +1079,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       ): Promise<Result<{ hasPatchProposal: boolean }, TaskFailure>> => {
         let hasPatchProposal = false
         for (const rawProposal of proposals) {
-          if (!clampedOutputs.includes(rawProposal.type)) {
+          if (rawProposal.type !== 'report_harness_issue' && !clampedOutputs.includes(rawProposal.type)) {
             emitJobEvent(job.id, {
               type: 'agent.log',
               stream: 'system',
