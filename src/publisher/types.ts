@@ -30,6 +30,7 @@ export interface SafePublisherOptions {
   requirePatchTargetPrNumber?: number
   workspaceDir?: string
   baseRef?: string
+  baseSha?: string
   /** Optional map of remote baseBranch names to exact commit SHAs verified during the warm verify loop. */
   verifiedBaseCommits?: ReadonlyMap<string, string>
   /** Optional map of patch head branch names to the exact base branch resolved during verification. */

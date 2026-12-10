@@ -143,6 +143,7 @@ import {
 import {
   extractFindingSummaryByFingerprint,
   extractRepairLineage,
+  extractReviewedBaseRef,
   extractReviewedSha,
   findingFingerprint,
   formatDismissedMarker,
@@ -784,6 +785,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const payloadPrForPolicy = githubObject(options.eventPayload?.pull_request)
   const payloadBaseRef = typeof githubObject(payloadPrForPolicy?.base)?.ref === 'string'
     ? (githubObject(payloadPrForPolicy?.base)!.ref as string).trim() || undefined
+    : undefined
+  const payloadBaseSha = typeof githubObject(payloadPrForPolicy?.base)?.sha === 'string'
+    ? (githubObject(payloadPrForPolicy?.base)!.sha as string).trim() || undefined
     : undefined
   const payloadDefaultBranch = isPlainObject(options.eventPayload?.repository) && typeof options.eventPayload.repository.default_branch === 'string'
     ? options.eventPayload.repository.default_branch.trim() || undefined
@@ -2049,6 +2053,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // PR review pre-flight: lookup prior overview, dismissed fingerprints, open inline findings, incremental diff, live Reviewing placeholder, and Check Run mirror.
   let lastReviewedSha: string | undefined
+  let lastReviewedBaseRef: string | undefined
   let previousHeadline: string | undefined
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
@@ -2133,6 +2138,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     if (existingOverview) {
       lastReviewedSha = extractReviewedSha(existingOverview.body)
+      lastReviewedBaseRef = extractReviewedBaseRef(existingOverview.body)
       previousHeadline = extractEffectivePreviousHeadline(existingOverview.body)
       priorRepairLineage = extractRepairLineage(existingOverview.body)
       if (hasRepairLineage(priorRepairLineage)) {
@@ -2150,7 +2156,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
 
     const isAutomaticPrEvent = normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'
-    if (lastReviewedSha && !forceFullReview) {
+    const prBaseTargetChanged = Boolean(
+      (effectivePolicyBaseRef && lastReviewedBaseRef && lastReviewedBaseRef !== effectivePolicyBaseRef)
+      || (options.eventPayload?.action === 'edited' && isPlainObject(options.eventPayload?.changes) && 'base' in options.eventPayload.changes),
+    )
+    if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged) {
       if (isAutomaticPrEvent && lastReviewedSha.toLowerCase() === options.headSha.toLowerCase()) {
         await postNoReviewableChangesCheckRun(lastReviewedSha)
         return returnNeutralNoOp(`Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
@@ -3734,7 +3744,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
-        ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef } : {}),
+        ...(payloadBaseSha ? { baseSha: payloadBaseSha } : {}),
         ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
         ...(verifiedExpectedBaseBranches.size > 0 ? { verifiedExpectedBaseBranches } : {}),
         headSha: options.headSha,

@@ -1807,6 +1807,104 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
     })._tag).toBe('Run')
   })
 
+  it('rejects enable_auto_merge when PR base branch changed since review and rolls back on concurrent retargeting', async () => {
+    const gqlMutations: string[] = []
+    const retargetedFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/pulls/44')) {
+        return new Response(JSON.stringify({
+          number: 44,
+          state: 'open',
+          node_id: 'PR_kwDO_retarget',
+          head: { sha: 'deadbeef1234', repo: { full_name: 'harlan-zw/pulld' } },
+          base: { ref: 'release', sha: 'base9999' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/graphql')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string }
+        gqlMutations.push(body.query ?? '')
+        return new Response(JSON.stringify({ data: {} }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const preCheckPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      allowedTargetNumbers: [44],
+      headSha: 'deadbeef1234',
+      baseRef: 'main',
+      baseSha: 'base1111',
+      token: 'tok',
+      fetch: retargetedFetch,
+    })
+    const preCheckRes = await preCheckPub.publish({ type: 'enable_auto_merge', prNumber: 44 })
+    expect(preCheckRes._tag).toBe('Err')
+    if (preCheckRes._tag === 'Err')
+      expect(preCheckRes.error._tag).toBe('Authorization')
+    expect(gqlMutations).toHaveLength(0)
+
+    const concurrentGqlCalls: string[] = []
+    const raceFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/pulls/44')) {
+        return new Response(JSON.stringify({
+          number: 44,
+          state: 'open',
+          node_id: 'PR_kwDO_race',
+          head: { sha: 'deadbeef1234', repo: { full_name: 'harlan-zw/pulld' } },
+          base: { ref: 'main', sha: 'base1111' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/pulls/44/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/util.ts', status: 'modified', additions: 2, deletions: 1 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.endsWith('/graphql')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string }
+        const query = body.query ?? ''
+        concurrentGqlCalls.push(query)
+        if (query.includes('enablePullRequestAutoMerge')) {
+          return new Response(JSON.stringify({
+            data: {
+              enablePullRequestAutoMerge: {
+                pullRequest: {
+                  id: 'PR_kwDO_race',
+                  baseRefName: 'release',
+                  baseRefOid: 'base9999',
+                  headRefOid: 'deadbeef1234',
+                },
+              },
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({
+          data: { disablePullRequestAutoMerge: { pullRequest: { id: 'PR_kwDO_race' } } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const racePub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      allowedTargetNumbers: [44],
+      headSha: 'deadbeef1234',
+      baseRef: 'main',
+      baseSha: 'base1111',
+      token: 'tok',
+      fetch: raceFetch,
+    })
+    const raceRes = await racePub.publish({ type: 'enable_auto_merge', prNumber: 44 })
+    expect(raceRes._tag).toBe('Err')
+    if (raceRes._tag === 'Err')
+      expect(raceRes.error._tag).toBe('Authorization')
+    expect(concurrentGqlCalls).toHaveLength(2)
+    expect(concurrentGqlCalls[0]).toContain('enablePullRequestAutoMerge')
+    expect(concurrentGqlCalls[1]).toContain('disablePullRequestAutoMerge')
+  })
+
   it('parses repository .pulld.yaml and nested relay/.pulld.yaml with systemProfile and classifierMode observe', async () => {
     const effective = await loadEffectiveRepoPulldConfig(process.cwd(), undefined, ['relay/src/index.ts'])
     expect(effective._tag).toBe('Ok')

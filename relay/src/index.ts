@@ -546,8 +546,19 @@ export class BridgeRelay extends DurableObject<Env> {
         PRIMARY KEY (id, chunk_index)
       )
     `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS snapshot_bindings (
+        snapshot_id TEXT PRIMARY KEY,
+        job_id TEXT,
+        repo TEXT,
+        owner_run TEXT,
+        sealed INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL
+      )
+    `)
     sql.exec('CREATE INDEX IF NOT EXISTS idx_jobs_state_created ON jobs (state, created_at)')
     sql.exec('CREATE INDEX IF NOT EXISTS idx_snapshots_expires ON snapshots (expires_at)')
+    sql.exec('CREATE INDEX IF NOT EXISTS idx_snapshot_bindings_expires ON snapshot_bindings (expires_at)')
     sql.exec(`
       CREATE TABLE IF NOT EXISTS tool_channels (
         job_id TEXT PRIMARY KEY,
@@ -710,8 +721,9 @@ export class BridgeRelay extends DurableObject<Env> {
         await this.failJobsForDaemon(row.daemon_id, 'Daemon disconnected.')
     }
 
-    // 1. Purge expired SQLite snapshots.
+    // 1. Purge expired SQLite snapshots and snapshot ownership bindings.
     this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE expires_at <= ?', now)
+    this.ctx.storage.sql.exec('DELETE FROM snapshot_bindings WHERE expires_at <= ?', now)
 
     // 2. Purge expired R2 snapshots if an R2 bucket is bound.
     let nextR2Snapshot: number | null = null
@@ -881,13 +893,21 @@ export class BridgeRelay extends DurableObject<Env> {
     }))
 
     const jobRows = auth.value._tag === 'Oidc'
-      ? this.ctx.storage.sql
-          .exec<JobRow>(
-            'SELECT * FROM jobs WHERE LOWER(repo) = ? ORDER BY created_at DESC LIMIT ?',
-            auth.value.identity.repository.toLowerCase(),
-            MAX_PS_JOBS,
-          )
-          .toArray()
+      ? (deriveMaxTrustTier(auth.value.identity, auth.value.policy) === 'untrusted'
+          ? this.ctx.storage.sql
+              .exec<JobRow>(
+                'SELECT * FROM jobs WHERE LOWER(repo) = ? AND trust_tier = \'untrusted\' ORDER BY created_at DESC LIMIT ?',
+                auth.value.identity.repository.toLowerCase(),
+                MAX_PS_JOBS,
+              )
+              .toArray()
+          : this.ctx.storage.sql
+              .exec<JobRow>(
+                'SELECT * FROM jobs WHERE LOWER(repo) = ? ORDER BY created_at DESC LIMIT ?',
+                auth.value.identity.repository.toLowerCase(),
+                MAX_PS_JOBS,
+              )
+              .toArray())
       : this.ctx.storage.sql
           .exec<JobRow>('SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?', MAX_PS_JOBS)
           .toArray()
@@ -920,15 +940,26 @@ export class BridgeRelay extends DurableObject<Env> {
     const now = Date.now()
     const expiresAt = now + SNAPSHOT_TTL_MS
     const ownerRepo = auth.value._tag === 'Oidc' ? auth.value.identity.repository.toLowerCase() : null
+    const ownerRun = auth.value._tag === 'Oidc' ? this.oidcOwnerRun(auth.value.identity) : null
 
-    if (ownerRepo !== null) {
-      let existingRepo: string | null = null
-      let existingExpiresAt = 0
+    this.ctx.storage.sql.exec('DELETE FROM snapshot_bindings WHERE snapshot_id = ? AND expires_at <= ?', snapshotId, now)
+    const existingBinding = this.ctx.storage.sql
+      .exec<{ job_id: string | null, repo: string | null, owner_run: string | null, sealed: number, expires_at: number }>(
+        'SELECT job_id, repo, owner_run, sealed, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
+        snapshotId,
+      )
+      .toArray()[0]
+
+    let existingRepo: string | null = existingBinding?.repo?.toLowerCase() ?? null
+    let existingOwnerRun: string | null = existingBinding?.owner_run ?? null
+    let existingExpiresAt = existingBinding?.expires_at ?? 0
+    if (existingExpiresAt <= now) {
       if (this.env.SNAPSHOTS) {
-        const existingHead = await this.env.SNAPSHOTS.head(snapshotId)
+        const existingHead = await this.readR2SnapshotMeta(this.env.SNAPSHOTS, snapshotId)
         if (existingHead) {
-          existingRepo = existingHead.customMetadata?.repo?.toLowerCase() ?? null
-          existingExpiresAt = Number(existingHead.customMetadata?.expiresAt ?? '0')
+          existingRepo = existingHead.repo
+          existingOwnerRun = existingHead.ownerRun
+          existingExpiresAt = existingHead.expiresAt
         }
       }
       else {
@@ -940,9 +971,14 @@ export class BridgeRelay extends DurableObject<Env> {
           existingExpiresAt = existingRow.expires_at
         }
       }
-      if (existingExpiresAt > now && existingRepo !== null && existingRepo !== ownerRepo) {
+    }
+
+    if (existingExpiresAt > now) {
+      if (ownerRepo !== null && existingRepo !== null && existingRepo !== ownerRepo)
         return errorResponse(403, 'authorization_error', 'Snapshot id already belongs to another repository.')
-      }
+      if (ownerRun !== null && existingOwnerRun !== null && existingOwnerRun !== ownerRun)
+        return errorResponse(403, 'authorization_error', 'Snapshot id already belongs to another workflow run.')
+      return errorResponse(409, 'conflict', 'Snapshot already exists and is immutable.')
     }
 
     if (this.env.SNAPSHOTS) {
@@ -951,6 +987,7 @@ export class BridgeRelay extends DurableObject<Env> {
         customMetadata: {
           expiresAt: String(expiresAt),
           ...(ownerRepo !== null ? { repo: ownerRepo } : {}),
+          ...(ownerRun !== null ? { ownerRun } : {}),
         },
       })
     }
@@ -985,6 +1022,16 @@ export class BridgeRelay extends DurableObject<Env> {
       }
     }
 
+    this.ctx.storage.sql.exec(
+      `INSERT INTO snapshot_bindings (snapshot_id, job_id, repo, owner_run, sealed, expires_at)
+       VALUES (?, NULL, ?, ?, 0, ?)
+       ON CONFLICT(snapshot_id) DO UPDATE SET job_id = NULL, repo = excluded.repo, owner_run = excluded.owner_run, sealed = 0, expires_at = excluded.expires_at`,
+      snapshotId,
+      ownerRepo,
+      ownerRun,
+      expiresAt,
+    )
+
     await this.scheduleCleanupAlarm(expiresAt)
 
     return jsonResponse({
@@ -1005,6 +1052,13 @@ export class BridgeRelay extends DurableObject<Env> {
 
     const now = Date.now()
 
+    const binding = this.ctx.storage.sql
+      .exec<{ repo: string | null, owner_run: string | null, expires_at: number }>(
+        'SELECT repo, owner_run, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
+        snapshotId,
+      )
+      .toArray()[0]
+
     if (this.env.SNAPSHOTS) {
       const obj = await this.env.SNAPSHOTS.get(snapshotId)
       if (!obj)
@@ -1013,11 +1067,13 @@ export class BridgeRelay extends DurableObject<Env> {
       const expiresAt = Number(obj.customMetadata?.expiresAt ?? '0')
       if (!Number.isFinite(expiresAt) || expiresAt <= now) {
         await this.env.SNAPSHOTS.delete(snapshotId)
+        this.ctx.storage.sql.exec('DELETE FROM snapshot_bindings WHERE snapshot_id = ?', snapshotId)
         return errorResponse(404, 'not_found', 'Snapshot has expired.')
       }
 
-      const storedRepo = obj.customMetadata?.repo?.toLowerCase() ?? null
-      if (auth.value._tag === 'Oidc' && !this.oidcCanAccessSnapshot(auth.value.identity.repository, snapshotId, storedRepo))
+      const storedRepo = obj.customMetadata?.repo?.toLowerCase() ?? binding?.repo?.toLowerCase() ?? null
+      const storedOwnerRun = obj.customMetadata?.ownerRun ?? binding?.owner_run ?? null
+      if (auth.value._tag === 'Oidc' && !this.oidcCanAccessSnapshot(auth.value.identity, storedRepo, storedOwnerRun))
         return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to read this snapshot.')
 
       const data = await obj.arrayBuffer()
@@ -1043,10 +1099,13 @@ export class BridgeRelay extends DurableObject<Env> {
 
     if (first.expires_at <= now) {
       this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE id = ?', snapshotId)
+      this.ctx.storage.sql.exec('DELETE FROM snapshot_bindings WHERE snapshot_id = ?', snapshotId)
       return errorResponse(404, 'not_found', 'Snapshot has expired.')
     }
 
-    if (auth.value._tag === 'Oidc' && !this.oidcCanAccessSnapshot(auth.value.identity.repository, snapshotId, first.repo))
+    const storedRepo = first.repo?.toLowerCase() ?? binding?.repo?.toLowerCase() ?? null
+    const storedOwnerRun = binding?.owner_run ?? null
+    if (auth.value._tag === 'Oidc' && !this.oidcCanAccessSnapshot(auth.value.identity, storedRepo, storedOwnerRun))
       return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to read this snapshot.')
 
     const chunks = rows.map(row => toUint8Array(row.data))
@@ -1070,17 +1129,31 @@ export class BridgeRelay extends DurableObject<Env> {
     })
   }
 
-  private oidcCanAccessSnapshot(oidcRepo: string, snapshotId: string, storedRepo: string | null): boolean {
-    const repoLower = oidcRepo.toLowerCase()
-    if (storedRepo !== null)
-      return storedRepo.toLowerCase() === repoLower
+  private async readR2SnapshotMeta(
+    bucket: R2Bucket,
+    snapshotId: string,
+  ): Promise<{ repo: string | null, ownerRun: string | null, expiresAt: number } | null> {
+    const obj = typeof bucket.head === 'function'
+      ? await bucket.head(snapshotId)
+      : await bucket.get(snapshotId)
+    if (!obj)
+      return null
+    return {
+      repo: obj.customMetadata?.repo?.toLowerCase() ?? null,
+      ownerRun: obj.customMetadata?.ownerRun ?? null,
+      expiresAt: Number(obj.customMetadata?.expiresAt ?? '0'),
+    }
+  }
 
-    // Fallback: permit OIDC caller if a job for that repo explicitly references this snapshot id.
-    const rows = this.ctx.storage.sql
-      .exec<Pick<JobRow, 'spec_json'>>('SELECT spec_json FROM jobs WHERE LOWER(repo) = ?', repoLower)
-      .toArray()
-    const suffix = `/v1/snapshots/${snapshotId}`
-    return rows.some(row => row.spec_json.includes(suffix))
+  private oidcOwnerRun(identity: VerifiedOidcIdentity): string {
+    return identity.runId ? `run:${identity.runId}` : `sub:${identity.subject}`
+  }
+
+  private oidcCanAccessSnapshot(identity: VerifiedOidcIdentity, storedRepo: string | null, storedOwnerRun: string | null): boolean {
+    if (storedRepo === null || storedOwnerRun === null)
+      return false
+    return storedRepo.toLowerCase() === identity.repository.toLowerCase()
+      && storedOwnerRun === this.oidcOwnerRun(identity)
   }
 
   private async handleCreateJob(request: Request): Promise<Response> {
@@ -1136,6 +1209,10 @@ export class BridgeRelay extends DurableObject<Env> {
         : {}),
     }
 
+    let boundSnapshotId: string | undefined
+    let boundSnapshotRepo: string | null = null
+    let boundSnapshotOwnerRun: string | null = null
+    let boundSnapshotExpiresAt = Date.now() + SNAPSHOT_TTL_MS
     if (spec.snapshotUrl !== undefined) {
       let parsedSnapUrl: URL
       let requestOrigin: string
@@ -1151,26 +1228,48 @@ export class BridgeRelay extends DurableObject<Env> {
         return errorResponse(400, 'invalid_request_error', 'snapshotUrl must point to /v1/snapshots/<id> on this relay.')
       }
       const snapshotId = snapMatch[1]!
+      const nowSnap = Date.now()
+      const binding = this.ctx.storage.sql
+        .exec<{ job_id: string | null, repo: string | null, owner_run: string | null, sealed: number, expires_at: number }>(
+          'SELECT job_id, repo, owner_run, sealed, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
+          snapshotId,
+        )
+        .toArray()[0]
+
+      if (binding && binding.expires_at > nowSnap && binding.sealed === 1 && binding.job_id !== spec.id) {
+        return errorResponse(409, 'conflict', 'Referenced snapshot is already sealed to another job.')
+      }
+
+      let storedRepo: string | null = binding?.repo ?? null
+      let storedOwnerRun: string | null = binding?.owner_run ?? null
+      let storedExpiresAt = binding?.expires_at ?? 0
+      if (this.env.SNAPSHOTS) {
+        const head = await this.readR2SnapshotMeta(this.env.SNAPSHOTS, snapshotId)
+        if (!head)
+          return errorResponse(404, 'not_found', 'Referenced snapshot was not found.')
+        storedRepo = head.repo ?? storedRepo
+        storedOwnerRun = head.ownerRun ?? storedOwnerRun
+        storedExpiresAt = Number.isFinite(head.expiresAt) ? head.expiresAt : storedExpiresAt
+      }
+      else {
+        const row = this.ctx.storage.sql
+          .exec<{ repo: string | null, expires_at: number }>('SELECT repo, expires_at FROM snapshots WHERE id = ? LIMIT 1', snapshotId)
+          .toArray()[0]
+        if (!row)
+          return errorResponse(404, 'not_found', 'Referenced snapshot was not found.')
+        storedRepo = row.repo ?? storedRepo
+        storedExpiresAt = row.expires_at
+      }
+
       if (auth.value._tag === 'Oidc') {
-        let storedRepo: string | null = null
-        if (this.env.SNAPSHOTS) {
-          const head = await this.env.SNAPSHOTS.head(snapshotId)
-          if (!head)
-            return errorResponse(404, 'not_found', 'Referenced snapshot was not found.')
-          storedRepo = head.customMetadata?.repo ?? null
-        }
-        else {
-          const row = this.ctx.storage.sql
-            .exec<{ repo: string | null }>('SELECT repo FROM snapshots WHERE id = ? LIMIT 1', snapshotId)
-            .toArray()[0]
-          if (!row)
-            return errorResponse(404, 'not_found', 'Referenced snapshot was not found.')
-          storedRepo = row.repo
-        }
-        if (storedRepo === null || storedRepo.toLowerCase() !== repoFull.toLowerCase()) {
-          return errorResponse(403, 'authorization_error', 'Referenced snapshot does not belong to this repository.')
+        if (!this.oidcCanAccessSnapshot(auth.value.identity, storedRepo, storedOwnerRun)) {
+          return errorResponse(403, 'authorization_error', 'Referenced snapshot does not belong to this workflow run.')
         }
       }
+      boundSnapshotId = snapshotId
+      boundSnapshotRepo = storedRepo?.toLowerCase() ?? (auth.value._tag === 'Oidc' ? repoFull.toLowerCase() : null)
+      boundSnapshotOwnerRun = storedOwnerRun ?? (auth.value._tag === 'Oidc' ? this.oidcOwnerRun(auth.value.identity) : null)
+      boundSnapshotExpiresAt = storedExpiresAt > nowSnap ? storedExpiresAt : nowSnap + SNAPSHOT_TTL_MS
     }
 
     const existing = this.getJob(spec.id)
@@ -1178,6 +1277,18 @@ export class BridgeRelay extends DurableObject<Env> {
       return errorResponse(409, 'conflict', `Job ${spec.id} already exists.`)
 
     const now = Date.now()
+    if (boundSnapshotId !== undefined) {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO snapshot_bindings (snapshot_id, job_id, repo, owner_run, sealed, expires_at)
+         VALUES (?, ?, ?, ?, 1, ?)
+         ON CONFLICT(snapshot_id) DO UPDATE SET job_id = excluded.job_id, sealed = 1, repo = COALESCE(snapshot_bindings.repo, excluded.repo), owner_run = COALESCE(snapshot_bindings.owner_run, excluded.owner_run)`,
+        boundSnapshotId,
+        spec.id,
+        boundSnapshotRepo,
+        boundSnapshotOwnerRun,
+        boundSnapshotExpiresAt,
+      )
+    }
     const queuedEvent: JobEventPayload = {
       type: 'job.queued',
       repo: repoFull,

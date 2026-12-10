@@ -432,6 +432,7 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
       PULLD_BRIDGE_SECRET: 'bridge-secret',
       PULLD_OIDC_ALLOWED_REPOS: 'harlan-zw/pulld,harlan-zw/mdream',
       PULLD_OIDC_ALLOWED_WORKFLOW_REFS: 'harlan-zw/pulld/.github/workflows/reusable-review.yml@,harlan-zw/pulld/.github/workflows/pulld-review.yml@',
+      PULLD_OIDC_ALLOWED_TRUSTED_ACTORS: 'harlan-zw',
       BRIDGE_RELAY: {
         getByName: () => relay,
       },
@@ -529,6 +530,164 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     const sentFrame = JSON.parse(daemonSocket.sent[0]!) as { _tag: string, job: { id: string } }
     expect(sentFrame._tag).toBe('JobAssign')
     expect(sentFrame.job.id).toBe('job_valid_oidc')
+
+    // 5. Snapshot ownership is bound to uploading workflow run, sealed on job creation, and hidden from untrusted /v1/ps callers
+    const trustedJwt = await signJwt(
+      key.privateKey,
+      { alg: 'RS256', kid: key.kid },
+      makeClaims({
+        run_id: '777777777',
+        actor: 'harlan-zw',
+        head_repository_id: '123456',
+      }),
+    )
+    const trustedJobRes = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/jobs`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'authorization': `Bearer ${trustedJwt}`,
+        },
+        body: JSON.stringify({
+          ...makeJobSpec('harlan-zw', 'pulld', 'job_trusted_oidc'),
+          trustTier: 'trusted',
+        }),
+      }),
+      env as never,
+    )
+    expect(trustedJobRes.status).toBe(201)
+
+    const untrustedJwt = await signJwt(
+      key.privateKey,
+      { alg: 'RS256', kid: key.kid },
+      makeClaims({
+        run_id: '555555555',
+        actor: 'external-contributor',
+        head_repository_id: '999999',
+      }),
+    )
+
+    const psUntrustedRes = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/ps`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${untrustedJwt}` },
+      }),
+      env as never,
+    )
+    expect(psUntrustedRes.status).toBe(200)
+    const psUntrusted = await psUntrustedRes.json() as { jobs: Array<{ id: string }> }
+    expect(psUntrusted.jobs.some(j => j.id === 'job_trusted_oidc')).toBe(false)
+
+    const snapPutRes = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01`, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/octet-stream',
+          'authorization': `Bearer ${validJwt}`,
+        },
+        body: new Uint8Array([1, 2, 3, 4]),
+      }),
+      env as never,
+    )
+    expect(snapPutRes.status).toBe(201)
+
+    // Untrusted workflow run in same repo cannot overwrite or read the trusted run's snapshot
+    const untrustedOverwrite = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01`, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/octet-stream',
+          'authorization': `Bearer ${untrustedJwt}`,
+        },
+        body: new Uint8Array([9, 9, 9]),
+      }),
+      env as never,
+    )
+    expect(untrustedOverwrite.status).toBe(403)
+
+    const untrustedRead = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01`, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${untrustedJwt}` },
+      }),
+      env as never,
+    )
+    expect(untrustedRead.status).toBe(403)
+
+    // Same run cannot overwrite immutable snapshot either (409)
+    const sameRunOverwrite = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01`, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/octet-stream',
+          'authorization': `Bearer ${validJwt}`,
+        },
+        body: new Uint8Array([5, 6, 7]),
+      }),
+      env as never,
+    )
+    expect(sameRunOverwrite.status).toBe(409)
+
+    // Untrusted run cannot attach another run's snapshot to a job
+    const untrustedAttach = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/jobs`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'authorization': `Bearer ${untrustedJwt}`,
+        },
+        body: JSON.stringify({
+          ...makeJobSpec('harlan-zw', 'pulld', 'job_untrusted_steal'),
+          snapshotUrl: `${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01`,
+        }),
+      }),
+      env as never,
+    )
+    expect(untrustedAttach.status).toBe(403)
+
+    // Uploading run queues job with snapshot (sealing it); second job cannot reuse the sealed snapshot
+    const sealedJobRes = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/jobs`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'authorization': `Bearer ${validJwt}`,
+        },
+        body: JSON.stringify({
+          ...makeJobSpec('harlan-zw', 'pulld', 'job_sealed_01'),
+          snapshotUrl: `${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01`,
+        }),
+      }),
+      env as never,
+    )
+    expect(sealedJobRes.status).toBe(201)
+
+    const reuseSealedRes = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/jobs`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'authorization': `Bearer ${validJwt}`,
+        },
+        body: JSON.stringify({
+          ...makeJobSpec('harlan-zw', 'pulld', 'job_sealed_02'),
+          snapshotUrl: `${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01`,
+        }),
+      }),
+      env as never,
+    )
+    expect(reuseSealedRes.status).toBe(409)
+
+    // Bridge-secret daemon can still fetch the sealed snapshot cleanly
+    const daemonGetRes = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01`, {
+        method: 'GET',
+        headers: { authorization: 'Bearer bridge-secret' },
+      }),
+      env as never,
+    )
+    expect(daemonGetRes.status).toBe(200)
+    expect(new Uint8Array(await daemonGetRes.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3, 4]))
   })
 
   it('rejects @refs/pull/ suffixes on trailing-@ workflow ref allowlist rules while allowing heads, tags, and 40-char SHAs', async () => {
