@@ -134,17 +134,21 @@ jobs:
 
 `dependency-updates` opens stacked pull requests (minor/patch first, majors stacked on top) and `ci-review` skips waking the daemon when recent runs are green.
 
-For custom checks with isolated credentials (see [examples/automations/sentry.ts](./examples/automations/sentry.ts)), pass `script:` and `tool-secrets` so `SENTRY_AUTH_TOKEN` stays inside the runner and never reaches the daemon:
+For custom checks with isolated credentials (see [examples/automations/sentry.ts](./examples/automations/sentry.ts)), pass `script:`, optional non-secret `script-env:`, and `tool-secrets` so `SENTRY_AUTH_TOKEN` stays inside the runner and never reaches the daemon:
 
 ```yaml
 with:
   script: examples/automations/sentry.ts
+  script-env: |
+    SENTRY_PROJECTS=web,worker
   verify: pnpm check
 secrets:
   tool-secrets: 'SENTRY_AUTH_TOKEN=${{ secrets.SENTRY_AUTH_TOKEN }}'
 ```
 
 Test custom tools locally with `SENTRY_AUTH_TOKEN` in `.env`: `pulld tool sentry-issue --issue-id 123 --local --tools examples/automations/sentry.ts --env-file .env`.
+
+Additional portable site automations (`seo-review.ts`, `vitals-review.ts`, `d1-query-review.ts`, `perf-review.ts`, `daily-checkin.ts`, and `ci-watch.ts`) live in [examples/automations/](./examples/automations/); see [Configure workflows](./docs/guides/workflows.md#example-automation-scripts).
 
 ## Guides
 

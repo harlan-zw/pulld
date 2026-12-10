@@ -176,6 +176,8 @@ export interface RunAutomationScriptOptions {
   stateIssue?: StateIssueContext | null
   githubToken?: string
   env?: NodeJS.ProcessEnv
+  /** Non-secret caller configuration variables exposed strictly on `ctx.env` (never forwarded to `gh` or `exec` subprocesses). */
+  scriptEnv?: Readonly<Record<string, string>>
   toolSecrets?: Readonly<Record<string, string>>
   /** When true (Action mode), declared secrets resolve ONLY from `toolSecrets` and never fall back to `env`/`process.env`. */
   strictToolSecrets?: boolean
@@ -829,15 +831,23 @@ function createAbortError(message: string): Error {
   return error
 }
 
-function buildContextNonSecretEnv(sourceEnv: NodeJS.ProcessEnv): Record<string, string> {
+function buildContextNonSecretEnv(
+  sourceEnv: NodeJS.ProcessEnv,
+  scriptEnv?: Readonly<Record<string, string>>,
+): Record<string, string> {
   const out: Record<string, string> = {}
-  for (const [key, value] of Object.entries(sourceEnv)) {
-    if (value === undefined)
-      continue
-    if (SECRET_ENV_KEY_PATTERN.test(key) || ACTION_INTERNAL_ENV_PATTERN.test(key) || isReservedPlatformSecretKey(key))
-      continue
-    out[key] = value
+  const append = (entries: Readonly<Record<string, string | undefined>>): void => {
+    for (const [key, value] of Object.entries(entries)) {
+      if (value === undefined)
+        continue
+      if (SECRET_ENV_KEY_PATTERN.test(key) || ACTION_INTERNAL_ENV_PATTERN.test(key) || isReservedPlatformSecretKey(key))
+        continue
+      out[key] = value
+    }
   }
+  append(sourceEnv)
+  if (scriptEnv)
+    append(scriptEnv)
   return out
 }
 
@@ -1485,7 +1495,7 @@ async function runIsolatedRepoTool(options: {
   const declaredSecrets = ctx.secrets ?? {}
   const childEnv = buildSanitizedSubprocessEnv(sourceEnv, { ...declaredSecrets })
   const sanitizedExecEnv = sanitizeAutomationEnv(sourceEnv)
-  const nonSecretCtxEnv = buildContextNonSecretEnv(sourceEnv)
+  const nonSecretCtxEnv = buildContextNonSecretEnv(sourceEnv, ctx.scriptEnv)
   const spawnProcess = options.spawnProcess ?? spawnAutomationProcess
   const useProxyFetch = ctx.fetch !== undefined && ctx.fetch !== globalThis.fetch
   const getScrubOpts = (): ScrubberOptions => (ctx.privateDetails && ctx.privateDetails.length > 0 ? { privateDetails: ctx.privateDetails } : {})
@@ -1957,7 +1967,7 @@ export async function runAutomationModule(
 
   const sourceEnv = options.env ?? process.env
   const sanitizedEnv = sanitizeAutomationEnv(sourceEnv)
-  const nonSecretCtxEnv = buildContextNonSecretEnv(sourceEnv)
+  const nonSecretCtxEnv = buildContextNonSecretEnv(sourceEnv, options.scriptEnv)
   const githubToken = options.githubToken ?? sourceEnv.GH_TOKEN ?? sourceEnv.GITHUB_TOKEN
   const spawnProcess = options.spawnProcess ?? spawnAutomationProcess
   const log = options.log ?? (() => {})

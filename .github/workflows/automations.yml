@@ -18,6 +18,11 @@ on:
         required: false
         default: ''
         type: string
+      script-env:
+        description: Optional multiline KEY=VALUE lines or JSON object of non-secret configuration variables passed to automation scripts and brokered tools via ctx.env.
+        required: false
+        default: ''
+        type: string
       prompt:
         description: Inline task prompt for the agent (overrides the default routine prompt).
         required: false
@@ -440,6 +445,7 @@ jobs:
           INPUT_PRIORITY: ${{ inputs.priority }}
           INPUT_ROUTINE: ${{ inputs.routine }}
           INPUT_AUTOMATION_SCRIPT: ${{ inputs.script }}
+          INPUT_SCRIPT_ENV: ${{ inputs.script-env }}
           INPUT_PROMPT: ${{ inputs.prompt || steps.prepare.outputs.default_prompt }}
           INPUT_PROMPT_FILE: ${{ inputs.prompt-file }}
           INPUT_AGENT: ${{ inputs.agent }}

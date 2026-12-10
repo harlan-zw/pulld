@@ -73,6 +73,7 @@ export interface PulldToolContext {
   githubToken?: string
   privateDetails?: readonly string[]
   env?: NodeJS.ProcessEnv
+  scriptEnv?: Readonly<Record<string, string>>
   secrets?: Readonly<Record<string, string>>
   fetch?: typeof globalThis.fetch
   signal: AbortSignal
@@ -134,6 +135,7 @@ export interface PulldToolExecuteContext {
   githubToken?: string
   privateDetails?: readonly string[]
   env?: NodeJS.ProcessEnv
+  scriptEnv?: Readonly<Record<string, string>>
   toolSecrets?: Readonly<Record<string, string>>
   /** When true (Action mode), declared secrets resolve ONLY from `toolSecrets` and never fall back to `env`/`process.env`. */
   strictToolSecrets?: boolean
@@ -606,6 +608,7 @@ export function createPulldToolRegistry(
         ...(ctx.githubToken !== undefined ? { githubToken: ctx.githubToken } : {}),
         ...(privateDetails.length > 0 ? { privateDetails: [...privateDetails] } : {}),
         env: ctx.env ?? process.env,
+        ...(ctx.scriptEnv !== undefined ? { scriptEnv: ctx.scriptEnv } : {}),
         ...(resolvedSecrets !== undefined ? { secrets: resolvedSecrets } : {}),
         fetch: bindFetchWithSignal(ctx.fetch ?? globalThis.fetch, controller.signal),
         signal: controller.signal,
