@@ -177,7 +177,8 @@ describe('renderCanonicalReviewComment', () => {
     const lines = rendered.split('\n')
     expect(lines[0]).toBe(formatOverviewMarker(47))
     expect(lines[1]).toBe(formatReviewedShaMarker(SHA))
-    expect(lines[2]).toBe('🟢 **Ready**')
+    expect(lines[2]).toBe('<!-- pulld:reviewed-base:main -->')
+    expect(lines[3]).toBe('🟢 **Ready**')
     expect(rendered).toContain(`No issues found in [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}).`)
     expect(rendered).toContain('<sub>pulld automated review · `claude` · a person merges</sub>')
     expect(rendered).not.toContain('<details>')
@@ -1043,7 +1044,8 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
     })
 
     const lines = rendered.split('\n')
-    expect(lines[2]).toBe('⚪ **Delicate** · protected path · 1 follow-up · V80')
+    expect(lines[2]).toBe('<!-- pulld:reviewed-base:main -->')
+    expect(lines[3]).toBe('⚪ **Delicate** · protected path · 1 follow-up · V80')
 
     const expectedBreakdown = [
       '<details><summary>Score breakdown</summary>',
