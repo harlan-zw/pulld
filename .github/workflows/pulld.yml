@@ -108,8 +108,6 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
-      checks: read
-      statuses: read
     steps:
       - name: Resolve pull request target
         id: pr_meta

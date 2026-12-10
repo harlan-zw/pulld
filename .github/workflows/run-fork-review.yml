@@ -71,8 +71,6 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
-      checks: read
-      statuses: read
     steps:
       - name: Setup Node.js 24
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
