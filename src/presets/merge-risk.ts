@@ -40,6 +40,8 @@ export interface MergeRiskFloorOptions {
   hasMergeConflicts?: boolean
   /** True when the diff includes binary files that cannot be line-audited. */
   hasBinaryFiles?: boolean
+  /** True only for verified CVE dependency manifest/lockfile bumps where CI passed with no source edits. */
+  allowCveDependencyFastTrack?: boolean
 }
 
 export interface MergeRiskFloorResult {
@@ -80,6 +82,12 @@ export function isProsePath(path: string, extraProtectedPaths: readonly string[]
   if (isProtectedPath(path, extraProtectedPaths) || NON_PROSE_TXT_PATTERN.test(path))
     return false
   return PROSE_FILE_PATTERN.test(path)
+}
+
+const CVE_DEPENDENCY_MANIFEST_PATTERN = /(?:^|\/)(?:package\.json|pnpm-workspace\.yaml|pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?)$/i
+
+function isCveDependencyManifestPath(path: string): boolean {
+  return CVE_DEPENDENCY_MANIFEST_PATTERN.test(path)
 }
 
 function touchedPaths(file: PullRequestFile): string[] {
@@ -136,11 +144,19 @@ export function evaluateMergeRiskFloor(
   const protectedPath = touched.find(path => isProtectedPath(path, extraProtected))
   const hasProtectedPaths = protectedPath !== undefined
 
-  const sensitivePath = touched.find(path => policy.sensitivePaths.some(pattern => matchesGlob(path, pattern)))
+  const cveFastTrackApplies = options.allowCveDependencyFastTrack === true
+    && touched.length > 0
+    && touched.every(isCveDependencyManifestPath)
+
+  const sensitivePath = touched.find(path =>
+    !(cveFastTrackApplies && isCveDependencyManifestPath(path))
+    && policy.sensitivePaths.some(pattern => matchesGlob(path, pattern)),
+  )
   const hasSensitivePaths = sensitivePath !== undefined
 
   const isProtectedOrSensitive = (path: string): boolean =>
-    isProtectedPath(path, extraProtected) || policy.sensitivePaths.some(pattern => matchesGlob(path, pattern))
+    isProtectedPath(path, extraProtected)
+    || (!(cveFastTrackApplies && isCveDependencyManifestPath(path)) && policy.sensitivePaths.some(pattern => matchesGlob(path, pattern)))
 
   const effectiveFiles = (ignorePatterns.length > 0 || policy.perFileIgnorePaths !== undefined)
     ? files.filter((file) => {
@@ -232,7 +248,7 @@ export function evaluateMergeRiskFloor(
       risk = { _tag: 'Reviewable', reason }
       reasons.push(reason)
     }
-    if (risk._tag === 'Contained' && policy.requireTestChange && !isProseOnly && prodFileEntries.length > 0 && addedOrUpdatedTests.length === 0) {
+    if (risk._tag === 'Contained' && policy.requireTestChange && !isProseOnly && !cveFastTrackApplies && prodFileEntries.length > 0 && addedOrUpdatedTests.length === 0) {
       const reason = 'No test changed beside the change.'
       risk = { _tag: 'Reviewable', reason }
       reasons.push(reason)

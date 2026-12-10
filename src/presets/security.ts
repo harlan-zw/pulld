@@ -2,7 +2,7 @@ import type { ReviewFindingProposal } from '../protocol.ts'
 import type { SystemRiskProfile } from './classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './merge-risk.ts'
 import type { SpecialistRole } from './policy.ts'
-import { findingFingerprint } from '../review-format.ts'
+import { findingFingerprint, FOLLOW_UP_CONFIDENCE_FLOOR } from '../review-format.ts'
 import { isPureLockfile, isPureTestFile } from './merge-risk.ts'
 import { hasAdvisoryFindingRisk, isBlockingFinding, sanitizeConfidence } from './scoring.ts'
 
@@ -15,6 +15,7 @@ export interface SecurityPassGateInput {
   files: readonly PullRequestFile[]
   floor: MergeRiskFloorResult
   isAutoMergeCandidate: boolean
+  isCveFastTrack?: boolean
   isExternalFork?: boolean
   systemProfile?: SystemRiskProfile
 }
@@ -47,10 +48,12 @@ const FINDING_SEVERITY_RANK: Record<ReviewFindingProposal['severity'], number> =
 
 function findingMergeImpactRank(finding: ReviewFindingProposal): number {
   if (isBlockingFinding(finding))
-    return 4
+    return 5
   if (hasAdvisoryFindingRisk([finding]))
-    return 3
+    return 4
   if (finding.severity === 'medium' && sanitizeConfidence(finding.confidence) >= 80)
+    return 3
+  if (finding.severity !== 'low' && sanitizeConfidence(finding.confidence) >= FOLLOW_UP_CONFIDENCE_FLOOR)
     return 2
   return 1
 }
@@ -140,10 +143,12 @@ export function shouldRunDedicatedSecurityPass(input: SecurityPassGateInput): Se
   if (input.floor.isProseOnly)
     return { _tag: 'Skip', reason: 'Pure prose/documentation pull request.' }
 
-  if (input.floor.prodFiles === 0)
+  if (input.floor.prodFiles === 0 && !input.isCveFastTrack)
     return { _tag: 'Skip', reason: 'Only test or lockfile paths changed.' }
 
   const reasons: string[] = []
+  if (input.isCveFastTrack)
+    reasons.push('CVE dependency fast-track')
   if (input.floor.hasProtectedPaths)
     reasons.push('touches protected paths')
   if (input.floor.hasSensitivePaths)

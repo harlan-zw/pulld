@@ -6,6 +6,7 @@ import { githubId, githubObject } from '../github-auth.ts'
 import { mapGitHubPullRequestFiles } from '../github.ts'
 import { evaluateMergeRiskFloor } from '../presets/merge-risk.ts'
 import { isBlockingFinding } from '../presets/scoring.ts'
+import { evaluateCveDependencyFastTrack } from '../presets/security.ts'
 import { isProtectedPath } from '../profile.ts'
 import {
   cleanFindingSummary,
@@ -712,10 +713,25 @@ export async function publishEnableAutoMerge(
 
   if (options.mergeRiskPolicy) {
     const hasMergeConflicts = prObj.mergeable_state === 'dirty'
+    const rawPrLabels = Array.isArray(prObj.labels) ? prObj.labels : []
+    const prLabelNames = rawPrLabels
+      .map(item => githubObject(item)?.name)
+      .filter((name): name is string => typeof name === 'string')
+    const verifiedCveFastTrack = options.cveFastTrackEligible === true
+      && evaluateCveDependencyFastTrack({
+        title: typeof prObj.title === 'string' ? prObj.title : '',
+        ...(typeof prObj.body === 'string' ? { body: prObj.body } : {}),
+        labels: prLabelNames,
+        files: prFiles,
+        isTrustedAuthor: true,
+        hasProtectedPaths: blockedPaths.length > 0,
+        ciPassing: true,
+      })._tag === 'Eligible'
     const floor = evaluateMergeRiskFloor(prFiles, options.mergeRiskPolicy, {
       ...(options.protectedPaths ? { extraProtectedPaths: options.protectedPaths } : {}),
       ...(options.mergeRiskPolicy.ignorePaths ? { ignorePaths: options.mergeRiskPolicy.ignorePaths } : {}),
       ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
+      ...(verifiedCveFastTrack ? { allowCveDependencyFastTrack: true } : {}),
     })
     if (floor.risk._tag !== 'Contained' || floor.hasProtectedPaths || floor.hasSensitivePaths || hasMergeConflicts) {
       const detail = floor.reasons[0] ?? (floor.risk._tag !== 'Contained' ? floor.risk.reason : 'Pull request is not contained.')

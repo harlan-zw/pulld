@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runAction } from '../src/action.ts'
 import { evaluateMainHealthGate, fetchDefaultBranchHealth } from '../src/action/baseline.ts'
+import { evaluatePostReviewGovernance } from '../src/action/router.ts'
 import { runCli } from '../src/cli.ts'
 import {
   collectEvalFixturesFromGitHub,
@@ -23,6 +24,7 @@ import { runFleetDigest } from '../src/fleet.ts'
 import { createGitHubRestHelper } from '../src/github.ts'
 import { classifyDeterministicIntentDelta } from '../src/intent-delta.ts'
 import {
+  collectGitHubOutcomeRecords,
   computeDxFunnelMetrics,
   evaluateOutcomeCircuitBreaker,
   renderOutcomeHealthSection,
@@ -37,8 +39,10 @@ import {
   shouldRunDedicatedSecurityPass,
 } from '../src/presets/index.ts'
 import { isProtectedPath } from '../src/profile.ts'
+import { createSafeOutputsPublisher } from '../src/publisher.ts'
 import {
   combineEffectiveRepoPulldConfigs,
+  defaultRepoPulldConfig,
   loadEffectiveRepoPulldConfig,
   mergeNestedRepoPulldConfig,
   parseRepoPulldConfigYaml,
@@ -1450,5 +1454,278 @@ describe('incomplete required security pass fails closed', () => {
     })
     expect(resD._tag).toBe('Ok')
     expect(jobCountD).toBe(2)
+  })
+})
+
+describe('cve fast-track under balanced, autoMerge veto, visible follow-ups, and live fleet outcomes', () => {
+  it('allows verified CVE dependency fast-track to clear balanced governance and publisher auto-merge, and still runs security pass on lockfile-only CVE bumps', async () => {
+    const repoConfig = defaultRepoPulldConfig()
+    const balancedPolicy = repoConfig.policy
+    const cveFiles = [
+      makeFile('package.json', { additions: 1, deletions: 1 }),
+      makeFile('pnpm-lock.yaml', { additions: 20, deletions: 18 }),
+    ]
+
+    // Without CVE fast-track exemption, balanced marks package.json as Sensitive.
+    const defaultFloor = evaluateMergeRiskFloor(cveFiles, balancedPolicy.mergeRisk)
+    expect(defaultFloor.risk._tag).toBe('Sensitive')
+
+    // With verified CVE fast-track exemption, manifest+lockfile-only stays Contained and clears balanced governance.
+    const cveFloor = evaluateMergeRiskFloor(cveFiles, balancedPolicy.mergeRisk, { allowCveDependencyFastTrack: true })
+    expect(cveFloor.risk._tag).toBe('Contained')
+    expect(cveFloor.easeFloor).toBe(5)
+
+    const gov = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 20,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        worth: 3,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+      },
+      floor: cveFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig,
+      ciStatus: 'passed',
+      cveFastTrackEligible: true,
+    })
+    expect(gov.autoMergeAllowed).toBe(true)
+
+    // Verify end-to-end through createSafeOutputsPublisher (re-verifies live PR files before enabling auto-merge).
+    let gqlEnabled = false
+    const pubFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/pulls/20')) {
+        return new Response(JSON.stringify({
+          state: 'open',
+          node_id: 'PR_kwDO20',
+          title: 'chore(deps): fix CVE-2026-12345 in tar',
+          body: 'Patches CVE-2026-12345',
+          labels: [{ name: 'security' }],
+          mergeable_state: 'clean',
+          head: { repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/pulls/20/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'package.json', status: 'modified', additions: 1, deletions: 1 },
+          { filename: 'pnpm-lock.yaml', status: 'modified', additions: 20, deletions: 18 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/graphql')) {
+        gqlEnabled = true
+        return new Response(JSON.stringify({ data: { enablePullRequestAutoMerge: { pullRequest: { id: 'PR_kwDO20' } } } }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200 })
+    }
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_tok',
+      mergeRiskPolicy: balancedPolicy.mergeRisk,
+      cveFastTrackEligible: true,
+      fetch: pubFetch,
+    })
+    const pubRes = await publisher.publish({ type: 'enable_auto_merge', prNumber: 20 })
+    expect(pubRes._tag).toBe('Ok')
+    expect(gqlEnabled).toBe(true)
+
+    // Lockfile-only CVE fast-track bump must still trigger dedicated security pass when security role is enabled.
+    const lockfileOnly = [makeFile('pnpm-lock.yaml', { additions: 12, deletions: 10 })]
+    const lockFloor = evaluateMergeRiskFloor(lockfileOnly, balancedPolicy.mergeRisk, { allowCveDependencyFastTrack: true })
+    const secDecision = shouldRunDedicatedSecurityPass({
+      reviewers: ['correctness', 'security'],
+      files: lockfileOnly,
+      floor: lockFloor,
+      isAutoMergeCandidate: true,
+      isCveFastTrack: true,
+    })
+    expect(secDecision._tag).toBe('Run')
+  })
+
+  it('respects repo autoMerge: false veto so workflow enable_auto_merge does not force a dedicated security pass on non-boundary files', async () => {
+    const dir = await makeTempDir('pulld-no-automerge-')
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' })
+    await writeFile(join(dir, '.pulld.yaml'), 'preset: strict\nautoMerge: false\n', 'utf8')
+    execFileSync('git', ['add', '.pulld.yaml'], { cwd: dir, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'chore: disable autoMerge'], { cwd: dir, stdio: 'ignore' })
+
+    let lastJobId = ''
+    let jobCount = 0
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        lastJobId = body.id
+        jobCount += 1
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.includes('/pulls/21/files'))
+        return new Response(JSON.stringify([{ filename: 'src/utils/format.ts', status: 'modified', additions: 4, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'GET' && url.includes('/issues/21/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/21/comments'))
+        return new Response(JSON.stringify({ id: 521 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 921 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: dir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 21,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'enable_auto_merge'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: lastJobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 21, event: 'COMMENT', body: '', comments: [], findings: [] } })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+    expect(res._tag).toBe('Ok')
+    expect(jobCount).toBe(1)
+  })
+
+  it('ranks visible follow-ups above hidden low-confidence findings during finding merge', () => {
+    const merged = mergeFindingsPreferringStricter(
+      [{ summary: 'Unbounded cache map', proof: 'hidden', severity: 'high', confidence: 45, path: 'src/cache.ts', line: 8 }],
+      [{ summary: 'Unbounded cache map', proof: 'visible follow-up', severity: 'medium', confidence: 65, path: 'src/cache.ts', line: 8 }],
+    )
+    expect(merged.addedOrUpgraded).toBe(1)
+    expect(merged.findings[0]?.severity).toBe('medium')
+    expect(merged.findings[0]?.confidence).toBe(65)
+  })
+
+  it('collects live GitHub outcomes for fleet digest and renders outer loop health & DX funnel', async () => {
+    const now = new Date('2026-12-10T12:00:00Z')
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/contents/.pulld.yaml'))
+        return new Response('{}', { status: 404 })
+      if (url.includes('/pulls?state=open'))
+        return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/issues?state=open'))
+        return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/pulls?state=closed')) {
+        return new Response(JSON.stringify([
+          {
+            number: 52,
+            title: 'Revert "feat: tweak cache (#50)"',
+            body: 'Reverts #50',
+            created_at: '2026-12-09T11:00:00Z',
+            updated_at: '2026-12-09T12:00:00Z',
+            merged_at: '2026-12-09T12:00:00Z',
+            head: { sha: 'sha52' },
+            auto_merge: null,
+            labels: [],
+          },
+          {
+            number: 51,
+            title: 'fix: fix regression from #49',
+            body: 'Fixes regression from #49',
+            created_at: '2026-12-08T10:00:00Z',
+            updated_at: '2026-12-08T12:00:00Z',
+            merged_at: '2026-12-08T12:00:00Z',
+            head: { sha: 'sha51' },
+            auto_merge: null,
+            labels: [],
+          },
+          {
+            number: 50,
+            title: 'feat: tweak cache',
+            body: '',
+            created_at: '2026-12-07T10:00:00Z',
+            updated_at: '2026-12-07T11:00:00Z',
+            merged_at: '2026-12-07T11:00:00Z',
+            head: { sha: 'sha50' },
+            auto_merge: { enabled_by: { login: 'pulld[bot]' } },
+            labels: [{ name: 'harlan-agent-auto-merge' }],
+          },
+          {
+            number: 49,
+            title: 'feat: add parser',
+            body: '',
+            created_at: '2026-12-06T09:00:00Z',
+            updated_at: '2026-12-06T12:00:00Z',
+            merged_at: '2026-12-06T12:00:00Z',
+            head: { sha: 'sha49' },
+            auto_merge: null,
+            labels: [],
+          },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const github = createGitHubRestHelper({ token: 'tok', fetch: mockFetch })
+    const collected = await collectGitHubOutcomeRecords({
+      repo: 'harlan-zw/pulld',
+      github,
+      now,
+      windowDays: 30,
+    })
+    expect(collected._tag).toBe('Ok')
+    if (collected._tag === 'Ok') {
+      expect(collected.value).toHaveLength(4)
+      const pr50 = collected.value.find(r => r.prNumber === 50)
+      const pr49 = collected.value.find(r => r.prNumber === 49)
+      expect(pr50?.outcome).toBe('reverted')
+      expect(pr50?.autoMerged).toBe(true)
+      expect(pr49?.outcome).toBe('fix_forward')
+    }
+
+    const digest = await runFleetDigest({
+      repos: ['harlan-zw/pulld'],
+      dryRun: true,
+      token: 'tok',
+      fetch: mockFetch,
+      collectOutcomes: true,
+      updatedAt: now.toISOString(),
+    })
+    expect(digest._tag).toBe('Ok')
+    if (digest._tag === 'Ok') {
+      expect(digest.value.circuitBreaker?._tag).toBe('Tripped')
+      expect(digest.value.body).toContain('Outer loop health & DX funnel')
+      expect(digest.value.body).toContain('pulld:outcomes-summary:')
+    }
+  })
+
+  it('parses repository .pulld.yaml and nested relay/.pulld.yaml with systemProfile and classifierMode observe', async () => {
+    const effective = await loadEffectiveRepoPulldConfig(process.cwd(), undefined, ['relay/src/index.ts'])
+    expect(effective._tag).toBe('Ok')
+    if (effective._tag === 'Ok') {
+      expect(effective.value.classifierMode).toBe('observe')
+      expect(effective.value.systemProfile?.productType).toBe('worker')
+      expect(effective.value.systemProfile?.highCostFailureModes?.length).toBeGreaterThan(0)
+      expect(effective.value.sourcePolicyFiles).toEqual(['.pulld.yaml', 'relay/.pulld.yaml'])
+    }
   })
 })

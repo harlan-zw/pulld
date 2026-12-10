@@ -1,0 +1,17 @@
+nested: inherit
+classifierMode: observe
+systemProfile:
+  productType: worker
+  description: Cloudflare Worker and Durable Object relay brokering authenticated GitHub Actions jobs to local Pulld daemons.
+  highCostFailureModes:
+    - Accepting forged or cross-repository OIDC JWTs or daemon tokens
+    - Cross-tenant job snapshot, WebSocket frame, or tool-call leakage between Durable Objects
+    - Unbounded snapshot uploads or unauthenticated control-plane endpoints
+  invariants:
+    - Every client job submission verifies GitHub Actions OIDC audience, repository, and head SHA before dispatch
+    - Snapshot blobs expire cleanly and stay scoped to the owning job ID
+mergeRisk:
+  maximumChangedFiles: 6
+  maximumChangedLines: 150
+  sensitivePaths:
+    - 'src/**'

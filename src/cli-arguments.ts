@@ -726,6 +726,8 @@ export interface ParsedDigestArgs {
   repos?: string
   digestRepo?: string
   dryRun: boolean
+  collectOutcomes: boolean
+  outcomeWindowDays?: number
   json: boolean
   help: boolean
 }
@@ -733,8 +735,8 @@ export interface ParsedDigestArgs {
 export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigestArgs, TaskFailure> {
   const tokens = tokenizeArgs(
     args,
-    new Set(['--repos', '--digest-repo']),
-    new Set(['--dry-run', '--json']),
+    new Set(['--repos', '--digest-repo', '--outcome-window-days']),
+    new Set(['--dry-run', '--outcomes', '--json']),
   )
   if (tokens._tag === 'Err')
     return tokens
@@ -743,10 +745,20 @@ export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigest
 
   const repos = tokens.value.values.get('--repos')
   const digestRepo = tokens.value.values.get('--digest-repo')
+  const rawWindowDays = tokens.value.values.get('--outcome-window-days')
+  let outcomeWindowDays: number | undefined
+  if (rawWindowDays !== undefined) {
+    const parsed = Number(rawWindowDays)
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 90)
+      return err({ _tag: 'Configuration', message: '--outcome-window-days must be an integer between 1 and 90.' })
+    outcomeWindowDays = parsed
+  }
   return ok({
     ...(repos !== undefined ? { repos } : {}),
     ...(digestRepo !== undefined ? { digestRepo } : {}),
     dryRun: tokens.value.booleans.has('--dry-run'),
+    collectOutcomes: tokens.value.booleans.has('--outcomes'),
+    ...(outcomeWindowDays !== undefined ? { outcomeWindowDays } : {}),
     json: tokens.value.booleans.has('--json'),
     help: tokens.value.booleans.has('--help'),
   })

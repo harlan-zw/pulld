@@ -1766,6 +1766,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let mergeRiskFloor: MergeRiskFloorResult | undefined
   let breakGlassRelaxNonEssential = false
   let pendingSecurityPass: Extract<ReturnType<typeof shouldRunDedicatedSecurityPass>, { _tag: 'Run' }> | undefined
+  let isCveFastTrackEligible = false
   let effectiveModelTier: ModelTier | undefined
   let allowedPrConformanceAuthors: readonly string[] | undefined
   const agentTrace: AgentTraceEntry[] = []
@@ -1855,6 +1856,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           })
         : { _tag: 'Ineligible' as const, reason: cveStructurePrecheck._tag === 'Ineligible' ? cveStructurePrecheck.reason : 'GitHub CI verification unavailable.' }
 
+      if (cveFastTrack._tag === 'Eligible') {
+        isCveFastTrackEligible = true
+        mergeRiskFloor = evaluateMergeRiskFloor(collectedFiles.files, repoConfig.policy.mergeRisk, {
+          ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
+          ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
+          ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
+          ...(collectedFiles.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
+          allowCveDependencyFastTrack: true,
+        })
+      }
+
       if (
         trigger === 'pr_review'
         && trustTier === 'trusted'
@@ -1866,13 +1878,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         log(`[pulld] system: ${cveFastTrack.reason} Enabling CVE fast-track auto-merge.`)
       }
 
+      const autoMergeOptIn = hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel)
+      const repoAllowsAutoMerge = repoConfig.autoMerge !== false || autoMergeOptIn
       const securityDecision = shouldRunDedicatedSecurityPass({
         reviewers: repoConfig.policy.reviewers,
         files: collectedFiles.files,
         floor: mergeRiskFloor,
-        isAutoMergeCandidate: allowedOutputs.includes('enable_auto_merge')
+        isAutoMergeCandidate: repoAllowsAutoMerge && (
+          allowedOutputs.includes('enable_auto_merge')
           || repoConfig.autoMerge === true
-          || hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel),
+          || autoMergeOptIn
+        ),
+        isCveFastTrack: isCveFastTrackEligible,
         isExternalFork: trustTier === 'untrusted',
         ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
       })
@@ -3614,6 +3631,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
       ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
       repairLineage: priorRepairLineage,
+      ...(isCveFastTrackEligible ? { cveFastTrackEligible: true } : {}),
     })
     postReviewGovernance = governance
 
@@ -3746,6 +3764,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
         ...(extra.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
+        ...(isCveFastTrackEligible ? { cveFastTrackEligible: true } : {}),
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,
         fetch: fetchFn,
