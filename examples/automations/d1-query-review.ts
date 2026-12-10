@@ -22,6 +22,7 @@ const DEFAULT_FLEET_TIME_BUDGET_MS = 45_000
 const D1_SWEEP_MARKER_PREFIX = '<!-- pulld:d1-sweep:v2:'
 const MAX_SWEEP_AGE_DAYS = 7
 const MAX_STATE_ISSUE_BODY_CHARS = 15_000
+const STATE_ISSUE_TRUNCATION_THRESHOLD = 11_900
 
 const D1_GROUP_FIELDS = `
         dimensions {
@@ -198,6 +199,7 @@ interface ToolRunContext {
   secrets?: Readonly<Record<string, string>>
   env?: Readonly<Record<string, string>>
   fetch?: typeof globalThis.fetch
+  signal?: AbortSignal
 }
 
 type SqlToken
@@ -551,7 +553,7 @@ interface D1InventoryResult {
 }
 
 interface GraphqlPacer {
-  waitTurn: (deadlineMs?: number) => Promise<boolean>
+  waitTurn: (deadlineMs?: number, signal?: AbortSignal) => Promise<boolean>
 }
 
 interface CloudflareGraphqlAccountPayload {
@@ -567,10 +569,29 @@ interface CloudflareGraphqlAccountPayload {
   priorByDuration?: CloudflareD1Group[]
 }
 
-function sleep(ms: number): Promise<void> {
+function createAbortError(message = 'Operation aborted.'): Error {
+  const error = new Error(message)
+  error.name = 'AbortError'
+  return error
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted)
+    return Promise.reject(createAbortError())
   if (ms <= 0)
     return Promise.resolve()
-  return new Promise(resolve => setTimeout(resolve, ms))
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(createAbortError())
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 function parseRetryAfterMs(headerValue: string | null, attempt: number): number {
@@ -586,11 +607,18 @@ function parseRetryAfterMs(headerValue: string | null, attempt: number): number 
   return fallback
 }
 
-interface D1SweepState {
+interface D1SweepCursorState {
+  seq: number
   asOfDate: string
   fleetKey: string
   clean: boolean
   cursor: string
+}
+
+interface ParsedD1SweepHistory {
+  latestSeq: number
+  activeSweep: D1SweepCursorState | null
+  hasCommentMarkers: boolean
 }
 
 function buildD1FleetKey(input: {
@@ -603,22 +631,62 @@ function buildD1FleetKey(input: {
     .slice(0, 16)
 }
 
-function formatD1SweepMarker(asOfDate: string, fleetKey: string, clean: boolean, cursor: string): string {
-  return `${D1_SWEEP_MARKER_PREFIX}${asOfDate}:${fleetKey}:${clean ? 'clean' : 'dirty'}:${cursor} -->`
+function formatD1SweepMarker(seq: number, asOfDate: string, fleetKey: string, clean: boolean, cursor: string): string {
+  return `${D1_SWEEP_MARKER_PREFIX}${seq}:${asOfDate}:${fleetKey}:${clean ? 'clean' : 'dirty'}:${cursor} -->`
 }
 
-function parseD1SweepState(body: string | undefined): D1SweepState | null {
-  if (!body)
-    return null
-  const match = /<!--\s*pulld:d1-sweep:v2:(\d{4}-\d{2}-\d{2}):([0-9a-f]{16}):(clean|dirty):([\w.-]+)\s*-->/i.exec(body)
-  if (!match?.[1] || !match[2] || !match[3] || !match[4])
-    return null
-  return {
-    asOfDate: match[1],
-    fleetKey: match[2].toLowerCase(),
-    clean: match[3].toLowerCase() === 'clean',
-    cursor: match[4].trim(),
+function formatD1SweepClearMarker(seq: number): string {
+  return `${D1_SWEEP_MARKER_PREFIX}${seq}:clear -->`
+}
+
+function parseD1SweepHistory(stateIssue: { body?: string, comments?: ReadonlyArray<{ body?: string }> } | null | undefined): ParsedD1SweepHistory {
+  if (!stateIssue)
+    return { latestSeq: 0, activeSweep: null, hasCommentMarkers: false }
+
+  let latestSeq = 0
+  let activeSweep: D1SweepCursorState | null = null
+  let hasCommentMarkers = false
+
+  const scanText = (text: string | undefined, isComment: boolean): void => {
+    if (!text)
+      return
+    const cursorPattern = /<!--\s*pulld:d1-sweep:v2:(\d+):(\d{4}-\d{2}-\d{2}):([0-9a-f]{16}):(clean|dirty):([\w.-]+)\s*-->/gi
+    for (const match of text.matchAll(cursorPattern)) {
+      const seq = Number(match[1])
+      if (!Number.isSafeInteger(seq) || seq < 1)
+        continue
+      if (isComment)
+        hasCommentMarkers = true
+      if (seq >= latestSeq) {
+        latestSeq = seq
+        activeSweep = {
+          seq,
+          asOfDate: match[2]!,
+          fleetKey: match[3]!.toLowerCase(),
+          clean: match[4]!.toLowerCase() === 'clean',
+          cursor: match[5]!.trim(),
+        }
+      }
+    }
+    const clearPattern = /<!--\s*pulld:d1-sweep:v2:(\d+):clear\s*-->/gi
+    for (const match of text.matchAll(clearPattern)) {
+      const seq = Number(match[1])
+      if (!Number.isSafeInteger(seq) || seq < 1)
+        continue
+      if (isComment)
+        hasCommentMarkers = true
+      if (seq >= latestSeq) {
+        latestSeq = seq
+        activeSweep = null
+      }
+    }
   }
+
+  scanText(stateIssue.body, false)
+  for (const comment of stateIssue.comments ?? [])
+    scanText(comment.body, true)
+
+  return { latestSeq, activeSweep, hasCommentMarkers }
 }
 
 function stripD1SweepMarkers(body: string): string {
@@ -626,6 +694,12 @@ function stripD1SweepMarkers(body: string): string {
     .replace(/<!--\s*pulld:d1-sweep:v[12]:[^\n>]+-->/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
+}
+
+function isStateIssueBodyPotentiallyTruncated(body: string | undefined): boolean {
+  if (!body)
+    return false
+  return body.endsWith('...[truncated]') || body.length >= STATE_ISSUE_TRUNCATION_THRESHOLD
 }
 
 function sanitizeCursorToken(raw: string): string {
@@ -637,12 +711,16 @@ async function fetchWithDeadline(
   url: string,
   init: RequestInit,
   deadlineMs?: number,
+  signal?: AbortSignal,
 ): Promise<
   | { status: 'ok', response: Response, payloadPromise: () => Promise<unknown>, cleanup: () => void }
   | { status: 'budget_exceeded' }
 > {
+  if (signal?.aborted)
+    throw createAbortError()
+
   if (deadlineMs === undefined) {
-    const response = await fetchFn(url, init)
+    const response = await fetchFn(url, signal ? { ...init, signal } : init)
     return { status: 'ok', response, payloadPromise: () => response.json(), cleanup: () => {} }
   }
 
@@ -653,6 +731,10 @@ async function fetchWithDeadline(
   const controller = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   let resolveTimeout!: () => void
+  const onParentAbort = (): void => {
+    controller.abort()
+  }
+  signal?.addEventListener('abort', onParentAbort, { once: true })
   const timeoutPromise = new Promise<'budget_exceeded'>((resolve) => {
     resolveTimeout = () => resolve('budget_exceeded')
     timer = setTimeout(() => {
@@ -666,6 +748,7 @@ async function fetchWithDeadline(
       clearTimeout(timer)
       timer = undefined
     }
+    signal?.removeEventListener('abort', onParentAbort)
   }
 
   try {
@@ -673,6 +756,8 @@ async function fetchWithDeadline(
       fetchFn(url, { ...init, signal: controller.signal }).then(
         response => ({ status: 'ok' as const, response }),
         (error: unknown) => {
+          if (signal?.aborted)
+            throw createAbortError()
           if (controller.signal.aborted)
             return { status: 'budget_exceeded' as const }
           throw error
@@ -691,6 +776,8 @@ async function fetchWithDeadline(
       cleanup: clearDeadlineTimer,
       payloadPromise: async () => {
         try {
+          if (signal?.aborted)
+            throw createAbortError()
           if (Date.now() >= deadlineMs) {
             controller.abort()
             resolveTimeout()
@@ -700,6 +787,8 @@ async function fetchWithDeadline(
             response.json().then(
               data => ({ status: 'ok' as const, data }),
               (error: unknown) => {
+                if (signal?.aborted)
+                  throw createAbortError()
                 if (controller.signal.aborted)
                   return { status: 'budget_exceeded' as const }
                 throw error
@@ -733,7 +822,9 @@ function createGraphqlPacer(env?: Readonly<Record<string, string>>): GraphqlPace
   let lastRequestAt = 0
 
   return {
-    async waitTurn(deadlineMs?: number): Promise<boolean> {
+    async waitTurn(deadlineMs?: number, signal?: AbortSignal): Promise<boolean> {
+      if (signal?.aborted)
+        throw createAbortError()
       const now = Date.now()
       if (deadlineMs !== undefined && now >= deadlineMs)
         return false
@@ -744,7 +835,7 @@ function createGraphqlPacer(env?: Readonly<Record<string, string>>): GraphqlPace
           const intervalWaitMs = minIntervalMs - sinceLast
           if (deadlineMs !== undefined && now + intervalWaitMs >= deadlineMs)
             return false
-          await sleep(intervalWaitMs)
+          await sleep(intervalWaitMs, signal)
         }
       }
 
@@ -758,7 +849,7 @@ function createGraphqlPacer(env?: Readonly<Record<string, string>>): GraphqlPace
         const waitMs = Math.max(0, windowMs - (afterInterval - timestamps[0]!) + 50)
         if (deadlineMs !== undefined && afterInterval + waitMs >= deadlineMs)
           return false
-        await sleep(waitMs)
+        await sleep(waitMs, signal)
         const afterWait = Date.now()
         if (deadlineMs !== undefined && afterWait >= deadlineMs)
           return false
@@ -780,6 +871,7 @@ async function listD1Databases(
   headers: Record<string, string>,
   fetchFn: typeof globalThis.fetch,
   deadlineMs?: number,
+  signal?: AbortSignal,
 ): Promise<D1InventoryResult> {
   const databases: CloudflareD1Database[] = []
   const seenUuids = new Set<string>()
@@ -792,6 +884,7 @@ async function listD1Databases(
       `${apiBase}/accounts/${encodeURIComponent(accountId)}/d1/database?per_page=${D1_LIST_PER_PAGE}&page=${page}`,
       { headers },
       deadlineMs,
+      signal,
     )
     if (fetched.status === 'budget_exceeded') {
       truncated = true
@@ -852,8 +945,13 @@ async function listD1Databases(
         ? Math.max(1, Math.ceil(totalCount / perPage))
         : null
 
-    const reachedEnd = rows.length === 0
-      || (totalCount !== null && databases.length >= totalCount)
+    if (rows.length === 0) {
+      if (totalPages !== null && page < totalPages)
+        truncated = true
+      break
+    }
+
+    const reachedEnd = (totalCount !== null && databases.length >= totalCount)
       || (totalPages !== null && page >= totalPages)
       || (totalPages === null && totalCount === null && rows.length < perPage)
 
@@ -879,8 +977,9 @@ async function resolveScopedDatabases(
   fetchFn: typeof globalThis.fetch,
   env?: Readonly<Record<string, string>>,
   deadlineMs?: number,
+  signal?: AbortSignal,
 ): Promise<D1InventoryResult> {
-  const { databases: allDatabases, truncated } = await listD1Databases(apiBase, accountId, headers, fetchFn, deadlineMs)
+  const { databases: allDatabases, truncated } = await listD1Databases(apiBase, accountId, headers, fetchFn, deadlineMs, signal)
   const explicitIds = new Set(parseCsvList(env?.D1_DATABASE_IDS))
   const prefixes = parseCsvList(env?.D1_DATABASE_PREFIXES)
   const hasExplicitScope = explicitIds.size > 0 || prefixes.length > 0
@@ -911,9 +1010,10 @@ async function executeD1Graphql(
   query: string,
   variables: Record<string, unknown>,
   deadlineMs?: number,
+  signal?: AbortSignal,
 ): Promise<GraphqlExecuteResult> {
   for (let attempt = 0; attempt <= MAX_GRAPHQL_RETRIES; attempt++) {
-    const hasTurn = await pacer.waitTurn(deadlineMs)
+    const hasTurn = await pacer.waitTurn(deadlineMs, signal)
     if (!hasTurn)
       return { status: 'budget_exceeded' }
 
@@ -926,6 +1026,7 @@ async function executeD1Graphql(
         body: JSON.stringify({ query, variables }),
       },
       deadlineMs,
+      signal,
     )
     if (fetched.status === 'budget_exceeded')
       return { status: 'budget_exceeded' }
@@ -939,7 +1040,7 @@ async function executeD1Graphql(
           const delayMs = parseRetryAfterMs(res.headers?.get?.('retry-after') ?? null, attempt)
           if (deadlineMs !== undefined && Date.now() + delayMs >= deadlineMs)
             return { status: 'budget_exceeded' }
-          await sleep(delayMs)
+          await sleep(delayMs, signal)
           continue
         }
         throw new Error(`Cloudflare D1 GraphQL query failed with HTTP ${res.status} after ${MAX_GRAPHQL_RETRIES + 1} attempts.`)
@@ -977,7 +1078,7 @@ async function executeD1Graphql(
         const delayMs = parseRetryAfterMs(res.headers?.get?.('retry-after') ?? null, attempt)
         if (deadlineMs !== undefined && Date.now() + delayMs >= deadlineMs)
           return { status: 'budget_exceeded' }
-        await sleep(delayMs)
+        await sleep(delayMs, signal)
         continue
       }
       throw new Error(`Cloudflare D1 GraphQL error: ${firstMessage}.`)
@@ -1045,6 +1146,7 @@ async function collectSingleWindowDatabaseQueries(
   pacer: GraphqlPacer,
   window: { start: string, end: string },
   limit = 100,
+  signal?: AbortSignal,
 ): Promise<Map<string, AggregatedQuery>> {
   const map = new Map<string, AggregatedQuery>()
   const result = await executeD1Graphql(apiBase, headers, fetchFn, pacer, D1_SINGLE_WINDOW_GRAPHQL, {
@@ -1053,7 +1155,7 @@ async function collectSingleWindowDatabaseQueries(
     dateStart: window.start,
     dateEnd: window.end,
     limit,
-  })
+  }, undefined, signal)
   if (result.status !== 'ok')
     throw new Error('Cloudflare D1 GraphQL query exceeded time budget.')
   const account = result.account
@@ -1133,7 +1235,7 @@ export const tools = {
       const headers = { Authorization: `Bearer ${ctx.secrets?.CLOUDFLARE_API_TOKEN ?? ''}` }
       const targetId = args.databaseId.trim()
 
-      const { databases: scoped } = await resolveScopedDatabases(apiBase, accountId, headers, fetchFn, ctx.env)
+      const { databases: scoped } = await resolveScopedDatabases(apiBase, accountId, headers, fetchFn, ctx.env, undefined, ctx.signal)
       const matched = scoped.find(db => db.uuid === targetId)
       if (!matched)
         throw new Error(`D1 database "${targetId}" is outside the configured review scope.`)
@@ -1148,7 +1250,7 @@ export const tools = {
         end: formatUtcDate(new Date(todayUtcMs - 86_400_000)),
       }
       const pacer = createGraphqlPacer(ctx.env)
-      const aggregated = await collectSingleWindowDatabaseQueries(apiBase, accountId, matched, headers, fetchFn, pacer, window, 100)
+      const aggregated = await collectSingleWindowDatabaseQueries(apiBase, accountId, matched, headers, fetchFn, pacer, window, 100, ctx.signal)
       const allRows = [...aggregated.values()]
       // Reserve top slots across reads, writes, and duration so write/duration leaders are never truncated.
       const selected = new Map<string, AggregatedQuery>()
@@ -1204,7 +1306,9 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
     },
   })
 
-  const priorSweep = parseD1SweepState(ctx.stateIssue?.body)
+  const sweepHistory = parseD1SweepHistory(ctx.stateIssue)
+  const priorSweep = sweepHistory.activeSweep
+  const nextSeq = sweepHistory.latestSeq + 1
   let activeAsOfDate = todayAsOfDate
   let batchStartIndex = 0
   let resumedFromCursor = false
@@ -1308,6 +1412,8 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
   const remainingCount = Math.max(0, batchDatabases.length - scannedDatabases.length)
   const currentSweepClean = (resumedFromCursor ? priorBatchClean : true) && flagged.length === 0
   const hasStateTracking = Boolean(ctx.stateKey?.trim() || ctx.stateIssue)
+  const bodyMayBeTruncated = isStateIssueBodyPotentiallyTruncated(ctx.stateIssue?.body)
+  const clearMarker = formatD1SweepClearMarker(nextSeq)
 
   if (flagged.length === 0 && !inventoryTruncated && !fleetTruncated) {
     if (!ctx.stateIssue)
@@ -1319,18 +1425,45 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
         body: `All ${sortedScoped.length} scoped D1 databases are within cost and 7-day regression thresholds.`,
       }
     }
-    const cleanedBody = stripD1SweepMarkers(ctx.stateIssue.body).slice(0, MAX_STATE_ISSUE_BODY_CHARS)
-      || `Completed remaining D1 fleet batch (${sortedScoped.length} scoped databases); earlier findings in this sweep remain open.`
+    if (!bodyMayBeTruncated) {
+      const stripped = stripD1SweepMarkers(ctx.stateIssue.body)
+      const nextBody = sweepHistory.hasCommentMarkers
+        ? (stripped ? `${clearMarker}\n\n${stripped}` : clearMarker)
+        : (stripped || `Completed remaining D1 fleet batch (${sortedScoped.length} scoped databases); earlier findings remain open.`)
+      if (nextBody.length <= MAX_STATE_ISSUE_BODY_CHARS) {
+        return {
+          upsertStateIssue: true,
+          reason: 'Completed remaining D1 fleet batch with no new findings; cleared sweep cursor while preserving earlier findings.',
+          title: ctx.stateIssue.title || 'D1 query review',
+          body: nextBody,
+        }
+      }
+    }
     return {
-      upsertStateIssue: true,
-      reason: 'Completed remaining D1 fleet batch with no new findings; cleared sweep cursor while preserving earlier findings.',
-      title: ctx.stateIssue.title || 'D1 query review',
-      body: cleanedBody,
+      prompt: `Completed the remaining D1 fleet batch (${completedCount}/${sortedScoped.length} scoped databases) with no new findings. Because tracking issue #${ctx.stateIssue.number} has a long body that was truncated in the snapshot, do NOT overwrite the issue body with upsert_issue; post a comment containing \`${clearMarker}\` so the next run starts a fresh sweep while keeping existing findings intact.`,
+      context: {
+        windows,
+        sweepAsOfDate: activeAsOfDate,
+        fleetKey: currentFleetKey,
+        inventoryTruncated: false,
+        fleetTruncated: false,
+        scannedDatabaseCount: scannedDatabases.length,
+        totalScopedDatabaseCount: sortedScoped.length,
+        remainingDatabaseCount: 0,
+        resumeCursor: null,
+        resumeSweepMarker: null,
+        clearSweepMarker: clearMarker,
+        databases: scannedDatabases.map(db => ({ uuid: db.uuid, name: db.name })),
+        flaggedQueries: [],
+      },
+      allowedTools: ['cf-d1-query-summary'],
+      allowedOutputs: ['comment'],
+      priority: 5,
     }
   }
 
   if (flagged.length === 0 && fleetTruncated && !inventoryTruncated && advancedCursor && hasStateTracking) {
-    const marker = formatD1SweepMarker(activeAsOfDate, currentFleetKey, currentSweepClean, advancedCursor)
+    const marker = formatD1SweepMarker(nextSeq, activeAsOfDate, currentFleetKey, currentSweepClean, advancedCursor)
     if (!ctx.stateIssue) {
       return {
         upsertStateIssue: true,
@@ -1344,22 +1477,47 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
         ].join('\n'),
       }
     }
-    const preservedBody = stripD1SweepMarkers(ctx.stateIssue.body)
-      .slice(0, MAX_STATE_ISSUE_BODY_CHARS - marker.length - 4)
-      .trim()
-    const fallbackNote = `Scanned ${completedCount}/${sortedScoped.length} scoped D1 databases within runner budget (${remainingCount} remaining).`
+    if (!bodyMayBeTruncated) {
+      const stripped = stripD1SweepMarkers(ctx.stateIssue.body)
+      const fallbackNote = `Scanned ${completedCount}/${sortedScoped.length} scoped D1 databases within runner budget (${remainingCount} remaining).`
+      const nextBody = stripped ? `${marker}\n\n${stripped}` : `${marker}\n\n${fallbackNote}`
+      if (nextBody.length <= MAX_STATE_ISSUE_BODY_CHARS) {
+        return {
+          upsertStateIssue: true,
+          reason: `Scanned ${completedCount}/${sortedScoped.length} scoped D1 databases within runner budget; advanced resume cursor.`,
+          title: ctx.stateIssue.title || `D1 query review: batch in progress (${completedCount}/${sortedScoped.length} databases)`,
+          body: nextBody,
+        }
+      }
+    }
     return {
-      upsertStateIssue: true,
-      reason: `Scanned ${completedCount}/${sortedScoped.length} scoped D1 databases within runner budget; advanced resume cursor.`,
-      title: ctx.stateIssue.title || `D1 query review: batch in progress (${completedCount}/${sortedScoped.length} databases)`,
-      body: preservedBody ? `${marker}\n\n${preservedBody}` : `${marker}\n\n${fallbackNote}`,
+      prompt: `Scanned ${completedCount}/${sortedScoped.length} scoped D1 databases within runner budget with no new findings (${remainingCount} remaining). Because tracking issue #${ctx.stateIssue.number} has a long body that was truncated in the snapshot, do NOT overwrite the issue body with upsert_issue; post a comment containing \`${marker}\` so the next run resumes without losing existing findings.`,
+      context: {
+        windows,
+        sweepAsOfDate: activeAsOfDate,
+        fleetKey: currentFleetKey,
+        inventoryTruncated: false,
+        fleetTruncated: true,
+        scannedDatabaseCount: scannedDatabases.length,
+        totalScopedDatabaseCount: sortedScoped.length,
+        remainingDatabaseCount: remainingCount,
+        resumeCursor: advancedCursor,
+        resumeSweepMarker: marker,
+        clearSweepMarker: null,
+        databases: scannedDatabases.map(db => ({ uuid: db.uuid, name: db.name })),
+        flaggedQueries: [],
+      },
+      allowedTools: ['cf-d1-query-summary'],
+      allowedOutputs: ['comment'],
+      priority: 5,
     }
   }
 
   let prompt: string
   const resumeMarker = !inventoryTruncated && fleetTruncated && hasStateTracking && safeCursor
-    ? formatD1SweepMarker(activeAsOfDate, currentFleetKey, false, safeCursor)
+    ? formatD1SweepMarker(nextSeq, activeAsOfDate, currentFleetKey, false, safeCursor)
     : null
+  const needsFinalBatchCursorClear = !fleetTruncated && !inventoryTruncated && resumedFromCursor && flagged.length > 0 && hasStateTracking
   if (flagged.length === 0 && inventoryTruncated) {
     prompt = 'Cloudflare D1 database inventory reached the pagination limit, hit the runner deadline, or returned fewer databases than total_count; inspect remaining coverage and update the tracking issue without closing it.'
   }
@@ -1378,7 +1536,9 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
     if (inventoryTruncated)
       promptParts.push('Cloudflare D1 database inventory was incomplete (pagination limit, deadline, or short count); keep the tracking issue open and do not record a sweep checkpoint cursor.')
     else if (resumeMarker)
-      promptParts.push(`This run scanned ${completedCount}/${sortedScoped.length} scoped databases before hitting the runner budget; place \`${resumeMarker}\` at the top of the tracking issue so the next run resumes the remaining ${remainingCount} databases.`)
+      promptParts.push(`This run scanned ${completedCount}/${sortedScoped.length} scoped databases before hitting the runner budget; place \`${resumeMarker}\` at the top of the tracking issue (or in a comment if preserving a long issue body) so the next run resumes the remaining ${remainingCount} databases.`)
+    else if (needsFinalBatchCursorClear)
+      promptParts.push(`This final batch completed the sweep (${completedCount}/${sortedScoped.length} scoped databases); remove any \`pulld:d1-sweep\` marker or include \`${clearMarker}\` in your tracking issue update or comment so the next run starts a fresh sweep from the first database.`)
     else if (fleetTruncated)
       promptParts.push(`This run scanned ${completedCount}/${sortedScoped.length} scoped databases before hitting the runner budget (${remainingCount} databases unscanned).`)
     prompt = promptParts.join(' ')
@@ -1397,6 +1557,7 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
       remainingDatabaseCount: remainingCount,
       resumeCursor: resumeMarker ? safeCursor : null,
       resumeSweepMarker: resumeMarker,
+      clearSweepMarker: needsFinalBatchCursorClear ? clearMarker : null,
       databases: scannedDatabases.map(db => ({ uuid: db.uuid, name: db.name })),
       flaggedQueries: flagged.slice(0, 20).map(item => ({
         databaseId: item.databaseId,

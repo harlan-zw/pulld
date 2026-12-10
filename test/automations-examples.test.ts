@@ -1289,9 +1289,81 @@ describe('examples/automations/d1-query-review.ts', () => {
       expect(batch1Res.value.decision._tag).toBe('UpsertStateIssue')
       if (batch1Res.value.decision._tag === 'UpsertStateIssue') {
         savedBody = batch1Res.value.decision.body
-        expect(savedBody).toMatch(/^<!-- pulld:d1-sweep:v2:2026-12-10:[0-9a-f]{16}:clean:db-02 -->\n\nOld week findings/)
+        expect(savedBody).toMatch(/^<!-- pulld:d1-sweep:v2:1:2026-12-10:[0-9a-f]{16}:clean:db-02 -->\n\nOld week findings/)
       }
     }
+
+    // 1b. Truncated tracking issue snapshot (>12k cutoff): NEVER overwrites body via UpsertStateIssue;
+    // uses comment-only InvokeAgent and reads the comment marker on the next run via stateIssue.comments.
+    queriedDbs = []
+    const truncatedIssue = makeStateIssue('d1-query-review', `${'f'.repeat(11_985)}\n...[truncated]`)
+    const truncatedCheckpointRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: truncatedIssue,
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '2',
+        D1_GRAPHQL_WINDOW_MS: '300000',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(queriedDbs).toEqual(['db-01', 'db-02'])
+    expect(truncatedCheckpointRes._tag).toBe('Ok')
+    let commentMarker = ''
+    if (truncatedCheckpointRes._tag === 'Ok') {
+      expect(truncatedCheckpointRes.value.decision._tag).toBe('InvokeAgent')
+      if (truncatedCheckpointRes.value.decision._tag === 'InvokeAgent') {
+        expect(truncatedCheckpointRes.value.decision.allowedOutputs).toEqual(['comment'])
+        commentMarker = String(truncatedCheckpointRes.value.decision.context?.resumeSweepMarker ?? '')
+        expect(commentMarker).toMatch(/^<!-- pulld:d1-sweep:v2:1:2026-12-10:[0-9a-f]{16}:clean:db-02 -->$/)
+      }
+    }
+
+    // Follow-up batch reads the sweep marker from trusted comments and finishes db-03..db-04 with findings -> emits clearSweepMarker
+    queriedDbs = []
+    regressDbId = 'db-04'
+    const commentResumedIssue: StateIssueContext = {
+      ...truncatedIssue,
+      comments: [{
+        id: 1,
+        author: 'pulld-bot',
+        authorAssociation: 'CONTRIBUTOR',
+        body: `Checkpoint\n${commentMarker}`,
+        createdAt: '2026-12-10T00:00:00Z',
+      }],
+    }
+    const finalBatchWithFindingsRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: commentResumedIssue,
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-10',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '10',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(queriedDbs).toEqual(['db-03', 'db-04'])
+    expect(finalBatchWithFindingsRes._tag).toBe('Ok')
+    if (finalBatchWithFindingsRes._tag === 'Ok' && finalBatchWithFindingsRes.value.decision._tag === 'InvokeAgent') {
+      expect(finalBatchWithFindingsRes.value.decision.context?.clearSweepMarker).toBe('<!-- pulld:d1-sweep:v2:2:clear -->')
+      expect(finalBatchWithFindingsRes.value.decision.prompt).toContain('<!-- pulld:d1-sweep:v2:2:clear -->')
+    }
+    regressDbId = null
 
     // 2. Next-day daily run (2026-12-11): reuses 2026-12-10 sweep windows, resumes db-03..db-04 (never starves tail),
     // and closes the resolved prior findings issue once the full 2026-12-10 sweep completes cleanly.
@@ -1435,10 +1507,49 @@ describe('examples/automations/d1-query-review.ts', () => {
     if (stalledRes._tag === 'Ok') {
       expect(stalledRes.value.decision._tag).toBe('UpsertStateIssue')
       if (stalledRes.value.decision._tag === 'UpsertStateIssue')
-        expect(stalledRes.value.decision.body).toMatch(/^<!-- pulld:d1-sweep:v2:2026-12-10:[0-9a-f]{16}:clean:db-01 -->/)
+        expect(stalledRes.value.decision.body).toMatch(/^<!-- pulld:d1-sweep:v2:1:2026-12-10:[0-9a-f]{16}:clean:db-01 -->/)
     }
 
-    // 7. Slow/stalled inventory request aborts at D1_TIME_BUDGET_MS and marks inventoryTruncated: true without closing stateIssue
+    // 7. Early empty inventory page before advertised total_pages (without total_count) marks inventoryTruncated: true
+    stallDbId = null
+    const earlyEmptyRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: makeStateIssue('d1-query-review'),
+      scriptEnv: { D1_DATABASE_PREFIXES: 'tenant-' },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: async (input) => {
+        const url = requestUrl(input)
+        if (url.includes('/d1/database')) {
+          const page = Number(new URL(url).searchParams.get('page') ?? '1')
+          if (page === 1) {
+            return jsonResponse({
+              success: true,
+              result: [{ uuid: 'db-other-1', name: 'other-1' }],
+              result_info: { page: 1, per_page: 1, count: 1, total_pages: 3 },
+            })
+          }
+          return jsonResponse({
+            success: true,
+            result: [],
+            result_info: { page: 2, per_page: 1, count: 0, total_pages: 3 },
+          })
+        }
+        return jsonResponse({ data: { viewer: { accounts: [{}] } } })
+      },
+    })
+    expect(earlyEmptyRes._tag).toBe('Ok')
+    if (earlyEmptyRes._tag === 'Ok') {
+      expect(earlyEmptyRes.value.decision._tag).toBe('InvokeAgent')
+      if (earlyEmptyRes.value.decision._tag === 'InvokeAgent')
+        expect(earlyEmptyRes.value.decision.context?.inventoryTruncated).toBe(true)
+    }
+
+    // 8. Slow/stalled inventory request aborts at D1_TIME_BUDGET_MS and marks inventoryTruncated: true without closing stateIssue
     stallDbId = null
     stallInventory = true
     const invStart = Date.now()
@@ -1464,6 +1575,59 @@ describe('examples/automations/d1-query-review.ts', () => {
       expect(stalledInvRes.value.decision._tag).toBe('InvokeAgent')
       if (stalledInvRes.value.decision._tag === 'InvokeAgent')
         expect(stalledInvRes.value.decision.context?.inventoryTruncated).toBe(true)
+    }
+
+    // 9. cf-d1-query-summary aborts immediately during 429 Retry-After wait when tool signal cancels
+    const summaryLoaded = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      scriptEnv: { D1_DATABASE_PREFIXES: 'tenant-' },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: async (input) => {
+        const url = requestUrl(input)
+        if (url.includes('/d1/database')) {
+          return jsonResponse({
+            success: true,
+            result: [],
+            result_info: { page: 1, per_page: 100, count: 0, total_count: 0, total_pages: 1 },
+          })
+        }
+        return jsonResponse({ data: { viewer: { accounts: [{}] } } })
+      },
+    })
+    expect(summaryLoaded._tag).toBe('Ok')
+    if (summaryLoaded._tag === 'Ok') {
+      const registry = createPulldToolRegistry(summaryLoaded.value.tools)
+      const abortController = new AbortController()
+      let gqlAttempts = 0
+      const abortStart = Date.now()
+      const cancelledOut = await registry.execute('cf-d1-query-summary', { 'database-id': 'db-01' }, {
+        repository: 'acme/site',
+        workspaceDir: REPO_ROOT,
+        scriptEnv: { D1_DATABASE_PREFIXES: 'tenant-' },
+        toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+        strictToolSecrets: true,
+        signal: abortController.signal,
+        fetch: async (input) => {
+          const url = requestUrl(input)
+          if (url.includes('/d1/database')) {
+            return jsonResponse({
+              success: true,
+              result: [{ uuid: 'db-01', name: 'tenant-1' }],
+              result_info: { page: 1, per_page: 100, count: 1, total_count: 1, total_pages: 1 },
+            })
+          }
+          gqlAttempts++
+          setTimeout(() => abortController.abort(), 20)
+          return new Response('rate limited', { status: 429, headers: { 'retry-after': '60' } })
+        },
+      })
+      expect(Date.now() - abortStart).toBeLessThan(1000)
+      expect(gqlAttempts).toBe(1)
+      expect(cancelledOut.ok).toBe(false)
     }
   })
 })
