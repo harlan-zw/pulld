@@ -309,8 +309,16 @@ export function formatReviewedShaMarker(headSha: string): string {
   return `<!-- pulld:reviewed-sha:${headSha} -->`
 }
 
+export function normalizeBranchRefName(baseRef: string): string {
+  return baseRef
+    .trim()
+    .replace(/^refs\/heads\//, '')
+    .replace(/^refs\/remotes\/origin\//, '')
+    .replace(/^origin\//, '')
+}
+
 export function formatReviewedBaseMarker(baseRef: string): string {
-  const safeBase = baseRef.trim().replace(/[\s<>]/g, '')
+  const safeBase = normalizeBranchRefName(baseRef).replace(/[\s<>]/g, '')
   return `<!-- pulld:reviewed-base:${safeBase} -->`
 }
 

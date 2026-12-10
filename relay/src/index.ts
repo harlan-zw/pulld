@@ -1288,16 +1288,42 @@ export class BridgeRelay extends DurableObject<Env> {
 
     const now = Date.now()
     if (boundSnapshotId !== undefined) {
-      this.ctx.storage.sql.exec(
-        `INSERT INTO snapshot_bindings (snapshot_id, job_id, repo, owner_run, sealed, expires_at)
-         VALUES (?, ?, ?, ?, 1, ?)
-         ON CONFLICT(snapshot_id) DO UPDATE SET job_id = excluded.job_id, sealed = 1, repo = COALESCE(snapshot_bindings.repo, excluded.repo), owner_run = COALESCE(snapshot_bindings.owner_run, excluded.owner_run)`,
-        boundSnapshotId,
-        spec.id,
-        boundSnapshotRepo,
-        boundSnapshotOwnerRun,
-        boundSnapshotExpiresAt,
-      )
+      // Re-verify and claim the snapshot seal synchronously after any async R2 lookup so concurrent requests cannot double-seal.
+      const liveBinding = this.ctx.storage.sql
+        .exec<{ job_id: string | null, sealed: number, expires_at: number }>(
+          'SELECT job_id, sealed, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
+          boundSnapshotId,
+        )
+        .toArray()[0]
+      if (liveBinding && liveBinding.expires_at > now && liveBinding.sealed === 1 && liveBinding.job_id !== spec.id) {
+        return errorResponse(409, 'conflict', 'Referenced snapshot is already sealed to another job.')
+      }
+      if (liveBinding) {
+        const updated = this.ctx.storage.sql.exec(
+          `UPDATE snapshot_bindings
+           SET job_id = ?, sealed = 1, repo = COALESCE(repo, ?), owner_run = COALESCE(owner_run, ?), expires_at = ?
+           WHERE snapshot_id = ? AND (sealed = 0 OR expires_at <= ?)`,
+          spec.id,
+          boundSnapshotRepo,
+          boundSnapshotOwnerRun,
+          boundSnapshotExpiresAt,
+          boundSnapshotId,
+          now,
+        )
+        if (typeof updated.rowsWritten === 'number' && updated.rowsWritten !== 1)
+          return errorResponse(409, 'conflict', 'Referenced snapshot is already sealed to another job.')
+      }
+      else {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO snapshot_bindings (snapshot_id, job_id, repo, owner_run, sealed, expires_at)
+           VALUES (?, ?, ?, ?, 1, ?)`,
+          boundSnapshotId,
+          spec.id,
+          boundSnapshotRepo,
+          boundSnapshotOwnerRun,
+          boundSnapshotExpiresAt,
+        )
+      }
     }
     const queuedEvent: JobEventPayload = {
       type: 'job.queued',

@@ -18,6 +18,7 @@ import {
   formatReviewFooter,
   hasRepairLineage,
   isListedFollowUpFinding,
+  normalizeBranchRefName,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
   renderLegacyReviewComment,
@@ -707,12 +708,13 @@ export async function publishEnableAutoMerge(
     })
   }
   const baseObj = githubObject(prObj.base)
-  const liveBaseRef = typeof baseObj?.ref === 'string' ? baseObj.ref.trim() : ''
+  const expectedBaseRef = options.baseRef ? normalizeBranchRefName(options.baseRef) : ''
+  const liveBaseRef = typeof baseObj?.ref === 'string' ? normalizeBranchRefName(baseObj.ref) : ''
   const liveBaseSha = typeof baseObj?.sha === 'string' ? baseObj.sha.trim() : ''
-  if (options.baseRef && liveBaseRef && liveBaseRef !== options.baseRef) {
+  if (expectedBaseRef && liveBaseRef && liveBaseRef !== expectedBaseRef) {
     return err({
       _tag: 'Authorization',
-      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: base branch changed from "${options.baseRef}" to "${liveBaseRef}" since review; fresh review required.`,
+      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: base branch changed from "${expectedBaseRef}" to "${liveBaseRef}" since review; fresh review required.`,
     })
   }
   if (options.baseSha && liveBaseSha && liveBaseSha.toLowerCase() !== options.baseSha.toLowerCase()) {
@@ -798,10 +800,10 @@ export async function publishEnableAutoMerge(
   const gqlData = githubObject(gqlRes.value)
   const gqlPayload = githubObject(gqlData?.enablePullRequestAutoMerge)
   const gqlPr = githubObject(gqlPayload?.pullRequest)
-  const returnedBaseRef = typeof gqlPr?.baseRefName === 'string' ? gqlPr.baseRefName.trim() : ''
+  const returnedBaseRef = typeof gqlPr?.baseRefName === 'string' ? normalizeBranchRefName(gqlPr.baseRefName) : ''
   const returnedBaseSha = typeof gqlPr?.baseRefOid === 'string' ? gqlPr.baseRefOid.trim() : ''
   const returnedHeadSha = typeof gqlPr?.headRefOid === 'string' ? gqlPr.headRefOid.trim() : ''
-  const baseRefDrifted = Boolean(options.baseRef && returnedBaseRef && returnedBaseRef !== options.baseRef)
+  const baseRefDrifted = Boolean(expectedBaseRef && returnedBaseRef && returnedBaseRef !== expectedBaseRef)
   const baseShaDrifted = Boolean(options.baseSha && returnedBaseSha && returnedBaseSha.toLowerCase() !== options.baseSha.toLowerCase())
   const headShaDrifted = Boolean(options.headSha && returnedHeadSha && returnedHeadSha.toLowerCase() !== options.headSha.toLowerCase())
   if (baseRefDrifted || baseShaDrifted || headShaDrifted) {

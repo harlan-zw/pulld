@@ -149,6 +149,7 @@ import {
   formatDismissedMarker,
   formatReviewFooter,
   hasRepairLineage,
+  normalizeBranchRefName,
 } from './review-format.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
@@ -2158,8 +2159,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
 
     const isAutomaticPrEvent = normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'
+    const normalizedEffectiveBaseRef = effectivePolicyBaseRef ? normalizeBranchRefName(effectivePolicyBaseRef) : undefined
+    const normalizedLastReviewedBaseRef = lastReviewedBaseRef ? normalizeBranchRefName(lastReviewedBaseRef) : undefined
     const prBaseTargetChanged = Boolean(
-      (effectivePolicyBaseRef && lastReviewedBaseRef && lastReviewedBaseRef !== effectivePolicyBaseRef)
+      (normalizedEffectiveBaseRef && normalizedLastReviewedBaseRef && normalizedLastReviewedBaseRef !== normalizedEffectiveBaseRef)
       || (options.eventPayload?.action === 'edited' && isPlainObject(options.eventPayload?.changes) && 'base' in options.eventPayload.changes),
     )
     if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged) {
