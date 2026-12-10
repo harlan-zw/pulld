@@ -19,7 +19,8 @@ const DEFAULT_GRAPHQL_WINDOW_MS = 300_000
 const MAX_GRAPHQL_RETRIES = 5
 const MAX_RETRY_DELAY_MS = 60_000
 const DEFAULT_FLEET_TIME_BUDGET_MS = 45_000
-const D1_SWEEP_MARKER_PREFIX = '<!-- pulld:d1-sweep:v1:'
+const D1_SWEEP_MARKER_PREFIX = '<!-- pulld:d1-sweep:v2:'
+const MAX_SWEEP_AGE_DAYS = 7
 const MAX_STATE_ISSUE_BODY_CHARS = 15_000
 
 const D1_GROUP_FIELDS = `
@@ -238,14 +239,18 @@ function formatUtcDate(date: Date): string {
   return date.toISOString().slice(0, 10)
 }
 
+function resolveAnchorUtcMs(asOfRaw?: string): number {
+  const anchor = asOfRaw && /^\d{4}-\d{2}-\d{2}$/.test(asOfRaw.trim())
+    ? new Date(`${asOfRaw.trim()}T00:00:00.000Z`)
+    : new Date()
+  return Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth(), anchor.getUTCDate())
+}
+
 function buildUtcDateWindows(asOfRaw?: string): {
   current: { start: string, end: string }
   prior: { start: string, end: string }
 } {
-  const anchor = asOfRaw && /^\d{4}-\d{2}-\d{2}$/.test(asOfRaw.trim())
-    ? new Date(`${asOfRaw.trim()}T00:00:00.000Z`)
-    : new Date()
-  const todayUtcMs = Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth(), anchor.getUTCDate())
+  const todayUtcMs = resolveAnchorUtcMs(asOfRaw)
   const dayMs = 86_400_000
   return {
     current: {
@@ -582,13 +587,13 @@ function parseRetryAfterMs(headerValue: string | null, attempt: number): number 
 }
 
 interface D1SweepState {
-  sweepKey: string
+  asOfDate: string
+  fleetKey: string
   clean: boolean
   cursor: string
 }
 
-function buildD1SweepKey(input: {
-  windows: { current: { start: string, end: string }, prior: { start: string, end: string } }
+function buildD1FleetKey(input: {
   databaseUuids: readonly string[]
   thresholds: { readRows: number, writeRows: number, durationMs: number, regressionRatio: number }
 }): string {
@@ -598,26 +603,27 @@ function buildD1SweepKey(input: {
     .slice(0, 16)
 }
 
-function formatD1SweepMarker(sweepKey: string, clean: boolean, cursor: string): string {
-  return `${D1_SWEEP_MARKER_PREFIX}${sweepKey}:${clean ? 'clean' : 'dirty'}:${cursor} -->`
+function formatD1SweepMarker(asOfDate: string, fleetKey: string, clean: boolean, cursor: string): string {
+  return `${D1_SWEEP_MARKER_PREFIX}${asOfDate}:${fleetKey}:${clean ? 'clean' : 'dirty'}:${cursor} -->`
 }
 
 function parseD1SweepState(body: string | undefined): D1SweepState | null {
   if (!body)
     return null
-  const match = /<!--\s*pulld:d1-sweep:v1:([0-9a-f]{16}):(clean|dirty):([\w.-]+)\s*-->/i.exec(body)
-  if (!match?.[1] || !match[2] || !match[3])
+  const match = /<!--\s*pulld:d1-sweep:v2:(\d{4}-\d{2}-\d{2}):([0-9a-f]{16}):(clean|dirty):([\w.-]+)\s*-->/i.exec(body)
+  if (!match?.[1] || !match[2] || !match[3] || !match[4])
     return null
   return {
-    sweepKey: match[1].toLowerCase(),
-    clean: match[2].toLowerCase() === 'clean',
-    cursor: match[3].trim(),
+    asOfDate: match[1],
+    fleetKey: match[2].toLowerCase(),
+    clean: match[3].toLowerCase() === 'clean',
+    cursor: match[4].trim(),
   }
 }
 
 function stripD1SweepMarkers(body: string): string {
   return body
-    .replace(/<!--\s*pulld:d1-sweep:v1:[0-9a-f]{16}:(?:clean|dirty):[\w.-]+\s*-->/gi, '')
+    .replace(/<!--\s*pulld:d1-sweep:v[12]:[^\n>]+-->/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
 }
@@ -626,159 +632,7 @@ function sanitizeCursorToken(raw: string): string {
   return raw.replace(/[^\w.-]/g, '')
 }
 
-function createGraphqlPacer(env?: Readonly<Record<string, string>>): GraphqlPacer {
-  const maxRequests = Math.max(1, Math.floor(parsePositiveNumber(env?.D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW, DEFAULT_GRAPHQL_MAX_REQUESTS_PER_WINDOW)))
-  const windowMs = Math.max(1, Math.floor(parsePositiveNumber(env?.D1_GRAPHQL_WINDOW_MS, DEFAULT_GRAPHQL_WINDOW_MS)))
-  const minIntervalRaw = env?.D1_GRAPHQL_MIN_INTERVAL_MS?.trim()
-  const minIntervalParsed = minIntervalRaw ? Number(minIntervalRaw) : 0
-  const minIntervalMs = Number.isFinite(minIntervalParsed) && minIntervalParsed > 0 ? minIntervalParsed : 0
-  const timestamps: number[] = []
-  let lastRequestAt = 0
-
-  return {
-    async waitTurn(deadlineMs?: number): Promise<boolean> {
-      const now = Date.now()
-      if (deadlineMs !== undefined && now >= deadlineMs)
-        return false
-
-      if (minIntervalMs > 0 && lastRequestAt > 0) {
-        const sinceLast = now - lastRequestAt
-        if (sinceLast < minIntervalMs) {
-          const intervalWaitMs = minIntervalMs - sinceLast
-          if (deadlineMs !== undefined && now + intervalWaitMs >= deadlineMs)
-            return false
-          await sleep(intervalWaitMs)
-        }
-      }
-
-      const afterInterval = Date.now()
-      if (deadlineMs !== undefined && afterInterval >= deadlineMs)
-        return false
-      while (timestamps.length > 0 && afterInterval - timestamps[0]! >= windowMs)
-        timestamps.shift()
-
-      if (timestamps.length >= maxRequests) {
-        const waitMs = Math.max(0, windowMs - (afterInterval - timestamps[0]!) + 50)
-        if (deadlineMs !== undefined && afterInterval + waitMs >= deadlineMs)
-          return false
-        await sleep(waitMs)
-        const afterWait = Date.now()
-        if (deadlineMs !== undefined && afterWait >= deadlineMs)
-          return false
-        while (timestamps.length > 0 && afterWait - timestamps[0]! >= windowMs)
-          timestamps.shift()
-      }
-
-      const stamped = Date.now()
-      lastRequestAt = stamped
-      timestamps.push(stamped)
-      return true
-    },
-  }
-}
-
-async function listD1Databases(
-  apiBase: string,
-  accountId: string,
-  headers: Record<string, string>,
-  fetchFn: typeof globalThis.fetch,
-): Promise<D1InventoryResult> {
-  const databases: CloudflareD1Database[] = []
-  const seenUuids = new Set<string>()
-  let truncated = false
-  let expectedTotalCount: number | null = null
-
-  for (let page = 1; page <= MAX_D1_LIST_PAGES; page++) {
-    const res = await fetchFn(
-      `${apiBase}/accounts/${encodeURIComponent(accountId)}/d1/database?per_page=${D1_LIST_PER_PAGE}&page=${page}`,
-      { headers },
-    )
-    if (!res.ok)
-      throw new Error(`Cloudflare D1 database inventory failed with HTTP ${res.status}.`)
-    const payload = await res.json() as {
-      success?: boolean
-      result?: CloudflareD1Database[]
-      result_info?: {
-        page?: number
-        per_page?: number
-        count?: number
-        total_count?: number
-        total_pages?: number
-      }
-    }
-    if (payload.success === false)
-      throw new Error('Cloudflare D1 database inventory returned an API error.')
-
-    const rows = payload.result ?? []
-    for (const row of rows) {
-      if (!seenUuids.has(row.uuid)) {
-        seenUuids.add(row.uuid)
-        databases.push(row)
-      }
-    }
-
-    const info = payload.result_info
-    const perPage = typeof info?.per_page === 'number' && info.per_page > 0 ? info.per_page : D1_LIST_PER_PAGE
-    const totalCount = typeof info?.total_count === 'number' && info.total_count >= 0 ? info.total_count : null
-    if (totalCount !== null)
-      expectedTotalCount = totalCount
-    const totalPages = typeof info?.total_pages === 'number' && info.total_pages > 0
-      ? info.total_pages
-      : totalCount !== null
-        ? Math.max(1, Math.ceil(totalCount / perPage))
-        : null
-
-    const reachedEnd = rows.length === 0
-      || (totalCount !== null && databases.length >= totalCount)
-      || (totalPages !== null && page >= totalPages)
-      || (totalPages === null && totalCount === null && rows.length < perPage)
-
-    if (reachedEnd)
-      break
-
-    if (page === MAX_D1_LIST_PAGES) {
-      truncated = true
-      break
-    }
-  }
-
-  if (expectedTotalCount !== null && databases.length < expectedTotalCount)
-    truncated = true
-
-  return { databases, truncated }
-}
-
-async function resolveScopedDatabases(
-  apiBase: string,
-  accountId: string,
-  headers: Record<string, string>,
-  fetchFn: typeof globalThis.fetch,
-  env?: Readonly<Record<string, string>>,
-): Promise<D1InventoryResult> {
-  const { databases: allDatabases, truncated } = await listD1Databases(apiBase, accountId, headers, fetchFn)
-  const explicitIds = new Set(parseCsvList(env?.D1_DATABASE_IDS))
-  const prefixes = parseCsvList(env?.D1_DATABASE_PREFIXES)
-  const hasExplicitScope = explicitIds.size > 0 || prefixes.length > 0
-
-  const scoped = allDatabases.filter((db) => {
-    const isExplicitMatch = explicitIds.has(db.uuid) || explicitIds.has(db.name)
-    if (isExplicitMatch)
-      return true
-    if (NON_PROD_DATABASE_NAME_PATTERN.test(db.name))
-      return false
-    if (!hasExplicitScope)
-      return true
-    return prefixes.some(prefix => db.name.startsWith(prefix))
-  })
-
-  return { databases: scoped, truncated }
-}
-
-type GraphqlExecuteResult
-  = | { status: 'ok', account: CloudflareGraphqlAccountPayload }
-    | { status: 'budget_exceeded' }
-
-async function fetchGraphqlWithDeadline(
+async function fetchWithDeadline(
   fetchFn: typeof globalThis.fetch,
   url: string,
   init: RequestInit,
@@ -869,6 +723,186 @@ async function fetchGraphqlWithDeadline(
   }
 }
 
+function createGraphqlPacer(env?: Readonly<Record<string, string>>): GraphqlPacer {
+  const maxRequests = Math.max(1, Math.floor(parsePositiveNumber(env?.D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW, DEFAULT_GRAPHQL_MAX_REQUESTS_PER_WINDOW)))
+  const windowMs = Math.max(1, Math.floor(parsePositiveNumber(env?.D1_GRAPHQL_WINDOW_MS, DEFAULT_GRAPHQL_WINDOW_MS)))
+  const minIntervalRaw = env?.D1_GRAPHQL_MIN_INTERVAL_MS?.trim()
+  const minIntervalParsed = minIntervalRaw ? Number(minIntervalRaw) : 0
+  const minIntervalMs = Number.isFinite(minIntervalParsed) && minIntervalParsed > 0 ? minIntervalParsed : 0
+  const timestamps: number[] = []
+  let lastRequestAt = 0
+
+  return {
+    async waitTurn(deadlineMs?: number): Promise<boolean> {
+      const now = Date.now()
+      if (deadlineMs !== undefined && now >= deadlineMs)
+        return false
+
+      if (minIntervalMs > 0 && lastRequestAt > 0) {
+        const sinceLast = now - lastRequestAt
+        if (sinceLast < minIntervalMs) {
+          const intervalWaitMs = minIntervalMs - sinceLast
+          if (deadlineMs !== undefined && now + intervalWaitMs >= deadlineMs)
+            return false
+          await sleep(intervalWaitMs)
+        }
+      }
+
+      const afterInterval = Date.now()
+      if (deadlineMs !== undefined && afterInterval >= deadlineMs)
+        return false
+      while (timestamps.length > 0 && afterInterval - timestamps[0]! >= windowMs)
+        timestamps.shift()
+
+      if (timestamps.length >= maxRequests) {
+        const waitMs = Math.max(0, windowMs - (afterInterval - timestamps[0]!) + 50)
+        if (deadlineMs !== undefined && afterInterval + waitMs >= deadlineMs)
+          return false
+        await sleep(waitMs)
+        const afterWait = Date.now()
+        if (deadlineMs !== undefined && afterWait >= deadlineMs)
+          return false
+        while (timestamps.length > 0 && afterWait - timestamps[0]! >= windowMs)
+          timestamps.shift()
+      }
+
+      const stamped = Date.now()
+      lastRequestAt = stamped
+      timestamps.push(stamped)
+      return true
+    },
+  }
+}
+
+async function listD1Databases(
+  apiBase: string,
+  accountId: string,
+  headers: Record<string, string>,
+  fetchFn: typeof globalThis.fetch,
+  deadlineMs?: number,
+): Promise<D1InventoryResult> {
+  const databases: CloudflareD1Database[] = []
+  const seenUuids = new Set<string>()
+  let truncated = false
+  let expectedTotalCount: number | null = null
+
+  for (let page = 1; page <= MAX_D1_LIST_PAGES; page++) {
+    const fetched = await fetchWithDeadline(
+      fetchFn,
+      `${apiBase}/accounts/${encodeURIComponent(accountId)}/d1/database?per_page=${D1_LIST_PER_PAGE}&page=${page}`,
+      { headers },
+      deadlineMs,
+    )
+    if (fetched.status === 'budget_exceeded') {
+      truncated = true
+      break
+    }
+    const res = fetched.response
+    let rawPayload: unknown
+    try {
+      if (!res.ok) {
+        void res.body?.cancel?.().catch(() => {})
+        throw new Error(`Cloudflare D1 database inventory failed with HTTP ${res.status}.`)
+      }
+      try {
+        rawPayload = await fetched.payloadPromise()
+      }
+      catch (error) {
+        if (error instanceof Error && error.message === '__D1_BUDGET_EXCEEDED__') {
+          truncated = true
+          break
+        }
+        throw error
+      }
+    }
+    finally {
+      fetched.cleanup()
+    }
+
+    const payload = rawPayload as {
+      success?: boolean
+      result?: CloudflareD1Database[]
+      result_info?: {
+        page?: number
+        per_page?: number
+        count?: number
+        total_count?: number
+        total_pages?: number
+      }
+    }
+    if (payload.success === false)
+      throw new Error('Cloudflare D1 database inventory returned an API error.')
+
+    const rows = payload.result ?? []
+    for (const row of rows) {
+      if (!seenUuids.has(row.uuid)) {
+        seenUuids.add(row.uuid)
+        databases.push(row)
+      }
+    }
+
+    const info = payload.result_info
+    const perPage = typeof info?.per_page === 'number' && info.per_page > 0 ? info.per_page : D1_LIST_PER_PAGE
+    const totalCount = typeof info?.total_count === 'number' && info.total_count >= 0 ? info.total_count : null
+    if (totalCount !== null)
+      expectedTotalCount = totalCount
+    const totalPages = typeof info?.total_pages === 'number' && info.total_pages > 0
+      ? info.total_pages
+      : totalCount !== null
+        ? Math.max(1, Math.ceil(totalCount / perPage))
+        : null
+
+    const reachedEnd = rows.length === 0
+      || (totalCount !== null && databases.length >= totalCount)
+      || (totalPages !== null && page >= totalPages)
+      || (totalPages === null && totalCount === null && rows.length < perPage)
+
+    if (reachedEnd)
+      break
+
+    if (page === MAX_D1_LIST_PAGES) {
+      truncated = true
+      break
+    }
+  }
+
+  if (expectedTotalCount !== null && databases.length < expectedTotalCount)
+    truncated = true
+
+  return { databases, truncated }
+}
+
+async function resolveScopedDatabases(
+  apiBase: string,
+  accountId: string,
+  headers: Record<string, string>,
+  fetchFn: typeof globalThis.fetch,
+  env?: Readonly<Record<string, string>>,
+  deadlineMs?: number,
+): Promise<D1InventoryResult> {
+  const { databases: allDatabases, truncated } = await listD1Databases(apiBase, accountId, headers, fetchFn, deadlineMs)
+  const explicitIds = new Set(parseCsvList(env?.D1_DATABASE_IDS))
+  const prefixes = parseCsvList(env?.D1_DATABASE_PREFIXES)
+  const hasExplicitScope = explicitIds.size > 0 || prefixes.length > 0
+
+  const scoped = allDatabases.filter((db) => {
+    const isExplicitMatch = explicitIds.has(db.uuid) || explicitIds.has(db.name)
+    if (isExplicitMatch)
+      return true
+    if (NON_PROD_DATABASE_NAME_PATTERN.test(db.name))
+      return false
+    if (!hasExplicitScope)
+      return true
+    return prefixes.some(prefix => db.name.startsWith(prefix))
+  })
+
+  return { databases: scoped, truncated }
+}
+
+type GraphqlExecuteResult
+  = | { status: 'ok', account: CloudflareGraphqlAccountPayload }
+    | { status: 'budget_exceeded' }
+
 async function executeD1Graphql(
   apiBase: string,
   headers: Record<string, string>,
@@ -883,7 +917,7 @@ async function executeD1Graphql(
     if (!hasTurn)
       return { status: 'budget_exceeded' }
 
-    const fetched = await fetchGraphqlWithDeadline(
+    const fetched = await fetchWithDeadline(
       fetchFn,
       `${apiBase}/graphql`,
       {
@@ -1149,7 +1183,7 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
   const durationMsThreshold = parsePositiveNumber(ctx.env?.D1_DURATION_MS_THRESHOLD, DEFAULT_DURATION_MS_THRESHOLD)
   const regressionRatio = parsePositiveNumber(ctx.env?.D1_REGRESSION_RATIO, DEFAULT_REGRESSION_RATIO)
 
-  const { databases: scopedDatabases, truncated: inventoryTruncated } = await resolveScopedDatabases(apiBase, accountId, headers, fetchFn, ctx.env)
+  const { databases: scopedDatabases, truncated: inventoryTruncated } = await resolveScopedDatabases(apiBase, accountId, headers, fetchFn, ctx.env, deadlineMs)
 
   if (scopedDatabases.length === 0 && !inventoryTruncated) {
     return ctx.stateIssue
@@ -1157,10 +1191,10 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
       : null
   }
 
-  const windows = buildUtcDateWindows(ctx.env?.D1_AS_OF_DATE)
+  const todayUtcMs = resolveAnchorUtcMs(ctx.env?.D1_AS_OF_DATE)
+  const todayAsOfDate = formatUtcDate(new Date(todayUtcMs))
   const sortedScoped = [...scopedDatabases].sort((a, b) => a.uuid.localeCompare(b.uuid))
-  const currentSweepKey = buildD1SweepKey({
-    windows,
+  const currentFleetKey = buildD1FleetKey({
     databaseUuids: sortedScoped.map(db => db.uuid),
     thresholds: {
       readRows: readRowsThreshold,
@@ -1171,19 +1205,27 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
   })
 
   const priorSweep = parseD1SweepState(ctx.stateIssue?.body)
+  let activeAsOfDate = todayAsOfDate
   let batchStartIndex = 0
   let resumedFromCursor = false
   let priorBatchClean = true
   let activePriorCursor: string | null = null
-  if (priorSweep && priorSweep.sweepKey === currentSweepKey) {
-    const nextIdx = sortedScoped.findIndex(db => db.uuid.localeCompare(priorSweep.cursor) > 0)
-    if (nextIdx >= 0) {
-      batchStartIndex = nextIdx
-      resumedFromCursor = true
-      priorBatchClean = priorSweep.clean
-      activePriorCursor = priorSweep.cursor
+  if (priorSweep && priorSweep.fleetKey === currentFleetKey) {
+    const priorAnchorUtcMs = resolveAnchorUtcMs(priorSweep.asOfDate)
+    const ageMs = todayUtcMs - priorAnchorUtcMs
+    const isFreshWindow = ageMs >= 0 && ageMs <= MAX_SWEEP_AGE_DAYS * 86_400_000
+    if (isFreshWindow) {
+      const nextIdx = sortedScoped.findIndex(db => db.uuid.localeCompare(priorSweep.cursor) > 0)
+      if (nextIdx >= 0) {
+        activeAsOfDate = priorSweep.asOfDate
+        batchStartIndex = nextIdx
+        resumedFromCursor = true
+        priorBatchClean = priorSweep.clean
+        activePriorCursor = priorSweep.cursor
+      }
     }
   }
+  const windows = buildUtcDateWindows(activeAsOfDate)
   const batchDatabases = sortedScoped.slice(batchStartIndex)
 
   const pacer = createGraphqlPacer(ctx.env)
@@ -1279,7 +1321,7 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
   }
 
   if (flagged.length === 0 && fleetTruncated && !inventoryTruncated && advancedCursor && hasStateTracking) {
-    const marker = formatD1SweepMarker(currentSweepKey, currentSweepClean, advancedCursor)
+    const marker = formatD1SweepMarker(activeAsOfDate, currentFleetKey, currentSweepClean, advancedCursor)
     if (!ctx.stateIssue) {
       return {
         upsertStateIssue: true,
@@ -1307,10 +1349,10 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
 
   let prompt: string
   const resumeMarker = fleetTruncated && hasStateTracking && safeCursor
-    ? formatD1SweepMarker(currentSweepKey, false, safeCursor)
+    ? formatD1SweepMarker(activeAsOfDate, currentFleetKey, false, safeCursor)
     : null
   if (flagged.length === 0 && inventoryTruncated) {
-    prompt = 'Cloudflare D1 database inventory reached the pagination limit or returned fewer databases than total_count; inspect remaining coverage and update the tracking issue without closing it.'
+    prompt = 'Cloudflare D1 database inventory reached the pagination limit, hit the runner deadline, or returned fewer databases than total_count; inspect remaining coverage and update the tracking issue without closing it.'
   }
   else if (flagged.length === 0 && fleetTruncated && !hasStateTracking) {
     prompt = `Cloudflare D1 fleet scan stopped after ${completedCount}/${sortedScoped.length} scoped databases due to the runner time or GraphQL rate-limit budget, and issue state tracking is disabled so progress cannot be checkpointed; report incomplete coverage (${remainingCount} databases unscanned).`
@@ -1335,13 +1377,15 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
     prompt,
     context: {
       windows,
-      sweepKey: currentSweepKey,
+      sweepAsOfDate: activeAsOfDate,
+      fleetKey: currentFleetKey,
       inventoryTruncated,
       fleetTruncated,
       scannedDatabaseCount: scannedDatabases.length,
       totalScopedDatabaseCount: sortedScoped.length,
       remainingDatabaseCount: remainingCount,
       resumeCursor: resumeMarker ? safeCursor : null,
+      resumeSweepMarker: resumeMarker,
       databases: scannedDatabases.map(db => ({ uuid: db.uuid, name: db.name })),
       flaggedQueries: flagged.slice(0, 20).map(item => ({
         databaseId: item.databaseId,
