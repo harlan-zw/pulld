@@ -1,4 +1,4 @@
-import type { AutomationContext, AutomationScriptReturn } from 'pulld'
+import type { AutomationContext, AutomationScriptReturn } from 'pulldemon'
 import { Buffer } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'

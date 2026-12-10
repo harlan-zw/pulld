@@ -115,7 +115,7 @@ Use one of four built-in presets in `.pulld.yaml` or programmatically through `p
 High-risk changes (sensitive paths, external forks, or low ease scores) always elevate to the `flagship` model tier.
 
 ```ts
-import { resolveReviewPolicy } from 'pulld/presets'
+import { resolveReviewPolicy } from 'pulldemon/presets'
 
 const resolved = resolveReviewPolicy({ preset: 'strict' })
 if (resolved._tag === 'Ok')
@@ -173,7 +173,7 @@ Use `definePulldPlugin` when starting `startPulldDaemon` programmatically to con
 See [examples/custom-task.ts](../../examples/custom-task.ts):
 
 ```ts
-import { definePulldPlugin, err, ok } from 'pulld'
+import { definePulldPlugin, err, ok } from 'pulldemon'
 
 export const customIdentityPlugin = definePulldPlugin({
   name: 'example-custom-bot',

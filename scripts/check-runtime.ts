@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { loadRepoToolModule, runAutomationModule, runAutomationScript } from 'pulld/automation'
-import { createBuiltinReadTools, createPulldToolRegistry, definePulldTool } from 'pulld/tools'
+import { loadRepoToolModule, runAutomationModule, runAutomationScript } from 'pulldemon/automation'
+import { createBuiltinReadTools, createPulldToolRegistry, definePulldTool } from 'pulldemon/tools'
 
 const options = { encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024 } as const
 const output = execFileSync(process.execPath, [fileURLToPath(new URL('../test/fixtures/public-consumer.js', import.meta.url))], options)
@@ -9,10 +9,10 @@ if (output.trim())
   throw new Error('Importing the public API must not run the CLI.')
 
 if (typeof definePulldTool !== 'function' || typeof createPulldToolRegistry !== 'function' || createBuiltinReadTools().length === 0)
-  throw new Error('pulld/tools subpath did not export expected runtime functions.')
+  throw new Error('pulldemon/tools subpath did not export expected runtime functions.')
 
 if (typeof runAutomationScript !== 'function' || typeof runAutomationModule !== 'function' || typeof loadRepoToolModule !== 'function')
-  throw new Error('pulld/automation subpath did not export expected runtime functions.')
+  throw new Error('pulldemon/automation subpath did not export expected runtime functions.')
 
 const help = execFileSync(process.execPath, [fileURLToPath(new URL('../../../bin/pulld.mjs', import.meta.url)), 'help'], options)
 const requiredCommands = ['start', 'ps', 'action', 'submit', 'watch', 'cancel']

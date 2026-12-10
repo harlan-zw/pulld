@@ -5,6 +5,7 @@ Self-hosted, zero-API-key, agent-agnostic pull request daemon for GitHub Actions
 </p>
 
 <p align="center">
+<a href="https://www.npmjs.com/package/pulldemon"><img alt="npm version" src="https://img.shields.io/npm/v/pulldemon?style=flat&color=555b66&labelColor=1b2130"></a>
 <a href="https://github.com/harlan-zw/pulld/releases"><img alt="GitHub release" src="https://img.shields.io/github/v/release/harlan-zw/pulld?style=flat&color=555b66&labelColor=1b2130"></a>
 <a href="https://github.com/harlan-zw/pulld/blob/main/LICENSE.md"><img alt="license" src="https://img.shields.io/github/license/harlan-zw/pulld?style=flat&color=555b66&labelColor=1b2130"></a>
 <img alt="Node.js 24+" src="https://img.shields.io/badge/node-%3E%3D24-555b66?style=flat&labelColor=1b2130">
@@ -42,13 +43,11 @@ Pulld keeps your local `claude`, `codex`, `agy`, and `opencode` logins on your o
 
 Requires Node.js 24+, one signed-in local CLI (`claude`, `codex`, `agy`, or `opencode`), a Cloudflare account, and `gh` for onboarding.
 
-Reusable GitHub Actions workflows run directly from GitHub (`@v0`). The CLI is not on npm yet; build from source and run `node bin/pulld.mjs` (shown as `pulld` below):
+Reusable GitHub Actions workflows run directly from GitHub (`@v0`). Install the `pulld` CLI from npm via `pulldemon`:
 
 ```bash
-git clone https://github.com/harlan-zw/pulld.git
-cd pulld
-pnpm install && pnpm build
-node bin/pulld.mjs --help
+pnpm add -g pulldemon
+pulld --help
 ```
 
 ### 1. Deploy the relay
@@ -177,7 +176,7 @@ Fleet companions ([fleet automations](./examples/workflows/pulld-fleet-automatio
 
 Core commands: `pulld init`, `pulld start`, `pulld auth`, `pulld onboard <owner/repo>`, `pulld digest`, `pulld ps`, `pulld submit`, `pulld watch`, `pulld cancel`, `pulld collect`, and `pulld tool`. Run `pulld --help` for flags.
 
-Entry points: `pulld`, `pulld/presets`, `pulld/protocol`, `pulld/profile`, `pulld/daemon`, `pulld/drivers`, `pulld/publisher`, `pulld/github`, `pulld/tools`, and `pulld/automation`.
+Entry points: `pulldemon`, `pulldemon/presets`, `pulldemon/protocol`, `pulldemon/profile`, `pulldemon/daemon`, `pulldemon/drivers`, `pulldemon/publisher`, `pulldemon/github`, `pulldemon/tools`, and `pulldemon/automation`.
 
 ## License
 

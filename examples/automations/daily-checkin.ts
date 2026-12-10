@@ -1,4 +1,4 @@
-import type { AutomationContext, AutomationScriptReturn } from 'pulld'
+import type { AutomationContext, AutomationScriptReturn } from 'pulldemon'
 import { readFile, realpath } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path'
 

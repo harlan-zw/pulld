@@ -84,7 +84,7 @@ codex login
 pulld auth
 ```
 
-Restart `pulld-bridge.service` after updating `~/.config/pulld/profile.yaml` or upgrading the installed `pulld` package.
+Restart `pulld-bridge.service` after updating `~/.config/pulld/profile.yaml` or upgrading the installed `pulldemon` package.
 
 ## Fleet digest and queue triage
 

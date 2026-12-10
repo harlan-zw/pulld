@@ -8,13 +8,13 @@
     "module": "Preserve",
     "moduleResolution": "Bundler",
     "paths": {
-      "pulld": [
+      "pulldemon": [
         "./src/index.ts"
       ],
-      "pulld/tools": [
+      "pulldemon/tools": [
         "./src/tools.ts"
       ],
-      "pulld/automation": [
+      "pulldemon/automation": [
         "./src/automation.ts"
       ]
     },

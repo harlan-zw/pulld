@@ -1,4 +1,4 @@
-import type { AutomationContext, AutomationScriptReturn } from 'pulld'
+import type { AutomationContext, AutomationScriptReturn } from 'pulldemon'
 
 export const secrets = ['NUXTSEO_TOKEN'] as const
 
