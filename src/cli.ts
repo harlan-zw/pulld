@@ -28,20 +28,30 @@ import { loadRepoToolModule } from './automation.ts'
 import {
   CLI_HELP_TEXT,
   DIGEST_HELP_TEXT,
+  EVAL_HELP_TEXT,
   ONBOARD_HELP_TEXT,
   parseCliArguments,
   parseDigestCliArgs,
+  parseEvalCliArgs,
   parseOnboardCliArgs,
 } from './cli-arguments.ts'
 import { collectRoutineContext } from './collectors.ts'
 import { startPulldDaemon } from './daemon.ts'
 import { createDefaultDrivers, probeAllDrivers } from './drivers/index.ts'
 import { formatToolSignature } from './drivers/proposals.ts'
+import {
+  collectEvalFixturesFromGitHub,
+  defaultEvalFixturePath,
+  loadEvalFixturesFromFile,
+  runEvalReplay,
+} from './eval.ts'
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
+import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDescriptors } from './protocol.ts'
+import { loadRepoPulldConfig } from './repo-policy.ts'
 import {
   camelToKebab,
   createBuiltinReadTools,
@@ -481,6 +491,97 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       }))
     }
     return 0
+  }
+
+  if (args[0] === 'eval') {
+    const parsedEval = parseEvalCliArgs(args.slice(1))
+    if (parsedEval._tag === 'Err')
+      return emitError(parsedEval.error, args.includes('--json'))
+    if (parsedEval.value.help || !parsedEval.value.subcommand) {
+      stdout(EVAL_HELP_TEXT)
+      return 0
+    }
+
+    if (parsedEval.value.subcommand === 'collect') {
+      const repo = parsedEval.value.repo?.trim() || env.GITHUB_REPOSITORY?.trim() || ''
+      if (!repo)
+        return emitError({ _tag: 'Configuration', message: 'eval collect requires --repo owner/name (or GITHUB_REPOSITORY).' }, parsedEval.value.json)
+      const token = env.PULLD_GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || undefined
+      const githubApiUrl = env.GITHUB_API_URL?.trim() || undefined
+      const collected = await collectEvalFixturesFromGitHub({
+        repo,
+        ...(parsedEval.value.limit !== undefined ? { limit: parsedEval.value.limit } : {}),
+        ...(parsedEval.value.cleanSample !== undefined ? { cleanSample: parsedEval.value.cleanSample } : {}),
+        ...(parsedEval.value.outFile !== undefined ? { outFile: resolve(cwd, parsedEval.value.outFile) } : {}),
+        ...(token ? { token } : {}),
+        ...(githubApiUrl ? { githubApiUrl } : {}),
+        fetch: fetchFn,
+      })
+      if (collected._tag === 'Err')
+        return emitError(collected.error, parsedEval.value.json)
+
+      if (parsedEval.value.json) {
+        stdout(`${JSON.stringify(collected.value)}\n`)
+      }
+      else {
+        const c = collected.value.counts
+        stdout(`Collected ${collected.value.fixtures.length} eval fixture(s) from ${collected.value.totalScanned} merged PR(s) (reverted: ${c.reverted}, fix_forward: ${c.fix_forward}, clean: ${c.clean}) -> ${collected.value.outFile}\n`)
+      }
+      return 0
+    }
+
+    const filePath = parsedEval.value.file
+      ? resolve(cwd, parsedEval.value.file)
+      : parsedEval.value.repo
+        ? defaultEvalFixturePath(parsedEval.value.repo)
+        : ''
+    if (!filePath)
+      return emitError({ _tag: 'Configuration', message: 'eval run requires --file <fixtures.jsonl> (or --repo owner/name).' }, parsedEval.value.json)
+
+    const loadedFixtures = await loadEvalFixturesFromFile(filePath)
+    if (loadedFixtures._tag === 'Err')
+      return emitError(loadedFixtures.error, parsedEval.value.json)
+
+    const baseConfigRes = await loadRepoPulldConfig(cwd)
+    if (baseConfigRes._tag === 'Err')
+      return emitError(baseConfigRes.error, parsedEval.value.json)
+
+    let config = baseConfigRes.value
+    if (parsedEval.value.preset) {
+      const policyRes = resolveReviewPolicy({ preset: parsedEval.value.preset })
+      if (policyRes._tag === 'Err')
+        return emitError(policyRes.error, parsedEval.value.json)
+      config = { ...config, policy: policyRes.value }
+    }
+
+    const baseline = parsedEval.value.baselineRecall !== undefined || parsedEval.value.baselineNoise !== undefined
+      ? {
+          incidentRecall: parsedEval.value.baselineRecall ?? 0.8,
+          cleanNoiseRate: parsedEval.value.baselineNoise ?? 0.25,
+          zeroHumanPrecision: 0.95,
+        }
+      : undefined
+
+    const summary = await runEvalReplay({
+      fixtures: loadedFixtures.value,
+      config,
+      ...(baseline ? { baseline } : {}),
+    })
+
+    if (parsedEval.value.json) {
+      stdout(`${JSON.stringify(summary)}\n`)
+    }
+    else {
+      const recall = summary.incidentRecall !== null ? `${Math.round(summary.incidentRecall * 100)}%` : 'n/a'
+      const noise = summary.cleanNoiseRate !== null ? `${Math.round(summary.cleanNoiseRate * 100)}%` : 'n/a'
+      const precision = summary.zeroHumanPrecision !== null ? `${Math.round(summary.zeroHumanPrecision * 100)}%` : 'n/a'
+      stdout(`Eval replay (${summary.totalCases} cases, preset=${config.policy.name}): incident recall ${recall} (${summary.bugsCaught}/${summary.bugCases}), clean noise ${noise} (${summary.cleanFlagged}/${summary.cleanCases}), zero-human precision ${precision}\n`)
+      if (summary.baselineDiff?.regressed) {
+        for (const reason of summary.baselineDiff.reasons)
+          stdout(`  REGRESSION: ${reason}\n`)
+      }
+    }
+    return summary.baselineDiff?.regressed ? 1 : 0
   }
 
   if (args[0] === 'digest') {

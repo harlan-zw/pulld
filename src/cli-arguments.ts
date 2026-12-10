@@ -821,6 +821,98 @@ export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboa
   })
 }
 
+export interface ParsedEvalArgs {
+  subcommand?: 'collect' | 'run'
+  repo?: string
+  file?: string
+  outFile?: string
+  preset?: string
+  limit?: number
+  cleanSample?: number
+  baselineRecall?: number
+  baselineNoise?: number
+  json: boolean
+  help: boolean
+}
+
+export function parseEvalCliArgs(args: readonly string[]): Result<ParsedEvalArgs, TaskFailure> {
+  if (args.length === 0 || args[0] === '--help' || args[0] === '-h')
+    return ok({ json: false, help: true })
+
+  const sub = args[0]
+  if (sub !== 'collect' && sub !== 'run')
+    return err({ _tag: 'Configuration', message: `Unknown eval subcommand "${sub}". Expected "collect" or "run".` })
+
+  const tokens = tokenizeArgs(
+    args.slice(1),
+    new Set(['--repo', '--file', '--out', '--preset', '--limit', '--clean-sample', '--baseline-recall', '--baseline-noise']),
+    new Set(['--json']),
+  )
+  if (tokens._tag === 'Err')
+    return tokens
+  if (tokens.value.positionals.length > 0)
+    return err({ _tag: 'Configuration', message: `Unexpected argument for eval ${sub}: ${tokens.value.positionals[0]}.` })
+
+  const parseOptionalInt = (flag: string, min: number, max: number): Result<number | undefined, TaskFailure> => {
+    const raw = tokens.value.values.get(flag)
+    if (raw === undefined)
+      return ok(undefined)
+    const parsed = Number(raw)
+    if (!Number.isInteger(parsed) || parsed < min || parsed > max)
+      return err({ _tag: 'Configuration', message: `${flag} must be an integer between ${min} and ${max}.` })
+    return ok(parsed)
+  }
+
+  const parseOptionalUnitFloat = (flag: string): Result<number | undefined, TaskFailure> => {
+    const raw = tokens.value.values.get(flag)
+    if (raw === undefined)
+      return ok(undefined)
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1)
+      return err({ _tag: 'Configuration', message: `${flag} must be a number between 0 and 1.` })
+    return ok(parsed)
+  }
+
+  const limitRes = parseOptionalInt('--limit', 10, 200)
+  if (limitRes._tag === 'Err')
+    return limitRes
+  const cleanSampleRes = parseOptionalInt('--clean-sample', 0, 100)
+  if (cleanSampleRes._tag === 'Err')
+    return cleanSampleRes
+  const baselineRecallRes = parseOptionalUnitFloat('--baseline-recall')
+  if (baselineRecallRes._tag === 'Err')
+    return baselineRecallRes
+  const baselineNoiseRes = parseOptionalUnitFloat('--baseline-noise')
+  if (baselineNoiseRes._tag === 'Err')
+    return baselineNoiseRes
+
+  const repo = tokens.value.values.get('--repo')
+  const file = tokens.value.values.get('--file')
+  const outFile = tokens.value.values.get('--out')
+  const preset = tokens.value.values.get('--preset')
+
+  return ok({
+    subcommand: sub,
+    ...(repo !== undefined ? { repo } : {}),
+    ...(file !== undefined ? { file } : {}),
+    ...(outFile !== undefined ? { outFile } : {}),
+    ...(preset !== undefined ? { preset } : {}),
+    ...(limitRes.value !== undefined ? { limit: limitRes.value } : {}),
+    ...(cleanSampleRes.value !== undefined ? { cleanSample: cleanSampleRes.value } : {}),
+    ...(baselineRecallRes.value !== undefined ? { baselineRecall: baselineRecallRes.value } : {}),
+    ...(baselineNoiseRes.value !== undefined ? { baselineNoise: baselineNoiseRes.value } : {}),
+    json: tokens.value.booleans.has('--json'),
+    help: tokens.value.booleans.has('--help'),
+  })
+}
+
+export const EVAL_HELP_TEXT = `pulld eval: Collect historic PR outcome fixtures and replay policies against them
+
+Usage:
+  pulld eval collect --repo <owner/repo> [--limit N] [--clean-sample N] [--out FILE] [--json]
+  pulld eval run --file <fixtures.jsonl> [--preset strict|balanced|frugal|rapid] [--baseline-recall 0.8] [--baseline-noise 0.2] [--json]
+`
+
 export const DIGEST_HELP_TEXT = `pulld digest: Update the pinned cross-repo Needs You fleet digest issue
 
 Usage:
@@ -862,6 +954,7 @@ Usage:
   pulld watch <job-id> [--after-seq N] [--relay URL] [--token TOKEN]
   pulld cancel <job-id> [--reason TEXT] [--relay URL] [--token TOKEN]
   pulld collect <ci-review|dependency-updates|stale-prs> [--repo owner/name] [--default-branch main] [--out FILE] [--json]
+  pulld eval <collect|run> [--repo owner/name] [--file FILE] [--preset NAME] [--json]
   pulld tool <list|name> [--key value ...] [--local] [--tools PATH] [--env-file PATH] [--json] [--help]
   pulld auth [--json]
   pulld version [--json]

@@ -1,0 +1,535 @@
+import type { OutcomeRecord } from '../src/outcomes.ts'
+import type { PullRequestFile } from '../src/presets/merge-risk.ts'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { evaluateMainHealthGate, fetchDefaultBranchHealth } from '../src/action/baseline.ts'
+import { runCli } from '../src/cli.ts'
+import {
+  collectEvalFixturesFromGitHub,
+  loadEvalFixturesFromFile,
+  parseEvalFixturesJsonl,
+  runEvalReplay,
+  scoreEvalReplay,
+  serializeEvalFixturesJsonl,
+} from '../src/eval.ts'
+import { detectFixForwardTarget } from '../src/finding-scope.ts'
+import { runFleetDigest } from '../src/fleet.ts'
+import { createGitHubRestHelper } from '../src/github.ts'
+import { classifyDeterministicIntentDelta } from '../src/intent-delta.ts'
+import {
+  computeDxFunnelMetrics,
+  evaluateOutcomeCircuitBreaker,
+  renderOutcomeHealthSection,
+} from '../src/outcomes.ts'
+import {
+  evaluateClassifierPolicy,
+  evaluateCveDependencyFastTrack,
+  evaluateMergeRiskFloor,
+  parseSystemRiskProfile,
+  resolveReviewPolicy,
+  shouldRunDedicatedSecurityPass,
+} from '../src/presets/index.ts'
+import { isProtectedPath } from '../src/profile.ts'
+import { loadEffectiveRepoPulldConfig, parseRepoPulldConfigYaml } from '../src/repo-policy.ts'
+
+const tempDirs: string[] = []
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+function makeFile(path: string, overrides: Partial<PullRequestFile> = {}): PullRequestFile {
+  return {
+    path,
+    status: 'modified',
+    additions: 10,
+    deletions: 4,
+    previousFilename: null,
+    ...overrides,
+  }
+}
+
+describe('default-branch CI health gate (PR Steward)', () => {
+  it('pauses PR repair when main fails on an overlapping check', () => {
+    const decision = evaluateMainHealthGate({
+      defaultBranchHealth: { _tag: 'Failing', baseSha: 'abc1234', failingChecks: ['test', 'lint'] },
+      prFailingChecks: ['Test'],
+    })
+    expect(decision._tag).toBe('PauseForBaseline')
+    if (decision._tag === 'PauseForBaseline') {
+      expect(decision.overlappingChecks).toEqual(['test'])
+      expect(decision.stateKey).toBe('baseline-repair')
+    }
+  })
+
+  it('proceeds when main fails only on unrelated checks or is healthy', () => {
+    expect(evaluateMainHealthGate({
+      defaultBranchHealth: { _tag: 'Failing', baseSha: 'abc1234', failingChecks: ['deploy'] },
+      prFailingChecks: ['unit-tests'],
+    })).toEqual({ _tag: 'Proceed' })
+
+    expect(evaluateMainHealthGate({
+      defaultBranchHealth: { _tag: 'Healthy', baseSha: 'abc1234', totalChecks: 3 },
+      prFailingChecks: ['unit-tests'],
+    })).toEqual({ _tag: 'Proceed' })
+  })
+
+  it('fetches default branch health while ignoring pulld own check runs', async () => {
+    const mockFetch: typeof globalThis.fetch = async (url) => {
+      const target = String(url)
+      if (target.endsWith('/commits/main'))
+        return new Response(JSON.stringify({ sha: 'deadbeef1234567' }), { status: 200 })
+      if (target.includes('/check-runs')) {
+        return new Response(JSON.stringify({
+          check_runs: [
+            { id: 1, name: 'pulld / review', status: 'completed', conclusion: 'failure' },
+            { id: 2, name: 'CI / test', status: 'completed', conclusion: 'failure' },
+            { id: 3, name: 'CI / test', status: 'completed', conclusion: 'success' },
+            { id: 4, name: 'CI / lint', status: 'completed', conclusion: 'failure' },
+          ],
+        }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    const github = createGitHubRestHelper({ token: 'tok', fetch: mockFetch })
+    const res = await fetchDefaultBranchHealth(github, '/repos/harlan-zw/pulld', 'main')
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value).toEqual({
+        _tag: 'Failing',
+        baseSha: 'deadbeef1234567',
+        failingChecks: ['CI / lint'],
+      })
+    }
+  })
+})
+
+describe('system profile, 4-axis classifier, and break glass', () => {
+  const balanced = resolveReviewPolicy({ preset: 'balanced' })
+  if (balanced._tag !== 'Ok')
+    throw new Error('Expected balanced preset')
+
+  it('shadows soft floor relaxation in observe mode and applies it in enforce mode', () => {
+    const bigSafeFiles = Array.from({ length: 14 }, (_, i) => makeFile(`src/components/item-${i}.ts`, { additions: 5, deletions: 2 }))
+    const floor = evaluateMergeRiskFloor(bigSafeFiles, balanced.value.mergeRisk)
+    expect(floor.risk._tag).toBe('Reviewable')
+
+    const classification = {
+      risk: { level: 'low' as const, reason: 'Isolated UI label updates.' },
+      architecture: { status: 'preserved' as const, reason: 'No invariant touched.' },
+      decisions: { needsHuman: false },
+    }
+
+    const observed = evaluateClassifierPolicy({ floor, classification, mode: 'observe' })
+    expect(observed.effectiveRisk._tag).toBe('Reviewable')
+    expect(observed.shadowRisk._tag).toBe('Contained')
+    expect(observed.wouldChangeGate).toBe(true)
+
+    const enforced = evaluateClassifierPolicy({ floor, classification, mode: 'enforce' })
+    expect(enforced.effectiveRisk._tag).toBe('Contained')
+    expect(enforced.shadowRisk._tag).toBe('Contained')
+  })
+
+  it('never relaxes immutable protected paths even under enforce or break glass', () => {
+    const floor = evaluateMergeRiskFloor([makeFile('.github/workflows/ci.yml')], balanced.value.mergeRisk)
+    const decision = evaluateClassifierPolicy({
+      floor,
+      mode: 'enforce',
+      isRevert: true,
+      labels: ['incident'],
+      classification: {
+        risk: { level: 'low', reason: 'Revert workflow.' },
+        architecture: { status: 'preserved', reason: 'Reverts commit.' },
+        decisions: { needsHuman: false },
+      },
+    })
+    expect(decision.effectiveRisk._tag).toBe('Sensitive')
+    expect(decision.breakGlassActive).toBe(false)
+    expect(decision.relaxNonEssentialGates).toBe(false)
+  })
+
+  it('activates break glass for verified reverts and incident labels on non-protected paths', () => {
+    const floor = evaluateMergeRiskFloor([makeFile('src/app.ts')], balanced.value.mergeRisk)
+    const decision = evaluateClassifierPolicy({
+      floor,
+      mode: 'observe',
+      isRevert: true,
+    })
+    expect(decision.breakGlassActive).toBe(true)
+    expect(decision.breakGlassTrigger).toBe('revert')
+    expect(decision.relaxNonEssentialGates).toBe(true)
+  })
+
+  it('validates systemProfile config strictly', () => {
+    expect(parseSystemRiskProfile({
+      productType: 'cli',
+      description: 'Local agent daemon.',
+      highCostFailureModes: ['Crash before auto-update'],
+      invariants: ['Never leak tokens to daemon'],
+    })._tag).toBe('Ok')
+    expect(parseSystemRiskProfile({ productType: 'invalid' })._tag).toBe('Err')
+    expect(parseSystemRiskProfile({ unknownKey: true })._tag).toBe('Err')
+  })
+})
+
+describe('nested per-folder .pulld.yaml federation and protection', () => {
+  it('protects nested .pulld.yaml files anywhere in the tree', () => {
+    expect(isProtectedPath('.pulld.yaml')).toBe(true)
+    expect(isProtectedPath('packages/billing/.pulld.yaml')).toBe(true)
+    expect(isProtectedPath('apps/web/.pulld.yml')).toBe(true)
+  })
+
+  it('loads root and nested policies strictly from baseRef and merges with nested: inherit', async () => {
+    const dir = await makeTempDir('pulld-nested-')
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir })
+
+    await mkdir(join(dir, 'packages/billing'), { recursive: true })
+    await mkdir(join(dir, 'docs'), { recursive: true })
+    await writeFile(join(dir, '.pulld.yaml'), [
+      'preset: balanced',
+      'nested: inherit',
+      'reviewers: [correctness]',
+      'systemProfile:',
+      '  productType: monorepo',
+      '  invariants:',
+      '    - Preserve OIDC isolation',
+    ].join('\n'))
+    await writeFile(join(dir, 'packages/billing/.pulld.yaml'), [
+      'preset: strict',
+      'reviewers: [security]',
+      'systemProfile:',
+      '  productType: api',
+      '  highCostFailureModes:',
+      '    - Double billing',
+    ].join('\n'))
+    await writeFile(join(dir, 'docs/.pulld.yaml'), 'preset: rapid\n')
+    await writeFile(join(dir, 'packages/billing/charge.ts'), 'export const x = 1\n')
+    await writeFile(join(dir, 'docs/index.md'), '# Docs\n')
+
+    execFileSync('git', ['add', '.'], { cwd: dir })
+    execFileSync('git', ['commit', '-m', 'chore: base'], { cwd: dir })
+
+    // Mutate nested policy on working tree (simulating untrusted PR head) -> must be ignored when baseRef is passed.
+    await writeFile(join(dir, 'packages/billing/.pulld.yaml'), 'preset: rapid\n')
+
+    const res = await loadEffectiveRepoPulldConfig(dir, 'main', ['packages/billing/charge.ts', 'docs/index.md'])
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      // Strictest-wins across billing (strict) and docs (rapid) + inherited correctness + billing security.
+      expect(res.value.policy.preset).toBe('strict')
+      expect(res.value.policy.reviewers).toEqual(expect.arrayContaining(['correctness', 'security']))
+      expect(res.value.systemProfile?.invariants).toContain('Preserve OIDC isolation')
+      expect(res.value.systemProfile?.highCostFailureModes).toContain('Double billing')
+      expect(res.value.sourcePolicyFiles).toContain('packages/billing/.pulld.yaml')
+    }
+  })
+
+  it('parses classifierMode, nested, breakGlassLabels, and reuseApprovalOnSameIntent', () => {
+    const parsed = parseRepoPulldConfigYaml([
+      'preset: balanced',
+      'classifierMode: enforce',
+      'nested: inherit',
+      'breakGlassLabels: [sev1, hotfix]',
+      'reuseApprovalOnSameIntent: true',
+    ].join('\n'))
+    expect(parsed._tag).toBe('Ok')
+    if (parsed._tag === 'Ok') {
+      expect(parsed.value.classifierMode).toBe('enforce')
+      expect(parsed.value.nested).toBe('inherit')
+      expect(parsed.value.breakGlassLabels).toEqual(['sev1', 'hotfix'])
+      expect(parsed.value.reuseApprovalOnSameIntent).toBe(true)
+    }
+  })
+})
+
+describe('risk-gated dedicated security pass and CVE dependency fast-track', () => {
+  const strict = resolveReviewPolicy({ preset: 'strict' })
+  if (strict._tag !== 'Ok')
+    throw new Error('Expected strict preset')
+
+  it('skips dedicated security pass on docs and pure tests, runs on boundary or auto-merge candidates', () => {
+    const proseFiles = [makeFile('README.md')]
+    const proseFloor = evaluateMergeRiskFloor(proseFiles, strict.value.mergeRisk)
+    expect(shouldRunDedicatedSecurityPass({
+      reviewers: ['correctness', 'security'],
+      files: proseFiles,
+      floor: proseFloor,
+      isAutoMergeCandidate: true,
+    })._tag).toBe('Skip')
+
+    const authFiles = [makeFile('src/server/api/oauth-callback.ts')]
+    const authFloor = evaluateMergeRiskFloor(authFiles, strict.value.mergeRisk)
+    const run = shouldRunDedicatedSecurityPass({
+      reviewers: ['correctness', 'security'],
+      files: authFiles,
+      floor: authFloor,
+      isAutoMergeCandidate: false,
+    })
+    expect(run._tag).toBe('Run')
+    if (run._tag === 'Run')
+      expect(run.reasons.some(reason => reason.includes('security boundary'))).toBe(true)
+  })
+
+  it('fast-tracks verified CVE dependency manifest updates and rejects code edits', () => {
+    const okDecision = evaluateCveDependencyFastTrack({
+      title: 'chore(deps): patch CVE-2026-12345 in yaml',
+      files: [makeFile('package.json'), makeFile('pnpm-lock.yaml')],
+      isTrustedAuthor: true,
+      hasProtectedPaths: false,
+      ciPassing: true,
+    })
+    expect(okDecision._tag).toBe('Eligible')
+    if (okDecision._tag === 'Eligible')
+      expect(okDecision.advisories).toEqual(['CVE-2026-12345'])
+
+    const rejected = evaluateCveDependencyFastTrack({
+      title: 'chore(deps): patch CVE-2026-12345',
+      files: [makeFile('package.json'), makeFile('src/auth.ts')],
+      isTrustedAuthor: true,
+      hasProtectedPaths: false,
+      ciPassing: true,
+    })
+    expect(rejected._tag).toBe('Ineligible')
+  })
+})
+
+describe('intent-delta reuse on follow-up pushes', () => {
+  it('short-circuits zero-delta and comment-only pushes after a Ready review', () => {
+    const commentDiff = [
+      'diff --git a/src/foo.ts b/src/foo.ts',
+      '--- a/src/foo.ts',
+      '+++ b/src/foo.ts',
+      '@@ -1,2 +1,3 @@',
+      ' export const a = 1',
+      '+// Clarify intent per reviewer note',
+    ].join('\n')
+
+    const res = classifyDeterministicIntentDelta({
+      incrementalDiff: commentDiff,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })
+    expect(res._tag).toBe('ShortCircuitReview')
+    if (res._tag === 'ShortCircuitReview') {
+      expect(res.intentClass).toBe('trivial')
+      expect(res.carryForwardApproval).toBe(true)
+    }
+  })
+
+  it('carries forward approval on small same-scope code fix and forces full review on expanded scope', () => {
+    const smallFixDiff = [
+      'diff --git a/src/foo.ts b/src/foo.ts',
+      '--- a/src/foo.ts',
+      '+++ b/src/foo.ts',
+      '@@ -1,2 +1,2 @@',
+      '-export const a = 1',
+      '+export const a = 2',
+    ].join('\n')
+
+    const sameIntent = classifyDeterministicIntentDelta({
+      incrementalDiff: smallFixDiff,
+      priorPrPaths: ['src/foo.ts'],
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })
+    expect(sameIntent._tag).toBe('IncrementalWithCarryForward')
+
+    const expanded = classifyDeterministicIntentDelta({
+      incrementalDiff: smallFixDiff,
+      priorPrPaths: ['src/bar.ts'],
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })
+    expect(expanded._tag).toBe('FullReviewRequired')
+  })
+})
+
+describe('fix-forward detection, outcome circuit breaker, DX funnel metrics, and replay eval CLI', () => {
+  it('detects fix-forward regressions while ignoring reverts', () => {
+    const ff = detectFixForwardTarget('fix(relay): fix regression from #42', 'Follow-up fix for #42.')
+    expect(ff?.targetPrNumber).toBe(42)
+    expect(detectFixForwardTarget('Revert "feat: add foo (#42)"', 'Reverts #42')).toBeNull()
+  })
+
+  it('trips circuit breaker on auto-merged escape and computes DX funnel percentiles and blockers', () => {
+    const records: OutcomeRecord[] = [
+      {
+        repo: 'harlan-zw/pulld',
+        prNumber: 1,
+        headSha: 'aaa',
+        mergedAt: '2026-12-01T10:00:00Z',
+        firstPushAt: '2026-12-01T06:00:00Z',
+        approvedAt: '2026-12-01T08:00:00Z',
+        reviewVerdict: 'Fast',
+        mergeRisk: 'Contained',
+        autoMerged: true,
+        reviewRounds: 1,
+        outcome: 'clean',
+      },
+      {
+        repo: 'harlan-zw/pulld',
+        prNumber: 2,
+        headSha: 'bbb',
+        mergedAt: '2026-12-02T12:00:00Z',
+        firstPushAt: '2026-12-02T04:00:00Z',
+        approvedAt: '2026-12-02T08:00:00Z',
+        reviewVerdict: 'Review',
+        mergeRisk: 'Reviewable',
+        autoMerged: false,
+        reviewRounds: 4,
+        blockedBy: ['src/action.ts', 'No test changed beside the change.'],
+        outcome: 'clean',
+      },
+      {
+        repo: 'harlan-zw/pulld',
+        prNumber: 3,
+        headSha: 'ccc',
+        mergedAt: '2026-12-03T10:00:00Z',
+        firstPushAt: '2026-12-03T08:00:00Z',
+        reviewVerdict: 'Fast',
+        mergeRisk: 'Contained',
+        autoMerged: true,
+        reviewRounds: 1,
+        blockedBy: ['src/action.ts'],
+        outcome: 'reverted',
+      },
+    ]
+
+    const breaker = evaluateOutcomeCircuitBreaker(records)
+    expect(breaker._tag).toBe('Tripped')
+    expect(breaker.recommendedAction).toBe('pause_auto_merge')
+    expect(breaker.autoMergedEscapes).toBe(1)
+
+    const metrics = computeDxFunnelMetrics(records)
+    expect(metrics.reviewRoundsP50).toBe(1)
+    expect(metrics.reviewRoundsP95).toBe(4)
+    expect(metrics.topAutoMergeBlockers[0]).toEqual({ blocker: 'src/action.ts', count: 2 })
+
+    const markdown = renderOutcomeHealthSection(metrics, breaker)
+    expect(markdown).toContain('Circuit breaker: Tripped')
+    expect(markdown).toContain('src/action.ts')
+  })
+
+  it('includes outer loop health in fleet digest output when outcomes are supplied', async () => {
+    const mockFetch: typeof globalThis.fetch = async (url) => {
+      const target = String(url)
+      if (target.includes('/pulls?state=open'))
+        return new Response('[]', { status: 200 })
+      if (target.includes('/issues?state=open'))
+        return new Response('[]', { status: 200 })
+      if (target.includes('/contents/.pulld.yaml'))
+        return new Response('{}', { status: 404 })
+      return new Response('{}', { status: 200 })
+    }
+
+    const res = await runFleetDigest({
+      repos: ['harlan-zw/pulld'],
+      dryRun: true,
+      token: 'tok',
+      fetch: mockFetch,
+      outcomes: [
+        {
+          repo: 'harlan-zw/pulld',
+          prNumber: 10,
+          headSha: 'abc',
+          mergedAt: '2026-12-09T10:00:00Z',
+          reviewVerdict: 'Fast',
+          mergeRisk: 'Contained',
+          autoMerged: true,
+          reviewRounds: 1,
+          outcome: 'clean',
+        },
+      ],
+    })
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value.circuitBreaker?._tag).toBe('Ok')
+      expect(res.value.body).toContain('Outer loop health & DX funnel')
+    }
+  })
+
+  it('collects historic reverted/fix-forward/clean fixtures and replays them via CLI', async () => {
+    const dir = await makeTempDir('pulld-eval-')
+    const outFile = join(dir, 'fixtures.jsonl')
+
+    const mockFetch: typeof globalThis.fetch = async (url) => {
+      const target = String(url)
+      if (target.includes('/pulls?state=closed')) {
+        return new Response(JSON.stringify([
+          { number: 12, title: 'Revert "feat: touch auth (#10)"', body: 'Reverts #10', merged_at: '2026-12-09T12:00:00Z', base: { sha: 'b1' }, head: { sha: 'h12' } },
+          { number: 11, title: 'fix: fix regression from #9', body: 'Fixes regression from #9', merged_at: '2026-12-09T11:00:00Z', base: { sha: 'b1' }, head: { sha: 'h11' } },
+          { number: 10, title: 'feat: touch auth (#10)', body: '', merged_at: '2026-12-09T10:00:00Z', base: { sha: 'b0' }, head: { sha: 'h10' } },
+          { number: 9, title: 'feat: update parser', body: '', merged_at: '2026-12-09T09:00:00Z', base: { sha: 'b0' }, head: { sha: 'h9' } },
+          { number: 8, title: 'docs: fix typo', body: '', merged_at: '2026-12-09T08:00:00Z', base: { sha: 'b0' }, head: { sha: 'h8' } },
+        ]), { status: 200 })
+      }
+      if (target.includes('/pulls/10/files'))
+        return new Response(JSON.stringify([{ filename: 'src/auth/login.ts', status: 'modified', additions: 20, deletions: 5 }]), { status: 200 })
+      if (target.includes('/pulls/9/files'))
+        return new Response(JSON.stringify([{ filename: 'src/parser.ts', status: 'modified', additions: 12, deletions: 2 }]), { status: 200 })
+      if (target.includes('/pulls/8/files'))
+        return new Response(JSON.stringify([{ filename: 'README.md', status: 'modified', additions: 2, deletions: 1 }]), { status: 200 })
+      return new Response('[]', { status: 200 })
+    }
+
+    const collected = await collectEvalFixturesFromGitHub({
+      repo: 'harlan-zw/pulld',
+      outFile,
+      token: 'tok',
+      fetch: mockFetch,
+    })
+    expect(collected._tag).toBe('Ok')
+    if (collected._tag !== 'Ok')
+      return
+
+    expect(collected.value.counts).toEqual({ reverted: 1, fix_forward: 1, incident: 0, clean: 1 })
+
+    const reloaded = await loadEvalFixturesFromFile(outFile)
+    expect(reloaded._tag).toBe('Ok')
+    if (reloaded._tag !== 'Ok')
+      return
+
+    expect(parseEvalFixturesJsonl(serializeEvalFixturesJsonl(reloaded.value))._tag).toBe('Ok')
+
+    const summary = await runEvalReplay({ fixtures: reloaded.value })
+    expect(summary.bugCases).toBe(2)
+    expect(summary.cleanCases).toBe(1)
+    expect(summary.incidentRecall).toBe(1)
+    expect(summary.cleanNoiseRate).toBe(0)
+    expect(summary.zeroHumanPrecision).toBe(1)
+
+    // Verify CLI eval run exits 0 when meeting baseline and 1 on regression.
+    let cliOut = ''
+    const exitOk = await runCli(['eval', 'run', '--file', outFile, '--baseline-recall', '0.8', '--json'], {
+      cwd: dir,
+      stdout: (chunk) => { cliOut += chunk },
+      stderr: () => {},
+    })
+    expect(exitOk).toBe(0)
+    expect(JSON.parse(cliOut).incidentRecall).toBe(1)
+
+    const regressed = scoreEvalReplay(
+      [{ fixtureId: 'a#1', repo: 'a/b', prNumber: 1, label: 'reverted', flagged: false, allowedZeroHuman: true, blockingFindings: 0, reason: 'missed' }],
+      { incidentRecall: 0.8, cleanNoiseRate: 0.1, zeroHumanPrecision: 0.95 },
+    )
+    expect(regressed.baselineDiff?.regressed).toBe(true)
+  })
+})
