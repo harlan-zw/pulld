@@ -222,13 +222,11 @@ export function classifyDeterministicIntentDelta(input: DeterministicIntentDelta
   }
 
   const allProse = touchedPaths.length > 0 && touchedPaths.every(path => isProsePath(path, extraProtectedPaths))
-  if (((totalSemanticLines === 0 && stats.whitespaceOnlyChanges > 0) || (allProse && totalSemanticLines <= 20)) && input.priorVerdictReady && input.priorOpenFindingsCount === 0) {
+  if (allProse && totalSemanticLines <= 20 && input.priorVerdictReady && input.priorOpenFindingsCount === 0) {
     return {
       _tag: 'ShortCircuitReview',
       intentClass: 'trivial',
-      reason: totalSemanticLines === 0
-        ? 'Follow-up push changes only blank/whitespace lines since last Ready review; reusing prior verdict.'
-        : 'Follow-up push makes a small prose-only edit since last Ready review; reusing prior verdict.',
+      reason: 'Follow-up push makes a small prose-only edit since last Ready review; reusing prior verdict.',
       carryForwardApproval: input.hasHumanApprovalOrAutoMergeLabel,
     }
   }

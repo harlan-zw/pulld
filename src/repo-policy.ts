@@ -574,10 +574,14 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
       ...(next.protectedPaths ?? []),
     ])]
     const reviewers = [...new Set([...acc.policy.reviewers, ...next.policy.reviewers])]
-    const ignorePaths = [...new Set([
-      ...(acc.policy.mergeRisk.ignorePaths ?? []),
-      ...(next.policy.mergeRisk.ignorePaths ?? []),
-    ])]
+    // Never widen ignorePaths by unioning sibling-only ignore globs; keep only globs shared by both configs.
+    const nextIgnoreSet = new Set(next.policy.mergeRisk.ignorePaths ?? [])
+    const ignorePaths = (acc.policy.mergeRisk.ignorePaths ?? []).filter(pattern => nextIgnoreSet.has(pattern))
+    const mergedPerFileIgnore: Record<string, readonly string[]> = {
+      ...(acc.policy.mergeRisk.perFileIgnorePaths ?? {}),
+      ...(next.policy.mergeRisk.perFileIgnorePaths ?? {}),
+    }
+    const hasPerFileIgnore = Object.keys(mergedPerFileIgnore).length > 0
     const mergedProfile = mergeSystemRiskProfiles(acc.systemProfile, next.systemProfile)
     const classifierMode = (acc.classifierMode === 'observe' || next.classifierMode === 'observe')
       ? 'observe'
@@ -636,6 +640,7 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
           containedPaths: combinedContainedPaths,
           ...(combinedGroups.length > 0 ? { containedPathGroups: combinedGroups } : {}),
           ...(hasPerFileContained ? { perFileContainedPaths: mergedPerFileContained } : {}),
+          ...(hasPerFileIgnore ? { perFileIgnorePaths: mergedPerFileIgnore } : {}),
           ignorePaths,
           requireTestChange: acc.policy.mergeRisk.requireTestChange || next.policy.mergeRisk.requireTestChange,
         },
@@ -748,9 +753,10 @@ export async function loadEffectiveRepoPulldConfig(
     return ok(rootConfig)
 
   // Resolve effective config per touched file by walking root -> deepest ancestor,
-  // preserving each file's own containment groups independently of sibling folders.
+  // preserving each file's own containment groups and ignore globs independently of sibling folders.
   const perFileConfigs: RepoPulldConfig[] = []
   const perFileContainedPaths: Record<string, ReadonlyArray<readonly string[]>> = {}
+  const perFileIgnorePaths: Record<string, readonly string[]> = {}
   for (const raw of touchedPaths) {
     const normalized = normalizeRepoRelativePath(raw)
     const chain: string[] = []
@@ -772,6 +778,7 @@ export async function loadEffectiveRepoPulldConfig(
         ? [effective.policy.mergeRisk.containedPaths]
         : []
     perFileContainedPaths[normalized] = groups
+    perFileIgnorePaths[normalized] = [...(effective.policy.mergeRisk.ignorePaths ?? [])]
     perFileConfigs.push(effective)
   }
 
@@ -783,6 +790,7 @@ export async function loadEffectiveRepoPulldConfig(
       mergeRisk: {
         ...combined.policy.mergeRisk,
         perFileContainedPaths,
+        perFileIgnorePaths,
       },
     },
   })

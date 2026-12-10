@@ -362,18 +362,18 @@ describe('risk-gated dedicated security pass and CVE dependency fast-track', () 
 })
 
 describe('intent-delta reuse on follow-up pushes', () => {
-  it('short-circuits whitespace-only pushes but never short-circuits compiler directives or truncated diffs', () => {
-    const whitespaceDiff = [
-      'diff --git a/src/foo.ts b/src/foo.ts',
-      '--- a/src/foo.ts',
-      '+++ b/src/foo.ts',
+  it('short-circuits zero-delta and small prose-only pushes, but reviews whitespace and directives in executable files', () => {
+    const proseDiff = [
+      'diff --git a/docs/guide.md b/docs/guide.md',
+      '--- a/docs/guide.md',
+      '+++ b/docs/guide.md',
       '@@ -1,2 +1,3 @@',
-      ' export const a = 1',
-      '+   ',
+      ' # Guide',
+      '+Clarify setup step.',
     ].join('\n')
 
     const res = classifyDeterministicIntentDelta({
-      incrementalDiff: whitespaceDiff,
+      incrementalDiff: proseDiff,
       priorVerdictReady: true,
       priorOpenFindingsCount: 0,
       hasHumanApprovalOrAutoMergeLabel: true,
@@ -383,6 +383,22 @@ describe('intent-delta reuse on follow-up pushes', () => {
       expect(res.intentClass).toBe('trivial')
       expect(res.carryForwardApproval).toBe(true)
     }
+
+    const whitespaceCodeDiff = [
+      'diff --git a/src/foo.py b/src/foo.py',
+      '--- a/src/foo.py',
+      '+++ b/src/foo.py',
+      '@@ -1,2 +1,3 @@',
+      ' def f():',
+      '+   ',
+    ].join('\n')
+
+    expect(classifyDeterministicIntentDelta({
+      incrementalDiff: whitespaceCodeDiff,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })._tag).toBe('IncrementalWithCarryForward')
 
     const directiveDiff = [
       'diff --git a/src/foo.ts b/src/foo.ts',
@@ -401,7 +417,7 @@ describe('intent-delta reuse on follow-up pushes', () => {
     })._tag).toBe('IncrementalWithCarryForward')
 
     expect(classifyDeterministicIntentDelta({
-      incrementalDiff: whitespaceDiff,
+      incrementalDiff: proseDiff,
       diffTruncated: true,
       priorVerdictReady: true,
       priorOpenFindingsCount: 0,

@@ -2076,7 +2076,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         const incrementalResult = await computeIncrementalReviewDiff(options.workspaceDir, lastReviewedSha, {
           ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
         })
-        if (incrementalResult._tag === 'NoReviewableChanges' && isAutomaticPrEvent) {
+        if (
+          incrementalResult._tag === 'NoReviewableChanges'
+          && isAutomaticPrEvent
+          && !mergeRiskFloor?.hasProtectedPaths
+          && !mergeRiskFloor?.hasSensitivePaths
+        ) {
           await postNoReviewableChangesCheckRun(lastReviewedSha)
           return returnNeutralNoOp(`Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
         }
@@ -3375,12 +3380,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     // Risk-gated dedicated second security turn: runs in an isolated turn when primary review
     // passed with zero blocking findings, merging any discovered security findings before governance/auto-merge.
     let securityPassIncompleteReason: string | undefined
-    if (
-      trigger === 'pr_review'
+    const securityPassRequired = trigger === 'pr_review'
       && pendingSecurityPass !== undefined
       && !options.isSecurityPass
       && options.dedicatedSecurityPass !== false
+    if (securityPassRequired && (postReviewProposal === undefined || postReviewProposal.findings === undefined)) {
+      securityPassIncompleteReason = 'primary review emitted no structured post_review verdict before required security pass'
+      log(`[pulld] system: Warning: ${securityPassIncompleteReason}; holding auto-merge.`)
+    }
+    if (
+      securityPassRequired
+      && pendingSecurityPass !== undefined
       && postReviewProposal !== undefined
+      && postReviewProposal.findings !== undefined
       && !hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
     ) {
       log(`[pulld] system: Running dedicated security pass (${pendingSecurityPass.reasons.join(', ')})...`)
