@@ -147,8 +147,8 @@ export function enforcedRequiredChecks(read: RequiredContextsRead): RequiredChec
     const appId = typeof item.appId === 'number' && Number.isInteger(item.appId) && item.appId > 0
       ? item.appId
       : undefined
-    // Never drop app-pinned required checks or non-exact names (e.g. `pulld-integration`).
-    if (appId === undefined && isPulldOwnedCiContext(context))
+    // Exclude only exact Pulld self-checks; never drop similar names like `pulld-integration`.
+    if (isPulldOwnedCiContext(context))
       continue
     const key = `${context}\0${appId ?? ''}`
     if (seen.has(key))
@@ -184,22 +184,8 @@ export function computeHeadCiAssessment(input: {
   requiredContexts: RequiredContextsRead
 }): HeadCiAssessment {
   const enforcedChecks = enforcedRequiredChecks(input.requiredContexts)
-  const externalCheckRuns = input.checkRuns.filter((run) => {
-    const name = run.name.trim()
-    if (name.length === 0)
-      return false
-    if (isPulldOwnedCiContext(name) && !enforcedChecks.some(spec => checkRunMatchesSpec(run, spec)))
-      return false
-    return true
-  })
-  const externalStatuses = (input.commitStatuses ?? []).filter((status) => {
-    const context = status.context.trim()
-    if (context.length === 0)
-      return false
-    if (isPulldOwnedCiContext(context) && !enforcedChecks.some(spec => commitStatusMatchesSpec(status, spec)))
-      return false
-    return true
-  })
+  const externalCheckRuns = input.checkRuns.filter(run => run.name.trim().length > 0 && !isPulldOwnedCiContext(run.name))
+  const externalStatuses = (input.commitStatuses ?? []).filter(status => status.context.trim().length > 0 && !isPulldOwnedCiContext(status.context))
   const passingRuns: Array<{ name: string, appId?: number | null }> = []
   const unresolvedRuns: Array<{ name: string, appId?: number | null }> = []
   const passingStatuses: Array<{ context: string }> = []

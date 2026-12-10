@@ -352,13 +352,23 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
       requiredContexts: { _tag: 'Known', contexts: ['ci / build', 'ci / test', 'pulld / review'] },
     })).toBe('passed')
 
-    // Non-exact names like `pulld-integration` and app-pinned contexts are never dropped from required checks.
+    // Non-exact names like `pulld-integration` are never dropped from required checks.
     expect(computeHeadCiStatus({
       checkRuns: [green('lint')],
       requiredContexts: {
         _tag: 'Known',
         contexts: ['pulld-integration'],
         checks: [{ context: 'pulld-integration', appId: 15368 }],
+      },
+    })).toBe('pending')
+
+    // Even when pinned to an app ID in branch rules, Pulld's own review job never counts as independent passing CI.
+    expect(computeHeadCiStatus({
+      checkRuns: [{ name: 'review / pulld', status: 'completed', conclusion: 'success', appId: 15368 }],
+      requiredContexts: {
+        _tag: 'Known',
+        contexts: ['review / pulld'],
+        checks: [{ context: 'review / pulld', appId: 15368 }],
       },
     })).toBe('pending')
   })
