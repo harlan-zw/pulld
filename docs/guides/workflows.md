@@ -138,6 +138,20 @@ Call `harlan-zw/pulld/.github/workflows/automations.yml@v0` for scheduled mainte
 - **Post-release checks:** Call `harlan-zw/pulld/.github/workflows/verify-release.yml@v0` on `release: [published]` to run a live `smoke-command` and wake the daemon only if verification fails (see [pulld-verify-release.yml](../../examples/workflows/pulld-verify-release.yml)).
 - **Branch repair:** Call `harlan-zw/pulld/.github/workflows/run.yml@v0` with explicit `app-private-key` or `github-token`, `allow-push-to-pr-branch: true`, and `verify` to push verified repair commits directly to same-repo pull request branches (see [pulld-repair.yml](../../examples/workflows/pulld-repair.yml)).
 
+### Example automation scripts
+
+Copy any script from [examples/automations/](../../examples/automations/) into your repository and pass it via `script:` in `automations.yml@v0`:
+
+| Script | Secrets | Brokered tools | Pre-flight gate |
+| --- | --- | --- | --- |
+| [ci-watch.ts](../../examples/automations/ci-watch.ts) | None (`GH_TOKEN`) | None | Skips or closes state issue when recent workflow runs are green. |
+| [sentry.ts](../../examples/automations/sentry.ts) | `SENTRY_AUTH_TOKEN` | `sentry-issue` | Scans one (`SENTRY_PROJECT`) or multiple (`SENTRY_PROJECTS`) projects; skips at inbox zero. |
+| [seo-review.ts](../../examples/automations/seo-review.ts) | `NUXTSEO_TOKEN` | `nuxtseo-action-show` | Fetches ranked NuxtSEO actions (optionally excluding CWV via `EXCLUDE_VITALS=true`); skips when clean. |
+| [vitals-review.ts](../../examples/automations/vitals-review.ts) | `NUXTSEO_TOKEN` | `nuxtseo-scan-show` | Wakes only on poor field metrics (`>= VITALS_MIN_VIEWS`, default `200`) or persistent `>= 2`-scan lab regressions. |
+| [d1-query-review.ts](../../examples/automations/d1-query-review.ts) | `CLOUDFLARE_API_TOKEN` | `cf-d1-query-summary` | Queries Cloudflare D1 REST + GraphQL over HTTP (7d vs prior 7d), strips SQL literals, and skips healthy budgets. |
+| [perf-review.ts](../../examples/automations/perf-review.ts) | None (`GH_TOKEN`) | None | Reads `refs/notes/perf` via GitHub Git Data API; wakes on `>= 3` consecutive regressions (`>= 10` samples) or drift. |
+| [daily-checkin.ts](../../examples/automations/daily-checkin.ts) | None | None | Reads pre-collected `.checkin.json`; skips on GREEN complete coverage or unchanged `headSha` (`CHECKIN_WHEN=changed`). |
+
 ## Extend the daemon with a plugin
 
 Use `definePulldPlugin` when starting `startPulldDaemon` programmatically to configure custom bot identity, authorize jobs from `job.metadata`, or filter proposals before publication.

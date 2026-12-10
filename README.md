@@ -146,6 +146,8 @@ secrets:
 
 Test custom tools locally with `SENTRY_AUTH_TOKEN` in `.env`: `pulld tool sentry-issue --issue-id 123 --local --tools examples/automations/sentry.ts --env-file .env`.
 
+Additional portable site automations (`seo-review.ts`, `vitals-review.ts`, `d1-query-review.ts`, `perf-review.ts`, `daily-checkin.ts`, and `ci-watch.ts`) live in [examples/automations/](./examples/automations/); see [Configure workflows](./docs/guides/workflows.md#example-automation-scripts).
+
 ## Guides
 
 | Guide | Covers |
