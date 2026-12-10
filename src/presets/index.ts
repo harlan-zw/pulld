@@ -1,5 +1,23 @@
 export type { ModelTier } from '../model-tier.ts'
 export {
+  buildFourAxisClassifierPrompt,
+  DEFAULT_BREAK_GLASS_LABELS,
+  evaluateClassifierPolicy,
+  mergeSystemRiskProfiles,
+  parseClassifierMode,
+  parseSystemRiskProfile,
+} from './classifier.ts'
+export type {
+  ArchitectureStatus,
+  ClassifierMode,
+  ClassifierPolicyDecision,
+  ClassifierPolicyInput,
+  FourAxisClassification,
+  ProductType,
+  RiskLevel,
+  SystemRiskProfile,
+} from './classifier.ts'
+export {
   evaluateMergeRiskFloor,
   isLockfilePath,
   isProsePath,
@@ -68,3 +86,15 @@ export type {
   VisionFit,
   WorthTier,
 } from './scoring.ts'
+export {
+  buildDedicatedSecurityPrompt,
+  evaluateCveDependencyFastTrack,
+  shouldRunDedicatedSecurityPass,
+  touchesSecurityBoundaryPath,
+} from './security.ts'
+export type {
+  CveFastTrackDecision,
+  CveFastTrackInput,
+  SecurityPassDecision,
+  SecurityPassGateInput,
+} from './security.ts'

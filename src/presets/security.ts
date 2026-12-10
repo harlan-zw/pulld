@@ -1,0 +1,150 @@
+import type { SystemRiskProfile } from './classifier.ts'
+import type { MergeRiskFloorResult, PullRequestFile } from './merge-risk.ts'
+import type { SpecialistRole } from './policy.ts'
+import { isPureLockfile, isPureTestFile } from './merge-risk.ts'
+
+export type SecurityPassDecision
+  = | { _tag: 'Run', reasons: string[], prompt: string }
+    | { _tag: 'Skip', reason: string }
+
+export interface SecurityPassGateInput {
+  reviewers: readonly SpecialistRole[]
+  files: readonly PullRequestFile[]
+  floor: MergeRiskFloorResult
+  isAutoMergeCandidate: boolean
+  isExternalFork?: boolean
+  systemProfile?: SystemRiskProfile
+}
+
+export type CveFastTrackDecision
+  = | { _tag: 'Eligible', advisories: string[], files: string[], reason: string }
+    | { _tag: 'Ineligible', reason: string }
+
+export interface CveFastTrackInput {
+  title: string
+  body?: string
+  labels?: readonly string[]
+  files: readonly PullRequestFile[]
+  isTrustedAuthor: boolean
+  hasProtectedPaths: boolean
+  ciPassing: boolean
+}
+
+const SECURITY_BOUNDARY_PATH_PATTERN = /(?:^|\/)(?:auth|oauth|oidc|jwt|session|token|secret|credential|crypto|cipher|hash|hmac|sign|verify|permission|rbac|acl|policy|sandbox|bwrap|relay|webhook|proxy|middleware|server\/api|api\/|routes\/|workers?\/|billing|payment|stripe|sql|query|migration|database|db\/|schema|exec|spawn|shell|process-runner)/i
+
+const ADVISORY_ID_PATTERN = /\b(?:CVE-\d{4}-\d{4,7}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})\b/gi
+const DEPENDENCY_MANIFEST_PATTERN = /(?:^|\/)(?:package\.json|pnpm-workspace\.yaml|pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?)$/i
+const SECURITY_LABEL_PATTERN = /^(?:security|cve|vulnerability|ghsa|dependencies:security)$/i
+
+export function touchesSecurityBoundaryPath(files: readonly PullRequestFile[]): string[] {
+  const matched: string[] = []
+  for (const file of files) {
+    if (isPureTestFile(file) || isPureLockfile(file))
+      continue
+    if (SECURITY_BOUNDARY_PATH_PATTERN.test(file.path) || (file.previousFilename && SECURITY_BOUNDARY_PATH_PATTERN.test(file.previousFilename)))
+      matched.push(file.path)
+  }
+  return matched
+}
+
+export function buildDedicatedSecurityPrompt(
+  files: readonly PullRequestFile[],
+  systemProfile?: SystemRiskProfile,
+): string {
+  const boundaryFiles = touchesSecurityBoundaryPath(files).slice(0, 12)
+  const parts = [
+    'Run an independent deep security review focused strictly on exploitable vulnerabilities and trust-boundary defects.',
+    'Check: authentication and authorization bypass, injection (SQL/command/template/XSS/header), secret or token exposure, SSRF and path traversal, untrusted input parsing, privilege escalation, and policy bypass.',
+    'Do not repeat general style or non-security correctness findings. Report one finding per vulnerability class with concrete exploit proof and fix.',
+  ]
+  if (boundaryFiles.length > 0)
+    parts.push(`Prioritize boundary files: ${boundaryFiles.join(', ')}.`)
+  if (systemProfile?.highCostFailureModes && systemProfile.highCostFailureModes.length > 0)
+    parts.push(`System high-cost failure modes: ${systemProfile.highCostFailureModes.join('; ')}.`)
+  return parts.join(' ')
+}
+
+/**
+ * Risk-gated decision for running a dedicated second security review pass.
+ *
+ * Avoids doubling token spend on pure docs, tests, lockfiles, or low-risk internal refactors
+ * while ensuring independent threat modeling on boundary changes, forks, sensitive paths,
+ * and zero-human auto-merge candidates.
+ */
+export function shouldRunDedicatedSecurityPass(input: SecurityPassGateInput): SecurityPassDecision {
+  if (!input.reviewers.includes('security'))
+    return { _tag: 'Skip', reason: 'Security reviewer role is not enabled for this repository.' }
+
+  if (input.files.length === 0)
+    return { _tag: 'Skip', reason: 'Pull request changes no files.' }
+
+  if (input.floor.isProseOnly)
+    return { _tag: 'Skip', reason: 'Pure prose/documentation pull request.' }
+
+  if (input.floor.prodFiles === 0)
+    return { _tag: 'Skip', reason: 'Only test or lockfile paths changed.' }
+
+  const reasons: string[] = []
+  if (input.floor.hasProtectedPaths)
+    reasons.push('touches protected paths')
+  if (input.floor.hasSensitivePaths)
+    reasons.push('touches sensitive paths')
+  if (input.isExternalFork)
+    reasons.push('external fork pull request')
+  if (input.isAutoMergeCandidate)
+    reasons.push('zero-human auto-merge candidate')
+
+  const boundaryFiles = touchesSecurityBoundaryPath(input.files)
+  if (boundaryFiles.length > 0)
+    reasons.push(`touches security boundary (${boundaryFiles.slice(0, 3).join(', ')})`)
+
+  if (reasons.length === 0)
+    return { _tag: 'Skip', reason: 'No security boundary, sensitive path, external fork, or zero-human auto-merge trigger.' }
+
+  return {
+    _tag: 'Run',
+    reasons,
+    prompt: buildDedicatedSecurityPrompt(input.files, input.systemProfile),
+  }
+}
+
+/**
+ * Evaluates whether a dependency security patch qualifies for the CVE fast-track bucket.
+ *
+ * Lets verified advisory dependency bumps land quickly without piling up in human review queues,
+ * while strictly rejecting any source code edits, protected paths, untrusted authors, or failing CI.
+ */
+export function evaluateCveDependencyFastTrack(input: CveFastTrackInput): CveFastTrackDecision {
+  if (!input.isTrustedAuthor)
+    return { _tag: 'Ineligible', reason: 'Author is not trusted for automated security fast-track.' }
+  if (input.hasProtectedPaths)
+    return { _tag: 'Ineligible', reason: 'Pull request touches protected paths.' }
+  if (!input.ciPassing)
+    return { _tag: 'Ineligible', reason: 'Required CI checks are not passing.' }
+  if (input.files.length === 0)
+    return { _tag: 'Ineligible', reason: 'Pull request changes no files.' }
+
+  const combinedText = `${input.title}\n${input.body ?? ''}`
+  const advisoryMatches = [...new Set((combinedText.match(ADVISORY_ID_PATTERN) ?? []).map(id => id.toUpperCase()))]
+  const hasSecurityLabel = (input.labels ?? []).some(label => SECURITY_LABEL_PATTERN.test(label.trim()))
+
+  if (advisoryMatches.length === 0 && !hasSecurityLabel)
+    return { _tag: 'Ineligible', reason: 'No CVE/GHSA advisory identifier or security label found.' }
+
+  const nonManifestFile = input.files.find(file =>
+    file.status === 'removed'
+    || !DEPENDENCY_MANIFEST_PATTERN.test(file.path)
+    || (file.previousFilename !== null && !DEPENDENCY_MANIFEST_PATTERN.test(file.previousFilename)),
+  )
+  if (nonManifestFile)
+    return { _tag: 'Ineligible', reason: `Changed non-manifest or removed file \`${nonManifestFile.path}\`.` }
+
+  return {
+    _tag: 'Eligible',
+    advisories: advisoryMatches,
+    files: input.files.map(file => file.path),
+    reason: advisoryMatches.length > 0
+      ? `Verified security dependency update (${advisoryMatches.join(', ')}) changing manifests/lockfiles only with green CI.`
+      : 'Verified security-labelled dependency manifest update with green CI.',
+  }
+}

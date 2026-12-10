@@ -1,0 +1,292 @@
+import type { Result, TaskFailure } from '../types.ts'
+import type { MergeRisk, MergeRiskFloorResult } from './merge-risk.ts'
+import { err, isPlainObject, ok } from '../types.ts'
+
+export type ClassifierMode = 'observe' | 'enforce'
+
+export type ProductType = 'cli' | 'web' | 'api' | 'library' | 'worker' | 'monorepo' | 'docs' | 'service'
+
+export interface SystemRiskProfile {
+  /** Product category describing blast radius and rollback profile. */
+  productType?: ProductType
+  /** Short plain-English description of what this codebase or folder ships. */
+  description?: string
+  /** High-cost failure modes where a missed bug is expensive to recover from. */
+  highCostFailureModes?: string[]
+  /** Architectural invariants that changes must preserve. */
+  invariants?: string[]
+}
+
+export type RiskLevel = 'low' | 'medium' | 'high'
+export type ArchitectureStatus = 'preserved' | 'concern' | 'violated'
+
+export interface FourAxisClassification {
+  risk: {
+    level: RiskLevel
+    reason: string
+  }
+  architecture: {
+    status: ArchitectureStatus
+    invariantsChecked?: string[]
+    reason: string
+  }
+  decisions: {
+    needsHuman: boolean
+    question?: string
+  }
+  breakGlass?: {
+    active: boolean
+    trigger?: 'revert' | 'incident_label'
+    reason?: string
+  }
+}
+
+export interface ClassifierPolicyInput {
+  floor: MergeRiskFloorResult
+  classification?: FourAxisClassification
+  mode: ClassifierMode
+  isRevert?: boolean
+  labels?: readonly string[]
+  breakGlassLabels?: readonly string[]
+  hasMergeConflicts?: boolean
+  hasBinaryFiles?: boolean
+}
+
+export interface ClassifierPolicyDecision {
+  /** Mode evaluated (`observe` logs shadow results without changing the active gate). */
+  mode: ClassifierMode
+  /** Effective merge risk enforced by the gate. */
+  effectiveRisk: MergeRisk
+  /** Merge risk that the 4-axis classifier would produce when enforced. */
+  shadowRisk: MergeRisk
+  /** True when `shadowRisk._tag` differs from `floor.risk._tag`. */
+  wouldChangeGate: boolean
+  /** True when Break glass is active for a verified revert or incident label (never bypasses immutable protected paths). */
+  breakGlassActive: boolean
+  breakGlassTrigger?: 'revert' | 'incident_label'
+  /** True when non-essential gates (such as `requireTestChange` or `prConformance`) may relax under Break glass. */
+  relaxNonEssentialGates: boolean
+  reasons: string[]
+}
+
+export const DEFAULT_BREAK_GLASS_LABELS: readonly string[] = ['incident', 'break-glass']
+
+const VALID_PRODUCT_TYPES = new Set<ProductType>([
+  'cli',
+  'web',
+  'api',
+  'library',
+  'worker',
+  'monorepo',
+  'docs',
+  'service',
+])
+
+const VALID_CLASSIFIER_MODES = new Set<ClassifierMode>(['observe', 'enforce'])
+const MAX_PROFILE_DESCRIPTION_CHARS = 2048
+const MAX_PROFILE_ITEMS = 32
+const MAX_PROFILE_ITEM_CHARS = 280
+
+function configError(message: string): TaskFailure {
+  return { _tag: 'Configuration', message }
+}
+
+function parseProfileStringList(raw: unknown, field: string): Result<string[], TaskFailure> {
+  if (!Array.isArray(raw) || raw.length > MAX_PROFILE_ITEMS)
+    return err(configError(`${field} must be an array of at most ${MAX_PROFILE_ITEMS} strings.`))
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.trim().length === 0 || item.length > MAX_PROFILE_ITEM_CHARS)
+      return err(configError(`${field} entries must be non-empty strings up to ${MAX_PROFILE_ITEM_CHARS} chars.`))
+    const trimmed = item.trim()
+    if (!out.includes(trimmed))
+      out.push(trimmed)
+  }
+  return ok(out)
+}
+
+export function parseClassifierMode(raw: unknown, field = 'classifierMode'): Result<ClassifierMode, TaskFailure> {
+  if (typeof raw !== 'string' || !VALID_CLASSIFIER_MODES.has(raw.trim() as ClassifierMode))
+    return err(configError(`${field} must be "observe" or "enforce".`))
+  return ok(raw.trim() as ClassifierMode)
+}
+
+export function parseSystemRiskProfile(raw: unknown, field = 'systemProfile'): Result<SystemRiskProfile, TaskFailure> {
+  if (!isPlainObject(raw))
+    return err(configError(`${field} must be an object.`))
+
+  const allowedKeys = new Set(['productType', 'description', 'highCostFailureModes', 'invariants'])
+  for (const key of Object.keys(raw)) {
+    if (!allowedKeys.has(key))
+      return err(configError(`Unknown ${field} option: "${key}".`))
+  }
+
+  const profile: SystemRiskProfile = {}
+  if (raw.productType !== undefined) {
+    if (typeof raw.productType !== 'string' || !VALID_PRODUCT_TYPES.has(raw.productType.trim() as ProductType))
+      return err(configError(`${field}.productType must be one of: ${[...VALID_PRODUCT_TYPES].join(', ')}.`))
+    profile.productType = raw.productType.trim() as ProductType
+  }
+  if (raw.description !== undefined) {
+    if (typeof raw.description !== 'string' || raw.description.trim().length === 0 || raw.description.length > MAX_PROFILE_DESCRIPTION_CHARS)
+      return err(configError(`${field}.description must be a non-empty string up to ${MAX_PROFILE_DESCRIPTION_CHARS} chars.`))
+    profile.description = raw.description.trim()
+  }
+  if (raw.highCostFailureModes !== undefined) {
+    const parsed = parseProfileStringList(raw.highCostFailureModes, `${field}.highCostFailureModes`)
+    if (parsed._tag === 'Err')
+      return parsed
+    profile.highCostFailureModes = parsed.value
+  }
+  if (raw.invariants !== undefined) {
+    const parsed = parseProfileStringList(raw.invariants, `${field}.invariants`)
+    if (parsed._tag === 'Err')
+      return parsed
+    profile.invariants = parsed.value
+  }
+  return ok(profile)
+}
+
+export function mergeSystemRiskProfiles(
+  base: SystemRiskProfile | undefined,
+  override: SystemRiskProfile | undefined,
+): SystemRiskProfile | undefined {
+  if (!base && !override)
+    return undefined
+  if (!base)
+    return { ...override }
+  if (!override)
+    return { ...base }
+  const highCostFailureModes = [...new Set([
+    ...(base.highCostFailureModes ?? []),
+    ...(override.highCostFailureModes ?? []),
+  ])]
+  const invariants = [...new Set([
+    ...(base.invariants ?? []),
+    ...(override.invariants ?? []),
+  ])]
+  return {
+    ...(override.productType ?? base.productType ? { productType: override.productType ?? base.productType } : {}),
+    ...(override.description ?? base.description ? { description: override.description ?? base.description } : {}),
+    ...(highCostFailureModes.length > 0 ? { highCostFailureModes } : {}),
+    ...(invariants.length > 0 ? { invariants } : {}),
+  }
+}
+
+function hasBreakGlassLabel(labels: readonly string[] | undefined, breakGlassLabels: readonly string[]): boolean {
+  if (!labels || labels.length === 0)
+    return false
+  const allowed = new Set(breakGlassLabels.map(label => label.trim().toLowerCase()).filter(Boolean))
+  return labels.some(label => allowed.has(label.trim().toLowerCase()))
+}
+
+/**
+ * Evaluates the 4-axis classifier (`risk`, `architecture`, `decisions`, `breakGlass`)
+ * alongside the deterministic floor.
+ *
+ * Hard security invariants (`hasProtectedPaths`, merge conflicts, binary diffs)
+ * are never relaxed in any mode, including `enforce` and `breakGlass`.
+ */
+export function evaluateClassifierPolicy(input: ClassifierPolicyInput): ClassifierPolicyDecision {
+  const reasons: string[] = []
+  const breakGlassLabels = input.breakGlassLabels ?? DEFAULT_BREAK_GLASS_LABELS
+  const labelTriggered = hasBreakGlassLabel(input.labels, breakGlassLabels)
+  const breakGlassTrigger: 'revert' | 'incident_label' | undefined = input.isRevert
+    ? 'revert'
+    : labelTriggered
+      ? 'incident_label'
+      : undefined
+  const breakGlassActive = breakGlassTrigger !== undefined && !input.floor.hasProtectedPaths
+
+  if (breakGlassTrigger !== undefined && input.floor.hasProtectedPaths)
+    reasons.push('Break glass requested, but immutable protected paths always require human review.')
+  else if (breakGlassActive)
+    reasons.push(`Break glass active (${breakGlassTrigger === 'revert' ? 'verified revert' : 'incident label'}): non-essential gates relaxed; CI and post-merge smoke remain required.`)
+
+  let shadowRisk: MergeRisk = input.floor.risk
+
+  if (input.floor.hasProtectedPaths) {
+    shadowRisk = input.floor.risk
+  }
+  else if (input.hasMergeConflicts || input.hasBinaryFiles) {
+    shadowRisk = input.floor.risk
+  }
+  else if (input.classification) {
+    const c = input.classification
+    if (c.risk.level === 'high' || c.architecture.status === 'violated') {
+      const reason = c.architecture.status === 'violated'
+        ? `Architecture invariant violated: ${c.architecture.reason}`
+        : `Classifier rated risk high: ${c.risk.reason}`
+      shadowRisk = { _tag: 'Sensitive', reason }
+      reasons.push(reason)
+    }
+    else if (c.decisions.needsHuman) {
+      const reason = c.decisions.question
+        ? `Human decision required: ${c.decisions.question}`
+        : 'Classifier flagged a design or product decision requiring human input.'
+      shadowRisk = { _tag: 'Reviewable', reason }
+      reasons.push(reason)
+    }
+    else if (c.risk.level === 'medium' || c.architecture.status === 'concern') {
+      const reason = c.architecture.status === 'concern'
+        ? `Architecture concern: ${c.architecture.reason}`
+        : `Classifier rated risk medium: ${c.risk.reason}`
+      shadowRisk = { _tag: 'Reviewable', reason }
+      reasons.push(reason)
+    }
+    else if (c.risk.level === 'low' && c.architecture.status === 'preserved' && !input.floor.hasSensitivePaths) {
+      // Soft size/file/test floor can relax to Contained when classifier confirms low risk + preserved invariants.
+      shadowRisk = { _tag: 'Contained' }
+      if (input.floor.risk._tag !== 'Contained')
+        reasons.push(`Classifier confirmed low risk and preserved invariants (${c.risk.reason}); soft size/path floor would relax to Contained.`)
+    }
+  }
+  else if (breakGlassActive && !input.floor.hasSensitivePaths && input.floor.risk._tag === 'Reviewable') {
+    shadowRisk = { _tag: 'Contained' }
+  }
+
+  const effectiveRisk: MergeRisk = input.mode === 'enforce'
+    ? shadowRisk
+    : input.floor.risk
+
+  const wouldChangeGate = shadowRisk._tag !== input.floor.risk._tag
+
+  if (input.mode === 'observe' && wouldChangeGate)
+    reasons.push(`Classifier observe mode: would change merge risk from ${input.floor.risk._tag} to ${shadowRisk._tag}.`)
+
+  return {
+    mode: input.mode,
+    effectiveRisk,
+    shadowRisk,
+    wouldChangeGate,
+    breakGlassActive,
+    ...(breakGlassTrigger ? { breakGlassTrigger } : {}),
+    relaxNonEssentialGates: breakGlassActive,
+    reasons,
+  }
+}
+
+/** Builds concise review instructions for the 4-axis classifier grounded in the repository's System Profile. */
+export function buildFourAxisClassifierPrompt(
+  profile?: SystemRiskProfile,
+  options?: { breakGlassActive?: boolean, mode?: ClassifierMode },
+): string {
+  const lines: string[] = []
+  if (profile?.productType || profile?.description) {
+    const header = profile.productType ? `System profile (${profile.productType})` : 'System profile'
+    lines.push(`${header}: ${profile.description ?? 'Evaluate change against repository blast radius and invariants.'}`)
+  }
+  if (profile?.highCostFailureModes && profile.highCostFailureModes.length > 0)
+    lines.push(`High-cost failure modes: ${profile.highCostFailureModes.join('; ')}.`)
+  if (profile?.invariants && profile.invariants.length > 0)
+    lines.push(`Architectural invariants to preserve: ${profile.invariants.join('; ')}.`)
+
+  lines.push(
+    'Classify this PR across 4 axes: (1) risk (low/medium/high blast radius and recovery cost), (2) architecture (preserved/concern/violated against invariants), (3) decisions (whether a human trade-off or product decision is being made), and (4) breakGlass (incident or revert urgency).',
+  )
+  if (options?.breakGlassActive)
+    lines.push('Break glass is active: prioritize safety-critical defects and rollback regressions; skip non-essential style or conformance nits.')
+  if (options?.mode === 'observe')
+    lines.push('Classifier policy mode is observe (shadow): report classification objectively without forcing extra findings.')
+  return lines.join(' ')
+}
