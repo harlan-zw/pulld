@@ -616,6 +616,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       dryRun: parsedDigest.value.dryRun,
       ...(parsedDigest.value.collectOutcomes ? { collectOutcomes: true } : {}),
       ...(parsedDigest.value.outcomeWindowDays !== undefined ? { outcomeWindowDays: parsedDigest.value.outcomeWindowDays } : {}),
+      ...(parsedDigest.value.outcomeMaxPages !== undefined ? { outcomeMaxPages: parsedDigest.value.outcomeMaxPages } : {}),
       ...(token ? { token } : {}),
       ...(appId !== undefined ? { appId } : {}),
       ...(appPrivateKey ? { appPrivateKey } : {}),

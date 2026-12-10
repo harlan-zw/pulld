@@ -1,0 +1,88 @@
+# Validates and deploys the Pulld Cloudflare Worker relay (`relay/`).
+# Runs typecheck and Wrangler dry-run on pull requests touching relay or shared protocol types.
+# Deploys with `--keep-vars` on pushes to main and manual dispatches, then smokes `/health`.
+
+name: Deploy Relay
+
+on:
+  pull_request:
+    paths:
+      - 'relay/**'
+      - src/protocol.ts
+      - src/types.ts
+      - src/model-tier.ts
+      - .github/workflows/deploy-relay.yml
+  push:
+    branches: [main]
+    paths:
+      - 'relay/**'
+      - src/protocol.ts
+      - src/types.ts
+      - src/model-tier.ts
+      - .github/workflows/deploy-relay.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-pulld-relay-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+      - name: Install relay dependencies
+        run: pnpm --dir relay install --ignore-workspace --frozen-lockfile --ignore-scripts
+      - name: Typecheck relay Worker
+        run: pnpm --dir relay typecheck
+      - name: Dry-run Wrangler bundle
+        run: pnpm --dir relay exec wrangler deploy --dry-run --keep-vars
+
+  deploy:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+      - name: Check Cloudflare deploy secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo '::error::Set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets before deploying pulld-relay.'
+            exit 1
+          fi
+      - name: Install relay dependencies
+        run: pnpm --dir relay install --ignore-workspace --frozen-lockfile --ignore-scripts
+      - name: Deploy relay Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: pnpm --dir relay deploy
+      - name: Smoke relay health endpoint
+        env:
+          RELAY_URL: ${{ vars.PULLD_RELAY_URL || 'https://pulld-relay.harlanzw.workers.dev' }}
+        run: |
+          set -euo pipefail
+          health_url="${RELAY_URL%/}/health"
+          response="$(curl --fail --silent --show-error --retry 3 --retry-delay 2 "$health_url")"
+          node -e 'const body = JSON.parse(process.argv[1]); if (body.ok !== true) process.exit(1);' "$response"

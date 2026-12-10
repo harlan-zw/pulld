@@ -728,6 +728,7 @@ export interface ParsedDigestArgs {
   dryRun: boolean
   collectOutcomes: boolean
   outcomeWindowDays?: number
+  outcomeMaxPages?: number
   json: boolean
   help: boolean
 }
@@ -735,7 +736,7 @@ export interface ParsedDigestArgs {
 export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigestArgs, TaskFailure> {
   const tokens = tokenizeArgs(
     args,
-    new Set(['--repos', '--digest-repo', '--outcome-window-days']),
+    new Set(['--repos', '--digest-repo', '--outcome-window-days', '--outcome-max-pages']),
     new Set(['--dry-run', '--outcomes', '--json']),
   )
   if (tokens._tag === 'Err')
@@ -753,12 +754,21 @@ export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigest
       return err({ _tag: 'Configuration', message: '--outcome-window-days must be an integer between 1 and 90.' })
     outcomeWindowDays = parsed
   }
+  const rawMaxPages = tokens.value.values.get('--outcome-max-pages')
+  let outcomeMaxPages: number | undefined
+  if (rawMaxPages !== undefined) {
+    const parsed = Number(rawMaxPages)
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10)
+      return err({ _tag: 'Configuration', message: '--outcome-max-pages must be an integer between 1 and 10.' })
+    outcomeMaxPages = parsed
+  }
   return ok({
     ...(repos !== undefined ? { repos } : {}),
     ...(digestRepo !== undefined ? { digestRepo } : {}),
     dryRun: tokens.value.booleans.has('--dry-run'),
     collectOutcomes: tokens.value.booleans.has('--outcomes'),
     ...(outcomeWindowDays !== undefined ? { outcomeWindowDays } : {}),
+    ...(outcomeMaxPages !== undefined ? { outcomeMaxPages } : {}),
     json: tokens.value.booleans.has('--json'),
     help: tokens.value.booleans.has('--help'),
   })
@@ -928,7 +938,7 @@ Usage:
 export const DIGEST_HELP_TEXT = `pulld digest: Update the pinned cross-repo Needs You fleet digest issue
 
 Usage:
-  pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
+  pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--outcomes] [--outcome-window-days 1..90] [--outcome-max-pages 1..10] [--dry-run] [--json]
 `
 
 export const ONBOARD_HELP_TEXT = `pulld onboard: Configure GitHub Actions variables, secrets, and zero-touch workflows for a repository

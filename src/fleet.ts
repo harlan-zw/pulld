@@ -58,6 +58,8 @@ export interface FleetDigestOptions {
   collectOutcomes?: boolean
   /** Rolling window in days for live outcome collection (default 30). */
   outcomeWindowDays?: number
+  /** Maximum paginated closed-PR pages fetched per repository during outcome collection (1..10, default 5). */
+  outcomeMaxPages?: number
   circuitBreakerPolicy?: Partial<CircuitBreakerPolicy>
   fetch?: typeof globalThis.fetch
   signal?: AbortSignal
@@ -450,6 +452,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
         repo,
         github,
         windowDays: outcomeWindowDays,
+        ...(options.outcomeMaxPages !== undefined ? { maxPages: options.outcomeMaxPages } : {}),
         now: Number.isFinite(nowDate.getTime()) ? nowDate : new Date(),
         ...(options.signal ? { signal: options.signal } : {}),
       })

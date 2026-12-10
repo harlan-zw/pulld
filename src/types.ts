@@ -1,6 +1,18 @@
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 export interface JsonObject { [key: string]: JsonValue }
 
+/** Anchored 0..5 Worth bucket (Reach + User Utility + Vision Fit). */
+export type WorthTier = 0 | 1 | 2 | 3 | 4 | 5
+
+/** Project vision alignment for a pull request or issue. */
+export type VisionFit = 'Aligned' | 'Reconsider' | 'Misaligned'
+
+/** Scope alignment between a pull request diff and its linked issue or goal. */
+export type ScopeFit = 'Focused' | 'BatchedFollowUp' | 'ScopeCreep' | 'WrongPremise'
+
+/** Finding severity inside a single pull request review. */
+export type ReviewFindingSeverity = 'critical' | 'high' | 'medium' | 'low'
+
 export interface Usage {
   inputTokens: number
   outputTokens: number

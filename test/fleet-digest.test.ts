@@ -1,6 +1,7 @@
 import type { GitHubAppAuth } from '../src/github-auth.ts'
 import { Buffer } from 'node:buffer'
 import { describe, expect, it } from 'vitest'
+import { parseDigestCliArgs } from '../src/cli-arguments.ts'
 import { runFleetDigest } from '../src/cli.ts'
 import { FLEET_NEEDS_YOU_MARKER } from '../src/repo-policy.ts'
 import { ok } from '../src/types.ts'
@@ -585,5 +586,76 @@ describe('runFleetDigest', () => {
         updatedAt: '2026-12-06T22:10:00Z',
       },
     ])
+  })
+
+  it('parses --outcome-max-pages bounds and forwards outcomeMaxPages beyond the 5-page default', async () => {
+    const valid = parseDigestCliArgs(['--outcomes', '--outcome-window-days', '7', '--outcome-max-pages', '10'])
+    expect(valid._tag).toBe('Ok')
+    if (valid._tag === 'Ok') {
+      expect(valid.value.collectOutcomes).toBe(true)
+      expect(valid.value.outcomeWindowDays).toBe(7)
+      expect(valid.value.outcomeMaxPages).toBe(10)
+    }
+
+    for (const bad of ['0', '11', '2.5', 'abc']) {
+      const invalid = parseDigestCliArgs(['--outcome-max-pages', bad])
+      expect(invalid._tag).toBe('Err')
+    }
+
+    const closedPullUrls: string[] = []
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+
+      if (method === 'GET' && url.endsWith('/repos/harlan-zw/busy/contents/.pulld.yaml'))
+        return jsonResponse({ message: 'Not Found' }, 404)
+      if (method === 'GET' && url.includes('/repos/harlan-zw/busy/pulls?state=open'))
+        return jsonResponse([])
+      if (method === 'GET' && url.includes('/repos/harlan-zw/busy/issues?state=open'))
+        return jsonResponse([])
+      if (method === 'GET' && url.includes('/repos/harlan-zw/busy/pulls?state=closed')) {
+        closedPullUrls.push(url)
+        const pageMatch = url.match(/[?&]page=(\d+)/)
+        const page = pageMatch ? Number(pageMatch[1]) : 1
+        if (page <= 6) {
+          return jsonResponse(
+            Array.from({ length: 100 }, (_, index) => ({
+              number: page * 100 + index,
+              title: `feat: change ${page}-${index}`,
+              merged_at: '2026-12-05T12:00:00Z',
+              updated_at: '2026-12-05T12:00:00Z',
+              merge_commit_sha: `sha-${page}-${index}`,
+              user: { login: 'harlan-zw' },
+            })),
+            200,
+            {
+              link: `<https://api.github.com/repos/harlan-zw/busy/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=${page + 1}>; rel="next"`,
+            },
+          )
+        }
+        return jsonResponse([])
+      }
+
+      return jsonResponse({ message: `Unhandled ${method} ${url}` }, 500)
+    }
+
+    const result = await runFleetDigest({
+      repos: ['harlan-zw/busy'],
+      dryRun: true,
+      collectOutcomes: true,
+      outcomeWindowDays: 7,
+      outcomeMaxPages: 7,
+      token: 'ghs_test_token',
+      updatedAt: '2026-12-06T22:30:00Z',
+      fetch: mockFetch,
+    })
+
+    expect(result._tag).toBe('Ok')
+    if (result._tag !== 'Ok')
+      return
+    expect(closedPullUrls).toHaveLength(7)
+    expect(result.value.warnings).toEqual([])
+    expect(result.value.circuitBreaker).toBeDefined()
+    expect(result.value.body).not.toContain('Circuit breaker withheld')
   })
 })

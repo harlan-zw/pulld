@@ -1,6 +1,5 @@
 import type { ModelTier } from './model-tier.ts'
-import type { ReviewFindingSeverity, ScopeFit, VisionFit, WorthTier } from './presets/scoring.ts'
-import type { JsonObject, JsonValue, Result, TaskFailure, Usage } from './types.ts'
+import type { JsonObject, JsonValue, Result, ReviewFindingSeverity, ScopeFit, TaskFailure, Usage, VisionFit, WorthTier } from './types.ts'
 import { MODEL_TIERS } from './model-tier.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
