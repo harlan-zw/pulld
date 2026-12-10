@@ -42,6 +42,9 @@ export const MAX_AUTOMATION_MODEL_CHARS = 128
 export const MAX_AUTOMATION_VERIFY_CHARS = 4_000
 export const MAX_AUTOMATION_TEXT_FIELD_CHARS = 16_000
 export const MAX_REPO_PINNED_FILE_BYTES = 1 * 1024 * 1024
+const STATE_DATA_MARKER_KEY_PATTERN = /^[a-z0-9][\w.-]{0,63}$/i
+const STATE_DATA_MARKER_VALUE_PATTERN = /^[^\r\n<>]+$/
+const MAX_STATE_DATA_MARKER_VALUE_CHARS = 512
 const CHILD_KILL_GRACE_MS = 500
 const CHILD_STDERR_CAP_BYTES = 8 * 1024
 
@@ -115,10 +118,15 @@ export interface AutomationContext {
   log: (message: string) => void
 }
 
+export interface StateBodyMarkerUpdate {
+  key: string
+  value: string | null
+}
+
 export type AutomationDecision
   = | { _tag: 'Skip', reason?: string }
     | { _tag: 'CloseStateIssue', reason?: string, title?: string, body?: string }
-    | { _tag: 'UpsertStateIssue', reason?: string, title: string, body: string }
+    | { _tag: 'UpsertStateIssue', reason?: string, title: string, body: string, preserveBodyWithMarker?: StateBodyMarkerUpdate }
     | {
       _tag: 'InvokeAgent'
       prompt: string
@@ -138,7 +146,7 @@ export type AutomationScriptReturn
     | string
     | { skip: true, reason?: string }
     | { closeStateIssue: true, reason?: string, title?: string, body?: string }
-    | { upsertStateIssue: true, reason?: string, title: string, body: string }
+    | { upsertStateIssue: true, reason?: string, title: string, body: string, preserveBodyWithMarker?: StateBodyMarkerUpdate }
     | {
       prompt: string
       context?: JsonObject
@@ -267,6 +275,46 @@ function redactUnknownJson(value: unknown, scrubOpts: ScrubberOptions = {}): unk
   return value
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function applyStateBodyMarker(fullBody: string, update: StateBodyMarkerUpdate): string {
+  const escapedKey = escapeRegExp(update.key)
+  const existingPattern = new RegExp(`<!--\\s*pulld:state-data:${escapedKey}:[^\\n>]*-->`, 'gi')
+  const stripped = fullBody
+    .replace(existingPattern, '')
+    .replace(/^\s+/, '')
+    .trimEnd()
+  if (update.value === null)
+    return stripped
+  const marker = `<!-- pulld:state-data:${update.key}:${update.value} -->`
+  return stripped.length > 0 ? `${marker}\n\n${stripped}` : marker
+}
+
+function parseStateBodyMarkerUpdate(
+  raw: unknown,
+  scrubOpts: ScrubberOptions,
+): Result<StateBodyMarkerUpdate | undefined, TaskFailure> {
+  if (raw === undefined)
+    return ok(undefined)
+  if (!isPlainObject(raw))
+    return err({ _tag: 'Configuration', message: 'Automation preserveBodyWithMarker must be an object.' })
+  if (typeof raw.key !== 'string' || !STATE_DATA_MARKER_KEY_PATTERN.test(raw.key.trim()))
+    return err({ _tag: 'Configuration', message: 'Automation preserveBodyWithMarker.key must be a valid identifier.' })
+  const key = raw.key.trim()
+  if (raw.value === null)
+    return ok({ key, value: null })
+  if (typeof raw.value !== 'string')
+    return err({ _tag: 'Configuration', message: 'Automation preserveBodyWithMarker.value must be a string or null.' })
+  const trimmed = raw.value.trim()
+  if (trimmed.length === 0 || trimmed.length > MAX_STATE_DATA_MARKER_VALUE_CHARS)
+    return err({ _tag: 'Configuration', message: `Automation preserveBodyWithMarker.value must be 1..${MAX_STATE_DATA_MARKER_VALUE_CHARS} characters.` })
+  if (!STATE_DATA_MARKER_VALUE_PATTERN.test(trimmed) || trimmed.includes('-->'))
+    return err({ _tag: 'Configuration', message: 'Automation preserveBodyWithMarker.value cannot contain newlines, angle brackets, or HTML comment terminators.' })
+  return ok({ key, value: redactSecrets(trimmed, scrubOpts) })
+}
+
 function parseOptionalStringField(
   raw: unknown,
   fieldName: string,
@@ -367,11 +415,15 @@ export function parseAutomationReturn(raw: unknown, scrubOpts: ScrubberOptions =
     const body = parseOptionalStringField(raw.body, 'body', MAX_AUTOMATION_TEXT_FIELD_CHARS, { allowEmpty: false, scrubOpts })
     if (body._tag === 'Err')
       return body
+    const preserveBodyWithMarker = parseStateBodyMarkerUpdate(raw.preserveBodyWithMarker, scrubOpts)
+    if (preserveBodyWithMarker._tag === 'Err')
+      return preserveBodyWithMarker
     return ok({
       _tag: 'UpsertStateIssue',
       ...(reason.value !== undefined ? { reason: reason.value } : {}),
       title: title.value!,
       body: body.value!,
+      ...(preserveBodyWithMarker.value !== undefined ? { preserveBodyWithMarker: preserveBodyWithMarker.value } : {}),
     })
   }
 

@@ -79,6 +79,7 @@ import {
   resolveTrustedGitHubServerOrigin,
 } from './action/verify.ts'
 import {
+  applyStateBodyMarker,
   evaluateBuiltInRoutineGate,
   loadRepoToolModule,
   readRepoFilePinnedToBaseRef,
@@ -1506,6 +1507,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     reason?: string
     title: string
     body: string
+    preserveBodyWithMarker?: { key: string, value: string | null }
   }): Promise<Result<ActionRunResult, TaskFailure>> => {
     if (workflowAllowedOutputs !== undefined && !workflowAllowedOutputs.includes('upsert_issue')) {
       return err({
@@ -1515,6 +1517,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
     if (!stateKey)
       return returnNeutralNoOp(decision.reason ?? 'No stateKey configured for state issue update. Exiting neutrally.')
+
+    const effectiveTitle = decision.preserveBodyWithMarker && stateIssue?.title
+      ? stateIssue.title
+      : decision.title
+    const baseBody = decision.preserveBodyWithMarker && stateIssue
+      ? (stateIssue.fullBody ?? stateIssue.body)
+      : decision.body
+    const effectiveBody = decision.preserveBodyWithMarker
+      ? (applyStateBodyMarker(baseBody, decision.preserveBodyWithMarker) || decision.body)
+      : decision.body
 
     const upsertedOutputs: PublishedOutput[] = []
     if (!options.dryRun) {
@@ -1532,8 +1544,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const upsertedRes = await statePublisher.publish({
         type: 'upsert_issue',
         stateKey,
-        title: decision.title,
-        body: decision.body,
+        title: effectiveTitle,
+        body: effectiveBody,
         state: 'open',
       }, options.signal)
       if (upsertedRes._tag === 'Err')
@@ -1592,13 +1604,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         automationToken = cred.value.token
     }
 
+    const scriptStateIssue: StateIssueContext | null = stateIssue
+      ? (({ fullBody: _ignored, ...rest }) => rest)(stateIssue)
+      : null
     const scriptBwrap = await resolveSessionBwrapAvailable()
     const commonAutomationOptions = {
       workspaceDir: options.workspaceDir,
       repository: options.repository,
       headSha: options.headSha,
       ...(stateKey ? { stateKey } : {}),
-      stateIssue,
+      stateIssue: scriptStateIssue,
       ...(automationToken ? { githubToken: automationToken } : {}),
       ...(validatedScriptEnv ? { scriptEnv: validatedScriptEnv } : {}),
       ...(options.toolSecrets ? { toolSecrets: options.toolSecrets } : {}),

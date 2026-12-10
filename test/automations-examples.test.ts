@@ -1258,7 +1258,7 @@ describe('examples/automations/d1-query-review.ts', () => {
     }
 
     // 1. Prior findings issue exists (long body); batch 1 scans db-01 & db-02 cleanly (retrying HTTP 500 on db-02),
-    // hits 5-min window on db-03, and places the bound v2 sweep marker (with active asOfDate + fleetKey) at the TOP.
+    // hits 5-min window on db-03, and returns UpsertStateIssue with preserveBodyWithMarker so the full body is preserved.
     const priorFindingsIssue = makeStateIssue('d1-query-review', `Old week findings\n${'x'.repeat(2000)}`)
     const startMs = Date.now()
     const batch1Res = await runBuiltinAutomationModule({
@@ -1288,65 +1288,23 @@ describe('examples/automations/d1-query-review.ts', () => {
     if (batch1Res._tag === 'Ok') {
       expect(batch1Res.value.decision._tag).toBe('UpsertStateIssue')
       if (batch1Res.value.decision._tag === 'UpsertStateIssue') {
-        savedBody = batch1Res.value.decision.body
-        expect(savedBody).toMatch(/^<!-- pulld:d1-sweep:v2:1:2026-12-10:[0-9a-f]{16}:clean:db-02 -->\n\nOld week findings/)
+        expect(batch1Res.value.decision.preserveBodyWithMarker?.key).toBe('d1-sweep')
+        const val = batch1Res.value.decision.preserveBodyWithMarker?.value ?? ''
+        expect(val).toMatch(/^v2:2026-12-10:[0-9a-f]{16}:clean:db-02$/)
+        savedBody = `<!-- pulld:state-data:d1-sweep:${val} -->\n\n${priorFindingsIssue.body}`
       }
     }
 
-    // 1b. Truncated tracking issue snapshot (>12k cutoff): NEVER overwrites body via UpsertStateIssue;
-    // uses comment-only InvokeAgent and reads the comment marker on the next run via stateIssue.comments.
-    queriedDbs = []
-    const truncatedIssue = makeStateIssue('d1-query-review', `${'f'.repeat(11_985)}\n...[truncated]`)
-    const truncatedCheckpointRes = await runBuiltinAutomationModule({
-      routine: 'd1-query-review',
-      workspaceDir: REPO_ROOT,
-      repository: 'acme/site',
-      headSha: 'abc1234',
-      stateKey: 'd1-query-review',
-      stateIssue: truncatedIssue,
-      scriptEnv: {
-        D1_DATABASE_PREFIXES: 'tenant-',
-        D1_AS_OF_DATE: '2026-12-10',
-        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '2',
-        D1_GRAPHQL_WINDOW_MS: '300000',
-        D1_TIME_BUDGET_MS: '1000',
-      },
-      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
-      strictToolSecrets: true,
-      fetch: batchFetch,
-    })
-    expect(queriedDbs).toEqual(['db-01', 'db-02'])
-    expect(truncatedCheckpointRes._tag).toBe('Ok')
-    let commentMarker = ''
-    if (truncatedCheckpointRes._tag === 'Ok') {
-      expect(truncatedCheckpointRes.value.decision._tag).toBe('InvokeAgent')
-      if (truncatedCheckpointRes.value.decision._tag === 'InvokeAgent') {
-        expect(truncatedCheckpointRes.value.decision.allowedOutputs).toEqual(['comment'])
-        commentMarker = String(truncatedCheckpointRes.value.decision.context?.resumeSweepMarker ?? '')
-        expect(commentMarker).toMatch(/^<!-- pulld:d1-sweep:v2:1:2026-12-10:[0-9a-f]{16}:clean:db-02 -->$/)
-      }
-    }
-
-    // Follow-up batch reads the sweep marker from trusted comments and finishes db-03..db-04 with findings -> emits clearSweepMarker
+    // 1b. Final batch with findings instructs the agent to clear the sweep cursor
     queriedDbs = []
     regressDbId = 'db-04'
-    const commentResumedIssue: StateIssueContext = {
-      ...truncatedIssue,
-      comments: [{
-        id: 1,
-        author: 'pulld-bot',
-        authorAssociation: 'CONTRIBUTOR',
-        body: `Checkpoint\n${commentMarker}`,
-        createdAt: '2026-12-10T00:00:00Z',
-      }],
-    }
     const finalBatchWithFindingsRes = await runBuiltinAutomationModule({
       routine: 'd1-query-review',
       workspaceDir: REPO_ROOT,
       repository: 'acme/site',
       headSha: 'abc1234',
       stateKey: 'd1-query-review',
-      stateIssue: commentResumedIssue,
+      stateIssue: makeStateIssue('d1-query-review', savedBody),
       scriptEnv: {
         D1_DATABASE_PREFIXES: 'tenant-',
         D1_AS_OF_DATE: '2026-12-10',
@@ -1360,8 +1318,8 @@ describe('examples/automations/d1-query-review.ts', () => {
     expect(queriedDbs).toEqual(['db-03', 'db-04'])
     expect(finalBatchWithFindingsRes._tag).toBe('Ok')
     if (finalBatchWithFindingsRes._tag === 'Ok' && finalBatchWithFindingsRes.value.decision._tag === 'InvokeAgent') {
-      expect(finalBatchWithFindingsRes.value.decision.context?.clearSweepMarker).toBe('<!-- pulld:d1-sweep:v2:2:clear -->')
-      expect(finalBatchWithFindingsRes.value.decision.prompt).toContain('<!-- pulld:d1-sweep:v2:2:clear -->')
+      expect(finalBatchWithFindingsRes.value.decision.context?.clearSweepCursor).toBe(true)
+      expect(finalBatchWithFindingsRes.value.decision.prompt).toContain('pulld:state-data:d1-sweep')
     }
     regressDbId = null
 
@@ -1421,7 +1379,7 @@ describe('examples/automations/d1-query-review.ts', () => {
     if (expiredCursorRes._tag === 'Ok') {
       expect(expiredCursorRes.value.decision._tag).toBe('UpsertStateIssue')
       if (expiredCursorRes.value.decision._tag === 'UpsertStateIssue')
-        expect(expiredCursorRes.value.decision.body).not.toContain('pulld:d1-sweep:')
+        expect(expiredCursorRes.value.decision.preserveBodyWithMarker).toEqual({ key: 'd1-sweep', value: null })
     }
 
     // 4. Fleet membership change (adding db-00 before db-02): advances round-robin to db-03..db-04 without closing stateIssue
@@ -1449,7 +1407,7 @@ describe('examples/automations/d1-query-review.ts', () => {
     if (addedDbRes._tag === 'Ok') {
       expect(addedDbRes.value.decision._tag).toBe('UpsertStateIssue')
       if (addedDbRes.value.decision._tag === 'UpsertStateIssue')
-        expect(addedDbRes.value.decision.body).not.toContain('pulld:d1-sweep:')
+        expect(addedDbRes.value.decision.preserveBodyWithMarker).toEqual({ key: 'd1-sweep', value: null })
     }
 
     // 5. Issue state disabled (no stateKey and no stateIssue): never pretends to checkpoint; reports incomplete coverage via InvokeAgent
@@ -1507,7 +1465,7 @@ describe('examples/automations/d1-query-review.ts', () => {
     if (stalledRes._tag === 'Ok') {
       expect(stalledRes.value.decision._tag).toBe('UpsertStateIssue')
       if (stalledRes.value.decision._tag === 'UpsertStateIssue')
-        expect(stalledRes.value.decision.body).toMatch(/^<!-- pulld:d1-sweep:v2:1:2026-12-10:[0-9a-f]{16}:clean:db-01 -->/)
+        expect(stalledRes.value.decision.preserveBodyWithMarker?.value).toMatch(/^v2:2026-12-10:[0-9a-f]{16}:clean:db-01$/)
     }
 
     // 7. Early empty inventory page before advertised total_pages (without total_count) marks inventoryTruncated: true
@@ -1628,6 +1586,134 @@ describe('examples/automations/d1-query-review.ts', () => {
       expect(Date.now() - abortStart).toBeLessThan(1000)
       expect(gqlAttempts).toBe(1)
       expect(cancelledOut.ok).toBe(false)
+    }
+  })
+
+  it('persists and reloads D1 checkpoints losslessly across >12 KiB state issues under github-actions[bot] for both built-in and example routines', async () => {
+    const accountId = 'cf_account_e2e_789'
+    const tailSentinel = 'TAIL_FINDING_PRESERVED_PAST_20KB'
+    const initialLongBody = `Existing triage summary\n\n${'A'.repeat(20_000)}\n\n${tailSentinel}\n\n<!-- pulld:state:d1-query-review -->`
+
+    for (const mode of ['builtin', 'example'] as const) {
+      let liveIssueBody = initialLongBody
+      let liveIssueState: 'open' | 'closed' = 'open'
+      let queriedDbs: string[] = []
+      let relayCalls = 0
+
+      const mockFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = requestUrl(input)
+        const method = init?.method ?? 'GET'
+        if (url.includes('relay.pulld.dev')) {
+          relayCalls++
+          return jsonResponse({ error: 'unexpected relay call' }, 500)
+        }
+        if (url.endsWith('/user'))
+          return jsonResponse({ login: 'github-actions[bot]' })
+        if (url.includes('/issues?state=open')) {
+          return jsonResponse(liveIssueState === 'open'
+            ? [{
+                number: 77,
+                title: 'D1 query review findings',
+                state: 'open',
+                html_url: 'https://github.com/acme/site/issues/77',
+                updated_at: '2026-12-10T00:00:00Z',
+                labels: [{ name: 'pulld' }],
+                user: { login: 'github-actions[bot]', type: 'Bot' },
+                author_association: 'NONE',
+                body: liveIssueBody,
+              }]
+            : [])
+        }
+        if (url.includes('/issues/77/comments'))
+          return jsonResponse([])
+        if (url.endsWith('/issues/77') && method === 'PATCH') {
+          const patch = JSON.parse(String(init?.body ?? '{}')) as { body?: string, state?: 'open' | 'closed' }
+          if (typeof patch.body === 'string')
+            liveIssueBody = patch.body
+          if (patch.state === 'closed' || patch.state === 'open')
+            liveIssueState = patch.state
+          return jsonResponse({ number: 77, html_url: 'https://github.com/acme/site/issues/77' })
+        }
+        if (url.includes('/d1/database')) {
+          return jsonResponse({
+            success: true,
+            result: [
+              { uuid: 'db-01', name: 'tenant-1' },
+              { uuid: 'db-02', name: 'tenant-2' },
+              { uuid: 'db-03', name: 'tenant-3' },
+              { uuid: 'db-04', name: 'tenant-4' },
+            ],
+            result_info: { page: 1, per_page: 100, count: 4, total_count: 4, total_pages: 1 },
+          })
+        }
+        if (url.endsWith('/graphql')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { variables?: { databaseId?: string } }
+          queriedDbs.push(parsed.variables?.databaseId ?? '')
+          return jsonResponse({
+            data: {
+              viewer: {
+                accounts: [{
+                  currentByRowsRead: [],
+                  currentByRowsWritten: [],
+                  currentByDuration: [],
+                  priorByRowsRead: [],
+                  priorByRowsWritten: [],
+                  priorByDuration: [],
+                }],
+              },
+            },
+          })
+        }
+        return jsonResponse({}, 404)
+      }
+
+      const baseActionOpts = {
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'acme/site',
+        headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+        workspaceDir: REPO_ROOT,
+        stateKey: 'd1-query-review',
+        ...(mode === 'builtin'
+          ? { routine: 'd1-query-review' }
+          : { automationScript: 'examples/automations/d1-query-review.ts' }),
+        allowedOutputs: ['propose_patch', 'upsert_issue', 'comment'] as const,
+        scriptEnv: {
+          D1_DATABASE_PREFIXES: 'tenant-',
+          D1_AS_OF_DATE: '2026-12-10',
+          D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '2',
+          D1_GRAPHQL_WINDOW_MS: '300000',
+          D1_TIME_BUDGET_MS: '1000',
+        },
+        toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+        githubToken: 'ghs_test_token',
+        relayToken: 'static-client-token',
+        skipSnapshot: true,
+        fetch: mockFetch,
+        onLog: () => {},
+      }
+
+      // Run 1: checkpoints db-02 on the 20KB live issue WITHOUT truncating tailSentinel
+      const run1 = await runAction(baseActionOpts)
+      expect(run1._tag).toBe('Ok')
+      expect(queriedDbs).toEqual(['db-01', 'db-02'])
+      expect(liveIssueState).toBe('open')
+      expect(liveIssueBody).toMatch(/^<!-- pulld:state-data:d1-sweep:v2:2026-12-10:[0-9a-f]{16}:clean:db-02 -->/)
+      expect(liveIssueBody).toContain(tailSentinel)
+      expect(liveIssueBody.length).toBeGreaterThan(20_000)
+
+      // Run 2 (next day): real loadStateIssue reloads the github-actions[bot] issue, resumes at db-03..db-04, and closes it
+      queriedDbs = []
+      const run2 = await runAction({
+        ...baseActionOpts,
+        scriptEnv: {
+          ...baseActionOpts.scriptEnv,
+          D1_AS_OF_DATE: '2026-12-11',
+        },
+      })
+      expect(run2._tag).toBe('Ok')
+      expect(queriedDbs).toEqual(['db-03', 'db-04'])
+      expect(liveIssueState).toBe('closed')
+      expect(relayCalls).toBe(0)
     }
   })
 })

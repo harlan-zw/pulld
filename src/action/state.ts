@@ -90,6 +90,8 @@ export interface StateIssueContext {
   updatedAt: string
   labels: string[]
   body: string
+  /** Full untruncated issue body retained internally for lossless marker updates (omitted from agent JSON snapshots). */
+  fullBody?: string
   comments: StateIssueComment[]
 }
 
@@ -256,6 +258,7 @@ export async function loadStateIssue(options: LoadStateIssueOptions): Promise<Re
     }
   }
 
+  const rawBody = typeof existing.body === 'string' ? existing.body : ''
   return ok({
     stateKey,
     number: existing.number,
@@ -264,7 +267,8 @@ export async function loadStateIssue(options: LoadStateIssueOptions): Promise<Re
     url: typeof existing.html_url === 'string' ? existing.html_url : '',
     updatedAt: typeof existing.updated_at === 'string' ? existing.updated_at : '',
     labels,
-    body: truncateOutput(typeof existing.body === 'string' ? existing.body : '', MAX_STATE_ISSUE_BODY_CHARS),
+    body: truncateOutput(rawBody, MAX_STATE_ISSUE_BODY_CHARS),
+    fullBody: rawBody,
     comments,
   })
 }

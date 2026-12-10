@@ -19,10 +19,8 @@ const DEFAULT_GRAPHQL_WINDOW_MS = 300_000
 const MAX_GRAPHQL_RETRIES = 5
 const MAX_RETRY_DELAY_MS = 60_000
 const DEFAULT_FLEET_TIME_BUDGET_MS = 45_000
-const D1_SWEEP_MARKER_PREFIX = '<!-- pulld:d1-sweep:v2:'
+const D1_SWEEP_MARKER_KEY = 'd1-sweep'
 const MAX_SWEEP_AGE_DAYS = 7
-const MAX_STATE_ISSUE_BODY_CHARS = 15_000
-const STATE_ISSUE_TRUNCATION_THRESHOLD = 11_900
 
 const D1_GROUP_FIELDS = `
         dimensions {
@@ -608,17 +606,10 @@ function parseRetryAfterMs(headerValue: string | null, attempt: number): number 
 }
 
 interface D1SweepCursorState {
-  seq: number
   asOfDate: string
   fleetKey: string
   clean: boolean
   cursor: string
-}
-
-interface ParsedD1SweepHistory {
-  latestSeq: number
-  activeSweep: D1SweepCursorState | null
-  hasCommentMarkers: boolean
 }
 
 function buildD1FleetKey(input: {
@@ -631,75 +622,26 @@ function buildD1FleetKey(input: {
     .slice(0, 16)
 }
 
-function formatD1SweepMarker(seq: number, asOfDate: string, fleetKey: string, clean: boolean, cursor: string): string {
-  return `${D1_SWEEP_MARKER_PREFIX}${seq}:${asOfDate}:${fleetKey}:${clean ? 'clean' : 'dirty'}:${cursor} -->`
+function formatD1SweepMarkerValue(asOfDate: string, fleetKey: string, clean: boolean, cursor: string): string {
+  return `v2:${asOfDate}:${fleetKey}:${clean ? 'clean' : 'dirty'}:${cursor}`
 }
 
-function formatD1SweepClearMarker(seq: number): string {
-  return `${D1_SWEEP_MARKER_PREFIX}${seq}:clear -->`
+function formatD1SweepMarker(asOfDate: string, fleetKey: string, clean: boolean, cursor: string): string {
+  return `<!-- pulld:state-data:${D1_SWEEP_MARKER_KEY}:${formatD1SweepMarkerValue(asOfDate, fleetKey, clean, cursor)} -->`
 }
 
-function parseD1SweepHistory(stateIssue: { body?: string, comments?: ReadonlyArray<{ body?: string }> } | null | undefined): ParsedD1SweepHistory {
-  if (!stateIssue)
-    return { latestSeq: 0, activeSweep: null, hasCommentMarkers: false }
-
-  let latestSeq = 0
-  let activeSweep: D1SweepCursorState | null = null
-  let hasCommentMarkers = false
-
-  const scanText = (text: string | undefined, isComment: boolean): void => {
-    if (!text)
-      return
-    const cursorPattern = /<!--\s*pulld:d1-sweep:v2:(\d+):(\d{4}-\d{2}-\d{2}):([0-9a-f]{16}):(clean|dirty):([\w.-]+)\s*-->/gi
-    for (const match of text.matchAll(cursorPattern)) {
-      const seq = Number(match[1])
-      if (!Number.isSafeInteger(seq) || seq < 1)
-        continue
-      if (isComment)
-        hasCommentMarkers = true
-      if (seq >= latestSeq) {
-        latestSeq = seq
-        activeSweep = {
-          seq,
-          asOfDate: match[2]!,
-          fleetKey: match[3]!.toLowerCase(),
-          clean: match[4]!.toLowerCase() === 'clean',
-          cursor: match[5]!.trim(),
-        }
-      }
-    }
-    const clearPattern = /<!--\s*pulld:d1-sweep:v2:(\d+):clear\s*-->/gi
-    for (const match of text.matchAll(clearPattern)) {
-      const seq = Number(match[1])
-      if (!Number.isSafeInteger(seq) || seq < 1)
-        continue
-      if (isComment)
-        hasCommentMarkers = true
-      if (seq >= latestSeq) {
-        latestSeq = seq
-        activeSweep = null
-      }
-    }
-  }
-
-  scanText(stateIssue.body, false)
-  for (const comment of stateIssue.comments ?? [])
-    scanText(comment.body, true)
-
-  return { latestSeq, activeSweep, hasCommentMarkers }
-}
-
-function stripD1SweepMarkers(body: string): string {
-  return body
-    .replace(/<!--\s*pulld:d1-sweep:v[12]:[^\n>]+-->/gi, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
-}
-
-function isStateIssueBodyPotentiallyTruncated(body: string | undefined): boolean {
+function parseD1SweepState(body: string | undefined): D1SweepCursorState | null {
   if (!body)
-    return false
-  return body.endsWith('...[truncated]') || body.length >= STATE_ISSUE_TRUNCATION_THRESHOLD
+    return null
+  const match = /<!--\s*pulld:state-data:d1-sweep:v2:(\d{4}-\d{2}-\d{2}):([0-9a-f]{16}):(clean|dirty):([\w.-]+)\s*-->/i.exec(body)
+  if (!match?.[1] || !match[2] || !match[3] || !match[4])
+    return null
+  return {
+    asOfDate: match[1],
+    fleetKey: match[2].toLowerCase(),
+    clean: match[3].toLowerCase() === 'clean',
+    cursor: match[4].trim(),
+  }
 }
 
 function sanitizeCursorToken(raw: string): string {
@@ -1306,9 +1248,7 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
     },
   })
 
-  const sweepHistory = parseD1SweepHistory(ctx.stateIssue)
-  const priorSweep = sweepHistory.activeSweep
-  const nextSeq = sweepHistory.latestSeq + 1
+  const priorSweep = parseD1SweepState(ctx.stateIssue?.body)
   let activeAsOfDate = todayAsOfDate
   let batchStartIndex = 0
   let resumedFromCursor = false
@@ -1412,8 +1352,6 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
   const remainingCount = Math.max(0, batchDatabases.length - scannedDatabases.length)
   const currentSweepClean = (resumedFromCursor ? priorBatchClean : true) && flagged.length === 0
   const hasStateTracking = Boolean(ctx.stateKey?.trim() || ctx.stateIssue)
-  const bodyMayBeTruncated = isStateIssueBodyPotentiallyTruncated(ctx.stateIssue?.body)
-  const clearMarker = formatD1SweepClearMarker(nextSeq)
 
   if (flagged.length === 0 && !inventoryTruncated && !fleetTruncated) {
     if (!ctx.stateIssue)
@@ -1425,97 +1363,37 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
         body: `All ${sortedScoped.length} scoped D1 databases are within cost and 7-day regression thresholds.`,
       }
     }
-    if (!bodyMayBeTruncated) {
-      const stripped = stripD1SweepMarkers(ctx.stateIssue.body)
-      const nextBody = sweepHistory.hasCommentMarkers
-        ? (stripped ? `${clearMarker}\n\n${stripped}` : clearMarker)
-        : (stripped || `Completed remaining D1 fleet batch (${sortedScoped.length} scoped databases); earlier findings remain open.`)
-      if (nextBody.length <= MAX_STATE_ISSUE_BODY_CHARS) {
-        return {
-          upsertStateIssue: true,
-          reason: 'Completed remaining D1 fleet batch with no new findings; cleared sweep cursor while preserving earlier findings.',
-          title: ctx.stateIssue.title || 'D1 query review',
-          body: nextBody,
-        }
-      }
-    }
     return {
-      prompt: `Completed the remaining D1 fleet batch (${completedCount}/${sortedScoped.length} scoped databases) with no new findings. Because tracking issue #${ctx.stateIssue.number} has a long body that was truncated in the snapshot, do NOT overwrite the issue body with upsert_issue; post a comment containing \`${clearMarker}\` so the next run starts a fresh sweep while keeping existing findings intact.`,
-      context: {
-        windows,
-        sweepAsOfDate: activeAsOfDate,
-        fleetKey: currentFleetKey,
-        inventoryTruncated: false,
-        fleetTruncated: false,
-        scannedDatabaseCount: scannedDatabases.length,
-        totalScopedDatabaseCount: sortedScoped.length,
-        remainingDatabaseCount: 0,
-        resumeCursor: null,
-        resumeSweepMarker: null,
-        clearSweepMarker: clearMarker,
-        databases: scannedDatabases.map(db => ({ uuid: db.uuid, name: db.name })),
-        flaggedQueries: [],
+      upsertStateIssue: true,
+      reason: 'Completed remaining D1 fleet batch with no new findings; cleared sweep cursor while preserving full issue body.',
+      title: ctx.stateIssue.title || 'D1 query review',
+      body: `Completed remaining D1 fleet batch (${sortedScoped.length} scoped databases); earlier findings remain open.`,
+      preserveBodyWithMarker: {
+        key: D1_SWEEP_MARKER_KEY,
+        value: null,
       },
-      allowedTools: ['cf-d1-query-summary'],
-      allowedOutputs: ['comment'],
-      priority: 5,
     }
   }
 
   if (flagged.length === 0 && fleetTruncated && !inventoryTruncated && advancedCursor && hasStateTracking) {
-    const marker = formatD1SweepMarker(nextSeq, activeAsOfDate, currentFleetKey, currentSweepClean, advancedCursor)
-    if (!ctx.stateIssue) {
-      return {
-        upsertStateIssue: true,
-        reason: `Scanned ${completedCount}/${sortedScoped.length} scoped D1 databases within runner budget; saved resume cursor for next batch.`,
-        title: `D1 query review: batch in progress (${completedCount}/${sortedScoped.length} databases)`,
-        body: [
-          marker,
-          '',
-          `Scanned ${scannedDatabases.length} scoped D1 databases (${completedCount}/${sortedScoped.length} total) within the runner time and rate-limit budget with no flagged queries so far.`,
-          `${remainingCount} databases remain and will resume automatically on the next run.`,
-        ].join('\n'),
-      }
-    }
-    if (!bodyMayBeTruncated) {
-      const stripped = stripD1SweepMarkers(ctx.stateIssue.body)
-      const fallbackNote = `Scanned ${completedCount}/${sortedScoped.length} scoped D1 databases within runner budget (${remainingCount} remaining).`
-      const nextBody = stripped ? `${marker}\n\n${stripped}` : `${marker}\n\n${fallbackNote}`
-      if (nextBody.length <= MAX_STATE_ISSUE_BODY_CHARS) {
-        return {
-          upsertStateIssue: true,
-          reason: `Scanned ${completedCount}/${sortedScoped.length} scoped D1 databases within runner budget; advanced resume cursor.`,
-          title: ctx.stateIssue.title || `D1 query review: batch in progress (${completedCount}/${sortedScoped.length} databases)`,
-          body: nextBody,
-        }
-      }
-    }
     return {
-      prompt: `Scanned ${completedCount}/${sortedScoped.length} scoped D1 databases within runner budget with no new findings (${remainingCount} remaining). Because tracking issue #${ctx.stateIssue.number} has a long body that was truncated in the snapshot, do NOT overwrite the issue body with upsert_issue; post a comment containing \`${marker}\` so the next run resumes without losing existing findings.`,
-      context: {
-        windows,
-        sweepAsOfDate: activeAsOfDate,
-        fleetKey: currentFleetKey,
-        inventoryTruncated: false,
-        fleetTruncated: true,
-        scannedDatabaseCount: scannedDatabases.length,
-        totalScopedDatabaseCount: sortedScoped.length,
-        remainingDatabaseCount: remainingCount,
-        resumeCursor: advancedCursor,
-        resumeSweepMarker: marker,
-        clearSweepMarker: null,
-        databases: scannedDatabases.map(db => ({ uuid: db.uuid, name: db.name })),
-        flaggedQueries: [],
+      upsertStateIssue: true,
+      reason: `Scanned ${completedCount}/${sortedScoped.length} scoped D1 databases within runner budget; saved resume cursor for next batch.`,
+      title: ctx.stateIssue?.title || `D1 query review: batch in progress (${completedCount}/${sortedScoped.length} databases)`,
+      body: [
+        `Scanned ${scannedDatabases.length} scoped D1 databases (${completedCount}/${sortedScoped.length} total) within the runner time and rate-limit budget with no flagged queries so far.`,
+        `${remainingCount} databases remain and will resume automatically on the next run.`,
+      ].join('\n'),
+      preserveBodyWithMarker: {
+        key: D1_SWEEP_MARKER_KEY,
+        value: formatD1SweepMarkerValue(activeAsOfDate, currentFleetKey, currentSweepClean, advancedCursor),
       },
-      allowedTools: ['cf-d1-query-summary'],
-      allowedOutputs: ['comment'],
-      priority: 5,
     }
   }
 
   let prompt: string
   const resumeMarker = !inventoryTruncated && fleetTruncated && hasStateTracking && safeCursor
-    ? formatD1SweepMarker(nextSeq, activeAsOfDate, currentFleetKey, false, safeCursor)
+    ? formatD1SweepMarker(activeAsOfDate, currentFleetKey, false, safeCursor)
     : null
   const needsFinalBatchCursorClear = !fleetTruncated && !inventoryTruncated && resumedFromCursor && flagged.length > 0 && hasStateTracking
   if (flagged.length === 0 && inventoryTruncated) {
@@ -1536,9 +1414,9 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
     if (inventoryTruncated)
       promptParts.push('Cloudflare D1 database inventory was incomplete (pagination limit, deadline, or short count); keep the tracking issue open and do not record a sweep checkpoint cursor.')
     else if (resumeMarker)
-      promptParts.push(`This run scanned ${completedCount}/${sortedScoped.length} scoped databases before hitting the runner budget; place \`${resumeMarker}\` at the top of the tracking issue (or in a comment if preserving a long issue body) so the next run resumes the remaining ${remainingCount} databases.`)
+      promptParts.push(`This run scanned ${completedCount}/${sortedScoped.length} scoped databases before hitting the runner budget; place \`${resumeMarker}\` at line 1 of the tracking issue via \`upsert_issue\` so the next run resumes the remaining ${remainingCount} databases.`)
     else if (needsFinalBatchCursorClear)
-      promptParts.push(`This final batch completed the sweep (${completedCount}/${sortedScoped.length} scoped databases); remove any \`pulld:d1-sweep\` marker or include \`${clearMarker}\` in your tracking issue update or comment so the next run starts a fresh sweep from the first database.`)
+      promptParts.push(`This final batch completed the sweep (${completedCount}/${sortedScoped.length} scoped databases); omit any \`pulld:state-data:${D1_SWEEP_MARKER_KEY}\` marker when updating the tracking issue so the next run starts a fresh sweep from the first database.`)
     else if (fleetTruncated)
       promptParts.push(`This run scanned ${completedCount}/${sortedScoped.length} scoped databases before hitting the runner budget (${remainingCount} databases unscanned).`)
     prompt = promptParts.join(' ')
@@ -1557,7 +1435,7 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
       remainingDatabaseCount: remainingCount,
       resumeCursor: resumeMarker ? safeCursor : null,
       resumeSweepMarker: resumeMarker,
-      clearSweepMarker: needsFinalBatchCursorClear ? clearMarker : null,
+      clearSweepCursor: needsFinalBatchCursorClear,
       databases: scannedDatabases.map(db => ({ uuid: db.uuid, name: db.name })),
       flaggedQueries: flagged.slice(0, 20).map(item => ({
         databaseId: item.databaseId,
