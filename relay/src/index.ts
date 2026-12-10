@@ -1890,20 +1890,29 @@ export class BridgeRelay extends DurableObject<Env> {
     daemonId: string,
     activeJobIds?: readonly string[],
   ): Promise<void> {
+    const hadDisconnectGrace = this.ctx.storage.sql
+      .exec<DaemonDisconnectRow>('SELECT daemon_id, expires_at FROM daemon_disconnects WHERE daemon_id = ? LIMIT 1', daemonId)
+      .toArray()
+      .length > 0
     this.ctx.storage.sql.exec('DELETE FROM daemon_disconnects WHERE daemon_id = ?', daemonId)
 
-    if (activeJobIds !== undefined) {
-      const liveSet = new Set(activeJobIds)
+    // When activeJobIds is provided (or a legacy daemon reconnects after a disconnect without
+    // reporting an inventory), fail any running jobs no longer active on this daemon.
+    if (activeJobIds !== undefined || hadDisconnectGrace) {
+      const liveSet = new Set(activeJobIds ?? [])
       const runningJobs = this.ctx.storage.sql
         .exec<JobRow>('SELECT * FROM jobs WHERE daemon_id = ? AND state = \'running\'', daemonId)
         .toArray()
+      const missingReason = activeJobIds === undefined
+        ? 'Daemon disconnected.'
+        : 'Daemon restarted without active job.'
       let latestTs = 0
       for (const job of runningJobs) {
         if (liveSet.has(job.id))
           continue
         const event = this.appendJobEvent(
           job,
-          { type: 'job.completed', status: 'failed', message: 'Daemon restarted without active job.' },
+          { type: 'job.completed', status: 'failed', message: missingReason },
           'failed',
           job.daemon_id,
         )
@@ -1915,6 +1924,20 @@ export class BridgeRelay extends DurableObject<Env> {
       }
       if (latestTs > 0)
         await this.scheduleCleanupAlarm(latestTs + COMPLETED_JOB_TTL_MS)
+
+      // Notify the daemon to abort any reported active job that became terminal (e.g. cancelled) during disconnect.
+      for (const reportedJobId of liveSet) {
+        const job = this.getJob(reportedJobId)
+        if (job && job.daemon_id === daemonId && isTerminalState(job.state)) {
+          sendDaemonFrame(ws, {
+            _tag: 'JobCancel',
+            jobId: job.id,
+            reason: job.state === 'cancelled'
+              ? 'Job was cancelled while daemon was disconnected.'
+              : 'Job already completed on relay.',
+          })
+        }
+      }
     }
 
     const pendingRows = this.ctx.storage.sql

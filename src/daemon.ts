@@ -1455,6 +1455,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       void probeAllDrivers().then((statuses) => {
         if (stopped || currentWs !== ws)
           return
+        const reportedActiveJobIds = [...new Set([
+          ...activeJobs.keys(),
+          ...pendingOutboundFrames
+            .filter((frame): frame is Extract<DaemonToRelayFrame, { jobId: string }> => 'jobId' in frame)
+            .map(frame => frame.jobId),
+        ])]
         sendFrame({
           _tag: 'DaemonHello',
           version: PROTOCOL_VERSION,
@@ -1463,7 +1469,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           hostname: host,
           maxConcurrency: effectiveProfile.concurrency,
           drivers: statuses,
-          activeJobIds: [...activeJobs.keys()],
+          activeJobIds: reportedActiveJobIds,
         })
         helloSent = true
         flushPendingOutboundFrames()
@@ -1524,9 +1530,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     if (stopPromise)
       return stopPromise
     stopped = true
-    helloSent = false
     clearDisconnectGraceTimer()
-    pendingOutboundFrames.length = 0
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer)
       reconnectTimer = null
@@ -1554,6 +1558,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
       }
 
+      helloSent = false
+      pendingOutboundFrames.length = 0
       if (currentWs && (currentWs.readyState === 0 || currentWs.readyState === 1)) {
         try {
           currentWs.close(1000, reason ?? 'Daemon stopped')

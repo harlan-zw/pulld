@@ -3738,7 +3738,13 @@ export async function runActionFromEnv(
   const explicitBaseRefInput = overrides.baseRef?.trim() || env.INPUT_BASE_REF?.trim() || undefined
   const githubBranchBaseRef = env.PULLD_BASE_REF?.trim() || env.GITHUB_BASE_REF?.trim() || eventMeta.baseRef
   const baseRef = explicitBaseRefInput || githubBranchBaseRef
-  const baseRefIsLiteralBranch = overrides.baseRefIsLiteralBranch ?? (explicitBaseRefInput === undefined && githubBranchBaseRef !== undefined)
+  const baseRefIsLiteralBranch = overrides.baseRefIsLiteralBranch !== undefined
+    ? overrides.baseRefIsLiteralBranch
+    : explicitBaseRefInput !== undefined
+      ? false
+      : githubBranchBaseRef !== undefined
+        ? true
+        : undefined
   const workspaceDir = overrides.workspaceDir ?? env.GITHUB_WORKSPACE ?? process.cwd()
   const trustedPromptRef = await resolveTrustedModuleRef(workspaceDir, baseRef, eventMeta.defaultBranch)
 
@@ -3981,7 +3987,8 @@ export async function runActionFromEnv(
     ...(aiPolicyUrl ? { aiPolicyUrl } : {}),
     ...(automationScript ? { automationScript } : {}),
     ...(routine ? { routine } : {}),
-    ...(baseRef ? { baseRef, baseRefIsLiteralBranch } : {}),
+    ...(baseRef ? { baseRef } : {}),
+    ...(baseRefIsLiteralBranch !== undefined ? { baseRefIsLiteralBranch } : {}),
     ...(model ? { model } : {}),
     ...(verifyCommand ? { verifyCommand } : {}),
     ...(lazyVerifyDeps ? { lazyVerifyDeps: true } : {}),

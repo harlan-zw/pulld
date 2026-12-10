@@ -1615,7 +1615,7 @@ describe('startPulldDaemon', () => {
       )
 
       const hello2 = ws2.sentFrames.find(f => f._tag === 'DaemonHello')
-      expect(hello2?._tag === 'DaemonHello' ? hello2.activeJobIds : undefined).toBeDefined()
+      expect(hello2?._tag === 'DaemonHello' ? hello2.activeJobIds : undefined).toEqual(['job-reconnect-01'])
       expect(ws2.sentFrames.some(
         f => f._tag === 'DaemonEvent' && f.jobId === 'job-reconnect-01' && f.event.type === 'job.proposal',
       )).toBe(true)

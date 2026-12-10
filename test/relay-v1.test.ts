@@ -1020,7 +1020,7 @@ describe('cloudflare DO Relay v1', () => {
     )
     await daemon2.close(1006, 'Daemon restarted')
 
-    await h.connectDaemon({
+    const daemon3 = await h.connectDaemon({
       daemonId: 'worker-grace',
       maxConcurrency: 2,
       activeJobIds: [],
@@ -1029,6 +1029,54 @@ describe('cloudflare DO Relay v1', () => {
       _tag: 'RelayEvent',
       event: { type: 'job.completed', status: 'failed', message: 'Daemon restarted without active job.' },
     })
+    await daemon3.close(1000, 'Done')
+
+    // Legacy daemon reconnect without activeJobIds fails orphaned running job.
+    const daemon4 = await h.connectDaemon({ daemonId: 'worker-legacy', maxConcurrency: 1 })
+    await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_legacy_orphan' })),
+    })
+    const observer3 = await h.connectClient(
+      `/ws/client?jobId=job_legacy_orphan&token=${encodeURIComponent(BRIDGE_SECRET)}`,
+    )
+    await daemon4.close(1006, 'Legacy drop')
+    const daemon4b = await h.connectDaemon({ daemonId: 'worker-legacy', maxConcurrency: 1 })
+    expect(observer3.frames!().at(-1)).toMatchObject({
+      _tag: 'RelayEvent',
+      event: { type: 'job.completed', status: 'failed', message: 'Daemon disconnected.' },
+    })
+    await daemon4b.close(1000, 'Done')
+
+    // Cancellation during disconnect sends JobCancel when daemon reconnects reporting the job active.
+    const daemon5 = await h.connectDaemon({ daemonId: 'worker-cancel-grace', maxConcurrency: 1, activeJobIds: [] })
+    await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_cancelled_while_offline' })),
+    })
+    await daemon5.close(1006, 'Brief drop')
+    await h.fetch('/v1/jobs/job_cancelled_while_offline/cancel', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ reason: 'User cancelled' }),
+    })
+    const daemon6 = await h.connectDaemon({
+      daemonId: 'worker-cancel-grace',
+      maxConcurrency: 1,
+      activeJobIds: ['job_cancelled_while_offline'],
+    })
+    expect(daemon6.frames().some(f => f._tag === 'JobCancel' && f.jobId === 'job_cancelled_while_offline')).toBe(true)
   })
 
   it('authenticates daemon connections and HTTP callers with PULLD_DAEMON_TOKEN', async () => {
