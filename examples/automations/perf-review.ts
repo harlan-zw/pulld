@@ -29,6 +29,17 @@ interface GitBlobResponse {
 
 interface RepoCommitItem {
   sha?: string
+  parents?: Array<{ sha?: string }>
+}
+
+interface GitCompareFile {
+  filename?: string
+  previous_filename?: string
+}
+
+interface GitCompareResponse {
+  status?: string
+  files?: GitCompareFile[]
 }
 
 interface PerfManifest {
@@ -130,6 +141,48 @@ async function readPerfManifest(workspaceDir: string): Promise<PerfManifest | nu
   }
 }
 
+function isPerfIgnoredPath(filePath: string): boolean {
+  const normalized = filePath.replace(/^\/+/, '')
+  return normalized.endsWith('.md') || normalized.startsWith('docs/') || normalized === 'LICENSE'
+}
+
+function isIgnoredCompareFile(file: GitCompareFile): boolean {
+  if (typeof file.filename !== 'string' || !isPerfIgnoredPath(file.filename))
+    return false
+  if (typeof file.previous_filename === 'string' && !isPerfIgnoredPath(file.previous_filename))
+    return false
+  return true
+}
+
+function isContinuousLink(
+  prev: UsablePoint,
+  next: UsablePoint,
+  bridgedGaps: ReadonlySet<string>,
+): boolean {
+  if (!next.parentCommit)
+    return false
+  if (next.parentCommit === prev.commit)
+    return true
+  return bridgedGaps.has(`${prev.commit}->${next.parentCommit}`)
+}
+
+function trailingContinuousSeries(
+  series: readonly UsablePoint[],
+  bridgedGaps: ReadonlySet<string>,
+): readonly UsablePoint[] {
+  if (series.length === 0)
+    return series
+  let start = series.length - 1
+  while (start > 0) {
+    const current = series[start]!
+    const previous = series[start - 1]!
+    if (!isContinuousLink(previous, current, bridgedGaps))
+      break
+    start--
+  }
+  return series.slice(start)
+}
+
 function evaluateBenchmarkSeries(
   benchmarkId: string,
   series: readonly UsablePoint[],
@@ -137,30 +190,49 @@ function evaluateBenchmarkSeries(
   minMeasurements: number,
   persistenceCount: number,
   driftPercentThreshold: number,
-): { regression: PerfRegression | null, opportunity: PerfOpportunity | null } {
+  bridgedGaps: ReadonlySet<string>,
+): { regression: PerfRegression | null, opportunity: PerfOpportunity | null, judged: boolean } {
   if (series.length < minMeasurements)
-    return { regression: null, opportunity: null }
+    return { regression: null, opportunity: null, judged: false }
 
   const latest = series[series.length - 1]!
+  const isCountSeries = latest.kind === 'count' && series.every(point => point.kind === 'count')
 
   // Check for confirmed regressions: a commit clears |deltaPercent| > max(5, 2 * controlPercent)
   // and stays elevated across at least `persistenceCount` consecutive usable measurements.
+  // Count benchmarks are machine-independent; time/memory benchmarks require a continuous
+  // parent chain (bridging only verified perf-ignored docs/LICENSE gaps) and compound paired
+  // deltas so neither runner speed nor unmeasured code commits can fabricate persistence or
+  // hide a recovery.
+  let encounteredInvalidFactor = false
   for (let i = 0; i <= series.length - persistenceCount; i++) {
     const onset = series[i]!
     if (!clearsSlowdownThreshold(onset))
       continue
 
     const threshold = thresholdForPoint(onset)
-    const elevatedFloor = onset.kind === 'count'
-      ? onset.parentMin
-      : onset.parentMin * (1 + threshold / 100)
+    let cumulativeFactor = 1 + onset.deltaPercent / 100
 
     let consecutive = 1
     for (let j = i + 1; j < series.length; j++) {
+      const prev = series[j - 1]!
       const next = series[j]!
-      const stayedElevated = next.kind === 'count'
-        ? next.headMin > elevatedFloor
-        : next.headMin >= elevatedFloor
+      let stayedElevated: boolean
+      if (onset.kind === 'count' && next.kind === 'count') {
+        stayedElevated = next.headMin > onset.parentMin
+      }
+      else {
+        if (!isContinuousLink(prev, next, bridgedGaps))
+          break
+        const nextFactor = 1 + next.deltaPercent / 100
+        if (!Number.isFinite(nextFactor) || nextFactor <= 0) {
+          encounteredInvalidFactor = true
+          break
+        }
+        cumulativeFactor *= nextFactor
+        const cumulativeDeltaPercent = (cumulativeFactor - 1) * 100
+        stayedElevated = cumulativeDeltaPercent >= threshold
+      }
       if (stayedElevated)
         consecutive++
       else
@@ -184,16 +256,45 @@ function evaluateBenchmarkSeries(
           usableCount: series.length,
         },
         opportunity: null,
+        judged: true,
       }
     }
   }
 
   // No regression: check for sustained drift across the window as an Opportunity.
-  const oldest = series[0]!
-  if (oldest.headMin > 0) {
-    const driftPercent = ((latest.headMin - oldest.headMin) / oldest.headMin) * 100
-    const maxNoise = Math.max(...series.map(point => Math.abs(point.controlPercent)))
-    const driftClear = oldest.kind === 'count'
+  // Count benchmarks compare raw values directly; time/memory benchmarks require a
+  // continuous trailing parent chain of at least `minMeasurements` points and compound
+  // paired deltas starting after the oldest point so the percent matches [oldest, latest].
+  const driftSeries = isCountSeries ? series : trailingContinuousSeries(series, bridgedGaps)
+  if (driftSeries.length < minMeasurements)
+    return { regression: null, opportunity: null, judged: false }
+
+  const oldest = driftSeries[0]!
+  let driftPercent: number | null = null
+  if (isCountSeries) {
+    if (oldest.headMin > 0)
+      driftPercent = ((latest.headMin - oldest.headMin) / oldest.headMin) * 100
+  }
+  else {
+    let cumulativeFactor = 1
+    let valid = true
+    for (let k = 0; k < driftSeries.length; k++) {
+      const factor = 1 + driftSeries[k]!.deltaPercent / 100
+      if (!Number.isFinite(factor) || factor <= 0) {
+        valid = false
+        encounteredInvalidFactor = true
+        break
+      }
+      if (k > 0)
+        cumulativeFactor *= factor
+    }
+    if (valid)
+      driftPercent = (cumulativeFactor - 1) * 100
+  }
+
+  if (driftPercent !== null) {
+    const maxNoise = Math.max(...driftSeries.map(point => Math.abs(point.controlPercent)))
+    const driftClear = isCountSeries
       ? driftPercent >= driftPercentThreshold
       : driftPercent >= Math.max(driftPercentThreshold, 2 * maxNoise)
     if (driftClear) {
@@ -207,13 +308,21 @@ function evaluateBenchmarkSeries(
           driftPercent: Number(driftPercent.toFixed(2)),
           oldestMin: oldest.headMin,
           latestMin: latest.headMin,
-          usableCount: series.length,
+          usableCount: driftSeries.length,
         },
+        judged: true,
       }
     }
   }
 
-  return { regression: null, opportunity: null }
+  // Only allow auto-closing a stateIssue when the entire inspected series was continuously
+  // evaluated with valid factors (no unbridged code gap that could hide an unresolved regression).
+  const isSeriesContinuous = isCountSeries || driftSeries.length === series.length
+  return {
+    regression: null,
+    opportunity: null,
+    judged: isSeriesContinuous && !encounteredInvalidFactor && driftPercent !== null,
+  }
 }
 
 export default async function perfReview(ctx: AutomationContext): Promise<AutomationScriptReturn> {
@@ -256,6 +365,21 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
       blobByCommitSha.set(normalizedSha, entry.sha)
   }
 
+  const gitFirstParentByCommit = new Map<string, string | null>()
+  let latestRepoCommit: string | null = null
+  for (const item of recentCommits) {
+    const sha = item.sha?.toLowerCase() ?? ''
+    if (!/^[0-9a-f]{40}$/.test(sha))
+      continue
+    if (latestRepoCommit === null)
+      latestRepoCommit = sha
+    const firstParentRaw = Array.isArray(item.parents) && typeof item.parents[0]?.sha === 'string'
+      ? item.parents[0].sha.trim().toLowerCase()
+      : null
+    const firstParent = firstParentRaw && /^[0-9a-f]{40}$/.test(firstParentRaw) ? firstParentRaw : null
+    gitFirstParentByCommit.set(sha, firstParent)
+  }
+
   const orderedShas = recentCommits
     .map(item => item.sha?.toLowerCase() ?? '')
     .filter(sha => sha.length === 40 && blobByCommitSha.has(sha))
@@ -279,14 +403,28 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
       discardedCount++
       continue
     }
-    let measurement: StoredMeasurement
+    let parsedMeasurement: unknown
     try {
       const decoded = blob.encoding === 'base64'
         ? Buffer.from(blob.content, 'base64').toString('utf8')
         : blob.content
-      measurement = JSON.parse(decoded) as StoredMeasurement
+      parsedMeasurement = JSON.parse(decoded)
     }
     catch {
+      discardedCount++
+      continue
+    }
+
+    if (!parsedMeasurement || typeof parsedMeasurement !== 'object' || Array.isArray(parsedMeasurement)) {
+      discardedCount++
+      continue
+    }
+    const measurement = parsedMeasurement as StoredMeasurement
+
+    if (
+      measurement.commit !== undefined
+      && (typeof measurement.commit !== 'string' || measurement.commit.trim().toLowerCase() !== commitSha)
+    ) {
       discardedCount++
       continue
     }
@@ -296,8 +434,18 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
       continue
     }
 
-    for (const sample of measurement.benchmarks ?? []) {
-      if (!sample.id || sample.verified !== true) {
+    if (!Array.isArray(measurement.benchmarks)) {
+      discardedCount++
+      continue
+    }
+
+    const idCounts = new Map<string, number>()
+    for (const sample of measurement.benchmarks) {
+      if (sample && typeof sample === 'object' && typeof sample.id === 'string' && sample.id)
+        idCounts.set(sample.id, (idCounts.get(sample.id) ?? 0) + 1)
+    }
+    for (const sample of measurement.benchmarks) {
+      if (!sample || typeof sample !== 'object' || !sample.id || sample.verified !== true || (idCounts.get(sample.id) ?? 0) > 1) {
         discardedCount++
         continue
       }
@@ -315,9 +463,18 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
         continue
       }
 
+      const noteParentCommit = typeof measurement.parentCommit === 'string'
+        && /^[0-9a-f]{40}$/i.test(measurement.parentCommit.trim())
+        ? measurement.parentCommit.trim().toLowerCase()
+        : null
+      const gitFirstParent = gitFirstParentByCommit.get(commitSha) ?? null
+      const verifiedParentCommit = noteParentCommit !== null && gitFirstParent !== null && noteParentCommit === gitFirstParent
+        ? noteParentCommit
+        : null
+
       const point: UsablePoint = {
-        commit: measurement.commit ?? commitSha,
-        parentCommit: measurement.parentCommit ?? null,
+        commit: commitSha,
+        parentCommit: verifiedParentCommit,
         kind: sample.kind ?? 'time',
         unit: sample.unit ?? null,
         headMin,
@@ -334,8 +491,51 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
     }
   }
 
+  const gapPairs = new Map<string, { prevCommit: string, nextParentCommit: string }>()
+  for (const series of seriesByBenchmark.values()) {
+    for (let i = 1; i < series.length; i++) {
+      const prev = series[i - 1]!
+      const next = series[i]!
+      if (prev.kind === 'count' && next.kind === 'count')
+        continue
+      if (!next.parentCommit || next.parentCommit === prev.commit)
+        continue
+      const key = `${prev.commit}->${next.parentCommit}`
+      if (!gapPairs.has(key))
+        gapPairs.set(key, { prevCommit: prev.commit, nextParentCommit: next.parentCommit })
+    }
+  }
+
+  const latestMeasuredCommit = orderedShas[orderedShas.length - 1]!
+  if (latestRepoCommit && latestRepoCommit !== latestMeasuredCommit) {
+    const headGapKey = `${latestMeasuredCommit}->${latestRepoCommit}`
+    if (!gapPairs.has(headGapKey))
+      gapPairs.set(headGapKey, { prevCommit: latestMeasuredCommit, nextParentCommit: latestRepoCommit })
+  }
+
+  const bridgedGaps = new Set<string>()
+  for (const [key, { prevCommit, nextParentCommit }] of gapPairs.entries()) {
+    try {
+      const compare = await ctx.gh.json<GitCompareResponse>([
+        'api',
+        `repos/${ctx.repository}/compare/${prevCommit}...${nextParentCommit}`,
+      ])
+      const isIdentical = compare.status === 'identical'
+      const isDocsOnlyAhead = compare.status === 'ahead'
+        && Array.isArray(compare.files)
+        && compare.files.length < 300
+        && compare.files.every(isIgnoredCompareFile)
+      if (isIdentical || isDocsOnlyAhead)
+        bridgedGaps.add(key)
+    }
+    catch {
+      // Leave unverified gaps unbridged so missing measurements cannot hide a recovery.
+    }
+  }
+
   const regressions: PerfRegression[] = []
   const opportunities: PerfOpportunity[] = []
+  const judgedBenchmarks = new Set<string>()
 
   for (const [benchmarkId, series] of seriesByBenchmark.entries()) {
     const evaluation = evaluateBenchmarkSeries(
@@ -345,7 +545,10 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
       minMeasurements,
       persistenceCount,
       driftPercentThreshold,
+      bridgedGaps,
     )
+    if (evaluation.judged)
+      judgedBenchmarks.add(benchmarkId)
     if (evaluation.regression)
       regressions.push(evaluation.regression)
     else if (evaluation.opportunity)
@@ -356,8 +559,23 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
     ? opportunities.sort((a, b) => b.driftPercent - a.driftPercent)[0] ?? null
     : null
 
+  const headIsMeasuredOrIgnored = latestRepoCommit !== null
+    && (latestMeasuredCommit === latestRepoCommit || bridgedGaps.has(`${latestMeasuredCommit}->${latestRepoCommit}`))
+  const expectedBenchmarkIds = new Set<string>([
+    ...(manifest?.benchmarks ?? []).map(item => item.id),
+    ...seriesByBenchmark.keys(),
+  ])
+  const allBenchmarksJudged = headIsMeasuredOrIgnored
+    && expectedBenchmarkIds.size > 0
+    && [...expectedBenchmarkIds].every((id) => {
+      if (!judgedBenchmarks.has(id))
+        return false
+      const series = seriesByBenchmark.get(id)
+      return series !== undefined && series[series.length - 1]?.commit === latestMeasuredCommit
+    })
+
   if (regressions.length === 0 && !selectedOpportunity) {
-    return ctx.stateIssue
+    return ctx.stateIssue && allBenchmarksJudged
       ? {
           closeStateIssue: true,
           title: 'Performance review: no regressions detected',
