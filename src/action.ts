@@ -3377,6 +3377,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     && !options.isSecurityPass
     && options.dedicatedSecurityPass !== false
   let securityPassIncompleteReason: string | undefined
+  let securityFailureCheckCompleted = false
   if (finalStatus === 'succeeded' && !options.dryRun && securityPassRequired && finalProposals.length === 0) {
     securityPassIncompleteReason = 'primary review emitted no structured post_review verdict before required security pass'
     log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
@@ -3385,52 +3386,28 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const postReviewProposals = finalProposals.filter(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
     )
-    let postReviewProposal = postReviewProposals[0]
-    if (trigger === 'pr_review' && postReviewProposals.length > 1 && postReviewProposal !== undefined) {
-      // Collapse duplicate post_review proposals for the same PR so one canonical verdict is evaluated and published.
-      const samePrReviews = postReviewProposals.filter(proposal => proposal.prNumber === postReviewProposal!.prNumber)
-      if (samePrReviews.length > 1) {
-        const hasAllStructured = samePrReviews.every(proposal => proposal.findings !== undefined)
-        if (hasAllStructured) {
-          let combinedFindings = samePrReviews[0]!.findings ?? []
-          for (const extra of samePrReviews.slice(1))
-            combinedFindings = mergeFindingsPreferringStricter(combinedFindings, extra.findings ?? []).findings
-          const mergedReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
-            ...samePrReviews[0]!,
-            findings: combinedFindings,
+    const targetReviewPrNumber = effectivePrNumber ?? postReviewProposals[0]?.prNumber
+    const samePrReviews = targetReviewPrNumber !== undefined
+      ? postReviewProposals.filter(proposal => proposal.prNumber === targetReviewPrNumber)
+      : []
+    let postReviewProposal: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined = samePrReviews[0]
+    let primaryHasUnstructuredReview = postReviewProposal !== undefined && postReviewProposal.findings === undefined
+    if (trigger === 'pr_review' && samePrReviews.length > 1) {
+      // Consolidate duplicate post_review proposals for the same PR while preserving every merge veto and finding.
+      const consolidated = consolidatePrPostReviews(samePrReviews)
+      postReviewProposal = consolidated.proposal
+      primaryHasUnstructuredReview = consolidated.hasUnstructured
+      let kept = false
+      for (let i = finalProposals.length - 1; i >= 0; i--) {
+        const p = finalProposals[i]!
+        if (p.type === 'post_review' && p.prNumber === consolidated.proposal.prNumber) {
+          if (!kept) {
+            finalProposals[i] = consolidated.proposal
+            kept = true
           }
-          let kept = false
-          for (let i = finalProposals.length - 1; i >= 0; i--) {
-            const p = finalProposals[i]!
-            if (p.type === 'post_review' && p.prNumber === mergedReview.prNumber) {
-              if (!kept) {
-                finalProposals[i] = mergedReview
-                kept = true
-              }
-              else {
-                finalProposals.splice(i, 1)
-              }
-            }
+          else {
+            finalProposals.splice(i, 1)
           }
-          postReviewProposal = mergedReview
-        }
-        else {
-          const blockingReview = samePrReviews.find(proposal => hasBlockingReviewOutcome([proposal], dismissedFingerprints))
-          const chosen = blockingReview ?? samePrReviews[0]!
-          let kept = false
-          for (let i = finalProposals.length - 1; i >= 0; i--) {
-            const p = finalProposals[i]!
-            if (p.type === 'post_review' && p.prNumber === chosen.prNumber) {
-              if (!kept) {
-                finalProposals[i] = chosen
-                kept = true
-              }
-              else {
-                finalProposals.splice(i, 1)
-              }
-            }
-          }
-          postReviewProposal = chosen
         }
       }
     }
@@ -3440,8 +3417,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const primaryAlreadyBlocked = postReviewProposal !== undefined
       && hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
     if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked) {
-      if (postReviewProposal === undefined || postReviewProposal.findings === undefined) {
-        securityPassIncompleteReason = 'primary review emitted no structured post_review verdict before required security pass'
+      if (postReviewProposal === undefined || postReviewProposal.findings === undefined || primaryHasUnstructuredReview) {
+        securityPassIncompleteReason = 'primary review emitted no complete structured post_review verdict before required security pass'
         log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
       }
       else {
@@ -3501,34 +3478,43 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
         }
         else {
-          const secReview = securityRes.value.proposals.find(
+          const secReviews = securityRes.value.proposals.filter(
             (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
           )
-          if (!secReview || secReview.findings === undefined) {
-            securityPassIncompleteReason = 'dedicated security pass returned no structured post_review verdict'
+          const matchingSecReview = secReviews.length === 1 && secReviews[0]!.prNumber === postReviewProposal.prNumber
+            ? secReviews[0]!
+            : undefined
+          if (!matchingSecReview || matchingSecReview.findings === undefined) {
+            securityPassIncompleteReason = secReviews.length > 1
+              ? `dedicated security pass emitted ${secReviews.length} post_review proposals instead of one structured verdict`
+              : 'dedicated security pass returned no structured post_review verdict for this PR'
             log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
           }
-          else if (secReview.findings.length > 0) {
-            const merged = mergeFindingsPreferringStricter(postReviewProposal.findings ?? [], secReview.findings)
-            if (merged.addedOrUpgraded > 0) {
-              const idx = finalProposals.indexOf(postReviewProposal)
-              const updatedReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
-                ...postReviewProposal,
-                findings: merged.findings,
-              }
-              if (idx >= 0)
-                finalProposals[idx] = updatedReview
-              postReviewProposal = updatedReview
-              log(`[pulld] system: Dedicated security pass added or upgraded ${merged.addedOrUpgraded} finding(s) before governance and auto-merge.`)
-            }
+          else {
+            const merged = consolidatePrPostReviews([postReviewProposal, matchingSecReview]).proposal
+            const idx = finalProposals.indexOf(postReviewProposal)
+            if (idx >= 0)
+              finalProposals[idx] = merged
+            postReviewProposal = merged
+            if (matchingSecReview.findings.length > 0)
+              log(`[pulld] system: Dedicated security pass merged ${matchingSecReview.findings.length} finding(s) before governance and auto-merge.`)
           }
         }
       }
     }
-    // Fail closed: when a required security pass is incomplete, withhold all post_review and enable_auto_merge
-    // outputs so prior findings are never reconciled as fixed, threads are never resolved, and Ready is never published.
-    if (securityPassIncompleteReason)
+    // Fail closed: when a required security pass is incomplete, complete the check as failed before any
+    // other publication and withhold all post_review and enable_auto_merge outputs.
+    if (securityPassIncompleteReason) {
       postReviewProposal = undefined
+      if (workingCommentId !== undefined)
+        await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
+      await completeCheckRun(
+        'failure',
+        'Security pass incomplete',
+        `${securityPassIncompleteReason}. Re-run \`@pulld review\` once the dedicated security pass can complete.`,
+      )
+      securityFailureCheckCompleted = true
+    }
     const autoMergeProposals = securityPassIncompleteReason
       ? []
       : finalProposals.filter(
@@ -3694,7 +3680,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       })
       const publishRes = await mainPublisher.publishAll(mainProposals, options.signal)
       if (publishRes._tag === 'Err') {
-        await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
+        if (!securityFailureCheckCompleted)
+          await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
         return publishRes
       }
       published.push(...publishRes.value)
@@ -3885,13 +3872,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (finalStatus === 'succeeded') {
     const postReviewPublished = published.some(item => item.type === 'post_review')
     if (securityPassIncompleteReason) {
-      if (workingCommentId !== undefined)
-        await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
-      await completeCheckRun(
-        'failure',
-        'Security pass incomplete',
-        `${securityPassIncompleteReason}. Re-run \`@pulld review\` once the dedicated security pass can complete.`,
-      )
+      if (!securityFailureCheckCompleted) {
+        if (workingCommentId !== undefined)
+          await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
+        await completeCheckRun(
+          'failure',
+          'Security pass incomplete',
+          `${securityPassIncompleteReason}. Re-run \`@pulld review\` once the dedicated security pass can complete.`,
+        )
+      }
     }
     else {
       if (workingCommentId !== undefined && !postReviewPublished)
@@ -3952,6 +3941,92 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   await writeSummaryIfConfigured(options.summaryPath, result, agentTrace)
   return ok(result)
+}
+
+const VISION_FIT_STRICTNESS: Record<'Aligned' | 'Reconsider' | 'Misaligned', number> = {
+  Aligned: 0,
+  Reconsider: 1,
+  Misaligned: 2,
+}
+
+const SCOPE_FIT_STRICTNESS: Record<'Focused' | 'BatchedFollowUp' | 'ScopeCreep' | 'WrongPremise', number> = {
+  Focused: 0,
+  BatchedFollowUp: 1,
+  ScopeCreep: 2,
+  WrongPremise: 3,
+}
+
+const REVIEW_EVENT_STRICTNESS: Record<'APPROVE' | 'COMMENT' | 'REQUEST_CHANGES', number> = {
+  APPROVE: 0,
+  COMMENT: 1,
+  REQUEST_CHANGES: 2,
+}
+
+function consolidatePrPostReviews(
+  reviews: readonly Extract<SafeOutputProposal, { type: 'post_review' }>[],
+): { proposal: Extract<SafeOutputProposal, { type: 'post_review' }>, hasUnstructured: boolean } {
+  const first = reviews[0]!
+  let event = first.event
+  let worth = first.worth
+  let visionFit = first.visionFit
+  let scopeFit = first.scopeFit
+  const bodies: string[] = []
+  const comments: typeof first.comments = []
+  let hasStructured = false
+  let hasUnstructured = false
+  let hasUnstructuredRequestChanges = false
+  let unstructuredRequestChangesBody = ''
+  let mergedFindings: NonNullable<typeof first.findings> = []
+
+  for (const review of reviews) {
+    if (REVIEW_EVENT_STRICTNESS[review.event] > REVIEW_EVENT_STRICTNESS[event])
+      event = review.event
+    if (review.worth !== undefined && (worth === undefined || review.worth < worth))
+      worth = review.worth
+    if (review.visionFit !== undefined && (visionFit === undefined || VISION_FIT_STRICTNESS[review.visionFit] > VISION_FIT_STRICTNESS[visionFit]))
+      visionFit = review.visionFit
+    if (review.scopeFit !== undefined && (scopeFit === undefined || SCOPE_FIT_STRICTNESS[review.scopeFit] > SCOPE_FIT_STRICTNESS[scopeFit]))
+      scopeFit = review.scopeFit
+    const trimmedBody = review.body.trim()
+    if (trimmedBody.length > 0 && !bodies.includes(trimmedBody))
+      bodies.push(trimmedBody)
+    if (review.comments.length > 0)
+      comments.push(...review.comments)
+    if (review.findings !== undefined) {
+      hasStructured = true
+      mergedFindings = mergeFindingsPreferringStricter(mergedFindings, review.findings).findings
+    }
+    else {
+      hasUnstructured = true
+      if (review.event === 'REQUEST_CHANGES') {
+        hasUnstructuredRequestChanges = true
+        if (!unstructuredRequestChangesBody && trimmedBody.length > 0)
+          unstructuredRequestChangesBody = trimmedBody
+      }
+    }
+  }
+
+  if (hasStructured && hasUnstructuredRequestChanges) {
+    mergedFindings = mergeFindingsPreferringStricter(mergedFindings, [{
+      summary: unstructuredRequestChangesBody.slice(0, 120) || 'Changes requested in review',
+      proof: unstructuredRequestChangesBody || 'Primary review emitted a REQUEST_CHANGES merge veto.',
+      severity: 'high',
+      confidence: 99,
+    }]).findings
+  }
+
+  const consolidated: Extract<SafeOutputProposal, { type: 'post_review' }> = {
+    type: 'post_review',
+    prNumber: first.prNumber,
+    event,
+    body: bodies.join('\n\n'),
+    comments,
+    ...(hasStructured ? { findings: mergedFindings } : {}),
+    ...(worth !== undefined ? { worth } : {}),
+    ...(visionFit !== undefined ? { visionFit } : {}),
+    ...(scopeFit !== undefined ? { scopeFit } : {}),
+  }
+  return { proposal: consolidated, hasUnstructured }
 }
 
 function parseOutputsList(raw: string | undefined): Result<SafeOutputType[], TaskFailure> {
