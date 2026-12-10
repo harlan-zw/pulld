@@ -7,6 +7,8 @@ export type {
   StateIssueComment,
   StateIssueContext,
 } from './action.ts'
+export { evaluateMainHealthGate, fetchDefaultBranchHealth } from './action/baseline.ts'
+export type { DefaultBranchHealth, MainHealthGateDecision, MainHealthGateInput } from './action/baseline.ts'
 export { loadRepoToolModule, runAutomationModule, runAutomationScript, runBuiltinAutomationModule } from './automation.ts'
 export type {
   AutomationContext,
@@ -34,6 +36,28 @@ export type {
 } from './automations/index.ts'
 export { startPulldDaemon } from './daemon.ts'
 export type { PulldDaemonHandle, PulldDaemonOptions } from './daemon.ts'
+export {
+  collectEvalFixturesFromGitHub,
+  defaultEvalFixturePath,
+  evaluateFixtureWithPolicy,
+  loadEvalFixturesFromFile,
+  parseEvalFixturesJsonl,
+  runEvalReplay,
+  scoreEvalReplay,
+  serializeEvalFixturesJsonl,
+} from './eval.ts'
+export type {
+  CollectEvalFixturesOptions,
+  CollectEvalFixturesResult,
+  EvalBaseline,
+  EvalFixture,
+  EvalFixtureLabel,
+  EvalReplayCaseResult,
+  EvalSummary,
+  RunEvalReplayOptions,
+} from './eval.ts'
+export { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
+export type { FixForwardTarget, RevertTarget } from './finding-scope.ts'
 export type { GitHubAccess, GitHubAppAuth, GitHubCredential } from './github-auth.ts'
 export { createGitHubClient } from './github.ts'
 export type {
@@ -43,6 +67,23 @@ export type {
   GitHubRequestOptions,
   PullRequestSnapshot,
 } from './github.ts'
+export { classifyDeterministicIntentDelta } from './intent-delta.ts'
+export type { DeterministicIntentDeltaInput, DiffIntentClass, IntentDeltaDecision } from './intent-delta.ts'
+export {
+  computeDxFunnelMetrics,
+  DEFAULT_CIRCUIT_BREAKER_POLICY,
+  evaluateOutcomeCircuitBreaker,
+  renderOutcomeHealthSection,
+} from './outcomes.ts'
+export type {
+  BlockerCount,
+  CircuitBreakerAction,
+  CircuitBreakerPolicy,
+  CircuitBreakerStatus,
+  DxFunnelMetrics,
+  OutcomeKind,
+  OutcomeRecord,
+} from './outcomes.ts'
 export { resolveReviewPolicy } from './presets/index.ts'
 export type { PresetBucket, PresetSelectionConfig, ReviewPolicy } from './presets/index.ts'
 export { definePulldPlugin } from './profile.ts'
@@ -60,6 +101,13 @@ export type {
 } from './protocol.ts'
 export { createSafeOutputsPublisher } from './publisher.ts'
 export type { PublishedOutput, SafeOutputsPublisher, SafePublisherOptions } from './publisher.ts'
+export {
+  combineEffectiveRepoPulldConfigs,
+  loadEffectiveRepoPulldConfig,
+  loadRepoPulldConfig,
+  mergeNestedRepoPulldConfig,
+} from './repo-policy.ts'
+export type { NestedPolicyMode, RepoPulldConfig } from './repo-policy.ts'
 export { createBuiltinReadTools, createPulldToolRegistry, definePulldTool } from './tools.ts'
 export type {
   AnyPulldTool,

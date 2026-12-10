@@ -29,6 +29,7 @@ import { randomUUID } from 'node:crypto'
 import { appendFile, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { evaluateMainHealthGate, fetchDefaultBranchHealth } from './action/baseline.ts'
 import {
   buildAutoRepairPrompt,
   computeNextRepairLineage,
@@ -87,7 +88,7 @@ import {
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
 import { containsRawProposalsPayload, MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
-import { detectRevertTarget } from './finding-scope.ts'
+import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
 import {
   createGitHubAppAuth,
   githubId,
@@ -96,6 +97,7 @@ import {
 } from './github-auth.ts'
 import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
+import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls, renderWorkingReviewComment } from './interactive-controls.ts'
 import {
   checkPrConformance,
@@ -103,9 +105,11 @@ import {
   isPrConformanceAuthorAllowed,
   loadRepoPrTemplate,
 } from './pr-conformance.ts'
+import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, worthToValue } from './presets/scoring.ts'
+import { evaluateCveDependencyFastTrack, mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -132,6 +136,7 @@ import {
 } from './publisher.ts'
 import {
   defaultRepoPulldConfig,
+  loadEffectiveRepoPulldConfig,
   loadRepoPulldConfig,
   resolveZeroTouchDefaults,
 } from './repo-policy.ts'
@@ -226,6 +231,10 @@ export interface RunActionOptions {
   inlineFollowUps?: boolean
   allowPushToPrBranch?: boolean
   autoRepair?: boolean
+  /** Set false to disable dispatching an isolated second security review turn. */
+  dedicatedSecurityPass?: boolean
+  /** Internal flag marking a recursive dedicated security pass turn so it never recurses. */
+  isSecurityPass?: boolean
   requirePatchTargetPrNumber?: number
   postWorkingComment?: boolean
   eventName?: string
@@ -820,7 +829,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(options.protectedPaths ?? []),
     ...(repoConfig.protectedPaths ?? []),
   ])]
-  const effectiveProtectedPaths = mergedProtectedPaths.length > 0 ? mergedProtectedPaths : undefined
+  let effectiveProtectedPaths = mergedProtectedPaths.length > 0 ? mergedProtectedPaths : undefined
   const effectivePostWorkingComment = options.postWorkingComment !== false
   const safeRunUrl = sanitizeHttpsRunUrl(options.runUrl)
   const effectivePolicyUrl = options.aiPolicyUrl?.trim() || repoConfig.aiPolicyUrl || undefined
@@ -1351,6 +1360,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (options.priority === undefined)
         effectivePriority = Math.min(1000, (effectivePriority ?? 10) + 10)
     }
+    else {
+      const fixForwardTarget = prTitle || prBody ? detectFixForwardTarget(prTitle, prBody) : null
+      if (fixForwardTarget !== null) {
+        effectiveContextJson = {
+          ...(effectiveContextJson ?? {}),
+          fixForwardTarget: {
+            ...(fixForwardTarget.targetPrNumber !== undefined ? { targetPrNumber: fixForwardTarget.targetPrNumber } : {}),
+            ...(fixForwardTarget.targetSha ? { targetSha: fixForwardTarget.targetSha } : {}),
+            matchedSignal: fixForwardTarget.matchedSignal,
+          },
+        }
+      }
+    }
   }
 
   if (normalizedEventName === 'pull_request_review_comment' && payloadComment) {
@@ -1697,6 +1719,29 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const trigger: JobTrigger = resolvedTrigger ?? inferTriggerFromEvent(options.eventName)
+
+  // PR Steward default-branch health gate: pause PR CI repair when main is already failing on the same check.
+  if (
+    (trigger === 'ci_failure' || (trigger === 'repair' && normalizedEventName === 'workflow_run'))
+    && hasGitHubAuth
+    && !options.dryRun
+    && effectivePrNumber !== undefined
+  ) {
+    const baseBranchName = normalizeActionBaseBranch(options.baseRef) ?? 'main'
+    const baseHealthRes = await fetchDefaultBranchHealth(githubHelper, repoPath, baseBranchName, options.signal)
+    if (baseHealthRes._tag === 'Ok') {
+      const workflowRunObj = githubObject(eventPayload?.workflow_run)
+      const workflowName = typeof workflowRunObj?.name === 'string' ? workflowRunObj.name.trim() : ''
+      const gate = evaluateMainHealthGate({
+        defaultBranchHealth: baseHealthRes.value,
+        ...(workflowName ? { prFailingChecks: [workflowName] } : {}),
+      })
+      if (gate._tag === 'PauseForBaseline') {
+        log(`[pulld] system: ${gate.reason} (stateKey=${gate.stateKey}, base=${gate.baseSha.slice(0, 7)})`)
+        return returnNeutralNoOp(gate.reason)
+      }
+    }
+  }
   // Keep PR reviews strictly read-only even when the workflow allowlist includes propose_patch for Repair handoff.
   if (trigger === 'pr_review' && allowedOutputs.includes('propose_patch') && allowedOutputs.includes('post_review'))
     allowedOutputs = allowedOutputs.filter(output => output !== 'propose_patch')
@@ -1719,6 +1764,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // PR pre-flight deterministic merge risk floor and modelTier routing.
   let mergeRiskFloor: MergeRiskFloorResult | undefined
+  let breakGlassRelaxNonEssential = false
+  let pendingSecurityPass: Extract<ReturnType<typeof shouldRunDedicatedSecurityPass>, { _tag: 'Run' }> | undefined
   let effectiveModelTier: ModelTier | undefined
   let allowedPrConformanceAuthors: readonly string[] | undefined
   const agentTrace: AgentTraceEntry[] = []
@@ -1739,6 +1786,23 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
 
     if (collectedFiles !== null) {
+      if (options.workspaceDir && collectedFiles.files.length > 0 && effectivePolicyBaseRef) {
+        const nestedRes = await loadEffectiveRepoPulldConfig(
+          options.workspaceDir,
+          effectivePolicyBaseRef,
+          collectedFiles.files.map(file => file.path),
+          { literalBranchName: policyBaseRefIsLiteralBranch },
+        )
+        if (nestedRes._tag === 'Ok') {
+          repoConfig = nestedRes.value
+          const refreshedProtected = [...new Set([
+            ...(options.protectedPaths ?? []),
+            ...(repoConfig.protectedPaths ?? []),
+          ])]
+          effectiveProtectedPaths = refreshedProtected.length > 0 ? refreshedProtected : undefined
+        }
+      }
+
       const hasMergeConflicts = payloadPr?.mergeable_state === 'dirty'
         || effectiveContextJson?.mergeable_state === 'dirty'
         || effectiveContextJson?.mergeableState === 'dirty'
@@ -1748,6 +1812,71 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
         ...(collectedFiles.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
       })
+
+      const classifierDecision = evaluateClassifierPolicy({
+        floor: mergeRiskFloor,
+        mode: repoConfig.classifierMode ?? 'observe',
+        isRevert: Boolean(effectiveContextJson?.revertTarget),
+        labels: effectivePrLabels,
+        ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
+        ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
+        ...(collectedFiles.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
+      })
+      breakGlassRelaxNonEssential = classifierDecision.relaxNonEssentialGates
+
+      const prTitleForCve = typeof payloadPr?.title === 'string'
+        ? payloadPr.title
+        : typeof effectiveContextJson?.prTitle === 'string'
+          ? effectiveContextJson.prTitle
+          : ''
+      const prBodyForCve = typeof payloadPr?.body === 'string'
+        ? payloadPr.body
+        : typeof effectiveContextJson?.prBody === 'string'
+          ? effectiveContextJson.prBody
+          : undefined
+      const cveStructurePrecheck = evaluateCveDependencyFastTrack({
+        title: prTitleForCve,
+        ...(prBodyForCve ? { body: prBodyForCve } : {}),
+        labels: effectivePrLabels,
+        files: collectedFiles.files,
+        isTrustedAuthor: trustTier === 'trusted',
+        hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
+        ciPassing: true,
+      })
+      const cveFastTrack = cveStructurePrecheck._tag === 'Eligible' && hasGitHubAuth && trigger === 'pr_review'
+        ? evaluateCveDependencyFastTrack({
+            title: prTitleForCve,
+            ...(prBodyForCve ? { body: prBodyForCve } : {}),
+            labels: effectivePrLabels,
+            files: collectedFiles.files,
+            isTrustedAuthor: trustTier === 'trusted',
+            hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
+            ciPassing: (await fetchHeadCiStatus(repoPath, options.headSha, githubHelper)) === 'passed',
+          })
+        : { _tag: 'Ineligible' as const, reason: cveStructurePrecheck._tag === 'Ineligible' ? cveStructurePrecheck.reason : 'GitHub CI verification unavailable.' }
+
+      if (
+        trigger === 'pr_review'
+        && trustTier === 'trusted'
+        && cveFastTrack._tag === 'Eligible'
+        && workflowAllowedOutputs === undefined
+        && !allowedOutputs.includes('enable_auto_merge')
+      ) {
+        allowedOutputs = [...allowedOutputs, 'enable_auto_merge']
+        log(`[pulld] system: ${cveFastTrack.reason} Enabling CVE fast-track auto-merge.`)
+      }
+
+      const securityDecision = shouldRunDedicatedSecurityPass({
+        reviewers: repoConfig.policy.reviewers,
+        files: collectedFiles.files,
+        floor: mergeRiskFloor,
+        isAutoMergeCandidate: allowedOutputs.includes('enable_auto_merge')
+          || repoConfig.autoMerge === true
+          || hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel),
+        isExternalFork: trustTier === 'untrusted',
+        ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
+      })
+
       effectiveContextJson = {
         ...(effectiveContextJson ?? {}),
         mergeRiskFloor: {
@@ -1758,7 +1887,39 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           hasSensitivePaths: mergeRiskFloor.hasSensitivePaths,
           hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
         },
+        classifierPolicy: {
+          mode: classifierDecision.mode,
+          effectiveRisk: classifierDecision.effectiveRisk._tag,
+          shadowRisk: classifierDecision.shadowRisk._tag,
+          wouldChangeGate: classifierDecision.wouldChangeGate,
+          breakGlassActive: classifierDecision.breakGlassActive,
+          ...(classifierDecision.breakGlassTrigger ? { breakGlassTrigger: classifierDecision.breakGlassTrigger } : {}),
+          reasons: [...classifierDecision.reasons],
+        },
+        securityPass: securityDecision._tag === 'Run'
+          ? { status: 'run', reasons: [...securityDecision.reasons] }
+          : { status: 'skip', reason: securityDecision.reason },
+        ...(cveFastTrack._tag === 'Eligible'
+          ? {
+              cveFastTrack: {
+                eligible: true,
+                advisories: [...cveFastTrack.advisories],
+                reason: cveFastTrack.reason,
+              },
+            }
+          : {}),
+        ...(repoConfig.sourcePolicyFiles && repoConfig.sourcePolicyFiles.length > 1
+          ? { policyFiles: [...repoConfig.sourcePolicyFiles] }
+          : {}),
       }
+
+      if (trigger === 'pr_review' && classifierDecision.breakGlassActive) {
+        effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${buildFourAxisClassifierPrompt(repoConfig.systemProfile, { breakGlassActive: true, mode: classifierDecision.mode })}`
+      }
+      if (trigger === 'pr_review' && securityDecision._tag === 'Run' && !options.isSecurityPass) {
+        pendingSecurityPass = securityDecision
+      }
+
       if (trigger === 'pr_review' && !effectiveModel) {
         effectiveModelTier = selectEffectiveModelTier(repoConfig.policy, {
           ease: mergeRiskFloor.easeFloor,
@@ -1786,8 +1947,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
-  // Owner-only PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, and non-conforming.
-  if (trigger === 'pr_review' && trustTier === 'trusted' && effectivePrNumber !== undefined && repoConfig.prConformance) {
+  // Owner-only PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, non-break-glass, and non-conforming.
+  if (trigger === 'pr_review' && trustTier === 'trusted' && effectivePrNumber !== undefined && repoConfig.prConformance && !breakGlassRelaxNonEssential) {
     const payloadPrUser = githubObject(payloadPr?.user)
     let prAuthor = typeof payloadPrUser?.login === 'string' && payloadPrUser.login.trim().length > 0
       ? payloadPrUser.login.trim()
@@ -1936,7 +2097,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       dismissedFingerprints,
       githubHelper,
     )
+    if (dismissedFingerprints.size > 0) {
+      effectiveContextJson = {
+        ...(effectiveContextJson ?? {}),
+        closedFindings: [...dismissedFingerprints],
+      }
+    }
+
+    let priorOpenFindingsCount = 0
     if (priorFindingsRes._tag === 'Ok') {
+      priorOpenFindingsCount = priorFindingsRes.value.length
       if (priorFindingsRes.value.length > 0) {
         effectiveContextJson = {
           ...(effectiveContextJson ?? {}),
@@ -1947,7 +2117,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(entry.summary ? { summary: entry.summary } : {}),
           })),
         }
-        effectivePrompt = `${effectivePrompt.trimEnd()}\n\nReuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate.`
+        effectivePrompt = `${effectivePrompt.trimEnd()}\n\nReuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.`
       }
     }
     else {
@@ -1966,6 +2136,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             priorBlockingFingerprints: [...priorRepairLineage.priorBlockingFingerprints],
           },
         }
+        if (priorRepairLineage.repairRound >= repoConfig.policy.repairMaxRounds) {
+          effectivePrompt = `${effectivePrompt.trimEnd()}\n\nConvergence cap reached (${priorRepairLineage.repairRound}/${repoConfig.policy.repairMaxRounds} repair rounds). If blocking defects persist, recommend stepping back and reconsidering the approach instead of another automated fix round.`
+        }
       }
     }
 
@@ -1979,25 +2152,65 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         const incrementalResult = await computeIncrementalReviewDiff(options.workspaceDir, lastReviewedSha, {
           ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
         })
-        if (incrementalResult._tag === 'NoReviewableChanges' && isAutomaticPrEvent) {
+        if (
+          incrementalResult._tag === 'NoReviewableChanges'
+          && isAutomaticPrEvent
+          && !mergeRiskFloor?.hasProtectedPaths
+          && !mergeRiskFloor?.hasSensitivePaths
+        ) {
           await postNoReviewableChangesCheckRun(lastReviewedSha)
           return returnNeutralNoOp(`Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
         }
         if (incrementalResult._tag === 'Diff') {
           incrementalDiffText = incrementalResult.diff
-          const contextDiffPreview = incrementalDiffText.length <= 4_000
-            ? incrementalDiffText
-            : `${incrementalDiffText.slice(0, 4_000)}\n... (truncated; read .pulld-incremental.patch for full diff)`
-          effectiveContextJson = {
-            ...(effectiveContextJson ?? {}),
-            incrementalDiffFile: '.pulld-incremental.patch',
-            incrementalReview: {
-              sinceHeadSha: lastReviewedSha,
-              diffFile: '.pulld-incremental.patch',
-              diff: contextDiffPreview,
-            },
+          const priorVerdictReady = Boolean(previousHeadline && /^(?:ready|fast)\b/i.test(previousHeadline))
+          const intentDecision = classifyDeterministicIntentDelta({
+            incrementalDiff: incrementalDiffText,
+            diffTruncated: incrementalResult.truncated,
+            hasProtectedOrSensitivePaths: Boolean(mergeRiskFloor?.hasProtectedPaths || mergeRiskFloor?.hasSensitivePaths),
+            priorVerdictReady,
+            priorOpenFindingsCount,
+            hasHumanApprovalOrAutoMergeLabel: hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel),
+            ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
+            ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
+          })
+          if (intentDecision._tag === 'ShortCircuitReview' && isAutomaticPrEvent && repoConfig.reuseApprovalOnSameIntent !== false) {
+            await postNoReviewableChangesCheckRun(lastReviewedSha)
+            return returnNeutralNoOp(`${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
           }
-          effectivePrompt = `${effectivePrompt.trimEnd()}\n\nIncremental review: focus on changes since \`${lastReviewedSha.slice(0, 7)}\` (read \`.pulld-incremental.patch\` first, or see \`incrementalReview\` in \`.pulld-context.json\`) and re-verify prior findings.`
+          if (intentDecision._tag === 'FullReviewRequired') {
+            effectiveContextJson = {
+              ...(effectiveContextJson ?? {}),
+              intentDelta: {
+                intentClass: intentDecision.intentClass,
+                decision: intentDecision._tag,
+                reason: intentDecision.reason,
+              },
+            }
+          }
+          else {
+            const contextDiffPreview = incrementalDiffText.length <= 4_000
+              ? incrementalDiffText
+              : `${incrementalDiffText.slice(0, 4_000)}\n... (truncated; read .pulld-incremental.patch for full diff)`
+            effectiveContextJson = {
+              ...(effectiveContextJson ?? {}),
+              incrementalDiffFile: '.pulld-incremental.patch',
+              incrementalReview: {
+                sinceHeadSha: lastReviewedSha,
+                diffFile: '.pulld-incremental.patch',
+                diff: contextDiffPreview,
+              },
+              intentDelta: {
+                intentClass: intentDecision.intentClass,
+                decision: intentDecision._tag,
+                reason: intentDecision.reason,
+              },
+            }
+            const carryForwardNote = intentDecision._tag === 'IncrementalWithCarryForward' && repoConfig.reuseApprovalOnSameIntent !== false
+              ? ' Verify whether this delta stays within prior review intent and scope so prior approval or auto-merge can carry forward without a new human round.'
+              : ''
+            effectivePrompt = `${effectivePrompt.trimEnd()}\n\nIncremental review: focus on changes since \`${lastReviewedSha.slice(0, 7)}\` (read \`.pulld-incremental.patch\` first, or see \`incrementalReview\` in \`.pulld-context.json\`) and re-verify prior findings.${carryForwardNote}`
+          }
         }
       }
     }
@@ -2086,9 +2299,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       log(`[pulld] system: Warning: failed to update status comment: ${patched.error.message}`)
   }
 
-  const completeCheckRun = async (conclusion: 'success' | 'neutral', title: string, summary: string): Promise<void> => {
+  const completeCheckRun = async (conclusion: 'success' | 'neutral' | 'failure', title: string, summary: string): Promise<boolean> => {
     if (checkRunId === undefined || !derivedAppAuth)
-      return
+      return true
     const telemetryParts: string[] = []
     if (backend || model)
       telemetryParts.push(backend && model ? `${backend} (${model})` : (backend ?? model ?? ''))
@@ -2122,8 +2335,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         },
       },
     })
-    if (patched._tag === 'Err')
+    if (patched._tag === 'Err') {
       log(`[pulld] system: Warning: failed to complete Check Run "pulld / review": ${patched.error.message}`)
+      return false
+    }
+    return true
   }
 
   const cleanupPreFlightFailure = async (statusText: string, checkTitle: string, summary: string): Promise<void> => {
@@ -3235,13 +3451,156 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   })
 
+  const securityPassRequired = trigger === 'pr_review'
+    && pendingSecurityPass !== undefined
+    && !options.isSecurityPass
+    && options.dedicatedSecurityPass !== false
+  let securityPassIncompleteReason: string | undefined
+  let securityFailureCheckCompleted = false
+  let securityFailureStatusUpdated = false
+  if (finalStatus === 'succeeded' && !options.dryRun && securityPassRequired && finalProposals.length === 0) {
+    securityPassIncompleteReason = 'primary review emitted no structured post_review verdict before required security pass'
+    log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
+  }
   if (finalStatus === 'succeeded' && !options.dryRun && finalProposals.length > 0) {
-    const postReviewProposal = finalProposals.find(
+    const postReviewProposals = finalProposals.filter(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
     )
-    const autoMergeProposals = finalProposals.filter(
-      (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
-    )
+    const targetReviewPrNumber = effectivePrNumber ?? postReviewProposals[0]?.prNumber
+    const samePrReviews = targetReviewPrNumber !== undefined
+      ? postReviewProposals.filter(proposal => proposal.prNumber === targetReviewPrNumber)
+      : []
+    let postReviewProposal: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined = samePrReviews[0]
+    let primaryHasUnstructuredReview = postReviewProposal !== undefined && postReviewProposal.findings === undefined
+    if (trigger === 'pr_review' && samePrReviews.length > 1) {
+      // Consolidate duplicate post_review proposals for the same PR while preserving every merge veto and finding.
+      const consolidated = consolidatePrPostReviews(samePrReviews)
+      postReviewProposal = consolidated.proposal
+      primaryHasUnstructuredReview = consolidated.hasUnstructured
+      let kept = false
+      for (let i = finalProposals.length - 1; i >= 0; i--) {
+        const p = finalProposals[i]!
+        if (p.type === 'post_review' && p.prNumber === consolidated.proposal.prNumber) {
+          if (!kept) {
+            finalProposals[i] = consolidated.proposal
+            kept = true
+          }
+          else {
+            finalProposals.splice(i, 1)
+          }
+        }
+      }
+    }
+
+    // Risk-gated dedicated second security turn: runs in an isolated turn when primary review
+    // passed with zero blocking findings, merging any discovered security findings before governance/auto-merge.
+    const primaryAlreadyBlocked = postReviewProposal !== undefined
+      && hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
+    if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked) {
+      if (postReviewProposal === undefined || postReviewProposal.findings === undefined || primaryHasUnstructuredReview) {
+        securityPassIncompleteReason = 'primary review emitted no complete structured post_review verdict before required security pass'
+        log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
+      }
+      else {
+        log(`[pulld] system: Running dedicated security pass (${pendingSecurityPass.reasons.join(', ')})...`)
+        const securityRes = await runAction({
+          relayUrl: options.relayUrl,
+          repository: options.repository,
+          headSha: options.headSha,
+          prompt: `${pendingSecurityPass.prompt}\n\nEmit a structured post_review proposal containing only concrete, verifiable security findings (or an empty findings array if no security vulnerability exists).`,
+          trigger: 'pr_review',
+          trustTier,
+          agent: effectiveAgent,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          allowedOutputs: ['post_review', 'comment'],
+          ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
+          ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
+          ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
+          ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
+          ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
+          dryRun: true,
+          isSecurityPass: true,
+          dedicatedSecurityPass: false,
+          postWorkingComment: false,
+          autoRepair: false,
+          ...(options.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec } : {}),
+          ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
+          ...(options.waitForDaemonSec !== undefined ? { waitForDaemonSec: options.waitForDaemonSec } : {}),
+          ...(options.queueWaitSec !== undefined ? { queueWaitSec: options.queueWaitSec } : {}),
+          priority: Math.max(effectivePriority ?? 10, 15),
+          ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+          ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
+          ...(options.relayToken ? { relayToken: options.relayToken } : {}),
+          ...(options.oidcRequestUrl ? { oidcRequestUrl: options.oidcRequestUrl } : {}),
+          ...(options.oidcRequestToken ? { oidcRequestToken: options.oidcRequestToken } : {}),
+          ...(options.oidcAudience ? { oidcAudience: options.oidcAudience } : {}),
+          ...(options.githubToken ? { githubToken: options.githubToken } : {}),
+          ...(options.appPrivateKey ? { appPrivateKey: options.appPrivateKey } : {}),
+          ...(options.githubApiUrl ? { githubApiUrl: options.githubApiUrl } : {}),
+          ...(options.githubServerUrl ? { githubServerUrl: options.githubServerUrl } : {}),
+          ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
+          ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
+          ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+          ...(effectivePolicyUrl ? { aiPolicyUrl: effectivePolicyUrl } : {}),
+          ...(options.maxReconnects !== undefined ? { maxReconnects: options.maxReconnects } : {}),
+          ...(options.reconnectDelayMs !== undefined ? { reconnectDelayMs: options.reconnectDelayMs } : {}),
+          fetch: fetchFn,
+          ...(options.createWebSocket ? { createWebSocket: options.createWebSocket } : {}),
+          onLog: log,
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+        if (securityRes._tag === 'Err') {
+          securityPassIncompleteReason = `dedicated security pass failed: ${securityRes.error.message}`
+          log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
+        }
+        else if (securityRes.value.status !== 'succeeded') {
+          securityPassIncompleteReason = `dedicated security pass ended with status "${securityRes.value.status}"`
+          log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
+        }
+        else {
+          const secReviews = securityRes.value.proposals.filter(
+            (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
+          )
+          const matchingSecReview = secReviews.length === 1 && secReviews[0]!.prNumber === postReviewProposal.prNumber
+            ? secReviews[0]!
+            : undefined
+          if (!matchingSecReview || matchingSecReview.findings === undefined) {
+            securityPassIncompleteReason = secReviews.length > 1
+              ? `dedicated security pass emitted ${secReviews.length} post_review proposals instead of one structured verdict`
+              : 'dedicated security pass returned no structured post_review verdict for this PR'
+            log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
+          }
+          else {
+            const merged = consolidatePrPostReviews([postReviewProposal, matchingSecReview]).proposal
+            const idx = finalProposals.indexOf(postReviewProposal)
+            if (idx >= 0)
+              finalProposals[idx] = merged
+            postReviewProposal = merged
+            if (matchingSecReview.findings.length > 0)
+              log(`[pulld] system: Dedicated security pass merged ${matchingSecReview.findings.length} finding(s) before governance and auto-merge.`)
+          }
+        }
+      }
+    }
+    // Fail closed: when a required security pass is incomplete, complete the check as failed before any
+    // other publication and withhold all post_review and enable_auto_merge outputs.
+    if (securityPassIncompleteReason) {
+      postReviewProposal = undefined
+      if (workingCommentId !== undefined) {
+        await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
+        securityFailureStatusUpdated = true
+      }
+      securityFailureCheckCompleted = await completeCheckRun(
+        'failure',
+        'Security pass incomplete',
+        `${securityPassIncompleteReason}. Re-run \`@pulld review\` once the dedicated security pass can complete.`,
+      )
+    }
+    const autoMergeProposals = securityPassIncompleteReason
+      ? []
+      : finalProposals.filter(
+          (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
+        )
     const headCiStatus: GovernanceCiStatus = autoMergeProposals.length > 0 && hasGitHubAuth
       ? await fetchHeadCiStatus(repoPath, options.headSha, githubHelper)
       : 'pending'
@@ -3340,7 +3699,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     postReviewScoreBreakdown = reviewScoreBreakdown
 
     const mainProposals = finalProposals.filter(
-      proposal => proposal.type !== 'enable_auto_merge' && proposal.type !== 'update_pr' && proposal.type !== 'report_harness_issue',
+      proposal => proposal.type !== 'enable_auto_merge'
+        && proposal.type !== 'update_pr'
+        && proposal.type !== 'report_harness_issue'
+        && (!securityPassIncompleteReason || proposal.type !== 'post_review'),
     )
     const updatePrProposals = finalProposals.filter(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'update_pr' }> => proposal.type === 'update_pr',
@@ -3399,7 +3761,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       })
       const publishRes = await mainPublisher.publishAll(mainProposals, options.signal)
       if (publishRes._tag === 'Err') {
-        await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
+        if (securityPassIncompleteReason) {
+          if (!securityFailureCheckCompleted) {
+            await completeCheckRun(
+              'failure',
+              'Security pass incomplete',
+              `${securityPassIncompleteReason}. Re-run \`@pulld review\` once the dedicated security pass can complete.`,
+            )
+          }
+        }
+        else {
+          await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
+        }
         return publishRes
       }
       published.push(...publishRes.value)
@@ -3466,7 +3839,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     // Automatic Repair handoff: dispatch a separate, fresh Repair session strictly after the read-only Review completes.
     const postReviewPublished = published.some(item => item.type === 'post_review')
-    if (postReviewPublished && autoRepairHandoff._tag === 'Dispatch') {
+    if (postReviewPublished && autoRepairHandoff._tag === 'Dispatch' && !securityPassIncompleteReason) {
       log(`[pulld] system: Handing off ${autoRepairHandoff.blockingFindings.length} blocking finding(s) on PR #${autoRepairHandoff.prNumber} to fresh Repair job (round ${autoRepairHandoff.round}/${autoRepairHandoff.maxRounds})...`)
       const repairAllowedOutputs: SafeOutputType[] = workflowAllowedOutputs !== undefined
         ? (['propose_patch', 'comment'] as const).filter(output => workflowAllowedOutputs.includes(output))
@@ -3589,37 +3962,52 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   if (finalStatus === 'succeeded') {
     const postReviewPublished = published.some(item => item.type === 'post_review')
-    if (workingCommentId !== undefined && !postReviewPublished)
-      await updateWorkingCommentStatus('⚪ **Skipped** · review produced no output')
-    const blocked = hasBlockingReviewOutcome(finalProposals, dismissedFingerprints)
-    if (trigger === 'pr_review' && !postReviewPublished) {
-      await completeCheckRun(
-        'neutral',
-        'Skipped',
-        malformedProposalsSummary ?? 'Review produced no post_review output.',
-      )
-    }
-    else if (blocked) {
-      const blockedSummary = autoRepairSummary
-        ? (autoRepairSummary.pushedToPrBranch
-            ? `Blocking review findings remain. Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds} pushed a verified fix to PR #${effectivePrNumber}.`
-            : `Blocking review findings remain. Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds} finished with status "${autoRepairSummary.status}".`)
-        : (postReviewGovernance?.assessment?.verdict === 'Delicate' && postReviewGovernance.blockingCount > 0
-            ? 'Blocking review findings remain. Repair budget exhausted; escalated for human review.'
-            : 'Blocking review findings remain.')
-      await completeCheckRun('neutral', 'Changes needed', blockedSummary)
-    }
-    else if (postReviewGovernance?.riskFlag) {
-      const riskWord = postReviewGovernance.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review'
-      const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
-      const riskSummary = postReviewGovernance.riskFlag.reason
-        ? `No blocking review findings found (${postReviewGovernance.riskFlag.label}). ${postReviewGovernance.riskFlag.reason}`
-        : `No blocking review findings found (${postReviewGovernance.riskFlag.label}).`
-      await completeCheckRun('success', `${riskWord}${valueSuffix}`, riskSummary)
+    if (securityPassIncompleteReason) {
+      if (!securityFailureStatusUpdated && workingCommentId !== undefined) {
+        await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
+        securityFailureStatusUpdated = true
+      }
+      if (!securityFailureCheckCompleted) {
+        await completeCheckRun(
+          'failure',
+          'Security pass incomplete',
+          `${securityPassIncompleteReason}. Re-run \`@pulld review\` once the dedicated security pass can complete.`,
+        )
+      }
     }
     else {
-      const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
-      await completeCheckRun('success', `Ready${valueSuffix}`, 'No blocking review findings found.')
+      if (workingCommentId !== undefined && !postReviewPublished)
+        await updateWorkingCommentStatus('⚪ **Skipped** · review produced no output')
+      const blocked = hasBlockingReviewOutcome(finalProposals, dismissedFingerprints)
+      if (trigger === 'pr_review' && !postReviewPublished) {
+        await completeCheckRun(
+          'neutral',
+          'Skipped',
+          malformedProposalsSummary ?? 'Review produced no post_review output.',
+        )
+      }
+      else if (blocked) {
+        const blockedSummary = autoRepairSummary
+          ? (autoRepairSummary.pushedToPrBranch
+              ? `Blocking review findings remain. Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds} pushed a verified fix to PR #${effectivePrNumber}.`
+              : `Blocking review findings remain. Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds} finished with status "${autoRepairSummary.status}".`)
+          : (postReviewGovernance?.assessment?.verdict === 'Delicate' && postReviewGovernance.blockingCount > 0
+              ? 'Blocking review findings remain. Repair budget exhausted; escalated for human review.'
+              : 'Blocking review findings remain.')
+        await completeCheckRun('neutral', 'Changes needed', blockedSummary)
+      }
+      else if (postReviewGovernance?.riskFlag) {
+        const riskWord = postReviewGovernance.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review'
+        const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
+        const riskSummary = postReviewGovernance.riskFlag.reason
+          ? `No blocking review findings found (${postReviewGovernance.riskFlag.label}). ${postReviewGovernance.riskFlag.reason}`
+          : `No blocking review findings found (${postReviewGovernance.riskFlag.label}).`
+        await completeCheckRun('success', `${riskWord}${valueSuffix}`, riskSummary)
+      }
+      else {
+        const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
+        await completeCheckRun('success', `Ready${valueSuffix}`, 'No blocking review findings found.')
+      }
     }
   }
   else {
@@ -3641,11 +4029,103 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     proposals: finalProposals,
     published,
     ...(autoRepairSummary ? { autoRepair: autoRepairSummary } : {}),
-    shouldFail: finalStatus === 'failed',
+    shouldFail: finalStatus === 'failed' || securityPassIncompleteReason !== undefined,
   }
 
   await writeSummaryIfConfigured(options.summaryPath, result, agentTrace)
   return ok(result)
+}
+
+const VISION_FIT_STRICTNESS: Record<'Aligned' | 'Reconsider' | 'Misaligned', number> = {
+  Aligned: 0,
+  Reconsider: 1,
+  Misaligned: 2,
+}
+
+const SCOPE_FIT_STRICTNESS: Record<'Focused' | 'BatchedFollowUp' | 'ScopeCreep' | 'WrongPremise', number> = {
+  Focused: 0,
+  BatchedFollowUp: 1,
+  ScopeCreep: 2,
+  WrongPremise: 3,
+}
+
+const REVIEW_EVENT_STRICTNESS: Record<'APPROVE' | 'COMMENT' | 'REQUEST_CHANGES', number> = {
+  APPROVE: 0,
+  COMMENT: 1,
+  REQUEST_CHANGES: 2,
+}
+
+function consolidatePrPostReviews(
+  reviews: readonly Extract<SafeOutputProposal, { type: 'post_review' }>[],
+): { proposal: Extract<SafeOutputProposal, { type: 'post_review' }>, hasUnstructured: boolean } {
+  const first = reviews[0]!
+  let event = first.event
+  let worth = first.worth
+  let visionFit = first.visionFit
+  let scopeFit = first.scopeFit
+  const bodies: string[] = []
+  const comments: typeof first.comments = []
+  let hasStructured = false
+  let hasUnstructured = false
+  let hasUnstructuredRequestChanges = false
+  let unstructuredRequestChangesBody = ''
+  let mergedFindings: NonNullable<typeof first.findings> = []
+
+  for (const review of reviews) {
+    if (REVIEW_EVENT_STRICTNESS[review.event] > REVIEW_EVENT_STRICTNESS[event])
+      event = review.event
+    if (review.worth !== undefined) {
+      if (worth === undefined || review.worth === 0)
+        worth = review.worth
+      else if (worth !== 0 && review.worth === 5)
+        worth = 5
+      else if (worth !== 0 && worth !== 5 && review.worth < worth)
+        worth = review.worth
+    }
+    if (review.visionFit !== undefined && (visionFit === undefined || VISION_FIT_STRICTNESS[review.visionFit] > VISION_FIT_STRICTNESS[visionFit]))
+      visionFit = review.visionFit
+    if (review.scopeFit !== undefined && (scopeFit === undefined || SCOPE_FIT_STRICTNESS[review.scopeFit] > SCOPE_FIT_STRICTNESS[scopeFit]))
+      scopeFit = review.scopeFit
+    const trimmedBody = review.body.trim()
+    if (trimmedBody.length > 0 && !bodies.includes(trimmedBody))
+      bodies.push(trimmedBody)
+    if (review.comments.length > 0)
+      comments.push(...review.comments)
+    if (review.findings !== undefined) {
+      hasStructured = true
+      mergedFindings = mergeFindingsPreferringStricter(mergedFindings, review.findings).findings
+    }
+    else {
+      hasUnstructured = true
+      if (review.event === 'REQUEST_CHANGES') {
+        hasUnstructuredRequestChanges = true
+        if (!unstructuredRequestChangesBody && trimmedBody.length > 0)
+          unstructuredRequestChangesBody = trimmedBody
+      }
+    }
+  }
+
+  if (hasStructured && hasUnstructuredRequestChanges) {
+    mergedFindings = mergeFindingsPreferringStricter(mergedFindings, [{
+      summary: unstructuredRequestChangesBody.slice(0, 120) || 'Changes requested in review',
+      proof: unstructuredRequestChangesBody || 'Primary review emitted a REQUEST_CHANGES merge veto.',
+      severity: 'high',
+      confidence: 99,
+    }]).findings
+  }
+
+  const consolidated: Extract<SafeOutputProposal, { type: 'post_review' }> = {
+    type: 'post_review',
+    prNumber: first.prNumber,
+    event,
+    body: bodies.join('\n\n'),
+    comments,
+    ...(hasStructured ? { findings: mergedFindings } : {}),
+    ...(worth !== undefined ? { worth } : {}),
+    ...(visionFit !== undefined ? { visionFit } : {}),
+    ...(scopeFit !== undefined ? { scopeFit } : {}),
+  }
+  return { proposal: consolidated, hasUnstructured }
 }
 
 function parseOutputsList(raw: string | undefined): Result<SafeOutputType[], TaskFailure> {

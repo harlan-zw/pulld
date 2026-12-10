@@ -1,0 +1,1454 @@
+import type { ActionWebSocket } from '../src/action.ts'
+import type { OutcomeRecord } from '../src/outcomes.ts'
+import type { PullRequestFile } from '../src/presets/merge-risk.ts'
+import type { JobEvent, JobEventPayload, RelayToClientFrame } from '../src/protocol.ts'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { runAction } from '../src/action.ts'
+import { evaluateMainHealthGate, fetchDefaultBranchHealth } from '../src/action/baseline.ts'
+import { runCli } from '../src/cli.ts'
+import {
+  collectEvalFixturesFromGitHub,
+  loadEvalFixturesFromFile,
+  parseEvalFixturesJsonl,
+  runEvalReplay,
+  scoreEvalReplay,
+  serializeEvalFixturesJsonl,
+} from '../src/eval.ts'
+import { detectFixForwardTarget } from '../src/finding-scope.ts'
+import { runFleetDigest } from '../src/fleet.ts'
+import { createGitHubRestHelper } from '../src/github.ts'
+import { classifyDeterministicIntentDelta } from '../src/intent-delta.ts'
+import {
+  computeDxFunnelMetrics,
+  evaluateOutcomeCircuitBreaker,
+  renderOutcomeHealthSection,
+} from '../src/outcomes.ts'
+import {
+  evaluateClassifierPolicy,
+  evaluateCveDependencyFastTrack,
+  evaluateMergeRiskFloor,
+  mergeFindingsPreferringStricter,
+  parseSystemRiskProfile,
+  resolveReviewPolicy,
+  shouldRunDedicatedSecurityPass,
+} from '../src/presets/index.ts'
+import { isProtectedPath } from '../src/profile.ts'
+import {
+  combineEffectiveRepoPulldConfigs,
+  loadEffectiveRepoPulldConfig,
+  mergeNestedRepoPulldConfig,
+  parseRepoPulldConfigYaml,
+} from '../src/repo-policy.ts'
+import { ok } from '../src/types.ts'
+
+const tempDirs: string[] = []
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+function makeFile(path: string, overrides: Partial<PullRequestFile> = {}): PullRequestFile {
+  return {
+    path,
+    status: 'modified',
+    additions: 10,
+    deletions: 4,
+    previousFilename: null,
+    ...overrides,
+  }
+}
+
+describe('default-branch CI health gate (PR Steward)', () => {
+  it('pauses PR repair when main fails on an overlapping check', () => {
+    const decision = evaluateMainHealthGate({
+      defaultBranchHealth: { _tag: 'Failing', baseSha: 'abc1234', failingChecks: ['test', 'lint'] },
+      prFailingChecks: ['Test'],
+    })
+    expect(decision._tag).toBe('PauseForBaseline')
+    if (decision._tag === 'PauseForBaseline') {
+      expect(decision.overlappingChecks).toEqual(['test'])
+      expect(decision.stateKey).toBe('baseline-repair')
+    }
+  })
+
+  it('proceeds when main fails only on unrelated checks or is healthy', () => {
+    expect(evaluateMainHealthGate({
+      defaultBranchHealth: { _tag: 'Failing', baseSha: 'abc1234', failingChecks: ['deploy'] },
+      prFailingChecks: ['unit-tests'],
+    })).toEqual({ _tag: 'Proceed' })
+
+    expect(evaluateMainHealthGate({
+      defaultBranchHealth: { _tag: 'Healthy', baseSha: 'abc1234', totalChecks: 3 },
+      prFailingChecks: ['unit-tests'],
+    })).toEqual({ _tag: 'Proceed' })
+  })
+
+  it('fetches default branch health while ignoring pulld own check runs', async () => {
+    const mockFetch: typeof globalThis.fetch = async (url) => {
+      const target = String(url)
+      if (target.endsWith('/commits/main'))
+        return new Response(JSON.stringify({ sha: 'deadbeef1234567' }), { status: 200 })
+      if (target.includes('/check-runs')) {
+        return new Response(JSON.stringify({
+          check_runs: [
+            { id: 1, name: 'pulld / review', status: 'completed', conclusion: 'failure' },
+            { id: 2, name: 'CI / test', status: 'completed', conclusion: 'failure' },
+            { id: 3, name: 'CI / test', status: 'completed', conclusion: 'success' },
+            { id: 4, name: 'CI / lint', status: 'completed', conclusion: 'failure' },
+          ],
+        }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    const github = createGitHubRestHelper({ token: 'tok', fetch: mockFetch })
+    const res = await fetchDefaultBranchHealth(github, '/repos/harlan-zw/pulld', 'main')
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value).toEqual({
+        _tag: 'Failing',
+        baseSha: 'deadbeef1234567',
+        failingChecks: ['CI / lint'],
+      })
+    }
+  })
+})
+
+describe('system profile, 4-axis classifier, and break glass', () => {
+  const balanced = resolveReviewPolicy({ preset: 'balanced' })
+  if (balanced._tag !== 'Ok')
+    throw new Error('Expected balanced preset')
+
+  it('shadows soft floor relaxation in observe mode and applies it in enforce mode', () => {
+    const bigSafeFiles = Array.from({ length: 14 }, (_, i) => makeFile(`src/components/item-${i}.ts`, { additions: 5, deletions: 2 }))
+    const floor = evaluateMergeRiskFloor(bigSafeFiles, balanced.value.mergeRisk)
+    expect(floor.risk._tag).toBe('Reviewable')
+
+    const classification = {
+      risk: { level: 'low' as const, reason: 'Isolated UI label updates.' },
+      architecture: { status: 'preserved' as const, reason: 'No invariant touched.' },
+      decisions: { needsHuman: false },
+    }
+
+    const observed = evaluateClassifierPolicy({ floor, classification, mode: 'observe' })
+    expect(observed.effectiveRisk._tag).toBe('Reviewable')
+    expect(observed.shadowRisk._tag).toBe('Contained')
+    expect(observed.wouldChangeGate).toBe(true)
+
+    const enforced = evaluateClassifierPolicy({ floor, classification, mode: 'enforce' })
+    expect(enforced.effectiveRisk._tag).toBe('Contained')
+    expect(enforced.shadowRisk._tag).toBe('Contained')
+  })
+
+  it('never relaxes immutable protected paths even under enforce or break glass', () => {
+    const floor = evaluateMergeRiskFloor([makeFile('.github/workflows/ci.yml')], balanced.value.mergeRisk)
+    const decision = evaluateClassifierPolicy({
+      floor,
+      mode: 'enforce',
+      isRevert: true,
+      labels: ['incident'],
+      classification: {
+        risk: { level: 'low', reason: 'Revert workflow.' },
+        architecture: { status: 'preserved', reason: 'Reverts commit.' },
+        decisions: { needsHuman: false },
+      },
+    })
+    expect(decision.effectiveRisk._tag).toBe('Sensitive')
+    expect(decision.breakGlassActive).toBe(false)
+    expect(decision.relaxNonEssentialGates).toBe(false)
+  })
+
+  it('activates break glass for verified reverts and incident labels on non-protected paths', () => {
+    const floor = evaluateMergeRiskFloor([makeFile('src/app.ts')], balanced.value.mergeRisk)
+    const decision = evaluateClassifierPolicy({
+      floor,
+      mode: 'observe',
+      isRevert: true,
+    })
+    expect(decision.breakGlassActive).toBe(true)
+    expect(decision.breakGlassTrigger).toBe('revert')
+    expect(decision.relaxNonEssentialGates).toBe(true)
+  })
+
+  it('validates systemProfile config strictly', () => {
+    expect(parseSystemRiskProfile({
+      productType: 'cli',
+      description: 'Local agent daemon.',
+      highCostFailureModes: ['Crash before auto-update'],
+      invariants: ['Never leak tokens to daemon'],
+    })._tag).toBe('Ok')
+    expect(parseSystemRiskProfile({ productType: 'invalid' })._tag).toBe('Err')
+    expect(parseSystemRiskProfile({ unknownKey: true })._tag).toBe('Err')
+  })
+})
+
+describe('nested per-folder .pulld.yaml federation and protection', () => {
+  it('protects nested .pulld.yaml files anywhere in the tree', () => {
+    expect(isProtectedPath('.pulld.yaml')).toBe(true)
+    expect(isProtectedPath('packages/billing/.pulld.yaml')).toBe(true)
+    expect(isProtectedPath('apps/web/.pulld.yml')).toBe(true)
+  })
+
+  it('loads root and nested policies strictly from baseRef and merges with nested: inherit', async () => {
+    const dir = await makeTempDir('pulld-nested-')
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir })
+
+    await mkdir(join(dir, 'packages/billing'), { recursive: true })
+    await mkdir(join(dir, 'docs'), { recursive: true })
+    await writeFile(join(dir, '.pulld.yaml'), [
+      'preset: balanced',
+      'nested: inherit',
+      'reviewers: [correctness]',
+      'systemProfile:',
+      '  productType: monorepo',
+      '  invariants:',
+      '    - Preserve OIDC isolation',
+    ].join('\n'))
+    await writeFile(join(dir, 'packages/billing/.pulld.yaml'), [
+      'preset: strict',
+      'reviewers: [security]',
+      'systemProfile:',
+      '  productType: api',
+      '  highCostFailureModes:',
+      '    - Double billing',
+    ].join('\n'))
+    await writeFile(join(dir, 'docs/.pulld.yaml'), 'preset: rapid\n')
+    await writeFile(join(dir, 'packages/billing/charge.ts'), 'export const x = 1\n')
+    await writeFile(join(dir, 'docs/index.md'), '# Docs\n')
+
+    execFileSync('git', ['add', '.'], { cwd: dir })
+    execFileSync('git', ['commit', '-m', 'chore: base'], { cwd: dir })
+
+    // Mutate nested policy on working tree (simulating untrusted PR head) -> must be ignored when baseRef is passed.
+    await writeFile(join(dir, 'packages/billing/.pulld.yaml'), 'preset: rapid\n')
+
+    const res = await loadEffectiveRepoPulldConfig(dir, 'main', ['packages/billing/charge.ts', 'docs/index.md'])
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      // Strictest-wins across billing (strict) and docs (rapid) + inherited correctness + billing security.
+      expect(res.value.policy.preset).toBe('strict')
+      expect(res.value.policy.reviewers).toEqual(expect.arrayContaining(['correctness', 'security']))
+      expect(res.value.systemProfile?.invariants).toContain('Preserve OIDC isolation')
+      expect(res.value.systemProfile?.highCostFailureModes).toContain('Double billing')
+      expect(res.value.sourcePolicyFiles).toContain('packages/billing/.pulld.yaml')
+    }
+  })
+
+  it('parses classifierMode, nested, breakGlassLabels, and reuseApprovalOnSameIntent', () => {
+    const parsed = parseRepoPulldConfigYaml([
+      'preset: balanced',
+      'classifierMode: enforce',
+      'nested: inherit',
+      'breakGlassLabels: [sev1, hotfix]',
+      'reuseApprovalOnSameIntent: true',
+    ].join('\n'))
+    expect(parsed._tag).toBe('Ok')
+    if (parsed._tag === 'Ok') {
+      expect(parsed.value.classifierMode).toBe('enforce')
+      expect(parsed.value.nested).toBe('inherit')
+      expect(parsed.value.breakGlassLabels).toEqual(['sev1', 'hotfix'])
+      expect(parsed.value.reuseApprovalOnSameIntent).toBe(true)
+    }
+  })
+
+  it('preserves inherited containedPaths and enforces per-folder restrictions across siblings', () => {
+    const parent = parseRepoPulldConfigYaml('preset: balanced\nnested: inherit\npolicy:\n  containedPaths:\n    - docs/**\n')
+    const child = parseRepoPulldConfigYaml('preset: balanced\npolicy:\n  containedPaths:\n    - src/**\n')
+    const unrestricted = parseRepoPulldConfigYaml('preset: balanced\n')
+    if (parent._tag !== 'Ok' || child._tag !== 'Ok' || unrestricted._tag !== 'Ok')
+      throw new Error('Failed to parse test policies')
+
+    // Child glob `packages/app/src/**` must NOT widen parent's `docs/**` allowlist.
+    const merged = mergeNestedRepoPulldConfig(parent.value, child.value, 'packages/app')
+    const mergedFloor = evaluateMergeRiskFloor([makeFile('packages/app/src/index.ts')], merged.policy.mergeRisk)
+    expect(mergedFloor.risk._tag).toBe('Reviewable')
+
+    // Sibling unrestricted folder must NOT undo a restricted folder's containedPaths.
+    const combined = combineEffectiveRepoPulldConfigs([parent.value, unrestricted.value])
+    const siblingFloor = evaluateMergeRiskFloor([makeFile('src/app.ts')], combined.policy.mergeRisk)
+    expect(siblingFloor.risk._tag).toBe('Reviewable')
+  })
+})
+
+describe('risk-gated dedicated security pass and CVE dependency fast-track', () => {
+  const strict = resolveReviewPolicy({ preset: 'strict' })
+  if (strict._tag !== 'Ok')
+    throw new Error('Expected strict preset')
+
+  it('skips dedicated security pass on docs and pure tests, runs on boundary or auto-merge candidates', () => {
+    const proseFiles = [makeFile('README.md')]
+    const proseFloor = evaluateMergeRiskFloor(proseFiles, strict.value.mergeRisk)
+    expect(shouldRunDedicatedSecurityPass({
+      reviewers: ['correctness', 'security'],
+      files: proseFiles,
+      floor: proseFloor,
+      isAutoMergeCandidate: true,
+    })._tag).toBe('Skip')
+
+    const authFiles = [makeFile('src/server/api/oauth-callback.ts')]
+    const authFloor = evaluateMergeRiskFloor(authFiles, strict.value.mergeRisk)
+    const run = shouldRunDedicatedSecurityPass({
+      reviewers: ['correctness', 'security'],
+      files: authFiles,
+      floor: authFloor,
+      isAutoMergeCandidate: false,
+    })
+    expect(run._tag).toBe('Run')
+    if (run._tag === 'Run')
+      expect(run.reasons.some(reason => reason.includes('security boundary'))).toBe(true)
+  })
+
+  it('fast-tracks verified CVE dependency manifest updates and rejects code edits', () => {
+    const okDecision = evaluateCveDependencyFastTrack({
+      title: 'chore(deps): patch CVE-2026-12345 in yaml',
+      files: [makeFile('package.json'), makeFile('pnpm-lock.yaml')],
+      isTrustedAuthor: true,
+      hasProtectedPaths: false,
+      ciPassing: true,
+    })
+    expect(okDecision._tag).toBe('Eligible')
+    if (okDecision._tag === 'Eligible')
+      expect(okDecision.advisories).toEqual(['CVE-2026-12345'])
+
+    const rejected = evaluateCveDependencyFastTrack({
+      title: 'chore(deps): patch CVE-2026-12345',
+      files: [makeFile('package.json'), makeFile('src/auth.ts')],
+      isTrustedAuthor: true,
+      hasProtectedPaths: false,
+      ciPassing: true,
+    })
+    expect(rejected._tag).toBe('Ineligible')
+
+    // Rejects bare security label without CVE/GHSA advisory ID or missing lockfile change.
+    expect(evaluateCveDependencyFastTrack({
+      title: 'chore(deps): bump deps',
+      labels: ['security'],
+      files: [makeFile('package.json'), makeFile('pnpm-lock.yaml')],
+      isTrustedAuthor: true,
+      hasProtectedPaths: false,
+      ciPassing: true,
+    })._tag).toBe('Ineligible')
+
+    expect(evaluateCveDependencyFastTrack({
+      title: 'chore(deps): patch CVE-2026-12345',
+      files: [makeFile('package.json')],
+      isTrustedAuthor: true,
+      hasProtectedPaths: false,
+      ciPassing: true,
+    })._tag).toBe('Ineligible')
+  })
+
+  it('upgrades colliding finding fingerprints to the blocking security version', () => {
+    const merged = mergeFindingsPreferringStricter(
+      [{ summary: 'Missing auth check', proof: 'weak', severity: 'medium', confidence: 70, path: 'src/api.ts', line: 12 }],
+      [{ summary: 'Missing auth check', proof: 'exploit', severity: 'high', confidence: 95, path: 'src/api.ts', line: 12 }],
+    )
+    expect(merged.addedOrUpgraded).toBe(1)
+    expect(merged.findings).toHaveLength(1)
+    expect(merged.findings[0]?.severity).toBe('high')
+    expect(merged.findings[0]?.confidence).toBe(95)
+
+    // Advisory merge veto (high 70% or medium 88%) must outrank non-advisory low-confidence critical/high findings.
+    const keepSoloAdvisory = mergeFindingsPreferringStricter(
+      [{ summary: 'Possible race', proof: 'advisory', severity: 'high', confidence: 70, path: 'src/a.ts', line: 5 }],
+      [{ summary: 'Possible race', proof: 'speculative', severity: 'critical', confidence: 40, path: 'src/a.ts', line: 5 }],
+    )
+    expect(keepSoloAdvisory.addedOrUpgraded).toBe(0)
+    expect(keepSoloAdvisory.findings[0]?.severity).toBe('high')
+    expect(keepSoloAdvisory.findings[0]?.confidence).toBe(70)
+
+    const upgradeToMediumAdvisory = mergeFindingsPreferringStricter(
+      [{ summary: 'Unchecked cast', proof: 'low-conf', severity: 'high', confidence: 45, path: 'src/b.ts', line: 9 }],
+      [{ summary: 'Unchecked cast', proof: 'high-conf', severity: 'medium', confidence: 88, path: 'src/b.ts', line: 9 }],
+    )
+    expect(upgradeToMediumAdvisory.addedOrUpgraded).toBe(1)
+    expect(upgradeToMediumAdvisory.findings[0]?.severity).toBe('medium')
+    expect(upgradeToMediumAdvisory.findings[0]?.confidence).toBe(88)
+  })
+})
+
+describe('intent-delta reuse on follow-up pushes', () => {
+  it('short-circuits zero-delta and small prose-only pushes, but reviews whitespace and directives in executable files', () => {
+    const proseDiff = [
+      'diff --git a/docs/guide.md b/docs/guide.md',
+      '--- a/docs/guide.md',
+      '+++ b/docs/guide.md',
+      '@@ -1,2 +1,3 @@',
+      ' # Guide',
+      '+Clarify setup step.',
+    ].join('\n')
+
+    const res = classifyDeterministicIntentDelta({
+      incrementalDiff: proseDiff,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })
+    expect(res._tag).toBe('ShortCircuitReview')
+    if (res._tag === 'ShortCircuitReview') {
+      expect(res.intentClass).toBe('trivial')
+      expect(res.carryForwardApproval).toBe(true)
+    }
+
+    const whitespaceCodeDiff = [
+      'diff --git a/src/foo.py b/src/foo.py',
+      '--- a/src/foo.py',
+      '+++ b/src/foo.py',
+      '@@ -1,2 +1,3 @@',
+      ' def f():',
+      '+   ',
+    ].join('\n')
+
+    expect(classifyDeterministicIntentDelta({
+      incrementalDiff: whitespaceCodeDiff,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })._tag).toBe('IncrementalWithCarryForward')
+
+    const directiveDiff = [
+      'diff --git a/src/foo.ts b/src/foo.ts',
+      '--- a/src/foo.ts',
+      '+++ b/src/foo.ts',
+      '@@ -1,2 +1,3 @@',
+      ' export const a = 1',
+      '+// @ts-expect-error bypass type check',
+    ].join('\n')
+
+    expect(classifyDeterministicIntentDelta({
+      incrementalDiff: directiveDiff,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })._tag).toBe('IncrementalWithCarryForward')
+
+    expect(classifyDeterministicIntentDelta({
+      incrementalDiff: proseDiff,
+      diffTruncated: true,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })._tag).toBe('FullReviewRequired')
+  })
+
+  it('carries forward approval on small same-scope code fix and forces full review on expanded scope', () => {
+    const smallFixDiff = [
+      'diff --git a/src/foo.ts b/src/foo.ts',
+      '--- a/src/foo.ts',
+      '+++ b/src/foo.ts',
+      '@@ -1,2 +1,2 @@',
+      '-export const a = 1',
+      '+export const a = 2',
+    ].join('\n')
+
+    const sameIntent = classifyDeterministicIntentDelta({
+      incrementalDiff: smallFixDiff,
+      priorPrPaths: ['src/foo.ts'],
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })
+    expect(sameIntent._tag).toBe('IncrementalWithCarryForward')
+
+    const expanded = classifyDeterministicIntentDelta({
+      incrementalDiff: smallFixDiff,
+      priorPrPaths: ['src/bar.ts'],
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })
+    expect(expanded._tag).toBe('FullReviewRequired')
+  })
+
+  it('requires full review for mode-only, binary, or non-JS syntax diffs', () => {
+    const modeOnlyDiff = [
+      'diff --git a/scripts/run.sh b/scripts/run.sh',
+      'old mode 100644',
+      'new mode 100755',
+    ].join('\n')
+    expect(classifyDeterministicIntentDelta({
+      incrementalDiff: modeOnlyDiff,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })._tag).toBe('FullReviewRequired')
+
+    const binaryDiff = [
+      'diff --git a/assets/logo.png b/assets/logo.png',
+      'Binary files a/assets/logo.png and b/assets/logo.png differ',
+    ].join('\n')
+    expect(classifyDeterministicIntentDelta({
+      incrementalDiff: binaryDiff,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })._tag).toBe('FullReviewRequired')
+
+    const nonJsHashDiff = [
+      'diff --git a/src/query.sql b/src/query.sql',
+      '--- a/src/query.sql',
+      '+++ b/src/query.sql',
+      '@@ -1,1 +1,2 @@',
+      ' SELECT 1;',
+      '+#pragma unsafe',
+    ].join('\n')
+    expect(classifyDeterministicIntentDelta({
+      incrementalDiff: nonJsHashDiff,
+      priorVerdictReady: true,
+      priorOpenFindingsCount: 0,
+      hasHumanApprovalOrAutoMergeLabel: true,
+    })._tag).toBe('IncrementalWithCarryForward')
+  })
+})
+
+describe('fix-forward detection, outcome circuit breaker, DX funnel metrics, and replay eval CLI', () => {
+  it('detects fix-forward regressions while ignoring reverts', () => {
+    const ff = detectFixForwardTarget('fix(relay): fix regression from #42', 'Follow-up fix for #42.')
+    expect(ff?.targetPrNumber).toBe(42)
+    expect(detectFixForwardTarget('Revert "feat: add foo (#42)"', 'Reverts #42')).toBeNull()
+  })
+
+  it('trips circuit breaker on auto-merged escape and computes DX funnel percentiles and blockers', () => {
+    const records: OutcomeRecord[] = [
+      {
+        repo: 'harlan-zw/pulld',
+        prNumber: 1,
+        headSha: 'aaa',
+        mergedAt: '2026-12-01T10:00:00Z',
+        firstPushAt: '2026-12-01T06:00:00Z',
+        approvedAt: '2026-12-01T08:00:00Z',
+        reviewVerdict: 'Fast',
+        mergeRisk: 'Contained',
+        autoMerged: true,
+        reviewRounds: 1,
+        outcome: 'clean',
+      },
+      {
+        repo: 'harlan-zw/pulld',
+        prNumber: 2,
+        headSha: 'bbb',
+        mergedAt: '2026-12-02T12:00:00Z',
+        firstPushAt: '2026-12-02T04:00:00Z',
+        approvedAt: '2026-12-02T08:00:00Z',
+        reviewVerdict: 'Review',
+        mergeRisk: 'Reviewable',
+        autoMerged: false,
+        reviewRounds: 4,
+        blockedBy: ['src/action.ts', 'No test changed beside the change.'],
+        outcome: 'clean',
+      },
+      {
+        repo: 'harlan-zw/pulld',
+        prNumber: 3,
+        headSha: 'ccc',
+        mergedAt: '2026-12-03T10:00:00Z',
+        firstPushAt: '2026-12-03T08:00:00Z',
+        reviewVerdict: 'Fast',
+        mergeRisk: 'Contained',
+        autoMerged: true,
+        reviewRounds: 1,
+        blockedBy: ['src/action.ts'],
+        outcome: 'reverted',
+      },
+    ]
+
+    const breaker = evaluateOutcomeCircuitBreaker(records)
+    expect(breaker._tag).toBe('Tripped')
+    expect(breaker.recommendedAction).toBe('pause_auto_merge')
+    expect(breaker.autoMergedEscapes).toBe(1)
+
+    const metrics = computeDxFunnelMetrics(records)
+    expect(metrics.reviewRoundsP50).toBe(1)
+    expect(metrics.reviewRoundsP95).toBe(4)
+    expect(metrics.topAutoMergeBlockers[0]).toEqual({ blocker: 'src/action.ts', count: 2 })
+
+    const markdown = renderOutcomeHealthSection(metrics, breaker)
+    expect(markdown).toContain('Circuit breaker: Tripped')
+    expect(markdown).toContain('src/action.ts')
+  })
+
+  it('includes outer loop health in fleet digest output when outcomes are supplied', async () => {
+    const mockFetch: typeof globalThis.fetch = async (url) => {
+      const target = String(url)
+      if (target.includes('/pulls?state=open'))
+        return new Response('[]', { status: 200 })
+      if (target.includes('/issues?state=open'))
+        return new Response('[]', { status: 200 })
+      if (target.includes('/contents/.pulld.yaml'))
+        return new Response('{}', { status: 404 })
+      return new Response('{}', { status: 200 })
+    }
+
+    const res = await runFleetDigest({
+      repos: ['harlan-zw/pulld'],
+      dryRun: true,
+      token: 'tok',
+      fetch: mockFetch,
+      outcomes: [
+        {
+          repo: 'harlan-zw/pulld',
+          prNumber: 10,
+          headSha: 'abc',
+          mergedAt: '2026-12-09T10:00:00Z',
+          reviewVerdict: 'Fast',
+          mergeRisk: 'Contained',
+          autoMerged: true,
+          reviewRounds: 1,
+          outcome: 'clean',
+        },
+      ],
+    })
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value.circuitBreaker?._tag).toBe('Ok')
+      expect(res.value.body).toContain('Outer loop health & DX funnel')
+    }
+  })
+
+  it('collects historic reverted/fix-forward/clean fixtures and replays them via CLI', async () => {
+    const dir = await makeTempDir('pulld-eval-')
+    const outFile = join(dir, 'fixtures.jsonl')
+
+    const mockFetch: typeof globalThis.fetch = async (url) => {
+      const target = String(url)
+      if (target.includes('/pulls?state=closed')) {
+        return new Response(JSON.stringify([
+          { number: 12, title: 'Revert "feat: touch auth (#10)"', body: 'Reverts #10', merged_at: '2026-12-09T12:00:00Z', base: { sha: 'b1' }, head: { sha: 'h12' } },
+          { number: 11, title: 'fix: fix regression from #9', body: 'Fixes regression from #9', merged_at: '2026-12-09T11:00:00Z', base: { sha: 'b1' }, head: { sha: 'h11' } },
+          { number: 10, title: 'feat: touch auth (#10)', body: '', merged_at: '2026-12-09T10:00:00Z', base: { sha: 'b0' }, head: { sha: 'h10' } },
+          { number: 9, title: 'feat: update parser', body: '', merged_at: '2026-12-09T09:00:00Z', base: { sha: 'b0' }, head: { sha: 'h9' } },
+          { number: 8, title: 'docs: fix typo', body: '', merged_at: '2026-12-09T08:00:00Z', base: { sha: 'b0' }, head: { sha: 'h8' } },
+        ]), { status: 200 })
+      }
+      if (target.includes('/pulls/10/files'))
+        return new Response(JSON.stringify([{ filename: 'src/auth/login.ts', status: 'modified', additions: 20, deletions: 5 }]), { status: 200 })
+      if (target.includes('/pulls/9/files'))
+        return new Response(JSON.stringify([{ filename: 'src/parser.ts', status: 'modified', additions: 12, deletions: 2 }]), { status: 200 })
+      if (target.includes('/pulls/8/files'))
+        return new Response(JSON.stringify([{ filename: 'README.md', status: 'modified', additions: 2, deletions: 1 }]), { status: 200 })
+      return new Response('[]', { status: 200 })
+    }
+
+    const collected = await collectEvalFixturesFromGitHub({
+      repo: 'harlan-zw/pulld',
+      outFile,
+      token: 'tok',
+      fetch: mockFetch,
+    })
+    expect(collected._tag).toBe('Ok')
+    if (collected._tag !== 'Ok')
+      return
+
+    expect(collected.value.counts).toEqual({ reverted: 1, fix_forward: 1, incident: 0, clean: 1 })
+
+    const reloaded = await loadEvalFixturesFromFile(outFile)
+    expect(reloaded._tag).toBe('Ok')
+    if (reloaded._tag !== 'Ok')
+      return
+
+    expect(parseEvalFixturesJsonl(serializeEvalFixturesJsonl(reloaded.value))._tag).toBe('Ok')
+
+    const summary = await runEvalReplay({ fixtures: reloaded.value })
+    expect(summary.bugCases).toBe(2)
+    expect(summary.cleanCases).toBe(1)
+    expect(summary.incidentRecall).toBe(1)
+    expect(summary.cleanNoiseRate).toBe(0)
+    expect(summary.zeroHumanPrecision).toBe(1)
+
+    // Verify CLI eval run exits 0 when meeting baseline and 1 on regression.
+    let cliOut = ''
+    const exitOk = await runCli(['eval', 'run', '--file', outFile, '--baseline-recall', '0.8', '--json'], {
+      cwd: dir,
+      stdout: (chunk) => { cliOut += chunk },
+      stderr: () => {},
+    })
+    expect(exitOk).toBe(0)
+    expect(JSON.parse(cliOut).incidentRecall).toBe(1)
+
+    const regressed = scoreEvalReplay(
+      [{ fixtureId: 'a#1', repo: 'a/b', prNumber: 1, label: 'reverted', flagged: false, allowedZeroHuman: true, blockingFindings: 0, reason: 'missed' }],
+      { incidentRecall: 0.8, cleanNoiseRate: 0.1, zeroHumanPrecision: 0.95 },
+    )
+    expect(regressed.baselineDiff?.regressed).toBe(true)
+  })
+})
+
+class MockReviewSocket implements ActionWebSocket {
+  readyState = 0
+  readonly url: string
+  private readonly listeners = new Map<string, Array<(event: unknown) => void>>()
+
+  constructor(url: string) {
+    this.url = url
+  }
+
+  addEventListener(type: 'open' | 'message' | 'close' | 'error', listener: (event: unknown) => void): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(listener)
+    this.listeners.set(type, list)
+  }
+
+  send(_data: string): void {}
+
+  close(): void {
+    this.readyState = 3
+    this.emit('close', {})
+  }
+
+  open(): void {
+    this.readyState = 1
+    this.emit('open', {})
+  }
+
+  receive(frame: RelayToClientFrame): void {
+    this.emit('message', { data: JSON.stringify(frame) })
+  }
+
+  private emit(type: string, event: unknown): void {
+    for (const listener of this.listeners.get(type) ?? [])
+      listener(event)
+  }
+}
+
+async function makeStrictPulldRepo(): Promise<string> {
+  const dir = await makeTempDir('pulld-sec-pass-')
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' })
+  await writeFile(join(dir, '.pulld.yaml'), 'preset: strict\n', 'utf8')
+  execFileSync('git', ['add', '.pulld.yaml'], { cwd: dir, stdio: 'ignore' })
+  execFileSync('git', ['commit', '-m', 'chore: add strict policy'], { cwd: dir, stdio: 'ignore' })
+  return dir
+}
+
+function makeMockAppAuth() {
+  return {
+    appId: 42,
+    token: async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 }),
+    identity: async () => ok({ id: 42, slug: 'pulld-bot' }),
+    invalidate: () => {},
+  }
+}
+
+describe('incomplete required security pass fails closed', () => {
+  it('fails check run and withholds post_review/auto-merge when primary review emits a legacy post_review (even with a duplicate clean review)', async () => {
+    const repoDir = await makeStrictPulldRepo()
+    let lastJobId = ''
+    const postedComments: string[] = []
+    const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
+    let autoMergeAttempted = false
+    let threadResolveAttempted = false
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        lastJobId = body.id
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.includes('/pulls/7/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/auth/session.ts', status: 'modified', additions: 15, deletions: 2 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'GET' && url.includes('/issues/7/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/7/comments')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        postedComments.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 501, html_url: 'https://github.com/harlan-zw/pulld/pull/7#issuecomment-501' }), { status: 201, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'PATCH' && url.includes('/issues/comments/501')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        postedComments.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 501, html_url: 'https://github.com/harlan-zw/pulld/pull/7#issuecomment-501' }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 901 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'PATCH' && url.includes('/check-runs/901')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string, summary?: string } }
+        completedCheckRuns.push({
+          ...(body.conclusion ? { conclusion: body.conclusion } : {}),
+          ...(body.output?.title ? { title: body.output.title } : {}),
+          ...(body.output?.summary ? { summary: body.output.summary } : {}),
+        })
+        return new Response(JSON.stringify({ id: 901 }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/graphql')) {
+        const body = String(init?.body ?? '')
+        if (body.includes('enablePullRequestAutoMerge'))
+          autoMergeAttempted = true
+        if (body.includes('resolveReviewThread'))
+          threadResolveAttempted = true
+        return new Response(JSON.stringify({ data: {} }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/commits/') && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ check_runs: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/commits/') && url.includes('/status'))
+        return new Response(JSON.stringify({ state: 'success', statuses: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 7,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = lastJobId
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'post_review',
+              prNumber: 7,
+              event: 'COMMENT',
+              body: 'Looks good to me.',
+              comments: [],
+            },
+          })
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'post_review',
+              prNumber: 7,
+              event: 'COMMENT',
+              body: '',
+              comments: [],
+              findings: [],
+            },
+          })
+          emit(4, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'enable_auto_merge',
+              prNumber: 7,
+            },
+          })
+          emit(5, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value.shouldFail).toBe(true)
+      expect(res.value.published.some(item => item.type === 'post_review')).toBe(false)
+    }
+    expect(autoMergeAttempted).toBe(false)
+    expect(threadResolveAttempted).toBe(false)
+    expect(postedComments).toHaveLength(0)
+    expect(completedCheckRuns.length).toBeGreaterThan(0)
+    const finalCheck = completedCheckRuns.at(-1)
+    expect(finalCheck?.conclusion).toBe('failure')
+    expect(finalCheck?.title).toBe('Security pass incomplete')
+  })
+
+  it('fails check run and preserves prior findings without resolving threads when the dedicated security pass fails', async () => {
+    const repoDir = await makeStrictPulldRepo()
+    let lastJobId = ''
+    let jobCount = 0
+    const patchedComments: string[] = []
+    const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
+    let autoMergeAttempted = false
+    let threadResolveAttempted = false
+
+    const priorOverviewBody = [
+      '<!-- pulld:overview:pr-8 -->',
+      '<!-- pulld:reviewed-sha:1111111111111111111111111111111111111111 -->',
+      '🟠 **Blocked** · 1 issue to fix before merge · V80',
+      '',
+      '1. **Auth check bypassed on refresh token** `high · 95%`',
+    ].join('\n')
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        lastJobId = body.id
+        jobCount += 1
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.includes('/pulls/8/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/auth/token.ts', status: 'modified', additions: 15, deletions: 2 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'GET' && url.includes('/issues/8/comments')) {
+        return new Response(JSON.stringify([
+          { id: 502, body: priorOverviewBody, user: { login: 'pulld-bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 42, slug: 'pulld-bot' } },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'PATCH' && url.includes('/issues/comments/502')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        patchedComments.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 502, html_url: 'https://github.com/harlan-zw/pulld/pull/8#issuecomment-502' }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 902 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'PATCH' && url.includes('/check-runs/902')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string, summary?: string } }
+        completedCheckRuns.push({
+          ...(body.conclusion ? { conclusion: body.conclusion } : {}),
+          ...(body.output?.title ? { title: body.output.title } : {}),
+          ...(body.output?.summary ? { summary: body.output.summary } : {}),
+        })
+        return new Response(JSON.stringify({ id: 902 }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/graphql')) {
+        const body = String(init?.body ?? '')
+        if (body.includes('enablePullRequestAutoMerge'))
+          autoMergeAttempted = true
+        if (body.includes('resolveReviewThread'))
+          threadResolveAttempted = true
+        return new Response(JSON.stringify({ data: {} }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/commits/') && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ check_runs: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/commits/') && url.includes('/status'))
+        return new Response(JSON.stringify({ state: 'success', statuses: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 8,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+      skipSnapshot: true,
+      postWorkingComment: true,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        const currentJobNumber = jobCount
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = lastJobId
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          if (currentJobNumber === 1) {
+            emit(2, {
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'post_review',
+                prNumber: 8,
+                event: 'COMMENT',
+                body: '',
+                comments: [],
+                findings: [],
+              },
+            })
+            emit(3, {
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'enable_auto_merge',
+                prNumber: 8,
+              },
+            })
+            emit(4, { type: 'job.completed', status: 'succeeded' })
+          }
+          else {
+            emit(2, { type: 'job.completed', status: 'failed', message: 'security pass timed out' })
+          }
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value.shouldFail).toBe(true)
+      expect(res.value.published.some(item => item.type === 'post_review')).toBe(false)
+    }
+    expect(jobCount).toBe(2)
+    expect(autoMergeAttempted).toBe(false)
+    expect(threadResolveAttempted).toBe(false)
+    const finalStatusComment = patchedComments.at(-1) ?? ''
+    expect(finalStatusComment).toContain('Security pass incomplete')
+    expect(finalStatusComment).not.toContain('Fixed since')
+    expect(finalStatusComment).not.toContain('Ready')
+    expect(completedCheckRuns.length).toBeGreaterThan(0)
+    const finalCheck = completedCheckRuns.at(-1)
+    expect(finalCheck?.conclusion).toBe('failure')
+    expect(finalCheck?.title).toBe('Security pass incomplete')
+  })
+
+  it('publishes only one canonical post_review with merged security findings when primary review emits duplicate reviews', async () => {
+    const repoDir = await makeStrictPulldRepo()
+    let lastJobId = ''
+    let jobCount = 0
+    const postedComments: string[] = []
+    const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        lastJobId = body.id
+        jobCount += 1
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.includes('/pulls/9/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/auth/verify.ts', status: 'modified', additions: 15, deletions: 2 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'GET' && url.includes('/issues/9/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/9/comments')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        postedComments.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 503, html_url: 'https://github.com/harlan-zw/pulld/pull/9#issuecomment-503' }), { status: 201, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'PATCH' && url.includes('/issues/comments/503')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        postedComments.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 503, html_url: 'https://github.com/harlan-zw/pulld/pull/9#issuecomment-503' }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 903 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'PATCH' && url.includes('/check-runs/903')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string, summary?: string } }
+        completedCheckRuns.push({
+          ...(body.conclusion ? { conclusion: body.conclusion } : {}),
+          ...(body.output?.title ? { title: body.output.title } : {}),
+          ...(body.output?.summary ? { summary: body.output.summary } : {}),
+        })
+        return new Response(JSON.stringify({ id: 903 }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 9,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'comment'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        const currentJobNumber = jobCount
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = lastJobId
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          if (currentJobNumber === 1) {
+            emit(2, {
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'post_review', prNumber: 9, event: 'COMMENT', body: '', comments: [], findings: [] },
+            })
+            emit(3, {
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'post_review', prNumber: 9, event: 'COMMENT', body: '', comments: [], findings: [] },
+            })
+            emit(4, { type: 'job.completed', status: 'succeeded' })
+          }
+          else {
+            emit(2, {
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'post_review',
+                prNumber: 9,
+                event: 'COMMENT',
+                body: '',
+                comments: [],
+                findings: [{
+                  summary: 'JWT signature check skipped for alg none',
+                  proof: 'verifyToken accepts unsigned tokens when header.alg is none.',
+                  fix: 'Pin allowed asymmetric algorithms before verification.',
+                  severity: 'critical',
+                  confidence: 98,
+                  path: 'src/auth/verify.ts',
+                  line: 12,
+                }],
+              },
+            })
+            emit(3, { type: 'job.completed', status: 'succeeded' })
+          }
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(jobCount).toBe(2)
+    expect(postedComments).toHaveLength(1)
+    expect(postedComments[0]).toContain('JWT signature check skipped for alg none')
+    expect(postedComments[0]).not.toContain('Ready')
+    expect(completedCheckRuns.at(-1)?.conclusion).toBe('neutral')
+    expect(completedCheckRuns.at(-1)?.title).toBe('Changes needed')
+  })
+
+  it('preserves explicit merge vetoes across duplicate post_review proposals and fails closed when security pass emits multiple reviews', async () => {
+    const repoDir = await makeStrictPulldRepo()
+
+    // Case A: duplicate primary reviews where 2nd review vetoes with worth: 0 & visionFit: Misaligned
+    let jobIdA = ''
+    const postedA: string[] = []
+    const checksA: Array<{ conclusion?: string, title?: string }> = []
+    let autoMergeA = false
+    const mockFetchA: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        jobIdA = body.id
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.includes('/pulls/10/files'))
+        return new Response(JSON.stringify([{ filename: 'src/auth/veto.ts', status: 'modified', additions: 10, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'GET' && url.includes('/issues/10/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/10/comments')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        postedA.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 510 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 910 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'PATCH' && url.includes('/check-runs/910')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string } }
+        checksA.push({ ...(body.conclusion ? { conclusion: body.conclusion } : {}), ...(body.output?.title ? { title: body.output.title } : {}) })
+        return new Response(JSON.stringify({ id: 910 }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/graphql') && String(init?.body ?? '').includes('enablePullRequestAutoMerge'))
+        autoMergeA = true
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const resA = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 10,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetchA,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: jobIdA } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: { type: 'post_review', prNumber: 10, event: 'COMMENT', body: '', comments: [], findings: [], worth: 4, visionFit: 'Aligned', scopeFit: 'Focused' },
+          })
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: { type: 'post_review', prNumber: 10, event: 'REQUEST_CHANGES', body: 'Out of scope', comments: [], findings: [], worth: 0, visionFit: 'Misaligned', scopeFit: 'WrongPremise' },
+          })
+          emit(4, { type: 'job.proposal', round: 1, proposal: { type: 'enable_auto_merge', prNumber: 10 } })
+          emit(5, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+    expect(resA._tag).toBe('Ok')
+    expect(autoMergeA).toBe(false)
+    expect(postedA).toHaveLength(1)
+    expect(postedA[0]).not.toContain('Ready')
+    expect(checksA.at(-1)?.title).toBe('Changes needed')
+
+    // Case B: security pass emits 2 post_review proposals (first clean, second blocking) + comment error -> check stays failure
+    let jobIdB = ''
+    let jobCountB = 0
+    const checksB: Array<{ conclusion?: string, title?: string }> = []
+    const mockFetchB: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        jobIdB = body.id
+        jobCountB += 1
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.includes('/pulls/11/files'))
+        return new Response(JSON.stringify([{ filename: 'src/auth/multi.ts', status: 'modified', additions: 10, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'GET' && url.includes('/issues/11/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/11/comments'))
+        return new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 911 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'PATCH' && url.includes('/check-runs/911')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string } }
+        checksB.push({ ...(body.conclusion ? { conclusion: body.conclusion } : {}), ...(body.output?.title ? { title: body.output.title } : {}) })
+        return new Response(JSON.stringify({ id: 911 }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const resB = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 11,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'comment'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetchB,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        const currentJob = jobCountB
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: jobIdB } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          if (currentJob === 1) {
+            emit(2, { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 11, event: 'COMMENT', body: '', comments: [], findings: [] } })
+            emit(3, { type: 'job.proposal', round: 1, proposal: { type: 'comment', target: 'pr', number: 11, body: 'Note' } })
+            emit(4, { type: 'job.completed', status: 'succeeded' })
+          }
+          else {
+            emit(2, { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 11, event: 'COMMENT', body: '', comments: [], findings: [] } })
+            emit(3, {
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'post_review',
+                prNumber: 11,
+                event: 'COMMENT',
+                body: '',
+                comments: [],
+                findings: [{ summary: 'Token leak in logs', proof: 'Logs raw token', severity: 'high', confidence: 99 }],
+              },
+            })
+            emit(4, { type: 'job.completed', status: 'succeeded' })
+          }
+        })
+        return sock
+      },
+    })
+    expect(resB._tag).toBe('Err')
+    expect(jobCountB).toBe(2)
+    expect(checksB).toHaveLength(1)
+    expect(checksB[0]?.conclusion).toBe('failure')
+    expect(checksB[0]?.title).toBe('Security pass incomplete')
+
+    // Case C: combining a worth: 5 (human sign-off required) primary review with a worth: 3 review preserves worth: 5
+    let jobIdC = ''
+    let jobCountC = 0
+    const postedC: string[] = []
+    let autoMergeC = false
+    const mockFetchC: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        jobIdC = body.id
+        jobCountC += 1
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.includes('/pulls/12/files'))
+        return new Response(JSON.stringify([{ filename: 'src/auth/signoff.ts', status: 'modified', additions: 10, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'GET' && url.includes('/issues/12/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/12/comments')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        postedC.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 512 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 912 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/graphql') && String(init?.body ?? '').includes('enablePullRequestAutoMerge'))
+        autoMergeC = true
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const resC = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 12,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetchC,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        const currentJob = jobCountC
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: jobIdC } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          if (currentJob === 1) {
+            emit(2, { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 12, event: 'COMMENT', body: '', comments: [], findings: [], worth: 5, visionFit: 'Aligned', scopeFit: 'Focused' } })
+            emit(3, { type: 'job.proposal', round: 1, proposal: { type: 'enable_auto_merge', prNumber: 12 } })
+            emit(4, { type: 'job.completed', status: 'succeeded' })
+          }
+          else {
+            emit(2, { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 12, event: 'COMMENT', body: '', comments: [], findings: [], worth: 3, visionFit: 'Aligned', scopeFit: 'Focused' } })
+            emit(3, { type: 'job.completed', status: 'succeeded' })
+          }
+        })
+        return sock
+      },
+    })
+    expect(resC._tag).toBe('Ok')
+    expect(jobCountC).toBe(2)
+    expect(autoMergeC).toBe(false)
+    expect(postedC).toHaveLength(1)
+    expect(postedC[0]).toContain('worth 5/5')
+
+    // Case D: workflow-enabled enable_auto_merge triggers dedicated security pass even on non-boundary prod files
+    let jobIdD = ''
+    let jobCountD = 0
+    const mockFetchD: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        jobIdD = body.id
+        jobCountD += 1
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.includes('/pulls/13/files'))
+        return new Response(JSON.stringify([{ filename: 'src/utils/format.ts', status: 'modified', additions: 5, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'GET' && url.includes('/issues/13/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/13/comments'))
+        return new Response(JSON.stringify({ id: 513 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 913 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const resD = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 13,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'enable_auto_merge'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetchD,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: jobIdD } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 13, event: 'COMMENT', body: '', comments: [], findings: [] } })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+    expect(resD._tag).toBe('Ok')
+    expect(jobCountD).toBe(2)
+  })
+})

@@ -11,6 +11,12 @@ export interface RevertTarget {
   targetSha?: string
 }
 
+export interface FixForwardTarget {
+  targetPrNumber?: number
+  targetSha?: string
+  matchedSignal: string
+}
+
 const HUNK_HEADER_PATTERN = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
 const GITHUB_REVERT_TITLE_PATTERN = /^Revert\s+["'\u201C].+["'\u201D]/
 const CONVENTIONAL_REVERT_TITLE_PATTERN = /^revert(?:\([^)\r\n]+\))?!?:\s*/i
@@ -18,6 +24,10 @@ const REVERTS_PR_REF_PATTERN = /\bReverts\s+(?:[\w.-]+\/[\w.-]+)?#(\d+)\b/i
 const REVERTS_PR_URL_PATTERN = /\bReverts\s+https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)\b/i
 const TITLE_PR_NUMBER_PATTERN = /\(#(\d+)\)|#(\d+)\b/
 const REVERTS_COMMIT_SHA_PATTERN = /\bThis reverts commit\s+([0-9a-f]{7,40})\b/i
+const FIX_TITLE_PATTERN = /^fix(?:\([^)\r\n]+\))?!?:\s*/i
+const FIX_FORWARD_REF_PATTERN = /\b(?:fix(?:es|ed)?\s+(?:regression|bug|breakage)\s+(?:from|in|introduced\s+(?:by|in))|fix[- ]forward(?:\s+(?:for|of|from))?|follow[- ]up\s+fix\s+(?:for|to|from)|regression\s+(?:from|in|after))\s+(?:[\w.-]+\/[\w.-]+)?#(\d+)\b/i
+const FIX_FORWARD_URL_PATTERN = /\b(?:fix(?:es|ed)?\s+(?:regression|bug|breakage)\s+(?:from|in|introduced\s+(?:by|in))|fix[- ]forward(?:\s+(?:for|of|from))?|follow[- ]up\s+fix\s+(?:for|to|from)|regression\s+(?:from|in|after))\s+https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)\b/i
+const FIX_FORWARD_SHA_PATTERN = /\b(?:fix(?:es|ed)?\s+(?:regression|bug)\s+(?:from|in)|regression\s+(?:from|in|after)|fix[- ]forward\s+(?:for|of))\s+(?:commit\s+)?([0-9a-f]{7,40})\b/i
 
 function unquoteGitPath(raw: string): string {
   if (!raw.startsWith('"') || !raw.endsWith('"') || raw.length < 2)
@@ -203,4 +213,36 @@ export function detectRevertTarget(title: string, body?: string): RevertTarget |
     ...(targetPrNumber !== undefined ? { targetPrNumber } : {}),
     ...(targetSha !== undefined ? { targetSha } : {}),
   }
+}
+
+/** Detects whether a pull request is a fix-forward addressing a regression from an earlier PR or commit. */
+export function detectFixForwardTarget(title: string, body?: string): FixForwardTarget | null {
+  if (detectRevertTarget(title, body) !== null)
+    return null
+
+  const trimmedTitle = title.trim()
+  const textBody = body ?? ''
+  const combined = `${trimmedTitle}\n${textBody}`
+
+  const prMatch = FIX_FORWARD_REF_PATTERN.exec(combined) ?? FIX_FORWARD_URL_PATTERN.exec(combined)
+  const targetPrNumber = parsePositiveInt(prMatch?.[1])
+
+  const shaMatch = FIX_FORWARD_SHA_PATTERN.exec(combined)
+  const targetSha = shaMatch?.[1]?.toLowerCase()
+
+  if (targetPrNumber !== undefined || targetSha !== undefined) {
+    return {
+      ...(targetPrNumber !== undefined ? { targetPrNumber } : {}),
+      ...(targetSha !== undefined ? { targetSha } : {}),
+      matchedSignal: (prMatch?.[0] ?? shaMatch?.[0] ?? 'fix-forward').trim(),
+    }
+  }
+
+  if (FIX_TITLE_PATTERN.test(trimmedTitle) && /\b(?:regression|fix[- ]forward)\b/i.test(combined)) {
+    return {
+      matchedSignal: 'fix-regression-title',
+    }
+  }
+
+  return null
 }

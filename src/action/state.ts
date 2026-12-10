@@ -101,7 +101,7 @@ export interface PriorFindingEntry {
 }
 
 export type IncrementalReviewDiffResult
-  = | { _tag: 'Diff', diff: string }
+  = | { _tag: 'Diff', diff: string, truncated: boolean }
     | { _tag: 'NoReviewableChanges' }
     | { _tag: 'Unavailable' }
 
@@ -342,7 +342,7 @@ export async function computeIncrementalReviewDiff(
     maxBuffer: 8 * 1024 * 1024,
   }).then(
     (r): IncrementalReviewDiffResult => r.stdout.trim().length > 0
-      ? { _tag: 'Diff', diff: r.stdout.slice(0, 80_000) }
+      ? { _tag: 'Diff', diff: r.stdout.slice(0, 80_000), truncated: r.stdout.length > 80_000 }
       : { _tag: 'NoReviewableChanges' },
     (): IncrementalReviewDiffResult => ({ _tag: 'Unavailable' }),
   )

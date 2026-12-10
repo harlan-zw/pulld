@@ -1,14 +1,22 @@
+import type { ClassifierMode, SystemRiskProfile } from './presets/classifier.ts'
 import type { ReviewPolicy } from './presets/policy.ts'
 import type { PullRequestAssessment } from './presets/scoring.ts'
 import type { AgentBackend, JobTrigger, SafeOutputType } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { execFile } from 'node:child_process'
 import { lstat, readFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { parse as parseYaml } from 'yaml'
-import { BUILTIN_REVIEW_POLICIES, parseReviewPolicyYaml } from './presets/policy.ts'
+import {
+  buildFourAxisClassifierPrompt,
+  mergeSystemRiskProfiles,
+  parseClassifierMode,
+  parseSystemRiskProfile,
+} from './presets/classifier.ts'
+import { BUILTIN_REVIEW_POLICIES, BUILTIN_SENSITIVE_PATHS, parseReviewPolicyYaml } from './presets/policy.ts'
 import { rankNeedsYouPullRequests } from './presets/scoring.ts'
+import { normalizeRepoRelativePath } from './profile.ts'
 import { VALID_BACKENDS } from './protocol.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -32,6 +40,8 @@ const MAX_AUTHOR_CHARS = 128
 const MAX_CELL_CHARS = 240
 const MARKER_FRAGMENT_PATTERN = /<!--|-->/g
 
+export type NestedPolicyMode = 'inherit' | 'overwrite'
+
 export interface RepoPulldConfig {
   policy: ReviewPolicy
   verify?: string
@@ -46,6 +56,18 @@ export interface RepoPulldConfig {
   model?: string
   protectedPaths?: string[]
   aiPolicyUrl?: string
+  /** Plain-English system risk profile describing blast radius, high-cost failure modes, and invariants. */
+  systemProfile?: SystemRiskProfile
+  /** Controls whether the 4-axis classifier shadows (`observe`) or adjusts merge risk (`enforce`). */
+  classifierMode?: ClassifierMode
+  /** Controls whether parent rules remain in force under subdirectory `.pulld.yaml` files (`inherit` default). */
+  nested?: NestedPolicyMode
+  /** Labels that activate Break glass mode (in addition to verified reverts). */
+  breakGlassLabels?: string[]
+  /** When true, carries forward human approval / auto-merge across `same_intent` follow-up pushes. */
+  reuseApprovalOnSameIntent?: boolean
+  /** Ancestor `.pulld.yaml` paths merged to produce this effective configuration. */
+  sourcePolicyFiles?: string[]
 }
 
 export type ZeroTouchTrigger = JobTrigger | 'repair' | 'review_comment'
@@ -251,6 +273,52 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     aiPolicyUrl = trimmed
   }
 
+  let systemProfile: SystemRiskProfile | undefined
+  if (raw.systemProfile !== undefined) {
+    const parsedProfile = parseSystemRiskProfile(raw.systemProfile, 'systemProfile')
+    if (parsedProfile._tag === 'Err')
+      return parsedProfile
+    systemProfile = parsedProfile.value
+  }
+
+  let classifierMode: ClassifierMode | undefined
+  if (raw.classifierMode !== undefined) {
+    const parsedMode = parseClassifierMode(raw.classifierMode, 'classifierMode')
+    if (parsedMode._tag === 'Err')
+      return parsedMode
+    classifierMode = parsedMode.value
+  }
+
+  let nested: NestedPolicyMode | undefined
+  if (raw.nested !== undefined) {
+    if (raw.nested !== 'inherit' && raw.nested !== 'overwrite')
+      return err(configError('nested must be "inherit" or "overwrite".'))
+    nested = raw.nested
+  }
+
+  let breakGlassLabels: string[] | undefined
+  if (raw.breakGlassLabels !== undefined) {
+    if (!Array.isArray(raw.breakGlassLabels) || raw.breakGlassLabels.length > 32)
+      return err(configError('breakGlassLabels must be an array of at most 32 strings.'))
+    const cleaned: string[] = []
+    for (const item of raw.breakGlassLabels) {
+      // eslint-disable-next-line no-control-regex
+      if (typeof item !== 'string' || item.trim().length === 0 || item.length > 64 || /[\u0000-\u001F\u007F]/.test(item))
+        return err(configError('breakGlassLabels entries must be non-empty strings up to 64 chars.'))
+      const trimmed = item.trim()
+      if (!cleaned.includes(trimmed))
+        cleaned.push(trimmed)
+    }
+    breakGlassLabels = cleaned
+  }
+
+  let reuseApprovalOnSameIntent: boolean | undefined
+  if (raw.reuseApprovalOnSameIntent !== undefined) {
+    if (typeof raw.reuseApprovalOnSameIntent !== 'boolean')
+      return err(configError('reuseApprovalOnSameIntent must be a boolean.'))
+    reuseApprovalOnSameIntent = raw.reuseApprovalOnSameIntent
+  }
+
   return ok({
     policy: policyResult.value,
     ...(verify !== undefined ? { verify } : {}),
@@ -265,6 +333,11 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     ...(model !== undefined ? { model } : {}),
     ...(protectedPaths !== undefined ? { protectedPaths } : {}),
     ...(aiPolicyUrl !== undefined ? { aiPolicyUrl } : {}),
+    ...(systemProfile !== undefined ? { systemProfile } : {}),
+    ...(classifierMode !== undefined ? { classifierMode } : {}),
+    ...(nested !== undefined ? { nested } : {}),
+    ...(breakGlassLabels !== undefined ? { breakGlassLabels } : {}),
+    ...(reuseApprovalOnSameIntent !== undefined ? { reuseApprovalOnSameIntent } : {}),
   })
 }
 
@@ -308,13 +381,18 @@ async function resolveGitBaseRef(
   return err(configError(`Cannot resolve baseRef "${baseRef}" in workspace.`))
 }
 
-async function readGitConfigFile(workspaceRoot: string, resolvedBaseRef: string): Promise<Result<string | null, TaskFailure>> {
-  const treeResult = await execFileAsync('git', ['ls-tree', '--', resolvedBaseRef, PULLD_CONFIG_FILENAME], {
+async function readGitConfigFile(
+  workspaceRoot: string,
+  resolvedBaseRef: string,
+  relativeConfigPath = PULLD_CONFIG_FILENAME,
+): Promise<Result<string | null, TaskFailure>> {
+  const normalizedPath = normalizeRepoRelativePath(relativeConfigPath)
+  const treeResult = await execFileAsync('git', ['ls-tree', '--', resolvedBaseRef, normalizedPath], {
     cwd: workspaceRoot,
     encoding: 'utf8',
     maxBuffer: 64 * 1024,
   }).then(result => ok(result.stdout.trim()), (error: unknown) => err(configError(
-    `Cannot inspect ${PULLD_CONFIG_FILENAME} in ${resolvedBaseRef}: ${error instanceof Error ? error.message : String(error)}.`,
+    `Cannot inspect ${normalizedPath} in ${resolvedBaseRef}: ${error instanceof Error ? error.message : String(error)}.`,
   )))
   if (treeResult._tag === 'Err')
     return treeResult
@@ -323,17 +401,399 @@ async function readGitConfigFile(workspaceRoot: string, resolvedBaseRef: string)
     return ok(null)
 
   const firstLine = treeResult.value.split('\n')[0] ?? ''
-  const match = /^(\d{6}) (\w+) [0-9a-f]+\t\.pulld\.yaml$/.exec(firstLine)
-  if (!match || (match[1] !== '100644' && match[1] !== '100755') || match[2] !== 'blob')
-    return err(configError(`${PULLD_CONFIG_FILENAME} in ${resolvedBaseRef} must be a regular file.`))
+  const tabIndex = firstLine.indexOf('\t')
+  const meta = tabIndex >= 0 ? firstLine.slice(0, tabIndex) : ''
+  const pathCol = tabIndex >= 0 ? firstLine.slice(tabIndex + 1) : ''
+  const match = /^(\d{6}) (\w+) [0-9a-f]+$/.exec(meta)
+  if (!match || (match[1] !== '100644' && match[1] !== '100755') || match[2] !== 'blob' || pathCol !== normalizedPath)
+    return err(configError(`${normalizedPath} in ${resolvedBaseRef} must be a regular file.`))
 
-  return execFileAsync('git', ['show', `${resolvedBaseRef}:${PULLD_CONFIG_FILENAME}`], {
+  return execFileAsync('git', ['show', `${resolvedBaseRef}:${normalizedPath}`], {
     cwd: workspaceRoot,
     encoding: 'utf8',
     maxBuffer: MAX_CONFIG_FILE_BYTES,
   }).then(result => ok(result.stdout), (error: unknown) => err(configError(
-    `Cannot read ${PULLD_CONFIG_FILENAME} from ${resolvedBaseRef}: ${error instanceof Error ? error.message : String(error)}.`,
+    `Cannot read ${normalizedPath} from ${resolvedBaseRef}: ${error instanceof Error ? error.message : String(error)}.`,
   )))
+}
+
+const PRESET_STRICTNESS_RANK: Record<ReviewPolicy['preset'], number> = {
+  strict: 4,
+  balanced: 3,
+  frugal: 2,
+  rapid: 1,
+}
+
+function scopeNestedPatterns(patterns: readonly string[] | undefined, folderPrefix: string): string[] {
+  if (!patterns || patterns.length === 0)
+    return []
+  if (!folderPrefix)
+    return [...patterns]
+  return patterns.map((pattern) => {
+    const clean = normalizeRepoRelativePath(pattern)
+    if (clean.startsWith('**/') || clean.startsWith(`${folderPrefix}/`))
+      return clean
+    return `${folderPrefix}/${clean}`
+  })
+}
+
+/**
+ * Merges a parent `.pulld.yaml` configuration with a nested subdirectory `.pulld.yaml`.
+ *
+ * When `parent.nested !== 'overwrite'` (default `'inherit'`), parent invariants,
+ * protected paths, built-in sensitive paths, and stricter constraints stay in force.
+ */
+export function mergeNestedRepoPulldConfig(
+  parent: RepoPulldConfig,
+  child: RepoPulldConfig,
+  childDir: string,
+): RepoPulldConfig {
+  const inherit = parent.nested !== 'overwrite'
+  const folderPrefix = childDir === '.' ? '' : normalizeRepoRelativePath(childDir)
+
+  const childSensitive = scopeNestedPatterns(child.policy.mergeRisk.sensitivePaths, folderPrefix)
+  const childContained = scopeNestedPatterns(child.policy.mergeRisk.containedPaths, folderPrefix)
+  const childIgnore = scopeNestedPatterns(child.policy.mergeRisk.ignorePaths, folderPrefix)
+  const childProtected = scopeNestedPatterns(child.protectedPaths, folderPrefix)
+
+  const sensitivePaths = [...new Set([
+    ...BUILTIN_SENSITIVE_PATHS,
+    ...(inherit ? parent.policy.mergeRisk.sensitivePaths : []),
+    ...childSensitive,
+  ])]
+  const protectedPaths = [...new Set([
+    ...(parent.protectedPaths ?? []),
+    ...childProtected,
+  ])]
+  const ignorePaths = [...new Set([
+    ...(inherit ? (parent.policy.mergeRisk.ignorePaths ?? []) : []),
+    ...childIgnore,
+  ])]
+  const reviewers = inherit
+    ? [...new Set([...parent.policy.reviewers, ...child.policy.reviewers])]
+    : [...child.policy.reviewers]
+
+  // Under nested: inherit, every ancestor layer's containedPaths stays an AND constraint
+  // so a child glob can never widen an inherited containment allowlist.
+  const parentGroups: string[][] = parent.policy.mergeRisk.containedPathGroups && parent.policy.mergeRisk.containedPathGroups.length > 0
+    ? parent.policy.mergeRisk.containedPathGroups.map(group => [...group])
+    : parent.policy.mergeRisk.containedPaths.length > 0
+      ? [[...parent.policy.mergeRisk.containedPaths]]
+      : []
+  const childGroups: string[][] = childContained.length > 0 ? [childContained] : []
+  const mergedContainedGroups = inherit
+    ? [...parentGroups, ...childGroups]
+    : (childGroups.length > 0 ? childGroups : parentGroups)
+  const mergedContainedPaths = mergedContainedGroups.length === 1
+    ? [...mergedContainedGroups[0]!]
+    : childContained.length > 0
+      ? childContained
+      : [...parent.policy.mergeRisk.containedPaths]
+
+  const mergedPolicy: ReviewPolicy = {
+    ...child.policy,
+    reviewers,
+    fastMerge: {
+      minEase: inherit
+        ? Math.max(parent.policy.fastMerge.minEase, child.policy.fastMerge.minEase) as 3 | 4 | 5
+        : child.policy.fastMerge.minEase,
+      minConfidence: inherit
+        ? Math.max(parent.policy.fastMerge.minConfidence, child.policy.fastMerge.minConfidence)
+        : child.policy.fastMerge.minConfidence,
+      allowSanityProof: inherit
+        ? (parent.policy.fastMerge.allowSanityProof && child.policy.fastMerge.allowSanityProof)
+        : child.policy.fastMerge.allowSanityProof,
+      docsAndDepsOnly: inherit
+        ? (parent.policy.fastMerge.docsAndDepsOnly || child.policy.fastMerge.docsAndDepsOnly)
+        : child.policy.fastMerge.docsAndDepsOnly,
+      requireTestChange: inherit
+        ? (parent.policy.fastMerge.requireTestChange || child.policy.fastMerge.requireTestChange)
+        : child.policy.fastMerge.requireTestChange,
+    },
+    mergeRisk: {
+      ...child.policy.mergeRisk,
+      maximumChangedFiles: inherit
+        ? Math.min(parent.policy.mergeRisk.maximumChangedFiles, child.policy.mergeRisk.maximumChangedFiles)
+        : child.policy.mergeRisk.maximumChangedFiles,
+      maximumChangedLines: inherit
+        ? Math.min(parent.policy.mergeRisk.maximumChangedLines, child.policy.mergeRisk.maximumChangedLines)
+        : child.policy.mergeRisk.maximumChangedLines,
+      sensitivePaths,
+      containedPaths: mergedContainedPaths,
+      ...(mergedContainedGroups.length > 0 ? { containedPathGroups: mergedContainedGroups } : {}),
+      ignorePaths,
+      requireTestChange: inherit
+        ? (parent.policy.mergeRisk.requireTestChange || child.policy.mergeRisk.requireTestChange)
+        : child.policy.mergeRisk.requireTestChange,
+    },
+    repairMaxRounds: Math.min(parent.policy.repairMaxRounds, child.policy.repairMaxRounds),
+  }
+
+  const mergedProfile = mergeSystemRiskProfiles(parent.systemProfile, child.systemProfile)
+  const mergedBreakGlass = [...new Set([...(parent.breakGlassLabels ?? []), ...(child.breakGlassLabels ?? [])])]
+  const sources = [...new Set([
+    ...(parent.sourcePolicyFiles ?? []),
+    ...(child.sourcePolicyFiles ?? (folderPrefix ? [`${folderPrefix}/${PULLD_CONFIG_FILENAME}`] : [PULLD_CONFIG_FILENAME])),
+  ])]
+
+  const mergedClassifierMode = child.classifierMode ?? parent.classifierMode
+  const mergedReuseApproval = child.reuseApprovalOnSameIntent ?? parent.reuseApprovalOnSameIntent
+  return {
+    ...parent,
+    ...child,
+    policy: mergedPolicy,
+    ...(protectedPaths.length > 0 ? { protectedPaths } : {}),
+    ...(mergedProfile ? { systemProfile: mergedProfile } : {}),
+    ...(mergedBreakGlass.length > 0 ? { breakGlassLabels: mergedBreakGlass } : {}),
+    ...(mergedClassifierMode !== undefined ? { classifierMode: mergedClassifierMode } : {}),
+    ...(mergedReuseApproval !== undefined ? { reuseApprovalOnSameIntent: mergedReuseApproval } : {}),
+    sourcePolicyFiles: sources,
+  }
+}
+
+/** Combines multiple folder-level effective configs using strictest-wins semantics across touched files. */
+export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConfig[]): RepoPulldConfig {
+  if (configs.length === 0)
+    return defaultRepoPulldConfig()
+  if (configs.length === 1)
+    return configs[0]!
+
+  let acc = configs[0]!
+  for (let i = 1; i < configs.length; i++) {
+    const next = configs[i]!
+    const stricterPreset = PRESET_STRICTNESS_RANK[next.policy.preset] > PRESET_STRICTNESS_RANK[acc.policy.preset]
+      ? next.policy
+      : acc.policy
+    const sensitivePaths = [...new Set([
+      ...BUILTIN_SENSITIVE_PATHS,
+      ...acc.policy.mergeRisk.sensitivePaths,
+      ...next.policy.mergeRisk.sensitivePaths,
+    ])]
+    const protectedPaths = [...new Set([
+      ...(acc.protectedPaths ?? []),
+      ...(next.protectedPaths ?? []),
+    ])]
+    const reviewers = [...new Set([...acc.policy.reviewers, ...next.policy.reviewers])]
+    // Never widen ignorePaths by unioning sibling-only ignore globs; keep only globs shared by both configs.
+    const nextIgnoreSet = new Set(next.policy.mergeRisk.ignorePaths ?? [])
+    const ignorePaths = (acc.policy.mergeRisk.ignorePaths ?? []).filter(pattern => nextIgnoreSet.has(pattern))
+    const mergedPerFileIgnore: Record<string, readonly string[]> = {
+      ...(acc.policy.mergeRisk.perFileIgnorePaths ?? {}),
+      ...(next.policy.mergeRisk.perFileIgnorePaths ?? {}),
+    }
+    const hasPerFileIgnore = Object.keys(mergedPerFileIgnore).length > 0
+    const mergedProfile = mergeSystemRiskProfiles(acc.systemProfile, next.systemProfile)
+    const classifierMode = (acc.classifierMode === 'observe' || next.classifierMode === 'observe')
+      ? 'observe'
+      : (acc.classifierMode ?? next.classifierMode)
+
+    const mergedAutoMerge = acc.autoMerge === false || next.autoMerge === false ? false : (acc.autoMerge ?? next.autoMerge)
+    const mergedReuseApproval = acc.reuseApprovalOnSameIntent === false || next.reuseApprovalOnSameIntent === false
+      ? false
+      : (acc.reuseApprovalOnSameIntent ?? next.reuseApprovalOnSameIntent)
+
+    // Preserve every folder's containment restrictions via per-file maps and AND-groups
+    // so sibling folders can never widen or undo another folder's containedPaths rules.
+    const accGroups = acc.policy.mergeRisk.containedPathGroups && acc.policy.mergeRisk.containedPathGroups.length > 0
+      ? acc.policy.mergeRisk.containedPathGroups.map(group => [...group])
+      : acc.policy.mergeRisk.containedPaths.length > 0
+        ? [[...acc.policy.mergeRisk.containedPaths]]
+        : []
+    const nextGroups = next.policy.mergeRisk.containedPathGroups && next.policy.mergeRisk.containedPathGroups.length > 0
+      ? next.policy.mergeRisk.containedPathGroups.map(group => [...group])
+      : next.policy.mergeRisk.containedPaths.length > 0
+        ? [[...next.policy.mergeRisk.containedPaths]]
+        : []
+    const combinedGroups = [...accGroups, ...nextGroups]
+    const mergedPerFileContained: Record<string, ReadonlyArray<readonly string[]>> = {
+      ...(acc.policy.mergeRisk.perFileContainedPaths ?? {}),
+      ...(next.policy.mergeRisk.perFileContainedPaths ?? {}),
+    }
+    const hasPerFileContained = Object.keys(mergedPerFileContained).length > 0
+    const accContained = acc.policy.mergeRisk.containedPaths
+    const nextContained = next.policy.mergeRisk.containedPaths
+    const combinedContainedPaths = accContained.length > 0 && nextContained.length > 0
+      ? [...new Set([...accContained, ...nextContained])]
+      : accContained.length > 0
+        ? [...accContained]
+        : nextContained.length > 0
+          ? [...nextContained]
+          : []
+
+    acc = {
+      ...acc,
+      policy: {
+        ...stricterPreset,
+        reviewers,
+        fastMerge: {
+          minEase: Math.max(acc.policy.fastMerge.minEase, next.policy.fastMerge.minEase) as 3 | 4 | 5,
+          minConfidence: Math.max(acc.policy.fastMerge.minConfidence, next.policy.fastMerge.minConfidence),
+          allowSanityProof: acc.policy.fastMerge.allowSanityProof && next.policy.fastMerge.allowSanityProof,
+          docsAndDepsOnly: acc.policy.fastMerge.docsAndDepsOnly || next.policy.fastMerge.docsAndDepsOnly,
+          requireTestChange: acc.policy.fastMerge.requireTestChange || next.policy.fastMerge.requireTestChange,
+        },
+        mergeRisk: {
+          ...stricterPreset.mergeRisk,
+          maximumChangedFiles: Math.min(acc.policy.mergeRisk.maximumChangedFiles, next.policy.mergeRisk.maximumChangedFiles),
+          maximumChangedLines: Math.min(acc.policy.mergeRisk.maximumChangedLines, next.policy.mergeRisk.maximumChangedLines),
+          sensitivePaths,
+          containedPaths: combinedContainedPaths,
+          ...(combinedGroups.length > 0 ? { containedPathGroups: combinedGroups } : {}),
+          ...(hasPerFileContained ? { perFileContainedPaths: mergedPerFileContained } : {}),
+          ...(hasPerFileIgnore ? { perFileIgnorePaths: mergedPerFileIgnore } : {}),
+          ignorePaths,
+          requireTestChange: acc.policy.mergeRisk.requireTestChange || next.policy.mergeRisk.requireTestChange,
+        },
+        repairMaxRounds: Math.min(acc.policy.repairMaxRounds, next.policy.repairMaxRounds),
+      },
+      ...(protectedPaths.length > 0 ? { protectedPaths } : {}),
+      ...(mergedProfile ? { systemProfile: mergedProfile } : {}),
+      ...(classifierMode ? { classifierMode } : {}),
+      ...(mergedAutoMerge !== undefined ? { autoMerge: mergedAutoMerge } : {}),
+      ...(mergedReuseApproval !== undefined ? { reuseApprovalOnSameIntent: mergedReuseApproval } : {}),
+      sourcePolicyFiles: [...new Set([...(acc.sourcePolicyFiles ?? []), ...(next.sourcePolicyFiles ?? [])])],
+    }
+  }
+  return acc
+}
+
+function ancestorDirectoriesForPaths(touchedPaths: readonly string[]): string[] {
+  const dirs = new Set<string>()
+  for (const raw of touchedPaths) {
+    const normalized = normalizeRepoRelativePath(raw)
+    if (!normalized)
+      continue
+    let dir = dirname(normalized)
+    while (dir && dir !== '.' && dir !== '/') {
+      dirs.add(dir)
+      const parent = dirname(dir)
+      if (parent === dir)
+        break
+      dir = parent
+    }
+  }
+  return [...dirs].sort((left, right) => left.split('/').length - right.split('/').length || left.localeCompare(right))
+}
+
+/**
+ * Loads root and nested subdirectory `.pulld.yaml` policies strictly from `baseRef`
+ * for the given `touchedPaths`, merging ancestor chains with `nested: inherit` semantics
+ * and combining across folders with strictest-wins rules.
+ */
+export async function loadEffectiveRepoPulldConfig(
+  workspaceDir: string,
+  baseRef: string | undefined,
+  touchedPaths: readonly string[],
+  options?: { literalBranchName?: boolean },
+): Promise<Result<RepoPulldConfig, TaskFailure>> {
+  const rootRes = await loadRepoPulldConfig(workspaceDir, baseRef, options)
+  if (rootRes._tag === 'Err')
+    return rootRes
+
+  const rootConfig: RepoPulldConfig = {
+    ...rootRes.value,
+    sourcePolicyFiles: rootRes.value.sourcePolicyFiles ?? [PULLD_CONFIG_FILENAME],
+  }
+  const ancestorDirs = ancestorDirectoriesForPaths(touchedPaths)
+  if (ancestorDirs.length === 0)
+    return ok(rootConfig)
+
+  const workspaceRoot = resolve(workspaceDir)
+  let resolvedRef: string | undefined
+  if (baseRef !== undefined) {
+    const refRes = await resolveGitBaseRef(workspaceRoot, baseRef.trim(), options)
+    if (refRes._tag === 'Err')
+      return refRes
+    resolvedRef = refRes.value
+  }
+
+  const parsedByDir = new Map<string, RepoPulldConfig>()
+  for (const dir of ancestorDirs) {
+    const relPath = `${dir}/${PULLD_CONFIG_FILENAME}`
+    let yamlText: string | null = null
+    if (resolvedRef !== undefined) {
+      const gitFile = await readGitConfigFile(workspaceRoot, resolvedRef, relPath)
+      if (gitFile._tag === 'Err')
+        return gitFile
+      yamlText = gitFile.value
+    }
+    else {
+      const fullPath = join(workspaceRoot, relPath)
+      const statRes = await lstat(fullPath).then(ok, (error: unknown) => {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT')
+          return ok(null)
+        return err(configError(`Cannot stat ${fullPath}.`))
+      })
+      if (statRes._tag === 'Err')
+        return statRes
+      if (statRes.value !== null) {
+        if (!statRes.value.isFile())
+          return err(configError(`${relPath} must be a regular file.`))
+        if (statRes.value.size > MAX_CONFIG_FILE_BYTES)
+          return err(configError(`${relPath} exceeds the ${MAX_CONFIG_FILE_BYTES} byte limit.`))
+        const readRes = await readFile(fullPath, 'utf8').then(ok, () => err(configError(`Cannot read ${fullPath}.`)))
+        if (readRes._tag === 'Err')
+          return readRes
+        yamlText = readRes.value
+      }
+    }
+
+    if (yamlText !== null) {
+      const parsed = parseRepoPulldConfigYaml(yamlText)
+      if (parsed._tag === 'Err')
+        return parsed
+      parsedByDir.set(dir, {
+        ...parsed.value,
+        sourcePolicyFiles: [relPath],
+      })
+    }
+  }
+
+  if (parsedByDir.size === 0)
+    return ok(rootConfig)
+
+  // Resolve effective config per touched file by walking root -> deepest ancestor,
+  // preserving each file's own containment groups and ignore globs independently of sibling folders.
+  const perFileConfigs: RepoPulldConfig[] = []
+  const perFileContainedPaths: Record<string, ReadonlyArray<readonly string[]>> = {}
+  const perFileIgnorePaths: Record<string, readonly string[]> = {}
+  for (const raw of touchedPaths) {
+    const normalized = normalizeRepoRelativePath(raw)
+    const chain: string[] = []
+    let dir = dirname(normalized)
+    while (dir && dir !== '.' && dir !== '/') {
+      if (parsedByDir.has(dir))
+        chain.unshift(dir)
+      const parent = dirname(dir)
+      if (parent === dir)
+        break
+      dir = parent
+    }
+    let effective = rootConfig
+    for (const folder of chain)
+      effective = mergeNestedRepoPulldConfig(effective, parsedByDir.get(folder)!, folder)
+    const groups = effective.policy.mergeRisk.containedPathGroups && effective.policy.mergeRisk.containedPathGroups.length > 0
+      ? effective.policy.mergeRisk.containedPathGroups
+      : effective.policy.mergeRisk.containedPaths.length > 0
+        ? [effective.policy.mergeRisk.containedPaths]
+        : []
+    perFileContainedPaths[normalized] = groups
+    perFileIgnorePaths[normalized] = [...(effective.policy.mergeRisk.ignorePaths ?? [])]
+    perFileConfigs.push(effective)
+  }
+
+  const combined = combineEffectiveRepoPulldConfigs(perFileConfigs)
+  return ok({
+    ...combined,
+    policy: {
+      ...combined.policy,
+      mergeRisk: {
+        ...combined.policy.mergeRisk,
+        perFileContainedPaths,
+        perFileIgnorePaths,
+      },
+    },
+  })
 }
 
 /**
@@ -403,8 +863,15 @@ function defaultPullRequestReviewPrompt(config: RepoPulldConfig, fullReview = fa
     scopeNote,
     `Active repository policy preset: ${config.policy.name}.`,
     'Emit a structured post_review proposal with evidence-backed findings (summary, proof, fix, severity, confidence, path, line, scope), plus worth, visionFit, and scopeFit.',
-    'Report only concrete, verifiable findings backed by the code.',
+    'Report only concrete, verifiable defects backed by the code. Skip style nits and pre-existing issues outside the diff.',
+    'Flag the class of bug once: report one finding per root pattern (citing the primary location and listing sibling locations in proof/fix) instead of repeating the same finding on every line.',
+    'Never reopen a finding listed in closedFindings or dismissedFingerprints unless the new diff reintroduces the defect.',
   ]
+  if (config.systemProfile || config.classifierMode) {
+    parts.push(buildFourAxisClassifierPrompt(config.systemProfile, {
+      mode: config.classifierMode ?? 'observe',
+    }))
+  }
   if (config.autoMerge === true)
     parts.push('Emit enable_auto_merge only when zero findings exist and mergeRiskFloor is Contained.')
   return parts.join(' ')

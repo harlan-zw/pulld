@@ -89,7 +89,7 @@ export const DEFAULT_DAEMON_PROFILE: DaemonProfile = {
  * Prevents prompt-injected patches from altering CI workflows, agent instructions, or repo policy.
  */
 const BEHAVIOUR_PATTERN = /(?:^|\/)(?:SKILL\.md|AGENTS\.md|CLAUDE\.md|GEMINI\.md|VISION\.md|GLOSSARY\.md|COPY\.md|DESIGN\.md|REVIEW\.md)$|(?:^|\/)(?:\.github|\.claude|\.codex[^/]*|\.agents|\.pulld|agent-context)\//i
-const REPOSITORY_POLICY_PATTERN = /^(?:docs\/)?CODEOWNERS$|(?:^|\/)\.gitattributes$|^\.gitmodules$|^\.pulld\.ya?ml$/i
+const REPOSITORY_POLICY_PATTERN = /^(?:docs\/)?CODEOWNERS$|(?:^|\/)\.gitattributes$|^\.gitmodules$|(?:^|\/)\.pulld\.ya?ml$/i
 const GIT_INTERNALS_PATTERN = /(?:^|\/)\.git(?:\/|$)/
 
 export function normalizeRepoRelativePath(rawPath: string): string {
