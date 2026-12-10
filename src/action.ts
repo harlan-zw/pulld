@@ -794,14 +794,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ? options.eventPayload.repository.default_branch.trim() || undefined
     : undefined
   const trimmedOptionsBaseRef = options.baseRef?.trim() || undefined
-  const effectivePolicyBaseRef = payloadBaseRef || trimmedOptionsBaseRef || payloadDefaultBranch
+  const effectivePolicyBaseRef = trimmedOptionsBaseRef || payloadBaseRef || payloadDefaultBranch
   const policyBaseRefIsLiteralBranch = options.baseRefIsLiteralBranch ?? (
     effectivePolicyBaseRef !== undefined && (
-      payloadBaseRef !== undefined
-      || trimmedOptionsBaseRef === undefined
+      trimmedOptionsBaseRef === undefined
+      || trimmedOptionsBaseRef === payloadBaseRef
       || trimmedOptionsBaseRef === payloadDefaultBranch
     )
   )
+  const effectivePolicyBaseBranch = effectivePolicyBaseRef
+    ? (policyBaseRefIsLiteralBranch ? effectivePolicyBaseRef.trim() : normalizeBranchRefName(effectivePolicyBaseRef))
+    : undefined
+  const verifiedPayloadBaseSha = payloadBaseSha && (!payloadBaseRef || !effectivePolicyBaseBranch || payloadBaseRef === effectivePolicyBaseBranch)
+    ? payloadBaseSha
+    : undefined
   let repoConfig = defaultRepoPulldConfig()
   let repoConfigPinnedToBaseRef = false
   if (options.workspaceDir) {
@@ -2159,11 +2165,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
 
     const isAutomaticPrEvent = normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'
-    const expectedReviewedBaseRef = effectivePolicyBaseRef
-      ? (policyBaseRefIsLiteralBranch ? effectivePolicyBaseRef.trim() : normalizeBranchRefName(effectivePolicyBaseRef))
-      : undefined
     const prBaseTargetChanged = Boolean(
-      (expectedReviewedBaseRef && lastReviewedBaseRef && lastReviewedBaseRef !== expectedReviewedBaseRef)
+      (effectivePolicyBaseBranch && lastReviewedBaseRef && lastReviewedBaseRef !== effectivePolicyBaseBranch)
       || (options.eventPayload?.action === 'edited' && isPlainObject(options.eventPayload?.changes) && 'base' in options.eventPayload.changes),
     )
     if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged) {
@@ -3752,7 +3755,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
-        ...(payloadBaseSha ? { baseSha: payloadBaseSha } : {}),
+        ...(verifiedPayloadBaseSha ? { baseSha: verifiedPayloadBaseSha } : {}),
         ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
         ...(verifiedExpectedBaseBranches.size > 0 ? { verifiedExpectedBaseBranches } : {}),
         headSha: options.headSha,
