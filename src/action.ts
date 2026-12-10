@@ -29,6 +29,7 @@ import { randomUUID } from 'node:crypto'
 import { appendFile, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { evaluateMainHealthGate, fetchDefaultBranchHealth } from './action/baseline.ts'
 import {
   buildAutoRepairPrompt,
   computeNextRepairLineage,
@@ -85,7 +86,7 @@ import {
   runAutomationModule,
 } from './automation.ts'
 import { containsRawProposalsPayload, MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
-import { detectRevertTarget } from './finding-scope.ts'
+import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
 import {
   createGitHubAppAuth,
   githubId,
@@ -94,6 +95,7 @@ import {
 } from './github-auth.ts'
 import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
+import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls, renderWorkingReviewComment } from './interactive-controls.ts'
 import {
   checkPrConformance,
@@ -101,9 +103,11 @@ import {
   isPrConformanceAuthorAllowed,
   loadRepoPrTemplate,
 } from './pr-conformance.ts'
+import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, worthToValue } from './presets/scoring.ts'
+import { evaluateCveDependencyFastTrack, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -130,6 +134,7 @@ import {
 } from './publisher.ts'
 import {
   defaultRepoPulldConfig,
+  loadEffectiveRepoPulldConfig,
   loadRepoPulldConfig,
   resolveZeroTouchDefaults,
 } from './repo-policy.ts'
@@ -224,6 +229,10 @@ export interface RunActionOptions {
   inlineFollowUps?: boolean
   allowPushToPrBranch?: boolean
   autoRepair?: boolean
+  /** Set false to disable dispatching an isolated second security review turn. */
+  dedicatedSecurityPass?: boolean
+  /** Internal flag marking a recursive dedicated security pass turn so it never recurses. */
+  isSecurityPass?: boolean
   requirePatchTargetPrNumber?: number
   postWorkingComment?: boolean
   eventName?: string
@@ -1349,6 +1358,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (options.priority === undefined)
         effectivePriority = Math.min(1000, (effectivePriority ?? 10) + 10)
     }
+    else {
+      const fixForwardTarget = prTitle || prBody ? detectFixForwardTarget(prTitle, prBody) : null
+      if (fixForwardTarget !== null) {
+        effectiveContextJson = {
+          ...(effectiveContextJson ?? {}),
+          fixForwardTarget: {
+            ...(fixForwardTarget.targetPrNumber !== undefined ? { targetPrNumber: fixForwardTarget.targetPrNumber } : {}),
+            ...(fixForwardTarget.targetSha ? { targetSha: fixForwardTarget.targetSha } : {}),
+            matchedSignal: fixForwardTarget.matchedSignal,
+          },
+        }
+      }
+    }
   }
 
   if (normalizedEventName === 'pull_request_review_comment' && payloadComment) {
@@ -1624,6 +1646,29 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const trigger: JobTrigger = resolvedTrigger ?? inferTriggerFromEvent(options.eventName)
+
+  // PR Steward default-branch health gate: pause PR CI repair when main is already failing on the same check.
+  if (
+    (trigger === 'ci_failure' || (trigger === 'repair' && normalizedEventName === 'workflow_run'))
+    && hasGitHubAuth
+    && !options.dryRun
+    && effectivePrNumber !== undefined
+  ) {
+    const baseBranchName = normalizeActionBaseBranch(options.baseRef) ?? 'main'
+    const baseHealthRes = await fetchDefaultBranchHealth(githubHelper, repoPath, baseBranchName, options.signal)
+    if (baseHealthRes._tag === 'Ok') {
+      const workflowRunObj = githubObject(eventPayload?.workflow_run)
+      const workflowName = typeof workflowRunObj?.name === 'string' ? workflowRunObj.name.trim() : ''
+      const gate = evaluateMainHealthGate({
+        defaultBranchHealth: baseHealthRes.value,
+        ...(workflowName ? { prFailingChecks: [workflowName] } : {}),
+      })
+      if (gate._tag === 'PauseForBaseline') {
+        log(`[pulld] system: ${gate.reason} (stateKey=${gate.stateKey}, base=${gate.baseSha.slice(0, 7)})`)
+        return returnNeutralNoOp(gate.reason)
+      }
+    }
+  }
   // Keep PR reviews strictly read-only even when the workflow allowlist includes propose_patch for Repair handoff.
   if (trigger === 'pr_review' && allowedOutputs.includes('propose_patch') && allowedOutputs.includes('post_review'))
     allowedOutputs = allowedOutputs.filter(output => output !== 'propose_patch')
@@ -1646,6 +1691,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // PR pre-flight deterministic merge risk floor and modelTier routing.
   let mergeRiskFloor: MergeRiskFloorResult | undefined
+  let breakGlassRelaxNonEssential = false
+  let pendingSecurityPass: Extract<ReturnType<typeof shouldRunDedicatedSecurityPass>, { _tag: 'Run' }> | undefined
   let effectiveModelTier: ModelTier | undefined
   let allowedPrConformanceAuthors: readonly string[] | undefined
   const agentTrace: AgentTraceEntry[] = []
@@ -1666,6 +1713,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
 
     if (collectedFiles !== null) {
+      if (options.workspaceDir && collectedFiles.files.length > 0 && effectivePolicyBaseRef) {
+        const nestedRes = await loadEffectiveRepoPulldConfig(
+          options.workspaceDir,
+          effectivePolicyBaseRef,
+          collectedFiles.files.map(file => file.path),
+          { literalBranchName: policyBaseRefIsLiteralBranch },
+        )
+        if (nestedRes._tag === 'Ok')
+          repoConfig = nestedRes.value
+      }
+
       const hasMergeConflicts = payloadPr?.mergeable_state === 'dirty'
         || effectiveContextJson?.mergeable_state === 'dirty'
         || effectiveContextJson?.mergeableState === 'dirty'
@@ -1675,6 +1733,47 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
         ...(collectedFiles.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
       })
+
+      const classifierDecision = evaluateClassifierPolicy({
+        floor: mergeRiskFloor,
+        mode: repoConfig.classifierMode ?? 'observe',
+        isRevert: Boolean(effectiveContextJson?.revertTarget),
+        labels: effectivePrLabels,
+        ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
+        ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
+        ...(collectedFiles.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
+      })
+      breakGlassRelaxNonEssential = classifierDecision.relaxNonEssentialGates
+
+      const securityDecision = shouldRunDedicatedSecurityPass({
+        reviewers: repoConfig.policy.reviewers,
+        files: collectedFiles.files,
+        floor: mergeRiskFloor,
+        isAutoMergeCandidate: repoConfig.autoMerge === true || hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel),
+        isExternalFork: trustTier === 'untrusted',
+        ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
+      })
+
+      const prTitleForCve = typeof payloadPr?.title === 'string'
+        ? payloadPr.title
+        : typeof effectiveContextJson?.prTitle === 'string'
+          ? effectiveContextJson.prTitle
+          : ''
+      const prBodyForCve = typeof payloadPr?.body === 'string'
+        ? payloadPr.body
+        : typeof effectiveContextJson?.prBody === 'string'
+          ? effectiveContextJson.prBody
+          : undefined
+      const cveFastTrack = evaluateCveDependencyFastTrack({
+        title: prTitleForCve,
+        ...(prBodyForCve ? { body: prBodyForCve } : {}),
+        labels: effectivePrLabels,
+        files: collectedFiles.files,
+        isTrustedAuthor: trustTier === 'trusted',
+        hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
+        ciPassing: true,
+      })
+
       effectiveContextJson = {
         ...(effectiveContextJson ?? {}),
         mergeRiskFloor: {
@@ -1685,7 +1784,49 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           hasSensitivePaths: mergeRiskFloor.hasSensitivePaths,
           hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
         },
+        classifierPolicy: {
+          mode: classifierDecision.mode,
+          effectiveRisk: classifierDecision.effectiveRisk._tag,
+          shadowRisk: classifierDecision.shadowRisk._tag,
+          wouldChangeGate: classifierDecision.wouldChangeGate,
+          breakGlassActive: classifierDecision.breakGlassActive,
+          ...(classifierDecision.breakGlassTrigger ? { breakGlassTrigger: classifierDecision.breakGlassTrigger } : {}),
+          reasons: [...classifierDecision.reasons],
+        },
+        securityPass: securityDecision._tag === 'Run'
+          ? { status: 'run', reasons: [...securityDecision.reasons] }
+          : { status: 'skip', reason: securityDecision.reason },
+        ...(cveFastTrack._tag === 'Eligible'
+          ? {
+              cveFastTrack: {
+                eligible: true,
+                advisories: [...cveFastTrack.advisories],
+                reason: cveFastTrack.reason,
+              },
+            }
+          : {}),
+        ...(repoConfig.sourcePolicyFiles && repoConfig.sourcePolicyFiles.length > 1
+          ? { policyFiles: [...repoConfig.sourcePolicyFiles] }
+          : {}),
       }
+
+      if (trigger === 'pr_review' && classifierDecision.breakGlassActive) {
+        effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${buildFourAxisClassifierPrompt(repoConfig.systemProfile, { breakGlassActive: true, mode: classifierDecision.mode })}`
+      }
+      if (trigger === 'pr_review' && securityDecision._tag === 'Run' && !options.isSecurityPass) {
+        pendingSecurityPass = securityDecision
+      }
+      if (
+        trigger === 'pr_review'
+        && trustTier === 'trusted'
+        && cveFastTrack._tag === 'Eligible'
+        && workflowAllowedOutputs === undefined
+        && !allowedOutputs.includes('enable_auto_merge')
+      ) {
+        allowedOutputs = [...allowedOutputs, 'enable_auto_merge']
+        log(`[pulld] system: ${cveFastTrack.reason} Enabling CVE fast-track auto-merge.`)
+      }
+
       if (trigger === 'pr_review' && !effectiveModel) {
         effectiveModelTier = selectEffectiveModelTier(repoConfig.policy, {
           ease: mergeRiskFloor.easeFloor,
@@ -1713,8 +1854,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
-  // Owner-only PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, and non-conforming.
-  if (trigger === 'pr_review' && trustTier === 'trusted' && effectivePrNumber !== undefined && repoConfig.prConformance) {
+  // Owner-only PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, non-break-glass, and non-conforming.
+  if (trigger === 'pr_review' && trustTier === 'trusted' && effectivePrNumber !== undefined && repoConfig.prConformance && !breakGlassRelaxNonEssential) {
     const payloadPrUser = githubObject(payloadPr?.user)
     let prAuthor = typeof payloadPrUser?.login === 'string' && payloadPrUser.login.trim().length > 0
       ? payloadPrUser.login.trim()
@@ -1863,7 +2004,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       dismissedFingerprints,
       githubHelper,
     )
+    if (dismissedFingerprints.size > 0) {
+      effectiveContextJson = {
+        ...(effectiveContextJson ?? {}),
+        closedFindings: [...dismissedFingerprints],
+      }
+    }
+
+    let priorOpenFindingsCount = 0
     if (priorFindingsRes._tag === 'Ok') {
+      priorOpenFindingsCount = priorFindingsRes.value.length
       if (priorFindingsRes.value.length > 0) {
         effectiveContextJson = {
           ...(effectiveContextJson ?? {}),
@@ -1874,7 +2024,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(entry.summary ? { summary: entry.summary } : {}),
           })),
         }
-        effectivePrompt = `${effectivePrompt.trimEnd()}\n\nReuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate.`
+        effectivePrompt = `${effectivePrompt.trimEnd()}\n\nReuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate. Never reopen a finding listed in closedFindings unless the new diff reintroduces the bug.`
       }
     }
     else {
@@ -1892,6 +2042,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             repairRound: priorRepairLineage.repairRound,
             priorBlockingFingerprints: [...priorRepairLineage.priorBlockingFingerprints],
           },
+        }
+        if (priorRepairLineage.repairRound >= repoConfig.policy.repairMaxRounds) {
+          effectivePrompt = `${effectivePrompt.trimEnd()}\n\nConvergence cap reached (${priorRepairLineage.repairRound}/${repoConfig.policy.repairMaxRounds} repair rounds). If blocking defects persist, recommend stepping back and reconsidering the approach instead of another automated fix round.`
         }
       }
     }
@@ -1912,6 +2065,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         }
         if (incrementalResult._tag === 'Diff') {
           incrementalDiffText = incrementalResult.diff
+          const priorVerdictReady = Boolean(previousHeadline && /^(?:ready|fast)\b/i.test(previousHeadline))
+          const intentDecision = classifyDeterministicIntentDelta({
+            incrementalDiff: incrementalDiffText,
+            hasProtectedOrSensitivePaths: Boolean(mergeRiskFloor?.hasProtectedPaths || mergeRiskFloor?.hasSensitivePaths),
+            priorVerdictReady,
+            priorOpenFindingsCount,
+            hasHumanApprovalOrAutoMergeLabel: hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel),
+            ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
+            ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
+          })
+          if (intentDecision._tag === 'ShortCircuitReview' && isAutomaticPrEvent && repoConfig.reuseApprovalOnSameIntent !== false) {
+            await postNoReviewableChangesCheckRun(lastReviewedSha)
+            return returnNeutralNoOp(`${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
+          }
           const contextDiffPreview = incrementalDiffText.length <= 4_000
             ? incrementalDiffText
             : `${incrementalDiffText.slice(0, 4_000)}\n... (truncated; read .pulld-incremental.patch for full diff)`
@@ -1923,8 +2090,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
               diffFile: '.pulld-incremental.patch',
               diff: contextDiffPreview,
             },
+            intentDelta: {
+              intentClass: intentDecision.intentClass,
+              decision: intentDecision._tag,
+              reason: intentDecision.reason,
+            },
           }
-          effectivePrompt = `${effectivePrompt.trimEnd()}\n\nIncremental review: focus on changes since \`${lastReviewedSha.slice(0, 7)}\` (read \`.pulld-incremental.patch\` first, or see \`incrementalReview\` in \`.pulld-context.json\`) and re-verify prior findings.`
+          const carryForwardNote = intentDecision._tag === 'IncrementalWithCarryForward' && repoConfig.reuseApprovalOnSameIntent !== false
+            ? ' Verify whether this delta stays within prior review intent and scope so prior approval or auto-merge can carry forward without a new human round.'
+            : ''
+          effectivePrompt = `${effectivePrompt.trimEnd()}\n\nIncremental review: focus on changes since \`${lastReviewedSha.slice(0, 7)}\` (read \`.pulld-incremental.patch\` first, or see \`incrementalReview\` in \`.pulld-context.json\`) and re-verify prior findings.${carryForwardNote}`
         }
       }
     }
@@ -3163,9 +3338,102 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   })
 
   if (finalStatus === 'succeeded' && !options.dryRun && finalProposals.length > 0) {
-    const postReviewProposal = finalProposals.find(
+    let postReviewProposal = finalProposals.find(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
     )
+
+    // Risk-gated dedicated second security turn: runs in an isolated turn when primary review
+    // passed with zero blocking findings, merging any discovered security findings before governance/auto-merge.
+    if (
+      trigger === 'pr_review'
+      && pendingSecurityPass !== undefined
+      && !options.isSecurityPass
+      && options.dedicatedSecurityPass !== false
+      && postReviewProposal !== undefined
+      && !hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
+    ) {
+      log(`[pulld] system: Running dedicated security pass (${pendingSecurityPass.reasons.join(', ')})...`)
+      const securityRes = await runAction({
+        relayUrl: options.relayUrl,
+        repository: options.repository,
+        headSha: options.headSha,
+        prompt: `${pendingSecurityPass.prompt}\n\nEmit a structured post_review proposal containing only concrete, verifiable security findings (or an empty findings array if no security vulnerability exists).`,
+        trigger: 'pr_review',
+        trustTier,
+        agent: effectiveAgent,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        allowedOutputs: ['post_review', 'comment'],
+        ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
+        ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
+        ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
+        ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
+        ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
+        dryRun: true,
+        isSecurityPass: true,
+        dedicatedSecurityPass: false,
+        postWorkingComment: false,
+        autoRepair: false,
+        ...(options.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec } : {}),
+        ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
+        ...(options.waitForDaemonSec !== undefined ? { waitForDaemonSec: options.waitForDaemonSec } : {}),
+        ...(options.queueWaitSec !== undefined ? { queueWaitSec: options.queueWaitSec } : {}),
+        priority: Math.max(effectivePriority ?? 10, 15),
+        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+        ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
+        ...(options.relayToken ? { relayToken: options.relayToken } : {}),
+        ...(options.oidcRequestUrl ? { oidcRequestUrl: options.oidcRequestUrl } : {}),
+        ...(options.oidcRequestToken ? { oidcRequestToken: options.oidcRequestToken } : {}),
+        ...(options.oidcAudience ? { oidcAudience: options.oidcAudience } : {}),
+        ...(options.githubToken ? { githubToken: options.githubToken } : {}),
+        ...(options.appPrivateKey ? { appPrivateKey: options.appPrivateKey } : {}),
+        ...(options.githubApiUrl ? { githubApiUrl: options.githubApiUrl } : {}),
+        ...(options.githubServerUrl ? { githubServerUrl: options.githubServerUrl } : {}),
+        ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
+        ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
+        ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+        ...(effectivePolicyUrl ? { aiPolicyUrl: effectivePolicyUrl } : {}),
+        ...(options.maxReconnects !== undefined ? { maxReconnects: options.maxReconnects } : {}),
+        ...(options.reconnectDelayMs !== undefined ? { reconnectDelayMs: options.reconnectDelayMs } : {}),
+        fetch: fetchFn,
+        ...(options.createWebSocket ? { createWebSocket: options.createWebSocket } : {}),
+        onLog: log,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      if (securityRes._tag === 'Err') {
+        log(`[pulld] system: Warning: dedicated security pass failed (non-fatal): ${securityRes.error.message}`)
+      }
+      else if (securityRes.value.status === 'succeeded') {
+        const secReview = securityRes.value.proposals.find(
+          (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
+        )
+        const secFindings = secReview?.findings ?? []
+        if (secFindings.length > 0) {
+          const existingFindings = postReviewProposal.findings ?? []
+          const seen = new Set(existingFindings.map(finding => findingFingerprint(finding)))
+          const mergedFindings = [...existingFindings]
+          let added = 0
+          for (const finding of secFindings) {
+            const fp = findingFingerprint(finding)
+            if (!seen.has(fp)) {
+              seen.add(fp)
+              mergedFindings.push(finding)
+              added++
+            }
+          }
+          if (added > 0) {
+            const idx = finalProposals.indexOf(postReviewProposal)
+            const updatedReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
+              ...postReviewProposal,
+              findings: mergedFindings,
+            }
+            if (idx >= 0)
+              finalProposals[idx] = updatedReview
+            postReviewProposal = updatedReview
+            log(`[pulld] system: Dedicated security pass added ${added} finding(s) before governance and auto-merge.`)
+          }
+        }
+      }
+    }
     const autoMergeProposals = finalProposals.filter(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
     )
