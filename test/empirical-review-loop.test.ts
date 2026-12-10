@@ -1301,5 +1301,80 @@ describe('incomplete required security pass fails closed', () => {
     expect(checksB).toHaveLength(1)
     expect(checksB[0]?.conclusion).toBe('failure')
     expect(checksB[0]?.title).toBe('Security pass incomplete')
+
+    // Case C: combining a worth: 5 (human sign-off required) primary review with a worth: 3 review preserves worth: 5
+    let jobIdC = ''
+    let jobCountC = 0
+    const postedC: string[] = []
+    let autoMergeC = false
+    const mockFetchC: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        jobIdC = body.id
+        jobCountC += 1
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.includes('/pulls/12/files'))
+        return new Response(JSON.stringify([{ filename: 'src/auth/signoff.ts', status: 'modified', additions: 10, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'GET' && url.includes('/issues/12/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/12/comments')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        postedC.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 512 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 912 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/graphql') && String(init?.body ?? '').includes('enablePullRequestAutoMerge'))
+        autoMergeC = true
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const resC = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 12,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetchC,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        const currentJob = jobCountC
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: jobIdC } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          if (currentJob === 1) {
+            emit(2, { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 12, event: 'COMMENT', body: '', comments: [], findings: [], worth: 5, visionFit: 'Aligned', scopeFit: 'Focused' } })
+            emit(3, { type: 'job.proposal', round: 1, proposal: { type: 'enable_auto_merge', prNumber: 12 } })
+            emit(4, { type: 'job.completed', status: 'succeeded' })
+          }
+          else {
+            emit(2, { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 12, event: 'COMMENT', body: '', comments: [], findings: [], worth: 3, visionFit: 'Aligned', scopeFit: 'Focused' } })
+            emit(3, { type: 'job.completed', status: 'succeeded' })
+          }
+        })
+        return sock
+      },
+    })
+    expect(resC._tag).toBe('Ok')
+    expect(jobCountC).toBe(2)
+    expect(autoMergeC).toBe(false)
+    expect(postedC).toHaveLength(1)
+    expect(postedC[0]).toContain('worth 5/5')
   })
 })

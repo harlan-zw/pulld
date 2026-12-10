@@ -2223,9 +2223,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       log(`[pulld] system: Warning: failed to update status comment: ${patched.error.message}`)
   }
 
-  const completeCheckRun = async (conclusion: 'success' | 'neutral' | 'failure', title: string, summary: string): Promise<void> => {
+  const completeCheckRun = async (conclusion: 'success' | 'neutral' | 'failure', title: string, summary: string): Promise<boolean> => {
     if (checkRunId === undefined || !derivedAppAuth)
-      return
+      return true
     const telemetryParts: string[] = []
     if (backend || model)
       telemetryParts.push(backend && model ? `${backend} (${model})` : (backend ?? model ?? ''))
@@ -2259,8 +2259,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         },
       },
     })
-    if (patched._tag === 'Err')
+    if (patched._tag === 'Err') {
       log(`[pulld] system: Warning: failed to complete Check Run "pulld / review": ${patched.error.message}`)
+      return false
+    }
+    return true
   }
 
   const cleanupPreFlightFailure = async (statusText: string, checkTitle: string, summary: string): Promise<void> => {
@@ -3508,12 +3511,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       postReviewProposal = undefined
       if (workingCommentId !== undefined)
         await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
-      await completeCheckRun(
+      securityFailureCheckCompleted = await completeCheckRun(
         'failure',
         'Security pass incomplete',
         `${securityPassIncompleteReason}. Re-run \`@pulld review\` once the dedicated security pass can complete.`,
       )
-      securityFailureCheckCompleted = true
     }
     const autoMergeProposals = securityPassIncompleteReason
       ? []
@@ -3680,8 +3682,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       })
       const publishRes = await mainPublisher.publishAll(mainProposals, options.signal)
       if (publishRes._tag === 'Err') {
-        if (!securityFailureCheckCompleted)
+        if (securityPassIncompleteReason) {
+          if (!securityFailureCheckCompleted) {
+            await completeCheckRun(
+              'failure',
+              'Security pass incomplete',
+              `${securityPassIncompleteReason}. Re-run \`@pulld review\` once the dedicated security pass can complete.`,
+            )
+          }
+        }
+        else {
           await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
+        }
         return publishRes
       }
       published.push(...publishRes.value)
@@ -3981,8 +3993,14 @@ function consolidatePrPostReviews(
   for (const review of reviews) {
     if (REVIEW_EVENT_STRICTNESS[review.event] > REVIEW_EVENT_STRICTNESS[event])
       event = review.event
-    if (review.worth !== undefined && (worth === undefined || review.worth < worth))
-      worth = review.worth
+    if (review.worth !== undefined) {
+      if (worth === undefined || review.worth === 0)
+        worth = review.worth
+      else if (worth !== 0 && review.worth === 5)
+        worth = 5
+      else if (worth !== 0 && worth !== 5 && review.worth < worth)
+        worth = review.worth
+    }
     if (review.visionFit !== undefined && (visionFit === undefined || VISION_FIT_STRICTNESS[review.visionFit] > VISION_FIT_STRICTNESS[visionFit]))
       visionFit = review.visionFit
     if (review.scopeFit !== undefined && (scopeFit === undefined || SCOPE_FIT_STRICTNESS[review.scopeFit] > SCOPE_FIT_STRICTNESS[scopeFit]))
