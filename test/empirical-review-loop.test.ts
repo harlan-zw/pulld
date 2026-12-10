@@ -1880,7 +1880,7 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
           }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
         return new Response(JSON.stringify({
-          data: { disablePullRequestAutoMerge: { pullRequest: { id: 'PR_kwDO_race' } } },
+          data: { disablePullRequestAutoMerge: { pullRequest: { id: 'PR_kwDO_race', autoMergeRequest: null } } },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
@@ -1903,6 +1903,33 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
     expect(concurrentGqlCalls).toHaveLength(2)
     expect(concurrentGqlCalls[0]).toContain('enablePullRequestAutoMerge')
     expect(concurrentGqlCalls[1]).toContain('disablePullRequestAutoMerge')
+
+    // Failed rollback must surface an explicit UNSAFE STATE error instead of claiming rollback succeeded
+    const failedRollbackFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/graphql')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string }
+        if ((body.query ?? '').includes('disablePullRequestAutoMerge'))
+          return new Response('Service Unavailable', { status: 503 })
+      }
+      return raceFetch(input, init)
+    }
+    const failedRollbackPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      allowedTargetNumbers: [44],
+      headSha: 'deadbeef1234',
+      baseRef: 'main',
+      baseSha: 'base1111',
+      token: 'tok',
+      fetch: failedRollbackFetch,
+    })
+    const unsafeRes = await failedRollbackPub.publish({ type: 'enable_auto_merge', prNumber: 44 })
+    expect(unsafeRes._tag).toBe('Err')
+    if (unsafeRes._tag === 'Err') {
+      expect(unsafeRes.error._tag).toBe('Permanent')
+      expect(unsafeRes.error.message).toContain('UNSAFE STATE')
+    }
   })
 
   it('parses repository .pulld.yaml and nested relay/.pulld.yaml with systemProfile and classifierMode observe', async () => {

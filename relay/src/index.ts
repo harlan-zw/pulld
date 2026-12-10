@@ -981,15 +981,35 @@ export class BridgeRelay extends DurableObject<Env> {
       return errorResponse(409, 'conflict', 'Snapshot already exists and is immutable.')
     }
 
+    // Reserve snapshot ownership synchronously before any async R2 I/O so concurrent uploads cannot race.
+    try {
+      this.ctx.storage.sql.exec(
+        'INSERT INTO snapshot_bindings (snapshot_id, job_id, repo, owner_run, sealed, expires_at) VALUES (?, NULL, ?, ?, 0, ?)',
+        snapshotId,
+        ownerRepo,
+        ownerRun,
+        expiresAt,
+      )
+    }
+    catch {
+      return errorResponse(409, 'conflict', 'Snapshot already exists and is immutable.')
+    }
+
     if (this.env.SNAPSHOTS) {
-      await this.env.SNAPSHOTS.put(snapshotId, bytes, {
-        httpMetadata: { contentType },
-        customMetadata: {
-          expiresAt: String(expiresAt),
-          ...(ownerRepo !== null ? { repo: ownerRepo } : {}),
-          ...(ownerRun !== null ? { ownerRun } : {}),
-        },
-      })
+      try {
+        await this.env.SNAPSHOTS.put(snapshotId, bytes, {
+          httpMetadata: { contentType },
+          customMetadata: {
+            expiresAt: String(expiresAt),
+            ...(ownerRepo !== null ? { repo: ownerRepo } : {}),
+            ...(ownerRun !== null ? { ownerRun } : {}),
+          },
+        })
+      }
+      catch (putError) {
+        this.ctx.storage.sql.exec('DELETE FROM snapshot_bindings WHERE snapshot_id = ? AND sealed = 0', snapshotId)
+        throw putError
+      }
     }
     else {
       this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE id = ?', snapshotId)
@@ -1021,16 +1041,6 @@ export class BridgeRelay extends DurableObject<Env> {
         }
       }
     }
-
-    this.ctx.storage.sql.exec(
-      `INSERT INTO snapshot_bindings (snapshot_id, job_id, repo, owner_run, sealed, expires_at)
-       VALUES (?, NULL, ?, ?, 0, ?)
-       ON CONFLICT(snapshot_id) DO UPDATE SET job_id = NULL, repo = excluded.repo, owner_run = excluded.owner_run, sealed = 0, expires_at = excluded.expires_at`,
-      snapshotId,
-      ownerRepo,
-      ownerRun,
-      expiresAt,
-    )
 
     await this.scheduleCleanupAlarm(expiresAt)
 

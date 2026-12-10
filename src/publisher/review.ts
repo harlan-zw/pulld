@@ -101,6 +101,9 @@ const DISABLE_AUTO_MERGE_MUTATION = `mutation($pullRequestId: ID!) {
   disablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId }) {
     pullRequest {
       id
+      autoMergeRequest {
+        enabledAt
+      }
     }
   }
 }`
@@ -802,10 +805,26 @@ export async function publishEnableAutoMerge(
   const baseShaDrifted = Boolean(options.baseSha && returnedBaseSha && returnedBaseSha.toLowerCase() !== options.baseSha.toLowerCase())
   const headShaDrifted = Boolean(options.headSha && returnedHeadSha && returnedHeadSha.toLowerCase() !== options.headSha.toLowerCase())
   if (baseRefDrifted || baseShaDrifted || headShaDrifted) {
-    await githubGraphql('review', DISABLE_AUTO_MERGE_MUTATION, { pullRequestId: nodeId }, signal)
+    const rollbackSignal = AbortSignal.timeout(10_000)
+    const disableRes = await githubGraphql('review', DISABLE_AUTO_MERGE_MUTATION, { pullRequestId: nodeId }, rollbackSignal)
+    if (disableRes._tag === 'Err') {
+      return err({
+        _tag: 'Permanent',
+        message: `UNSAFE STATE on PR #${proposal.prNumber}: pull request target branch or head commit changed concurrently and rollback to disable auto-merge failed (${disableRes.error.message}). Disable auto-merge manually immediately.`,
+      })
+    }
+    const disableData = githubObject(disableRes.value)
+    const disablePayload = githubObject(disableData?.disablePullRequestAutoMerge)
+    const disabledPr = githubObject(disablePayload?.pullRequest)
+    if (!disabledPr || (disabledPr.autoMergeRequest !== null && disabledPr.autoMergeRequest !== undefined)) {
+      return err({
+        _tag: 'Permanent',
+        message: `UNSAFE STATE on PR #${proposal.prNumber}: pull request target branch or head commit changed concurrently and GitHub did not confirm auto-merge was disabled. Disable auto-merge manually immediately.`,
+      })
+    }
     return err({
       _tag: 'Authorization',
-      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: pull request target branch or head commit changed concurrently; auto-merge rolled back.`,
+      message: `Cannot enable auto-merge on PR #${proposal.prNumber}: pull request target branch or head commit changed concurrently; auto-merge disabled.`,
     })
   }
 
