@@ -11,14 +11,101 @@ const REGRESSION_MIN_READ_ROWS = 10_000
 const REGRESSION_MIN_WRITE_ROWS = 1_000
 const REGRESSION_MIN_DURATION_MS = 1_000
 const NON_PROD_DATABASE_NAME_PATTERN = /(?:^|[-_])(?:preview|dev|local|staging)(?:$|[-_])/i
+const D1_LIST_PER_PAGE = 100
+const MAX_D1_LIST_PAGES = 50
+const DEFAULT_GRAPHQL_MAX_REQUESTS_PER_WINDOW = 240
+const DEFAULT_GRAPHQL_WINDOW_MS = 300_000
+const MAX_GRAPHQL_RETRIES = 5
+const MAX_RETRY_DELAY_MS = 60_000
 
-const D1_ORDER_BY_CLAUSES = [
-  'sum_rowsRead_DESC',
-  'sum_rowsWritten_DESC',
-  'sum_queryDurationMs_DESC',
-] as const
+const D1_GROUP_FIELDS = `
+        dimensions {
+          databaseId
+          query
+        }
+        count
+        sum {
+          rowsRead
+          rowsWritten
+          queryDurationMs
+        }
+        avg {
+          rowsRead
+          rowsWritten
+          queryDurationMs
+        }
+`
 
-type D1OrderByClause = (typeof D1_ORDER_BY_CLAUSES)[number]
+const D1_SINGLE_WINDOW_GRAPHQL = `
+query D1QueriesWindow($accountTag: string!, $databaseId: string!, $dateStart: Date!, $dateEnd: Date!, $limit: uint64!) {
+  viewer {
+    accounts(filter: { accountTag: $accountTag }) {
+      byRowsRead: d1QueriesAdaptiveGroups(
+        filter: { date_geq: $dateStart, date_leq: $dateEnd, databaseId: $databaseId }
+        limit: $limit
+        orderBy: [sum_rowsRead_DESC]
+      ) {${D1_GROUP_FIELDS}      }
+      byRowsWritten: d1QueriesAdaptiveGroups(
+        filter: { date_geq: $dateStart, date_leq: $dateEnd, databaseId: $databaseId }
+        limit: $limit
+        orderBy: [sum_rowsWritten_DESC]
+      ) {${D1_GROUP_FIELDS}      }
+      byDuration: d1QueriesAdaptiveGroups(
+        filter: { date_geq: $dateStart, date_leq: $dateEnd, databaseId: $databaseId }
+        limit: $limit
+        orderBy: [sum_queryDurationMs_DESC]
+      ) {${D1_GROUP_FIELDS}      }
+    }
+  }
+}
+`.trim()
+
+const D1_DUAL_WINDOW_GRAPHQL = `
+query D1QueriesDualWindow(
+  $accountTag: string!
+  $databaseId: string!
+  $currentStart: Date!
+  $currentEnd: Date!
+  $priorStart: Date!
+  $priorEnd: Date!
+  $limit: uint64!
+) {
+  viewer {
+    accounts(filter: { accountTag: $accountTag }) {
+      currentByRowsRead: d1QueriesAdaptiveGroups(
+        filter: { date_geq: $currentStart, date_leq: $currentEnd, databaseId: $databaseId }
+        limit: $limit
+        orderBy: [sum_rowsRead_DESC]
+      ) {${D1_GROUP_FIELDS}      }
+      currentByRowsWritten: d1QueriesAdaptiveGroups(
+        filter: { date_geq: $currentStart, date_leq: $currentEnd, databaseId: $databaseId }
+        limit: $limit
+        orderBy: [sum_rowsWritten_DESC]
+      ) {${D1_GROUP_FIELDS}      }
+      currentByDuration: d1QueriesAdaptiveGroups(
+        filter: { date_geq: $currentStart, date_leq: $currentEnd, databaseId: $databaseId }
+        limit: $limit
+        orderBy: [sum_queryDurationMs_DESC]
+      ) {${D1_GROUP_FIELDS}      }
+      priorByRowsRead: d1QueriesAdaptiveGroups(
+        filter: { date_geq: $priorStart, date_leq: $priorEnd, databaseId: $databaseId }
+        limit: $limit
+        orderBy: [sum_rowsRead_DESC]
+      ) {${D1_GROUP_FIELDS}      }
+      priorByRowsWritten: d1QueriesAdaptiveGroups(
+        filter: { date_geq: $priorStart, date_leq: $priorEnd, databaseId: $databaseId }
+        limit: $limit
+        orderBy: [sum_rowsWritten_DESC]
+      ) {${D1_GROUP_FIELDS}      }
+      priorByDuration: d1QueriesAdaptiveGroups(
+        filter: { date_geq: $priorStart, date_leq: $priorEnd, databaseId: $databaseId }
+        limit: $limit
+        orderBy: [sum_queryDurationMs_DESC]
+      ) {${D1_GROUP_FIELDS}      }
+    }
+  }
+}
+`.trim()
 
 const UNAMBIGUOUS_IDENT_PREV_KEYWORDS = new Set([
   'JOIN',
@@ -57,38 +144,6 @@ const SQL_CLAUSE_PAREN_PREFIXES = new Set([
   'ELSE',
   'AS',
 ])
-
-function buildD1QueriesGraphql(orderBy: D1OrderByClause): string {
-  return `
-query D1Queries($accountTag: string!, $databaseId: string!, $dateStart: Date!, $dateEnd: Date!, $limit: uint64!) {
-  viewer {
-    accounts(filter: { accountTag: $accountTag }) {
-      d1QueriesAdaptiveGroups(
-        filter: { date_geq: $dateStart, date_leq: $dateEnd, databaseId: $databaseId }
-        limit: $limit
-        orderBy: [${orderBy}]
-      ) {
-        dimensions {
-          databaseId
-          query
-        }
-        count
-        sum {
-          rowsRead
-          rowsWritten
-          queryDurationMs
-        }
-        avg {
-          rowsRead
-          rowsWritten
-          queryDurationMs
-        }
-      }
-    }
-  }
-}
-`.trim()
-}
 
 interface CloudflareD1Database {
   uuid: string
@@ -481,16 +536,97 @@ export function stripSqlLiterals(rawQuery: string): string {
   return out.join('').trim().slice(0, 300)
 }
 
+interface D1InventoryResult {
+  databases: CloudflareD1Database[]
+  truncated: boolean
+}
+
+interface GraphqlPacer {
+  waitTurn: () => Promise<void>
+}
+
+interface CloudflareGraphqlAccountPayload {
+  d1QueriesAdaptiveGroups?: CloudflareD1Group[]
+  byRowsRead?: CloudflareD1Group[]
+  byRowsWritten?: CloudflareD1Group[]
+  byDuration?: CloudflareD1Group[]
+  currentByRowsRead?: CloudflareD1Group[]
+  currentByRowsWritten?: CloudflareD1Group[]
+  currentByDuration?: CloudflareD1Group[]
+  priorByRowsRead?: CloudflareD1Group[]
+  priorByRowsWritten?: CloudflareD1Group[]
+  priorByDuration?: CloudflareD1Group[]
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0)
+    return Promise.resolve()
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function parseRetryAfterMs(headerValue: string | null, attempt: number): number {
+  const fallback = Math.min(MAX_RETRY_DELAY_MS, 1000 * (2 ** attempt))
+  if (!headerValue?.trim())
+    return fallback
+  const trimmed = headerValue.trim()
+  if (/^\d+(?:\.\d+)?$/.test(trimmed))
+    return Math.min(MAX_RETRY_DELAY_MS, Math.max(0, Math.round(Number(trimmed) * 1000)))
+  const parsedDate = Date.parse(trimmed)
+  if (Number.isFinite(parsedDate))
+    return Math.min(MAX_RETRY_DELAY_MS, Math.max(0, parsedDate - Date.now()))
+  return fallback
+}
+
+function createGraphqlPacer(env?: Readonly<Record<string, string>>): GraphqlPacer {
+  const maxRequests = Math.max(1, Math.floor(parsePositiveNumber(env?.D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW, DEFAULT_GRAPHQL_MAX_REQUESTS_PER_WINDOW)))
+  const windowMs = Math.max(1, Math.floor(parsePositiveNumber(env?.D1_GRAPHQL_WINDOW_MS, DEFAULT_GRAPHQL_WINDOW_MS)))
+  const minIntervalRaw = env?.D1_GRAPHQL_MIN_INTERVAL_MS?.trim()
+  const minIntervalParsed = minIntervalRaw ? Number(minIntervalRaw) : 0
+  const minIntervalMs = Number.isFinite(minIntervalParsed) && minIntervalParsed > 0 ? minIntervalParsed : 0
+  const timestamps: number[] = []
+  let lastRequestAt = 0
+
+  return {
+    async waitTurn(): Promise<void> {
+      const now = Date.now()
+      if (minIntervalMs > 0 && lastRequestAt > 0) {
+        const sinceLast = now - lastRequestAt
+        if (sinceLast < minIntervalMs)
+          await sleep(minIntervalMs - sinceLast)
+      }
+
+      const afterInterval = Date.now()
+      while (timestamps.length > 0 && afterInterval - timestamps[0]! >= windowMs)
+        timestamps.shift()
+
+      if (timestamps.length >= maxRequests) {
+        const waitMs = Math.max(0, windowMs - (afterInterval - timestamps[0]!) + 50)
+        await sleep(waitMs)
+        const afterWait = Date.now()
+        while (timestamps.length > 0 && afterWait - timestamps[0]! >= windowMs)
+          timestamps.shift()
+      }
+
+      const stamped = Date.now()
+      lastRequestAt = stamped
+      timestamps.push(stamped)
+    },
+  }
+}
+
 async function listD1Databases(
   apiBase: string,
   accountId: string,
   headers: Record<string, string>,
   fetchFn: typeof globalThis.fetch,
-): Promise<CloudflareD1Database[]> {
+): Promise<D1InventoryResult> {
   const databases: CloudflareD1Database[] = []
-  for (let page = 1; page <= 10; page++) {
+  const seenUuids = new Set<string>()
+  let truncated = false
+
+  for (let page = 1; page <= MAX_D1_LIST_PAGES; page++) {
     const res = await fetchFn(
-      `${apiBase}/accounts/${encodeURIComponent(accountId)}/d1/database?per_page=100&page=${page}`,
+      `${apiBase}/accounts/${encodeURIComponent(accountId)}/d1/database?per_page=${D1_LIST_PER_PAGE}&page=${page}`,
       { headers },
     )
     if (!res.ok)
@@ -498,17 +634,49 @@ async function listD1Databases(
     const payload = await res.json() as {
       success?: boolean
       result?: CloudflareD1Database[]
-      result_info?: { total_pages?: number }
+      result_info?: {
+        page?: number
+        per_page?: number
+        count?: number
+        total_count?: number
+        total_pages?: number
+      }
     }
     if (payload.success === false)
       throw new Error('Cloudflare D1 database inventory returned an API error.')
+
     const rows = payload.result ?? []
-    databases.push(...rows)
-    const totalPages = payload.result_info?.total_pages ?? 1
-    if (page >= totalPages || rows.length === 0)
+    for (const row of rows) {
+      if (!seenUuids.has(row.uuid)) {
+        seenUuids.add(row.uuid)
+        databases.push(row)
+      }
+    }
+
+    const info = payload.result_info
+    const perPage = typeof info?.per_page === 'number' && info.per_page > 0 ? info.per_page : D1_LIST_PER_PAGE
+    const totalCount = typeof info?.total_count === 'number' && info.total_count >= 0 ? info.total_count : null
+    const totalPages = typeof info?.total_pages === 'number' && info.total_pages > 0
+      ? info.total_pages
+      : totalCount !== null
+        ? Math.max(1, Math.ceil(totalCount / perPage))
+        : null
+
+    const reachedEnd = rows.length === 0
+      || (totalCount !== null && databases.length >= totalCount)
+      || (totalPages !== null && page >= totalPages)
+      || (totalPages === null && totalCount === null && rows.length < perPage)
+
+    if (reachedEnd)
       break
+
+    if (page === MAX_D1_LIST_PAGES) {
+      truncated = true
+      break
+    }
   }
-  return databases
+
+  return { databases, truncated }
 }
 
 async function resolveScopedDatabases(
@@ -517,13 +685,13 @@ async function resolveScopedDatabases(
   headers: Record<string, string>,
   fetchFn: typeof globalThis.fetch,
   env?: Readonly<Record<string, string>>,
-): Promise<CloudflareD1Database[]> {
-  const allDatabases = await listD1Databases(apiBase, accountId, headers, fetchFn)
+): Promise<D1InventoryResult> {
+  const { databases: allDatabases, truncated } = await listD1Databases(apiBase, accountId, headers, fetchFn)
   const explicitIds = new Set(parseCsvList(env?.D1_DATABASE_IDS))
   const prefixes = parseCsvList(env?.D1_DATABASE_PREFIXES)
   const hasExplicitScope = explicitIds.size > 0 || prefixes.length > 0
 
-  return allDatabases.filter((db) => {
+  const scoped = allDatabases.filter((db) => {
     const isExplicitMatch = explicitIds.has(db.uuid) || explicitIds.has(db.name)
     if (isExplicitMatch)
       return true
@@ -533,110 +701,170 @@ async function resolveScopedDatabases(
       return true
     return prefixes.some(prefix => db.name.startsWith(prefix))
   })
+
+  return { databases: scoped, truncated }
 }
 
-async function queryD1DatabaseWindow(
+async function executeD1Graphql(
   apiBase: string,
-  accountId: string,
-  databaseId: string,
   headers: Record<string, string>,
   fetchFn: typeof globalThis.fetch,
-  window: { start: string, end: string },
-  orderBy: D1OrderByClause,
-  limit = 100,
-): Promise<CloudflareD1Group[]> {
-  const res = await fetchFn(`${apiBase}/graphql`, {
-    method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      query: buildD1QueriesGraphql(orderBy),
-      variables: {
-        accountTag: accountId,
-        databaseId,
-        dateStart: window.start,
-        dateEnd: window.end,
-        limit,
-      },
-    }),
-  })
-  if (!res.ok)
-    throw new Error(`Cloudflare D1 GraphQL query failed with HTTP ${res.status}.`)
-  const payload = await res.json() as {
-    errors?: Array<{ message?: string }>
-    data?: {
-      viewer?: {
-        accounts?: Array<{ d1QueriesAdaptiveGroups?: CloudflareD1Group[] }>
+  pacer: GraphqlPacer,
+  query: string,
+  variables: Record<string, unknown>,
+): Promise<CloudflareGraphqlAccountPayload> {
+  for (let attempt = 0; attempt <= MAX_GRAPHQL_RETRIES; attempt++) {
+    await pacer.waitTurn()
+    const res = await fetchFn(`${apiBase}/graphql`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, variables }),
+    })
+
+    if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
+      if (attempt < MAX_GRAPHQL_RETRIES) {
+        await sleep(parseRetryAfterMs(res.headers?.get?.('retry-after') ?? null, attempt))
+        continue
+      }
+      throw new Error(`Cloudflare D1 GraphQL query failed with HTTP ${res.status} after ${MAX_GRAPHQL_RETRIES + 1} attempts.`)
+    }
+
+    if (!res.ok)
+      throw new Error(`Cloudflare D1 GraphQL query failed with HTTP ${res.status}.`)
+
+    const payload = await res.json() as {
+      errors?: Array<{ message?: string, extensions?: { code?: string } }>
+      data?: {
+        viewer?: {
+          accounts?: CloudflareGraphqlAccountPayload[]
+        }
+      }
+    }
+    if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+      const firstMessage = payload.errors[0]?.message ?? 'unknown error'
+      if (attempt < MAX_GRAPHQL_RETRIES && /rate\s*limit|too\s*many\s*requests|quota/i.test(firstMessage)) {
+        await sleep(parseRetryAfterMs(res.headers?.get?.('retry-after') ?? null, attempt))
+        continue
+      }
+      throw new Error(`Cloudflare D1 GraphQL error: ${firstMessage}.`)
+    }
+    return payload.data?.viewer?.accounts?.[0] ?? {}
+  }
+
+  throw new Error('Cloudflare D1 GraphQL query exhausted retries.')
+}
+
+function mergeRankedGroups(
+  map: Map<string, AggregatedQuery>,
+  db: CloudflareD1Database,
+  rankedSets: ReadonlyArray<readonly CloudflareD1Group[]>,
+): void {
+  // Deduplicate raw SQL rows returned across multiple orderings before summing normalized patterns.
+  const seenRawQueries = new Set<string>()
+  for (const groups of rankedSets) {
+    for (const group of groups) {
+      const rawQuery = group.dimensions?.query ?? ''
+      const rowDbId = group.dimensions?.databaseId?.trim() || db.uuid
+      if (rowDbId !== db.uuid || !rawQuery)
+        continue
+      const rawKey = `${rowDbId}\0${rawQuery}`
+      if (seenRawQueries.has(rawKey))
+        continue
+      seenRawQueries.add(rawKey)
+
+      const queryPattern = stripSqlLiterals(rawQuery)
+      if (!queryPattern)
+        continue
+      const key = `${db.uuid}\0${queryPattern}`
+      const count = Number(group.count ?? 0)
+      const rowsRead = Number(group.sum?.rowsRead ?? 0)
+      const rowsWritten = Number(group.sum?.rowsWritten ?? 0)
+      const durationMs = Number(group.sum?.queryDurationMs ?? group.sum?.durationMs ?? 0)
+      const existing = map.get(key)
+      if (existing) {
+        existing.count += count
+        existing.rowsRead += rowsRead
+        existing.rowsWritten += rowsWritten
+        existing.durationMs += durationMs
+      }
+      else {
+        map.set(key, {
+          databaseId: db.uuid,
+          databaseName: db.name,
+          queryPattern,
+          count,
+          rowsRead,
+          rowsWritten,
+          durationMs,
+        })
       }
     }
   }
-  if (Array.isArray(payload.errors) && payload.errors.length > 0)
-    throw new Error(`Cloudflare D1 GraphQL error: ${payload.errors[0]?.message ?? 'unknown error'}.`)
-  return payload.data?.viewer?.accounts?.[0]?.d1QueriesAdaptiveGroups ?? []
 }
 
-async function collectDatabaseQueries(
+async function collectSingleWindowDatabaseQueries(
+  apiBase: string,
+  accountId: string,
+  db: CloudflareD1Database,
+  headers: Record<string, string>,
+  fetchFn: typeof globalThis.fetch,
+  pacer: GraphqlPacer,
+  window: { start: string, end: string },
+  limit = 100,
+): Promise<Map<string, AggregatedQuery>> {
+  const map = new Map<string, AggregatedQuery>()
+  const account = await executeD1Graphql(apiBase, headers, fetchFn, pacer, D1_SINGLE_WINDOW_GRAPHQL, {
+    accountTag: accountId,
+    databaseId: db.uuid,
+    dateStart: window.start,
+    dateEnd: window.end,
+    limit,
+  })
+  mergeRankedGroups(map, db, [
+    account.byRowsRead ?? account.d1QueriesAdaptiveGroups ?? [],
+    account.byRowsWritten ?? [],
+    account.byDuration ?? [],
+  ])
+  return map
+}
+
+async function collectDualWindowFleetQueries(
   apiBase: string,
   accountId: string,
   databases: readonly CloudflareD1Database[],
   headers: Record<string, string>,
   fetchFn: typeof globalThis.fetch,
-  window: { start: string, end: string },
+  pacer: GraphqlPacer,
+  windows: { current: { start: string, end: string }, prior: { start: string, end: string } },
   limit = 100,
-): Promise<Map<string, AggregatedQuery>> {
-  const map = new Map<string, AggregatedQuery>()
+): Promise<{ currentMap: Map<string, AggregatedQuery>, priorMap: Map<string, AggregatedQuery> }> {
+  const currentMap = new Map<string, AggregatedQuery>()
+  const priorMap = new Map<string, AggregatedQuery>()
 
+  // Query each database sequentially with combined aliases (1 GraphQL request per DB) to respect Cloudflare quota.
   for (const db of databases) {
-    // Query top groups per metric so read ranking never hides write or duration violations.
-    const rankedSets = await Promise.all(
-      D1_ORDER_BY_CLAUSES.map(orderBy =>
-        queryD1DatabaseWindow(apiBase, accountId, db.uuid, headers, fetchFn, window, orderBy, limit),
-      ),
-    )
-
-    // Deduplicate raw SQL rows returned across multiple orderings before summing normalized patterns.
-    const seenRawQueries = new Set<string>()
-    for (const groups of rankedSets) {
-      for (const group of groups) {
-        const rawQuery = group.dimensions?.query ?? ''
-        const rowDbId = group.dimensions?.databaseId?.trim() || db.uuid
-        if (rowDbId !== db.uuid || !rawQuery)
-          continue
-        const rawKey = `${rowDbId}\0${rawQuery}`
-        if (seenRawQueries.has(rawKey))
-          continue
-        seenRawQueries.add(rawKey)
-
-        const queryPattern = stripSqlLiterals(rawQuery)
-        if (!queryPattern)
-          continue
-        const key = `${db.uuid}\0${queryPattern}`
-        const count = Number(group.count ?? 0)
-        const rowsRead = Number(group.sum?.rowsRead ?? 0)
-        const rowsWritten = Number(group.sum?.rowsWritten ?? 0)
-        const durationMs = Number(group.sum?.queryDurationMs ?? group.sum?.durationMs ?? 0)
-        const existing = map.get(key)
-        if (existing) {
-          existing.count += count
-          existing.rowsRead += rowsRead
-          existing.rowsWritten += rowsWritten
-          existing.durationMs += durationMs
-        }
-        else {
-          map.set(key, {
-            databaseId: db.uuid,
-            databaseName: db.name,
-            queryPattern,
-            count,
-            rowsRead,
-            rowsWritten,
-            durationMs,
-          })
-        }
-      }
-    }
+    const account = await executeD1Graphql(apiBase, headers, fetchFn, pacer, D1_DUAL_WINDOW_GRAPHQL, {
+      accountTag: accountId,
+      databaseId: db.uuid,
+      currentStart: windows.current.start,
+      currentEnd: windows.current.end,
+      priorStart: windows.prior.start,
+      priorEnd: windows.prior.end,
+      limit,
+    })
+    mergeRankedGroups(currentMap, db, [
+      account.currentByRowsRead ?? account.d1QueriesAdaptiveGroups ?? [],
+      account.currentByRowsWritten ?? [],
+      account.currentByDuration ?? [],
+    ])
+    mergeRankedGroups(priorMap, db, [
+      account.priorByRowsRead ?? [],
+      account.priorByRowsWritten ?? [],
+      account.priorByDuration ?? [],
+    ])
   }
 
-  return map
+  return { currentMap, priorMap }
 }
 
 export const tools = {
@@ -654,7 +882,7 @@ export const tools = {
       const headers = { Authorization: `Bearer ${ctx.secrets?.CLOUDFLARE_API_TOKEN ?? ''}` }
       const targetId = args.databaseId.trim()
 
-      const scoped = await resolveScopedDatabases(apiBase, accountId, headers, fetchFn, ctx.env)
+      const { databases: scoped } = await resolveScopedDatabases(apiBase, accountId, headers, fetchFn, ctx.env)
       const matched = scoped.find(db => db.uuid === targetId)
       if (!matched)
         throw new Error(`D1 database "${targetId}" is outside the configured review scope.`)
@@ -668,7 +896,8 @@ export const tools = {
         start: formatUtcDate(new Date(todayUtcMs - days * 86_400_000)),
         end: formatUtcDate(new Date(todayUtcMs - 86_400_000)),
       }
-      const aggregated = await collectDatabaseQueries(apiBase, accountId, [matched], headers, fetchFn, window, 100)
+      const pacer = createGraphqlPacer(ctx.env)
+      const aggregated = await collectSingleWindowDatabaseQueries(apiBase, accountId, matched, headers, fetchFn, pacer, window, 100)
       const allRows = [...aggregated.values()]
       // Reserve top slots across reads, writes, and duration so write/duration leaders are never truncated.
       const selected = new Map<string, AggregatedQuery>()
@@ -700,20 +929,26 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
   const durationMsThreshold = parsePositiveNumber(ctx.env?.D1_DURATION_MS_THRESHOLD, DEFAULT_DURATION_MS_THRESHOLD)
   const regressionRatio = parsePositiveNumber(ctx.env?.D1_REGRESSION_RATIO, DEFAULT_REGRESSION_RATIO)
 
-  const scopedDatabases = await resolveScopedDatabases(apiBase, accountId, headers, fetchFn, ctx.env)
+  const { databases: scopedDatabases, truncated: inventoryTruncated } = await resolveScopedDatabases(apiBase, accountId, headers, fetchFn, ctx.env)
 
-  if (scopedDatabases.length === 0) {
+  if (scopedDatabases.length === 0 && !inventoryTruncated) {
     return ctx.stateIssue
       ? { closeStateIssue: true, title: 'D1 query review: no scoped databases', body: 'No matching production D1 databases were found.' }
       : null
   }
 
   const windows = buildUtcDateWindows(ctx.env?.D1_AS_OF_DATE)
+  const pacer = createGraphqlPacer(ctx.env)
 
-  const [currentMap, priorMap] = await Promise.all([
-    collectDatabaseQueries(apiBase, accountId, scopedDatabases, headers, fetchFn, windows.current),
-    collectDatabaseQueries(apiBase, accountId, scopedDatabases, headers, fetchFn, windows.prior),
-  ])
+  const { currentMap, priorMap } = await collectDualWindowFleetQueries(
+    apiBase,
+    accountId,
+    scopedDatabases,
+    headers,
+    fetchFn,
+    pacer,
+    windows,
+  )
 
   const flagged: FlaggedD1Query[] = []
   for (const [key, current] of currentMap.entries()) {
@@ -765,7 +1000,7 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
 
   flagged.sort((a, b) => (b.current.rowsRead - a.current.rowsRead) || (b.current.durationMs - a.current.durationMs))
 
-  if (flagged.length === 0) {
+  if (flagged.length === 0 && !inventoryTruncated) {
     return ctx.stateIssue
       ? {
           closeStateIssue: true,
@@ -776,13 +1011,16 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
   }
 
   return {
-    prompt: [
-      'Review the high-cost and regressed Cloudflare D1 queries in `.pulld-context.json` (SQL literals and comments have been stripped; keep production read-only).',
-      'Use `pulld tool cf-d1-query-summary --database-id <uuid>` to drill into a scoped database if needed.',
-      'Trace expensive queries to source code, schema, and indexes, verify improved plans locally with fixtures, propose a minimal verified fix PR when practical, and update the tracking issue.',
-    ].join(' '),
+    prompt: inventoryTruncated && flagged.length === 0
+      ? 'Cloudflare D1 database inventory reached the pagination limit before covering all databases; inspect remaining coverage and update the tracking issue without closing it.'
+      : [
+          'Review the high-cost and regressed Cloudflare D1 queries in `.pulld-context.json` (SQL literals and comments have been stripped; keep production read-only).',
+          'Use `pulld tool cf-d1-query-summary --database-id <uuid>` to drill into a scoped database if needed.',
+          'Trace expensive queries to source code, schema, and indexes, verify improved plans locally with fixtures, propose a minimal verified fix PR when practical, and update the tracking issue.',
+        ].join(' '),
     context: {
       windows,
+      inventoryTruncated,
       databases: scopedDatabases.map(db => ({ uuid: db.uuid, name: db.name })),
       flaggedQueries: flagged.slice(0, 20).map(item => ({
         databaseId: item.databaseId,

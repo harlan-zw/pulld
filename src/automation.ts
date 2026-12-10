@@ -37,6 +37,7 @@ const execFileAsync = promisify(execFile)
 export const DEFAULT_AUTOMATION_TIMEOUT_MS = 60_000
 export const MAX_AUTOMATION_EXEC_OUTPUT_BYTES = 64 * 1024
 export const MAX_AUTOMATION_GH_OUTPUT_BYTES = 64 * 1024
+export const MAX_AUTOMATION_GH_JSON_OUTPUT_BYTES = 1024 * 1024
 export const MAX_AUTOMATION_MODEL_CHARS = 128
 export const MAX_AUTOMATION_VERIFY_CHARS = 4_000
 export const MAX_AUTOMATION_TEXT_FIELD_CHARS = 16_000
@@ -1459,7 +1460,7 @@ function createAutomationGhClient(options: {
   spawnProcess: AutomationProcessRunner
   getScrubOpts: () => ScrubberOptions
 }): AutomationGhClient {
-  const runGh = async (args: readonly string[]): Promise<AutomationProcessOutput> => {
+  const runGh = async (args: readonly string[], maxOutputBytes: number): Promise<AutomationProcessOutput> => {
     const validated = validateReadOnlyGhArgs(args)
     if (validated._tag === 'Err')
       throw new Error(validated.error.message)
@@ -1479,7 +1480,7 @@ function createAutomationGhClient(options: {
         GH_PROMPT_DISABLED: '1',
         NO_COLOR: '1',
       },
-      maxOutputBytes: MAX_AUTOMATION_GH_OUTPUT_BYTES,
+      maxOutputBytes,
       signal: options.signal,
     })
 
@@ -1492,16 +1493,16 @@ function createAutomationGhClient(options: {
 
   return {
     async text(args: readonly string[]): Promise<string> {
-      const output = await runGh(args)
+      const output = await runGh(args, MAX_AUTOMATION_GH_OUTPUT_BYTES)
       const capped = output.stdout.length > MAX_AUTOMATION_GH_OUTPUT_BYTES
         ? truncateOutput(output.stdout, MAX_AUTOMATION_GH_OUTPUT_BYTES)
         : output.stdout
       return redactSecrets(capped, options.getScrubOpts())
     },
     async json<T = unknown>(args: readonly string[]): Promise<T> {
-      const output = await runGh(args)
-      if (output.stdoutTruncated || Buffer.byteLength(output.stdout, 'utf8') > MAX_AUTOMATION_GH_OUTPUT_BYTES)
-        throw new Error(`gh json output exceeded ${MAX_AUTOMATION_GH_OUTPUT_BYTES} byte limit.`)
+      const output = await runGh(args, MAX_AUTOMATION_GH_JSON_OUTPUT_BYTES)
+      if (output.stdoutTruncated || Buffer.byteLength(output.stdout, 'utf8') > MAX_AUTOMATION_GH_JSON_OUTPUT_BYTES)
+        throw new Error(`gh json output exceeded ${MAX_AUTOMATION_GH_JSON_OUTPUT_BYTES} byte limit.`)
       let parsed: unknown
       try {
         parsed = JSON.parse(output.stdout)
