@@ -115,16 +115,21 @@ export function routeCheckRunEvent(eventPayload: JsonObject | undefined): CheckR
   }
 }
 
-function isPulldCiContext(name: string): boolean {
-  const normalized = name.trim().toLowerCase()
-  return isPulldCheckRunName(normalized) || normalized.endsWith('/ pulld')
+const PULLD_OWNED_CI_CONTEXTS = new Set([
+  'pulld',
+  'pulld / review',
+  'pulld / repair',
+  'pulld / verify',
+  'review / pulld',
+])
+
+function isPulldOwnedCiContext(name: string): boolean {
+  return PULLD_OWNED_CI_CONTEXTS.has(name.trim().toLowerCase())
 }
 
-/** Required contexts that GitHub enforces on the base branch, without Pulld's own checks. */
+/** Required contexts that GitHub enforces on the base branch, without unpinned Pulld self-checks. */
 export function enforcedRequiredContexts(read: RequiredContextsRead): string[] {
-  if (read._tag === 'Unknown')
-    return []
-  return [...new Set(read.contexts.map(context => context.trim()).filter(context => context.length > 0 && !isPulldCiContext(context)))]
+  return [...new Set(enforcedRequiredChecks(read).map(check => check.context))]
 }
 
 /** Required check specs that GitHub enforces on the base branch, preserving source app pinning when known. */
@@ -137,11 +142,14 @@ export function enforcedRequiredChecks(read: RequiredContextsRead): RequiredChec
   const out: RequiredCheckSpec[] = []
   for (const item of raw) {
     const context = item.context.trim()
-    if (context.length === 0 || isPulldCiContext(context))
+    if (context.length === 0)
       continue
     const appId = typeof item.appId === 'number' && Number.isInteger(item.appId) && item.appId > 0
       ? item.appId
       : undefined
+    // Never drop app-pinned required checks or non-exact names (e.g. `pulld-integration`).
+    if (appId === undefined && isPulldOwnedCiContext(context))
+      continue
     const key = `${context}\0${appId ?? ''}`
     if (seen.has(key))
       continue
@@ -175,10 +183,23 @@ export function computeHeadCiAssessment(input: {
   commitStatuses?: readonly HeadCommitStatusInput[]
   requiredContexts: RequiredContextsRead
 }): HeadCiAssessment {
-  const externalCheckRuns = input.checkRuns.filter(run => run.name.trim().length > 0 && !isPulldCiContext(run.name))
-  const externalStatuses = (input.commitStatuses ?? []).filter(status => status.context.trim().length > 0 && !isPulldCiContext(status.context))
-
   const enforcedChecks = enforcedRequiredChecks(input.requiredContexts)
+  const externalCheckRuns = input.checkRuns.filter((run) => {
+    const name = run.name.trim()
+    if (name.length === 0)
+      return false
+    if (isPulldOwnedCiContext(name) && !enforcedChecks.some(spec => checkRunMatchesSpec(run, spec)))
+      return false
+    return true
+  })
+  const externalStatuses = (input.commitStatuses ?? []).filter((status) => {
+    const context = status.context.trim()
+    if (context.length === 0)
+      return false
+    if (isPulldOwnedCiContext(context) && !enforcedChecks.some(spec => commitStatusMatchesSpec(status, spec)))
+      return false
+    return true
+  })
   const passingRuns: Array<{ name: string, appId?: number | null }> = []
   const unresolvedRuns: Array<{ name: string, appId?: number | null }> = []
   const passingStatuses: Array<{ context: string }> = []

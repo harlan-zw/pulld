@@ -351,6 +351,16 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
       checkRuns: [green('ci / build'), green('ci / test')],
       requiredContexts: { _tag: 'Known', contexts: ['ci / build', 'ci / test', 'pulld / review'] },
     })).toBe('passed')
+
+    // Non-exact names like `pulld-integration` and app-pinned contexts are never dropped from required checks.
+    expect(computeHeadCiStatus({
+      checkRuns: [green('lint')],
+      requiredContexts: {
+        _tag: 'Known',
+        contexts: ['pulld-integration'],
+        checks: [{ context: 'pulld-integration', appId: 15368 }],
+      },
+    })).toBe('pending')
   })
 
   it('scores pending CI as passing only when GitHub enforces required checks', () => {
