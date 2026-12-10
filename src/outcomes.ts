@@ -411,24 +411,29 @@ export async function collectGitHubOutcomeRecords(
   ): number | undefined => {
     if (targetRepo && targetRepo !== normalizedRepo)
       return undefined
+    if (targetSha) {
+      const shaLower = targetSha.toLowerCase()
+      const mergeMatches = allMerged.filter(candidate =>
+        candidate.number !== source.number
+        && candidate.mergedMs < source.mergedMs
+        && candidate.mergeCommitSha.length > 0
+        && candidate.mergeCommitSha.startsWith(shaLower),
+      )
+      if (mergeMatches.length === 1)
+        return mergeMatches[0]!.number
+      const headMatches = allMerged.filter(candidate =>
+        candidate.number !== source.number
+        && candidate.mergedMs < source.mergedMs
+        && candidate.headSha.length > 0
+        && candidate.headSha.startsWith(shaLower),
+      )
+      if (headMatches.length === 1)
+        return headMatches[0]!.number
+    }
     if (targetPrNumber !== undefined) {
       const target = byNumber.get(targetPrNumber)
       if (target && target.number !== source.number && target.mergedMs < source.mergedMs)
         return target.number
-      return undefined
-    }
-    if (targetSha) {
-      const shaLower = targetSha.toLowerCase()
-      const matches = allMerged.filter(candidate =>
-        candidate.number !== source.number
-        && candidate.mergedMs < source.mergedMs
-        && (
-          (candidate.mergeCommitSha.length > 0 && candidate.mergeCommitSha.startsWith(shaLower))
-          || (candidate.headSha.length > 0 && candidate.headSha.startsWith(shaLower))
-        ),
-      )
-      if (matches.length === 1)
-        return matches[0]!.number
     }
     return undefined
   }
