@@ -47,7 +47,7 @@ export const PROVIDER_TIER_MODELS: Record<ConcreteAgentBackend, Record<ModelTier
 export interface ResolveProviderModelOptions {
   model?: string
   tier?: ModelTier | string
-  env?: NodeJS.ProcessEnv
+  env?: Record<string, string | undefined>
   /**
    * When false (multi-provider failover bridge), ignores global `PULLD_MODEL`
    * so one provider's model ID never leaks into a fallback provider.

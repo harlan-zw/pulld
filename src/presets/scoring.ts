@@ -1,18 +1,9 @@
+import type { ReviewFindingSeverity, ScopeFit, VisionFit, WorthTier } from '../types.ts'
 import type { EaseTier, MergeRiskFloorResult } from './merge-risk.ts'
 import type { ReviewPolicy } from './policy.ts'
 import { BUILTIN_REVIEW_POLICIES } from './policy.ts'
 
-/** Anchored 0..5 Worth bucket (Reach + User Utility + Vision Fit). */
-export type WorthTier = 0 | 1 | 2 | 3 | 4 | 5
-
-/** Project vision alignment for a pull request or issue. */
-export type VisionFit = 'Aligned' | 'Reconsider' | 'Misaligned'
-
-/** Scope alignment between a pull request diff and its linked issue or goal. */
-export type ScopeFit = 'Focused' | 'BatchedFollowUp' | 'ScopeCreep' | 'WrongPremise'
-
-/** Finding severity inside a single pull request review. */
-export type ReviewFindingSeverity = 'critical' | 'high' | 'medium' | 'low'
+export type { ReviewFindingSeverity, ScopeFit, VisionFit, WorthTier }
 
 /** Canonical pull request verdict bucket shown beside Value (`Verdict · V##`). */
 export type PullRequestVerdict = 'Fast' | 'Review' | 'Delicate' | 'Pending' | 'Unproven' | 'Blocked' | 'Reject'
