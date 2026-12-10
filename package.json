@@ -45,6 +45,10 @@
     "./automation": {
       "types": "./dist/types/automation.d.ts",
       "import": "./dist/automation.mjs"
+    },
+    "./automations": {
+      "types": "./dist/types/automations/index.d.ts",
+      "import": "./dist/automations/index.mjs"
     }
   },
   "bin": {

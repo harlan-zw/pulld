@@ -9,7 +9,7 @@ on:
         default: ''
         type: string
       routine:
-        description: Built-in automation routine (ci-review, dependency-updates, stale-prs, or custom).
+        description: Built-in automation routine (ci-review, dependency-updates, stale-prs, perf-review, seo-review, vitals-review, d1-query-review, sentry, daily-checkin, or custom).
         required: false
         default: custom
         type: string

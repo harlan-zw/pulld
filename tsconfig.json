@@ -16,6 +16,9 @@
       ],
       "pulldemon/automation": [
         "./src/automation.ts"
+      ],
+      "pulldemon/automations": [
+        "./src/automations/index.ts"
       ]
     },
     "types": [

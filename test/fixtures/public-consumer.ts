@@ -1,4 +1,5 @@
-import type { AutomationContext, AutomationScriptReturn, RunAutomationScriptOptions } from 'pulldemon/automation'
+import type { AutomationContext, AutomationScriptReturn, RunAutomationScriptOptions, RunBuiltinAutomationOptions } from 'pulldemon/automation'
+import type { BuiltinAutomationModule } from 'pulldemon/automations'
 import type { PulldDaemonOptions } from 'pulldemon/daemon'
 import type { ClaudeAuthenticationOptions } from 'pulldemon/drivers'
 import type { GitHubClient } from 'pulldemon/github'
@@ -8,7 +9,8 @@ import type { JobSpec } from 'pulldemon/protocol'
 import type { SafePublisherOptions } from 'pulldemon/publisher'
 import type { PulldToolRegistry } from 'pulldemon/tools'
 import { definePulldPlugin, ok } from 'pulldemon'
-import { loadRepoToolModule, runAutomationModule, runAutomationScript } from 'pulldemon/automation'
+import { loadRepoToolModule, runAutomationModule, runAutomationScript, runBuiltinAutomationModule } from 'pulldemon/automation'
+import { BUILTIN_AUTOMATION_ROUTINES, resolveBuiltinAutomation } from 'pulldemon/automations'
 import { startPulldDaemon } from 'pulldemon/daemon'
 import { checkClaudeAuthentication, createDefaultDrivers } from 'pulldemon/drivers'
 import { createGitHubClient } from 'pulldemon/github'
@@ -92,6 +94,14 @@ export function runAutomation(options: RunAutomationScriptOptions) {
 
 export function runAutomationMod(options: RunAutomationScriptOptions) {
   return runAutomationModule(options)
+}
+
+export function runBuiltinAutomation(options: RunBuiltinAutomationOptions) {
+  return runBuiltinAutomationModule(options)
+}
+
+export function getBuiltinRoutine(name: string): BuiltinAutomationModule | undefined {
+  return BUILTIN_AUTOMATION_ROUTINES.length > 0 ? resolveBuiltinAutomation(name) : undefined
 }
 
 export function loadToolsModule(workspaceDir: string, scriptPath: string) {

@@ -1,6 +1,6 @@
 import type { AutomationContext, AutomationScriptReturn } from 'pulldemon'
 
-export const secrets = ['CLOUDFLARE_API_TOKEN'] as const
+export const secrets = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'] as const
 
 const DEFAULT_CLOUDFLARE_API = 'https://api.cloudflare.com/client/v4'
 const DEFAULT_READ_ROWS_THRESHOLD = 1_000_000
@@ -10,6 +10,7 @@ const DEFAULT_REGRESSION_RATIO = 1.5
 const REGRESSION_MIN_READ_ROWS = 10_000
 const REGRESSION_MIN_WRITE_ROWS = 1_000
 const REGRESSION_MIN_DURATION_MS = 1_000
+const NON_PROD_DATABASE_NAME_PATTERN = /(?:^|[-_])(?:preview|dev|local|staging)(?:$|[-_])/i
 
 const D1_ORDER_BY_CLAUSES = [
   'sum_rowsRead_DESC',
@@ -18,6 +19,44 @@ const D1_ORDER_BY_CLAUSES = [
 ] as const
 
 type D1OrderByClause = (typeof D1_ORDER_BY_CLAUSES)[number]
+
+const UNAMBIGUOUS_IDENT_PREV_KEYWORDS = new Set([
+  'JOIN',
+  'INTO',
+  'UPDATE',
+  'TABLE',
+  'INDEX',
+  'VIEW',
+  'TRIGGER',
+  'COLUMN',
+  'CONSTRAINT',
+  'REFERENCES',
+  'PRAGMA',
+  'AS',
+])
+
+const SQL_CLAUSE_PAREN_PREFIXES = new Set([
+  'SELECT',
+  'WHERE',
+  'AND',
+  'OR',
+  'NOT',
+  'IN',
+  'EXISTS',
+  'FROM',
+  'JOIN',
+  'ON',
+  'USING',
+  'UNION',
+  'INTERSECT',
+  'EXCEPT',
+  'VALUES',
+  'CASE',
+  'WHEN',
+  'THEN',
+  'ELSE',
+  'AS',
+])
 
 function buildD1QueriesGraphql(orderBy: D1OrderByClause): string {
   return `
@@ -101,6 +140,14 @@ interface ToolRunContext {
   fetch?: typeof globalThis.fetch
 }
 
+type SqlToken
+  = | { kind: 'space', text: ' ' }
+    | { kind: 'word', text: string, upper: string }
+    | { kind: 'double-quoted', text: string }
+    | { kind: 'quoted-ident', text: string }
+    | { kind: 'literal', text: string }
+    | { kind: 'punct', text: string }
+
 function cloudflareApiBase(env?: Readonly<Record<string, string>>): string {
   return (env?.CLOUDFLARE_API_URL?.trim() || DEFAULT_CLOUDFLARE_API).replace(/\/+$/, '')
 }
@@ -109,7 +156,7 @@ function resolveAccountId(
   env?: Readonly<Record<string, string>>,
   secretBag?: Readonly<Record<string, string>>,
 ): string {
-  const accountId = env?.CLOUDFLARE_ACCOUNT_ID?.trim() || secretBag?.CLOUDFLARE_ACCOUNT_ID?.trim() || ''
+  const accountId = secretBag?.CLOUDFLARE_ACCOUNT_ID?.trim() || env?.CLOUDFLARE_ACCOUNT_ID?.trim() || ''
   if (!accountId)
     throw new Error('D1 query review requires CLOUDFLARE_ACCOUNT_ID.')
   return accountId
@@ -120,6 +167,12 @@ function parsePositiveNumber(raw: string | undefined, fallback: number): number 
     return fallback
   const parsed = Number(raw.trim())
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+}
+
+function parseCsvList(raw: string | undefined): string[] {
+  if (!raw?.trim())
+    return []
+  return raw.split(',').map(item => item.trim()).filter(Boolean)
 }
 
 function formatUtcDate(date: Date): string {
@@ -147,12 +200,92 @@ function buildUtcDateWindows(asOfRaw?: string): {
   }
 }
 
+function findNonSpaceTokenIndex(tokens: readonly SqlToken[], startIdx: number, step: -1 | 1): number {
+  for (let idx = startIdx; idx >= 0 && idx < tokens.length; idx += step) {
+    if (tokens[idx]!.kind !== 'space')
+      return idx
+  }
+  return -1
+}
+
+function isInsideFunctionCallArgs(tokens: readonly SqlToken[], index: number): boolean {
+  let depth = 0
+  for (let idx = index - 1; idx >= 0; idx--) {
+    const token = tokens[idx]!
+    if (token.kind === 'punct' && token.text === ')') {
+      depth++
+      continue
+    }
+    if (token.kind === 'punct' && token.text === '(') {
+      if (depth > 0) {
+        depth--
+        continue
+      }
+      const beforeParenIdx = findNonSpaceTokenIndex(tokens, idx - 1, -1)
+      const beforeParen = beforeParenIdx >= 0 ? tokens[beforeParenIdx] : undefined
+      return beforeParen?.kind === 'word' && !SQL_CLAUSE_PAREN_PREFIXES.has(beforeParen.upper)
+    }
+  }
+  return false
+}
+
+function isUnambiguousDoubleQuotedIdentifier(tokens: readonly SqlToken[], index: number): boolean {
+  const prevIdx = findNonSpaceTokenIndex(tokens, index - 1, -1)
+  const nextIdx = findNonSpaceTokenIndex(tokens, index + 1, 1)
+  const prev = prevIdx >= 0 ? tokens[prevIdx] : undefined
+  const next = nextIdx >= 0 ? tokens[nextIdx] : undefined
+
+  // Qualified identifiers: schema."table", table."col", "table".col
+  if (prev?.kind === 'punct' && prev.text === '.')
+    return true
+  if (next?.kind === 'punct' && next.text === '.')
+    return true
+
+  if (prev?.kind === 'word') {
+    if (UNAMBIGUOUS_IDENT_PREV_KEYWORDS.has(prev.upper))
+      return true
+
+    // FROM "table" in SELECT/DELETE/UPDATE clauses, excluding IS [NOT] DISTINCT FROM "val" and function calls like TRIM(... FROM "val").
+    if (prev.upper === 'FROM') {
+      const prev2Idx = findNonSpaceTokenIndex(tokens, prevIdx - 1, -1)
+      const prev2 = prev2Idx >= 0 ? tokens[prev2Idx] : undefined
+      if (prev2?.kind === 'word' && prev2.upper === 'DISTINCT')
+        return false
+      if (isInsideFunctionCallArgs(tokens, prevIdx))
+        return false
+      return true
+    }
+
+    // ALTER TABLE ... RENAME TO "new_name"
+    if (prev.upper === 'TO') {
+      const prev2Idx = findNonSpaceTokenIndex(tokens, prevIdx - 1, -1)
+      const prev2 = prev2Idx >= 0 ? tokens[prev2Idx] : undefined
+      if (prev2?.kind === 'word' && prev2.upper === 'RENAME')
+        return true
+    }
+
+    // UPDATE "t" SET "col" = ?
+    if (prev.upper === 'SET' && next?.kind === 'punct' && next.text === '=')
+      return true
+
+    // CREATE/DROP TABLE IF [NOT] EXISTS "t"
+    if (prev.upper === 'EXISTS') {
+      const prev2Idx = findNonSpaceTokenIndex(tokens, prevIdx - 1, -1)
+      const prev2 = prev2Idx >= 0 ? tokens[prev2Idx] : undefined
+      if (prev2?.kind === 'word' && (prev2.upper === 'IF' || prev2.upper === 'NOT'))
+        return true
+    }
+  }
+
+  return false
+}
+
 /**
- * Tokenizes SQLite text to remove comments and strip string, blob, and numeric literals
- * so customer values in SQL queries never enter agent context or GitHub issues.
+ * Tokenizes SQLite text to remove comments and strip string, blob, numeric, and
+ * value-position double-quoted literals so customer values never enter agent context or GitHub issues.
  */
-function stripSqlLiterals(rawQuery: string): string {
-  const out: string[] = []
+export function stripSqlLiterals(rawQuery: string): string {
+  const tokens: SqlToken[] = []
   let i = 0
   const len = rawQuery.length
 
@@ -160,6 +293,10 @@ function stripSqlLiterals(rawQuery: string): string {
   const isIdentCont = (ch: string): boolean => /\w|\$/.test(ch)
   const isDigit = (ch: string): boolean => ch >= '0' && ch <= '9'
   const isHex = (ch: string): boolean => /[0-9a-f]/i.test(ch)
+  const pushSpace = (): void => {
+    if (tokens.length > 0 && tokens[tokens.length - 1]!.kind !== 'space')
+      tokens.push({ kind: 'space', text: ' ' })
+  }
 
   while (i < len) {
     const ch = rawQuery[i]!
@@ -167,8 +304,7 @@ function stripSqlLiterals(rawQuery: string): string {
 
     // Whitespace
     if (/\s/.test(ch)) {
-      if (out.length > 0 && out[out.length - 1] !== ' ')
-        out.push(' ')
+      pushSpace()
       i++
       continue
     }
@@ -178,8 +314,7 @@ function stripSqlLiterals(rawQuery: string): string {
       i += 2
       while (i < len && rawQuery[i] !== '\n')
         i++
-      if (out.length > 0 && out[out.length - 1] !== ' ')
-        out.push(' ')
+      pushSpace()
       continue
     }
 
@@ -189,8 +324,7 @@ function stripSqlLiterals(rawQuery: string): string {
       while (i < len && !(rawQuery[i] === '*' && rawQuery[i + 1] === '/'))
         i++
       i = Math.min(len, i + 2)
-      if (out.length > 0 && out[out.length - 1] !== ' ')
-        out.push(' ')
+      pushSpace()
       continue
     }
 
@@ -208,7 +342,7 @@ function stripSqlLiterals(rawQuery: string): string {
         }
         i++
       }
-      out.push('?')
+      tokens.push({ kind: 'literal', text: '?' })
       continue
     }
 
@@ -226,27 +360,45 @@ function stripSqlLiterals(rawQuery: string): string {
         }
         i++
       }
-      out.push('\'?\'')
+      tokens.push({ kind: 'literal', text: '\'?\'' })
       continue
     }
 
-    // Quoted identifiers: "ident", `ident`, [ident]
-    if (ch === '"' || ch === '`') {
-      const quote = ch
+    // Double-quoted token: SQLite accepts "..." as a string literal in DML unless in an unambiguous identifier position.
+    if (ch === '"') {
       const start = i
       i++
       while (i < len) {
-        if (rawQuery[i] === quote && rawQuery[i + 1] === quote) {
+        if (rawQuery[i] === '"' && rawQuery[i + 1] === '"') {
           i += 2
           continue
         }
-        if (rawQuery[i] === quote) {
+        if (rawQuery[i] === '"') {
           i++
           break
         }
         i++
       }
-      out.push(rawQuery.slice(start, i))
+      tokens.push({ kind: 'double-quoted', text: rawQuery.slice(start, i) })
+      continue
+    }
+
+    // Backtick and bracket quoted identifiers: `ident`, [ident]
+    if (ch === '`') {
+      const start = i
+      i++
+      while (i < len) {
+        if (rawQuery[i] === '`' && rawQuery[i + 1] === '`') {
+          i += 2
+          continue
+        }
+        if (rawQuery[i] === '`') {
+          i++
+          break
+        }
+        i++
+      }
+      tokens.push({ kind: 'quoted-ident', text: rawQuery.slice(start, i) })
       continue
     }
     if (ch === '[') {
@@ -256,7 +408,7 @@ function stripSqlLiterals(rawQuery: string): string {
         i++
       if (i < len)
         i++
-      out.push(rawQuery.slice(start, i))
+      tokens.push({ kind: 'quoted-ident', text: rawQuery.slice(start, i) })
       continue
     }
 
@@ -296,7 +448,7 @@ function stripSqlLiterals(rawQuery: string): string {
           }
         }
       }
-      out.push('?')
+      tokens.push({ kind: 'literal', text: '?' })
       continue
     }
 
@@ -306,12 +458,24 @@ function stripSqlLiterals(rawQuery: string): string {
       i++
       while (i < len && isIdentCont(rawQuery[i]!))
         i++
-      out.push(rawQuery.slice(start, i))
+      const word = rawQuery.slice(start, i)
+      tokens.push({ kind: 'word', text: word, upper: word.toUpperCase() })
       continue
     }
 
-    out.push(ch)
+    tokens.push({ kind: 'punct', text: ch })
     i++
+  }
+
+  const out: string[] = []
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const token = tokens[idx]!
+    if (token.kind === 'double-quoted') {
+      out.push(isUnambiguousDoubleQuotedIdentifier(tokens, idx) ? token.text : '?')
+    }
+    else {
+      out.push(token.text)
+    }
   }
 
   return out.join('').trim().slice(0, 300)
@@ -355,14 +519,19 @@ async function resolveScopedDatabases(
   env?: Readonly<Record<string, string>>,
 ): Promise<CloudflareD1Database[]> {
   const allDatabases = await listD1Databases(apiBase, accountId, headers, fetchFn)
-  const explicitFilter = env?.D1_DATABASE_IDS?.trim()
-    ? new Set(env.D1_DATABASE_IDS.split(',').map(item => item.trim()).filter(Boolean))
-    : null
+  const explicitIds = new Set(parseCsvList(env?.D1_DATABASE_IDS))
+  const prefixes = parseCsvList(env?.D1_DATABASE_PREFIXES)
+  const hasExplicitScope = explicitIds.size > 0 || prefixes.length > 0
 
   return allDatabases.filter((db) => {
-    if (explicitFilter)
-      return explicitFilter.has(db.uuid) || explicitFilter.has(db.name)
-    return !/(?:^|[-_])(?:preview|dev|local|staging)(?:$|[-_])/i.test(db.name)
+    const isExplicitMatch = explicitIds.has(db.uuid) || explicitIds.has(db.name)
+    if (isExplicitMatch)
+      return true
+    if (NON_PROD_DATABASE_NAME_PATTERN.test(db.name))
+      return false
+    if (!hasExplicitScope)
+      return true
+    return prefixes.some(prefix => db.name.startsWith(prefix))
   })
 }
 
@@ -477,7 +646,7 @@ export const tools = {
       databaseId: { type: 'string', required: true, description: 'Cloudflare D1 database UUID within configured scope.' },
       days: { type: 'int', required: false, min: 1, max: 30, description: 'Trailing complete UTC days (1-30, default 7).' },
     },
-    secrets: ['CLOUDFLARE_API_TOKEN'],
+    secrets: ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'],
     async run(args: { databaseId: string, days?: number }, ctx: ToolRunContext) {
       const apiBase = cloudflareApiBase(ctx.env)
       const accountId = resolveAccountId(ctx.env, ctx.secrets)

@@ -99,6 +99,27 @@ describe('parseAutomationReturn', () => {
         body: 'Cleared bearer Bearer ***',
       },
     })
+
+    const upsert = parseAutomationReturn({
+      upsertStateIssue: true,
+      reason: 'Suspect slowdown',
+      title: 'Perf watch (abc1234)',
+      body: 'Suspect token ghp_abcdef1234567890abcd',
+    })
+    expect(upsert).toEqual({
+      _tag: 'Ok',
+      value: {
+        _tag: 'UpsertStateIssue',
+        reason: 'Suspect slowdown',
+        title: 'Perf watch (abc1234)',
+        body: 'Suspect token ghp_***',
+      },
+    })
+
+    expect(parseAutomationReturn({ upsertStateIssue: true, body: 'missing title' })._tag).toBe('Err')
+    expect(parseAutomationReturn({ upsertStateIssue: true, title: 'missing body' })._tag).toBe('Err')
+    expect(parseAutomationReturn({ upsertStateIssue: true, title: 'a', body: 'b', prompt: 'conflict' })._tag).toBe('Err')
+    expect(parseAutomationReturn({ closeStateIssue: true, upsertStateIssue: true, title: 'a', body: 'b' })._tag).toBe('Err')
   })
 
   it('parses full InvokeAgent decision objects and redacts nested context secrets', () => {

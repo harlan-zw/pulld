@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { loadRepoToolModule, runAutomationModule, runAutomationScript } from 'pulldemon/automation'
+import { loadRepoToolModule, runAutomationModule, runAutomationScript, runBuiltinAutomationModule } from 'pulldemon/automation'
+import { BUILTIN_AUTOMATION_ROUTINES, resolveBuiltinAutomation } from 'pulldemon/automations'
 import { createBuiltinReadTools, createPulldToolRegistry, definePulldTool } from 'pulldemon/tools'
 
 const options = { encoding: 'utf8', timeout: 30_000, maxBuffer: 1024 * 1024 } as const
@@ -11,8 +12,11 @@ if (output.trim())
 if (typeof definePulldTool !== 'function' || typeof createPulldToolRegistry !== 'function' || createBuiltinReadTools().length === 0)
   throw new Error('pulldemon/tools subpath did not export expected runtime functions.')
 
-if (typeof runAutomationScript !== 'function' || typeof runAutomationModule !== 'function' || typeof loadRepoToolModule !== 'function')
+if (typeof runAutomationScript !== 'function' || typeof runAutomationModule !== 'function' || typeof runBuiltinAutomationModule !== 'function' || typeof loadRepoToolModule !== 'function')
   throw new Error('pulldemon/automation subpath did not export expected runtime functions.')
+
+if (BUILTIN_AUTOMATION_ROUTINES.length !== 6 || !resolveBuiltinAutomation('perf-review') || !resolveBuiltinAutomation('d1-query-review'))
+  throw new Error('pulldemon/automations subpath did not export expected built-in routines.')
 
 const help = execFileSync(process.execPath, [fileURLToPath(new URL('../../../bin/pulld.mjs', import.meta.url)), 'help'], options)
 const requiredCommands = ['start', 'ps', 'action', 'submit', 'watch', 'cancel']

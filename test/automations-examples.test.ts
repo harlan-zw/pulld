@@ -1,14 +1,19 @@
 import type { StateIssueContext } from '../src/action.ts'
 import type { AutomationProcessRunner } from '../src/automation.ts'
 import { Buffer } from 'node:buffer'
+import { execFile } from 'node:child_process'
 import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
-import { parseScriptEnvInput, runActionFromEnv } from '../src/action.ts'
-import { loadRepoToolModule, runAutomationModule } from '../src/automation.ts'
+import { parseScriptEnvInput, runAction, runActionFromEnv } from '../src/action.ts'
+import { loadRepoToolModule, runAutomationModule, runBuiltinAutomationModule } from '../src/automation.ts'
+import { stripSqlLiterals } from '../src/automations/d1-query-review.ts'
+import { BUILTIN_AUTOMATION_ROUTINES, resolveBuiltinAutomation } from '../src/automations/index.ts'
 import { createPulldToolRegistry } from '../src/tools.ts'
 
+const execFileAsync = promisify(execFile)
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const tempDirs: string[] = []
 
@@ -713,7 +718,7 @@ describe('examples/automations/d1-query-review.ts', () => {
     })
     expect(regressed._tag).toBe('Ok')
     if (regressed._tag === 'Ok') {
-      expect(regressed.value.secrets).toEqual(['CLOUDFLARE_API_TOKEN'])
+      expect(regressed.value.secrets).toEqual(['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'])
       expect(regressed.value.tools.map(t => t.name)).toEqual(['cf-d1-query-summary'])
       expect(regressed.value.decision._tag).toBe('InvokeAgent')
       if (regressed.value.decision._tag === 'InvokeAgent') {
@@ -779,6 +784,157 @@ describe('examples/automations/d1-query-review.ts', () => {
     if (failed._tag === 'Err')
       expect(failed.error.message).not.toContain(cfToken)
   })
+
+  it('requires CLOUDFLARE_ACCOUNT_ID in strict toolSecrets, unions D1_DATABASE_IDS + D1_DATABASE_PREFIXES, and redacts value-position double quotes', async () => {
+    const accountId = 'cf_account_id_strict_987654321'
+    const queriedDbIds = new Set<string>()
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = requestUrl(input)
+      if (url.includes('/d1/database')) {
+        expect(url).toContain(`/accounts/${accountId}/d1/database`)
+        return jsonResponse({
+          success: true,
+          result: [
+            { uuid: 'db-main', name: 'gsc-main' },
+            { uuid: 'db-explicit-staging', name: 'gsc-explicit-staging' },
+            { uuid: 'db-user-1', name: 'gsc-user-1001' },
+            { uuid: 'db-user-preview', name: 'gsc-user-preview' },
+            { uuid: 'db-pool-1', name: 'gsc-pool-alpha' },
+            { uuid: 'db-pool-staging', name: 'gsc-pool-staging' },
+            { uuid: 'db-unrelated', name: 'other-prod' },
+          ],
+          result_info: { total_pages: 1 },
+        })
+      }
+      if (url.endsWith('/graphql')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { variables?: { databaseId?: string, dateStart?: string } }
+        const dbId = parsed.variables?.databaseId ?? ''
+        queriedDbIds.add(dbId)
+        const isCurrent = parsed.variables?.dateStart === '2026-12-03'
+        return jsonResponse({
+          data: {
+            viewer: {
+              accounts: [{
+                d1QueriesAdaptiveGroups: [{
+                  dimensions: {
+                    databaseId: dbId,
+                    query: 'SELECT "users"."email", "secret-val" FROM "users" WHERE email = "alice@example.com" AND "bob@example.com" = name AND tag IN ("vip", "enterprise")',
+                  },
+                  count: 10,
+                  sum: {
+                    rowsRead: isCurrent && dbId === 'db-user-1' ? 2_000_000 : 100,
+                    rowsWritten: 0,
+                    queryDurationMs: 500,
+                  },
+                }],
+              }],
+            },
+          },
+        })
+      }
+      return jsonResponse({ error: 'unexpected' }, 404)
+    }
+
+    // strictToolSecrets: true fails when CLOUDFLARE_ACCOUNT_ID is missing from toolSecrets
+    const missingAccount = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      env: { PATH: process.env.PATH, CLOUDFLARE_ACCOUNT_ID: accountId },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken },
+      strictToolSecrets: true,
+      fetch: mockFetch,
+    })
+    expect(missingAccount._tag).toBe('Err')
+    if (missingAccount._tag === 'Err')
+      expect(missingAccount.error.message).toContain('CLOUDFLARE_ACCOUNT_ID')
+
+    // With both secrets in toolSecrets + union of D1_DATABASE_IDS and D1_DATABASE_PREFIXES
+    const res = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      scriptEnv: {
+        D1_DATABASE_IDS: 'db-main,gsc-explicit-staging',
+        D1_DATABASE_PREFIXES: 'gsc-user-,gsc-pool-',
+        D1_AS_OF_DATE: '2026-12-10',
+      },
+      toolSecrets: {
+        CLOUDFLARE_API_TOKEN: cfToken,
+        CLOUDFLARE_ACCOUNT_ID: accountId,
+      },
+      strictToolSecrets: true,
+      fetch: mockFetch,
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect([...queriedDbIds].sort()).toEqual(['db-explicit-staging', 'db-main', 'db-pool-1', 'db-user-1'])
+    if (res._tag === 'Ok') {
+      expect(res.value.secrets).toEqual(['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'])
+      expect(res.value.tools[0]?.secrets).toEqual(['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'])
+      expect(res.value.decision._tag).toBe('InvokeAgent')
+      if (res.value.decision._tag === 'InvokeAgent') {
+        const serialized = JSON.stringify(res.value.decision.context)
+        expect(serialized).toContain('FROM \\"users\\"')
+        expect(serialized).toContain('\\"users\\".\\"email\\"')
+        expect(serialized).not.toContain('alice@example.com')
+        expect(serialized).not.toContain('bob@example.com')
+        expect(serialized).not.toContain('secret-val')
+        expect(serialized).not.toContain('enterprise')
+      }
+
+      // Brokered tool also enforces strictToolSecrets + prefix scope
+      const registry = createPulldToolRegistry(res.value.tools)
+      const allowedTool = await registry.execute('cf-d1-query-summary', { 'database-id': 'db-pool-1' }, {
+        repository: 'acme/site',
+        workspaceDir: REPO_ROOT,
+        scriptEnv: { D1_DATABASE_PREFIXES: 'gsc-user-,gsc-pool-' },
+        toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+        strictToolSecrets: true,
+        fetch: mockFetch,
+      })
+      expect(allowedTool.ok).toBe(true)
+
+      const blockedPreview = await registry.execute('cf-d1-query-summary', { 'database-id': 'db-user-preview' }, {
+        repository: 'acme/site',
+        workspaceDir: REPO_ROOT,
+        scriptEnv: { D1_DATABASE_PREFIXES: 'gsc-user-,gsc-pool-' },
+        toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+        strictToolSecrets: true,
+        fetch: mockFetch,
+      })
+      expect(blockedPreview.ok).toBe(false)
+    }
+
+    // Direct SQL double-quote redaction cases (including IS [NOT] DISTINCT FROM, function-call FROM, and ATTACH DATABASE)
+    expect(stripSqlLiterals('SELECT "users"."email" AS "mail" FROM "users" JOIN "orgs" ON "users"."org_id" = "orgs"."id" WHERE email = "alice@example.com"')).toBe(
+      'SELECT "users"."email" AS "mail" FROM "users" JOIN "orgs" ON "users"."org_id" = "orgs"."id" WHERE email = ?',
+    )
+    expect(stripSqlLiterals('SELECT * FROM "users" WHERE email IS DISTINCT FROM "alice@example.com" AND name IS NOT DISTINCT FROM "bob@example.com"')).toBe(
+      'SELECT * FROM "users" WHERE email IS DISTINCT FROM ? AND name IS NOT DISTINCT FROM ?',
+    )
+    expect(stripSqlLiterals('SELECT TRIM(\'x\' FROM "secret-value") FROM (SELECT * FROM "users")')).toBe(
+      'SELECT TRIM(\'?\' FROM ?) FROM (SELECT * FROM "users")',
+    )
+    expect(stripSqlLiterals('ATTACH DATABASE "/tmp/secret-tenant.db" AS "aux"')).toBe(
+      'ATTACH DATABASE ? AS "aux"',
+    )
+    expect(stripSqlLiterals('ALTER TABLE "users" RENAME TO "users_v2"')).toBe(
+      'ALTER TABLE "users" RENAME TO "users_v2"',
+    )
+    expect(stripSqlLiterals('UPDATE "users" SET "name" = "Alice" WHERE id = 7')).toBe(
+      'UPDATE "users" SET "name" = ? WHERE id = ?',
+    )
+    expect(stripSqlLiterals('INSERT INTO "audit_log" VALUES ("secret@example.com", "token-xyz")')).toBe(
+      'INSERT INTO "audit_log" VALUES (?, ?)',
+    )
+    expect(stripSqlLiterals('CREATE TABLE IF NOT EXISTS "events" (id INT)')).toBe(
+      'CREATE TABLE IF NOT EXISTS "events" (id INT)',
+    )
+  })
 })
 
 describe('examples/automations/perf-review.ts', () => {
@@ -800,6 +956,7 @@ describe('examples/automations/perf-review.ts', () => {
     missingNotesRef?: boolean
     trailingUnmeasuredCommits?: Array<{ sha: string, parentSha: string }>
     compareResponses?: Record<string, { status: string, files?: Array<{ filename?: string, previous_filename?: string }> } | 'error'>
+    openPullRequests?: Array<{ number: number, title: string, headRefName: string, body?: string }>
   }
 
   function shaForIndex(idx: number): string {
@@ -875,6 +1032,15 @@ describe('examples/automations/perf-review.ts', () => {
     }
 
     return async (req) => {
+      if (req.args[0] === 'pr' && req.args[1] === 'list') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(options.openPullRequests ?? []),
+          stderr: '',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        }
+      }
       const endpoint = req.args[1] ?? ''
       if (endpoint.endsWith('/git/ref/notes/perf')) {
         if (options.missingNotesRef) {
@@ -1337,12 +1503,7 @@ describe('examples/automations/perf-review.ts', () => {
 
     // Checked-in manifest declaring an unmeasured benchmark prevents premature stateIssue closure
     const manifestDir = await createTempDir('pulld-perf-manifest-')
-    await mkdir(join(manifestDir, 'examples', 'automations'), { recursive: true })
     await mkdir(join(manifestDir, 'perf'), { recursive: true })
-    await copyFile(
-      join(REPO_ROOT, 'examples', 'automations', 'perf-review.ts'),
-      join(manifestDir, 'examples', 'automations', 'perf-review.ts'),
-    )
     await writeFile(
       join(manifestDir, 'perf', 'benchmarks.json'),
       JSON.stringify({
@@ -1355,8 +1516,8 @@ describe('examples/automations/perf-review.ts', () => {
       'utf8',
     )
     const steadySamples = Array.from({ length: 10 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 }))
-    const incompleteManifestRes = await runAutomationModule({
-      scriptPath: 'examples/automations/perf-review.ts',
+    const incompleteManifestRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
       workspaceDir: manifestDir,
       repository: 'acme/pkg',
       headSha: 'abc1234',
@@ -1368,16 +1529,373 @@ describe('examples/automations/perf-review.ts', () => {
     if (incompleteManifestRes._tag === 'Ok')
       expect(incompleteManifestRes.value.decision).toEqual({ _tag: 'Skip' })
   })
+
+  it('supports PERF_MODE=regression zero-token Suspect stateIssue updates and immediate confirmed regression dispatch', async () => {
+    // 1-run slowdown on latest commit (< persistenceCount 3) -> zero-token UpsertStateIssue with Suspect + status tables
+    // Also preserves existing optimization cooldown markers from stateIssue.body
+    const oneRunSuspect = [
+      ...Array.from({ length: 9 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      { headMin: 118, parentMin: 100, deltaPercent: 18, controlPercent: 1 },
+    ]
+    const priorCooldownMarker = '<!-- pulld:perf-opportunity:engine/parse-query:2026-12-09T00:00:00.000Z -->'
+    const suspectRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      stateIssue: makeStateIssue('perf-review', `Prior optimization\n${priorCooldownMarker}`),
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { PERF_MODE: 'regression' },
+      spawnProcess: buildPerfMockSpawn(oneRunSuspect),
+    })
+    expect(suspectRes._tag).toBe('Ok')
+    if (suspectRes._tag === 'Ok') {
+      expect(suspectRes.value.decision._tag).toBe('UpsertStateIssue')
+      if (suspectRes.value.decision._tag === 'UpsertStateIssue') {
+        expect(suspectRes.value.decision.title).toContain('1 suspect slowdown')
+        expect(suspectRes.value.decision.body).toContain('engine/decode-parquet')
+        expect(suspectRes.value.decision.body).toContain('1/3')
+        expect(suspectRes.value.decision.body).toContain('### Benchmark Status')
+        expect(suspectRes.value.decision.body).toContain(priorCooldownMarker)
+        expect(suspectRes.value.decision.body.indexOf(priorCooldownMarker)).toBeLessThan(
+          suspectRes.value.decision.body.indexOf('### Suspects'),
+        )
+      }
+    }
+
+    // Crafted benchmark IDs or units containing HTML state markers are escaped before publishing
+    const craftedMarkerSamples: PerfSampleInput[] = [
+      ...Array.from({ length: 9 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      {
+        headMin: 100,
+        parentMin: 100,
+        deltaPercent: 0,
+        controlPercent: 1,
+        extraBenchmarks: [{
+          id: 'evil<!-- pulld:state:other-key -->',
+          kind: 'time',
+          unit: 'ms<!-- pulld:state:hijack -->',
+          head: { min: 130, median: 130 },
+          parent: { min: 100, median: 100 },
+          control: { min: 130, median: 130 },
+          deltaPercent: 30,
+          controlPercent: 1,
+          verified: true,
+        }],
+      },
+    ]
+    const craftedRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { PERF_MODE: 'regression' },
+      spawnProcess: buildPerfMockSpawn(craftedMarkerSamples),
+    })
+    expect(craftedRes._tag).toBe('Ok')
+    if (craftedRes._tag === 'Ok' && craftedRes.value.decision._tag === 'UpsertStateIssue') {
+      expect(craftedRes.value.decision.body).not.toContain('<!-- pulld:state:other-key -->')
+      expect(craftedRes.value.decision.body).not.toContain('<!-- pulld:state:hijack -->')
+      expect(craftedRes.value.decision.body).toContain('&lt;!-- pulld:state:other-key --&gt;')
+    }
+
+    // Large benchmark inventory (>200 benchmarks) stays within automation text field limit while keeping suspects
+    const hugeManifestDir = await createTempDir('pulld-perf-huge-')
+    await mkdir(join(hugeManifestDir, 'perf'), { recursive: true })
+    await writeFile(
+      join(hugeManifestDir, 'perf', 'benchmarks.json'),
+      JSON.stringify({
+        harness: 1,
+        benchmarks: [
+          { id: 'engine/decode-parquet', kind: 'time' },
+          ...Array.from({ length: 240 }, (_, i) => ({ id: `suite/very-long-benchmark-name-entry-${String(i).padStart(3, '0')}`, kind: 'time' })),
+        ],
+      }),
+      'utf8',
+    )
+    const hugeSuspectRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: hugeManifestDir,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { PERF_MODE: 'regression' },
+      spawnProcess: buildPerfMockSpawn(oneRunSuspect),
+    })
+    expect(hugeSuspectRes._tag).toBe('Ok')
+    if (hugeSuspectRes._tag === 'Ok') {
+      expect(hugeSuspectRes.value.decision._tag).toBe('UpsertStateIssue')
+      if (hugeSuspectRes.value.decision._tag === 'UpsertStateIssue') {
+        expect(hugeSuspectRes.value.decision.body.length).toBeLessThanOrEqual(15_000)
+        expect(hugeSuspectRes.value.decision.body).toContain('engine/decode-parquet')
+        expect(hugeSuspectRes.value.decision.body).toContain('omitted to stay within GitHub issue limits')
+      }
+    }
+
+    // 2-run slowdown -> zero-token UpsertStateIssue showing 2/3 consecutive
+    const twoRunSuspect = [
+      ...Array.from({ length: 8 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      { headMin: 118, parentMin: 100, deltaPercent: 18, controlPercent: 1 },
+      { headMin: 119, parentMin: 118, deltaPercent: 0.8, controlPercent: 1 },
+    ]
+    const suspectTwoRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { PERF_MODE: 'regression' },
+      spawnProcess: buildPerfMockSpawn(twoRunSuspect),
+    })
+    expect(suspectTwoRes._tag).toBe('Ok')
+    if (suspectTwoRes._tag === 'Ok' && suspectTwoRes.value.decision._tag === 'UpsertStateIssue') {
+      expect(suspectTwoRes.value.decision.body).toContain('2/3')
+    }
+
+    // Confirmed 3-run regression in regression mode -> InvokeAgent immediately with priority 8
+    const confirmed = [
+      ...Array.from({ length: 7 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 })),
+      { headMin: 118, parentMin: 100, deltaPercent: 18, controlPercent: 1 },
+      { headMin: 118, parentMin: 118, deltaPercent: 0, controlPercent: 1 },
+      { headMin: 118, parentMin: 118, deltaPercent: 0, controlPercent: 1 },
+    ]
+    const confirmedRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { PERF_MODE: 'regression' },
+      spawnProcess: buildPerfMockSpawn(confirmed),
+    })
+    expect(confirmedRes._tag).toBe('Ok')
+    if (confirmedRes._tag === 'Ok') {
+      expect(confirmedRes.value.decision._tag).toBe('InvokeAgent')
+      if (confirmedRes.value.decision._tag === 'InvokeAgent') {
+        expect(confirmedRes.value.decision.priority).toBe(8)
+        expect(confirmedRes.value.decision.context?.mode).toBe('regression')
+      }
+    }
+
+    // Steady in regression mode -> closes open stateIssue (never dispatches largest-cost opportunity)
+    const steadySamples = Array.from({ length: 10 }, () => ({ headMin: 100, parentMin: 100, deltaPercent: 0, controlPercent: 1 }))
+    const steadyClose = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      stateIssue: makeStateIssue('perf-review'),
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { PERF_MODE: 'regression' },
+      spawnProcess: buildPerfMockSpawn(steadySamples),
+    })
+    expect(steadyClose._tag).toBe('Ok')
+    if (steadyClose._tag === 'Ok')
+      expect(steadyClose.value.decision._tag).toBe('CloseStateIssue')
+  })
+
+  it('selects largest-cost opportunity in PERF_MODE=optimize with manifest metadata, open-PR dedupe, and cooldown', async () => {
+    const manifestDir = await createTempDir('pulld-perf-optimize-')
+    await mkdir(join(manifestDir, 'perf'), { recursive: true })
+    await writeFile(
+      join(manifestDir, 'perf', 'benchmarks.json'),
+      JSON.stringify({
+        harness: 1,
+        build: 'pnpm build',
+        benchmarks: [
+          {
+            id: 'engine/decode-parquet',
+            kind: 'time',
+            unit: 'ms',
+            case: 'scripts/perf/cases/decode-parquet.mjs',
+            source: 'src/engine/parquet.ts',
+            measures: 'Decode 50k parquet rows',
+          },
+          {
+            id: 'engine/parse-query',
+            kind: 'time',
+            unit: 'ms',
+            case: 'scripts/perf/cases/parse-query.mjs',
+            source: 'src/engine/query.ts',
+            measures: 'Parse 1k SQL queries',
+            build: 'pnpm build:engine',
+          },
+          {
+            id: 'engine/dist-bytes',
+            kind: 'count',
+            unit: 'bytes',
+            case: 'scripts/perf/cases/dist-bytes.mjs',
+            source: 'src/engine/index.ts',
+            measures: 'Bundle size',
+          },
+        ],
+      }),
+      'utf8',
+    )
+
+    const steadyMulti: PerfSampleInput[] = Array.from({ length: 10 }, () => ({
+      headMin: 45,
+      parentMin: 45,
+      deltaPercent: 0,
+      controlPercent: 1,
+      extraBenchmarks: [
+        {
+          id: 'engine/parse-query',
+          kind: 'time',
+          unit: 'ms',
+          head: { min: 180, median: 185 },
+          parent: { min: 180, median: 184 },
+          control: { min: 180, median: 185 },
+          deltaPercent: 0,
+          controlPercent: 0.8,
+          verified: true,
+        },
+        {
+          id: 'engine/dist-bytes',
+          kind: 'count',
+          unit: 'bytes',
+          head: { min: 250_000, median: 250_000 },
+          parent: { min: 250_000, median: 250_000 },
+          control: { min: 250_000, median: 250_000 },
+          deltaPercent: 0,
+          controlPercent: 0,
+          verified: true,
+        },
+      ],
+    }))
+
+    // 1. Picks highest-cost time benchmark (engine/parse-query: 180ms > engine/decode-parquet: 45ms)
+    // Keeps untrusted manifest build strings in context only (never interpolated into prompt commands)
+    const largestRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: manifestDir,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { PERF_AS_OF_DATE: '2026-12-10T00:00:00Z' },
+      spawnProcess: buildPerfMockSpawn(steadyMulti),
+    })
+    expect(largestRes._tag).toBe('Ok')
+    if (largestRes._tag === 'Ok') {
+      expect(largestRes.value.decision._tag).toBe('InvokeAgent')
+      if (largestRes.value.decision._tag === 'InvokeAgent') {
+        expect(largestRes.value.decision.prompt).toContain('scripts/perf/run.mjs')
+        expect(largestRes.value.decision.prompt).toContain('perf/**')
+        expect(largestRes.value.decision.prompt).toContain('ONE focused change')
+        expect(largestRes.value.decision.prompt).not.toContain('pnpm build:engine')
+        expect(largestRes.value.decision.context?.opportunity).toMatchObject({
+          kind: 'largest-cost',
+          benchmarkId: 'engine/parse-query',
+          metricKind: 'time',
+          case: 'scripts/perf/cases/parse-query.mjs',
+          source: 'src/engine/query.ts',
+          measures: 'Parse 1k SQL queries',
+          build: 'pnpm build:engine',
+          latestMin: 180,
+          latestMedian: 185,
+        })
+      }
+    }
+
+    // Symlinked perf/benchmarks.json escaping workspaceDir is ignored
+    const symlinkWs = await createTempDir('pulld-perf-symlink-ws-')
+    const outsideManifestDir = await createTempDir('pulld-perf-symlink-outside-')
+    const outsideManifestPath = join(outsideManifestDir, 'benchmarks.json')
+    await writeFile(outsideManifestPath, JSON.stringify({ harness: 1, benchmarks: [{ id: 'engine/decode-parquet', kind: 'time' }] }), 'utf8')
+    await mkdir(join(symlinkWs, 'perf'), { recursive: true })
+    await symlink(outsideManifestPath, join(symlinkWs, 'perf', 'benchmarks.json'))
+    const symlinkRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: symlinkWs,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      githubToken: 'ghp_test_token_123456',
+      spawnProcess: buildPerfMockSpawn(steadyMulti),
+    })
+    expect(symlinkRes._tag).toBe('Ok')
+    if (symlinkRes._tag === 'Ok')
+      expect(symlinkRes.value.decision).toEqual({ _tag: 'Skip' })
+
+    // 2. Open PR already targets engine/parse-query -> skips it and picks engine/decode-parquet next
+    const dedupedPrRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: manifestDir,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { PERF_AS_OF_DATE: '2026-12-10T00:00:00Z' },
+      spawnProcess: buildPerfMockSpawn(steadyMulti, {
+        openPullRequests: [
+          { number: 42, title: 'perf: speed up engine/parse-query', headRefName: 'perf/engine-parse-query' },
+        ],
+      }),
+    })
+    expect(dedupedPrRes._tag).toBe('Ok')
+    if (dedupedPrRes._tag === 'Ok' && dedupedPrRes.value.decision._tag === 'InvokeAgent') {
+      expect(dedupedPrRes.value.decision.context?.opportunity).toMatchObject({
+        kind: 'largest-cost',
+        benchmarkId: 'engine/decode-parquet',
+        build: 'pnpm build',
+      })
+    }
+
+    // 3. Cooldown markers on both time benchmarks -> falls through to count benchmark (engine/dist-bytes)
+    const cooldownState = makeStateIssue(
+      'perf-review',
+      [
+        '<!-- pulld:perf-opportunity:engine/parse-query:2026-12-08T00:00:00Z -->',
+        '<!-- pulld:perf-opportunity:engine/decode-parquet:2026-12-09T00:00:00Z -->',
+      ].join('\n'),
+    )
+    const countFallbackRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: manifestDir,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      stateIssue: cooldownState,
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { PERF_AS_OF_DATE: '2026-12-10T00:00:00Z', PERF_OPPORTUNITY_COOLDOWN_DAYS: '7' },
+      spawnProcess: buildPerfMockSpawn(steadyMulti),
+    })
+    expect(countFallbackRes._tag).toBe('Ok')
+    if (countFallbackRes._tag === 'Ok' && countFallbackRes.value.decision._tag === 'InvokeAgent') {
+      expect(countFallbackRes.value.decision.context?.opportunity).toMatchObject({
+        kind: 'largest-cost',
+        benchmarkId: 'engine/dist-bytes',
+        metricKind: 'count',
+        latestMin: 250_000,
+      })
+    }
+
+    // 4. All candidates in cooldown -> returns Skip (does NOT close stateIssue)
+    const allCooldownState = makeStateIssue(
+      'perf-review',
+      [
+        '<!-- pulld:perf-opportunity:engine/parse-query:2026-12-08T00:00:00Z -->',
+        '<!-- pulld:perf-opportunity:engine/decode-parquet:2026-12-09T00:00:00Z -->',
+        '<!-- pulld:perf-opportunity:engine/dist-bytes:2026-12-09T12:00:00Z -->',
+      ].join('\n'),
+    )
+    const allCooldownRes = await runBuiltinAutomationModule({
+      routine: 'perf-review',
+      workspaceDir: manifestDir,
+      repository: 'acme/pkg',
+      headSha: shaForIndex(9),
+      stateIssue: allCooldownState,
+      githubToken: 'ghp_test_token_123456',
+      scriptEnv: { PERF_AS_OF_DATE: '2026-12-10T00:00:00Z', PERF_OPPORTUNITY_COOLDOWN_DAYS: '7' },
+      spawnProcess: buildPerfMockSpawn(steadyMulti),
+    })
+    expect(allCooldownRes._tag).toBe('Ok')
+    if (allCooldownRes._tag === 'Ok')
+      expect(allCooldownRes.value.decision).toEqual({ _tag: 'Skip' })
+  })
 })
 
 describe('examples/automations/daily-checkin.ts', () => {
   async function createCheckinWorkspace(report: unknown): Promise<string> {
     const dir = await createTempDir('pulld-daily-checkin-')
-    await mkdir(join(dir, 'examples', 'automations'), { recursive: true })
-    await copyFile(
-      join(REPO_ROOT, 'examples', 'automations', 'daily-checkin.ts'),
-      join(dir, 'examples', 'automations', 'daily-checkin.ts'),
-    )
     if (report !== undefined)
       await writeFile(join(dir, '.checkin.json'), JSON.stringify(report), 'utf8')
     return dir
@@ -1392,8 +1910,8 @@ describe('examples/automations/daily-checkin.ts', () => {
       results: [{ id: 'uptime', status: 'pass' }],
     })
 
-    const skipRes = await runAutomationModule({
-      scriptPath: 'examples/automations/daily-checkin.ts',
+    const skipRes = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
       workspaceDir: greenDir,
       repository: 'acme/site',
       headSha: '1111111abcdef',
@@ -1404,8 +1922,8 @@ describe('examples/automations/daily-checkin.ts', () => {
       expect(skipRes.value.decision).toEqual({ _tag: 'Skip' })
     }
 
-    const closeRes = await runAutomationModule({
-      scriptPath: 'examples/automations/daily-checkin.ts',
+    const closeRes = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
       workspaceDir: greenDir,
       repository: 'acme/site',
       headSha: '1111111abcdef',
@@ -1424,8 +1942,8 @@ describe('examples/automations/daily-checkin.ts', () => {
     })
 
     // Same headSha already recorded in open stateIssue + CHECKIN_WHEN=changed -> zero-token Skip
-    const unchangedSkip = await runAutomationModule({
-      scriptPath: 'examples/automations/daily-checkin.ts',
+    const unchangedSkip = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
       workspaceDir: redDir,
       repository: 'acme/site',
       headSha: '2222222abcdef',
@@ -1437,8 +1955,8 @@ describe('examples/automations/daily-checkin.ts', () => {
       expect(unchangedSkip.value.decision).toEqual({ _tag: 'Skip' })
 
     // New headSha -> InvokeAgent
-    const changedInvoke = await runAutomationModule({
-      scriptPath: 'examples/automations/daily-checkin.ts',
+    const changedInvoke = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
       workspaceDir: redDir,
       repository: 'acme/site',
       headSha: '3333333abcdef',
@@ -1462,8 +1980,8 @@ describe('examples/automations/daily-checkin.ts', () => {
     await writeFile(outsideFile, JSON.stringify({ severity: 'green' }), 'utf8')
     await symlink(outsideFile, join(dir, 'link.json'))
 
-    const traversal = await runAutomationModule({
-      scriptPath: 'examples/automations/daily-checkin.ts',
+    const traversal = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
       workspaceDir: dir,
       repository: 'acme/site',
       headSha: 'abc1234',
@@ -1471,8 +1989,8 @@ describe('examples/automations/daily-checkin.ts', () => {
     })
     expect(traversal._tag).toBe('Err')
 
-    const symlinkEscape = await runAutomationModule({
-      scriptPath: 'examples/automations/daily-checkin.ts',
+    const symlinkEscape = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
       workspaceDir: dir,
       repository: 'acme/site',
       headSha: 'abc1234',
@@ -1490,8 +2008,8 @@ describe('examples/automations/daily-checkin.ts', () => {
       results: [{ id: 'uptime', status: 'pass' }],
     })
 
-    const res = await runAutomationModule({
-      scriptPath: 'examples/automations/daily-checkin.ts',
+    const res = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
       workspaceDir: dir,
       repository: 'acme/site',
       headSha: 'abc1234',
@@ -1504,8 +2022,8 @@ describe('examples/automations/daily-checkin.ts', () => {
     }
 
     const emptyDir = await createCheckinWorkspace({})
-    const emptyRes = await runAutomationModule({
-      scriptPath: 'examples/automations/daily-checkin.ts',
+    const emptyRes = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
       workspaceDir: emptyDir,
       repository: 'acme/site',
       headSha: 'abc1234',
@@ -1524,8 +2042,8 @@ describe('examples/automations/daily-checkin.ts', () => {
       coverage: { complete: true, status: 'partial' },
       results: [{ id: 'uptime', status: 'pass' }],
     })
-    const conflictingRes = await runAutomationModule({
-      scriptPath: 'examples/automations/daily-checkin.ts',
+    const conflictingRes = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
       workspaceDir: conflictingDir,
       repository: 'acme/site',
       headSha: 'abc1234',
@@ -1534,5 +2052,192 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(conflictingRes._tag).toBe('Ok')
     if (conflictingRes._tag === 'Ok')
       expect(conflictingRes.value.decision._tag).toBe('InvokeAgent')
+  })
+})
+
+describe('built-in routine resolution and action wiring', () => {
+  it('resolves all 6 built-in site and perf routines case-insensitively and rejects unknown routines', () => {
+    for (const routine of BUILTIN_AUTOMATION_ROUTINES) {
+      const resolved = resolveBuiltinAutomation(routine.toUpperCase())
+      expect(resolved?.name).toBe(routine)
+    }
+    expect(resolveBuiltinAutomation('ci-review')).toBeUndefined()
+    expect(resolveBuiltinAutomation('custom')).toBeUndefined()
+  })
+
+  it('runs built-in routines directly through runAction with scoped toolSecrets, scriptEnv, and zero-token exits', async () => {
+    const token = 'nseo_builtin_action_secret_12345'
+    let relayCalls = 0
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url = requestUrl(input)
+      if (url.includes('relay.pulld.dev')) {
+        relayCalls++
+        return jsonResponse({ error: 'should not dispatch' }, 500)
+      }
+      if (url.includes('/api/v1/sites/site_builtin/actions')) {
+        return jsonResponse({ data: { rows: [], page: { total: 0, hasMore: false } } })
+      }
+      return jsonResponse({ error: 'not found' }, 404)
+    }
+
+    // 1. Built-in routine via routine: 'seo-review' with empty script -> zero-token Skip
+    const skipRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'acme/site',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: REPO_ROOT,
+      routine: 'seo-review',
+      scriptEnv: { NUXTSEO_SITE_ID: 'site_builtin' },
+      toolSecrets: { NUXTSEO_TOKEN: token },
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      fetch: mockFetch,
+      onLog: () => {},
+    })
+    expect(skipRes._tag).toBe('Ok')
+    if (skipRes._tag === 'Ok') {
+      expect(skipRes.value.status).toBe('neutral')
+      expect(skipRes.value.neutralReason).toBe('no_op')
+    }
+    expect(relayCalls).toBe(0)
+
+    // 2. Untrusted tier is rejected for built-in script routines
+    const untrustedRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'acme/site',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: REPO_ROOT,
+      routine: 'seo-review',
+      trustTier: 'untrusted',
+      scriptEnv: { NUXTSEO_SITE_ID: 'site_builtin' },
+      toolSecrets: { NUXTSEO_TOKEN: token },
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      fetch: mockFetch,
+      onLog: () => {},
+    })
+    expect(untrustedRes._tag).toBe('Err')
+    if (untrustedRes._tag === 'Err')
+      expect(untrustedRes.error._tag).toBe('Authorization')
+
+    // 3. Explicit custom script overrides built-in routine name for backwards compatibility
+    const customDir = await createTempDir('pulld-custom-override-')
+    await writeFile(join(customDir, 'override.ts'), 'export default () => ({ skip: true, reason: "custom script won" })\n', 'utf8')
+    const overrideRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'acme/site',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: customDir,
+      routine: 'seo-review',
+      automationScript: 'override.ts',
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      fetch: mockFetch,
+      onLog: () => {},
+    })
+    expect(overrideRes._tag).toBe('Ok')
+    if (overrideRes._tag === 'Ok')
+      expect(overrideRes.value.message).toContain('custom script won')
+
+    // 4. Pinned baseRef execution of self-contained examples/automations/seo-review.ts succeeds in an isolated temp git repo
+    const pinnedRepo = await createTempDir('pulld-pinned-example-')
+    await mkdir(join(pinnedRepo, 'examples', 'automations'), { recursive: true })
+    await copyFile(
+      join(REPO_ROOT, 'examples', 'automations', 'seo-review.ts'),
+      join(pinnedRepo, 'examples', 'automations', 'seo-review.ts'),
+    )
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: pinnedRepo })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: pinnedRepo })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: pinnedRepo })
+    await execFileAsync('git', ['add', '.'], { cwd: pinnedRepo })
+    await execFileAsync('git', ['commit', '-m', 'add example'], { cwd: pinnedRepo })
+
+    const pinnedExampleRes = await runAutomationModule({
+      scriptPath: 'examples/automations/seo-review.ts',
+      workspaceDir: pinnedRepo,
+      baseRef: 'main',
+      repository: 'acme/site',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      scriptEnv: { NUXTSEO_SITE_ID: 'site_builtin' },
+      toolSecrets: { NUXTSEO_TOKEN: token },
+      strictToolSecrets: true,
+      fetch: mockFetch,
+    })
+    expect(pinnedExampleRes._tag).toBe('Ok')
+    if (pinnedExampleRes._tag === 'Ok')
+      expect(pinnedExampleRes.value.decision).toEqual({ _tag: 'Skip' })
+  })
+
+  it('publishes UpsertStateIssue with zero LLM calls and enforces workflow allowedOutputs ceiling', async () => {
+    const wsDir = await createTempDir('pulld-upsert-decision-')
+    await writeFile(
+      join(wsDir, 'suspect.ts'),
+      'export default () => ({ upsertStateIssue: true, reason: "Suspect recorded", title: "Perf watch", body: "1 suspect found" })\n',
+      'utf8',
+    )
+
+    let relayCalls = 0
+    const createdIssuePayloads: Array<Record<string, unknown>> = []
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = requestUrl(input)
+      const method = init?.method ?? 'GET'
+      if (url.includes('relay.pulld.dev')) {
+        relayCalls++
+        return jsonResponse({ error: 'unexpected relay call' }, 500)
+      }
+      if (url.endsWith('/user'))
+        return jsonResponse({ login: 'pulld-bot' })
+      if (url.includes('/issues?state=open'))
+        return jsonResponse([])
+      if (url.endsWith('/issues') && method === 'POST') {
+        createdIssuePayloads.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        return jsonResponse({ number: 88, html_url: 'https://github.com/acme/site/issues/88' }, 201)
+      }
+      return jsonResponse({}, 404)
+    }
+
+    // Disallowed when workflow allowedOutputs omits upsert_issue
+    const blocked = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'acme/site',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: wsDir,
+      stateKey: 'perf-review',
+      automationScript: 'suspect.ts',
+      allowedOutputs: ['comment'],
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: mockFetch,
+      onLog: () => {},
+    })
+    expect(blocked._tag).toBe('Err')
+    if (blocked._tag === 'Err')
+      expect(blocked.error._tag).toBe('Authorization')
+
+    // Allowed -> creates open state issue with 0 relay calls
+    const okRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'acme/site',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: wsDir,
+      stateKey: 'perf-review',
+      automationScript: 'suspect.ts',
+      allowedOutputs: ['propose_patch', 'upsert_issue', 'comment'],
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: mockFetch,
+      onLog: () => {},
+    })
+    expect(okRes._tag).toBe('Ok')
+    if (okRes._tag === 'Ok') {
+      expect(okRes.value.status).toBe('succeeded')
+      expect(okRes.value.published).toEqual([
+        expect.objectContaining({ type: 'upsert_issue', number: 88, stateKey: 'perf-review', action: 'created' }),
+      ])
+    }
+    expect(createdIssuePayloads).toHaveLength(1)
+    expect(createdIssuePayloads[0]).toMatchObject({ title: 'Perf watch' })
+    expect(String(createdIssuePayloads[0]?.body ?? '')).toContain('1 suspect found')
+    expect(relayCalls).toBe(0)
   })
 })

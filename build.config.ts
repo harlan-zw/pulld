@@ -18,6 +18,7 @@ export default defineBuildConfig({
         './src/presets/index.ts',
         './src/tools.ts',
         './src/automation.ts',
+        './src/automations/index.ts',
       ],
       dts: false,
     },
