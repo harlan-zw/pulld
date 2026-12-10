@@ -1,7 +1,10 @@
 import type { GitHubRestHelper } from './github.ts'
+import type { TrustedStateAuthorOptions } from './publisher/types.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
 import { githubId, githubObject, parseRepositoryName } from './github-auth.ts'
+import { isTrustedBotAuthor, isTrustedStateAuthor } from './publisher/types.ts'
+import { extractObserveShadowMarker, extractRepairLineage } from './review-format.ts'
 import { ok } from './types.ts'
 
 export type OutcomeKind = 'clean' | 'reverted' | 'fix_forward' | 'incident' | 'smoke_failed'
@@ -340,6 +343,8 @@ export interface CollectGitHubOutcomesOptions {
   windowDays?: number
   maxPages?: number
   autoMergeLabel?: string
+  /** Trusted actor/app options used to authenticate canonical Pulld overview comments and bot reviews. */
+  trustOptions?: TrustedStateAuthorOptions
   now?: Date
   signal?: AbortSignal
 }
@@ -378,7 +383,10 @@ query PulldFleetOutcomes($owner: String!, $name: String!, $cursor: String) {
         author {
           login
         }
-        reviews(first: 30) {
+        reviews(first: 50) {
+          pageInfo {
+            hasNextPage
+          }
           nodes {
             state
             submittedAt
@@ -389,6 +397,19 @@ query PulldFleetOutcomes($owner: String!, $name: String!, $cursor: String) {
           }
         }
         comments(first: 20) {
+          pageInfo {
+            hasNextPage
+          }
+          nodes {
+            body
+            authorAssociation
+            author {
+              __typename
+              login
+            }
+          }
+        }
+        tailComments: comments(last: 10) {
           nodes {
             body
             authorAssociation
@@ -404,7 +425,6 @@ query PulldFleetOutcomes($owner: String!, $name: String!, $cursor: String) {
 }
 `.trim()
 
-const TRUSTED_COMMENT_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
 const KNOWN_BLOCKER_LABELS = [
   'protected path',
   'sensitive path',
@@ -421,22 +441,53 @@ const RISK_RANK: Record<'Contained' | 'Reviewable' | 'Sensitive', number> = {
   Sensitive: 2,
 }
 
-function isBotAuthor(authorObj: Record<string, unknown> | null): boolean {
-  if (!authorObj)
-    return false
-  const typename = typeof authorObj.__typename === 'string' ? authorObj.__typename : ''
-  const login = typeof authorObj.login === 'string' ? authorObj.login.trim().toLowerCase() : ''
-  return typename === 'Bot' || login === 'github-actions' || login.endsWith('[bot]')
+function graphqlItemToRestTrustItem(item: Record<string, unknown>): Record<string, unknown> {
+  const authorObj = githubObject(item.author)
+  const typename = typeof authorObj?.__typename === 'string' ? authorObj.__typename : ''
+  const rawLogin = typeof authorObj?.login === 'string' ? authorObj.login.trim() : ''
+  const restLogin = rawLogin.length > 0
+    ? (typename === 'Bot' && !rawLogin.toLowerCase().endsWith('[bot]') ? `${rawLogin}[bot]` : rawLogin)
+    : undefined
+  return {
+    ...(typeof item.authorAssociation === 'string' ? { author_association: item.authorAssociation } : {}),
+    ...(restLogin ? { user: { login: restLogin } } : {}),
+  }
 }
 
-function isTrustedPulldOverviewComment(comment: Record<string, unknown>, prNumber: number): boolean {
+function isTrustedPulldOverviewComment(
+  comment: Record<string, unknown>,
+  prNumber: number,
+  trustOptions?: TrustedStateAuthorOptions,
+): boolean {
   const body = typeof comment.body === 'string' ? comment.body : ''
   if (!body.includes(`<!-- pulld:overview:pr-${prNumber} -->`))
     return false
-  const association = typeof comment.authorAssociation === 'string' ? comment.authorAssociation.toUpperCase() : ''
-  if (TRUSTED_COMMENT_ASSOCIATIONS.has(association))
-    return true
-  return isBotAuthor(githubObject(comment.author))
+  return isTrustedStateAuthor(graphqlItemToRestTrustItem(comment), trustOptions)
+}
+
+function classifyRiskFloorBlockerReason(rawReason: string): string | undefined {
+  const lower = rawReason.trim().toLowerCase()
+  if (!lower)
+    return undefined
+  if (lower.includes('protected path'))
+    return 'protected path'
+  if (lower.includes('sensitive path'))
+    return 'sensitive path'
+  if (lower.includes('merge conflict'))
+    return 'merge conflicts'
+  if (lower.includes('binary'))
+    return 'binary file'
+  if (lower.includes('delet') && lower.includes('test'))
+    return 'test deletion'
+  if (lower.includes('no test') || lower.includes('without a test') || lower.includes('missing test'))
+    return 'no tests changed'
+  if (/\b\d+\s+lines?\b/.test(lower) || (lower.includes('above ') && lower.includes('line')))
+    return 'diff size'
+  if (/\b\d+\s+files?\b/.test(lower) || (lower.includes('above ') && lower.includes('file')))
+    return 'many files'
+  if (lower.includes('contained'))
+    return 'uncontained path'
+  return 'risk floor'
 }
 
 interface ParsedPulldOverviewTelemetry {
@@ -469,74 +520,52 @@ function parsePulldOverviewTelemetry(body: string): ParsedPulldOverviewTelemetry
     }
   }
 
-  let pulldRounds = 1
-  const lineageMatch = /<!--\s*pulld:repair-lineage:(\{[^>]+\})\s*-->/.exec(body)
-  if (lineageMatch?.[1]) {
-    try {
-      const parsed = JSON.parse(lineageMatch[1]) as { repairRound?: unknown }
-      if (typeof parsed.repairRound === 'number' && Number.isInteger(parsed.repairRound) && parsed.repairRound >= 0)
-        pulldRounds = parsed.repairRound + 1
-    }
-    catch {
-      // Ignore malformed marker and keep default single review round.
-    }
-  }
+  const repairLineage = extractRepairLineage(body)
+  const pulldRounds = repairLineage.repairRound + 1
 
   let mergeRisk: OutcomeRecord['mergeRisk'] = 'Unknown'
   const floorLineMatch = /\*\*Risk floor:\*\*\s*`(Contained|Reviewable|Sensitive)`([^\r\n]*)/i.exec(body)
   if (floorLineMatch?.[1]) {
     const normalized = floorLineMatch[1].toLowerCase()
     mergeRisk = normalized === 'contained' ? 'Contained' : normalized === 'reviewable' ? 'Reviewable' : 'Sensitive'
-    const floorReasonLower = (floorLineMatch[2] ?? '').toLowerCase()
-    if (floorReasonLower.includes('protected path'))
-      blockedBySet.add('protected path')
-    if (floorReasonLower.includes('sensitive path'))
-      blockedBySet.add('sensitive path')
+    const floorSuffix = floorLineMatch[2] ?? ''
+    if (mergeRisk !== 'Contained') {
+      const parenMatch = /\(([^)]+)\)/.exec(floorSuffix)
+      if (parenMatch?.[1]) {
+        for (const segment of parenMatch[1].split(';')) {
+          const category = classifyRiskFloorBlockerReason(segment)
+          if (category)
+            blockedBySet.add(category)
+        }
+      }
+      else {
+        const floorLower = floorSuffix.toLowerCase()
+        if (floorLower.includes('protected path'))
+          blockedBySet.add('protected path')
+        if (floorLower.includes('sensitive path'))
+          blockedBySet.add('sensitive path')
+      }
+    }
   }
   const blockedBy = [...blockedBySet]
 
+  // Only count explicit classifier observe-mode telemetry (canonical marker or explicit observe line), never free-form review prose.
   let observeShadow: ObserveShadowDelta | undefined
-  const explicitDelta = /Classifier observe mode: would change merge risk from (Contained|Reviewable|Sensitive) to (Contained|Reviewable|Sensitive)/i.exec(body)
-  if (explicitDelta?.[1] && explicitDelta[2]) {
-    const fromKey = (explicitDelta[1][0]!.toUpperCase() + explicitDelta[1].slice(1).toLowerCase()) as keyof typeof RISK_RANK
-    const toKey = (explicitDelta[2][0]!.toUpperCase() + explicitDelta[2].slice(1).toLowerCase()) as keyof typeof RISK_RANK
-    if (RISK_RANK[toKey] < RISK_RANK[fromKey])
-      observeShadow = 'would_relax'
-    else if (RISK_RANK[toKey] > RISK_RANK[fromKey])
-      observeShadow = 'would_escalate'
-    else
-      observeShadow = 'agree'
+  const observeMarker = extractObserveShadowMarker(body)
+  if (observeMarker) {
+    observeShadow = observeMarker.delta
   }
-  else if (mergeRisk !== 'Unknown') {
-    const summaryBlock = body.split('<details>')[0] ?? body
-    const hasClassifierSummary = /\b(?:risk\s+(?:is\s+)?(?:low|medium|high)|(?:low|medium|high)\s+risk)\b/i.test(summaryBlock)
-      && /\b(?:architecture|break[\s-]?glass)\b/i.test(summaryBlock)
-    if (hasClassifierSummary) {
-      let shadowRisk: 'Contained' | 'Reviewable' | 'Sensitive' | undefined
-      const hasHigh = /\b(?:risk\s+(?:is\s+)?high|high\s+risk)\b/i.test(summaryBlock)
-      const hasMedium = /\b(?:risk\s+(?:is\s+)?medium|medium\s+risk)\b/i.test(summaryBlock)
-      const hasLow = /\b(?:risk\s+(?:is\s+)?low|low\s+risk)\b/i.test(summaryBlock)
-      const archViolated = /\barchitecture[^.\n]*violat/i.test(summaryBlock)
-      const archConcern = /\barchitecture[^.\n]*concern/i.test(summaryBlock)
-      const noHumanDecision = /\b(?:no\s+(?:human\s+)?decision|decisions?\s+(?:not\s+required|none))\b/i.test(summaryBlock)
-      const hasHumanDecision = !noHumanDecision && /\b(?:human\s+decision|decision\s+required|product\s+decision|policy\s+decision)\b/i.test(summaryBlock)
-
-      if (hasHigh || archViolated)
-        shadowRisk = 'Sensitive'
-      else if (hasMedium || archConcern || hasHumanDecision)
-        shadowRisk = 'Reviewable'
-      else if (hasLow)
-        shadowRisk = blockedBy.includes('protected path') || blockedBy.includes('sensitive path') ? mergeRisk : 'Contained'
-
-      if (shadowRisk) {
-        const floorRank = RISK_RANK[mergeRisk]
-        const shadowRank = RISK_RANK[shadowRisk]
-        observeShadow = shadowRank < floorRank
-          ? 'would_relax'
-          : shadowRank > floorRank
-            ? 'would_escalate'
-            : 'agree'
-      }
+  else {
+    const explicitDelta = /Classifier observe mode: would change merge risk from (Contained|Reviewable|Sensitive) to (Contained|Reviewable|Sensitive)/i.exec(body)
+    if (explicitDelta?.[1] && explicitDelta[2]) {
+      const fromKey = (explicitDelta[1][0]!.toUpperCase() + explicitDelta[1].slice(1).toLowerCase()) as keyof typeof RISK_RANK
+      const toKey = (explicitDelta[2][0]!.toUpperCase() + explicitDelta[2].slice(1).toLowerCase()) as keyof typeof RISK_RANK
+      if (RISK_RANK[toKey] < RISK_RANK[fromKey])
+        observeShadow = 'would_relax'
+      else if (RISK_RANK[toKey] > RISK_RANK[fromKey])
+        observeShadow = 'would_escalate'
+      else
+        observeShadow = 'agree'
     }
   }
 
@@ -656,6 +685,7 @@ export async function collectGitHubOutcomeRecords(
         : ''
 
       const reviewsConn = githubObject(obj.reviews)
+      const reviewsHasNextPage = githubObject(reviewsConn?.pageInfo)?.hasNextPage === true
       const reviewNodes = Array.isArray(reviewsConn?.nodes) ? reviewsConn.nodes : []
       let reviewPassRounds = 0
       const lastBotCommentMsByLogin = new Map<string, number>()
@@ -677,7 +707,7 @@ export async function collectGitHubOutcomeRecords(
         if (state === 'CHANGES_REQUESTED' || state === 'APPROVED') {
           reviewPassRounds++
         }
-        else if (state === 'COMMENTED' && isBotAuthor(reviewerObj)) {
+        else if (state === 'COMMENTED' && isTrustedBotAuthor(graphqlItemToRestTrustItem(rev), options.trustOptions)) {
           const prevMs = lastBotCommentMsByLogin.get(reviewer)
           if (prevMs === undefined || !Number.isFinite(submittedMs) || Math.abs(submittedMs - prevMs) >= 60_000) {
             reviewPassRounds++
@@ -697,19 +727,23 @@ export async function collectGitHubOutcomeRecords(
       }
 
       const commentsConn = githubObject(obj.comments)
+      const commentsHasNextPage = githubObject(commentsConn?.pageInfo)?.hasNextPage === true
       const commentNodes = Array.isArray(commentsConn?.nodes) ? commentsConn.nodes : []
+      const tailCommentsConn = githubObject(obj.tailComments)
+      const tailCommentNodes = commentsHasNextPage && Array.isArray(tailCommentsConn?.nodes) ? tailCommentsConn.nodes : []
       let overviewTelemetry: ParsedPulldOverviewTelemetry | undefined
-      for (const rawComment of commentNodes) {
+      for (const rawComment of [...commentNodes, ...tailCommentNodes]) {
         const comment = githubObject(rawComment)
-        if (!comment || !isTrustedPulldOverviewComment(comment, obj.number))
+        if (!comment || !isTrustedPulldOverviewComment(comment, obj.number, options.trustOptions))
           continue
         overviewTelemetry = parsePulldOverviewTelemetry(String(comment.body ?? ''))
       }
 
       const pulldRounds = overviewTelemetry?.pulldRounds ?? 0
-      const reviewRounds = reviewPassRounds > 0 || pulldRounds > 0
-        ? Math.max(reviewPassRounds, pulldRounds)
-        : undefined
+      // Omit review-pass counts when the GraphQL reviews connection was truncated to avoid silent undercounting.
+      const reviewRounds = reviewsHasNextPage
+        ? undefined
+        : (reviewPassRounds > 0 || pulldRounds > 0 ? Math.max(reviewPassRounds, pulldRounds) : undefined)
 
       allMerged.push({
         number: obj.number,

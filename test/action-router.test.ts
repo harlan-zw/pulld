@@ -523,16 +523,29 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
     }).autoMergeAllowed).toBe(false)
   })
 
-  it('caps LLM worth 5 to 4 on pure test or prose Contained floors while preserving worth 5 on production or sensitive floors', () => {
+  it('caps LLM worth 5 to 4 only when every unfiltered path is pure test or prose on a Contained floor', () => {
     const balanced = BUILTIN_REVIEW_POLICIES.balanced
     const repoEnabledConfig = { ...defaultRepoPulldConfig(), autoMerge: true }
+    const pureTestPaths = ['test/unit/fixture-a.test.ts', 'test/unit/fixture-b.test.ts']
     const pureTestsFloor = evaluateMergeRiskFloor([
       { path: 'test/unit/fixture-a.test.ts', status: 'modified', additions: 40, deletions: 4, previousFilename: null },
       { path: 'test/unit/fixture-b.test.ts', status: 'modified', additions: 12, deletions: 2, previousFilename: null },
     ], balanced.mergeRisk)
+    const pureDocPaths = ['docs/guide.md']
     const pureDocsFloor = evaluateMergeRiskFloor([
       { path: 'docs/guide.md', status: 'modified', additions: 25, deletions: 5, previousFilename: null },
     ], balanced.mergeRisk)
+    const ignoredRuntimePaths = ['README.md', 'dist/action.mjs']
+    const ignoredRuntimeFloor = evaluateMergeRiskFloor([
+      { path: 'README.md', status: 'modified', additions: 4, deletions: 1, previousFilename: null },
+      { path: 'dist/action.mjs', status: 'modified', additions: 200, deletions: 100, previousFilename: null },
+    ], balanced.mergeRisk, { ignorePaths: ['dist/**'] })
+    const lockfilePlusTestPaths = ['pnpm-lock.yaml', 'test/unit/fixture-a.test.ts']
+    const lockfilePlusTestFloor = evaluateMergeRiskFloor([
+      { path: 'pnpm-lock.yaml', status: 'modified', additions: 30, deletions: 10, previousFilename: null },
+      { path: 'test/unit/fixture-a.test.ts', status: 'modified', additions: 10, deletions: 2, previousFilename: null },
+    ], balanced.mergeRisk)
+    const prodPaths = ['src/util.ts', 'test/util.test.ts']
     const prodFloor = evaluateMergeRiskFloor([
       { path: 'src/util.ts', status: 'modified', additions: 5, deletions: 1, previousFilename: null },
       { path: 'test/util.test.ts', status: 'modified', additions: 10, deletions: 0, previousFilename: null },
@@ -544,12 +557,19 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
       { path: '.pulld.yaml', status: 'modified', additions: 2, deletions: 0, previousFilename: null },
     ], balanced.mergeRisk)
 
-    expect(capWorthForNonProductionFloor(5, pureTestsFloor)).toBe(4)
-    expect(capWorthForNonProductionFloor(5, pureDocsFloor)).toBe(4)
-    expect(capWorthForNonProductionFloor(3, pureTestsFloor)).toBe(3)
-    expect(capWorthForNonProductionFloor(5, prodFloor)).toBe(5)
-    expect(capWorthForNonProductionFloor(5, deletedTestsFloor)).toBe(5)
-    expect(capWorthForNonProductionFloor(5, protectedDocFloor)).toBe(5)
+    expect(capWorthForNonProductionFloor(5, pureTestsFloor, pureTestPaths)).toBe(4)
+    expect(capWorthForNonProductionFloor(5, pureDocsFloor, pureDocPaths)).toBe(4)
+    expect(capWorthForNonProductionFloor(3, pureTestsFloor, pureTestPaths)).toBe(3)
+    // Fail closed when unfiltered paths are missing, contain ignored runtime bundles, or contain lockfiles
+    expect(capWorthForNonProductionFloor(5, pureTestsFloor)).toBe(5)
+    expect(capWorthForNonProductionFloor(5, pureTestsFloor, [])).toBe(5)
+    expect(ignoredRuntimeFloor.isProseOnly).toBe(true)
+    expect(capWorthForNonProductionFloor(5, ignoredRuntimeFloor, ignoredRuntimePaths)).toBe(5)
+    expect(lockfilePlusTestFloor.prodFiles).toBe(0)
+    expect(capWorthForNonProductionFloor(5, lockfilePlusTestFloor, lockfilePlusTestPaths)).toBe(5)
+    expect(capWorthForNonProductionFloor(5, prodFloor, prodPaths)).toBe(5)
+    expect(capWorthForNonProductionFloor(5, deletedTestsFloor, ['test/unit/fixture-a.test.ts'])).toBe(5)
+    expect(capWorthForNonProductionFloor(5, protectedDocFloor, ['.pulld.yaml'])).toBe(5)
 
     const worthFiveReview: Extract<SafeOutputProposal, { type: 'post_review' }> = {
       type: 'post_review',
@@ -564,6 +584,7 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
     const pureTestGov = evaluatePostReviewGovernance({
       postReview: worthFiveReview,
       floor: pureTestsFloor,
+      allChangedPaths: pureTestPaths,
       trustTier: 'trusted',
       dismissedFingerprints: new Set(),
       repoConfig: repoEnabledConfig,
@@ -574,9 +595,23 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
     expect(pureTestGov.autoMergeAllowed).toBe(true)
     expect(pureTestGov.autoMergeDenyReason).toBeUndefined()
 
+    const ignoredBundleGov = evaluatePostReviewGovernance({
+      postReview: worthFiveReview,
+      floor: ignoredRuntimeFloor,
+      allChangedPaths: ignoredRuntimePaths,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoEnabledConfig,
+      ciStatus: 'passed',
+    })
+    expect(ignoredBundleGov.effectiveWorth).toBe(5)
+    expect(ignoredBundleGov.riskFlag).toMatchObject({ kind: 'delicate', label: 'critical change' })
+    expect(ignoredBundleGov.autoMergeAllowed).toBe(false)
+
     const prodGov = evaluatePostReviewGovernance({
       postReview: worthFiveReview,
       floor: prodFloor,
+      allChangedPaths: prodPaths,
       trustTier: 'trusted',
       dismissedFingerprints: new Set(),
       repoConfig: repoEnabledConfig,

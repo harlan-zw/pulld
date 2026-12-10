@@ -47,6 +47,10 @@ import {
   mergeNestedRepoPulldConfig,
   parseRepoPulldConfigYaml,
 } from '../src/repo-policy.ts'
+import {
+  formatObserveShadowMarker,
+  formatRepairLineageMarker,
+} from '../src/review-format.ts'
 import { ok } from '../src/types.ts'
 
 const tempDirs: string[] = []
@@ -2125,10 +2129,12 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
                       autoMergeRequest: null,
                       author: { login: 'dev-a' },
                       reviews: {
+                        pageInfo: { hasNextPage: false },
                         nodes: [
-                          // Author self-comment must be ignored
+                          // Author self-comment and unrelated bot comment must be ignored
                           { state: 'COMMENTED', submittedAt: '2026-12-10T08:30:00Z', author: { __typename: 'User', login: 'dev-a' } },
-                          // Two Pulld bot review passes >= 60s apart + one duplicate within 60s
+                          { state: 'COMMENTED', submittedAt: '2026-12-10T08:40:00Z', author: { __typename: 'Bot', login: 'codecov' } },
+                          // Two trusted Pulld bot review passes >= 60s apart + one duplicate within 60s
                           { state: 'COMMENTED', submittedAt: '2026-12-10T09:00:00Z', author: { __typename: 'Bot', login: 'harlan-github-agent' } },
                           { state: 'COMMENTED', submittedAt: '2026-12-10T09:00:20Z', author: { __typename: 'Bot', login: 'harlan-github-agent' } },
                           { state: 'COMMENTED', submittedAt: '2026-12-10T09:20:00Z', author: { __typename: 'Bot', login: 'harlan-github-agent' } },
@@ -2137,22 +2143,28 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
                         ],
                       },
                       comments: {
+                        pageInfo: { hasNextPage: false },
                         nodes: [
-                          // Untrusted spoofed overview must be ignored
+                          // Untrusted user AND unrelated bot spoofed overviews must be ignored
                           {
                             authorAssociation: 'NONE',
                             author: { __typename: 'User', login: 'outsider' },
                             body: '<!-- pulld:overview:pr-201 -->\n⚪ **Delicate** · scope creep · V20\n- **Risk floor:** `Contained`',
                           },
-                          // Real trusted Pulld bot overview
+                          {
+                            authorAssociation: 'NONE',
+                            author: { __typename: 'Bot', login: 'dependabot' },
+                            body: '<!-- pulld:overview:pr-201 -->\n⚪ **Delicate** · vision check · V20\n- **Risk floor:** `Contained`',
+                          },
+                          // Real trusted Pulld bot overview with canonical observe-shadow marker
                           {
                             authorAssociation: 'CONTRIBUTOR',
                             author: { __typename: 'Bot', login: 'harlan-github-agent' },
                             body: [
                               '<!-- pulld:overview:pr-201 -->',
+                              formatObserveShadowMarker({ mode: 'observe', floor: 'Sensitive', shadow: 'Sensitive', delta: 'agree' }),
                               '🟠 **Blocked** · 1 issue to fix before merge · V80',
                               '',
-                              'Risk high, architecture concern, decision required on the 90-day idle window, breakGlass inactive.',
                               '<details><summary>Score breakdown</summary>',
                               '- **Risk floor:** `Sensitive` · ease 2/5 (`server/utils/mcp-oauth-grants.ts` is a sensitive path for this repository)',
                               '</details>',
@@ -2160,6 +2172,7 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
                           },
                         ],
                       },
+                      tailComments: { nodes: [] },
                     },
                     {
                       number: 202,
@@ -2172,20 +2185,24 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
                       mergeCommit: { oid: 'merge202' },
                       autoMergeRequest: { enabledAt: '2026-12-10T10:20:00Z' },
                       author: { login: 'dev-a' },
-                      reviews: { nodes: [] },
+                      reviews: { pageInfo: { hasNextPage: false }, nodes: [] },
                       comments: {
+                        pageInfo: { hasNextPage: true },
+                        nodes: [],
+                      },
+                      tailComments: {
                         nodes: [
                           {
                             authorAssociation: 'OWNER',
                             author: { __typename: 'User', login: 'harlan-zw' },
                             body: [
                               '<!-- pulld:overview:pr-202 -->',
-                              '<!-- pulld:repair-lineage:{"repairRound":1} -->',
+                              formatRepairLineageMarker({ repairRound: 1, priorBlockingFingerprints: [] }),
                               '⚪ **Delicate** · critical change · V100',
                               '',
                               'Classifier observe mode: would change merge risk from Reviewable to Contained.',
                               '<details><summary>Score breakdown</summary>',
-                              '- **Risk floor:** `Reviewable` · ease 4/5',
+                              '- **Risk floor:** `Reviewable` · ease 3/5 (The pull request changes 554 lines, above 300)',
                               '</details>',
                             ].join('\n'),
                           },
@@ -2232,20 +2249,22 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
                     autoMergeRequest: null,
                     author: { login: 'dev-a' },
                     reviews: {
+                      pageInfo: { hasNextPage: false },
                       nodes: [
                         { state: 'APPROVED', submittedAt: '2026-12-09T12:00:00Z', author: { __typename: 'User', login: 'reviewer-b' } },
                       ],
                     },
                     comments: {
+                      pageInfo: { hasNextPage: false },
                       nodes: [
                         {
                           authorAssociation: 'COLLABORATOR',
-                          author: { __typename: 'Bot', login: 'pulld[bot]' },
+                          author: { __typename: 'Bot', login: 'harlan-github-agent' },
                           body: [
                             '<!-- pulld:overview:pr-203 -->',
+                            formatObserveShadowMarker({ mode: 'observe', floor: 'Contained', shadow: 'Reviewable', delta: 'would_escalate' }),
                             '🔵 **Review** · V60',
                             '',
-                            'Low risk, architecture concern, no human decision, break-glass inactive.',
                             '<details><summary>Score breakdown</summary>',
                             '- **Risk floor:** `Contained` · ease 5/5',
                             '</details>',
@@ -2253,6 +2272,45 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
                         },
                       ],
                     },
+                    tailComments: { nodes: [] },
+                  },
+                  {
+                    // PR #204 has truncated reviews (>50) and free-form prose mentioning "low risk" + "architecture" WITHOUT an observe marker.
+                    number: 204,
+                    title: 'docs: architecture overview',
+                    body: '',
+                    createdAt: '2026-12-09T08:00:00Z',
+                    mergedAt: '2026-12-09T10:00:00Z',
+                    updatedAt: '2026-12-09T10:00:00Z',
+                    headRefOid: 'sha204',
+                    mergeCommit: { oid: 'merge204' },
+                    autoMergeRequest: null,
+                    author: { login: 'dev-a' },
+                    reviews: {
+                      pageInfo: { hasNextPage: true },
+                      nodes: [
+                        { state: 'APPROVED', submittedAt: '2026-12-09T09:00:00Z', author: { __typename: 'User', login: 'reviewer-b' } },
+                      ],
+                    },
+                    comments: {
+                      pageInfo: { hasNextPage: false },
+                      nodes: [
+                        {
+                          authorAssociation: 'OWNER',
+                          author: { __typename: 'User', login: 'harlan-zw' },
+                          body: [
+                            '<!-- pulld:overview:pr-204 -->',
+                            '🟢 **Ready** · V60',
+                            '',
+                            'Low risk architecture docs update with no human decision needed.',
+                            '<details><summary>Score breakdown</summary>',
+                            '- **Risk floor:** `Contained` · ease 5/5',
+                            '</details>',
+                          ].join('\n'),
+                        },
+                      ],
+                    },
+                    tailComments: { nodes: [] },
                   },
                 ],
               },
@@ -2264,28 +2322,39 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
     }
 
     const github = createGitHubRestHelper({ token: 'tok', fetch: gqlFetch })
-    const collected = await collectGitHubOutcomeRecords({ repo: 'harlan-zw/gscdump.com', github, now, windowDays: 14, maxPages: 5 })
+    const collected = await collectGitHubOutcomeRecords({
+      repo: 'harlan-zw/gscdump.com',
+      github,
+      now,
+      windowDays: 14,
+      maxPages: 5,
+      trustOptions: { actorLogin: 'harlan-github-agent[bot]' },
+    })
     expect(pageCalls).toBe(2)
     expect(collected._tag).toBe('Ok')
     if (collected._tag !== 'Ok')
       throw new Error('Expected Ok GraphQL collection')
 
-    // Deduplicated across page boundary: 3 unique PRs, not 4.
-    expect(collected.value.records.map(r => r.prNumber)).toEqual([201, 202, 203])
+    // Deduplicated across page boundary: 4 unique PRs, not 5.
+    expect(collected.value.records.map(r => r.prNumber)).toEqual([201, 202, 203, 204])
     const pr201 = collected.value.records.find(r => r.prNumber === 201)!
-    expect(pr201.reviewRounds).toBe(3) // 2 deduped bot passes + 1 human approval
+    expect(pr201.reviewRounds).toBe(3) // 2 deduped trusted bot passes + 1 human approval (codecov ignored)
     expect(pr201.approvedAt).toBe('2026-12-10T10:00:00Z')
-    expect(pr201.blockedBy).toEqual(['sensitive path']) // untrusted scope creep ignored
+    expect(pr201.blockedBy).toEqual(['sensitive path']) // untrusted user + dependabot ignored
     expect(pr201.observeShadow).toBe('agree')
 
     const pr202 = collected.value.records.find(r => r.prNumber === 202)!
     expect(pr202.autoMerged).toBe(true)
-    expect(pr202.reviewRounds).toBe(2) // repairRound: 1 -> 2 rounds
-    expect(pr202.blockedBy).toEqual(['critical change'])
+    expect(pr202.reviewRounds).toBe(2) // canonical repair-round:1 -> 2 rounds, found via tailComments
+    expect(pr202.blockedBy).toEqual(['critical change', 'diff size'])
     expect(pr202.observeShadow).toBe('would_relax')
 
     const pr203 = collected.value.records.find(r => r.prNumber === 203)!
     expect(pr203.observeShadow).toBe('would_escalate')
+
+    const pr204 = collected.value.records.find(r => r.prNumber === 204)!
+    expect(pr204.reviewRounds).toBeUndefined() // truncated reviews connection must not undercount
+    expect(pr204.observeShadow).toBeUndefined() // free-form prose without observe marker must not count
 
     const metrics = computeDxFunnelMetrics(collected.value.records)
     expect(metrics.reviewRoundsMean).toBe(2)
@@ -2297,14 +2366,16 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
     expect(metrics.observeWouldEscalateCount).toBe(1)
     expect(metrics.topAutoMergeBlockers).toEqual([
       { blocker: 'critical change', count: 1 },
+      { blocker: 'diff size', count: 1 },
       { blocker: 'sensitive path', count: 1 },
     ])
 
     const breaker = evaluateOutcomeCircuitBreaker(collected.value.records)
     const rendered = renderOutcomeHealthSection(metrics, breaker)
-    expect(rendered).toContain('| 3 | 2 / 2 / 3 | 33% | 2h | 4h |')
+    expect(rendered).toContain('| 4 | 2 / 2 / 3 | 25% | 2h | 2h |')
     expect(rendered).toContain('**Classifier observe shadow:** `3` reviewed · `1` agreed · `1` would relax · `1` would escalate')
     expect(rendered).toContain('- `critical change` (1)')
+    expect(rendered).toContain('- `diff size` (1)')
     expect(rendered).toContain('- `sensitive path` (1)')
 
     const marker = formatOutcomeSummaryMarker(metrics, breaker, 14)

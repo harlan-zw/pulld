@@ -20,7 +20,7 @@ import type {
   TrustTier,
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
-import type { RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
+import type { ObserveShadowMarkerState, RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
 import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
@@ -108,7 +108,7 @@ import {
   isPrConformanceAuthorAllowed,
   loadRepoPrTemplate,
 } from './pr-conformance.ts'
-import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy } from './presets/classifier.ts'
+import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, parseClassifierSummaryFromBody } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, worthToValue } from './presets/scoring.ts'
@@ -1793,6 +1793,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // PR pre-flight deterministic merge risk floor and modelTier routing.
   let mergeRiskFloor: MergeRiskFloorResult | undefined
+  let allPrChangedPaths: string[] | undefined
+  let preFlightHasMergeConflicts = false
+  let preFlightHasBinaryFiles = false
   let breakGlassRelaxNonEssential = false
   let pendingSecurityPass: Extract<ReturnType<typeof shouldRunDedicatedSecurityPass>, { _tag: 'Run' }> | undefined
   let effectiveModelTier: ModelTier | undefined
@@ -1837,6 +1840,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const hasMergeConflicts = payloadPr?.mergeable_state === 'dirty'
         || effectiveContextJson?.mergeable_state === 'dirty'
         || effectiveContextJson?.mergeableState === 'dirty'
+      allPrChangedPaths = collectedFiles.files.flatMap(file => (
+        file.previousFilename ? [file.path, file.previousFilename] : [file.path]
+      ))
+      preFlightHasMergeConflicts = hasMergeConflicts
+      preFlightHasBinaryFiles = collectedFiles.hasBinaryFiles
       mergeRiskFloor = evaluateMergeRiskFloor(collectedFiles.files, repoConfig.policy.mergeRisk, {
         ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
         ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
@@ -3671,6 +3679,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const governance = evaluatePostReviewGovernance({
       postReview: postReviewProposal,
       floor: mergeRiskFloor,
+      ...(allPrChangedPaths ? { allChangedPaths: allPrChangedPaths } : {}),
       trustTier,
       dismissedFingerprints,
       repoConfig,
@@ -3781,11 +3790,41 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'update_pr' }> => proposal.type === 'update_pr',
     )
 
+    const observeShadowMarker: ObserveShadowMarkerState | undefined = (() => {
+      const observeModeActive = repoConfig.classifierMode === 'observe'
+        || (repoConfig.systemProfile !== undefined && repoConfig.classifierMode !== 'enforce')
+      if (!observeModeActive || !mergeRiskFloor || !postReviewProposal)
+        return undefined
+      const parsedClassification = parseClassifierSummaryFromBody(postReviewProposal.body)
+      if (!parsedClassification)
+        return undefined
+      const shadowEval = evaluateClassifierPolicy({
+        floor: mergeRiskFloor,
+        classification: parsedClassification,
+        mode: 'observe',
+        isRevert: Boolean(effectiveContextJson?.revertTarget),
+        labels: effectivePrLabels,
+        ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
+        ...(preFlightHasMergeConflicts ? { hasMergeConflicts: true } : {}),
+        ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
+      })
+      const rank = { Contained: 0, Reviewable: 1, Sensitive: 2 } as const
+      const floorTag = mergeRiskFloor.risk._tag
+      const shadowTag = shadowEval.shadowRisk._tag
+      const delta: ObserveShadowMarkerState['delta'] = rank[shadowTag] < rank[floorTag]
+        ? 'would_relax'
+        : rank[shadowTag] > rank[floorTag]
+          ? 'would_escalate'
+          : 'agree'
+      return { mode: 'observe', floor: floorTag, shadow: shadowTag, delta }
+    })()
+
     const buildPublisher = (extra: {
       riskFlag?: ReviewRiskFlag
       scoreBreakdown?: ReviewScoreBreakdown
       autoMergeEnabled?: boolean
       repairLineage?: RepairLineageState
+      observeShadow?: ObserveShadowMarkerState
     } = {}): SafeOutputsPublisher =>
       options.publisher ?? createSafeOutputsPublisher({
         repository: options.repository,
@@ -3815,6 +3854,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(diffText ? { diffText } : {}),
         ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints } : {}),
         ...(hasRepairLineage(extra.repairLineage) ? { repairLineage: extra.repairLineage } : {}),
+        ...(extra.observeShadow ? { observeShadow: extra.observeShadow } : {}),
         ...(trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review', '@pulld repair'] } : {}),
         ...(extra.riskFlag ? { riskFlag: extra.riskFlag } : {}),
         ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
@@ -3832,6 +3872,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(governance.riskFlag ? { riskFlag: governance.riskFlag } : {}),
         ...(reviewScoreBreakdown ? { scoreBreakdown: reviewScoreBreakdown } : {}),
         ...(hasRepairLineage(nextRepairLineage) ? { repairLineage: nextRepairLineage } : {}),
+        ...(observeShadowMarker ? { observeShadow: observeShadowMarker } : {}),
       })
       const publishRes = await mainPublisher.publishAll(mainProposals, options.signal)
       if (publishRes._tag === 'Err') {
@@ -3909,6 +3950,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(governance.riskFlag ? { riskFlag: governance.riskFlag } : {}),
           ...(reviewScoreBreakdown ? { scoreBreakdown: reviewScoreBreakdown } : {}),
           ...(hasRepairLineage(nextRepairLineage) ? { repairLineage: nextRepairLineage } : {}),
+          ...(observeShadowMarker ? { observeShadow: observeShadowMarker } : {}),
           autoMergeEnabled: true,
         })
         const badgeRes = await badgePublisher.publish(postReviewProposal, options.signal)

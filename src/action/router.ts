@@ -7,6 +7,7 @@ import type { RepairLineageState, ReviewRiskFlag } from '../review-format.ts'
 import type { JsonObject, WorthTier } from '../types.ts'
 import { readFile } from 'node:fs/promises'
 import { githubId, githubObject } from '../github-auth.ts'
+import { isLockfilePath, isProsePath, isTestFilePath } from '../presets/merge-risk.ts'
 import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding, sanitizeConfidence, sortReviewFindings } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
 import { isTrustedMaintainerAuthor } from '../publisher.ts'
@@ -580,22 +581,32 @@ function collectBlockingLineageStats(
  * (pure test/fixture, pure prose/docs, or pure lockfile diffs with zero production source files
  * and no protected/sensitive paths) so routine test fixtures do not escalate to `Delicate`.
  */
+/**
+ * Caps LLM-inflated `worth: 5` to `4` strictly when the deterministic risk floor is `Contained`
+ * with zero protected/sensitive paths AND every touched file before ignore filtering is a pure
+ * test/fixture or prose/docs path (never runtime code, dist bundles, config, or lockfiles).
+ * Fails closed when the complete unfiltered path list is unavailable.
+ */
 export function capWorthForNonProductionFloor(
   worth: WorthTier | undefined,
   floor: MergeRiskFloorResult | undefined,
+  allChangedPaths?: readonly string[],
 ): WorthTier | undefined {
-  if (worth !== 5 || !floor)
+  if (worth !== 5 || !floor || !allChangedPaths || allChangedPaths.length === 0)
     return worth
-  const isNonProductionContained = floor.risk._tag === 'Contained'
-    && !floor.hasProtectedPaths
-    && !floor.hasSensitivePaths
-    && (floor.isProseOnly || floor.prodFiles === 0)
-  return isNonProductionContained ? 4 : worth
+  if (floor.risk._tag !== 'Contained' || floor.hasProtectedPaths || floor.hasSensitivePaths)
+    return worth
+  const everyPathIsPureTestOrProse = allChangedPaths.every(
+    path => !isLockfilePath(path) && (isProsePath(path) || isTestFilePath(path)),
+  )
+  return everyPathIsPureTestOrProse ? 4 : worth
 }
 
 export function evaluatePostReviewGovernance(input: {
   postReview: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
   floor: MergeRiskFloorResult | undefined
+  /** Complete list of touched PR file paths before ignorePaths filtering. */
+  allChangedPaths?: readonly string[]
   trustTier: TrustTier
   dismissedFingerprints: ReadonlySet<string>
   repoConfig: RepoPulldConfig
@@ -633,7 +644,7 @@ export function evaluatePostReviewGovernance(input: {
       ? 1
       : 0
   const advisoryRisk = activeFindings !== undefined ? hasAdvisoryFindingRisk(activeFindings) : false
-  const worth = capWorthForNonProductionFloor(postReview?.worth, floor)
+  const worth = capWorthForNonProductionFloor(postReview?.worth, floor, input.allChangedPaths)
   const visionFit = postReview?.visionFit
   const scopeFit = postReview?.scopeFit
   const isHardReject = worth === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise'

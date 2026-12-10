@@ -478,6 +478,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
         github,
         windowDays: outcomeWindowDays,
         ...(options.outcomeMaxPages !== undefined ? { maxPages: options.outcomeMaxPages } : {}),
+        trustOptions,
         now: Number.isFinite(nowDate.getTime()) ? nowDate : new Date(),
         ...(options.signal ? { signal: options.signal } : {}),
       })
