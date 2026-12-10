@@ -3,7 +3,7 @@ import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { evaluateIssueScore } from '../presets/scoring.ts'
-import { isValidStateKey, normalizeStateKey } from '../protocol.ts'
+import { applyStateBodyMarker, isValidStateKey, normalizeStateKey } from '../protocol.ts'
 import { formatTriageMarker, renderIssueTriageComment } from '../review-format.ts'
 import { err, ok } from '../types.ts'
 import {
@@ -204,11 +204,19 @@ export async function publishUpsertIssue(
         }
       }
     }
+    const rawExistingBody = typeof existing.body === 'string' ? existing.body : ''
+    const updateBody = proposal.preserveBodyWithMarker
+      ? decorateBody(
+          applyStateBodyMarker(rawExistingBody, proposal.preserveBodyWithMarker) || proposal.body,
+          [stateMarker, marker],
+          options.identity?.disclosure,
+        )
+      : body
     const updated = await github.request('comment', `${repoPath}/issues/${existing.number}`, {
       method: 'PATCH',
       body: {
-        title: proposal.title,
-        body,
+        ...(proposal.preserveBodyWithMarker ? {} : { title: proposal.title }),
+        body: updateBody,
         ...(proposal.state ? { state: proposal.state } : {}),
         ...(mergedLabels ? { labels: mergedLabels } : {}),
       },
@@ -240,11 +248,18 @@ export async function publishUpsertIssue(
     })
   }
 
+  const createBody = proposal.preserveBodyWithMarker
+    ? decorateBody(
+        applyStateBodyMarker(proposal.body, proposal.preserveBodyWithMarker) || proposal.body,
+        [stateMarker, marker],
+        options.identity?.disclosure,
+      )
+    : body
   const created = await github.request('comment', `${repoPath}/issues`, {
     method: 'POST',
     body: {
       title: proposal.title,
-      body,
+      body: createBody,
       ...(proposal.labels ? { labels: proposal.labels } : {}),
     },
     signal,

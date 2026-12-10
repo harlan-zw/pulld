@@ -1,7 +1,7 @@
 import type { ChildProcess } from 'node:child_process'
 import type { StateIssueContext } from './action/state.ts'
 import type { BuiltinAutomationModule, BuiltinAutomationToolDefinition } from './automations/index.ts'
-import type { AgentBackend, SafeOutputType, ToolArgSpec } from './protocol.ts'
+import type { AgentBackend, SafeOutputType, StateBodyMarkerUpdate, ToolArgSpec } from './protocol.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { AnyPulldTool, PulldToolContext } from './tools.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure } from './types.ts'
@@ -14,6 +14,7 @@ import { promisify } from 'node:util'
 import { resolveBuiltinAutomation } from './automations/index.ts'
 import { buildReadOnlyBwrapCommand, buildSanitizedSubprocessEnv, probeBwrapAvailable, runBoundedProcess } from './process-runner.ts'
 import {
+  applyStateBodyMarker,
   isValidToolName,
   MAX_ALLOWED_TOOLS,
   MAX_PROMPT_CHARS,
@@ -118,10 +119,8 @@ export interface AutomationContext {
   log: (message: string) => void
 }
 
-export interface StateBodyMarkerUpdate {
-  key: string
-  value: string | null
-}
+export { applyStateBodyMarker }
+export type { StateBodyMarkerUpdate }
 
 export type AutomationDecision
   = | { _tag: 'Skip', reason?: string }
@@ -273,23 +272,6 @@ function redactUnknownJson(value: unknown, scrubOpts: ScrubberOptions = {}): unk
     return out
   }
   return value
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-export function applyStateBodyMarker(fullBody: string, update: StateBodyMarkerUpdate): string {
-  const escapedKey = escapeRegExp(update.key)
-  const existingPattern = new RegExp(`<!--\\s*pulld:state-data:${escapedKey}:[^\\n>]*-->`, 'gi')
-  const stripped = fullBody
-    .replace(existingPattern, '')
-    .replace(/^\s+/, '')
-    .trimEnd()
-  if (update.value === null)
-    return stripped
-  const marker = `<!-- pulld:state-data:${update.key}:${update.value} -->`
-  return stripped.length > 0 ? `${marker}\n\n${stripped}` : marker
 }
 
 function parseStateBodyMarkerUpdate(

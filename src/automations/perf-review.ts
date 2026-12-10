@@ -1028,7 +1028,8 @@ export default async function perfReview(ctx: AutomationContext): Promise<Automa
     ...(manifest?.benchmarks ?? []).map(item => item.id),
     ...seriesByBenchmark.keys(),
   ])
-  const allBenchmarksJudged = headIsMeasuredOrIgnored
+  const allBenchmarksJudged = notesTree.truncated !== true
+    && headIsMeasuredOrIgnored
     && expectedBenchmarkIds.size > 0
     && [...expectedBenchmarkIds].every((id) => {
       if (!judgedBenchmarks.has(id))

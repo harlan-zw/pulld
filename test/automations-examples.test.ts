@@ -1596,9 +1596,13 @@ describe('examples/automations/d1-query-review.ts', () => {
 
     for (const mode of ['builtin', 'example'] as const) {
       let liveIssueBody = initialLongBody
+      let liveIssueTitle = 'D1 query review findings'
       let liveIssueState: 'open' | 'closed' = 'open'
+      let openIssuesReads = 0
+      let patchSentTitle: string | undefined
       let queriedDbs: string[] = []
       let relayCalls = 0
+      const concurrentEditSentinel = 'CONCURRENT_MAINTAINER_EDIT_DURING_RUN'
 
       const mockFetch: typeof globalThis.fetch = async (input, init) => {
         const url = requestUrl(input)
@@ -1610,10 +1614,16 @@ describe('examples/automations/d1-query-review.ts', () => {
         if (url.endsWith('/user'))
           return jsonResponse({ login: 'github-actions[bot]' })
         if (url.includes('/issues?state=open')) {
+          openIssuesReads++
+          // Simulate a concurrent edit to both title and body after run 1's initial loadStateIssue and before publishUpsertIssue
+          if (openIssuesReads === 2) {
+            liveIssueTitle = 'D1 query review findings (maintainer updated title)'
+            liveIssueBody = `${liveIssueBody}\n\n${concurrentEditSentinel}`
+          }
           return jsonResponse(liveIssueState === 'open'
             ? [{
                 number: 77,
-                title: 'D1 query review findings',
+                title: liveIssueTitle,
                 state: 'open',
                 html_url: 'https://github.com/acme/site/issues/77',
                 updated_at: '2026-12-10T00:00:00Z',
@@ -1627,7 +1637,8 @@ describe('examples/automations/d1-query-review.ts', () => {
         if (url.includes('/issues/77/comments'))
           return jsonResponse([])
         if (url.endsWith('/issues/77') && method === 'PATCH') {
-          const patch = JSON.parse(String(init?.body ?? '{}')) as { body?: string, state?: 'open' | 'closed' }
+          const patch = JSON.parse(String(init?.body ?? '{}')) as { title?: string, body?: string, state?: 'open' | 'closed' }
+          patchSentTitle = patch.title
           if (typeof patch.body === 'string')
             liveIssueBody = patch.body
           if (patch.state === 'closed' || patch.state === 'open')
@@ -1692,13 +1703,15 @@ describe('examples/automations/d1-query-review.ts', () => {
         onLog: () => {},
       }
 
-      // Run 1: checkpoints db-02 on the 20KB live issue WITHOUT truncating tailSentinel
+      // Run 1: checkpoints db-02 on the live 20KB issue at publish time WITHOUT overwriting concurrent body/title edits
       const run1 = await runAction(baseActionOpts)
       expect(run1._tag).toBe('Ok')
       expect(queriedDbs).toEqual(['db-01', 'db-02'])
       expect(liveIssueState).toBe('open')
+      expect(patchSentTitle).toBeUndefined()
       expect(liveIssueBody).toMatch(/^<!-- pulld:state-data:d1-sweep:v2:2026-12-10:[0-9a-f]{16}:clean:db-02 -->/)
       expect(liveIssueBody).toContain(tailSentinel)
+      expect(liveIssueBody).toContain(concurrentEditSentinel)
       expect(liveIssueBody.length).toBeGreaterThan(20_000)
 
       // Run 2 (next day): real loadStateIssue reloads the github-actions[bot] issue, resumes at db-03..db-04, and closes it

@@ -879,8 +879,11 @@ async function listD1Databases(
     const info = payload.result_info
     const perPage = typeof info?.per_page === 'number' && info.per_page > 0 ? info.per_page : D1_LIST_PER_PAGE
     const totalCount = typeof info?.total_count === 'number' && info.total_count >= 0 ? info.total_count : null
-    if (totalCount !== null)
+    if (totalCount !== null) {
+      if (expectedTotalCount !== null && totalCount !== expectedTotalCount)
+        truncated = true
       expectedTotalCount = totalCount
+    }
     const totalPages = typeof info?.total_pages === 'number' && info.total_pages > 0
       ? info.total_pages
       : totalCount !== null

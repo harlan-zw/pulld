@@ -79,7 +79,6 @@ import {
   resolveTrustedGitHubServerOrigin,
 } from './action/verify.ts'
 import {
-  applyStateBodyMarker,
   evaluateBuiltInRoutineGate,
   loadRepoToolModule,
   readRepoFilePinnedToBaseRef,
@@ -1518,16 +1517,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (!stateKey)
       return returnNeutralNoOp(decision.reason ?? 'No stateKey configured for state issue update. Exiting neutrally.')
 
-    const effectiveTitle = decision.preserveBodyWithMarker && stateIssue?.title
-      ? stateIssue.title
-      : decision.title
-    const baseBody = decision.preserveBodyWithMarker && stateIssue
-      ? (stateIssue.fullBody ?? stateIssue.body)
-      : decision.body
-    const effectiveBody = decision.preserveBodyWithMarker
-      ? (applyStateBodyMarker(baseBody, decision.preserveBodyWithMarker) || decision.body)
-      : decision.body
-
     const upsertedOutputs: PublishedOutput[] = []
     if (!options.dryRun) {
       const statePublisher = options.publisher ?? createSafeOutputsPublisher({
@@ -1544,9 +1533,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const upsertedRes = await statePublisher.publish({
         type: 'upsert_issue',
         stateKey,
-        title: effectiveTitle,
-        body: effectiveBody,
+        title: decision.title,
+        body: decision.body,
         state: 'open',
+        ...(decision.preserveBodyWithMarker ? { preserveBodyWithMarker: decision.preserveBodyWithMarker } : {}),
       }, options.signal)
       if (upsertedRes._tag === 'Err')
         return upsertedRes
@@ -1604,16 +1594,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         automationToken = cred.value.token
     }
 
-    const scriptStateIssue: StateIssueContext | null = stateIssue
-      ? (({ fullBody: _ignored, ...rest }) => rest)(stateIssue)
-      : null
     const scriptBwrap = await resolveSessionBwrapAvailable()
     const commonAutomationOptions = {
       workspaceDir: options.workspaceDir,
       repository: options.repository,
       headSha: options.headSha,
       ...(stateKey ? { stateKey } : {}),
-      stateIssue: scriptStateIssue,
+      stateIssue,
       ...(automationToken ? { githubToken: automationToken } : {}),
       ...(validatedScriptEnv ? { scriptEnv: validatedScriptEnv } : {}),
       ...(options.toolSecrets ? { toolSecrets: options.toolSecrets } : {}),
