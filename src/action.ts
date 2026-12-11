@@ -2730,27 +2730,27 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const VERIFY_BATCH_SETTLE_MS = 200
 
   let socketToolsBound = false
-  const pendingOutboundFrames: string[] = []
-  const pendingToolResultFrames: string[] = []
+  const unackedVerifyResults = new Map<number, string>()
+  const unackedToolResults = new Map<string, string>()
   const sendFrame = (frame: unknown, sendOpts?: { queueIfDisconnected?: boolean, requiresToolsBound?: boolean }): void => {
     const serialized = JSON.stringify(frame)
-    if (sendOpts?.requiresToolsBound && !socketToolsBound) {
-      pendingToolResultFrames.push(serialized)
+    const tag = isPlainObject(frame) ? frame._tag : undefined
+    if (tag === 'ClientVerifyResult' && typeof (frame as { round?: unknown }).round === 'number')
+      unackedVerifyResults.set((frame as { round: number }).round, serialized)
+    else if (tag === 'ToolResult' && typeof (frame as { callId?: unknown }).callId === 'string')
+      unackedToolResults.set((frame as { callId: string }).callId, serialized)
+
+    if (sendOpts?.requiresToolsBound && !socketToolsBound)
       return
-    }
+
     if (activeSocket && activeSocket.readyState === 1) {
       try {
         activeSocket.send(serialized)
-        return
       }
       catch {
-        // Socket transitioned out of OPEN mid-send; queue reliable frames for the reconnected socket.
+        // Socket transitioned out of OPEN mid-send; retained in unacked map until acknowledged by Relay.
       }
     }
-    if (sendOpts?.requiresToolsBound)
-      pendingToolResultFrames.push(serialized)
-    else if (sendOpts?.queueIfDisconnected)
-      pendingOutboundFrames.push(serialized)
   }
 
   const maxInvalidToolCalls = 20
@@ -3324,8 +3324,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (reconnectTimer)
         clearTimeout(reconnectTimer)
       socketToolsBound = false
-      pendingOutboundFrames.length = 0
-      pendingToolResultFrames.length = 0
+      unackedVerifyResults.clear()
+      unackedToolResults.clear()
       options.signal?.removeEventListener('abort', onAbort)
       if (activeSocket) {
         const sock = activeSocket
@@ -3354,14 +3354,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       finish(ok(undefined))
     }, waitForDaemonMs)
 
-    const drainQueuedFrames = (socket: ActionWebSocket, queue: string[]) => {
-      while (queue.length > 0) {
+    const replayUnackedFrames = (socket: ActionWebSocket, frames: Iterable<string>) => {
+      for (const serialized of frames) {
         if (activeSocket !== socket || socket.readyState !== 1)
           break
-        const nextSerialized = queue[0]!
         try {
-          socket.send(nextSerialized)
-          queue.shift()
+          socket.send(serialized)
         }
         catch {
           break
@@ -3397,7 +3395,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ? { supportsTools: true, toolClientToken }
             : {}),
         })
-        drainQueuedFrames(socket, pendingOutboundFrames)
+        replayUnackedFrames(socket, unackedVerifyResults.values())
         startKeepaliveTimer(socket)
       })
 
@@ -3415,8 +3413,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           reconnects = 0
           return
         }
+        if (frame._tag === 'RelayAck') {
+          reconnects = 0
+          if (frame.kind === 'verify_result' && frame.round !== undefined)
+            unackedVerifyResults.delete(frame.round)
+          else if (frame.kind === 'tool_result' && frame.callId !== undefined)
+            unackedToolResults.delete(frame.callId)
+          return
+        }
         if (frame._tag === 'RelayEvent') {
           reconnects = 0
+          if (frame.event.type === 'job.verify_result')
+            unackedVerifyResults.delete(frame.event.round)
           if (frame.event.seq <= lastSeq)
             return
           lastSeq = frame.event.seq
@@ -3430,9 +3438,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           reconnects = 0
           if (frame.lastSeq > lastSeq)
             lastSeq = frame.lastSeq
-          if (frame.toolsBound === true) {
+          if (frame.toolsBound === true && !socketToolsBound) {
             socketToolsBound = true
-            drainQueuedFrames(socket, pendingToolResultFrames)
+            replayUnackedFrames(socket, unackedToolResults.values())
           }
           if (frame.state === 'succeeded' || frame.state === 'failed' || frame.state === 'cancelled') {
             eventQueue = eventQueue.then(async () => {
@@ -3445,8 +3453,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         }
         else if (frame._tag === 'ToolRequest') {
           reconnects = 0
-          socketToolsBound = true
-          drainQueuedFrames(socket, pendingToolResultFrames)
+          if (!socketToolsBound) {
+            socketToolsBound = true
+            replayUnackedFrames(socket, unackedToolResults.values())
+          }
           const reqPromise = handleToolRequest(frame)
             .catch((error: unknown) => {
               const msg = error instanceof Error ? error.message : String(error)

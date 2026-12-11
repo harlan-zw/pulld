@@ -590,6 +590,14 @@ export class BridgeRelay extends DurableObject<Env> {
       )
     `)
     sql.exec(`
+      CREATE TABLE IF NOT EXISTS tool_completed_calls (
+        job_id TEXT NOT NULL,
+        call_id TEXT NOT NULL,
+        completed_at INTEGER NOT NULL,
+        PRIMARY KEY (job_id, call_id)
+      )
+    `)
+    sql.exec(`
       CREATE TABLE IF NOT EXISTS daemon_disconnects (
         daemon_id TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL
@@ -770,6 +778,7 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ctx.storage.sql.exec('DELETE FROM events WHERE job_id NOT IN (SELECT id FROM jobs)')
     this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id NOT IN (SELECT id FROM jobs)')
     this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id NOT IN (SELECT id FROM jobs)')
+    this.ctx.storage.sql.exec('DELETE FROM tool_completed_calls WHERE job_id NOT IN (SELECT id FROM jobs)')
     this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id NOT IN (SELECT id FROM jobs)')
     this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id NOT IN (SELECT id FROM jobs)')
 
@@ -1877,6 +1886,7 @@ export class BridgeRelay extends DurableObject<Env> {
     if (payload.type === 'job.completed') {
       this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', jobId)
       this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', jobId)
+      this.ctx.storage.sql.exec('DELETE FROM tool_completed_calls WHERE job_id = ?', jobId)
       this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', jobId)
       this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', jobId)
       await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
@@ -1948,7 +1958,16 @@ export class BridgeRelay extends DurableObject<Env> {
         if (effectiveCancelOnDisconnect)
           this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', frame.jobId)
         if (supportsTools) {
-          // Rebind any in-flight tool calls for this job to the authenticated replacement client socket.
+          // Retire any previous tool-bound socket for this job and transfer in-flight calls to the replacement socket.
+          for (const other of this.ctx.getWebSockets('client')) {
+            if (other === ws)
+              continue
+            const otherAttachment = parseSocketAttachment(other.deserializeAttachment())
+            if (otherAttachment?.role === 'client' && otherAttachment.jobId === frame.jobId && otherAttachment.supportsTools === true) {
+              const { supportsTools: _retired, ...rest } = otherAttachment
+              other.serializeAttachment(rest)
+            }
+          }
           this.ctx.storage.sql.exec(
             'UPDATE tool_pending_calls SET socket_id = ? WHERE job_id = ?',
             nextSocketId,
@@ -1980,6 +1999,17 @@ export class BridgeRelay extends DurableObject<Env> {
           sendClientFrame(ws, { _tag: 'RelayError', message: 'Client is not bound to the tool channel for this job.', jobId: frame.jobId })
           return
         }
+        const alreadyCompleted = this.ctx.storage.sql
+          .exec<{ call_id: string }>(
+            'SELECT call_id FROM tool_completed_calls WHERE job_id = ? AND call_id = ? LIMIT 1',
+            frame.jobId,
+            frame.callId,
+          )
+          .toArray()[0]
+        if (alreadyCompleted) {
+          sendClientFrame(ws, { _tag: 'RelayAck', jobId: frame.jobId, kind: 'tool_result', callId: frame.callId })
+          return
+        }
         const pending = this.ctx.storage.sql
           .exec<ToolPendingCallRow>(
             'SELECT job_id, call_id, socket_id, created_at FROM tool_pending_calls WHERE job_id = ? AND call_id = ? LIMIT 1',
@@ -1996,8 +2026,15 @@ export class BridgeRelay extends DurableObject<Env> {
           frame.jobId,
           frame.callId,
         )
+        this.ctx.storage.sql.exec(
+          'INSERT OR IGNORE INTO tool_completed_calls (job_id, call_id, completed_at) VALUES (?, ?, ?)',
+          frame.jobId,
+          frame.callId,
+          Date.now(),
+        )
         if (job.daemon_id !== null)
           this.sendOrBufferDaemonFrame(job.daemon_id, frame.jobId, frame)
+        sendClientFrame(ws, { _tag: 'RelayAck', jobId: frame.jobId, kind: 'tool_result', callId: frame.callId })
         return
       }
       case 'ClientVerifyResult': {
@@ -2012,6 +2049,18 @@ export class BridgeRelay extends DurableObject<Env> {
         }
         if (isTerminalState(job.state)) {
           sendClientFrame(ws, { _tag: 'RelayError', message: 'Job is already completed.', jobId: frame.jobId })
+          return
+        }
+
+        const existingVerify = this.ctx.storage.sql
+          .exec<{ seq: number }>(
+            'SELECT seq FROM events WHERE job_id = ? AND json_extract(payload_json, \'$.type\') = \'job.verify_result\' AND json_extract(payload_json, \'$.round\') = ? LIMIT 1',
+            frame.jobId,
+            frame.round,
+          )
+          .toArray()[0]
+        if (existingVerify) {
+          sendClientFrame(ws, { _tag: 'RelayAck', jobId: frame.jobId, kind: 'verify_result', round: frame.round })
           return
         }
 
@@ -2033,6 +2082,7 @@ export class BridgeRelay extends DurableObject<Env> {
             outputTail: frame.outputTail,
           })
         }
+        sendClientFrame(ws, { _tag: 'RelayAck', jobId: frame.jobId, kind: 'verify_result', round: frame.round })
         return
       }
       case 'ClientCancel': {
@@ -2143,6 +2193,7 @@ export class BridgeRelay extends DurableObject<Env> {
 
     this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', jobId)
     this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', jobId)
+    this.ctx.storage.sql.exec('DELETE FROM tool_completed_calls WHERE job_id = ?', jobId)
     this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', jobId)
     this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', jobId)
     await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
@@ -2231,6 +2282,7 @@ export class BridgeRelay extends DurableObject<Env> {
         this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
         this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', job.id)
         this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', job.id)
+        this.ctx.storage.sql.exec('DELETE FROM tool_completed_calls WHERE job_id = ?', job.id)
         this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', job.id)
         this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', job.id)
       }
@@ -2298,6 +2350,7 @@ export class BridgeRelay extends DurableObject<Env> {
       this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
       this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', job.id)
       this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', job.id)
+      this.ctx.storage.sql.exec('DELETE FROM tool_completed_calls WHERE job_id = ?', job.id)
       this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', job.id)
       this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', job.id)
     }

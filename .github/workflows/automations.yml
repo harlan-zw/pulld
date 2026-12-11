@@ -392,18 +392,104 @@ jobs:
         run: |
           set -euo pipefail
           WORKSPACE="$(pwd -P)"
+          HOST_HOME="$(cd "${HOME:-/home/runner}" 2>/dev/null && pwd -P || printf '%s' "${HOME:-/home/runner}")"
           BWRAP_ARGS=(
             --die-with-parent
+            --new-session
             --unshare-pid
             --unshare-ipc
-            --ro-bind / /
+            --cap-drop ALL
             --proc /proc
             --dev /dev
             --tmpfs /tmp
+            --tmpfs /run
             --perms 0700
+            --dir /tmp/pulld-verify-home
             --dir /tmp/pulld-verify-runtime
-            --bind "$WORKSPACE" "$WORKSPACE"
           )
+          BOUND_PREFIXES=()
+          is_covered() {
+            local candidate="$1" p
+            for p in "${BOUND_PREFIXES[@]}"; do
+              if [ "$candidate" = "$p" ] || [[ "$candidate" == "$p/"* ]]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          add_ro_bind() {
+            local target="$1"
+            [ -e "$target" ] || return 0
+            local resolved
+            resolved="$(realpath -e "$target" 2>/dev/null)" || return 0
+            case "$resolved" in
+              /|"$HOST_HOME"|"${HOST_HOME}/.local"|"${HOST_HOME}/.config"|/home|/root|/var|/tmp|/etc|/opt)
+                return 0
+                ;;
+            esac
+            if [ "$WORKSPACE" = "$resolved" ] || [[ "$WORKSPACE" == "$resolved/"* ]]; then
+              return 0
+            fi
+            if ! is_covered "$resolved"; then
+              BWRAP_ARGS+=(--ro-bind "$resolved" "$resolved")
+              BOUND_PREFIXES+=("$resolved")
+            fi
+            if [ "$target" != "$resolved" ] && ! is_covered "$target"; then
+              case "$target" in
+                /|"$HOST_HOME"|"${HOST_HOME}/.local"|"${HOST_HOME}/.config"|/home|/root|/var|/tmp|/etc|/opt)
+                  return 0
+                  ;;
+              esac
+              if [ "$WORKSPACE" != "$target" ] && [[ "$WORKSPACE" != "$target/"* ]]; then
+                BWRAP_ARGS+=(--ro-bind "$resolved" "$target")
+                BOUND_PREFIXES+=("$target")
+              fi
+            fi
+          }
+          for sys_path in /usr /lib /lib64 /bin /sbin /etc/hosts /etc/nsswitch.conf /etc/ssl /etc/ca-certificates /etc/ld.so.cache /etc/ld.so.conf /etc/ld.so.conf.d /etc/alternatives /etc/passwd /etc/group; do
+            if [ -e "$sys_path" ]; then
+              BWRAP_ARGS+=(--ro-bind "$sys_path" "$sys_path")
+              BOUND_PREFIXES+=("$sys_path")
+            fi
+          done
+          for etc_file in /etc/resolv.conf /etc/localtime; do
+            if [ -e "$etc_file" ]; then
+              resolved_etc="$(realpath -e "$etc_file" 2>/dev/null || true)"
+              if [ -n "$resolved_etc" ]; then
+                BWRAP_ARGS+=(--ro-bind "$resolved_etc" "$etc_file")
+              fi
+            fi
+          done
+          IFS=':' read -ra PATH_ENTRIES <<< "${PATH}:${PNPM_HOME:-}"
+          for entry in "${PATH_ENTRIES[@]}"; do
+            [ -n "$entry" ] && [ -d "$entry" ] || continue
+            add_ro_bind "$entry"
+            resolved_entry="$(realpath -e "$entry" 2>/dev/null || true)"
+            [ -n "$resolved_entry" ] || continue
+            base_name="$(basename "$resolved_entry")"
+            parent_dir="$(dirname "$resolved_entry")"
+            if [ "$base_name" = ".bin" ] && [ "$(basename "$parent_dir")" = "node_modules" ]; then
+              add_ro_bind "$(dirname "$parent_dir")"
+            elif [ "$base_name" = "bin" ] && { [ -d "${parent_dir}/lib" ] || [ -d "${parent_dir}/node_modules" ]; }; then
+              add_ro_bind "$parent_dir"
+            fi
+            for tool_bin in node npm npx pnpm yarn bun corepack; do
+              if [ -x "${entry}/${tool_bin}" ]; then
+                resolved_bin="$(realpath -e "${entry}/${tool_bin}" 2>/dev/null || true)"
+                if [ -n "$resolved_bin" ]; then
+                  bin_dir="$(dirname "$resolved_bin")"
+                  add_ro_bind "$bin_dir"
+                  bin_parent="$(dirname "$bin_dir")"
+                  if [ "$(basename "$bin_dir")" = "bin" ] && { [ -d "${bin_parent}/lib" ] || [ -d "${bin_parent}/node_modules" ]; }; then
+                    add_ro_bind "$bin_parent"
+                  elif [ -f "${bin_parent}/package.json" ]; then
+                    add_ro_bind "$bin_parent"
+                  fi
+                fi
+              fi
+            done
+          done
+          BWRAP_ARGS+=(--bind "$WORKSPACE" "$WORKSPACE")
           if [ -e "${WORKSPACE}/.git" ]; then
             BWRAP_ARGS+=(--ro-bind "${WORKSPACE}/.git" "${WORKSPACE}/.git")
           fi
@@ -411,7 +497,7 @@ jobs:
           run_isolated() {
             env -i \
               PATH="$PATH" \
-              HOME="$HOME" \
+              HOME="/tmp/pulld-verify-home" \
               USER="${USER:-runner}" \
               LANG="${LANG:-C.UTF-8}" \
               TMPDIR=/tmp \
@@ -430,7 +516,7 @@ jobs:
               pnpm_config_verify_deps_before_run=false \
               GITHUB_ENV=/dev/null \
               GITHUB_PATH=/dev/null \
-              bwrap "${BWRAP_ARGS[@]}" bash -lc "$1"
+              bwrap "${BWRAP_ARGS[@]}" bash -c "$1"
           }
           if [ "$PKG_MANAGER" = "pnpm" ]; then
             if ! run_isolated 'pnpm install --frozen-lockfile'; then
@@ -551,20 +637,37 @@ jobs:
               if (jsonEscaped.length > 0 && jsonEscaped !== candidate)
                 scrubTargets.add(jsonEscaped)
             }
+            const addEncodedVariants = (candidate) => {
+              if (candidate.length < 4)
+                return
+              const addPercentVariants = (encoded) => {
+                if (encoded.length < 4)
+                  return
+                scrubTargets.add(encoded)
+                const lower = encoded.replace(/%[0-9A-F]{2}/g, m => m.toLowerCase())
+                if (lower !== encoded)
+                  scrubTargets.add(lower)
+              }
+              const uriEncoded = encodeURIComponent(candidate)
+              addPercentVariants(uriEncoded)
+              const plusEncoded = uriEncoded.replace(/%20/g, "+")
+              if (plusEncoded !== uriEncoded)
+                addPercentVariants(plusEncoded)
+              const formEncoded = new URLSearchParams([["", candidate]]).toString().slice(1)
+              if (formEncoded !== uriEncoded && formEncoded !== plusEncoded)
+                addPercentVariants(formEncoded)
+            }
             for (const value of Object.values(parsedSecrets)) {
               if (value.length === 0)
                 continue
               addScrubVariant(value)
+              addEncodedVariants(value)
               for (const line of value.split(/\r?\n/)) {
                 if (line.length > 0) {
                   process.stdout.write(`::add-mask::${line}\n`)
                   addScrubVariant(line)
+                  addEncodedVariants(line)
                 }
-              }
-              if (value.length >= 4) {
-                const encoded = encodeURIComponent(value)
-                if (encoded.length >= 4)
-                  scrubTargets.add(encoded)
               }
               if (value.length >= 8)
                 scrubTargets.add(Buffer.from(value, "utf8").toString("base64"))
@@ -732,12 +835,21 @@ jobs:
             }
 
             const workspaceRoot = fs.realpathSync(process.cwd())
+            const hostHome = (() => {
+              const rawHome = process.env.HOME || "/home/runner"
+              try {
+                return fs.realpathSync(rawHome)
+              }
+              catch {
+                return path.resolve(rawHome)
+              }
+            })()
             const roProtectedDirs = new Set()
             const beforeFiles = snapshotWorkspace(workspaceRoot, null, roProtectedDirs)
 
             const cleanEnv = {
               PATH: process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-              HOME: process.env.HOME || "/home/runner",
+              HOME: "/tmp/pulld-collect-home",
               USER: process.env.USER || "runner",
               LANG: process.env.LANG || "C.UTF-8",
               TMPDIR: "/tmp",
@@ -756,16 +868,137 @@ jobs:
 
             const bwrapArgs = [
               "--die-with-parent",
+              "--new-session",
               "--unshare-pid",
               "--unshare-ipc",
-              "--ro-bind", "/", "/",
+              "--cap-drop", "ALL",
               "--proc", "/proc",
               "--dev", "/dev",
               "--tmpfs", "/tmp",
+              "--tmpfs", "/run",
               "--perms", "0700",
+              "--dir", "/tmp/pulld-collect-home",
               "--dir", "/tmp/pulld-collect-runtime",
-              "--bind", workspaceRoot, workspaceRoot,
             ]
+            const boundRoPrefixes = []
+            const disallowedToolRoots = new Set([
+              "/",
+              hostHome,
+              path.join(hostHome, ".local"),
+              path.join(hostHome, ".config"),
+              "/home",
+              "/root",
+              "/var",
+              "/tmp",
+              "/etc",
+              "/opt",
+            ])
+            const isCoveredPrefix = (candidate) => boundRoPrefixes.some(p => candidate === p || candidate.startsWith(`${p}/`))
+            const isSafeToolBind = (candidate) => {
+              if (!candidate || disallowedToolRoots.has(candidate))
+                return false
+              if (workspaceRoot === candidate || workspaceRoot.startsWith(`${candidate}/`))
+                return false
+              return true
+            }
+            const addToolRoBind = (targetPath) => {
+              if (!targetPath || !fs.existsSync(targetPath))
+                return
+              let resolved
+              try {
+                resolved = fs.realpathSync(targetPath)
+              }
+              catch {
+                return
+              }
+              if (!isSafeToolBind(resolved))
+                return
+              if (!isCoveredPrefix(resolved)) {
+                bwrapArgs.push("--ro-bind", resolved, resolved)
+                boundRoPrefixes.push(resolved)
+              }
+              const normalizedTarget = path.resolve(targetPath)
+              if (normalizedTarget !== resolved && isSafeToolBind(normalizedTarget) && !isCoveredPrefix(normalizedTarget)) {
+                bwrapArgs.push("--ro-bind", resolved, normalizedTarget)
+                boundRoPrefixes.push(normalizedTarget)
+              }
+            }
+            for (const sysPath of [
+              "/usr",
+              "/lib",
+              "/lib64",
+              "/bin",
+              "/sbin",
+              "/etc/hosts",
+              "/etc/nsswitch.conf",
+              "/etc/ssl",
+              "/etc/ca-certificates",
+              "/etc/ld.so.cache",
+              "/etc/ld.so.conf",
+              "/etc/ld.so.conf.d",
+              "/etc/alternatives",
+              "/etc/passwd",
+              "/etc/group",
+            ]) {
+              if (fs.existsSync(sysPath)) {
+                bwrapArgs.push("--ro-bind", sysPath, sysPath)
+                boundRoPrefixes.push(sysPath)
+              }
+            }
+            for (const etcFile of ["/etc/resolv.conf", "/etc/localtime"]) {
+              if (fs.existsSync(etcFile)) {
+                try {
+                  const resolvedEtc = fs.realpathSync(etcFile)
+                  bwrapArgs.push("--ro-bind", resolvedEtc, etcFile)
+                }
+                catch {
+                  // Ignore broken symlink.
+                }
+              }
+            }
+            const pathEntries = [
+              ...(cleanEnv.PATH || "").split(":"),
+              ...(process.env.PNPM_HOME ? [process.env.PNPM_HOME] : []),
+            ].filter(Boolean)
+            for (const entry of pathEntries) {
+              if (!fs.existsSync(entry))
+                continue
+              addToolRoBind(entry)
+              let resolvedEntry
+              try {
+                resolvedEntry = fs.realpathSync(entry)
+              }
+              catch {
+                continue
+              }
+              const baseName = path.basename(resolvedEntry)
+              const parentDir = path.dirname(resolvedEntry)
+              if (baseName === ".bin" && path.basename(parentDir) === "node_modules") {
+                addToolRoBind(path.dirname(parentDir))
+              }
+              else if (baseName === "bin" && (fs.existsSync(path.join(parentDir, "lib")) || fs.existsSync(path.join(parentDir, "node_modules")))) {
+                addToolRoBind(parentDir)
+              }
+              for (const toolBin of ["node", "npm", "npx", "pnpm", "yarn", "bun", "corepack"]) {
+                const candidateBin = path.join(entry, toolBin)
+                if (!fs.existsSync(candidateBin))
+                  continue
+                try {
+                  const resolvedBin = fs.realpathSync(candidateBin)
+                  const binDir = path.dirname(resolvedBin)
+                  addToolRoBind(binDir)
+                  const binParent = path.dirname(binDir)
+                  if (path.basename(binDir) === "bin" && (fs.existsSync(path.join(binParent, "lib")) || fs.existsSync(path.join(binParent, "node_modules"))))
+                    addToolRoBind(binParent)
+                  else if (fs.existsSync(path.join(binParent, "package.json")))
+                    addToolRoBind(binParent)
+                }
+                catch {
+                  // Ignore broken tool symlinks.
+                }
+              }
+            }
+            bwrapArgs.push("--bind", workspaceRoot, workspaceRoot)
             for (const protectedDir of [...roProtectedDirs].sort((a, b) => a.length - b.length))
               bwrapArgs.push("--ro-bind", protectedDir, protectedDir)
             bwrapArgs.push("--chdir", workspaceRoot, "--", "bash", "-c", process.env.COLLECT_COMMAND)

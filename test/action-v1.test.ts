@@ -6308,4 +6308,146 @@ export default async function () {
     expect(sockets[1]!.sent[0]?._tag).toBe('ClientSubscribe')
     expect(sockets[1]!.sent.some(f => f._tag === 'ToolResult' && f.callId === 'call-rebind-1' && f.ok === true)).toBe(true)
   })
+
+  it('retains ClientVerifyResult and ToolResult across socket drop until RelayAck arrives', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-ack-retry-ws-'))
+    let registeredJobId = 'job-ack-retry-1'
+    let toolResultCount = 0
+    let verifyResultCount = 0
+    const sockets: MockActionSocket[] = []
+
+    const customRegistry = createPulldToolRegistry([
+      definePulldTool({
+        name: 'fast-probe',
+        description: 'Fast probe for ack retry test',
+        args: {},
+        async run() {
+          return 'probe-ok'
+        },
+      }),
+    ])
+
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as { id?: string }
+        if (body.id)
+          registeredJobId = body.id
+        return new Response(JSON.stringify({
+          jobId: registeredJobId,
+          state: 'queued',
+          daemonOnline: true,
+          connectedWorkers: 1,
+          toolClientToken: 'tool-token-ack-retry',
+        }), { status: 201, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const diff = 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n # test\n+ack-retry\n'
+
+    try {
+      const res = await runAction({
+        relayUrl: 'https://relay.example.com',
+        repository: 'acme/app',
+        headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+        workspaceDir: wsDir,
+        prompt: 'Test ack-retained replay',
+        trustTier: 'trusted',
+        allowedTools: ['fast-probe'],
+        allowedOutputs: ['propose_patch'],
+        toolRegistry: customRegistry,
+        verifyCommand: 'pnpm test:run',
+        runVerify: async () => ({ passed: true, output: 'ack-retry verified' }),
+        skipSnapshot: true,
+        dryRun: true,
+        relayToken: 'static-client-token',
+        reconnectDelayMs: 10,
+        fetch: fetchFn,
+        onLog: () => {},
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          const idx = sockets.length
+          sockets.push(sock)
+          const originalSend = sock.send.bind(sock)
+          sock.send = (data: string) => {
+            originalSend(data)
+            const frame = JSON.parse(data) as Record<string, unknown>
+            if (frame._tag === 'ToolResult') {
+              toolResultCount++
+              if (idx === 0) {
+                // Socket 0 accepted send() locally, then dropped BEFORE Relay acknowledged it
+                queueMicrotask(() => sock.close())
+              }
+              else if (idx === 1) {
+                // Socket 1 receives RelayAck for the replayed ToolResult, then emits a patch proposal to trigger verify
+                queueMicrotask(() => {
+                  sock.receive({ _tag: 'RelayAck', jobId: registeredJobId, kind: 'tool_result', callId: 'call-ack-1' })
+                  sock.receive({
+                    _tag: 'RelayEvent',
+                    event: {
+                      seq: 2,
+                      ts: Date.now(),
+                      jobId: registeredJobId,
+                      type: 'job.proposal',
+                      round: 1,
+                      proposal: {
+                        type: 'propose_patch',
+                        branchName: 'pulld/ack-retry',
+                        title: 'Ack retry patch',
+                        body: 'Test',
+                        diff,
+                      },
+                    },
+                  })
+                })
+              }
+            }
+            else if (frame._tag === 'ClientVerifyResult') {
+              verifyResultCount++
+              if (idx === 1) {
+                // Socket 1 accepted ClientVerifyResult locally, then dropped BEFORE Relay acknowledged it
+                queueMicrotask(() => sock.close())
+              }
+              else if (idx === 2) {
+                // Socket 2 receives RelayAck for the replayed ClientVerifyResult and completes job
+                queueMicrotask(() => {
+                  sock.receive({ _tag: 'RelayAck', jobId: registeredJobId, kind: 'verify_result', round: 1 })
+                  sock.receive({
+                    _tag: 'RelayEvent',
+                    event: { seq: 3, ts: Date.now(), jobId: registeredJobId, type: 'job.completed', status: 'succeeded' },
+                  })
+                })
+              }
+            }
+            else if (frame._tag === 'ClientSubscribe' && idx >= 1) {
+              queueMicrotask(() => {
+                sock.receive({ _tag: 'RelayReplayDone', jobId: registeredJobId, lastSeq: idx, state: 'running', toolsBound: true })
+              })
+            }
+          }
+          queueMicrotask(() => {
+            sock.open()
+            if (idx === 0) {
+              sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId: registeredJobId, type: 'job.claimed', daemonId: 'd1', backend: 'codex' } })
+              sock.receive({ _tag: 'ToolRequest', type: 'tool.request', jobId: registeredJobId, callId: 'call-ack-1', tool: 'fast-probe', args: {} })
+            }
+          })
+          return sock
+        },
+      })
+
+      expect(res._tag).toBe('Ok')
+      expect(sockets).toHaveLength(3)
+      // ToolResult was sent on socket 0 (dropped unacked), replayed on socket 1 (acked), and NOT replayed on socket 2
+      expect(toolResultCount).toBe(2)
+      expect(sockets[2]!.sent.some(f => f._tag === 'ToolResult')).toBe(false)
+      // ClientVerifyResult was sent on socket 1 (dropped unacked) and replayed on socket 2 (acked)
+      expect(verifyResultCount).toBe(2)
+      expect(sockets[2]!.sent.some(f => f._tag === 'ClientVerifyResult' && f.round === 1 && f.passed === true)).toBe(true)
+    }
+    finally {
+      await rm(wsDir, { recursive: true, force: true })
+    }
+  })
 })

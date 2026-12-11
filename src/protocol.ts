@@ -460,6 +460,13 @@ export type RelayToClientFrame
     ts: number
   }
   | {
+    _tag: 'RelayAck'
+    jobId: string
+    kind: 'verify_result' | 'tool_result'
+    round?: number
+    callId?: string
+  }
+  | {
     _tag: 'RelayError'
     message: string
     jobId?: string
@@ -1532,6 +1539,21 @@ export function parseRelayToClientFrame(raw: unknown): RelayToClientFrame | null
       if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts))
         return null
       return { _tag: 'RelayPong', ts: raw.ts }
+    }
+    case 'RelayAck': {
+      if (!isNonEmptyString(raw.jobId, 128))
+        return null
+      if (raw.kind === 'verify_result') {
+        if (!isNonNegativeInt(raw.round) || raw.round < 1)
+          return null
+        return { _tag: 'RelayAck', jobId: raw.jobId, kind: 'verify_result', round: raw.round }
+      }
+      if (raw.kind === 'tool_result') {
+        if (typeof raw.callId !== 'string' || !TOOL_CALL_ID_PATTERN.test(raw.callId))
+          return null
+        return { _tag: 'RelayAck', jobId: raw.jobId, kind: 'tool_result', callId: raw.callId }
+      }
+      return null
     }
     case 'RelayError': {
       if (typeof raw.message !== 'string')

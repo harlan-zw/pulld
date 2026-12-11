@@ -3366,9 +3366,19 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(actionStep?.env).toBeDefined()
     expect(JSON.stringify(actionStep?.env)).not.toContain('collect-secrets')
 
+    const installStep = steps.find(s => s.name === 'Install verify dependencies')
+    expect(installStep?.run).toBeDefined()
+    expect(installStep!.run).not.toContain('--ro-bind / /')
+    expect(installStep!.run).toContain('HOME="/tmp/pulld-verify-home"')
+
     const collectStep = steps.find(s => s.name === 'Collect custom automation context')
     expect(collectStep?.run).toBeDefined()
+    expect(collectStep!.run).not.toContain('"--ro-bind", "/", "/"')
+    expect(collectStep!.run).toContain('HOME: "/tmp/pulld-collect-home"')
     const tempDir = await createTempDir('pulld-collect-step-')
+    const fakeHostHome = await createTempDir('pulld-fake-host-home-')
+    const hostCanaryPath = join(fakeHostHome, 'host-canary.txt')
+    await writeFile(hostCanaryPath, 'host_home_secret_canary_should_not_be_readable', 'utf8')
     const contextPath = join(tempDir, 'context.json')
     const outputFile = join(tempDir, 'output.log')
     const scriptBody = collectStep!.run!
@@ -3389,46 +3399,58 @@ describe('examples/automations/daily-checkin.ts', () => {
     const collectSecret = 'ck_live_secret_"quoted"\\987654321'
     const shortSecret = 'z9!'
     const numericSecret = '84729103'
+    const spacedSecret = 'bearer tok value!#42'
     const leakedParentToken = 'ghp_parent_runner_token_do_not_expose'
-    // Write a JSON report using standard JSON escaping (\" and \\), Unicode escaping (\u0063 for 'c'), AND a numeric secret scalar
+    // Write a JSON report using standard JSON escaping (\" and \\), Unicode escaping (\u0063 for 'c'), form encoding (+ for spaces), AND a numeric secret scalar
     const { stdout } = await execFileAsync('bash', ['-c', scriptBody], {
       cwd: tempDir,
       env: {
         PATH: testPath,
-        HOME: tempDir,
+        HOME: fakeHostHome,
         GITHUB_TOKEN: leakedParentToken,
-        COLLECT_COMMAND: 'printf "secret=%s short=%s num=%s parent=%s\\n" "$CHECKIN_API_KEY" "$SHORT_PIN" "$NUMERIC_PIN" "$(printenv GITHUB_TOKEN || echo unset)"; node -e \'const fs=require("node:fs"); const raw=JSON.stringify({leaked:process.env.CHECKIN_API_KEY, pin:process.env.SHORT_PIN, code:Number(process.env.NUMERIC_PIN)}).replace("ck_live","\\\\u0063k_live"); fs.writeFileSync(".checkin.json", raw)\'; mkdir -p reports && printf "report=%s\\n" "$CHECKIN_API_KEY" > reports/custom.txt',
-        COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: collectSecret, SHORT_PIN: shortSecret, NUMERIC_PIN: numericSecret }),
+        COLLECT_COMMAND: `printf "home=%s secret=%s short=%s num=%s parent=%s form=%s host_canary=%s\\n" "$HOME" "$CHECKIN_API_KEY" "$SHORT_PIN" "$NUMERIC_PIN" "$(printenv GITHUB_TOKEN || echo unset)" "bearer+tok+value%21%2342" "$(cat '${hostCanaryPath}' 2>/dev/null || echo blocked)"; node -e 'const fs=require("node:fs"); const raw=JSON.stringify({leaked:process.env.CHECKIN_API_KEY, pin:process.env.SHORT_PIN, code:Number(process.env.NUMERIC_PIN), qs:new URLSearchParams({k:process.env.SPACED_KEY}).toString()}).replace("ck_live","\\\\u0063k_live"); fs.writeFileSync(".checkin.json", raw)'; mkdir -p reports && printf "report=%s form=%s\\n" "$CHECKIN_API_KEY" "bearer+tok+value%21%2342" > reports/custom.txt`,
+        COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: collectSecret, SHORT_PIN: shortSecret, NUMERIC_PIN: numericSecret, SPACED_KEY: spacedSecret }),
       },
     })
     expect(stdout).toContain(`::add-mask::${collectSecret}`)
     expect(stdout).toContain(`::add-mask::${shortSecret}`)
     expect(stdout).toContain(`::add-mask::${numericSecret}`)
+    expect(stdout).toContain(`::add-mask::${spacedSecret}`)
     const writtenCtx = JSON.parse(await readFile(contextPath, 'utf8')) as {
       collectExitCode: number
       collectOutput: string
     }
     expect(writtenCtx.collectExitCode).toBe(0)
+    expect(writtenCtx.collectOutput).toContain('home=/tmp/pulld-collect-home')
     expect(writtenCtx.collectOutput).toContain('secret=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('short=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('num=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('form=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('parent=unset')
     expect(writtenCtx.collectOutput).not.toContain(collectSecret)
     expect(writtenCtx.collectOutput).not.toContain(shortSecret)
     expect(writtenCtx.collectOutput).not.toContain(numericSecret)
+    expect(writtenCtx.collectOutput).not.toContain('bearer+tok+value')
     expect(writtenCtx.collectOutput).not.toContain(leakedParentToken)
+    if (hasRealBwrap) {
+      expect(writtenCtx.collectOutput).toContain('host_canary=blocked')
+      expect(writtenCtx.collectOutput).not.toContain('host_home_secret_canary')
+    }
 
-    // Report files written by collect-command (including Unicode/JSON-escaped secrets and numeric scalars in .checkin.json) are scrubbed before snapshotting
+    // Report files written by collect-command (including Unicode/JSON-escaped, form-encoded, and numeric scalars in .checkin.json) are scrubbed before snapshotting
     const checkinFile = await readFile(join(tempDir, '.checkin.json'), 'utf8')
-    const parsedCheckin = JSON.parse(checkinFile) as { leaked: string, pin: string, code: string }
+    const parsedCheckin = JSON.parse(checkinFile) as { leaked: string, pin: string, code: string, qs: string }
     expect(parsedCheckin.leaked).toBe('[REDACTED]')
     expect(parsedCheckin.pin).toBe('[REDACTED]')
     expect(parsedCheckin.code).toBe('[REDACTED]')
+    expect(parsedCheckin.qs).toBe('k=[REDACTED]')
     expect(checkinFile).not.toContain('987654321')
     expect(checkinFile).not.toContain(shortSecret)
     expect(checkinFile).not.toContain(numericSecret)
+    expect(checkinFile).not.toContain('bearer+tok+value')
     const nestedReport = await readFile(join(tempDir, 'reports/custom.txt'), 'utf8')
     expect(nestedReport).not.toContain(collectSecret)
+    expect(nestedReport).not.toContain('bearer+tok+value')
     expect(nestedReport).toContain('[REDACTED]')
 
     // Duplicate-key JSON secret (including Unicode-escaped earlier key) where JSON.parse drops the earlier secret key must still be re-serialized without the raw secret

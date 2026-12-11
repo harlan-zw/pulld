@@ -1657,4 +1657,116 @@ describe('cloudflare DO Relay v1', () => {
       error: expect.stringContaining('untrusted'),
     })
   })
+
+  it('acknowledges and deduplicates ClientVerifyResult and ToolResult retries and retires prior tool sockets on reconnect', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon()
+    await daemon.send({
+      _tag: 'DaemonHello',
+      protocolVersion: 1,
+      daemonId: 'daemon-dedup',
+      hostname: 'host-dedup',
+      drivers: [{ backend: 'claude', ready: true }],
+      capabilities: {
+        backends: ['claude'],
+        maxConcurrency: 2,
+        acceptsUntrusted: true,
+        supportsVerifyLoop: true,
+      },
+    })
+
+    const createRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_ack_dedup',
+        trustTier: 'trusted',
+        backend: 'claude',
+        allowedTools: ['pr-list'],
+      })),
+    })
+    expect(createRes.status).toBe(201)
+    const created = await createRes.json() as { toolClientToken: string }
+
+    const client1 = await h.connectClient('/ws/client?jobId=job_ack_dedup', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
+    await client1.send!({
+      _tag: 'ClientSubscribe',
+      jobId: 'job_ack_dedup',
+      afterSeq: 0,
+      supportsTools: true,
+      toolClientToken: created.toolClientToken,
+    })
+
+    // 1. ToolRequest dispatched to client1, then client2 reconnects and takes over
+    await daemon.send({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job_ack_dedup',
+      callId: 'call-dedup-1',
+      tool: 'pr-list',
+      args: {},
+    })
+    expect(client1.frames!().some(f => f._tag === 'ToolRequest' && f.callId === 'call-dedup-1')).toBe(true)
+
+    const client2 = await h.connectClient('/ws/client?jobId=job_ack_dedup', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
+    await client2.send!({
+      _tag: 'ClientSubscribe',
+      jobId: 'job_ack_dedup',
+      afterSeq: 0,
+      supportsTools: true,
+      toolClientToken: created.toolClientToken,
+    })
+    expect(client2.frames!().some(f => f._tag === 'RelayReplayDone' && f.toolsBound === true)).toBe(true)
+
+    // Subsequent ToolRequest must route to client2, not retired client1
+    await daemon.send({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job_ack_dedup',
+      callId: 'call-dedup-2',
+      tool: 'pr-list',
+      args: {},
+    })
+    expect(client2.frames!().some(f => f._tag === 'ToolRequest' && f.callId === 'call-dedup-2')).toBe(true)
+    expect(client1.frames!().some(f => f._tag === 'ToolRequest' && f.callId === 'call-dedup-2')).toBe(false)
+
+    // 2. Sending ToolResult twice on client2 ACKs both and delivers once to daemon without RelayError
+    const toolResultFrame = {
+      _tag: 'ToolResult' as const,
+      type: 'tool.result' as const,
+      jobId: 'job_ack_dedup',
+      callId: 'call-dedup-1',
+      ok: true,
+      output: '[]',
+    }
+    await client2.send!(toolResultFrame)
+    await client2.send!(toolResultFrame)
+
+    const toolAcks = client2.frames!().filter(f => f._tag === 'RelayAck' && f.kind === 'tool_result' && f.callId === 'call-dedup-1')
+    expect(toolAcks).toHaveLength(2)
+    expect(client2.frames!().some(f => f._tag === 'RelayError')).toBe(false)
+    expect(daemon.frames().filter(f => f._tag === 'ToolResult' && f.callId === 'call-dedup-1')).toHaveLength(1)
+
+    // 3. Sending ClientVerifyResult twice for round 1 ACKs both and delivers JobVerifyFeedback once
+    const verifyFrame = {
+      _tag: 'ClientVerifyResult' as const,
+      jobId: 'job_ack_dedup',
+      round: 1,
+      passed: true,
+      outputTail: 'all green',
+    }
+    await client2.send!(verifyFrame)
+    await client2.send!(verifyFrame)
+
+    const verifyAcks = client2.frames!().filter(f => f._tag === 'RelayAck' && f.kind === 'verify_result' && f.round === 1)
+    expect(verifyAcks).toHaveLength(2)
+    expect(daemon.frames().filter(f => f._tag === 'JobVerifyFeedback' && f.round === 1)).toHaveLength(1)
+  })
 })
