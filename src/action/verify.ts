@@ -399,6 +399,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
   }).then(({ stdout }) => stdout.trim(), () => '')
   let switchedBaseRef = false
   let resolvedBaseSha: string | undefined
+  let verifyIndexEnv: NodeJS.ProcessEnv | undefined
   await runGitResetClean(input.workspaceDir)
   try {
     if (input.baseRef) {
@@ -538,10 +539,10 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
     }
 
     const verifyIndexFile = join(tempDir, 'verify.index')
-    const verifyIndexEnv: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: verifyIndexFile }
+    const candidateIndexEnv: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: verifyIndexFile }
     const seedIndex = await execFileAsync('git', ['read-tree', 'HEAD'], {
       cwd: input.workspaceDir,
-      env: verifyIndexEnv,
+      env: candidateIndexEnv,
       maxBuffer: 2 * 1024 * 1024,
     }).then(() => ok(undefined), (error: unknown) => {
       const detail = typeof error === 'object' && error !== null && 'stderr' in error
@@ -558,6 +559,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
       }
     }
+    verifyIndexEnv = candidateIndexEnv
     await execFileAsync('git', ['update-index', '-q', '--refresh'], {
       cwd: input.workspaceDir,
       env: verifyIndexEnv,
@@ -774,6 +776,15 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
     return verifyOutcome
   }
   finally {
+    if (verifyIndexEnv) {
+      await execFileAsync('git', ['reset', '--hard', 'HEAD'], {
+        cwd: input.workspaceDir,
+        env: verifyIndexEnv,
+        maxBuffer: 2 * 1024 * 1024,
+      }).catch(() => {
+        // Best-effort cleanup of all applied files (including gitignored paths) via temporary index.
+      })
+    }
     await runGitResetClean(input.workspaceDir)
     if (switchedBaseRef && originalHeadRef) {
       await execFileAsync('git', ['checkout', '--force', originalHeadRef], {

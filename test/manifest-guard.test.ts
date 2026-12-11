@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -452,9 +453,11 @@ describe('manifest-guard semantic checks', () => {
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, invalidWorkspaceLink, { workspacePackageNames }).length).toBeGreaterThan(0)
   })
 
-  it('blocks deletions of pnpm-workspace.yaml, pnpm-lock.yaml, and package.json holding protected settings', () => {
+  it('blocks deletions and empty replacements of pnpm-workspace.yaml, pnpm-lock.yaml, and package.json holding protected settings', () => {
     expect(checkManifestChange('pnpm-workspace.yaml', 'packages:\n  - packages/*\nallowBuilds:\n  esbuild: true\n', null).length).toBeGreaterThan(0)
     expect(checkManifestChange('pnpm-lock.yaml', 'lockfileVersion: \'9.0\'\npatchedDependencies: {}\n', null).length).toBeGreaterThan(0)
+    expect(checkManifestChange('pnpm-lock.yaml', 'lockfileVersion: \'9.0\'\n', '').length).toBeGreaterThan(0)
+    expect(checkManifestChange('pnpm-lock.yaml', 'lockfileVersion: \'9.0\'\n', '{}\n').length).toBeGreaterThan(0)
     expect(checkManifestChange('package.json', JSON.stringify({ name: 'demo', scripts: { test: 'vitest' } }), null).length).toBeGreaterThan(0)
     expect(checkManifestChange('package.json', JSON.stringify({ name: 'demo', pnpm: { onlyBuiltDependencies: ['esbuild'] } }), null).length).toBeGreaterThan(0)
   })
@@ -653,6 +656,8 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(ignoredOutcome.passed).toBe(false)
     expect(ignoredOutcome.output).toContain('Blocked by manifest guard')
     expect(ignoredOutcome.output).not.toContain('SHOULD_NOT_RUN')
+    // Rejected gitignored file must not survive on disk after verification finishes.
+    expect(existsSync(join(ignoredRepo, 'ignored-pkg', 'package.json'))).toBe(false)
 
     // 2. Editing a tracked symlinked package.json must reject non-regular mode without following symlink outside repo.
     const outsideDir = await mkdtemp(join(tmpdir(), 'pulld-outside-symlink-'))
@@ -714,5 +719,36 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(renameOutcome.passed).toBe(false)
     expect(renameOutcome.output).toContain('Blocked by manifest guard')
     expect(renameOutcome.output).not.toContain('SHOULD_NOT_RUN')
+
+    // 4. Publisher blocks renaming package.json away (deletion of protected scripts/settings) via rename-disabled staged inspection.
+    const deleteViaRenameRepo = await makeTempGitRepo({
+      'package.json': `${JSON.stringify({ name: 'demo', scripts: { test: 'vitest run' } }, null, 2)}\n`,
+    })
+    const deleteViaRenameDiff = [
+      'diff --git a/package.json b/backup.json',
+      'similarity index 100%',
+      'rename from package.json',
+      'rename to backup.json',
+      '',
+    ].join('\n')
+    const fetchSpy = vi.fn()
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      workspaceDir: deleteViaRenameRepo,
+      baseRef: 'main',
+      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+    })
+    const deleteViaRenameRes = await publisher.publish({
+      type: 'propose_patch',
+      title: 'chore: move manifest',
+      body: 'Body',
+      diff: deleteViaRenameDiff,
+    })
+    expect(deleteViaRenameRes._tag).toBe('Err')
+    if (deleteViaRenameRes._tag === 'Err')
+      expect(deleteViaRenameRes.error._tag).toBe('Authorization')
+    expect(fetchSpy).not.toHaveBeenCalled()
   })
 })

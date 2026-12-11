@@ -368,7 +368,47 @@ export async function publishProposePatch(
       return staged
     }
     const stagedPaths = staged.value.split('\0').filter(path => path.length > 0)
-    const blockedStaged = stagedPaths.filter(path => isUnsafeRawDiffPath(path) || isProtectedPath(path, options.protectedPaths))
+    const REGULAR_FILE_MODES = new Set(['000000', '100644', '100755'])
+    const allStagedPaths = new Set<string>(stagedPaths)
+    const nonRegularManifestProblems: string[] = []
+    if (!options.runGit) {
+      const rawStaged = await execFileAsync('git', ['diff', '--cached', '--raw', '--no-renames', '-z'], {
+        cwd: options.workspaceDir!,
+        maxBuffer: 4 * 1024 * 1024,
+      }).then(({ stdout }) => ok(stdout), (error: unknown) => {
+        const stderr = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr).trim()
+          : error instanceof Error
+            ? error.message
+            : String(error)
+        return err<TaskFailure>({
+          _tag: 'Permanent',
+          message: `git diff --cached --raw failed: ${stderr || 'unknown error'}.`,
+        })
+      })
+      if (rawStaged._tag === 'Err') {
+        await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+        return rawStaged
+      }
+      const tokens = rawStaged.value.split('\0')
+      for (let idx = 0; idx < tokens.length; idx++) {
+        const header = tokens[idx]!
+        if (!header.startsWith(':'))
+          continue
+        const parts = header.slice(1).split(' ')
+        const oldMode = parts[0] ?? ''
+        const newMode = parts[1] ?? ''
+        const filePath = tokens[idx + 1] ?? ''
+        idx += 1
+        if (!filePath)
+          continue
+        allStagedPaths.add(filePath)
+        if (isGuardedManifestPath(filePath) && (!REGULAR_FILE_MODES.has(oldMode) || !REGULAR_FILE_MODES.has(newMode)))
+          nonRegularManifestProblems.push(`${filePath}: non-regular manifest file mode (${oldMode} -> ${newMode})`)
+      }
+    }
+
+    const blockedStaged = [...allStagedPaths].filter(path => isUnsafeRawDiffPath(path) || isProtectedPath(path, options.protectedPaths))
     if (blockedStaged.length > 0) {
       await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
       return err({
@@ -377,43 +417,9 @@ export async function publishProposePatch(
       })
     }
 
-    const guardedManifestPaths = stagedPaths.filter(isGuardedManifestPath)
+    const guardedManifestPaths = [...allStagedPaths].filter(isGuardedManifestPath)
     if (guardedManifestPaths.length > 0) {
-      const REGULAR_FILE_MODES = new Set(['000000', '100644', '100755'])
-      const manifestProblems: string[] = []
-      if (!options.runGit) {
-        const rawStaged = await execFileAsync('git', ['diff', '--cached', '--raw', '--no-renames', '-z'], {
-          cwd: options.workspaceDir!,
-          maxBuffer: 4 * 1024 * 1024,
-        }).then(({ stdout }) => ok(stdout), (error: unknown) => {
-          const stderr = typeof error === 'object' && error !== null && 'stderr' in error
-            ? String(error.stderr).trim()
-            : error instanceof Error
-              ? error.message
-              : String(error)
-          return err<TaskFailure>({
-            _tag: 'Permanent',
-            message: `git diff --cached --raw failed: ${stderr || 'unknown error'}.`,
-          })
-        })
-        if (rawStaged._tag === 'Err') {
-          await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
-          return rawStaged
-        }
-        const tokens = rawStaged.value.split('\0')
-        for (let idx = 0; idx < tokens.length; idx++) {
-          const header = tokens[idx]!
-          if (!header.startsWith(':'))
-            continue
-          const parts = header.slice(1).split(' ')
-          const oldMode = parts[0] ?? ''
-          const newMode = parts[1] ?? ''
-          const filePath = tokens[idx + 1] ?? ''
-          idx += 1
-          if (filePath && isGuardedManifestPath(filePath) && (!REGULAR_FILE_MODES.has(oldMode) || !REGULAR_FILE_MODES.has(newMode)))
-            manifestProblems.push(`${filePath}: non-regular manifest file mode (${oldMode} -> ${newMode})`)
-        }
-      }
+      const manifestProblems: string[] = [...nonRegularManifestProblems]
       if (manifestProblems.length === 0) {
         for (const manifestPath of guardedManifestPaths) {
           const pair = await readStagedManifestPair(options.workspaceDir!, manifestPath, options.runGit)

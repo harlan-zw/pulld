@@ -522,10 +522,12 @@ export function checkLockfileChange(
     return yamlProblems
 
   const rawDocs = parseAllDocuments(after).map(doc => doc.toJS() as unknown)
-  if (!rawDocs.every(isObject))
-    return [`${filePath}: does not parse as YAML mappings`]
+  if (rawDocs.length === 0 || !rawDocs.every(isObject))
+    return [`${filePath}: does not parse as valid pnpm lockfile YAML mappings`]
 
   const newDocs = rawDocs
+  if (!newDocs.some(doc => typeof doc.lockfileVersion === 'string' || typeof doc.lockfileVersion === 'number'))
+    return [`${filePath}: missing lockfileVersion`]
   const oldDocs = before === null ? [] : parseLockfileDocs(before)
   const problems: string[] = []
 
@@ -611,9 +613,9 @@ export function checkLockfileChange(
   }
 
   // 3. Block modifications to lockfile `patchedDependencies`.
-  for (let index = 0; index < newDocs.length; index++) {
+  for (let index = 0; index < Math.max(oldDocs.length, newDocs.length); index++) {
     const oldPatched = oldDocs[index]?.patchedDependencies
-    const newPatched = newDocs[index]!.patchedDependencies
+    const newPatched = newDocs[index]?.patchedDependencies
     if (!deepEqual(oldPatched, newPatched))
       problems.push(`${filePath}: modifies \`patchedDependencies\``)
   }

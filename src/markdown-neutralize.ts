@@ -337,8 +337,13 @@ export function extractClosingIssueRefs(text: string): Set<string> {
   const refs = new Set<string>()
   if (text.length === 0)
     return refs
-  // Exclude HTML comments (`<!-- ... -->`) so hidden comments cannot allowlist closing keywords.
+  // Exclude HTML comments (`<!-- ... -->`) and code blocks/spans so hidden or example text
+  // cannot allowlist closing keywords during PR conformance edits.
   const visible = text.replace(/<!--[\s\S]*?-->/g, ' ')
+  const fences = findFencedBlocks(visible, true)
+  if (fences === null)
+    return refs
+  const codeSpans: Span[] = [...fences, ...findInlineCodeSpans(visible, fences)]
   const urlSpans = collectPatternSpans(visible, URL_PATTERN)
   CLOSING_KEYWORD.lastIndex = 0
   let kwMatch = CLOSING_KEYWORD.exec(visible)
@@ -348,7 +353,12 @@ export function extractClosingIssueRefs(text: string): Set<string> {
     const end = start + keyword.length
     const prevChar = start > 0 ? visible[start - 1]! : ''
     const nextTwo = visible.slice(end, end + 2)
-    if (!ASCII_WORD_CHAR.test(prevChar) && !IN_TOKEN.test(nextTwo) && !inSpans(start, urlSpans)) {
+    if (
+      !ASCII_WORD_CHAR.test(prevChar)
+      && !IN_TOKEN.test(nextTwo)
+      && !inSpans(start, urlSpans)
+      && !inSpans(start, codeSpans)
+    ) {
       const ref = extractIssueReferenceAfter(visible, end)
       if (ref !== null)
         refs.add(ref)
