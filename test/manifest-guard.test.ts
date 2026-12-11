@@ -650,9 +650,56 @@ describe('manifest-guard semantic checks', () => {
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockRemovedDep, {
       importerManifestDeps: new Map([['.', { dependencies: new Map() }]]),
     })).toEqual([])
-    // Stale pnpm specifier / resolved version for a new major in manifest must be rejected.
+    // Stale pnpm specifier / resolved version for a new major in manifest (including `v`-prefixed versions) must be rejected.
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockBefore, {
       importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', '^3.0.0']]) }]]),
+    }).length).toBeGreaterThan(0)
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockBefore, {
+      importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', 'v3.0.0']]) }]]),
+    }).length).toBeGreaterThan(0)
+    // Reverse direction: removing a dependency from package.json while leaving it in pnpm-lock.yaml must be rejected.
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockBefore, {
+      importerManifestDeps: new Map([['.', { dependencies: new Map() }]]),
+    }).length).toBeGreaterThan(0)
+    // Updating pnpm-lock.yaml `overrides` metadata while leaving the old package version locked must be rejected.
+    const staleOverrideLockBefore = [
+      'lockfileVersion: \'9.0\'',
+      'overrides:',
+      '  yaml: ^2.9.1',
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      '      yaml:',
+      '        specifier: ^2.9.0',
+      '        version: 2.9.1',
+      'packages:',
+      '  yaml@2.9.1:',
+      '    resolution: {integrity: sha512-aaa}',
+      'snapshots:',
+      '  yaml@2.9.1: {}',
+      '',
+    ].join('\n')
+    const staleOverrideLockAfter = staleOverrideLockBefore.replace('  yaml: ^2.9.1', '  yaml: ^2.9.2')
+    expect(checkManifestChange('pnpm-lock.yaml', staleOverrideLockBefore, staleOverrideLockAfter, {
+      workspaceConfig: { overrides: new Map([['yaml', '^2.9.2']]) },
+      importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', '^2.9.0']]) }]]),
+    }).length).toBeGreaterThan(0)
+    // npm lockfile optionalDependencies bump with stale resolution must be rejected.
+    const npmOptBefore = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', optionalDependencies: { fsevents: '^2.3.2' } },
+        'node_modules/fsevents': {
+          version: '2.3.2',
+          resolved: 'https://registry.npmjs.org/fsevents/-/fsevents-2.3.2.tgz',
+          integrity: 'sha512-opt',
+          optional: true,
+        },
+      },
+    })
+    expect(checkManifestChange('package-lock.json', npmOptBefore, npmOptBefore, {
+      importerManifestDeps: new Map([['.', { optionalDependencies: new Map([['fsevents', '^3.0.0']]) }]]),
     }).length).toBeGreaterThan(0)
     // Standalone v6/v8 pnpm-lock.yaml with top-level dependencies (no `importers:`) must pass when valid and fail when stale.
     const standaloneBefore = [

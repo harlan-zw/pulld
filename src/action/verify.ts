@@ -661,21 +661,42 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
     const guardedEntries = appliedEntries.filter(entry => isGuardedManifestPath(entry.path))
     if (guardedEntries.length > 0) {
       const UTF8_DECODER_KEEP_BOM = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
+      const isMissingGitBlob = (message: string): boolean =>
+        /does not exist|exists on disk, but not in|invalid object name|not in the index/i.test(message)
+      const readGitBlobOrMissing = async (
+        objectSpec: string,
+        opts: { env?: NodeJS.ProcessEnv | undefined, maxBuffer?: number } = {},
+      ): Promise<Result<string | null, string>> => {
+        return execFileAsync('git', ['show', objectSpec], {
+          cwd: input.workspaceDir,
+          ...(opts.env ? { env: opts.env } : {}),
+          encoding: 'buffer',
+          maxBuffer: opts.maxBuffer ?? 2 * 1024 * 1024,
+        }).then(({ stdout }) => ok<string | null>(UTF8_DECODER_KEEP_BOM.decode(stdout)), (error: unknown) => {
+          const detail = typeof error === 'object' && error !== null && 'stderr' in error
+            ? String(error.stderr).trim()
+            : error instanceof Error
+              ? error.message
+              : String(error)
+          if (isMissingGitBlob(detail))
+            return ok<string | null>(null)
+          return err(detail || 'unknown git show error')
+        })
+      }
       const manifestProblems: string[] = []
       const validatedLockfiles = new Set<string>()
       const changedDepManifests: Array<{ path: string, after: string }> = []
       const changedWorkspaceConfigs: Array<{ path: string, after: string }> = []
       const readStagedWorkspaceConfig = async (dir: string): Promise<WorkspaceLockfileConfig | undefined> => {
         const wsPath = dir ? `${dir}/pnpm-workspace.yaml` : 'pnpm-workspace.yaml'
-        const wsText = await execFileAsync('git', ['show', `:${wsPath}`], {
-          cwd: input.workspaceDir,
-          env: verifyIndexEnv,
-          encoding: 'buffer',
-          maxBuffer: 2 * 1024 * 1024,
-        }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
-        if (wsText === null)
+        const wsRes = await readGitBlobOrMissing(`:${wsPath}`, { env: verifyIndexEnv })
+        if (wsRes._tag === 'Err') {
+          manifestProblems.push(`${wsPath}: failed to read staged workspace config (${wsRes.error})`)
           return undefined
-        return extractWorkspaceLockfileConfig(wsText) ?? undefined
+        }
+        if (wsRes.value === null)
+          return undefined
+        return extractWorkspaceLockfileConfig(wsRes.value) ?? undefined
       }
       for (const entry of guardedEntries) {
         if (!REGULAR_FILE_MODES.has(entry.oldMode) || !REGULAR_FILE_MODES.has(entry.newMode)) {
@@ -762,14 +783,13 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
             if (pkgRel.startsWith('../') || pkgRel.startsWith('/'))
               continue
             if (workspacePackageNames) {
-              const basePkgText = await execFileAsync('git', ['show', `HEAD:${pkgRel}`], {
-                cwd: input.workspaceDir,
-                encoding: 'buffer',
-                maxBuffer: 2 * 1024 * 1024,
-              }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
-              if (basePkgText !== null) {
+              const basePkgRes = await readGitBlobOrMissing(`HEAD:${pkgRel}`)
+              if (basePkgRes._tag === 'Err') {
+                manifestProblems.push(`${pkgRel}: failed to read baseline package.json (${basePkgRes.error})`)
+              }
+              else if (basePkgRes.value !== null) {
                 try {
-                  const parsed = JSON.parse(basePkgText) as { name?: unknown }
+                  const parsed = JSON.parse(basePkgRes.value) as { name?: unknown }
                   if (typeof parsed.name === 'string' && parsed.name.trim().length > 0)
                     workspacePackageNames.set(importer, parsed.name.trim().toLowerCase())
                 }
@@ -778,14 +798,12 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
                 }
               }
             }
-            const stagedPkgText = await execFileAsync('git', ['show', `:${pkgRel}`], {
-              cwd: input.workspaceDir,
-              env: verifyIndexEnv,
-              encoding: 'buffer',
-              maxBuffer: 2 * 1024 * 1024,
-            }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
-            if (stagedPkgText !== null) {
-              const depSpecs = extractManifestDependencySpecs(stagedPkgText)
+            const stagedPkgRes = await readGitBlobOrMissing(`:${pkgRel}`, { env: verifyIndexEnv })
+            if (stagedPkgRes._tag === 'Err') {
+              manifestProblems.push(`${pkgRel}: failed to read staged package.json (${stagedPkgRes.error})`)
+            }
+            else if (stagedPkgRes.value !== null) {
+              const depSpecs = extractManifestDependencySpecs(stagedPkgRes.value)
               if (depSpecs === null)
                 manifestProblems.push(`${pkgRel}: is not a valid JSON object`)
               else
@@ -832,12 +850,12 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
             const lockPath = lockDir ? `${lockDir}/${lockName}` : lockName
             if (validatedLockfiles.has(lockPath))
               continue
-            const lockText = await execFileAsync('git', ['show', `:${lockPath}`], {
-              cwd: input.workspaceDir,
-              env: verifyIndexEnv,
-              encoding: 'buffer',
-              maxBuffer: 16 * 1024 * 1024,
-            }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
+            const lockRes = await readGitBlobOrMissing(`:${lockPath}`, { env: verifyIndexEnv, maxBuffer: 16 * 1024 * 1024 })
+            if (lockRes._tag === 'Err') {
+              manifestProblems.push(`${lockPath}: failed to read staged lockfile (${lockRes.error})`)
+              continue
+            }
+            const lockText = lockRes.value
             if (lockText === null)
               continue
             const lockImporters = lockName === 'pnpm-lock.yaml'
@@ -848,15 +866,15 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
             const depsMap = new Map<string, ManifestDependencySpecs>([[importerKey, depSpecs]])
             if (importerKey !== '.') {
               const rootPkgPath = lockDir ? `${lockDir}/package.json` : 'package.json'
-              const rootPkgText = await execFileAsync('git', ['show', `:${rootPkgPath}`], {
-                cwd: input.workspaceDir,
-                env: verifyIndexEnv,
-                encoding: 'buffer',
-                maxBuffer: 2 * 1024 * 1024,
-              }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
-              const rootSpecs = rootPkgText !== null ? extractManifestDependencySpecs(rootPkgText) : null
-              if (rootSpecs)
-                depsMap.set('.', rootSpecs)
+              const rootPkgRes = await readGitBlobOrMissing(`:${rootPkgPath}`, { env: verifyIndexEnv })
+              if (rootPkgRes._tag === 'Err') {
+                manifestProblems.push(`${rootPkgPath}: failed to read staged root manifest (${rootPkgRes.error})`)
+              }
+              else if (rootPkgRes.value !== null) {
+                const rootSpecs = extractManifestDependencySpecs(rootPkgRes.value)
+                if (rootSpecs)
+                  depsMap.set('.', rootSpecs)
+              }
             }
             const wsConfig = lockName === 'pnpm-lock.yaml' ? await readStagedWorkspaceConfig(lockDir) : undefined
             manifestProblems.push(...checkManifestChange(lockPath, lockText, lockText, {
@@ -876,15 +894,14 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         const lockPath = wsDir ? `${wsDir}/pnpm-lock.yaml` : 'pnpm-lock.yaml'
         if (validatedLockfiles.has(lockPath))
           continue
-        const lockText = await execFileAsync('git', ['show', `:${lockPath}`], {
-          cwd: input.workspaceDir,
-          env: verifyIndexEnv,
-          encoding: 'buffer',
-          maxBuffer: 16 * 1024 * 1024,
-        }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
-        if (lockText === null)
+        const lockRes = await readGitBlobOrMissing(`:${lockPath}`, { env: verifyIndexEnv, maxBuffer: 16 * 1024 * 1024 })
+        if (lockRes._tag === 'Err') {
+          manifestProblems.push(`${lockPath}: failed to read staged lockfile (${lockRes.error})`)
           continue
-        manifestProblems.push(...checkManifestChange(lockPath, lockText, lockText, { workspaceConfig: wsConfig }))
+        }
+        if (lockRes.value === null)
+          continue
+        manifestProblems.push(...checkManifestChange(lockPath, lockRes.value, lockRes.value, { workspaceConfig: wsConfig }))
       }
       if (manifestProblems.length > 0) {
         return {
