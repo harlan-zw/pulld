@@ -24,6 +24,7 @@ import {
   renderLegacyReviewComment,
   renderResolvedThreadBody,
 } from '../review-format.ts'
+import { neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
 import {
   decorateBody,
@@ -218,13 +219,24 @@ export async function publishPostReview(
   const baseBranch = options.baseRef ? normalizeBaseBranch(options.baseRef) : undefined
 
   const addedLines = options.diffText ? parseAddedDiffLines(options.diffText) : undefined
-  const scopedFindings = proposal.findings !== undefined
+  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment' })
+  const safeLegacyComments = proposal.comments.map(comment => ({
+    ...comment,
+    body: neutralizeGitHubMarkdown(comment.body, { mode: 'comment' }),
+  }))
+  const neutralizedFindings = proposal.findings?.map(finding => ({
+    ...finding,
+    summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'comment' }),
+    proof: neutralizeGitHubMarkdown(finding.proof, { mode: 'comment' }),
+    ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'comment' }) } : {}),
+  }))
+  const scopedFindings = neutralizedFindings !== undefined
     ? (addedLines
-        ? proposal.findings.map(finding => ({
+        ? neutralizedFindings.map(finding => ({
             ...finding,
             scope: classifyFindingScope(finding, addedLines),
           }))
-        : proposal.findings)
+        : neutralizedFindings)
     : undefined
   const dismissed = options.dismissedFingerprints
   const activeScopedFindings = scopedFindings !== undefined && dismissed && dismissed.size > 0
@@ -296,7 +308,7 @@ export async function publishPostReview(
         ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
         ...(options.scoreBreakdown ? { scoreBreakdown: options.scoreBreakdown } : {}),
         ...(options.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
-        ...(proposal.body.trim() ? { summaryNote: proposal.body.trim() } : {}),
+        ...(safeBody.trim() ? { summaryNote: safeBody.trim() } : {}),
         ...(options.backend ? { backend: options.backend } : {}),
         ...(options.model ? { model: options.model } : {}),
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
@@ -314,8 +326,8 @@ export async function publishPostReview(
         ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
         prNumber: proposal.prNumber,
         event: proposal.event,
-        body: proposal.body,
-        comments: proposal.comments,
+        body: safeBody,
+        comments: safeLegacyComments,
         ...(options.backend ? { backend: options.backend } : {}),
         ...(options.model ? { model: options.model } : {}),
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
@@ -409,7 +421,7 @@ export async function publishPostReview(
     }
   }
   else {
-    for (const comment of proposal.comments) {
+    for (const comment of safeLegacyComments) {
       if (!isInDiffForInline(comment.path, comment.line, comment.side))
         continue
       const fp = findingFingerprint({ path: comment.path, summary: comment.body })
@@ -652,7 +664,8 @@ export async function publishReplyReviewComment(
   proposal: Extract<SafeOutputProposal, { type: 'reply_review_comment' }>,
   signal?: AbortSignal,
 ): Promise<Result<PublishedOutput, TaskFailure>> {
-  const body = decorateBody(proposal.body, [ctx.marker], ctx.options.identity?.disclosure)
+  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment' })
+  const body = decorateBody(safeBody, [ctx.marker], ctx.options.identity?.disclosure)
   const created = await ctx.github.request(
     'review',
     `${ctx.repoPath}/pulls/${proposal.prNumber}/comments/${proposal.commentId}/replies`,
@@ -909,8 +922,10 @@ export async function publishUpdatePr(
 
   const currentTitle = typeof prObj.title === 'string' ? prObj.title : ''
   const currentBody = typeof prObj.body === 'string' ? prObj.body : ''
-  const nextTitle = proposal.title !== undefined ? proposal.title.trim() : undefined
-  const nextBody = proposal.body !== undefined ? deduplicateAiDisclosureLines(proposal.body) : undefined
+  const nextTitle = proposal.title !== undefined ? neutralizeGitHubTitle(proposal.title.trim()) : undefined
+  const nextBody = proposal.body !== undefined
+    ? neutralizeGitHubMarkdown(deduplicateAiDisclosureLines(proposal.body), { mode: 'pr-body' })
+    : undefined
 
   const patchPayload: { title?: string, body?: string } = {}
   if (nextTitle !== undefined && nextTitle.length > 0 && nextTitle !== currentTitle)

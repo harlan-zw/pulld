@@ -303,7 +303,7 @@ export function extractBlockingSummaries(overviewBody: string): string[] {
 /** Stable 64-char sha256 fingerprint across line-number shifts. */
 export function findingFingerprint(finding: Pick<ReviewFindingProposal, 'path' | 'summary'>): string {
   const normalizedPath = (finding.path ?? '').trim()
-  const normalizedSummary = finding.summary.toLowerCase().trim()
+  const normalizedSummary = finding.summary.replaceAll('\u200B', '').toLowerCase().trim()
   return createHash('sha256')
     .update(JSON.stringify([normalizedPath, normalizedSummary]), 'utf8')
     .digest('hex')

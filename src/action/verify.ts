@@ -4,11 +4,12 @@ import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { parseRepositoryName } from '../github-auth.ts'
+import { checkManifestChange, isGuardedManifestPath } from '../manifest-guard.ts'
 import { probeBwrapAvailable } from '../process-runner.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
 import { resolvePatchBranchName } from '../publisher.ts'
@@ -558,6 +559,39 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
           output: isAncestor
             ? `Failed to apply ancestor patch "${currentPatch.title}" in verify round ${input.round}:\n${applied.error}`
             : `Failed to apply patch in verify round ${input.round}:\n${applied.error}`,
+        }
+      }
+    }
+
+    const UTF8_DECODER_KEEP_BOM = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
+    const [trackedDiffOut, untrackedOut] = await Promise.all([
+      execFileAsync('git', ['diff', '--name-only', '-z'], { cwd: input.workspaceDir, maxBuffer: 2 * 1024 * 1024 }).then(r => r.stdout, () => ''),
+      execFileAsync('git', ['ls-files', '--others', '--exclude-standard', '-z'], { cwd: input.workspaceDir, maxBuffer: 2 * 1024 * 1024 }).then(r => r.stdout, () => ''),
+    ])
+    const modifiedPaths = [...new Set([
+      ...trackedDiffOut.split('\0').filter(Boolean),
+      ...untrackedOut.split('\0').filter(Boolean),
+    ])]
+    const guardedVerifyPaths = modifiedPaths.filter(isGuardedManifestPath)
+    if (guardedVerifyPaths.length > 0) {
+      const manifestProblems: string[] = []
+      for (const manifestPath of guardedVerifyPaths) {
+        const before = await execFileAsync('git', ['show', `HEAD:${manifestPath}`], {
+          cwd: input.workspaceDir,
+          encoding: 'buffer',
+          maxBuffer: 16 * 1024 * 1024,
+        }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
+        const after = await readFile(join(input.workspaceDir, manifestPath)).then(
+          buf => UTF8_DECODER_KEEP_BOM.decode(buf),
+          () => null,
+        )
+        manifestProblems.push(...checkManifestChange(manifestPath, before, after))
+      }
+      if (manifestProblems.length > 0) {
+        return {
+          passed: false,
+          output: `Blocked by manifest guard in verify round ${input.round}: ${manifestProblems.join('; ')}.`,
+          ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
         }
       }
     }

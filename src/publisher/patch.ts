@@ -8,12 +8,69 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { githubId, githubObject } from '../github-auth.ts'
+import { checkManifestChange, isGuardedManifestPath } from '../manifest-guard.ts'
 import { isProtectedPath } from '../profile.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
+import { neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
 import { decorateBody, isUnsafeRawDiffPath, normalizeBaseBranch } from './types.ts'
 
 const execFileAsync = promisify(execFile)
+const UTF8_DECODER_KEEP_BOM = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
+
+function isMissingGitBlobError(message: string): boolean {
+  return /does not exist|exists on disk, but not in|invalid object name|not in the index/i.test(message)
+}
+
+async function readStagedManifestPair(
+  workspaceDir: string,
+  manifestPath: string,
+  customRunGit?: (args: string[], cwd: string) => Promise<Result<string, TaskFailure>>,
+): Promise<Result<{ before: string | null, after: string | null }, TaskFailure>> {
+  if (customRunGit) {
+    const beforeRes = await customRunGit(['show', `HEAD:${manifestPath}`], workspaceDir)
+    const afterRes = await customRunGit(['show', `:${manifestPath}`], workspaceDir)
+    if (beforeRes._tag === 'Err' && !isMissingGitBlobError(beforeRes.error.message))
+      return beforeRes
+    if (afterRes._tag === 'Err' && !isMissingGitBlobError(afterRes.error.message))
+      return afterRes
+    return ok({
+      before: beforeRes._tag === 'Ok' ? beforeRes.value : null,
+      after: afterRes._tag === 'Ok' ? afterRes.value : null,
+    })
+  }
+
+  const readRaw = async (spec: string): Promise<Result<string | null, TaskFailure>> => {
+    return execFileAsync('git', ['show', spec], {
+      cwd: workspaceDir,
+      encoding: 'buffer',
+      maxBuffer: 16 * 1024 * 1024,
+    }).then(
+      ({ stdout }) => ok(UTF8_DECODER_KEEP_BOM.decode(stdout)),
+      (error: unknown) => {
+        const stderr = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr).trim()
+          : error instanceof Error
+            ? error.message
+            : String(error)
+        if (isMissingGitBlobError(stderr))
+          return ok(null)
+        return err<TaskFailure>({
+          _tag: 'Permanent',
+          message: `git show ${spec} failed: ${stderr || 'unknown error'}.`,
+        })
+      },
+    )
+  }
+
+  const before = await readRaw(`HEAD:${manifestPath}`)
+  if (before._tag === 'Err')
+    return before
+  const after = await readRaw(`:${manifestPath}`)
+  if (after._tag === 'Err')
+    return after
+  return ok({ before: before.value, after: after.value })
+}
 
 function unquoteGitPath(raw: string): string {
   const trimmed = raw.trim()
@@ -287,6 +344,8 @@ export async function publishProposePatch(
   const baseBranch = normalizeBaseBranch(options.baseRef)
   const gitName = options.identity?.gitName ?? options.identity?.actorLogin ?? 'pulld[bot]'
   const gitEmail = options.identity?.gitEmail ?? `${gitName.replace(/[^\w.+-]/g, '-')}@users.noreply.github.com`
+  const safeTitle = neutralizeGitHubTitle(proposal.title)
+  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'pr-body' })
 
   const applyAndStage = async (): Promise<Result<void, TaskFailure>> => {
     const tempDir = await mkdtemp(join(tmpdir(), 'pulld-patch-'))
@@ -317,12 +376,39 @@ export async function publishProposePatch(
         message: `Staged patch touches protected path(s): ${blockedStaged.join(', ')}.`,
       })
     }
+
+    const guardedManifestPaths = stagedPaths.filter(isGuardedManifestPath)
+    if (guardedManifestPaths.length > 0) {
+      const manifestProblems: string[] = []
+      for (const manifestPath of guardedManifestPaths) {
+        const pair = await readStagedManifestPair(options.workspaceDir!, manifestPath, options.runGit)
+        if (pair._tag === 'Err') {
+          await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+          return pair
+        }
+        manifestProblems.push(
+          ...checkManifestChange(
+            manifestPath,
+            pair.value.before,
+            pair.value.after,
+            options.allowManifestScriptsChange ? { allowScriptsChange: true } : {},
+          ),
+        )
+      }
+      if (manifestProblems.length > 0) {
+        await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+        return err({
+          _tag: 'Authorization',
+          message: `Staged patch violates manifest guard: ${manifestProblems.join('; ')}.`,
+        })
+      }
+    }
     return ok(undefined)
   }
 
   const commitAndPush = async (targetBranch: string, expectedRemoteSha?: string): Promise<Result<void, TaskFailure>> => {
     const committed = await runGit(
-      ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'commit', '-m', proposal.title],
+      ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'commit', '-m', safeTitle],
       options.workspaceDir!,
     )
     if (committed._tag === 'Err')
@@ -614,14 +700,14 @@ export async function publishProposePatch(
   if (proposal.branchName?.trim() && proposal.branchName.trim() !== branchName)
     publishedBranchAliases.set(proposal.branchName.trim(), branchName)
 
-  const body = decorateBody(proposal.body, [marker], options.identity?.disclosure)
+  const body = decorateBody(safeBody, [marker], options.identity?.disclosure)
   const draft = proposal.draft ?? true
 
   if (existingPr && githubId(existingPr.number)) {
     const updated = await github.request('contents_write', `${repoPath}/pulls/${existingPr.number}`, {
       method: 'PATCH',
       body: {
-        title: proposal.title,
+        title: safeTitle,
         body,
         ...(rawBaseBranch !== undefined ? { base: effectiveBaseBranch } : {}),
       },
@@ -646,7 +732,7 @@ export async function publishProposePatch(
   const opened = await github.request('contents_write', `${repoPath}/pulls`, {
     method: 'POST',
     body: {
-      title: proposal.title,
+      title: safeTitle,
       body,
       head: branchName,
       base: effectiveBaseBranch,
