@@ -943,6 +943,36 @@ describe('structured post_review classification in observe mode', () => {
     expect(postedComments).toHaveLength(1)
     expect(postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Contained","shadow":"Sensitive","delta":"would_escalate"} -->')
   })
+
+  it('keeps the stricter shadow rating when consolidating a structured low-risk review with a legacy high-risk review', async () => {
+    const { res, postedComments } = await runObserveCase([
+      {
+        type: 'post_review',
+        prNumber: 19,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        classification: {
+          risk: { level: 'low', reason: 'Small helper tweak.' },
+          architecture: { status: 'preserved', reason: 'Invariants intact.' },
+          decisions: { needsHuman: false },
+        },
+      },
+      {
+        type: 'post_review',
+        prNumber: 19,
+        event: 'COMMENT',
+        body: 'High risk security boundary regression; architecture violated; human decision required.',
+        comments: [],
+        findings: [],
+      },
+    ])
+
+    expect(res._tag).toBe('Ok')
+    expect(postedComments).toHaveLength(1)
+    expect(postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Contained","shadow":"Sensitive","delta":"would_escalate"} -->')
+  })
 })
 
 describe('incomplete required security pass fails closed', () => {

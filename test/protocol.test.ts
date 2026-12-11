@@ -10,6 +10,7 @@ import {
   parseDaemonFrame,
   parseJobSpec,
   parseRelayToClientFrame,
+  parseReviewClassification,
   parseSafeOutputProposal,
   parseToolDescriptor,
   parseToolDescriptors,
@@ -722,7 +723,19 @@ describe('parseJobSpec', () => {
       }
     }
 
-    const basePostReview = { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [] }
+    const basePostReview = {
+      type: 'post_review',
+      prNumber: 42,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [{
+        summary: 'Missing signature check',
+        proof: 'Webhook handler skips HMAC verification.',
+        severity: 'high' as const,
+        confidence: 95,
+      }],
+    }
     const baseClassification = {
       risk: { level: 'low', reason: 'Contained.' },
       architecture: { status: 'preserved', reason: 'Invariants intact.' },
@@ -741,10 +754,50 @@ describe('parseJobSpec', () => {
       { ...baseClassification, breakGlass: { active: 'yes' } },
       { ...baseClassification, breakGlass: { active: true, trigger: 'hotfix' } },
     ]) {
+      // Standalone classification parser rejects malformed classification strictly.
       expect(
-        parseSafeOutputProposal({ ...basePostReview, classification: badClassification })._tag,
+        parseReviewClassification(badClassification)._tag,
         JSON.stringify(badClassification),
       ).toBe('Err')
+      // post_review validation discards malformed optional classification while preserving the verdict and blocking findings.
+      const parsedReview = parseSafeOutputProposal({ ...basePostReview, classification: badClassification })
+      expect(parsedReview._tag, JSON.stringify(badClassification)).toBe('Ok')
+      if (parsedReview._tag === 'Ok' && parsedReview.value.type === 'post_review') {
+        expect(parsedReview.value.classification).toBeUndefined()
+        expect(parsedReview.value.findings).toHaveLength(1)
+        expect(parsedReview.value.findings?.[0]?.summary).toBe('Missing signature check')
+      }
+    }
+
+    // Secret scrubbing normalizes marker-only and length-expanded classification fields so re-parsing never drops the review.
+    const edgeScrubbed = scrubProposal({
+      type: 'post_review',
+      prNumber: 42,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: basePostReview.findings,
+      classification: {
+        risk: { level: 'high', reason: '<!-- pulld:overview:pr-42 -->' },
+        architecture: {
+          status: 'violated',
+          reason: `${'x'.repeat(492)} abcd`,
+          invariantsChecked: ['<!-- pulld:state:foo -->', `${'y'.repeat(272)} abcd`],
+        },
+        decisions: { needsHuman: true, question: '<!-- pulld:overview:pr-42 -->' },
+        breakGlass: { active: true, trigger: 'revert', reason: `${'z'.repeat(492)} abcd` },
+      },
+    }, { privateDetails: ['abcd'] })
+    const reparsed = parseSafeOutputProposal(edgeScrubbed)
+    expect(reparsed._tag).toBe('Ok')
+    if (reparsed._tag === 'Ok' && reparsed.value.type === 'post_review') {
+      expect(reparsed.value.classification?.risk.reason).toBe('[redacted]')
+      expect(reparsed.value.classification?.architecture.reason.length).toBeLessThanOrEqual(500)
+      expect(reparsed.value.classification?.architecture.invariantsChecked).toHaveLength(1)
+      expect(reparsed.value.classification?.architecture.invariantsChecked?.[0]?.length).toBeLessThanOrEqual(280)
+      expect(reparsed.value.classification?.decisions.question).toBeUndefined()
+      expect(reparsed.value.classification?.breakGlass?.reason?.length).toBeLessThanOrEqual(500)
+      expect(reparsed.value.findings).toHaveLength(1)
     }
 
     // Driver system prompt includes classification schema only when classifierMode is active.

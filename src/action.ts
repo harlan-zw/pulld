@@ -4457,7 +4457,10 @@ function consolidatePrPostReviews(
       visionFit = review.visionFit
     if (review.scopeFit !== undefined && (scopeFit === undefined || SCOPE_FIT_STRICTNESS[review.scopeFit] > SCOPE_FIT_STRICTNESS[scopeFit]))
       scopeFit = review.scopeFit
-    classification = mergeReviewClassifications(classification, review.classification)
+    classification = mergeReviewClassifications(
+      classification,
+      resolveReviewClassification(review.classification, review.body),
+    )
     const trimmedBody = review.body.trim()
     if (trimmedBody.length > 0 && !bodies.includes(trimmedBody))
       bodies.push(trimmedBody)

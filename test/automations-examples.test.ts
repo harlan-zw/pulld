@@ -3387,7 +3387,7 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(installStep!.run).toContain('HOME="/tmp/pulld-verify-home"')
     expect(installStep!.run).toContain('HAS_COLLECT_COMMAND')
     expect(installStep!.run).toContain('git -C "$WORKSPACE" archive HEAD')
-    expect(installStep!.run).toContain('tar -x --no-same-owner -C "$STAGE_DIR"')
+    expect(installStep!.run).toContain('tar -x --no-same-owner -f "$STAGE_ARCHIVE" -C "$STAGE_DIR"')
     expect(installStep!.run).not.toContain('--unlink-first')
     expect(installStep!.run).toContain('cp -R -P --preserve=mode --no-preserve=links')
     expect(installStep!.run).toContain('pnpm install --frozen-lockfile')
@@ -3602,13 +3602,16 @@ describe('examples/automations/daily-checkin.ts', () => {
       },
     })).rejects.toThrow()
 
-    // Verify HEAD restore cleans tampered files/symlinks/dirs across nested directories while preserving generated dirs (.nuxt, node_modules)
+    // Verify HEAD restore cleans tampered files/symlinks/dirs across nested directories while preserving generated dirs (.nuxt, node_modules) and export-ignored paths
     const tarRepo = await createTempDir('pulld-tar-stage-repo-')
     const tarStage = await createTempDir('pulld-tar-stage-out-')
     const outsideDir = await createTempDir('pulld-tar-stage-outside-')
     await writeFile(join(outsideDir, 'nested.mjs'), 'outside-intact\n', 'utf8')
     await mkdir(join(tarRepo, '.github/workflows'), { recursive: true })
     await mkdir(join(tarRepo, 'scripts'), { recursive: true })
+    await mkdir(join(tarRepo, 'ignored'), { recursive: true })
+    await writeFile(join(tarRepo, '.gitattributes'), 'ignored/ export-ignore\n', 'utf8')
+    await writeFile(join(tarRepo, 'ignored/excluded.txt'), 'keep-excluded\n', 'utf8')
     await writeFile(join(tarRepo, 'collect.mjs'), 'console.log("trusted")\n', 'utf8')
     await writeFile(join(tarRepo, '.github/workflows/ci.yml'), 'name: CI\n', 'utf8')
     await writeFile(join(tarRepo, 'scripts/nested.mjs'), 'export const ok = true\n', 'utf8')
@@ -3618,7 +3621,9 @@ describe('examples/automations/daily-checkin.ts', () => {
     await execFileAsync('git', ['add', '.'], { cwd: tarRepo })
     await execFileAsync('git', ['commit', '-m', 'init'], { cwd: tarRepo })
     await execFileAsync('bash', ['-c', 'git -C "$1" archive HEAD | tar -x -C "$2"', '--', tarRepo, tarStage])
-    // Create untracked generated directories that must survive the restore
+    // Create untracked generated directories and an export-ignored file that must survive the restore
+    await mkdir(join(tarStage, 'ignored'), { recursive: true })
+    await writeFile(join(tarStage, 'ignored/excluded.txt'), 'stage-excluded-preserved\n', 'utf8')
     await mkdir(join(tarStage, '.nuxt'), { recursive: true })
     await writeFile(join(tarStage, '.nuxt/types.d.ts'), 'export {}\n', 'utf8')
     await mkdir(join(tarStage, 'node_modules/pkg'), { recursive: true })
@@ -3631,7 +3636,7 @@ describe('examples/automations/daily-checkin.ts', () => {
       tarStage,
       outsideDir,
     ])
-    const restoreStartMarker = '# Restore every tracked source file from HEAD'
+    const restoreStartMarker = '# Restore every archived source file from HEAD'
     const restoreEndMarker = '# Move installed node_modules'
     const restoreStartIdx = installStep!.run!.indexOf(restoreStartMarker)
     const restoreEndIdx = installStep!.run!.indexOf(restoreEndMarker, restoreStartIdx)
@@ -3646,6 +3651,7 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(await readFile(join(tarStage, 'collect.mjs'), 'utf8')).toBe('console.log("trusted")\n')
     expect(await readFile(join(tarStage, '.github/workflows/ci.yml'), 'utf8')).toBe('name: CI\n')
     expect(await readFile(join(tarStage, 'scripts/nested.mjs'), 'utf8')).toBe('export const ok = true\n')
+    expect(await readFile(join(tarStage, 'ignored/excluded.txt'), 'utf8')).toBe('stage-excluded-preserved\n')
     expect(await readFile(join(tarStage, '.nuxt/types.d.ts'), 'utf8')).toBe('export {}\n')
     expect(await readFile(join(tarStage, 'node_modules/pkg/index.js'), 'utf8')).toBe('module.exports = 1\n')
     expect(await readFile(join(outsideDir, 'nested.mjs'), 'utf8')).toBe('outside-intact\n')

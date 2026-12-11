@@ -1,4 +1,5 @@
 import type { SafeOutputProposal } from './protocol.ts'
+import { MAX_CLASSIFICATION_INVARIANT_CHARS, MAX_CLASSIFICATION_TEXT_CHARS } from './protocol.ts'
 
 export interface ScrubberOptions {
   /** Extra host-specific paths, usernames, or internal hostnames to redact. */
@@ -61,10 +62,58 @@ function stripStateMarkers(input: string): string {
 export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOptions = {}): SafeOutputProposal {
   const clean = (s: string) => redactSecrets(s, options)
   const cleanBody = (s: string) => stripStateMarkers(clean(s))
+  const cleanRequiredClassificationText = (s: string, maxLen: number): string => {
+    const trimmed = cleanBody(s).trim().slice(0, maxLen).trim()
+    return trimmed.length > 0 ? trimmed : '[redacted]'
+  }
+  const cleanOptionalClassificationText = (s: string, maxLen: number): string | undefined => {
+    const trimmed = cleanBody(s).trim().slice(0, maxLen).trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
   switch (proposal.type) {
     case 'comment':
       return { ...proposal, body: cleanBody(proposal.body) }
-    case 'post_review':
+    case 'post_review': {
+      let scrubbedClassification: Extract<SafeOutputProposal, { type: 'post_review' }>['classification']
+      if (proposal.classification !== undefined) {
+        const c = proposal.classification
+        const scrubbedInvariants = c.architecture.invariantsChecked
+          ?.map(item => cleanOptionalClassificationText(item, MAX_CLASSIFICATION_INVARIANT_CHARS))
+          .filter((item): item is string => item !== undefined)
+        const dedupedInvariants = scrubbedInvariants && scrubbedInvariants.length > 0
+          ? [...new Set(scrubbedInvariants)]
+          : undefined
+        const scrubbedQuestion = c.decisions.question !== undefined
+          ? cleanOptionalClassificationText(c.decisions.question, MAX_CLASSIFICATION_TEXT_CHARS)
+          : undefined
+        const scrubbedBreakGlassReason = c.breakGlass?.reason !== undefined
+          ? cleanOptionalClassificationText(c.breakGlass.reason, MAX_CLASSIFICATION_TEXT_CHARS)
+          : undefined
+        scrubbedClassification = {
+          risk: {
+            level: c.risk.level,
+            reason: cleanRequiredClassificationText(c.risk.reason, MAX_CLASSIFICATION_TEXT_CHARS),
+          },
+          architecture: {
+            status: c.architecture.status,
+            reason: cleanRequiredClassificationText(c.architecture.reason, MAX_CLASSIFICATION_TEXT_CHARS),
+            ...(dedupedInvariants !== undefined ? { invariantsChecked: dedupedInvariants } : {}),
+          },
+          decisions: {
+            needsHuman: c.decisions.needsHuman,
+            ...(scrubbedQuestion !== undefined ? { question: scrubbedQuestion } : {}),
+          },
+          ...(c.breakGlass !== undefined
+            ? {
+                breakGlass: {
+                  active: c.breakGlass.active,
+                  ...(c.breakGlass.trigger !== undefined ? { trigger: c.breakGlass.trigger } : {}),
+                  ...(scrubbedBreakGlassReason !== undefined ? { reason: scrubbedBreakGlassReason } : {}),
+                },
+              }
+            : {}),
+        }
+      }
       return {
         ...proposal,
         body: cleanBody(proposal.body),
@@ -80,40 +129,9 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
               })),
             }
           : {}),
-        ...(proposal.classification !== undefined
-          ? {
-              classification: {
-                risk: {
-                  ...proposal.classification.risk,
-                  reason: cleanBody(proposal.classification.risk.reason),
-                },
-                architecture: {
-                  ...proposal.classification.architecture,
-                  reason: cleanBody(proposal.classification.architecture.reason),
-                  ...(proposal.classification.architecture.invariantsChecked !== undefined
-                    ? { invariantsChecked: proposal.classification.architecture.invariantsChecked.map(cleanBody) }
-                    : {}),
-                },
-                decisions: {
-                  ...proposal.classification.decisions,
-                  ...(proposal.classification.decisions.question !== undefined
-                    ? { question: cleanBody(proposal.classification.decisions.question) }
-                    : {}),
-                },
-                ...(proposal.classification.breakGlass !== undefined
-                  ? {
-                      breakGlass: {
-                        ...proposal.classification.breakGlass,
-                        ...(proposal.classification.breakGlass.reason !== undefined
-                          ? { reason: cleanBody(proposal.classification.breakGlass.reason) }
-                          : {}),
-                      },
-                    }
-                  : {}),
-              },
-            }
-          : {}),
+        ...(scrubbedClassification !== undefined ? { classification: scrubbedClassification } : {}),
       }
+    }
     case 'set_labels':
       return proposal
     case 'propose_patch':

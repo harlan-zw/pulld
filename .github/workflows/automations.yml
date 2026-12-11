@@ -403,8 +403,12 @@ jobs:
           STAGE_DIR=""
           STAGE_DEPS_DIR=""
           STAGE_NM_MANIFEST=""
+          STAGE_ARCHIVE=""
           KEEP_STAGE=false
           cleanup_stage() {
+            if [ -n "$STAGE_ARCHIVE" ] && [ -f "$STAGE_ARCHIVE" ]; then
+              rm -f "$STAGE_ARCHIVE"
+            fi
             if [ "$KEEP_STAGE" != "true" ]; then
               if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
                 rm -rf "$STAGE_DIR"
@@ -563,23 +567,37 @@ jobs:
           fi
           if [ "$HAS_COLLECT_COMMAND" = "true" ]; then
             if [ -e "${WORKSPACE}/.git" ]; then
-              # Restore every tracked source file from HEAD so install lifecycle scripts cannot tamper with repo collectors.
-              # Clear tracked paths before tar -x so non-empty directories survive while tampered files and symlinks are replaced cleanly.
-              git -C "$WORKSPACE" ls-tree -r -d -t -z --name-only HEAD | while IFS= read -r -d '' d; do
-                if [ -L "${STAGE_DIR}/${d}" ] || { [ -e "${STAGE_DIR}/${d}" ] && [ ! -d "${STAGE_DIR}/${d}" ]; }; then
-                  rm -f -- "${STAGE_DIR}/${d}"
-                fi
+              # Restore every archived source file from HEAD so install lifecycle scripts cannot tamper with repo collectors.
+              # Clear only paths present in the restore archive before tar -x so non-empty dirs and export-ignored files survive.
+              STAGE_ARCHIVE="$(mktemp "${STAGE_DIR}.archive-XXXXXX.tar")"
+              git -C "$WORKSPACE" archive HEAD > "$STAGE_ARCHIVE"
+              tar --quoting-style=literal -tf "$STAGE_ARCHIVE" | while IFS= read -r entry; do
+                case "$entry" in
+                  pax_global_header|'') continue ;;
+                  */)
+                    d="${entry%/}"
+                    if [ -L "${STAGE_DIR}/${d}" ] || { [ -e "${STAGE_DIR}/${d}" ] && [ ! -d "${STAGE_DIR}/${d}" ]; }; then
+                      rm -f -- "${STAGE_DIR}/${d}"
+                    fi
+                    ;;
+                esac
               done
-              git -C "$WORKSPACE" ls-tree -r -z --name-only HEAD | while IFS= read -r -d '' p; do
-                if [ -L "${STAGE_DIR}/${p}" ] || [ -e "${STAGE_DIR}/${p}" ]; then
-                  if [ -d "${STAGE_DIR}/${p}" ] && [ ! -L "${STAGE_DIR}/${p}" ]; then
-                    rm -rf -- "${STAGE_DIR}/${p}"
-                  else
-                    rm -f -- "${STAGE_DIR}/${p}"
-                  fi
-                fi
+              tar --quoting-style=literal -tf "$STAGE_ARCHIVE" | while IFS= read -r entry; do
+                case "$entry" in
+                  pax_global_header|''|*/) continue ;;
+                  *)
+                    if [ -L "${STAGE_DIR}/${entry}" ] || [ -e "${STAGE_DIR}/${entry}" ]; then
+                      if [ -d "${STAGE_DIR}/${entry}" ] && [ ! -L "${STAGE_DIR}/${entry}" ]; then
+                        rm -rf -- "${STAGE_DIR}/${entry}"
+                      else
+                        rm -f -- "${STAGE_DIR}/${entry}"
+                      fi
+                    fi
+                    ;;
+                esac
               done
-              git -C "$WORKSPACE" archive HEAD | tar -x --no-same-owner -C "$STAGE_DIR"
+              tar -x --no-same-owner -f "$STAGE_ARCHIVE" -C "$STAGE_DIR"
+              rm -f "$STAGE_ARCHIVE"
             fi
             # Move installed node_modules OUT of STAGE_DIR into a separate directory so the collector's writable mount can never modify or swap the verification dependency tree.
             STAGE_DEPS_DIR="${STAGE_DIR}.deps"

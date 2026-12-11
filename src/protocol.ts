@@ -854,7 +854,11 @@ export function parseDriverStatuses(raw: unknown): Result<DaemonDriverStatus[], 
   return ok(out)
 }
 
-function parseReviewClassification(raw: unknown): Result<ReviewClassification, TaskFailure> {
+export const MAX_CLASSIFICATION_TEXT_CHARS = 500
+export const MAX_CLASSIFICATION_INVARIANT_CHARS = 280
+export const MAX_CLASSIFICATION_INVARIANTS = 32
+
+export function parseReviewClassification(raw: unknown): Result<ReviewClassification, TaskFailure> {
   if (!isPlainObject(raw))
     return err({ _tag: 'Configuration', message: 'post_review classification must be an object.' })
 
@@ -862,24 +866,24 @@ function parseReviewClassification(raw: unknown): Result<ReviewClassification, T
     return err({ _tag: 'Configuration', message: 'post_review classification.risk must be an object with level and reason.' })
   if (typeof raw.risk.level !== 'string' || !VALID_RISK_LEVELS.has(raw.risk.level as RiskLevel))
     return err({ _tag: 'Configuration', message: 'post_review classification.risk.level must be low, medium, or high.' })
-  if (!isNonEmptyString(raw.risk.reason, 500))
-    return err({ _tag: 'Configuration', message: 'post_review classification.risk.reason must be a non-empty string up to 500 chars.' })
+  if (!isNonEmptyString(raw.risk.reason, MAX_CLASSIFICATION_TEXT_CHARS))
+    return err({ _tag: 'Configuration', message: `post_review classification.risk.reason must be a non-empty string up to ${MAX_CLASSIFICATION_TEXT_CHARS} chars.` })
 
   if (!isPlainObject(raw.architecture))
     return err({ _tag: 'Configuration', message: 'post_review classification.architecture must be an object with status and reason.' })
   if (typeof raw.architecture.status !== 'string' || !VALID_ARCHITECTURE_STATUSES.has(raw.architecture.status as ArchitectureStatus))
     return err({ _tag: 'Configuration', message: 'post_review classification.architecture.status must be preserved, concern, or violated.' })
-  if (!isNonEmptyString(raw.architecture.reason, 500))
-    return err({ _tag: 'Configuration', message: 'post_review classification.architecture.reason must be a non-empty string up to 500 chars.' })
+  if (!isNonEmptyString(raw.architecture.reason, MAX_CLASSIFICATION_TEXT_CHARS))
+    return err({ _tag: 'Configuration', message: `post_review classification.architecture.reason must be a non-empty string up to ${MAX_CLASSIFICATION_TEXT_CHARS} chars.` })
 
   let invariantsChecked: string[] | undefined
   if (raw.architecture.invariantsChecked !== undefined && raw.architecture.invariantsChecked !== null) {
-    if (!Array.isArray(raw.architecture.invariantsChecked) || raw.architecture.invariantsChecked.length > 32)
-      return err({ _tag: 'Configuration', message: 'post_review classification.architecture.invariantsChecked must be an array of at most 32 strings.' })
+    if (!Array.isArray(raw.architecture.invariantsChecked) || raw.architecture.invariantsChecked.length > MAX_CLASSIFICATION_INVARIANTS)
+      return err({ _tag: 'Configuration', message: `post_review classification.architecture.invariantsChecked must be an array of at most ${MAX_CLASSIFICATION_INVARIANTS} strings.` })
     const checked: string[] = []
     for (const item of raw.architecture.invariantsChecked) {
-      if (!isNonEmptyString(item, 280))
-        return err({ _tag: 'Configuration', message: 'post_review classification.architecture.invariantsChecked entries must be non-empty strings up to 280 chars.' })
+      if (!isNonEmptyString(item, MAX_CLASSIFICATION_INVARIANT_CHARS))
+        return err({ _tag: 'Configuration', message: `post_review classification.architecture.invariantsChecked entries must be non-empty strings up to ${MAX_CLASSIFICATION_INVARIANT_CHARS} chars.` })
       const trimmed = item.trim()
       if (!checked.includes(trimmed))
         checked.push(trimmed)
@@ -895,8 +899,8 @@ function parseReviewClassification(raw: unknown): Result<ReviewClassification, T
 
   let question: string | undefined
   if (raw.decisions.question !== undefined && raw.decisions.question !== null) {
-    if (typeof raw.decisions.question !== 'string' || raw.decisions.question.length > 500)
-      return err({ _tag: 'Configuration', message: 'post_review classification.decisions.question must be a string up to 500 chars.' })
+    if (typeof raw.decisions.question !== 'string' || raw.decisions.question.length > MAX_CLASSIFICATION_TEXT_CHARS)
+      return err({ _tag: 'Configuration', message: `post_review classification.decisions.question must be a string up to ${MAX_CLASSIFICATION_TEXT_CHARS} chars.` })
     const trimmed = raw.decisions.question.trim()
     if (trimmed.length > 0)
       question = trimmed
@@ -916,8 +920,8 @@ function parseReviewClassification(raw: unknown): Result<ReviewClassification, T
     }
     let reason: string | undefined
     if (raw.breakGlass.reason !== undefined && raw.breakGlass.reason !== null) {
-      if (typeof raw.breakGlass.reason !== 'string' || raw.breakGlass.reason.length > 500)
-        return err({ _tag: 'Configuration', message: 'post_review classification.breakGlass.reason must be a string up to 500 chars.' })
+      if (typeof raw.breakGlass.reason !== 'string' || raw.breakGlass.reason.length > MAX_CLASSIFICATION_TEXT_CHARS)
+        return err({ _tag: 'Configuration', message: `post_review classification.breakGlass.reason must be a string up to ${MAX_CLASSIFICATION_TEXT_CHARS} chars.` })
       const trimmed = raw.breakGlass.reason.trim()
       if (trimmed.length > 0)
         reason = trimmed
@@ -1027,10 +1031,10 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
 
       let classification: ReviewClassification | undefined
       if (raw.classification !== undefined) {
+        // Validate optional classification independently so malformed metadata never discards a review verdict or its findings.
         const parsedClassification = parseReviewClassification(raw.classification)
-        if (parsedClassification._tag === 'Err')
-          return parsedClassification
-        classification = parsedClassification.value
+        if (parsedClassification._tag === 'Ok')
+          classification = parsedClassification.value
       }
 
       let findings: ReviewFindingProposal[] | undefined
