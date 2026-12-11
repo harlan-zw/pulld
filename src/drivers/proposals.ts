@@ -1,3 +1,4 @@
+import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
@@ -44,6 +45,16 @@ const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   report_harness_issue: '{"type":"report_harness_issue","category":"missing_file"|"tool_failure"|"credential"|"sandbox"|"config"|"other","summary":"<name what is broken>","details":"<optional diagnostic details; never include secret values or raw credentials>"}',
 }
 
+const POST_REVIEW_SCHEMA_WITH_CLASSIFICATION = '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","classification":{"risk":{"level":"low"|"medium"|"high","reason":"<1 sentence>"},"architecture":{"status":"preserved"|"concern"|"violated","reason":"<1 sentence>","invariantsChecked":["<optional>"]},"decisions":{"needsHuman":<bool>,"question":"<optional>"},"breakGlass":{"active":<bool>,"trigger":"revert"|"incident_label","reason":"<optional>"}},"findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}'
+
+function isClassifierModeActive(
+  job: JobSpec,
+  options?: { maxToolCalls?: number, classifierMode?: ClassifierMode },
+): boolean {
+  const mode = options?.classifierMode ?? job.metadata?.classifierMode
+  return mode === 'observe' || mode === 'enforce'
+}
+
 function formatToolArgTypePlaceholder(spec: ToolArgSpec): string {
   if (spec.type === 'enum' && spec.values && spec.values.length > 0)
     return `<${spec.values.join('|')}>`
@@ -64,12 +75,13 @@ export function formatToolSignature(descriptor: ToolDescriptor): string {
 export function buildDriverSystemPrompt(
   job: JobSpec,
   extraRules?: string,
-  options?: { maxToolCalls?: number },
+  options?: { maxToolCalls?: number, classifierMode?: ClassifierMode },
 ): string {
   const allowed = [...new Set(job.allowedOutputs)]
   const allowedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
   const toolDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, allowedTools, job.trustTier)
   const effectiveMaxToolCalls = options?.maxToolCalls ?? job.limits.maxToolCalls
+  const classifierActive = isClassifierModeActive(job, options)
   const repoFullName = `${job.repo.owner}/${job.repo.name}`
 
   const contextLines = [
@@ -93,7 +105,7 @@ export function buildDriverSystemPrompt(
   const schemaTypes: SafeOutputType[] = allowed.includes('report_harness_issue')
     ? allowed
     : [...allowed, 'report_harness_issue']
-  const schemaLines = schemaTypes.map(type => `- ${type}: ${OUTPUT_SCHEMAS[type]}`)
+  const schemaLines = schemaTypes.map(type => `- ${type}: ${type === 'post_review' && classifierActive ? POST_REVIEW_SCHEMA_WITH_CLASSIFICATION : OUTPUT_SCHEMAS[type]}`)
 
   const sections: string[] = [
     'You are running inside an isolated Pulld job sandbox.',
@@ -145,6 +157,9 @@ export function buildDriverSystemPrompt(
     sections.push(
       '- For `post_review`, emit ONLY the `pulld-proposals` block (no pre-JSON narrative summary or test-running apologies), always populate `findings` (use `[]` when clean), and keep `body` empty (`""`) or a single sentence under 160 chars; Pulld renders the canonical status comment and inline cards automatically.',
       '- Populate `value` (0 to 100), `valueSignals` (`impact`, `craft`, `proof`), `visionFit`, and `scopeFit` when reviewing PRs; do not explain scores in prose.',
+      ...(classifierActive
+        ? ['- Populate structured `classification` (`risk`, `architecture`, `decisions`, optional `breakGlass`) on `post_review` and keep `body` empty (`""`); do not put classifier prose in `body`.']
+        : []),
       '',
       '## Finding Calibration',
       '- Blocking threshold: `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` confidence is hidden as noise.',

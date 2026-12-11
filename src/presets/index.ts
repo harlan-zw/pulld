@@ -7,9 +7,11 @@ export {
   parseClassifierMode,
   parseClassifierSummaryFromBody,
   parseSystemRiskProfile,
+  resolveReviewClassification,
 } from './classifier.ts'
 export type {
   ArchitectureStatus,
+  BreakGlassTrigger,
   ClassifierMode,
   ClassifierPolicyDecision,
   ClassifierPolicyInput,

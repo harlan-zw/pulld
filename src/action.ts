@@ -22,7 +22,7 @@ import type {
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
 import type { ObserveShadowMarkerState, RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
 import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
-import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
+import type { ArchitectureStatus, FourAxisClassification, JsonObject, Result, RiskLevel, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -108,7 +108,7 @@ import {
   isPrConformanceAuthorAllowed,
   loadRepoPrTemplate,
 } from './pr-conformance.ts'
-import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, parseClassifierSummaryFromBody } from './presets/classifier.ts'
+import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
@@ -2571,6 +2571,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     })
   }
 
+  const effectiveClassifierMode = trigger === 'pr_review'
+    && !options.isSecurityPass
+    && allowedOutputs.includes('post_review')
+    && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
+    ? (repoConfig.classifierMode ?? 'observe')
+    : undefined
+  const effectiveMetadata: JsonObject | undefined = effectiveClassifierMode !== undefined
+    ? { ...(options.metadata ?? {}), classifierMode: effectiveClassifierMode }
+    : options.metadata
+
   const jobSpec: JobSpec = {
     id: jobId,
     repo: {
@@ -2599,7 +2609,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     },
     ...(effectivePriority !== undefined ? { priority: effectivePriority } : {}),
     ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
-    ...(options.metadata ? { metadata: options.metadata } : {}),
+    ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
   }
 
   const registerRes = await Promise.resolve().then(() => fetchFn(`${relayBase}/v1/jobs`, {
@@ -3957,7 +3967,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         || (repoConfig.systemProfile !== undefined && repoConfig.classifierMode !== 'enforce')
       if (!observeModeActive || !mergeRiskFloor || !postReviewProposal)
         return undefined
-      const parsedClassification = parseClassifierSummaryFromBody(postReviewProposal.body)
+      const parsedClassification = resolveReviewClassification(postReviewProposal.classification, postReviewProposal.body)
       if (!parsedClassification)
         return undefined
       const shadowEval = evaluateClassifierPolicy({
@@ -4346,6 +4356,60 @@ const REVIEW_EVENT_STRICTNESS: Record<'APPROVE' | 'COMMENT' | 'REQUEST_CHANGES',
   REQUEST_CHANGES: 2,
 }
 
+const RISK_LEVEL_STRICTNESS: Record<RiskLevel, number> = {
+  low: 0,
+  medium: 1,
+  high: 2,
+}
+
+const ARCHITECTURE_STATUS_STRICTNESS: Record<ArchitectureStatus, number> = {
+  preserved: 0,
+  concern: 1,
+  violated: 2,
+}
+
+function mergeReviewClassifications(
+  current: FourAxisClassification | undefined,
+  next: FourAxisClassification | undefined,
+): FourAxisClassification | undefined {
+  if (!next)
+    return current
+  if (!current)
+    return next
+  const risk = RISK_LEVEL_STRICTNESS[next.risk.level] > RISK_LEVEL_STRICTNESS[current.risk.level]
+    ? next.risk
+    : current.risk
+  const archWinner = ARCHITECTURE_STATUS_STRICTNESS[next.architecture.status] > ARCHITECTURE_STATUS_STRICTNESS[current.architecture.status]
+    ? next.architecture
+    : current.architecture
+  const invariantsChecked = [...new Set([
+    ...(current.architecture.invariantsChecked ?? []),
+    ...(next.architecture.invariantsChecked ?? []),
+  ])]
+  const needsHuman = current.decisions.needsHuman || next.decisions.needsHuman
+  const question = current.decisions.needsHuman
+    ? (current.decisions.question ?? next.decisions.question)
+    : (next.decisions.question ?? current.decisions.question)
+  const breakGlass = current.breakGlass?.active
+    ? current.breakGlass
+    : next.breakGlass?.active
+      ? next.breakGlass
+      : (current.breakGlass ?? next.breakGlass)
+  return {
+    risk: { ...risk },
+    architecture: {
+      status: archWinner.status,
+      reason: archWinner.reason,
+      ...(invariantsChecked.length > 0 ? { invariantsChecked } : {}),
+    },
+    decisions: {
+      needsHuman,
+      ...(question !== undefined ? { question } : {}),
+    },
+    ...(breakGlass !== undefined ? { breakGlass: { ...breakGlass } } : {}),
+  }
+}
+
 function consolidatePrPostReviews(
   reviews: readonly Extract<SafeOutputProposal, { type: 'post_review' }>[],
 ): { proposal: Extract<SafeOutputProposal, { type: 'post_review' }>, hasUnstructured: boolean } {
@@ -4356,6 +4420,7 @@ function consolidatePrPostReviews(
   let valueSignals: typeof first.valueSignals
   let visionFit = first.visionFit
   let scopeFit = first.scopeFit
+  let classification: FourAxisClassification | undefined
   const bodies: string[] = []
   const comments: typeof first.comments = []
   let hasStructured = false
@@ -4392,6 +4457,10 @@ function consolidatePrPostReviews(
       visionFit = review.visionFit
     if (review.scopeFit !== undefined && (scopeFit === undefined || SCOPE_FIT_STRICTNESS[review.scopeFit] > SCOPE_FIT_STRICTNESS[scopeFit]))
       scopeFit = review.scopeFit
+    classification = mergeReviewClassifications(
+      classification,
+      resolveReviewClassification(review.classification, review.body),
+    )
     const trimmedBody = review.body.trim()
     if (trimmedBody.length > 0 && !bodies.includes(trimmedBody))
       bodies.push(trimmedBody)
@@ -4432,6 +4501,7 @@ function consolidatePrPostReviews(
     ...(valueSignals !== undefined ? { valueSignals } : {}),
     ...(visionFit !== undefined ? { visionFit } : {}),
     ...(scopeFit !== undefined ? { scopeFit } : {}),
+    ...(classification !== undefined ? { classification } : {}),
   }
   return { proposal: consolidated, hasUnstructured }
 }

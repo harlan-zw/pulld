@@ -10,6 +10,7 @@ import {
   parseDaemonFrame,
   parseJobSpec,
   parseRelayToClientFrame,
+  parseReviewClassification,
   parseSafeOutputProposal,
   parseToolDescriptor,
   parseToolDescriptors,
@@ -642,6 +643,186 @@ describe('parseJobSpec', () => {
       { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], valueSignals: { impact: 88.2, craft: 82, proof: 80 } },
     ]) {
       expect(parseSafeOutputProposal(invalid)._tag, JSON.stringify(invalid)).toBe('Err')
+    }
+  })
+
+  it('validates optional structured classification on post_review, scrubs secrets, and gates schema on classifierMode', () => {
+    const valid = parseSafeOutputProposal({
+      type: 'post_review',
+      prNumber: 42,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+      classification: {
+        risk: { level: 'low', reason: '  Scoped parser fix with tests.  ' },
+        architecture: {
+          status: 'preserved',
+          invariantsChecked: ['Policy files read from baseRef', 'Policy files read from baseRef'],
+          reason: '  No trust boundary changed.  ',
+        },
+        decisions: { needsHuman: false, question: '   ' },
+        breakGlass: { active: false, trigger: null, reason: '' },
+      },
+    })
+    expect(valid).toEqual({
+      _tag: 'Ok',
+      value: {
+        type: 'post_review',
+        prNumber: 42,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        classification: {
+          risk: { level: 'low', reason: 'Scoped parser fix with tests.' },
+          architecture: {
+            status: 'preserved',
+            invariantsChecked: ['Policy files read from baseRef'],
+            reason: 'No trust boundary changed.',
+          },
+          decisions: { needsHuman: false },
+          breakGlass: { active: false },
+        },
+      },
+    })
+
+    const withBreakGlass = parseSafeOutputProposal({
+      type: 'post_review',
+      prNumber: 42,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+      classification: {
+        risk: { level: 'high', reason: 'Touches auth token ghp_1234567890abcdef1234.' },
+        architecture: {
+          status: 'concern',
+          reason: 'Relaxes check near Bearer abcdef1234567890abcdef.',
+        },
+        decisions: {
+          needsHuman: true,
+          question: 'Confirm fallback for sk-ant-1234567890?',
+        },
+        breakGlass: {
+          active: true,
+          trigger: 'revert',
+          reason: 'Reverting incident ghp_1234567890abcdef1234.',
+        },
+      },
+    })
+    expect(withBreakGlass._tag).toBe('Ok')
+    if (withBreakGlass._tag === 'Ok') {
+      const scrubbed = scrubProposal(withBreakGlass.value)
+      expect(scrubbed.type).toBe('post_review')
+      if (scrubbed.type === 'post_review') {
+        expect(scrubbed.classification?.risk.reason).toBe('Touches auth token ghp_***.')
+        expect(scrubbed.classification?.architecture.reason).toBe('Relaxes check near Bearer ***.')
+        expect(scrubbed.classification?.decisions.question).toBe('Confirm fallback for sk-ant-***?')
+        expect(scrubbed.classification?.breakGlass?.reason).toBe('Reverting incident ghp_***.')
+      }
+    }
+
+    const basePostReview = {
+      type: 'post_review',
+      prNumber: 42,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [{
+        summary: 'Missing signature check',
+        proof: 'Webhook handler skips HMAC verification.',
+        severity: 'high' as const,
+        confidence: 95,
+      }],
+    }
+    const baseClassification = {
+      risk: { level: 'low', reason: 'Contained.' },
+      architecture: { status: 'preserved', reason: 'Invariants intact.' },
+      decisions: { needsHuman: false },
+    }
+    for (const badClassification of [
+      null,
+      'low',
+      { ...baseClassification, risk: { level: 'critical', reason: 'Invalid level' } },
+      { ...baseClassification, risk: { level: 'low', reason: '   ' } },
+      { ...baseClassification, architecture: { status: 'broken', reason: 'Invalid status' } },
+      { ...baseClassification, architecture: { status: 'preserved', reason: '' } },
+      { ...baseClassification, architecture: { status: 'preserved', reason: 'ok', invariantsChecked: [''] } },
+      { ...baseClassification, decisions: { needsHuman: 'no' } },
+      { ...baseClassification, decisions: { needsHuman: true, question: 123 } },
+      { ...baseClassification, breakGlass: { active: 'yes' } },
+      { ...baseClassification, breakGlass: { active: true, trigger: 'hotfix' } },
+    ]) {
+      // Standalone classification parser rejects malformed classification strictly.
+      expect(
+        parseReviewClassification(badClassification)._tag,
+        JSON.stringify(badClassification),
+      ).toBe('Err')
+      // post_review validation discards malformed optional classification while preserving the verdict and blocking findings.
+      const parsedReview = parseSafeOutputProposal({ ...basePostReview, classification: badClassification })
+      expect(parsedReview._tag, JSON.stringify(badClassification)).toBe('Ok')
+      if (parsedReview._tag === 'Ok' && parsedReview.value.type === 'post_review') {
+        expect(parsedReview.value.classification).toBeUndefined()
+        expect(parsedReview.value.findings).toHaveLength(1)
+        expect(parsedReview.value.findings?.[0]?.summary).toBe('Missing signature check')
+      }
+    }
+
+    // Secret scrubbing normalizes marker-only and length-expanded classification fields so re-parsing never drops the review.
+    const edgeScrubbed = scrubProposal({
+      type: 'post_review',
+      prNumber: 42,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: basePostReview.findings,
+      classification: {
+        risk: { level: 'high', reason: '<!-- pulld:overview:pr-42 -->' },
+        architecture: {
+          status: 'violated',
+          reason: `${'x'.repeat(492)} abcd`,
+          invariantsChecked: ['<!-- pulld:state:foo -->', `${'y'.repeat(272)} abcd`],
+        },
+        decisions: { needsHuman: true, question: '<!-- pulld:overview:pr-42 -->' },
+        breakGlass: { active: true, trigger: 'revert', reason: `${'z'.repeat(492)} abcd` },
+      },
+    }, { privateDetails: ['abcd'] })
+    const reparsed = parseSafeOutputProposal(edgeScrubbed)
+    expect(reparsed._tag).toBe('Ok')
+    if (reparsed._tag === 'Ok' && reparsed.value.type === 'post_review') {
+      expect(reparsed.value.classification?.risk.reason).toBe('[redacted]')
+      expect(reparsed.value.classification?.architecture.reason.length).toBeLessThanOrEqual(500)
+      expect(reparsed.value.classification?.architecture.invariantsChecked).toHaveLength(1)
+      expect(reparsed.value.classification?.architecture.invariantsChecked?.[0]?.length).toBeLessThanOrEqual(280)
+      expect(reparsed.value.classification?.decisions.question).toBeUndefined()
+      expect(reparsed.value.classification?.breakGlass?.reason?.length).toBeLessThanOrEqual(500)
+      expect(reparsed.value.findings).toHaveLength(1)
+    }
+
+    // Driver system prompt includes classification schema only when classifierMode is active.
+    const defaultJob = parseJobSpec(baseJob({ allowedOutputs: ['post_review'] }))
+    expect(defaultJob._tag).toBe('Ok')
+    if (defaultJob._tag === 'Ok') {
+      const defaultPrompt = buildDriverSystemPrompt(defaultJob.value)
+      expect(defaultPrompt).not.toContain('"classification":{')
+      expect(defaultPrompt).not.toContain('Populate structured `classification`')
+
+      const optionPrompt = buildDriverSystemPrompt(defaultJob.value, undefined, { classifierMode: 'observe' })
+      expect(optionPrompt).toContain('"classification":{"risk":{"level":"low"|"medium"|"high"')
+      expect(optionPrompt).toContain('Populate structured `classification`')
+      expect(optionPrompt).toContain('keep `body` empty (`""`)')
+    }
+
+    const observeMetadataJob = parseJobSpec(baseJob({
+      allowedOutputs: ['post_review'],
+      metadata: { classifierMode: 'observe' },
+    }))
+    expect(observeMetadataJob._tag).toBe('Ok')
+    if (observeMetadataJob._tag === 'Ok') {
+      const prompt = buildDriverSystemPrompt(observeMetadataJob.value)
+      expect(prompt).toContain('"classification":{"risk":{"level":"low"|"medium"|"high"')
+      expect(prompt).toContain('do not put classifier prose in `body`')
     }
   })
 })

@@ -1,6 +1,8 @@
-import type { Result, TaskFailure } from '../types.ts'
+import type { ArchitectureStatus, BreakGlassTrigger, FourAxisClassification, Result, RiskLevel, TaskFailure } from '../types.ts'
 import type { MergeRisk, MergeRiskFloorResult } from './merge-risk.ts'
 import { err, isPlainObject, ok } from '../types.ts'
+
+export type { ArchitectureStatus, BreakGlassTrigger, FourAxisClassification, RiskLevel }
 
 export type ClassifierMode = 'observe' | 'enforce'
 
@@ -15,30 +17,6 @@ export interface SystemRiskProfile {
   highCostFailureModes?: string[]
   /** Architectural invariants that changes must preserve. */
   invariants?: string[]
-}
-
-export type RiskLevel = 'low' | 'medium' | 'high'
-export type ArchitectureStatus = 'preserved' | 'concern' | 'violated'
-
-export interface FourAxisClassification {
-  risk: {
-    level: RiskLevel
-    reason: string
-  }
-  architecture: {
-    status: ArchitectureStatus
-    invariantsChecked?: string[]
-    reason: string
-  }
-  decisions: {
-    needsHuman: boolean
-    question?: string
-  }
-  breakGlass?: {
-    active: boolean
-    trigger?: 'revert' | 'incident_label'
-    reason?: string
-  }
 }
 
 export interface ClassifierPolicyInput {
@@ -282,7 +260,7 @@ export function buildFourAxisClassifierPrompt(
     lines.push(`Architectural invariants to preserve: ${profile.invariants.join('; ')}.`)
 
   lines.push(
-    'Classify this PR across 4 axes: (1) risk (low/medium/high blast radius and recovery cost), (2) architecture (preserved/concern/violated against invariants), (3) decisions (whether a human trade-off or product decision is being made), and (4) breakGlass (incident or revert urgency).',
+    'Classify this PR in the structured `classification` field on `post_review` (keep `body` empty `""`) across 4 axes: (1) risk (low/medium/high blast radius and recovery cost), (2) architecture (preserved/concern/violated against invariants), (3) decisions (whether a human trade-off or product decision is being made), and (4) breakGlass (incident or revert urgency).',
   )
   if (options?.breakGlassActive)
     lines.push('Break glass is active: prioritize safety-critical defects and rollback regressions; skip non-essential style or conformance nits.')
@@ -324,4 +302,15 @@ export function parseClassifierSummaryFromBody(body: string): FourAxisClassifica
     architecture: { status: archStatus, reason: `Classifier summary rated architecture ${archStatus}.` },
     decisions: { needsHuman },
   }
+}
+
+/**
+ * Resolves the 4-axis classification for a `post_review` proposal, preferring the
+ * structured `classification` field and falling back to legacy prose parsing on `body`.
+ */
+export function resolveReviewClassification(
+  classification: FourAxisClassification | undefined,
+  body: string,
+): FourAxisClassification | undefined {
+  return classification ?? parseClassifierSummaryFromBody(body)
 }

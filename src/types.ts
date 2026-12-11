@@ -20,6 +20,39 @@ export type ScopeFit = 'Focused' | 'BatchedFollowUp' | 'ScopeCreep' | 'WrongPrem
 /** Finding severity inside a single pull request review. */
 export type ReviewFindingSeverity = 'critical' | 'high' | 'medium' | 'low'
 
+/** Blast-radius and recovery-cost risk bucket for the 4-axis review classifier. */
+export type RiskLevel = 'low' | 'medium' | 'high'
+
+/** Architectural invariant assessment for the 4-axis review classifier. */
+export type ArchitectureStatus = 'preserved' | 'concern' | 'violated'
+
+/** Verified emergency trigger for break-glass handling. */
+export type BreakGlassTrigger = 'revert' | 'incident_label'
+
+/** Structured 4-axis review classification attached to `post_review`. */
+export interface FourAxisClassification {
+  risk: {
+    level: RiskLevel
+    reason: string
+  }
+  architecture: {
+    status: ArchitectureStatus
+    invariantsChecked?: string[]
+    reason: string
+  }
+  decisions: {
+    needsHuman: boolean
+    question?: string
+  }
+  breakGlass?: {
+    active: boolean
+    trigger?: BreakGlassTrigger
+    reason?: string
+  }
+}
+
+export type ReviewClassification = FourAxisClassification
+
 export interface Usage {
   inputTokens: number
   outputTokens: number
