@@ -928,9 +928,174 @@ function resolveDollarOverrideRef(
     ?? null
 }
 
+interface SemverBound {
+  ver: Semver
+  inclusive: boolean
+}
+
+interface SemverInterval {
+  lower: SemverBound | null
+  upper: SemverBound | null
+}
+
+function comparatorSetToInterval(comparators: readonly SemverComparator[]): SemverInterval | null {
+  let lower: SemverBound | null = null
+  let upper: SemverBound | null = null
+  const tightenLower = (ver: Semver, inclusive: boolean) => {
+    if (!lower) {
+      lower = { ver, inclusive }
+      return
+    }
+    const cmp = compareSemver(ver, lower.ver)
+    if (cmp > 0 || (cmp === 0 && !inclusive))
+      lower = { ver, inclusive }
+  }
+  const tightenUpper = (ver: Semver, inclusive: boolean) => {
+    if (!upper) {
+      upper = { ver, inclusive }
+      return
+    }
+    const cmp = compareSemver(ver, upper.ver)
+    if (cmp < 0 || (cmp === 0 && !inclusive))
+      upper = { ver, inclusive }
+  }
+  for (const c of comparators) {
+    switch (c.op) {
+      case '=':
+        tightenLower(c.ver, true)
+        tightenUpper(c.ver, true)
+        break
+      case '>=':
+        tightenLower(c.ver, true)
+        break
+      case '>':
+        tightenLower(c.ver, false)
+        break
+      case '<=':
+        tightenUpper(c.ver, true)
+        break
+      case '<':
+        tightenUpper(c.ver, false)
+        break
+    }
+  }
+  if (lower !== null && upper !== null) {
+    const l = lower as SemverBound
+    const u = upper as SemverBound
+    const cmp = compareSemver(l.ver, u.ver)
+    if (cmp > 0 || (cmp === 0 && (!l.inclusive || !u.inclusive)))
+      return null
+  }
+  return { lower, upper }
+}
+
+function parseSemverIntervals(rawSpecifier: string): SemverInterval[] | null {
+  let rangeText = rawSpecifier.trim()
+  if (rangeText === '' || rangeText === '*' || isDistTagSpecifier(rangeText))
+    return [{ lower: null, upper: null }]
+  if (rangeText.startsWith('workspace:')) {
+    const wsRange = rangeText.slice('workspace:'.length)
+    if (wsRange === '*' || wsRange === '^' || wsRange === '~' || wsRange === '')
+      return [{ lower: null, upper: null }]
+    rangeText = wsRange
+  }
+  const aliasMatch = /^npm:(?:@[a-z0-9~-][\w.~-]*\/)?[a-z0-9~-][\w.~-]*@(.*)$/i.exec(rangeText)
+  if (aliasMatch) {
+    rangeText = aliasMatch[1]!.trim()
+    if (rangeText === '' || rangeText === '*' || isDistTagSpecifier(rangeText))
+      return [{ lower: null, upper: null }]
+  }
+  const intervals: SemverInterval[] = []
+  for (const branch of rangeText.split('||')) {
+    const comps = parseComparatorSet(branch)
+    if (!comps)
+      return null
+    const iv = comparatorSetToInterval(comps)
+    if (iv)
+      intervals.push(iv)
+  }
+  return intervals
+}
+
+function intervalsIntersect(a: SemverInterval, b: SemverInterval): boolean {
+  let lower: SemverBound | null = a.lower
+  if (b.lower) {
+    if (!lower) {
+      lower = b.lower
+    }
+    else {
+      const cmp = compareSemver(b.lower.ver, lower.ver)
+      if (cmp > 0 || (cmp === 0 && !b.lower.inclusive))
+        lower = b.lower
+    }
+  }
+  let upper: SemverBound | null = a.upper
+  if (b.upper) {
+    if (!upper) {
+      upper = b.upper
+    }
+    else {
+      const cmp = compareSemver(b.upper.ver, upper.ver)
+      if (cmp < 0 || (cmp === 0 && !b.upper.inclusive))
+        upper = b.upper
+    }
+  }
+  if (!lower || !upper)
+    return true
+  const cmp = compareSemver(lower.ver, upper.ver)
+  return cmp < 0 || (cmp === 0 && lower.inclusive && upper.inclusive)
+}
+
+function semverRangesIntersect(rangeA: string, rangeB: string): boolean {
+  if (rangeA.trim() === rangeB.trim())
+    return true
+  const intervalsA = parseSemverIntervals(rangeA)
+  const intervalsB = parseSemverIntervals(rangeB)
+  if (!intervalsA || !intervalsB)
+    return false
+  for (const a of intervalsA) {
+    for (const b of intervalsB) {
+      if (intervalsIntersect(a, b))
+        return true
+    }
+  }
+  return false
+}
+
+function resolveApplicableTopLevelOverrides(
+  overrides: unknown,
+  depName: string,
+  requestedSpec: string,
+  rootSpecs?: ManifestDependencySpecs,
+): string[] {
+  if (!isObject(overrides))
+    return []
+  const target = depName.toLowerCase()
+  const versionedMatches: string[] = []
+  const unconditionalMatches: string[] = []
+  for (const [selector, value] of Object.entries(overrides)) {
+    if (selector.includes('>') || typeof value !== 'string' || value === '-')
+      continue
+    const { pkgName, selectorRange } = splitOverrideSelector(selector)
+    if (pkgName !== target)
+      continue
+    if (selectorRange !== null && !semverRangesIntersect(selectorRange, requestedSpec))
+      continue
+    const resolved = resolveDollarOverrideRef(value, rootSpecs)
+    if (resolved === null)
+      continue
+    if (selectorRange !== null)
+      versionedMatches.push(resolved)
+    else
+      unconditionalMatches.push(resolved)
+  }
+  return versionedMatches.length > 0 ? versionedMatches : unconditionalMatches
+}
+
 function findMatchingTopLevelOverrideSpecs(
   overrides: unknown,
   depName: string,
+  requestedSpec: string,
   rootSpecs: ManifestDependencySpecs | undefined,
 ): string[] {
   if (!isObject(overrides))
@@ -940,7 +1105,10 @@ function findMatchingTopLevelOverrideSpecs(
   for (const [selector, value] of Object.entries(overrides)) {
     if (selector.includes('>') || typeof value !== 'string' || value === '-')
       continue
-    if (entryPackage(selector) !== target)
+    const { pkgName, selectorRange } = splitOverrideSelector(selector)
+    if (pkgName !== target)
+      continue
+    if (selectorRange !== null && !semverRangesIntersect(selectorRange, requestedSpec))
       continue
     const resolved = resolveDollarOverrideRef(value, rootSpecs)
     if (resolved !== null)
@@ -951,26 +1119,6 @@ function findMatchingTopLevelOverrideSpecs(
   return matches
 }
 
-function resolveUnconditionalOverride(
-  overrides: unknown,
-  depName: string,
-  rootSpecs?: ManifestDependencySpecs,
-): string | null {
-  if (!isObject(overrides))
-    return null
-  const target = depName.toLowerCase()
-  for (const [selector, value] of Object.entries(overrides)) {
-    if (selector.includes('>'))
-      continue
-    const at = selector.indexOf('@', 1)
-    if (at !== -1)
-      continue
-    if (selector.toLowerCase() === target && typeof value === 'string' && value !== '-')
-      return resolveDollarOverrideRef(value, rootSpecs)
-  }
-  return null
-}
-
 function splitOverrideSelector(selector: string): { pkgName: string, selectorRange: string | null } {
   const at = selector.indexOf('@', 1)
   if (at === -1)
@@ -979,17 +1127,6 @@ function splitOverrideSelector(selector: string): { pkgName: string, selectorRan
     pkgName: selector.slice(0, at).toLowerCase(),
     selectorRange: selector.slice(at + 1).trim() || null,
   }
-}
-
-function hasTopLevelOverride(overrides: unknown, depName: string): boolean {
-  if (!isObject(overrides))
-    return false
-  const target = depName.toLowerCase()
-  for (const selector of Object.keys(overrides)) {
-    if (!selector.includes('>') && entryPackage(selector) === target)
-      return true
-  }
-  return false
 }
 
 /**
@@ -1472,15 +1609,20 @@ export function checkLockfileChange(
       }
       if (typeof entry.specifier === 'string') {
         const concreteVer = extractConcreteLockfileVersion(entry.version)
-        const unconditionalOv = resolveUnconditionalOverride(doc.overrides, key)
-        if (unconditionalOv !== null) {
-          if (concreteVer !== null && isSafeRegistrySpecifier(unconditionalOv) && !satisfiesSemverSpecifier(concreteVer, unconditionalOv))
-            problems.push(`${where} resolves ${show(entry.version)}, which does not satisfy override ${show(unconditionalOv)}`)
+        const effectiveSpec = entry.specifier.startsWith('catalog:')
+          ? (resolveCatalogSpecifier(doc, entry.specifier, key) ?? entry.specifier)
+          : entry.specifier
+        const applicableOverrides = resolveApplicableTopLevelOverrides(doc.overrides, key, effectiveSpec)
+        if (applicableOverrides.length > 0) {
+          const satisfied = applicableOverrides.some(ov =>
+            !isSafeRegistrySpecifier(ov)
+            || concreteVer === null
+            || satisfiesSemverSpecifier(concreteVer, ov),
+          )
+          if (!satisfied)
+            problems.push(`${where} resolves ${show(entry.version)}, which does not satisfy override ${show(applicableOverrides.join(' | '))}`)
         }
-        else if (!hasTopLevelOverride(doc.overrides, key)) {
-          const effectiveSpec = entry.specifier.startsWith('catalog:')
-            ? (resolveCatalogSpecifier(doc, entry.specifier, key) ?? entry.specifier)
-            : entry.specifier
+        else {
           const preservedNonRegistry = unchangedImporterEntry && !isSafeRegistrySpecifier(effectiveSpec)
           if (!preservedNonRegistry && concreteVer !== null && !satisfiesSemverSpecifier(concreteVer, effectiveSpec))
             problems.push(`${where} resolves ${show(entry.version)}, which does not satisfy specifier ${show(effectiveSpec)}`)
@@ -1581,29 +1723,32 @@ export function checkLockfileChange(
         const catalogSpec = manifestSpec.startsWith('catalog:')
           ? resolveCatalogSpecifier(lockInfo.doc, manifestSpec, depName)
           : null
+        const effectiveSpec = catalogSpec ?? manifestSpec
         // pnpm 11+ records matching top-level override values directly as the importer specifier.
-        const matchingOverrideSpecs = findMatchingTopLevelOverrideSpecs(mergedOverrides, depName, rootDepSpecs)
+        const matchingOverrideSpecs = findMatchingTopLevelOverrideSpecs(mergedOverrides, depName, effectiveSpec, rootDepSpecs)
         const specMatches = lockSpec === manifestSpec
           || (catalogSpec !== null && lockSpec === catalogSpec)
           || (lockSpec !== undefined && matchingOverrideSpecs.includes(lockSpec))
         if (!specMatches)
           problems.push(`${filePath}: ${importer} ${field}.${depName} has stale specifier ${show(lockSpec)} (manifest declares ${show(manifestSpec)})`)
-        const effectiveSpec = catalogSpec ?? manifestSpec
         const lockOld = oldImporters.get(JSON.stringify([0, importer, field, depName]))
         const isUnchangedNonRegistry = !isSafeRegistrySpecifier(effectiveSpec)
           && lockOld !== undefined
           && deepEqual(lockOld[1], lockInfo.entry)
         if (!isUnchangedNonRegistry && typeof lockInfo.entry.version === 'string') {
           const concreteVer = extractConcreteLockfileVersion(lockInfo.entry.version)
-          const unconditionalOv = resolveUnconditionalOverride(mergedOverrides, depName, rootDepSpecs)
-          if (unconditionalOv !== null) {
-            if (concreteVer !== null && isSafeRegistrySpecifier(unconditionalOv) && !satisfiesSemverSpecifier(concreteVer, unconditionalOv))
-              problems.push(`${filePath}: ${importer} ${field}.${depName} resolves stale version ${show(lockInfo.entry.version)} for override ${show(unconditionalOv)}`)
+          const applicableOverrides = resolveApplicableTopLevelOverrides(mergedOverrides, depName, effectiveSpec, rootDepSpecs)
+          if (applicableOverrides.length > 0) {
+            const satisfied = applicableOverrides.some(ov =>
+              !isSafeRegistrySpecifier(ov)
+              || concreteVer === null
+              || satisfiesSemverSpecifier(concreteVer, ov),
+            )
+            if (!satisfied)
+              problems.push(`${filePath}: ${importer} ${field}.${depName} resolves stale version ${show(lockInfo.entry.version)} for override ${show(applicableOverrides.join(' | '))}`)
           }
           else if (
-            !depSpecs.overriddenDeps?.has(depName.toLowerCase())
-            && !hasTopLevelOverride(mergedOverrides, depName)
-            && concreteVer !== null
+            concreteVer !== null
             && !satisfiesSemverSpecifier(concreteVer, effectiveSpec)
           ) {
             problems.push(`${filePath}: ${importer} ${field}.${depName} resolves stale version ${show(lockInfo.entry.version)} for manifest specifier ${show(effectiveSpec)}`)
@@ -1764,10 +1909,19 @@ export function checkLockfileChange(
           problems.push(`${filePath}: catalogs.${catName}.${pkgName} has stale specifier ${show(lockEntry.specifier)} (workspace config declares ${show(stagedSpec)})`)
         if (typeof lockEntry.version === 'string') {
           const concreteVer = extractConcreteLockfileVersion(lockEntry.version)
-          const unconditionalOv = resolveUnconditionalOverride(mergedOverrides, pkgName)
-          const effectiveTarget = unconditionalOv ?? (!hasTopLevelOverride(mergedOverrides, pkgName) ? stagedSpec : null)
-          if (concreteVer !== null && effectiveTarget !== null && isSafeRegistrySpecifier(effectiveTarget) && !satisfiesSemverSpecifier(concreteVer, effectiveTarget))
-            problems.push(`${filePath}: catalogs.${catName}.${pkgName} resolves stale version ${show(lockEntry.version)} for specifier ${show(effectiveTarget)}`)
+          const applicableOverrides = resolveApplicableTopLevelOverrides(mergedOverrides, pkgName, stagedSpec, options.importerManifestDeps?.get('.'))
+          if (applicableOverrides.length > 0) {
+            const satisfied = applicableOverrides.some(ov =>
+              !isSafeRegistrySpecifier(ov)
+              || concreteVer === null
+              || satisfiesSemverSpecifier(concreteVer, ov),
+            )
+            if (!satisfied)
+              problems.push(`${filePath}: catalogs.${catName}.${pkgName} resolves stale version ${show(lockEntry.version)} for override ${show(applicableOverrides.join(' | '))}`)
+          }
+          else if (concreteVer !== null && isSafeRegistrySpecifier(stagedSpec) && !satisfiesSemverSpecifier(concreteVer, stagedSpec)) {
+            problems.push(`${filePath}: catalogs.${catName}.${pkgName} resolves stale version ${show(lockEntry.version)} for specifier ${show(stagedSpec)}`)
+          }
         }
       }
     }
@@ -2230,7 +2384,6 @@ export function checkNpmLockfileChange(
   // Validate retained manifest dependencies, specifiers, overrides, and resolved versions against the patched npm lockfile graph.
   if (options.importerManifestDeps) {
     const rootDepSpecs = options.importerManifestDeps.get('.')
-    const rootOverridden = rootDepSpecs?.overriddenDeps
     const rootNpmOverridesObj: JsonObject = {}
     if (rootDepSpecs?.npmOverrides) {
       for (const [selector, spec] of rootDepSpecs.npmOverrides)
@@ -2260,20 +2413,18 @@ export function checkNpmLockfileChange(
                 problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} has stale specifier ${show(lockField[depName])} (manifest declares ${show(manifestSpec)})`)
               const resolvedEntry = npmLockResolvePackageEntry(next.packages, npmImporterKey, depName)
               if (resolvedEntry) {
-                const unconditionalOv = resolveUnconditionalOverride(rootNpmOverridesObj, depName, rootDepSpecs)
-                if (unconditionalOv !== null) {
-                  if (
-                    isSafeRegistrySpecifier(unconditionalOv)
-                    && typeof resolvedEntry.version === 'string'
-                    && !satisfiesSemverSpecifier(resolvedEntry.version, unconditionalOv)
-                  ) {
-                    problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} resolves stale version ${show(resolvedEntry.version)} for override ${show(unconditionalOv)}`)
+                const applicableOverrides = resolveApplicableTopLevelOverrides(rootNpmOverridesObj, depName, manifestSpec, rootDepSpecs)
+                if (applicableOverrides.length > 0) {
+                  const satisfied = applicableOverrides.some(ov =>
+                    !isSafeRegistrySpecifier(ov)
+                    || typeof resolvedEntry.version !== 'string'
+                    || satisfiesSemverSpecifier(resolvedEntry.version, ov),
+                  )
+                  if (!satisfied) {
+                    problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} resolves stale version ${show(resolvedEntry.version)} for override ${show(applicableOverrides.join(' | '))}`)
                   }
                 }
-                else if (
-                  !depSpecs.overriddenDeps?.has(depName.toLowerCase())
-                  && !rootOverridden?.has(depName.toLowerCase())
-                ) {
+                else {
                   if (!isSafeRegistrySpecifier(manifestSpec)) {
                     const oldImporterEntry = oldPackages[npmImporterKey]
                     const oldField = isObject(oldImporterEntry) && isObject(oldImporterEntry[field]) ? oldImporterEntry[field] : {}
@@ -2318,21 +2469,22 @@ export function checkNpmLockfileChange(
                 problems.push(`${filePath}: dependencies is missing retained manifest dependency ${show(depName)}`)
               continue
             }
-            const unconditionalOv = resolveUnconditionalOverride(rootNpmOverridesObj, depName, rootDepSpecs)
-            if (unconditionalOv !== null) {
+            const applicableOverrides = resolveApplicableTopLevelOverrides(rootNpmOverridesObj, depName, manifestSpec, rootDepSpecs)
+            if (applicableOverrides.length > 0) {
               if (typeof depEntry.version !== 'string' || depEntry.version.trim().length === 0) {
                 problems.push(`${filePath}: dependencies.${depName} is missing valid locked version`)
               }
-              else if (isSafeRegistrySpecifier(unconditionalOv)) {
+              else {
                 const concreteVer = extractConcreteLockfileVersion(depEntry.version)
-                if (concreteVer === null || !satisfiesSemverSpecifier(concreteVer, unconditionalOv))
-                  problems.push(`${filePath}: dependencies.${depName} resolves stale version ${show(depEntry.version)} for override ${show(unconditionalOv)}`)
+                const satisfied = applicableOverrides.some(ov =>
+                  !isSafeRegistrySpecifier(ov)
+                  || (concreteVer !== null && satisfiesSemverSpecifier(concreteVer, ov)),
+                )
+                if (!satisfied)
+                  problems.push(`${filePath}: dependencies.${depName} resolves stale version ${show(depEntry.version)} for override ${show(applicableOverrides.join(' | '))}`)
               }
             }
-            else if (
-              !depSpecs.overriddenDeps?.has(depName.toLowerCase())
-              && !rootOverridden?.has(depName.toLowerCase())
-            ) {
+            else {
               if (typeof depEntry.version !== 'string' || depEntry.version.trim().length === 0) {
                 problems.push(`${filePath}: dependencies.${depName} is missing valid locked version`)
               }

@@ -1006,6 +1006,52 @@ describe('manifest-guard semantic checks', () => {
     const multiDocLock = `${lockBefore}\n---\nlockfileVersion: '9.0'\nimporters:\n  .: {}\n`
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, multiDocLock).length).toBeGreaterThan(0)
 
+    // Versioned override (`foo@^1.0.0`) must NOT exempt an unrelated `foo@^2.0.0` dependency
+    // from semver validation in either npm or pnpm lockfiles.
+    const npmNonMatchingOverridePkg = JSON.stringify({
+      name: 'demo',
+      dependencies: { foo: '^2.0.0' },
+      overrides: { 'foo@^1.0.0': '1.5.0' },
+    })
+    const npmStale3xLock = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { dependencies: { foo: '^2.0.0' } },
+        'node_modules/foo': {
+          version: '3.0.0',
+          resolved: 'https://registry.npmjs.org/foo/-/foo-3.0.0.tgz',
+          integrity: 'sha512-abc',
+        },
+      },
+    })
+    const npmStaleProblems = checkManifestChange('package-lock.json', npmStale3xLock, npmStale3xLock, {
+      importerManifestDeps: new Map([['.', extractManifestDependencySpecs(npmNonMatchingOverridePkg)!]]),
+    })
+    expect(npmStaleProblems.some(p => p.includes('stale version'))).toBe(true)
+
+    const pnpmStale3xLock = [
+      'lockfileVersion: \'9.0\'',
+      'overrides:',
+      '  foo@^1.0.0: 1.5.0',
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      '      foo:',
+      '        specifier: ^2.0.0',
+      '        version: 3.0.0',
+      'packages:',
+      '  foo@3.0.0:',
+      '    resolution: {integrity: sha512-foo3}',
+      'snapshots:',
+      '  foo@3.0.0: {}',
+      '',
+    ].join('\n')
+    const pnpmStaleProblems = checkManifestChange('pnpm-lock.yaml', pnpmStale3xLock, pnpmStale3xLock, {
+      importerManifestDeps: new Map([['.', extractManifestDependencySpecs(npmNonMatchingOverridePkg)!]]),
+    })
+    expect(pnpmStaleProblems.length).toBeGreaterThan(0)
+
     const workspacePackageNames = new Map([
       ['packages/shared', 'shared'],
       ['packages/other', 'other'],
