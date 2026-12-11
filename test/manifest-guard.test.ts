@@ -278,6 +278,22 @@ describe('manifest-guard semantic checks', () => {
     })
     expect(checkManifestChange('package.json', before, withTopLevelPatched).length).toBeGreaterThan(0)
 
+    const withAllowScripts = JSON.stringify({
+      name: 'demo',
+      scripts: { test: 'vitest run' },
+      allowScripts: { esbuild: true },
+      pnpm: { overrides: { foo: '^1.0.0' } },
+    })
+    expect(checkManifestChange('package.json', before, withAllowScripts).length).toBeGreaterThan(0)
+
+    const withTrustedDeps = JSON.stringify({
+      name: 'demo',
+      scripts: { test: 'vitest run' },
+      trustedDependencies: ['esbuild'],
+      pnpm: { overrides: { foo: '^1.0.0' } },
+    })
+    expect(checkManifestChange('package.json', before, withTrustedDeps).length).toBeGreaterThan(0)
+
     const dropOverride = JSON.stringify({
       name: 'demo',
       scripts: { test: 'vitest run' },

@@ -99,8 +99,11 @@ const PROTECTED_PACKAGE_TOP_KEYS = [
   'ignoredBuiltDependencies',
   'neverBuiltDependencies',
   'allowBuilds',
+  'allowScripts',
+  'trustedDependencies',
   'dependenciesMeta',
   'devEngines',
+  'lavamoat',
 ] as const
 
 const NON_CANONICAL_YAML: ReadonlyArray<[RegExp, string]> = [
