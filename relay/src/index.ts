@@ -22,6 +22,7 @@ import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
   clampToolDescriptorsForTrustTier,
+  inferBackendFromModel,
   MAX_SNAPSHOT_BYTES,
   parseClientFrame,
   parseDaemonFrame,
@@ -279,14 +280,38 @@ function toUint8Array(blob: unknown): Uint8Array {
   return new Uint8Array(0)
 }
 
+function mergeDriverTrustTiers(
+  left: readonly TrustTier[] | undefined,
+  right: readonly TrustTier[] | undefined,
+): TrustTier[] | undefined {
+  if (left === undefined || right === undefined)
+    return undefined
+  const merged = [...new Set<TrustTier>([...left, ...right])]
+  return merged.length >= 2 ? undefined : merged
+}
+
 function aggregateDrivers(lists: Iterable<readonly DaemonDriverStatus[]>): DaemonDriverStatus[] {
   const byKey = new Map<string, DaemonDriverStatus>()
   for (const list of lists) {
     for (const driver of list) {
       const key = `${driver.kind}:${driver.id}`
       const existing = byKey.get(key)
-      if (!existing || (!existing.ready && driver.ready))
+      if (!existing) {
         byKey.set(key, driver)
+      }
+      else if (!existing.ready && driver.ready) {
+        byKey.set(key, driver)
+      }
+      else if (existing.ready && driver.ready) {
+        const mergedTiers = mergeDriverTrustTiers(existing.trustTiers, driver.trustTiers)
+        byKey.set(key, {
+          kind: existing.kind,
+          id: existing.id,
+          ready: true,
+          ...(existing.detail !== undefined ? { detail: existing.detail } : {}),
+          ...(mergedTiers !== undefined ? { trustTiers: mergedTiers } : {}),
+        })
+      }
     }
   }
   return [...byKey.values()]
@@ -298,6 +323,7 @@ function driverStatusToJson(driver: DaemonDriverStatus): JsonObject {
     id: driver.id,
     ready: driver.ready,
     ...(driver.detail !== undefined ? { detail: driver.detail } : {}),
+    ...(driver.trustTiers !== undefined ? { trustTiers: driver.trustTiers } : {}),
   }
 }
 
@@ -477,16 +503,41 @@ function sendClientFrame(ws: WebSocket, frame: RelayToClientFrame): boolean {
   }
 }
 
-function daemonMatchesBackend(drivers: readonly DaemonDriverStatus[], backend: AgentBackend): boolean {
-  if (backend === 'auto')
-    return drivers.some(driver => driver.ready)
-  return drivers.some(driver => driver.kind === backend && driver.ready)
+function driverSupportsTrustTier(driver: DaemonDriverStatus, trustTier?: TrustTier): boolean {
+  if (!trustTier || driver.trustTiers === undefined)
+    return true
+  return driver.trustTiers.includes(trustTier)
+}
+
+function resolveTargetBackendForSpec(spec: Pick<JobSpec, 'backend' | 'model'>): AgentBackend {
+  if (spec.backend !== 'auto')
+    return spec.backend
+  return inferBackendFromModel(spec.model) ?? 'auto'
+}
+
+function daemonHasAnyReadyDriver(drivers: readonly DaemonDriverStatus[]): boolean {
+  return drivers.some(driver => driver.ready)
+}
+
+function daemonMatchesJob(
+  drivers: readonly DaemonDriverStatus[],
+  spec: Pick<JobSpec, 'backend' | 'trustTier' | 'model'>,
+): boolean {
+  const targetBackend = resolveTargetBackendForSpec(spec)
+  if (targetBackend === 'auto') {
+    if (spec.model?.trim()) {
+      const primary = drivers.find(driver => driver.ready)
+      return primary !== undefined && driverSupportsTrustTier(primary, spec.trustTier)
+    }
+    return drivers.some(driver => driver.ready && driverSupportsTrustTier(driver, spec.trustTier))
+  }
+  return drivers.some(driver => driver.kind === targetBackend && driver.ready && driverSupportsTrustTier(driver, spec.trustTier))
 }
 
 function selectBestDaemon(
   candidates: readonly DaemonCandidate[],
   activeCounts: ReadonlyMap<string, number>,
-  backend: AgentBackend,
+  spec: Pick<JobSpec, 'backend' | 'trustTier' | 'model'>,
 ): DaemonCandidate | null {
   let selected: DaemonCandidate | null = null
   let selectedLoad = Number.POSITIVE_INFINITY
@@ -494,7 +545,7 @@ function selectBestDaemon(
 
   for (const candidate of candidates) {
     const { daemonId, maxConcurrency, drivers, connectedAt } = candidate.attachment
-    if (!daemonMatchesBackend(drivers, backend))
+    if (!daemonMatchesJob(drivers, spec))
       continue
     const active = activeCounts.get(daemonId) ?? 0
     if (active >= maxConcurrency)
@@ -1496,14 +1547,21 @@ export class BridgeRelay extends DurableObject<Env> {
         await this.scheduleCleanupAlarm(earliestBackoff)
     }
 
-    const connectedWorkers = this.listAuthenticatedDaemons().filter(daemon =>
-      daemonMatchesBackend(daemon.attachment.drivers, spec.backend),
+    const authenticatedDaemons = this.listAuthenticatedDaemons()
+    const connectedWorkers = authenticatedDaemons.filter(daemon =>
+      daemonMatchesJob(daemon.attachment.drivers, spec),
     ).length
+    const incompatibleWorkers = connectedWorkers === 0
+      ? authenticatedDaemons.filter(daemon =>
+        daemonHasAnyReadyDriver(daemon.attachment.drivers),
+      ).length
+      : 0
     return jsonResponse({
       ok: true,
       jobId: spec.id,
       state,
       connectedWorkers,
+      ...(incompatibleWorkers > 0 ? { incompatibleWorkers } : {}),
       trustTier: spec.trustTier,
       allowedOutputs: spec.allowedOutputs,
       allowedTools: effectiveAllowedTools,
@@ -2396,11 +2454,15 @@ export class BridgeRelay extends DurableObject<Env> {
 
     for (const { row, spec } of parsedQueue) {
       while (candidates.length > 0) {
-        const chosen = selectBestDaemon(candidates, activeCounts, spec.backend)
+        const chosen = selectBestDaemon(candidates, activeCounts, spec)
         if (!chosen)
           break
 
-        if (sendDaemonFrame(chosen.socket, { _tag: 'JobAssign', job: spec })) {
+        const resolvedBackend = resolveTargetBackendForSpec(spec)
+        const assignedSpec = resolvedBackend !== 'auto' && spec.backend === 'auto'
+          ? { ...spec, backend: resolvedBackend }
+          : spec
+        if (sendDaemonFrame(chosen.socket, { _tag: 'JobAssign', job: assignedSpec })) {
           const now = Date.now()
           this.ctx.storage.sql.exec(
             'UPDATE jobs SET state = \'running\', daemon_id = ?, updated_at = ? WHERE id = ?',

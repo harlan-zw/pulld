@@ -1701,24 +1701,167 @@ describe('startPulldDaemon', () => {
         }),
       })
 
+      // 4. Auto job with a pinned Codex model on untrusted tier fails fast instead of sending a Codex model to claude.
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-outer-untrusted-pinned',
+          backend: 'auto',
+          model: 'gpt-6.2-sol',
+          trustTier: 'untrusted',
+          allowedOutputs: ['comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+
       await waitFor(() =>
-        ['job-outer-trusted', 'job-outer-untrusted-auto', 'job-outer-untrusted-codex'].every(id =>
+        ['job-outer-trusted', 'job-outer-untrusted-auto', 'job-outer-untrusted-codex', 'job-outer-untrusted-pinned'].every(id =>
           ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === id && f.event.type === 'job.completed'),
         ),
       )
 
+      const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
+      const helloDrivers = hello?._tag === 'DaemonHello' ? hello.drivers : []
+      expect(helloDrivers.find(d => d.kind === 'codex')?.trustTiers).toEqual(['trusted'])
+      expect(helloDrivers.find(d => d.kind === 'claude')?.trustTiers).toBeUndefined()
+
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-trusted', driver: 'codex' })
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-untrusted-auto', driver: 'claude' })
       expect(ranDrivers.some(entry => entry.jobId === 'job-outer-untrusted-codex')).toBe(false)
+      expect(ranDrivers.some(entry => entry.jobId === 'job-outer-untrusted-pinned')).toBe(false)
 
       const explicitFail = ws.sentFrames.find(
         f => f._tag === 'DaemonEvent' && f.jobId === 'job-outer-untrusted-codex' && f.event.type === 'job.completed',
       )
       expect(explicitFail?._tag === 'DaemonEvent' && explicitFail.event.type === 'job.completed' ? explicitFail.event.status : undefined).toBe('failed')
       expect(explicitFail?._tag === 'DaemonEvent' && explicitFail.event.type === 'job.completed' ? explicitFail.event.message : '').toContain('PULLD_OUTER_SANDBOX')
+
+      const pinnedFail = ws.sentFrames.find(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-outer-untrusted-pinned' && f.event.type === 'job.completed',
+      )
+      expect(pinnedFail?._tag === 'DaemonEvent' && pinnedFail.event.type === 'job.completed' ? pinnedFail.event.status : undefined).toBe('failed')
+      expect(pinnedFail?._tag === 'DaemonEvent' && pinnedFail.event.type === 'job.completed' ? pinnedFail.event.message : '').toContain('gpt-6.2-sol')
     }
     finally {
       await handle.stop()
+    }
+  })
+
+  it('enforces trustTiers declared by custom drivers across auto, pinned, and explicit selection', async () => {
+    const sockets: MockWebSocket[] = []
+    const ranDrivers: Array<{ jobId: string, driver: string }> = []
+
+    const customClaude: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, trustTiers: ['trusted'] }),
+      run: async (ctx) => {
+        ranDrivers.push({ jobId: ctx.job.id, driver: 'claude' })
+        return ok({ finalText: 'ok', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const customAgy: AgentDriver = {
+      id: 'agy',
+      probe: async () => ({ kind: 'agy', id: 'agy', ready: true }),
+      run: async (ctx) => {
+        ranDrivers.push({ jobId: ctx.job.id, driver: 'agy' })
+        return ok({ finalText: 'ok', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-custom-tiers',
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', 'agy'], concurrency: 4 },
+      drivers: [customAgy, customClaude],
+      env: { ...process.env, PULLD_OUTER_SANDBOX: '0' },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+      fetch: async () => new Response('not needed', { status: 404 }),
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
+      const advertisedKinds = hello?._tag === 'DaemonHello' ? hello.drivers.map(d => d.kind) : []
+      expect(advertisedKinds).toEqual(['claude', 'agy'])
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-custom-auto', backend: 'auto', trustTier: 'untrusted', allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-custom-explicit', backend: 'claude', trustTier: 'untrusted', allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      await waitFor(() =>
+        ['job-custom-auto', 'job-custom-explicit'].every(id =>
+          ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === id && f.event.type === 'job.completed'),
+        ),
+      )
+
+      expect(ranDrivers).toContainEqual({ jobId: 'job-custom-auto', driver: 'agy' })
+      expect(ranDrivers.some(entry => entry.jobId === 'job-custom-explicit')).toBe(false)
+      const explicitFail = ws.sentFrames.find(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-custom-explicit' && f.event.type === 'job.completed',
+      )
+      expect(explicitFail?._tag === 'DaemonEvent' && explicitFail.event.type === 'job.completed' ? explicitFail.event.status : undefined).toBe('failed')
+    }
+    finally {
+      await handle.stop()
+    }
+
+    // Untrusted-only codex driver inside PULLD_OUTER_SANDBOX=1 has empty trust-tier overlap and must be marked unavailable (never promoted to trusted).
+    const emptyOverlapSockets: MockWebSocket[] = []
+    const untrustedOnlyCodex: AgentDriver = {
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true, trustTiers: ['untrusted'] }),
+      run: async () => ok({ finalText: 'should not run', proposals: [] }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const overlapHandle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-empty-overlap',
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['codex'], concurrency: 1 },
+      drivers: [untrustedOnlyCodex],
+      env: { ...process.env, PULLD_OUTER_SANDBOX: '1' },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        emptyOverlapSockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+      fetch: async () => new Response('not needed', { status: 404 }),
+    })
+    try {
+      const ws = emptyOverlapSockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
+      const codexStatus = hello?._tag === 'DaemonHello' ? hello.drivers.find(d => d.kind === 'codex') : undefined
+      expect(codexStatus?.ready).toBe(true)
+      expect(codexStatus?.trustTiers).toEqual([])
+      // Must reject both trusted and untrusted jobs rather than promoting to trusted.
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-overlap-trusted', backend: 'codex', trustTier: 'trusted', allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-overlap-trusted' && f.event.type === 'job.completed'),
+      )
+      const overlapFail = ws.sentFrames.find(f => f._tag === 'DaemonEvent' && f.jobId === 'job-overlap-trusted' && f.event.type === 'job.completed')
+      expect(overlapFail?._tag === 'DaemonEvent' && overlapFail.event.type === 'job.completed' ? overlapFail.event.status : undefined).toBe('failed')
+    }
+    finally {
+      await overlapHandle.stop()
     }
   })
 })

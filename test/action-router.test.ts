@@ -887,6 +887,56 @@ describe('report_harness_issue handling in runAction', () => {
     }
   })
 
+  it('fails closed instead of exiting neutrally when all connected workers are incompatible with the job trustTier', async () => {
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          jobId: 'job-incompatible-01',
+          state: 'queued',
+          connectedWorkers: 0,
+          incompatibleWorkers: 1,
+          trustTier: 'untrusted',
+          allowedOutputs: ['post_review'],
+          allowedTools: [],
+        }), { status: 201, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.includes('/cancel'))
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'nuxt/scripts',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prNumber: 1010,
+      trigger: 'pr_review',
+      agent: 'codex',
+      trustTier: 'untrusted',
+      prompt: 'Review PR.',
+      allowedOutputs: ['post_review'],
+      skipSnapshot: true,
+      waitForDaemonSec: 0.1,
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => sock.open())
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value.status).toBe('failed')
+      expect(res.value.shouldFail).toBe(true)
+      expect(res.value.message).toContain('cannot run untrusted jobs for backend "codex"')
+    }
+  })
+
   it('decouples continuous high value (>= 90) from Delicate/auto-merge denial, enforces low-value and zero-value gates, and consolidates multi-pass value cleanly', async () => {
     const balanced = BUILTIN_REVIEW_POLICIES.balanced
     const repoEnabledConfig = { ...defaultRepoPulldConfig(), autoMerge: true }

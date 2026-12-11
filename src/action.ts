@@ -2384,9 +2384,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     return true
   }
 
-  const cleanupPreFlightFailure = async (statusText: string, checkTitle: string, summary: string): Promise<void> => {
+  const cleanupPreFlightFailure = async (
+    statusText: string,
+    checkTitle: string,
+    summary: string,
+    conclusion: 'neutral' | 'failure' = 'neutral',
+  ): Promise<void> => {
     await updateWorkingCommentStatus(statusText)
-    await completeCheckRun('neutral', checkTitle, summary)
+    await completeCheckRun(conclusion, checkTitle, summary)
   }
 
   const diffText = options.workspaceDir && options.baseRef && (trigger === 'pr_review' || allowedOutputs.includes('post_review'))
@@ -2678,6 +2683,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     : isPlainObject(relayJob) && typeof relayJob.connectedWorkers === 'number'
       ? relayJob.connectedWorkers
       : undefined
+  const relayIncompatibleWorkers = isPlainObject(registerJson) && typeof registerJson.incompatibleWorkers === 'number'
+    ? registerJson.incompatibleWorkers
+    : isPlainObject(relayJob) && typeof relayJob.incompatibleWorkers === 'number'
+      ? relayJob.incompatibleWorkers
+      : 0
   const daemonOnlineAtQueue = relayConnectedWorkers !== undefined && relayConnectedWorkers > 0
   const offlineWaitSec = options.waitForDaemonSec ?? 30
   const effectiveClaimWaitSec = daemonOnlineAtQueue
@@ -3518,6 +3528,31 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   if (neutralOffline) {
+    if (!daemonOnlineAtQueue && relayIncompatibleWorkers > 0) {
+      const incompatibleMessage = redactSecrets(
+        `Connected Pulld worker(s) (${relayIncompatibleWorkers}) cannot run ${trustTier} jobs for backend "${effectiveAgent}"${effectiveModel ? ` (model "${effectiveModel}")` : ''}; no compatible worker claimed the job within ${offlineWaitSec}s.`,
+        { privateDetails: actionPrivateDetails },
+      )
+      await cleanupPreFlightFailure(
+        '🟠 **Blocked** · no compatible Pulld worker for this trust tier',
+        'Incompatible worker',
+        incompatibleMessage,
+        'failure',
+      )
+      const failed: ActionRunResult = {
+        jobId: effectiveJobId,
+        status: 'failed',
+        message: incompatibleMessage,
+        verifyRounds,
+        proposals: [],
+        published: [],
+        shouldFail: true,
+      }
+      log(`[pulld] system: ${failed.message}`)
+      await writeSummaryIfConfigured(options.summaryPath, failed, agentTrace)
+      return ok(failed)
+    }
+
     const neutralReason = daemonOnlineAtQueue ? 'daemon_busy' : 'daemon_offline'
     const waitingBanner = daemonOnlineAtQueue
       ? `⚪ **Waiting** · Pulld daemon busy (queue timeout after ${effectiveClaimWaitSec}s)`

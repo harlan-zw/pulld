@@ -336,7 +336,7 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
       daemonId?: string
       hostname?: string
       maxConcurrency?: number
-      drivers?: Array<{ kind: 'claude' | 'codex' | 'agy' | 'opencode', id: string, ready: boolean, detail?: string }>
+      drivers?: Array<{ kind: 'claude' | 'codex' | 'agy' | 'opencode', id: string, ready: boolean, detail?: string, trustTiers?: Array<'trusted' | 'untrusted'> }>
       token?: string
       activeJobIds?: string[]
     } = {}) {
@@ -1768,5 +1768,150 @@ describe('cloudflare DO Relay v1', () => {
     const verifyAcks = client2.frames!().filter(f => f._tag === 'RelayAck' && f.kind === 'verify_result' && f.round === 1)
     expect(verifyAcks).toHaveLength(2)
     expect(daemon.frames().filter(f => f._tag === 'JobVerifyFeedback' && f.round === 1)).toHaveLength(1)
+  })
+
+  it('matches daemons to jobs using per-driver trustTiers eligibility', async () => {
+    const h = await createRelayHarness()
+    const trustedOnlyDaemon = await h.connectDaemon({
+      daemonId: 'daemon-outer-codex-only',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'codex', id: 'codex', ready: true, trustTiers: ['trusted'] }],
+    })
+    const untrustedCapableDaemon = await h.connectDaemon({
+      daemonId: 'daemon-claude-capable',
+      maxConcurrency: 4,
+      drivers: [
+        { kind: 'codex', id: 'codex', ready: true, trustTiers: ['trusted'] },
+        { kind: 'claude', id: 'claude', ready: true },
+      ],
+    })
+
+    // 1. Untrusted auto job skips the codex-only outer-sandbox daemon and routes to the claude-capable daemon.
+    const untrustedAutoRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tier_untrusted_auto',
+        backend: 'auto',
+        trustTier: 'untrusted',
+      })),
+    })
+    expect(untrustedAutoRes.status).toBe(201)
+    const untrustedAutoJson = await untrustedAutoRes.json() as { state: string, connectedWorkers: number }
+    expect(untrustedAutoJson.state).toBe('running')
+    expect(untrustedAutoJson.connectedWorkers).toBe(1)
+    expect(trustedOnlyDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_auto')).toBe(false)
+    expect(untrustedCapableDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_auto')).toBe(true)
+
+    // 2. Explicit untrusted codex job stays queued (0 eligible workers, 2 incompatible workers) instead of failing on a trusted-only codex daemon.
+    const untrustedCodexRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tier_untrusted_codex',
+        backend: 'codex',
+        trustTier: 'untrusted',
+      })),
+    })
+    expect(untrustedCodexRes.status).toBe(201)
+    const untrustedCodexJson = await untrustedCodexRes.json() as { state: string, connectedWorkers: number, incompatibleWorkers?: number }
+    expect(untrustedCodexJson.state).toBe('queued')
+    expect(untrustedCodexJson.connectedWorkers).toBe(0)
+    expect(untrustedCodexJson.incompatibleWorkers).toBe(2)
+    expect(trustedOnlyDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_codex')).toBe(false)
+    expect(untrustedCapableDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_codex')).toBe(false)
+
+    // 3. Pinned Codex model on auto must NOT cross providers even when another daemon puts claude first.
+    const claudeFirstDaemon = await h.connectDaemon({
+      daemonId: 'daemon-claude-first',
+      maxConcurrency: 4,
+      drivers: [
+        { kind: 'claude', id: 'claude', ready: true },
+        { kind: 'codex', id: 'codex', ready: true, trustTiers: ['trusted'] },
+      ],
+    })
+    const pinnedAutoRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tier_untrusted_pinned_auto',
+        backend: 'auto',
+        model: 'gpt-6.2-sol',
+        trustTier: 'untrusted',
+      })),
+    })
+    expect(pinnedAutoRes.status).toBe(201)
+    const pinnedAutoJson = await pinnedAutoRes.json() as { state: string, connectedWorkers: number, incompatibleWorkers?: number }
+    expect(pinnedAutoJson.state).toBe('queued')
+    expect(pinnedAutoJson.connectedWorkers).toBe(0)
+    expect(pinnedAutoJson.incompatibleWorkers).toBe(3)
+    expect(trustedOnlyDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_pinned_auto')).toBe(false)
+    expect(untrustedCapableDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_pinned_auto')).toBe(false)
+    expect(claudeFirstDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_pinned_auto')).toBe(false)
+
+    // 4. Pinned OpenCode model (`provider/model`) resolves to opencode and sends resolved backend in JobAssign.
+    const opencodeDaemon = await h.connectDaemon({
+      daemonId: 'daemon-opencode-ready',
+      maxConcurrency: 4,
+      drivers: [
+        { kind: 'codex', id: 'codex', ready: true, trustTiers: ['trusted'] },
+        { kind: 'opencode', id: 'opencode', ready: true },
+      ],
+    })
+    const opencodePinnedRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tier_opencode_pinned',
+        backend: 'auto',
+        model: 'openai/gpt-5',
+        trustTier: 'untrusted',
+      })),
+    })
+    expect(opencodePinnedRes.status).toBe(201)
+    const opencodePinnedJson = await opencodePinnedRes.json() as { state: string, connectedWorkers: number }
+    expect(opencodePinnedJson.state).toBe('running')
+    expect(opencodePinnedJson.connectedWorkers).toBe(1)
+    const assignedOpencode = opencodeDaemon.frames().find(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_opencode_pinned')
+    expect(assignedOpencode?._tag === 'JobAssign' ? assignedOpencode.job.backend : undefined).toBe('opencode')
+
+    // 5. Missing inferred backend (e.g. pinned Gemini model when no agy driver is ready) reports incompatibleWorkers > 0.
+    const missingBackendRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tier_missing_agy',
+        backend: 'auto',
+        model: 'gemini-2.5-pro',
+        trustTier: 'untrusted',
+      })),
+    })
+    expect(missingBackendRes.status).toBe(201)
+    const missingBackendJson = await missingBackendRes.json() as { state: string, connectedWorkers: number, incompatibleWorkers?: number }
+    expect(missingBackendJson.state).toBe('queued')
+    expect(missingBackendJson.connectedWorkers).toBe(0)
+    expect(missingBackendJson.incompatibleWorkers).toBeGreaterThan(0)
+
+    // 6. Health exposes trustTiers on codex while leaving claude unrestricted.
+    const healthRes = await h.fetch('/health')
+    expect(healthRes.status).toBe(200)
+    const health = await healthRes.json() as { providers: Array<{ kind: string, trustTiers?: string[] }> }
+    expect(health.providers.find(p => p.kind === 'codex')?.trustTiers).toEqual(['trusted'])
+    expect(health.providers.find(p => p.kind === 'claude')?.trustTiers).toBeUndefined()
   })
 })
