@@ -367,6 +367,7 @@ export async function publishProposePatch(
       return rawStaged
     }
     const rawTokens = rawStaged.value.split('\0')
+    const rawModeByPath = new Map<string, { oldMode: string, newMode: string }>()
     for (let idx = 0; idx < rawTokens.length; idx++) {
       const header = rawTokens[idx]!
       if (!header.startsWith(':'))
@@ -379,6 +380,7 @@ export async function publishProposePatch(
       if (!filePath)
         continue
       allStagedPaths.add(filePath)
+      rawModeByPath.set(filePath, { oldMode, newMode })
       if (isGuardedManifestPath(filePath) && (!REGULAR_FILE_MODES.has(oldMode) || !REGULAR_FILE_MODES.has(newMode)))
         nonRegularManifestProblems.push(`${filePath}: non-regular manifest file mode (${oldMode} -> ${newMode})`)
     }
@@ -505,6 +507,7 @@ export async function publishProposePatch(
         const readGitBlobOrMissing = async (
           objectSpec: string,
           maxBuffer = 2 * 1024 * 1024,
+          required = false,
         ): Promise<Result<string | null, string>> => {
           const isHead = objectSpec.startsWith('HEAD:')
           const rawRel = isHead ? objectSpec.slice('HEAD:'.length) : (objectSpec.startsWith(':') ? objectSpec.slice(1) : objectSpec)
@@ -525,8 +528,11 @@ export async function publishProposePatch(
             return ok<string | null>(blobRes.value)
           }
           const snapshotPopulated = isHead ? headSnapshotPopulated : stagedSnapshotPopulated
-          if (snapshotPopulated || !options.runGit)
+          if (snapshotPopulated || !options.runGit) {
+            if (required)
+              return err(`missing git object id for ${resolvedRel}`)
             return ok<string | null>(null)
+          }
           const fallbackSpec = isHead ? `HEAD:${resolvedRel}` : `:0:${resolvedRel}`
           const blobRes = await runInspectGit(['show', fallbackSpec], maxBuffer, false)
           if (blobRes._tag === 'Err') {
@@ -577,7 +583,9 @@ export async function publishProposePatch(
           let before: string | null = null
           let after: string | null = null
           if (beforePath !== null) {
-            const beforeRes = await readGitBlobOrMissing(`HEAD:${beforePath}`, 16 * 1024 * 1024)
+            const modeInfo = rawModeByPath.get(beforePath)
+            const beforeRequired = modeInfo !== undefined && modeInfo.oldMode !== '000000'
+            const beforeRes = await readGitBlobOrMissing(`HEAD:${beforePath}`, 16 * 1024 * 1024, beforeRequired)
             if (beforeRes._tag === 'Err') {
               await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
               return err({ _tag: 'Permanent', message: `Failed to read base manifest ${beforePath}: ${beforeRes.error}.` })
@@ -585,7 +593,9 @@ export async function publishProposePatch(
             before = beforeRes.value
           }
           if (afterPath !== null) {
-            const afterRes = await readGitBlobOrMissing(`:${afterPath}`, 16 * 1024 * 1024)
+            const modeInfo = rawModeByPath.get(afterPath)
+            const afterRequired = modeInfo !== undefined && modeInfo.newMode !== '000000'
+            const afterRes = await readGitBlobOrMissing(`:${afterPath}`, 16 * 1024 * 1024, afterRequired)
             if (afterRes._tag === 'Err') {
               await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
               return err({ _tag: 'Permanent', message: `Failed to read staged manifest ${afterPath}: ${afterRes.error}.` })

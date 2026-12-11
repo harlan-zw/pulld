@@ -1288,7 +1288,7 @@ export function discoverWorkspaceImporters(
   treePaths: readonly string[],
   symlinks: ReadonlyMap<string, string> = new Map(),
 ): string[] {
-  const normalizePath = (p: string) => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+  const normalizePath = (p: string) => p.replace(/^\.\//, '').replace(/^\/+/, '')
   const normLockDir = lockDir ? normalizePath(lockDir).replace(/\/+$/, '') : ''
   const normTree = treePaths.map(normalizePath)
   const manifestPaths = new Set<string>()
@@ -2662,7 +2662,7 @@ export function resolvePathThroughSymlinks(
   logicalPath: string,
   symlinks: ReadonlyMap<string, string>,
 ): { resolved: string | null, traversedLinks: string[], escaped: boolean, limitExceeded?: boolean } {
-  const normalized = logicalPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+  const normalized = logicalPath.replace(/^\.\//, '').replace(/^\/+/, '')
   const queue = normalized.split('/').filter(Boolean)
   const resolvedParts: string[] = []
   const traversedLinks: string[] = []
@@ -2688,7 +2688,7 @@ export function resolvePathThroughSymlinks(
       if (linkTarget.length === 0 || linkTarget.startsWith('/'))
         return { resolved: null, traversedLinks, escaped: true }
       resolvedParts.pop()
-      const targetSegs = linkTarget.replace(/\\/g, '/').split('/').filter(Boolean)
+      const targetSegs = linkTarget.split('/').filter(Boolean)
       queue.unshift(...targetSegs)
     }
   }
@@ -2714,7 +2714,7 @@ export function resolveSymlinkAliasedPaths(
 ): SymlinkAliasedPath[] {
   if (changedPaths.length === 0 || (headSymlinks.size === 0 && stagedSymlinks.size === 0))
     return []
-  const normalizePath = (p: string) => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+  const normalizePath = (p: string) => p.replace(/^\.\//, '').replace(/^\/+/, '')
   const normalizedChanged = changedPaths.map(normalizePath)
   const changedSet = new Set(normalizedChanged)
   const normalizedHeadTree = headTreePaths.map(normalizePath)

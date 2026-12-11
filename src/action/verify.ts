@@ -805,7 +805,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       const UTF8_DECODER_KEEP_BOM = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
       const readGitBlobOrMissing = async (
         objectSpec: string,
-        opts: { env?: NodeJS.ProcessEnv | undefined, maxBuffer?: number } = {},
+        opts: { env?: NodeJS.ProcessEnv | undefined, maxBuffer?: number, required?: boolean } = {},
       ): Promise<Result<string | null, string>> => {
         const isHead = objectSpec.startsWith('HEAD:')
         const rawRel = isHead ? objectSpec.slice('HEAD:'.length) : (objectSpec.startsWith(':') ? objectSpec.slice(1) : objectSpec)
@@ -819,8 +819,11 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         }
         const blobOids = isHead ? headBlobOids : stagedBlobOids
         const oid = blobOids.get(resolvedRel)
-        if (!oid)
+        if (!oid) {
+          if (opts.required)
+            return err(`missing git object id for ${resolvedRel}`)
           return ok<string | null>(null)
+        }
         return execFileAsync('git', ['cat-file', 'blob', oid], {
           cwd: input.workspaceDir,
           ...(opts.env ? { env: opts.env } : {}),
@@ -881,7 +884,9 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         }
         let before: string | null = null
         if (entry.beforePath !== null) {
-          const beforeRes = await readGitBlobOrMissing(`HEAD:${entry.beforePath}`, { maxBuffer: 16 * 1024 * 1024 })
+          const directChanged = entryByPath.get(entry.beforePath)
+          const beforeRequired = directChanged !== undefined && directChanged.oldMode !== '000000'
+          const beforeRes = await readGitBlobOrMissing(`HEAD:${entry.beforePath}`, { maxBuffer: 16 * 1024 * 1024, required: beforeRequired })
           if (beforeRes._tag === 'Err') {
             return {
               passed: false,
@@ -893,7 +898,9 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         }
         let after: string | null = null
         if (entry.afterPath !== null) {
-          const afterRes = await readGitBlobOrMissing(`:${entry.afterPath}`, { env: verifyIndexEnv, maxBuffer: 16 * 1024 * 1024 })
+          const directChanged = entryByPath.get(entry.afterPath)
+          const afterRequired = directChanged !== undefined && directChanged.newMode !== '000000'
+          const afterRes = await readGitBlobOrMissing(`:${entry.afterPath}`, { env: verifyIndexEnv, maxBuffer: 16 * 1024 * 1024, required: afterRequired })
           if (afterRes._tag === 'Err') {
             return {
               passed: false,
