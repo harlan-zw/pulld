@@ -902,11 +902,14 @@ jobs:
                     }
                     if (skipDirs && skipDirs.has(full))
                       continue
+                    map.set(full, "dir")
                     walk(full)
                     continue
                   }
-                  if (!entry.isFile())
+                  if (!entry.isFile()) {
+                    map.set(full, "special")
                     continue
+                  }
                   const st = fs.lstatSync(full)
                   map.set(full, `file:${st.size}:${st.mtimeMs}:${st.ctimeMs}`)
                 }
@@ -1103,6 +1106,49 @@ jobs:
               fs.closeSync(outFd)
             }
 
+            const writeValidatedStageFile = (relPath, content) => {
+              const segments = relPath.split(path.sep)
+              if (segments.length === 0 || segments.some(s => !s || s === "." || s === ".." || s === ".git"))
+                throw new Error(`Collector produced an unsafe output path "${relPath}"; refusing to pass it to Pulld.`)
+              let cur = workspaceRoot
+              for (let i = 0; i < segments.length - 1; i++) {
+                cur = path.join(cur, segments[i])
+                let st = null
+                try {
+                  st = fs.lstatSync(cur)
+                }
+                catch (err) {
+                  if (!err || err.code !== "ENOENT")
+                    throw err
+                }
+                if (st === null) {
+                  fs.mkdirSync(cur)
+                }
+                else if (st.isSymbolicLink() || !st.isDirectory()) {
+                  throw new Error(`Refusing to write collector output through symlink or non-directory "${relPath}".`)
+                }
+              }
+              const destPath = path.join(cur, segments[segments.length - 1])
+              let leafStat = null
+              try {
+                leafStat = fs.lstatSync(destPath)
+              }
+              catch (err) {
+                if (!err || err.code !== "ENOENT")
+                  throw err
+              }
+              if (leafStat !== null && (leafStat.isSymbolicLink() || !leafStat.isFile()))
+                throw new Error(`Refusing to write collector output through symlink or non-file "${relPath}".`)
+              const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0)
+              const fd = fs.openSync(destPath, flags, 0o644)
+              try {
+                fs.writeFileSync(fd, content, "utf8")
+              }
+              finally {
+                fs.closeSync(fd)
+              }
+            }
+
             const usingStage = Boolean(stageRoot && stageRoot !== workspaceRoot)
             if (sortedTargets.length > 0 || usingStage) {
               const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
@@ -1117,6 +1163,10 @@ jobs:
                   throw new Error(`Collector produced an unsafe output path "${relPath}"; refusing to pass it to Pulld.`)
                 if (sortedTargets.length > 0 && containsTarget(relPath))
                   throw new Error("Collector created or modified a path containing a collect-secrets value; refusing to pass it to Pulld.")
+                if (sig === "special")
+                  throw new Error(`Collector created special file "${relPath}"; refusing to pass unverified output to Pulld.`)
+                if (sig === "dir")
+                  continue
                 if (sig.startsWith("symlink:"))
                   throw new Error(`Collector created or modified symlink "${relPath}"; refusing to pass unscrubbed path to Pulld.`)
                 const st = fs.lstatSync(fullPath)
@@ -1125,13 +1175,8 @@ jobs:
                 if (st.size > MAX_SCRUB_FILE_BYTES)
                   throw new Error(`Collector report "${relPath}" exceeds ${MAX_SCRUB_FILE_BYTES} bytes and cannot be verified secret-free.`)
                 if (st.size === 0) {
-                  if (usingStage) {
-                    const destPath = path.join(workspaceRoot, relPath)
-                    fs.mkdirSync(path.dirname(destPath), { recursive: true })
-                    if (fs.existsSync(destPath) && fs.lstatSync(destPath).isSymbolicLink())
-                      throw new Error(`Refusing to write collector output through symlink "${relPath}".`)
-                    fs.writeFileSync(destPath, "", "utf8")
-                  }
+                  if (usingStage)
+                    writeValidatedStageFile(relPath, "")
                   continue
                 }
                 const buf = fs.readFileSync(fullPath)
@@ -1147,17 +1192,8 @@ jobs:
                 const result = scrubFileText(text)
                 if (result.changed)
                   fs.writeFileSync(fullPath, result.text, "utf8")
-                if (usingStage) {
-                  const destPath = path.join(workspaceRoot, relPath)
-                  const destParent = path.dirname(destPath)
-                  fs.mkdirSync(destParent, { recursive: true })
-                  const resolvedParent = fs.realpathSync(destParent)
-                  if (resolvedParent !== workspaceRoot && !resolvedParent.startsWith(`${workspaceRoot}${path.sep}`))
-                    throw new Error(`Refusing to write collector output outside workspace: "${relPath}".`)
-                  if (fs.existsSync(destPath) && fs.lstatSync(destPath).isSymbolicLink())
-                    throw new Error(`Refusing to write collector output through symlink "${relPath}".`)
-                  fs.writeFileSync(destPath, result.text, "utf8")
-                }
+                if (usingStage)
+                  writeValidatedStageFile(relPath, result.text)
               }
             }
 
@@ -1208,29 +1244,61 @@ jobs:
           }
           trap cleanup_stage EXIT
           if [ "$NEEDS_VERIFY" = "true" ] && [ "$COLLECT_OUTCOME" != "failure" ] && [ -d "$STAGE_DIR" ]; then
+            # Transfer only read-only dependency directories (node_modules) into the workspace for verification; never copy arbitrary collector-created paths.
             STAGE_DIR="$STAGE_DIR" WORKSPACE="$WORKSPACE" /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
               const fs = require("node:fs")
               const path = require("node:path")
               const stageRoot = fs.realpathSync(process.env.STAGE_DIR)
               const workspaceRoot = fs.realpathSync(process.env.WORKSPACE)
-              const mergeMissing = (srcDir, dstDir) => {
-                for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-                  if (entry.name === ".git")
+              const validateDestParent = (relDir) => {
+                const segments = relDir.split(path.sep)
+                if (segments.length === 0 || segments.some(s => !s || s === "." || s === ".." || s === ".git"))
+                  return null
+                let cur = workspaceRoot
+                for (let i = 0; i < segments.length - 1; i++) {
+                  cur = path.join(cur, segments[i])
+                  let st = null
+                  try {
+                    st = fs.lstatSync(cur)
+                  }
+                  catch {
+                    return null
+                  }
+                  if (st.isSymbolicLink() || !st.isDirectory())
+                    return null
+                }
+                return path.join(cur, segments[segments.length - 1])
+              }
+              const walkForNodeModules = (dir) => {
+                for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                  if (entry.isSymbolicLink() || !entry.isDirectory() || entry.name === ".git")
                     continue
-                  const srcPath = path.join(srcDir, entry.name)
-                  const dstPath = path.join(dstDir, entry.name)
-                  if (!fs.existsSync(dstPath)) {
-                    fs.renameSync(srcPath, dstPath)
+                  const full = path.join(dir, entry.name)
+                  if (entry.name === "node_modules") {
+                    const rel = path.relative(stageRoot, full)
+                    const dest = validateDestParent(rel)
+                    if (!dest)
+                      continue
+                    let existing = null
+                    try {
+                      existing = fs.lstatSync(dest)
+                    }
+                    catch (err) {
+                      if (!err || err.code !== "ENOENT")
+                        throw err
+                    }
+                    if (existing !== null) {
+                      if (existing.isSymbolicLink())
+                        throw new Error(`Refusing to replace symlinked dependency path "${rel}".`)
+                      fs.rmSync(dest, { recursive: true, force: true })
+                    }
+                    fs.renameSync(full, dest)
                     continue
                   }
-                  if (entry.isDirectory() && !entry.isSymbolicLink()) {
-                    const dstStat = fs.lstatSync(dstPath)
-                    if (dstStat.isDirectory() && !dstStat.isSymbolicLink())
-                      mergeMissing(srcPath, dstPath)
-                  }
+                  walkForNodeModules(full)
                 }
               }
-              mergeMissing(stageRoot, workspaceRoot)
+              walkForNodeModules(stageRoot)
             '
           fi
 

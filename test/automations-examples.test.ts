@@ -3414,7 +3414,7 @@ describe('examples/automations/daily-checkin.ts', () => {
     if (!hasRealBwrap) {
       const shimDir = await createTempDir('pulld-bwrap-shim-')
       const shimPath = join(shimDir, 'bwrap')
-      await writeFile(shimPath, '#!/usr/bin/env bash\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "--" ]; then shift; exec "$@"; fi\n  shift\ndone\nexit 1\n', 'utf8')
+      await writeFile(shimPath, '#!/usr/bin/env bash\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "--chdir" ]; then cd "$2"; shift 2; continue; fi\n  if [ "$1" = "--" ]; then shift; exec "$@"; fi\n  shift\ndone\nexit 1\n', 'utf8')
       await chmod(shimPath, 0o755)
       testPath = `${shimDir}:${testPath}`
     }
@@ -3510,6 +3510,34 @@ describe('examples/automations/daily-checkin.ts', () => {
     const transferredCheckin = JSON.parse(await readFile(join(stageWorkspace, '.checkin.json'), 'utf8')) as { tag: string, leaked: string }
     expect(transferredCheckin).toEqual({ tag: 'built-dist-ok', leaked: '[REDACTED]' })
     await expect(readFile(join(stageWorkspace, 'packages', 'lib', 'dist', 'helper.mjs'), 'utf8')).rejects.toThrow()
+
+    // Staged copy must refuse writing through a dangling leaf symlink in the destination workspace
+    const symlinkTarget = join(fakeHostHome, 'outside-target.txt')
+    await writeFile(symlinkTarget, 'keep-untouched', 'utf8')
+    await symlink(symlinkTarget, join(stageWorkspace, 'escape.txt'))
+    await expect(execFileAsync('bash', ['-c', stagedScript], {
+      cwd: stageWorkspace,
+      env: {
+        PATH: testPath,
+        HOME: fakeHostHome,
+        COLLECT_STAGE_DIR: stageDir,
+        COLLECT_COMMAND: ': > escape.txt',
+        COLLECT_SECRETS: JSON.stringify({ STAGE_SECRET: 'stage_secret_value_1234' }),
+      },
+    })).rejects.toThrow()
+    expect(await readFile(symlinkTarget, 'utf8')).toBe('keep-untouched')
+
+    // Secret-bearing empty directory created by collector must fail closed
+    await expect(execFileAsync('bash', ['-c', stagedScript], {
+      cwd: stageWorkspace,
+      env: {
+        PATH: testPath,
+        HOME: fakeHostHome,
+        COLLECT_STAGE_DIR: stageDir,
+        COLLECT_COMMAND: 'mkdir -p "leak-dir-$STAGE_SECRET"',
+        COLLECT_SECRETS: JSON.stringify({ STAGE_SECRET: 'stage_secret_value_1234' }),
+      },
+    })).rejects.toThrow()
 
     // Duplicate-key JSON secret (including Unicode-escaped earlier key) where JSON.parse drops the earlier secret key must still be re-serialized without the raw secret
     const dupKeyDir = await createTempDir('pulld-collect-dupkey-')
