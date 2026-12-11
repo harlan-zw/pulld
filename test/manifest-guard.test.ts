@@ -361,6 +361,27 @@ describe('manifest-guard semantic checks', () => {
       '',
     ].join('\n')
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockAliasSwap).length).toBeGreaterThan(0)
+
+    // Digit-prefixed npm package alias (e.g. `1337-evil@2.9.2`) must not bypass resolvedLockfilePackage.
+    const lockDigitAliasSwap = [
+      'lockfileVersion: \'9.0\'',
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      '      yaml:',
+      '        specifier: 2.9.2',
+      '        version: 1337-evil@2.9.2',
+      'packages:',
+      '  1337-evil@2.9.2:',
+      '    resolution: {integrity: sha512-ddd}',
+      'snapshots:',
+      '  1337-evil@2.9.2: {}',
+      '',
+    ].join('\n')
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockDigitAliasSwap).length).toBeGreaterThan(0)
+
+    // Version-only replacement that drops baseline importers must be rejected.
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, 'lockfileVersion: \'9.0\'\n').length).toBeGreaterThan(0)
   })
 
   it('scopes lockfile transitive alias approvals per parent package and validates new workspace links against existing importers', () => {

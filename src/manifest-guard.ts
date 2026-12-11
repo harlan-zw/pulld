@@ -379,10 +379,12 @@ export function checkWorkspaceYamlChange(
 function resolvedLockfilePackage(name: string, version: Json | undefined): string | null {
   if (typeof version !== 'string')
     return null
-  if (/^\d/.test(version))
+  const aliasMatch = /^\/?(@[^@/()]+\/[^@/()]+|[^@/()]+)@\d+\.\d+\.\d+/.exec(version)
+  if (aliasMatch)
+    return aliasMatch[1]!.toLowerCase()
+  if (/^\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?(?:\(|$)/i.test(version))
     return name.toLowerCase()
-  const match = /^\/?(@[^@/()]+\/[^@/()]+|[^@/()]+)@\d/.exec(version)
-  return match ? match[1]!.toLowerCase() : null
+  return null
 }
 
 function expectedLockfilePackage(doc: JsonObject, key: string, specifier: Json | undefined): string | null {
@@ -531,12 +533,26 @@ export function checkLockfileChange(
   const oldDocs = before === null ? [] : parseLockfileDocs(before)
   const problems: string[] = []
 
-  // Collect baseline workspace importers so new `workspace:` links can only target existing workspace packages.
+  // Collect baseline workspace importers so new `workspace:` links can only target existing workspace packages
+  // and lockfile replacements cannot silently drop workspace importers.
   const baselineImporters = new Set<string>()
   for (const doc of oldDocs) {
     if (isObject(doc.importers)) {
       for (const importer of Object.keys(doc.importers))
         baselineImporters.add(importer)
+    }
+  }
+  if (baselineImporters.size > 0) {
+    const nextImporters = new Set<string>()
+    for (const doc of newDocs) {
+      if (isObject(doc.importers)) {
+        for (const importer of Object.keys(doc.importers))
+          nextImporters.add(importer)
+      }
+    }
+    for (const importer of baselineImporters) {
+      if (!nextImporters.has(importer))
+        problems.push(`${filePath}: removes baseline importer ${show(importer)}`)
     }
   }
 

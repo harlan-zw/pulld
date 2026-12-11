@@ -226,9 +226,9 @@ export async function publishPostReview(
   }))
   const neutralizedFindings = proposal.findings?.map(finding => ({
     ...finding,
-    summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'comment' }),
+    summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body' }),
     proof: neutralizeGitHubMarkdown(finding.proof, { mode: 'comment' }),
-    ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'comment' }) } : {}),
+    ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
   }))
   const scopedFindings = neutralizedFindings !== undefined
     ? (addedLines
