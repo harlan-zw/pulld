@@ -575,7 +575,9 @@ jobs:
               rel_nm="${nm_dir#"${STAGE_DIR}/"}"
               printf '%s\n' "$rel_nm" >> "$STAGE_NM_MANIFEST"
               mkdir -p "$(dirname "${STAGE_DEPS_DIR}/${rel_nm}")"
-              mv "$nm_dir" "${STAGE_DEPS_DIR}/${rel_nm}"
+              # Copy to fresh inodes (breaking any hard links from STAGE_DIR) before mounting read-only during collection.
+              cp -R -P --preserve=mode --no-preserve=links "$nm_dir" "${STAGE_DEPS_DIR}/${rel_nm}"
+              rm -rf "$nm_dir"
               mkdir -p "$nm_dir"
             done < <(find "$STAGE_DIR" -name node_modules -type d -prune -print0)
             KEEP_STAGE=true
@@ -1267,11 +1269,11 @@ jobs:
             const trackedWorkspaceFiles = new Set()
             if (usingStage && fs.existsSync(path.join(workspaceRoot, ".git"))) {
               const ls = spawnSync("git", ["-C", workspaceRoot, "ls-files", "-z"], { encoding: "utf8" })
-              if (ls.status === 0 && typeof ls.stdout === "string") {
-                for (const entry of ls.stdout.split("\0")) {
-                  if (entry)
-                    trackedWorkspaceFiles.add(entry)
-                }
+              if (ls.status !== 0 || typeof ls.stdout !== "string")
+                throw new Error("Failed to enumerate tracked repository files via git ls-files; refusing to export staged collector outputs.")
+              for (const entry of ls.stdout.split("\0")) {
+                if (entry)
+                  trackedWorkspaceFiles.add(entry)
               }
             }
             if (usingStage) {

@@ -3389,6 +3389,7 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(installStep!.run).toContain('git -C "$WORKSPACE" archive HEAD')
     expect(installStep!.run).toContain('tar --unlink-first -x -C "$STAGE_DIR"')
     expect(installStep!.run).not.toContain('--overwrite --unlink-first')
+    expect(installStep!.run).toContain('cp -R -P --preserve=mode --no-preserve=links')
     expect(installStep!.run).toContain('pnpm install --frozen-lockfile')
     expect(installStep!.run).toContain('npm ci')
     expect(installStep!.run).toContain('stage_dir=')
