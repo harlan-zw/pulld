@@ -3387,10 +3387,12 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(installStep!.run).toContain('HOME="/tmp/pulld-verify-home"')
     expect(installStep!.run).toContain('HAS_COLLECT_COMMAND')
     expect(installStep!.run).toContain('git -C "$WORKSPACE" archive HEAD')
+    expect(installStep!.run).toContain('tar --overwrite --unlink-first')
     expect(installStep!.run).toContain('pnpm install --frozen-lockfile')
     expect(installStep!.run).toContain('npm ci')
-    expect(installStep!.run).toContain('transfer_stage_dir')
-    expect(installStep!.run).toContain('.nuxt')
+    expect(installStep!.run).toContain('stage_dir=')
+    const finalizeStep = steps.find(s => s.name === 'Finalize collector install stage')
+    expect(finalizeStep?.run).toBeDefined()
 
     const collectStep = steps.find(s => s.name === 'Collect custom automation context')
     expect(collectStep?.run).toBeDefined()
@@ -3422,15 +3424,16 @@ describe('examples/automations/daily-checkin.ts', () => {
     const numericSecret = '84729103'
     const spacedSecret = 'bearer tok value!#42'
     const basicAuthToken = Buffer.from(`api:${collectSecret}`, 'utf8').toString('base64')
+    const b64UrlSecret = Buffer.from(collectSecret, 'utf8').toString('base64url')
     const leakedParentToken = 'ghp_parent_runner_token_do_not_expose'
-    // Write a JSON report using standard JSON escaping (\" and \\), Unicode escaping (\u0063 for 'c'), form encoding (+ for spaces), Basic auth headers, AND a numeric secret scalar
+    // Write a JSON report using standard JSON escaping (\" and \\), Unicode escaping (\u0063 for 'c'), form encoding (+ for spaces), base64url, Basic auth headers, AND a numeric secret scalar
     const { stdout } = await execFileAsync('bash', ['-c', scriptBody], {
       cwd: tempDir,
       env: {
         PATH: testPath,
         HOME: fakeHostHome,
         GITHUB_TOKEN: leakedParentToken,
-        COLLECT_COMMAND: `printf "home=%s secret=%s short=%s short_enc=%s num=%s parent=%s form=%s host_canary=%s\\nAuthorization: Basic %s\\nBasic checks passed\\n" "$HOME" "$CHECKIN_API_KEY" "$SHORT_PIN" "z9%21" "$NUMERIC_PIN" "$(printenv GITHUB_TOKEN || echo unset)" "bearer+tok+value%21%2342" "$(cat '${hostCanaryPath}' 2>/dev/null || echo blocked)" "${basicAuthToken}"; node -e 'const fs=require("node:fs"); const raw=JSON.stringify({leaked:process.env.CHECKIN_API_KEY, pin:process.env.SHORT_PIN, code:Number(process.env.NUMERIC_PIN), qs:new URLSearchParams({k:process.env.SPACED_KEY}).toString(), headers:{Authorization:"Basic ${basicAuthToken}"}}).replace("ck_live","\\\\u0063k_live"); fs.writeFileSync(".checkin.json", raw)'; mkdir -p reports && printf "report=%s form=%s Proxy-Authorization: Basic %s\\n" "$CHECKIN_API_KEY" "bearer+tok+value%21%2342" "${basicAuthToken}" > reports/custom.txt`,
+        COLLECT_COMMAND: `printf "home=%s secret=%s short=%s short_enc=%s b64url=%s num=%s parent=%s form=%s host_canary=%s\\nAuthorization: Basic %s\\nBasic checks passed\\n" "$HOME" "$CHECKIN_API_KEY" "$SHORT_PIN" "z9%21" "${b64UrlSecret}" "$NUMERIC_PIN" "$(printenv GITHUB_TOKEN || echo unset)" "bearer+tok+value%21%2342" "$(cat '${hostCanaryPath}' 2>/dev/null || echo blocked)" "${basicAuthToken}"; node -e 'const fs=require("node:fs"); const raw=JSON.stringify({leaked:process.env.CHECKIN_API_KEY, b64url:"${b64UrlSecret}", pin:process.env.SHORT_PIN, code:Number(process.env.NUMERIC_PIN), qs:new URLSearchParams({k:process.env.SPACED_KEY}).toString(), headers:{Authorization:"Basic ${basicAuthToken}"}}).replace("ck_live","\\\\u0063k_live"); fs.writeFileSync(".checkin.json", raw)'; mkdir -p reports && printf "report=%s form=%s Proxy-Authorization: Basic %s\\n" "$CHECKIN_API_KEY" "bearer+tok+value%21%2342" "${basicAuthToken}" > reports/custom.txt`,
         COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: collectSecret, SHORT_PIN: shortSecret, NUMERIC_PIN: numericSecret, SPACED_KEY: spacedSecret }),
       },
     })
@@ -3447,12 +3450,14 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(writtenCtx.collectOutput).toContain('secret=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('short=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('short_enc=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('b64url=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('num=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('form=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('Authorization: [REDACTED]')
     expect(writtenCtx.collectOutput).toContain('Basic checks passed')
     expect(writtenCtx.collectOutput).toContain('parent=unset')
     expect(writtenCtx.collectOutput).not.toContain(collectSecret)
+    expect(writtenCtx.collectOutput).not.toContain(b64UrlSecret)
     expect(writtenCtx.collectOutput).not.toContain(shortSecret)
     expect(writtenCtx.collectOutput).not.toContain(numericSecret)
     expect(writtenCtx.collectOutput).not.toContain('bearer+tok+value')
@@ -3463,15 +3468,17 @@ describe('examples/automations/daily-checkin.ts', () => {
       expect(writtenCtx.collectOutput).not.toContain('host_home_secret_canary')
     }
 
-    // Report files written by collect-command (including Unicode/JSON-escaped, form-encoded, Basic auth, and numeric scalars in .checkin.json) are scrubbed before snapshotting
+    // Report files written by collect-command (including Unicode/JSON-escaped, form-encoded, base64url, Basic auth, and numeric scalars in .checkin.json) are scrubbed before snapshotting
     const checkinFile = await readFile(join(tempDir, '.checkin.json'), 'utf8')
-    const parsedCheckin = JSON.parse(checkinFile) as { leaked: string, pin: string, code: string, qs: string, headers: { Authorization: string } }
+    const parsedCheckin = JSON.parse(checkinFile) as { leaked: string, b64url: string, pin: string, code: string, qs: string, headers: { Authorization: string } }
     expect(parsedCheckin.leaked).toBe('[REDACTED]')
+    expect(parsedCheckin.b64url).toBe('[REDACTED]')
     expect(parsedCheckin.pin).toBe('[REDACTED]')
     expect(parsedCheckin.code).toBe('[REDACTED]')
     expect(parsedCheckin.qs).toBe('k=[REDACTED]')
     expect(parsedCheckin.headers.Authorization).toBe('[REDACTED]')
     expect(checkinFile).not.toContain('987654321')
+    expect(checkinFile).not.toContain(b64UrlSecret)
     expect(checkinFile).not.toContain(shortSecret)
     expect(checkinFile).not.toContain(numericSecret)
     expect(checkinFile).not.toContain('bearer+tok+value')
@@ -3481,6 +3488,28 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(nestedReport).not.toContain('bearer+tok+value')
     expect(nestedReport).not.toContain(basicAuthToken)
     expect(nestedReport).toContain('[REDACTED]')
+
+    // Staged collection runs where generated install artifacts (e.g. packages/lib/dist) remain available and transfers only validated collector outputs to workspace
+    const stageWorkspace = await createTempDir('pulld-stage-ws-')
+    const stageDir = await createTempDir('pulld-stage-install-')
+    await mkdir(join(stageDir, 'packages', 'lib', 'dist'), { recursive: true })
+    await writeFile(join(stageDir, 'packages', 'lib', 'dist', 'helper.mjs'), 'export const tag = "built-dist-ok"\n', 'utf8')
+    const stagedScript = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(stageWorkspace, 'context.json')}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${join(stageWorkspace, 'output.log')}"`)
+    await execFileAsync('bash', ['-c', stagedScript], {
+      cwd: stageWorkspace,
+      env: {
+        PATH: testPath,
+        HOME: fakeHostHome,
+        COLLECT_STAGE_DIR: stageDir,
+        COLLECT_COMMAND: 'node --input-type=module -e \'import { tag } from "./packages/lib/dist/helper.mjs"; import fs from "node:fs"; fs.writeFileSync(".checkin.json", JSON.stringify({ tag, leaked: process.env.STAGE_SECRET }))\'',
+        COLLECT_SECRETS: JSON.stringify({ STAGE_SECRET: 'stage_secret_value_1234' }),
+      },
+    })
+    const transferredCheckin = JSON.parse(await readFile(join(stageWorkspace, '.checkin.json'), 'utf8')) as { tag: string, leaked: string }
+    expect(transferredCheckin).toEqual({ tag: 'built-dist-ok', leaked: '[REDACTED]' })
+    await expect(readFile(join(stageWorkspace, 'packages', 'lib', 'dist', 'helper.mjs'), 'utf8')).rejects.toThrow()
 
     // Duplicate-key JSON secret (including Unicode-escaped earlier key) where JSON.parse drops the earlier secret key must still be re-serialized without the raw secret
     const dupKeyDir = await createTempDir('pulld-collect-dupkey-')

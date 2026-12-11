@@ -383,6 +383,7 @@ jobs:
           version: ${{ steps.pkg-manager.outputs.pnpm_version }}
 
       - name: Install verify dependencies
+        id: install-deps
         if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && steps.pkg-manager.outputs.manager != 'none' }}
         shell: bash
         env:
@@ -395,8 +396,9 @@ jobs:
           WORKSPACE="$(pwd -P)"
           HOST_HOME="$(cd "${HOME:-/home/runner}" 2>/dev/null && pwd -P || printf '%s' "${HOME:-/home/runner}")"
           STAGE_DIR=""
+          KEEP_STAGE=false
           cleanup_stage() {
-            if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+            if [ "$KEEP_STAGE" != "true" ] && [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
               rm -rf "$STAGE_DIR"
             fi
           }
@@ -545,45 +547,22 @@ jobs:
             run_isolated 'npm ci'
           fi
           if [ "$HAS_COLLECT_COMMAND" = "true" ]; then
-            transfer_stage_dir() {
-              local stage_dir="$1"
-              local rel_dir="${stage_dir#"${STAGE_DIR}/"}"
-              local dest_dir="${WORKSPACE}/${rel_dir}"
-              local dest_parent
-              dest_parent="$(dirname "$dest_dir")"
-              if [ -L "$dest_dir" ] || [ -L "$dest_parent" ]; then
-                echo "::error::Refusing to transfer install output into symlinked path ${rel_dir}."
-                exit 1
-              fi
-              if [ ! -d "$dest_parent" ]; then
-                return 0
-              fi
-              if [ -e "${WORKSPACE}/.git" ] && git -C "$WORKSPACE" ls-files --error-unmatch "$rel_dir" >/dev/null 2>&1; then
-                return 0
-              fi
-              local resolved_parent
-              resolved_parent="$(realpath -e "$dest_parent")"
-              if [ "$resolved_parent" != "$WORKSPACE" ] && [[ "$resolved_parent" != "${WORKSPACE}/"* ]]; then
-                echo "::error::Refusing to transfer install output outside workspace: ${rel_dir}."
-                exit 1
-              fi
-              rm -rf "$dest_dir"
-              mv "$stage_dir" "$dest_dir"
-            }
-            while IFS= read -r -d '' nm_dir; do
-              transfer_stage_dir "$nm_dir"
-            done < <(find "$STAGE_DIR" -name node_modules -type d -prune -print0)
-            while IFS= read -r -d '' gen_dir; do
-              transfer_stage_dir "$gen_dir"
-            done < <(find "$STAGE_DIR" \( -name .nuxt -o -name .nitro \) -type d -prune -print0)
+            if [ -e "${WORKSPACE}/.git" ]; then
+              # Restore every tracked source file from HEAD so install lifecycle scripts cannot tamper with repo collectors.
+              git -C "$WORKSPACE" archive HEAD | tar --overwrite --unlink-first -x -C "$STAGE_DIR"
+            fi
+            KEEP_STAGE=true
+            printf 'stage_dir=%s\n' "$STAGE_DIR" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Collect custom automation context
+        id: collect
         if: ${{ inputs.collect-command != '' }}
         shell: bash
         env:
           COLLECT_COMMAND: ${{ inputs.collect-command }}
           COLLECT_SECRETS: ${{ secrets.collect-secrets }}
+          COLLECT_STAGE_DIR: ${{ steps.install-deps.outputs.stage_dir }}
           GITHUB_ENV: /dev/null
           GITHUB_PATH: /dev/null
         run: |
@@ -708,6 +687,13 @@ jobs:
               if (formEncoded !== uriEncoded && formEncoded !== plusEncoded)
                 addPercentVariants(formEncoded)
             }
+            const addBase64Variants = (candidate) => {
+              const b64 = Buffer.from(candidate, "utf8").toString("base64")
+              scrubTargets.add(b64)
+              const b64url = Buffer.from(candidate, "utf8").toString("base64url")
+              if (b64url !== b64)
+                scrubTargets.add(b64url)
+            }
             const secretValues = Object.values(parsedSecrets).filter(v => v.length > 0)
             for (const value of secretValues) {
               addScrubVariant(value)
@@ -720,9 +706,9 @@ jobs:
                 }
               }
               if (value.length >= 8) {
-                scrubTargets.add(Buffer.from(value, "utf8").toString("base64"))
-                scrubTargets.add(Buffer.from(`${value}:`, "utf8").toString("base64"))
-                scrubTargets.add(Buffer.from(`:${value}`, "utf8").toString("base64"))
+                addBase64Variants(value)
+                addBase64Variants(`${value}:`)
+                addBase64Variants(`:${value}`)
               }
             }
             if (secretValues.length >= 2 && secretValues.length <= 16) {
@@ -732,7 +718,7 @@ jobs:
                     continue
                   const combined = `${secretValues[i]}:${secretValues[j]}`
                   if (combined.length >= 6)
-                    scrubTargets.add(Buffer.from(combined, "utf8").toString("base64"))
+                    addBase64Variants(combined)
                 }
               }
             }
@@ -930,6 +916,10 @@ jobs:
             }
 
             const workspaceRoot = fs.realpathSync(process.cwd())
+            const stageRoot = process.env.COLLECT_STAGE_DIR && fs.existsSync(process.env.COLLECT_STAGE_DIR)
+              ? fs.realpathSync(process.env.COLLECT_STAGE_DIR)
+              : ""
+            const collectRoot = stageRoot || workspaceRoot
             const hostHome = (() => {
               const rawHome = process.env.HOME || "/home/runner"
               try {
@@ -940,7 +930,7 @@ jobs:
               }
             })()
             const roProtectedDirs = new Set()
-            const beforeFiles = snapshotWorkspace(workspaceRoot, null, roProtectedDirs)
+            const beforeFiles = snapshotWorkspace(collectRoot, null, roProtectedDirs)
 
             const cleanEnv = {
               PATH: process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -993,6 +983,8 @@ jobs:
               if (!candidate || disallowedToolRoots.has(candidate))
                 return false
               if (workspaceRoot === candidate || workspaceRoot.startsWith(`${candidate}/`))
+                return false
+              if (collectRoot === candidate || collectRoot.startsWith(`${candidate}/`))
                 return false
               return true
             }
@@ -1093,10 +1085,10 @@ jobs:
                 }
               }
             }
-            bwrapArgs.push("--bind", workspaceRoot, workspaceRoot)
+            bwrapArgs.push("--bind", collectRoot, collectRoot)
             for (const protectedDir of [...roProtectedDirs].sort((a, b) => a.length - b.length))
               bwrapArgs.push("--ro-bind", protectedDir, protectedDir)
-            bwrapArgs.push("--chdir", workspaceRoot, "--", "bash", "-c", process.env.COLLECT_COMMAND)
+            bwrapArgs.push("--chdir", collectRoot, "--", "bash", "-c", process.env.COLLECT_COMMAND)
 
             const outFd = fs.openSync(process.env.COLLECT_OUTPUT_FILE, "w")
             let exitCode = 1
@@ -1111,39 +1103,61 @@ jobs:
               fs.closeSync(outFd)
             }
 
-            if (sortedTargets.length > 0) {
+            const usingStage = Boolean(stageRoot && stageRoot !== workspaceRoot)
+            if (sortedTargets.length > 0 || usingStage) {
               const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
-              const afterFiles = snapshotWorkspace(workspaceRoot, roProtectedDirs, null)
+              const afterFiles = snapshotWorkspace(collectRoot, roProtectedDirs, null)
               for (const [fullPath, sig] of afterFiles.entries()) {
                 const changed = beforeFiles.get(fullPath) !== sig
                 const isCheckinReport = path.basename(fullPath) === ".checkin.json"
                 if (!changed && !isCheckinReport)
                   continue
-                const relPath = path.relative(workspaceRoot, fullPath)
-                if (containsTarget(relPath))
+                const relPath = path.relative(collectRoot, fullPath)
+                if (!relPath || relPath.startsWith("..") || path.isAbsolute(relPath) || relPath.split(path.sep).includes(".git"))
+                  throw new Error(`Collector produced an unsafe output path "${relPath}"; refusing to pass it to Pulld.`)
+                if (sortedTargets.length > 0 && containsTarget(relPath))
                   throw new Error("Collector created or modified a path containing a collect-secrets value; refusing to pass it to Pulld.")
                 if (sig.startsWith("symlink:"))
-                  throw new Error(`Collector created or modified symlink "${relPath}" while collect-secrets is set; refusing to pass unscrubbed path to Pulld.`)
+                  throw new Error(`Collector created or modified symlink "${relPath}"; refusing to pass unscrubbed path to Pulld.`)
                 const st = fs.lstatSync(fullPath)
                 if (!st.isFile())
                   continue
                 if (st.size > MAX_SCRUB_FILE_BYTES)
                   throw new Error(`Collector report "${relPath}" exceeds ${MAX_SCRUB_FILE_BYTES} bytes and cannot be verified secret-free.`)
-                if (st.size === 0)
+                if (st.size === 0) {
+                  if (usingStage) {
+                    const destPath = path.join(workspaceRoot, relPath)
+                    fs.mkdirSync(path.dirname(destPath), { recursive: true })
+                    if (fs.existsSync(destPath) && fs.lstatSync(destPath).isSymbolicLink())
+                      throw new Error(`Refusing to write collector output through symlink "${relPath}".`)
+                    fs.writeFileSync(destPath, "", "utf8")
+                  }
                   continue
+                }
                 const buf = fs.readFileSync(fullPath)
                 if (buf.includes(0))
-                  throw new Error(`Collector wrote binary or NUL-containing file "${relPath}" while collect-secrets is set; refusing to pass unverified binary output to Pulld.`)
+                  throw new Error(`Collector wrote binary or NUL-containing file "${relPath}"; refusing to pass unverified binary output to Pulld.`)
                 let text
                 try {
                   text = utf8Decoder.decode(buf)
                 }
                 catch {
-                  throw new Error(`Collector wrote non-UTF-8 file "${relPath}" while collect-secrets is set; refusing to pass undecodable output to Pulld.`)
+                  throw new Error(`Collector wrote non-UTF-8 file "${relPath}"; refusing to pass undecodable output to Pulld.`)
                 }
                 const result = scrubFileText(text)
                 if (result.changed)
                   fs.writeFileSync(fullPath, result.text, "utf8")
+                if (usingStage) {
+                  const destPath = path.join(workspaceRoot, relPath)
+                  const destParent = path.dirname(destPath)
+                  fs.mkdirSync(destParent, { recursive: true })
+                  const resolvedParent = fs.realpathSync(destParent)
+                  if (resolvedParent !== workspaceRoot && !resolvedParent.startsWith(`${workspaceRoot}${path.sep}`))
+                    throw new Error(`Refusing to write collector output outside workspace: "${relPath}".`)
+                  if (fs.existsSync(destPath) && fs.lstatSync(destPath).isSymbolicLink())
+                    throw new Error(`Refusing to write collector output through symlink "${relPath}".`)
+                  fs.writeFileSync(destPath, result.text, "utf8")
+                }
               }
             }
 
@@ -1174,6 +1188,51 @@ jobs:
             ctx.collectOutput = scrubbedOutput
             fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
           '
+
+      - name: Finalize collector install stage
+        if: ${{ always() && steps.install-deps.outputs.stage_dir != '' }}
+        shell: bash
+        env:
+          STAGE_DIR: ${{ steps.install-deps.outputs.stage_dir }}
+          NEEDS_VERIFY: ${{ inputs.verify != '' && 'true' || 'false' }}
+          COLLECT_OUTCOME: ${{ steps.collect.outcome }}
+          GITHUB_ENV: /dev/null
+          GITHUB_PATH: /dev/null
+        run: |
+          set -euo pipefail
+          WORKSPACE="$(pwd -P)"
+          cleanup_stage() {
+            if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+              rm -rf "$STAGE_DIR"
+            fi
+          }
+          trap cleanup_stage EXIT
+          if [ "$NEEDS_VERIFY" = "true" ] && [ "$COLLECT_OUTCOME" != "failure" ] && [ -d "$STAGE_DIR" ]; then
+            STAGE_DIR="$STAGE_DIR" WORKSPACE="$WORKSPACE" /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
+              const fs = require("node:fs")
+              const path = require("node:path")
+              const stageRoot = fs.realpathSync(process.env.STAGE_DIR)
+              const workspaceRoot = fs.realpathSync(process.env.WORKSPACE)
+              const mergeMissing = (srcDir, dstDir) => {
+                for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+                  if (entry.name === ".git")
+                    continue
+                  const srcPath = path.join(srcDir, entry.name)
+                  const dstPath = path.join(dstDir, entry.name)
+                  if (!fs.existsSync(dstPath)) {
+                    fs.renameSync(srcPath, dstPath)
+                    continue
+                  }
+                  if (entry.isDirectory() && !entry.isSymbolicLink()) {
+                    const dstStat = fs.lstatSync(dstPath)
+                    if (dstStat.isDirectory() && !dstStat.isSymbolicLink())
+                      mergeMissing(srcPath, dstPath)
+                  }
+                }
+              }
+              mergeMissing(stageRoot, workspaceRoot)
+            '
+          fi
 
       - name: Run Pulld Automation Action
         shell: bash
