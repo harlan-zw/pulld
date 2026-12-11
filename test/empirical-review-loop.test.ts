@@ -30,11 +30,13 @@ import {
   renderOutcomeHealthSection,
 } from '../src/outcomes.ts'
 import {
+  buildFourAxisClassifierPrompt,
   evaluateClassifierPolicy,
   evaluateCveDependencyFastTrack,
   evaluateMergeRiskFloor,
   mergeFindingsPreferringStricter,
   parseSystemRiskProfile,
+  resolveReviewClassification,
   resolveReviewPolicy,
   shouldRunDedicatedSecurityPass,
 } from '../src/presets/index.ts'
@@ -200,6 +202,41 @@ describe('system profile, 4-axis classifier, and break glass', () => {
     })._tag).toBe('Ok')
     expect(parseSystemRiskProfile({ productType: 'invalid' })._tag).toBe('Err')
     expect(parseSystemRiskProfile({ unknownKey: true })._tag).toBe('Err')
+  })
+
+  it('prefers structured classification over body prose and keeps legacy body fallback', () => {
+    const structured = {
+      risk: { level: 'high' as const, reason: 'Modifies auth verification path.' },
+      architecture: { status: 'concern' as const, reason: 'Bypasses helper.' },
+      decisions: { needsHuman: true, question: 'Should fallback stay enabled?' },
+    }
+
+    // Structured classification works cleanly with empty body (no prose conflict).
+    expect(resolveReviewClassification(structured, '')).toEqual(structured)
+
+    // Structured classification takes precedence over conflicting legacy prose in body.
+    expect(resolveReviewClassification(
+      structured,
+      'Low risk update; architecture preserved; no human decision required.',
+    )).toEqual(structured)
+
+    // Legacy fallback still parses prose when structured classification is absent.
+    expect(resolveReviewClassification(
+      undefined,
+      'Medium risk change; architecture concern on retry boundary; human decision required.',
+    )).toEqual({
+      risk: { level: 'medium', reason: 'Classifier summary rated risk medium.' },
+      architecture: { status: 'concern', reason: 'Classifier summary rated architecture concern.' },
+      decisions: { needsHuman: true },
+    })
+
+    // Empty body without structured classification returns undefined.
+    expect(resolveReviewClassification(undefined, '')).toBeUndefined()
+
+    // Classifier prompt directs models to populate post_review.classification and keep body empty.
+    const prompt = buildFourAxisClassifierPrompt({ productType: 'service' }, { mode: 'observe' })
+    expect(prompt).toContain('`classification` field on `post_review`')
+    expect(prompt).toContain('keep `body` empty `""`')
   })
 })
 
@@ -752,6 +789,161 @@ function makeMockAppAuth() {
     invalidate: () => {},
   }
 }
+
+describe('structured post_review classification in observe mode', () => {
+  async function makeObservePulldRepo(): Promise<string> {
+    const dir = await makeTempDir('pulld-observe-class-')
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, stdio: 'ignore' })
+    await writeFile(join(dir, '.pulld.yaml'), 'preset: balanced\nclassifierMode: observe\n', 'utf8')
+    execFileSync('git', ['add', '.pulld.yaml'], { cwd: dir, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'chore: add observe classifier policy'], { cwd: dir, stdio: 'ignore' })
+    return dir
+  }
+
+  async function runObserveCase(proposals: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>) {
+    const repoDir = await makeObservePulldRepo()
+    let submittedJob: Record<string, unknown> | null = null
+    let lastJobId = ''
+    const postedComments: string[] = []
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        submittedJob = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        lastJobId = String(submittedJob.id ?? '')
+        return new Response(JSON.stringify({ id: lastJobId }), { status: 201 })
+      }
+      if (url.includes('/pulls/19/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/helper.ts', status: 'modified', additions: 10, deletions: 2 },
+          { filename: 'test/helper.test.ts', status: 'modified', additions: 5, deletions: 0 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'GET' && url.includes('/issues/19/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/19/comments')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        postedComments.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 601, html_url: 'https://github.com/harlan-zw/pulld/pull/19#issuecomment-601' }), { status: 201, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 919 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'PATCH' && url.includes('/check-runs/919'))
+        return new Response(JSON.stringify({ id: 919 }), { status: 200, headers: { 'content-type': 'application/json' } })
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 19,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'comment'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = lastJobId
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          proposals.forEach((proposal, idx) => {
+            emit(idx + 2, { type: 'job.proposal', round: 1, proposal })
+          })
+          emit(proposals.length + 2, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+
+    return { res, submittedJob, postedComments }
+  }
+
+  it('passes metadata.classifierMode and emits observe-shadow marker from structured classification with empty body', async () => {
+    const { res, submittedJob, postedComments } = await runObserveCase([{
+      type: 'post_review',
+      prNumber: 19,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+      value: 83,
+      valueSignals: { impact: 85, craft: 82, proof: 80 },
+      visionFit: 'Aligned',
+      scopeFit: 'Focused',
+      classification: {
+        risk: { level: 'high', reason: 'Changes core routing behavior.' },
+        architecture: { status: 'preserved', reason: 'Invariants intact.' },
+        decisions: { needsHuman: false },
+      },
+    }])
+
+    expect(res._tag).toBe('Ok')
+    expect(submittedJob).toMatchObject({ metadata: { classifierMode: 'observe' } })
+    expect(postedComments).toHaveLength(1)
+    expect(postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Contained","shadow":"Sensitive","delta":"would_escalate"} -->')
+  })
+
+  it('prefers structured classification over conflicting body prose and preserves it across consolidated post_review proposals', async () => {
+    const { res, postedComments } = await runObserveCase([
+      {
+        type: 'post_review',
+        prNumber: 19,
+        event: 'COMMENT',
+        body: 'Low risk update; architecture preserved; no human decision needed.',
+        comments: [],
+        findings: [],
+        classification: {
+          risk: { level: 'medium', reason: 'Touches retry state.' },
+          architecture: { status: 'concern', reason: 'Needs guard on timeout.' },
+          decisions: { needsHuman: false },
+        },
+      },
+      {
+        type: 'post_review',
+        prNumber: 19,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+      },
+    ])
+
+    expect(res._tag).toBe('Ok')
+    expect(postedComments).toHaveLength(1)
+    expect(postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Contained","shadow":"Reviewable","delta":"would_escalate"} -->')
+  })
+
+  it('falls back to legacy body prose parsing when structured classification is absent', async () => {
+    const { res, postedComments } = await runObserveCase([{
+      type: 'post_review',
+      prNumber: 19,
+      event: 'COMMENT',
+      body: 'High risk change; architecture preserved; no human decision required.',
+      comments: [],
+      findings: [],
+    }])
+
+    expect(res._tag).toBe('Ok')
+    expect(postedComments).toHaveLength(1)
+    expect(postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Contained","shadow":"Sensitive","delta":"would_escalate"} -->')
+  })
+})
 
 describe('incomplete required security pass fails closed', () => {
   it('fails check run and withholds post_review/auto-merge when primary review emits a legacy post_review (even with a duplicate clean review)', async () => {

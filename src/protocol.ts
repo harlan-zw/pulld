@@ -1,9 +1,24 @@
 import type { ModelTier } from './model-tier.ts'
-import type { JsonObject, JsonValue, Result, ReviewFindingSeverity, ReviewValueSignals, ScopeFit, TaskFailure, Usage, VisionFit, WorthTier } from './types.ts'
+import type {
+  ArchitectureStatus,
+  BreakGlassTrigger,
+  JsonObject,
+  JsonValue,
+  Result,
+  ReviewClassification,
+  ReviewFindingSeverity,
+  ReviewValueSignals,
+  RiskLevel,
+  ScopeFit,
+  TaskFailure,
+  Usage,
+  VisionFit,
+  WorthTier,
+} from './types.ts'
 import { MODEL_TIERS } from './model-tier.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
-export type { ModelTier, ReviewFindingSeverity, ReviewValueSignals }
+export type { ArchitectureStatus, BreakGlassTrigger, ModelTier, ReviewClassification, ReviewFindingSeverity, ReviewValueSignals, RiskLevel }
 export type ReviewWorthTier = WorthTier
 export type ReviewVisionFit = VisionFit
 export type ReviewScopeFit = ScopeFit
@@ -45,6 +60,9 @@ export const VALID_MODEL_TIERS = new Set<ModelTier>(MODEL_TIERS)
 export const VALID_FINDING_SEVERITIES = new Set<ReviewFindingSeverity>(['critical', 'high', 'medium', 'low'])
 export const VALID_VISION_FITS = new Set<ReviewVisionFit>(['Aligned', 'Reconsider', 'Misaligned'])
 export const VALID_SCOPE_FITS = new Set<ReviewScopeFit>(['Focused', 'BatchedFollowUp', 'ScopeCreep', 'WrongPremise'])
+export const VALID_RISK_LEVELS = new Set<RiskLevel>(['low', 'medium', 'high'])
+export const VALID_ARCHITECTURE_STATUSES = new Set<ArchitectureStatus>(['preserved', 'concern', 'violated'])
+export const VALID_BREAK_GLASS_TRIGGERS = new Set<BreakGlassTrigger>(['revert', 'incident_label'])
 export const VALID_JOB_STATES = new Set<JobState>(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
 
 export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review', 'reply_review_comment', 'triage_issue', 'report_harness_issue']
@@ -192,6 +210,7 @@ export type SafeOutputProposal
     valueSignals?: ReviewValueSignals
     visionFit?: ReviewVisionFit
     scopeFit?: ReviewScopeFit
+    classification?: ReviewClassification
   }
   | {
     type: 'set_labels'
@@ -835,6 +854,99 @@ export function parseDriverStatuses(raw: unknown): Result<DaemonDriverStatus[], 
   return ok(out)
 }
 
+function parseReviewClassification(raw: unknown): Result<ReviewClassification, TaskFailure> {
+  if (!isPlainObject(raw))
+    return err({ _tag: 'Configuration', message: 'post_review classification must be an object.' })
+
+  if (!isPlainObject(raw.risk))
+    return err({ _tag: 'Configuration', message: 'post_review classification.risk must be an object with level and reason.' })
+  if (typeof raw.risk.level !== 'string' || !VALID_RISK_LEVELS.has(raw.risk.level as RiskLevel))
+    return err({ _tag: 'Configuration', message: 'post_review classification.risk.level must be low, medium, or high.' })
+  if (!isNonEmptyString(raw.risk.reason, 500))
+    return err({ _tag: 'Configuration', message: 'post_review classification.risk.reason must be a non-empty string up to 500 chars.' })
+
+  if (!isPlainObject(raw.architecture))
+    return err({ _tag: 'Configuration', message: 'post_review classification.architecture must be an object with status and reason.' })
+  if (typeof raw.architecture.status !== 'string' || !VALID_ARCHITECTURE_STATUSES.has(raw.architecture.status as ArchitectureStatus))
+    return err({ _tag: 'Configuration', message: 'post_review classification.architecture.status must be preserved, concern, or violated.' })
+  if (!isNonEmptyString(raw.architecture.reason, 500))
+    return err({ _tag: 'Configuration', message: 'post_review classification.architecture.reason must be a non-empty string up to 500 chars.' })
+
+  let invariantsChecked: string[] | undefined
+  if (raw.architecture.invariantsChecked !== undefined && raw.architecture.invariantsChecked !== null) {
+    if (!Array.isArray(raw.architecture.invariantsChecked) || raw.architecture.invariantsChecked.length > 32)
+      return err({ _tag: 'Configuration', message: 'post_review classification.architecture.invariantsChecked must be an array of at most 32 strings.' })
+    const checked: string[] = []
+    for (const item of raw.architecture.invariantsChecked) {
+      if (!isNonEmptyString(item, 280))
+        return err({ _tag: 'Configuration', message: 'post_review classification.architecture.invariantsChecked entries must be non-empty strings up to 280 chars.' })
+      const trimmed = item.trim()
+      if (!checked.includes(trimmed))
+        checked.push(trimmed)
+    }
+    if (checked.length > 0)
+      invariantsChecked = checked
+  }
+
+  if (!isPlainObject(raw.decisions))
+    return err({ _tag: 'Configuration', message: 'post_review classification.decisions must be an object with boolean needsHuman.' })
+  if (typeof raw.decisions.needsHuman !== 'boolean')
+    return err({ _tag: 'Configuration', message: 'post_review classification.decisions.needsHuman must be a boolean.' })
+
+  let question: string | undefined
+  if (raw.decisions.question !== undefined && raw.decisions.question !== null) {
+    if (typeof raw.decisions.question !== 'string' || raw.decisions.question.length > 500)
+      return err({ _tag: 'Configuration', message: 'post_review classification.decisions.question must be a string up to 500 chars.' })
+    const trimmed = raw.decisions.question.trim()
+    if (trimmed.length > 0)
+      question = trimmed
+  }
+
+  let breakGlass: ReviewClassification['breakGlass']
+  if (raw.breakGlass !== undefined && raw.breakGlass !== null) {
+    if (!isPlainObject(raw.breakGlass))
+      return err({ _tag: 'Configuration', message: 'post_review classification.breakGlass must be an object with boolean active.' })
+    if (typeof raw.breakGlass.active !== 'boolean')
+      return err({ _tag: 'Configuration', message: 'post_review classification.breakGlass.active must be a boolean.' })
+    let trigger: BreakGlassTrigger | undefined
+    if (raw.breakGlass.trigger !== undefined && raw.breakGlass.trigger !== null) {
+      if (typeof raw.breakGlass.trigger !== 'string' || !VALID_BREAK_GLASS_TRIGGERS.has(raw.breakGlass.trigger as BreakGlassTrigger))
+        return err({ _tag: 'Configuration', message: 'post_review classification.breakGlass.trigger must be revert or incident_label.' })
+      trigger = raw.breakGlass.trigger as BreakGlassTrigger
+    }
+    let reason: string | undefined
+    if (raw.breakGlass.reason !== undefined && raw.breakGlass.reason !== null) {
+      if (typeof raw.breakGlass.reason !== 'string' || raw.breakGlass.reason.length > 500)
+        return err({ _tag: 'Configuration', message: 'post_review classification.breakGlass.reason must be a string up to 500 chars.' })
+      const trimmed = raw.breakGlass.reason.trim()
+      if (trimmed.length > 0)
+        reason = trimmed
+    }
+    breakGlass = {
+      active: raw.breakGlass.active,
+      ...(trigger !== undefined ? { trigger } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    }
+  }
+
+  return ok({
+    risk: {
+      level: raw.risk.level as RiskLevel,
+      reason: raw.risk.reason.trim(),
+    },
+    architecture: {
+      status: raw.architecture.status as ArchitectureStatus,
+      ...(invariantsChecked !== undefined ? { invariantsChecked } : {}),
+      reason: raw.architecture.reason.trim(),
+    },
+    decisions: {
+      needsHuman: raw.decisions.needsHuman,
+      ...(question !== undefined ? { question } : {}),
+    },
+    ...(breakGlass !== undefined ? { breakGlass } : {}),
+  })
+}
+
 export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal, TaskFailure> {
   if (!isPlainObject(raw) || typeof raw.type !== 'string')
     return err({ _tag: 'Configuration', message: 'Proposal must be an object with a string type.' })
@@ -913,6 +1025,14 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         scopeFit = raw.scopeFit as ReviewScopeFit
       }
 
+      let classification: ReviewClassification | undefined
+      if (raw.classification !== undefined) {
+        const parsedClassification = parseReviewClassification(raw.classification)
+        if (parsedClassification._tag === 'Err')
+          return parsedClassification
+        classification = parsedClassification.value
+      }
+
       let findings: ReviewFindingProposal[] | undefined
       if (hasFindings) {
         if (!Array.isArray(raw.findings) || raw.findings.length > 100)
@@ -978,6 +1098,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         ...(valueSignals !== undefined ? { valueSignals } : {}),
         ...(visionFit !== undefined ? { visionFit } : {}),
         ...(scopeFit !== undefined ? { scopeFit } : {}),
+        ...(classification !== undefined ? { classification } : {}),
       })
     }
     case 'set_labels': {

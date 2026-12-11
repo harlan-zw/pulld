@@ -644,4 +644,132 @@ describe('parseJobSpec', () => {
       expect(parseSafeOutputProposal(invalid)._tag, JSON.stringify(invalid)).toBe('Err')
     }
   })
+
+  it('validates optional structured classification on post_review, scrubs secrets, and gates schema on classifierMode', () => {
+    const valid = parseSafeOutputProposal({
+      type: 'post_review',
+      prNumber: 42,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+      classification: {
+        risk: { level: 'low', reason: '  Scoped parser fix with tests.  ' },
+        architecture: {
+          status: 'preserved',
+          invariantsChecked: ['Policy files read from baseRef', 'Policy files read from baseRef'],
+          reason: '  No trust boundary changed.  ',
+        },
+        decisions: { needsHuman: false, question: '   ' },
+        breakGlass: { active: false, trigger: null, reason: '' },
+      },
+    })
+    expect(valid).toEqual({
+      _tag: 'Ok',
+      value: {
+        type: 'post_review',
+        prNumber: 42,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        classification: {
+          risk: { level: 'low', reason: 'Scoped parser fix with tests.' },
+          architecture: {
+            status: 'preserved',
+            invariantsChecked: ['Policy files read from baseRef'],
+            reason: 'No trust boundary changed.',
+          },
+          decisions: { needsHuman: false },
+          breakGlass: { active: false },
+        },
+      },
+    })
+
+    const withBreakGlass = parseSafeOutputProposal({
+      type: 'post_review',
+      prNumber: 42,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+      classification: {
+        risk: { level: 'high', reason: 'Touches auth token ghp_1234567890abcdef1234.' },
+        architecture: {
+          status: 'concern',
+          reason: 'Relaxes check near Bearer abcdef1234567890abcdef.',
+        },
+        decisions: {
+          needsHuman: true,
+          question: 'Confirm fallback for sk-ant-1234567890?',
+        },
+        breakGlass: {
+          active: true,
+          trigger: 'revert',
+          reason: 'Reverting incident ghp_1234567890abcdef1234.',
+        },
+      },
+    })
+    expect(withBreakGlass._tag).toBe('Ok')
+    if (withBreakGlass._tag === 'Ok') {
+      const scrubbed = scrubProposal(withBreakGlass.value)
+      expect(scrubbed.type).toBe('post_review')
+      if (scrubbed.type === 'post_review') {
+        expect(scrubbed.classification?.risk.reason).toBe('Touches auth token ghp_***.')
+        expect(scrubbed.classification?.architecture.reason).toBe('Relaxes check near Bearer ***.')
+        expect(scrubbed.classification?.decisions.question).toBe('Confirm fallback for sk-ant-***?')
+        expect(scrubbed.classification?.breakGlass?.reason).toBe('Reverting incident ghp_***.')
+      }
+    }
+
+    const basePostReview = { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [] }
+    const baseClassification = {
+      risk: { level: 'low', reason: 'Contained.' },
+      architecture: { status: 'preserved', reason: 'Invariants intact.' },
+      decisions: { needsHuman: false },
+    }
+    for (const badClassification of [
+      null,
+      'low',
+      { ...baseClassification, risk: { level: 'critical', reason: 'Invalid level' } },
+      { ...baseClassification, risk: { level: 'low', reason: '   ' } },
+      { ...baseClassification, architecture: { status: 'broken', reason: 'Invalid status' } },
+      { ...baseClassification, architecture: { status: 'preserved', reason: '' } },
+      { ...baseClassification, architecture: { status: 'preserved', reason: 'ok', invariantsChecked: [''] } },
+      { ...baseClassification, decisions: { needsHuman: 'no' } },
+      { ...baseClassification, decisions: { needsHuman: true, question: 123 } },
+      { ...baseClassification, breakGlass: { active: 'yes' } },
+      { ...baseClassification, breakGlass: { active: true, trigger: 'hotfix' } },
+    ]) {
+      expect(
+        parseSafeOutputProposal({ ...basePostReview, classification: badClassification })._tag,
+        JSON.stringify(badClassification),
+      ).toBe('Err')
+    }
+
+    // Driver system prompt includes classification schema only when classifierMode is active.
+    const defaultJob = parseJobSpec(baseJob({ allowedOutputs: ['post_review'] }))
+    expect(defaultJob._tag).toBe('Ok')
+    if (defaultJob._tag === 'Ok') {
+      const defaultPrompt = buildDriverSystemPrompt(defaultJob.value)
+      expect(defaultPrompt).not.toContain('"classification":{')
+      expect(defaultPrompt).not.toContain('Populate structured `classification`')
+
+      const optionPrompt = buildDriverSystemPrompt(defaultJob.value, undefined, { classifierMode: 'observe' })
+      expect(optionPrompt).toContain('"classification":{"risk":{"level":"low"|"medium"|"high"')
+      expect(optionPrompt).toContain('Populate structured `classification`')
+      expect(optionPrompt).toContain('keep `body` empty (`""`)')
+    }
+
+    const observeMetadataJob = parseJobSpec(baseJob({
+      allowedOutputs: ['post_review'],
+      metadata: { classifierMode: 'observe' },
+    }))
+    expect(observeMetadataJob._tag).toBe('Ok')
+    if (observeMetadataJob._tag === 'Ok') {
+      const prompt = buildDriverSystemPrompt(observeMetadataJob.value)
+      expect(prompt).toContain('"classification":{"risk":{"level":"low"|"medium"|"high"')
+      expect(prompt).toContain('do not put classifier prose in `body`')
+    }
+  })
 })

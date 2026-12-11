@@ -128,4 +128,4 @@ export type {
   PulldToolSummary,
 } from './tools.ts'
 export { err, ok } from './types.ts'
-export type { Actor, JsonObject, JsonValue, RepositoryRef, Result, ReviewValueSignals, TaskFailure, Usage } from './types.ts'
+export type { Actor, JsonObject, JsonValue, RepositoryRef, Result, ReviewClassification, ReviewValueSignals, TaskFailure, Usage } from './types.ts'

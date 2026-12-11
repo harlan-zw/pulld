@@ -80,6 +80,39 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
               })),
             }
           : {}),
+        ...(proposal.classification !== undefined
+          ? {
+              classification: {
+                risk: {
+                  ...proposal.classification.risk,
+                  reason: cleanBody(proposal.classification.risk.reason),
+                },
+                architecture: {
+                  ...proposal.classification.architecture,
+                  reason: cleanBody(proposal.classification.architecture.reason),
+                  ...(proposal.classification.architecture.invariantsChecked !== undefined
+                    ? { invariantsChecked: proposal.classification.architecture.invariantsChecked.map(cleanBody) }
+                    : {}),
+                },
+                decisions: {
+                  ...proposal.classification.decisions,
+                  ...(proposal.classification.decisions.question !== undefined
+                    ? { question: cleanBody(proposal.classification.decisions.question) }
+                    : {}),
+                },
+                ...(proposal.classification.breakGlass !== undefined
+                  ? {
+                      breakGlass: {
+                        ...proposal.classification.breakGlass,
+                        ...(proposal.classification.breakGlass.reason !== undefined
+                          ? { reason: cleanBody(proposal.classification.breakGlass.reason) }
+                          : {}),
+                      },
+                    }
+                  : {}),
+              },
+            }
+          : {}),
       }
     case 'set_labels':
       return proposal
