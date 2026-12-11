@@ -3126,6 +3126,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         repository: options.repository,
         ...(trustedGitHubServerOrigin ? { githubServerUrl: trustedGitHubServerOrigin } : {}),
         ...(verifyGitAuthToken ? { gitAuthToken: verifyGitAuthToken } : {}),
+        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
         verifyCommand,
         workspaceDir: options.workspaceDir!,
         ...(verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable !== undefined ? { bwrapAvailable: sessionBwrapAvailable } : {}),

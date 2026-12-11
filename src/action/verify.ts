@@ -55,6 +55,8 @@ export interface VerifyExecutionInput {
   githubServerUrl?: string
   /** Optional read-only GitHub auth token used only for authenticated `git fetch` of private remote base branches. */
   gitAuthToken?: string
+  /** Extra repository-configured protected path globs (in addition to built-in protected paths). */
+  protectedPaths?: readonly string[]
   verifyCommand: string
   workspaceDir: string
   bwrapAvailable?: boolean
@@ -727,9 +729,9 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
     )
 
     const blockedVerifyPaths = [
-      ...changedPaths.filter(filePath => isProtectedPath(filePath)),
+      ...changedPaths.filter(filePath => isProtectedPath(filePath, input.protectedPaths)),
       ...symlinkAliases
-        .filter(alias => isProtectedPath(alias.effectivePath))
+        .filter(alias => isProtectedPath(alias.effectivePath, input.protectedPaths))
         .map(alias => `${alias.effectivePath} (via symlink target ${alias.targetPath})`),
     ]
     if (blockedVerifyPaths.length > 0) {

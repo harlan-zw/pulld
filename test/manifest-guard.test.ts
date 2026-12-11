@@ -1833,5 +1833,36 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     if (customRunnerWsRes._tag === 'Err')
       expect(customRunnerWsRes.error._tag).toBe('Authorization')
     expect(fetchSpy).not.toHaveBeenCalled()
+
+    // 14. Verification enforces repository-configured `protectedPaths` on both staged paths and symlink aliases.
+    const customProtectedRepo = await makeTempGitRepo({
+      'targets/prod.env': 'SAFE=1\n',
+    })
+    await mkdir(join(customProtectedRepo, 'config'), { recursive: true })
+    await symlink('../targets', join(customProtectedRepo, 'config', 'secrets'))
+    await execFileAsync('git', ['add', 'config/secrets'], { cwd: customProtectedRepo })
+    await execFileAsync('git', ['commit', '-m', 'add custom protected symlink'], { cwd: customProtectedRepo })
+
+    const editCustomProtectedDiff = [
+      'diff --git a/targets/prod.env b/targets/prod.env',
+      '--- a/targets/prod.env',
+      '+++ b/targets/prod.env',
+      '@@ -1 +1 @@',
+      '-SAFE=1',
+      '+SAFE=0',
+      '',
+    ].join('\n')
+    const customProtectedVerify = await defaultVerifyPatch({
+      round: 1,
+      proposal: { type: 'propose_patch', title: 'edit custom protected symlink target', body: 'Body', diff: editCustomProtectedDiff },
+      protectedPaths: ['config/secrets/**'],
+      verifyCommand: 'echo SHOULD_NOT_RUN',
+      workspaceDir: customProtectedRepo,
+      bwrapAvailable: false,
+    })
+    expect(customProtectedVerify.passed).toBe(false)
+    expect(customProtectedVerify.output).toContain('Blocked by protected path policy')
+    expect(customProtectedVerify.output).toContain('config/secrets/prod.env')
+    expect(customProtectedVerify.output).not.toContain('SHOULD_NOT_RUN')
   })
 })
