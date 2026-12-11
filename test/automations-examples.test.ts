@@ -282,11 +282,11 @@ describe('examples/automations/sentry.ts', () => {
         return jsonResponse({
           eventID: 'evt-1',
           dateCreated: '2026-12-10T02:00:00Z',
-          message: 'TypeError boom',
+          message: 'TypeError boom for customer-msg@example.com',
           release: { version: '1.2.3' },
           tags: [
             { key: 'environment', value: 'production' },
-            { key: 'url', value: 'https://example.com/app' },
+            { key: 'url', value: 'https://user:pass@example.com/app?email=query@example.com&token=abc#frag' },
             { key: 'user_email', value: 'pii-tag@example.com' },
             { key: 'client_ip', value: '198.51.100.42' },
           ],
@@ -311,7 +311,7 @@ describe('examples/automations/sentry.ts', () => {
             data: {
               values: Array.from({ length: 4 }, (_, exIdx) => ({
                 type: `Err${exIdx}`,
-                value: `msg-${exIdx}`,
+                value: `msg-${exIdx} for ex-pii@example.com`,
                 stacktrace: {
                   frames: Array.from({ length: 15 }, (_, fIdx) => ({
                     filename: `file-${fIdx}.ts`,
@@ -441,12 +441,19 @@ describe('examples/automations/sentry.ts', () => {
           'userCount',
         ])
         expect(okLookup.output).not.toContain('customer@example.com')
+        expect(okLookup.output).not.toContain('customer-msg@example.com')
+        expect(okLookup.output).not.toContain('query@example.com')
+        expect(okLookup.output).not.toContain('ex-pii@example.com')
+        expect(okLookup.output).not.toContain('user:pass')
         expect(okLookup.output).not.toContain('pii-tag@example.com')
         expect(okLookup.output).not.toContain('198.51.100.42')
         expect(okLookup.output).not.toContain('secret-jwt-value')
         expect(okLookup.output).not.toContain('alice@example.com')
         expect(okLookup.output).not.toContain('dropped-beyond-8')
-        expect(parsed.latestEvent.tags.map(t => t.key)).toEqual(['environment', 'url'])
+        expect(parsed.latestEvent.tags).toEqual([
+          { key: 'environment', value: 'production' },
+          { key: 'url', value: 'https://example.com/app' },
+        ])
         expect(Object.keys(parsed.latestEvent.extra)).toHaveLength(8)
         expect(String(parsed.latestEvent.extra.safeStr)).toHaveLength(200)
         expect(parsed.latestEvent.exceptions).toHaveLength(3)

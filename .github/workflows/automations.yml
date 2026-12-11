@@ -632,8 +632,8 @@ jobs:
             }
 
             const MAX_SCRUB_FILE_BYTES = 10 * 1024 * 1024
-            const SKIP_DIRS = new Set([".git", "node_modules"])
-            const snapshotWorkspace = (rootDir) => {
+            const RO_PROTECTED_DIR_NAMES = new Set([".git", "node_modules"])
+            const snapshotWorkspace = (rootDir, skipDirs, collectRoDirs) => {
               const map = new Map()
               const walk = (dir) => {
                 const entries = fs.readdirSync(dir, { withFileTypes: true })
@@ -645,8 +645,13 @@ jobs:
                     continue
                   }
                   if (entry.isDirectory()) {
-                    if (!SKIP_DIRS.has(entry.name))
-                      walk(full)
+                    if (collectRoDirs && RO_PROTECTED_DIR_NAMES.has(entry.name)) {
+                      collectRoDirs.add(full)
+                      continue
+                    }
+                    if (skipDirs && skipDirs.has(full))
+                      continue
+                    walk(full)
                     continue
                   }
                   if (!entry.isFile())
@@ -660,7 +665,8 @@ jobs:
             }
 
             const workspaceRoot = fs.realpathSync(process.cwd())
-            const beforeFiles = sortedTargets.length > 0 ? snapshotWorkspace(workspaceRoot) : null
+            const roProtectedDirs = new Set()
+            const beforeFiles = snapshotWorkspace(workspaceRoot, null, roProtectedDirs)
 
             const cleanEnv = {
               PATH: process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -693,12 +699,8 @@ jobs:
               "--dir", "/tmp/pulld-collect-runtime",
               "--bind", workspaceRoot, workspaceRoot,
             ]
-            const gitPath = path.join(workspaceRoot, ".git")
-            if (fs.existsSync(gitPath))
-              bwrapArgs.push("--ro-bind", gitPath, gitPath)
-            const nodeModulesPath = path.join(workspaceRoot, "node_modules")
-            if (fs.existsSync(nodeModulesPath))
-              bwrapArgs.push("--ro-bind", nodeModulesPath, nodeModulesPath)
+            for (const protectedDir of [...roProtectedDirs].sort((a, b) => a.length - b.length))
+              bwrapArgs.push("--ro-bind", protectedDir, protectedDir)
             bwrapArgs.push("--chdir", workspaceRoot, "--", "bash", "-c", process.env.COLLECT_COMMAND)
 
             const outFd = fs.openSync(process.env.COLLECT_OUTPUT_FILE, "w")
@@ -714,9 +716,9 @@ jobs:
               fs.closeSync(outFd)
             }
 
-            if (beforeFiles !== null && sortedTargets.length > 0) {
+            if (sortedTargets.length > 0) {
               const targetBuffers = sortedTargets.map(t => Buffer.from(t, "utf8"))
-              const afterFiles = snapshotWorkspace(workspaceRoot)
+              const afterFiles = snapshotWorkspace(workspaceRoot, roProtectedDirs, null)
               for (const [fullPath, sig] of afterFiles.entries()) {
                 const changed = beforeFiles.get(fullPath) !== sig
                 const isCheckinReport = path.basename(fullPath) === ".checkin.json"

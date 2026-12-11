@@ -5,6 +5,10 @@ export const secrets = ['SENTRY_AUTH_TOKEN'] as const
 const DEFAULT_SENTRY_API = 'https://sentry.io/api/0'
 const WEEKLY_REFRESH_MS = 7 * 24 * 60 * 60 * 1000
 const SENSITIVE_EXTRA_KEY = /token|secret|key|pass|auth|cookie|email|ip|header|session|dsn|signature/i
+const EMAIL_PATTERN = /[\w.%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi
+const BEARER_OR_JWT_PATTERN = /\b(?:Bearer\s+[\w.~+/=-]{8,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})\b/g
+const INLINE_URL_QUERY_PATTERN = /(https?:\/\/[^\s"'<>?#]+)[?#][^\s"'<>]*/gi
+const INLINE_URL_CREDS_PATTERN = /(https?:\/\/)[^\s/@"'<>]+@([^\s"'<>]+)/gi
 const ALLOWED_EVENT_TAG_KEYS = new Set([
   'environment',
   'level',
@@ -104,6 +108,24 @@ function trimLines(lines: readonly string[] | undefined, limit: number, fromEnd:
     .map(line => line.slice(0, 240))
 }
 
+function redactEventText(raw: string): string {
+  return raw
+    .replace(INLINE_URL_CREDS_PATTERN, '$1[REDACTED]@$2')
+    .replace(INLINE_URL_QUERY_PATTERN, '$1?[REDACTED]')
+    .replace(BEARER_OR_JWT_PATTERN, '[REDACTED]')
+    .replace(EMAIL_PATTERN, '[REDACTED_EMAIL]')
+}
+
+function sanitizeEventUrl(raw: string): string {
+  try {
+    const parsed = new URL(raw)
+    return `${parsed.origin}${parsed.pathname}`
+  }
+  catch {
+    return redactEventText(raw.replace(/[?#].*$/, ''))
+  }
+}
+
 function sanitizeExtra(extra: Readonly<Record<string, unknown>> | undefined): Record<string, string | number | boolean> {
   if (!extra || typeof extra !== 'object')
     return {}
@@ -114,7 +136,7 @@ function sanitizeExtra(extra: Readonly<Record<string, unknown>> | undefined): Re
     if (SENSITIVE_EXTRA_KEY.test(key))
       continue
     if (typeof value === 'string')
-      out[key] = value.slice(0, 200)
+      out[key] = redactEventText(value).slice(0, 200)
     else if (typeof value === 'number' || typeof value === 'boolean')
       out[key] = value
   }
@@ -143,7 +165,10 @@ function shouldSkipUnchanged(
 function summarizeEvent(event: SentryEventPayload) {
   const tags = (event.tags ?? [])
     .filter(tag => typeof tag.key === 'string' && ALLOWED_EVENT_TAG_KEYS.has(tag.key) && typeof tag.value === 'string')
-    .map(tag => ({ key: tag.key!, value: tag.value! }))
+    .map(tag => ({
+      key: tag.key!,
+      value: tag.key === 'url' ? sanitizeEventUrl(tag.value!) : redactEventText(tag.value!),
+    }))
 
   const exceptions = (event.entries ?? [])
     .filter(entry => entry.type === 'exception')
@@ -151,7 +176,7 @@ function summarizeEvent(event: SentryEventPayload) {
     .slice(0, 3)
     .map(ex => ({
       type: ex.type ?? '',
-      value: ex.value ?? '',
+      value: redactEventText(ex.value ?? ''),
       frames: (ex.stacktrace?.frames ?? []).slice(-12).map((frame) => {
         const contextLine = frame.context_line ?? frame.contextLine
         const preContext = trimLines(frame.pre_context ?? frame.preContext, 3, true)
@@ -174,7 +199,7 @@ function summarizeEvent(event: SentryEventPayload) {
   return {
     eventID: event.eventID ?? '',
     dateCreated: event.dateCreated ?? '',
-    message: event.message ?? '',
+    message: redactEventText(event.message ?? ''),
     release: typeof event.release === 'string'
       ? event.release
       : (event.release?.version ?? ''),
