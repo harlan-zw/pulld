@@ -519,6 +519,8 @@ export function neutralizeGitHubMarkdown(
 
   // 3. Defuse raw HTML comment openers so agent prose cannot hide content or spoof markers,
   //    while preserving explicitly allowlisted automation markers (e.g. cooldown/cursor markers).
+  //    Reserved Pulld markers (`<!-- pulld:...`) are neutralized even inside code spans and fences
+  //    because downstream parsers scan raw bot comment bodies for control/dismissal markers.
   const preservedCommentSpans: Span[] = []
   if (options.preserveHtmlCommentPatterns) {
     for (const pattern of options.preserveHtmlCommentPatterns)
@@ -528,7 +530,9 @@ export function neutralizeGitHubMarkdown(
   let commentMatch = HTML_COMMENT_OPEN.exec(text)
   while (commentMatch !== null) {
     const idx = commentMatch.index
-    if (!(commentMode && inSpans(idx, protectedCodeSpans)) && !inSpans(idx, preservedCommentSpans))
+    const isReservedPulldMarker = /^<!--\s*pulld:/i.test(text.slice(idx, idx + 32))
+    const protectedByCode = commentMode && !isReservedPulldMarker && inSpans(idx, protectedCodeSpans)
+    if (!protectedByCode && !inSpans(idx, preservedCommentSpans))
       insertAt.add(idx + 1)
     commentMatch = HTML_COMMENT_OPEN.exec(text)
   }

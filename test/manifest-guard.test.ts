@@ -701,6 +701,69 @@ describe('manifest-guard semantic checks', () => {
     expect(checkManifestChange('package-lock.json', npmOptBefore, npmOptBefore, {
       importerManifestDeps: new Map([['.', { optionalDependencies: new Map([['fsevents', '^3.0.0']]) }]]),
     }).length).toBeGreaterThan(0)
+    // npm v1 lockfile optional dependency mismatch must also be rejected.
+    const npmV1OptBefore = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 1,
+      dependencies: {
+        fsevents: {
+          version: '2.3.2',
+          resolved: 'https://registry.npmjs.org/fsevents/-/fsevents-2.3.2.tgz',
+          integrity: 'sha512-opt',
+          optional: true,
+        },
+      },
+    })
+    expect(checkManifestChange('package-lock.json', npmV1OptBefore, npmV1OptBefore, {
+      importerManifestDeps: new Map([['.', { optionalDependencies: new Map([['fsevents', '^3.0.0']]) }]]),
+    }).length).toBeGreaterThan(0)
+    // Auto-installed peerDependencies recorded in pnpm-lock.yaml `importers['.'].dependencies` must be allowed when autoInstallPeers is enabled.
+    const peerLock = [
+      'lockfileVersion: \'9.0\'',
+      'settings:',
+      '  autoInstallPeers: true',
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      '      vue:',
+      '        specifier: ^3.5.0',
+      '        version: 3.5.13',
+      'packages:',
+      '  vue@3.5.13:',
+      '    resolution: {integrity: sha512-vue}',
+      'snapshots:',
+      '  vue@3.5.13: {}',
+      '',
+    ].join('\n')
+    const peerPkg = JSON.stringify({ name: 'demo', peerDependencies: { vue: '^3.5.0' } })
+    const peerSpecs = extractManifestDependencySpecs(peerPkg)!
+    expect(checkManifestChange('pnpm-lock.yaml', peerLock, peerLock, {
+      importerManifestDeps: new Map([['.', peerSpecs]]),
+    })).toEqual([])
+    expect(checkManifestChange('pnpm-lock.yaml', peerLock, peerLock, {
+      importerManifestDeps: new Map([['.', peerSpecs]]),
+      workspaceConfig: { autoInstallPeers: false },
+    }).length).toBeGreaterThan(0)
+    // Removing a catalog entry from workspace config while pnpm-lock.yaml still retains it must be rejected.
+    const catalogLock = [
+      'lockfileVersion: \'9.0\'',
+      'catalogs:',
+      '  default:',
+      '    yaml:',
+      '      specifier: ^2.9.1',
+      '      version: 2.9.1',
+      'importers:',
+      '  .: {}',
+      'packages:',
+      '  yaml@2.9.1:',
+      '    resolution: {integrity: sha512-aaa}',
+      'snapshots:',
+      '  yaml@2.9.1: {}',
+      '',
+    ].join('\n')
+    expect(checkManifestChange('pnpm-lock.yaml', catalogLock, catalogLock, {
+      workspaceConfig: { catalog: new Map() },
+    }).length).toBeGreaterThan(0)
     // Standalone v6/v8 pnpm-lock.yaml with top-level dependencies (no `importers:`) must pass when valid and fail when stale.
     const standaloneBefore = [
       'lockfileVersion: \'6.0\'',

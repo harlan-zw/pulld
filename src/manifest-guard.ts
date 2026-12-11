@@ -17,11 +17,14 @@ export interface ManifestDependencySpecs {
   dependencies?: ReadonlyMap<string, string>
   devDependencies?: ReadonlyMap<string, string>
   optionalDependencies?: ReadonlyMap<string, string>
+  peerDependencies?: ReadonlyMap<string, string>
+  optionalPeerDependencies?: ReadonlySet<string>
   overriddenDeps?: ReadonlySet<string>
   pnpmOverrides?: ReadonlyMap<string, string>
 }
 
 export interface WorkspaceLockfileConfig {
+  autoInstallPeers?: boolean
   overrides?: ReadonlyMap<string, string>
   catalog?: ReadonlyMap<string, string>
   catalogs?: ReadonlyMap<string, ReadonlyMap<string, string>>
@@ -945,7 +948,7 @@ export function hasPackageDependencyChanges(before: string | null, after: string
   const next = after === null ? {} : parseJson(after)
   if (!isObject(old) || !isObject(next))
     return true
-  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'overrides', 'resolutions'] as const) {
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'peerDependenciesMeta', 'overrides', 'resolutions'] as const) {
     if (!deepEqual(old[field], next[field]))
       return true
   }
@@ -979,10 +982,13 @@ export function extractWorkspaceLockfileConfig(workspaceYamlText: string): Works
   if (!isObject(parsed))
     return null
   const result: {
+    autoInstallPeers?: boolean
     overrides?: Map<string, string>
     catalog?: Map<string, string>
     catalogs?: Map<string, Map<string, string>>
   } = {}
+  if (typeof parsed.autoInstallPeers === 'boolean')
+    result.autoInstallPeers = parsed.autoInstallPeers
   if (isObject(parsed.overrides)) {
     const map = new Map<string, string>()
     for (const [k, v] of Object.entries(parsed.overrides)) {
@@ -1032,10 +1038,12 @@ export function extractManifestDependencySpecs(packageJsonText: string): Manifes
     dependencies?: Map<string, string>
     devDependencies?: Map<string, string>
     optionalDependencies?: Map<string, string>
+    peerDependencies?: Map<string, string>
+    optionalPeerDependencies?: Set<string>
     overriddenDeps?: Set<string>
     pnpmOverrides?: Map<string, string>
   } = {}
-  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const) {
     if (isObject(parsed[field])) {
       const map = new Map<string, string>()
       for (const [depName, spec] of Object.entries(parsed[field])) {
@@ -1044,6 +1052,15 @@ export function extractManifestDependencySpecs(packageJsonText: string): Manifes
       }
       result[field] = map
     }
+  }
+  if (isObject(parsed.peerDependenciesMeta)) {
+    const optionalPeers = new Set<string>()
+    for (const [peerName, meta] of Object.entries(parsed.peerDependenciesMeta)) {
+      if (isObject(meta) && meta.optional === true)
+        optionalPeers.add(peerName)
+    }
+    if (optionalPeers.size > 0)
+      result.optionalPeerDependencies = optionalPeers
   }
   const overridden = new Set<string>()
   const collectOverrides = (raw: unknown) => {
@@ -1300,9 +1317,52 @@ export function checkLockfileChange(
   for (const [selector, spec] of expectedOverrides)
     mergedOverrides[selector] = spec
 
+  const autoInstallPeers = options.workspaceConfig?.autoInstallPeers
+    ?? (primaryDoc && isObject(primaryDoc.settings) && typeof primaryDoc.settings.autoInstallPeers === 'boolean'
+      ? primaryDoc.settings.autoInstallPeers
+      : true)
+
   if (options.importerManifestDeps) {
     for (const [importer, depSpecs] of options.importerManifestDeps) {
       const optionalSpecs = depSpecs.optionalDependencies
+      const peerSpecs = depSpecs.peerDependencies
+      const validatePnpmImporterEntry = (
+        field: 'dependencies' | 'devDependencies' | 'optionalDependencies',
+        depName: string,
+        manifestSpec: string,
+        lockInfo: { entry: Json, doc: JsonObject },
+      ) => {
+        if (!isObject(lockInfo.entry))
+          return
+        const lockSpec = typeof lockInfo.entry.specifier === 'string' ? lockInfo.entry.specifier : undefined
+        const catalogSpec = manifestSpec.startsWith('catalog:')
+          ? resolveCatalogSpecifier(lockInfo.doc, manifestSpec, depName)
+          : null
+        const specMatches = lockSpec === manifestSpec || (catalogSpec !== null && lockSpec === catalogSpec)
+        if (!specMatches)
+          problems.push(`${filePath}: ${importer} ${field}.${depName} has stale specifier ${show(lockSpec)} (manifest declares ${show(manifestSpec)})`)
+        const effectiveSpec = catalogSpec ?? manifestSpec
+        const lockOld = oldImporters.get(JSON.stringify([0, importer, field, depName]))
+        const isUnchangedNonRegistry = !isSafeRegistrySpecifier(effectiveSpec)
+          && lockOld !== undefined
+          && deepEqual(lockOld[1], lockInfo.entry)
+        if (!isUnchangedNonRegistry && typeof lockInfo.entry.version === 'string') {
+          const concreteVer = extractConcreteLockfileVersion(lockInfo.entry.version)
+          const unconditionalOv = resolveUnconditionalOverride(mergedOverrides, depName)
+          if (unconditionalOv !== null) {
+            if (concreteVer !== null && isSafeRegistrySpecifier(unconditionalOv) && !satisfiesSemverSpecifier(concreteVer, unconditionalOv))
+              problems.push(`${filePath}: ${importer} ${field}.${depName} resolves stale version ${show(lockInfo.entry.version)} for override ${show(unconditionalOv)}`)
+          }
+          else if (
+            !depSpecs.overriddenDeps?.has(depName.toLowerCase())
+            && !hasTopLevelOverride(mergedOverrides, depName)
+            && concreteVer !== null
+            && !satisfiesSemverSpecifier(concreteVer, effectiveSpec)
+          ) {
+            problems.push(`${filePath}: ${importer} ${field}.${depName} resolves stale version ${show(lockInfo.entry.version)} for manifest specifier ${show(effectiveSpec)}`)
+          }
+        }
+      }
       for (const field of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
         const declared = depSpecs[field]
         const present = newImporterDeps.get(importer)?.get(field)
@@ -1315,45 +1375,28 @@ export function checkLockfileChange(
               problems.push(`${filePath}: ${importer} ${field} is missing retained manifest dependency ${show(depName)}`)
               continue
             }
-            if (!isObject(lockInfo.entry))
-              continue
-            const lockSpec = typeof lockInfo.entry.specifier === 'string' ? lockInfo.entry.specifier : undefined
-            const catalogSpec = manifestSpec.startsWith('catalog:')
-              ? resolveCatalogSpecifier(lockInfo.doc, manifestSpec, depName)
-              : null
-            const specMatches = lockSpec === manifestSpec || (catalogSpec !== null && lockSpec === catalogSpec)
-            if (!specMatches)
-              problems.push(`${filePath}: ${importer} ${field}.${depName} has stale specifier ${show(lockSpec)} (manifest declares ${show(manifestSpec)})`)
-            const effectiveSpec = catalogSpec ?? manifestSpec
-            const lockOld = oldImporters.get(JSON.stringify([0, importer, field, depName]))
-            const isUnchangedNonRegistry = !isSafeRegistrySpecifier(effectiveSpec)
-              && lockOld !== undefined
-              && deepEqual(lockOld[1], lockInfo.entry)
-            if (!isUnchangedNonRegistry && typeof lockInfo.entry.version === 'string') {
-              const concreteVer = extractConcreteLockfileVersion(lockInfo.entry.version)
-              const unconditionalOv = resolveUnconditionalOverride(mergedOverrides, depName)
-              if (unconditionalOv !== null) {
-                if (concreteVer !== null && isSafeRegistrySpecifier(unconditionalOv) && !satisfiesSemverSpecifier(concreteVer, unconditionalOv))
-                  problems.push(`${filePath}: ${importer} ${field}.${depName} resolves stale version ${show(lockInfo.entry.version)} for override ${show(unconditionalOv)}`)
-              }
-              else if (
-                !depSpecs.overriddenDeps?.has(depName.toLowerCase())
-                && !hasTopLevelOverride(mergedOverrides, depName)
-                && concreteVer !== null
-                && !satisfiesSemverSpecifier(concreteVer, effectiveSpec)
-              ) {
-                problems.push(`${filePath}: ${importer} ${field}.${depName} resolves stale version ${show(lockInfo.entry.version)} for manifest specifier ${show(effectiveSpec)}`)
-              }
-            }
+            validatePnpmImporterEntry(field, depName, manifestSpec, lockInfo)
           }
         }
-        // Check reverse direction: lockfile must not retain dependencies removed from the staged manifest.
+        // Check reverse direction: lockfile must not retain dependencies removed from the staged manifest,
+        // while allowing auto-installed peerDependencies in `dependencies` when `autoInstallPeers` is enabled.
         if (present) {
-          for (const lockDepName of present.keys()) {
+          for (const [lockDepName, lockInfo] of present) {
             const declaredInField = declared?.has(lockDepName) === true
               && !(field === 'dependencies' && optionalSpecs?.has(lockDepName))
-            if (!declaredInField)
-              problems.push(`${filePath}: ${importer} ${field}.${lockDepName} is stale (removed from manifest)`)
+            if (declaredInField)
+              continue
+            if (
+              field === 'dependencies'
+              && autoInstallPeers
+              && peerSpecs?.has(lockDepName) === true
+              && !depSpecs.devDependencies?.has(lockDepName)
+              && !optionalSpecs?.has(lockDepName)
+            ) {
+              validatePnpmImporterEntry('dependencies', lockDepName, peerSpecs.get(lockDepName)!, lockInfo)
+              continue
+            }
+            problems.push(`${filePath}: ${importer} ${field}.${lockDepName} is stale (removed from manifest)`)
           }
         }
       }
@@ -1444,11 +1487,25 @@ export function checkLockfileChange(
         }
       }
     }
-    if (options.workspaceConfig?.catalog)
-      checkCatalogMap('default', options.workspaceConfig.catalog)
-    if (options.workspaceConfig?.catalogs) {
-      for (const [catName, stagedCat] of options.workspaceConfig.catalogs)
-        checkCatalogMap(catName, stagedCat)
+    if (options.workspaceConfig) {
+      if (options.workspaceConfig.catalog)
+        checkCatalogMap('default', options.workspaceConfig.catalog)
+      if (options.workspaceConfig.catalogs) {
+        for (const [catName, stagedCat] of options.workspaceConfig.catalogs)
+          checkCatalogMap(catName, stagedCat)
+      }
+      // Check reverse direction: lockfile must not retain catalog entries removed from workspace config.
+      for (const [catName, lockCat] of Object.entries(lockCatalogs)) {
+        if (!isObject(lockCat))
+          continue
+        const stagedCat = catName === 'default'
+          ? options.workspaceConfig.catalog
+          : options.workspaceConfig.catalogs?.get(catName)
+        for (const pkgName of Object.keys(lockCat)) {
+          if (!stagedCat?.has(pkgName))
+            problems.push(`${filePath}: catalogs.${catName}.${pkgName} is stale (removed from workspace config)`)
+        }
+      }
     }
   }
 
@@ -1941,16 +1998,17 @@ export function checkNpmLockfileChange(
         }
       }
       else if (next.lockfileVersion === 1 && importer === '.' && isObject(next.dependencies)) {
-        for (const field of ['dependencies', 'devDependencies'] as const) {
+        for (const field of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
           const declared = depSpecs[field]
           if (!declared || declared.size === 0)
             continue
           for (const [depName, manifestSpec] of declared) {
-            if (optionalSpecs?.has(depName))
+            if (field === 'dependencies' && optionalSpecs?.has(depName))
               continue
             const depEntry = next.dependencies[depName]
             if (!isObject(depEntry)) {
-              problems.push(`${filePath}: dependencies is missing retained manifest dependency ${show(depName)}`)
+              if (field !== 'optionalDependencies')
+                problems.push(`${filePath}: dependencies is missing retained manifest dependency ${show(depName)}`)
               continue
             }
             if (
