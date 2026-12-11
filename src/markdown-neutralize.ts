@@ -530,7 +530,10 @@ export function neutralizeGitHubMarkdown(
   let commentMatch = HTML_COMMENT_OPEN.exec(text)
   while (commentMatch !== null) {
     const idx = commentMatch.index
-    const isReservedPulldMarker = /^<!--\s*pulld:/i.test(text.slice(idx, idx + 32))
+    let afterOpen = idx + 4
+    while (afterOpen < text.length && /\s/.test(text[afterOpen]!))
+      afterOpen++
+    const isReservedPulldMarker = text.slice(afterOpen, afterOpen + 6).toLowerCase() === 'pulld:'
     const protectedByCode = commentMode && !isReservedPulldMarker && inSpans(idx, protectedCodeSpans)
     if (!protectedByCode && !inSpans(idx, preservedCommentSpans))
       insertAt.add(idx + 1)

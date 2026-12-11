@@ -767,7 +767,8 @@ describe('manifest-guard semantic checks', () => {
     expect(checkManifestChange('pnpm-lock.yaml', peerLock, emptyPeerLock, {
       importerManifestDeps: new Map([['.', optionalPeerSpecs]]),
     })).toEqual([])
-    // Removing the last dependency from an npm v1 lockfile is allowed when the staged manifest confirms it is empty.
+    // Removing the last dependency from an npm v1 lockfile is allowed when the staged manifest confirms it is empty,
+    // while a required v1 dependency missing its locked version is rejected.
     expect(checkManifestChange('package-lock.json', npmV1OptBefore, JSON.stringify({
       name: 'demo',
       lockfileVersion: 1,
@@ -775,6 +776,18 @@ describe('manifest-guard semantic checks', () => {
     }), {
       importerManifestDeps: new Map([['.', {}]]),
     })).toEqual([])
+    expect(checkManifestChange('package-lock.json', npmV1OptBefore, JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 1,
+      dependencies: { yaml: {} },
+    }), {
+      importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', '^2.9.1']]) }]]),
+    }).length).toBeGreaterThan(0)
+    // Disabling settings.autoInstallPeers in pnpm-lock.yaml without workspace config authorization must be rejected.
+    const disabledPeersLock = peerLock.replace('autoInstallPeers: true', 'autoInstallPeers: false')
+    expect(checkManifestChange('pnpm-lock.yaml', peerLock, disabledPeersLock, {
+      importerManifestDeps: new Map([['.', peerSpecs]]),
+    }).length).toBeGreaterThan(0)
     // Removing a catalog entry from workspace config while pnpm-lock.yaml still retains it must be rejected.
     const catalogLock = [
       'lockfileVersion: \'9.0\'',

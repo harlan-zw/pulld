@@ -1317,10 +1317,20 @@ export function checkLockfileChange(
   for (const [selector, spec] of expectedOverrides)
     mergedOverrides[selector] = spec
 
-  const autoInstallPeers = options.workspaceConfig?.autoInstallPeers
-    ?? (primaryDoc && isObject(primaryDoc.settings) && typeof primaryDoc.settings.autoInstallPeers === 'boolean'
-      ? primaryDoc.settings.autoInstallPeers
-      : true)
+  const oldAutoInstallPeers = oldDocs[0] && isObject(oldDocs[0].settings) && typeof oldDocs[0].settings.autoInstallPeers === 'boolean'
+    ? oldDocs[0].settings.autoInstallPeers
+    : undefined
+  const nextAutoInstallPeers = primaryDoc && isObject(primaryDoc.settings) && typeof primaryDoc.settings.autoInstallPeers === 'boolean'
+    ? primaryDoc.settings.autoInstallPeers
+    : undefined
+  const wsAutoInstallPeers = options.workspaceConfig?.autoInstallPeers
+  if (wsAutoInstallPeers !== undefined && nextAutoInstallPeers !== undefined && wsAutoInstallPeers !== nextAutoInstallPeers) {
+    problems.push(`${filePath}: settings.autoInstallPeers (${String(nextAutoInstallPeers)}) conflicts with workspace config (${String(wsAutoInstallPeers)})`)
+  }
+  else if (wsAutoInstallPeers === undefined && before !== null && oldAutoInstallPeers !== nextAutoInstallPeers && nextAutoInstallPeers === false) {
+    problems.push(`${filePath}: disables settings.autoInstallPeers without workspace config authorization`)
+  }
+  const autoInstallPeers = wsAutoInstallPeers ?? oldAutoInstallPeers ?? nextAutoInstallPeers ?? true
 
   if (options.importerManifestDeps) {
     for (const [importer, depSpecs] of options.importerManifestDeps) {
@@ -2041,13 +2051,17 @@ export function checkNpmLockfileChange(
               continue
             }
             if (
-              typeof depEntry.version === 'string'
-              && !depSpecs.overriddenDeps?.has(depName.toLowerCase())
+              !depSpecs.overriddenDeps?.has(depName.toLowerCase())
               && !rootOverridden?.has(depName.toLowerCase())
             ) {
-              const concreteVer = extractConcreteLockfileVersion(depEntry.version)
-              if (concreteVer !== null && !satisfiesSemverSpecifier(concreteVer, manifestSpec))
-                problems.push(`${filePath}: dependencies.${depName} resolves stale version ${show(depEntry.version)} for manifest specifier ${show(manifestSpec)}`)
+              if (typeof depEntry.version !== 'string' || depEntry.version.trim().length === 0) {
+                problems.push(`${filePath}: dependencies.${depName} is missing valid locked version`)
+              }
+              else if (isSafeRegistrySpecifier(manifestSpec)) {
+                const concreteVer = extractConcreteLockfileVersion(depEntry.version)
+                if (concreteVer === null || !satisfiesSemverSpecifier(concreteVer, manifestSpec))
+                  problems.push(`${filePath}: dependencies.${depName} resolves stale version ${show(depEntry.version)} for manifest specifier ${show(manifestSpec)}`)
+              }
             }
           }
         }

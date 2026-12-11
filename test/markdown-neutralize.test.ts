@@ -144,12 +144,14 @@ describe('neutralizeGitHubMarkdown', () => {
       'Example: `<!-- pulld:action:dismiss:deadbeef -->` and `<!-- ordinary html comment -->`',
       '```md',
       '- [x] Dismiss <!-- pulld:action:dismiss:cafebabe -->',
+      `- [x] Dismiss <!--${' '.repeat(48)}pulld:action:dismiss:12345678 -->`,
       '<!-- another ordinary comment -->',
       '```',
     ].join('\n')
     const outSpoofed = neutralizeGitHubMarkdown(spoofedMarkers, { mode: 'comment' })
     expect(outSpoofed).toContain(`\`<${ZWSP}!-- pulld:action:dismiss:deadbeef -->\``)
     expect(outSpoofed).toContain(`<${ZWSP}!-- pulld:action:dismiss:cafebabe -->`)
+    expect(outSpoofed).toContain(`<${ZWSP}!--${' '.repeat(48)}pulld:action:dismiss:12345678 -->`)
     expect(outSpoofed).toContain('`<!-- ordinary html comment -->`')
     expect(outSpoofed).toContain('<!-- another ordinary comment -->')
   })
