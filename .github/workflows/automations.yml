@@ -415,6 +415,7 @@ jobs:
           COLLECT_OUTPUT_FILE="$COLLECT_OUTPUT_FILE" \
           /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
             const fs = require("node:fs")
+            const path = require("node:path")
             const { spawnSync } = require("node:child_process")
 
             const VALID_KEY = /^[A-Z][A-Z0-9_]{0,127}$/
@@ -503,14 +504,14 @@ jobs:
             for (const value of Object.values(parsedSecrets)) {
               if (value.length === 0)
                 continue
+              scrubTargets.add(value)
               for (const line of value.split(/\r?\n/)) {
-                if (line.length > 0)
+                if (line.length > 0) {
                   process.stdout.write(`::add-mask::${line}\n`)
-                if (line.length >= 4)
                   scrubTargets.add(line)
+                }
               }
               if (value.length >= 4) {
-                scrubTargets.add(value)
                 const encoded = encodeURIComponent(value)
                 if (encoded.length >= 4)
                   scrubTargets.add(encoded)
@@ -518,6 +519,51 @@ jobs:
               if (value.length >= 8)
                 scrubTargets.add(Buffer.from(value, "utf8").toString("base64"))
             }
+            const sortedTargets = [...scrubTargets].sort((a, b) => b.length - a.length)
+            const scrubText = (input) => {
+              let out = input
+              for (const target of sortedTargets)
+                out = out.replaceAll(target, "[REDACTED]")
+              return out
+            }
+
+            const SKIP_DIRS = new Set([".git", "node_modules"])
+            const snapshotWorkspace = (rootDir) => {
+              const map = new Map()
+              const walk = (dir) => {
+                let entries
+                try {
+                  entries = fs.readdirSync(dir, { withFileTypes: true })
+                }
+                catch {
+                  return
+                }
+                for (const entry of entries) {
+                  if (entry.isSymbolicLink())
+                    continue
+                  const full = path.join(dir, entry.name)
+                  if (entry.isDirectory()) {
+                    if (!SKIP_DIRS.has(entry.name))
+                      walk(full)
+                    continue
+                  }
+                  if (!entry.isFile())
+                    continue
+                  try {
+                    const st = fs.lstatSync(full)
+                    map.set(full, `${st.size}:${st.mtimeMs}:${st.ctimeMs}`)
+                  }
+                  catch {
+                    // Ignore transient files
+                  }
+                }
+              }
+              walk(rootDir)
+              return map
+            }
+
+            const workspaceRoot = process.cwd()
+            const beforeFiles = sortedTargets.length > 0 ? snapshotWorkspace(workspaceRoot) : null
 
             const cleanEnv = {
               PATH: process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -544,11 +590,34 @@ jobs:
               fs.closeSync(outFd)
             }
 
+            if (beforeFiles !== null && sortedTargets.length > 0) {
+              const afterFiles = snapshotWorkspace(workspaceRoot)
+              for (const [fullPath, sig] of afterFiles.entries()) {
+                const changed = beforeFiles.get(fullPath) !== sig
+                const isCheckinReport = path.basename(fullPath) === ".checkin.json"
+                if (!changed && !isCheckinReport)
+                  continue
+                try {
+                  const st = fs.lstatSync(fullPath)
+                  if (!st.isFile() || st.size === 0 || st.size > 10 * 1024 * 1024)
+                    continue
+                  const buf = fs.readFileSync(fullPath)
+                  if (buf.includes(0))
+                    continue
+                  const text = buf.toString("utf8")
+                  const scrubbed = scrubText(text)
+                  if (scrubbed !== text)
+                    fs.writeFileSync(fullPath, scrubbed, "utf8")
+                }
+                catch {
+                  // Ignore unreadable or removed files
+                }
+              }
+            }
+
             let raw = fs.readFileSync(process.env.COLLECT_OUTPUT_FILE, "utf8")
             fs.rmSync(process.env.COLLECT_OUTPUT_FILE, { force: true })
-            const sortedTargets = [...scrubTargets].sort((a, b) => b.length - a.length)
-            for (const secret of sortedTargets)
-              raw = raw.replaceAll(secret, "[REDACTED]")
+            raw = scrubText(raw)
             const scrubbedOutput = raw.length > 32000 ? raw.slice(-32000) : raw
 
             const ctx = fs.existsSync(process.env.CONTEXT_PATH)

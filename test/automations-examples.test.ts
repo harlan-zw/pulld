@@ -3356,6 +3356,7 @@ describe('examples/automations/daily-checkin.ts', () => {
       .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${outputFile}"`)
 
     const collectSecret = 'ck_live_secret_value_987654321'
+    const shortSecret = 'z9!'
     const leakedParentToken = 'ghp_parent_runner_token_do_not_expose'
     const { stdout } = await execFileAsync('bash', ['-c', scriptBody], {
       cwd: tempDir,
@@ -3363,20 +3364,32 @@ describe('examples/automations/daily-checkin.ts', () => {
         PATH: process.env.PATH,
         HOME: tempDir,
         GITHUB_TOKEN: leakedParentToken,
-        COLLECT_COMMAND: 'printf "secret=%s parent=%s\\n" "$CHECKIN_API_KEY" "$(printenv GITHUB_TOKEN || echo unset)"',
-        COLLECT_SECRETS: `CHECKIN_API_KEY=${collectSecret}`,
+        COLLECT_COMMAND: 'printf "secret=%s short=%s parent=%s\\n" "$CHECKIN_API_KEY" "$SHORT_PIN" "$(printenv GITHUB_TOKEN || echo unset)"; printf \'{"leaked":"%s","pin":"%s"}\\n\' "$CHECKIN_API_KEY" "$SHORT_PIN" > .checkin.json; mkdir -p reports && printf "report=%s\\n" "$CHECKIN_API_KEY" > reports/custom.txt',
+        COLLECT_SECRETS: `CHECKIN_API_KEY=${collectSecret}\nSHORT_PIN=${shortSecret}`,
       },
     })
     expect(stdout).toContain(`::add-mask::${collectSecret}`)
+    expect(stdout).toContain(`::add-mask::${shortSecret}`)
     const writtenCtx = JSON.parse(await readFile(contextPath, 'utf8')) as {
       collectExitCode: number
       collectOutput: string
     }
     expect(writtenCtx.collectExitCode).toBe(0)
     expect(writtenCtx.collectOutput).toContain('secret=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('short=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('parent=unset')
     expect(writtenCtx.collectOutput).not.toContain(collectSecret)
+    expect(writtenCtx.collectOutput).not.toContain(shortSecret)
     expect(writtenCtx.collectOutput).not.toContain(leakedParentToken)
+
+    // Report files written by collect-command (including .checkin.json and nested files) are also scrubbed before snapshotting
+    const checkinFile = await readFile(join(tempDir, '.checkin.json'), 'utf8')
+    expect(checkinFile).not.toContain(collectSecret)
+    expect(checkinFile).not.toContain(shortSecret)
+    expect(checkinFile).toContain('[REDACTED]')
+    const nestedReport = await readFile(join(tempDir, 'reports/custom.txt'), 'utf8')
+    expect(nestedReport).not.toContain(collectSecret)
+    expect(nestedReport).toContain('[REDACTED]')
 
     // Reserved keys like GITHUB_TOKEN, PULLD_*, NODE_OPTIONS, LD_PRELOAD, PATH, BASH_ENV must fail closed
     for (const forbidden of ['GITHUB_TOKEN=bad', 'PULLD_RELAY_URL=bad', 'NODE_OPTIONS=--eval=1', 'LD_PRELOAD=/tmp/x.so', 'PATH=/tmp', 'BASH_ENV=/tmp/x']) {

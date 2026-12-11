@@ -173,6 +173,11 @@ interface DaemonDisconnectRow extends Record<string, SqlStorageValue> {
   expires_at: number
 }
 
+interface ClientDisconnectRow extends Record<string, SqlStorageValue> {
+  job_id: string
+  expires_at: number
+}
+
 interface DaemonPendingFrameRow extends Record<string, SqlStorageValue> {
   id: number
   daemon_id: string
@@ -186,6 +191,7 @@ const SNAPSHOT_CHUNK_BYTES = 512 * 1024
 const COMPLETED_JOB_TTL_MS = 24 * 60 * 60 * 1000
 const CONCURRENCY_RETRY_DELAY_MS = 1_000
 export const DAEMON_DISCONNECT_GRACE_MS = 30_000
+export const CLIENT_DISCONNECT_GRACE_MS = 30_000
 const DEFAULT_POOL_NAME = 'default'
 const POOL_NAME_PATTERN = /^[\w.-]{1,64}$/
 const ID_PATTERN = /^[\w-]{4,128}$/
@@ -590,6 +596,12 @@ export class BridgeRelay extends DurableObject<Env> {
       )
     `)
     sql.exec(`
+      CREATE TABLE IF NOT EXISTS client_disconnects (
+        job_id TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      )
+    `)
+    sql.exec(`
       CREATE TABLE IF NOT EXISTS daemon_pending_frames (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         daemon_id TEXT NOT NULL,
@@ -698,7 +710,7 @@ export class BridgeRelay extends DurableObject<Env> {
       await this.scheduleDaemonDisconnectGrace(attachment.daemonId, ws)
     }
     else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
-      await this.cancelJob(attachment.jobId, 'Client disconnected.')
+      await this.scheduleClientDisconnectGrace(attachment.jobId, ws)
     }
     safeClose(ws, code, reason)
   }
@@ -711,7 +723,7 @@ export class BridgeRelay extends DurableObject<Env> {
       await this.scheduleDaemonDisconnectGrace(attachment.daemonId, ws)
     }
     else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
-      await this.cancelJob(attachment.jobId, 'Client disconnected.')
+      await this.scheduleClientDisconnectGrace(attachment.jobId, ws)
     }
     safeClose(ws, 1011, 'WebSocket error.')
   }
@@ -728,6 +740,16 @@ export class BridgeRelay extends DurableObject<Env> {
       this.ctx.storage.sql.exec('DELETE FROM daemon_disconnects WHERE daemon_id = ?', row.daemon_id)
       if (!this.findDaemonSocket(row.daemon_id))
         await this.failJobsForDaemon(row.daemon_id, 'Daemon disconnected.')
+    }
+
+    // 0b. Cancel jobs for cancelOnDisconnect clients whose reconnect grace window expired without reconnecting.
+    const expiredClientDisconnects = this.ctx.storage.sql
+      .exec<ClientDisconnectRow>('SELECT job_id, expires_at FROM client_disconnects WHERE expires_at <= ?', now)
+      .toArray()
+    for (const row of expiredClientDisconnects) {
+      this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', row.job_id)
+      if (!this.findJobClientSocket(row.job_id, undefined, true))
+        await this.cancelJob(row.job_id, 'Client disconnected.')
     }
 
     // 1. Purge expired SQLite snapshots and snapshot ownership bindings.
@@ -749,6 +771,7 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id NOT IN (SELECT id FROM jobs)')
     this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id NOT IN (SELECT id FROM jobs)')
     this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id NOT IN (SELECT id FROM jobs)')
+    this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id NOT IN (SELECT id FROM jobs)')
 
     // 4. Retry any queued jobs waiting on concurrency backoff or cleanup.
     this.dispatchQueuedJobs()
@@ -760,6 +783,10 @@ export class BridgeRelay extends DurableObject<Env> {
       ?.min_ts ?? null
     const nextDisconnectGrace = this.ctx.storage.sql
       .exec<MinTsRow>('SELECT MIN(expires_at) AS min_ts FROM daemon_disconnects')
+      .toArray()[0]
+      ?.min_ts ?? null
+    const nextClientDisconnectGrace = this.ctx.storage.sql
+      .exec<MinTsRow>('SELECT MIN(expires_at) AS min_ts FROM client_disconnects')
       .toArray()[0]
       ?.min_ts ?? null
     const nextCompletedJobUpdated = this.ctx.storage.sql
@@ -774,6 +801,8 @@ export class BridgeRelay extends DurableObject<Env> {
       candidates.push(nextSnapshot)
     if (nextDisconnectGrace !== null)
       candidates.push(nextDisconnectGrace)
+    if (nextClientDisconnectGrace !== null)
+      candidates.push(nextClientDisconnectGrace)
     if (nextR2Snapshot !== null)
       candidates.push(nextR2Snapshot)
     if (nextCompletedJobUpdated !== null)
@@ -1603,8 +1632,11 @@ export class BridgeRelay extends DurableObject<Env> {
     }
     server.serializeAttachment(attachment)
 
-    if (initialJob)
+    if (initialJob) {
+      if (cancelOnDisconnect)
+        this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', initialJob.id)
       this.replayJobEventsToClient(server, initialJob, afterSeq)
+    }
 
     return new Response(null, { status: 101, webSocket: client })
   }
@@ -1846,6 +1878,7 @@ export class BridgeRelay extends DurableObject<Env> {
       this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', jobId)
       this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', jobId)
       this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', jobId)
+      this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', jobId)
       await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
       this.dispatchQueuedJobs()
     }
@@ -1897,19 +1930,31 @@ export class BridgeRelay extends DurableObject<Env> {
           supportsTools = true
         }
 
+        const nextSocketId = attachment.socketId || crypto.randomUUID()
+        const effectiveCancelOnDisconnect = frame.cancelOnDisconnect ?? attachment.cancelOnDisconnect
         const nextAttachment: ClientSocketAttachment = {
           role: 'client',
           authenticated: true,
           authKind: attachment.authKind,
-          socketId: attachment.socketId || crypto.randomUUID(),
+          socketId: nextSocketId,
           ...(attachment.repo !== undefined ? { repo: attachment.repo } : {}),
           ...(attachment.ownerRun !== undefined ? { ownerRun: attachment.ownerRun } : {}),
           ...(attachment.maxTrustTier !== undefined ? { maxTrustTier: attachment.maxTrustTier } : {}),
           jobId: frame.jobId,
-          cancelOnDisconnect: frame.cancelOnDisconnect ?? attachment.cancelOnDisconnect,
+          cancelOnDisconnect: effectiveCancelOnDisconnect,
           ...(supportsTools ? { supportsTools: true } : {}),
         }
         ws.serializeAttachment(nextAttachment)
+        if (effectiveCancelOnDisconnect)
+          this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', frame.jobId)
+        if (supportsTools) {
+          // Rebind any in-flight tool calls for this job to the authenticated replacement client socket.
+          this.ctx.storage.sql.exec(
+            'UPDATE tool_pending_calls SET socket_id = ? WHERE job_id = ?',
+            nextSocketId,
+            frame.jobId,
+          )
+        }
         this.replayJobEventsToClient(ws, job, frame.afterSeq)
         return
       }
@@ -2098,6 +2143,7 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', jobId)
     this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', jobId)
     this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', jobId)
+    this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', jobId)
     await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
     this.dispatchQueuedJobs()
     return 'cancelled'
@@ -2114,6 +2160,21 @@ export class BridgeRelay extends DurableObject<Env> {
       JSON.stringify(frame),
       Date.now(),
     )
+  }
+
+  private async scheduleClientDisconnectGrace(jobId: string, closingWs: WebSocket): Promise<void> {
+    if (this.findJobClientSocket(jobId, closingWs, true))
+      return
+    const job = this.getJob(jobId)
+    if (!job || isTerminalState(job.state))
+      return
+    const expiresAt = Date.now() + CLIENT_DISCONNECT_GRACE_MS
+    this.ctx.storage.sql.exec(
+      'INSERT OR REPLACE INTO client_disconnects (job_id, expires_at) VALUES (?, ?)',
+      jobId,
+      expiresAt,
+    )
+    await this.scheduleCleanupAlarm(expiresAt)
   }
 
   private async scheduleDaemonDisconnectGrace(daemonId: string, closingWs: WebSocket): Promise<void> {
@@ -2170,6 +2231,7 @@ export class BridgeRelay extends DurableObject<Env> {
         this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', job.id)
         this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', job.id)
         this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', job.id)
+        this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', job.id)
       }
       if (latestTs > 0)
         await this.scheduleCleanupAlarm(latestTs + COMPLETED_JOB_TTL_MS)
@@ -2236,6 +2298,7 @@ export class BridgeRelay extends DurableObject<Env> {
       this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', job.id)
       this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', job.id)
       this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', job.id)
+      this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', job.id)
     }
 
     await this.scheduleCleanupAlarm(latestTs + COMPLETED_JOB_TTL_MS)
@@ -2347,6 +2410,20 @@ export class BridgeRelay extends DurableObject<Env> {
         continue
       if (candidate.attachment.daemonId === daemonId)
         return candidate
+    }
+    return null
+  }
+
+  private findJobClientSocket(jobId: string, excludeSocket?: WebSocket, requireCancelOnDisconnect = false): WebSocket | null {
+    for (const socket of this.ctx.getWebSockets('client')) {
+      if (socket === excludeSocket || socket.readyState !== WebSocket.OPEN)
+        continue
+      const attachment = parseSocketAttachment(socket.deserializeAttachment())
+      if (attachment?.role !== 'client' || attachment.jobId !== jobId)
+        continue
+      if (requireCancelOnDisconnect && !attachment.cancelOnDisconnect)
+        continue
+      return socket
     }
     return null
   }
