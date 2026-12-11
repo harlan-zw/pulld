@@ -585,6 +585,14 @@ jobs:
                     changed = true
                   return next
                 }
+                if (typeof val === "number" || typeof val === "boolean") {
+                  const rawScalar = String(val)
+                  if (scrubText(rawScalar) !== rawScalar) {
+                    changed = true
+                    return "[REDACTED]"
+                  }
+                  return val
+                }
                 if (Array.isArray(val))
                   return val.map(walk)
                 if (val !== null && typeof val === "object") {

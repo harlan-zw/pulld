@@ -227,6 +227,7 @@ interface ToolRunContext {
 type SqlToken
   = | { kind: 'space', text: ' ' }
     | { kind: 'word', text: string, upper: string }
+    | { kind: 'param', text: string }
     | { kind: 'double-quoted', text: string }
     | { kind: 'quoted-ident', text: string }
     | { kind: 'literal', text: string }
@@ -327,6 +328,38 @@ function isSingleAssignmentEquals(tokens: readonly SqlToken[], eqIdx: number): b
   return !(immediateNext?.kind === 'punct' && immediateNext.text === '=')
 }
 
+function isUpdateSetKeyword(tokens: readonly SqlToken[], setIdx: number): boolean {
+  const setToken = tokens[setIdx]
+  if (setToken?.kind !== 'word' || setToken.upper !== 'SET')
+    return false
+  let depth = 0
+  for (let idx = setIdx - 1; idx >= 0; idx--) {
+    const token = tokens[idx]!
+    if (token.kind === 'punct' && token.text === ')') {
+      depth++
+      continue
+    }
+    if (token.kind === 'punct' && token.text === '(') {
+      if (depth > 0) {
+        depth--
+        continue
+      }
+      return false
+    }
+    if (depth > 0)
+      continue
+    if (token.kind === 'punct' && token.text === ';')
+      return false
+    if (token.kind === 'word') {
+      if (token.upper === 'UPDATE')
+        return true
+      if (token.upper === 'SET' || UPDATE_SET_BOUNDARY_KEYWORDS.has(token.upper))
+        return false
+    }
+  }
+  return false
+}
+
 function isInUpdateSetClause(tokens: readonly SqlToken[], startIdx: number): boolean {
   let depth = 0
   for (let idx = startIdx; idx >= 0; idx--) {
@@ -348,7 +381,7 @@ function isInUpdateSetClause(tokens: readonly SqlToken[], startIdx: number): boo
       return false
     if (token.kind === 'word') {
       if (token.upper === 'SET')
-        return true
+        return isUpdateSetKeyword(tokens, idx)
       if (UPDATE_SET_BOUNDARY_KEYWORDS.has(token.upper))
         return false
     }
@@ -395,7 +428,7 @@ function isUpdateSetRowValueColumn(tokens: readonly SqlToken[], index: number): 
 
   const beforeOpenIdx = findNonSpaceTokenIndex(tokens, openIdx - 1, -1)
   const beforeOpen = beforeOpenIdx >= 0 ? tokens[beforeOpenIdx] : undefined
-  if (beforeOpen?.kind === 'word' && beforeOpen.upper === 'SET')
+  if (beforeOpenIdx >= 0 && isUpdateSetKeyword(tokens, beforeOpenIdx))
     return true
   if (beforeOpen?.kind === 'punct' && beforeOpen.text === ',')
     return isInUpdateSetClause(tokens, beforeOpenIdx - 1)
@@ -416,7 +449,7 @@ function isUnambiguousDoubleQuotedIdentifier(tokens: readonly SqlToken[], index:
 
   // UPDATE "t" SET "col1" = ?, "col2" = ? (including ON CONFLICT ... DO UPDATE SET)
   if (isSingleAssignmentEquals(tokens, nextIdx)) {
-    if (prev?.kind === 'word' && prev.upper === 'SET')
+    if (prevIdx >= 0 && isUpdateSetKeyword(tokens, prevIdx))
       return true
     if (prev?.kind === 'punct' && prev.text === ',' && isInUpdateSetClause(tokens, prevIdx - 1))
       return true
@@ -630,6 +663,25 @@ export function stripSqlLiterals(rawQuery: string): string {
         }
       }
       tokens.push({ kind: 'literal', text: '?' })
+      continue
+    }
+
+    // SQLite named bind parameters: :name, @name, $name (must never be mistaken for SQL keywords such as SET)
+    if ((ch === ':' || ch === '@' || ch === '$') && isIdentStart(next)) {
+      const start = i
+      i += 2
+      while (i < len) {
+        if (isIdentCont(rawQuery[i]!)) {
+          i++
+          continue
+        }
+        if (rawQuery[i] === ':' && rawQuery[i + 1] === ':') {
+          i += 2
+          continue
+        }
+        break
+      }
+      tokens.push({ kind: 'param', text: rawQuery.slice(start, i) })
       continue
     }
 
