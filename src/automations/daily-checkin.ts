@@ -1,11 +1,13 @@
 import type { AutomationContext, AutomationScriptReturn } from '../automation.ts'
 import type { JsonValue } from '../types.ts'
-import { readFile, realpath } from 'node:fs/promises'
+import { readFile, realpath, stat } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path'
 
 export const secrets = [] as const
 
 const DEFAULT_REPORT_PATH = '.checkin.json'
+const MAX_REPORT_BYTES = 10 * 1024 * 1024
+const FORBIDDEN_REPORT_SEGMENTS = new Set(['.git', 'node_modules'])
 
 type CheckinCoverage = string | {
   complete?: boolean
@@ -47,6 +49,10 @@ interface CheckinReport {
 const GREEN_SEVERITIES = new Set(['green', 'ok', 'pass', 'passed', 'healthy'])
 const PASSING_STATUSES = new Set(['green', 'ok', 'pass', 'passed', 'healthy', 'skipped'])
 
+function hasForbiddenReportSegment(relPath: string): boolean {
+  return relPath.split(/[\\/]/).some(segment => FORBIDDEN_REPORT_SEGMENTS.has(segment))
+}
+
 function resolveReportPath(workspaceDir: string, rawPath: string | undefined): string {
   const requested = rawPath?.trim() || DEFAULT_REPORT_PATH
   if (isAbsolute(requested) || requested.includes('\0'))
@@ -55,6 +61,8 @@ function resolveReportPath(workspaceDir: string, rawPath: string | undefined): s
   const rel = relative(workspaceDir, resolved)
   if (!rel || rel.startsWith('..') || isAbsolute(rel))
     throw new Error(`CHECKIN_REPORT_PATH escapes workspace directory (got "${requested}").`)
+  if (hasForbiddenReportSegment(rel))
+    throw new Error(`CHECKIN_REPORT_PATH cannot reside inside .git or node_modules (got "${requested}").`)
   return resolved
 }
 
@@ -130,11 +138,22 @@ export default async function dailyCheckin(ctx: AutomationContext): Promise<Auto
     const realRel = relative(workspaceReal, reportReal)
     if (!realRel || realRel.startsWith('..') || isAbsolute(realRel))
       throw new Error(`CHECKIN_REPORT_PATH symlink escapes workspace directory.`)
+    if (hasForbiddenReportSegment(realRel))
+      throw new Error(`CHECKIN_REPORT_PATH symlink resolves inside .git or node_modules.`)
+    const reportStat = await stat(reportReal)
+    if (reportStat.size > MAX_REPORT_BYTES)
+      throw new Error(`Daily check-in report exceeds ${MAX_REPORT_BYTES} bytes.`)
     rawText = await readFile(reportReal, 'utf8')
   }
   catch (error: unknown) {
-    if (error instanceof Error && error.message.includes('symlink escapes workspace'))
+    if (
+      error instanceof Error
+      && (error.message.includes('symlink escapes workspace')
+        || error.message.includes('resolves inside .git or node_modules')
+        || error.message.includes('exceeds '))
+    ) {
       throw error
+    }
     throw new Error(`Daily check-in report not found at "${ctx.env?.CHECKIN_REPORT_PATH?.trim() || DEFAULT_REPORT_PATH}". Collect it before invoking automations.yml.`)
   }
 

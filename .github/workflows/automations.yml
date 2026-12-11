@@ -606,7 +606,8 @@ jobs:
                 const parsed = JSON.parse(text)
                 const { value, changed } = scrubJsonTree(parsed)
                 if (changed)
-                  return { text: scrubText(JSON.stringify(value, null, 2)), changed: true }
+                  return { text: JSON.stringify(value, null, 2), changed: true }
+                return { text, changed: false }
               }
               catch {
                 // Non-JSON text falls back to raw string scrubbing.
@@ -615,21 +616,19 @@ jobs:
               return { text: scrubbed, changed: scrubbed !== text }
             }
 
+            const MAX_SCRUB_FILE_BYTES = 10 * 1024 * 1024
             const SKIP_DIRS = new Set([".git", "node_modules"])
             const snapshotWorkspace = (rootDir) => {
               const map = new Map()
               const walk = (dir) => {
-                let entries
-                try {
-                  entries = fs.readdirSync(dir, { withFileTypes: true })
-                }
-                catch {
-                  return
-                }
+                const entries = fs.readdirSync(dir, { withFileTypes: true })
                 for (const entry of entries) {
-                  if (entry.isSymbolicLink())
-                    continue
                   const full = path.join(dir, entry.name)
+                  if (entry.isSymbolicLink()) {
+                    const st = fs.lstatSync(full)
+                    map.set(full, `symlink:${st.mtimeMs}:${st.ctimeMs}:${fs.readlinkSync(full)}`)
+                    continue
+                  }
                   if (entry.isDirectory()) {
                     if (!SKIP_DIRS.has(entry.name))
                       walk(full)
@@ -637,13 +636,8 @@ jobs:
                   }
                   if (!entry.isFile())
                     continue
-                  try {
-                    const st = fs.lstatSync(full)
-                    map.set(full, `${st.size}:${st.mtimeMs}:${st.ctimeMs}`)
-                  }
-                  catch {
-                    // Ignore transient files
-                  }
+                  const st = fs.lstatSync(full)
+                  map.set(full, `file:${st.size}:${st.mtimeMs}:${st.ctimeMs}`)
                 }
               }
               walk(rootDir)
@@ -687,6 +681,9 @@ jobs:
             const gitPath = path.join(workspaceRoot, ".git")
             if (fs.existsSync(gitPath))
               bwrapArgs.push("--ro-bind", gitPath, gitPath)
+            const nodeModulesPath = path.join(workspaceRoot, "node_modules")
+            if (fs.existsSync(nodeModulesPath))
+              bwrapArgs.push("--ro-bind", nodeModulesPath, nodeModulesPath)
             bwrapArgs.push("--chdir", workspaceRoot, "--", "bash", "-c", process.env.COLLECT_COMMAND)
 
             const outFd = fs.openSync(process.env.COLLECT_OUTPUT_FILE, "w")
@@ -703,27 +700,32 @@ jobs:
             }
 
             if (beforeFiles !== null && sortedTargets.length > 0) {
+              const targetBuffers = sortedTargets.map(t => Buffer.from(t, "utf8"))
               const afterFiles = snapshotWorkspace(workspaceRoot)
               for (const [fullPath, sig] of afterFiles.entries()) {
                 const changed = beforeFiles.get(fullPath) !== sig
                 const isCheckinReport = path.basename(fullPath) === ".checkin.json"
                 if (!changed && !isCheckinReport)
                   continue
-                try {
-                  const st = fs.lstatSync(fullPath)
-                  if (!st.isFile() || st.size === 0 || st.size > 10 * 1024 * 1024)
-                    continue
-                  const buf = fs.readFileSync(fullPath)
-                  if (buf.includes(0))
-                    continue
-                  const text = buf.toString("utf8")
-                  const result = scrubFileText(text)
-                  if (result.changed)
-                    fs.writeFileSync(fullPath, result.text, "utf8")
+                if (sig.startsWith("symlink:"))
+                  throw new Error(`Collector created or modified symlink "${path.relative(workspaceRoot, fullPath)}" while collect-secrets is set; refusing to pass unscrubbed path to Pulld.`)
+                const st = fs.lstatSync(fullPath)
+                if (!st.isFile())
+                  continue
+                if (st.size > MAX_SCRUB_FILE_BYTES)
+                  throw new Error(`Collector report "${path.relative(workspaceRoot, fullPath)}" exceeds ${MAX_SCRUB_FILE_BYTES} bytes and cannot be verified secret-free.`)
+                if (st.size === 0)
+                  continue
+                const buf = fs.readFileSync(fullPath)
+                if (buf.includes(0)) {
+                  if (targetBuffers.some(tb => tb.length > 0 && buf.includes(tb)))
+                    throw new Error(`Collector binary file "${path.relative(workspaceRoot, fullPath)}" contains a collect-secrets value and cannot be redacted safely.`)
+                  continue
                 }
-                catch {
-                  // Ignore unreadable or removed files
-                }
+                const text = buf.toString("utf8")
+                const result = scrubFileText(text)
+                if (result.changed)
+                  fs.writeFileSync(fullPath, result.text, "utf8")
               }
             }
 

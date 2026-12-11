@@ -3405,6 +3405,34 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(nestedReport).not.toContain(collectSecret)
     expect(nestedReport).toContain('[REDACTED]')
 
+    // Oversized (>10 MiB) collector report fails closed when collect-secrets is set
+    const oversizedDir = await createTempDir('pulld-collect-oversized-')
+    const oversizedScript = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(oversizedDir, 'context.json')}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${join(oversizedDir, 'output.log')}"`)
+    await expect(execFileAsync('bash', ['-c', oversizedScript], {
+      cwd: oversizedDir,
+      env: {
+        PATH: testPath,
+        HOME: oversizedDir,
+        COLLECT_COMMAND: 'node -e \'require("node:fs").writeFileSync(".checkin.json", "a".repeat(10 * 1024 * 1024 + 1))\'',
+        COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: collectSecret }),
+      },
+    })).rejects.toThrow()
+
+    // daily-checkin also rejects report paths inside node_modules
+    const nmDir = await createCheckinWorkspace(undefined)
+    await mkdir(join(nmDir, 'node_modules'), { recursive: true })
+    await writeFile(join(nmDir, 'node_modules', 'report.json'), JSON.stringify({ severity: 'green' }), 'utf8')
+    const nmRes = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
+      workspaceDir: nmDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      env: { PATH: process.env.PATH, CHECKIN_REPORT_PATH: 'node_modules/report.json' },
+    })
+    expect(nmRes._tag).toBe('Err')
+
     // Reserved keys like GITHUB_TOKEN, PULLD_*, NODE_OPTIONS, LD_PRELOAD, PATH, BASH_ENV must fail closed
     for (const forbidden of ['GITHUB_TOKEN=bad', 'PULLD_RELAY_URL=bad', 'NODE_OPTIONS=--eval=1', 'LD_PRELOAD=/tmp/x.so', 'PATH=/tmp', 'BASH_ENV=/tmp/x']) {
       await expect(execFileAsync('bash', ['-c', scriptBody], {
