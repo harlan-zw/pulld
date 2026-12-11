@@ -38,56 +38,6 @@ function isMissingGitBlobError(message: string): boolean {
   return /does not exist|exists on disk, but not in|invalid object name|not in the index/i.test(message)
 }
 
-async function readStagedManifestPair(
-  workspaceDir: string,
-  manifestPath: string,
-  customRunGit?: (args: string[], cwd: string) => Promise<Result<string, TaskFailure>>,
-): Promise<Result<{ before: string | null, after: string | null }, TaskFailure>> {
-  if (customRunGit) {
-    const beforeRes = await customRunGit(['show', `HEAD:${manifestPath}`], workspaceDir)
-    const afterRes = await customRunGit(['show', `:${manifestPath}`], workspaceDir)
-    if (beforeRes._tag === 'Err' && !isMissingGitBlobError(beforeRes.error.message))
-      return beforeRes
-    if (afterRes._tag === 'Err' && !isMissingGitBlobError(afterRes.error.message))
-      return afterRes
-    return ok({
-      before: beforeRes._tag === 'Ok' ? beforeRes.value : null,
-      after: afterRes._tag === 'Ok' ? afterRes.value : null,
-    })
-  }
-
-  const readRaw = async (spec: string): Promise<Result<string | null, TaskFailure>> => {
-    return execFileAsync('git', ['show', spec], {
-      cwd: workspaceDir,
-      encoding: 'buffer',
-      maxBuffer: 16 * 1024 * 1024,
-    }).then(
-      ({ stdout }) => ok(UTF8_DECODER_KEEP_BOM.decode(stdout)),
-      (error: unknown) => {
-        const stderr = typeof error === 'object' && error !== null && 'stderr' in error
-          ? String(error.stderr).trim()
-          : error instanceof Error
-            ? error.message
-            : String(error)
-        if (isMissingGitBlobError(stderr))
-          return ok(null)
-        return err<TaskFailure>({
-          _tag: 'Permanent',
-          message: `git show ${spec} failed: ${stderr || 'unknown error'}.`,
-        })
-      },
-    )
-  }
-
-  const before = await readRaw(`HEAD:${manifestPath}`)
-  if (before._tag === 'Err')
-    return before
-  const after = await readRaw(`:${manifestPath}`)
-  if (after._tag === 'Err')
-    return after
-  return ok({ before: before.value, after: after.value })
-}
-
 function unquoteGitPath(raw: string): string {
   const trimmed = raw.trim()
   if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"'))
@@ -435,13 +385,14 @@ export async function publishProposePatch(
 
     const collectTreeSnapshot = async (
       listArgs: string[],
-      blobPrefix: 'HEAD:' | ':',
-    ): Promise<Result<{ symlinks: Map<string, string>, treePaths: string[] }, TaskFailure>> => {
+      kind: 'ls-tree' | 'ls-files',
+    ): Promise<Result<{ symlinks: Map<string, string>, treePaths: string[], blobOids: Map<string, string>, populated: boolean }, TaskFailure>> => {
       const listRes = await runInspectGit(listArgs, 16 * 1024 * 1024, true)
       if (listRes._tag === 'Err')
         return listRes
       const symlinks = new Map<string, string>()
       const treePaths: string[] = []
+      const blobOids = new Map<string, string>()
       for (const record of listRes.value.split('\0')) {
         const tabIdx = record.indexOf('\t')
         if (tabIdx === -1)
@@ -449,20 +400,34 @@ export async function publishProposePatch(
         const entryPath = record.slice(tabIdx + 1)
         if (!entryPath)
           continue
-        treePaths.push(entryPath)
-        if (!record.startsWith('120000 '))
+        const meta = record.slice(0, tabIdx).split(/\s+/)
+        const mode = meta[0] ?? ''
+        const oid = kind === 'ls-tree' ? (meta[2] ?? '') : (meta[1] ?? '')
+        const stage = kind === 'ls-files' ? (meta[2] ?? '0') : '0'
+        if (kind === 'ls-files' && stage !== '0')
           continue
-        const targetRes = await runInspectGit(['show', `${blobPrefix}${entryPath}`], 64 * 1024, true)
+        treePaths.push(entryPath)
+        if (oid)
+          blobOids.set(entryPath, oid)
+        if (mode !== '120000')
+          continue
+        if (!oid) {
+          return err<TaskFailure>({
+            _tag: 'Permanent',
+            message: `Missing object id for tracked symlink ${entryPath}.`,
+          })
+        }
+        const targetRes = await runInspectGit(['cat-file', 'blob', oid], 64 * 1024, true)
         if (targetRes._tag === 'Err')
           return targetRes
         symlinks.set(entryPath, targetRes.value)
       }
-      return ok({ symlinks, treePaths })
+      return ok({ symlinks, treePaths, blobOids, populated: listRes.value.length > 0 })
     }
     const changedPathList = [...allStagedPaths]
     const [headSnapshotRes, stagedSnapshotRes] = await Promise.all([
-      collectTreeSnapshot(['ls-tree', '-r', '-z', 'HEAD'], 'HEAD:'),
-      collectTreeSnapshot(['ls-files', '--stage', '-z'], ':'),
+      collectTreeSnapshot(['ls-tree', '-r', '-z', 'HEAD'], 'ls-tree'),
+      collectTreeSnapshot(['ls-files', '--stage', '-z'], 'ls-files'),
     ])
     if (headSnapshotRes._tag === 'Err') {
       await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
@@ -474,6 +439,10 @@ export async function publishProposePatch(
     }
     const headSymlinks = headSnapshotRes.value.symlinks
     const stagedSymlinks = stagedSnapshotRes.value.symlinks
+    const headBlobOids = headSnapshotRes.value.blobOids
+    const stagedBlobOids = stagedSnapshotRes.value.blobOids
+    const headSnapshotPopulated = headSnapshotRes.value.populated
+    const stagedSnapshotPopulated = stagedSnapshotRes.value.populated
     const stagedTreePaths = stagedSnapshotRes.value.treePaths
     const symlinkAliases = resolveSymlinkAliasedPaths(
       changedPathList,
@@ -540,14 +509,26 @@ export async function publishProposePatch(
           const isHead = objectSpec.startsWith('HEAD:')
           const rawRel = isHead ? objectSpec.slice('HEAD:'.length) : (objectSpec.startsWith(':') ? objectSpec.slice(1) : objectSpec)
           const symlinkMap = isHead ? headSymlinks : stagedSymlinks
-          let effectiveSpec = objectSpec
+          let resolvedRel = rawRel
           if (symlinkMap.size > 0 && (isHead || objectSpec.startsWith(':'))) {
             const resolved = resolvePathThroughSymlinks(rawRel, symlinkMap)
             if (resolved.escaped || resolved.resolved === null)
               return err(`symlink path ${rawRel} escapes repository root`)
-            effectiveSpec = `${isHead ? 'HEAD:' : ':'}${resolved.resolved}`
+            resolvedRel = resolved.resolved
           }
-          const blobRes = await runInspectGit(['show', effectiveSpec], maxBuffer, false)
+          const blobOids = isHead ? headBlobOids : stagedBlobOids
+          const oid = blobOids.get(resolvedRel)
+          if (oid) {
+            const blobRes = await runInspectGit(['cat-file', 'blob', oid], maxBuffer, false)
+            if (blobRes._tag === 'Err')
+              return err(blobRes.error.message || `unknown git cat-file error for ${resolvedRel}`)
+            return ok<string | null>(blobRes.value)
+          }
+          const snapshotPopulated = isHead ? headSnapshotPopulated : stagedSnapshotPopulated
+          if (snapshotPopulated || !options.runGit)
+            return ok<string | null>(null)
+          const fallbackSpec = isHead ? `HEAD:${resolvedRel}` : `:0:${resolvedRel}`
+          const blobRes = await runInspectGit(['show', fallbackSpec], maxBuffer, false)
           if (blobRes._tag === 'Err') {
             if (isMissingGitBlobError(blobRes.error.message))
               return ok<string | null>(null)
@@ -595,32 +576,21 @@ export async function publishProposePatch(
           }
           let before: string | null = null
           let after: string | null = null
-          if (beforePath === afterPath && beforePath !== null) {
-            const pair = await readStagedManifestPair(options.workspaceDir!, beforePath, options.runGit)
-            if (pair._tag === 'Err') {
+          if (beforePath !== null) {
+            const beforeRes = await readGitBlobOrMissing(`HEAD:${beforePath}`, 16 * 1024 * 1024)
+            if (beforeRes._tag === 'Err') {
               await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
-              return pair
+              return err({ _tag: 'Permanent', message: `Failed to read base manifest ${beforePath}: ${beforeRes.error}.` })
             }
-            before = pair.value.before
-            after = pair.value.after
+            before = beforeRes.value
           }
-          else {
-            if (beforePath !== null) {
-              const beforeRes = await readGitBlobOrMissing(`HEAD:${beforePath}`, 16 * 1024 * 1024)
-              if (beforeRes._tag === 'Err') {
-                await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
-                return err({ _tag: 'Permanent', message: `Failed to read base manifest ${beforePath}: ${beforeRes.error}.` })
-              }
-              before = beforeRes.value
+          if (afterPath !== null) {
+            const afterRes = await readGitBlobOrMissing(`:${afterPath}`, 16 * 1024 * 1024)
+            if (afterRes._tag === 'Err') {
+              await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+              return err({ _tag: 'Permanent', message: `Failed to read staged manifest ${afterPath}: ${afterRes.error}.` })
             }
-            if (afterPath !== null) {
-              const afterRes = await readGitBlobOrMissing(`:${afterPath}`, 16 * 1024 * 1024)
-              if (afterRes._tag === 'Err') {
-                await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
-                return err({ _tag: 'Permanent', message: `Failed to read staged manifest ${afterPath}: ${afterRes.error}.` })
-              }
-              after = afterRes.value
-            }
+            after = afterRes.value
           }
           const pair = { value: { before, after } }
           let workspacePackageNames: Map<string, string> | undefined

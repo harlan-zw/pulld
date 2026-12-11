@@ -656,9 +656,9 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
 
     const collectTreeSnapshot = async (
       listArgs: string[],
-      blobPrefix: 'HEAD:' | ':',
+      kind: 'ls-tree' | 'ls-files',
       env?: NodeJS.ProcessEnv,
-    ): Promise<Result<{ symlinks: Map<string, string>, treePaths: string[] }, string>> => {
+    ): Promise<Result<{ symlinks: Map<string, string>, treePaths: string[], blobOids: Map<string, string> }, string>> => {
       const listRes = await execFileAsync('git', listArgs, {
         cwd: input.workspaceDir,
         ...(env ? { env } : {}),
@@ -675,6 +675,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         return listRes
       const symlinks = new Map<string, string>()
       const treePaths: string[] = []
+      const blobOids = new Map<string, string>()
       for (const record of listRes.value.split('\0')) {
         const tabIdx = record.indexOf('\t')
         if (tabIdx === -1)
@@ -682,10 +683,20 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         const entryPath = record.slice(tabIdx + 1)
         if (!entryPath)
           continue
-        treePaths.push(entryPath)
-        if (!record.startsWith('120000 '))
+        const meta = record.slice(0, tabIdx).split(/\s+/)
+        const mode = meta[0] ?? ''
+        const oid = kind === 'ls-tree' ? (meta[2] ?? '') : (meta[1] ?? '')
+        const stage = kind === 'ls-files' ? (meta[2] ?? '0') : '0'
+        if (kind === 'ls-files' && stage !== '0')
           continue
-        const targetRes = await execFileAsync('git', ['show', `${blobPrefix}${entryPath}`], {
+        treePaths.push(entryPath)
+        if (oid)
+          blobOids.set(entryPath, oid)
+        if (mode !== '120000')
+          continue
+        if (!oid)
+          return err(`missing object id for symlink ${entryPath}`)
+        const targetRes = await execFileAsync('git', ['cat-file', 'blob', oid], {
           cwd: input.workspaceDir,
           ...(env ? { env } : {}),
           encoding: 'buffer',
@@ -702,13 +713,13 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
           return targetRes
         symlinks.set(entryPath, targetRes.value)
       }
-      return ok({ symlinks, treePaths })
+      return ok({ symlinks, treePaths, blobOids })
     }
 
     const changedPaths = appliedEntries.map(entry => entry.path)
     const [headSnapshotRes, stagedSnapshotRes] = await Promise.all([
-      collectTreeSnapshot(['ls-tree', '-r', '-z', 'HEAD'], 'HEAD:'),
-      collectTreeSnapshot(['ls-files', '--stage', '-z'], ':', verifyIndexEnv),
+      collectTreeSnapshot(['ls-tree', '-r', '-z', 'HEAD'], 'ls-tree'),
+      collectTreeSnapshot(['ls-files', '--stage', '-z'], 'ls-files', verifyIndexEnv),
     ])
     if (headSnapshotRes._tag === 'Err' || stagedSnapshotRes._tag === 'Err') {
       const detail = headSnapshotRes._tag === 'Err' ? headSnapshotRes.error : (stagedSnapshotRes._tag === 'Err' ? stagedSnapshotRes.error : '')
@@ -720,6 +731,8 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
     }
     const headSymlinks = headSnapshotRes.value.symlinks
     const stagedSymlinks = stagedSnapshotRes.value.symlinks
+    const headBlobOids = headSnapshotRes.value.blobOids
+    const stagedBlobOids = stagedSnapshotRes.value.blobOids
     const symlinkAliases = resolveSymlinkAliasedPaths(
       changedPaths,
       headSymlinks,
@@ -790,8 +803,6 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
     }
     if (guardedEntries.length > 0) {
       const UTF8_DECODER_KEEP_BOM = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
-      const isMissingGitBlob = (message: string): boolean =>
-        /does not exist|exists on disk, but not in|invalid object name|not in the index/i.test(message)
       const readGitBlobOrMissing = async (
         objectSpec: string,
         opts: { env?: NodeJS.ProcessEnv | undefined, maxBuffer?: number } = {},
@@ -799,14 +810,18 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         const isHead = objectSpec.startsWith('HEAD:')
         const rawRel = isHead ? objectSpec.slice('HEAD:'.length) : (objectSpec.startsWith(':') ? objectSpec.slice(1) : objectSpec)
         const symlinkMap = isHead ? headSymlinks : stagedSymlinks
-        let effectiveSpec = objectSpec
+        let resolvedRel = rawRel
         if (symlinkMap.size > 0 && (isHead || objectSpec.startsWith(':'))) {
           const resolved = resolvePathThroughSymlinks(rawRel, symlinkMap)
           if (resolved.escaped || resolved.resolved === null)
             return err(`symlink path ${rawRel} escapes repository root`)
-          effectiveSpec = `${isHead ? 'HEAD:' : ':'}${resolved.resolved}`
+          resolvedRel = resolved.resolved
         }
-        return execFileAsync('git', ['show', effectiveSpec], {
+        const blobOids = isHead ? headBlobOids : stagedBlobOids
+        const oid = blobOids.get(resolvedRel)
+        if (!oid)
+          return ok<string | null>(null)
+        return execFileAsync('git', ['cat-file', 'blob', oid], {
           cwd: input.workspaceDir,
           ...(opts.env ? { env: opts.env } : {}),
           encoding: 'buffer',
@@ -817,9 +832,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
             : error instanceof Error
               ? error.message
               : String(error)
-          if (isMissingGitBlob(detail))
-            return ok<string | null>(null)
-          return err(detail || 'unknown git show error')
+          return err(detail || `unknown git cat-file error for ${resolvedRel}`)
         })
       }
       const manifestProblems: string[] = []

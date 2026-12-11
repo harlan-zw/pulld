@@ -90,6 +90,7 @@ export const BUILTIN_SENSITIVE_PATHS: readonly string[] = [
   '**/package.yaml',
   '**/package.yml',
   '**/package.json5',
+  '**/npm-shrinkwrap.json',
   '**/.npmrc',
   '**/.pnpmfile.*',
   '**/patches/**',
