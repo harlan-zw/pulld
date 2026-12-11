@@ -217,12 +217,12 @@ describe('publisher outbound markdown neutralization', () => {
       runGit: async () => ({ _tag: 'Ok', value: '' }),
     })
 
-    // 1. comment
+    // 1. comment (including control-char-split secret and private detail: must be redacted BEFORE neutralization)
     const commentRes = await publisher.publish({
       type: 'comment',
       target: 'pr',
       number: 10,
-      body: 'Thanks @alice, Closes #12. Keep `@bob` and @scope/pkg and user@example.com.',
+      body: 'Thanks @alice, Closes #12. Keep `@bob` and @scope/pkg and user@example.com. Split token ghs_\u00001234567890abcdef1234.',
     })
     expect(commentRes._tag).toBe('Ok')
     const commentBody = String(posted.at(-1)?.body.body ?? '')
@@ -231,6 +231,8 @@ describe('publisher outbound markdown neutralization', () => {
     expect(commentBody).toContain('`@bob`')
     expect(commentBody).toContain('@scope/pkg')
     expect(commentBody).toContain('user@example.com')
+    expect(commentBody).toContain('ghs_***')
+    expect(commentBody).not.toContain('1234567890abcdef1234')
     expect(commentBody).toContain(formatIdempotencyMarker('job-neutralize-1'))
 
     // 2. create_issue

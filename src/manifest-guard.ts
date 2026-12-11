@@ -1542,6 +1542,19 @@ export function checkLockfileChange(
       if (lockOverrides[selector] !== spec)
         problems.push(`${filePath}: overrides.${selector} is ${show(lockOverrides[selector])}, which does not match staged config ${show(spec)}`)
     }
+    if (options.workspaceConfig !== undefined) {
+      for (const selector of Object.keys(lockOverrides)) {
+        if (!expectedOverrides.has(selector))
+          problems.push(`${filePath}: overrides.${selector} is stale (not declared in staged config)`)
+      }
+    }
+    else if (before !== null && options.importerManifestDeps?.has('.')) {
+      const oldLockOverrides = oldDocs[0] && isObject(oldDocs[0].overrides) ? oldDocs[0].overrides : {}
+      for (const selector of Object.keys(lockOverrides)) {
+        if (!expectedOverrides.has(selector) && !Object.hasOwn(oldLockOverrides, selector))
+          problems.push(`${filePath}: overrides.${selector} is not declared in staged config`)
+      }
+    }
     for (const [selector, rawSpec] of Object.entries(mergedOverrides)) {
       if (typeof rawSpec !== 'string' || rawSpec.startsWith('$') || rawSpec === '-' || !isSafeRegistrySpecifier(rawSpec))
         continue
@@ -2242,6 +2255,10 @@ export function checkNpmLockfileChange(
           if (npmLockNodeModulesPackage(pkgKey) !== rule.parent || !isObject(pkgEntry))
             continue
           if (rule.parentRange !== null && (typeof pkgEntry.version !== 'string' || !satisfiesSemverSpecifier(pkgEntry.version, rule.parentRange)))
+            continue
+          const parentDeclaresChild = (isObject(pkgEntry.dependencies) && Object.hasOwn(pkgEntry.dependencies, rule.child))
+            || (isObject(pkgEntry.optionalDependencies) && Object.hasOwn(pkgEntry.optionalDependencies, rule.child))
+          if (!parentDeclaresChild)
             continue
           const childEntry = npmLockResolvePackageEntry(next.packages, pkgKey, rule.child)
           if (!childEntry || typeof childEntry.version !== 'string')

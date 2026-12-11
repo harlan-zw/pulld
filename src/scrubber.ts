@@ -30,12 +30,17 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+// eslint-disable-next-line no-control-regex
+const NON_NEWLINE_CONTROL_CHARS = /[\u0000-\u0008\v\f\u000E-\u001F\u007F]/g
+
 /**
  * Redacts credentials, tokens, PEM keys, JWTs, and optional host-private paths/hostnames
  * before any text leaves the daemon or reaches GitHub.
  */
 export function redactSecrets(input: string, options: ScrubberOptions = {}): string {
-  let out = input
+  // Strip ASCII control characters before secret/private-detail matching so control-char
+  // normalization downstream cannot reconstruct redacted secrets or private paths.
+  let out = input.replace(NON_NEWLINE_CONTROL_CHARS, '')
   for (const [pattern, replacement] of SECRET_PATTERNS)
     out = out.replace(pattern, replacement)
 

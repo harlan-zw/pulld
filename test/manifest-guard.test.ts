@@ -6,7 +6,13 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defaultVerifyPatch } from '../src/action/verify.ts'
-import { checkHazardousYaml, checkManifestChange, extractManifestDependencySpecs, isGuardedManifestPath } from '../src/manifest-guard.ts'
+import {
+  checkHazardousYaml,
+  checkManifestChange,
+  extractManifestDependencySpecs,
+  extractWorkspaceLockfileConfig,
+  isGuardedManifestPath,
+} from '../src/manifest-guard.ts'
 import { evaluateMergeRiskFloor } from '../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES, BUILTIN_SENSITIVE_PATHS } from '../src/presets/policy.ts'
 import { isProtectedPath } from '../src/profile.ts'
@@ -415,10 +421,14 @@ describe('manifest-guard semantic checks', () => {
   it('passes cleanly on the repository real pnpm-lock.yaml with a routine semver bump', async () => {
     const realLock = await readFile(new URL('../pnpm-lock.yaml', import.meta.url), 'utf8')
     const realPkg = await readFile(new URL('../package.json', import.meta.url), 'utf8')
+    const realWs = await readFile(new URL('../pnpm-workspace.yaml', import.meta.url), 'utf8')
     const depSpecs = extractManifestDependencySpecs(realPkg)
+    const wsConfig = extractWorkspaceLockfileConfig(realWs)
     expect(depSpecs).not.toBeNull()
+    expect(wsConfig).not.toBeNull()
     expect(checkManifestChange('pnpm-lock.yaml', realLock, realLock, {
       importerManifestDeps: new Map([['.', depSpecs!]]),
+      workspaceConfig: wsConfig!,
     })).toEqual([])
   })
 

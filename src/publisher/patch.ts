@@ -461,8 +461,8 @@ export async function publishProposePatch(
             return undefined
           }
           if (wsRes.value === null)
-            return undefined
-          return extractWorkspaceLockfileConfig(wsRes.value) ?? undefined
+            return {}
+          return extractWorkspaceLockfileConfig(wsRes.value) ?? {}
         }
         for (const manifestPath of guardedManifestPaths) {
           const pair = await readStagedManifestPair(options.workspaceDir!, manifestPath, options.runGit)
@@ -622,7 +622,21 @@ export async function publishProposePatch(
           }
           if (lockRes.value === null)
             continue
-          manifestProblems.push(...checkManifestChange(lockPath, lockRes.value, lockRes.value, { workspaceConfig: wsConfig }))
+          const rootPkgPath = wsDir ? `${wsDir}/package.json` : 'package.json'
+          const rootPkgRes = await readGitBlobOrMissing(`:${rootPkgPath}`)
+          let rootDepsMap: Map<string, ManifestDependencySpecs> | undefined
+          if (rootPkgRes._tag === 'Err') {
+            manifestProblems.push(`${rootPkgPath}: failed to read staged root manifest (${rootPkgRes.error})`)
+          }
+          else if (rootPkgRes.value !== null) {
+            const rootSpecs = extractManifestDependencySpecs(rootPkgRes.value)
+            if (rootSpecs)
+              rootDepsMap = new Map<string, ManifestDependencySpecs>([['.', rootSpecs]])
+          }
+          manifestProblems.push(...checkManifestChange(lockPath, lockRes.value, lockRes.value, {
+            workspaceConfig: wsConfig,
+            ...(rootDepsMap ? { importerManifestDeps: rootDepsMap } : {}),
+          }))
         }
       }
       if (manifestProblems.length > 0) {
