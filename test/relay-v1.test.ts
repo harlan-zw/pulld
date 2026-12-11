@@ -1582,7 +1582,7 @@ describe('cloudflare DO Relay v1', () => {
     expect(trustedOnlyDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_auto')).toBe(false)
     expect(untrustedCapableDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_auto')).toBe(true)
 
-    // 2. Explicit untrusted codex job stays queued (0 eligible workers) instead of failing on a trusted-only codex daemon.
+    // 2. Explicit untrusted codex job stays queued (0 eligible workers, 2 incompatible workers) instead of failing on a trusted-only codex daemon.
     const untrustedCodexRes = await h.fetch('/v1/jobs', {
       method: 'POST',
       headers: {
@@ -1596,13 +1596,36 @@ describe('cloudflare DO Relay v1', () => {
       })),
     })
     expect(untrustedCodexRes.status).toBe(201)
-    const untrustedCodexJson = await untrustedCodexRes.json() as { state: string, connectedWorkers: number }
+    const untrustedCodexJson = await untrustedCodexRes.json() as { state: string, connectedWorkers: number, incompatibleWorkers?: number }
     expect(untrustedCodexJson.state).toBe('queued')
     expect(untrustedCodexJson.connectedWorkers).toBe(0)
+    expect(untrustedCodexJson.incompatibleWorkers).toBe(2)
     expect(trustedOnlyDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_codex')).toBe(false)
     expect(untrustedCapableDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_codex')).toBe(false)
 
-    // 3. Health exposes trustTiers on codex while leaving claude unrestricted.
+    // 3. Pinned auto job whose primary ready driver (codex) is trusted-only stays queued with incompatibleWorkers instead of assigning to a daemon that will reject it.
+    const pinnedAutoRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tier_untrusted_pinned_auto',
+        backend: 'auto',
+        model: 'gpt-6.2-sol',
+        trustTier: 'untrusted',
+      })),
+    })
+    expect(pinnedAutoRes.status).toBe(201)
+    const pinnedAutoJson = await pinnedAutoRes.json() as { state: string, connectedWorkers: number, incompatibleWorkers?: number }
+    expect(pinnedAutoJson.state).toBe('queued')
+    expect(pinnedAutoJson.connectedWorkers).toBe(0)
+    expect(pinnedAutoJson.incompatibleWorkers).toBe(2)
+    expect(trustedOnlyDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_pinned_auto')).toBe(false)
+    expect(untrustedCapableDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_pinned_auto')).toBe(false)
+
+    // 4. Health exposes trustTiers on codex while leaving claude unrestricted.
     const healthRes = await h.fetch('/health')
     expect(healthRes.status).toBe(200)
     const health = await healthRes.json() as { providers: Array<{ kind: string, trustTiers?: string[] }> }

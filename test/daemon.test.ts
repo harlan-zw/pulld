@@ -1746,4 +1746,77 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
   })
+
+  it('enforces trustTiers declared by custom drivers across auto, pinned, and explicit selection', async () => {
+    const sockets: MockWebSocket[] = []
+    const ranDrivers: Array<{ jobId: string, driver: string }> = []
+
+    const customClaude: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, trustTiers: ['trusted'] }),
+      run: async (ctx) => {
+        ranDrivers.push({ jobId: ctx.job.id, driver: 'claude' })
+        return ok({ finalText: 'ok', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const customAgy: AgentDriver = {
+      id: 'agy',
+      probe: async () => ({ kind: 'agy', id: 'agy', ready: true }),
+      run: async (ctx) => {
+        ranDrivers.push({ jobId: ctx.job.id, driver: 'agy' })
+        return ok({ finalText: 'ok', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-custom-tiers',
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', 'agy'], concurrency: 4 },
+      drivers: [customAgy, customClaude],
+      env: { ...process.env, PULLD_OUTER_SANDBOX: '0' },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+      fetch: async () => new Response('not needed', { status: 404 }),
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
+      const advertisedKinds = hello?._tag === 'DaemonHello' ? hello.drivers.map(d => d.kind) : []
+      expect(advertisedKinds).toEqual(['claude', 'agy'])
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-custom-auto', backend: 'auto', trustTier: 'untrusted', allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-custom-explicit', backend: 'claude', trustTier: 'untrusted', allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      await waitFor(() =>
+        ['job-custom-auto', 'job-custom-explicit'].every(id =>
+          ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === id && f.event.type === 'job.completed'),
+        ),
+      )
+
+      expect(ranDrivers).toContainEqual({ jobId: 'job-custom-auto', driver: 'agy' })
+      expect(ranDrivers.some(entry => entry.jobId === 'job-custom-explicit')).toBe(false)
+      const explicitFail = ws.sentFrames.find(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-custom-explicit' && f.event.type === 'job.completed',
+      )
+      expect(explicitFail?._tag === 'DaemonEvent' && explicitFail.event.type === 'job.completed' ? explicitFail.event.status : undefined).toBe('failed')
+    }
+    finally {
+      await handle.stop()
+    }
+  })
 })

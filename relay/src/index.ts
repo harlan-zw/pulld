@@ -502,21 +502,30 @@ function driverSupportsTrustTier(driver: DaemonDriverStatus, trustTier?: TrustTi
   return driver.trustTiers.includes(trustTier)
 }
 
-function daemonMatchesBackend(
-  drivers: readonly DaemonDriverStatus[],
-  backend: AgentBackend,
-  trustTier?: TrustTier,
-): boolean {
+function daemonMatchesBackendOnly(drivers: readonly DaemonDriverStatus[], backend: AgentBackend): boolean {
   if (backend === 'auto')
-    return drivers.some(driver => driver.ready && driverSupportsTrustTier(driver, trustTier))
-  return drivers.some(driver => driver.kind === backend && driver.ready && driverSupportsTrustTier(driver, trustTier))
+    return drivers.some(driver => driver.ready)
+  return drivers.some(driver => driver.kind === backend && driver.ready)
+}
+
+function daemonMatchesJob(
+  drivers: readonly DaemonDriverStatus[],
+  spec: Pick<JobSpec, 'backend' | 'trustTier' | 'model'>,
+): boolean {
+  if (spec.backend === 'auto') {
+    if (spec.model?.trim()) {
+      const primary = drivers.find(driver => driver.ready)
+      return primary !== undefined && driverSupportsTrustTier(primary, spec.trustTier)
+    }
+    return drivers.some(driver => driver.ready && driverSupportsTrustTier(driver, spec.trustTier))
+  }
+  return drivers.some(driver => driver.kind === spec.backend && driver.ready && driverSupportsTrustTier(driver, spec.trustTier))
 }
 
 function selectBestDaemon(
   candidates: readonly DaemonCandidate[],
   activeCounts: ReadonlyMap<string, number>,
-  backend: AgentBackend,
-  trustTier?: TrustTier,
+  spec: Pick<JobSpec, 'backend' | 'trustTier' | 'model'>,
 ): DaemonCandidate | null {
   let selected: DaemonCandidate | null = null
   let selectedLoad = Number.POSITIVE_INFINITY
@@ -524,7 +533,7 @@ function selectBestDaemon(
 
   for (const candidate of candidates) {
     const { daemonId, maxConcurrency, drivers, connectedAt } = candidate.attachment
-    if (!daemonMatchesBackend(drivers, backend, trustTier))
+    if (!daemonMatchesJob(drivers, spec))
       continue
     const active = activeCounts.get(daemonId) ?? 0
     if (active >= maxConcurrency)
@@ -1494,14 +1503,21 @@ export class BridgeRelay extends DurableObject<Env> {
         await this.scheduleCleanupAlarm(earliestBackoff)
     }
 
-    const connectedWorkers = this.listAuthenticatedDaemons().filter(daemon =>
-      daemonMatchesBackend(daemon.attachment.drivers, spec.backend, spec.trustTier),
+    const authenticatedDaemons = this.listAuthenticatedDaemons()
+    const connectedWorkers = authenticatedDaemons.filter(daemon =>
+      daemonMatchesJob(daemon.attachment.drivers, spec),
     ).length
+    const incompatibleWorkers = connectedWorkers === 0
+      ? authenticatedDaemons.filter(daemon =>
+        daemonMatchesBackendOnly(daemon.attachment.drivers, spec.backend),
+      ).length
+      : 0
     return jsonResponse({
       ok: true,
       jobId: spec.id,
       state,
       connectedWorkers,
+      ...(incompatibleWorkers > 0 ? { incompatibleWorkers } : {}),
       trustTier: spec.trustTier,
       allowedOutputs: spec.allowedOutputs,
       allowedTools: effectiveAllowedTools,
@@ -2315,7 +2331,7 @@ export class BridgeRelay extends DurableObject<Env> {
 
     for (const { row, spec } of parsedQueue) {
       while (candidates.length > 0) {
-        const chosen = selectBestDaemon(candidates, activeCounts, spec.backend, spec.trustTier)
+        const chosen = selectBestDaemon(candidates, activeCounts, spec)
         if (!chosen)
           break
 
