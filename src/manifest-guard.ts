@@ -170,7 +170,30 @@ function isSafeRegistrySpecifier(specifier: unknown): specifier is string {
   const trimmed = specifier.trim()
   if (trimmed.length === 0 || TARBALL_SUFFIX.test(trimmed))
     return false
-  return REGISTRY_SPECIFIER.test(trimmed)
+  if (/^catalog:[\w.-]*$/i.test(trimmed))
+    return true
+  if (trimmed.startsWith('workspace:')) {
+    const wsRange = trimmed.slice('workspace:'.length)
+    if (wsRange === '*' || wsRange === '^' || wsRange === '~')
+      return true
+    if (wsRange.length === 0 || wsRange.startsWith('.') || /[\\/:]/.test(wsRange))
+      return false
+    return parseSemverIntervals(wsRange) !== null
+  }
+  let rangeText = trimmed
+  const aliasMatch = /^npm:(?:@[a-z0-9~-][\w.~-]*\/)?[a-z0-9~-][\w.~-]*@(.*)$/i.exec(rangeText)
+  if (aliasMatch) {
+    rangeText = aliasMatch[1]!.trim()
+    if (rangeText.length === 0)
+      return false
+  }
+  if (rangeText.startsWith('.') || /[\\/:]/.test(rangeText))
+    return false
+  if (rangeText === '*')
+    return true
+  if (isDistTagSpecifier(rangeText))
+    return true
+  return REGISTRY_SPECIFIER.test(trimmed) && parseSemverIntervals(rangeText) !== null
 }
 
 function checkSpecifierMap(
@@ -2627,6 +2650,8 @@ export interface SymlinkAliasedPath {
   escaped: boolean
 }
 
+const MAX_SYMLINK_EXPANSIONS = 40
+
 /**
  * Resolves a repo-relative `logicalPath` component-by-component through tracked Git symlinks,
  * recording every intermediate symlink traversed and detecting loops or repo-root escapes.
@@ -2656,7 +2681,7 @@ export function resolvePathThroughSymlinks(
     if (linkTarget !== undefined) {
       traversedLinks.push(currentPath)
       expansions++
-      if (expansions > 16)
+      if (expansions > MAX_SYMLINK_EXPANSIONS)
         return { resolved: null, traversedLinks, escaped: true }
       if (linkTarget.length === 0 || linkTarget.startsWith('/'))
         return { resolved: null, traversedLinks, escaped: true }
@@ -2716,9 +2741,18 @@ export function resolveSymlinkAliasedPaths(
     return { linkPath, inHead, inStaged, headRes, stagedRes }
   })
 
-  // 1. If any intermediate symlink in the base or staged chain changed, or the resolved target changed,
-  //    the logical `linkPath` itself (and any descendants under old/new directory targets) changed.
+  // 1. Fail closed on any symlink whose chain exceeds MAX_SYMLINK_EXPANSIONS or escapes repo root,
+  //    and inspect any symlink whose target or intermediate chain changed.
   for (const { linkPath, headRes, stagedRes } of linkInfos) {
+    if (headRes.escaped || stagedRes.escaped) {
+      addAlias({
+        effectivePath: linkPath,
+        beforeTargetPath: headRes.resolved,
+        afterTargetPath: stagedRes.resolved,
+        targetPath: normalizedChanged[0] ?? linkPath,
+        escaped: true,
+      })
+    }
     const touchedIntermediate = [...headRes.traversedLinks, ...stagedRes.traversedLinks]
       .find(l => changedSet.has(l))
     const linkTargetChanged = touchedIntermediate !== undefined
@@ -2737,11 +2771,12 @@ export function resolveSymlinkAliasedPaths(
         baseDir: string,
         symlinks: ReadonlyMap<string, string>,
         treePaths: readonly string[],
-      ): string[] => {
+      ): { suffixes: string[], limitExceeded: boolean } => {
         const suffixes: string[] = []
         const queue: Array<{ dir: string, suffixPrefix: string }> = [{ dir: baseDir, suffixPrefix: '' }]
         const visitedDirs = new Set<string>([baseDir])
         let expansions = 0
+        let limitExceeded = false
         while (queue.length > 0) {
           const { dir, suffixPrefix } = queue.shift()!
           const prefix = dir ? `${dir}/` : ''
@@ -2754,26 +2789,50 @@ export function resolveSymlinkAliasedPaths(
             const rel = prefix === '' ? treePath : treePath.slice(prefix.length)
             const fullSuffix = `${suffixPrefix}/${rel}`
             suffixes.push(fullSuffix)
-            if (symlinks.has(treePath) && expansions < 16) {
+            if (symlinks.has(treePath)) {
               const nested = resolvePathThroughSymlinks(treePath, symlinks)
-              if (nested.resolved !== null && !nested.escaped && !visitedDirs.has(nested.resolved)) {
-                visitedDirs.add(nested.resolved)
-                expansions++
-                queue.push({ dir: nested.resolved, suffixPrefix: fullSuffix })
+              if (nested.escaped) {
+                limitExceeded = true
+              }
+              else if (nested.resolved !== null && !visitedDirs.has(nested.resolved)) {
+                if (expansions >= MAX_SYMLINK_EXPANSIONS) {
+                  limitExceeded = true
+                }
+                else {
+                  visitedDirs.add(nested.resolved)
+                  expansions++
+                  queue.push({ dir: nested.resolved, suffixPrefix: fullSuffix })
+                }
               }
             }
           }
         }
-        return suffixes
+        return { suffixes, limitExceeded }
       }
       const descendantSuffixes = new Set<string>()
+      let descendantLimitExceeded = false
       if (headRes.resolved !== null) {
-        for (const suffix of collectDescendantSuffixes(headRes.resolved, headSymlinks, normalizedHeadTree))
+        const res = collectDescendantSuffixes(headRes.resolved, headSymlinks, normalizedHeadTree)
+        for (const suffix of res.suffixes)
           descendantSuffixes.add(suffix)
+        if (res.limitExceeded)
+          descendantLimitExceeded = true
       }
       if (stagedRes.resolved !== null) {
-        for (const suffix of collectDescendantSuffixes(stagedRes.resolved, stagedSymlinks, normalizedStagedTree))
+        const res = collectDescendantSuffixes(stagedRes.resolved, stagedSymlinks, normalizedStagedTree)
+        for (const suffix of res.suffixes)
           descendantSuffixes.add(suffix)
+        if (res.limitExceeded)
+          descendantLimitExceeded = true
+      }
+      if (descendantLimitExceeded) {
+        addAlias({
+          effectivePath: linkPath,
+          beforeTargetPath: headRes.resolved,
+          afterTargetPath: stagedRes.resolved,
+          targetPath: triggerPath,
+          escaped: true,
+        })
       }
       for (const suffix of descendantSuffixes) {
         const effectiveDescendant = `${linkPath}${suffix}`
@@ -2788,7 +2847,7 @@ export function resolveSymlinkAliasedPaths(
           beforeTargetPath: headEff.resolved,
           afterTargetPath: stagedEff.resolved,
           targetPath: triggerPath,
-          escaped: headRes.escaped || stagedRes.escaped || headEff.escaped || stagedEff.escaped,
+          escaped: headRes.escaped || stagedRes.escaped || headEff.escaped || stagedEff.escaped || descendantLimitExceeded,
         })
       }
     }
@@ -2805,8 +2864,9 @@ export function resolveSymlinkAliasedPaths(
     if (!propagatedTargets.has(alias.effectivePath))
       propagatedTargets.set(alias.effectivePath, alias.targetPath)
   }
-  const MAX_PROPAGATION_ROUNDS = 16
+  const MAX_PROPAGATION_ROUNDS = MAX_SYMLINK_EXPANSIONS
   const MAX_PROPAGATED_PATHS = 4096
+  let propagationTruncated = false
   for (let round = 0; round < MAX_PROPAGATION_ROUNDS; round++) {
     let addedAny = false
     const frontier = [...propagatedTargets.entries()]
@@ -2846,15 +2906,33 @@ export function resolveSymlinkAliasedPaths(
             targetPath: triggerPath,
             escaped: headRes.escaped || stagedRes.escaped || headEff.escaped || stagedEff.escaped,
           })
-          if (!propagatedTargets.has(effectivePath) && propagatedTargets.size < MAX_PROPAGATED_PATHS) {
-            propagatedTargets.set(effectivePath, triggerPath)
-            addedAny = true
+          if (!propagatedTargets.has(effectivePath)) {
+            if (propagatedTargets.size < MAX_PROPAGATED_PATHS) {
+              propagatedTargets.set(effectivePath, triggerPath)
+              addedAny = true
+            }
+            else {
+              propagationTruncated = true
+            }
           }
         }
       }
     }
     if (!addedAny)
       break
+    if (round === MAX_PROPAGATION_ROUNDS - 1)
+      propagationTruncated = true
+  }
+  if (propagationTruncated) {
+    for (const { linkPath, headRes, stagedRes } of linkInfos) {
+      addAlias({
+        effectivePath: linkPath,
+        beforeTargetPath: headRes.resolved,
+        afterTargetPath: stagedRes.resolved,
+        targetPath: normalizedChanged[0] ?? linkPath,
+        escaped: true,
+      })
+    }
   }
   return results
 }

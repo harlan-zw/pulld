@@ -12,6 +12,7 @@ import {
   extractManifestDependencySpecs,
   extractWorkspaceLockfileConfig,
   isGuardedManifestPath,
+  resolveSymlinkAliasedPaths,
 } from '../src/manifest-guard.ts'
 import { evaluateMergeRiskFloor } from '../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES, BUILTIN_SENSITIVE_PATHS } from '../src/presets/policy.ts'
@@ -293,6 +294,24 @@ describe('manifest-guard semantic checks', () => {
       pnpm: { overrides: { foo: '^1.0.0' } },
     })
     expect(checkManifestChange('package.json', before, withTrustedDeps).length).toBeGreaterThan(0)
+
+    for (const localSpec of ['.', '..', '.local', '~', 'npm:foo@..']) {
+      const withLocalDep = JSON.stringify({
+        name: 'demo',
+        scripts: { test: 'vitest run' },
+        dependencies: { evil: localSpec },
+        pnpm: { overrides: { foo: '^1.0.0' } },
+      })
+      expect(checkManifestChange('package.json', before, withLocalDep).length).toBeGreaterThan(0)
+    }
+
+    // Symlink chain exceeding MAX_SYMLINK_EXPANSIONS (40) fails closed even when unchanged.
+    const deepSymlinks = new Map<string, string>()
+    deepSymlinks.set('.github', 'hop0')
+    for (let i = 0; i < 41; i++)
+      deepSymlinks.set(`hop${i}`, `hop${i + 1}`)
+    const deepAliases = resolveSymlinkAliasedPaths(['hop41/workflows/ci.yml'], deepSymlinks, deepSymlinks)
+    expect(deepAliases.some(a => a.effectivePath === '.github' && a.escaped)).toBe(true)
 
     const dropOverride = JSON.stringify({
       name: 'demo',
