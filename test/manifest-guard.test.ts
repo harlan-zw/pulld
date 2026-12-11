@@ -575,6 +575,46 @@ describe('manifest-guard semantic checks', () => {
     expect(checkManifestChange('package-lock.json', before, before, {
       importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', '^3.0.0']]) }]]),
     }).length).toBeGreaterThan(0)
+    // Tarball filename version must match the locked package version.
+    const tarballVersionMismatch = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^2.9.2' } },
+        'node_modules/yaml': {
+          version: '2.9.2',
+          resolved: 'https://registry.npmjs.org/yaml/-/yaml-1.0.0.tgz',
+          integrity: 'sha512-bbb',
+        },
+      },
+    })
+    expect(checkManifestChange('package-lock.json', before, tarballVersionMismatch).length).toBeGreaterThan(0)
+    // Pre-existing unchanged direct tarball dependency must not block an unrelated registry bump.
+    const unrelatedRegistryBumpWithLegacyTarball = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^2.9.2', legacy: 'https://downloads.example/legacy/-/legacy-1.0.0.tgz' } },
+        'node_modules/legacy': {
+          version: '1.0.0',
+          resolved: 'https://downloads.example/legacy/-/legacy-1.0.0.tgz',
+          integrity: 'sha512-old',
+        },
+        'node_modules/yaml': {
+          version: '2.9.2',
+          resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.9.2.tgz',
+          integrity: 'sha512-bbb',
+        },
+      },
+    })
+    expect(checkManifestChange('package-lock.json', beforeWithDirect, unrelatedRegistryBumpWithLegacyTarball, {
+      importerManifestDeps: new Map([['.', {
+        dependencies: new Map([
+          ['yaml', '^2.9.2'],
+          ['legacy', 'https://downloads.example/legacy/-/legacy-1.0.0.tgz'],
+        ]),
+      }]]),
+    })).toEqual([])
   })
 
   it('rejects missing/stale retained manifest dependencies in pnpm-lock.yaml, handles standalone pnpm lockfiles, and blocks packageManager/devEngines tampering', () => {
@@ -1130,6 +1170,69 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(stalePublishRes._tag).toBe('Err')
     if (stalePublishRes._tag === 'Err')
       expect(stalePublishRes.error._tag).toBe('Authorization')
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    // 6. Workspace-only override bump in pnpm-workspace.yaml without updating pnpm-lock.yaml must be blocked in both verify and publisher.
+    const staleWsRepo = await makeTempGitRepo({
+      'package.json': `${JSON.stringify({ name: 'demo', version: '1.0.0', dependencies: { yaml: '^2.9.1' } }, null, 2)}\n`,
+      'pnpm-workspace.yaml': 'packages:\n  - packages/*\noverrides:\n  yaml: ^2.9.1\n',
+      'pnpm-lock.yaml': [
+        'lockfileVersion: \'9.0\'',
+        'overrides:',
+        '  yaml: ^2.9.1',
+        'importers:',
+        '  .:',
+        '    dependencies:',
+        '      yaml:',
+        '        specifier: ^2.9.1',
+        '        version: 2.9.1',
+        'packages:',
+        '  yaml@2.9.1:',
+        '    resolution: {integrity: sha512-aaa}',
+        'snapshots:',
+        '  yaml@2.9.1: {}',
+        '',
+      ].join('\n'),
+    })
+    const wsOnlyOverrideBumpDiff = [
+      'diff --git a/pnpm-workspace.yaml b/pnpm-workspace.yaml',
+      '--- a/pnpm-workspace.yaml',
+      '+++ b/pnpm-workspace.yaml',
+      '@@ -2,3 +2,3 @@',
+      '   - packages/*',
+      ' overrides:',
+      '-  yaml: ^2.9.1',
+      '+  yaml: ^2.9.2',
+      '',
+    ].join('\n')
+    const staleWsVerifyOutcome = await defaultVerifyPatch({
+      round: 1,
+      proposal: { type: 'propose_patch', title: 'bump workspace override only', body: 'Body', diff: wsOnlyOverrideBumpDiff },
+      verifyCommand: 'echo SHOULD_NOT_RUN',
+      workspaceDir: staleWsRepo,
+      bwrapAvailable: false,
+    })
+    expect(staleWsVerifyOutcome.passed).toBe(false)
+    expect(staleWsVerifyOutcome.output).toContain('Blocked by manifest guard')
+    expect(staleWsVerifyOutcome.output).not.toContain('SHOULD_NOT_RUN')
+
+    const staleWsPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      workspaceDir: staleWsRepo,
+      baseRef: 'main',
+      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+    })
+    const staleWsPublishRes = await staleWsPublisher.publish({
+      type: 'propose_patch',
+      title: 'chore: bump workspace override without lockfile',
+      body: 'Body',
+      diff: wsOnlyOverrideBumpDiff,
+    })
+    expect(staleWsPublishRes._tag).toBe('Err')
+    if (staleWsPublishRes._tag === 'Err')
+      expect(staleWsPublishRes.error._tag).toBe('Authorization')
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 })

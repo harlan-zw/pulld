@@ -18,6 +18,13 @@ export interface ManifestDependencySpecs {
   devDependencies?: ReadonlyMap<string, string>
   optionalDependencies?: ReadonlyMap<string, string>
   overriddenDeps?: ReadonlySet<string>
+  pnpmOverrides?: ReadonlyMap<string, string>
+}
+
+export interface WorkspaceLockfileConfig {
+  overrides?: ReadonlyMap<string, string>
+  catalog?: ReadonlyMap<string, string>
+  catalogs?: ReadonlyMap<string, ReadonlyMap<string, string>>
 }
 
 export interface ManifestGuardOptions {
@@ -30,6 +37,12 @@ export interface ManifestGuardOptions {
    * version matches the patched lockfile graph.
    */
   importerManifestDeps?: ReadonlyMap<string, ManifestDependencySpecs>
+  /**
+   * Patched `pnpm-workspace.yaml` `overrides`, `catalog`, and `catalogs` configuration.
+   * When provided, `pnpm-lock.yaml` validation verifies staged overrides and catalogs match
+   * the lockfile.
+   */
+  workspaceConfig?: WorkspaceLockfileConfig
   /**
    * Maps baseline workspace importer directory paths (relative to the lockfile directory, e.g.
    * `packages/shared`) to their lowercase `package.json` `name`. Required to validate newly added
@@ -895,15 +908,33 @@ function hasTopLevelOverride(overrides: unknown, depName: string): boolean {
 }
 
 /**
- * Returns true when `package.json` dependency fields (`dependencies`, `devDependencies`,
- * `optionalDependencies`) changed between `before` and `after`.
+ * Returns true when `package.json` dependency or override fields changed between `before` and `after`.
  */
 export function hasPackageDependencyChanges(before: string | null, after: string | null): boolean {
   const old = before === null ? {} : parseJson(before)
   const next = after === null ? {} : parseJson(after)
   if (!isObject(old) || !isObject(next))
     return true
-  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'overrides', 'resolutions'] as const) {
+    if (!deepEqual(old[field], next[field]))
+      return true
+  }
+  const oldPnpmOverrides = isObject(old.pnpm) ? old.pnpm.overrides : undefined
+  const nextPnpmOverrides = isObject(next.pnpm) ? next.pnpm.overrides : undefined
+  if (!deepEqual(oldPnpmOverrides, nextPnpmOverrides))
+    return true
+  return false
+}
+
+/**
+ * Returns true when `pnpm-workspace.yaml` `overrides`, `catalog`, or `catalogs` changed.
+ */
+export function hasWorkspaceConfigChanges(before: string | null, after: string | null): boolean {
+  const old = before === null ? {} : parseYamlSafe(before)
+  const next = after === null ? {} : parseYamlSafe(after)
+  if (!isObject(old) || !isObject(next))
+    return true
+  for (const field of ['overrides', 'catalog', 'catalogs'] as const) {
     if (!deepEqual(old[field], next[field]))
       return true
   }
@@ -911,8 +942,57 @@ export function hasPackageDependencyChanges(before: string | null, after: string
 }
 
 /**
+ * Extracts `overrides`, `catalog`, and `catalogs` specifier maps from `pnpm-workspace.yaml`.
+ */
+export function extractWorkspaceLockfileConfig(workspaceYamlText: string): WorkspaceLockfileConfig | null {
+  const parsed = parseYamlSafe(workspaceYamlText)
+  if (!isObject(parsed))
+    return null
+  const result: {
+    overrides?: Map<string, string>
+    catalog?: Map<string, string>
+    catalogs?: Map<string, Map<string, string>>
+  } = {}
+  if (isObject(parsed.overrides)) {
+    const map = new Map<string, string>()
+    for (const [k, v] of Object.entries(parsed.overrides)) {
+      if (typeof v === 'string')
+        map.set(k, v)
+    }
+    if (map.size > 0)
+      result.overrides = map
+  }
+  if (isObject(parsed.catalog)) {
+    const map = new Map<string, string>()
+    for (const [k, v] of Object.entries(parsed.catalog)) {
+      if (typeof v === 'string')
+        map.set(k, v)
+    }
+    if (map.size > 0)
+      result.catalog = map
+  }
+  if (isObject(parsed.catalogs)) {
+    const cats = new Map<string, Map<string, string>>()
+    for (const [catName, entries] of Object.entries(parsed.catalogs)) {
+      if (!isObject(entries))
+        continue
+      const map = new Map<string, string>()
+      for (const [k, v] of Object.entries(entries)) {
+        if (typeof v === 'string')
+          map.set(k, v)
+      }
+      if (map.size > 0)
+        cats.set(catName, map)
+    }
+    if (cats.size > 0)
+      result.catalogs = cats
+  }
+  return result
+}
+
+/**
  * Extracts declared `dependencies`, `devDependencies`, and `optionalDependencies` specifiers
- * (and top-level overridden package names) from a `package.json` file for lockfile verification.
+ * (and top-level overridden package names / `pnpm.overrides`) from a `package.json` file for lockfile verification.
  */
 export function extractManifestDependencySpecs(packageJsonText: string): ManifestDependencySpecs | null {
   const parsed = parseJson(packageJsonText)
@@ -923,6 +1003,7 @@ export function extractManifestDependencySpecs(packageJsonText: string): Manifes
     devDependencies?: Map<string, string>
     optionalDependencies?: Map<string, string>
     overriddenDeps?: Set<string>
+    pnpmOverrides?: Map<string, string>
   } = {}
   for (const field of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
     if (isObject(parsed[field])) {
@@ -945,8 +1026,16 @@ export function extractManifestDependencySpecs(packageJsonText: string): Manifes
   }
   collectOverrides(parsed.overrides)
   collectOverrides(parsed.resolutions)
-  if (isObject(parsed.pnpm))
+  if (isObject(parsed.pnpm) && isObject(parsed.pnpm.overrides)) {
     collectOverrides(parsed.pnpm.overrides)
+    const pnpmOv = new Map<string, string>()
+    for (const [selector, spec] of Object.entries(parsed.pnpm.overrides)) {
+      if (typeof spec === 'string')
+        pnpmOv.set(selector, spec)
+    }
+    if (pnpmOv.size > 0)
+      result.pnpmOverrides = pnpmOv
+  }
   if (overridden.size > 0)
     result.overriddenDeps = overridden
   return result
@@ -1098,6 +1187,8 @@ export function checkLockfileChange(
       problems.push(`${where} is not a valid dependency entry`)
       continue
     }
+    const old = oldImporters.get(id)
+    const unchangedImporterEntry = old !== undefined && deepEqual(old[1], entry)
     // Every retained registry dependency must resolve to an entry in `packages` (and `snapshots` for v9).
     if (typeof entry.version === 'string') {
       const refKeys = lockfileSnapshotAndPackageKeys(key, entry.version)
@@ -1112,12 +1203,12 @@ export function checkLockfileChange(
         const effectiveSpec = entry.specifier.startsWith('catalog:')
           ? (resolveCatalogSpecifier(doc, entry.specifier, key) ?? entry.specifier)
           : entry.specifier
-        if (concreteVer !== null && !satisfiesSemverSpecifier(concreteVer, effectiveSpec))
+        const preservedNonRegistry = unchangedImporterEntry && !isSafeRegistrySpecifier(effectiveSpec)
+        if (!preservedNonRegistry && concreteVer !== null && !satisfiesSemverSpecifier(concreteVer, effectiveSpec))
           problems.push(`${where} resolves ${show(entry.version)}, which does not satisfy specifier ${show(effectiveSpec)}`)
       }
     }
-    const old = oldImporters.get(id)
-    if (old && deepEqual(old[1], entry))
+    if (unchangedImporterEntry)
       continue
     if (
       typeof entry.specifier === 'string'
@@ -1179,8 +1270,13 @@ export function checkLockfileChange(
           if (!specMatches)
             problems.push(`${filePath}: ${importer} ${field}.${depName} has stale specifier ${show(lockSpec)} (manifest declares ${show(manifestSpec)})`)
           const effectiveSpec = catalogSpec ?? manifestSpec
+          const lockOld = oldImporters.get(JSON.stringify([0, importer, field, depName]))
+          const isUnchangedNonRegistry = !isSafeRegistrySpecifier(effectiveSpec)
+            && lockOld !== undefined
+            && deepEqual(lockOld[1], lockInfo.entry)
           if (
-            typeof lockInfo.entry.version === 'string'
+            !isUnchangedNonRegistry
+            && typeof lockInfo.entry.version === 'string'
             && !depSpecs.overriddenDeps?.has(depName.toLowerCase())
             && !hasTopLevelOverride(lockInfo.doc.overrides, depName)
           ) {
@@ -1196,6 +1292,50 @@ export function checkLockfileChange(
     for (const [, [, , importer, field, key]] of oldImporters) {
       if (!newImporterDeps.get(importer)?.get(field)?.has(key))
         problems.push(`${filePath}: ${importer} ${field} removes baseline dependency ${show(key)} without manifest verification`)
+    }
+  }
+
+  // Verify staged workspace overrides/catalogs and root package.json pnpm.overrides match the pnpm lockfile.
+  const primaryDoc = newDocs[0]
+  if (primaryDoc) {
+    const lockOverrides = isObject(primaryDoc.overrides) ? primaryDoc.overrides : {}
+    const expectedOverrides = new Map<string, string>()
+    const rootPnpmOverrides = options.importerManifestDeps?.get('.')?.pnpmOverrides
+    if (rootPnpmOverrides) {
+      for (const [selector, spec] of rootPnpmOverrides)
+        expectedOverrides.set(selector, spec)
+    }
+    if (options.workspaceConfig?.overrides) {
+      for (const [selector, spec] of options.workspaceConfig.overrides)
+        expectedOverrides.set(selector, spec)
+    }
+    for (const [selector, spec] of expectedOverrides) {
+      if (lockOverrides[selector] !== spec)
+        problems.push(`${filePath}: overrides.${selector} is ${show(lockOverrides[selector])}, which does not match staged config ${show(spec)}`)
+    }
+    const lockCatalogs = isObject(primaryDoc.catalogs) ? primaryDoc.catalogs : {}
+    const checkCatalogMap = (catName: string, stagedCatalog: ReadonlyMap<string, string>) => {
+      const lockCat = lockCatalogs[catName]
+      if (!isObject(lockCat))
+        return
+      for (const [pkgName, stagedSpec] of stagedCatalog) {
+        const lockEntry = lockCat[pkgName]
+        if (!isObject(lockEntry))
+          continue
+        if (lockEntry.specifier !== stagedSpec)
+          problems.push(`${filePath}: catalogs.${catName}.${pkgName} has stale specifier ${show(lockEntry.specifier)} (workspace config declares ${show(stagedSpec)})`)
+        if (typeof lockEntry.version === 'string' && !hasTopLevelOverride(primaryDoc.overrides, pkgName)) {
+          const concreteVer = extractConcreteLockfileVersion(lockEntry.version)
+          if (concreteVer !== null && !satisfiesSemverSpecifier(concreteVer, stagedSpec))
+            problems.push(`${filePath}: catalogs.${catName}.${pkgName} resolves stale version ${show(lockEntry.version)} for workspace specifier ${show(stagedSpec)}`)
+        }
+      }
+    }
+    if (options.workspaceConfig?.catalog)
+      checkCatalogMap('default', options.workspaceConfig.catalog)
+    if (options.workspaceConfig?.catalogs) {
+      for (const [catName, stagedCat] of options.workspaceConfig.catalogs)
+        checkCatalogMap(catName, stagedCat)
     }
   }
 
@@ -1341,8 +1481,12 @@ const TRUSTED_NPM_REGISTRY_ORIGIN = 'https://registry.npmjs.org'
 function isAllowedNpmRegistryResolvedUrl(
   resolved: unknown,
   expectedPackage: string,
+  expectedVersion: string | null,
 ): boolean {
-  if (typeof resolved !== 'string')
+  if (typeof resolved !== 'string' || expectedVersion === null)
+    return false
+  const concreteVersion = extractConcreteLockfileVersion(expectedVersion)
+  if (concreteVersion === null)
     return false
   let parsed: URL
   try {
@@ -1355,6 +1499,8 @@ function isAllowedNpmRegistryResolvedUrl(
     parsed.protocol !== 'https:'
     || parsed.username !== ''
     || parsed.password !== ''
+    || parsed.search !== ''
+    || parsed.hash !== ''
     || parsed.origin.toLowerCase() !== TRUSTED_NPM_REGISTRY_ORIGIN
   ) {
     return false
@@ -1363,13 +1509,27 @@ function isAllowedNpmRegistryResolvedUrl(
   if (dashIdx === -1 || !parsed.pathname.endsWith('.tgz'))
     return false
   let decodedPrefix: string
+  let decodedTarball: string
   try {
     decodedPrefix = decodeURIComponent(parsed.pathname.slice(0, dashIdx)).toLowerCase()
+    decodedTarball = decodeURIComponent(parsed.pathname.slice(dashIdx + 3))
   }
   catch {
     return false
   }
-  return decodedPrefix === `/${expectedPackage}`
+  if (decodedPrefix !== `/${expectedPackage}`)
+    return false
+  const unscoped = expectedPackage.includes('/')
+    ? expectedPackage.slice(expectedPackage.indexOf('/') + 1)
+    : expectedPackage
+  const expectedPrefix = `${unscoped}-`
+  if (decodedTarball.slice(0, expectedPrefix.length).toLowerCase() !== expectedPrefix)
+    return false
+  const versionSuffix = decodedTarball.slice(expectedPrefix.length)
+  if (versionSuffix === `${concreteVersion}.tgz`)
+    return true
+  const withoutBuild = concreteVersion.includes('+') ? concreteVersion.slice(0, concreteVersion.indexOf('+')) : null
+  return withoutBuild !== null && versionSuffix === `${withoutBuild}.tgz`
 }
 
 function npmLockResolvePackageEntry(
@@ -1475,11 +1635,24 @@ export function checkNpmLockfileChange(
             }
             else if (
               typeof lockSpec === 'string'
-              && typeof resolvedEntry.version === 'string'
               && !importerOverridden?.has(depName.toLowerCase())
-              && !satisfiesSemverSpecifier(resolvedEntry.version, lockSpec)
             ) {
-              problems.push(`${filePath}: packages.${pkgKey || '(root)'}.${field}.${depName} resolves stale version ${show(resolvedEntry.version)} for specifier ${show(lockSpec)}`)
+              if (!isSafeRegistrySpecifier(lockSpec)) {
+                const oldField = isObject(oldEntry) && isObject(oldEntry[field]) ? oldEntry[field] : {}
+                const oldResolvedEntry = npmLockResolvePackageEntry(oldPackages, pkgKey, depName)
+                const preservedSource = oldField[depName] === lockSpec
+                  && oldResolvedEntry !== null
+                  && deepEqual(oldResolvedEntry, resolvedEntry)
+                  && (!/^https?:\/\//i.test(lockSpec) || resolvedEntry.resolved === lockSpec)
+                if (!preservedSource)
+                  problems.push(`${filePath}: packages.${pkgKey || '(root)'}.${field}.${depName} has mismatched non-registry source ${show(lockSpec)}`)
+              }
+              else if (
+                typeof resolvedEntry.version === 'string'
+                && !satisfiesSemverSpecifier(resolvedEntry.version, lockSpec)
+              ) {
+                problems.push(`${filePath}: packages.${pkgKey || '(root)'}.${field}.${depName} resolves stale version ${show(resolvedEntry.version)} for specifier ${show(lockSpec)}`)
+              }
             }
           }
         }
@@ -1506,7 +1679,8 @@ export function checkNpmLockfileChange(
         if (nextAlias !== oldAlias)
           problems.push(`${filePath}: packages.${pkgKey} swaps package from ${show(oldAlias)} to ${show(nextAlias)}`)
         if (entry.resolved !== undefined) {
-          if (!isAllowedNpmRegistryResolvedUrl(entry.resolved, oldAlias))
+          const expectedVersion = typeof entry.version === 'string' ? entry.version : null
+          if (!isAllowedNpmRegistryResolvedUrl(entry.resolved, oldAlias, expectedVersion))
             problems.push(`${filePath}: packages.${pkgKey} resolves untrusted URL ${show(entry.resolved)}`)
           if (typeof entry.integrity !== 'string' || entry.integrity.trim().length === 0)
             problems.push(`${filePath}: packages.${pkgKey} is missing registry integrity`)
@@ -1578,7 +1752,8 @@ export function checkNpmLockfileChange(
           }
         }
         if (entry.resolved !== undefined) {
-          if (!isAllowedNpmRegistryResolvedUrl(entry.resolved, expectedPkg))
+          const expectedVersion = typeof entry.version === 'string' ? entry.version : null
+          if (!isAllowedNpmRegistryResolvedUrl(entry.resolved, expectedPkg, expectedVersion))
             problems.push(`${where}.${name} resolves untrusted URL ${show(entry.resolved)}`)
           if (typeof entry.integrity !== 'string' || entry.integrity.trim().length === 0)
             problems.push(`${where}.${name} is missing registry integrity`)
@@ -1620,12 +1795,26 @@ export function checkNpmLockfileChange(
             const resolvedEntry = npmLockResolvePackageEntry(next.packages, npmImporterKey, depName)
             if (
               resolvedEntry
-              && typeof resolvedEntry.version === 'string'
               && !depSpecs.overriddenDeps?.has(depName.toLowerCase())
               && !rootOverridden?.has(depName.toLowerCase())
-              && !satisfiesSemverSpecifier(resolvedEntry.version, manifestSpec)
             ) {
-              problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} resolves stale version ${show(resolvedEntry.version)} for manifest specifier ${show(manifestSpec)}`)
+              if (!isSafeRegistrySpecifier(manifestSpec)) {
+                const oldImporterEntry = oldPackages[npmImporterKey]
+                const oldField = isObject(oldImporterEntry) && isObject(oldImporterEntry[field]) ? oldImporterEntry[field] : {}
+                const oldResolvedEntry = npmLockResolvePackageEntry(oldPackages, npmImporterKey, depName)
+                const preservedSource = oldField[depName] === manifestSpec
+                  && oldResolvedEntry !== null
+                  && deepEqual(oldResolvedEntry, resolvedEntry)
+                  && (!/^https?:\/\//i.test(manifestSpec) || resolvedEntry.resolved === manifestSpec)
+                if (!preservedSource)
+                  problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} has mismatched non-registry source ${show(manifestSpec)}`)
+              }
+              else if (
+                typeof resolvedEntry.version === 'string'
+                && !satisfiesSemverSpecifier(resolvedEntry.version, manifestSpec)
+              ) {
+                problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} resolves stale version ${show(resolvedEntry.version)} for manifest specifier ${show(manifestSpec)}`)
+              }
             }
           }
         }

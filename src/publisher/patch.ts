@@ -1,4 +1,4 @@
-import type { ManifestDependencySpecs } from '../manifest-guard.ts'
+import type { ManifestDependencySpecs, WorkspaceLockfileConfig } from '../manifest-guard.ts'
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
@@ -14,7 +14,9 @@ import {
   extractLockfileBaselineImporters,
   extractManifestDependencySpecs,
   extractNpmLockfileBaselineImporters,
+  extractWorkspaceLockfileConfig,
   hasPackageDependencyChanges,
+  hasWorkspaceConfigChanges,
   isGuardedManifestPath,
 } from '../manifest-guard.ts'
 import { isProtectedPath } from '../profile.ts'
@@ -431,6 +433,18 @@ export async function publishProposePatch(
       if (manifestProblems.length === 0) {
         const validatedLockfiles = new Set<string>()
         const changedDepManifests: Array<{ path: string, after: string }> = []
+        const changedWorkspaceConfigs: Array<{ path: string, after: string }> = []
+        const readStagedWorkspaceConfig = async (dir: string): Promise<WorkspaceLockfileConfig | undefined> => {
+          const wsPath = dir ? `${dir}/pnpm-workspace.yaml` : 'pnpm-workspace.yaml'
+          const wsText = await execFileAsync('git', ['show', `:${wsPath}`], {
+            cwd: options.workspaceDir!,
+            encoding: 'buffer',
+            maxBuffer: 2 * 1024 * 1024,
+          }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
+          if (wsText === null)
+            return undefined
+          return extractWorkspaceLockfileConfig(wsText) ?? undefined
+        }
         for (const manifestPath of guardedManifestPaths) {
           const pair = await readStagedManifestPair(options.workspaceDir!, manifestPath, options.runGit)
           if (pair._tag === 'Err') {
@@ -439,6 +453,7 @@ export async function publishProposePatch(
           }
           let workspacePackageNames: Map<string, string> | undefined
           let importerManifestDeps: Map<string, ManifestDependencySpecs> | undefined
+          let workspaceConfig: WorkspaceLockfileConfig | undefined
           const lowerManifestPath = manifestPath.toLowerCase()
           const isPnpmLock = lowerManifestPath === 'pnpm-lock.yaml' || lowerManifestPath.endsWith('/pnpm-lock.yaml')
           const isNpmLock = lowerManifestPath === 'package-lock.json'
@@ -446,11 +461,16 @@ export async function publishProposePatch(
             || lowerManifestPath === 'npm-shrinkwrap.json'
             || lowerManifestPath.endsWith('/npm-shrinkwrap.json')
           const isPackageJson = lowerManifestPath === 'package.json' || lowerManifestPath.endsWith('/package.json')
+          const isWorkspaceYaml = lowerManifestPath === 'pnpm-workspace.yaml' || lowerManifestPath.endsWith('/pnpm-workspace.yaml')
           if (!options.runGit && isPackageJson && pair.value.after !== null && hasPackageDependencyChanges(pair.value.before, pair.value.after))
             changedDepManifests.push({ path: manifestPath, after: pair.value.after })
+          if (!options.runGit && isWorkspaceYaml && pair.value.after !== null && hasWorkspaceConfigChanges(pair.value.before, pair.value.after))
+            changedWorkspaceConfigs.push({ path: manifestPath, after: pair.value.after })
           if (!options.runGit && (isPnpmLock || isNpmLock)) {
             validatedLockfiles.add(manifestPath)
             const lockDir = manifestPath.includes('/') ? manifestPath.slice(0, manifestPath.lastIndexOf('/')) : ''
+            if (isPnpmLock)
+              workspaceConfig = await readStagedWorkspaceConfig(lockDir)
             const importers = isPnpmLock
               ? new Set([...extractLockfileBaselineImporters(pair.value.before), ...extractLockfileBaselineImporters(pair.value.after)])
               : new Set([...extractNpmLockfileBaselineImporters(pair.value.before), ...extractNpmLockfileBaselineImporters(pair.value.after)])
@@ -505,12 +525,13 @@ export async function publishProposePatch(
                 ...(options.allowManifestScriptsChange ? { allowScriptsChange: true } : {}),
                 ...(workspacePackageNames ? { workspacePackageNames } : {}),
                 ...(importerManifestDeps ? { importerManifestDeps } : {}),
+                ...(workspaceConfig ? { workspaceConfig } : {}),
               },
             ),
           )
         }
-        // When a patch changes dependencies in package.json without updating its governing lockfile,
-        // validate that lockfile against the staged package.json specifiers and resolved versions.
+        // When a patch changes dependencies/overrides in package.json without updating its governing lockfile,
+        // validate that lockfile against the staged package.json specifiers, overrides, and workspace config.
         for (const changed of changedDepManifests) {
           const depSpecs = extractManifestDependencySpecs(changed.after)
           if (!depSpecs)
@@ -557,9 +578,32 @@ export async function publishProposePatch(
                 if (rootSpecs)
                   depsMap.set('.', rootSpecs)
               }
-              manifestProblems.push(...checkManifestChange(lockPath, lockText, lockText, { importerManifestDeps: depsMap }))
+              const wsConfig = lockName === 'pnpm-lock.yaml' ? await readStagedWorkspaceConfig(lockDir) : undefined
+              manifestProblems.push(...checkManifestChange(lockPath, lockText, lockText, {
+                importerManifestDeps: depsMap,
+                ...(wsConfig ? { workspaceConfig: wsConfig } : {}),
+              }))
             }
           }
+        }
+        // When a patch changes overrides or catalogs in pnpm-workspace.yaml without updating pnpm-lock.yaml,
+        // validate the governing pnpm-lock.yaml against the staged workspace config.
+        for (const changedWs of changedWorkspaceConfigs) {
+          const wsConfig = extractWorkspaceLockfileConfig(changedWs.after)
+          if (!wsConfig)
+            continue
+          const wsDir = changedWs.path.includes('/') ? changedWs.path.slice(0, changedWs.path.lastIndexOf('/')) : ''
+          const lockPath = wsDir ? `${wsDir}/pnpm-lock.yaml` : 'pnpm-lock.yaml'
+          if (validatedLockfiles.has(lockPath))
+            continue
+          const lockText = await execFileAsync('git', ['show', `:${lockPath}`], {
+            cwd: options.workspaceDir!,
+            encoding: 'buffer',
+            maxBuffer: 16 * 1024 * 1024,
+          }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
+          if (lockText === null)
+            continue
+          manifestProblems.push(...checkManifestChange(lockPath, lockText, lockText, { workspaceConfig: wsConfig }))
         }
       }
       if (manifestProblems.length > 0) {
