@@ -744,6 +744,37 @@ describe('manifest-guard semantic checks', () => {
       importerManifestDeps: new Map([['.', peerSpecs]]),
       workspaceConfig: { autoInstallPeers: false },
     }).length).toBeGreaterThan(0)
+    // Dropping a required auto-installed peer from pnpm-lock.yaml while autoInstallPeers is enabled must be rejected,
+    // while optional peers (peerDependenciesMeta.optional: true) may be absent.
+    const emptyPeerLock = [
+      'lockfileVersion: \'9.0\'',
+      'settings:',
+      '  autoInstallPeers: true',
+      'importers:',
+      '  .: {}',
+      'packages: {}',
+      'snapshots: {}',
+      '',
+    ].join('\n')
+    expect(checkManifestChange('pnpm-lock.yaml', peerLock, emptyPeerLock, {
+      importerManifestDeps: new Map([['.', peerSpecs]]),
+    }).length).toBeGreaterThan(0)
+    const optionalPeerSpecs = extractManifestDependencySpecs(JSON.stringify({
+      name: 'demo',
+      peerDependencies: { vue: '^3.5.0' },
+      peerDependenciesMeta: { vue: { optional: true } },
+    }))!
+    expect(checkManifestChange('pnpm-lock.yaml', peerLock, emptyPeerLock, {
+      importerManifestDeps: new Map([['.', optionalPeerSpecs]]),
+    })).toEqual([])
+    // Removing the last dependency from an npm v1 lockfile is allowed when the staged manifest confirms it is empty.
+    expect(checkManifestChange('package-lock.json', npmV1OptBefore, JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 1,
+      dependencies: {},
+    }), {
+      importerManifestDeps: new Map([['.', {}]]),
+    })).toEqual([])
     // Removing a catalog entry from workspace config while pnpm-lock.yaml still retains it must be rejected.
     const catalogLock = [
       'lockfileVersion: \'9.0\'',

@@ -1378,10 +1378,34 @@ export function checkLockfileChange(
             validatePnpmImporterEntry(field, depName, manifestSpec, lockInfo)
           }
         }
+        // When `autoInstallPeers` is enabled, required (non-optional) peerDependencies not already
+        // declared in direct/dev/optional dependencies must remain locked in `dependencies`.
+        const validatedPeers = new Set<string>()
+        if (field === 'dependencies' && autoInstallPeers && peerSpecs && peerSpecs.size > 0) {
+          for (const [peerName, peerSpec] of peerSpecs) {
+            if (
+              depSpecs.optionalPeerDependencies?.has(peerName)
+              || depSpecs.dependencies?.has(peerName)
+              || depSpecs.devDependencies?.has(peerName)
+              || optionalSpecs?.has(peerName)
+            ) {
+              continue
+            }
+            validatedPeers.add(peerName)
+            const lockInfo = present?.get(peerName)
+            if (!lockInfo) {
+              problems.push(`${filePath}: ${importer} dependencies is missing auto-installed peer dependency ${show(peerName)}`)
+              continue
+            }
+            validatePnpmImporterEntry('dependencies', peerName, peerSpec, lockInfo)
+          }
+        }
         // Check reverse direction: lockfile must not retain dependencies removed from the staged manifest,
         // while allowing auto-installed peerDependencies in `dependencies` when `autoInstallPeers` is enabled.
         if (present) {
           for (const [lockDepName, lockInfo] of present) {
+            if (validatedPeers.has(lockDepName))
+              continue
             const declaredInField = declared?.has(lockDepName) === true
               && !(field === 'dependencies' && optionalSpecs?.has(lockDepName))
             if (declaredInField)
@@ -1768,7 +1792,12 @@ export function checkNpmLockfileChange(
   }
   else if (next.lockfileVersion === 1) {
     const oldDeps = isObject(old.dependencies) ? old.dependencies : {}
-    if (!isObject(next.dependencies) || (Object.keys(oldDeps).length > 0 && Object.keys(next.dependencies).length === 0))
+    const rootManifest = options.importerManifestDeps?.get('.')
+    const manifestConfirmsEmpty = rootManifest !== undefined
+      && (rootManifest.dependencies?.size ?? 0) === 0
+      && (rootManifest.devDependencies?.size ?? 0) === 0
+      && (rootManifest.optionalDependencies?.size ?? 0) === 0
+    if (!isObject(next.dependencies) || (!manifestConfirmsEmpty && Object.keys(oldDeps).length > 0 && Object.keys(next.dependencies).length === 0))
       problems.push(`${filePath}: missing required dependencies graph for lockfileVersion 1`)
   }
 
