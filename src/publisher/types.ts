@@ -54,6 +54,8 @@ export interface SafePublisherOptions {
   inlineFollowUps?: boolean
   /** Whether propose_patch with targetPrNumber may push verified commits directly to a same-repo PR head branch (default false). */
   allowPushToPrBranch?: boolean
+  /** Whether automated propose_patch diffs may add or modify `package.json` `scripts` entries (default false). */
+  allowManifestScriptsChange?: boolean
   /** Optional unified diff text used to deterministically classify finding.scope on post_review. */
   diffText?: string
   /** Optional dismissed finding fingerprints suppressed from canonical review comments and inline threads. */

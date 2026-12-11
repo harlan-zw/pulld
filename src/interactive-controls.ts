@@ -38,15 +38,15 @@ const ACTION_MARKER_PATTERN = /<!--\s*pulld:action:([^\s<>]+)\s*-->/
 const FINGERPRINT_ACTION_PATTERN = /^(fix|file-issue|dismiss):([\w.-]{1,128})$/
 const MARKER_FRAGMENT_PATTERN = /<!--|-->|🤖/g
 // eslint-disable-next-line no-control-regex
-const CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000B-\u001F\u007F]/g
+const CONTROL_CHAR_PATTERN = /[\u0000-\u0008\v\f\u000E-\u001F\u007F]/g
 // eslint-disable-next-line no-control-regex
 const UNSAFE_URL_CHAR_PATTERN = /[\s<>()[\]\u0000-\u001F\u007F]/
 
 function cleanInlineText(value: string): string {
   return value
-    .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
-    .replaceAll(CONTROL_CHAR_PATTERN, '')
     .replaceAll(/[\r\n]/g, ' ')
+    .replaceAll(CONTROL_CHAR_PATTERN, '')
+    .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
     .replaceAll(/\s+/g, ' ')
     .trim()
 }

@@ -1,3 +1,4 @@
+import type { ManifestDependencySpecs, WorkspaceLockfileConfig } from '../manifest-guard.ts'
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
@@ -5,15 +6,37 @@ import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix as posixPath } from 'node:path'
 import { promisify } from 'node:util'
 import { githubId, githubObject } from '../github-auth.ts'
+import {
+  checkManifestChange,
+  discoverWorkspaceImporters,
+  extractLockfileBaselineImporters,
+  extractManifestDependencySpecs,
+  extractNpmLockfileBaselineImporters,
+  extractNpmWorkspacePatterns,
+  extractPnpmWorkspacePatterns,
+  extractWorkspaceLockfileConfig,
+  hasPackageDependencyChanges,
+  hasWorkspaceConfigChanges,
+  isGuardedManifestPath,
+  matchWorkspaceMember,
+  resolvePathThroughSymlinks,
+  resolveSymlinkAliasedPaths,
+} from '../manifest-guard.ts'
 import { isProtectedPath } from '../profile.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
+import { neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
 import { decorateBody, isUnsafeRawDiffPath, normalizeBaseBranch } from './types.ts'
 
 const execFileAsync = promisify(execFile)
+const UTF8_DECODER_KEEP_BOM = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
+
+function isMissingGitBlobError(message: string): boolean {
+  return /does not exist|exists on disk, but not in|invalid object name|not in the index/i.test(message)
+}
 
 function unquoteGitPath(raw: string): string {
   const trimmed = raw.trim()
@@ -287,6 +310,8 @@ export async function publishProposePatch(
   const baseBranch = normalizeBaseBranch(options.baseRef)
   const gitName = options.identity?.gitName ?? options.identity?.actorLogin ?? 'pulld[bot]'
   const gitEmail = options.identity?.gitEmail ?? `${gitName.replace(/[^\w.+-]/g, '-')}@users.noreply.github.com`
+  const safeTitle = neutralizeGitHubTitle(proposal.title)
+  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'pr-body' })
 
   const applyAndStage = async (): Promise<Result<void, TaskFailure>> => {
     const tempDir = await mkdtemp(join(tmpdir(), 'pulld-patch-'))
@@ -309,20 +334,489 @@ export async function publishProposePatch(
       return staged
     }
     const stagedPaths = staged.value.split('\0').filter(path => path.length > 0)
-    const blockedStaged = stagedPaths.filter(path => isUnsafeRawDiffPath(path) || isProtectedPath(path, options.protectedPaths))
+    const REGULAR_FILE_MODES = new Set(['000000', '100644', '100755'])
+    const allStagedPaths = new Set<string>(stagedPaths)
+    const nonRegularManifestProblems: string[] = []
+    const runInspectGit = async (
+      args: string[],
+      maxBuffer: number,
+      preserveRawUtf8 = false,
+    ): Promise<Result<string, TaskFailure>> => {
+      if (options.runGit)
+        return options.runGit(args, options.workspaceDir!)
+      return execFileAsync('git', args, {
+        cwd: options.workspaceDir!,
+        encoding: 'buffer',
+        maxBuffer,
+      }).then(({ stdout }) => ok(preserveRawUtf8 ? stdout.toString('utf8') : UTF8_DECODER_KEEP_BOM.decode(stdout)), (error: unknown) => {
+        const stderr = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr).trim()
+          : error instanceof Error
+            ? error.message
+            : String(error)
+        return err<TaskFailure>({
+          _tag: 'Permanent',
+          message: `git ${args[0]} failed: ${stderr || 'unknown error'}.`,
+        })
+      })
+    }
+
+    const rawStaged = await runInspectGit(['diff', '--cached', '--raw', '--no-renames', '-z'], 4 * 1024 * 1024, true)
+    if (rawStaged._tag === 'Err') {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+      return rawStaged
+    }
+    const rawTokens = rawStaged.value.split('\0')
+    const rawModeByPath = new Map<string, { oldMode: string, newMode: string }>()
+    for (let idx = 0; idx < rawTokens.length; idx++) {
+      const header = rawTokens[idx]!
+      if (!header.startsWith(':'))
+        continue
+      const parts = header.slice(1).split(' ')
+      const oldMode = parts[0] ?? ''
+      const newMode = parts[1] ?? ''
+      const filePath = rawTokens[idx + 1] ?? ''
+      idx += 1
+      if (!filePath)
+        continue
+      allStagedPaths.add(filePath)
+      rawModeByPath.set(filePath, { oldMode, newMode })
+      if (isGuardedManifestPath(filePath) && (!REGULAR_FILE_MODES.has(oldMode) || !REGULAR_FILE_MODES.has(newMode)))
+        nonRegularManifestProblems.push(`${filePath}: non-regular manifest file mode (${oldMode} -> ${newMode})`)
+    }
+
+    const collectTreeSnapshot = async (
+      listArgs: string[],
+      kind: 'ls-tree' | 'ls-files',
+    ): Promise<Result<{ symlinks: Map<string, string>, treePaths: string[], blobOids: Map<string, string>, populated: boolean }, TaskFailure>> => {
+      const listRes = await runInspectGit(listArgs, 16 * 1024 * 1024, true)
+      if (listRes._tag === 'Err')
+        return listRes
+      const symlinks = new Map<string, string>()
+      const treePaths: string[] = []
+      const blobOids = new Map<string, string>()
+      for (const record of listRes.value.split('\0')) {
+        const tabIdx = record.indexOf('\t')
+        if (tabIdx === -1)
+          continue
+        const entryPath = record.slice(tabIdx + 1)
+        if (!entryPath)
+          continue
+        const meta = record.slice(0, tabIdx).split(/\s+/)
+        const mode = meta[0] ?? ''
+        const oid = kind === 'ls-tree' ? (meta[2] ?? '') : (meta[1] ?? '')
+        const stage = kind === 'ls-files' ? (meta[2] ?? '0') : '0'
+        if (kind === 'ls-files' && stage !== '0')
+          continue
+        treePaths.push(entryPath)
+        if (oid)
+          blobOids.set(entryPath, oid)
+        if (mode !== '120000')
+          continue
+        if (!oid) {
+          return err<TaskFailure>({
+            _tag: 'Permanent',
+            message: `Missing object id for tracked symlink ${entryPath}.`,
+          })
+        }
+        const targetRes = await runInspectGit(['cat-file', 'blob', oid], 64 * 1024, true)
+        if (targetRes._tag === 'Err')
+          return targetRes
+        symlinks.set(entryPath, targetRes.value)
+      }
+      return ok({ symlinks, treePaths, blobOids, populated: listRes.value.length > 0 })
+    }
+    const changedPathList = [...allStagedPaths]
+    const [headSnapshotRes, stagedSnapshotRes] = await Promise.all([
+      collectTreeSnapshot(['ls-tree', '-r', '-z', 'HEAD'], 'ls-tree'),
+      collectTreeSnapshot(['ls-files', '--stage', '-z'], 'ls-files'),
+    ])
+    if (headSnapshotRes._tag === 'Err') {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+      return headSnapshotRes
+    }
+    if (stagedSnapshotRes._tag === 'Err') {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+      return stagedSnapshotRes
+    }
+    const headSymlinks = headSnapshotRes.value.symlinks
+    const stagedSymlinks = stagedSnapshotRes.value.symlinks
+    const headBlobOids = headSnapshotRes.value.blobOids
+    const stagedBlobOids = stagedSnapshotRes.value.blobOids
+    const headSnapshotPopulated = headSnapshotRes.value.populated
+    const stagedSnapshotPopulated = stagedSnapshotRes.value.populated
+    const stagedTreePaths = stagedSnapshotRes.value.treePaths
+    const symlinkAliases = resolveSymlinkAliasedPaths(
+      changedPathList,
+      headSymlinks,
+      stagedSymlinks,
+      headSnapshotRes.value.treePaths,
+      stagedTreePaths,
+    )
+
+    const truncatedSymlinkAliases = symlinkAliases.filter(alias => alias.truncated)
+    if (truncatedSymlinkAliases.length > 0) {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+      return err({
+        _tag: 'Authorization',
+        message: `Staged patch symlink alias scan exceeded safety limits (${[...new Set(truncatedSymlinkAliases.map(a => a.effectivePath))].slice(0, 5).join(', ')}).`,
+      })
+    }
+
+    const blockedStaged = [
+      ...[...allStagedPaths].filter(path => isUnsafeRawDiffPath(path) || isProtectedPath(path, options.protectedPaths)),
+      ...symlinkAliases
+        .filter(alias => isProtectedPath(alias.effectivePath, options.protectedPaths))
+        .map(alias => `${alias.effectivePath} (via symlink target ${alias.targetPath})`),
+    ]
     if (blockedStaged.length > 0) {
       await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
       return err({
         _tag: 'Authorization',
-        message: `Staged patch touches protected path(s): ${blockedStaged.join(', ')}.`,
+        message: `Staged patch touches protected path(s): ${[...new Set(blockedStaged)].join(', ')}.`,
       })
+    }
+
+    interface GuardedManifestTarget {
+      beforePath: string | null
+      afterPath: string | null
+      guardPath: string
+      escapedSymlink?: boolean
+    }
+    const guardedManifestTargets: GuardedManifestTarget[] = [...allStagedPaths]
+      .filter(isGuardedManifestPath)
+      .map(p => ({ beforePath: p, afterPath: p, guardPath: p }))
+    const seenGuardedTargets = new Set(guardedManifestTargets.map(t => `${t.guardPath}\0${t.beforePath ?? ''}\0${t.afterPath ?? ''}`))
+    for (const alias of symlinkAliases) {
+      if (!isGuardedManifestPath(alias.effectivePath))
+        continue
+      const pairKey = `${alias.effectivePath}\0${alias.beforeTargetPath ?? ''}\0${alias.afterTargetPath ?? ''}`
+      if (!seenGuardedTargets.has(pairKey)) {
+        seenGuardedTargets.add(pairKey)
+        guardedManifestTargets.push({
+          beforePath: alias.beforeTargetPath,
+          afterPath: alias.afterTargetPath,
+          guardPath: alias.effectivePath,
+          ...(alias.escaped ? { escapedSymlink: true } : {}),
+        })
+      }
+    }
+    if (guardedManifestTargets.length > 0) {
+      const manifestProblems: string[] = [...nonRegularManifestProblems]
+      if (manifestProblems.length === 0) {
+        const readGitBlobOrMissing = async (
+          objectSpec: string,
+          maxBuffer = 2 * 1024 * 1024,
+          required = false,
+        ): Promise<Result<string | null, string>> => {
+          const isHead = objectSpec.startsWith('HEAD:')
+          const rawRel = isHead ? objectSpec.slice('HEAD:'.length) : (objectSpec.startsWith(':') ? objectSpec.slice(1) : objectSpec)
+          const symlinkMap = isHead ? headSymlinks : stagedSymlinks
+          let resolvedRel = rawRel
+          if (symlinkMap.size > 0 && (isHead || objectSpec.startsWith(':'))) {
+            const resolved = resolvePathThroughSymlinks(rawRel, symlinkMap)
+            if (resolved.escaped || resolved.resolved === null)
+              return err(`symlink path ${rawRel} escapes repository root`)
+            resolvedRel = resolved.resolved
+          }
+          const blobOids = isHead ? headBlobOids : stagedBlobOids
+          const oid = blobOids.get(resolvedRel)
+          if (oid) {
+            const blobRes = await runInspectGit(['cat-file', 'blob', oid], maxBuffer, false)
+            if (blobRes._tag === 'Err')
+              return err(blobRes.error.message || `unknown git cat-file error for ${resolvedRel}`)
+            return ok<string | null>(blobRes.value)
+          }
+          const snapshotPopulated = isHead ? headSnapshotPopulated : stagedSnapshotPopulated
+          if (snapshotPopulated || !options.runGit) {
+            if (required)
+              return err(`missing git object id for ${resolvedRel}`)
+            return ok<string | null>(null)
+          }
+          const fallbackSpec = isHead ? `HEAD:${resolvedRel}` : `:0:${resolvedRel}`
+          const blobRes = await runInspectGit(['show', fallbackSpec], maxBuffer, false)
+          if (blobRes._tag === 'Err') {
+            if (isMissingGitBlobError(blobRes.error.message))
+              return ok<string | null>(null)
+            return err(blobRes.error.message || 'unknown git show error')
+          }
+          return ok<string | null>(blobRes.value)
+        }
+        const validatedLockfiles = new Set<string>()
+        const changedDepManifests: Array<{ path: string, after: string }> = []
+        const changedWorkspaceConfigs: Array<{ path: string, after: string }> = []
+        const readStagedWorkspaceConfig = async (dir: string): Promise<WorkspaceLockfileConfig | undefined> => {
+          const wsPath = dir ? `${dir}/pnpm-workspace.yaml` : 'pnpm-workspace.yaml'
+          const wsRes = await readGitBlobOrMissing(`:${wsPath}`)
+          if (wsRes._tag === 'Err') {
+            manifestProblems.push(`${wsPath}: failed to read staged workspace config (${wsRes.error})`)
+            return undefined
+          }
+          if (wsRes.value === null)
+            return {}
+          return extractWorkspaceLockfileConfig(wsRes.value) ?? {}
+        }
+        const readStagedWorkspacePatterns = async (dir: string, isPnpmLock: boolean): Promise<string[] | null> => {
+          const cfgPath = isPnpmLock
+            ? (dir ? `${dir}/pnpm-workspace.yaml` : 'pnpm-workspace.yaml')
+            : (dir ? `${dir}/package.json` : 'package.json')
+          const cfgRes = await readGitBlobOrMissing(`:${cfgPath}`)
+          if (cfgRes._tag === 'Err') {
+            manifestProblems.push(`${cfgPath}: failed to read staged workspace patterns (${cfgRes.error})`)
+            return null
+          }
+          if (cfgRes.value === null)
+            return null
+          return isPnpmLock
+            ? extractPnpmWorkspacePatterns(cfgRes.value)
+            : extractNpmWorkspacePatterns(cfgRes.value)
+        }
+        const stagedTreeWithAliases = [
+          ...stagedTreePaths,
+          ...symlinkAliases.filter(a => a.afterTargetPath !== null).map(a => a.effectivePath),
+        ]
+        for (const { beforePath, afterPath, guardPath: manifestPath, escapedSymlink } of guardedManifestTargets) {
+          if (escapedSymlink) {
+            manifestProblems.push(`${manifestPath}: symlink chain escapes repository root`)
+            continue
+          }
+          let before: string | null = null
+          let after: string | null = null
+          if (beforePath !== null) {
+            const modeInfo = rawModeByPath.get(beforePath)
+            const beforeRequired = modeInfo !== undefined && modeInfo.oldMode !== '000000'
+            const beforeRes = await readGitBlobOrMissing(`HEAD:${beforePath}`, 16 * 1024 * 1024, beforeRequired)
+            if (beforeRes._tag === 'Err') {
+              await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+              return err({ _tag: 'Permanent', message: `Failed to read base manifest ${beforePath}: ${beforeRes.error}.` })
+            }
+            before = beforeRes.value
+          }
+          if (afterPath !== null) {
+            const modeInfo = rawModeByPath.get(afterPath)
+            const afterRequired = modeInfo !== undefined && modeInfo.newMode !== '000000'
+            const afterRes = await readGitBlobOrMissing(`:${afterPath}`, 16 * 1024 * 1024, afterRequired)
+            if (afterRes._tag === 'Err') {
+              await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+              return err({ _tag: 'Permanent', message: `Failed to read staged manifest ${afterPath}: ${afterRes.error}.` })
+            }
+            after = afterRes.value
+          }
+          const pair = { value: { before, after } }
+          let workspacePackageNames: Map<string, string> | undefined
+          let importerManifestDeps: Map<string, ManifestDependencySpecs> | undefined
+          let workspaceConfig: WorkspaceLockfileConfig | undefined
+          const lowerManifestPath = manifestPath.toLowerCase()
+          const isPnpmLock = lowerManifestPath === 'pnpm-lock.yaml' || lowerManifestPath.endsWith('/pnpm-lock.yaml')
+          const isNpmLock = lowerManifestPath === 'package-lock.json'
+            || lowerManifestPath.endsWith('/package-lock.json')
+            || lowerManifestPath === 'npm-shrinkwrap.json'
+            || lowerManifestPath.endsWith('/npm-shrinkwrap.json')
+          const isPackageJson = lowerManifestPath === 'package.json' || lowerManifestPath.endsWith('/package.json')
+          const isWorkspaceYaml = lowerManifestPath === 'pnpm-workspace.yaml' || lowerManifestPath.endsWith('/pnpm-workspace.yaml')
+          if (isPackageJson && pair.value.after !== null && (pair.value.before === null || hasPackageDependencyChanges(pair.value.before, pair.value.after)))
+            changedDepManifests.push({ path: manifestPath, after: pair.value.after })
+          if (isWorkspaceYaml && pair.value.after !== null && hasWorkspaceConfigChanges(pair.value.before, pair.value.after))
+            changedWorkspaceConfigs.push({ path: manifestPath, after: pair.value.after })
+          if (isPnpmLock || isNpmLock) {
+            validatedLockfiles.add(manifestPath)
+            const lockDir = manifestPath.includes('/') ? manifestPath.slice(0, manifestPath.lastIndexOf('/')) : ''
+            if (isPnpmLock)
+              workspaceConfig = await readStagedWorkspaceConfig(lockDir)
+            const importers = isPnpmLock
+              ? new Set([...extractLockfileBaselineImporters(pair.value.before), ...extractLockfileBaselineImporters(pair.value.after)])
+              : new Set([...extractNpmLockfileBaselineImporters(pair.value.before), ...extractNpmLockfileBaselineImporters(pair.value.after)])
+            const wsPatterns = await readStagedWorkspacePatterns(lockDir, isPnpmLock)
+            if (wsPatterns !== null) {
+              for (const wsImporter of discoverWorkspaceImporters(lockDir, wsPatterns, stagedTreeWithAliases, stagedSymlinks))
+                importers.add(wsImporter)
+            }
+            if (isPnpmLock && pair.value.before !== null)
+              workspacePackageNames = new Map<string, string>()
+            const loadedManifestDeps = new Map<string, ManifestDependencySpecs>()
+            for (const importer of importers) {
+              const pkgRel = importer === '.'
+                ? (lockDir ? `${lockDir}/package.json` : 'package.json')
+                : posixPath.normalize(lockDir ? `${lockDir}/${importer}/package.json` : `${importer}/package.json`)
+              if (pkgRel.startsWith('../') || pkgRel.startsWith('/'))
+                continue
+              if (workspacePackageNames) {
+                const basePkgRes = await readGitBlobOrMissing(`HEAD:${pkgRel}`)
+                if (basePkgRes._tag === 'Err') {
+                  manifestProblems.push(`${pkgRel}: failed to read baseline package.json (${basePkgRes.error})`)
+                }
+                else if (basePkgRes.value !== null) {
+                  try {
+                    const parsed = JSON.parse(basePkgRes.value) as { name?: unknown }
+                    if (typeof parsed.name === 'string' && parsed.name.trim().length > 0)
+                      workspacePackageNames.set(importer, parsed.name.trim().toLowerCase())
+                  }
+                  catch {
+                    // Ignore unparseable baseline importer package.json.
+                  }
+                }
+              }
+              const stagedPkgRes = await readGitBlobOrMissing(`:${pkgRel}`)
+              if (stagedPkgRes._tag === 'Err') {
+                manifestProblems.push(`${pkgRel}: failed to read staged package.json (${stagedPkgRes.error})`)
+              }
+              else if (stagedPkgRes.value !== null) {
+                const depSpecs = extractManifestDependencySpecs(stagedPkgRes.value)
+                if (depSpecs === null)
+                  manifestProblems.push(`${pkgRel}: is not a valid JSON object`)
+                else
+                  loadedManifestDeps.set(importer, depSpecs)
+              }
+            }
+            if (loadedManifestDeps.size > 0)
+              importerManifestDeps = loadedManifestDeps
+          }
+          manifestProblems.push(
+            ...checkManifestChange(
+              manifestPath,
+              pair.value.before,
+              pair.value.after,
+              {
+                ...(options.allowManifestScriptsChange ? { allowScriptsChange: true } : {}),
+                ...(workspacePackageNames ? { workspacePackageNames } : {}),
+                ...(importerManifestDeps ? { importerManifestDeps } : {}),
+                ...(workspaceConfig ? { workspaceConfig } : {}),
+              },
+            ),
+          )
+        }
+        // When a patch changes dependencies/overrides in package.json without updating its governing lockfile,
+        // validate that lockfile against the staged package.json specifiers, overrides, and workspace config.
+        for (const changed of changedDepManifests) {
+          const depSpecs = extractManifestDependencySpecs(changed.after)
+          if (!depSpecs)
+            continue
+          const pkgDir = changed.path.includes('/') ? changed.path.slice(0, changed.path.lastIndexOf('/')) : ''
+          const ancestorDirs: string[] = []
+          let cur = pkgDir
+          while (true) {
+            ancestorDirs.push(cur)
+            if (cur === '')
+              break
+            const slash = cur.lastIndexOf('/')
+            cur = slash === -1 ? '' : cur.slice(0, slash)
+          }
+          for (const lockDir of ancestorDirs) {
+            const importerKey = lockDir === ''
+              ? (pkgDir || '.')
+              : (pkgDir === lockDir ? '.' : pkgDir.slice(lockDir.length + 1))
+            let npmShrinkwrapActive = false
+            for (const lockName of ['pnpm-lock.yaml', 'npm-shrinkwrap.json', 'package-lock.json'] as const) {
+              if (lockName === 'package-lock.json' && npmShrinkwrapActive)
+                continue
+              const lockPath = lockDir ? `${lockDir}/${lockName}` : lockName
+              if (validatedLockfiles.has(lockPath)) {
+                if (lockName === 'npm-shrinkwrap.json')
+                  npmShrinkwrapActive = true
+                continue
+              }
+              const lockRes = await readGitBlobOrMissing(`:${lockPath}`, 16 * 1024 * 1024)
+              if (lockRes._tag === 'Err') {
+                manifestProblems.push(`${lockPath}: failed to read staged lockfile (${lockRes.error})`)
+                continue
+              }
+              const lockText = lockRes.value
+              if (lockText === null)
+                continue
+              if (lockName === 'npm-shrinkwrap.json')
+                npmShrinkwrapActive = true
+              const isPnpmLock = lockName === 'pnpm-lock.yaml'
+              const lockImporters = isPnpmLock
+                ? extractLockfileBaselineImporters(lockText)
+                : extractNpmLockfileBaselineImporters(lockText)
+              const inLockfile = lockImporters.includes(importerKey)
+              let inWorkspace = importerKey === '.'
+              if (!inLockfile && !inWorkspace) {
+                const wsPatterns = await readStagedWorkspacePatterns(lockDir, isPnpmLock)
+                if (wsPatterns !== null && matchWorkspaceMember(importerKey, wsPatterns))
+                  inWorkspace = true
+              }
+              if (!inLockfile && !inWorkspace)
+                continue
+              const depsMap = new Map<string, ManifestDependencySpecs>([[importerKey, depSpecs]])
+              if (importerKey !== '.') {
+                const rootPkgPath = lockDir ? `${lockDir}/package.json` : 'package.json'
+                const rootPkgRes = await readGitBlobOrMissing(`:${rootPkgPath}`)
+                if (rootPkgRes._tag === 'Err') {
+                  manifestProblems.push(`${rootPkgPath}: failed to read staged root manifest (${rootPkgRes.error})`)
+                }
+                else if (rootPkgRes.value !== null) {
+                  const rootSpecs = extractManifestDependencySpecs(rootPkgRes.value)
+                  if (rootSpecs)
+                    depsMap.set('.', rootSpecs)
+                }
+              }
+              const wsConfig = isPnpmLock ? await readStagedWorkspaceConfig(lockDir) : undefined
+              manifestProblems.push(...checkManifestChange(lockPath, lockText, lockText, {
+                importerManifestDeps: depsMap,
+                ...(wsConfig ? { workspaceConfig: wsConfig } : {}),
+              }))
+            }
+          }
+        }
+        // When a patch changes packages, overrides, or catalogs in pnpm-workspace.yaml without updating
+        // pnpm-lock.yaml, validate the governing pnpm-lock.yaml against the staged workspace config and members.
+        for (const changedWs of changedWorkspaceConfigs) {
+          const wsConfig = extractWorkspaceLockfileConfig(changedWs.after)
+          if (!wsConfig)
+            continue
+          const wsDir = changedWs.path.includes('/') ? changedWs.path.slice(0, changedWs.path.lastIndexOf('/')) : ''
+          const lockPath = wsDir ? `${wsDir}/pnpm-lock.yaml` : 'pnpm-lock.yaml'
+          if (validatedLockfiles.has(lockPath))
+            continue
+          const lockRes = await readGitBlobOrMissing(`:${lockPath}`, 16 * 1024 * 1024)
+          if (lockRes._tag === 'Err') {
+            manifestProblems.push(`${lockPath}: failed to read staged lockfile (${lockRes.error})`)
+            continue
+          }
+          if (lockRes.value === null)
+            continue
+          const wsDepsMap = new Map<string, ManifestDependencySpecs>()
+          const wsPatterns = extractPnpmWorkspacePatterns(changedWs.after)
+          const wsImporters = new Set<string>(['.'])
+          if (wsPatterns !== null) {
+            for (const imp of discoverWorkspaceImporters(wsDir, wsPatterns, stagedTreeWithAliases, stagedSymlinks))
+              wsImporters.add(imp)
+          }
+          for (const imp of wsImporters) {
+            const pkgPath = imp === '.'
+              ? (wsDir ? `${wsDir}/package.json` : 'package.json')
+              : posixPath.normalize(wsDir ? `${wsDir}/${imp}/package.json` : `${imp}/package.json`)
+            const pkgRes = await readGitBlobOrMissing(`:${pkgPath}`)
+            if (pkgRes._tag === 'Err') {
+              manifestProblems.push(`${pkgPath}: failed to read staged workspace manifest (${pkgRes.error})`)
+            }
+            else if (pkgRes.value !== null) {
+              const specs = extractManifestDependencySpecs(pkgRes.value)
+              if (specs)
+                wsDepsMap.set(imp, specs)
+            }
+          }
+          manifestProblems.push(...checkManifestChange(lockPath, lockRes.value, lockRes.value, {
+            workspaceConfig: wsConfig,
+            ...(wsDepsMap.size > 0 ? { importerManifestDeps: wsDepsMap } : {}),
+          }))
+        }
+      }
+      if (manifestProblems.length > 0) {
+        await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+        return err({
+          _tag: 'Authorization',
+          message: `Staged patch violates manifest guard: ${manifestProblems.join('; ')}.`,
+        })
+      }
     }
     return ok(undefined)
   }
 
   const commitAndPush = async (targetBranch: string, expectedRemoteSha?: string): Promise<Result<void, TaskFailure>> => {
     const committed = await runGit(
-      ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'commit', '-m', proposal.title],
+      ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'commit', '-m', safeTitle],
       options.workspaceDir!,
     )
     if (committed._tag === 'Err')
@@ -614,14 +1108,14 @@ export async function publishProposePatch(
   if (proposal.branchName?.trim() && proposal.branchName.trim() !== branchName)
     publishedBranchAliases.set(proposal.branchName.trim(), branchName)
 
-  const body = decorateBody(proposal.body, [marker], options.identity?.disclosure)
+  const body = decorateBody(safeBody, [marker], options.identity?.disclosure)
   const draft = proposal.draft ?? true
 
   if (existingPr && githubId(existingPr.number)) {
     const updated = await github.request('contents_write', `${repoPath}/pulls/${existingPr.number}`, {
       method: 'PATCH',
       body: {
-        title: proposal.title,
+        title: safeTitle,
         body,
         ...(rawBaseBranch !== undefined ? { base: effectiveBaseBranch } : {}),
       },
@@ -646,7 +1140,7 @@ export async function publishProposePatch(
   const opened = await github.request('contents_write', `${repoPath}/pulls`, {
     method: 'POST',
     body: {
-      title: proposal.title,
+      title: safeTitle,
       body,
       head: branchName,
       base: effectiveBaseBranch,

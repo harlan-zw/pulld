@@ -43,6 +43,8 @@ import {
 import { scrubProposal } from './scrubber.ts'
 import { err, ok } from './types.ts'
 
+export { checkHazardousYaml, checkManifestChange, isGuardedManifestPath } from './manifest-guard.ts'
+export type { ManifestGuardOptions } from './manifest-guard.ts'
 export { extractPatchPaths, resolvePatchBranchName }
 export {
   formatIdempotencyMarker,

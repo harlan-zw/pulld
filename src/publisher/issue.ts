@@ -5,6 +5,7 @@ import { githubId, githubObject } from '../github-auth.ts'
 import { evaluateIssueScore } from '../presets/scoring.ts'
 import { applyStateBodyMarker, isValidStateKey, normalizeStateKey } from '../protocol.ts'
 import { formatTriageMarker, renderIssueTriageComment } from '../review-format.ts'
+import { neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
 import {
   decorateBody,
@@ -14,13 +15,20 @@ import {
   MAX_STATE_ISSUE_PAGES,
 } from './types.ts'
 
+const SAFE_UPSERT_ISSUE_MARKERS: readonly RegExp[] = [
+  /<!--\s*pulld:perf-opportunity:[^:\s<>]+:\d{4}-\d{2}-\d{2}T[\d:.+-]+Z?\s*-->/gi,
+  /<!--\s*pulld:checkin-sha:[0-9a-f]{7,40}\s*-->/gi,
+  /<!--\s*pulld:state-data:[\w.-]{1,64}:[^\n<>]{0,256}-->/gi,
+]
+
 export async function publishComment(
   ctx: PublisherContext,
   proposal: Extract<SafeOutputProposal, { type: 'comment' }>,
   signal?: AbortSignal,
 ): Promise<Result<PublishedOutput, TaskFailure>> {
   const { options, repoPath, marker, github } = ctx
-  const body = decorateBody(proposal.body, [marker], options.identity?.disclosure)
+  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment' })
+  const body = decorateBody(safeBody, [marker], options.identity?.disclosure)
   if (marker) {
     const trustOptions = await ctx.resolveTrustOptions(signal)
     const listed = await github.request('comment', `${repoPath}/issues/${proposal.number}/comments?per_page=100`, { signal })
@@ -97,7 +105,9 @@ export async function publishCreateIssue(
   signal?: AbortSignal,
 ): Promise<Result<PublishedOutput, TaskFailure>> {
   const { options, repoPath, marker, github } = ctx
-  const body = decorateBody(proposal.body, [marker], options.identity?.disclosure)
+  const safeTitle = neutralizeGitHubTitle(proposal.title)
+  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment' })
+  const body = decorateBody(safeBody, [marker], options.identity?.disclosure)
   if (marker) {
     const trustOptions = await ctx.resolveTrustOptions(signal)
     const listed = await github.request('comment', `${repoPath}/issues?state=open&per_page=100`, { signal })
@@ -123,7 +133,7 @@ export async function publishCreateIssue(
   const created = await github.request('comment', `${repoPath}/issues`, {
     method: 'POST',
     body: {
-      title: proposal.title,
+      title: safeTitle,
       body,
       ...(proposal.labels ? { labels: proposal.labels } : {}),
     },
@@ -151,7 +161,12 @@ export async function publishUpsertIssue(
     })
   }
   const stateMarker = formatStateMarker(stateKey)
-  const body = decorateBody(proposal.body, [stateMarker, marker], options.identity?.disclosure)
+  const safeTitle = neutralizeGitHubTitle(proposal.title)
+  const safeBody = neutralizeGitHubMarkdown(proposal.body, {
+    mode: 'comment',
+    preserveHtmlCommentPatterns: SAFE_UPSERT_ISSUE_MARKERS,
+  })
+  const body = decorateBody(safeBody, [stateMarker, marker], options.identity?.disclosure)
   const trustOptions = await ctx.resolveTrustOptions(signal)
 
   let existing: Record<string, unknown> | undefined
@@ -207,7 +222,7 @@ export async function publishUpsertIssue(
     const rawExistingBody = typeof existing.body === 'string' ? existing.body : ''
     const updateBody = proposal.preserveBodyWithMarker
       ? decorateBody(
-          applyStateBodyMarker(rawExistingBody, proposal.preserveBodyWithMarker) || proposal.body,
+          applyStateBodyMarker(rawExistingBody, proposal.preserveBodyWithMarker) || safeBody,
           [stateMarker, marker],
           options.identity?.disclosure,
         )
@@ -215,7 +230,7 @@ export async function publishUpsertIssue(
     const updated = await github.request('comment', `${repoPath}/issues/${existing.number}`, {
       method: 'PATCH',
       body: {
-        ...(proposal.preserveBodyWithMarker ? {} : { title: proposal.title }),
+        ...(proposal.preserveBodyWithMarker ? {} : { title: safeTitle }),
         body: updateBody,
         ...(proposal.state ? { state: proposal.state } : {}),
         ...(mergedLabels ? { labels: mergedLabels } : {}),
@@ -250,7 +265,7 @@ export async function publishUpsertIssue(
 
   const createBody = proposal.preserveBodyWithMarker
     ? decorateBody(
-        applyStateBodyMarker(proposal.body, proposal.preserveBodyWithMarker) || proposal.body,
+        applyStateBodyMarker(safeBody, proposal.preserveBodyWithMarker) || safeBody,
         [stateMarker, marker],
         options.identity?.disclosure,
       )
@@ -258,7 +273,7 @@ export async function publishUpsertIssue(
   const created = await github.request('comment', `${repoPath}/issues`, {
     method: 'POST',
     body: {
-      title: proposal.title,
+      title: safeTitle,
       body: createBody,
       ...(proposal.labels ? { labels: proposal.labels } : {}),
     },
@@ -311,9 +326,9 @@ export async function publishTriageIssue(
     ...(proposal.duplicateOf !== undefined ? { duplicateOf: proposal.duplicateOf } : {}),
     ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
     ...(proposal.ease !== undefined ? { ease: proposal.ease } : {}),
-    ...(proposal.summary !== undefined ? { summary: proposal.summary } : {}),
-    ...(proposal.questions !== undefined ? { questions: proposal.questions } : {}),
-    ...(proposal.plan !== undefined ? { plan: proposal.plan } : {}),
+    ...(proposal.summary !== undefined ? { summary: neutralizeGitHubMarkdown(proposal.summary, { mode: 'comment' }) } : {}),
+    ...(proposal.questions !== undefined ? { questions: proposal.questions.map(q => neutralizeGitHubMarkdown(q, { mode: 'pr-body' })) } : {}),
+    ...(proposal.plan !== undefined ? { plan: neutralizeGitHubMarkdown(proposal.plan, { mode: 'comment' }) } : {}),
     ...(effectiveOutcome === 'ready' && proposal.showImplementCheckbox !== undefined ? { showImplementCheckbox: proposal.showImplementCheckbox } : {}),
     ...(options.runUrl ? { runUrl: options.runUrl } : {}),
     ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),

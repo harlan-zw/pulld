@@ -1,9 +1,18 @@
 import type { SafeOutputProposal } from './protocol.ts'
 import { MAX_CLASSIFICATION_INVARIANT_CHARS, MAX_CLASSIFICATION_TEXT_CHARS } from './protocol.ts'
 
+export { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle } from './markdown-neutralize.ts'
+export type { MarkdownNeutralizeMode, NeutralizeGitHubMarkdownOptions } from './markdown-neutralize.ts'
+
 export interface ScrubberOptions {
   /** Extra host-specific paths, usernames, or internal hostnames to redact. */
   privateDetails?: readonly string[]
+  /**
+   * When true (default), strips non-newline ASCII control characters before secret/private-detail
+   * matching so downstream Markdown neutralization cannot reconstruct split secrets. Set false
+   * for raw code diffs (`propose_patch.diff`) whose bytes must stay identical to verified patches.
+   */
+  stripControlChars?: boolean
 }
 
 const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
@@ -27,12 +36,19 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+// eslint-disable-next-line no-control-regex
+const NON_NEWLINE_CONTROL_CHARS = /[\u0000-\u0008\v\f\u000E-\u001F\u007F]/g
+
 /**
  * Redacts credentials, tokens, PEM keys, JWTs, and optional host-private paths/hostnames
  * before any text leaves the daemon or reaches GitHub.
  */
 export function redactSecrets(input: string, options: ScrubberOptions = {}): string {
-  let out = input
+  // Strip ASCII control characters before secret/private-detail matching so control-char
+  // normalization downstream cannot reconstruct redacted secrets or private paths.
+  let out = options.stripControlChars === false
+    ? input
+    : input.replace(NON_NEWLINE_CONTROL_CHARS, '')
   for (const [pattern, replacement] of SECRET_PATTERNS)
     out = out.replace(pattern, replacement)
 
@@ -139,7 +155,7 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
         ...proposal,
         title: clean(proposal.title),
         body: cleanBody(proposal.body),
-        diff: clean(proposal.diff),
+        diff: redactSecrets(proposal.diff, { ...options, stripControlChars: false }),
       }
     case 'create_issue':
       return {

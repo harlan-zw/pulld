@@ -475,7 +475,10 @@ describe('createSafeOutputsPublisher', () => {
     expect(gitCalls[0]).toEqual(['checkout', '-B', 'pulld/fix-null-check', 'origin/main'])
     expect(gitCalls[1]?.slice(0, 2)).toEqual(['apply', '--index'])
     expect(gitCalls[2]).toEqual(['diff', '--cached', '--name-only', '-z'])
-    expect(gitCalls[3]).toEqual([
+    expect(gitCalls[3]).toEqual(['diff', '--cached', '--raw', '--no-renames', '-z'])
+    expect(gitCalls).toContainEqual(['ls-tree', '-r', '-z', 'HEAD'])
+    expect(gitCalls).toContainEqual(['ls-files', '--stage', '-z'])
+    expect(gitCalls[6]).toEqual([
       '-c',
       'user.name=harlan-github-agent[bot]',
       '-c',
@@ -484,7 +487,7 @@ describe('createSafeOutputsPublisher', () => {
       '-m',
       'fix: handle null value',
     ])
-    expect(gitCalls[4]).toEqual(['push', '--force-with-lease', 'origin', 'HEAD:refs/heads/pulld/fix-null-check'])
+    expect(gitCalls[7]).toEqual(['push', '--force-with-lease', 'origin', 'HEAD:refs/heads/pulld/fix-null-check'])
 
     const createPrCall = httpCalls.find(c => c.method === 'POST' && c.url.endsWith('/pulls'))
     expect(createPrCall?.auth).toBe('Bearer ghs_harlan_app_minted_token_999')
@@ -1541,7 +1544,10 @@ describe('createSafeOutputsPublisher', () => {
     expect(direct.gitCalls[1]).toEqual(['checkout', '-B', 'feat/my-feature', 'origin/feat/my-feature'])
     expect(direct.gitCalls[2]?.slice(0, 2)).toEqual(['apply', '--index'])
     expect(direct.gitCalls[3]).toEqual(['diff', '--cached', '--name-only', '-z'])
-    expect(direct.gitCalls[4]).toEqual([
+    expect(direct.gitCalls[4]).toEqual(['diff', '--cached', '--raw', '--no-renames', '-z'])
+    expect(direct.gitCalls).toContainEqual(['ls-tree', '-r', '-z', 'HEAD'])
+    expect(direct.gitCalls).toContainEqual(['ls-files', '--stage', '-z'])
+    expect(direct.gitCalls[7]).toEqual([
       '-c',
       'user.name=harlan-github-agent[bot]',
       '-c',
@@ -1550,7 +1556,7 @@ describe('createSafeOutputsPublisher', () => {
       '-m',
       'fix: resolve lint error on PR branch',
     ])
-    expect(direct.gitCalls[5]).toEqual(['push', '--force-with-lease', 'origin', 'HEAD:refs/heads/feat/my-feature'])
+    expect(direct.gitCalls[8]).toEqual(['push', '--force-with-lease', 'origin', 'HEAD:refs/heads/feat/my-feature'])
     expect(direct.httpCalls.some(c => c.method === 'POST')).toBe(false)
 
     // 2. Fork PR is rejected with Authorization error and runs zero git commands.
