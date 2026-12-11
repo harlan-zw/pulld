@@ -564,7 +564,22 @@ jobs:
           if [ "$HAS_COLLECT_COMMAND" = "true" ]; then
             if [ -e "${WORKSPACE}/.git" ]; then
               # Restore every tracked source file from HEAD so install lifecycle scripts cannot tamper with repo collectors.
-              git -C "$WORKSPACE" archive HEAD | tar --unlink-first -x -C "$STAGE_DIR"
+              # Clear tracked paths before tar -x so non-empty directories survive while tampered files and symlinks are replaced cleanly.
+              git -C "$WORKSPACE" ls-tree -r -d -t -z --name-only HEAD | while IFS= read -r -d '' d; do
+                if [ -L "${STAGE_DIR}/${d}" ] || { [ -e "${STAGE_DIR}/${d}" ] && [ ! -d "${STAGE_DIR}/${d}" ]; }; then
+                  rm -f -- "${STAGE_DIR}/${d}"
+                fi
+              done
+              git -C "$WORKSPACE" ls-tree -r -z --name-only HEAD | while IFS= read -r -d '' p; do
+                if [ -L "${STAGE_DIR}/${p}" ] || [ -e "${STAGE_DIR}/${p}" ]; then
+                  if [ -d "${STAGE_DIR}/${p}" ] && [ ! -L "${STAGE_DIR}/${p}" ]; then
+                    rm -rf -- "${STAGE_DIR}/${p}"
+                  else
+                    rm -f -- "${STAGE_DIR}/${p}"
+                  fi
+                fi
+              done
+              git -C "$WORKSPACE" archive HEAD | tar -x --no-same-owner -C "$STAGE_DIR"
             fi
             # Move installed node_modules OUT of STAGE_DIR into a separate directory so the collector's writable mount can never modify or swap the verification dependency tree.
             STAGE_DEPS_DIR="${STAGE_DIR}.deps"

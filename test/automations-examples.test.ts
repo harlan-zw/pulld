@@ -3387,8 +3387,8 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(installStep!.run).toContain('HOME="/tmp/pulld-verify-home"')
     expect(installStep!.run).toContain('HAS_COLLECT_COMMAND')
     expect(installStep!.run).toContain('git -C "$WORKSPACE" archive HEAD')
-    expect(installStep!.run).toContain('tar --unlink-first -x -C "$STAGE_DIR"')
-    expect(installStep!.run).not.toContain('--overwrite --unlink-first')
+    expect(installStep!.run).toContain('tar -x --no-same-owner -C "$STAGE_DIR"')
+    expect(installStep!.run).not.toContain('--unlink-first')
     expect(installStep!.run).toContain('cp -R -P --preserve=mode --no-preserve=links')
     expect(installStep!.run).toContain('pnpm install --frozen-lockfile')
     expect(installStep!.run).toContain('npm ci')
@@ -3602,20 +3602,53 @@ describe('examples/automations/daily-checkin.ts', () => {
       },
     })).rejects.toThrow()
 
-    // Verify git archive + tar --unlink-first cleanly restores modified/symlinked tracked files in stage
+    // Verify HEAD restore cleans tampered files/symlinks/dirs across nested directories while preserving generated dirs (.nuxt, node_modules)
     const tarRepo = await createTempDir('pulld-tar-stage-repo-')
     const tarStage = await createTempDir('pulld-tar-stage-out-')
+    const outsideDir = await createTempDir('pulld-tar-stage-outside-')
+    await writeFile(join(outsideDir, 'nested.mjs'), 'outside-intact\n', 'utf8')
+    await mkdir(join(tarRepo, '.github/workflows'), { recursive: true })
+    await mkdir(join(tarRepo, 'scripts'), { recursive: true })
     await writeFile(join(tarRepo, 'collect.mjs'), 'console.log("trusted")\n', 'utf8')
+    await writeFile(join(tarRepo, '.github/workflows/ci.yml'), 'name: CI\n', 'utf8')
+    await writeFile(join(tarRepo, 'scripts/nested.mjs'), 'export const ok = true\n', 'utf8')
     await execFileAsync('git', ['init', '-b', 'main'], { cwd: tarRepo })
     await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: tarRepo })
     await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: tarRepo })
-    await execFileAsync('git', ['add', 'collect.mjs'], { cwd: tarRepo })
+    await execFileAsync('git', ['add', '.'], { cwd: tarRepo })
     await execFileAsync('git', ['commit', '-m', 'init'], { cwd: tarRepo })
     await execFileAsync('bash', ['-c', 'git -C "$1" archive HEAD | tar -x -C "$2"', '--', tarRepo, tarStage])
-    // Simulate a lifecycle script replacing a tracked file with a symlink
-    await execFileAsync('bash', ['-c', 'rm -f "$1/collect.mjs" && ln -s /etc/hosts "$1/collect.mjs"', '--', tarStage])
-    await execFileAsync('bash', ['-c', 'git -C "$1" archive HEAD | tar --unlink-first -x -C "$2"', '--', tarRepo, tarStage])
+    // Create untracked generated directories that must survive the restore
+    await mkdir(join(tarStage, '.nuxt'), { recursive: true })
+    await writeFile(join(tarStage, '.nuxt/types.d.ts'), 'export {}\n', 'utf8')
+    await mkdir(join(tarStage, 'node_modules/pkg'), { recursive: true })
+    await writeFile(join(tarStage, 'node_modules/pkg/index.js'), 'module.exports = 1\n', 'utf8')
+    // Simulate lifecycle scripts tampering with: (1) symlinked file, (2) file replaced by dir, (3) parent dir replaced by symlink
+    await execFileAsync('bash', [
+      '-c',
+      'rm -f "$1/collect.mjs" && ln -s /etc/hosts "$1/collect.mjs" && rm -f "$1/.github/workflows/ci.yml" && mkdir -p "$1/.github/workflows/ci.yml" && rm -rf "$1/scripts" && ln -s "$2" "$1/scripts"',
+      '--',
+      tarStage,
+      outsideDir,
+    ])
+    const restoreStartMarker = '# Restore every tracked source file from HEAD'
+    const restoreEndMarker = '# Move installed node_modules'
+    const restoreStartIdx = installStep!.run!.indexOf(restoreStartMarker)
+    const restoreEndIdx = installStep!.run!.indexOf(restoreEndMarker, restoreStartIdx)
+    expect(restoreStartIdx).toBeGreaterThan(-1)
+    expect(restoreEndIdx).toBeGreaterThan(restoreStartIdx)
+    const restoreSnippet = installStep!.run!
+      .slice(restoreStartIdx, restoreEndIdx)
+      .replace(/\n\s*fi\s*$/, '')
+    await execFileAsync('bash', ['-c', `set -euo pipefail\n${restoreSnippet}`], {
+      env: { ...process.env, WORKSPACE: tarRepo, STAGE_DIR: tarStage },
+    })
     expect(await readFile(join(tarStage, 'collect.mjs'), 'utf8')).toBe('console.log("trusted")\n')
+    expect(await readFile(join(tarStage, '.github/workflows/ci.yml'), 'utf8')).toBe('name: CI\n')
+    expect(await readFile(join(tarStage, 'scripts/nested.mjs'), 'utf8')).toBe('export const ok = true\n')
+    expect(await readFile(join(tarStage, '.nuxt/types.d.ts'), 'utf8')).toBe('export {}\n')
+    expect(await readFile(join(tarStage, 'node_modules/pkg/index.js'), 'utf8')).toBe('module.exports = 1\n')
+    expect(await readFile(join(outsideDir, 'nested.mjs'), 'utf8')).toBe('outside-intact\n')
 
     // Duplicate-key JSON secret (including Unicode-escaped earlier key) where JSON.parse drops the earlier secret key must still be re-serialized without the raw secret
     const dupKeyDir = await createTempDir('pulld-collect-dupkey-')
