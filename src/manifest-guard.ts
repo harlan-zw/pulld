@@ -2316,69 +2316,144 @@ export function checkNpmLockfileChange(
 export interface SymlinkAliasedPath {
   /** Logical path accessed through the symlink (e.g. `package.json` or `.github/workflows/ci.yml`). */
   effectivePath: string
-  /** Underlying changed target path in the Git tree (e.g. `config/pkg.json`). */
+  /** Underlying target path in the base tree (null if absent or escaping). */
+  beforeTargetPath: string | null
+  /** Underlying target path in the staged tree (null if absent or escaping). */
+  afterTargetPath: string | null
+  /** Representative changed path in the patch that triggered this alias. */
   targetPath: string
+  /** True when the symlink chain escapes the repository root or loops. */
+  escaped: boolean
 }
 
 /**
- * Resolves any `changedPaths` that are reached through tracked Git symlinks (including chained
- * file symlinks and directory symlinks) so protected-path and manifest guards cannot be bypassed
- * by editing the symlink target directly.
+ * Resolves a repo-relative `logicalPath` component-by-component through tracked Git symlinks,
+ * recording every intermediate symlink traversed and detecting loops or repo-root escapes.
+ */
+export function resolvePathThroughSymlinks(
+  logicalPath: string,
+  symlinks: ReadonlyMap<string, string>,
+): { resolved: string | null, traversedLinks: string[], escaped: boolean } {
+  const normalized = logicalPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+  const queue = normalized.split('/').filter(Boolean)
+  const resolvedParts: string[] = []
+  const traversedLinks: string[] = []
+  let expansions = 0
+  while (queue.length > 0) {
+    const seg = queue.shift()!
+    if (seg === '.')
+      continue
+    if (seg === '..') {
+      if (resolvedParts.length === 0)
+        return { resolved: null, traversedLinks, escaped: true }
+      resolvedParts.pop()
+      continue
+    }
+    resolvedParts.push(seg)
+    const currentPath = resolvedParts.join('/')
+    const linkTarget = symlinks.get(currentPath)
+    if (linkTarget !== undefined) {
+      traversedLinks.push(currentPath)
+      expansions++
+      if (expansions > 16)
+        return { resolved: null, traversedLinks, escaped: true }
+      const trimmed = linkTarget.trim()
+      if (trimmed.length === 0 || trimmed.startsWith('/'))
+        return { resolved: null, traversedLinks, escaped: true }
+      resolvedParts.pop()
+      const targetSegs = trimmed.replace(/\\/g, '/').split('/').filter(Boolean)
+      queue.unshift(...targetSegs)
+    }
+  }
+  return {
+    resolved: resolvedParts.join('/'),
+    traversedLinks,
+    escaped: false,
+  }
+}
+
+/**
+ * Compares resolved entries across base (`headSymlinks`) and staged (`stagedSymlinks`) trees so
+ * protected-path and manifest guards detect edits to symlink targets, descendant files inside
+ * symlinked directories, AND changes to any intermediate symlink in a chain.
  */
 export function resolveSymlinkAliasedPaths(
   changedPaths: readonly string[],
-  symlinks: ReadonlyMap<string, string>,
+  headSymlinks: ReadonlyMap<string, string>,
+  stagedSymlinks: ReadonlyMap<string, string> = headSymlinks,
 ): SymlinkAliasedPath[] {
-  if (changedPaths.length === 0 || symlinks.size === 0)
+  if (changedPaths.length === 0 || (headSymlinks.size === 0 && stagedSymlinks.size === 0))
     return []
   const normalizedChanged = changedPaths.map(p => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, ''))
+  const changedSet = new Set(normalizedChanged)
+  const allLinks = new Set<string>([...headSymlinks.keys(), ...stagedSymlinks.keys()])
   const results: SymlinkAliasedPath[] = []
   const seen = new Set<string>()
-  for (const [rawLinkPath, rawInitialTarget] of symlinks) {
-    const linkPath = rawLinkPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
-    let currentLink = linkPath
-    let currentTarget = rawInitialTarget.trim()
-    let resolvedTarget: string | null = null
-    const visited = new Set<string>([linkPath])
-    for (let depth = 0; depth < 8; depth++) {
-      if (currentTarget.length === 0 || currentTarget.startsWith('/')) {
-        resolvedTarget = null
-        break
-      }
-      const dir = currentLink.includes('/') ? currentLink.slice(0, currentLink.lastIndexOf('/')) : ''
-      const candidate = posixPath.normalize(dir ? `${dir}/${currentTarget}` : currentTarget)
-      if (candidate === '..' || candidate.startsWith('../') || candidate.startsWith('/') || candidate === '.') {
-        resolvedTarget = null
-        break
-      }
-      const nextTarget = symlinks.get(candidate)
-      if (nextTarget !== undefined) {
-        if (visited.has(candidate)) {
-          resolvedTarget = null
-          break
-        }
-        visited.add(candidate)
-        currentLink = candidate
-        currentTarget = nextTarget.trim()
-        continue
-      }
-      resolvedTarget = candidate
-      break
+  const addAlias = (alias: SymlinkAliasedPath) => {
+    const key = `${alias.effectivePath}\0${alias.beforeTargetPath ?? ''}\0${alias.afterTargetPath ?? ''}\0${alias.escaped}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      results.push(alias)
     }
-    if (resolvedTarget === null)
-      continue
-    const targetPrefix = `${resolvedTarget}/`
-    for (const targetPath of normalizedChanged) {
-      let effectivePath: string | null = null
-      if (targetPath === resolvedTarget)
-        effectivePath = linkPath
-      else if (targetPath.startsWith(targetPrefix))
-        effectivePath = `${linkPath}${targetPath.slice(resolvedTarget.length)}`
-      if (effectivePath !== null) {
-        const key = `${effectivePath}\0${targetPath}`
-        if (!seen.has(key)) {
-          seen.add(key)
-          results.push({ effectivePath, targetPath })
+  }
+
+  for (const rawLinkPath of allLinks) {
+    const linkPath = rawLinkPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+    const inHead = headSymlinks.has(rawLinkPath)
+    const inStaged = stagedSymlinks.has(rawLinkPath)
+    const headRes = inHead
+      ? resolvePathThroughSymlinks(linkPath, headSymlinks)
+      : { resolved: null, traversedLinks: [], escaped: false }
+    const stagedRes = inStaged
+      ? resolvePathThroughSymlinks(linkPath, stagedSymlinks)
+      : { resolved: null, traversedLinks: [], escaped: false }
+
+    // 1. If any intermediate symlink in the base or staged chain changed, or the resolved target changed,
+    //    the logical `linkPath` itself changed its effective content/target.
+    const touchedIntermediate = [...headRes.traversedLinks, ...stagedRes.traversedLinks]
+      .find(l => changedSet.has(l))
+    if (
+      touchedIntermediate !== undefined
+      || headRes.resolved !== stagedRes.resolved
+      || headRes.escaped !== stagedRes.escaped
+    ) {
+      addAlias({
+        effectivePath: linkPath,
+        beforeTargetPath: headRes.resolved,
+        afterTargetPath: stagedRes.resolved,
+        targetPath: touchedIntermediate ?? stagedRes.resolved ?? headRes.resolved ?? linkPath,
+        escaped: headRes.escaped || stagedRes.escaped,
+      })
+    }
+
+    // 2. If any changed path matches the resolved target (or lies inside a symlinked directory target),
+    //    map that changed path back through `linkPath`.
+    const candidateTargets = new Set<string>()
+    if (headRes.resolved)
+      candidateTargets.add(headRes.resolved)
+    if (stagedRes.resolved)
+      candidateTargets.add(stagedRes.resolved)
+    for (const resolvedTarget of candidateTargets) {
+      const targetPrefix = `${resolvedTarget}/`
+      for (const targetPath of normalizedChanged) {
+        if (targetPath === resolvedTarget) {
+          addAlias({
+            effectivePath: linkPath,
+            beforeTargetPath: headRes.resolved,
+            afterTargetPath: stagedRes.resolved,
+            targetPath,
+            escaped: headRes.escaped || stagedRes.escaped,
+          })
+        }
+        else if (targetPath.startsWith(targetPrefix)) {
+          const suffix = targetPath.slice(resolvedTarget.length)
+          addAlias({
+            effectivePath: `${linkPath}${suffix}`,
+            beforeTargetPath: headRes.resolved ? `${headRes.resolved}${suffix}` : null,
+            afterTargetPath: stagedRes.resolved ? `${stagedRes.resolved}${suffix}` : null,
+            targetPath,
+            escaped: headRes.escaped || stagedRes.escaped,
+          })
         }
       }
     }

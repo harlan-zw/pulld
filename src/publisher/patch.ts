@@ -18,6 +18,7 @@ import {
   hasPackageDependencyChanges,
   hasWorkspaceConfigChanges,
   isGuardedManifestPath,
+  resolvePathThroughSymlinks,
   resolveSymlinkAliasedPaths,
 } from '../manifest-guard.ts'
 import { isProtectedPath } from '../profile.ts'
@@ -419,7 +420,15 @@ export async function publishProposePatch(
       }
     }
 
-    const symlinkAliases: Array<{ effectivePath: string, targetPath: string }> = []
+    let headSymlinks = new Map<string, string>()
+    let stagedSymlinks = new Map<string, string>()
+    const symlinkAliases: Array<{
+      effectivePath: string
+      beforeTargetPath: string | null
+      afterTargetPath: string | null
+      targetPath: string
+      escaped: boolean
+    }> = []
     if (!options.runGit) {
       const collectSymlinkMap = async (
         listArgs: string[],
@@ -485,10 +494,9 @@ export async function publishProposePatch(
         await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
         return stagedSymlinksRes
       }
-      symlinkAliases.push(
-        ...resolveSymlinkAliasedPaths(changedPathList, headSymlinksRes.value),
-        ...resolveSymlinkAliasedPaths(changedPathList, stagedSymlinksRes.value),
-      )
+      headSymlinks = headSymlinksRes.value
+      stagedSymlinks = stagedSymlinksRes.value
+      symlinkAliases.push(...resolveSymlinkAliasedPaths(changedPathList, headSymlinks, stagedSymlinks))
     }
 
     const blockedStaged = [
@@ -505,17 +513,28 @@ export async function publishProposePatch(
       })
     }
 
-    const guardedManifestTargets: Array<{ readPath: string, guardPath: string }> = [...allStagedPaths]
+    interface GuardedManifestTarget {
+      beforePath: string | null
+      afterPath: string | null
+      guardPath: string
+      escapedSymlink?: boolean
+    }
+    const guardedManifestTargets: GuardedManifestTarget[] = [...allStagedPaths]
       .filter(isGuardedManifestPath)
-      .map(p => ({ readPath: p, guardPath: p }))
-    const seenGuardedTargets = new Set(guardedManifestTargets.map(t => `${t.guardPath}\0${t.readPath}`))
+      .map(p => ({ beforePath: p, afterPath: p, guardPath: p }))
+    const seenGuardedTargets = new Set(guardedManifestTargets.map(t => `${t.guardPath}\0${t.beforePath ?? ''}\0${t.afterPath ?? ''}`))
     for (const alias of symlinkAliases) {
       if (!isGuardedManifestPath(alias.effectivePath))
         continue
-      const pairKey = `${alias.effectivePath}\0${alias.targetPath}`
+      const pairKey = `${alias.effectivePath}\0${alias.beforeTargetPath ?? ''}\0${alias.afterTargetPath ?? ''}`
       if (!seenGuardedTargets.has(pairKey)) {
         seenGuardedTargets.add(pairKey)
-        guardedManifestTargets.push({ readPath: alias.targetPath, guardPath: alias.effectivePath })
+        guardedManifestTargets.push({
+          beforePath: alias.beforeTargetPath,
+          afterPath: alias.afterTargetPath,
+          guardPath: alias.effectivePath,
+          ...(alias.escaped ? { escapedSymlink: true } : {}),
+        })
       }
     }
     if (guardedManifestTargets.length > 0) {
@@ -525,7 +544,17 @@ export async function publishProposePatch(
           objectSpec: string,
           maxBuffer = 2 * 1024 * 1024,
         ): Promise<Result<string | null, string>> => {
-          return execFileAsync('git', ['show', objectSpec], {
+          const isHead = objectSpec.startsWith('HEAD:')
+          const rawRel = isHead ? objectSpec.slice('HEAD:'.length) : (objectSpec.startsWith(':') ? objectSpec.slice(1) : objectSpec)
+          const symlinkMap = isHead ? headSymlinks : stagedSymlinks
+          let effectiveSpec = objectSpec
+          if (symlinkMap.size > 0 && (isHead || objectSpec.startsWith(':'))) {
+            const resolved = resolvePathThroughSymlinks(rawRel, symlinkMap)
+            if (resolved.escaped || resolved.resolved === null)
+              return err(`symlink path ${rawRel} escapes repository root`)
+            effectiveSpec = `${isHead ? 'HEAD:' : ':'}${resolved.resolved}`
+          }
+          return execFileAsync('git', ['show', effectiveSpec], {
             cwd: options.workspaceDir!,
             encoding: 'buffer',
             maxBuffer,
@@ -554,12 +583,41 @@ export async function publishProposePatch(
             return {}
           return extractWorkspaceLockfileConfig(wsRes.value) ?? {}
         }
-        for (const { readPath, guardPath: manifestPath } of guardedManifestTargets) {
-          const pair = await readStagedManifestPair(options.workspaceDir!, readPath, options.runGit)
-          if (pair._tag === 'Err') {
-            await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
-            return pair
+        for (const { beforePath, afterPath, guardPath: manifestPath, escapedSymlink } of guardedManifestTargets) {
+          if (escapedSymlink) {
+            manifestProblems.push(`${manifestPath}: symlink chain escapes repository root`)
+            continue
           }
+          let before: string | null = null
+          let after: string | null = null
+          if (beforePath === afterPath && beforePath !== null) {
+            const pair = await readStagedManifestPair(options.workspaceDir!, beforePath, options.runGit)
+            if (pair._tag === 'Err') {
+              await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+              return pair
+            }
+            before = pair.value.before
+            after = pair.value.after
+          }
+          else {
+            if (beforePath !== null) {
+              const beforeRes = await readGitBlobOrMissing(`HEAD:${beforePath}`, 16 * 1024 * 1024)
+              if (beforeRes._tag === 'Err') {
+                await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+                return err({ _tag: 'Permanent', message: `Failed to read base manifest ${beforePath}: ${beforeRes.error}.` })
+              }
+              before = beforeRes.value
+            }
+            if (afterPath !== null) {
+              const afterRes = await readGitBlobOrMissing(`:${afterPath}`, 16 * 1024 * 1024)
+              if (afterRes._tag === 'Err') {
+                await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+                return err({ _tag: 'Permanent', message: `Failed to read staged manifest ${afterPath}: ${afterRes.error}.` })
+              }
+              after = afterRes.value
+            }
+          }
+          const pair = { value: { before, after } }
           let workspacePackageNames: Map<string, string> | undefined
           let importerManifestDeps: Map<string, ManifestDependencySpecs> | undefined
           let workspaceConfig: WorkspaceLockfileConfig | undefined

@@ -19,6 +19,7 @@ import {
   hasPackageDependencyChanges,
   hasWorkspaceConfigChanges,
   isGuardedManifestPath,
+  resolvePathThroughSymlinks,
   resolveSymlinkAliasedPaths,
 } from '../manifest-guard.ts'
 import { probeBwrapAvailable } from '../process-runner.ts'
@@ -709,10 +710,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
       }
     }
-    const symlinkAliases = [
-      ...resolveSymlinkAliasedPaths(changedPaths, headSymlinksRes.value),
-      ...resolveSymlinkAliasedPaths(changedPaths, stagedSymlinksRes.value),
-    ]
+    const symlinkAliases = resolveSymlinkAliasedPaths(changedPaths, headSymlinksRes.value, stagedSymlinksRes.value)
 
     const blockedVerifyPaths = [
       ...changedPaths.filter(filePath => isProtectedPath(filePath)),
@@ -729,24 +727,40 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
     }
 
     const REGULAR_FILE_MODES = new Set(['000000', '100644', '100755'])
-    interface GuardedManifestEntry extends AppliedIndexEntry {
+    interface GuardedManifestEntry {
+      oldMode: string
+      newMode: string
+      beforePath: string | null
+      afterPath: string | null
       guardPath: string
+      escapedSymlink?: boolean
     }
     const entryByPath = new Map(appliedEntries.map(entry => [entry.path, entry]))
     const guardedEntries: GuardedManifestEntry[] = appliedEntries
       .filter(entry => isGuardedManifestPath(entry.path))
-      .map(entry => ({ ...entry, guardPath: entry.path }))
-    const seenGuardedPairs = new Set(guardedEntries.map(e => `${e.guardPath}\0${e.path}`))
+      .map(entry => ({
+        oldMode: entry.oldMode,
+        newMode: entry.newMode,
+        beforePath: entry.oldMode !== '000000' ? entry.path : null,
+        afterPath: entry.newMode !== '000000' ? entry.path : null,
+        guardPath: entry.path,
+      }))
+    const seenGuardedPairs = new Set(guardedEntries.map(e => `${e.guardPath}\0${e.beforePath ?? ''}\0${e.afterPath ?? ''}`))
     for (const alias of symlinkAliases) {
       if (!isGuardedManifestPath(alias.effectivePath))
         continue
       const targetEntry = entryByPath.get(alias.targetPath)
-      if (!targetEntry)
-        continue
-      const pairKey = `${alias.effectivePath}\0${alias.targetPath}`
+      const pairKey = `${alias.effectivePath}\0${alias.beforeTargetPath ?? ''}\0${alias.afterTargetPath ?? ''}`
       if (!seenGuardedPairs.has(pairKey)) {
         seenGuardedPairs.add(pairKey)
-        guardedEntries.push({ ...targetEntry, guardPath: alias.effectivePath })
+        guardedEntries.push({
+          oldMode: targetEntry && alias.beforeTargetPath === alias.targetPath ? targetEntry.oldMode : (alias.beforeTargetPath ? '100644' : '000000'),
+          newMode: targetEntry && alias.afterTargetPath === alias.targetPath ? targetEntry.newMode : (alias.afterTargetPath ? '100644' : '000000'),
+          beforePath: alias.beforeTargetPath,
+          afterPath: alias.afterTargetPath,
+          guardPath: alias.effectivePath,
+          ...(alias.escaped ? { escapedSymlink: true } : {}),
+        })
       }
     }
     if (guardedEntries.length > 0) {
@@ -757,7 +771,17 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         objectSpec: string,
         opts: { env?: NodeJS.ProcessEnv | undefined, maxBuffer?: number } = {},
       ): Promise<Result<string | null, string>> => {
-        return execFileAsync('git', ['show', objectSpec], {
+        const isHead = objectSpec.startsWith('HEAD:')
+        const rawRel = isHead ? objectSpec.slice('HEAD:'.length) : (objectSpec.startsWith(':') ? objectSpec.slice(1) : objectSpec)
+        const symlinkMap = isHead ? headSymlinksRes.value : stagedSymlinksRes.value
+        let effectiveSpec = objectSpec
+        if (symlinkMap.size > 0 && (isHead || objectSpec.startsWith(':'))) {
+          const resolved = resolvePathThroughSymlinks(rawRel, symlinkMap)
+          if (resolved.escaped || resolved.resolved === null)
+            return err(`symlink path ${rawRel} escapes repository root`)
+          effectiveSpec = `${isHead ? 'HEAD:' : ':'}${resolved.resolved}`
+        }
+        return execFileAsync('git', ['show', effectiveSpec], {
           cwd: input.workspaceDir,
           ...(opts.env ? { env: opts.env } : {}),
           encoding: 'buffer',
@@ -789,52 +813,33 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         return extractWorkspaceLockfileConfig(wsRes.value) ?? {}
       }
       for (const entry of guardedEntries) {
+        if (entry.escapedSymlink) {
+          manifestProblems.push(`${entry.guardPath}: symlink chain escapes repository root`)
+          continue
+        }
         if (!REGULAR_FILE_MODES.has(entry.oldMode) || !REGULAR_FILE_MODES.has(entry.newMode)) {
-          manifestProblems.push(`${entry.path}: non-regular manifest file mode (${entry.oldMode} -> ${entry.newMode})`)
+          manifestProblems.push(`${entry.guardPath}: non-regular manifest file mode (${entry.oldMode} -> ${entry.newMode})`)
           continue
         }
         let before: string | null = null
-        if (entry.oldMode !== '000000') {
-          const beforeRes = await execFileAsync('git', ['show', `HEAD:${entry.path}`], {
-            cwd: input.workspaceDir,
-            encoding: 'buffer',
-            maxBuffer: 16 * 1024 * 1024,
-          }).then(({ stdout }) => ok(UTF8_DECODER_KEEP_BOM.decode(stdout)), (error: unknown) => {
-            const detail = typeof error === 'object' && error !== null && 'stderr' in error
-              ? String(error.stderr)
-              : error instanceof Error
-                ? error.message
-                : String(error)
-            return err(detail)
-          })
+        if (entry.beforePath !== null) {
+          const beforeRes = await readGitBlobOrMissing(`HEAD:${entry.beforePath}`, { maxBuffer: 16 * 1024 * 1024 })
           if (beforeRes._tag === 'Err') {
             return {
               passed: false,
-              output: `Failed to read base manifest ${entry.path} in verify round ${input.round}:\n${beforeRes.error}`,
+              output: `Failed to read base manifest ${entry.beforePath} in verify round ${input.round}:\n${beforeRes.error}`,
               ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
             }
           }
           before = beforeRes.value
         }
         let after: string | null = null
-        if (entry.newMode !== '000000') {
-          const afterRes = await execFileAsync('git', ['show', `:${entry.path}`], {
-            cwd: input.workspaceDir,
-            env: verifyIndexEnv,
-            encoding: 'buffer',
-            maxBuffer: 16 * 1024 * 1024,
-          }).then(({ stdout }) => ok(UTF8_DECODER_KEEP_BOM.decode(stdout)), (error: unknown) => {
-            const detail = typeof error === 'object' && error !== null && 'stderr' in error
-              ? String(error.stderr)
-              : error instanceof Error
-                ? error.message
-                : String(error)
-            return err(detail)
-          })
+        if (entry.afterPath !== null) {
+          const afterRes = await readGitBlobOrMissing(`:${entry.afterPath}`, { env: verifyIndexEnv, maxBuffer: 16 * 1024 * 1024 })
           if (afterRes._tag === 'Err') {
             return {
               passed: false,
-              output: `Failed to read patched manifest ${entry.path} in verify round ${input.round}:\n${afterRes.error}`,
+              output: `Failed to read patched manifest ${entry.afterPath} in verify round ${input.round}:\n${afterRes.error}`,
               ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
             }
           }

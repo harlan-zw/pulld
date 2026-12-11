@@ -226,7 +226,9 @@ export async function publishPostReview(
   const neutralizedFindings = proposal.findings?.map(finding => ({
     ...finding,
     summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body' }),
-    proof: neutralizeGitHubMarkdown(finding.proof, { mode: 'pr-body' }),
+    // When `fix` is present, `proof` is rendered only inside multi-line inline review comments
+    // where comment mode preserves copyable code blocks; without `fix`, `proof` is flattened in overview.
+    proof: neutralizeGitHubMarkdown(finding.proof, { mode: finding.fix ? 'comment' : 'pr-body' }),
     ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
   }))
   const scopedFindings = neutralizedFindings !== undefined

@@ -1515,5 +1515,58 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     if (symlinkTargetPublishRes._tag === 'Err')
       expect(symlinkTargetPublishRes.error._tag).toBe('Authorization')
     expect(fetchSpy).not.toHaveBeenCalled()
+
+    // 8. Redirecting an intermediate symlink inside a protected-path symlink chain
+    // (`.github -> links/ci`, `links/ci -> ../safe-ci` redirected to `../evil-ci`) must be blocked.
+    const chainRepo = await makeTempGitRepo({
+      'safe-ci/workflows/test.yml': 'name: Safe\n',
+      'evil-ci/workflows/test.yml': 'name: Evil\n',
+    })
+    await mkdir(join(chainRepo, 'links'), { recursive: true })
+    await symlink('../safe-ci', join(chainRepo, 'links', 'ci'))
+    await symlink('links/ci', join(chainRepo, '.github'))
+    await execFileAsync('git', ['add', 'links/ci', '.github'], { cwd: chainRepo })
+    await execFileAsync('git', ['commit', '-m', 'add symlink chain'], { cwd: chainRepo })
+
+    const redirectIntermediateDiff = [
+      'diff --git a/links/ci b/links/ci',
+      '--- a/links/ci',
+      '+++ b/links/ci',
+      '@@ -1 +1 @@',
+      '-../safe-ci',
+      '\\ No newline at end of file',
+      '+../evil-ci',
+      '\\ No newline at end of file',
+      '',
+    ].join('\n')
+    const chainVerify = await defaultVerifyPatch({
+      round: 1,
+      proposal: { type: 'propose_patch', title: 'redirect intermediate link', body: 'Body', diff: redirectIntermediateDiff },
+      verifyCommand: 'echo SHOULD_NOT_RUN',
+      workspaceDir: chainRepo,
+      bwrapAvailable: false,
+    })
+    expect(chainVerify.passed).toBe(false)
+    expect(chainVerify.output).toContain('Blocked by protected path policy')
+    expect(chainVerify.output).not.toContain('SHOULD_NOT_RUN')
+
+    const chainPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      workspaceDir: chainRepo,
+      baseRef: 'main',
+      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+    })
+    const chainPublishRes = await chainPublisher.publish({
+      type: 'propose_patch',
+      title: 'chore: redirect intermediate symlink',
+      body: 'Body',
+      diff: redirectIntermediateDiff,
+    })
+    expect(chainPublishRes._tag).toBe('Err')
+    if (chainPublishRes._tag === 'Err')
+      expect(chainPublishRes.error._tag).toBe('Authorization')
+    expect(fetchSpy).not.toHaveBeenCalled()
   })
 })
