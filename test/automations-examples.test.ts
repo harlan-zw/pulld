@@ -3431,7 +3431,7 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(nestedReport).not.toContain(collectSecret)
     expect(nestedReport).toContain('[REDACTED]')
 
-    // Duplicate-key JSON secret where JSON.parse drops the earlier secret key must still be re-serialized without the raw secret
+    // Duplicate-key JSON secret (including Unicode-escaped earlier key) where JSON.parse drops the earlier secret key must still be re-serialized without the raw secret
     const dupKeyDir = await createTempDir('pulld-collect-dupkey-')
     const dupKeyScript = collectStep!.run!
       .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(dupKeyDir, 'context.json')}"`)
@@ -3441,13 +3441,26 @@ describe('examples/automations/daily-checkin.ts', () => {
       env: {
         PATH: testPath,
         HOME: dupKeyDir,
-        COLLECT_COMMAND: 'printf \'{"k":"%s","k":"safe"}\' "$CHECKIN_API_KEY" > .checkin.json',
+        COLLECT_COMMAND: [
+          'printf \'{"k":"\\u0064up_secret_token_999","k":"safe"}\' > .checkin.json',
+          'printf \'{"level":"info","msg":"ok"}\\n{"level":"error","token":"\\u0064up_secret_token_999","nested":"{\\\\"t\\\\":\\\\"\\\\u0064up_secret_token_999\\\\"}"}\\nWARN payload={"token":"\\u0064up_secret_token_999"}\\n\'',
+        ].join('; '),
         COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: 'dup_secret_token_999' }),
       },
     })
     const dupCheckin = await readFile(join(dupKeyDir, '.checkin.json'), 'utf8')
     expect(dupCheckin).not.toContain('dup_secret_token_999')
+    expect(dupCheckin).not.toContain('\\u0064up_secret_token_999')
     expect(JSON.parse(dupCheckin)).toEqual({ k: 'safe' })
+    const dupCtx = JSON.parse(await readFile(join(dupKeyDir, 'context.json'), 'utf8')) as {
+      collectExitCode: number
+      collectOutput: string
+    }
+    expect(dupCtx.collectExitCode).toBe(0)
+    expect(dupCtx.collectOutput).not.toContain('dup_secret_token_999')
+    expect(dupCtx.collectOutput).not.toContain('\\u0064up_secret_token_999')
+    expect(dupCtx.collectOutput).toContain('"token":"[REDACTED]"')
+    expect(dupCtx.collectOutput).toContain('WARN payload={"token":"[REDACTED]"}')
 
     // Filename containing a collect-secrets value must fail closed before snapshotting
     const secretNameDir = await createTempDir('pulld-collect-filename-')
