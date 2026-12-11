@@ -452,7 +452,7 @@ describe('examples/automations/sentry.ts', () => {
         expect(okLookup.output).not.toContain('dropped-beyond-8')
         expect(parsed.latestEvent.tags).toEqual([
           { key: 'environment', value: 'production' },
-          { key: 'url', value: 'https://example.com/app' },
+          { key: 'url', value: 'https://example.com' },
         ])
         expect(Object.keys(parsed.latestEvent.extra)).toHaveLength(8)
         expect(String(parsed.latestEvent.extra.safeStr)).toHaveLength(200)

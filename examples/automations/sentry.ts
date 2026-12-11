@@ -105,7 +105,7 @@ function trimLines(lines: readonly string[] | undefined, limit: number, fromEnd:
     : lines.slice(0, limit)
   return sliced
     .filter((line): line is string => typeof line === 'string')
-    .map(line => line.slice(0, 240))
+    .map(line => redactEventText(line).slice(0, 240))
 }
 
 function redactEventText(raw: string): string {
@@ -119,11 +119,13 @@ function redactEventText(raw: string): string {
 function sanitizeEventUrl(raw: string): string {
   try {
     const parsed = new URL(raw)
-    return `${parsed.origin}${parsed.pathname}`
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+      return parsed.origin
   }
   catch {
-    return redactEventText(raw.replace(/[?#].*$/, ''))
+    // Non-URL values are omitted to avoid forwarding raw paths or tokens.
   }
+  return '[REDACTED_URL]'
 }
 
 function sanitizeExtra(extra: Readonly<Record<string, unknown>> | undefined): Record<string, string | number | boolean> {
@@ -182,13 +184,13 @@ function summarizeEvent(event: SentryEventPayload) {
         const preContext = trimLines(frame.pre_context ?? frame.preContext, 3, true)
         const postContext = trimLines(frame.post_context ?? frame.postContext, 3, false)
         return {
-          filename: frame.filename ?? '',
-          function: frame.function ?? '',
+          filename: redactEventText(frame.filename ?? ''),
+          function: redactEventText(frame.function ?? ''),
           lineNo: frame.lineNo ?? null,
           colNo: frame.colNo ?? null,
           inApp: frame.inApp === true,
           ...(preContext.length > 0 ? { preContext } : {}),
-          ...(contextLine ? { contextLine: contextLine.slice(0, 240) } : {}),
+          ...(contextLine ? { contextLine: redactEventText(contextLine).slice(0, 240) } : {}),
           ...(postContext.length > 0 ? { postContext } : {}),
         }
       }),

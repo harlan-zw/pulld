@@ -752,8 +752,22 @@ jobs:
               }
             }
 
-            let raw = fs.readFileSync(process.env.COLLECT_OUTPUT_FILE, "utf8")
+            const outBuf = fs.readFileSync(process.env.COLLECT_OUTPUT_FILE)
             fs.rmSync(process.env.COLLECT_OUTPUT_FILE, { force: true })
+            let raw
+            if (sortedTargets.length > 0) {
+              if (outBuf.includes(0))
+                throw new Error("Collector stdout/stderr contained binary or NUL bytes while collect-secrets is set; refusing to forward unverified output.")
+              try {
+                raw = new TextDecoder("utf-8", { fatal: true }).decode(outBuf)
+              }
+              catch {
+                throw new Error("Collector stdout/stderr contained non-UTF-8 bytes while collect-secrets is set; refusing to forward undecodable output.")
+              }
+            }
+            else {
+              raw = outBuf.toString("utf8")
+            }
             raw = scrubFileText(raw).text
             const scrubbedOutput = raw.length > 32000 ? raw.slice(-32000) : raw
 
