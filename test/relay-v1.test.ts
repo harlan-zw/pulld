@@ -336,7 +336,7 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
       daemonId?: string
       hostname?: string
       maxConcurrency?: number
-      drivers?: Array<{ kind: 'claude' | 'codex' | 'agy' | 'opencode', id: string, ready: boolean, detail?: string }>
+      drivers?: Array<{ kind: 'claude' | 'codex' | 'agy' | 'opencode', id: string, ready: boolean, detail?: string, trustTiers?: Array<'trusted' | 'untrusted'> }>
       token?: string
       activeJobIds?: string[]
     } = {}) {
@@ -1544,5 +1544,69 @@ describe('cloudflare DO Relay v1', () => {
       ok: false,
       error: expect.stringContaining('untrusted'),
     })
+  })
+
+  it('matches daemons to jobs using per-driver trustTiers eligibility', async () => {
+    const h = await createRelayHarness()
+    const trustedOnlyDaemon = await h.connectDaemon({
+      daemonId: 'daemon-outer-codex-only',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'codex', id: 'codex', ready: true, trustTiers: ['trusted'] }],
+    })
+    const untrustedCapableDaemon = await h.connectDaemon({
+      daemonId: 'daemon-claude-capable',
+      maxConcurrency: 4,
+      drivers: [
+        { kind: 'codex', id: 'codex', ready: true, trustTiers: ['trusted'] },
+        { kind: 'claude', id: 'claude', ready: true },
+      ],
+    })
+
+    // 1. Untrusted auto job skips the codex-only outer-sandbox daemon and routes to the claude-capable daemon.
+    const untrustedAutoRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tier_untrusted_auto',
+        backend: 'auto',
+        trustTier: 'untrusted',
+      })),
+    })
+    expect(untrustedAutoRes.status).toBe(201)
+    const untrustedAutoJson = await untrustedAutoRes.json() as { state: string, connectedWorkers: number }
+    expect(untrustedAutoJson.state).toBe('running')
+    expect(untrustedAutoJson.connectedWorkers).toBe(1)
+    expect(trustedOnlyDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_auto')).toBe(false)
+    expect(untrustedCapableDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_auto')).toBe(true)
+
+    // 2. Explicit untrusted codex job stays queued (0 eligible workers) instead of failing on a trusted-only codex daemon.
+    const untrustedCodexRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tier_untrusted_codex',
+        backend: 'codex',
+        trustTier: 'untrusted',
+      })),
+    })
+    expect(untrustedCodexRes.status).toBe(201)
+    const untrustedCodexJson = await untrustedCodexRes.json() as { state: string, connectedWorkers: number }
+    expect(untrustedCodexJson.state).toBe('queued')
+    expect(untrustedCodexJson.connectedWorkers).toBe(0)
+    expect(trustedOnlyDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_codex')).toBe(false)
+    expect(untrustedCapableDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_codex')).toBe(false)
+
+    // 3. Health exposes trustTiers on codex while leaving claude unrestricted.
+    const healthRes = await h.fetch('/health')
+    expect(healthRes.status).toBe(200)
+    const health = await healthRes.json() as { providers: Array<{ kind: string, trustTiers?: string[] }> }
+    expect(health.providers.find(p => p.kind === 'codex')?.trustTiers).toEqual(['trusted'])
+    expect(health.providers.find(p => p.kind === 'claude')?.trustTiers).toBeUndefined()
   })
 })

@@ -308,6 +308,8 @@ export interface DaemonDriverStatus {
   id: string
   ready: boolean
   detail?: string
+  /** Optional trust tiers this driver can execute on this daemon (defaults to both trusted and untrusted when omitted). */
+  trustTiers?: TrustTier[]
 }
 
 export interface DaemonStatus {
@@ -781,11 +783,25 @@ export function parseDriverStatuses(raw: unknown): Result<DaemonDriverStatus[], 
       return err({ _tag: 'Configuration', message: 'Driver status requires non-empty id and boolean ready.' })
     if (item.detail !== undefined && (typeof item.detail !== 'string' || item.detail.length > 512))
       return err({ _tag: 'Configuration', message: 'Driver detail must be a string up to 512 chars.' })
+    let trustTiers: TrustTier[] | undefined
+    if (item.trustTiers !== undefined) {
+      if (!Array.isArray(item.trustTiers) || item.trustTiers.length === 0 || item.trustTiers.length > 2)
+        return err({ _tag: 'Configuration', message: 'Driver trustTiers must be a non-empty array of valid trust tiers.' })
+      const deduped: TrustTier[] = []
+      for (const rawTier of item.trustTiers) {
+        if (typeof rawTier !== 'string' || !VALID_TRUST_TIERS.has(rawTier as TrustTier))
+          return err({ _tag: 'Configuration', message: 'Driver trustTiers entries must be trusted or untrusted.' })
+        if (!deduped.includes(rawTier as TrustTier))
+          deduped.push(rawTier as TrustTier)
+      }
+      trustTiers = deduped
+    }
     out.push({
       kind: item.kind as ConcreteAgentBackend,
       id: item.id.trim(),
       ready: item.ready,
       ...(item.detail !== undefined ? { detail: item.detail } : {}),
+      ...(trustTiers !== undefined ? { trustTiers } : {}),
     })
   }
   return ok(out)

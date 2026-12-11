@@ -1701,21 +1701,46 @@ describe('startPulldDaemon', () => {
         }),
       })
 
+      // 4. Auto job with a pinned Codex model on untrusted tier fails fast instead of sending a Codex model to claude.
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-outer-untrusted-pinned',
+          backend: 'auto',
+          model: 'gpt-6.2-sol',
+          trustTier: 'untrusted',
+          allowedOutputs: ['comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+
       await waitFor(() =>
-        ['job-outer-trusted', 'job-outer-untrusted-auto', 'job-outer-untrusted-codex'].every(id =>
+        ['job-outer-trusted', 'job-outer-untrusted-auto', 'job-outer-untrusted-codex', 'job-outer-untrusted-pinned'].every(id =>
           ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === id && f.event.type === 'job.completed'),
         ),
       )
 
+      const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
+      const helloDrivers = hello?._tag === 'DaemonHello' ? hello.drivers : []
+      expect(helloDrivers.find(d => d.kind === 'codex')?.trustTiers).toEqual(['trusted'])
+      expect(helloDrivers.find(d => d.kind === 'claude')?.trustTiers).toBeUndefined()
+
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-trusted', driver: 'codex' })
       expect(ranDrivers).toContainEqual({ jobId: 'job-outer-untrusted-auto', driver: 'claude' })
       expect(ranDrivers.some(entry => entry.jobId === 'job-outer-untrusted-codex')).toBe(false)
+      expect(ranDrivers.some(entry => entry.jobId === 'job-outer-untrusted-pinned')).toBe(false)
 
       const explicitFail = ws.sentFrames.find(
         f => f._tag === 'DaemonEvent' && f.jobId === 'job-outer-untrusted-codex' && f.event.type === 'job.completed',
       )
       expect(explicitFail?._tag === 'DaemonEvent' && explicitFail.event.type === 'job.completed' ? explicitFail.event.status : undefined).toBe('failed')
       expect(explicitFail?._tag === 'DaemonEvent' && explicitFail.event.type === 'job.completed' ? explicitFail.event.message : '').toContain('PULLD_OUTER_SANDBOX')
+
+      const pinnedFail = ws.sentFrames.find(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-outer-untrusted-pinned' && f.event.type === 'job.completed',
+      )
+      expect(pinnedFail?._tag === 'DaemonEvent' && pinnedFail.event.type === 'job.completed' ? pinnedFail.event.status : undefined).toBe('failed')
+      expect(pinnedFail?._tag === 'DaemonEvent' && pinnedFail.event.type === 'job.completed' ? pinnedFail.event.message : '').toContain('gpt-6.2-sol')
     }
     finally {
       await handle.stop()

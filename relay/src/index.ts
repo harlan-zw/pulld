@@ -273,14 +273,38 @@ function toUint8Array(blob: unknown): Uint8Array {
   return new Uint8Array(0)
 }
 
+function mergeDriverTrustTiers(
+  left: readonly TrustTier[] | undefined,
+  right: readonly TrustTier[] | undefined,
+): TrustTier[] | undefined {
+  if (!left || left.length === 0 || !right || right.length === 0)
+    return undefined
+  const merged = [...new Set<TrustTier>([...left, ...right])]
+  return merged.length >= 2 ? undefined : merged
+}
+
 function aggregateDrivers(lists: Iterable<readonly DaemonDriverStatus[]>): DaemonDriverStatus[] {
   const byKey = new Map<string, DaemonDriverStatus>()
   for (const list of lists) {
     for (const driver of list) {
       const key = `${driver.kind}:${driver.id}`
       const existing = byKey.get(key)
-      if (!existing || (!existing.ready && driver.ready))
+      if (!existing) {
         byKey.set(key, driver)
+      }
+      else if (!existing.ready && driver.ready) {
+        byKey.set(key, driver)
+      }
+      else if (existing.ready && driver.ready) {
+        const mergedTiers = mergeDriverTrustTiers(existing.trustTiers, driver.trustTiers)
+        byKey.set(key, {
+          kind: existing.kind,
+          id: existing.id,
+          ready: true,
+          ...(existing.detail !== undefined ? { detail: existing.detail } : {}),
+          ...(mergedTiers !== undefined ? { trustTiers: mergedTiers } : {}),
+        })
+      }
     }
   }
   return [...byKey.values()]
@@ -292,6 +316,7 @@ function driverStatusToJson(driver: DaemonDriverStatus): JsonObject {
     id: driver.id,
     ready: driver.ready,
     ...(driver.detail !== undefined ? { detail: driver.detail } : {}),
+    ...(driver.trustTiers !== undefined ? { trustTiers: driver.trustTiers } : {}),
   }
 }
 
@@ -471,16 +496,27 @@ function sendClientFrame(ws: WebSocket, frame: RelayToClientFrame): boolean {
   }
 }
 
-function daemonMatchesBackend(drivers: readonly DaemonDriverStatus[], backend: AgentBackend): boolean {
+function driverSupportsTrustTier(driver: DaemonDriverStatus, trustTier?: TrustTier): boolean {
+  if (!trustTier || !driver.trustTiers || driver.trustTiers.length === 0)
+    return true
+  return driver.trustTiers.includes(trustTier)
+}
+
+function daemonMatchesBackend(
+  drivers: readonly DaemonDriverStatus[],
+  backend: AgentBackend,
+  trustTier?: TrustTier,
+): boolean {
   if (backend === 'auto')
-    return drivers.some(driver => driver.ready)
-  return drivers.some(driver => driver.kind === backend && driver.ready)
+    return drivers.some(driver => driver.ready && driverSupportsTrustTier(driver, trustTier))
+  return drivers.some(driver => driver.kind === backend && driver.ready && driverSupportsTrustTier(driver, trustTier))
 }
 
 function selectBestDaemon(
   candidates: readonly DaemonCandidate[],
   activeCounts: ReadonlyMap<string, number>,
   backend: AgentBackend,
+  trustTier?: TrustTier,
 ): DaemonCandidate | null {
   let selected: DaemonCandidate | null = null
   let selectedLoad = Number.POSITIVE_INFINITY
@@ -488,7 +524,7 @@ function selectBestDaemon(
 
   for (const candidate of candidates) {
     const { daemonId, maxConcurrency, drivers, connectedAt } = candidate.attachment
-    if (!daemonMatchesBackend(drivers, backend))
+    if (!daemonMatchesBackend(drivers, backend, trustTier))
       continue
     const active = activeCounts.get(daemonId) ?? 0
     if (active >= maxConcurrency)
@@ -1459,7 +1495,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     const connectedWorkers = this.listAuthenticatedDaemons().filter(daemon =>
-      daemonMatchesBackend(daemon.attachment.drivers, spec.backend),
+      daemonMatchesBackend(daemon.attachment.drivers, spec.backend, spec.trustTier),
     ).length
     return jsonResponse({
       ok: true,
@@ -2279,7 +2315,7 @@ export class BridgeRelay extends DurableObject<Env> {
 
     for (const { row, spec } of parsedQueue) {
       while (candidates.length > 0) {
-        const chosen = selectBestDaemon(candidates, activeCounts, spec.backend)
+        const chosen = selectBestDaemon(candidates, activeCounts, spec.backend, spec.trustTier)
         if (!chosen)
           break
 

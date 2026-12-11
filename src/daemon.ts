@@ -779,13 +779,24 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
   }
 
+  const outerSandboxRaw = env.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
+  const inOuterSandbox = outerSandboxRaw === '1' || outerSandboxRaw === 'true'
+  // Codex forces `-s read-only` on untrusted jobs, which spawns a nested Linux bwrap user namespace
+  // that fails inside an outer bwrap/container sandbox. Route untrusted jobs to drivers with
+  // in-process read-only tools (claude, agy, opencode) instead.
+  const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean =>
+    id === 'codex' && job.trustTier === 'untrusted' && inOuterSandbox
+
   const probeAllDrivers = async (): Promise<DaemonDriverStatus[]> => {
     const statuses = await Promise.all(
       options.drivers.map(async (driver): Promise<DaemonDriverStatus> => {
-        return driver.probe().catch((error: unknown): DaemonDriverStatus => {
+        const probed = await driver.probe().catch((error: unknown): DaemonDriverStatus => {
           const detail = error instanceof Error ? error.message : String(error)
           return { kind: driver.id, id: driver.id, ready: false, detail }
         })
+        if (inOuterSandbox && probed.kind === 'codex')
+          return { ...probed, trustTiers: ['trusted'] }
+        return probed
       }),
     )
     driverStatuses.clear()
@@ -804,14 +815,6 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
     return until
   }
-
-  const outerSandboxRaw = env.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
-  const inOuterSandbox = outerSandboxRaw === '1' || outerSandboxRaw === 'true'
-  // Codex forces `-s read-only` on untrusted jobs, which spawns a nested Linux bwrap user namespace
-  // that fails inside an outer bwrap/container sandbox. Route untrusted jobs to drivers with
-  // in-process read-only tools (claude, agy, opencode) instead.
-  const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean =>
-    id === 'codex' && job.trustTier === 'untrusted' && inOuterSandbox
 
   const selectDriver = async (
     job: JobSpec,
@@ -847,15 +850,20 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         candidates.push(driver.id)
     }
 
+    // Preserve normal provider order when an explicit provider-specific model is set;
+    // never forward a pinned model to a different fallback provider when the primary is sandbox-blocked.
+    if (job.model?.trim()) {
+      const preferred = candidates.find(id => !excludeIds?.has(id) && byId.has(id) && isReady(id))
+      if (!preferred || isDriverBlockedForJob(preferred, job))
+        return null
+      return byId.get(preferred)!
+    }
+
     const readyCandidates = candidates.filter(
       id => !excludeIds?.has(id) && !isDriverBlockedForJob(id, job) && byId.has(id) && isReady(id),
     )
     if (readyCandidates.length === 0)
       return null
-
-    // Preserve normal provider order when an explicit provider-specific model is set.
-    if (job.model?.trim())
-      return byId.get(readyCandidates[0]!)!
 
     const currentTime = now()
     let leastRecentlyCooled: { id: ConcreteAgentBackend, until: number } | null = null
@@ -1010,6 +1018,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           finishWithStatus(
             'failed',
             'Codex read-only sandbox cannot run untrusted jobs inside PULLD_OUTER_SANDBOX=1; use backend "auto" or "claude".',
+          )
+        }
+        else if (job.backend === 'auto' && job.model?.trim() && isDriverBlockedForJob('codex', job) && driverStatuses.get('codex')?.ready === true) {
+          finishWithStatus(
+            'failed',
+            `Pinned model "${job.model.trim()}" targets codex, which cannot run untrusted jobs inside PULLD_OUTER_SANDBOX=1; omit model or select a compatible backend.`,
           )
         }
         else if (job.backend === 'auto' && job.trustTier === 'untrusted' && inOuterSandbox && driverStatuses.get('codex')?.ready === true) {
