@@ -609,15 +609,22 @@ jobs:
               }
               return { value: walk(node), changed }
             }
+            const containsTarget = (input) => sortedTargets.some(t => input.includes(t))
             const scrubFileText = (text) => {
               try {
                 const parsed = JSON.parse(text)
                 const { value, changed } = scrubJsonTree(parsed)
-                if (changed)
-                  return { text: JSON.stringify(value, null, 2), changed: true }
+                if (changed || containsTarget(text)) {
+                  const serialized = JSON.stringify(value, null, 2)
+                  if (containsTarget(serialized))
+                    throw new Error("Collector JSON output still matches a collect-secrets value after tree redaction.")
+                  return { text: serialized, changed: true }
+                }
                 return { text, changed: false }
               }
-              catch {
+              catch (err) {
+                if (err instanceof Error && err.message.includes("still matches a collect-secrets value"))
+                  throw err
                 // Non-JSON text falls back to raw string scrubbing.
               }
               const scrubbed = scrubText(text)
@@ -715,19 +722,22 @@ jobs:
                 const isCheckinReport = path.basename(fullPath) === ".checkin.json"
                 if (!changed && !isCheckinReport)
                   continue
+                const relPath = path.relative(workspaceRoot, fullPath)
+                if (containsTarget(relPath))
+                  throw new Error("Collector created or modified a path containing a collect-secrets value; refusing to pass it to Pulld.")
                 if (sig.startsWith("symlink:"))
-                  throw new Error(`Collector created or modified symlink "${path.relative(workspaceRoot, fullPath)}" while collect-secrets is set; refusing to pass unscrubbed path to Pulld.`)
+                  throw new Error(`Collector created or modified symlink "${relPath}" while collect-secrets is set; refusing to pass unscrubbed path to Pulld.`)
                 const st = fs.lstatSync(fullPath)
                 if (!st.isFile())
                   continue
                 if (st.size > MAX_SCRUB_FILE_BYTES)
-                  throw new Error(`Collector report "${path.relative(workspaceRoot, fullPath)}" exceeds ${MAX_SCRUB_FILE_BYTES} bytes and cannot be verified secret-free.`)
+                  throw new Error(`Collector report "${relPath}" exceeds ${MAX_SCRUB_FILE_BYTES} bytes and cannot be verified secret-free.`)
                 if (st.size === 0)
                   continue
                 const buf = fs.readFileSync(fullPath)
                 if (buf.includes(0)) {
                   if (targetBuffers.some(tb => tb.length > 0 && buf.includes(tb)))
-                    throw new Error(`Collector binary file "${path.relative(workspaceRoot, fullPath)}" contains a collect-secrets value and cannot be redacted safely.`)
+                    throw new Error(`Collector binary file "${relPath}" contains a collect-secrets value and cannot be redacted safely.`)
                   continue
                 }
                 const text = buf.toString("utf8")

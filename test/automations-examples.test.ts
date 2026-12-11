@@ -3420,6 +3420,39 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(nestedReport).not.toContain(collectSecret)
     expect(nestedReport).toContain('[REDACTED]')
 
+    // Duplicate-key JSON secret where JSON.parse drops the earlier secret key must still be re-serialized without the raw secret
+    const dupKeyDir = await createTempDir('pulld-collect-dupkey-')
+    const dupKeyScript = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(dupKeyDir, 'context.json')}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${join(dupKeyDir, 'output.log')}"`)
+    await execFileAsync('bash', ['-c', dupKeyScript], {
+      cwd: dupKeyDir,
+      env: {
+        PATH: testPath,
+        HOME: dupKeyDir,
+        COLLECT_COMMAND: 'printf \'{"k":"%s","k":"safe"}\' "$CHECKIN_API_KEY" > .checkin.json',
+        COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: 'dup_secret_token_999' }),
+      },
+    })
+    const dupCheckin = await readFile(join(dupKeyDir, '.checkin.json'), 'utf8')
+    expect(dupCheckin).not.toContain('dup_secret_token_999')
+    expect(JSON.parse(dupCheckin)).toEqual({ k: 'safe' })
+
+    // Filename containing a collect-secrets value must fail closed before snapshotting
+    const secretNameDir = await createTempDir('pulld-collect-filename-')
+    const secretNameScript = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(secretNameDir, 'context.json')}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${join(secretNameDir, 'output.log')}"`)
+    await expect(execFileAsync('bash', ['-c', secretNameScript], {
+      cwd: secretNameDir,
+      env: {
+        PATH: testPath,
+        HOME: secretNameDir,
+        COLLECT_COMMAND: 'touch "leak-$CHECKIN_API_KEY.txt"',
+        COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: 'file_secret_777' }),
+      },
+    })).rejects.toThrow()
+
     // Oversized (>10 MiB) collector report fails closed when collect-secrets is set
     const oversizedDir = await createTempDir('pulld-collect-oversized-')
     const oversizedScript = collectStep!.run!

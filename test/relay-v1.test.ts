@@ -1046,6 +1046,7 @@ describe('cloudflare DO Relay v1', () => {
         supportsTools: true,
         toolClientToken: created.toolClientToken,
       })
+      expect(client2.frames!().some(f => f._tag === 'RelayReplayDone' && f.toolsBound === true)).toBe(true)
       await client2.send!({
         _tag: 'ToolResult',
         type: 'tool.result',

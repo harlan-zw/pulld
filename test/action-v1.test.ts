@@ -6196,4 +6196,116 @@ export default async function () {
       await rm(wsDir, { recursive: true, force: true })
     }
   })
+
+  it('queues ToolResult across reconnect until RelayReplayDone acknowledges toolsBound', async () => {
+    let registeredJobId = 'job-tool-rebind-1'
+    const fetchFn: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+        const spec = JSON.parse(String(init.body ?? '{}')) as { id?: string }
+        if (spec.id)
+          registeredJobId = spec.id
+        return new Response(JSON.stringify({
+          jobId: registeredJobId,
+          state: 'queued',
+          daemonOnline: true,
+          connectedWorkers: 1,
+          toolClientToken: 'tool-chan-tok-1',
+        }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 })
+    }
+
+    let toolStartedResolve!: () => void
+    const toolStarted = new Promise<void>((resolveStarted) => {
+      toolStartedResolve = resolveStarted
+    })
+    let toolFinishResolve!: () => void
+    const toolFinishGate = new Promise<void>((resolveFinish) => {
+      toolFinishResolve = resolveFinish
+    })
+    const customRegistry = createPulldToolRegistry([
+      definePulldTool({
+        name: 'slow-probe',
+        description: 'Slow read tool',
+        run: async () => {
+          toolStartedResolve()
+          await toolFinishGate
+          return '{"ok":true}'
+        },
+      }),
+    ])
+
+    const sockets: MockActionSocket[] = []
+    let sawPrematureToolResult = false
+
+    const resPromise = runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Inspect',
+      allowedTools: ['slow-probe'],
+      toolRegistry: customRegistry,
+      skipSnapshot: true,
+      dryRun: true,
+      relayToken: 'static-client-token',
+      reconnectDelayMs: 10,
+      fetch: fetchFn,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const idx = sockets.length
+        sockets.push(sock)
+        let toolsBoundAcked = false
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as Record<string, unknown>
+          if (idx === 1 && frame._tag === 'ToolResult') {
+            if (!toolsBoundAcked)
+              sawPrematureToolResult = true
+            queueMicrotask(() => {
+              sock.receive({
+                _tag: 'RelayEvent',
+                event: { seq: 2, ts: Date.now(), jobId: registeredJobId, type: 'job.completed', status: 'succeeded' },
+              })
+            })
+          }
+          if (idx === 1 && frame._tag === 'ClientSubscribe') {
+            // Simulate initial connect RelayReplayDone (toolsBound absent) followed by async auth RelayReplayDone (toolsBound: true)
+            setTimeout(() => {
+              sock.receive({ _tag: 'RelayReplayDone', jobId: registeredJobId, lastSeq: 1, state: 'running' })
+              setTimeout(() => {
+                toolsBoundAcked = true
+                sock.receive({ _tag: 'RelayReplayDone', jobId: registeredJobId, lastSeq: 1, state: 'running', toolsBound: true })
+              }, 20)
+            }, 15)
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          if (idx === 0) {
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId: registeredJobId, type: 'job.claimed', daemonId: 'd1', backend: 'codex' } })
+            sock.receive({ _tag: 'ToolRequest', type: 'tool.request', jobId: registeredJobId, callId: 'call-rebind-1', tool: 'slow-probe', args: {} })
+          }
+        })
+        return sock
+      },
+    })
+
+    await toolStarted
+    // Drop socket 0 while tool is in flight, then finish tool while disconnected
+    sockets[0]!.close()
+    toolFinishResolve()
+
+    const res = await resPromise
+    expect(res._tag).toBe('Ok')
+    expect(sawPrematureToolResult).toBe(false)
+    expect(sockets).toHaveLength(2)
+    expect(sockets[1]!.sent[0]?._tag).toBe('ClientSubscribe')
+    expect(sockets[1]!.sent.some(f => f._tag === 'ToolResult' && f.callId === 'call-rebind-1' && f.ok === true)).toBe(true)
+  })
 })

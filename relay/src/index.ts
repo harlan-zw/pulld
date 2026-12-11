@@ -1955,7 +1955,7 @@ export class BridgeRelay extends DurableObject<Env> {
             frame.jobId,
           )
         }
-        this.replayJobEventsToClient(ws, job, frame.afterSeq)
+        this.replayJobEventsToClient(ws, job, frame.afterSeq, supportsTools)
         return
       }
       case 'ToolResult': {
@@ -2050,7 +2050,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
   }
 
-  private replayJobEventsToClient(ws: WebSocket, job: JobRow, afterSeq: number): void {
+  private replayJobEventsToClient(ws: WebSocket, job: JobRow, afterSeq: number, toolsBound = false): void {
     const rows = this.ctx.storage.sql
       .exec<EventRow>(
         'SELECT job_id, seq, ts, payload_json FROM events WHERE job_id = ? AND seq > ? ORDER BY seq ASC',
@@ -2085,6 +2085,7 @@ export class BridgeRelay extends DurableObject<Env> {
       jobId: job.id,
       lastSeq: job.last_seq,
       state: job.state as JobState,
+      ...(toolsBound ? { toolsBound: true } : {}),
     })
   }
 

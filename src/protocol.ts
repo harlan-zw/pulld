@@ -452,6 +452,7 @@ export type RelayToClientFrame
     jobId: string
     lastSeq: number
     state: JobState
+    toolsBound?: boolean
   }
   | ToolRequestFrame
   | {
@@ -1517,11 +1518,14 @@ export function parseRelayToClientFrame(raw: unknown): RelayToClientFrame | null
         return null
       if (typeof raw.state !== 'string' || !VALID_JOB_STATES.has(raw.state as JobState))
         return null
+      if (raw.toolsBound !== undefined && typeof raw.toolsBound !== 'boolean')
+        return null
       return {
         _tag: 'RelayReplayDone',
         jobId: raw.jobId,
         lastSeq: raw.lastSeq,
         state: raw.state as JobState,
+        ...(raw.toolsBound !== undefined ? { toolsBound: raw.toolsBound } : {}),
       }
     }
     case 'RelayPong': {

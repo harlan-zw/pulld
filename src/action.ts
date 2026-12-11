@@ -2729,9 +2729,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const defaultBaseBranch = normalizeActionBaseBranch(options.baseRef)
   const VERIFY_BATCH_SETTLE_MS = 200
 
+  let socketToolsBound = false
   const pendingOutboundFrames: string[] = []
-  const sendFrame = (frame: unknown, sendOpts?: { queueIfDisconnected?: boolean }): void => {
+  const pendingToolResultFrames: string[] = []
+  const sendFrame = (frame: unknown, sendOpts?: { queueIfDisconnected?: boolean, requiresToolsBound?: boolean }): void => {
     const serialized = JSON.stringify(frame)
+    if (sendOpts?.requiresToolsBound && !socketToolsBound) {
+      pendingToolResultFrames.push(serialized)
+      return
+    }
     if (activeSocket && activeSocket.readyState === 1) {
       try {
         activeSocket.send(serialized)
@@ -2741,7 +2747,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         // Socket transitioned out of OPEN mid-send; queue reliable frames for the reconnected socket.
       }
     }
-    if (sendOpts?.queueIfDisconnected)
+    if (sendOpts?.requiresToolsBound)
+      pendingToolResultFrames.push(serialized)
+    else if (sendOpts?.queueIfDisconnected)
       pendingOutboundFrames.push(serialized)
   }
 
@@ -2816,7 +2824,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           callId: frame.callId,
           ok: true,
           output: truncateOutput(scrubToolText(result.output, scrubOpts), MAX_TOOL_OUTPUT_CHARS),
-        }, { queueIfDisconnected: true })
+        }, { queueIfDisconnected: true, requiresToolsBound: true })
       }
       else {
         sendFrame({
@@ -2826,7 +2834,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           callId: frame.callId,
           ok: false,
           error: truncateOutput(scrubToolText(result.error, scrubOpts), MAX_TOOL_ERROR_CHARS),
-        }, { queueIfDisconnected: true })
+        }, { queueIfDisconnected: true, requiresToolsBound: true })
       }
     }
 
@@ -3315,7 +3323,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       clearTimeout(daemonTimer)
       if (reconnectTimer)
         clearTimeout(reconnectTimer)
+      socketToolsBound = false
       pendingOutboundFrames.length = 0
+      pendingToolResultFrames.length = 0
       options.signal?.removeEventListener('abort', onAbort)
       if (activeSocket) {
         const sock = activeSocket
@@ -3344,9 +3354,25 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       finish(ok(undefined))
     }, waitForDaemonMs)
 
+    const drainQueuedFrames = (socket: ActionWebSocket, queue: string[]) => {
+      while (queue.length > 0) {
+        if (activeSocket !== socket || socket.readyState !== 1)
+          break
+        const nextSerialized = queue[0]!
+        try {
+          socket.send(nextSerialized)
+          queue.shift()
+        }
+        catch {
+          break
+        }
+      }
+    }
+
     const connect = () => {
       if (finished)
         return
+      socketToolsBound = false
       const params = new URLSearchParams({
         jobId: effectiveJobId,
         afterSeq: String(lastSeq),
@@ -3371,23 +3397,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ? { supportsTools: true, toolClientToken }
             : {}),
         })
-        while (pendingOutboundFrames.length > 0) {
-          if (activeSocket !== socket || socket.readyState !== 1)
-            break
-          const nextSerialized = pendingOutboundFrames[0]!
-          try {
-            socket.send(nextSerialized)
-            pendingOutboundFrames.shift()
-          }
-          catch {
-            break
-          }
-        }
+        drainQueuedFrames(socket, pendingOutboundFrames)
         startKeepaliveTimer(socket)
       })
 
       socket.addEventListener('message', (msgEvent) => {
-        if (finished)
+        if (finished || activeSocket !== socket)
           return
         const rawData = isPlainObject(msgEvent) ? msgEvent.data : (msgEvent as { data?: unknown })?.data
         const text = decodeWsMessageData(rawData)
@@ -3415,6 +3430,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           reconnects = 0
           if (frame.lastSeq > lastSeq)
             lastSeq = frame.lastSeq
+          if (frame.toolsBound === true) {
+            socketToolsBound = true
+            drainQueuedFrames(socket, pendingToolResultFrames)
+          }
           if (frame.state === 'succeeded' || frame.state === 'failed' || frame.state === 'cancelled') {
             eventQueue = eventQueue.then(async () => {
               await flushPendingVerify()
@@ -3426,6 +3445,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         }
         else if (frame._tag === 'ToolRequest') {
           reconnects = 0
+          socketToolsBound = true
+          drainQueuedFrames(socket, pendingToolResultFrames)
           const reqPromise = handleToolRequest(frame)
             .catch((error: unknown) => {
               const msg = error instanceof Error ? error.message : String(error)
@@ -3449,6 +3470,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         if (finished || activeSocket !== socket)
           return
         activeSocket = null
+        socketToolsBound = false
         clearKeepaliveTimer()
         if (terminalStatus) {
           eventQueue = eventQueue.then(() => finish(ok(undefined)))
