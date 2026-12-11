@@ -1847,7 +1847,18 @@ describe('startPulldDaemon', () => {
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
       const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
       const codexStatus = hello?._tag === 'DaemonHello' ? hello.drivers.find(d => d.kind === 'codex') : undefined
-      expect(codexStatus?.ready).toBe(false)
+      expect(codexStatus?.ready).toBe(true)
+      expect(codexStatus?.trustTiers).toEqual([])
+      // Must reject both trusted and untrusted jobs rather than promoting to trusted.
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-overlap-trusted', backend: 'codex', trustTier: 'trusted', allowedOutputs: ['comment'], limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-overlap-trusted' && f.event.type === 'job.completed'),
+      )
+      const overlapFail = ws.sentFrames.find(f => f._tag === 'DaemonEvent' && f.jobId === 'job-overlap-trusted' && f.event.type === 'job.completed')
+      expect(overlapFail?._tag === 'DaemonEvent' && overlapFail.event.type === 'job.completed' ? overlapFail.event.status : undefined).toBe('failed')
     }
     finally {
       await overlapHandle.stop()

@@ -27,6 +27,7 @@ import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
   clampToolDescriptorsForTrustTier,
+  inferBackendFromModel,
   isValidToolName,
   MAX_SNAPSHOT_BYTES,
   MAX_TOOL_ARGS_BYTES,
@@ -787,7 +788,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     if (id === 'codex' && job.trustTier === 'untrusted' && inOuterSandbox)
       return true
     const tiers = driverStatuses.get(id)?.trustTiers
-    if (tiers && tiers.length > 0 && !tiers.includes(job.trustTier))
+    if (tiers !== undefined && !tiers.includes(job.trustTier))
       return true
     return false
   }
@@ -816,15 +817,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         })
         if (inOuterSandbox && probed.kind === 'codex') {
           const filteredTiers = (probed.trustTiers ?? ['trusted', 'untrusted']).filter(tier => tier === 'trusted')
-          if (filteredTiers.length === 0) {
-            return {
-              kind: probed.kind,
-              id: probed.id,
-              ready: false,
-              detail: 'Codex driver trust tiers have no overlap with PULLD_OUTER_SANDBOX=1.',
-            }
+          return {
+            ...probed,
+            trustTiers: filteredTiers,
           }
-          return { ...probed, trustTiers: filteredTiers }
         }
         return probed
       }),
@@ -872,9 +868,16 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
     const candidates = orderedCandidateIds()
 
-    // Preserve normal provider order when an explicit provider-specific model is set;
-    // never forward a pinned model to a different fallback provider when the primary is sandbox-blocked.
+    // Preserve provider binding when an explicit model is set; never cross providers or
+    // forward a pinned model to a different fallback provider when its target is sandbox-blocked.
     if (job.model?.trim()) {
+      const inferred = inferBackendFromModel(job.model)
+      if (inferred) {
+        if (excludeIds?.has(inferred) || isDriverBlockedForJob(inferred, job))
+          return null
+        const target = byId.get(inferred)
+        return target && isReady(target.id) ? target : null
+      }
       const preferred = candidates.find(id => !excludeIds?.has(id) && byId.has(id) && isReady(id))
       if (!preferred || isDriverBlockedForJob(preferred, job))
         return null
@@ -1049,11 +1052,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           )
         }
         else if (job.backend === 'auto' && job.model?.trim()) {
-          const preferred = orderedCandidateIds().find(id => driverStatuses.get(id)?.ready === true)
-          if (preferred && isDriverBlockedForJob(preferred, job)) {
+          const target = inferBackendFromModel(job.model) ?? orderedCandidateIds().find(id => driverStatuses.get(id)?.ready === true)
+          if (target && isDriverBlockedForJob(target, job)) {
             finishWithStatus(
               'failed',
-              `Pinned model "${job.model.trim()}" targets ${preferred}, which cannot run ${job.trustTier} jobs on this daemon${inOuterSandbox && preferred === 'codex' ? ' inside PULLD_OUTER_SANDBOX=1' : ''}; omit model or select a compatible backend.`,
+              `Pinned model "${job.model.trim()}" targets ${target}, which cannot run ${job.trustTier} jobs on this daemon${inOuterSandbox && target === 'codex' ? ' inside PULLD_OUTER_SANDBOX=1' : ''}; omit model or select a compatible backend.`,
             )
           }
           else {

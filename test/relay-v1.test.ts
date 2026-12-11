@@ -1603,7 +1603,15 @@ describe('cloudflare DO Relay v1', () => {
     expect(trustedOnlyDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_codex')).toBe(false)
     expect(untrustedCapableDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_codex')).toBe(false)
 
-    // 3. Pinned auto job whose primary ready driver (codex) is trusted-only stays queued with incompatibleWorkers instead of assigning to a daemon that will reject it.
+    // 3. Pinned Codex model on auto must NOT cross providers even when another daemon puts claude first.
+    const claudeFirstDaemon = await h.connectDaemon({
+      daemonId: 'daemon-claude-first',
+      maxConcurrency: 4,
+      drivers: [
+        { kind: 'claude', id: 'claude', ready: true },
+        { kind: 'codex', id: 'codex', ready: true, trustTiers: ['trusted'] },
+      ],
+    })
     const pinnedAutoRes = await h.fetch('/v1/jobs', {
       method: 'POST',
       headers: {
@@ -1621,9 +1629,10 @@ describe('cloudflare DO Relay v1', () => {
     const pinnedAutoJson = await pinnedAutoRes.json() as { state: string, connectedWorkers: number, incompatibleWorkers?: number }
     expect(pinnedAutoJson.state).toBe('queued')
     expect(pinnedAutoJson.connectedWorkers).toBe(0)
-    expect(pinnedAutoJson.incompatibleWorkers).toBe(2)
+    expect(pinnedAutoJson.incompatibleWorkers).toBe(3)
     expect(trustedOnlyDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_pinned_auto')).toBe(false)
     expect(untrustedCapableDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_pinned_auto')).toBe(false)
+    expect(claudeFirstDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_pinned_auto')).toBe(false)
 
     // 4. Health exposes trustTiers on codex while leaving claude unrestricted.
     const healthRes = await h.fetch('/health')

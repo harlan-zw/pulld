@@ -22,6 +22,7 @@ import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
   clampToolDescriptorsForTrustTier,
+  inferBackendFromModel,
   MAX_SNAPSHOT_BYTES,
   parseClientFrame,
   parseDaemonFrame,
@@ -277,7 +278,7 @@ function mergeDriverTrustTiers(
   left: readonly TrustTier[] | undefined,
   right: readonly TrustTier[] | undefined,
 ): TrustTier[] | undefined {
-  if (!left || left.length === 0 || !right || right.length === 0)
+  if (left === undefined || right === undefined)
     return undefined
   const merged = [...new Set<TrustTier>([...left, ...right])]
   return merged.length >= 2 ? undefined : merged
@@ -497,29 +498,40 @@ function sendClientFrame(ws: WebSocket, frame: RelayToClientFrame): boolean {
 }
 
 function driverSupportsTrustTier(driver: DaemonDriverStatus, trustTier?: TrustTier): boolean {
-  if (!trustTier || !driver.trustTiers || driver.trustTiers.length === 0)
+  if (!trustTier || driver.trustTiers === undefined)
     return true
   return driver.trustTiers.includes(trustTier)
 }
 
-function daemonMatchesBackendOnly(drivers: readonly DaemonDriverStatus[], backend: AgentBackend): boolean {
-  if (backend === 'auto')
+function resolveTargetBackendForSpec(spec: Pick<JobSpec, 'backend' | 'model'>): AgentBackend {
+  if (spec.backend !== 'auto')
+    return spec.backend
+  return inferBackendFromModel(spec.model) ?? 'auto'
+}
+
+function daemonMatchesBackendOnly(
+  drivers: readonly DaemonDriverStatus[],
+  spec: Pick<JobSpec, 'backend' | 'model'>,
+): boolean {
+  const targetBackend = resolveTargetBackendForSpec(spec)
+  if (targetBackend === 'auto')
     return drivers.some(driver => driver.ready)
-  return drivers.some(driver => driver.kind === backend && driver.ready)
+  return drivers.some(driver => driver.kind === targetBackend && driver.ready)
 }
 
 function daemonMatchesJob(
   drivers: readonly DaemonDriverStatus[],
   spec: Pick<JobSpec, 'backend' | 'trustTier' | 'model'>,
 ): boolean {
-  if (spec.backend === 'auto') {
+  const targetBackend = resolveTargetBackendForSpec(spec)
+  if (targetBackend === 'auto') {
     if (spec.model?.trim()) {
       const primary = drivers.find(driver => driver.ready)
       return primary !== undefined && driverSupportsTrustTier(primary, spec.trustTier)
     }
     return drivers.some(driver => driver.ready && driverSupportsTrustTier(driver, spec.trustTier))
   }
-  return drivers.some(driver => driver.kind === spec.backend && driver.ready && driverSupportsTrustTier(driver, spec.trustTier))
+  return drivers.some(driver => driver.kind === targetBackend && driver.ready && driverSupportsTrustTier(driver, spec.trustTier))
 }
 
 function selectBestDaemon(
@@ -1509,7 +1521,7 @@ export class BridgeRelay extends DurableObject<Env> {
     ).length
     const incompatibleWorkers = connectedWorkers === 0
       ? authenticatedDaemons.filter(daemon =>
-        daemonMatchesBackendOnly(daemon.attachment.drivers, spec.backend),
+        daemonMatchesBackendOnly(daemon.attachment.drivers, spec),
       ).length
       : 0
     return jsonResponse({
