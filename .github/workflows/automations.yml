@@ -396,10 +396,16 @@ jobs:
           WORKSPACE="$(pwd -P)"
           HOST_HOME="$(cd "${HOME:-/home/runner}" 2>/dev/null && pwd -P || printf '%s' "${HOME:-/home/runner}")"
           STAGE_DIR=""
+          STAGE_NM_MANIFEST=""
           KEEP_STAGE=false
           cleanup_stage() {
-            if [ "$KEEP_STAGE" != "true" ] && [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
-              rm -rf "$STAGE_DIR"
+            if [ "$KEEP_STAGE" != "true" ]; then
+              if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+                rm -rf "$STAGE_DIR"
+              fi
+              if [ -n "$STAGE_NM_MANIFEST" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
+                rm -f "$STAGE_NM_MANIFEST"
+              fi
             fi
           }
           trap cleanup_stage EXIT
@@ -551,8 +557,12 @@ jobs:
               # Restore every tracked source file from HEAD so install lifecycle scripts cannot tamper with repo collectors.
               git -C "$WORKSPACE" archive HEAD | tar --unlink-first -x -C "$STAGE_DIR"
             fi
+            # Capture the exact pre-collection node_modules set outside STAGE_DIR so the collector cannot add or replace verify dependencies.
+            STAGE_NM_MANIFEST="${STAGE_DIR}.node_modules"
+            find "$STAGE_DIR" -name node_modules -type d -prune -print | sed "s#^${STAGE_DIR}/##" > "$STAGE_NM_MANIFEST"
             KEEP_STAGE=true
             printf 'stage_dir=%s\n' "$STAGE_DIR" >> "$GITHUB_OUTPUT"
+            printf 'stage_nm_manifest=%s\n' "$STAGE_NM_MANIFEST" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Collect custom automation context
@@ -563,6 +573,7 @@ jobs:
           COLLECT_COMMAND: ${{ inputs.collect-command }}
           COLLECT_SECRETS: ${{ secrets.collect-secrets }}
           COLLECT_STAGE_DIR: ${{ steps.install-deps.outputs.stage_dir }}
+          COLLECT_SCRIPT_ENV: ${{ inputs.script-env }}
           GITHUB_ENV: /dev/null
           GITHUB_PATH: /dev/null
         run: |
@@ -1150,15 +1161,58 @@ jobs:
             }
 
             const usingStage = Boolean(stageRoot && stageRoot !== workspaceRoot)
+            const declaredReportPaths = new Set([".checkin.json"])
+            const rawScriptEnv = (process.env.COLLECT_SCRIPT_ENV || "").trim()
+            if (rawScriptEnv) {
+              const addDeclaredReport = (rawVal) => {
+                if (typeof rawVal !== "string")
+                  return
+                const norm = path.posix.normalize(rawVal.trim().replace(/\\/g, "/").replace(/^\.\//, ""))
+                if (!norm || norm === "." || norm.startsWith("..") || path.posix.isAbsolute(norm))
+                  return
+                const segs = norm.split("/")
+                if (segs.includes(".git") || segs.includes("node_modules"))
+                  return
+                declaredReportPaths.add(norm)
+              }
+              if (rawScriptEnv.startsWith("{")) {
+                try {
+                  const obj = JSON.parse(rawScriptEnv)
+                  if (obj && typeof obj === "object" && !Array.isArray(obj))
+                    addDeclaredReport(obj.CHECKIN_REPORT_PATH)
+                }
+                catch {
+                  // Invalid script-env JSON is rejected later by the action.
+                }
+              }
+              else {
+                for (const line of rawScriptEnv.split(/\r?\n/)) {
+                  const m = /^\s*(?:export\s+)?CHECKIN_REPORT_PATH\s*=\s*(.+)\s*$/.exec(line)
+                  if (m)
+                    addDeclaredReport(m[1].replace(/^["\x27]|["\x27]$/g, ""))
+                }
+              }
+            }
+            const trackedWorkspaceFiles = new Set()
+            if (usingStage && fs.existsSync(path.join(workspaceRoot, ".git"))) {
+              const ls = spawnSync("git", ["-C", workspaceRoot, "ls-files", "-z"], { encoding: "utf8" })
+              if (ls.status === 0 && typeof ls.stdout === "string") {
+                for (const entry of ls.stdout.split("\0")) {
+                  if (entry)
+                    trackedWorkspaceFiles.add(entry)
+                }
+              }
+            }
             if (sortedTargets.length > 0 || usingStage) {
               const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
               const afterFiles = snapshotWorkspace(collectRoot, roProtectedDirs, null)
               for (const [fullPath, sig] of afterFiles.entries()) {
                 const changed = beforeFiles.get(fullPath) !== sig
-                const isCheckinReport = path.basename(fullPath) === ".checkin.json"
-                if (!changed && !isCheckinReport)
-                  continue
                 const relPath = path.relative(collectRoot, fullPath)
+                const posixRel = relPath.split(path.sep).join("/")
+                const isDeclaredReport = declaredReportPaths.has(posixRel)
+                if (!changed && !isDeclaredReport)
+                  continue
                 if (!relPath || relPath.startsWith("..") || path.isAbsolute(relPath) || relPath.split(path.sep).includes(".git"))
                   throw new Error(`Collector produced an unsafe output path "${relPath}"; refusing to pass it to Pulld.`)
                 if (sortedTargets.length > 0 && containsTarget(relPath))
@@ -1171,6 +1225,8 @@ jobs:
                   throw new Error(`Collector created or modified symlink "${relPath}"; refusing to pass unscrubbed path to Pulld.`)
                 const st = fs.lstatSync(fullPath)
                 if (!st.isFile())
+                  continue
+                if (usingStage && (!isDeclaredReport || trackedWorkspaceFiles.has(posixRel)))
                   continue
                 if (st.size > MAX_SCRUB_FILE_BYTES)
                   throw new Error(`Collector report "${relPath}" exceeds ${MAX_SCRUB_FILE_BYTES} bytes and cannot be verified secret-free.`)
@@ -1230,6 +1286,7 @@ jobs:
         shell: bash
         env:
           STAGE_DIR: ${{ steps.install-deps.outputs.stage_dir }}
+          STAGE_NM_MANIFEST: ${{ steps.install-deps.outputs.stage_nm_manifest }}
           NEEDS_VERIFY: ${{ inputs.verify != '' && 'true' || 'false' }}
           COLLECT_OUTCOME: ${{ steps.collect.outcome }}
           GITHUB_ENV: /dev/null
@@ -1241,21 +1298,31 @@ jobs:
             if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
               rm -rf "$STAGE_DIR"
             fi
+            if [ -n "$STAGE_NM_MANIFEST" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
+              rm -f "$STAGE_NM_MANIFEST"
+            fi
           }
           trap cleanup_stage EXIT
-          if [ "$NEEDS_VERIFY" = "true" ] && [ "$COLLECT_OUTCOME" != "failure" ] && [ -d "$STAGE_DIR" ]; then
-            # Transfer only read-only dependency directories (node_modules) into the workspace for verification; never copy arbitrary collector-created paths.
-            STAGE_DIR="$STAGE_DIR" WORKSPACE="$WORKSPACE" /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
+          if [ "$NEEDS_VERIFY" = "true" ] && [ "$COLLECT_OUTCOME" != "failure" ] && [ -d "$STAGE_DIR" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
+            # Transfer ONLY pre-collection node_modules captured in STAGE_NM_MANIFEST (mounted read-only during collection).
+            STAGE_DIR="$STAGE_DIR" STAGE_NM_MANIFEST="$STAGE_NM_MANIFEST" WORKSPACE="$WORKSPACE" /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
               const fs = require("node:fs")
               const path = require("node:path")
               const stageRoot = fs.realpathSync(process.env.STAGE_DIR)
               const workspaceRoot = fs.realpathSync(process.env.WORKSPACE)
-              const validateDestParent = (relDir) => {
-                const segments = relDir.split(path.sep)
-                if (segments.length === 0 || segments.some(s => !s || s === "." || s === ".." || s === ".git"))
+              const manifestLines = fs.readFileSync(process.env.STAGE_NM_MANIFEST, "utf8")
+                .split(/\r?\n/)
+                .map(l => l.trim())
+                .filter(Boolean)
+              const validateSegments = (root, relDir, mustBeLeaf) => {
+                const segments = relDir.split("/")
+                if (segments.length === 0 || segments[segments.length - 1] !== "node_modules")
                   return null
-                let cur = workspaceRoot
-                for (let i = 0; i < segments.length - 1; i++) {
+                if (segments.some(s => !s || s === "." || s === ".." || s === ".git"))
+                  return null
+                let cur = root
+                const limit = mustBeLeaf ? segments.length : segments.length - 1
+                for (let i = 0; i < limit; i++) {
                   cur = path.join(cur, segments[i])
                   let st = null
                   try {
@@ -1267,38 +1334,28 @@ jobs:
                   if (st.isSymbolicLink() || !st.isDirectory())
                     return null
                 }
-                return path.join(cur, segments[segments.length - 1])
+                return mustBeLeaf ? cur : path.join(cur, segments[segments.length - 1])
               }
-              const walkForNodeModules = (dir) => {
-                for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-                  if (entry.isSymbolicLink() || !entry.isDirectory() || entry.name === ".git")
-                    continue
-                  const full = path.join(dir, entry.name)
-                  if (entry.name === "node_modules") {
-                    const rel = path.relative(stageRoot, full)
-                    const dest = validateDestParent(rel)
-                    if (!dest)
-                      continue
-                    let existing = null
-                    try {
-                      existing = fs.lstatSync(dest)
-                    }
-                    catch (err) {
-                      if (!err || err.code !== "ENOENT")
-                        throw err
-                    }
-                    if (existing !== null) {
-                      if (existing.isSymbolicLink())
-                        throw new Error(`Refusing to replace symlinked dependency path "${rel}".`)
-                      fs.rmSync(dest, { recursive: true, force: true })
-                    }
-                    fs.renameSync(full, dest)
-                    continue
-                  }
-                  walkForNodeModules(full)
+              for (const rel of manifestLines) {
+                const src = validateSegments(stageRoot, rel, true)
+                const dest = validateSegments(workspaceRoot, rel, false)
+                if (!src || !dest)
+                  continue
+                let existing = null
+                try {
+                  existing = fs.lstatSync(dest)
                 }
+                catch (err) {
+                  if (!err || err.code !== "ENOENT")
+                    throw err
+                }
+                if (existing !== null) {
+                  if (existing.isSymbolicLink())
+                    throw new Error(`Refusing to replace symlinked dependency path "${rel}".`)
+                  fs.rmSync(dest, { recursive: true, force: true })
+                }
+                fs.renameSync(src, dest)
               }
-              walkForNodeModules(stageRoot)
             '
           fi
 

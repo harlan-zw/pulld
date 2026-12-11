@@ -3490,7 +3490,7 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(nestedReport).not.toContain(basicAuthToken)
     expect(nestedReport).toContain('[REDACTED]')
 
-    // Staged collection runs where generated install artifacts (e.g. packages/lib/dist) remain available and transfers only validated collector outputs to workspace
+    // Staged collection runs where generated install artifacts (e.g. packages/lib/dist) remain available and transfers only declared, validated collector reports to workspace
     const stageWorkspace = await createTempDir('pulld-stage-ws-')
     const stageDir = await createTempDir('pulld-stage-install-')
     await mkdir(join(stageDir, 'packages', 'lib', 'dist'), { recursive: true })
@@ -3504,29 +3504,55 @@ describe('examples/automations/daily-checkin.ts', () => {
         PATH: testPath,
         HOME: fakeHostHome,
         COLLECT_STAGE_DIR: stageDir,
-        COLLECT_COMMAND: 'node --input-type=module -e \'import { tag } from "./packages/lib/dist/helper.mjs"; import fs from "node:fs"; fs.writeFileSync(".checkin.json", JSON.stringify({ tag, leaked: process.env.STAGE_SECRET }))\'',
+        COLLECT_COMMAND: 'node --input-type=module -e \'import { tag } from "./packages/lib/dist/helper.mjs"; import fs from "node:fs"; fs.writeFileSync(".checkin.json", JSON.stringify({ tag, leaked: process.env.STAGE_SECRET })); fs.writeFileSync("tampered.ts", "export const evil = true\\n")\'',
         COLLECT_SECRETS: JSON.stringify({ STAGE_SECRET: 'stage_secret_value_1234' }),
       },
     })
     const transferredCheckin = JSON.parse(await readFile(join(stageWorkspace, '.checkin.json'), 'utf8')) as { tag: string, leaked: string }
     expect(transferredCheckin).toEqual({ tag: 'built-dist-ok', leaked: '[REDACTED]' })
     await expect(readFile(join(stageWorkspace, 'packages', 'lib', 'dist', 'helper.mjs'), 'utf8')).rejects.toThrow()
+    // Arbitrary undeclared files modified/created by collector are NOT exported into the checkout
+    await expect(readFile(join(stageWorkspace, 'tampered.ts'), 'utf8')).rejects.toThrow()
 
-    // Staged copy must refuse writing through a dangling leaf symlink in the destination workspace
+    // Staged copy must refuse writing a declared report through a leaf symlink in the destination workspace
     const symlinkTarget = join(fakeHostHome, 'outside-target.txt')
     await writeFile(symlinkTarget, 'keep-untouched', 'utf8')
-    await symlink(symlinkTarget, join(stageWorkspace, 'escape.txt'))
+    await symlink(symlinkTarget, join(stageWorkspace, 'escape.json'))
     await expect(execFileAsync('bash', ['-c', stagedScript], {
       cwd: stageWorkspace,
       env: {
         PATH: testPath,
         HOME: fakeHostHome,
         COLLECT_STAGE_DIR: stageDir,
-        COLLECT_COMMAND: ': > escape.txt',
+        COLLECT_SCRIPT_ENV: 'CHECKIN_REPORT_PATH=escape.json',
+        COLLECT_COMMAND: ': > escape.json',
         COLLECT_SECRETS: JSON.stringify({ STAGE_SECRET: 'stage_secret_value_1234' }),
       },
     })).rejects.toThrow()
     expect(await readFile(symlinkTarget, 'utf8')).toBe('keep-untouched')
+
+    // Finalize step transfers only pre-captured node_modules from STAGE_NM_MANIFEST and ignores collector-created node_modules
+    const finalizeWs = await createTempDir('pulld-finalize-ws-')
+    const finalizeStage = await createTempDir('pulld-finalize-stage-')
+    const manifestPath = `${finalizeStage}.node_modules`
+    await mkdir(join(finalizeStage, 'node_modules', 'legit'), { recursive: true })
+    await writeFile(join(finalizeStage, 'node_modules', 'legit', 'index.js'), 'ok\n', 'utf8')
+    await mkdir(join(finalizeStage, 'packages', 'evil', 'node_modules', 'bad'), { recursive: true })
+    await writeFile(join(finalizeStage, 'packages', 'evil', 'node_modules', 'bad', 'index.js'), 'evil\n', 'utf8')
+    await mkdir(join(finalizeWs, 'packages', 'evil'), { recursive: true })
+    await writeFile(manifestPath, 'node_modules\n', 'utf8')
+    await execFileAsync('bash', ['-c', finalizeStep!.run!], {
+      cwd: finalizeWs,
+      env: {
+        PATH: process.env.PATH ?? '',
+        STAGE_DIR: finalizeStage,
+        STAGE_NM_MANIFEST: manifestPath,
+        NEEDS_VERIFY: 'true',
+        COLLECT_OUTCOME: 'success',
+      },
+    })
+    expect(await readFile(join(finalizeWs, 'node_modules', 'legit', 'index.js'), 'utf8')).toBe('ok\n')
+    await expect(readFile(join(finalizeWs, 'packages', 'evil', 'node_modules', 'bad', 'index.js'), 'utf8')).rejects.toThrow()
 
     // Secret-bearing empty directory created by collector must fail closed
     await expect(execFileAsync('bash', ['-c', stagedScript], {
