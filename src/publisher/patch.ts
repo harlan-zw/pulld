@@ -5,10 +5,10 @@ import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix as posixPath } from 'node:path'
 import { promisify } from 'node:util'
 import { githubId, githubObject } from '../github-auth.ts'
-import { checkManifestChange, isGuardedManifestPath } from '../manifest-guard.ts'
+import { checkManifestChange, extractLockfileBaselineImporters, isGuardedManifestPath } from '../manifest-guard.ts'
 import { isProtectedPath } from '../profile.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
 import { neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../scrubber.ts'
@@ -382,7 +382,7 @@ export async function publishProposePatch(
       const REGULAR_FILE_MODES = new Set(['000000', '100644', '100755'])
       const manifestProblems: string[] = []
       if (!options.runGit) {
-        const rawStaged = await execFileAsync('git', ['diff', '--cached', '--raw', '-z'], {
+        const rawStaged = await execFileAsync('git', ['diff', '--cached', '--raw', '--no-renames', '-z'], {
           cwd: options.workspaceDir!,
           maxBuffer: 4 * 1024 * 1024,
         }).then(({ stdout }) => ok(stdout), (error: unknown) => {
@@ -408,9 +408,8 @@ export async function publishProposePatch(
           const parts = header.slice(1).split(' ')
           const oldMode = parts[0] ?? ''
           const newMode = parts[1] ?? ''
-          const status = parts[4] ?? ''
-          const filePath = (status.startsWith('R') || status.startsWith('C')) ? (tokens[idx + 2] ?? '') : (tokens[idx + 1] ?? '')
-          idx += (status.startsWith('R') || status.startsWith('C')) ? 2 : 1
+          const filePath = tokens[idx + 1] ?? ''
+          idx += 1
           if (filePath && isGuardedManifestPath(filePath) && (!REGULAR_FILE_MODES.has(oldMode) || !REGULAR_FILE_MODES.has(newMode)))
             manifestProblems.push(`${filePath}: non-regular manifest file mode (${oldMode} -> ${newMode})`)
         }
@@ -422,12 +421,42 @@ export async function publishProposePatch(
             await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
             return pair
           }
+          let workspacePackageNames: Map<string, string> | undefined
+          if (!options.runGit && manifestPath.toLowerCase().endsWith('pnpm-lock.yaml') && pair.value.before !== null) {
+            workspacePackageNames = new Map<string, string>()
+            const lockDir = manifestPath.includes('/') ? manifestPath.slice(0, manifestPath.lastIndexOf('/')) : ''
+            for (const importer of extractLockfileBaselineImporters(pair.value.before)) {
+              const pkgRel = importer === '.'
+                ? (lockDir ? `${lockDir}/package.json` : 'package.json')
+                : posixPath.normalize(lockDir ? `${lockDir}/${importer}/package.json` : `${importer}/package.json`)
+              if (pkgRel.startsWith('../') || pkgRel.startsWith('/'))
+                continue
+              const pkgText = await execFileAsync('git', ['show', `HEAD:${pkgRel}`], {
+                cwd: options.workspaceDir!,
+                encoding: 'buffer',
+                maxBuffer: 2 * 1024 * 1024,
+              }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
+              if (pkgText !== null) {
+                try {
+                  const parsed = JSON.parse(pkgText) as { name?: unknown }
+                  if (typeof parsed.name === 'string' && parsed.name.trim().length > 0)
+                    workspacePackageNames.set(importer, parsed.name.trim().toLowerCase())
+                }
+                catch {
+                  // Ignore unparseable baseline importer package.json.
+                }
+              }
+            }
+          }
           manifestProblems.push(
             ...checkManifestChange(
               manifestPath,
               pair.value.before,
               pair.value.after,
-              options.allowManifestScriptsChange ? { allowScriptsChange: true } : {},
+              {
+                ...(options.allowManifestScriptsChange ? { allowScriptsChange: true } : {}),
+                ...(workspacePackageNames ? { workspacePackageNames } : {}),
+              },
             ),
           )
         }

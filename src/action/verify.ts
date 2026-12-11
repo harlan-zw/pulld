@@ -6,10 +6,10 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, posix as posixPath, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { parseRepositoryName } from '../github-auth.ts'
-import { checkManifestChange, isGuardedManifestPath } from '../manifest-guard.ts'
+import { checkManifestChange, extractLockfileBaselineImporters, isGuardedManifestPath } from '../manifest-guard.ts'
 import { probeBwrapAvailable } from '../process-runner.ts'
 import { isProtectedPath } from '../profile.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
@@ -594,7 +594,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       }
     }
 
-    const rawDiffRes = await execFileAsync('git', ['diff', '--cached', '--raw', '-z'], {
+    const rawDiffRes = await execFileAsync('git', ['diff', '--cached', '--raw', '--no-renames', '-z'], {
       cwd: input.workspaceDir,
       env: verifyIndexEnv,
       maxBuffer: 4 * 1024 * 1024,
@@ -618,7 +618,6 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       oldMode: string
       newMode: string
       path: string
-      oldPath?: string
     }
     const appliedEntries: AppliedIndexEntry[] = []
     const tokens = rawDiffRes.value.split('\0')
@@ -629,24 +628,14 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       const parts = header.slice(1).split(' ')
       const oldMode = parts[0] ?? ''
       const newMode = parts[1] ?? ''
-      const status = parts[4] ?? ''
-      if (status.startsWith('R') || status.startsWith('C')) {
-        const oldPath = tokens[idx + 1] ?? ''
-        const newPath = tokens[idx + 2] ?? ''
-        idx += 2
-        if (newPath)
-          appliedEntries.push({ oldMode, newMode, path: newPath, ...(oldPath ? { oldPath } : {}) })
-      }
-      else {
-        const filePath = tokens[idx + 1] ?? ''
-        idx += 1
-        if (filePath)
-          appliedEntries.push({ oldMode, newMode, path: filePath })
-      }
+      const filePath = tokens[idx + 1] ?? ''
+      idx += 1
+      if (filePath)
+        appliedEntries.push({ oldMode, newMode, path: filePath })
     }
 
     const blockedVerifyPaths = appliedEntries
-      .flatMap(entry => entry.oldPath ? [entry.path, entry.oldPath] : [entry.path])
+      .map(entry => entry.path)
       .filter(filePath => isProtectedPath(filePath))
     if (blockedVerifyPaths.length > 0) {
       return {
@@ -668,8 +657,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         }
         let before: string | null = null
         if (entry.oldMode !== '000000') {
-          const beforePath = entry.oldPath ?? entry.path
-          const beforeRes = await execFileAsync('git', ['show', `HEAD:${beforePath}`], {
+          const beforeRes = await execFileAsync('git', ['show', `HEAD:${entry.path}`], {
             cwd: input.workspaceDir,
             encoding: 'buffer',
             maxBuffer: 16 * 1024 * 1024,
@@ -684,7 +672,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
           if (beforeRes._tag === 'Err') {
             return {
               passed: false,
-              output: `Failed to read base manifest ${beforePath} in verify round ${input.round}:\n${beforeRes.error}`,
+              output: `Failed to read base manifest ${entry.path} in verify round ${input.round}:\n${beforeRes.error}`,
               ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
             }
           }
@@ -714,7 +702,41 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
           }
           after = afterRes.value
         }
-        manifestProblems.push(...checkManifestChange(entry.path, before, after))
+        let workspacePackageNames: Map<string, string> | undefined
+        if (entry.path.toLowerCase().endsWith('pnpm-lock.yaml') && before !== null) {
+          workspacePackageNames = new Map<string, string>()
+          const lockDir = entry.path.includes('/') ? entry.path.slice(0, entry.path.lastIndexOf('/')) : ''
+          for (const importer of extractLockfileBaselineImporters(before)) {
+            const pkgRel = importer === '.'
+              ? (lockDir ? `${lockDir}/package.json` : 'package.json')
+              : posixPath.normalize(lockDir ? `${lockDir}/${importer}/package.json` : `${importer}/package.json`)
+            if (pkgRel.startsWith('../') || pkgRel.startsWith('/'))
+              continue
+            const pkgText = await execFileAsync('git', ['show', `HEAD:${pkgRel}`], {
+              cwd: input.workspaceDir,
+              encoding: 'buffer',
+              maxBuffer: 2 * 1024 * 1024,
+            }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
+            if (pkgText !== null) {
+              try {
+                const parsed = JSON.parse(pkgText) as { name?: unknown }
+                if (typeof parsed.name === 'string' && parsed.name.trim().length > 0)
+                  workspacePackageNames.set(importer, parsed.name.trim().toLowerCase())
+              }
+              catch {
+                // Ignore unparseable baseline importer package.json.
+              }
+            }
+          }
+        }
+        manifestProblems.push(
+          ...checkManifestChange(
+            entry.path,
+            before,
+            after,
+            workspacePackageNames ? { workspacePackageNames } : {},
+          ),
+        )
       }
       if (manifestProblems.length > 0) {
         return {

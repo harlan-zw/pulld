@@ -16,6 +16,12 @@ import {
 export interface ManifestGuardOptions {
   /** When true, permits added or modified `scripts` entries in `package.json`. Defaults to false. */
   allowScriptsChange?: boolean
+  /**
+   * Maps baseline workspace importer directory paths (relative to the lockfile directory, e.g.
+   * `packages/shared`) to their lowercase `package.json` `name`. Required to validate newly added
+   * `workspace:` links in `pnpm-lock.yaml`.
+   */
+  workspacePackageNames?: ReadonlyMap<string, string>
 }
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
@@ -307,8 +313,14 @@ export function checkPackageJsonChange(
   after: string | null,
   options: ManifestGuardOptions = {},
 ): string[] {
-  if (after === null)
-    return []
+  if (after === null) {
+    if (before === null)
+      return []
+    const old = parseJson(before)
+    if (!isObject(old))
+      return [`${filePath}: deleting unparseable package.json is blocked`]
+    return checkManifestObjectChange(filePath, old, {}, options)
+  }
   const old = before === null ? {} : parseJson(before)
   const next = parseJson(after)
   if (!isObject(old) || !isObject(next))
@@ -321,8 +333,11 @@ export function checkWorkspaceYamlChange(
   before: string | null,
   after: string | null,
 ): string[] {
-  if (after === null)
-    return []
+  if (after === null) {
+    if (before === null)
+      return []
+    return [`${filePath}: deleting pnpm-workspace.yaml is blocked`]
+  }
   const yamlProblems = checkHazardousYaml(filePath, after)
   if (yamlProblems.length > 0)
     return yamlProblems
@@ -477,13 +492,31 @@ function indentOf(line: string): number {
   return line.length - line.trimStart().length
 }
 
+/** Extracts all workspace importer keys listed in a baseline `pnpm-lock.yaml`. */
+export function extractLockfileBaselineImporters(lockfileContent: string | null): string[] {
+  if (lockfileContent === null)
+    return []
+  const importers = new Set<string>()
+  for (const doc of parseLockfileDocs(lockfileContent)) {
+    if (isObject(doc.importers)) {
+      for (const importer of Object.keys(doc.importers))
+        importers.add(importer)
+    }
+  }
+  return [...importers]
+}
+
 export function checkLockfileChange(
   filePath: string,
   before: string | null,
   after: string | null,
+  options: ManifestGuardOptions = {},
 ): string[] {
-  if (after === null)
-    return []
+  if (after === null) {
+    if (before === null)
+      return []
+    return [`${filePath}: deleting pnpm-lock.yaml is blocked`]
+  }
   const yamlProblems = checkHazardousYaml(filePath, after)
   if (yamlProblems.length > 0)
     return yamlProblems
@@ -528,7 +561,19 @@ export function checkLockfileChange(
       && typeof entry.version === 'string'
     ) {
       const targetImporter = resolveWorkspaceLinkTarget(importer, entry.version)
-      if (targetImporter !== null && baselineImporters.has(targetImporter)) {
+      const expected = expectedLockfilePackage(doc, key, entry.specifier)
+      const baselinePkg = old ? old[0] : key.toLowerCase()
+      const targetPkgName = targetImporter !== null
+        ? options.workspacePackageNames?.get(targetImporter)?.toLowerCase()
+        : undefined
+      if (
+        targetImporter !== null
+        && baselineImporters.has(targetImporter)
+        && expected !== null
+        && expected === baselinePkg
+        && targetPkgName !== undefined
+        && targetPkgName === expected
+      ) {
         validatedWorkspaceLinkVersions.add(entry.version)
         continue
       }
@@ -643,8 +688,14 @@ export function checkManifestChange(
       return checkPackageJsonChange(filePath, before, after, options)
     case 'package.yaml':
     case 'package.yml': {
-      if (after === null)
-        return []
+      if (after === null) {
+        if (before === null)
+          return []
+        const old = parseYamlSafe(before)
+        if (!isObject(old))
+          return [`${filePath}: deleting unparseable manifest is blocked`]
+        return checkManifestObjectChange(filePath, old, {}, options)
+      }
       const yamlProblems = checkHazardousYaml(filePath, after)
       if (yamlProblems.length > 0)
         return yamlProblems
@@ -658,11 +709,11 @@ export function checkManifestChange(
       return checkManifestObjectChange(filePath, old, next, options)
     }
     case 'package.json5':
-      return after === null ? [] : [`${filePath}: pnpm JSON5 manifest modifications are blocked`]
+      return after === null && before === null ? [] : [`${filePath}: pnpm JSON5 manifest modifications are blocked`]
     case 'pnpm-workspace.yaml':
       return checkWorkspaceYamlChange(filePath, before, after)
     case 'pnpm-lock.yaml':
-      return checkLockfileChange(filePath, before, after)
+      return checkLockfileChange(filePath, before, after, options)
     default:
       return []
   }

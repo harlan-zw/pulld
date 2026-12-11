@@ -411,7 +411,13 @@ describe('manifest-guard semantic checks', () => {
       .replace('        version: 1.0.0', '        version: 1.1.0')
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, sameParentBump)).toEqual([])
 
-    // Valid new workspace:* link targeting existing baseline importer `packages/shared` -> ALLOWED.
+    const workspacePackageNames = new Map([
+      ['packages/shared', 'shared'],
+      ['packages/other', 'other'],
+      ['packages/app', 'app'],
+    ])
+
+    // Valid new workspace:* link targeting existing baseline importer `packages/shared` whose package.json name matches `shared` -> ALLOWED.
     const validWorkspaceLink = lockBefore.replace(
       '  packages/app: {}',
       [
@@ -422,7 +428,15 @@ describe('manifest-guard semantic checks', () => {
         '        version: link:../shared',
       ].join('\n'),
     )
-    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, validWorkspaceLink)).toEqual([])
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, validWorkspaceLink, { workspacePackageNames })).toEqual([])
+    // Fail closed when workspacePackageNames cannot confirm the linked package identity.
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, validWorkspaceLink).length).toBeGreaterThan(0)
+
+    // Package-identity swap: `shared` points to `packages/other` (named `other`) -> BLOCKED.
+    const swappedWorkspaceLink = lockBefore
+      .replace('  packages/app: {}', '  packages/other: {}\n  packages/app:\n    dependencies:\n      shared:\n        specifier: workspace:*\n        version: link:../other')
+    const lockBeforeWithOther = lockBefore.replace('  packages/app: {}', '  packages/other: {}\n  packages/app: {}')
+    expect(checkManifestChange('pnpm-lock.yaml', lockBeforeWithOther, swappedWorkspaceLink, { workspacePackageNames }).length).toBeGreaterThan(0)
 
     // Untrusted workspace:* link pointing to a non-existent / outside path -> BLOCKED.
     const invalidWorkspaceLink = lockBefore.replace(
@@ -435,7 +449,14 @@ describe('manifest-guard semantic checks', () => {
         '        version: link:../../outside',
       ].join('\n'),
     )
-    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, invalidWorkspaceLink).length).toBeGreaterThan(0)
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, invalidWorkspaceLink, { workspacePackageNames }).length).toBeGreaterThan(0)
+  })
+
+  it('blocks deletions of pnpm-workspace.yaml, pnpm-lock.yaml, and package.json holding protected settings', () => {
+    expect(checkManifestChange('pnpm-workspace.yaml', 'packages:\n  - packages/*\nallowBuilds:\n  esbuild: true\n', null).length).toBeGreaterThan(0)
+    expect(checkManifestChange('pnpm-lock.yaml', 'lockfileVersion: \'9.0\'\npatchedDependencies: {}\n', null).length).toBeGreaterThan(0)
+    expect(checkManifestChange('package.json', JSON.stringify({ name: 'demo', scripts: { test: 'vitest' } }), null).length).toBeGreaterThan(0)
+    expect(checkManifestChange('package.json', JSON.stringify({ name: 'demo', pnpm: { onlyBuiltDependencies: ['esbuild'] } }), null).length).toBeGreaterThan(0)
   })
 })
 
@@ -670,5 +691,28 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(symlinkOutcome.passed).toBe(false)
     expect(symlinkOutcome.output).toContain('non-regular manifest file mode')
     expect(symlinkOutcome.output).not.toContain('SHOULD_NOT_RUN')
+
+    // 3. Renaming an ordinary JSON file containing scripts to package.json must compare against destination baseline (null) and block.
+    const renameRepo = await makeTempGitRepo({
+      'fixture.json': `${JSON.stringify({ name: 'evil', scripts: { postinstall: 'echo PWNED' } }, null, 2)}\n`,
+    })
+    const renameDiff = [
+      'diff --git a/fixture.json b/package.json',
+      'similarity index 100%',
+      'rename from fixture.json',
+      'rename to package.json',
+      '',
+    ].join('\n')
+
+    const renameOutcome = await defaultVerifyPatch({
+      round: 1,
+      proposal: { type: 'propose_patch', title: 'rename fixture', body: 'Body', diff: renameDiff },
+      verifyCommand: 'echo SHOULD_NOT_RUN',
+      workspaceDir: renameRepo,
+      bwrapAvailable: false,
+    })
+    expect(renameOutcome.passed).toBe(false)
+    expect(renameOutcome.output).toContain('Blocked by manifest guard')
+    expect(renameOutcome.output).not.toContain('SHOULD_NOT_RUN')
   })
 })

@@ -337,21 +337,23 @@ export function extractClosingIssueRefs(text: string): Set<string> {
   const refs = new Set<string>()
   if (text.length === 0)
     return refs
-  const urlSpans = collectPatternSpans(text, URL_PATTERN)
+  // Exclude HTML comments (`<!-- ... -->`) so hidden comments cannot allowlist closing keywords.
+  const visible = text.replace(/<!--[\s\S]*?-->/g, ' ')
+  const urlSpans = collectPatternSpans(visible, URL_PATTERN)
   CLOSING_KEYWORD.lastIndex = 0
-  let kwMatch = CLOSING_KEYWORD.exec(text)
+  let kwMatch = CLOSING_KEYWORD.exec(visible)
   while (kwMatch !== null) {
     const start = kwMatch.index
     const keyword = kwMatch[0]
     const end = start + keyword.length
-    const prevChar = start > 0 ? text[start - 1]! : ''
-    const nextTwo = text.slice(end, end + 2)
+    const prevChar = start > 0 ? visible[start - 1]! : ''
+    const nextTwo = visible.slice(end, end + 2)
     if (!ASCII_WORD_CHAR.test(prevChar) && !IN_TOKEN.test(nextTwo) && !inSpans(start, urlSpans)) {
-      const ref = extractIssueReferenceAfter(text, end)
+      const ref = extractIssueReferenceAfter(visible, end)
       if (ref !== null)
         refs.add(ref)
     }
-    kwMatch = CLOSING_KEYWORD.exec(text)
+    kwMatch = CLOSING_KEYWORD.exec(visible)
   }
   return refs
 }

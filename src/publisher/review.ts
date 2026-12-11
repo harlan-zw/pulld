@@ -272,12 +272,13 @@ export async function publishPostReview(
   if (activeScopedFindings !== undefined && existingOverview && typeof existingOverview.body === 'string') {
     const previousBlocking = extractBlockingSummaries(existingOverview.body)
     if (previousBlocking.length > 0) {
+      const normalizeSummary = (summary: string): string => summary.replaceAll('\u200B', '').toLowerCase()
       const currentBlocking = new Set(
         activeScopedFindings
           .filter(isBlockingFinding)
-          .map(f => cleanFindingSummary(f.summary).toLowerCase()),
+          .map(f => normalizeSummary(cleanFindingSummary(f.summary))),
       )
-      const fixed = previousBlocking.filter(summary => !currentBlocking.has(summary.toLowerCase()))
+      const fixed = previousBlocking.filter(summary => !currentBlocking.has(normalizeSummary(summary)))
       if (fixed.length > 0)
         previousFixedSummaries = fixed
     }

@@ -308,7 +308,7 @@ describe('publisher outbound markdown neutralization', () => {
           number: 42,
           state: 'open',
           title: 'wip',
-          body: '### Linked issue\n\nCloses #42\n\nSome notes.',
+          body: '### Linked issue\n\nCloses #42\n\n<!-- Fixes #99 -->\nSome notes.',
           user: { login: 'harlan-zw' },
           head: { repo: { full_name: 'harlan-zw/pulld' } },
           html_url: 'https://github.com/harlan-zw/pulld/pull/42',
