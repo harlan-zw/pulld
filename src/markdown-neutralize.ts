@@ -21,6 +21,11 @@ export interface NeutralizeGitHubMarkdownOptions {
    */
   allowedClosingRefs?: ReadonlySet<string>
   /**
+   * Optional `owner/repo` slug used to canonicalize local `#N` and qualified `owner/repo#N`
+   * issue references when comparing against `allowedClosingRefs`.
+   */
+  repository?: string
+  /**
    * Optional strict HTML comment patterns (e.g. validated automation cooldown/cursor markers in
    * `upsert_issue`) that must remain intact while all other raw `<!--` openers are defused.
    */
@@ -30,6 +35,16 @@ export interface NeutralizeGitHubMarkdownOptions {
 type Span = readonly [start: number, end: number]
 
 const ZWSP = '\u200B'
+// eslint-disable-next-line no-control-regex
+const NON_NEWLINE_CONTROL_CHARS = /[\u0000-\u0008\v\f\u000E-\u001F\u007F]/g
+
+function canonicalizeIssueRef(ref: string, repository?: string): string {
+  const lower = ref.toLowerCase()
+  if (!repository)
+    return lower
+  const prefix = `${repository.trim().toLowerCase()}#`
+  return lower.startsWith(prefix) ? `#${lower.slice(prefix.length)}` : lower
+}
 
 /**
  * GitHub closing keywords as whole words, including the Unicode `ﬁ` (\uFB01) ligature.
@@ -402,13 +417,16 @@ function findCodeRegionsForRefExtraction(text: string): Span[] {
  * Extracts normalized issue references closed by GitHub auto-closing keywords in `text`
  * (e.g. `#42`, `owner/repo#42`), skipping keywords inside URLs or paths.
  */
-export function extractClosingIssueRefs(text: string): Set<string> {
+export function extractClosingIssueRefs(text: string, repository?: string): Set<string> {
   const refs = new Set<string>()
   if (text.length === 0)
     return refs
+  // Normalize away ASCII control chars before scanning so split comment/keyword tokens cannot
+  // bypass detection when downstream renderers strip control characters.
+  const normalized = text.replace(NON_NEWLINE_CONTROL_CHARS, '')
   // Exclude HTML comments (`<!-- ... -->`) and code blocks/spans so hidden or example text
   // cannot allowlist closing keywords during PR conformance edits.
-  const visible = text.replace(/<!--[\s\S]*?-->/g, ' ')
+  const visible = normalized.replace(/<!--[\s\S]*?-->/g, ' ')
   const fences = findCodeRegionsForRefExtraction(visible)
   const codeSpans: Span[] = [...fences, ...findInlineCodeSpans(visible, fences)]
   const urlSpans = collectPatternSpans(visible, URL_PATTERN)
@@ -428,7 +446,7 @@ export function extractClosingIssueRefs(text: string): Set<string> {
     ) {
       const ref = extractIssueReferenceAfter(visible, end)
       if (ref !== null)
-        refs.add(ref)
+        refs.add(canonicalizeIssueRef(ref, repository))
     }
     kwMatch = CLOSING_KEYWORD.exec(visible)
   }
@@ -454,9 +472,15 @@ function insertZeroWidthSpaces(text: string, offsets: ReadonlySet<number>): stri
  * unintended `@mentions`, accidental issue auto-closing keywords, and raw HTML comment openers.
  */
 export function neutralizeGitHubMarkdown(
-  text: string,
+  rawText: string,
   options: NeutralizeGitHubMarkdownOptions,
 ): string {
+  if (rawText.length === 0)
+    return rawText
+
+  // Strip ASCII control characters before scanning so downstream line/text cleaners cannot
+  // re-stitch split `<!--`, `@mention`, or closing-keyword tokens after neutralization.
+  const text = rawText.replace(NON_NEWLINE_CONTROL_CHARS, '')
   if (text.length === 0)
     return text
 
@@ -492,7 +516,7 @@ export function neutralizeGitHubMarkdown(
       && !(commentMode && inSpans(start, protectedCodeSpans))
     ) {
       const ref = extractIssueReferenceAfter(text, end)
-      if (ref !== null && !options.allowedClosingRefs?.has(ref))
+      if (ref !== null && !options.allowedClosingRefs?.has(canonicalizeIssueRef(ref, options.repository)))
         insertAt.add(start + 1)
     }
     kwMatch = CLOSING_KEYWORD.exec(text)

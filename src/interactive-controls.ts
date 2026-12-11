@@ -44,8 +44,8 @@ const UNSAFE_URL_CHAR_PATTERN = /[\s<>()[\]\u0000-\u001F\u007F]/
 
 function cleanInlineText(value: string): string {
   return value
-    .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
     .replaceAll(CONTROL_CHAR_PATTERN, '')
+    .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
     .replaceAll(/[\r\n]/g, ' ')
     .replaceAll(/\s+/g, ' ')
     .trim()

@@ -925,11 +925,12 @@ export async function publishUpdatePr(
 
   const currentTitle = typeof prObj.title === 'string' ? prObj.title : ''
   const currentBody = typeof prObj.body === 'string' ? prObj.body : ''
-  const existingClosingRefs = extractClosingIssueRefs(currentBody)
+  const existingClosingRefs = extractClosingIssueRefs(currentBody, options.repository)
   const nextTitle = proposal.title !== undefined ? neutralizeGitHubTitle(proposal.title.trim()) : undefined
   const nextBody = proposal.body !== undefined
     ? neutralizeGitHubMarkdown(deduplicateAiDisclosureLines(proposal.body), {
         mode: 'pr-body',
+        repository: options.repository,
         ...(existingClosingRefs.size > 0 ? { allowedClosingRefs: existingClosingRefs } : {}),
       })
     : undefined

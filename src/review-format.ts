@@ -184,9 +184,9 @@ export interface InlineFindingRenderOptions {
 
 function cleanLine(value: string): string {
   return value
-    .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
     // eslint-disable-next-line no-control-regex
     .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+    .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
     .replaceAll(/[\r\n]/g, ' ')
     .replaceAll(/\s+/g, ' ')
     .trim()
@@ -195,10 +195,10 @@ function cleanLine(value: string): string {
 
 function cleanText(value: string): string {
   return value
-    .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
     .replaceAll('\r\n', '\n')
     // eslint-disable-next-line no-control-regex
     .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+    .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
     .trim()
 }
 
@@ -1250,6 +1250,7 @@ export function renderInlineFindingComment(
         .replaceAll('\r\n', '\n')
         // eslint-disable-next-line no-control-regex
         .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+        .replaceAll(/(<)(!--\s*pulld:)/gi, '$1\u200B$2')
     : ''
   const hasSuggestion = rawSuggestion.trim().length > 0 && !rawSuggestion.includes('```')
 

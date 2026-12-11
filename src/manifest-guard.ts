@@ -1951,15 +1951,16 @@ export function checkNpmLockfileChange(
       }
       if (!unchanged) {
         const expectedPkg = isObject(oldEntry) ? installedPackage(name, oldEntry.version) : name.toLowerCase()
-        if (typeof entry.version === 'string') {
-          if (!isSafeRegistrySpecifier(entry.version)) {
-            problems.push(`${where}.${name} has untrusted non-registry version ${show(entry.version)}`)
-          }
-          else {
-            const actualPkg = installedPackage(name, entry.version)
-            if (actualPkg !== expectedPkg)
-              problems.push(`${where}.${name} swaps package from ${show(expectedPkg)} to ${show(actualPkg)}`)
-          }
+        if (typeof entry.version !== 'string' || entry.version.trim().length === 0) {
+          problems.push(`${where}.${name} is missing valid locked version`)
+        }
+        else if (!isSafeRegistrySpecifier(entry.version)) {
+          problems.push(`${where}.${name} has untrusted non-registry version ${show(entry.version)}`)
+        }
+        else {
+          const actualPkg = installedPackage(name, entry.version)
+          if (actualPkg !== expectedPkg)
+            problems.push(`${where}.${name} swaps package from ${show(expectedPkg)} to ${show(actualPkg)}`)
         }
         if (entry.resolved !== undefined) {
           const expectedVersion = typeof entry.version === 'string' ? entry.version : null

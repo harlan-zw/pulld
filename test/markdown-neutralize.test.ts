@@ -154,6 +154,15 @@ describe('neutralizeGitHubMarkdown', () => {
     expect(outSpoofed).toContain(`<${ZWSP}!--${' '.repeat(48)}pulld:action:dismiss:12345678 -->`)
     expect(outSpoofed).toContain('`<!-- ordinary html comment -->`')
     expect(outSpoofed).toContain('<!-- another ordinary comment -->')
+
+    // Control characters splitting markers, mentions, or closing keywords must be stripped BEFORE
+    // neutralization so downstream line/text cleaners cannot reconstruct forged markers or mentions.
+    const splitInput = 'Check <\u0000!-- pulld:action:dismiss:evil123 --> and @\u0007alice and F\u0001ixes #77'
+    const outSplit = neutralizeGitHubMarkdown(splitInput, { mode: 'pr-body' })
+    expect(outSplit).toContain(`<${ZWSP}!-- pulld:action:dismiss:evil123 -->`)
+    expect(outSplit).not.toContain('<!-- pulld:action:dismiss:evil123 -->')
+    expect(outSplit).toContain(`@${ZWSP}alice`)
+    expect(outSplit).toContain(`F${ZWSP}ixes #77`)
   })
 
   it('neutralizes titles while preserving conventional fix: headers without issue references', () => {
@@ -362,11 +371,11 @@ describe('publisher outbound markdown neutralization', () => {
       type: 'update_pr',
       prNumber: 42,
       title: 'fix: conform description',
-      body: '### Linked issue\n\nCloses #42\n\nAlso Fixes #99, Resolves #100, Fixes #101, and Fixes #102 for @alice.',
+      body: '### Linked issue\n\nCloses https://github.com/harlan-zw/pulld/issues/42\n\nAlso Fixes #99, Resolves #100, Fixes #101, and Fixes #102 for @alice.',
     })
     expect(res._tag).toBe('Ok')
     expect(patches).toHaveLength(1)
-    expect(String(patches[0]?.body)).toContain('Closes #42')
+    expect(String(patches[0]?.body)).toContain('Closes https://github.com/harlan-zw/pulld/issues/42')
     expect(String(patches[0]?.body)).toContain(`F${ZWSP}ixes #99`)
     expect(String(patches[0]?.body)).toContain(`R${ZWSP}esolves #100`)
     expect(String(patches[0]?.body)).toContain(`F${ZWSP}ixes #101`)
