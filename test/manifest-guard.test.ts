@@ -265,6 +265,17 @@ describe('manifest-guard semantic checks', () => {
       pnpm: { overrides: { foo: '^1.0.0' } },
     })
     expect(checkManifestChange('package.json', before, withTopLevelPatched).length).toBeGreaterThan(0)
+
+    const dropOverride = JSON.stringify({
+      name: 'demo',
+      scripts: { test: 'vitest run' },
+      pnpm: { overrides: {} },
+    })
+    expect(checkManifestChange('package.json', before, dropOverride).length).toBeGreaterThan(0)
+
+    const dropWorkspaceOverrideBefore = 'packages:\n  - packages/*\noverrides:\n  lodash: ">=4.17.21"\n'
+    const dropWorkspaceOverrideAfter = 'packages:\n  - packages/*\noverrides: {}\n'
+    expect(checkManifestChange('pnpm-workspace.yaml', dropWorkspaceOverrideBefore, dropWorkspaceOverrideAfter).length).toBeGreaterThan(0)
   })
 
   it('rejects hazardous YAML constructs (BOM, lone CR, merge keys <<, anchors &, aliases *)', () => {

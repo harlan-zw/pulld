@@ -131,6 +131,12 @@ describe('neutralizeGitHubMarkdown', () => {
     const outCr = neutralizeGitHubMarkdown(loneCr, { mode: 'comment' })
     expect(outCr).toContain(`@${ZWSP}alice`)
     expect(outCr).toContain(`F${ZWSP}ixes #42`)
+
+    // Escaped opening backtick does not open an inline code span in CommonMark.
+    const escapedTick = 'Literal \\` @alice Fixes #42 `'
+    const outEscaped = neutralizeGitHubMarkdown(escapedTick, { mode: 'comment' })
+    expect(outEscaped).toContain(`@${ZWSP}alice`)
+    expect(outEscaped).toContain(`F${ZWSP}ixes #42`)
   })
 
   it('neutralizes titles while preserving conventional fix: headers without issue references', () => {

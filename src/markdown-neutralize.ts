@@ -173,6 +173,14 @@ function findInlineCodeSpans(text: string, fencedBlocks: readonly Span[]): Span[
       i++
       continue
     }
+    // CommonMark: a backtick preceded by an odd number of backslashes is escaped and cannot open a code span.
+    let backslashes = 0
+    while (i - 1 - backslashes >= 0 && text[i - 1 - backslashes] === '\\')
+      backslashes++
+    if (backslashes % 2 === 1) {
+      i++
+      continue
+    }
     let ticks = 0
     while (i + ticks < text.length && text[i + ticks] === '`')
       ticks++

@@ -127,18 +127,36 @@ function isSafeRegistrySpecifier(specifier: unknown): specifier is string {
   return REGISTRY_SPECIFIER.test(trimmed)
 }
 
-function checkSpecifierMap(where: string, before: unknown, after: unknown, allowNestedObjects = false): string[] {
-  if (after === undefined)
-    return []
-  if (!isObject(after))
-    return [`${where} is not an object`]
+function checkSpecifierMap(
+  where: string,
+  before: unknown,
+  after: unknown,
+  options: { allowNestedObjects?: boolean, allowRemovals?: boolean } = {},
+): string[] {
+  const allowNestedObjects = options.allowNestedObjects ?? false
+  const allowRemovals = options.allowRemovals ?? true
   const old = isObject(before) ? before : {}
   const problems: string[] = []
+  if (after === undefined) {
+    if (!allowRemovals) {
+      for (const name of Object.keys(old))
+        problems.push(`${where}.${name} removes existing override`)
+    }
+    return problems
+  }
+  if (!isObject(after))
+    return [`${where} is not an object`]
+  if (!allowRemovals) {
+    for (const name of Object.keys(old)) {
+      if (!Object.hasOwn(after, name))
+        problems.push(`${where}.${name} removes existing override`)
+    }
+  }
   for (const [name, specifier] of Object.entries(after)) {
     if (Object.hasOwn(old, name) && deepEqual(old[name], specifier))
       continue
     if (allowNestedObjects && isObject(specifier)) {
-      problems.push(...checkSpecifierMap(`${where}.${name}`, old[name], specifier, true))
+      problems.push(...checkSpecifierMap(`${where}.${name}`, old[name], specifier, { allowNestedObjects: true, allowRemovals }))
       continue
     }
     if (!isSafeRegistrySpecifier(specifier)) {
@@ -261,8 +279,14 @@ function checkManifestObjectChange(
   }
 
   for (const field of ['overrides', 'resolutions'] as const) {
-    if (!deepEqual(oldObj[field], nextObj[field]))
-      problems.push(...checkSpecifierMap(`${filePath}: ${field}`, oldObj[field], nextObj[field], field === 'overrides'))
+    if (!deepEqual(oldObj[field], nextObj[field])) {
+      problems.push(
+        ...checkSpecifierMap(`${filePath}: ${field}`, oldObj[field], nextObj[field], {
+          allowNestedObjects: field === 'overrides',
+          allowRemovals: false,
+        }),
+      )
+    }
   }
 
   if (!options.allowScriptsChange && !deepEqual(oldObj.scripts, nextObj.scripts)) {
@@ -287,7 +311,7 @@ function checkManifestObjectChange(
       const oldPnpm = isObject(oldObj.pnpm) ? oldObj.pnpm : {}
       const nextPnpm = isObject(nextObj.pnpm) ? nextObj.pnpm : {}
       if (!deepEqual(oldPnpm.overrides, nextPnpm.overrides))
-        problems.push(...checkSpecifierMap(`${filePath}: pnpm.overrides`, oldPnpm.overrides, nextPnpm.overrides))
+        problems.push(...checkSpecifierMap(`${filePath}: pnpm.overrides`, oldPnpm.overrides, nextPnpm.overrides, { allowRemovals: false }))
       for (const subKey of new Set([...Object.keys(oldPnpm), ...Object.keys(nextPnpm)])) {
         if (subKey === 'overrides')
           continue
@@ -355,7 +379,7 @@ export function checkWorkspaceYamlChange(
     if (deepEqual(oldMap[key], newMap[key]))
       continue
     if (key === 'catalog' || key === 'overrides') {
-      problems.push(...checkSpecifierMap(`${filePath}: ${key}`, oldMap[key], newMap[key]))
+      problems.push(...checkSpecifierMap(`${filePath}: ${key}`, oldMap[key], newMap[key], { allowRemovals: key !== 'overrides' }))
     }
     else if (key === 'catalogs') {
       const oldCatalogs = isObject(oldMap.catalogs) ? oldMap.catalogs : {}
