@@ -15,6 +15,11 @@ export interface NeutralizeGitHubMarkdownOptions {
   mode: MarkdownNeutralizeMode
   /** When true in `comment` mode, a fenced code block on line 0 is recognized. Defaults to true. */
   startsLine?: boolean
+  /**
+   * Optional set of canonical issue references (from `extractClosingIssueRefs(currentBody)`)
+   * already closed by existing human-authored text so PR conformance edits preserve them.
+   */
+  allowedClosingRefs?: ReadonlySet<string>
 }
 
 type Span = readonly [start: number, end: number]
@@ -208,11 +213,28 @@ function findInlineCodeSpans(text: string, fencedBlocks: readonly Span[]): Span[
   return spans
 }
 
+function normalizeIssueRef(raw: string): string {
+  const lower = raw.toLowerCase()
+  const hashNum = /^(?:#|&#0*35;|&#x0*23;|&num;)(\d+)$/i.exec(lower)
+  if (hashNum)
+    return `#${hashNum[1]}`
+  const ghNum = /^gh-(\d+)$/i.exec(lower)
+  if (ghNum)
+    return `#${ghNum[1]}`
+  const crossRepo = /^([\w.-]+\/[\w.-]+)(?:#|&#0*35;|&#x0*23;|&num;)(\d+)$/i.exec(lower)
+  if (crossRepo)
+    return `${crossRepo[1]}#${crossRepo[2]}`
+  const urlMatch = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([\w.-]+\/[\w.-]+)\/(?:issues|pull)\/(\d+)$/i.exec(lower)
+  if (urlMatch)
+    return `${urlMatch[1]}#${urlMatch[2]}`
+  return lower
+}
+
 /**
- * Checks whether a GitHub auto-closing issue reference follows a closing keyword ending at `end`,
- * allowing optional colon, whitespace, emphasis/code wrappers, HTML tags, or markdown link labels.
+ * Extracts the normalized issue reference immediately following a closing keyword ending at `end`,
+ * or returns `null` when no GitHub auto-closing reference follows.
  */
-function hasIssueReferenceAfter(text: string, end: number): boolean {
+function extractIssueReferenceAfter(text: string, end: number): string | null {
   let pos = end
   const len = text.length
 
@@ -240,7 +262,6 @@ function hasIssueReferenceAfter(text: string, end: number): boolean {
   skipInlineClose()
 
   let sawSeparator = false
-  // Optional horizontal whitespace + colon
   let colonScan = pos
   while (colonScan < len && (text[colonScan] === ' ' || text[colonScan] === '\t'))
     colonScan++
@@ -250,7 +271,6 @@ function hasIssueReferenceAfter(text: string, end: number): boolean {
     skipInlineClose()
   }
 
-  // Whitespace between keyword/colon and reference
   const wsStart = pos
   while (pos < len && (text[pos] === ' ' || text[pos] === '\t' || text[pos] === '\n' || text[pos] === '\r'))
     pos++
@@ -258,7 +278,16 @@ function hasIssueReferenceAfter(text: string, end: number): boolean {
     sawSeparator = true
 
   if (!sawSeparator || pos >= len)
-    return false
+    return null
+
+  const matchRef = (candidate: string): string | null => {
+    for (const pattern of ISSUE_REF_PATTERNS) {
+      const match = pattern.exec(candidate)
+      if (match)
+        return normalizeIssueRef(match[0])
+    }
+    return null
+  }
 
   // Optional opening inline wrappers, HTML tags, autolink `<`, or markdown link `[label](`
   let wrapperSteps = 0
@@ -283,9 +312,9 @@ function hasIssueReferenceAfter(text: string, end: number): boolean {
     if (ch === '[') {
       const linkLabel = /^\[([^\]\n]{0,200})\]\(/.exec(text.slice(pos, pos + 205))
       if (linkLabel) {
-        const inner = linkLabel[1]!.trim()
-        if (ISSUE_REF_PATTERNS.some(pattern => pattern.test(inner)))
-          return true
+        const innerRef = matchRef(linkLabel[1]!.trim())
+        if (innerRef !== null)
+          return innerRef
         pos += linkLabel[0].length
         wrapperSteps++
         continue
@@ -297,8 +326,34 @@ function hasIssueReferenceAfter(text: string, end: number): boolean {
     break
   }
 
-  const tail = text.slice(pos, pos + 256)
-  return ISSUE_REF_PATTERNS.some(pattern => pattern.test(tail))
+  return matchRef(text.slice(pos, pos + 256))
+}
+
+/**
+ * Extracts normalized issue references closed by GitHub auto-closing keywords in `text`
+ * (e.g. `#42`, `owner/repo#42`), skipping keywords inside URLs or paths.
+ */
+export function extractClosingIssueRefs(text: string): Set<string> {
+  const refs = new Set<string>()
+  if (text.length === 0)
+    return refs
+  const urlSpans = collectPatternSpans(text, URL_PATTERN)
+  CLOSING_KEYWORD.lastIndex = 0
+  let kwMatch = CLOSING_KEYWORD.exec(text)
+  while (kwMatch !== null) {
+    const start = kwMatch.index
+    const keyword = kwMatch[0]
+    const end = start + keyword.length
+    const prevChar = start > 0 ? text[start - 1]! : ''
+    const nextTwo = text.slice(end, end + 2)
+    if (!ASCII_WORD_CHAR.test(prevChar) && !IN_TOKEN.test(nextTwo) && !inSpans(start, urlSpans)) {
+      const ref = extractIssueReferenceAfter(text, end)
+      if (ref !== null)
+        refs.add(ref)
+    }
+    kwMatch = CLOSING_KEYWORD.exec(text)
+  }
+  return refs
 }
 
 function insertZeroWidthSpaces(text: string, offsets: ReadonlySet<number>): string {
@@ -356,9 +411,10 @@ export function neutralizeGitHubMarkdown(
       && !IN_TOKEN.test(nextTwo)
       && !inSpans(start, urlSpans)
       && !(commentMode && inSpans(start, protectedCodeSpans))
-      && hasIssueReferenceAfter(text, end)
     ) {
-      insertAt.add(start + 1)
+      const ref = extractIssueReferenceAfter(text, end)
+      if (ref !== null && !options.allowedClosingRefs?.has(ref))
+        insertAt.add(start + 1)
     }
     kwMatch = CLOSING_KEYWORD.exec(text)
   }

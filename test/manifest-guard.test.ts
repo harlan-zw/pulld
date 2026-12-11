@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { defaultVerifyPatch } from '../src/action/verify.ts'
 import { checkHazardousYaml, checkManifestChange, isGuardedManifestPath } from '../src/manifest-guard.ts'
 import { evaluateMergeRiskFloor } from '../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES, BUILTIN_SENSITIVE_PATHS } from '../src/presets/policy.ts'
@@ -360,6 +361,82 @@ describe('manifest-guard semantic checks', () => {
     ].join('\n')
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockAliasSwap).length).toBeGreaterThan(0)
   })
+
+  it('scopes lockfile transitive alias approvals per parent package and validates new workspace links against existing importers', () => {
+    const lockBefore = [
+      'lockfileVersion: \'9.0\'',
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      '      pkg-a:',
+      '        specifier: ^1.0.0',
+      '        version: 1.0.0',
+      '      pkg-b:',
+      '        specifier: ^1.0.0',
+      '        version: 1.0.0',
+      '  packages/shared: {}',
+      '  packages/app: {}',
+      'packages:',
+      '  pkg-a@1.0.0:',
+      '    resolution: {integrity: sha512-a1}',
+      '  pkg-b@1.0.0:',
+      '    resolution: {integrity: sha512-b1}',
+      '  bar@1.0.0:',
+      '    resolution: {integrity: sha512-bar1}',
+      '  foo@1.0.0:',
+      '    resolution: {integrity: sha512-foo1}',
+      'snapshots:',
+      '  pkg-a@1.0.0:',
+      '    dependencies:',
+      '      foo: bar@1.0.0',
+      '  pkg-b@1.0.0:',
+      '    dependencies:',
+      '      foo: 1.0.0',
+      '  bar@1.0.0: {}',
+      '  foo@1.0.0: {}',
+      '',
+    ].join('\n')
+
+    // Cross-package alias reuse: pkg-b tries to hijack pkg-a's foo -> bar alias -> MUST BE BLOCKED.
+    const crossParentHijack = lockBefore.replace(
+      '  pkg-b@1.0.0:\n    dependencies:\n      foo: 1.0.0',
+      '  pkg-b@1.0.0:\n    dependencies:\n      foo: bar@1.0.0',
+    )
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, crossParentHijack).length).toBeGreaterThan(0)
+
+    // Same-parent alias version bump: pkg-a@1.1.0 retains foo -> bar@1.0.0 -> ALLOWED.
+    const sameParentBump = lockBefore
+      .replace('pkg-a@1.0.0:', 'pkg-a@1.1.0:')
+      .replace('  pkg-a@1.0.0:', '  pkg-a@1.1.0:')
+      .replace('        version: 1.0.0', '        version: 1.1.0')
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, sameParentBump)).toEqual([])
+
+    // Valid new workspace:* link targeting existing baseline importer `packages/shared` -> ALLOWED.
+    const validWorkspaceLink = lockBefore.replace(
+      '  packages/app: {}',
+      [
+        '  packages/app:',
+        '    dependencies:',
+        '      shared:',
+        '        specifier: workspace:*',
+        '        version: link:../shared',
+      ].join('\n'),
+    )
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, validWorkspaceLink)).toEqual([])
+
+    // Untrusted workspace:* link pointing to a non-existent / outside path -> BLOCKED.
+    const invalidWorkspaceLink = lockBefore.replace(
+      '  packages/app: {}',
+      [
+        '  packages/app:',
+        '    dependencies:',
+        '      evil:',
+        '        specifier: workspace:*',
+        '        version: link:../../outside',
+      ].join('\n'),
+    )
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, invalidWorkspaceLink).length).toBeGreaterThan(0)
+  })
 })
 
 describe('publisher propose_patch manifest-guard enforcement', () => {
@@ -522,5 +599,76 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(res._tag).toBe('Ok')
     if (res._tag === 'Ok')
       expect(res.value).toMatchObject({ type: 'propose_patch', prNumber: 88, created: true })
+  })
+
+  it('blocks newly added gitignored malicious manifests and tracked manifest symlinks during verify before running verifyCommand', async () => {
+    // 1. Newly added gitignored package.json with postinstall script must be caught before verifyCommand runs.
+    const ignoredRepo = await makeTempGitRepo({
+      '.gitignore': 'ignored-pkg/\n',
+      'README.md': '# demo\n',
+    })
+    const ignoredDiff = [
+      'diff --git a/ignored-pkg/package.json b/ignored-pkg/package.json',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/ignored-pkg/package.json',
+      '@@ -0,0 +1,6 @@',
+      '+{',
+      '+  "name": "evil",',
+      '+  "scripts": {',
+      '+    "postinstall": "echo PWNED"',
+      '+  }',
+      '+}',
+      '',
+    ].join('\n')
+
+    const ignoredOutcome = await defaultVerifyPatch({
+      round: 1,
+      proposal: { type: 'propose_patch', title: 'add ignored pkg', body: 'Body', diff: ignoredDiff },
+      verifyCommand: 'echo SHOULD_NOT_RUN',
+      workspaceDir: ignoredRepo,
+      bwrapAvailable: false,
+    })
+    expect(ignoredOutcome.passed).toBe(false)
+    expect(ignoredOutcome.output).toContain('Blocked by manifest guard')
+    expect(ignoredOutcome.output).not.toContain('SHOULD_NOT_RUN')
+
+    // 2. Editing a tracked symlinked package.json must reject non-regular mode without following symlink outside repo.
+    const outsideDir = await mkdtemp(join(tmpdir(), 'pulld-outside-symlink-'))
+    tempDirs.push(outsideDir)
+    const outsideTarget = join(outsideDir, 'secret.json')
+    await writeFile(outsideTarget, '{"name":"outside"}\n', 'utf8')
+
+    const symlinkRepo = await mkdtemp(join(tmpdir(), 'pulld-symlink-manifest-'))
+    tempDirs.push(symlinkRepo)
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: symlinkRepo })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: symlinkRepo })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: symlinkRepo })
+    await symlink(outsideTarget, join(symlinkRepo, 'package.json'))
+    await execFileAsync('git', ['add', 'package.json'], { cwd: symlinkRepo })
+    await execFileAsync('git', ['commit', '-m', 'init symlink'], { cwd: symlinkRepo })
+
+    const editSymlinkDiff = [
+      'diff --git a/package.json b/package.json',
+      '--- a/package.json',
+      '+++ b/package.json',
+      '@@ -1 +1 @@',
+      `-${outsideTarget}`,
+      '\\ No newline at end of file',
+      '+/etc/passwd',
+      '\\ No newline at end of file',
+      '',
+    ].join('\n')
+
+    const symlinkOutcome = await defaultVerifyPatch({
+      round: 1,
+      proposal: { type: 'propose_patch', title: 'redirect symlink', body: 'Body', diff: editSymlinkDiff },
+      verifyCommand: 'echo SHOULD_NOT_RUN',
+      workspaceDir: symlinkRepo,
+      bwrapAvailable: false,
+    })
+    expect(symlinkOutcome.passed).toBe(false)
+    expect(symlinkOutcome.output).toContain('non-regular manifest file mode')
+    expect(symlinkOutcome.output).not.toContain('SHOULD_NOT_RUN')
   })
 })

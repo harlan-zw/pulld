@@ -1,7 +1,7 @@
 import type { SafeOutputProposal } from './protocol.ts'
 import { MAX_CLASSIFICATION_INVARIANT_CHARS, MAX_CLASSIFICATION_TEXT_CHARS } from './protocol.ts'
 
-export { neutralizeGitHubMarkdown, neutralizeGitHubTitle } from './markdown-neutralize.ts'
+export { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle } from './markdown-neutralize.ts'
 export type { MarkdownNeutralizeMode, NeutralizeGitHubMarkdownOptions } from './markdown-neutralize.ts'
 
 export interface ScrubberOptions {

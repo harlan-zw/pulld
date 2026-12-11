@@ -4,13 +4,14 @@ import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { parseRepositoryName } from '../github-auth.ts'
 import { checkManifestChange, isGuardedManifestPath } from '../manifest-guard.ts'
 import { probeBwrapAvailable } from '../process-runner.ts'
+import { isProtectedPath } from '../profile.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
 import { resolvePatchBranchName } from '../publisher.ts'
 import { err, ok } from '../types.ts'
@@ -536,13 +537,43 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       }
     }
 
+    const verifyIndexFile = join(tempDir, 'verify.index')
+    const verifyIndexEnv: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: verifyIndexFile }
+    const seedIndex = await execFileAsync('git', ['read-tree', 'HEAD'], {
+      cwd: input.workspaceDir,
+      env: verifyIndexEnv,
+      maxBuffer: 2 * 1024 * 1024,
+    }).then(() => ok(undefined), (error: unknown) => {
+      const detail = typeof error === 'object' && error !== null && 'stderr' in error
+        ? String(error.stderr)
+        : error instanceof Error
+          ? error.message
+          : String(error)
+      return err(detail)
+    })
+    if (seedIndex._tag === 'Err') {
+      return {
+        passed: false,
+        output: `Failed to initialize verification index in verify round ${input.round}:\n${seedIndex.error}`,
+        ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+      }
+    }
+    await execFileAsync('git', ['update-index', '-q', '--refresh'], {
+      cwd: input.workspaceDir,
+      env: verifyIndexEnv,
+      maxBuffer: 2 * 1024 * 1024,
+    }).catch(() => {
+      // Refresh returns exit 1 when untracked/dirty files exist; stat cache is still updated.
+    })
+
     const patchChain = [...(input.ancestorProposals ?? []), input.proposal]
     for (let step = 0; step < patchChain.length; step++) {
       const currentPatch = patchChain[step]!
       const patchPath = join(tempDir, `round-${input.round}-step-${step}.patch`)
       await writeFile(patchPath, currentPatch.diff, 'utf8')
-      const applied = await execFileAsync('git', ['apply', patchPath], {
+      const applied = await execFileAsync('git', ['apply', '--index', patchPath], {
         cwd: input.workspaceDir,
+        env: verifyIndexEnv,
         maxBuffer: 2 * 1024 * 1024,
       }).then(() => ok(undefined), (error: unknown) => {
         const detail = typeof error === 'object' && error !== null && 'stderr' in error
@@ -563,29 +594,127 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       }
     }
 
-    const UTF8_DECODER_KEEP_BOM = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
-    const [trackedDiffOut, untrackedOut] = await Promise.all([
-      execFileAsync('git', ['diff', '--name-only', '-z'], { cwd: input.workspaceDir, maxBuffer: 2 * 1024 * 1024 }).then(r => r.stdout, () => ''),
-      execFileAsync('git', ['ls-files', '--others', '--exclude-standard', '-z'], { cwd: input.workspaceDir, maxBuffer: 2 * 1024 * 1024 }).then(r => r.stdout, () => ''),
-    ])
-    const modifiedPaths = [...new Set([
-      ...trackedDiffOut.split('\0').filter(Boolean),
-      ...untrackedOut.split('\0').filter(Boolean),
-    ])]
-    const guardedVerifyPaths = modifiedPaths.filter(isGuardedManifestPath)
-    if (guardedVerifyPaths.length > 0) {
+    const rawDiffRes = await execFileAsync('git', ['diff', '--cached', '--raw', '-z'], {
+      cwd: input.workspaceDir,
+      env: verifyIndexEnv,
+      maxBuffer: 4 * 1024 * 1024,
+    }).then(({ stdout }) => ok(stdout), (error: unknown) => {
+      const detail = typeof error === 'object' && error !== null && 'stderr' in error
+        ? String(error.stderr)
+        : error instanceof Error
+          ? error.message
+          : String(error)
+      return err(detail)
+    })
+    if (rawDiffRes._tag === 'Err') {
+      return {
+        passed: false,
+        output: `Failed to enumerate applied patch paths in verify round ${input.round}:\n${rawDiffRes.error}`,
+        ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+      }
+    }
+
+    interface AppliedIndexEntry {
+      oldMode: string
+      newMode: string
+      path: string
+      oldPath?: string
+    }
+    const appliedEntries: AppliedIndexEntry[] = []
+    const tokens = rawDiffRes.value.split('\0')
+    for (let idx = 0; idx < tokens.length; idx++) {
+      const header = tokens[idx]!
+      if (!header.startsWith(':'))
+        continue
+      const parts = header.slice(1).split(' ')
+      const oldMode = parts[0] ?? ''
+      const newMode = parts[1] ?? ''
+      const status = parts[4] ?? ''
+      if (status.startsWith('R') || status.startsWith('C')) {
+        const oldPath = tokens[idx + 1] ?? ''
+        const newPath = tokens[idx + 2] ?? ''
+        idx += 2
+        if (newPath)
+          appliedEntries.push({ oldMode, newMode, path: newPath, ...(oldPath ? { oldPath } : {}) })
+      }
+      else {
+        const filePath = tokens[idx + 1] ?? ''
+        idx += 1
+        if (filePath)
+          appliedEntries.push({ oldMode, newMode, path: filePath })
+      }
+    }
+
+    const blockedVerifyPaths = appliedEntries
+      .flatMap(entry => entry.oldPath ? [entry.path, entry.oldPath] : [entry.path])
+      .filter(filePath => isProtectedPath(filePath))
+    if (blockedVerifyPaths.length > 0) {
+      return {
+        passed: false,
+        output: `Blocked by protected path policy in verify round ${input.round}: ${[...new Set(blockedVerifyPaths)].join(', ')}.`,
+        ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+      }
+    }
+
+    const REGULAR_FILE_MODES = new Set(['000000', '100644', '100755'])
+    const guardedEntries = appliedEntries.filter(entry => isGuardedManifestPath(entry.path))
+    if (guardedEntries.length > 0) {
+      const UTF8_DECODER_KEEP_BOM = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
       const manifestProblems: string[] = []
-      for (const manifestPath of guardedVerifyPaths) {
-        const before = await execFileAsync('git', ['show', `HEAD:${manifestPath}`], {
-          cwd: input.workspaceDir,
-          encoding: 'buffer',
-          maxBuffer: 16 * 1024 * 1024,
-        }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
-        const after = await readFile(join(input.workspaceDir, manifestPath)).then(
-          buf => UTF8_DECODER_KEEP_BOM.decode(buf),
-          () => null,
-        )
-        manifestProblems.push(...checkManifestChange(manifestPath, before, after))
+      for (const entry of guardedEntries) {
+        if (!REGULAR_FILE_MODES.has(entry.oldMode) || !REGULAR_FILE_MODES.has(entry.newMode)) {
+          manifestProblems.push(`${entry.path}: non-regular manifest file mode (${entry.oldMode} -> ${entry.newMode})`)
+          continue
+        }
+        let before: string | null = null
+        if (entry.oldMode !== '000000') {
+          const beforePath = entry.oldPath ?? entry.path
+          const beforeRes = await execFileAsync('git', ['show', `HEAD:${beforePath}`], {
+            cwd: input.workspaceDir,
+            encoding: 'buffer',
+            maxBuffer: 16 * 1024 * 1024,
+          }).then(({ stdout }) => ok(UTF8_DECODER_KEEP_BOM.decode(stdout)), (error: unknown) => {
+            const detail = typeof error === 'object' && error !== null && 'stderr' in error
+              ? String(error.stderr)
+              : error instanceof Error
+                ? error.message
+                : String(error)
+            return err(detail)
+          })
+          if (beforeRes._tag === 'Err') {
+            return {
+              passed: false,
+              output: `Failed to read base manifest ${beforePath} in verify round ${input.round}:\n${beforeRes.error}`,
+              ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+            }
+          }
+          before = beforeRes.value
+        }
+        let after: string | null = null
+        if (entry.newMode !== '000000') {
+          const afterRes = await execFileAsync('git', ['show', `:${entry.path}`], {
+            cwd: input.workspaceDir,
+            env: verifyIndexEnv,
+            encoding: 'buffer',
+            maxBuffer: 16 * 1024 * 1024,
+          }).then(({ stdout }) => ok(UTF8_DECODER_KEEP_BOM.decode(stdout)), (error: unknown) => {
+            const detail = typeof error === 'object' && error !== null && 'stderr' in error
+              ? String(error.stderr)
+              : error instanceof Error
+                ? error.message
+                : String(error)
+            return err(detail)
+          })
+          if (afterRes._tag === 'Err') {
+            return {
+              passed: false,
+              output: `Failed to read patched manifest ${entry.path} in verify round ${input.round}:\n${afterRes.error}`,
+              ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+            }
+          }
+          after = afterRes.value
+        }
+        manifestProblems.push(...checkManifestChange(entry.path, before, after))
       }
       if (manifestProblems.length > 0) {
         return {

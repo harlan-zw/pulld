@@ -2,6 +2,7 @@
  * Semantic supply-chain guards for automated patch proposals modifying package manifests
  * (`package.json`, `package.{yaml,yml,json5}`, `pnpm-workspace.yaml`) or `pnpm-lock.yaml`.
  */
+import { posix as posixPath } from 'node:path'
 import {
   isAlias,
   isNode,
@@ -408,37 +409,68 @@ function* lockfileImporterEntries(docs: readonly JsonObject[]): Generator<[strin
   }
 }
 
-function* lockfilePackageDependencies(docs: readonly JsonObject[]): Generator<[string, string | null, Json]> {
+function lockfileEntryParentPackage(entryKey: string): string {
+  const withoutLeadingSlash = entryKey.startsWith('/') ? entryKey.slice(1) : entryKey
+  const parenIdx = withoutLeadingSlash.indexOf('(')
+  const base = parenIdx === -1 ? withoutLeadingSlash : withoutLeadingSlash.slice(0, parenIdx)
+  const atIdx = base.indexOf('@', 1)
+  return (atIdx === -1 ? base : base.slice(0, atIdx)).toLowerCase()
+}
+
+interface LockfileDependencyEdge {
+  where: string
+  section: 'packages' | 'snapshots'
+  parentPkg: string | null
+  field: string | null
+  name: string | null
+  version: Json
+}
+
+function* lockfilePackageDependencies(docs: readonly JsonObject[]): Generator<LockfileDependencyEdge> {
   for (const doc of docs) {
     for (const section of ['packages', 'snapshots'] as const) {
       const entries = doc[section]
       if (entries === undefined || entries === null)
         continue
       if (!isObject(entries)) {
-        yield [section, null, entries]
+        yield { where: section, section, parentPkg: null, field: null, name: null, version: entries }
         continue
       }
       for (const [key, entry] of Object.entries(entries)) {
         if (entry === null)
           continue
         if (!isObject(entry)) {
-          yield [`${section}.${key}`, null, entry]
+          yield { where: `${section}.${key}`, section, parentPkg: null, field: null, name: null, version: entry }
           continue
         }
+        const parentPkg = lockfileEntryParentPackage(key)
         for (const field of PACKAGE_DEPENDENCY_FIELDS) {
           const deps = entry[field]
           if (deps === undefined)
             continue
           if (!isObject(deps)) {
-            yield [`${section}.${key}.${field}`, null, deps]
+            yield { where: `${section}.${key}.${field}`, section, parentPkg, field, name: null, version: deps }
             continue
           }
           for (const [name, version] of Object.entries(deps))
-            yield [`${section}.${key}.${field}.${name}`, name, version]
+            yield { where: `${section}.${key}.${field}.${name}`, section, parentPkg, field, name, version }
         }
       }
     }
   }
+}
+
+function resolveWorkspaceLinkTarget(importer: string, version: string): string | null {
+  if (!/^link:(?!\/)/i.test(version))
+    return null
+  const relTarget = version.slice('link:'.length)
+  if (relTarget.length === 0 || relTarget.includes('\\'))
+    return null
+  const normalizedImporter = importer === '.' ? '' : importer.replace(/\\/g, '/')
+  const resolved = posixPath.normalize(normalizedImporter ? posixPath.join(normalizedImporter, relTarget) : relTarget)
+  if (resolved === '..' || resolved.startsWith('../') || resolved.startsWith('/'))
+    return null
+  return resolved === '' ? '.' : resolved
 }
 
 function indentOf(line: string): number {
@@ -464,34 +496,17 @@ export function checkLockfileChange(
   const oldDocs = before === null ? [] : parseLockfileDocs(before)
   const problems: string[] = []
 
-  // 1. Check added non-registry lines (skipping unchanged lines and `deprecated:` free-text blocks).
-  const oldLines = new Set((before ?? '').split('\n').map(line => line.trim()))
-  let freeTextIndent = -1
-  for (const line of after.split('\n')) {
-    const trimmed = line.trim()
-    if (freeTextIndent >= 0 && (trimmed === '' || indentOf(line) > freeTextIndent))
-      continue
-    freeTextIndent = -1
-    const freeText = DEPRECATED_KEY.exec(line)
-    if (freeText) {
-      freeTextIndent = freeText[1]!.length
-      continue
+  // Collect baseline workspace importers so new `workspace:` links can only target existing workspace packages.
+  const baselineImporters = new Set<string>()
+  for (const doc of oldDocs) {
+    if (isObject(doc.importers)) {
+      for (const importer of Object.keys(doc.importers))
+        baselineImporters.add(importer)
     }
-    if (oldLines.has(trimmed))
-      continue
-    if (NON_REGISTRY_LOCK_LINE.test(trimmed))
-      problems.push(`${filePath}: adds non-registry lockfile line ${show(trimmed)}`)
   }
 
-  // 2. Block modifications to lockfile `patchedDependencies`.
-  for (let index = 0; index < newDocs.length; index++) {
-    const oldPatched = oldDocs[index]?.patchedDependencies
-    const newPatched = newDocs[index]!.patchedDependencies
-    if (!deepEqual(oldPatched, newPatched))
-      problems.push(`${filePath}: modifies \`patchedDependencies\``)
-  }
-
-  // 3. Check importer entries for package-name alias swaps.
+  // 1. Validate importer entries first and collect verified `workspace:` link versions.
+  const validatedWorkspaceLinkVersions = new Set<string>()
   const oldImporters = new Map<string, [string | null, Json]>()
   for (const [id, key, entry, doc] of lockfileImporterEntries(oldDocs)) {
     const specifier = isObject(entry) ? entry.specifier : undefined
@@ -507,14 +522,16 @@ export function checkLockfileChange(
       problems.push(`${where} is not a valid dependency entry`)
       continue
     }
-    // Allow workspace:* local monorepo entries only when version is a relative link, never a package swap.
     if (
       typeof entry.specifier === 'string'
       && /^workspace:[\w.*^~<>=-]+$/i.test(entry.specifier)
       && typeof entry.version === 'string'
-      && /^link:(?!\/)/i.test(entry.version)
     ) {
-      continue
+      const targetImporter = resolveWorkspaceLinkTarget(importer, entry.version)
+      if (targetImporter !== null && baselineImporters.has(targetImporter)) {
+        validatedWorkspaceLinkVersions.add(entry.version)
+        continue
+      }
     }
     const expected = expectedLockfilePackage(doc, key, entry.specifier)
     const resolved = resolvedLockfilePackage(key, entry.version)
@@ -526,29 +543,62 @@ export function checkLockfileChange(
     }
   }
 
-  // 4. Check transitive dependency aliases in packages/snapshots.
-  const oldDepValues = new Set<string>()
-  for (const [, name, version] of lockfilePackageDependencies(oldDocs)) {
-    if (name === null)
+  // 2. Check added non-registry lines (skipping unchanged lines, `deprecated:` blocks, and validated workspace links).
+  const oldLines = new Set((before ?? '').split('\n').map(line => line.trim()))
+  let freeTextIndent = -1
+  for (const line of after.split('\n')) {
+    const trimmed = line.trim()
+    if (freeTextIndent >= 0 && (trimmed === '' || indentOf(line) > freeTextIndent))
       continue
-    oldDepValues.add(JSON.stringify([name, version]))
-    const target = resolvedLockfilePackage(name, version)
-    if (target !== null)
-      oldDepValues.add(JSON.stringify([name, target]))
+    freeTextIndent = -1
+    const freeText = DEPRECATED_KEY.exec(line)
+    if (freeText) {
+      freeTextIndent = freeText[1]!.length
+      continue
+    }
+    if (oldLines.has(trimmed))
+      continue
+    const versionLine = /^version:[ \t]*['"]?([^'"\s]+)['"]?$/.exec(trimmed)
+    if (versionLine && validatedWorkspaceLinkVersions.has(versionLine[1]!.trim()))
+      continue
+    if (NON_REGISTRY_LOCK_LINE.test(trimmed))
+      problems.push(`${filePath}: adds non-registry lockfile line ${show(trimmed)}`)
   }
-  for (const [where, name, version] of lockfilePackageDependencies(newDocs)) {
-    if (name === null) {
-      problems.push(`${filePath}: ${where} is not a mapping`)
+
+  // 3. Block modifications to lockfile `patchedDependencies`.
+  for (let index = 0; index < newDocs.length; index++) {
+    const oldPatched = oldDocs[index]?.patchedDependencies
+    const newPatched = newDocs[index]!.patchedDependencies
+    if (!deepEqual(oldPatched, newPatched))
+      problems.push(`${filePath}: modifies \`patchedDependencies\``)
+  }
+
+  // 4. Check transitive dependency aliases scoped per (section, parent package, dependency field, dep name).
+  const oldScopedEdges = new Set<string>()
+  for (const edge of lockfilePackageDependencies(oldDocs)) {
+    if (edge.name === null || edge.parentPkg === null || edge.field === null)
+      continue
+    oldScopedEdges.add(JSON.stringify([edge.section, edge.parentPkg, edge.field, edge.name, edge.version]))
+    const target = resolvedLockfilePackage(edge.name, edge.version)
+    if (target !== null)
+      oldScopedEdges.add(JSON.stringify([edge.section, edge.parentPkg, edge.field, edge.name, target]))
+  }
+  for (const edge of lockfilePackageDependencies(newDocs)) {
+    if (edge.name === null || edge.parentPkg === null || edge.field === null) {
+      problems.push(`${filePath}: ${edge.where} is not a mapping`)
       continue
     }
-    if (oldDepValues.has(JSON.stringify([name, version])))
+    if (oldScopedEdges.has(JSON.stringify([edge.section, edge.parentPkg, edge.field, edge.name, edge.version])))
       continue
-    const target = resolvedLockfilePackage(name, version)
+    const target = resolvedLockfilePackage(edge.name, edge.version)
     if (target === null) {
-      problems.push(`${filePath}: ${where} resolves ${show(version)}, which is not a registry version`)
+      problems.push(`${filePath}: ${edge.where} resolves ${show(edge.version)}, which is not a registry version`)
     }
-    else if (target !== name.toLowerCase() && !oldDepValues.has(JSON.stringify([name, target]))) {
-      problems.push(`${filePath}: ${where} resolves ${show(version)}, swapping package from ${name}`)
+    else if (
+      target !== edge.name.toLowerCase()
+      && !oldScopedEdges.has(JSON.stringify([edge.section, edge.parentPkg, edge.field, edge.name, target]))
+    ) {
+      problems.push(`${filePath}: ${edge.where} resolves ${show(edge.version)}, swapping package from ${edge.name}`)
     }
   }
 

@@ -379,21 +379,58 @@ export async function publishProposePatch(
 
     const guardedManifestPaths = stagedPaths.filter(isGuardedManifestPath)
     if (guardedManifestPaths.length > 0) {
+      const REGULAR_FILE_MODES = new Set(['000000', '100644', '100755'])
       const manifestProblems: string[] = []
-      for (const manifestPath of guardedManifestPaths) {
-        const pair = await readStagedManifestPair(options.workspaceDir!, manifestPath, options.runGit)
-        if (pair._tag === 'Err') {
+      if (!options.runGit) {
+        const rawStaged = await execFileAsync('git', ['diff', '--cached', '--raw', '-z'], {
+          cwd: options.workspaceDir!,
+          maxBuffer: 4 * 1024 * 1024,
+        }).then(({ stdout }) => ok(stdout), (error: unknown) => {
+          const stderr = typeof error === 'object' && error !== null && 'stderr' in error
+            ? String(error.stderr).trim()
+            : error instanceof Error
+              ? error.message
+              : String(error)
+          return err<TaskFailure>({
+            _tag: 'Permanent',
+            message: `git diff --cached --raw failed: ${stderr || 'unknown error'}.`,
+          })
+        })
+        if (rawStaged._tag === 'Err') {
           await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
-          return pair
+          return rawStaged
         }
-        manifestProblems.push(
-          ...checkManifestChange(
-            manifestPath,
-            pair.value.before,
-            pair.value.after,
-            options.allowManifestScriptsChange ? { allowScriptsChange: true } : {},
-          ),
-        )
+        const tokens = rawStaged.value.split('\0')
+        for (let idx = 0; idx < tokens.length; idx++) {
+          const header = tokens[idx]!
+          if (!header.startsWith(':'))
+            continue
+          const parts = header.slice(1).split(' ')
+          const oldMode = parts[0] ?? ''
+          const newMode = parts[1] ?? ''
+          const status = parts[4] ?? ''
+          const filePath = (status.startsWith('R') || status.startsWith('C')) ? (tokens[idx + 2] ?? '') : (tokens[idx + 1] ?? '')
+          idx += (status.startsWith('R') || status.startsWith('C')) ? 2 : 1
+          if (filePath && isGuardedManifestPath(filePath) && (!REGULAR_FILE_MODES.has(oldMode) || !REGULAR_FILE_MODES.has(newMode)))
+            manifestProblems.push(`${filePath}: non-regular manifest file mode (${oldMode} -> ${newMode})`)
+        }
+      }
+      if (manifestProblems.length === 0) {
+        for (const manifestPath of guardedManifestPaths) {
+          const pair = await readStagedManifestPair(options.workspaceDir!, manifestPath, options.runGit)
+          if (pair._tag === 'Err') {
+            await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+            return pair
+          }
+          manifestProblems.push(
+            ...checkManifestChange(
+              manifestPath,
+              pair.value.before,
+              pair.value.after,
+              options.allowManifestScriptsChange ? { allowScriptsChange: true } : {},
+            ),
+          )
+        }
       }
       if (manifestProblems.length > 0) {
         await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)

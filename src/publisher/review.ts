@@ -24,7 +24,7 @@ import {
   renderLegacyReviewComment,
   renderResolvedThreadBody,
 } from '../review-format.ts'
-import { neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../scrubber.ts'
+import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
 import {
   decorateBody,
@@ -922,9 +922,13 @@ export async function publishUpdatePr(
 
   const currentTitle = typeof prObj.title === 'string' ? prObj.title : ''
   const currentBody = typeof prObj.body === 'string' ? prObj.body : ''
+  const existingClosingRefs = extractClosingIssueRefs(currentBody)
   const nextTitle = proposal.title !== undefined ? neutralizeGitHubTitle(proposal.title.trim()) : undefined
   const nextBody = proposal.body !== undefined
-    ? neutralizeGitHubMarkdown(deduplicateAiDisclosureLines(proposal.body), { mode: 'pr-body' })
+    ? neutralizeGitHubMarkdown(deduplicateAiDisclosureLines(proposal.body), {
+        mode: 'pr-body',
+        ...(existingClosingRefs.size > 0 ? { allowedClosingRefs: existingClosingRefs } : {}),
+      })
     : undefined
 
   const patchPayload: { title?: string, body?: string } = {}

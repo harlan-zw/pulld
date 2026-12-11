@@ -296,4 +296,50 @@ describe('publisher outbound markdown neutralization', () => {
     expect(String(prPost?.body.body)).toContain('@scope/pkg')
     expect(String(prPost?.body.body)).toContain(formatIdempotencyMarker('job-neutralize-1'))
   })
+
+  it('preserves existing human-authored issue closures during update_pr while neutralizing newly added ones and mentions', async () => {
+    const patches: Array<Record<string, unknown>> = []
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.endsWith('/pulls/42')) {
+        return new Response(JSON.stringify({
+          number: 42,
+          state: 'open',
+          title: 'wip',
+          body: '### Linked issue\n\nCloses #42\n\nSome notes.',
+          user: { login: 'harlan-zw' },
+          head: { repo: { full_name: 'harlan-zw/pulld' } },
+          html_url: 'https://github.com/harlan-zw/pulld/pull/42',
+        }), { status: 200 })
+      }
+      if (method === 'PATCH' && url.endsWith('/pulls/42')) {
+        if (body)
+          patches.push(body)
+        return new Response(JSON.stringify({ number: 42, html_url: 'https://github.com/harlan-zw/pulld/pull/42' }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedPrConformanceAuthors: ['harlan-zw'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: mockFetch,
+    })
+
+    const res = await publisher.publish({
+      type: 'update_pr',
+      prNumber: 42,
+      title: 'fix: conform description',
+      body: '### Linked issue\n\nCloses #42\n\nAlso Fixes #99 for @alice.',
+    })
+    expect(res._tag).toBe('Ok')
+    expect(patches).toHaveLength(1)
+    expect(String(patches[0]?.body)).toContain('Closes #42')
+    expect(String(patches[0]?.body)).toContain(`F${ZWSP}ixes #99`)
+    expect(String(patches[0]?.body)).toContain(`@${ZWSP}alice`)
+  })
 })
