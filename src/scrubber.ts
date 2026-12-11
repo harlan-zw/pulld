@@ -7,6 +7,12 @@ export type { MarkdownNeutralizeMode, NeutralizeGitHubMarkdownOptions } from './
 export interface ScrubberOptions {
   /** Extra host-specific paths, usernames, or internal hostnames to redact. */
   privateDetails?: readonly string[]
+  /**
+   * When true (default), strips non-newline ASCII control characters before secret/private-detail
+   * matching so downstream Markdown neutralization cannot reconstruct split secrets. Set false
+   * for raw code diffs (`propose_patch.diff`) whose bytes must stay identical to verified patches.
+   */
+  stripControlChars?: boolean
 }
 
 const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
@@ -40,7 +46,9 @@ const NON_NEWLINE_CONTROL_CHARS = /[\u0000-\u0008\v\f\u000E-\u001F\u007F]/g
 export function redactSecrets(input: string, options: ScrubberOptions = {}): string {
   // Strip ASCII control characters before secret/private-detail matching so control-char
   // normalization downstream cannot reconstruct redacted secrets or private paths.
-  let out = input.replace(NON_NEWLINE_CONTROL_CHARS, '')
+  let out = options.stripControlChars === false
+    ? input
+    : input.replace(NON_NEWLINE_CONTROL_CHARS, '')
   for (const [pattern, replacement] of SECRET_PATTERNS)
     out = out.replace(pattern, replacement)
 
@@ -147,7 +155,7 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
         ...proposal,
         title: clean(proposal.title),
         body: cleanBody(proposal.body),
-        diff: clean(proposal.diff),
+        diff: redactSecrets(proposal.diff, { ...options, stripControlChars: false }),
       }
     case 'create_issue':
       return {

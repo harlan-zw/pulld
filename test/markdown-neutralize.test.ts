@@ -8,8 +8,9 @@ import {
   findingFingerprint,
   formatOverviewMarker,
   formatTriageMarker,
+  renderInlineFindingComment,
 } from '../src/review-format.ts'
-import { neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../src/scrubber.ts'
+import { neutralizeGitHubMarkdown, neutralizeGitHubTitle, scrubProposal } from '../src/scrubber.ts'
 
 const ZWSP = '\u200B'
 
@@ -163,6 +164,32 @@ describe('neutralizeGitHubMarkdown', () => {
     expect(outSplit).not.toContain('<!-- pulld:action:dismiss:evil123 -->')
     expect(outSplit).toContain(`@${ZWSP}alice`)
     expect(outSplit).toContain(`F${ZWSP}ixes #77`)
+
+    // Lone carriage returns (\r) must become whitespace/newlines in review rendering rather than
+    // being deleted into '', so private hostnames split by \r cannot be reconstructed after scrubbing.
+    const renderedFinding = renderInlineFindingComment({
+      path: 'src/a.ts',
+      line: 1,
+      severity: 'medium',
+      confidence: 95,
+      summary: 'See priv\rate.internal',
+      proof: 'Body priv\rate.internal',
+    })
+    expect(renderedFinding).not.toContain('private.internal')
+
+    // Patch diff bytes containing form-feed (\f) must stay byte-identical through scrubProposal.
+    const patchWithFormFeed = scrubProposal({
+      type: 'propose_patch',
+      title: 'Fix priv\u0000ate.internal',
+      body: 'Body priv\u0000ate.internal',
+      diff: '+const pageBreak = "\f"\n',
+    }, { privateDetails: ['private.internal'] })
+    expect(patchWithFormFeed.type).toBe('propose_patch')
+    if (patchWithFormFeed.type === 'propose_patch') {
+      expect(patchWithFormFeed.diff).toBe('+const pageBreak = "\f"\n')
+      expect(patchWithFormFeed.title).not.toContain('private.internal')
+      expect(patchWithFormFeed.body).not.toContain('private.internal')
+    }
   })
 
   it('neutralizes titles while preserving conventional fix: headers without issue references', () => {

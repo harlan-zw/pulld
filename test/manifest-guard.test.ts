@@ -60,6 +60,8 @@ describe('protected-path and sensitive-path hardening', () => {
       'patches',
       'hotfix.patch',
       'src/hotfix.patch',
+      '.patch',
+      'src/.patch',
       'package.yaml',
       'package.yml',
       'package.json5',

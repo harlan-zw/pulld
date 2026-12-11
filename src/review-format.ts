@@ -184,10 +184,12 @@ export interface InlineFindingRenderOptions {
 
 function cleanLine(value: string): string {
   return value
-    // eslint-disable-next-line no-control-regex
-    .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
-    .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
+    // Normalize line endings (including lone \r) to spaces BEFORE stripping control characters
+    // so rendering never deletes \r and reconstructs tokens that were separated during scrubbing.
     .replaceAll(/[\r\n]/g, ' ')
+    // eslint-disable-next-line no-control-regex
+    .replaceAll(/[\u0000-\u0008\v\f\u000E-\u001F\u007F]/g, '')
+    .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
     .replaceAll(/\s+/g, ' ')
     .trim()
     .slice(0, MAX_LINE_CHARS)
@@ -196,8 +198,9 @@ function cleanLine(value: string): string {
 function cleanText(value: string): string {
   return value
     .replaceAll('\r\n', '\n')
+    .replaceAll('\r', '\n')
     // eslint-disable-next-line no-control-regex
-    .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+    .replaceAll(/[\u0000-\u0008\v\f\u000E-\u001F\u007F]/g, '')
     .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
     .trim()
 }
@@ -1248,8 +1251,9 @@ export function renderInlineFindingComment(
   const cleanedSuggestion = finding.suggestion
     ? finding.suggestion
         .replaceAll('\r\n', '\n')
+        .replaceAll('\r', '\n')
         // eslint-disable-next-line no-control-regex
-        .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+        .replaceAll(/[\u0000-\u0008\v\f\u000E-\u001F\u007F]/g, '')
     : ''
   const suggestionHasReservedMarker = /<!--\s*pulld:/i.test(cleanedSuggestion)
   const rawSuggestion = suggestionHasReservedMarker
