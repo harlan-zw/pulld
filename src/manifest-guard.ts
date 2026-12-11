@@ -13,9 +13,22 @@ import {
   visit,
 } from 'yaml'
 
+export interface ManifestDependencySets {
+  dependencies?: ReadonlySet<string>
+  devDependencies?: ReadonlySet<string>
+  optionalDependencies?: ReadonlySet<string>
+}
+
 export interface ManifestGuardOptions {
   /** When true, permits added or modified `scripts` entries in `package.json`. Defaults to false. */
   allowScriptsChange?: boolean
+  /**
+   * Patched `package.json` dependency sets keyed by lockfile importer path
+   * (`"."` for root, `"packages/foo"` for workspace importers). When provided,
+   * lockfile guards verify every retained manifest dependency is present in the
+   * patched lockfile graph.
+   */
+  importerManifestDeps?: ReadonlyMap<string, ManifestDependencySets>
   /**
    * Maps baseline workspace importer directory paths (relative to the lockfile directory, e.g.
    * `packages/shared`) to their lowercase `package.json` `name`. Required to validate newly added
@@ -60,6 +73,7 @@ const PROTECTED_PACKAGE_TOP_KEYS = [
   'neverBuiltDependencies',
   'allowBuilds',
   'dependenciesMeta',
+  'devEngines',
 ] as const
 
 const NON_CANONICAL_YAML: ReadonlyArray<[RegExp, string]> = [
@@ -342,11 +356,16 @@ function checkManifestObjectChange(
     }
   }
 
-  if (!deepEqual(oldObj.packageManager, nextObj.packageManager) && nextObj.packageManager !== undefined) {
-    const oldMgr = typeof oldObj.packageManager === 'string' ? PACKAGE_MANAGER_SPEC.exec(oldObj.packageManager)?.[1] : undefined
-    const nextMgr = typeof nextObj.packageManager === 'string' ? PACKAGE_MANAGER_SPEC.exec(nextObj.packageManager)?.[1] : undefined
-    if (!nextMgr || (oldMgr !== undefined && nextMgr !== oldMgr))
-      problems.push(`${filePath}: packageManager ${show(nextObj.packageManager)} is not a valid package manager version`)
+  if (!deepEqual(oldObj.packageManager, nextObj.packageManager)) {
+    if (nextObj.packageManager === undefined) {
+      problems.push(`${filePath}: removes \`packageManager\` pin`)
+    }
+    else {
+      const oldMgr = typeof oldObj.packageManager === 'string' ? PACKAGE_MANAGER_SPEC.exec(oldObj.packageManager)?.[1] : undefined
+      const nextMgr = typeof nextObj.packageManager === 'string' ? PACKAGE_MANAGER_SPEC.exec(nextObj.packageManager)?.[1] : undefined
+      if (!nextMgr || (oldMgr !== undefined && nextMgr !== oldMgr))
+        problems.push(`${filePath}: packageManager ${show(nextObj.packageManager)} is not a valid package manager version`)
+    }
   }
 
   return problems
@@ -560,6 +579,46 @@ function indentOf(line: string): number {
   return line.length - line.trimStart().length
 }
 
+/**
+ * Extracts declared `dependencies`, `devDependencies`, and `optionalDependencies` names
+ * from a `package.json` file for lockfile consistency verification.
+ */
+export function extractManifestDependencySets(packageJsonText: string): ManifestDependencySets | null {
+  const parsed = parseJson(packageJsonText)
+  if (!isObject(parsed))
+    return null
+  const result: {
+    dependencies?: Set<string>
+    devDependencies?: Set<string>
+    optionalDependencies?: Set<string>
+  } = {}
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
+    if (isObject(parsed[field]))
+      result[field] = new Set(Object.keys(parsed[field]))
+  }
+  return result
+}
+
+/**
+ * Extracts importer directory keys present in an npm `package-lock.json` or `npm-shrinkwrap.json`
+ * (`"."` for the root package, plus any workspace importer keys in `packages`).
+ */
+export function extractNpmLockfileBaselineImporters(lockfileContent: string | null): string[] {
+  const importers = new Set<string>(['.'])
+  if (lockfileContent === null)
+    return [...importers]
+  const parsed = parseJson(lockfileContent)
+  if (isObject(parsed) && isObject(parsed.packages)) {
+    for (const pkgKey of Object.keys(parsed.packages)) {
+      if (pkgKey.length === 0)
+        importers.add('.')
+      else if (npmLockNodeModulesPackage(pkgKey) === null)
+        importers.add(pkgKey)
+    }
+  }
+  return [...importers]
+}
+
 /** Extracts all workspace importer keys listed in a baseline `pnpm-lock.yaml`. */
 export function extractLockfileBaselineImporters(lockfileContent: string | null): string[] {
   if (lockfileContent === null)
@@ -569,6 +628,9 @@ export function extractLockfileBaselineImporters(lockfileContent: string | null)
     if (isObject(doc.importers)) {
       for (const importer of Object.keys(doc.importers))
         importers.add(importer)
+    }
+    else if (DEPENDENCY_FIELDS.some(field => isObject(doc[field]))) {
+      importers.add('.')
     }
   }
   return [...importers]
@@ -658,13 +720,26 @@ export function checkLockfileChange(
 
   // 1. Validate importer entries first and collect verified `workspace:` link versions.
   const validatedWorkspaceLinkVersions = new Set<string>()
-  const oldImporters = new Map<string, [string | null, Json]>()
+  const oldImporters = new Map<string, [string | null, Json, string, string, string]>()
   for (const [id, key, entry, doc] of lockfileImporterEntries(oldDocs)) {
+    const [, importer, field] = JSON.parse(id) as [number, string, string]
     const specifier = isObject(entry) ? entry.specifier : undefined
-    oldImporters.set(id, [expectedLockfilePackage(doc, key, specifier), entry])
+    oldImporters.set(id, [expectedLockfilePackage(doc, key, specifier), entry, importer, field, key])
   }
+  const newImporterDeps = new Map<string, Map<string, Set<string>>>()
   for (const [id, key, entry, doc] of lockfileImporterEntries(newDocs)) {
     const [, importer, field] = JSON.parse(id) as [number, string, string]
+    let byField = newImporterDeps.get(importer)
+    if (!byField) {
+      byField = new Map()
+      newImporterDeps.set(importer, byField)
+    }
+    let deps = byField.get(field)
+    if (!deps) {
+      deps = new Set()
+      byField.set(field, deps)
+    }
+    deps.add(key)
     const where = `${filePath}: ${importer} ${field}.${key}`
     if (!isObject(entry)) {
       problems.push(`${where} is not a valid dependency entry`)
@@ -713,6 +788,31 @@ export function checkLockfileChange(
     }
     else if (resolved !== expected || expected !== (old ? old[0] : key.toLowerCase())) {
       problems.push(`${where} resolves ${show(entry.version)}, swapping package from ${show(old ? old[0] : key.toLowerCase())}`)
+    }
+  }
+
+  // Verify retained manifest dependencies remain present in the patched pnpm lockfile.
+  if (options.importerManifestDeps) {
+    for (const [importer, depSets] of options.importerManifestDeps) {
+      const optionalSet = depSets.optionalDependencies ?? new Set<string>()
+      for (const field of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
+        const declared = depSets[field]
+        if (!declared || declared.size === 0)
+          continue
+        const present = newImporterDeps.get(importer)?.get(field)
+        for (const depName of declared) {
+          if (field === 'dependencies' && optionalSet.has(depName))
+            continue
+          if (!present?.has(depName))
+            problems.push(`${filePath}: ${importer} ${field} is missing retained manifest dependency ${show(depName)}`)
+        }
+      }
+    }
+  }
+  else if (before !== null) {
+    for (const [, [, , importer, field, key]] of oldImporters) {
+      if (!newImporterDeps.get(importer)?.get(field)?.has(key))
+        problems.push(`${filePath}: ${importer} ${field} removes baseline dependency ${show(key)} without manifest verification`)
     }
   }
 
@@ -889,10 +989,41 @@ function isAllowedNpmRegistryResolvedUrl(
   return decodedPrefix === `/${expectedPackage}`
 }
 
+function npmLockHasResolvedPackage(
+  packages: JsonObject,
+  ownerKey: string,
+  depName: string,
+): boolean {
+  const parts = ownerKey.length > 0 ? ownerKey.split('/') : []
+  for (let i = parts.length; i >= 0; i--) {
+    if (i > 0 && parts[i - 1] === 'node_modules')
+      continue
+    const candidate = i === 0
+      ? `node_modules/${depName}`
+      : `${parts.slice(0, i).join('/')}/node_modules/${depName}`
+    if (Object.hasOwn(packages, candidate) && isObject(packages[candidate]))
+      return true
+  }
+  return false
+}
+
+function npmDepScopesHavePackage(
+  scopes: readonly JsonObject[],
+  depName: string,
+): boolean {
+  for (let i = scopes.length - 1; i >= 0; i--) {
+    const scope = scopes[i]!
+    if (Object.hasOwn(scope, depName) && isObject(scope[depName]))
+      return true
+  }
+  return false
+}
+
 export function checkNpmLockfileChange(
   filePath: string,
   before: string | null,
   after: string | null,
+  options: ManifestGuardOptions = {},
 ): string[] {
   if (after === null) {
     if (before === null)
@@ -920,19 +1051,50 @@ export function checkNpmLockfileChange(
       problems.push(`${filePath}: missing required dependencies graph for lockfileVersion 1`)
   }
 
-  // Validate lockfile v2/v3 `packages` entries.
+  // Validate lockfile v2/v3 `packages` entries and dependency resolution.
   if (next.packages !== undefined && isObject(next.packages)) {
-    for (const [pkgKey, entry] of Object.entries(next.packages)) {
+    const nextPackages = next.packages
+    for (const [pkgKey, entry] of Object.entries(nextPackages)) {
       const oldEntry = oldPackages[pkgKey]
-      if (Object.hasOwn(oldPackages, pkgKey) && deepEqual(oldEntry, entry))
-        continue
+      const unchanged = Object.hasOwn(oldPackages, pkgKey) && deepEqual(oldEntry, entry)
       if (!isObject(entry)) {
-        problems.push(`${filePath}: packages.${pkgKey} is not an object`)
+        if (!unchanged)
+          problems.push(`${filePath}: packages.${pkgKey} is not an object`)
         continue
       }
+      const optionalSet = isObject(entry.optionalDependencies)
+        ? new Set(Object.keys(entry.optionalDependencies))
+        : new Set<string>()
+      const keyPkg = npmLockNodeModulesPackage(pkgKey)
+      if (keyPkg === null) {
+        // Every required dependency declared by an importer in `packages` must resolve in `packages`.
+        for (const field of ['dependencies', 'devDependencies'] as const) {
+          if (!isObject(entry[field]))
+            continue
+          for (const depName of Object.keys(entry[field])) {
+            if (optionalSet.has(depName))
+              continue
+            if (!npmLockHasResolvedPackage(nextPackages, pkgKey, depName))
+              problems.push(`${filePath}: packages.${pkgKey || '(root)'}.${field}.${depName} is missing resolved package entry`)
+          }
+        }
+      }
+      else if (entry.inBundle !== true && entry.extraneous !== true && isObject(entry.dependencies)) {
+        for (const depName of Object.keys(entry.dependencies)) {
+          if (optionalSet.has(depName))
+            continue
+          if (
+            !npmLockHasResolvedPackage(nextPackages, pkgKey, depName)
+            && (before === null || !unchanged || npmLockHasResolvedPackage(oldPackages, pkgKey, depName))
+          ) {
+            problems.push(`${filePath}: packages.${pkgKey}.dependencies.${depName} is missing resolved package entry`)
+          }
+        }
+      }
+      if (unchanged)
+        continue
       if (entry.link === true)
         problems.push(`${filePath}: packages.${pkgKey} adds untrusted link entry`)
-      const keyPkg = npmLockNodeModulesPackage(pkgKey)
       if (keyPkg !== null) {
         const oldAlias = isObject(oldEntry) && typeof oldEntry.name === 'string' ? oldEntry.name.toLowerCase() : keyPkg
         const nextAlias = typeof entry.name === 'string' ? entry.name.toLowerCase() : keyPkg
@@ -960,7 +1122,13 @@ export function checkNpmLockfileChange(
   }
 
   // Validate lockfile v1/v2 `dependencies` tree.
-  const checkDepTree = (where: string, oldDeps: unknown, nextDeps: unknown) => {
+  const checkDepTree = (
+    where: string,
+    oldDeps: unknown,
+    nextDeps: unknown,
+    oldScopes: readonly JsonObject[],
+    nextScopes: readonly JsonObject[],
+  ) => {
     if (nextDeps === undefined)
       return
     if (!isObject(nextDeps)) {
@@ -968,37 +1136,130 @@ export function checkNpmLockfileChange(
       return
     }
     const oldMap = isObject(oldDeps) ? oldDeps : {}
+    const currentOldScopes = [...oldScopes, oldMap]
+    const currentNextScopes = [...nextScopes, nextDeps]
     for (const [name, entry] of Object.entries(nextDeps)) {
       const oldEntry = oldMap[name]
-      if (Object.hasOwn(oldMap, name) && deepEqual(oldEntry, entry))
-        continue
+      const unchanged = Object.hasOwn(oldMap, name) && deepEqual(oldEntry, entry)
       if (!isObject(entry)) {
-        problems.push(`${where}.${name} is not an object`)
+        if (!unchanged)
+          problems.push(`${where}.${name} is not an object`)
         continue
       }
-      const expectedPkg = isObject(oldEntry) ? installedPackage(name, oldEntry.version) : name.toLowerCase()
-      if (typeof entry.version === 'string') {
-        if (!isSafeRegistrySpecifier(entry.version)) {
-          problems.push(`${where}.${name} has untrusted non-registry version ${show(entry.version)}`)
-        }
-        else {
-          const actualPkg = installedPackage(name, entry.version)
-          if (actualPkg !== expectedPkg)
-            problems.push(`${where}.${name} swaps package from ${show(expectedPkg)} to ${show(actualPkg)}`)
+      const childNextScopes = isObject(entry.dependencies) ? [...currentNextScopes, entry.dependencies] : currentNextScopes
+      const childOldScopes = isObject(oldEntry) && isObject(oldEntry.dependencies)
+        ? [...currentOldScopes, oldEntry.dependencies]
+        : currentOldScopes
+      if (entry.optional !== true && isObject(entry.requires)) {
+        for (const reqName of Object.keys(entry.requires)) {
+          if (
+            !npmDepScopesHavePackage(childNextScopes, reqName)
+            && (before === null || !unchanged || npmDepScopesHavePackage(childOldScopes, reqName))
+          ) {
+            problems.push(`${where}.${name}.requires.${reqName} is missing resolved dependency entry`)
+          }
         }
       }
-      if (entry.resolved !== undefined) {
-        if (!isAllowedNpmRegistryResolvedUrl(entry.resolved, expectedPkg))
-          problems.push(`${where}.${name} resolves untrusted URL ${show(entry.resolved)}`)
-        if (typeof entry.integrity !== 'string' || entry.integrity.trim().length === 0)
-          problems.push(`${where}.${name} is missing registry integrity`)
+      if (!unchanged) {
+        const expectedPkg = isObject(oldEntry) ? installedPackage(name, oldEntry.version) : name.toLowerCase()
+        if (typeof entry.version === 'string') {
+          if (!isSafeRegistrySpecifier(entry.version)) {
+            problems.push(`${where}.${name} has untrusted non-registry version ${show(entry.version)}`)
+          }
+          else {
+            const actualPkg = installedPackage(name, entry.version)
+            if (actualPkg !== expectedPkg)
+              problems.push(`${where}.${name} swaps package from ${show(expectedPkg)} to ${show(actualPkg)}`)
+          }
+        }
+        if (entry.resolved !== undefined) {
+          if (!isAllowedNpmRegistryResolvedUrl(entry.resolved, expectedPkg))
+            problems.push(`${where}.${name} resolves untrusted URL ${show(entry.resolved)}`)
+          if (typeof entry.integrity !== 'string' || entry.integrity.trim().length === 0)
+            problems.push(`${where}.${name} is missing registry integrity`)
+        }
       }
       if (entry.dependencies !== undefined)
-        checkDepTree(`${where}.${name}.dependencies`, isObject(oldEntry) ? oldEntry.dependencies : undefined, entry.dependencies)
+        checkDepTree(`${where}.${name}.dependencies`, isObject(oldEntry) ? oldEntry.dependencies : undefined, entry.dependencies, currentOldScopes, currentNextScopes)
     }
   }
   if (next.dependencies !== undefined)
-    checkDepTree(`${filePath}: dependencies`, old.dependencies, next.dependencies)
+    checkDepTree(`${filePath}: dependencies`, old.dependencies, next.dependencies, [], [])
+
+  // Validate retained manifest dependencies against the patched npm lockfile graph.
+  if (options.importerManifestDeps) {
+    for (const [importer, depSets] of options.importerManifestDeps) {
+      const npmImporterKey = importer === '.' ? '' : importer
+      const optionalSet = depSets.optionalDependencies ?? new Set<string>()
+      if (next.lockfileVersion >= 2 && isObject(next.packages)) {
+        const importerEntry = next.packages[npmImporterKey]
+        if (!isObject(importerEntry)) {
+          problems.push(`${filePath}: missing importer entry ${show(npmImporterKey || '(root)')} for retained manifest`)
+          continue
+        }
+        for (const field of ['dependencies', 'devDependencies'] as const) {
+          const declared = depSets[field]
+          if (!declared || declared.size === 0)
+            continue
+          const lockField = isObject(importerEntry[field]) ? importerEntry[field] : {}
+          for (const depName of declared) {
+            if (optionalSet.has(depName))
+              continue
+            if (!Object.hasOwn(lockField, depName))
+              problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field} is missing retained manifest dependency ${show(depName)}`)
+          }
+        }
+      }
+      else if (next.lockfileVersion === 1 && importer === '.' && isObject(next.dependencies)) {
+        for (const field of ['dependencies', 'devDependencies'] as const) {
+          const declared = depSets[field]
+          if (!declared || declared.size === 0)
+            continue
+          for (const depName of declared) {
+            if (optionalSet.has(depName))
+              continue
+            if (!Object.hasOwn(next.dependencies, depName) || !isObject(next.dependencies[depName]))
+              problems.push(`${filePath}: dependencies is missing retained manifest dependency ${show(depName)}`)
+          }
+        }
+      }
+    }
+  }
+  else if (before !== null) {
+    if (next.lockfileVersion >= 2 && isObject(next.packages)) {
+      for (const [pkgKey, oldEntry] of Object.entries(oldPackages)) {
+        if (npmLockNodeModulesPackage(pkgKey) !== null || !isObject(oldEntry))
+          continue
+        const nextEntry = next.packages[pkgKey]
+        if (!isObject(nextEntry)) {
+          problems.push(`${filePath}: removes baseline importer ${show(pkgKey || '(root)')}`)
+          continue
+        }
+        const oldOptional = isObject(oldEntry.optionalDependencies)
+          ? new Set(Object.keys(oldEntry.optionalDependencies))
+          : new Set<string>()
+        for (const field of ['dependencies', 'devDependencies'] as const) {
+          if (!isObject(oldEntry[field]))
+            continue
+          const nextField = isObject(nextEntry[field]) ? nextEntry[field] : {}
+          for (const depName of Object.keys(oldEntry[field])) {
+            if (oldOptional.has(depName))
+              continue
+            if (!Object.hasOwn(nextField, depName))
+              problems.push(`${filePath}: packages.${pkgKey || '(root)'}.${field} removes baseline dependency ${show(depName)} without manifest verification`)
+          }
+        }
+      }
+    }
+    else if (next.lockfileVersion === 1 && isObject(old.dependencies) && isObject(next.dependencies)) {
+      for (const [depName, oldEntry] of Object.entries(old.dependencies)) {
+        if (isObject(oldEntry) && oldEntry.optional === true)
+          continue
+        if (!Object.hasOwn(next.dependencies, depName) || !isObject(next.dependencies[depName]))
+          problems.push(`${filePath}: dependencies removes baseline dependency ${show(depName)} without manifest verification`)
+      }
+    }
+  }
 
   return problems
 }
@@ -1019,7 +1280,7 @@ export function checkManifestChange(
       return checkPackageJsonChange(filePath, before, after, options)
     case 'package-lock.json':
     case 'npm-shrinkwrap.json':
-      return checkNpmLockfileChange(filePath, before, after)
+      return checkNpmLockfileChange(filePath, before, after, options)
     case 'package.yaml':
     case 'package.yml': {
       if (after === null) {

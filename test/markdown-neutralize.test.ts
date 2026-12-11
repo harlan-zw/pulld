@@ -319,7 +319,7 @@ describe('publisher outbound markdown neutralization', () => {
           number: 42,
           state: 'open',
           title: 'wip',
-          body: '### Linked issue\n\nCloses #42\n\n<details><summary>Notes</summary>\n<!-- Fixes #99 -->\n```md\nResolves #100\n```\n</details>',
+          body: '### Linked issue\n\nCloses #42\n\n> ```ts\n> Fixes #101\n> ```\n\n<details><summary>Notes</summary>\n<!-- Fixes #99 -->\n```md\nResolves #100\n```\n</details>',
           user: { login: 'harlan-zw' },
           head: { repo: { full_name: 'harlan-zw/pulld' } },
           html_url: 'https://github.com/harlan-zw/pulld/pull/42',
@@ -345,13 +345,14 @@ describe('publisher outbound markdown neutralization', () => {
       type: 'update_pr',
       prNumber: 42,
       title: 'fix: conform description',
-      body: '### Linked issue\n\nCloses #42\n\nAlso Fixes #99 and Resolves #100 for @alice.',
+      body: '### Linked issue\n\nCloses #42\n\nAlso Fixes #99, Resolves #100, and Fixes #101 for @alice.',
     })
     expect(res._tag).toBe('Ok')
     expect(patches).toHaveLength(1)
     expect(String(patches[0]?.body)).toContain('Closes #42')
     expect(String(patches[0]?.body)).toContain(`F${ZWSP}ixes #99`)
     expect(String(patches[0]?.body)).toContain(`R${ZWSP}esolves #100`)
+    expect(String(patches[0]?.body)).toContain(`F${ZWSP}ixes #101`)
     expect(String(patches[0]?.body)).toContain(`@${ZWSP}alice`)
   })
 })

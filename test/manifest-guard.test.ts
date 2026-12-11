@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defaultVerifyPatch } from '../src/action/verify.ts'
-import { checkHazardousYaml, checkManifestChange, isGuardedManifestPath } from '../src/manifest-guard.ts'
+import { checkHazardousYaml, checkManifestChange, extractManifestDependencySets, isGuardedManifestPath } from '../src/manifest-guard.ts'
 import { evaluateMergeRiskFloor } from '../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES, BUILTIN_SENSITIVE_PATHS } from '../src/presets/policy.ts'
 import { isProtectedPath } from '../src/profile.ts'
@@ -414,7 +414,12 @@ describe('manifest-guard semantic checks', () => {
 
   it('passes cleanly on the repository real pnpm-lock.yaml with a routine semver bump', async () => {
     const realLock = await readFile(new URL('../pnpm-lock.yaml', import.meta.url), 'utf8')
-    expect(checkManifestChange('pnpm-lock.yaml', realLock, realLock)).toEqual([])
+    const realPkg = await readFile(new URL('../package.json', import.meta.url), 'utf8')
+    const depSets = extractManifestDependencySets(realPkg)
+    expect(depSets).not.toBeNull()
+    expect(checkManifestChange('pnpm-lock.yaml', realLock, realLock, {
+      importerManifestDeps: new Map([['.', depSets!]]),
+    })).toEqual([])
   })
 
   it('guards package-lock.json and npm-shrinkwrap.json against untrusted resolved URLs, links, and alias swaps', () => {
@@ -526,6 +531,84 @@ describe('manifest-guard semantic checks', () => {
     expect(checkManifestChange('package-lock.json', beforeWithDirect, hijackViaExistingOrigin).length).toBeGreaterThan(0)
     // Truncated packages graph in lockfileVersion 3 must be rejected.
     expect(checkManifestChange('package-lock.json', before, JSON.stringify({ name: 'demo', lockfileVersion: 3, packages: {} })).length).toBeGreaterThan(0)
+    // Root-only packages map whose root still declares dependencies must be rejected.
+    const rootOnlyMissingResolved = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^2.9.1' } },
+      },
+    })
+    expect(checkManifestChange('package-lock.json', before, rootOnlyMissingResolved).length).toBeGreaterThan(0)
+    // Removing a dependency from package-lock.json is blocked when retained manifest still declares it,
+    // and allowed when the patched manifest also removes it.
+    const removedFromNpmLock = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: {} },
+      },
+    })
+    expect(checkManifestChange('package-lock.json', before, removedFromNpmLock, {
+      importerManifestDeps: new Map([['.', { dependencies: new Set(['yaml']) }]]),
+    }).length).toBeGreaterThan(0)
+    expect(checkManifestChange('package-lock.json', before, removedFromNpmLock).length).toBeGreaterThan(0)
+    expect(checkManifestChange('package-lock.json', before, removedFromNpmLock, {
+      importerManifestDeps: new Map([['.', { dependencies: new Set() }]]),
+    })).toEqual([])
+  })
+
+  it('rejects missing retained manifest dependencies in pnpm-lock.yaml and packageManager/devEngines tampering in package.json', () => {
+    const lockBefore = [
+      'lockfileVersion: \'9.0\'',
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      '      yaml:',
+      '        specifier: 2.9.1',
+      '        version: 2.9.1',
+      'packages:',
+      '  yaml@2.9.1:',
+      '    resolution: {integrity: sha512-aaa}',
+      'snapshots:',
+      '  yaml@2.9.1: {}',
+      '',
+    ].join('\n')
+    const lockRemovedDep = [
+      'lockfileVersion: \'9.0\'',
+      'importers:',
+      '  .: {}',
+      'packages: {}',
+      'snapshots: {}',
+      '',
+    ].join('\n')
+    // Blocked when retained manifest still declares yaml, and fail-closed without manifest context.
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockRemovedDep, {
+      importerManifestDeps: new Map([['.', { dependencies: new Set(['yaml']) }]]),
+    }).length).toBeGreaterThan(0)
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockRemovedDep).length).toBeGreaterThan(0)
+    // Allowed when the patched manifest confirms yaml was removed.
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockRemovedDep, {
+      importerManifestDeps: new Map([['.', { dependencies: new Set() }]]),
+    })).toEqual([])
+
+    // Removing packageManager pin or tampering with devEngines must be blocked.
+    const pkgWithPin = JSON.stringify({
+      name: 'demo',
+      packageManager: 'pnpm@10.0.0',
+      devEngines: { packageManager: { name: 'pnpm', version: '10.0.0' } },
+    })
+    const pkgDroppedPin = JSON.stringify({
+      name: 'demo',
+      devEngines: { packageManager: { name: 'pnpm', version: '10.0.0' } },
+    })
+    const pkgSwappedDevEngine = JSON.stringify({
+      name: 'demo',
+      packageManager: 'pnpm@10.0.0',
+      devEngines: { packageManager: { name: 'npm', version: '10.0.0' } },
+    })
+    expect(checkManifestChange('package.json', pkgWithPin, pkgDroppedPin).length).toBeGreaterThan(0)
+    expect(checkManifestChange('package.json', pkgWithPin, pkgSwappedDevEngine).length).toBeGreaterThan(0)
   })
 
   it('scopes lockfile transitive alias approvals per parent package and validates new workspace links against existing importers', () => {

@@ -342,6 +342,44 @@ function extractIssueReferenceAfter(text: string, end: number): string | null {
   return matchRef(text.slice(pos, pos + 256))
 }
 
+function findCodeRegionsForRefExtraction(text: string): Span[] {
+  if (/\r(?!\n)/.test(text))
+    return [[0, text.length]]
+  const blocks: Span[] = []
+  let open: { start: number, char: '`' | '~', len: number, nested: boolean } | null = null
+  let offset = 0
+  const lines = text.split('\n')
+  for (const raw of lines) {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+    const end = offset + raw.length
+    if (open) {
+      const candidate = open.nested ? stripBlockPrefixes(line) : line
+      if (isClosingFenceLine(candidate, open.char, open.len)) {
+        blocks.push([open.start, end])
+        open = null
+      }
+    }
+    else {
+      const opener = parseOpeningFence(line)
+      if (opener) {
+        open = { start: offset, ...opener, nested: false }
+      }
+      else {
+        const inner = stripBlockPrefixes(line)
+        if (inner !== line) {
+          const nestedOpener = parseOpeningFence(inner)
+          if (nestedOpener)
+            open = { start: offset, ...nestedOpener, nested: true }
+        }
+      }
+    }
+    offset = end + 1
+  }
+  if (open)
+    blocks.push([open.start, text.length])
+  return blocks
+}
+
 /**
  * Extracts normalized issue references closed by GitHub auto-closing keywords in `text`
  * (e.g. `#42`, `owner/repo#42`), skipping keywords inside URLs or paths.
@@ -353,9 +391,7 @@ export function extractClosingIssueRefs(text: string): Set<string> {
   // Exclude HTML comments (`<!-- ... -->`) and code blocks/spans so hidden or example text
   // cannot allowlist closing keywords during PR conformance edits.
   const visible = text.replace(/<!--[\s\S]*?-->/g, ' ')
-  const fences = findFencedBlocks(visible, true, false)
-  if (fences === null)
-    return refs
+  const fences = findCodeRegionsForRefExtraction(visible)
   const codeSpans: Span[] = [...fences, ...findInlineCodeSpans(visible, fences)]
   const urlSpans = collectPatternSpans(visible, URL_PATTERN)
   CLOSING_KEYWORD.lastIndex = 0

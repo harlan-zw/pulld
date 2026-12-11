@@ -1,3 +1,4 @@
+import type { ManifestDependencySets } from '../manifest-guard.ts'
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
@@ -8,7 +9,13 @@ import { tmpdir } from 'node:os'
 import { join, posix as posixPath } from 'node:path'
 import { promisify } from 'node:util'
 import { githubId, githubObject } from '../github-auth.ts'
-import { checkManifestChange, extractLockfileBaselineImporters, isGuardedManifestPath } from '../manifest-guard.ts'
+import {
+  checkManifestChange,
+  extractLockfileBaselineImporters,
+  extractManifestDependencySets,
+  extractNpmLockfileBaselineImporters,
+  isGuardedManifestPath,
+} from '../manifest-guard.ts'
 import { isProtectedPath } from '../profile.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
 import { neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../scrubber.ts'
@@ -428,31 +435,59 @@ export async function publishProposePatch(
             return pair
           }
           let workspacePackageNames: Map<string, string> | undefined
-          if (!options.runGit && manifestPath.toLowerCase().endsWith('pnpm-lock.yaml') && pair.value.before !== null) {
-            workspacePackageNames = new Map<string, string>()
+          let importerManifestDeps: Map<string, ManifestDependencySets> | undefined
+          const lowerManifestPath = manifestPath.toLowerCase()
+          const isPnpmLock = lowerManifestPath === 'pnpm-lock.yaml' || lowerManifestPath.endsWith('/pnpm-lock.yaml')
+          const isNpmLock = lowerManifestPath === 'package-lock.json'
+            || lowerManifestPath.endsWith('/package-lock.json')
+            || lowerManifestPath === 'npm-shrinkwrap.json'
+            || lowerManifestPath.endsWith('/npm-shrinkwrap.json')
+          if (!options.runGit && (isPnpmLock || isNpmLock)) {
             const lockDir = manifestPath.includes('/') ? manifestPath.slice(0, manifestPath.lastIndexOf('/')) : ''
-            for (const importer of extractLockfileBaselineImporters(pair.value.before)) {
+            const importers = isPnpmLock
+              ? new Set([...extractLockfileBaselineImporters(pair.value.before), ...extractLockfileBaselineImporters(pair.value.after)])
+              : new Set([...extractNpmLockfileBaselineImporters(pair.value.before), ...extractNpmLockfileBaselineImporters(pair.value.after)])
+            if (isPnpmLock && pair.value.before !== null)
+              workspacePackageNames = new Map<string, string>()
+            const loadedManifestDeps = new Map<string, ManifestDependencySets>()
+            for (const importer of importers) {
               const pkgRel = importer === '.'
                 ? (lockDir ? `${lockDir}/package.json` : 'package.json')
                 : posixPath.normalize(lockDir ? `${lockDir}/${importer}/package.json` : `${importer}/package.json`)
               if (pkgRel.startsWith('../') || pkgRel.startsWith('/'))
                 continue
-              const pkgText = await execFileAsync('git', ['show', `HEAD:${pkgRel}`], {
+              if (workspacePackageNames) {
+                const basePkgText = await execFileAsync('git', ['show', `HEAD:${pkgRel}`], {
+                  cwd: options.workspaceDir!,
+                  encoding: 'buffer',
+                  maxBuffer: 2 * 1024 * 1024,
+                }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
+                if (basePkgText !== null) {
+                  try {
+                    const parsed = JSON.parse(basePkgText) as { name?: unknown }
+                    if (typeof parsed.name === 'string' && parsed.name.trim().length > 0)
+                      workspacePackageNames.set(importer, parsed.name.trim().toLowerCase())
+                  }
+                  catch {
+                    // Ignore unparseable baseline importer package.json.
+                  }
+                }
+              }
+              const stagedPkgText = await execFileAsync('git', ['show', `:${pkgRel}`], {
                 cwd: options.workspaceDir!,
                 encoding: 'buffer',
                 maxBuffer: 2 * 1024 * 1024,
               }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
-              if (pkgText !== null) {
-                try {
-                  const parsed = JSON.parse(pkgText) as { name?: unknown }
-                  if (typeof parsed.name === 'string' && parsed.name.trim().length > 0)
-                    workspacePackageNames.set(importer, parsed.name.trim().toLowerCase())
-                }
-                catch {
-                  // Ignore unparseable baseline importer package.json.
-                }
+              if (stagedPkgText !== null) {
+                const depSets = extractManifestDependencySets(stagedPkgText)
+                if (depSets === null)
+                  manifestProblems.push(`${pkgRel}: is not a valid JSON object`)
+                else
+                  loadedManifestDeps.set(importer, depSets)
               }
             }
+            if (loadedManifestDeps.size > 0)
+              importerManifestDeps = loadedManifestDeps
           }
           manifestProblems.push(
             ...checkManifestChange(
@@ -462,6 +497,7 @@ export async function publishProposePatch(
               {
                 ...(options.allowManifestScriptsChange ? { allowScriptsChange: true } : {}),
                 ...(workspacePackageNames ? { workspacePackageNames } : {}),
+                ...(importerManifestDeps ? { importerManifestDeps } : {}),
               },
             ),
           )
