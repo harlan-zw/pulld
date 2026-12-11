@@ -3460,6 +3460,21 @@ describe('examples/automations/daily-checkin.ts', () => {
       },
     })).rejects.toThrow()
 
+    // Non-UTF-8 / UTF-16LE collector files fail closed when collect-secrets is set
+    const utf16Dir = await createTempDir('pulld-collect-utf16-')
+    const utf16Script = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(utf16Dir, 'context.json')}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${join(utf16Dir, 'output.log')}"`)
+    await expect(execFileAsync('bash', ['-c', utf16Script], {
+      cwd: utf16Dir,
+      env: {
+        PATH: testPath,
+        HOME: utf16Dir,
+        COLLECT_COMMAND: 'node -e \'require("node:fs").writeFileSync("utf16.bin", Buffer.from(process.env.CHECKIN_API_KEY, "utf16le"))\'',
+        COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: 'utf16_secret_555' }),
+      },
+    })).rejects.toThrow()
+
     // Oversized (>10 MiB) collector report fails closed when collect-secrets is set
     const oversizedDir = await createTempDir('pulld-collect-oversized-')
     const oversizedScript = collectStep!.run!

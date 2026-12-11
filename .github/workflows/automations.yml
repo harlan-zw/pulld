@@ -717,7 +717,7 @@ jobs:
             }
 
             if (sortedTargets.length > 0) {
-              const targetBuffers = sortedTargets.map(t => Buffer.from(t, "utf8"))
+              const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
               const afterFiles = snapshotWorkspace(workspaceRoot, roProtectedDirs, null)
               for (const [fullPath, sig] of afterFiles.entries()) {
                 const changed = beforeFiles.get(fullPath) !== sig
@@ -737,12 +737,15 @@ jobs:
                 if (st.size === 0)
                   continue
                 const buf = fs.readFileSync(fullPath)
-                if (buf.includes(0)) {
-                  if (targetBuffers.some(tb => tb.length > 0 && buf.includes(tb)))
-                    throw new Error(`Collector binary file "${relPath}" contains a collect-secrets value and cannot be redacted safely.`)
-                  continue
+                if (buf.includes(0))
+                  throw new Error(`Collector wrote binary or NUL-containing file "${relPath}" while collect-secrets is set; refusing to pass unverified binary output to Pulld.`)
+                let text
+                try {
+                  text = utf8Decoder.decode(buf)
                 }
-                const text = buf.toString("utf8")
+                catch {
+                  throw new Error(`Collector wrote non-UTF-8 file "${relPath}" while collect-secrets is set; refusing to pass undecodable output to Pulld.`)
+                }
                 const result = scrubFileText(text)
                 if (result.changed)
                   fs.writeFileSync(fullPath, result.text, "utf8")
