@@ -657,9 +657,8 @@ jobs:
               if (formEncoded !== uriEncoded && formEncoded !== plusEncoded)
                 addPercentVariants(formEncoded)
             }
-            for (const value of Object.values(parsedSecrets)) {
-              if (value.length === 0)
-                continue
+            const secretValues = Object.values(parsedSecrets).filter(v => v.length > 0)
+            for (const value of secretValues) {
               addScrubVariant(value)
               addEncodedVariants(value)
               for (const line of value.split(/\r?\n/)) {
@@ -669,17 +668,50 @@ jobs:
                   addEncodedVariants(line)
                 }
               }
-              if (value.length >= 8)
+              if (value.length >= 8) {
                 scrubTargets.add(Buffer.from(value, "utf8").toString("base64"))
+                scrubTargets.add(Buffer.from(`${value}:`, "utf8").toString("base64"))
+                scrubTargets.add(Buffer.from(`:${value}`, "utf8").toString("base64"))
+              }
+            }
+            if (secretValues.length >= 2 && secretValues.length <= 16) {
+              for (let i = 0; i < secretValues.length; i++) {
+                for (let j = 0; j < secretValues.length; j++) {
+                  if (i === j)
+                    continue
+                  const combined = `${secretValues[i]}:${secretValues[j]}`
+                  if (combined.length >= 6)
+                    scrubTargets.add(Buffer.from(combined, "utf8").toString("base64"))
+                }
+              }
             }
             const sortedTargets = [...scrubTargets].sort((a, b) => b.length - a.length)
+            const containsTarget = (input) => sortedTargets.some(t => input.includes(t))
+            const AUTH_HEADER_KEY = /^(?:proxy-)?authorization$/i
+            const AUTH_HEADER_INLINE_RE = /\b((?:proxy-)?authorization\s*[:=]\s*)(?:(?:basic|bearer|digest|token|apikey)\s+)?[^\r\n"\x27,;}\]\\]+/gi
+            const BASIC_AUTH_TOKEN_RE = /\b(basic\s+)([A-Za-z0-9+/]{4,}={0,2})\b/gi
+            const scrubAuthCredentials = (input) => {
+              let out = input.replace(AUTH_HEADER_INLINE_RE, "$1[REDACTED]")
+              out = out.replace(BASIC_AUTH_TOKEN_RE, (match, prefix, token) => {
+                try {
+                  const decoded = Buffer.from(token, "base64").toString("utf8")
+                  const isPrintableBasicPair = decoded.includes(":") && /^[\x20-\x7E]+$/.test(decoded)
+                  if (isPrintableBasicPair || containsTarget(decoded))
+                    return `${prefix}[REDACTED]`
+                }
+                catch {
+                  // Ignore non-base64 tokens.
+                }
+                return match
+              })
+              return out
+            }
             const scrubText = (input) => {
-              let out = input
+              let out = scrubAuthCredentials(input)
               for (const target of sortedTargets)
                 out = out.replaceAll(target, "[REDACTED]")
               return out
             }
-            const containsTarget = (input) => sortedTargets.some(t => input.includes(t))
             const decodeTextEscapes = (input) => input
               .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (match, hex) => {
                 const cp = Number.parseInt(hex, 16)
@@ -692,7 +724,7 @@ jobs:
               let next = scrubText(input)
               for (let pass = 0; pass < 3; pass++) {
                 const decoded = decodeTextEscapes(next)
-                if (decoded === next || !containsTarget(decoded))
+                if (decoded === next || (!containsTarget(decoded) && scrubAuthCredentials(decoded) === decoded))
                   break
                 next = scrubText(decoded)
               }
@@ -723,7 +755,13 @@ jobs:
                     const nextKey = scrubEscapedText(k)
                     if (nextKey !== k)
                       changed = true
-                    out[nextKey] = walk(v)
+                    if (AUTH_HEADER_KEY.test(nextKey) && (typeof v === "string" || Array.isArray(v))) {
+                      changed = true
+                      out[nextKey] = Array.isArray(v) ? v.map(() => "[REDACTED]") : "[REDACTED]"
+                    }
+                    else {
+                      out[nextKey] = walk(v)
+                    }
                   }
                   return out
                 }
@@ -735,7 +773,13 @@ jobs:
               const parsed = JSON.parse(text)
               const { value, changed } = scrubJsonTree(parsed)
               const hasEscapes = /\\(?:u[0-9a-f]{4}|u\{[0-9a-f]{1,6}\}|x[0-9a-f]{2}|\/)/i.test(text)
-              if (changed || containsTarget(text) || (hasEscapes && containsTarget(decodeTextEscapes(text)))) {
+              const decodedEscapes = hasEscapes ? decodeTextEscapes(text) : text
+              if (
+                changed
+                || containsTarget(text)
+                || scrubAuthCredentials(text) !== text
+                || (hasEscapes && (containsTarget(decodedEscapes) || scrubAuthCredentials(decodedEscapes) !== decodedEscapes))
+              ) {
                 const serialized = JSON.stringify(value, null, indent)
                 if (containsTarget(serialized) || containsTarget(decodeTextEscapes(serialized)))
                   throw new Error("Collector JSON output still matches a collect-secrets value after tree redaction.")

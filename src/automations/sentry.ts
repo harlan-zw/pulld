@@ -354,6 +354,10 @@ export default async function sentryCheckin(ctx: AutomationContext): Promise<Aut
   if (shouldSkipUnchanged(issues, ctx.stateIssue))
     return null
 
+  const allowedTools = ctx.allowedTools === undefined || ctx.allowedTools.includes('pr-list')
+    ? ['sentry-issue', 'pr-list']
+    : ['sentry-issue']
+
   return {
     prompt: 'Triage the top unresolved Sentry issues in .pulld-context.json. Use `pulld tool sentry-issue --issue-id <id>` to inspect allowlisted stack frames and error metadata, propose a minimal verified fix PR for the highest-impact root cause when practical, and update the tracking issue with `upsert_issue` (include each triaged issue shortId and Sentry permalink).',
     context: {
@@ -361,7 +365,7 @@ export default async function sentryCheckin(ctx: AutomationContext): Promise<Aut
       projects,
       issues,
     },
-    allowedTools: ['sentry-issue', 'pr-list'],
+    allowedTools,
     allowedOutputs: ['propose_patch', 'upsert_issue', 'comment'],
     priority: 10,
   }

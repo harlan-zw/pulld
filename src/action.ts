@@ -1621,6 +1621,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       repository: options.repository,
       headSha: options.headSha,
       ...(stateKey ? { stateKey } : {}),
+      ...(workflowAllowedTools !== undefined ? { allowedTools: workflowAllowedTools } : {}),
       stateIssue,
       ...(automationToken ? { githubToken: automationToken } : {}),
       ...(validatedScriptEnv ? { scriptEnv: validatedScriptEnv } : {}),

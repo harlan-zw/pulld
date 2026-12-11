@@ -106,6 +106,8 @@ export interface AutomationContext {
   workspaceDir: string
   stateKey?: string
   stateIssue: StateIssueContext | null
+  /** Optional workflow-configured tool allowlist ceiling, when explicitly restricted by the caller. */
+  allowedTools?: readonly string[]
   /** Read-only map of secrets explicitly declared via `export const secrets = [...]`. */
   secrets?: Readonly<Record<string, string>>
   /** Read-only map of sanitized non-secret environment variables. */
@@ -186,6 +188,7 @@ export interface RunAutomationScriptOptions {
   baseRef?: string
   stateKey?: string
   stateIssue?: StateIssueContext | null
+  allowedTools?: readonly string[]
   githubToken?: string
   env?: NodeJS.ProcessEnv
   /** Non-secret caller configuration variables exposed strictly on `ctx.env` (never forwarded to `gh` or `exec` subprocesses). */
@@ -1196,6 +1199,7 @@ const handleMessage = async (msg) => {
         headSha: msg.ctx.headSha,
         workspaceDir: msg.ctx.workspaceDir,
         ...(msg.ctx.stateKey !== undefined ? { stateKey: msg.ctx.stateKey } : {}),
+        ...(Array.isArray(msg.ctx.allowedTools) ? { allowedTools: Object.freeze([...msg.ctx.allowedTools]) } : {}),
         stateIssue: msg.ctx.stateIssue ?? null,
         secrets: Object.freeze({ ...secrets }),
         env: Object.freeze({ ...(msg.ctx.env ?? {}) }),
@@ -2204,6 +2208,7 @@ export async function runAutomationModule(
               headSha: options.headSha,
               workspaceDir: workspaceReal.value,
               ...(options.stateKey !== undefined ? { stateKey: options.stateKey } : {}),
+              ...(options.allowedTools !== undefined ? { allowedTools: [...options.allowedTools] } : {}),
               stateIssue: options.stateIssue ?? null,
               secrets: resolvedSecretsRes.value,
               env: nonSecretCtxEnv,
@@ -2568,6 +2573,7 @@ export async function runBuiltinAutomationModule(
     headSha: options.headSha,
     workspaceDir: workspaceReal.value,
     ...(options.stateKey !== undefined ? { stateKey: options.stateKey } : {}),
+    ...(options.allowedTools !== undefined ? { allowedTools: Object.freeze([...options.allowedTools]) } : {}),
     stateIssue: options.stateIssue ?? null,
     secrets: Object.freeze({ ...resolvedSecretsRes.value }),
     env: Object.freeze({ ...nonSecretCtxEnv }),

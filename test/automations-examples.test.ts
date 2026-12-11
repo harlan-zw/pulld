@@ -336,13 +336,14 @@ describe('examples/automations/sentry.ts', () => {
 
     for (const mode of ['builtin', 'example'] as const) {
       const env = { PATH: process.env.PATH, SENTRY_ORG: 'acme', SENTRY_PROJECTS: 'web,worker' }
-      const runSentry = (stateIssue: StateIssueContext | null = null) => mode === 'builtin'
+      const runSentry = (stateIssue: StateIssueContext | null = null, allowedTools?: readonly string[]) => mode === 'builtin'
         ? runBuiltinAutomationModule({
             routine: 'sentry',
             workspaceDir: REPO_ROOT,
             repository: 'acme/site',
             headSha: 'abc1234',
             stateIssue,
+            ...(allowedTools !== undefined ? { allowedTools } : {}),
             scriptEnv: { SENTRY_ORG: 'acme', SENTRY_PROJECTS: 'web,worker' },
             toolSecrets: { SENTRY_AUTH_TOKEN: secret },
             strictToolSecrets: true,
@@ -354,6 +355,7 @@ describe('examples/automations/sentry.ts', () => {
             repository: 'acme/site',
             headSha: 'abc1234',
             stateIssue,
+            ...(allowedTools !== undefined ? { allowedTools } : {}),
             env,
             toolSecrets: { SENTRY_AUTH_TOKEN: secret },
             strictToolSecrets: true,
@@ -380,6 +382,12 @@ describe('examples/automations/sentry.ts', () => {
           permalink: 'https://sentry.io/issues/102/',
         })
       }
+
+      // 1b. Respects explicit workflow tool allowlist ceiling omitting pr-list
+      const restrictedTools = await runSentry(null, ['sentry-issue'])
+      expect(restrictedTools._tag).toBe('Ok')
+      if (restrictedTools._tag === 'Ok' && restrictedTools.value.decision._tag === 'InvokeAgent')
+        expect(restrictedTools.value.decision.allowedTools).toEqual(['sentry-issue'])
 
       // 2. Recent state issue tracking all top 8 issues -> zero-token Skip
       const recentTrackedIssue: StateIssueContext = {
@@ -3400,15 +3408,16 @@ describe('examples/automations/daily-checkin.ts', () => {
     const shortSecret = 'z9!'
     const numericSecret = '84729103'
     const spacedSecret = 'bearer tok value!#42'
+    const basicAuthToken = Buffer.from(`api:${collectSecret}`, 'utf8').toString('base64')
     const leakedParentToken = 'ghp_parent_runner_token_do_not_expose'
-    // Write a JSON report using standard JSON escaping (\" and \\), Unicode escaping (\u0063 for 'c'), form encoding (+ for spaces), AND a numeric secret scalar
+    // Write a JSON report using standard JSON escaping (\" and \\), Unicode escaping (\u0063 for 'c'), form encoding (+ for spaces), Basic auth headers, AND a numeric secret scalar
     const { stdout } = await execFileAsync('bash', ['-c', scriptBody], {
       cwd: tempDir,
       env: {
         PATH: testPath,
         HOME: fakeHostHome,
         GITHUB_TOKEN: leakedParentToken,
-        COLLECT_COMMAND: `printf "home=%s secret=%s short=%s num=%s parent=%s form=%s host_canary=%s\\n" "$HOME" "$CHECKIN_API_KEY" "$SHORT_PIN" "$NUMERIC_PIN" "$(printenv GITHUB_TOKEN || echo unset)" "bearer+tok+value%21%2342" "$(cat '${hostCanaryPath}' 2>/dev/null || echo blocked)"; node -e 'const fs=require("node:fs"); const raw=JSON.stringify({leaked:process.env.CHECKIN_API_KEY, pin:process.env.SHORT_PIN, code:Number(process.env.NUMERIC_PIN), qs:new URLSearchParams({k:process.env.SPACED_KEY}).toString()}).replace("ck_live","\\\\u0063k_live"); fs.writeFileSync(".checkin.json", raw)'; mkdir -p reports && printf "report=%s form=%s\\n" "$CHECKIN_API_KEY" "bearer+tok+value%21%2342" > reports/custom.txt`,
+        COLLECT_COMMAND: `printf "home=%s secret=%s short=%s num=%s parent=%s form=%s host_canary=%s\\nAuthorization: Basic %s\\nBasic checks passed\\n" "$HOME" "$CHECKIN_API_KEY" "$SHORT_PIN" "$NUMERIC_PIN" "$(printenv GITHUB_TOKEN || echo unset)" "bearer+tok+value%21%2342" "$(cat '${hostCanaryPath}' 2>/dev/null || echo blocked)" "${basicAuthToken}"; node -e 'const fs=require("node:fs"); const raw=JSON.stringify({leaked:process.env.CHECKIN_API_KEY, pin:process.env.SHORT_PIN, code:Number(process.env.NUMERIC_PIN), qs:new URLSearchParams({k:process.env.SPACED_KEY}).toString(), headers:{Authorization:"Basic ${basicAuthToken}"}}).replace("ck_live","\\\\u0063k_live"); fs.writeFileSync(".checkin.json", raw)'; mkdir -p reports && printf "report=%s form=%s Proxy-Authorization: Basic %s\\n" "$CHECKIN_API_KEY" "bearer+tok+value%21%2342" "${basicAuthToken}" > reports/custom.txt`,
         COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: collectSecret, SHORT_PIN: shortSecret, NUMERIC_PIN: numericSecret, SPACED_KEY: spacedSecret }),
       },
     })
@@ -3426,31 +3435,37 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(writtenCtx.collectOutput).toContain('short=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('num=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('form=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('Authorization: [REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('Basic checks passed')
     expect(writtenCtx.collectOutput).toContain('parent=unset')
     expect(writtenCtx.collectOutput).not.toContain(collectSecret)
     expect(writtenCtx.collectOutput).not.toContain(shortSecret)
     expect(writtenCtx.collectOutput).not.toContain(numericSecret)
     expect(writtenCtx.collectOutput).not.toContain('bearer+tok+value')
+    expect(writtenCtx.collectOutput).not.toContain(basicAuthToken)
     expect(writtenCtx.collectOutput).not.toContain(leakedParentToken)
     if (hasRealBwrap) {
       expect(writtenCtx.collectOutput).toContain('host_canary=blocked')
       expect(writtenCtx.collectOutput).not.toContain('host_home_secret_canary')
     }
 
-    // Report files written by collect-command (including Unicode/JSON-escaped, form-encoded, and numeric scalars in .checkin.json) are scrubbed before snapshotting
+    // Report files written by collect-command (including Unicode/JSON-escaped, form-encoded, Basic auth, and numeric scalars in .checkin.json) are scrubbed before snapshotting
     const checkinFile = await readFile(join(tempDir, '.checkin.json'), 'utf8')
-    const parsedCheckin = JSON.parse(checkinFile) as { leaked: string, pin: string, code: string, qs: string }
+    const parsedCheckin = JSON.parse(checkinFile) as { leaked: string, pin: string, code: string, qs: string, headers: { Authorization: string } }
     expect(parsedCheckin.leaked).toBe('[REDACTED]')
     expect(parsedCheckin.pin).toBe('[REDACTED]')
     expect(parsedCheckin.code).toBe('[REDACTED]')
     expect(parsedCheckin.qs).toBe('k=[REDACTED]')
+    expect(parsedCheckin.headers.Authorization).toBe('[REDACTED]')
     expect(checkinFile).not.toContain('987654321')
     expect(checkinFile).not.toContain(shortSecret)
     expect(checkinFile).not.toContain(numericSecret)
     expect(checkinFile).not.toContain('bearer+tok+value')
+    expect(checkinFile).not.toContain(basicAuthToken)
     const nestedReport = await readFile(join(tempDir, 'reports/custom.txt'), 'utf8')
     expect(nestedReport).not.toContain(collectSecret)
     expect(nestedReport).not.toContain('bearer+tok+value')
+    expect(nestedReport).not.toContain(basicAuthToken)
     expect(nestedReport).toContain('[REDACTED]')
 
     // Duplicate-key JSON secret (including Unicode-escaped earlier key) where JSON.parse drops the earlier secret key must still be re-serialized without the raw secret
