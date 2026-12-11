@@ -32,7 +32,7 @@ export function toolBrokerEnv(ctx: DriverRunContext): Record<string, string> {
 
 const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   comment: '{"type":"comment","target":"issue"|"pr","number":<int>,"body":"<markdown>"}',
-  post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","worth":<0-5>,"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
+  post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
   reply_review_comment: '{"type":"reply_review_comment","prNumber":<int>,"commentId":<int>,"body":"<markdown>"}',
   set_labels: '{"type":"set_labels","number":<int>,"add":["<label>"],"remove":["<label>"]}',
   propose_patch: '{"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<unified diff>","branchName":"<optional>","baseBranch":"<parent-branch>","draft":false,"targetPrNumber":<optional int>}',
@@ -138,10 +138,30 @@ export function buildDriverSystemPrompt(
     '- Answer first. Short lines, plain words, active voice.',
     '- Never write filler intros ("Thanks, this is a well-structured feature..."), "Checked and fine" walls, or apologies about not running tests.',
     '- Never use em dashes or hyphens as dashes.',
-    '- For `post_review`, emit ONLY the `pulld-proposals` block (no pre-JSON narrative summary or test-running apologies), always populate `findings` (use `[]` when clean), and keep `body` empty (`""`) or a single sentence under 160 chars; Pulld renders the canonical status comment and inline cards automatically.',
-    '- Score each finding with `severity` (`critical|high|medium|low`) and `confidence` (0 to 100): `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` is hidden as noise. Populate `worth`, `visionFit`, and `scopeFit` when reviewing PRs; do not explain scores in prose.',
     '- Use `report_harness_issue` if the Pulld harness or sandbox breaks; name what is broken and never include secret values or raw credentials.',
   )
+
+  if (allowed.includes('post_review')) {
+    sections.push(
+      '- For `post_review`, emit ONLY the `pulld-proposals` block (no pre-JSON narrative summary or test-running apologies), always populate `findings` (use `[]` when clean), and keep `body` empty (`""`) or a single sentence under 160 chars; Pulld renders the canonical status comment and inline cards automatically.',
+      '- Populate `value` (0 to 100), `valueSignals` (`impact`, `craft`, `proof`), `visionFit`, and `scopeFit` when reviewing PRs; do not explain scores in prose.',
+      '',
+      '## Finding Calibration',
+      '- Blocking threshold: `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` confidence is hidden as noise.',
+      '- Severity anchors: `critical` = exploitable security flaw, data loss, or guaranteed crash; `high` = broken core behavior, silent corruption, or contract regression; `medium` = bounded edge case, degraded error handling, or missing guard; `low` = minor cleanup.',
+      '- Confidence anchors: `90-100` = directly verified in the diff with a concrete failure path; `75-89` = strong code-backed defect with minor runtime assumptions; `60-74` = plausible risk needing confirmation; `< 60` = speculative (omit unless concrete).',
+      '- Avoid severity or confidence inflation: reserve blocking scores for verifiable defects you can prove from the changed code, not stylistic preferences or hypothetical refactors.',
+      '',
+      '## PR Value Calibration (0 to 100)',
+      '- Score `value` as a calibrated integer from 0 to 100 (with `valueSignals`: `impact` 45%, `craft` 35%, `proof` 20%):',
+      '  - `90-100` (exceptional): high-leverage production fix, security hardening, or flagship feature with clean design and strong test proof.',
+      '  - `70-89` (solid): clear user or maintainer benefit, focused diff, clean implementation, and solid verification.',
+      '  - `40-69` (mixed): modest improvement, routine maintenance, partial test proof, or notable trade-offs/open findings.',
+      '  - `1-39` (low): marginal churn, speculative refactor, or unclear benefit; `0` (reject): wrong premise, misaligned with repository vision, or net-negative change.',
+      '- Use the full integer range (for example `73`, `84`, `91`): avoid clustering at `80` or rounding everything to multiples of 10.',
+      '- High `value` measures upside and quality, not blast radius: a clean, high-value change can still be low risk and safe to merge.',
+    )
+  }
 
   if (allowed.includes('propose_patch')) {
     sections.push(

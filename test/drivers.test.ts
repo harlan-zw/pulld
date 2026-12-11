@@ -201,10 +201,13 @@ describe('proposals & prompts', () => {
 
     const reviewPrompt = buildDriverSystemPrompt(makeJob({ allowedOutputs: ['post_review'] }))
     expect(reviewPrompt).toContain('"findings"')
+    expect(reviewPrompt).toContain('"value":<0-100>')
+    expect(reviewPrompt).toContain('"valueSignals"')
     expect(reviewPrompt).toContain('Never use em dashes or hyphens as dashes.')
     expect(reviewPrompt).toContain('emit ONLY the `pulld-proposals` block')
-    expect(reviewPrompt).toContain('Populate `worth`, `visionFit`, and `scopeFit` when reviewing PRs')
-    expect(reviewPrompt).not.toContain('Omit `worth`')
+    expect(reviewPrompt).toContain('Populate `value` (0 to 100), `valueSignals` (`impact`, `craft`, `proof`), `visionFit`, and `scopeFit` when reviewing PRs')
+    expect(reviewPrompt).toContain('## Finding Calibration')
+    expect(reviewPrompt).toContain('## PR Value Calibration (0 to 100)')
     expect(reviewPrompt).not.toContain('reply_review_comment:')
     expect(reviewPrompt).not.toContain('enable_auto_merge:')
 

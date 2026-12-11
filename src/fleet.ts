@@ -23,7 +23,7 @@ import {
   renderOutcomeHealthSection,
 } from './outcomes.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
-import { assessPullRequest } from './presets/scoring.ts'
+import { assessPullRequest, sanitizeValue, valueToWorth } from './presets/scoring.ts'
 import {
   isTrustedBotAuthor,
   isTrustedStateAuthor,
@@ -141,6 +141,7 @@ function isSafeHttpUrl(value: string): boolean {
 
 function parseOverviewReviewComment(body: string): {
   worth: WorthTier
+  value?: number
   isBlocked: boolean
   isDelicate: boolean
   isReady: boolean
@@ -148,12 +149,16 @@ function parseOverviewReviewComment(body: string): {
 } {
   const headline = extractStatusHeadline(body) ?? ''
   const valueMatch = /\bV(\d{1,3})\b/.exec(headline) ?? /\bV(\d{1,3})\b/.exec(body)
-  const worth: WorthTier = valueMatch?.[1] !== undefined
-    ? Math.max(1, Math.min(5, Math.round(Number(valueMatch[1]) / 20))) as WorthTier
+  const parsedValue = valueMatch?.[1] !== undefined
+    ? sanitizeValue(Number(valueMatch[1]))
+    : undefined
+  const worth: WorthTier = parsedValue !== undefined
+    ? valueToWorth(parsedValue)
     : 3
 
   return {
     worth,
+    ...(parsedValue !== undefined ? { value: parsedValue } : {}),
     isBlocked: /^(?:blocked|changes needed)\b/i.test(headline),
     isDelicate: /^delicate\b/i.test(headline),
     isReady: /^(?:ready|fast)\b/i.test(headline),
@@ -410,6 +415,13 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
 
       const assessment = assessPullRequest({
         worth: overview ? (overview.isReject ? 0 : overview.worth) : 3,
+        ...(overview
+          ? (overview.isReject
+              ? { value: 0 }
+              : overview.value !== undefined
+                ? { value: overview.value }
+                : {})
+          : {}),
         floor,
         ...(overview?.isDelicate ? { agentEase: Math.min(floor.easeFloor, repoConfig.policy.delicateMaxEase) as EaseTier } : {}),
         ciStatus: overview ? await readHeadCiStatus(pr) : 'pending',

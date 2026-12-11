@@ -184,4 +184,24 @@ describe('unhobbling harness signals and driver calibration', () => {
     expect(effortIdx).toBeGreaterThan(-1)
     expect(calls[0]!.args[effortIdx + 1]).toBe('medium')
   })
+
+  it('includes Opus 5.5 calibrated finding and 0-100 PR value rubrics only when post_review is allowed', () => {
+    const reviewPrompt = buildDriverSystemPrompt(makeJob({
+      trigger: 'pr_review',
+      allowedOutputs: ['post_review', 'comment'],
+    }))
+    expect(reviewPrompt).toContain('"value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>}')
+    expect(reviewPrompt).not.toContain('"worth":<0-5>')
+    expect(reviewPrompt).toContain('## Finding Calibration')
+    expect(reviewPrompt).toContain('## PR Value Calibration (0 to 100)')
+    expect(reviewPrompt).toContain('avoid clustering at `80` or rounding everything to multiples of 10')
+    expect(reviewPrompt).toContain('High `value` measures upside and quality, not blast radius')
+
+    const patchPrompt = buildDriverSystemPrompt(makeJob({
+      trigger: 'schedule',
+      allowedOutputs: ['propose_patch', 'upsert_issue'],
+    }))
+    expect(patchPrompt).not.toContain('## Finding Calibration')
+    expect(patchPrompt).not.toContain('## PR Value Calibration (0 to 100)')
+  })
 })

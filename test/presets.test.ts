@@ -15,10 +15,14 @@ import {
   parseReviewPolicyYaml,
   rankIssues,
   rankNeedsYouPullRequests,
+  resolvePullRequestValue,
   resolveReviewPolicy,
   sanitizeConfidence,
+  sanitizeValue,
   selectEffectiveModelTier,
   sortReviewFindings,
+  valueBand,
+  valueToWorth,
   worthToValue,
 } from '../src/presets/index.ts'
 import { matchesGlob } from '../src/profile.ts'
@@ -391,5 +395,134 @@ describe('pulld/presets merge-risk floor and W · C · E scoring', () => {
     expect(evaluateMergeRiskFloor([prFile('CMakeLists.txt')], policy).isProseOnly).toBe(false)
     expect(hasAdvisoryFindingRisk([{ severity: 'critical', confidence: 70 }])).toBe(true)
     expect(worthToValue(3)).toBe(60)
+  })
+
+  it('resolves continuous 0..100 PR value with guardrails and decouples high value from Delicate while preserving legacy worth behavior', () => {
+    // sanitizeValue & valueToWorth & valueBand boundary table
+    expect(sanitizeValue(Number.NaN)).toBe(0)
+    expect(sanitizeValue(Number.POSITIVE_INFINITY)).toBe(0)
+    expect(sanitizeValue(-12)).toBe(0)
+    expect(sanitizeValue(142)).toBe(100)
+    expect(sanitizeValue(83.6)).toBe(84)
+
+    expect(valueToWorth(0)).toBe(0)
+    expect(valueToWorth(1)).toBe(1)
+    expect(valueToWorth(29)).toBe(1)
+    expect(valueToWorth(30)).toBe(2)
+    expect(valueToWorth(49)).toBe(2)
+    expect(valueToWorth(50)).toBe(3)
+    expect(valueToWorth(69)).toBe(3)
+    expect(valueToWorth(70)).toBe(4)
+    expect(valueToWorth(89)).toBe(4)
+    expect(valueToWorth(90)).toBe(5)
+    expect(valueToWorth(100)).toBe(5)
+
+    expect(valueBand(0)).toBe('reject')
+    expect(valueBand(25)).toBe('low')
+    expect(valueBand(39)).toBe('low')
+    expect(valueBand(40)).toBe('mixed')
+    expect(valueBand(69)).toBe('mixed')
+    expect(valueBand(70)).toBe('solid')
+    expect(valueBand(89)).toBe('solid')
+    expect(valueBand(90)).toBe('exceptional')
+    expect(valueBand(100)).toBe('exceptional')
+
+    // Weighted valueSignals derivation: 0.45*impact + 0.35*craft + 0.20*proof
+    const fromSignals = resolvePullRequestValue({
+      valueSignals: { impact: 88, craft: 82, proof: 80 },
+    })
+    expect(fromSignals).toEqual({
+      value: 84,
+      rawValue: 84,
+      band: 'solid',
+      adjustments: [],
+    })
+
+    // Hard rejects -> 0
+    expect(resolvePullRequestValue({ value: 88, visionFit: 'Misaligned' }).value).toBe(0)
+    expect(resolvePullRequestValue({ value: 88, scopeFit: 'WrongPremise' }).value).toBe(0)
+    expect(resolvePullRequestValue({ value: 88, worth: 0 }).value).toBe(0)
+    expect(resolvePullRequestValue({ value: 0 }).value).toBe(0)
+    expect(resolvePullRequestValue({ valueSignals: { impact: 0, craft: 0, proof: 0 } }).value).toBe(0)
+
+    // Deterministic caps on continuous path
+    expect(resolvePullRequestValue({ value: 92, visionFit: 'Reconsider' })).toMatchObject({
+      value: 60,
+      rawValue: 92,
+      band: 'mixed',
+      adjustments: ['vision Reconsider'],
+    })
+    expect(resolvePullRequestValue({ value: 92, scopeFit: 'ScopeCreep' })).toMatchObject({
+      value: 68,
+      rawValue: 92,
+      band: 'mixed',
+      adjustments: ['scope creep'],
+    })
+    expect(resolvePullRequestValue({ value: 92, blockingFindings: 1 })).toMatchObject({
+      value: 69,
+      rawValue: 92,
+      adjustments: ['1 blocking finding'],
+    })
+    expect(resolvePullRequestValue({ value: 92, blockingFindings: 2 })).toMatchObject({
+      value: 59,
+      rawValue: 92,
+      adjustments: ['2 blocking findings'],
+    })
+    expect(resolvePullRequestValue({ value: 92, blockingFindings: 10 }).value).toBe(25)
+    expect(resolvePullRequestValue({ value: 92, advisoryRisk: true })).toMatchObject({
+      value: 84,
+      rawValue: 92,
+      band: 'solid',
+      adjustments: ['advisory finding risk'],
+    })
+    expect(resolvePullRequestValue({ value: 92, isProseOnly: true })).toMatchObject({
+      value: 85,
+      rawValue: 92,
+      band: 'solid',
+      adjustments: ['prose-only diff'],
+    })
+    // Good docs at V78 are NOT crushed to V40 on continuous path
+    expect(resolvePullRequestValue({ value: 78, isProseOnly: true })).toEqual({
+      value: 78,
+      rawValue: 78,
+      band: 'solid',
+      adjustments: [],
+    })
+    // Legacy worth-only path preserves V80 with blocking findings and V40 prose cap
+    expect(resolvePullRequestValue({ worth: 4, blockingFindings: 2 }).value).toBe(80)
+    expect(resolvePullRequestValue({ worth: 4, isProseOnly: true }).value).toBe(40)
+
+    // Decoupled assessPullRequest: continuous V94 on Contained PR is Fast (NOT Delicate)
+    const highValueContained = assess({ value: 94, valueSignals: { impact: 96, craft: 92, proof: 94 } })
+    expect(highValueContained.verdict).toBe('Fast')
+    expect(highValueContained.face).toBe('Fast · V94')
+    expect(highValueContained.fastEligible).toBe(true)
+    expect(highValueContained.worth).toBe(5)
+
+    // Legacy worth: 5 remains Delicate for 100% backwards compatibility
+    const legacyWorth5 = assess({ worth: 5 })
+    expect(legacyWorth5.verdict).toBe('Delicate')
+    expect(legacyWorth5.face).toBe('Delicate · V100')
+    expect(legacyWorth5.fastEligible).toBe(false)
+
+    // Continuous low value < 30 with low ease -> Reject; < 35 blocks Fast
+    expect(assess({ value: 25, floor: floor({ easeFloor: 2 }) }).verdict).toBe('Reject')
+    const lowValueHighEase = assess({ value: 32 })
+    expect(lowValueHighEase.verdict).toBe('Review')
+    expect(lowValueHighEase.fastEligible).toBe(false)
+
+    // Continuous prose-only PR caps at V85 and stays Fast
+    const proseHigh = assess({ value: 92, isProseOnly: true })
+    expect(proseHigh.verdict).toBe('Fast')
+    expect(proseHigh.value).toBe(85)
+    expect(proseHigh.valueAdjustments).toEqual(['prose-only diff'])
+
+    // Misaligned without citedVisionDoc downgrades to Reconsider (cap <= 60) even on continuous path
+    const unverifiedMisaligned = assess({ value: 91, visionFit: 'Misaligned', citedVisionDoc: null })
+    expect(unverifiedMisaligned.verdict).toBe('Review')
+    expect(unverifiedMisaligned.value).toBe(60)
+    const verifiedMisaligned = assess({ value: 91, visionFit: 'Misaligned', citedVisionDoc: 'VISION.md' })
+    expect(verifiedMisaligned.verdict).toBe('Reject')
+    expect(verifiedMisaligned.value).toBe(0)
   })
 })

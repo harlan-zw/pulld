@@ -2,6 +2,7 @@ import type {
   ReviewCommentItem,
   ReviewFindingProposal,
   ReviewScopeFit,
+  ReviewValueSignals,
   ReviewVisionFit,
   ReviewWorthTier,
 } from './protocol.ts'
@@ -10,8 +11,11 @@ import { formatActionCheckbox } from './interactive-controls.ts'
 import {
   hasAdvisoryFindingRisk,
   isBlockingFinding,
+  resolvePullRequestValue,
   sanitizeConfidence,
+  sanitizeValue,
   sortReviewFindings,
+  valueBand,
   worthToValue,
 } from './presets/scoring.ts'
 
@@ -108,6 +112,9 @@ export interface ReviewRiskFlag {
 export interface ReviewScoreBreakdown {
   worth?: ReviewWorthTier
   value?: number
+  rawValue?: number
+  valueSignals?: ReviewValueSignals
+  valueAdjustments?: readonly string[]
   visionFit?: ReviewVisionFit
   scopeFit?: ReviewScopeFit
   easeFloor?: number
@@ -133,6 +140,9 @@ export interface CanonicalReviewInput {
   prNumber: number
   findings: readonly ReviewFindingProposal[]
   worth?: ReviewWorthTier
+  value?: number
+  valueSignals?: ReviewValueSignals
+  valueAdjustments?: readonly string[]
   visionFit?: ReviewVisionFit
   scopeFit?: ReviewScopeFit
   riskFlag?: ReviewRiskFlag
@@ -850,10 +860,12 @@ function buildScoreBreakdownSection(breakdown: ReviewScoreBreakdown | undefined)
 
   const preset = breakdown.preset ? cleanCodeToken(breakdown.preset) : ''
   const hasExplicitValue = breakdown.value !== undefined && Number.isFinite(breakdown.value)
+  const hasValueSignals = breakdown.valueSignals !== undefined
   const hasEaseFloor = breakdown.easeFloor !== undefined && Number.isFinite(breakdown.easeFloor)
 
   const hasMeaningfulField = breakdown.worth !== undefined
     || hasExplicitValue
+    || hasValueSignals
     || breakdown.visionFit !== undefined
     || breakdown.scopeFit !== undefined
     || breakdown.risk !== undefined
@@ -865,27 +877,79 @@ function buildScoreBreakdownSection(breakdown: ReviewScoreBreakdown | undefined)
 
   const bullets: string[] = []
 
+  const isContinuous = hasValueSignals || (hasExplicitValue && breakdown.worth === undefined)
   const isHardReject = breakdown.worth === 0
+    || (hasExplicitValue && sanitizeValue(breakdown.value!) === 0)
     || breakdown.visionFit === 'Misaligned'
     || breakdown.scopeFit === 'WrongPremise'
-  const effectiveValue = hasExplicitValue
-    ? Math.max(0, Math.min(100, Math.round(breakdown.value!)))
-    : breakdown.worth !== undefined
-      ? (isHardReject ? 0 : worthToValue(breakdown.worth, breakdown.visionFit ?? 'Aligned'))
+
+  if (isContinuous) {
+    const resolvedFromSignals = hasValueSignals
+      ? resolvePullRequestValue({
+          ...(hasExplicitValue ? { value: breakdown.value! } : {}),
+          valueSignals: breakdown.valueSignals!,
+          ...(breakdown.visionFit !== undefined ? { visionFit: breakdown.visionFit } : {}),
+          ...(breakdown.scopeFit !== undefined ? { scopeFit: breakdown.scopeFit } : {}),
+          isHardReject,
+        })
       : undefined
-  const valueDetails: string[] = []
-  if (breakdown.worth !== undefined)
-    valueDetails.push(`worth ${breakdown.worth}/5`)
-  if (breakdown.visionFit !== undefined)
-    valueDetails.push(`vision ${breakdown.visionFit}`)
-  if (breakdown.scopeFit !== undefined)
-    valueDetails.push(`scope ${breakdown.scopeFit}`)
-  if (effectiveValue !== undefined && valueDetails.length > 0)
-    bullets.push(`- **Value:** \`V${effectiveValue}\` (${valueDetails.join(' · ')})`)
-  else if (effectiveValue !== undefined)
-    bullets.push(`- **Value:** \`V${effectiveValue}\``)
-  else if (valueDetails.length > 0)
-    bullets.push(`- **Value:** ${valueDetails.join(' · ')}`)
+    const effectiveValue = hasExplicitValue
+      ? (isHardReject ? 0 : sanitizeValue(breakdown.value!))
+      : resolvedFromSignals?.value
+    const valueDetails: string[] = []
+    if (effectiveValue !== undefined)
+      valueDetails.push(valueBand(effectiveValue))
+    if (breakdown.valueSignals) {
+      valueDetails.push(
+        `impact ${sanitizeValue(breakdown.valueSignals.impact)}`,
+        `craft ${sanitizeValue(breakdown.valueSignals.craft)}`,
+        `proof ${sanitizeValue(breakdown.valueSignals.proof)}`,
+      )
+    }
+    if (breakdown.visionFit !== undefined)
+      valueDetails.push(`vision ${breakdown.visionFit}`)
+    if (breakdown.scopeFit !== undefined)
+      valueDetails.push(`scope ${breakdown.scopeFit}`)
+
+    const cleanedAdjustments = (breakdown.valueAdjustments ?? resolvedFromSignals?.adjustments ?? [])
+      .map(cleanBreakdownReason)
+      .filter(Boolean)
+    const rawVal = breakdown.rawValue !== undefined && Number.isFinite(breakdown.rawValue)
+      ? sanitizeValue(breakdown.rawValue)
+      : resolvedFromSignals?.rawValue
+    const adjustmentSuffix = cleanedAdjustments.length > 0
+      ? (rawVal !== undefined && effectiveValue !== undefined && rawVal !== effectiveValue
+          ? `; capped from ${rawVal}: ${cleanedAdjustments.join(', ')}`
+          : `; adjusted: ${cleanedAdjustments.join(', ')}`)
+      : ''
+
+    if (effectiveValue !== undefined && valueDetails.length > 0)
+      bullets.push(`- **Value:** \`V${effectiveValue}\` (${valueDetails.join(' · ')}${adjustmentSuffix})`)
+    else if (effectiveValue !== undefined)
+      bullets.push(`- **Value:** \`V${effectiveValue}\`${adjustmentSuffix ? ` (${adjustmentSuffix.slice(2)})` : ''}`)
+    else if (valueDetails.length > 0)
+      bullets.push(`- **Value:** ${valueDetails.join(' · ')}`)
+  }
+  else {
+    const effectiveValue = hasExplicitValue
+      ? Math.max(0, Math.min(100, Math.round(breakdown.value!)))
+      : breakdown.worth !== undefined
+        ? (isHardReject ? 0 : worthToValue(breakdown.worth, breakdown.visionFit ?? 'Aligned'))
+        : undefined
+    const valueDetails: string[] = []
+    if (breakdown.worth !== undefined)
+      valueDetails.push(`worth ${breakdown.worth}/5`)
+    if (breakdown.visionFit !== undefined)
+      valueDetails.push(`vision ${breakdown.visionFit}`)
+    if (breakdown.scopeFit !== undefined)
+      valueDetails.push(`scope ${breakdown.scopeFit}`)
+    if (effectiveValue !== undefined && valueDetails.length > 0)
+      bullets.push(`- **Value:** \`V${effectiveValue}\` (${valueDetails.join(' · ')})`)
+    else if (effectiveValue !== undefined)
+      bullets.push(`- **Value:** \`V${effectiveValue}\``)
+    else if (valueDetails.length > 0)
+      bullets.push(`- **Value:** ${valueDetails.join(' · ')}`)
+  }
 
   const riskHeadParts: string[] = []
   if (breakdown.risk !== undefined)
@@ -954,10 +1018,35 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
   const hiddenCount = nonBlocking.length - listedFollowUps.length
   const advisoryRisk = hasAdvisoryFindingRisk(activeFindings)
 
-  const isHardReject = input.worth === 0 || input.visionFit === 'Misaligned' || input.scopeFit === 'WrongPremise'
-  const valueBadge = input.worth !== undefined
-    ? `V${isHardReject ? 0 : worthToValue(input.worth, input.visionFit ?? 'Aligned')}`
+  const resolvedFromInput = input.value !== undefined || input.valueSignals !== undefined || input.worth !== undefined
+    ? resolvePullRequestValue({
+        ...(input.value !== undefined ? { value: input.value } : {}),
+        ...(input.valueSignals !== undefined ? { valueSignals: input.valueSignals } : {}),
+        ...(input.worth !== undefined ? { worth: input.worth } : {}),
+        ...(input.visionFit !== undefined ? { visionFit: input.visionFit } : {}),
+        ...(input.scopeFit !== undefined ? { scopeFit: input.scopeFit } : {}),
+        blockingFindings: blocking.length,
+        advisoryRisk,
+      })
     : undefined
+
+  const isHardReject = input.worth === 0
+    || input.value === 0
+    || (input.value === undefined && input.valueSignals !== undefined && resolvedFromInput?.rawValue === 0)
+    || input.visionFit === 'Misaligned'
+    || input.scopeFit === 'WrongPremise'
+
+  const breakdownValue = input.scoreBreakdown?.value !== undefined && Number.isFinite(input.scoreBreakdown.value)
+    ? sanitizeValue(input.scoreBreakdown.value)
+    : undefined
+
+  const effectiveValue = isHardReject
+    ? (resolvedFromInput !== undefined || breakdownValue !== undefined ? 0 : undefined)
+    : breakdownValue !== undefined
+      ? (resolvedFromInput !== undefined ? Math.min(breakdownValue, resolvedFromInput.value) : breakdownValue)
+      : resolvedFromInput?.value
+
+  const valueBadge = effectiveValue !== undefined ? `V${effectiveValue}` : undefined
 
   const riskLabel = input.riskFlag ? cleanLine(input.riskFlag.label) : ''
   const riskReason = !isHardReject && blocking.length === 0 && input.riskFlag?.reason

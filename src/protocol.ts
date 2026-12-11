@@ -1,9 +1,9 @@
 import type { ModelTier } from './model-tier.ts'
-import type { JsonObject, JsonValue, Result, ReviewFindingSeverity, ScopeFit, TaskFailure, Usage, VisionFit, WorthTier } from './types.ts'
+import type { JsonObject, JsonValue, Result, ReviewFindingSeverity, ReviewValueSignals, ScopeFit, TaskFailure, Usage, VisionFit, WorthTier } from './types.ts'
 import { MODEL_TIERS } from './model-tier.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
-export type { ModelTier, ReviewFindingSeverity }
+export type { ModelTier, ReviewFindingSeverity, ReviewValueSignals }
 export type ReviewWorthTier = WorthTier
 export type ReviewVisionFit = VisionFit
 export type ReviewScopeFit = ScopeFit
@@ -188,6 +188,8 @@ export type SafeOutputProposal
     comments: ReviewCommentItem[]
     findings?: ReviewFindingProposal[]
     worth?: ReviewWorthTier
+    value?: number
+    valueSignals?: ReviewValueSignals
     visionFit?: ReviewVisionFit
     scopeFit?: ReviewScopeFit
   }
@@ -834,6 +836,25 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         worth = raw.worth as ReviewWorthTier
       }
 
+      let value: number | undefined
+      if (raw.value !== undefined) {
+        if (typeof raw.value !== 'number' || !Number.isSafeInteger(raw.value) || raw.value < 0 || raw.value > 100)
+          return err({ _tag: 'Configuration', message: 'post_review value must be an integer between 0 and 100.' })
+        value = raw.value
+      }
+
+      let valueSignals: ReviewValueSignals | undefined
+      if (raw.valueSignals !== undefined) {
+        if (!isPlainObject(raw.valueSignals))
+          return err({ _tag: 'Configuration', message: 'post_review valueSignals must be an object with integer impact, craft, and proof (0 to 100).' })
+        const { impact, craft, proof } = raw.valueSignals
+        const isSignalInt = (v: unknown): v is number =>
+          typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= 100
+        if (!isSignalInt(impact) || !isSignalInt(craft) || !isSignalInt(proof))
+          return err({ _tag: 'Configuration', message: 'post_review valueSignals impact, craft, and proof must be integers between 0 and 100.' })
+        valueSignals = { impact, craft, proof }
+      }
+
       let visionFit: ReviewVisionFit | undefined
       if (raw.visionFit !== undefined) {
         if (typeof raw.visionFit !== 'string' || !VALID_VISION_FITS.has(raw.visionFit as ReviewVisionFit))
@@ -909,6 +930,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         comments,
         ...(findings !== undefined ? { findings } : {}),
         ...(worth !== undefined ? { worth } : {}),
+        ...(value !== undefined ? { value } : {}),
+        ...(valueSignals !== undefined ? { valueSignals } : {}),
         ...(visionFit !== undefined ? { visionFit } : {}),
         ...(scopeFit !== undefined ? { scopeFit } : {}),
       })

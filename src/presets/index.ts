@@ -62,8 +62,12 @@ export {
   isBlockingFinding,
   rankIssues,
   rankNeedsYouPullRequests,
+  resolvePullRequestValue,
   sanitizeConfidence,
+  sanitizeValue,
   sortReviewFindings,
+  valueBand,
+  valueToWorth,
   worthToValue,
 } from './scoring.ts'
 export type {
@@ -81,9 +85,13 @@ export type {
   PullRequestVerdict,
   RankedIssueEntry,
   RankedPullRequestEntry,
+  ResolvedPullRequestValue,
+  ResolvePullRequestValueInput,
   ReviewFindingSeverity,
+  ReviewValueSignals,
   ScopeFit,
   ScoringFindingInput,
+  ValueBand,
   VisionFit,
   WorthTier,
 } from './scoring.ts'
