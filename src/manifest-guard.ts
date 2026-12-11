@@ -156,7 +156,26 @@ function checkSpecifierMap(
     if (Object.hasOwn(old, name) && deepEqual(old[name], specifier))
       continue
     if (allowNestedObjects && isObject(specifier)) {
-      problems.push(...checkSpecifierMap(`${where}.${name}`, old[name], specifier, { allowNestedObjects: true, allowRemovals }))
+      const normalizedOld = typeof old[name] === 'string' ? { '.': old[name] } : old[name]
+      problems.push(...checkSpecifierMap(`${where}.${name}`, normalizedOld, specifier, { allowNestedObjects: true, allowRemovals }))
+      continue
+    }
+    if (allowNestedObjects && isObject(old[name])) {
+      const oldNested = old[name]
+      if (!allowRemovals) {
+        for (const subKey of Object.keys(oldNested)) {
+          if (subKey !== '.')
+            problems.push(`${where}.${name}.${subKey} removes existing override`)
+        }
+      }
+      if (!isSafeRegistrySpecifier(specifier)) {
+        problems.push(`${where}.${name} adds untrusted non-registry specifier ${show(specifier)}`)
+        continue
+      }
+      const expectedPkg = Object.hasOwn(oldNested, '.') ? installedPackage(name, oldNested['.']) : entryPackage(name)
+      const actualPkg = installedPackage(name, specifier)
+      if (actualPkg !== expectedPkg)
+        problems.push(`${where}.${name} swaps package from ${show(expectedPkg)} to ${show(actualPkg)} via ${show(specifier)}`)
       continue
     }
     if (!isSafeRegistrySpecifier(specifier)) {
@@ -515,6 +534,26 @@ function resolveWorkspaceLinkTarget(importer: string, version: string): string |
   return resolved === '' ? '.' : resolved
 }
 
+function lockfileSnapshotAndPackageKeys(depName: string, version: string): { snapshotKey: string, packageKey: string } | null {
+  if (/^\/?(?:@[^@/()]+\/[^@/()]+|[^@/()]+)@\d+\.\d+\.\d+/.test(version)) {
+    const snapshotKey = version.startsWith('/') ? version.slice(1) : version
+    const parenIdx = snapshotKey.indexOf('(')
+    const packageKey = parenIdx === -1 ? snapshotKey : snapshotKey.slice(0, parenIdx)
+    return { snapshotKey, packageKey }
+  }
+  if (/^\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?(?:\(|$)/i.test(version)) {
+    const snapshotKey = `${depName}@${version}`
+    const parenIdx = snapshotKey.indexOf('(')
+    const packageKey = parenIdx === -1 ? snapshotKey : snapshotKey.slice(0, parenIdx)
+    return { snapshotKey, packageKey }
+  }
+  return null
+}
+
+function lockfileHasKey(keys: ReadonlySet<string>, key: string): boolean {
+  return keys.has(key) || keys.has(`/${key}`)
+}
+
 function indentOf(line: string): number {
   return line.length - line.trimStart().length
 }
@@ -594,6 +633,27 @@ export function checkLockfileChange(
     }
   }
 
+  // Collect package and snapshot keys across the patched lockfile to verify no registry dependency
+  // has been orphaned by deleting or truncating `packages` / `snapshots`.
+  const newPackageKeys = new Set<string>()
+  const newSnapshotKeys = new Set<string>()
+  let usesSnapshotsSection = false
+  for (const doc of newDocs) {
+    if (isObject(doc.packages)) {
+      for (const key of Object.keys(doc.packages))
+        newPackageKeys.add(key)
+    }
+    if (isObject(doc.snapshots)) {
+      usesSnapshotsSection = true
+      for (const key of Object.keys(doc.snapshots))
+        newSnapshotKeys.add(key)
+    }
+    if (typeof doc.lockfileVersion === 'string' && /^9(?:\.|$)/.test(doc.lockfileVersion))
+      usesSnapshotsSection = true
+    if (typeof doc.lockfileVersion === 'number' && Math.floor(doc.lockfileVersion) === 9)
+      usesSnapshotsSection = true
+  }
+
   // 1. Validate importer entries first and collect verified `workspace:` link versions.
   const validatedWorkspaceLinkVersions = new Set<string>()
   const oldImporters = new Map<string, [string | null, Json]>()
@@ -602,15 +662,25 @@ export function checkLockfileChange(
     oldImporters.set(id, [expectedLockfilePackage(doc, key, specifier), entry])
   }
   for (const [id, key, entry, doc] of lockfileImporterEntries(newDocs)) {
-    const old = oldImporters.get(id)
-    if (old && deepEqual(old[1], entry))
-      continue
     const [, importer, field] = JSON.parse(id) as [number, string, string]
     const where = `${filePath}: ${importer} ${field}.${key}`
     if (!isObject(entry)) {
       problems.push(`${where} is not a valid dependency entry`)
       continue
     }
+    // Every retained registry dependency must resolve to an entry in `packages` (and `snapshots` for v9).
+    if (typeof entry.version === 'string') {
+      const refKeys = lockfileSnapshotAndPackageKeys(key, entry.version)
+      if (refKeys !== null) {
+        if (!lockfileHasKey(newPackageKeys, refKeys.packageKey))
+          problems.push(`${where} references missing package entry ${show(refKeys.packageKey)}`)
+        if (usesSnapshotsSection && !lockfileHasKey(newSnapshotKeys, refKeys.snapshotKey))
+          problems.push(`${where} references missing snapshot entry ${show(refKeys.snapshotKey)}`)
+      }
+    }
+    const old = oldImporters.get(id)
+    if (old && deepEqual(old[1], entry))
+      continue
     if (
       typeof entry.specifier === 'string'
       && /^workspace:[\w.*^~<>=-]+$/i.test(entry.specifier)

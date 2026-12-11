@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -393,6 +393,24 @@ describe('manifest-guard semantic checks', () => {
 
     // Version-only replacement that drops baseline importers must be rejected.
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, 'lockfileVersion: \'9.0\'\n').length).toBeGreaterThan(0)
+
+    // Lockfile keeping importers but truncating `packages` / `snapshots` must be rejected.
+    const missingSnapshots = [
+      'lockfileVersion: \'9.0\'',
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      '      yaml:',
+      '        specifier: 2.9.1',
+      '        version: 2.9.1',
+      '',
+    ].join('\n')
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, missingSnapshots).length).toBeGreaterThan(0)
+  })
+
+  it('passes cleanly on the repository real pnpm-lock.yaml with a routine semver bump', async () => {
+    const realLock = await readFile(new URL('../pnpm-lock.yaml', import.meta.url), 'utf8')
+    expect(checkManifestChange('pnpm-lock.yaml', realLock, realLock)).toEqual([])
   })
 
   it('scopes lockfile transitive alias approvals per parent package and validates new workspace links against existing importers', () => {
