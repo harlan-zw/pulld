@@ -32,6 +32,8 @@ const GUARDED_MANIFEST_BASENAMES = new Set([
   'package.yaml',
   'package.yml',
   'package.json5',
+  'package-lock.json',
+  'npm-shrinkwrap.json',
   'pnpm-workspace.yaml',
   'pnpm-lock.yaml',
 ])
@@ -842,9 +844,201 @@ export function checkLockfileChange(
   return problems
 }
 
+function npmLockNodeModulesPackage(pkgKey: string): string | null {
+  const marker = 'node_modules/'
+  const idx = pkgKey.lastIndexOf(marker)
+  if (idx === -1)
+    return null
+  const pkg = pkgKey.slice(idx + marker.length)
+  return pkg.length > 0 ? pkg.toLowerCase() : null
+}
+
+function collectNpmLockAllowedOrigins(doc: JsonObject): Set<string> {
+  const origins = new Set<string>(['https://registry.npmjs.org'])
+  const addUrl = (value: unknown) => {
+    if (typeof value !== 'string')
+      return
+    try {
+      const parsed = new URL(value)
+      if (parsed.protocol === 'https:' && parsed.username === '' && parsed.password === '')
+        origins.add(parsed.origin.toLowerCase())
+    }
+    catch {
+      // Ignore non-URL values.
+    }
+  }
+  if (isObject(doc.packages)) {
+    for (const entry of Object.values(doc.packages)) {
+      if (isObject(entry))
+        addUrl(entry.resolved)
+    }
+  }
+  const walkDeps = (deps: unknown) => {
+    if (!isObject(deps))
+      return
+    for (const entry of Object.values(deps)) {
+      if (!isObject(entry))
+        continue
+      addUrl(entry.resolved)
+      walkDeps(entry.dependencies)
+    }
+  }
+  walkDeps(doc.dependencies)
+  return origins
+}
+
+function isAllowedNpmRegistryResolvedUrl(
+  resolved: unknown,
+  allowedOrigins: ReadonlySet<string>,
+  expectedPackage: string,
+): boolean {
+  if (typeof resolved !== 'string')
+    return false
+  let parsed: URL
+  try {
+    parsed = new URL(resolved)
+  }
+  catch {
+    return false
+  }
+  if (
+    parsed.protocol !== 'https:'
+    || parsed.username !== ''
+    || parsed.password !== ''
+    || !allowedOrigins.has(parsed.origin.toLowerCase())
+  ) {
+    return false
+  }
+  const dashIdx = parsed.pathname.indexOf('/-/')
+  if (dashIdx === -1 || !parsed.pathname.endsWith('.tgz'))
+    return false
+  let decodedPrefix: string
+  try {
+    decodedPrefix = decodeURIComponent(parsed.pathname.slice(0, dashIdx)).toLowerCase()
+  }
+  catch {
+    return false
+  }
+  if (decodedPrefix === `/${expectedPackage}`)
+    return true
+  if (parsed.origin.toLowerCase() === 'https://registry.npmjs.org')
+    return false
+  if (!decodedPrefix.endsWith(`/${expectedPackage}`))
+    return false
+  if (!expectedPackage.startsWith('@')) {
+    const preceding = decodedPrefix.slice(0, -(expectedPackage.length + 1))
+    const prevSegment = preceding.slice(preceding.lastIndexOf('/') + 1)
+    if (prevSegment.startsWith('@'))
+      return false
+  }
+  return true
+}
+
+export function checkNpmLockfileChange(
+  filePath: string,
+  before: string | null,
+  after: string | null,
+): string[] {
+  if (after === null) {
+    if (before === null)
+      return []
+    return [`${filePath}: deleting ${basename(filePath)} is blocked`]
+  }
+  const old = before === null ? {} : parseJson(before)
+  const next = parseJson(after)
+  if (!isObject(old) || !isObject(next))
+    return [`${filePath}: is not a valid JSON object`]
+  if (typeof next.lockfileVersion !== 'number' || ![1, 2, 3].includes(next.lockfileVersion))
+    return [`${filePath}: missing valid lockfileVersion`]
+
+  const allowedOrigins = collectNpmLockAllowedOrigins(old)
+  const problems: string[] = []
+
+  // Validate lockfile v2/v3 `packages` entries.
+  const oldPackages = isObject(old.packages) ? old.packages : {}
+  if (next.packages !== undefined) {
+    if (!isObject(next.packages)) {
+      problems.push(`${filePath}: packages is not an object`)
+    }
+    else {
+      for (const [pkgKey, entry] of Object.entries(next.packages)) {
+        const oldEntry = oldPackages[pkgKey]
+        if (Object.hasOwn(oldPackages, pkgKey) && deepEqual(oldEntry, entry))
+          continue
+        if (!isObject(entry)) {
+          problems.push(`${filePath}: packages.${pkgKey} is not an object`)
+          continue
+        }
+        if (entry.link === true)
+          problems.push(`${filePath}: packages.${pkgKey} adds untrusted link entry`)
+        const keyPkg = npmLockNodeModulesPackage(pkgKey)
+        if (keyPkg !== null) {
+          const oldAlias = isObject(oldEntry) && typeof oldEntry.name === 'string' ? oldEntry.name.toLowerCase() : keyPkg
+          const nextAlias = typeof entry.name === 'string' ? entry.name.toLowerCase() : keyPkg
+          if (nextAlias !== oldAlias)
+            problems.push(`${filePath}: packages.${pkgKey} swaps package from ${show(oldAlias)} to ${show(nextAlias)}`)
+          if (entry.resolved !== undefined) {
+            if (!isAllowedNpmRegistryResolvedUrl(entry.resolved, allowedOrigins, oldAlias))
+              problems.push(`${filePath}: packages.${pkgKey} resolves untrusted URL ${show(entry.resolved)}`)
+            if (typeof entry.integrity !== 'string' || entry.integrity.trim().length === 0)
+              problems.push(`${filePath}: packages.${pkgKey} is missing registry integrity`)
+          }
+          else if (entry.inBundle !== true && entry.extraneous !== true) {
+            problems.push(`${filePath}: packages.${pkgKey} is missing registry resolved URL`)
+          }
+        }
+        else {
+          // Root or workspace importer entry in `packages`.
+          const oldObj = isObject(oldEntry) ? oldEntry : {}
+          for (const field of DEPENDENCY_FIELDS) {
+            if (!deepEqual(oldObj[field], entry[field]))
+              problems.push(...checkSpecifierMap(`${filePath}: packages.${pkgKey || '(root)'}.${field}`, oldObj[field], entry[field]))
+          }
+        }
+      }
+    }
+  }
+
+  // Validate lockfile v1/v2 `dependencies` tree.
+  const checkDepTree = (where: string, oldDeps: unknown, nextDeps: unknown) => {
+    if (nextDeps === undefined)
+      return
+    if (!isObject(nextDeps)) {
+      problems.push(`${where} is not an object`)
+      return
+    }
+    const oldMap = isObject(oldDeps) ? oldDeps : {}
+    for (const [name, entry] of Object.entries(nextDeps)) {
+      const oldEntry = oldMap[name]
+      if (Object.hasOwn(oldMap, name) && deepEqual(oldEntry, entry))
+        continue
+      if (!isObject(entry)) {
+        problems.push(`${where}.${name} is not an object`)
+        continue
+      }
+      if (typeof entry.version === 'string' && !isSafeRegistrySpecifier(entry.version))
+        problems.push(`${where}.${name} has untrusted non-registry version ${show(entry.version)}`)
+      if (entry.resolved !== undefined) {
+        const expectedPkg = isObject(oldEntry) ? installedPackage(name, oldEntry.version) : name.toLowerCase()
+        if (!isAllowedNpmRegistryResolvedUrl(entry.resolved, allowedOrigins, expectedPkg))
+          problems.push(`${where}.${name} resolves untrusted URL ${show(entry.resolved)}`)
+        if (typeof entry.integrity !== 'string' || entry.integrity.trim().length === 0)
+          problems.push(`${where}.${name} is missing registry integrity`)
+      }
+      if (entry.dependencies !== undefined)
+        checkDepTree(`${where}.${name}.dependencies`, isObject(oldEntry) ? oldEntry.dependencies : undefined, entry.dependencies)
+    }
+  }
+  if (next.dependencies !== undefined)
+    checkDepTree(`${filePath}: dependencies`, old.dependencies, next.dependencies)
+
+  return problems
+}
+
 /**
- * Validates semantic changes to `package.json`, `package.{yaml,yml,json5}`, `pnpm-workspace.yaml`,
- * or `pnpm-lock.yaml` by comparing base (`before`) vs patched (`after`) file contents.
+ * Validates semantic changes to `package.json`, `package.{yaml,yml,json5}`, `package-lock.json`,
+ * `npm-shrinkwrap.json`, `pnpm-workspace.yaml`, or `pnpm-lock.yaml` by comparing base (`before`)
+ * vs patched (`after`) file contents.
  */
 export function checkManifestChange(
   filePath: string,
@@ -855,6 +1049,9 @@ export function checkManifestChange(
   switch (basename(filePath)) {
     case 'package.json':
       return checkPackageJsonChange(filePath, before, after, options)
+    case 'package-lock.json':
+    case 'npm-shrinkwrap.json':
+      return checkNpmLockfileChange(filePath, before, after)
     case 'package.yaml':
     case 'package.yml': {
       if (after === null) {

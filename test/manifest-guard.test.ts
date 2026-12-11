@@ -46,6 +46,8 @@ describe('protected-path and sensitive-path hardening', () => {
       '.pnpmfile.cjs',
       '.pnpmfile.mjs',
       'packages/web/.pnpmfile.cjs',
+      '.npmrc',
+      'packages/web/.npmrc',
       'patches/foo.patch',
       'patches/foo.diff',
       'packages/app/patches/bar.txt',
@@ -119,6 +121,8 @@ describe('manifest-guard semantic checks', () => {
     expect(isGuardedManifestPath('package.yaml')).toBe(true)
     expect(isGuardedManifestPath('package.yml')).toBe(true)
     expect(isGuardedManifestPath('package.json5')).toBe(true)
+    expect(isGuardedManifestPath('package-lock.json')).toBe(true)
+    expect(isGuardedManifestPath('npm-shrinkwrap.json')).toBe(true)
     expect(isGuardedManifestPath('pnpm-workspace.yaml')).toBe(true)
     expect(isGuardedManifestPath('pnpm-lock.yaml')).toBe(true)
     expect(isGuardedManifestPath('src/index.ts')).toBe(false)
@@ -411,6 +415,78 @@ describe('manifest-guard semantic checks', () => {
   it('passes cleanly on the repository real pnpm-lock.yaml with a routine semver bump', async () => {
     const realLock = await readFile(new URL('../pnpm-lock.yaml', import.meta.url), 'utf8')
     expect(checkManifestChange('pnpm-lock.yaml', realLock, realLock)).toEqual([])
+  })
+
+  it('guards package-lock.json and npm-shrinkwrap.json against untrusted resolved URLs, links, and alias swaps', () => {
+    const before = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^2.9.1' } },
+        'node_modules/yaml': {
+          version: '2.9.1',
+          resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz',
+          integrity: 'sha512-aaa',
+        },
+      },
+    })
+
+    const goodBump = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^2.9.2' } },
+        'node_modules/yaml': {
+          version: '2.9.2',
+          resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.9.2.tgz',
+          integrity: 'sha512-bbb',
+        },
+      },
+    })
+    expect(checkManifestChange('package-lock.json', before, goodBump)).toEqual([])
+
+    const evilResolved = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^2.9.2' } },
+        'node_modules/yaml': {
+          version: '2.9.2',
+          resolved: 'https://evil.example/yaml/-/yaml-2.9.2.tgz',
+          integrity: 'sha512-bbb',
+        },
+      },
+    })
+    expect(checkManifestChange('package-lock.json', before, evilResolved).length).toBeGreaterThan(0)
+
+    const evilAlias = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^2.9.2' } },
+        'node_modules/yaml': {
+          name: 'evil-yaml',
+          version: '2.9.2',
+          resolved: 'https://registry.npmjs.org/evil-yaml/-/evil-yaml-2.9.2.tgz',
+          integrity: 'sha512-bbb',
+        },
+      },
+    })
+    const evilRegistryTarballSwap = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^2.9.2' } },
+        'node_modules/yaml': {
+          version: '2.9.2',
+          resolved: 'https://registry.npmjs.org/evil-pkg/-/evil-pkg-2.9.2.tgz',
+          integrity: 'sha512-bbb',
+        },
+      },
+    })
+    expect(checkManifestChange('package-lock.json', before, evilRegistryTarballSwap).length).toBeGreaterThan(0)
+    expect(checkManifestChange('npm-shrinkwrap.json', before, evilAlias).length).toBeGreaterThan(0)
+    expect(checkManifestChange('package-lock.json', before, null).length).toBeGreaterThan(0)
   })
 
   it('scopes lockfile transitive alias approvals per parent package and validates new workspace links against existing importers', () => {
