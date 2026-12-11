@@ -18,6 +18,7 @@ import {
   hasPackageDependencyChanges,
   hasWorkspaceConfigChanges,
   isGuardedManifestPath,
+  resolveSymlinkAliasedPaths,
 } from '../manifest-guard.ts'
 import { isProtectedPath } from '../profile.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
@@ -418,17 +419,106 @@ export async function publishProposePatch(
       }
     }
 
-    const blockedStaged = [...allStagedPaths].filter(path => isUnsafeRawDiffPath(path) || isProtectedPath(path, options.protectedPaths))
+    const symlinkAliases: Array<{ effectivePath: string, targetPath: string }> = []
+    if (!options.runGit) {
+      const collectSymlinkMap = async (
+        listArgs: string[],
+        blobPrefix: 'HEAD:' | ':',
+      ): Promise<Result<Map<string, string>, TaskFailure>> => {
+        const listRes = await execFileAsync('git', listArgs, {
+          cwd: options.workspaceDir!,
+          maxBuffer: 16 * 1024 * 1024,
+        }).then(({ stdout }) => ok(stdout), (error: unknown) => {
+          const detail = typeof error === 'object' && error !== null && 'stderr' in error
+            ? String(error.stderr).trim()
+            : error instanceof Error
+              ? error.message
+              : String(error)
+          return err<TaskFailure>({
+            _tag: 'Permanent',
+            message: `git ${listArgs[0]} failed while inspecting symlinks: ${detail || 'unknown error'}.`,
+          })
+        })
+        if (listRes._tag === 'Err')
+          return listRes
+        const symlinks = new Map<string, string>()
+        for (const record of listRes.value.split('\0')) {
+          if (!record.startsWith('120000 '))
+            continue
+          const tabIdx = record.indexOf('\t')
+          if (tabIdx === -1)
+            continue
+          const linkPath = record.slice(tabIdx + 1)
+          if (!linkPath)
+            continue
+          const targetRes = await execFileAsync('git', ['show', `${blobPrefix}${linkPath}`], {
+            cwd: options.workspaceDir!,
+            encoding: 'buffer',
+            maxBuffer: 64 * 1024,
+          }).then(({ stdout }) => ok(stdout.toString('utf8').trim()), (error: unknown) => {
+            const detail = typeof error === 'object' && error !== null && 'stderr' in error
+              ? String(error.stderr).trim()
+              : error instanceof Error
+                ? error.message
+                : String(error)
+            return err<TaskFailure>({
+              _tag: 'Permanent',
+              message: `git show ${blobPrefix}${linkPath} failed: ${detail || 'unknown error'}.`,
+            })
+          })
+          if (targetRes._tag === 'Err')
+            return targetRes
+          symlinks.set(linkPath, targetRes.value)
+        }
+        return ok(symlinks)
+      }
+      const changedPathList = [...allStagedPaths]
+      const [headSymlinksRes, stagedSymlinksRes] = await Promise.all([
+        collectSymlinkMap(['ls-tree', '-r', '-z', 'HEAD'], 'HEAD:'),
+        collectSymlinkMap(['ls-files', '--stage', '-z'], ':'),
+      ])
+      if (headSymlinksRes._tag === 'Err') {
+        await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+        return headSymlinksRes
+      }
+      if (stagedSymlinksRes._tag === 'Err') {
+        await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+        return stagedSymlinksRes
+      }
+      symlinkAliases.push(
+        ...resolveSymlinkAliasedPaths(changedPathList, headSymlinksRes.value),
+        ...resolveSymlinkAliasedPaths(changedPathList, stagedSymlinksRes.value),
+      )
+    }
+
+    const blockedStaged = [
+      ...[...allStagedPaths].filter(path => isUnsafeRawDiffPath(path) || isProtectedPath(path, options.protectedPaths)),
+      ...symlinkAliases
+        .filter(alias => isProtectedPath(alias.effectivePath, options.protectedPaths))
+        .map(alias => `${alias.effectivePath} (via symlink target ${alias.targetPath})`),
+    ]
     if (blockedStaged.length > 0) {
       await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
       return err({
         _tag: 'Authorization',
-        message: `Staged patch touches protected path(s): ${blockedStaged.join(', ')}.`,
+        message: `Staged patch touches protected path(s): ${[...new Set(blockedStaged)].join(', ')}.`,
       })
     }
 
-    const guardedManifestPaths = [...allStagedPaths].filter(isGuardedManifestPath)
-    if (guardedManifestPaths.length > 0) {
+    const guardedManifestTargets: Array<{ readPath: string, guardPath: string }> = [...allStagedPaths]
+      .filter(isGuardedManifestPath)
+      .map(p => ({ readPath: p, guardPath: p }))
+    const seenGuardedTargets = new Set(guardedManifestTargets.map(t => `${t.guardPath}\0${t.readPath}`))
+    for (const alias of symlinkAliases) {
+      if (!isGuardedManifestPath(alias.effectivePath))
+        continue
+      const pairKey = `${alias.effectivePath}\0${alias.targetPath}`
+      if (!seenGuardedTargets.has(pairKey)) {
+        seenGuardedTargets.add(pairKey)
+        guardedManifestTargets.push({ readPath: alias.targetPath, guardPath: alias.effectivePath })
+      }
+    }
+    if (guardedManifestTargets.length > 0) {
       const manifestProblems: string[] = [...nonRegularManifestProblems]
       if (manifestProblems.length === 0) {
         const readGitBlobOrMissing = async (
@@ -464,8 +554,8 @@ export async function publishProposePatch(
             return {}
           return extractWorkspaceLockfileConfig(wsRes.value) ?? {}
         }
-        for (const manifestPath of guardedManifestPaths) {
-          const pair = await readStagedManifestPair(options.workspaceDir!, manifestPath, options.runGit)
+        for (const { readPath, guardPath: manifestPath } of guardedManifestTargets) {
+          const pair = await readStagedManifestPair(options.workspaceDir!, readPath, options.runGit)
           if (pair._tag === 'Err') {
             await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
             return pair

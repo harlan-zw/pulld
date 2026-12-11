@@ -2158,7 +2158,7 @@ export function checkNpmLockfileChange(
           }
         }
       }
-      else if (next.lockfileVersion === 1 && importer === '.' && isObject(next.dependencies)) {
+      if (next.lockfileVersion <= 2 && importer === '.' && isObject(next.dependencies)) {
         for (const field of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
           const declared = depSpecs[field]
           if (!declared || declared.size === 0)
@@ -2221,7 +2221,7 @@ export function checkNpmLockfileChange(
             }
           }
         }
-        else if (next.lockfileVersion === 1 && isObject(next.dependencies)) {
+        if (next.lockfileVersion <= 2 && isObject(next.dependencies)) {
           const checkV1Overrides = (where: string, depsObj: JsonObject) => {
             for (const [depName, depEntry] of Object.entries(depsObj)) {
               if (!isObject(depEntry))
@@ -2311,6 +2311,79 @@ export function checkNpmLockfileChange(
   }
 
   return problems
+}
+
+export interface SymlinkAliasedPath {
+  /** Logical path accessed through the symlink (e.g. `package.json` or `.github/workflows/ci.yml`). */
+  effectivePath: string
+  /** Underlying changed target path in the Git tree (e.g. `config/pkg.json`). */
+  targetPath: string
+}
+
+/**
+ * Resolves any `changedPaths` that are reached through tracked Git symlinks (including chained
+ * file symlinks and directory symlinks) so protected-path and manifest guards cannot be bypassed
+ * by editing the symlink target directly.
+ */
+export function resolveSymlinkAliasedPaths(
+  changedPaths: readonly string[],
+  symlinks: ReadonlyMap<string, string>,
+): SymlinkAliasedPath[] {
+  if (changedPaths.length === 0 || symlinks.size === 0)
+    return []
+  const normalizedChanged = changedPaths.map(p => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, ''))
+  const results: SymlinkAliasedPath[] = []
+  const seen = new Set<string>()
+  for (const [rawLinkPath, rawInitialTarget] of symlinks) {
+    const linkPath = rawLinkPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+    let currentLink = linkPath
+    let currentTarget = rawInitialTarget.trim()
+    let resolvedTarget: string | null = null
+    const visited = new Set<string>([linkPath])
+    for (let depth = 0; depth < 8; depth++) {
+      if (currentTarget.length === 0 || currentTarget.startsWith('/')) {
+        resolvedTarget = null
+        break
+      }
+      const dir = currentLink.includes('/') ? currentLink.slice(0, currentLink.lastIndexOf('/')) : ''
+      const candidate = posixPath.normalize(dir ? `${dir}/${currentTarget}` : currentTarget)
+      if (candidate === '..' || candidate.startsWith('../') || candidate.startsWith('/') || candidate === '.') {
+        resolvedTarget = null
+        break
+      }
+      const nextTarget = symlinks.get(candidate)
+      if (nextTarget !== undefined) {
+        if (visited.has(candidate)) {
+          resolvedTarget = null
+          break
+        }
+        visited.add(candidate)
+        currentLink = candidate
+        currentTarget = nextTarget.trim()
+        continue
+      }
+      resolvedTarget = candidate
+      break
+    }
+    if (resolvedTarget === null)
+      continue
+    const targetPrefix = `${resolvedTarget}/`
+    for (const targetPath of normalizedChanged) {
+      let effectivePath: string | null = null
+      if (targetPath === resolvedTarget)
+        effectivePath = linkPath
+      else if (targetPath.startsWith(targetPrefix))
+        effectivePath = `${linkPath}${targetPath.slice(resolvedTarget.length)}`
+      if (effectivePath !== null) {
+        const key = `${effectivePath}\0${targetPath}`
+        if (!seen.has(key)) {
+          seen.add(key)
+          results.push({ effectivePath, targetPath })
+        }
+      }
+    }
+  }
+  return results
 }
 
 /**

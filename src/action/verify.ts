@@ -19,6 +19,7 @@ import {
   hasPackageDependencyChanges,
   hasWorkspaceConfigChanges,
   isGuardedManifestPath,
+  resolveSymlinkAliasedPaths,
 } from '../manifest-guard.ts'
 import { probeBwrapAvailable } from '../process-runner.ts'
 import { isProtectedPath } from '../profile.ts'
@@ -646,9 +647,79 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         appliedEntries.push({ oldMode, newMode, path: filePath })
     }
 
-    const blockedVerifyPaths = appliedEntries
-      .map(entry => entry.path)
-      .filter(filePath => isProtectedPath(filePath))
+    const collectSymlinkMap = async (
+      listArgs: string[],
+      blobPrefix: 'HEAD:' | ':',
+      env?: NodeJS.ProcessEnv,
+    ): Promise<Result<Map<string, string>, string>> => {
+      const listRes = await execFileAsync('git', listArgs, {
+        cwd: input.workspaceDir,
+        ...(env ? { env } : {}),
+        maxBuffer: 16 * 1024 * 1024,
+      }).then(({ stdout }) => ok(stdout), (error: unknown) => {
+        const detail = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr).trim()
+          : error instanceof Error
+            ? error.message
+            : String(error)
+        return err(detail || 'unknown git symlink listing error')
+      })
+      if (listRes._tag === 'Err')
+        return listRes
+      const symlinks = new Map<string, string>()
+      for (const record of listRes.value.split('\0')) {
+        if (!record.startsWith('120000 '))
+          continue
+        const tabIdx = record.indexOf('\t')
+        if (tabIdx === -1)
+          continue
+        const linkPath = record.slice(tabIdx + 1)
+        if (!linkPath)
+          continue
+        const targetRes = await execFileAsync('git', ['show', `${blobPrefix}${linkPath}`], {
+          cwd: input.workspaceDir,
+          ...(env ? { env } : {}),
+          encoding: 'buffer',
+          maxBuffer: 64 * 1024,
+        }).then(({ stdout }) => ok(stdout.toString('utf8').trim()), (error: unknown) => {
+          const detail = typeof error === 'object' && error !== null && 'stderr' in error
+            ? String(error.stderr).trim()
+            : error instanceof Error
+              ? error.message
+              : String(error)
+          return err(detail || 'unknown git symlink read error')
+        })
+        if (targetRes._tag === 'Err')
+          return targetRes
+        symlinks.set(linkPath, targetRes.value)
+      }
+      return ok(symlinks)
+    }
+
+    const changedPaths = appliedEntries.map(entry => entry.path)
+    const [headSymlinksRes, stagedSymlinksRes] = await Promise.all([
+      collectSymlinkMap(['ls-tree', '-r', '-z', 'HEAD'], 'HEAD:'),
+      collectSymlinkMap(['ls-files', '--stage', '-z'], ':', verifyIndexEnv),
+    ])
+    if (headSymlinksRes._tag === 'Err' || stagedSymlinksRes._tag === 'Err') {
+      const detail = headSymlinksRes._tag === 'Err' ? headSymlinksRes.error : (stagedSymlinksRes._tag === 'Err' ? stagedSymlinksRes.error : '')
+      return {
+        passed: false,
+        output: `Failed to inspect tracked symlinks in verify round ${input.round}:\n${detail}`,
+        ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+      }
+    }
+    const symlinkAliases = [
+      ...resolveSymlinkAliasedPaths(changedPaths, headSymlinksRes.value),
+      ...resolveSymlinkAliasedPaths(changedPaths, stagedSymlinksRes.value),
+    ]
+
+    const blockedVerifyPaths = [
+      ...changedPaths.filter(filePath => isProtectedPath(filePath)),
+      ...symlinkAliases
+        .filter(alias => isProtectedPath(alias.effectivePath))
+        .map(alias => `${alias.effectivePath} (via symlink target ${alias.targetPath})`),
+    ]
     if (blockedVerifyPaths.length > 0) {
       return {
         passed: false,
@@ -658,7 +729,26 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
     }
 
     const REGULAR_FILE_MODES = new Set(['000000', '100644', '100755'])
-    const guardedEntries = appliedEntries.filter(entry => isGuardedManifestPath(entry.path))
+    interface GuardedManifestEntry extends AppliedIndexEntry {
+      guardPath: string
+    }
+    const entryByPath = new Map(appliedEntries.map(entry => [entry.path, entry]))
+    const guardedEntries: GuardedManifestEntry[] = appliedEntries
+      .filter(entry => isGuardedManifestPath(entry.path))
+      .map(entry => ({ ...entry, guardPath: entry.path }))
+    const seenGuardedPairs = new Set(guardedEntries.map(e => `${e.guardPath}\0${e.path}`))
+    for (const alias of symlinkAliases) {
+      if (!isGuardedManifestPath(alias.effectivePath))
+        continue
+      const targetEntry = entryByPath.get(alias.targetPath)
+      if (!targetEntry)
+        continue
+      const pairKey = `${alias.effectivePath}\0${alias.targetPath}`
+      if (!seenGuardedPairs.has(pairKey)) {
+        seenGuardedPairs.add(pairKey)
+        guardedEntries.push({ ...targetEntry, guardPath: alias.effectivePath })
+      }
+    }
     if (guardedEntries.length > 0) {
       const UTF8_DECODER_KEEP_BOM = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
       const isMissingGitBlob = (message: string): boolean =>
@@ -753,7 +843,8 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         let workspacePackageNames: Map<string, string> | undefined
         let importerManifestDeps: Map<string, ManifestDependencySpecs> | undefined
         let workspaceConfig: WorkspaceLockfileConfig | undefined
-        const lowerPath = entry.path.toLowerCase()
+        const effectivePath = entry.guardPath
+        const lowerPath = effectivePath.toLowerCase()
         const isPnpmLock = lowerPath === 'pnpm-lock.yaml' || lowerPath.endsWith('/pnpm-lock.yaml')
         const isNpmLock = lowerPath === 'package-lock.json'
           || lowerPath.endsWith('/package-lock.json')
@@ -762,12 +853,12 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         const isPackageJson = lowerPath === 'package.json' || lowerPath.endsWith('/package.json')
         const isWorkspaceYaml = lowerPath === 'pnpm-workspace.yaml' || lowerPath.endsWith('/pnpm-workspace.yaml')
         if (isPackageJson && after !== null && hasPackageDependencyChanges(before, after))
-          changedDepManifests.push({ path: entry.path, after })
+          changedDepManifests.push({ path: effectivePath, after })
         if (isWorkspaceYaml && after !== null && hasWorkspaceConfigChanges(before, after))
-          changedWorkspaceConfigs.push({ path: entry.path, after })
+          changedWorkspaceConfigs.push({ path: effectivePath, after })
         if (isPnpmLock || isNpmLock) {
-          validatedLockfiles.add(entry.path)
-          const lockDir = entry.path.includes('/') ? entry.path.slice(0, entry.path.lastIndexOf('/')) : ''
+          validatedLockfiles.add(effectivePath)
+          const lockDir = effectivePath.includes('/') ? effectivePath.slice(0, effectivePath.lastIndexOf('/')) : ''
           if (isPnpmLock)
             workspaceConfig = await readStagedWorkspaceConfig(lockDir)
           const importers = isPnpmLock
@@ -815,7 +906,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         }
         manifestProblems.push(
           ...checkManifestChange(
-            entry.path,
+            effectivePath,
             before,
             after,
             {

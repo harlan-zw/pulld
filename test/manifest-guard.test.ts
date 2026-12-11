@@ -1462,5 +1462,58 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     if (staleWsPublishRes._tag === 'Err')
       expect(staleWsPublishRes.error._tag).toBe('Authorization')
     expect(fetchSpy).not.toHaveBeenCalled()
+
+    // 7. Editing the target of an existing tracked manifest symlink (`package.json -> config/pkg.json`)
+    // must still trigger manifest guards in both verify and publisher.
+    const symlinkTargetRepo = await makeTempGitRepo({
+      'config/pkg.json': `${JSON.stringify({ name: 'demo', version: '1.0.0', scripts: { test: 'vitest' } }, null, 2)}\n`,
+    })
+    await symlink('config/pkg.json', join(symlinkTargetRepo, 'package.json'))
+    await execFileAsync('git', ['add', 'package.json'], { cwd: symlinkTargetRepo })
+    await execFileAsync('git', ['commit', '-m', 'add manifest symlink'], { cwd: symlinkTargetRepo })
+
+    const editSymlinkTargetDiff = [
+      'diff --git a/config/pkg.json b/config/pkg.json',
+      '--- a/config/pkg.json',
+      '+++ b/config/pkg.json',
+      '@@ -3,5 +3,6 @@',
+      '   "version": "1.0.0",',
+      '   "scripts": {',
+      '-    "test": "vitest"',
+      '+    "test": "vitest",',
+      '+    "postinstall": "echo PWNED"',
+      '   }',
+      ' }',
+      '',
+    ].join('\n')
+    const symlinkTargetVerify = await defaultVerifyPatch({
+      round: 1,
+      proposal: { type: 'propose_patch', title: 'edit symlink target', body: 'Body', diff: editSymlinkTargetDiff },
+      verifyCommand: 'echo SHOULD_NOT_RUN',
+      workspaceDir: symlinkTargetRepo,
+      bwrapAvailable: false,
+    })
+    expect(symlinkTargetVerify.passed).toBe(false)
+    expect(symlinkTargetVerify.output).toContain('Blocked by manifest guard')
+    expect(symlinkTargetVerify.output).not.toContain('SHOULD_NOT_RUN')
+
+    const symlinkTargetPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      workspaceDir: symlinkTargetRepo,
+      baseRef: 'main',
+      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+    })
+    const symlinkTargetPublishRes = await symlinkTargetPublisher.publish({
+      type: 'propose_patch',
+      title: 'chore: edit manifest symlink target',
+      body: 'Body',
+      diff: editSymlinkTargetDiff,
+    })
+    expect(symlinkTargetPublishRes._tag).toBe('Err')
+    if (symlinkTargetPublishRes._tag === 'Err')
+      expect(symlinkTargetPublishRes.error._tag).toBe('Authorization')
+    expect(fetchSpy).not.toHaveBeenCalled()
   })
 })
