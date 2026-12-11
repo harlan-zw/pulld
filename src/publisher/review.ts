@@ -5,7 +5,7 @@ import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { mapGitHubPullRequestFiles } from '../github.ts'
 import { evaluateMergeRiskFloor } from '../presets/merge-risk.ts'
-import { isBlockingFinding } from '../presets/scoring.ts'
+import { isBlockingFinding, resolvePullRequestValue } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
 import {
   cleanFindingSummary,
@@ -289,6 +289,8 @@ export async function publishPostReview(
         prNumber: proposal.prNumber,
         findings: scopedFindings,
         ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
+        ...(proposal.value !== undefined ? { value: proposal.value } : {}),
+        ...(proposal.valueSignals !== undefined ? { valueSignals: proposal.valueSignals } : {}),
         ...(proposal.visionFit !== undefined ? { visionFit: proposal.visionFit } : {}),
         ...(proposal.scopeFit !== undefined ? { scopeFit: proposal.scopeFit } : {}),
         ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
@@ -610,7 +612,14 @@ export async function publishPostReview(
 
   // 4. Submit explicit APPROVE review only when allowApprove is enabled and zero blocking findings or hard rejections remain.
   const hasBlockingFindings = activeScopedFindings?.some(isBlockingFinding) === true
-  const hasHardReject = proposal.worth === 0 || proposal.visionFit === 'Misaligned' || proposal.scopeFit === 'WrongPremise'
+  const hasZeroSignals = proposal.value === undefined
+    && proposal.valueSignals !== undefined
+    && resolvePullRequestValue({ valueSignals: proposal.valueSignals }).rawValue === 0
+  const hasHardReject = proposal.worth === 0
+    || proposal.value === 0
+    || hasZeroSignals
+    || proposal.visionFit === 'Misaligned'
+    || proposal.scopeFit === 'WrongPremise'
   if (options.allowApprove === true && proposal.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
     const approveRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}/reviews`, {
       method: 'POST',

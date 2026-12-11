@@ -577,4 +577,71 @@ describe('parseJobSpec', () => {
       },
     ])
   })
+
+  it('validates post_review continuous value (0..100) and valueSignals while keeping legacy worth optional', () => {
+    const validContinuous = parseSafeOutputProposal({
+      type: 'post_review',
+      prNumber: 42,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+      value: 84,
+      valueSignals: { impact: 88, craft: 82, proof: 80 },
+      visionFit: 'Aligned',
+      scopeFit: 'Focused',
+    })
+    expect(validContinuous).toEqual({
+      _tag: 'Ok',
+      value: {
+        type: 'post_review',
+        prNumber: 42,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 84,
+        valueSignals: { impact: 88, craft: 82, proof: 80 },
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+      },
+    })
+
+    // Boundary 0 and 100 are valid; legacy worth still parses cleanly
+    expect(parseSafeOutputProposal({
+      type: 'post_review',
+      prNumber: 42,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+      value: 0,
+      valueSignals: { impact: 0, craft: 100, proof: 50 },
+      worth: 0,
+    })._tag).toBe('Ok')
+
+    expect(parseSafeOutputProposal({
+      type: 'post_review',
+      prNumber: 42,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+      worth: 4,
+    })._tag).toBe('Ok')
+
+    for (const invalid of [
+      { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], value: -1 },
+      { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], value: 101 },
+      { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], value: 84.5 },
+      { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], value: '84' },
+      { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], valueSignals: 'bad' },
+      { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], valueSignals: { impact: 88, craft: 82 } },
+      { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], valueSignals: { impact: 101, craft: 82, proof: 80 } },
+      { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], valueSignals: { impact: -1, craft: 82, proof: 80 } },
+      { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], valueSignals: { impact: 88.2, craft: 82, proof: 80 } },
+    ]) {
+      expect(parseSafeOutputProposal(invalid)._tag, JSON.stringify(invalid)).toBe('Err')
+    }
+  })
 })

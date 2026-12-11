@@ -8,7 +8,7 @@ import type { JsonObject, WorthTier } from '../types.ts'
 import { readFile } from 'node:fs/promises'
 import { githubId, githubObject } from '../github-auth.ts'
 import { isLockfilePath, isProsePath, isTestFilePath } from '../presets/merge-risk.ts'
-import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding, sanitizeConfidence, sortReviewFindings } from '../presets/scoring.ts'
+import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding, resolvePullRequestValue, sanitizeConfidence, sortReviewFindings } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
 import { isTrustedMaintainerAuthor } from '../publisher.ts'
 import {
@@ -622,6 +622,8 @@ export function evaluatePostReviewGovernance(input: {
   autoMergeDenyReason: string | undefined
   autoMergeOptIn: boolean
   effectiveWorth: WorthTier | undefined
+  effectiveValue: number | undefined
+  valueAdjustments: string[]
   assessment: PullRequestAssessment | undefined
   blockingCount: number
   repairRound: number
@@ -644,14 +646,29 @@ export function evaluatePostReviewGovernance(input: {
       ? 1
       : 0
   const advisoryRisk = activeFindings !== undefined ? hasAdvisoryFindingRisk(activeFindings) : false
-  const worth = capWorthForNonProductionFloor(postReview?.worth, floor, input.allChangedPaths)
+  const isContinuousValue = postReview?.value !== undefined || postReview?.valueSignals !== undefined
+  const worth = isContinuousValue
+    ? postReview?.worth
+    : capWorthForNonProductionFloor(postReview?.worth, floor, input.allChangedPaths)
   const visionFit = postReview?.visionFit
   const scopeFit = postReview?.scopeFit
-  const isHardReject = worth === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise'
+  const rawContinuousValue = isContinuousValue
+    ? resolvePullRequestValue({
+      ...(postReview?.value !== undefined ? { value: postReview.value } : {}),
+      ...(postReview?.valueSignals !== undefined ? { valueSignals: postReview.valueSignals } : {}),
+    }).rawValue
+    : undefined
+  const isHardReject = worth === 0 || rawContinuousValue === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise'
 
   const baseAssessmentInput = floor
     ? {
-        worth: worth ?? 3,
+        ...(isContinuousValue
+          ? {
+              ...(postReview?.value !== undefined ? { value: postReview.value } : {}),
+              ...(postReview?.valueSignals !== undefined ? { valueSignals: postReview.valueSignals } : {}),
+              ...(worth !== undefined ? { worth } : {}),
+            }
+          : { worth: worth ?? 3 }),
         ...(visionFit !== undefined ? { visionFit } : {}),
         ...(scopeFit !== undefined ? { scopeFit } : {}),
         floor,
@@ -672,6 +689,23 @@ export function evaluatePostReviewGovernance(input: {
         ciStatus: mapGovernanceCiStatus(ciStatus),
       })
     : undefined
+
+  const hasExplicitScore = isContinuousValue || worth !== undefined
+  const resolvedValue = hasExplicitScore
+    ? resolvePullRequestValue({
+        ...(postReview?.value !== undefined ? { value: postReview.value } : {}),
+        ...(postReview?.valueSignals !== undefined ? { valueSignals: postReview.valueSignals } : {}),
+        ...(worth !== undefined ? { worth } : {}),
+        ...(visionFit !== undefined ? { visionFit } : {}),
+        ...(assessment?.scopeFit !== undefined ? { scopeFit: assessment.scopeFit } : scopeFit !== undefined ? { scopeFit } : {}),
+        blockingFindings: blockingCount,
+        advisoryRisk,
+        ...(isContinuousValue && floor?.isProseOnly ? { isProseOnly: true } : {}),
+        isHardReject,
+      })
+    : undefined
+  const effectiveValue = resolvedValue?.value
+  const valueAdjustments = resolvedValue?.adjustments ?? []
   // GitHub native auto-merge waits only for required checks. Score pending CI as passing only when the base
   // branch enforces required contexts; otherwise nothing holds the merge, so pending CI keeps its real score.
   const effectiveConfidence = baseAssessmentInput
@@ -696,7 +730,7 @@ export function evaluatePostReviewGovernance(input: {
         ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
       }
     }
-    else if (worth === 5) {
+    else if (!isContinuousValue && worth === 5) {
       riskFlag = {
         kind: 'delicate',
         label: 'critical change',
@@ -758,7 +792,9 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason = `visionFit is ${visionFit}`
   else if (scopeFit !== undefined && scopeFit !== 'Focused')
     autoMergeDenyReason = `scopeFit is ${scopeFit}`
-  else if (worth !== undefined && (worth <= 1 || worth >= 5))
+  else if (isContinuousValue && effectiveValue !== undefined && effectiveValue < 35)
+    autoMergeDenyReason = `value V${effectiveValue} is below auto-merge minimum (V35)`
+  else if (!isContinuousValue && worth !== undefined && (worth <= 1 || worth >= 5))
     autoMergeDenyReason = `worth ${worth} is outside auto-merge range (2 to 4)`
   else if (floor.easeFloor < repoConfig.policy.fastMerge.minEase)
     autoMergeDenyReason = `ease floor ${floor.easeFloor} is below fastMerge.minEase ${repoConfig.policy.fastMerge.minEase}`
@@ -771,6 +807,8 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason,
     autoMergeOptIn,
     effectiveWorth: worth,
+    effectiveValue,
+    valueAdjustments,
     assessment,
     blockingCount,
     repairRound: lineageStats.repairRound,
@@ -809,8 +847,10 @@ export function evaluateAutoRepairHandoff(input: AutoRepairHandoffInput): AutoRe
   if (!input.postReview)
     return { _tag: 'Skip', reason: 'No post_review proposal available for automatic repair.' }
 
-  const { worth, visionFit, scopeFit } = input.postReview
-  if (worth === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise')
+  const { worth, value, valueSignals, visionFit, scopeFit } = input.postReview
+  const hasZeroValue = value === 0
+    || (value === undefined && valueSignals !== undefined && resolvePullRequestValue({ valueSignals }).rawValue === 0)
+  if (worth === 0 || hasZeroValue || visionFit === 'Misaligned' || scopeFit === 'WrongPremise')
     return { _tag: 'Skip', reason: 'Pull request violates repository vision or premise; skipping automatic repair.' }
 
   if (visionFit === 'Reconsider')
@@ -969,7 +1009,9 @@ export function hasBlockingReviewOutcome(
   for (const proposal of proposals) {
     if (proposal.type !== 'post_review')
       continue
-    if (proposal.worth === 0 || proposal.visionFit === 'Misaligned' || proposal.scopeFit === 'WrongPremise')
+    const hasZeroValue = proposal.value === 0
+      || (proposal.value === undefined && proposal.valueSignals !== undefined && resolvePullRequestValue({ valueSignals: proposal.valueSignals }).rawValue === 0)
+    if (proposal.worth === 0 || hasZeroValue || proposal.visionFit === 'Misaligned' || proposal.scopeFit === 'WrongPremise')
       return true
     if (proposal.findings !== undefined) {
       const active = dismissedFingerprints && dismissedFingerprints.size > 0

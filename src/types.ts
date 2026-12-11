@@ -4,6 +4,13 @@ export interface JsonObject { [key: string]: JsonValue }
 /** Anchored 0..5 Worth bucket (Reach + User Utility + Vision Fit). */
 export type WorthTier = 0 | 1 | 2 | 3 | 4 | 5
 
+/** Continuous 0..100 sub-signals behind calibrated PR value scoring. */
+export interface ReviewValueSignals {
+  impact: number
+  craft: number
+  proof: number
+}
+
 /** Project vision alignment for a pull request or issue. */
 export type VisionFit = 'Aligned' | 'Reconsider' | 'Misaligned'
 

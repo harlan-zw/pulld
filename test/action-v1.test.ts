@@ -1289,7 +1289,7 @@ describe('pulld action v1', () => {
     expect(foreignStateRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
   })
 
-  it('appends structured review instructions on pr_review and forwards headSha/backend/model to publisher', async () => {
+  it('preserves custom pr_review prompt without dead addendum and forwards headSha/backend/model to publisher', async () => {
     let registeredPrompt = ''
     let postedOverviewBody = ''
     let postedReviewBody: unknown
@@ -1380,8 +1380,7 @@ describe('pulld action v1', () => {
     })
 
     expect(res._tag).toBe('Ok')
-    expect(registeredPrompt).toContain('## Structured Review Output')
-    expect(registeredPrompt).toContain('findings')
+    expect(registeredPrompt).toBe('Review this pull request diff for bugs.')
     expect(postedOverviewBody).toContain('🟠 **Blocked** · 1 issue to fix before merge')
     expect(postedOverviewBody).toContain(`<!-- pulld:reviewed-sha:${headSha} -->`)
     expect(postedOverviewBody).toContain('<sub>pulld automated review · `claude` · `claude-sonnet-4-6` · `@pulld review` · `@pulld repair` · a person merges</sub>')

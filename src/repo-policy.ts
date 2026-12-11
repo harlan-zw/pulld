@@ -862,7 +862,7 @@ function defaultPullRequestReviewPrompt(config: RepoPulldConfig, fullReview = fa
   const parts = [
     scopeNote,
     `Active repository policy preset: ${config.policy.name}.`,
-    'Emit a structured post_review proposal with evidence-backed findings (summary, proof, fix, severity, confidence, path, line, scope), plus worth, visionFit, and scopeFit.',
+    'Emit a structured post_review proposal with evidence-backed findings (summary, proof, fix, severity, confidence, path, line, scope), plus value (0 to 100), valueSignals (impact, craft, proof), visionFit, and scopeFit.',
     'Report only concrete, verifiable defects backed by the code. Skip style nits and pre-existing issues outside the diff.',
     'Flag the class of bug once: report one finding per root pattern (citing the primary location and listing sibling locations in proof/fix) instead of repeating the same finding on every line.',
     'Never reopen a finding listed in closedFindings or dismissedFingerprints unless the new diff reintroduces the defect.',
@@ -873,7 +873,7 @@ function defaultPullRequestReviewPrompt(config: RepoPulldConfig, fullReview = fa
     }))
   }
   if (config.autoMerge === true)
-    parts.push('Emit enable_auto_merge only when zero findings exist and mergeRiskFloor is Contained.')
+    parts.push('Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.')
   return parts.join(' ')
 }
 

@@ -1140,4 +1140,83 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
     expect(breakdownBlock).not.toContain('- **Logs:**')
     assertNoForbiddenDashes(rendered)
   })
+
+  it('renders continuous V<0-100> value, signals, band, and cap adjustments in canonical overview and Score breakdown', () => {
+    const clean = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 72,
+      findings: [],
+      value: 84,
+      valueSignals: { impact: 88, craft: 82, proof: 80 },
+      visionFit: 'Aligned',
+      scopeFit: 'Focused',
+      scoreBreakdown: {
+        value: 84,
+        valueSignals: { impact: 88, craft: 82, proof: 80 },
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        easeFloor: 4,
+        risk: 'Contained',
+        preset: 'balanced',
+      },
+    })
+    expect(clean).toContain('🟢 **Ready** · V84')
+    expect(clean).toContain('- **Value:** `V84` (solid · impact 88 · craft 82 · proof 80 · vision Aligned · scope Focused)')
+    assertNoForbiddenDashes(clean)
+
+    // Capped continuous value renders both capped headline badge and capped-from detail
+    const capped = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 73,
+      findings: [
+        {
+          summary: 'Missing rate limit check',
+          proof: 'Endpoint allows unbounded requests.',
+          fix: 'Enforce per-token rate limit.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/api.ts',
+          line: 14,
+          scope: 'change',
+        },
+      ],
+      value: 92,
+      valueSignals: { impact: 94, craft: 90, proof: 90 },
+      visionFit: 'Aligned',
+      scopeFit: 'Focused',
+      scoreBreakdown: {
+        value: 69,
+        rawValue: 92,
+        valueSignals: { impact: 94, craft: 90, proof: 90 },
+        valueAdjustments: ['1 blocking finding'],
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+      },
+    })
+    expect(capped).toContain('🟠 **Blocked** · 1 issue to fix before merge · V69')
+    expect(capped).toContain('- **Value:** `V69` (mixed · impact 94 · craft 90 · proof 90 · vision Aligned · scope Focused; capped from 92: 1 blocking finding)')
+    assertNoForbiddenDashes(capped)
+
+    // Signals-only derives weighted value without explicit value field
+    const signalsOnly = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 74,
+      findings: [],
+      valueSignals: { impact: 88, craft: 82, proof: 80 },
+    })
+    expect(signalsOnly).toContain('🟢 **Ready** · V84')
+
+    // value: 0 triggers Dismissal recommended · V0
+    const zeroValue = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 75,
+      findings: [],
+      value: 0,
+    })
+    expect(zeroValue).toContain('🟠 **Dismissal recommended** · V0')
+  })
 })

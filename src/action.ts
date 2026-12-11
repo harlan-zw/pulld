@@ -111,7 +111,7 @@ import {
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, parseClassifierSummaryFromBody } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
-import { detectImplementationDrift, worthToValue } from './presets/scoring.ts'
+import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
 import { evaluateCveDependencyFastTrack, mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
 import {
@@ -632,14 +632,6 @@ async function writeSummaryIfConfigured(
     // Summary file writes are informational and must not fail the action.
   })
 }
-
-const STRUCTURED_REVIEW_PROMPT_ADDENDUM = [
-  '## Structured Review Output',
-  'Emit one `post_review` proposal with a structured `findings` array (`[]` when clean) and keep `body` empty (`""`) or a single sentence under 160 chars.',
-  'Each finding must include `summary`, `proof`, `fix`, `severity` (`"critical" | "high" | "medium" | "low"`), `confidence` (0 to 100), and when applicable `path`, `line`, `side`, `scope` (`"change" | "existing" | "unknown"`), and optional `suggestion`.',
-  'Thresholds: `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` confidence is hidden as noise. Populate PR-level `worth` (0 to 5), `visionFit`, and `scopeFit`; do not explain scores in prose. Reserve `worth: 5` for major production, API, security, or architecture changes; pure test, fixture, or docs PRs are at most `4`.',
-  'Write plain, direct prose with short lines, zero filler intros, and no em dashes or hyphens as dashes.',
-].join('\n')
 
 const MAX_RELAY_ERROR_DETAIL_CHARS = 300
 const MAX_RELAY_ERROR_BODY_BYTES = 64 * 1024
@@ -1785,10 +1777,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (!allowedOutputs.includes('enable_auto_merge'))
       allowedOutputs = [...allowedOutputs, 'enable_auto_merge']
     if (!/\benable_auto_merge\b/i.test(effectivePrompt))
-      effectivePrompt = `${effectivePrompt.trimEnd()}\n\nEmit enable_auto_merge only when zero findings exist and mergeRiskFloor is Contained.`
-  }
-  if (trigger === 'pr_review' && allowedOutputs.includes('post_review') && !/\bfindings\b/i.test(effectivePrompt)) {
-    effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${STRUCTURED_REVIEW_PROMPT_ADDENDUM}`
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\nEmit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.`
   }
 
   // PR pre-flight deterministic merge risk floor and modelTier routing.
@@ -3744,16 +3733,27 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     const reviewScoreBreakdown: ReviewScoreBreakdown | undefined = postReviewProposal
       ? (() => {
-          const worth = governance.effectiveWorth ?? postReviewProposal.worth
+          const isContinuousValue = postReviewProposal.value !== undefined || postReviewProposal.valueSignals !== undefined
+          const worth = isContinuousValue
+            ? postReviewProposal.worth
+            : (governance.effectiveWorth ?? postReviewProposal.worth)
           const visionFit = postReviewProposal.visionFit
           const scopeFit = postReviewProposal.scopeFit
-          const isHardReject = worth === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise'
-          const value = worth !== undefined
-            ? (isHardReject ? 0 : worthToValue(worth, visionFit ?? 'Aligned'))
+          const value = governance.effectiveValue
+          const rawValue = isContinuousValue
+            ? resolvePullRequestValue({
+              ...(postReviewProposal.value !== undefined ? { value: postReviewProposal.value } : {}),
+              ...(postReviewProposal.valueSignals !== undefined ? { valueSignals: postReviewProposal.valueSignals } : {}),
+            }).rawValue
             : undefined
+          const valueSignals = postReviewProposal.valueSignals
+          const valueAdjustments = governance.valueAdjustments.length > 0 ? [...governance.valueAdjustments] : undefined
           return {
             ...(worth !== undefined ? { worth } : {}),
             ...(value !== undefined ? { value } : {}),
+            ...(rawValue !== undefined && value !== undefined && rawValue !== value ? { rawValue } : {}),
+            ...(valueSignals !== undefined ? { valueSignals } : {}),
+            ...(valueAdjustments !== undefined ? { valueAdjustments } : {}),
             ...(visionFit !== undefined ? { visionFit } : {}),
             ...(scopeFit !== undefined ? { scopeFit } : {}),
             ...(mergeRiskFloor
@@ -3779,13 +3779,25 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           && proposal.type !== 'report_harness_issue'
           && (!securityPassIncompleteReason || proposal.type !== 'post_review'),
       )
-      .map(proposal => (
-        proposal.type === 'post_review'
-        && governance.effectiveWorth !== undefined
-        && proposal.worth !== governance.effectiveWorth
-          ? { ...proposal, worth: governance.effectiveWorth }
-          : proposal
-      ))
+      .map((proposal) => {
+        if (proposal.type !== 'post_review')
+          return proposal
+        const nextWorth = governance.effectiveWorth !== undefined && proposal.worth !== governance.effectiveWorth
+          ? governance.effectiveWorth
+          : proposal.worth
+        const nextValue = governance.effectiveValue !== undefined
+          && (proposal.value !== undefined || proposal.valueSignals !== undefined)
+          && proposal.value !== governance.effectiveValue
+          ? governance.effectiveValue
+          : proposal.value
+        if (nextWorth === proposal.worth && nextValue === proposal.value)
+          return proposal
+        return {
+          ...proposal,
+          ...(nextWorth !== undefined ? { worth: nextWorth } : {}),
+          ...(nextValue !== undefined ? { value: nextValue } : {}),
+        }
+      })
     const updatePrProposals = finalProposals.filter(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'update_pr' }> => proposal.type === 'update_pr',
     )
@@ -4190,6 +4202,8 @@ function consolidatePrPostReviews(
   const first = reviews[0]!
   let event = first.event
   let worth = first.worth
+  let value: number | undefined
+  let valueSignals: typeof first.valueSignals
   let visionFit = first.visionFit
   let scopeFit = first.scopeFit
   const bodies: string[] = []
@@ -4210,6 +4224,24 @@ function consolidatePrPostReviews(
         worth = 5
       else if (worth !== 0 && worth !== 5 && review.worth < worth)
         worth = review.worth
+    }
+    if (review.value !== undefined) {
+      if (value === undefined || review.value === 0)
+        value = review.value
+      else if (value !== 0)
+        value = Math.min(value, review.value)
+    }
+    if (review.valueSignals !== undefined) {
+      if (valueSignals === undefined) {
+        valueSignals = { ...review.valueSignals }
+      }
+      else {
+        valueSignals = {
+          impact: Math.min(valueSignals.impact, review.valueSignals.impact),
+          craft: Math.min(valueSignals.craft, review.valueSignals.craft),
+          proof: Math.min(valueSignals.proof, review.valueSignals.proof),
+        }
+      }
     }
     if (review.visionFit !== undefined && (visionFit === undefined || VISION_FIT_STRICTNESS[review.visionFit] > VISION_FIT_STRICTNESS[visionFit]))
       visionFit = review.visionFit
@@ -4251,6 +4283,8 @@ function consolidatePrPostReviews(
     comments,
     ...(hasStructured ? { findings: mergedFindings } : {}),
     ...(worth !== undefined ? { worth } : {}),
+    ...(value !== undefined ? { value } : {}),
+    ...(valueSignals !== undefined ? { valueSignals } : {}),
     ...(visionFit !== undefined ? { visionFit } : {}),
     ...(scopeFit !== undefined ? { scopeFit } : {}),
   }

@@ -1,9 +1,32 @@
-import type { ReviewFindingSeverity, ScopeFit, VisionFit, WorthTier } from '../types.ts'
+import type { ReviewFindingSeverity, ReviewValueSignals, ScopeFit, VisionFit, WorthTier } from '../types.ts'
 import type { EaseTier, MergeRiskFloorResult } from './merge-risk.ts'
 import type { ReviewPolicy } from './policy.ts'
 import { BUILTIN_REVIEW_POLICIES } from './policy.ts'
 
-export type { ReviewFindingSeverity, ScopeFit, VisionFit, WorthTier }
+export type { ReviewFindingSeverity, ReviewValueSignals, ScopeFit, VisionFit, WorthTier }
+
+/** Semantic calibration band for a continuous `0..100` PR value score. */
+export type ValueBand = 'exceptional' | 'solid' | 'mixed' | 'low' | 'reject'
+
+export interface ResolvePullRequestValueInput {
+  value?: number
+  valueSignals?: ReviewValueSignals
+  worth?: WorthTier
+  visionFit?: VisionFit
+  scopeFit?: ScopeFit
+  blockingFindings?: number
+  advisoryRisk?: boolean
+  isProseOnly?: boolean
+  /** Optional explicit hard-reject override (e.g. when visionFit was checked against citedVisionDoc). */
+  isHardReject?: boolean
+}
+
+export interface ResolvedPullRequestValue {
+  value: number
+  rawValue: number
+  band: ValueBand
+  adjustments: string[]
+}
 
 /** Canonical pull request verdict bucket shown beside Value (`Verdict · V##`). */
 export type PullRequestVerdict = 'Fast' | 'Review' | 'Delicate' | 'Pending' | 'Unproven' | 'Blocked' | 'Reject'
@@ -18,7 +41,11 @@ export interface ScoringFindingInput {
 }
 
 export interface PullRequestAssessmentInput {
-  worth: WorthTier
+  worth?: WorthTier
+  /** Continuous calibrated PR value (`0..100`). Enables continuous scoring and decouples high value from `Delicate`. */
+  value?: number
+  /** Optional continuous `0..100` sub-signals (`impact`, `craft`, `proof`). */
+  valueSignals?: ReviewValueSignals
   visionFit?: VisionFit
   /** Required to emit `Misaligned` -> `Reject`; missing doc downgrades to `Reconsider`. */
   citedVisionDoc?: string | null
@@ -60,8 +87,14 @@ export interface PullRequestAssessmentInput {
 
 export interface PullRequestAssessment {
   verdict: PullRequestVerdict
-  /** Strict 20-step grid: `0 | 20 | 40 | 60 | 80 | 100`. */
+  /** Continuous `0..100` Value (or legacy 20-step grid when `worth`-only). */
   value: number
+  /** Pre-guardrail base PR value (`0..100`). */
+  rawValue: number
+  /** Semantic calibration band for `value`. */
+  valueBand: ValueBand
+  /** Deterministic guardrail adjustments applied when resolving `value`. */
+  valueAdjustments: string[]
   /** Compact face badge (`Verdict · V##`). */
   face: string
   /** Service copy uses `Dismissal recommended` for `Reject`. */
@@ -94,12 +127,125 @@ export function sanitizeConfidence(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value)))
 }
 
+/** Fail-closed PR value sanitizer: `NaN`/`Infinity` -> `0`, clamped to `0..100`. */
+export function sanitizeValue(value: number): number {
+  if (!Number.isFinite(value))
+    return 0
+  return Math.max(0, Math.min(100, Math.round(value)))
+}
+
+/** Maps continuous `0..100` PR value onto the legacy `0..5` Worth tier. */
+export function valueToWorth(value: number): WorthTier {
+  const clean = sanitizeValue(value)
+  if (clean === 0)
+    return 0
+  if (clean <= 29)
+    return 1
+  if (clean <= 49)
+    return 2
+  if (clean <= 69)
+    return 3
+  if (clean <= 89)
+    return 4
+  return 5
+}
+
+/** Maps continuous `0..100` PR value onto its semantic calibration band. */
+export function valueBand(value: number): ValueBand {
+  const clean = sanitizeValue(value)
+  if (clean === 0)
+    return 'reject'
+  if (clean < 40)
+    return 'low'
+  if (clean < 70)
+    return 'mixed'
+  if (clean < 90)
+    return 'solid'
+  return 'exceptional'
+}
+
 /** Maps `(worth, visionFit)` onto the strict 20-step Value grid (`0..100`). */
 export function worthToValue(worth: WorthTier, visionFit: VisionFit = 'Aligned'): number {
   if (visionFit === 'Misaligned' || worth === 0)
     return 0
   const raw = worth * 20
   return visionFit === 'Reconsider' ? Math.min(raw, 60) : raw
+}
+
+/** Single canonical PR value resolver for continuous `0..100` scoring and legacy `worth: 0..5` fallback. */
+export function resolvePullRequestValue(input: ResolvePullRequestValueInput): ResolvedPullRequestValue {
+  const isContinuous = input.value !== undefined || input.valueSignals !== undefined
+  const rawValue = input.value !== undefined
+    ? sanitizeValue(input.value)
+    : input.valueSignals !== undefined
+      ? sanitizeValue(
+          Math.round(
+            sanitizeValue(input.valueSignals.impact) * 0.45
+            + sanitizeValue(input.valueSignals.craft) * 0.35
+            + sanitizeValue(input.valueSignals.proof) * 0.20,
+          ),
+        )
+      : worthToValue(input.worth ?? 3, 'Aligned')
+
+  const visionFit: VisionFit = input.visionFit ?? 'Aligned'
+  const scopeFit: ScopeFit = input.scopeFit ?? 'Focused'
+  const blockingFindings = Math.max(0, Math.trunc(input.blockingFindings ?? 0))
+  const isHardReject = input.isHardReject
+    ?? (visionFit === 'Misaligned' || scopeFit === 'WrongPremise' || input.worth === 0 || rawValue === 0)
+
+  const adjustments: string[] = []
+  if (isHardReject) {
+    if (rawValue > 0) {
+      if (visionFit === 'Misaligned')
+        adjustments.push('vision Misaligned')
+      else if (scopeFit === 'WrongPremise')
+        adjustments.push('scope WrongPremise')
+      else if (input.worth === 0)
+        adjustments.push('worth 0')
+    }
+    return {
+      value: 0,
+      rawValue,
+      band: 'reject',
+      adjustments,
+    }
+  }
+
+  let resolved = rawValue
+  const applyCap = (cap: number, reason: string): void => {
+    if (resolved > cap) {
+      resolved = cap
+      adjustments.push(reason)
+    }
+  }
+
+  if (visionFit === 'Reconsider')
+    applyCap(60, 'vision Reconsider')
+
+  if (isContinuous && blockingFindings > 0) {
+    const cap = Math.max(25, 69 - (blockingFindings - 1) * 10)
+    applyCap(cap, `${blockingFindings} blocking ${blockingFindings === 1 ? 'finding' : 'findings'}`)
+  }
+
+  if (scopeFit === 'ScopeCreep')
+    applyCap(68, 'scope creep')
+
+  if (isContinuous) {
+    if (input.advisoryRisk)
+      applyCap(84, 'advisory finding risk')
+    if (input.isProseOnly)
+      applyCap(85, 'prose-only diff')
+  }
+  else if (input.isProseOnly) {
+    applyCap(40, 'prose-only cap')
+  }
+
+  return {
+    value: resolved,
+    rawValue,
+    band: valueBand(resolved),
+    adjustments,
+  }
 }
 
 /** Blocking rule: `critical` at `>= 75` or `high` at `>= 80`. */
@@ -147,8 +293,9 @@ export function sortReviewFindings<T extends ScoringFindingInput>(findings: read
 export function assessPullRequest(input: PullRequestAssessmentInput): PullRequestAssessment {
   const policy = input.policy ?? BUILTIN_REVIEW_POLICIES.balanced
   const untrusted = input.isUntrustedAuthor === true || input.isFork === true
-
-  const worth: WorthTier = input.isProseOnly && input.worth > 2 ? 2 : input.worth
+  const isContinuous = input.value !== undefined || input.valueSignals !== undefined
+  const inputWorth: WorthTier = input.worth ?? 3
+  const legacyWorth: WorthTier = !isContinuous && input.isProseOnly && inputWorth > 2 ? 2 : inputWorth
 
   let visionFit: VisionFit = input.visionFit ?? 'Aligned'
   if (visionFit === 'Misaligned' && !input.citedVisionDoc)
@@ -189,8 +336,23 @@ export function assessPullRequest(input: PullRequestAssessmentInput): PullReques
   if (blockingFindings > 0)
     confidence = Math.min(confidence, 40)
 
-  const isHardReject = visionFit === 'Misaligned' || worth === 0 || scopeFit === 'WrongPremise'
-  const value = isHardReject ? 0 : worthToValue(worth, visionFit)
+  const resolvedValue = resolvePullRequestValue({
+    ...(input.value !== undefined ? { value: input.value } : {}),
+    ...(input.valueSignals !== undefined ? { valueSignals: input.valueSignals } : {}),
+    ...(isContinuous
+      ? (input.worth !== undefined ? { worth: input.worth } : {})
+      : { worth: inputWorth }),
+    visionFit,
+    scopeFit,
+    blockingFindings,
+    advisoryRisk,
+    ...(input.isProseOnly ? { isProseOnly: true } : {}),
+  })
+  const value = resolvedValue.value
+  const worth: WorthTier = isContinuous ? valueToWorth(value) : legacyWorth
+  const isHardReject = visionFit === 'Misaligned'
+    || scopeFit === 'WrongPremise'
+    || (isContinuous ? (input.worth === 0 || resolvedValue.rawValue === 0) : legacyWorth === 0)
 
   const make = (verdict: PullRequestVerdict, fastEligible: boolean, skipRepair: boolean, needsYou: boolean, reason: string): PullRequestAssessment => {
     const finalFast = untrusted ? false : fastEligible
@@ -204,6 +366,9 @@ export function assessPullRequest(input: PullRequestAssessmentInput): PullReques
     return {
       verdict: finalVerdict,
       value,
+      rawValue: resolvedValue.rawValue,
+      valueBand: resolvedValue.band,
+      valueAdjustments: resolvedValue.adjustments,
       face: `${finalVerdict} · V${value}`,
       serviceLabel: finalVerdict === 'Reject' ? 'Dismissal recommended' : finalVerdict,
       worth,
@@ -254,7 +419,7 @@ export function assessPullRequest(input: PullRequestAssessmentInput): PullReques
     return make('Unproven', false, escalated, escalated, reason)
   }
 
-  if (worth === 1 && ease <= 2)
+  if (isContinuous ? (value < 30 && ease <= 2) : (worth === 1 && ease <= 2))
     return make('Reject', false, true, true, 'Low worth combined with high maintenance friction. Dismissal recommended.')
 
   if (visionFit === 'Reconsider')
@@ -263,8 +428,9 @@ export function assessPullRequest(input: PullRequestAssessmentInput): PullReques
   const proofClears = input.mergeProofEligible === true
     || (input.ranSanityOnly === true && policy.fastMerge.allowSanityProof && !input.floor.hasProtectedPaths)
   const strictDocsCheck = !policy.fastMerge.docsAndDepsOnly || input.isProseOnly === true || input.floor.prodFiles === 0
+  const fastValueEligible = isContinuous ? value >= 35 : worth < 5
   if (
-    worth < 5
+    fastValueEligible
     && input.floor.risk._tag === 'Contained'
     && !input.floor.hasProtectedPaths
     && !advisoryRisk
@@ -277,8 +443,9 @@ export function assessPullRequest(input: PullRequestAssessmentInput): PullReques
     return make('Fast', true, false, false, 'Proven and isolated pull request eligible for auto-merge.')
   }
 
-  if (ease <= policy.delicateMaxEase || worth === 5) {
-    return make('Delicate', false, false, true, worth === 5
+  const isLegacyCriticalWorth = !isContinuous && worth === 5
+  if (ease <= policy.delicateMaxEase || isLegacyCriticalWorth) {
+    return make('Delicate', false, false, true, isLegacyCriticalWorth
       ? 'Critical pull request requires human eyes before merge.'
       : 'High coupling or sensitive paths require deep human review.')
   }

@@ -745,4 +745,66 @@ describe('runFleetDigest', () => {
     expect(unreadable?.needsYouPrs).toEqual([])
     expect(unreadable?.warnings).toEqual([expect.stringContaining('`harlan-zw/guarded`: required checks unknown for base `main`')])
   })
+
+  it('preserves exact continuous V91 > V84 > V76 ranking nuance without 20-step quantization', async () => {
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.endsWith('/repos/harlan-zw/rank/contents/.pulld.yaml'))
+        return jsonResponse({ message: 'Not Found' }, 404)
+      if (url.includes('/repos/harlan-zw/rank/pulls?state=open')) {
+        return jsonResponse([
+          { number: 76, title: 'PR at V76', html_url: 'https://github.com/harlan-zw/rank/pull/76', draft: false, head: { sha: 'sha76', repo: { full_name: 'harlan-zw/rank' } }, base: { ref: 'main' } },
+          { number: 91, title: 'PR at V91', html_url: 'https://github.com/harlan-zw/rank/pull/91', draft: false, head: { sha: 'sha91', repo: { full_name: 'harlan-zw/rank' } }, base: { ref: 'main' } },
+          { number: 84, title: 'PR at V84', html_url: 'https://github.com/harlan-zw/rank/pull/84', draft: false, head: { sha: 'sha84', repo: { full_name: 'harlan-zw/rank' } }, base: { ref: 'main' } },
+        ])
+      }
+      if (url.includes('/repos/harlan-zw/rank/pulls/') && url.includes('/files')) {
+        // Missing test change keeps all 3 PRs in Needs you (`Review`) with identical ease/priority
+        return jsonResponse([{ filename: 'src/feature.ts', status: 'modified', additions: 18, deletions: 4 }])
+      }
+      if (url.includes('/repos/harlan-zw/rank/issues/76/comments'))
+        return jsonResponse([{ id: 761, user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: '<!-- pulld:overview:pr-76 -->\n🟢 **Ready** · V76\n\nNo issues found.' }])
+      if (url.includes('/repos/harlan-zw/rank/issues/84/comments'))
+        return jsonResponse([{ id: 841, user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: '<!-- pulld:overview:pr-84 -->\n🟢 **Ready** · V84\n\nNo issues found.' }])
+      if (url.includes('/repos/harlan-zw/rank/issues/91/comments'))
+        return jsonResponse([{ id: 911, user: { login: 'github-actions[bot]' }, author_association: 'NONE', body: '<!-- pulld:overview:pr-91 -->\n🟢 **Ready** · V91\n\nNo issues found.' }])
+      if (url.includes('/rules/branches/main'))
+        return jsonResponse([])
+      if (url.includes('/branches/main'))
+        return jsonResponse({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } })
+      if (url.includes('/check-runs'))
+        return jsonResponse({ total_count: 1, check_runs: [{ name: 'ci / test', status: 'completed', conclusion: 'success' }] })
+      if (url.includes('/status'))
+        return jsonResponse({ statuses: [] })
+      if (url.includes('/issues?state=open'))
+        return jsonResponse([])
+      return jsonResponse({ message: `Unhandled ${method} ${url}` }, 500)
+    }
+
+    const result = await runFleetDigest({
+      repos: ['harlan-zw/rank'],
+      dryRun: true,
+      token: 'ghs_test_token',
+      updatedAt: '2026-12-10T23:55:00Z',
+      fetch: mockFetch,
+    })
+
+    expect(result._tag).toBe('Ok')
+    if (result._tag !== 'Ok')
+      return
+
+    const valuesByPr = Object.fromEntries(result.value.needsYouPrs.map(item => [item.prNumber, item.assessment.value]))
+    expect(valuesByPr).toEqual({ 76: 76, 84: 84, 91: 91 })
+
+    const idx91 = result.value.body.indexOf('#91')
+    const idx84 = result.value.body.indexOf('#84')
+    const idx76 = result.value.body.indexOf('#76')
+    expect(idx91).toBeGreaterThan(-1)
+    expect(idx91).toBeLessThan(idx84)
+    expect(idx84).toBeLessThan(idx76)
+    expect(result.value.body).toContain('V91')
+    expect(result.value.body).toContain('V84')
+    expect(result.value.body).toContain('V76')
+  })
 })

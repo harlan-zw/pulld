@@ -9,8 +9,10 @@ import {
   capWorthForNonProductionFloor,
   computeHeadCiStatus,
   DEFAULT_AUTO_MERGE_LABEL,
+  evaluateAutoRepairHandoff,
   evaluatePostReviewGovernance,
   extractEventMetadata,
+  hasBlockingReviewOutcome,
   routeCheckRunEvent,
   ZERO_TOUCH_EVENTS,
 } from '../src/action/router.ts'
@@ -883,5 +885,189 @@ describe('report_harness_issue handling in runAction', () => {
     finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it('decouples continuous high value (>= 90) from Delicate/auto-merge denial, enforces low-value and zero-value gates, and consolidates multi-pass value cleanly', async () => {
+    const balanced = BUILTIN_REVIEW_POLICIES.balanced
+    const repoEnabledConfig = { ...defaultRepoPulldConfig(), autoMerge: true }
+    const prodFloor = evaluateMergeRiskFloor([
+      { path: 'src/util.ts', status: 'modified', additions: 12, deletions: 3, previousFilename: null },
+      { path: 'test/util.test.ts', status: 'modified', additions: 20, deletions: 0, previousFilename: null },
+    ], balanced.mergeRisk)
+    const proseFloor = evaluateMergeRiskFloor([
+      { path: 'docs/guide.md', status: 'modified', additions: 30, deletions: 4, previousFilename: null },
+    ], balanced.mergeRisk)
+
+    // Continuous V94 on Contained prod PR does NOT trigger Delicate or block auto-merge
+    const highValueGov = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 201,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 94,
+        valueSignals: { impact: 95, craft: 93, proof: 94 },
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+      },
+      floor: prodFloor,
+      allChangedPaths: ['src/util.ts', 'test/util.test.ts'],
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoEnabledConfig,
+      ciStatus: 'passed',
+    })
+    expect(highValueGov.effectiveValue).toBe(94)
+    expect(highValueGov.valueAdjustments).toEqual([])
+    expect(highValueGov.riskFlag).toBeUndefined()
+    expect(highValueGov.autoMergeAllowed).toBe(true)
+    expect(highValueGov.autoMergeDenyReason).toBeUndefined()
+    expect(highValueGov.assessment?.verdict).toBe('Review')
+    expect(highValueGov.assessment?.value).toBe(94)
+
+    // Continuous low value (< 35) blocks auto-merge
+    const lowValueGov = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 202,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 30,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+      },
+      floor: prodFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoEnabledConfig,
+      ciStatus: 'passed',
+    })
+    expect(lowValueGov.effectiveValue).toBe(30)
+    expect(lowValueGov.autoMergeAllowed).toBe(false)
+    expect(lowValueGov.autoMergeDenyReason).toContain('V30')
+
+    // Continuous prose-only PR caps at V85 (not V40) and stays auto-merge eligible
+    const proseGov = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 203,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 92,
+        valueSignals: { impact: 94, craft: 92, proof: 90 },
+      },
+      floor: proseFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: repoEnabledConfig,
+      ciStatus: 'passed',
+    })
+    expect(proseGov.effectiveValue).toBe(85)
+    expect(proseGov.valueAdjustments).toEqual(['prose-only diff'])
+    expect(proseGov.autoMergeAllowed).toBe(true)
+
+    // Continuous value: 0 hard reject blocks review outcome and skips auto-repair
+    const zeroProposal: Extract<SafeOutputProposal, { type: 'post_review' }> = {
+      type: 'post_review',
+      prNumber: 204,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [{ summary: 'Wrong premise', proof: 'Breaks contract.', severity: 'high', confidence: 90, path: 'src/util.ts', line: 1 }],
+      value: 0,
+    }
+    expect(hasBlockingReviewOutcome([zeroProposal])).toBe(true)
+    const repairSkip = evaluateAutoRepairHandoff({
+      postReview: zeroProposal,
+      prNumber: 204,
+      trustTier: 'trusted',
+      repoConfig: { ...defaultRepoPulldConfig(), autoRepair: true, allowPushToPrBranch: true, verify: 'pnpm test' },
+    })
+    expect(repairSkip._tag).toBe('Skip')
+
+    // Consolidation inside runAction: primary review value preserved when 2nd pass omits value, and Math.min / 0 veto applied across passes
+    const runConsolidation = async (proposals: Array<Extract<SafeOutputProposal, { type: 'post_review' }>>) => {
+      let postedOverview = ''
+      const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+      const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+        if (method === 'POST' && url === 'https://relay.pulld.dev/v1/jobs')
+          return new Response(JSON.stringify({ id: String(body?.id ?? 'job-cons') }), { status: 201 })
+        if (method === 'GET' && url.includes('/pulls/205/files')) {
+          return new Response(JSON.stringify([
+            { filename: 'src/util.ts', status: 'modified', additions: 10, deletions: 2 },
+            { filename: 'test/util.test.ts', status: 'modified', additions: 12, deletions: 0 },
+          ]), { status: 200 })
+        }
+        if (method === 'GET' && (url.includes('/issues/205/comments') || url.includes('/pulls/205/comments')))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.includes('/issues/205/comments')) {
+          postedOverview = String(body?.body ?? '')
+          return new Response(JSON.stringify({ id: 2051, html_url: 'https://github.com/harlan-zw/pulld/pull/205#issuecomment-2051' }), { status: 201 })
+        }
+        if (url.includes('/check-runs') || url.includes('/graphql'))
+          return new Response(JSON.stringify({ id: 1, data: {} }), { status: 200 })
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const res = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha,
+        baseRef: 'main',
+        prNumber: 205,
+        trigger: 'pr_review',
+        prompt: 'Review PR.',
+        allowedOutputs: ['post_review'],
+        skipSnapshot: true,
+        postWorkingComment: false,
+        relayToken: 'static-client-token',
+        githubToken: 'ghs_test_token',
+        fetch: fetchFn,
+        onLog: () => {},
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = new URL(url).searchParams.get('jobId') ?? 'job-cons'
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.claimed', daemonId: 'd1', backend: 'claude', model: 'claude-opus-5-5' } })
+            let seq = 2
+            for (const proposal of proposals)
+              sock.receive({ _tag: 'RelayEvent', event: { seq: seq++, ts: seq, jobId, type: 'job.proposal', round: 1, proposal } })
+            sock.receive({ _tag: 'RelayEvent', event: { seq, ts: seq, jobId, type: 'job.completed', status: 'succeeded' } })
+          })
+          return sock
+        },
+      })
+      expect(res._tag).toBe('Ok')
+      return postedOverview
+    }
+
+    const preservedPrimary = await runConsolidation([
+      { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 84, valueSignals: { impact: 88, craft: 82, proof: 80 }, visionFit: 'Aligned', scopeFit: 'Focused' },
+      { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [] },
+    ])
+    expect(preservedPrimary).toContain('🟢 **Ready** · V84')
+    expect(preservedPrimary).toContain('- **Value:** `V84` (solid · impact 88 · craft 82 · proof 80 · vision Aligned · scope Focused)')
+
+    const tookMin = await runConsolidation([
+      { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 88 },
+      { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 73 },
+    ])
+    expect(tookMin).toContain('🟢 **Ready** · V73')
+
+    const zeroVeto = await runConsolidation([
+      { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 91 },
+      { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 0 },
+    ])
+    expect(zeroVeto).toContain('🟠 **Dismissal recommended** · V0')
   })
 })

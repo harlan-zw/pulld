@@ -310,8 +310,8 @@ describe('resolveZeroTouchDefaults', () => {
     })
     expect(autoMerge?.allowedOutputs).toEqual(['post_review', 'comment', 'enable_auto_merge'])
     expect(autoMerge?.prompt).toContain('correctness')
-    expect(autoMerge?.prompt).toContain('enable_auto_merge')
-    expect(autoMerge?.prompt).toContain('Contained')
+    expect(autoMerge?.prompt).toContain('value (0 to 100), valueSignals (impact, craft, proof)')
+    expect(autoMerge?.prompt).toContain('Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.')
     expect(pr?.prompt).not.toContain('enable_auto_merge')
 
     const strictPr = resolveZeroTouchDefaults({
