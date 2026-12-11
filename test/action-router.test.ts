@@ -1069,5 +1069,20 @@ describe('report_harness_issue handling in runAction', () => {
       { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 0 },
     ])
     expect(zeroVeto).toContain('🟠 **Dismissal recommended** · V0')
+
+    // Signals-only V0 veto overrides an explicit V91 from another pass, and lower score keeps its own original signals
+    const signalsZeroVeto = await runConsolidation([
+      { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 91, valueSignals: { impact: 92, craft: 90, proof: 90 } },
+      { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], valueSignals: { impact: 0, craft: 0, proof: 0 } },
+    ])
+    expect(signalsZeroVeto).toContain('🟠 **Dismissal recommended** · V0')
+    expect(signalsZeroVeto).toContain('impact 0 · craft 0 · proof 0')
+
+    const lowerPreservesOwnSignals = await runConsolidation([
+      { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 88, valueSignals: { impact: 90, craft: 88, proof: 84 } },
+      { type: 'post_review', prNumber: 205, event: 'COMMENT', body: '', comments: [], findings: [], value: 73, valueSignals: { impact: 70, craft: 76, proof: 74 } },
+    ])
+    expect(lowerPreservesOwnSignals).toContain('🟢 **Ready** · V73')
+    expect(lowerPreservesOwnSignals).toContain('impact 70 · craft 76 · proof 74')
   })
 })

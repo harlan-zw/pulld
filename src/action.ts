@@ -4225,22 +4225,17 @@ function consolidatePrPostReviews(
       else if (worth !== 0 && worth !== 5 && review.worth < worth)
         worth = review.worth
     }
-    if (review.value !== undefined) {
-      if (value === undefined || review.value === 0)
-        value = review.value
-      else if (value !== 0)
-        value = Math.min(value, review.value)
-    }
-    if (review.valueSignals !== undefined) {
-      if (valueSignals === undefined) {
-        valueSignals = { ...review.valueSignals }
+    if (review.value !== undefined || review.valueSignals !== undefined) {
+      const reviewScore = resolvePullRequestValue({
+        ...(review.value !== undefined ? { value: review.value } : {}),
+        ...(review.valueSignals !== undefined ? { valueSignals: review.valueSignals } : {}),
+      }).rawValue
+      if (value === undefined || reviewScore < value) {
+        value = reviewScore
+        valueSignals = review.valueSignals ? { ...review.valueSignals } : undefined
       }
-      else {
-        valueSignals = {
-          impact: Math.min(valueSignals.impact, review.valueSignals.impact),
-          craft: Math.min(valueSignals.craft, review.valueSignals.craft),
-          proof: Math.min(valueSignals.proof, review.valueSignals.proof),
-        }
+      else if (reviewScore === value && valueSignals === undefined && review.valueSignals !== undefined) {
+        valueSignals = { ...review.valueSignals }
       }
     }
     if (review.visionFit !== undefined && (visionFit === undefined || VISION_FIT_STRICTNESS[review.visionFit] > VISION_FIT_STRICTNESS[visionFit]))
