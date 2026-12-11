@@ -1012,18 +1012,157 @@ export function hasPackageDependencyChanges(before: string | null, after: string
 }
 
 /**
- * Returns true when `pnpm-workspace.yaml` `overrides`, `catalog`, or `catalogs` changed.
+ * Returns true when `pnpm-workspace.yaml` `packages`, `overrides`, `catalog`, or `catalogs` changed.
  */
 export function hasWorkspaceConfigChanges(before: string | null, after: string | null): boolean {
   const old = before === null ? {} : parseYamlSafe(before)
   const next = after === null ? {} : parseYamlSafe(after)
   if (!isObject(old) || !isObject(next))
     return true
-  for (const field of ['overrides', 'catalog', 'catalogs'] as const) {
+  for (const field of ['packages', 'overrides', 'catalog', 'catalogs'] as const) {
     if (!deepEqual(old[field], next[field]))
       return true
   }
   return false
+}
+
+function compileWorkspaceGlob(rawPattern: string): RegExp {
+  let norm = rawPattern.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')
+  if (norm === 'package.json')
+    return /^\.$/
+  if (norm.endsWith('/package.json'))
+    norm = norm.slice(0, -'/package.json'.length)
+  if (norm === '' || norm === '.')
+    return /^\.$/
+  let out = ''
+  let i = 0
+  while (i < norm.length) {
+    if (norm.startsWith('**/', i)) {
+      out += '(?:.*/)?'
+      i += 3
+    }
+    else if (norm.startsWith('/**', i) && i + 3 === norm.length) {
+      out += '(?:/.*)?'
+      i += 3
+    }
+    else if (norm.startsWith('**', i)) {
+      out += '.*'
+      i += 2
+    }
+    else if (norm[i] === '*') {
+      out += '[^/]*'
+      i += 1
+    }
+    else if (norm[i] === '?') {
+      out += '[^/]'
+      i += 1
+    }
+    else {
+      out += norm[i]!.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+      i += 1
+    }
+  }
+  return new RegExp(`^${out}$`)
+}
+
+/**
+ * Extracts workspace package glob patterns from `pnpm-workspace.yaml` (`packages: [...]`).
+ */
+export function extractPnpmWorkspacePatterns(workspaceYamlText: string): string[] | null {
+  const parsed = parseYamlSafe(workspaceYamlText)
+  if (!isObject(parsed) || !Array.isArray(parsed.packages))
+    return null
+  return parsed.packages.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+}
+
+/**
+ * Extracts workspace package glob patterns from root `package.json` (`workspaces: [...]` or `{ packages: [...] }`).
+ */
+export function extractNpmWorkspacePatterns(packageJsonText: string): string[] | null {
+  const parsed = parseJson(packageJsonText)
+  if (!isObject(parsed))
+    return null
+  const raw = Array.isArray(parsed.workspaces)
+    ? parsed.workspaces
+    : (isObject(parsed.workspaces) && Array.isArray(parsed.workspaces.packages) ? parsed.workspaces.packages : null)
+  if (!raw)
+    return null
+  return raw.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+}
+
+/**
+ * Returns true when `importerKey` (workspace-relative directory path, e.g. `packages/app`)
+ * is matched by the workspace `patterns` list (supporting `!` negation patterns).
+ */
+export function matchWorkspaceMember(importerKey: string, patterns: readonly string[]): boolean {
+  const normalized = importerKey.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')
+  if (!normalized || normalized === '.')
+    return true
+  if (normalized.split('/').includes('node_modules'))
+    return false
+  let matched = false
+  for (const raw of patterns) {
+    const trimmed = raw.trim()
+    if (!trimmed)
+      continue
+    const negated = trimmed.startsWith('!')
+    const pat = negated ? trimmed.slice(1).trim() : trimmed
+    if (!pat)
+      continue
+    if (compileWorkspaceGlob(pat).test(normalized))
+      matched = !negated
+  }
+  return matched
+}
+
+/**
+ * Discovers workspace importer keys under `lockDir` from staged repository tree paths (and any
+ * tracked directory symlinks) that match the configured workspace package glob patterns.
+ */
+export function discoverWorkspaceImporters(
+  lockDir: string,
+  patterns: readonly string[],
+  treePaths: readonly string[],
+  symlinks: ReadonlyMap<string, string> = new Map(),
+): string[] {
+  const normalizePath = (p: string) => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+  const normLockDir = lockDir ? normalizePath(lockDir).replace(/\/+$/, '') : ''
+  const normTree = treePaths.map(normalizePath)
+  const manifestPaths = new Set<string>()
+  for (const p of normTree) {
+    if (p === 'package.json' || p.endsWith('/package.json'))
+      manifestPaths.add(p)
+  }
+  if (symlinks.size > 0) {
+    const treeSet = new Set(normTree)
+    for (const rawLink of symlinks.keys()) {
+      const linkPath = normalizePath(rawLink)
+      const res = resolvePathThroughSymlinks(linkPath, symlinks)
+      if (res.escaped || res.resolved === null)
+        continue
+      const resolvedPkg = res.resolved ? `${res.resolved}/package.json` : 'package.json'
+      if (treeSet.has(resolvedPkg))
+        manifestPaths.add(`${linkPath}/package.json`)
+    }
+  }
+  const importers = new Set<string>()
+  for (const p of manifestPaths) {
+    let importer: string | null = null
+    if (normLockDir === '') {
+      importer = p === 'package.json' ? '.' : p.slice(0, -'/package.json'.length)
+    }
+    else if (p === `${normLockDir}/package.json`) {
+      importer = '.'
+    }
+    else if (p.startsWith(`${normLockDir}/`)) {
+      importer = p.slice(normLockDir.length + 1, -'/package.json'.length)
+    }
+    if (importer === null)
+      continue
+    if (importer === '.' || matchWorkspaceMember(importer, patterns))
+      importers.add(importer)
+  }
+  return [...importers]
 }
 
 /**
@@ -1421,6 +1560,13 @@ export function checkLockfileChange(
   if (options.importerManifestDeps) {
     const rootDepSpecs = options.importerManifestDeps.get('.')
     for (const [importer, depSpecs] of options.importerManifestDeps) {
+      const hasImporter = newDocs.some(doc =>
+        isObject(doc.importers) ? Object.hasOwn(doc.importers, importer) : importer === '.',
+      )
+      if (!hasImporter) {
+        problems.push(`${filePath}: missing importer entry ${show(importer)} for workspace manifest`)
+        continue
+      }
       const optionalSpecs = depSpecs.optionalDependencies
       const peerSpecs = depSpecs.peerDependencies
       const validatePnpmImporterEntry = (
@@ -2402,7 +2548,7 @@ export function resolveSymlinkAliasedPaths(
     }
   }
 
-  for (const rawLinkPath of allLinks) {
+  const linkInfos = [...allLinks].map((rawLinkPath) => {
     const linkPath = normalizePath(rawLinkPath)
     const inHead = headSymlinks.has(rawLinkPath)
     const inStaged = stagedSymlinks.has(rawLinkPath)
@@ -2412,9 +2558,12 @@ export function resolveSymlinkAliasedPaths(
     const stagedRes = inStaged
       ? resolvePathThroughSymlinks(linkPath, stagedSymlinks)
       : { resolved: null, traversedLinks: [], escaped: false }
+    return { linkPath, inHead, inStaged, headRes, stagedRes }
+  })
 
-    // 1. If any intermediate symlink in the base or staged chain changed, or the resolved target changed,
-    //    the logical `linkPath` itself (and any descendants under old/new directory targets) changed.
+  // 1. If any intermediate symlink in the base or staged chain changed, or the resolved target changed,
+  //    the logical `linkPath` itself (and any descendants under old/new directory targets) changed.
+  for (const { linkPath, headRes, stagedRes } of linkInfos) {
     const touchedIntermediate = [...headRes.traversedLinks, ...stagedRes.traversedLinks]
       .find(l => changedSet.has(l))
     const linkTargetChanged = touchedIntermediate !== undefined
@@ -2472,51 +2621,85 @@ export function resolveSymlinkAliasedPaths(
           descendantSuffixes.add(suffix)
       }
       for (const suffix of descendantSuffixes) {
+        const effectiveDescendant = `${linkPath}${suffix}`
+        const headEff = headRes.resolved !== null
+          ? resolvePathThroughSymlinks(effectiveDescendant, headSymlinks)
+          : { resolved: null, traversedLinks: [], escaped: false }
+        const stagedEff = stagedRes.resolved !== null
+          ? resolvePathThroughSymlinks(effectiveDescendant, stagedSymlinks)
+          : { resolved: null, traversedLinks: [], escaped: false }
         addAlias({
-          effectivePath: `${linkPath}${suffix}`,
-          beforeTargetPath: headRes.resolved !== null
-            ? (headRes.resolved ? `${headRes.resolved}${suffix}` : suffix.slice(1))
-            : null,
-          afterTargetPath: stagedRes.resolved !== null
-            ? (stagedRes.resolved ? `${stagedRes.resolved}${suffix}` : suffix.slice(1))
-            : null,
+          effectivePath: effectiveDescendant,
+          beforeTargetPath: headEff.resolved,
+          afterTargetPath: stagedEff.resolved,
           targetPath: triggerPath,
-          escaped: headRes.escaped || stagedRes.escaped,
+          escaped: headRes.escaped || stagedRes.escaped || headEff.escaped || stagedEff.escaped,
         })
       }
     }
+  }
 
-    // 2. If any changed path matches the resolved target (or lies inside a symlinked directory target),
-    //    map that changed path back through `linkPath`.
-    const candidateTargets = new Set<string>()
-    if (headRes.resolved)
-      candidateTargets.add(headRes.resolved)
-    if (stagedRes.resolved)
-      candidateTargets.add(stagedRes.resolved)
-    for (const resolvedTarget of candidateTargets) {
-      const targetPrefix = `${resolvedTarget}/`
-      for (const targetPath of normalizedChanged) {
-        if (targetPath === resolvedTarget) {
+  // 2. Propagate changed paths (and any logical paths already emitted in pass 1) upward through
+  //    all directory/file symlinks to fixed point so nested unchanged directory symlinks
+  //    (e.g. `.github -> dirA`, `dirA/workflows -> ../dirB`, edit `dirB/ci.yml`) still resolve
+  //    back to the outer protected/guarded logical path.
+  const propagatedTargets = new Map<string, string>()
+  for (const p of normalizedChanged)
+    propagatedTargets.set(p, p)
+  for (const alias of results) {
+    if (!propagatedTargets.has(alias.effectivePath))
+      propagatedTargets.set(alias.effectivePath, alias.targetPath)
+  }
+  const MAX_PROPAGATION_ROUNDS = 16
+  const MAX_PROPAGATED_PATHS = 4096
+  for (let round = 0; round < MAX_PROPAGATION_ROUNDS; round++) {
+    let addedAny = false
+    const frontier = [...propagatedTargets.entries()]
+    for (const { linkPath, headRes, stagedRes } of linkInfos) {
+      const candidateTargets = new Set<string>()
+      if (headRes.resolved !== null)
+        candidateTargets.add(headRes.resolved)
+      if (stagedRes.resolved !== null)
+        candidateTargets.add(stagedRes.resolved)
+      for (const resolvedTarget of candidateTargets) {
+        const targetPrefix = resolvedTarget ? `${resolvedTarget}/` : ''
+        for (const [candidatePath, triggerPath] of frontier) {
+          let effectivePath: string | null = null
+          if (resolvedTarget !== '' && candidatePath === resolvedTarget) {
+            effectivePath = linkPath
+          }
+          else if (
+            targetPrefix === ''
+              ? (candidatePath !== linkPath && !candidatePath.startsWith(`${linkPath}/`))
+              : candidatePath.startsWith(targetPrefix)
+          ) {
+            const suffix = targetPrefix === '' ? `/${candidatePath}` : candidatePath.slice(resolvedTarget.length)
+            effectivePath = `${linkPath}${suffix}`
+          }
+          if (effectivePath === null)
+            continue
+          const headEff = headRes.resolved !== null
+            ? resolvePathThroughSymlinks(effectivePath, headSymlinks)
+            : { resolved: null, traversedLinks: [], escaped: false }
+          const stagedEff = stagedRes.resolved !== null
+            ? resolvePathThroughSymlinks(effectivePath, stagedSymlinks)
+            : { resolved: null, traversedLinks: [], escaped: false }
           addAlias({
-            effectivePath: linkPath,
-            beforeTargetPath: headRes.resolved,
-            afterTargetPath: stagedRes.resolved,
-            targetPath,
-            escaped: headRes.escaped || stagedRes.escaped,
+            effectivePath,
+            beforeTargetPath: headEff.resolved,
+            afterTargetPath: stagedEff.resolved,
+            targetPath: triggerPath,
+            escaped: headRes.escaped || stagedRes.escaped || headEff.escaped || stagedEff.escaped,
           })
-        }
-        else if (targetPath.startsWith(targetPrefix)) {
-          const suffix = targetPath.slice(resolvedTarget.length)
-          addAlias({
-            effectivePath: `${linkPath}${suffix}`,
-            beforeTargetPath: headRes.resolved ? `${headRes.resolved}${suffix}` : null,
-            afterTargetPath: stagedRes.resolved ? `${stagedRes.resolved}${suffix}` : null,
-            targetPath,
-            escaped: headRes.escaped || stagedRes.escaped,
-          })
+          if (!propagatedTargets.has(effectivePath) && propagatedTargets.size < MAX_PROPAGATED_PATHS) {
+            propagatedTargets.set(effectivePath, triggerPath)
+            addedAny = true
+          }
         }
       }
     }
+    if (!addedAny)
+      break
   }
   return results
 }

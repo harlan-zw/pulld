@@ -1673,4 +1673,113 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
       expect(dirRetargetPublishRes.error._tag).toBe('Authorization')
     expect(fetchSpy).not.toHaveBeenCalled()
   })
+
+  it('blocks edits behind unchanged nested directory symlinks and missing workspace lockfile importers', async () => {
+    const fetchSpy = vi.fn()
+
+    // 11. Unchanged nested directory symlinks (`.github -> dirA`, `dirA/workflows -> ../dirB`)
+    // must still map edits to `dirB/ci.yml` back to `.github/workflows/ci.yml`.
+    const nestedLinkRepo = await makeTempGitRepo({
+      'dirB/ci.yml': 'name: CI\n',
+    })
+    await mkdir(join(nestedLinkRepo, 'dirA'), { recursive: true })
+    await symlink('../dirB', join(nestedLinkRepo, 'dirA', 'workflows'))
+    await symlink('dirA', join(nestedLinkRepo, '.github'))
+    await execFileAsync('git', ['add', 'dirA/workflows', '.github'], { cwd: nestedLinkRepo })
+    await execFileAsync('git', ['commit', '-m', 'add nested directory symlinks'], { cwd: nestedLinkRepo })
+
+    const editNestedTargetDiff = [
+      'diff --git a/dirB/ci.yml b/dirB/ci.yml',
+      '--- a/dirB/ci.yml',
+      '+++ b/dirB/ci.yml',
+      '@@ -1 +1 @@',
+      '-name: CI',
+      '+name: Pwned',
+      '',
+    ].join('\n')
+    const nestedVerify = await defaultVerifyPatch({
+      round: 1,
+      proposal: { type: 'propose_patch', title: 'edit nested symlink target', body: 'Body', diff: editNestedTargetDiff },
+      verifyCommand: 'echo SHOULD_NOT_RUN',
+      workspaceDir: nestedLinkRepo,
+      bwrapAvailable: false,
+    })
+    expect(nestedVerify.passed).toBe(false)
+    expect(nestedVerify.output).toContain('Blocked by protected path policy')
+    expect(nestedVerify.output).toContain('.github/workflows/ci.yml')
+    expect(nestedVerify.output).not.toContain('SHOULD_NOT_RUN')
+
+    const nestedPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      workspaceDir: nestedLinkRepo,
+      baseRef: 'main',
+      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+    })
+    const nestedPublishRes = await nestedPublisher.publish({
+      type: 'propose_patch',
+      title: 'chore: edit nested symlink target',
+      body: 'Body',
+      diff: editNestedTargetDiff,
+    })
+    expect(nestedPublishRes._tag).toBe('Err')
+    if (nestedPublishRes._tag === 'Err')
+      expect(nestedPublishRes.error._tag).toBe('Authorization')
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    // 12. Adding a new workspace package matched by existing `pnpm-workspace.yaml` without adding
+    // its importer to `pnpm-lock.yaml` must fail manifest validation in both verify and publish.
+    const wsRepo = await makeTempGitRepo({
+      'package.json': '{"name":"root","private":true}\n',
+      'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+      'packages/existing/package.json': '{"name":"existing","version":"1.0.0"}\n',
+      'pnpm-lock.yaml': [
+        'lockfileVersion: \'9.0\'',
+        'importers:',
+        '  .: {}',
+        '  packages/existing: {}',
+        '',
+      ].join('\n'),
+    })
+    const addWsPkgDiff = [
+      'diff --git a/packages/new-pkg/package.json b/packages/new-pkg/package.json',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/packages/new-pkg/package.json',
+      '@@ -0,0 +1 @@',
+      '+{"name":"new-pkg","version":"1.0.0","dependencies":{"tiny-dep":"^1.0.0"}}',
+      '',
+    ].join('\n')
+    const wsMissingVerify = await defaultVerifyPatch({
+      round: 1,
+      proposal: { type: 'propose_patch', title: 'add workspace pkg without lockfile', body: 'Body', diff: addWsPkgDiff },
+      verifyCommand: 'echo SHOULD_NOT_RUN',
+      workspaceDir: wsRepo,
+      bwrapAvailable: false,
+    })
+    expect(wsMissingVerify.passed).toBe(false)
+    expect(wsMissingVerify.output).toContain('Blocked by manifest guard')
+    expect(wsMissingVerify.output).toContain('missing importer entry')
+    expect(wsMissingVerify.output).not.toContain('SHOULD_NOT_RUN')
+
+    const wsMissingPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      workspaceDir: wsRepo,
+      baseRef: 'main',
+      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+    })
+    const wsMissingPublishRes = await wsMissingPublisher.publish({
+      type: 'propose_patch',
+      title: 'chore: add workspace pkg without lockfile',
+      body: 'Body',
+      diff: addWsPkgDiff,
+    })
+    expect(wsMissingPublishRes._tag).toBe('Err')
+    if (wsMissingPublishRes._tag === 'Err')
+      expect(wsMissingPublishRes.error._tag).toBe('Authorization')
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
 })

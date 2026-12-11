@@ -12,13 +12,17 @@ import { promisify } from 'node:util'
 import { parseRepositoryName } from '../github-auth.ts'
 import {
   checkManifestChange,
+  discoverWorkspaceImporters,
   extractLockfileBaselineImporters,
   extractManifestDependencySpecs,
   extractNpmLockfileBaselineImporters,
+  extractNpmWorkspacePatterns,
+  extractPnpmWorkspacePatterns,
   extractWorkspaceLockfileConfig,
   hasPackageDependencyChanges,
   hasWorkspaceConfigChanges,
   isGuardedManifestPath,
+  matchWorkspaceMember,
   resolvePathThroughSymlinks,
   resolveSymlinkAliasedPaths,
 } from '../manifest-guard.ts'
@@ -822,6 +826,26 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
           return {}
         return extractWorkspaceLockfileConfig(wsRes.value) ?? {}
       }
+      const readStagedWorkspacePatterns = async (dir: string, isPnpmLock: boolean): Promise<string[] | null> => {
+        const cfgPath = isPnpmLock
+          ? (dir ? `${dir}/pnpm-workspace.yaml` : 'pnpm-workspace.yaml')
+          : (dir ? `${dir}/package.json` : 'package.json')
+        const cfgRes = await readGitBlobOrMissing(`:${cfgPath}`, { env: verifyIndexEnv })
+        if (cfgRes._tag === 'Err') {
+          manifestProblems.push(`${cfgPath}: failed to read staged workspace patterns (${cfgRes.error})`)
+          return null
+        }
+        if (cfgRes.value === null)
+          return null
+        return isPnpmLock
+          ? extractPnpmWorkspacePatterns(cfgRes.value)
+          : extractNpmWorkspacePatterns(cfgRes.value)
+      }
+      const stagedTreePaths = stagedSnapshotRes.value.treePaths
+      const stagedTreeWithAliases = [
+        ...stagedTreePaths,
+        ...symlinkAliases.filter(a => a.afterTargetPath !== null).map(a => a.effectivePath),
+      ]
       for (const entry of guardedEntries) {
         if (entry.escapedSymlink) {
           manifestProblems.push(`${entry.guardPath}: symlink chain escapes repository root`)
@@ -867,7 +891,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
           || lowerPath.endsWith('/npm-shrinkwrap.json')
         const isPackageJson = lowerPath === 'package.json' || lowerPath.endsWith('/package.json')
         const isWorkspaceYaml = lowerPath === 'pnpm-workspace.yaml' || lowerPath.endsWith('/pnpm-workspace.yaml')
-        if (isPackageJson && after !== null && hasPackageDependencyChanges(before, after))
+        if (isPackageJson && after !== null && (before === null || hasPackageDependencyChanges(before, after)))
           changedDepManifests.push({ path: effectivePath, after })
         if (isWorkspaceYaml && after !== null && hasWorkspaceConfigChanges(before, after))
           changedWorkspaceConfigs.push({ path: effectivePath, after })
@@ -879,6 +903,11 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
           const importers = isPnpmLock
             ? new Set([...extractLockfileBaselineImporters(before), ...extractLockfileBaselineImporters(after)])
             : new Set([...extractNpmLockfileBaselineImporters(before), ...extractNpmLockfileBaselineImporters(after)])
+          const wsPatterns = await readStagedWorkspacePatterns(lockDir, isPnpmLock)
+          if (wsPatterns !== null) {
+            for (const wsImporter of discoverWorkspaceImporters(lockDir, wsPatterns, stagedTreeWithAliases, stagedSymlinks))
+              importers.add(wsImporter)
+          }
           if (isPnpmLock && before !== null)
             workspacePackageNames = new Map<string, string>()
           const loadedManifestDeps = new Map<string, ManifestDependencySpecs>()
@@ -952,10 +981,16 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
           const importerKey = lockDir === ''
             ? (pkgDir || '.')
             : (pkgDir === lockDir ? '.' : pkgDir.slice(lockDir.length + 1))
-          for (const lockName of ['pnpm-lock.yaml', 'package-lock.json', 'npm-shrinkwrap.json'] as const) {
-            const lockPath = lockDir ? `${lockDir}/${lockName}` : lockName
-            if (validatedLockfiles.has(lockPath))
+          let npmShrinkwrapActive = false
+          for (const lockName of ['pnpm-lock.yaml', 'npm-shrinkwrap.json', 'package-lock.json'] as const) {
+            if (lockName === 'package-lock.json' && npmShrinkwrapActive)
               continue
+            const lockPath = lockDir ? `${lockDir}/${lockName}` : lockName
+            if (validatedLockfiles.has(lockPath)) {
+              if (lockName === 'npm-shrinkwrap.json')
+                npmShrinkwrapActive = true
+              continue
+            }
             const lockRes = await readGitBlobOrMissing(`:${lockPath}`, { env: verifyIndexEnv, maxBuffer: 16 * 1024 * 1024 })
             if (lockRes._tag === 'Err') {
               manifestProblems.push(`${lockPath}: failed to read staged lockfile (${lockRes.error})`)
@@ -964,10 +999,20 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
             const lockText = lockRes.value
             if (lockText === null)
               continue
-            const lockImporters = lockName === 'pnpm-lock.yaml'
+            if (lockName === 'npm-shrinkwrap.json')
+              npmShrinkwrapActive = true
+            const isPnpmLock = lockName === 'pnpm-lock.yaml'
+            const lockImporters = isPnpmLock
               ? extractLockfileBaselineImporters(lockText)
               : extractNpmLockfileBaselineImporters(lockText)
-            if (!lockImporters.includes(importerKey))
+            const inLockfile = lockImporters.includes(importerKey)
+            let inWorkspace = importerKey === '.'
+            if (!inLockfile && !inWorkspace) {
+              const wsPatterns = await readStagedWorkspacePatterns(lockDir, isPnpmLock)
+              if (wsPatterns !== null && matchWorkspaceMember(importerKey, wsPatterns))
+                inWorkspace = true
+            }
+            if (!inLockfile && !inWorkspace)
               continue
             const depsMap = new Map<string, ManifestDependencySpecs>([[importerKey, depSpecs]])
             if (importerKey !== '.') {
@@ -982,7 +1027,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
                   depsMap.set('.', rootSpecs)
               }
             }
-            const wsConfig = lockName === 'pnpm-lock.yaml' ? await readStagedWorkspaceConfig(lockDir) : undefined
+            const wsConfig = isPnpmLock ? await readStagedWorkspaceConfig(lockDir) : undefined
             manifestProblems.push(...checkManifestChange(lockPath, lockText, lockText, {
               importerManifestDeps: depsMap,
               ...(wsConfig ? { workspaceConfig: wsConfig } : {}),
@@ -990,8 +1035,8 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
           }
         }
       }
-      // When a patch changes overrides or catalogs in pnpm-workspace.yaml without updating pnpm-lock.yaml,
-      // validate the governing pnpm-lock.yaml against the staged workspace config.
+      // When a patch changes packages, overrides, or catalogs in pnpm-workspace.yaml without updating
+      // pnpm-lock.yaml, validate the governing pnpm-lock.yaml against the staged workspace config and members.
       for (const changedWs of changedWorkspaceConfigs) {
         const wsConfig = extractWorkspaceLockfileConfig(changedWs.after)
         if (!wsConfig)
@@ -1007,20 +1052,30 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         }
         if (lockRes.value === null)
           continue
-        const rootPkgPath = wsDir ? `${wsDir}/package.json` : 'package.json'
-        const rootPkgRes = await readGitBlobOrMissing(`:${rootPkgPath}`, { env: verifyIndexEnv })
-        let rootDepsMap: Map<string, ManifestDependencySpecs> | undefined
-        if (rootPkgRes._tag === 'Err') {
-          manifestProblems.push(`${rootPkgPath}: failed to read staged root manifest (${rootPkgRes.error})`)
+        const wsDepsMap = new Map<string, ManifestDependencySpecs>()
+        const wsPatterns = extractPnpmWorkspacePatterns(changedWs.after)
+        const wsImporters = new Set<string>(['.'])
+        if (wsPatterns !== null) {
+          for (const imp of discoverWorkspaceImporters(wsDir, wsPatterns, stagedTreeWithAliases, stagedSymlinks))
+            wsImporters.add(imp)
         }
-        else if (rootPkgRes.value !== null) {
-          const rootSpecs = extractManifestDependencySpecs(rootPkgRes.value)
-          if (rootSpecs)
-            rootDepsMap = new Map<string, ManifestDependencySpecs>([['.', rootSpecs]])
+        for (const imp of wsImporters) {
+          const pkgPath = imp === '.'
+            ? (wsDir ? `${wsDir}/package.json` : 'package.json')
+            : posixPath.normalize(wsDir ? `${wsDir}/${imp}/package.json` : `${imp}/package.json`)
+          const pkgRes = await readGitBlobOrMissing(`:${pkgPath}`, { env: verifyIndexEnv })
+          if (pkgRes._tag === 'Err') {
+            manifestProblems.push(`${pkgPath}: failed to read staged workspace manifest (${pkgRes.error})`)
+          }
+          else if (pkgRes.value !== null) {
+            const specs = extractManifestDependencySpecs(pkgRes.value)
+            if (specs)
+              wsDepsMap.set(imp, specs)
+          }
         }
         manifestProblems.push(...checkManifestChange(lockPath, lockRes.value, lockRes.value, {
           workspaceConfig: wsConfig,
-          ...(rootDepsMap ? { importerManifestDeps: rootDepsMap } : {}),
+          ...(wsDepsMap.size > 0 ? { importerManifestDeps: wsDepsMap } : {}),
         }))
       }
       if (manifestProblems.length > 0) {
