@@ -3387,7 +3387,8 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(installStep!.run).toContain('HOME="/tmp/pulld-verify-home"')
     expect(installStep!.run).toContain('HAS_COLLECT_COMMAND')
     expect(installStep!.run).toContain('git -C "$WORKSPACE" archive HEAD')
-    expect(installStep!.run).toContain('tar --overwrite --unlink-first')
+    expect(installStep!.run).toContain('tar --unlink-first -x -C "$STAGE_DIR"')
+    expect(installStep!.run).not.toContain('--overwrite --unlink-first')
     expect(installStep!.run).toContain('pnpm install --frozen-lockfile')
     expect(installStep!.run).toContain('npm ci')
     expect(installStep!.run).toContain('stage_dir=')
@@ -3538,6 +3539,21 @@ describe('examples/automations/daily-checkin.ts', () => {
         COLLECT_SECRETS: JSON.stringify({ STAGE_SECRET: 'stage_secret_value_1234' }),
       },
     })).rejects.toThrow()
+
+    // Verify git archive + tar --unlink-first cleanly restores modified/symlinked tracked files in stage
+    const tarRepo = await createTempDir('pulld-tar-stage-repo-')
+    const tarStage = await createTempDir('pulld-tar-stage-out-')
+    await writeFile(join(tarRepo, 'collect.mjs'), 'console.log("trusted")\n', 'utf8')
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: tarRepo })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: tarRepo })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: tarRepo })
+    await execFileAsync('git', ['add', 'collect.mjs'], { cwd: tarRepo })
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: tarRepo })
+    await execFileAsync('bash', ['-c', 'git -C "$1" archive HEAD | tar -x -C "$2"', '--', tarRepo, tarStage])
+    // Simulate a lifecycle script replacing a tracked file with a symlink
+    await execFileAsync('bash', ['-c', 'rm -f "$1/collect.mjs" && ln -s /etc/hosts "$1/collect.mjs"', '--', tarStage])
+    await execFileAsync('bash', ['-c', 'git -C "$1" archive HEAD | tar --unlink-first -x -C "$2"', '--', tarRepo, tarStage])
+    expect(await readFile(join(tarStage, 'collect.mjs'), 'utf8')).toBe('console.log("trusted")\n')
 
     // Duplicate-key JSON secret (including Unicode-escaped earlier key) where JSON.parse drops the earlier secret key must still be re-serialized without the raw secret
     const dupKeyDir = await createTempDir('pulld-collect-dupkey-')

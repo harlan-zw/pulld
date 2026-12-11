@@ -549,7 +549,7 @@ jobs:
           if [ "$HAS_COLLECT_COMMAND" = "true" ]; then
             if [ -e "${WORKSPACE}/.git" ]; then
               # Restore every tracked source file from HEAD so install lifecycle scripts cannot tamper with repo collectors.
-              git -C "$WORKSPACE" archive HEAD | tar --overwrite --unlink-first -x -C "$STAGE_DIR"
+              git -C "$WORKSPACE" archive HEAD | tar --unlink-first -x -C "$STAGE_DIR"
             fi
             KEEP_STAGE=true
             printf 'stage_dir=%s\n' "$STAGE_DIR" >> "$GITHUB_OUTPUT"
