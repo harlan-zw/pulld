@@ -571,7 +571,7 @@ jobs:
               # Read structured tar entries and clear only archived paths via dir_fd + O_NOFOLLOW so non-empty dirs, export-ignored files, and paths outside STAGE_DIR are never harmed.
               STAGE_ARCHIVE="$(mktemp "${STAGE_DIR}.archive-XXXXXX.tar")"
               git -C "$WORKSPACE" archive HEAD > "$STAGE_ARCHIVE"
-              python3 - "$STAGE_DIR" "$STAGE_ARCHIVE" <<'PY'
+              /usr/bin/python3 -I -S - "$STAGE_DIR" "$STAGE_ARCHIVE" <<'PY'
           import errno
           import os
           import stat
@@ -579,21 +579,31 @@ jobs:
           import tarfile
 
           stage_dir, archive_path = sys.argv[1], sys.argv[2]
+          DIR_TRAVERSE_FLAGS = getattr(os, 'O_PATH', os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
 
-          def rmtree_at(parent_fd: int, name: str) -> None:
+          def ensure_dir_rwx(fd: int, mode: int) -> None:
+            if (mode & 0o700) != 0o700:
+              os.chmod(f'/proc/self/fd/{fd}', (mode & 0o7777) | 0o700)
+
+          def rmtree_at(parent_fd: int, name: str, mode: int) -> None:
+            path_fd = os.open(name, DIR_TRAVERSE_FLAGS, dir_fd=parent_fd)
+            try:
+              ensure_dir_rwx(path_fd, mode)
+            finally:
+              os.close(path_fd)
             dir_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
             try:
               for child in os.listdir(dir_fd):
                 st = os.lstat(child, dir_fd=dir_fd)
                 if stat.S_ISDIR(st.st_mode):
-                  rmtree_at(dir_fd, child)
+                  rmtree_at(dir_fd, child, st.st_mode)
                 else:
                   os.unlink(child, dir_fd=dir_fd)
             finally:
               os.close(dir_fd)
             os.rmdir(name, dir_fd=parent_fd)
 
-          root_fd = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          root_fd = os.open(stage_dir, DIR_TRAVERSE_FLAGS)
           try:
             with tarfile.open(archive_path, 'r') as tf:
               for member in tf.getmembers():
@@ -617,8 +627,9 @@ jobs:
                       os.unlink(seg, dir_fd=cur_fd)
                       aborted = True
                       break
-                    next_fd = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                    next_fd = os.open(seg, DIR_TRAVERSE_FLAGS, dir_fd=cur_fd)
                     opened.append(next_fd)
+                    ensure_dir_rwx(next_fd, st.st_mode)
                     cur_fd = next_fd
                   if aborted:
                     continue
@@ -630,9 +641,15 @@ jobs:
                   if member.isdir():
                     if not stat.S_ISDIR(st.st_mode):
                       os.unlink(leaf, dir_fd=cur_fd)
+                    else:
+                      leaf_fd = os.open(leaf, DIR_TRAVERSE_FLAGS, dir_fd=cur_fd)
+                      try:
+                        ensure_dir_rwx(leaf_fd, st.st_mode)
+                      finally:
+                        os.close(leaf_fd)
                   else:
                     if stat.S_ISDIR(st.st_mode):
-                      rmtree_at(cur_fd, leaf)
+                      rmtree_at(cur_fd, leaf, st.st_mode)
                     else:
                       os.unlink(leaf, dir_fd=cur_fd)
                 except OSError as exc:

@@ -802,7 +802,10 @@ describe('structured post_review classification in observe mode', () => {
     return dir
   }
 
-  async function runObserveCase(proposals: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>) {
+  async function runObserveCase(
+    proposals: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>,
+    extraMetadata?: Record<string, string>,
+  ) {
     const repoDir = await makeObservePulldRepo()
     let submittedJob: Record<string, unknown> | null = null
     let lastJobId = ''
@@ -850,6 +853,7 @@ describe('structured post_review classification in observe mode', () => {
       postWorkingComment: false,
       autoRepair: false,
       relayToken: 'static-client-token',
+      ...(extraMetadata ? { metadata: extraMetadata } : {}),
       appAuth: makeMockAppAuth(),
       fetch: mockFetch,
       onLog: () => {},
@@ -891,10 +895,10 @@ describe('structured post_review classification in observe mode', () => {
         architecture: { status: 'preserved', reason: 'Invariants intact.' },
         decisions: { needsHuman: false },
       },
-    }])
+    }], { classifierMode: 'enforce', source: 'caller' })
 
     expect(res._tag).toBe('Ok')
-    expect(submittedJob).toMatchObject({ metadata: { classifierMode: 'observe' } })
+    expect(submittedJob).toMatchObject({ metadata: { classifierMode: 'observe', source: 'caller' } })
     expect(postedComments).toHaveLength(1)
     expect(postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Contained","shadow":"Sensitive","delta":"would_escalate"} -->')
   })

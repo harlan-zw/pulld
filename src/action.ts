@@ -2578,7 +2578,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ? (repoConfig.classifierMode ?? 'observe')
     : undefined
   const effectiveMetadata: JsonObject | undefined = effectiveClassifierMode !== undefined
-    ? { classifierMode: effectiveClassifierMode, ...(options.metadata ?? {}) }
+    ? { ...(options.metadata ?? {}), classifierMode: effectiveClassifierMode }
     : options.metadata
 
   const jobSpec: JobSpec = {

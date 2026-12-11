@@ -3387,6 +3387,7 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(installStep!.run).toContain('HOME="/tmp/pulld-verify-home"')
     expect(installStep!.run).toContain('HAS_COLLECT_COMMAND')
     expect(installStep!.run).toContain('git -C "$WORKSPACE" archive HEAD')
+    expect(installStep!.run).toContain('/usr/bin/python3 -I -S - "$STAGE_DIR" "$STAGE_ARCHIVE"')
     expect(installStep!.run).toContain('tar -x --no-same-owner -f "$STAGE_ARCHIVE" -C "$STAGE_DIR"')
     expect(installStep!.run).not.toContain('--unlink-first')
     expect(installStep!.run).toContain('cp -R -P --preserve=mode --no-preserve=links')
@@ -3616,6 +3617,8 @@ describe('examples/automations/daily-checkin.ts', () => {
     await writeFile(join(tarRepo, 'collect.mjs'), 'console.log("trusted")\n', 'utf8')
     await writeFile(join(tarRepo, '.github/workflows/ci.yml'), 'name: CI\n', 'utf8')
     await writeFile(join(tarRepo, 'scripts/nested.mjs'), 'export const ok = true\n', 'utf8')
+    // Include a decoy tarfile.py in workspace CWD to verify /usr/bin/python3 -I -S never imports repo code
+    await writeFile(join(tarRepo, 'tarfile.py'), 'raise SystemExit("must not import repo tarfile.py")\n', 'utf8')
     // Include a tracked path whose newline-split second line is "../<outsideBasename>" to prove structured tar parsing never splits on newlines
     await mkdir(join(tarRepo, 'note\n..'), { recursive: true })
     await writeFile(join(tarRepo, 'note\n..', outsideBasename), 'newline-safe\n', 'utf8')
@@ -3632,10 +3635,10 @@ describe('examples/automations/daily-checkin.ts', () => {
     await writeFile(join(tarStage, '.nuxt/types.d.ts'), 'export {}\n', 'utf8')
     await mkdir(join(tarStage, 'node_modules/pkg'), { recursive: true })
     await writeFile(join(tarStage, 'node_modules/pkg/index.js'), 'module.exports = 1\n', 'utf8')
-    // Simulate lifecycle scripts tampering with: (1) symlinked file, (2) file replaced by dir, (3) parent dir replaced by symlink
+    // Simulate lifecycle scripts tampering with: (1) symlinked file, (2) file replaced by chmod 0000 dir inside search-only 0111 parent, (3) parent dir replaced by symlink
     await execFileAsync('bash', [
       '-c',
-      'rm -f "$1/collect.mjs" && ln -s /etc/hosts "$1/collect.mjs" && rm -f "$1/.github/workflows/ci.yml" && mkdir -p "$1/.github/workflows/ci.yml" && rm -rf "$1/scripts" && ln -s "$2" "$1/scripts"',
+      'rm -f "$1/collect.mjs" && ln -s /etc/hosts "$1/collect.mjs" && rm -f "$1/.github/workflows/ci.yml" && mkdir -p "$1/.github/workflows/ci.yml" && touch "$1/.github/workflows/ci.yml/trap" && chmod 0000 "$1/.github/workflows/ci.yml" && chmod 0111 "$1/.github/workflows" && rm -rf "$1/scripts" && ln -s "$2" "$1/scripts"',
       '--',
       tarStage,
       outsideDir,
@@ -3650,6 +3653,7 @@ describe('examples/automations/daily-checkin.ts', () => {
       .slice(restoreStartIdx, restoreEndIdx)
       .replace(/\n\s*fi\s*$/, '')
     await execFileAsync('bash', ['-c', `set -euo pipefail\n${restoreSnippet}`], {
+      cwd: tarRepo,
       env: { ...process.env, WORKSPACE: tarRepo, STAGE_DIR: tarStage },
     })
     expect(await readFile(join(tarStage, 'collect.mjs'), 'utf8')).toBe('console.log("trusted")\n')
