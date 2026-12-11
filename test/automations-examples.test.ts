@@ -295,16 +295,18 @@ describe('examples/automations/sentry.ts', () => {
             userEmail: 'alice@example.com',
             cookieHeader: 'sid=abc',
             sessionDsn: 'https://dsn',
+            customerName: 'Jane Customer',
+            phone: '+1-555-0199',
             nestedObj: { shouldDrop: true },
-            safeStr: 'x'.repeat(250),
-            safeNum: 7,
-            safeBool: true,
-            k4: 'v4',
-            k5: 'v5',
-            k6: 'v6',
-            k7: 'v7',
-            k8: 'v8',
-            k9: 'dropped-beyond-8',
+            component: 'x'.repeat(250),
+            statusCode: 500,
+            handled: false,
+            method: 'POST',
+            route: '/api/check',
+            stage: 'render',
+            service: 'web',
+            region: 'iad',
+            version: 'dropped-beyond-8',
           },
           entries: [{
             type: 'exception',
@@ -449,13 +451,15 @@ describe('examples/automations/sentry.ts', () => {
         expect(okLookup.output).not.toContain('198.51.100.42')
         expect(okLookup.output).not.toContain('secret-jwt-value')
         expect(okLookup.output).not.toContain('alice@example.com')
+        expect(okLookup.output).not.toContain('Jane Customer')
+        expect(okLookup.output).not.toContain('+1-555-0199')
         expect(okLookup.output).not.toContain('dropped-beyond-8')
         expect(parsed.latestEvent.tags).toEqual([
           { key: 'environment', value: 'production' },
           { key: 'url', value: 'https://example.com' },
         ])
         expect(Object.keys(parsed.latestEvent.extra)).toHaveLength(8)
-        expect(String(parsed.latestEvent.extra.safeStr)).toHaveLength(200)
+        expect(String(parsed.latestEvent.extra.component)).toHaveLength(200)
         expect(parsed.latestEvent.exceptions).toHaveLength(3)
         expect(parsed.latestEvent.exceptions[0]!.frames).toHaveLength(12)
         const lastFrame = parsed.latestEvent.exceptions[0]!.frames[11]!

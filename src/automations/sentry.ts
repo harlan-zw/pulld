@@ -5,6 +5,42 @@ export const secrets = ['SENTRY_AUTH_TOKEN'] as const
 const DEFAULT_SENTRY_API = 'https://sentry.io/api/0'
 const WEEKLY_REFRESH_MS = 7 * 24 * 60 * 60 * 1000
 const SENSITIVE_EXTRA_KEY = /token|secret|key|pass|auth|cookie|email|ip|header|session|dsn|signature/i
+const ALLOWED_EXTRA_KEYS = new Set([
+  'status',
+  'statusCode',
+  'method',
+  'route',
+  'code',
+  'errno',
+  'stage',
+  'step',
+  'component',
+  'feature',
+  'service',
+  'region',
+  'worker',
+  'queue',
+  'job',
+  'attempt',
+  'retry',
+  'retries',
+  'timeout',
+  'duration',
+  'durationMs',
+  'count',
+  'total',
+  'size',
+  'limit',
+  'page',
+  'version',
+  'runtime',
+  'environment',
+  'platform',
+  'arch',
+  'nodeVersion',
+  'handled',
+  'fatal',
+])
 const EMAIL_PATTERN = /[\w.%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi
 const BEARER_OR_JWT_PATTERN = /\b(?:Bearer\s+[\w.~+/=-]{8,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})\b/g
 const INLINE_URL_QUERY_PATTERN = /(https?:\/\/[^\s"'<>?#]+)[?#][^\s"'<>]*/gi
@@ -135,7 +171,7 @@ function sanitizeExtra(extra: Readonly<Record<string, unknown>> | undefined): Re
   for (const [key, value] of Object.entries(extra)) {
     if (Object.keys(out).length >= 8)
       break
-    if (SENSITIVE_EXTRA_KEY.test(key))
+    if (SENSITIVE_EXTRA_KEY.test(key) || !ALLOWED_EXTRA_KEYS.has(key))
       continue
     if (typeof value === 'string')
       out[key] = redactEventText(value).slice(0, 200)
