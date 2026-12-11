@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defaultVerifyPatch } from '../src/action/verify.ts'
-import { checkHazardousYaml, checkManifestChange, extractManifestDependencySets, isGuardedManifestPath } from '../src/manifest-guard.ts'
+import { checkHazardousYaml, checkManifestChange, extractManifestDependencySpecs, isGuardedManifestPath } from '../src/manifest-guard.ts'
 import { evaluateMergeRiskFloor } from '../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES, BUILTIN_SENSITIVE_PATHS } from '../src/presets/policy.ts'
 import { isProtectedPath } from '../src/profile.ts'
@@ -415,10 +415,10 @@ describe('manifest-guard semantic checks', () => {
   it('passes cleanly on the repository real pnpm-lock.yaml with a routine semver bump', async () => {
     const realLock = await readFile(new URL('../pnpm-lock.yaml', import.meta.url), 'utf8')
     const realPkg = await readFile(new URL('../package.json', import.meta.url), 'utf8')
-    const depSets = extractManifestDependencySets(realPkg)
-    expect(depSets).not.toBeNull()
+    const depSpecs = extractManifestDependencySpecs(realPkg)
+    expect(depSpecs).not.toBeNull()
     expect(checkManifestChange('pnpm-lock.yaml', realLock, realLock, {
-      importerManifestDeps: new Map([['.', depSets!]]),
+      importerManifestDeps: new Map([['.', depSpecs!]]),
     })).toEqual([])
   })
 
@@ -550,15 +550,34 @@ describe('manifest-guard semantic checks', () => {
       },
     })
     expect(checkManifestChange('package-lock.json', before, removedFromNpmLock, {
-      importerManifestDeps: new Map([['.', { dependencies: new Set(['yaml']) }]]),
+      importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', '^2.9.1']]) }]]),
     }).length).toBeGreaterThan(0)
     expect(checkManifestChange('package-lock.json', before, removedFromNpmLock).length).toBeGreaterThan(0)
     expect(checkManifestChange('package-lock.json', before, removedFromNpmLock, {
-      importerManifestDeps: new Map([['.', { dependencies: new Set() }]]),
+      importerManifestDeps: new Map([['.', { dependencies: new Map() }]]),
     })).toEqual([])
+    // Stale resolved version when manifest bumps to a new major must be rejected even if the lockfile updated.
+    const staleMajorNpmLock = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^3.0.0' } },
+        'node_modules/yaml': {
+          version: '2.9.1',
+          resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz',
+          integrity: 'sha512-aaa',
+        },
+      },
+    })
+    expect(checkManifestChange('package-lock.json', before, staleMajorNpmLock, {
+      importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', '^3.0.0']]) }]]),
+    }).length).toBeGreaterThan(0)
+    expect(checkManifestChange('package-lock.json', before, before, {
+      importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', '^3.0.0']]) }]]),
+    }).length).toBeGreaterThan(0)
   })
 
-  it('rejects missing retained manifest dependencies in pnpm-lock.yaml and packageManager/devEngines tampering in package.json', () => {
+  it('rejects missing/stale retained manifest dependencies in pnpm-lock.yaml, handles standalone pnpm lockfiles, and blocks packageManager/devEngines tampering', () => {
     const lockBefore = [
       'lockfileVersion: \'9.0\'',
       'importers:',
@@ -584,13 +603,46 @@ describe('manifest-guard semantic checks', () => {
     ].join('\n')
     // Blocked when retained manifest still declares yaml, and fail-closed without manifest context.
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockRemovedDep, {
-      importerManifestDeps: new Map([['.', { dependencies: new Set(['yaml']) }]]),
+      importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', '2.9.1']]) }]]),
     }).length).toBeGreaterThan(0)
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockRemovedDep).length).toBeGreaterThan(0)
     // Allowed when the patched manifest confirms yaml was removed.
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockRemovedDep, {
-      importerManifestDeps: new Map([['.', { dependencies: new Set() }]]),
+      importerManifestDeps: new Map([['.', { dependencies: new Map() }]]),
     })).toEqual([])
+    // Stale pnpm specifier / resolved version for a new major in manifest must be rejected.
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, lockBefore, {
+      importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', '^3.0.0']]) }]]),
+    }).length).toBeGreaterThan(0)
+    // Standalone v6/v8 pnpm-lock.yaml with top-level dependencies (no `importers:`) must pass when valid and fail when stale.
+    const standaloneBefore = [
+      'lockfileVersion: \'6.0\'',
+      'dependencies:',
+      '  yaml:',
+      '    specifier: ^2.9.1',
+      '    version: 2.9.1',
+      'packages:',
+      '  /yaml@2.9.1:',
+      '    resolution: {integrity: sha512-aaa}',
+      '',
+    ].join('\n')
+    const standaloneGoodBump = [
+      'lockfileVersion: \'6.0\'',
+      'dependencies:',
+      '  yaml:',
+      '    specifier: ^2.9.2',
+      '    version: 2.9.2',
+      'packages:',
+      '  /yaml@2.9.2:',
+      '    resolution: {integrity: sha512-bbb}',
+      '',
+    ].join('\n')
+    expect(checkManifestChange('pnpm-lock.yaml', standaloneBefore, standaloneGoodBump, {
+      importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', '^2.9.2']]) }]]),
+    })).toEqual([])
+    expect(checkManifestChange('pnpm-lock.yaml', standaloneBefore, standaloneBefore, {
+      importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', '^3.0.0']]) }]]),
+    }).length).toBeGreaterThan(0)
 
     // Removing packageManager pin or tampering with devEngines must be blocked.
     const pkgWithPin = JSON.stringify({
@@ -1019,6 +1071,65 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(deleteViaRenameRes._tag).toBe('Err')
     if (deleteViaRenameRes._tag === 'Err')
       expect(deleteViaRenameRes.error._tag).toBe('Authorization')
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    // 5. Manifest-only patch bumping a dependency to a new major without updating package-lock.json must be blocked in both verify and publisher.
+    const staleLockRepo = await makeTempGitRepo({
+      'package.json': `${JSON.stringify({ name: 'demo', version: '1.0.0', dependencies: { yaml: '^2.9.1' } }, null, 2)}\n`,
+      'package-lock.json': `${JSON.stringify({
+        name: 'demo',
+        lockfileVersion: 3,
+        packages: {
+          '': { name: 'demo', dependencies: { yaml: '^2.9.1' } },
+          'node_modules/yaml': {
+            version: '2.9.1',
+            resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz',
+            integrity: 'sha512-aaa',
+          },
+        },
+      }, null, 2)}\n`,
+    })
+    const manifestOnlyMajorBumpDiff = [
+      'diff --git a/package.json b/package.json',
+      '--- a/package.json',
+      '+++ b/package.json',
+      '@@ -3,4 +3,4 @@',
+      '   "version": "1.0.0",',
+      '   "dependencies": {',
+      '-    "yaml": "^2.9.1"',
+      '+    "yaml": "^3.0.0"',
+      '   }',
+      ' }',
+      '',
+    ].join('\n')
+    const staleVerifyOutcome = await defaultVerifyPatch({
+      round: 1,
+      proposal: { type: 'propose_patch', title: 'bump yaml only in package.json', body: 'Body', diff: manifestOnlyMajorBumpDiff },
+      verifyCommand: 'echo SHOULD_NOT_RUN',
+      workspaceDir: staleLockRepo,
+      bwrapAvailable: false,
+    })
+    expect(staleVerifyOutcome.passed).toBe(false)
+    expect(staleVerifyOutcome.output).toContain('Blocked by manifest guard')
+    expect(staleVerifyOutcome.output).not.toContain('SHOULD_NOT_RUN')
+
+    const stalePublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      workspaceDir: staleLockRepo,
+      baseRef: 'main',
+      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+    })
+    const stalePublishRes = await stalePublisher.publish({
+      type: 'propose_patch',
+      title: 'chore: bump yaml without lockfile',
+      body: 'Body',
+      diff: manifestOnlyMajorBumpDiff,
+    })
+    expect(stalePublishRes._tag).toBe('Err')
+    if (stalePublishRes._tag === 'Err')
+      expect(stalePublishRes.error._tag).toBe('Authorization')
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 })

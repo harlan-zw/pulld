@@ -13,22 +13,23 @@ import {
   visit,
 } from 'yaml'
 
-export interface ManifestDependencySets {
-  dependencies?: ReadonlySet<string>
-  devDependencies?: ReadonlySet<string>
-  optionalDependencies?: ReadonlySet<string>
+export interface ManifestDependencySpecs {
+  dependencies?: ReadonlyMap<string, string>
+  devDependencies?: ReadonlyMap<string, string>
+  optionalDependencies?: ReadonlyMap<string, string>
+  overriddenDeps?: ReadonlySet<string>
 }
 
 export interface ManifestGuardOptions {
   /** When true, permits added or modified `scripts` entries in `package.json`. Defaults to false. */
   allowScriptsChange?: boolean
   /**
-   * Patched `package.json` dependency sets keyed by lockfile importer path
+   * Patched `package.json` dependency specifiers keyed by lockfile importer path
    * (`"."` for root, `"packages/foo"` for workspace importers). When provided,
-   * lockfile guards verify every retained manifest dependency is present in the
-   * patched lockfile graph.
+   * lockfile guards verify every retained manifest dependency specifier and resolved
+   * version matches the patched lockfile graph.
    */
-  importerManifestDeps?: ReadonlyMap<string, ManifestDependencySets>
+  importerManifestDeps?: ReadonlyMap<string, ManifestDependencySpecs>
   /**
    * Maps baseline workspace importer directory paths (relative to the lockfile directory, e.g.
    * `packages/shared`) to their lowercase `package.json` `name`. Required to validate newly added
@@ -475,13 +476,19 @@ function expectedLockfilePackage(doc: JsonObject, key: string, specifier: Json |
 
 function* lockfileImporterEntries(docs: readonly JsonObject[]): Generator<[string, string, Json, JsonObject]> {
   for (const [index, doc] of docs.entries()) {
-    if (!isObject(doc.importers))
-      continue
-    for (const [importer, fields] of Object.entries(doc.importers)) {
-      if (!isObject(fields))
-        continue
+    const importers: Array<[string, JsonObject]> = []
+    if (isObject(doc.importers)) {
+      for (const [importer, fields] of Object.entries(doc.importers)) {
+        if (isObject(fields))
+          importers.push([importer, fields])
+      }
+    }
+    else if (DEPENDENCY_FIELDS.some(field => isObject(doc[field]))) {
+      importers.push(['.', doc])
+    }
+    for (const [importer, fields] of importers) {
       for (const [field, deps] of Object.entries(fields)) {
-        if (!isObject(deps))
+        if (!isObject(deps) || !(DEPENDENCY_FIELDS as readonly string[]).includes(field))
           continue
         for (const [key, entry] of Object.entries(deps))
           yield [JSON.stringify([index, importer, field, key]), key, entry, doc]
@@ -579,23 +586,369 @@ function indentOf(line: string): number {
   return line.length - line.trimStart().length
 }
 
+interface Semver {
+  major: number
+  minor: number
+  patch: number
+  prerelease: string[]
+}
+
+interface SemverComparator {
+  op: '=' | '>' | '>=' | '<' | '<='
+  ver: Semver
+  hasPrerelease: boolean
+}
+
+const SEMVER_CORE_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9a-z.-]+))?(?:\+[0-9a-z.-]+)?$/i
+const PARTIAL_SEMVER_RE = /^v?(\d+|x|\*)(?:\.(\d+|x|\*)(?:\.(\d+|x|\*)(?:-([0-9a-z.-]+))?(?:\+[0-9a-z.-]+)?)?)?$/i
+const DIST_TAG_SPEC_RE = /^[a-z][\w.-]*$/i
+
+function parseSemver(raw: string): Semver | null {
+  const m = SEMVER_CORE_RE.exec(raw.trim())
+  if (!m)
+    return null
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] ? m[4].split('.') : [],
+  }
+}
+
+function compareSemverIdentifiers(a: string, b: string): number {
+  const aNum = /^\d+$/.test(a)
+  const bNum = /^\d+$/.test(b)
+  if (aNum && bNum)
+    return Number(a) - Number(b)
+  if (aNum)
+    return -1
+  if (bNum)
+    return 1
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function compareSemver(a: Semver, b: Semver): number {
+  if (a.major !== b.major)
+    return a.major - b.major
+  if (a.minor !== b.minor)
+    return a.minor - b.minor
+  if (a.patch !== b.patch)
+    return a.patch - b.patch
+  if (a.prerelease.length === 0 && b.prerelease.length === 0)
+    return 0
+  if (a.prerelease.length === 0)
+    return 1
+  if (b.prerelease.length === 0)
+    return -1
+  const len = Math.max(a.prerelease.length, b.prerelease.length)
+  for (let i = 0; i < len; i++) {
+    const ai = a.prerelease[i]
+    const bi = b.prerelease[i]
+    if (ai === undefined)
+      return -1
+    if (bi === undefined)
+      return 1
+    const cmp = compareSemverIdentifiers(ai, bi)
+    if (cmp !== 0)
+      return cmp
+  }
+  return 0
+}
+
+function parsePartialVersion(raw: string): {
+  major: number | null
+  minor: number | null
+  patch: number | null
+  prerelease: string[]
+} | null {
+  const m = PARTIAL_SEMVER_RE.exec(raw.trim())
+  if (!m)
+    return null
+  const parsePart = (value: string | undefined): number | null => {
+    if (value === undefined || value === '*' || value === 'x' || value === 'X')
+      return null
+    return Number(value)
+  }
+  return {
+    major: parsePart(m[1]),
+    minor: parsePart(m[2]),
+    patch: parsePart(m[3]),
+    prerelease: m[4] ? m[4].split('.') : [],
+  }
+}
+
+function makeCmp(op: SemverComparator['op'], major: number, minor: number, patch: number, prerelease: string[] = []): SemverComparator {
+  return {
+    op,
+    ver: { major, minor, patch, prerelease },
+    hasPrerelease: prerelease.length > 0,
+  }
+}
+
+function expandSemverToken(token: string): SemverComparator[] | null {
+  const trimmed = token.trim()
+  if (trimmed === '' || trimmed === '*' || trimmed === 'x' || trimmed === 'X')
+    return [makeCmp('>=', 0, 0, 0)]
+
+  const opMatch = /^(>=|<=|[><=^~])(.*)$/.exec(trimmed)
+  const op = opMatch ? opMatch[1]! : ''
+  const rest = opMatch ? opMatch[2]!.trim() : trimmed
+  const p = parsePartialVersion(rest)
+  if (!p)
+    return null
+  if (p.major === null)
+    return op === '' || op === '=' || op === '>=' || op === '<=' ? [makeCmp('>=', 0, 0, 0)] : null
+
+  const M = p.major
+  const m = p.minor
+  const patch = p.patch
+  const pre = p.prerelease
+
+  if (op === '^') {
+    if (m === null)
+      return [makeCmp('>=', M, 0, 0), makeCmp('<', M + 1, 0, 0, ['0'])]
+    if (patch === null) {
+      return M === 0
+        ? [makeCmp('>=', 0, m, 0), makeCmp('<', 0, m + 1, 0, ['0'])]
+        : [makeCmp('>=', M, m, 0), makeCmp('<', M + 1, 0, 0, ['0'])]
+    }
+    const lower = makeCmp('>=', M, m, patch, pre)
+    if (M > 0)
+      return [lower, makeCmp('<', M + 1, 0, 0, ['0'])]
+    if (m > 0)
+      return [lower, makeCmp('<', 0, m + 1, 0, ['0'])]
+    return [lower, makeCmp('<', 0, 0, patch + 1, ['0'])]
+  }
+
+  if (op === '~') {
+    if (m === null)
+      return [makeCmp('>=', M, 0, 0), makeCmp('<', M + 1, 0, 0, ['0'])]
+    if (patch === null)
+      return [makeCmp('>=', M, m, 0), makeCmp('<', M, m + 1, 0, ['0'])]
+    return [makeCmp('>=', M, m, patch, pre), makeCmp('<', M, m + 1, 0, ['0'])]
+  }
+
+  if (op === '' || op === '=') {
+    if (m === null)
+      return [makeCmp('>=', M, 0, 0), makeCmp('<', M + 1, 0, 0, ['0'])]
+    if (patch === null)
+      return [makeCmp('>=', M, m, 0), makeCmp('<', M, m + 1, 0, ['0'])]
+    return [makeCmp('=', M, m, patch, pre)]
+  }
+
+  if (op === '>=')
+    return [makeCmp('>=', M, m ?? 0, patch ?? 0, pre)]
+  if (op === '<=') {
+    if (m === null)
+      return [makeCmp('<', M + 1, 0, 0, ['0'])]
+    if (patch === null)
+      return [makeCmp('<', M, m + 1, 0, ['0'])]
+    return [makeCmp('<=', M, m, patch, pre)]
+  }
+  if (op === '>') {
+    if (m === null)
+      return [makeCmp('>=', M + 1, 0, 0)]
+    if (patch === null)
+      return [makeCmp('>=', M, m + 1, 0)]
+    return [makeCmp('>', M, m, patch, pre)]
+  }
+  if (op === '<') {
+    if (m === null)
+      return [makeCmp('<', M, 0, 0, ['0'])]
+    if (patch === null)
+      return [makeCmp('<', M, m, 0, ['0'])]
+    return [makeCmp('<', M, m, patch, pre)]
+  }
+  return null
+}
+
+function testSemverComparator(version: Semver, cmp: SemverComparator): boolean {
+  const diff = compareSemver(version, cmp.ver)
+  switch (cmp.op) {
+    case '=':
+      return diff === 0
+    case '>':
+      return diff > 0
+    case '>=':
+      return diff >= 0
+    case '<':
+      return diff < 0
+    case '<=':
+      return diff <= 0
+  }
+}
+
+function parseComparatorSet(branch: string): SemverComparator[] | null {
+  const trimmed = branch.trim()
+  if (trimmed === '' || trimmed === '*' || trimmed === 'x' || trimmed === 'X')
+    return [makeCmp('>=', 0, 0, 0)]
+  const hyphenIdx = trimmed.indexOf(' - ')
+  if (hyphenIdx !== -1) {
+    const left = trimmed.slice(0, hyphenIdx).trim()
+    const right = trimmed.slice(hyphenIdx + 3).trim()
+    const lower = expandSemverToken(`>=${left}`)
+    const upper = expandSemverToken(`<=${right}`)
+    return lower && upper ? [...lower, ...upper] : null
+  }
+  const rawTokens = trimmed.split(/\s+/).filter(Boolean)
+  const mergedTokens: string[] = []
+  for (let i = 0; i < rawTokens.length; i++) {
+    const tok = rawTokens[i]!
+    if (/^(?:>=|<=|[><=^~])$/.test(tok) && i + 1 < rawTokens.length) {
+      mergedTokens.push(`${tok}${rawTokens[i + 1]!}`)
+      i++
+    }
+    else {
+      mergedTokens.push(tok)
+    }
+  }
+  const result: SemverComparator[] = []
+  for (const tok of mergedTokens) {
+    const expanded = expandSemverToken(tok)
+    if (!expanded)
+      return null
+    result.push(...expanded)
+  }
+  return result
+}
+
+function satisfiesSemverSpecifier(resolvedVersion: string, rawSpecifier: string): boolean {
+  const specTrimmed = rawSpecifier.trim()
+  if (specTrimmed === '' || specTrimmed === '*' || DIST_TAG_SPEC_RE.test(specTrimmed))
+    return true
+  if (specTrimmed.startsWith('catalog:'))
+    return true
+  let rangeText = specTrimmed
+  if (rangeText.startsWith('workspace:')) {
+    const wsRange = rangeText.slice('workspace:'.length)
+    if (wsRange === '*' || wsRange === '^' || wsRange === '~' || wsRange === '')
+      return true
+    rangeText = wsRange
+  }
+  const aliasMatch = /^npm:(?:@[a-z0-9~-][\w.~-]*\/)?[a-z0-9~-][\w.~-]*@(.*)$/i.exec(rangeText)
+  if (aliasMatch) {
+    rangeText = aliasMatch[1]!.trim()
+    if (rangeText === '' || rangeText === '*' || DIST_TAG_SPEC_RE.test(rangeText))
+      return true
+  }
+
+  const parsedVersion = parseSemver(resolvedVersion)
+  if (!parsedVersion)
+    return false
+
+  const branches = rangeText.split('||')
+  let matched = false
+  for (const branch of branches) {
+    const comparators = parseComparatorSet(branch)
+    if (!comparators)
+      continue
+    if (!comparators.every(cmp => testSemverComparator(parsedVersion, cmp)))
+      continue
+    if (parsedVersion.prerelease.length > 0) {
+      const prereleaseAllowed = comparators.some(cmp =>
+        cmp.hasPrerelease
+        && cmp.ver.major === parsedVersion.major
+        && cmp.ver.minor === parsedVersion.minor
+        && cmp.ver.patch === parsedVersion.patch,
+      )
+      if (!prereleaseAllowed)
+        continue
+    }
+    matched = true
+    break
+  }
+  return matched
+}
+
+function extractConcreteLockfileVersion(rawVersion: string): string | null {
+  const trimmed = rawVersion.trim()
+  if (/^(?:link|file|portal|git|git\+[a-z]+|github|gitlab|bitbucket|https?):/i.test(trimmed))
+    return null
+  const parenIdx = trimmed.indexOf('(')
+  const base = parenIdx === -1 ? trimmed : trimmed.slice(0, parenIdx)
+  const aliasAt = base.lastIndexOf('@')
+  const candidate = aliasAt > 0 ? base.slice(aliasAt + 1) : base
+  return parseSemver(candidate) ? candidate : null
+}
+
+function resolveCatalogSpecifier(doc: JsonObject, specifier: string, key: string): string | null {
+  if (!specifier.startsWith('catalog:'))
+    return null
+  const catalogs = isObject(doc.catalogs) ? doc.catalogs : {}
+  const catalogName = specifier.slice('catalog:'.length) || 'default'
+  const catalog = catalogs[catalogName]
+  const entry = isObject(catalog) ? catalog[key] : undefined
+  if (isObject(entry) && typeof entry.specifier === 'string')
+    return entry.specifier
+  return null
+}
+
+function hasTopLevelOverride(overrides: unknown, depName: string): boolean {
+  if (!isObject(overrides))
+    return false
+  const target = depName.toLowerCase()
+  for (const selector of Object.keys(overrides)) {
+    if (!selector.includes('>') && entryPackage(selector) === target)
+      return true
+  }
+  return false
+}
+
 /**
- * Extracts declared `dependencies`, `devDependencies`, and `optionalDependencies` names
- * from a `package.json` file for lockfile consistency verification.
+ * Returns true when `package.json` dependency fields (`dependencies`, `devDependencies`,
+ * `optionalDependencies`) changed between `before` and `after`.
  */
-export function extractManifestDependencySets(packageJsonText: string): ManifestDependencySets | null {
+export function hasPackageDependencyChanges(before: string | null, after: string | null): boolean {
+  const old = before === null ? {} : parseJson(before)
+  const next = after === null ? {} : parseJson(after)
+  if (!isObject(old) || !isObject(next))
+    return true
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
+    if (!deepEqual(old[field], next[field]))
+      return true
+  }
+  return false
+}
+
+/**
+ * Extracts declared `dependencies`, `devDependencies`, and `optionalDependencies` specifiers
+ * (and top-level overridden package names) from a `package.json` file for lockfile verification.
+ */
+export function extractManifestDependencySpecs(packageJsonText: string): ManifestDependencySpecs | null {
   const parsed = parseJson(packageJsonText)
   if (!isObject(parsed))
     return null
   const result: {
-    dependencies?: Set<string>
-    devDependencies?: Set<string>
-    optionalDependencies?: Set<string>
+    dependencies?: Map<string, string>
+    devDependencies?: Map<string, string>
+    optionalDependencies?: Map<string, string>
+    overriddenDeps?: Set<string>
   } = {}
   for (const field of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
-    if (isObject(parsed[field]))
-      result[field] = new Set(Object.keys(parsed[field]))
+    if (isObject(parsed[field])) {
+      const map = new Map<string, string>()
+      for (const [depName, spec] of Object.entries(parsed[field])) {
+        if (typeof spec === 'string')
+          map.set(depName, spec)
+      }
+      result[field] = map
+    }
   }
+  const overridden = new Set<string>()
+  const collectOverrides = (raw: unknown) => {
+    if (!isObject(raw))
+      return
+    for (const selector of Object.keys(raw)) {
+      if (!selector.includes('>'))
+        overridden.add(entryPackage(selector))
+    }
+  }
+  collectOverrides(parsed.overrides)
+  collectOverrides(parsed.resolutions)
+  if (isObject(parsed.pnpm))
+    collectOverrides(parsed.pnpm.overrides)
+  if (overridden.size > 0)
+    result.overriddenDeps = overridden
   return result
 }
 
@@ -726,7 +1079,7 @@ export function checkLockfileChange(
     const specifier = isObject(entry) ? entry.specifier : undefined
     oldImporters.set(id, [expectedLockfilePackage(doc, key, specifier), entry, importer, field, key])
   }
-  const newImporterDeps = new Map<string, Map<string, Set<string>>>()
+  const newImporterDeps = new Map<string, Map<string, Map<string, { entry: Json, doc: JsonObject }>>>()
   for (const [id, key, entry, doc] of lockfileImporterEntries(newDocs)) {
     const [, importer, field] = JSON.parse(id) as [number, string, string]
     let byField = newImporterDeps.get(importer)
@@ -736,10 +1089,10 @@ export function checkLockfileChange(
     }
     let deps = byField.get(field)
     if (!deps) {
-      deps = new Set()
+      deps = new Map()
       byField.set(field, deps)
     }
-    deps.add(key)
+    deps.set(key, { entry, doc })
     const where = `${filePath}: ${importer} ${field}.${key}`
     if (!isObject(entry)) {
       problems.push(`${where} is not a valid dependency entry`)
@@ -753,6 +1106,14 @@ export function checkLockfileChange(
           problems.push(`${where} references missing package entry ${show(refKeys.packageKey)}`)
         if (usesSnapshotsSection && !lockfileHasKey(newSnapshotKeys, refKeys.snapshotKey))
           problems.push(`${where} references missing snapshot entry ${show(refKeys.snapshotKey)}`)
+      }
+      if (typeof entry.specifier === 'string' && !hasTopLevelOverride(doc.overrides, key)) {
+        const concreteVer = extractConcreteLockfileVersion(entry.version)
+        const effectiveSpec = entry.specifier.startsWith('catalog:')
+          ? (resolveCatalogSpecifier(doc, entry.specifier, key) ?? entry.specifier)
+          : entry.specifier
+        if (concreteVer !== null && !satisfiesSemverSpecifier(concreteVer, effectiveSpec))
+          problems.push(`${where} resolves ${show(entry.version)}, which does not satisfy specifier ${show(effectiveSpec)}`)
       }
     }
     const old = oldImporters.get(id)
@@ -791,20 +1152,42 @@ export function checkLockfileChange(
     }
   }
 
-  // Verify retained manifest dependencies remain present in the patched pnpm lockfile.
+  // Verify retained manifest dependencies, specifiers, and resolved versions match the patched pnpm lockfile.
   if (options.importerManifestDeps) {
-    for (const [importer, depSets] of options.importerManifestDeps) {
-      const optionalSet = depSets.optionalDependencies ?? new Set<string>()
+    for (const [importer, depSpecs] of options.importerManifestDeps) {
+      const optionalSpecs = depSpecs.optionalDependencies
       for (const field of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
-        const declared = depSets[field]
+        const declared = depSpecs[field]
         if (!declared || declared.size === 0)
           continue
         const present = newImporterDeps.get(importer)?.get(field)
-        for (const depName of declared) {
-          if (field === 'dependencies' && optionalSet.has(depName))
+        for (const [depName, manifestSpec] of declared) {
+          if (field === 'dependencies' && optionalSpecs?.has(depName))
             continue
-          if (!present?.has(depName))
+          const lockInfo = present?.get(depName)
+          if (!lockInfo) {
             problems.push(`${filePath}: ${importer} ${field} is missing retained manifest dependency ${show(depName)}`)
+            continue
+          }
+          if (!isObject(lockInfo.entry))
+            continue
+          const lockSpec = typeof lockInfo.entry.specifier === 'string' ? lockInfo.entry.specifier : undefined
+          const catalogSpec = manifestSpec.startsWith('catalog:')
+            ? resolveCatalogSpecifier(lockInfo.doc, manifestSpec, depName)
+            : null
+          const specMatches = lockSpec === manifestSpec || (catalogSpec !== null && lockSpec === catalogSpec)
+          if (!specMatches)
+            problems.push(`${filePath}: ${importer} ${field}.${depName} has stale specifier ${show(lockSpec)} (manifest declares ${show(manifestSpec)})`)
+          const effectiveSpec = catalogSpec ?? manifestSpec
+          if (
+            typeof lockInfo.entry.version === 'string'
+            && !depSpecs.overriddenDeps?.has(depName.toLowerCase())
+            && !hasTopLevelOverride(lockInfo.doc.overrides, depName)
+          ) {
+            const concreteVer = extractConcreteLockfileVersion(lockInfo.entry.version)
+            if (concreteVer !== null && !satisfiesSemverSpecifier(concreteVer, effectiveSpec))
+              problems.push(`${filePath}: ${importer} ${field}.${depName} resolves stale version ${show(lockInfo.entry.version)} for manifest specifier ${show(effectiveSpec)}`)
+          }
         }
       }
     }
@@ -989,11 +1372,11 @@ function isAllowedNpmRegistryResolvedUrl(
   return decodedPrefix === `/${expectedPackage}`
 }
 
-function npmLockHasResolvedPackage(
+function npmLockResolvePackageEntry(
   packages: JsonObject,
   ownerKey: string,
   depName: string,
-): boolean {
+): JsonObject | null {
   const parts = ownerKey.length > 0 ? ownerKey.split('/') : []
   for (let i = parts.length; i >= 0; i--) {
     if (i > 0 && parts[i - 1] === 'node_modules')
@@ -1002,9 +1385,17 @@ function npmLockHasResolvedPackage(
       ? `node_modules/${depName}`
       : `${parts.slice(0, i).join('/')}/node_modules/${depName}`
     if (Object.hasOwn(packages, candidate) && isObject(packages[candidate]))
-      return true
+      return packages[candidate]
   }
-  return false
+  return null
+}
+
+function npmLockHasResolvedPackage(
+  packages: JsonObject,
+  ownerKey: string,
+  depName: string,
+): boolean {
+  return npmLockResolvePackageEntry(packages, ownerKey, depName) !== null
 }
 
 function npmDepScopesHavePackage(
@@ -1067,15 +1458,29 @@ export function checkNpmLockfileChange(
         : new Set<string>()
       const keyPkg = npmLockNodeModulesPackage(pkgKey)
       if (keyPkg === null) {
-        // Every required dependency declared by an importer in `packages` must resolve in `packages`.
+        // Every required dependency declared by an importer in `packages` must resolve in `packages`
+        // and satisfy its declared specifier unless overridden by the root manifest.
+        const importerKey = pkgKey === '' ? '.' : pkgKey
+        const importerOverridden = options.importerManifestDeps?.get(importerKey)?.overriddenDeps
+          ?? options.importerManifestDeps?.get('.')?.overriddenDeps
         for (const field of ['dependencies', 'devDependencies'] as const) {
           if (!isObject(entry[field]))
             continue
-          for (const depName of Object.keys(entry[field])) {
+          for (const [depName, lockSpec] of Object.entries(entry[field])) {
             if (optionalSet.has(depName))
               continue
-            if (!npmLockHasResolvedPackage(nextPackages, pkgKey, depName))
+            const resolvedEntry = npmLockResolvePackageEntry(nextPackages, pkgKey, depName)
+            if (!resolvedEntry) {
               problems.push(`${filePath}: packages.${pkgKey || '(root)'}.${field}.${depName} is missing resolved package entry`)
+            }
+            else if (
+              typeof lockSpec === 'string'
+              && typeof resolvedEntry.version === 'string'
+              && !importerOverridden?.has(depName.toLowerCase())
+              && !satisfiesSemverSpecifier(resolvedEntry.version, lockSpec)
+            ) {
+              problems.push(`${filePath}: packages.${pkgKey || '(root)'}.${field}.${depName} resolves stale version ${show(resolvedEntry.version)} for specifier ${show(lockSpec)}`)
+            }
           }
         }
       }
@@ -1186,11 +1591,12 @@ export function checkNpmLockfileChange(
   if (next.dependencies !== undefined)
     checkDepTree(`${filePath}: dependencies`, old.dependencies, next.dependencies, [], [])
 
-  // Validate retained manifest dependencies against the patched npm lockfile graph.
+  // Validate retained manifest dependencies, specifiers, and resolved versions against the patched npm lockfile graph.
   if (options.importerManifestDeps) {
-    for (const [importer, depSets] of options.importerManifestDeps) {
+    const rootOverridden = options.importerManifestDeps.get('.')?.overriddenDeps
+    for (const [importer, depSpecs] of options.importerManifestDeps) {
       const npmImporterKey = importer === '.' ? '' : importer
-      const optionalSet = depSets.optionalDependencies ?? new Set<string>()
+      const optionalSpecs = depSpecs.optionalDependencies
       if (next.lockfileVersion >= 2 && isObject(next.packages)) {
         const importerEntry = next.packages[npmImporterKey]
         if (!isObject(importerEntry)) {
@@ -1198,28 +1604,54 @@ export function checkNpmLockfileChange(
           continue
         }
         for (const field of ['dependencies', 'devDependencies'] as const) {
-          const declared = depSets[field]
+          const declared = depSpecs[field]
           if (!declared || declared.size === 0)
             continue
           const lockField = isObject(importerEntry[field]) ? importerEntry[field] : {}
-          for (const depName of declared) {
-            if (optionalSet.has(depName))
+          for (const [depName, manifestSpec] of declared) {
+            if (optionalSpecs?.has(depName))
               continue
-            if (!Object.hasOwn(lockField, depName))
+            if (!Object.hasOwn(lockField, depName)) {
               problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field} is missing retained manifest dependency ${show(depName)}`)
+              continue
+            }
+            if (lockField[depName] !== manifestSpec)
+              problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} has stale specifier ${show(lockField[depName])} (manifest declares ${show(manifestSpec)})`)
+            const resolvedEntry = npmLockResolvePackageEntry(next.packages, npmImporterKey, depName)
+            if (
+              resolvedEntry
+              && typeof resolvedEntry.version === 'string'
+              && !depSpecs.overriddenDeps?.has(depName.toLowerCase())
+              && !rootOverridden?.has(depName.toLowerCase())
+              && !satisfiesSemverSpecifier(resolvedEntry.version, manifestSpec)
+            ) {
+              problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} resolves stale version ${show(resolvedEntry.version)} for manifest specifier ${show(manifestSpec)}`)
+            }
           }
         }
       }
       else if (next.lockfileVersion === 1 && importer === '.' && isObject(next.dependencies)) {
         for (const field of ['dependencies', 'devDependencies'] as const) {
-          const declared = depSets[field]
+          const declared = depSpecs[field]
           if (!declared || declared.size === 0)
             continue
-          for (const depName of declared) {
-            if (optionalSet.has(depName))
+          for (const [depName, manifestSpec] of declared) {
+            if (optionalSpecs?.has(depName))
               continue
-            if (!Object.hasOwn(next.dependencies, depName) || !isObject(next.dependencies[depName]))
+            const depEntry = next.dependencies[depName]
+            if (!isObject(depEntry)) {
               problems.push(`${filePath}: dependencies is missing retained manifest dependency ${show(depName)}`)
+              continue
+            }
+            if (
+              typeof depEntry.version === 'string'
+              && !depSpecs.overriddenDeps?.has(depName.toLowerCase())
+              && !rootOverridden?.has(depName.toLowerCase())
+            ) {
+              const concreteVer = extractConcreteLockfileVersion(depEntry.version)
+              if (concreteVer !== null && !satisfiesSemverSpecifier(concreteVer, manifestSpec))
+                problems.push(`${filePath}: dependencies.${depName} resolves stale version ${show(depEntry.version)} for manifest specifier ${show(manifestSpec)}`)
+            }
           }
         }
       }

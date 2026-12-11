@@ -327,7 +327,7 @@ export async function publishTriageIssue(
     ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
     ...(proposal.ease !== undefined ? { ease: proposal.ease } : {}),
     ...(proposal.summary !== undefined ? { summary: neutralizeGitHubMarkdown(proposal.summary, { mode: 'comment' }) } : {}),
-    ...(proposal.questions !== undefined ? { questions: proposal.questions.map(q => neutralizeGitHubMarkdown(q, { mode: 'comment' })) } : {}),
+    ...(proposal.questions !== undefined ? { questions: proposal.questions.map(q => neutralizeGitHubMarkdown(q, { mode: 'pr-body' })) } : {}),
     ...(proposal.plan !== undefined ? { plan: neutralizeGitHubMarkdown(proposal.plan, { mode: 'comment' }) } : {}),
     ...(effectiveOutcome === 'ready' && proposal.showImplementCheckbox !== undefined ? { showImplementCheckbox: proposal.showImplementCheckbox } : {}),
     ...(options.runUrl ? { runUrl: options.runUrl } : {}),

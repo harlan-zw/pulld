@@ -219,7 +219,6 @@ export async function publishPostReview(
   const baseBranch = options.baseRef ? normalizeBaseBranch(options.baseRef) : undefined
 
   const addedLines = options.diffText ? parseAddedDiffLines(options.diffText) : undefined
-  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment' })
   const safeLegacyComments = proposal.comments.map(comment => ({
     ...comment,
     body: neutralizeGitHubMarkdown(comment.body, { mode: 'comment' }),
@@ -327,8 +326,11 @@ export async function publishPostReview(
         ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
         prNumber: proposal.prNumber,
         event: proposal.event,
-        body: safeBody,
-        comments: safeLegacyComments,
+        body: neutralizeGitHubMarkdown(proposal.body, { mode: 'pr-body' }),
+        comments: proposal.comments.map(comment => ({
+          ...comment,
+          body: neutralizeGitHubMarkdown(comment.body, { mode: 'pr-body' }),
+        })),
         ...(options.backend ? { backend: options.backend } : {}),
         ...(options.model ? { model: options.model } : {}),
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),

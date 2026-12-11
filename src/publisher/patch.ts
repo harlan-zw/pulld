@@ -1,4 +1,4 @@
-import type { ManifestDependencySets } from '../manifest-guard.ts'
+import type { ManifestDependencySpecs } from '../manifest-guard.ts'
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
@@ -12,8 +12,9 @@ import { githubId, githubObject } from '../github-auth.ts'
 import {
   checkManifestChange,
   extractLockfileBaselineImporters,
-  extractManifestDependencySets,
+  extractManifestDependencySpecs,
   extractNpmLockfileBaselineImporters,
+  hasPackageDependencyChanges,
   isGuardedManifestPath,
 } from '../manifest-guard.ts'
 import { isProtectedPath } from '../profile.ts'
@@ -428,6 +429,8 @@ export async function publishProposePatch(
     if (guardedManifestPaths.length > 0) {
       const manifestProblems: string[] = [...nonRegularManifestProblems]
       if (manifestProblems.length === 0) {
+        const validatedLockfiles = new Set<string>()
+        const changedDepManifests: Array<{ path: string, after: string }> = []
         for (const manifestPath of guardedManifestPaths) {
           const pair = await readStagedManifestPair(options.workspaceDir!, manifestPath, options.runGit)
           if (pair._tag === 'Err') {
@@ -435,21 +438,25 @@ export async function publishProposePatch(
             return pair
           }
           let workspacePackageNames: Map<string, string> | undefined
-          let importerManifestDeps: Map<string, ManifestDependencySets> | undefined
+          let importerManifestDeps: Map<string, ManifestDependencySpecs> | undefined
           const lowerManifestPath = manifestPath.toLowerCase()
           const isPnpmLock = lowerManifestPath === 'pnpm-lock.yaml' || lowerManifestPath.endsWith('/pnpm-lock.yaml')
           const isNpmLock = lowerManifestPath === 'package-lock.json'
             || lowerManifestPath.endsWith('/package-lock.json')
             || lowerManifestPath === 'npm-shrinkwrap.json'
             || lowerManifestPath.endsWith('/npm-shrinkwrap.json')
+          const isPackageJson = lowerManifestPath === 'package.json' || lowerManifestPath.endsWith('/package.json')
+          if (!options.runGit && isPackageJson && pair.value.after !== null && hasPackageDependencyChanges(pair.value.before, pair.value.after))
+            changedDepManifests.push({ path: manifestPath, after: pair.value.after })
           if (!options.runGit && (isPnpmLock || isNpmLock)) {
+            validatedLockfiles.add(manifestPath)
             const lockDir = manifestPath.includes('/') ? manifestPath.slice(0, manifestPath.lastIndexOf('/')) : ''
             const importers = isPnpmLock
               ? new Set([...extractLockfileBaselineImporters(pair.value.before), ...extractLockfileBaselineImporters(pair.value.after)])
               : new Set([...extractNpmLockfileBaselineImporters(pair.value.before), ...extractNpmLockfileBaselineImporters(pair.value.after)])
             if (isPnpmLock && pair.value.before !== null)
               workspacePackageNames = new Map<string, string>()
-            const loadedManifestDeps = new Map<string, ManifestDependencySets>()
+            const loadedManifestDeps = new Map<string, ManifestDependencySpecs>()
             for (const importer of importers) {
               const pkgRel = importer === '.'
                 ? (lockDir ? `${lockDir}/package.json` : 'package.json')
@@ -479,11 +486,11 @@ export async function publishProposePatch(
                 maxBuffer: 2 * 1024 * 1024,
               }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
               if (stagedPkgText !== null) {
-                const depSets = extractManifestDependencySets(stagedPkgText)
-                if (depSets === null)
+                const depSpecs = extractManifestDependencySpecs(stagedPkgText)
+                if (depSpecs === null)
                   manifestProblems.push(`${pkgRel}: is not a valid JSON object`)
                 else
-                  loadedManifestDeps.set(importer, depSets)
+                  loadedManifestDeps.set(importer, depSpecs)
               }
             }
             if (loadedManifestDeps.size > 0)
@@ -501,6 +508,58 @@ export async function publishProposePatch(
               },
             ),
           )
+        }
+        // When a patch changes dependencies in package.json without updating its governing lockfile,
+        // validate that lockfile against the staged package.json specifiers and resolved versions.
+        for (const changed of changedDepManifests) {
+          const depSpecs = extractManifestDependencySpecs(changed.after)
+          if (!depSpecs)
+            continue
+          const pkgDir = changed.path.includes('/') ? changed.path.slice(0, changed.path.lastIndexOf('/')) : ''
+          const ancestorDirs: string[] = []
+          let cur = pkgDir
+          while (true) {
+            ancestorDirs.push(cur)
+            if (cur === '')
+              break
+            const slash = cur.lastIndexOf('/')
+            cur = slash === -1 ? '' : cur.slice(0, slash)
+          }
+          for (const lockDir of ancestorDirs) {
+            const importerKey = lockDir === ''
+              ? (pkgDir || '.')
+              : (pkgDir === lockDir ? '.' : pkgDir.slice(lockDir.length + 1))
+            for (const lockName of ['pnpm-lock.yaml', 'package-lock.json', 'npm-shrinkwrap.json'] as const) {
+              const lockPath = lockDir ? `${lockDir}/${lockName}` : lockName
+              if (validatedLockfiles.has(lockPath))
+                continue
+              const lockText = await execFileAsync('git', ['show', `:${lockPath}`], {
+                cwd: options.workspaceDir!,
+                encoding: 'buffer',
+                maxBuffer: 16 * 1024 * 1024,
+              }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
+              if (lockText === null)
+                continue
+              const lockImporters = lockName === 'pnpm-lock.yaml'
+                ? extractLockfileBaselineImporters(lockText)
+                : extractNpmLockfileBaselineImporters(lockText)
+              if (!lockImporters.includes(importerKey))
+                continue
+              const depsMap = new Map<string, ManifestDependencySpecs>([[importerKey, depSpecs]])
+              if (importerKey !== '.') {
+                const rootPkgPath = lockDir ? `${lockDir}/package.json` : 'package.json'
+                const rootPkgText = await execFileAsync('git', ['show', `:${rootPkgPath}`], {
+                  cwd: options.workspaceDir!,
+                  encoding: 'buffer',
+                  maxBuffer: 2 * 1024 * 1024,
+                }).then(({ stdout }) => UTF8_DECODER_KEEP_BOM.decode(stdout), () => null)
+                const rootSpecs = rootPkgText !== null ? extractManifestDependencySpecs(rootPkgText) : null
+                if (rootSpecs)
+                  depsMap.set('.', rootSpecs)
+              }
+              manifestProblems.push(...checkManifestChange(lockPath, lockText, lockText, { importerManifestDeps: depsMap }))
+            }
+          }
         }
       }
       if (manifestProblems.length > 0) {

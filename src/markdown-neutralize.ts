@@ -347,29 +347,47 @@ function findCodeRegionsForRefExtraction(text: string): Span[] {
     return [[0, text.length]]
   const blocks: Span[] = []
   let open: { start: number, char: '`' | '~', len: number, nested: boolean } | null = null
+  let inIndentedCode = false
+  let prevWasBlank = true
   let offset = 0
   const lines = text.split('\n')
   for (const raw of lines) {
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
     const end = offset + raw.length
+    const isBlank = /^[ \t]*$/.test(line)
     if (open) {
       const candidate = open.nested ? stripBlockPrefixes(line) : line
       if (isClosingFenceLine(candidate, open.char, open.len)) {
         blocks.push([open.start, end])
         open = null
       }
+      prevWasBlank = false
     }
     else {
-      const opener = parseOpeningFence(line)
-      if (opener) {
-        open = { start: offset, ...opener, nested: false }
+      const isIndented = /^(?: {4}|\t)/.test(line)
+      if (!isBlank && isIndented && (prevWasBlank || inIndentedCode)) {
+        inIndentedCode = true
+        blocks.push([offset, end])
+        prevWasBlank = false
+      }
+      else if (isBlank && inIndentedCode) {
+        prevWasBlank = true
       }
       else {
-        const inner = stripBlockPrefixes(line)
-        if (inner !== line) {
-          const nestedOpener = parseOpeningFence(inner)
-          if (nestedOpener)
-            open = { start: offset, ...nestedOpener, nested: true }
+        inIndentedCode = false
+        const opener = parseOpeningFence(line)
+        if (opener) {
+          open = { start: offset, ...opener, nested: false }
+          prevWasBlank = false
+        }
+        else {
+          const inner = stripBlockPrefixes(line)
+          if (inner !== line) {
+            const nestedOpener = parseOpeningFence(inner)
+            if (nestedOpener)
+              open = { start: offset, ...nestedOpener, nested: true }
+          }
+          prevWasBlank = isBlank
         }
       }
     }
