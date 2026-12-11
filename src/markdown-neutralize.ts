@@ -20,6 +20,11 @@ export interface NeutralizeGitHubMarkdownOptions {
    * already closed by existing human-authored text so PR conformance edits preserve them.
    */
   allowedClosingRefs?: ReadonlySet<string>
+  /**
+   * Optional strict HTML comment patterns (e.g. validated automation cooldown/cursor markers in
+   * `upsert_issue`) that must remain intact while all other raw `<!--` openers are defused.
+   */
+  preserveHtmlCommentPatterns?: readonly RegExp[]
 }
 
 type Span = readonly [start: number, end: number]
@@ -458,12 +463,18 @@ export function neutralizeGitHubMarkdown(
     atMatch = MENTION_AT_PATTERN.exec(text)
   }
 
-  // 3. Defuse raw HTML comment openers so agent prose cannot hide content or spoof markers.
+  // 3. Defuse raw HTML comment openers so agent prose cannot hide content or spoof markers,
+  //    while preserving explicitly allowlisted automation markers (e.g. cooldown/cursor markers).
+  const preservedCommentSpans: Span[] = []
+  if (options.preserveHtmlCommentPatterns) {
+    for (const pattern of options.preserveHtmlCommentPatterns)
+      preservedCommentSpans.push(...collectPatternSpans(text, pattern))
+  }
   HTML_COMMENT_OPEN.lastIndex = 0
   let commentMatch = HTML_COMMENT_OPEN.exec(text)
   while (commentMatch !== null) {
     const idx = commentMatch.index
-    if (!(commentMode && inSpans(idx, protectedCodeSpans)))
+    if (!(commentMode && inSpans(idx, protectedCodeSpans)) && !inSpans(idx, preservedCommentSpans))
       insertAt.add(idx + 1)
     commentMatch = HTML_COMMENT_OPEN.exec(text)
   }

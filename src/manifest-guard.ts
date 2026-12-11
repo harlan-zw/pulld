@@ -783,6 +783,15 @@ export function checkLockfileChange(
       problems.push(`${filePath}: ${edge.where} is not a mapping`)
       continue
     }
+    if (edge.field === 'dependencies' && typeof edge.version === 'string') {
+      const refKeys = lockfileSnapshotAndPackageKeys(edge.name, edge.version)
+      if (refKeys !== null) {
+        if (!lockfileHasKey(newPackageKeys, refKeys.packageKey))
+          problems.push(`${filePath}: ${edge.where} references missing package entry ${show(refKeys.packageKey)}`)
+        if (usesSnapshotsSection && !lockfileHasKey(newSnapshotKeys, refKeys.snapshotKey))
+          problems.push(`${filePath}: ${edge.where} references missing snapshot entry ${show(refKeys.snapshotKey)}`)
+      }
+    }
     if (oldExactEdgeVersions.has(JSON.stringify([edge.section, edge.entryKey, edge.field, edge.name, edge.version])))
       continue
     const target = resolvedLockfilePackage(edge.name, edge.version)

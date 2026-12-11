@@ -220,18 +220,23 @@ describe('publisher outbound markdown neutralization', () => {
     expect(String(issuePost?.body)).toContain(`@${ZWSP}bob`)
     expect(String(issuePost?.body)).toContain(formatIdempotencyMarker('job-neutralize-1'))
 
-    // 3. upsert_issue
+    // 3. upsert_issue (preserves automation cooldown/cursor markers while still defusing raw HTML comments and mentions)
+    const perfMarker = '<!-- pulld:perf-opportunity:bench-1:2026-12-11T00:00:00Z -->'
+    const checkinMarker = '<!-- pulld:checkin-sha:abcdef1234567890 -->'
     const upsertRes = await publisher.publish({
       type: 'upsert_issue',
       stateKey: 'ci-review',
       title: 'CI watch for @alice',
-      body: 'Fixes #44 in CI.',
+      body: `Fixes #44 in CI.\n${perfMarker}\n${checkinMarker}\n<!-- raw hidden comment -->`,
     })
     expect(upsertRes._tag).toBe('Ok')
     const upsertPost = posted.at(-1)?.body
     expect(upsertPost?.title).toBe(`CI watch for @${ZWSP}alice`)
     expect(String(upsertPost?.body)).toContain(`F${ZWSP}ixes #44`)
     expect(String(upsertPost?.body)).toContain(formatStateMarker('ci-review'))
+    expect(String(upsertPost?.body)).toContain(perfMarker)
+    expect(String(upsertPost?.body)).toContain(checkinMarker)
+    expect(String(upsertPost?.body)).toContain(`<${ZWSP}!-- raw hidden comment -->`)
 
     // 4. triage_issue
     const triageRes = await publisher.publish({

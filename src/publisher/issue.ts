@@ -15,6 +15,12 @@ import {
   MAX_STATE_ISSUE_PAGES,
 } from './types.ts'
 
+const SAFE_UPSERT_ISSUE_MARKERS: readonly RegExp[] = [
+  /<!--\s*pulld:perf-opportunity:[^:\s<>]+:\d{4}-\d{2}-\d{2}T[\d:.+-]+Z?\s*-->/gi,
+  /<!--\s*pulld:checkin-sha:[0-9a-f]{7,40}\s*-->/gi,
+  /<!--\s*pulld:state-data:[\w.-]{1,64}:[^\n<>]{0,256}-->/gi,
+]
+
 export async function publishComment(
   ctx: PublisherContext,
   proposal: Extract<SafeOutputProposal, { type: 'comment' }>,
@@ -156,7 +162,10 @@ export async function publishUpsertIssue(
   }
   const stateMarker = formatStateMarker(stateKey)
   const safeTitle = neutralizeGitHubTitle(proposal.title)
-  const safeBody = neutralizeGitHubMarkdown(proposal.body, { mode: 'comment' })
+  const safeBody = neutralizeGitHubMarkdown(proposal.body, {
+    mode: 'comment',
+    preserveHtmlCommentPatterns: SAFE_UPSERT_ISSUE_MARKERS,
+  })
   const body = decorateBody(safeBody, [stateMarker, marker], options.identity?.disclosure)
   const trustOptions = await ctx.resolveTrustOptions(signal)
 
