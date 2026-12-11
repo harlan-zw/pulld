@@ -568,34 +568,82 @@ jobs:
           if [ "$HAS_COLLECT_COMMAND" = "true" ]; then
             if [ -e "${WORKSPACE}/.git" ]; then
               # Restore every archived source file from HEAD so install lifecycle scripts cannot tamper with repo collectors.
-              # Clear only paths present in the restore archive before tar -x so non-empty dirs and export-ignored files survive.
+              # Read structured tar entries and clear only archived paths via dir_fd + O_NOFOLLOW so non-empty dirs, export-ignored files, and paths outside STAGE_DIR are never harmed.
               STAGE_ARCHIVE="$(mktemp "${STAGE_DIR}.archive-XXXXXX.tar")"
               git -C "$WORKSPACE" archive HEAD > "$STAGE_ARCHIVE"
-              tar --quoting-style=literal -tf "$STAGE_ARCHIVE" | while IFS= read -r entry; do
-                case "$entry" in
-                  pax_global_header|'') continue ;;
-                  */)
-                    d="${entry%/}"
-                    if [ -L "${STAGE_DIR}/${d}" ] || { [ -e "${STAGE_DIR}/${d}" ] && [ ! -d "${STAGE_DIR}/${d}" ]; }; then
-                      rm -f -- "${STAGE_DIR}/${d}"
-                    fi
-                    ;;
-                esac
-              done
-              tar --quoting-style=literal -tf "$STAGE_ARCHIVE" | while IFS= read -r entry; do
-                case "$entry" in
-                  pax_global_header|''|*/) continue ;;
-                  *)
-                    if [ -L "${STAGE_DIR}/${entry}" ] || [ -e "${STAGE_DIR}/${entry}" ]; then
-                      if [ -d "${STAGE_DIR}/${entry}" ] && [ ! -L "${STAGE_DIR}/${entry}" ]; then
-                        rm -rf -- "${STAGE_DIR}/${entry}"
-                      else
-                        rm -f -- "${STAGE_DIR}/${entry}"
-                      fi
-                    fi
-                    ;;
-                esac
-              done
+              python3 - "$STAGE_DIR" "$STAGE_ARCHIVE" <<'PY'
+          import errno
+          import os
+          import stat
+          import sys
+          import tarfile
+
+          stage_dir, archive_path = sys.argv[1], sys.argv[2]
+
+          def rmtree_at(parent_fd: int, name: str) -> None:
+            dir_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            try:
+              for child in os.listdir(dir_fd):
+                st = os.lstat(child, dir_fd=dir_fd)
+                if stat.S_ISDIR(st.st_mode):
+                  rmtree_at(dir_fd, child)
+                else:
+                  os.unlink(child, dir_fd=dir_fd)
+            finally:
+              os.close(dir_fd)
+            os.rmdir(name, dir_fd=parent_fd)
+
+          root_fd = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          try:
+            with tarfile.open(archive_path, 'r') as tf:
+              for member in tf.getmembers():
+                raw = member.name.rstrip('/')
+                if not raw or raw == '.' or raw.startswith('/') or '\x00' in raw:
+                  continue
+                parts = [seg for seg in raw.split('/') if seg and seg != '.']
+                if not parts or any(seg == '..' for seg in parts):
+                  continue
+                cur_fd = root_fd
+                opened = []
+                aborted = False
+                try:
+                  for seg in parts[:-1]:
+                    try:
+                      st = os.lstat(seg, dir_fd=cur_fd)
+                    except FileNotFoundError:
+                      aborted = True
+                      break
+                    if not stat.S_ISDIR(st.st_mode):
+                      os.unlink(seg, dir_fd=cur_fd)
+                      aborted = True
+                      break
+                    next_fd = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                    opened.append(next_fd)
+                    cur_fd = next_fd
+                  if aborted:
+                    continue
+                  leaf = parts[-1]
+                  try:
+                    st = os.lstat(leaf, dir_fd=cur_fd)
+                  except FileNotFoundError:
+                    continue
+                  if member.isdir():
+                    if not stat.S_ISDIR(st.st_mode):
+                      os.unlink(leaf, dir_fd=cur_fd)
+                  else:
+                    if stat.S_ISDIR(st.st_mode):
+                      rmtree_at(cur_fd, leaf)
+                    else:
+                      os.unlink(leaf, dir_fd=cur_fd)
+                except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    raise
+                finally:
+                  for fd in reversed(opened):
+                    os.close(fd)
+          finally:
+            os.close(root_fd)
+          PY
               tar -x --no-same-owner -f "$STAGE_ARCHIVE" -C "$STAGE_DIR"
               rm -f "$STAGE_ARCHIVE"
             fi

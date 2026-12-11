@@ -3602,10 +3602,11 @@ describe('examples/automations/daily-checkin.ts', () => {
       },
     })).rejects.toThrow()
 
-    // Verify HEAD restore cleans tampered files/symlinks/dirs across nested directories while preserving generated dirs (.nuxt, node_modules) and export-ignored paths
+    // Verify HEAD restore cleans tampered files/symlinks/dirs across nested directories while preserving generated dirs (.nuxt, node_modules), export-ignored paths, and runner files outside STAGE_DIR even with newline filenames
     const tarRepo = await createTempDir('pulld-tar-stage-repo-')
     const tarStage = await createTempDir('pulld-tar-stage-out-')
     const outsideDir = await createTempDir('pulld-tar-stage-outside-')
+    const outsideBasename = outsideDir.split('/').pop()!
     await writeFile(join(outsideDir, 'nested.mjs'), 'outside-intact\n', 'utf8')
     await mkdir(join(tarRepo, '.github/workflows'), { recursive: true })
     await mkdir(join(tarRepo, 'scripts'), { recursive: true })
@@ -3615,6 +3616,9 @@ describe('examples/automations/daily-checkin.ts', () => {
     await writeFile(join(tarRepo, 'collect.mjs'), 'console.log("trusted")\n', 'utf8')
     await writeFile(join(tarRepo, '.github/workflows/ci.yml'), 'name: CI\n', 'utf8')
     await writeFile(join(tarRepo, 'scripts/nested.mjs'), 'export const ok = true\n', 'utf8')
+    // Include a tracked path whose newline-split second line is "../<outsideBasename>" to prove structured tar parsing never splits on newlines
+    await mkdir(join(tarRepo, 'note\n..'), { recursive: true })
+    await writeFile(join(tarRepo, 'note\n..', outsideBasename), 'newline-safe\n', 'utf8')
     await execFileAsync('git', ['init', '-b', 'main'], { cwd: tarRepo })
     await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: tarRepo })
     await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: tarRepo })
@@ -3651,6 +3655,7 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(await readFile(join(tarStage, 'collect.mjs'), 'utf8')).toBe('console.log("trusted")\n')
     expect(await readFile(join(tarStage, '.github/workflows/ci.yml'), 'utf8')).toBe('name: CI\n')
     expect(await readFile(join(tarStage, 'scripts/nested.mjs'), 'utf8')).toBe('export const ok = true\n')
+    expect(await readFile(join(tarStage, 'note\n..', outsideBasename), 'utf8')).toBe('newline-safe\n')
     expect(await readFile(join(tarStage, 'ignored/excluded.txt'), 'utf8')).toBe('stage-excluded-preserved\n')
     expect(await readFile(join(tarStage, '.nuxt/types.d.ts'), 'utf8')).toBe('export {}\n')
     expect(await readFile(join(tarStage, 'node_modules/pkg/index.js'), 'utf8')).toBe('module.exports = 1\n')
