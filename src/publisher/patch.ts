@@ -387,11 +387,18 @@ export async function publishProposePatch(
     const REGULAR_FILE_MODES = new Set(['000000', '100644', '100755'])
     const allStagedPaths = new Set<string>(stagedPaths)
     const nonRegularManifestProblems: string[] = []
-    if (!options.runGit) {
-      const rawStaged = await execFileAsync('git', ['diff', '--cached', '--raw', '--no-renames', '-z'], {
+    const runInspectGit = async (
+      args: string[],
+      maxBuffer: number,
+      preserveRawUtf8 = false,
+    ): Promise<Result<string, TaskFailure>> => {
+      if (options.runGit)
+        return options.runGit(args, options.workspaceDir!)
+      return execFileAsync('git', args, {
         cwd: options.workspaceDir!,
-        maxBuffer: 4 * 1024 * 1024,
-      }).then(({ stdout }) => ok(stdout), (error: unknown) => {
+        encoding: 'buffer',
+        maxBuffer,
+      }).then(({ stdout }) => ok(preserveRawUtf8 ? stdout.toString('utf8') : UTF8_DECODER_KEEP_BOM.decode(stdout)), (error: unknown) => {
         const stderr = typeof error === 'object' && error !== null && 'stderr' in error
           ? String(error.stderr).trim()
           : error instanceof Error
@@ -399,119 +406,82 @@ export async function publishProposePatch(
             : String(error)
         return err<TaskFailure>({
           _tag: 'Permanent',
-          message: `git diff --cached --raw failed: ${stderr || 'unknown error'}.`,
+          message: `git ${args[0]} failed: ${stderr || 'unknown error'}.`,
         })
       })
-      if (rawStaged._tag === 'Err') {
-        await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
-        return rawStaged
-      }
-      const tokens = rawStaged.value.split('\0')
-      for (let idx = 0; idx < tokens.length; idx++) {
-        const header = tokens[idx]!
-        if (!header.startsWith(':'))
-          continue
-        const parts = header.slice(1).split(' ')
-        const oldMode = parts[0] ?? ''
-        const newMode = parts[1] ?? ''
-        const filePath = tokens[idx + 1] ?? ''
-        idx += 1
-        if (!filePath)
-          continue
-        allStagedPaths.add(filePath)
-        if (isGuardedManifestPath(filePath) && (!REGULAR_FILE_MODES.has(oldMode) || !REGULAR_FILE_MODES.has(newMode)))
-          nonRegularManifestProblems.push(`${filePath}: non-regular manifest file mode (${oldMode} -> ${newMode})`)
-      }
     }
 
-    let headSymlinks = new Map<string, string>()
-    let stagedSymlinks = new Map<string, string>()
-    let stagedTreePaths: string[] = []
-    const symlinkAliases: Array<{
-      effectivePath: string
-      beforeTargetPath: string | null
-      afterTargetPath: string | null
-      targetPath: string
-      escaped: boolean
-    }> = []
-    if (!options.runGit) {
-      const collectTreeSnapshot = async (
-        listArgs: string[],
-        blobPrefix: 'HEAD:' | ':',
-      ): Promise<Result<{ symlinks: Map<string, string>, treePaths: string[] }, TaskFailure>> => {
-        const listRes = await execFileAsync('git', listArgs, {
-          cwd: options.workspaceDir!,
-          maxBuffer: 16 * 1024 * 1024,
-        }).then(({ stdout }) => ok(stdout), (error: unknown) => {
-          const detail = typeof error === 'object' && error !== null && 'stderr' in error
-            ? String(error.stderr).trim()
-            : error instanceof Error
-              ? error.message
-              : String(error)
-          return err<TaskFailure>({
-            _tag: 'Permanent',
-            message: `git ${listArgs[0]} failed while inspecting symlinks: ${detail || 'unknown error'}.`,
-          })
-        })
-        if (listRes._tag === 'Err')
-          return listRes
-        const symlinks = new Map<string, string>()
-        const treePaths: string[] = []
-        for (const record of listRes.value.split('\0')) {
-          const tabIdx = record.indexOf('\t')
-          if (tabIdx === -1)
-            continue
-          const entryPath = record.slice(tabIdx + 1)
-          if (!entryPath)
-            continue
-          treePaths.push(entryPath)
-          if (!record.startsWith('120000 '))
-            continue
-          const targetRes = await execFileAsync('git', ['show', `${blobPrefix}${entryPath}`], {
-            cwd: options.workspaceDir!,
-            encoding: 'buffer',
-            maxBuffer: 64 * 1024,
-          }).then(({ stdout }) => ok(stdout.toString('utf8')), (error: unknown) => {
-            const detail = typeof error === 'object' && error !== null && 'stderr' in error
-              ? String(error.stderr).trim()
-              : error instanceof Error
-                ? error.message
-                : String(error)
-            return err<TaskFailure>({
-              _tag: 'Permanent',
-              message: `git show ${blobPrefix}${entryPath} failed: ${detail || 'unknown error'}.`,
-            })
-          })
-          if (targetRes._tag === 'Err')
-            return targetRes
-          symlinks.set(entryPath, targetRes.value)
-        }
-        return ok({ symlinks, treePaths })
-      }
-      const changedPathList = [...allStagedPaths]
-      const [headSnapshotRes, stagedSnapshotRes] = await Promise.all([
-        collectTreeSnapshot(['ls-tree', '-r', '-z', 'HEAD'], 'HEAD:'),
-        collectTreeSnapshot(['ls-files', '--stage', '-z'], ':'),
-      ])
-      if (headSnapshotRes._tag === 'Err') {
-        await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
-        return headSnapshotRes
-      }
-      if (stagedSnapshotRes._tag === 'Err') {
-        await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
-        return stagedSnapshotRes
-      }
-      headSymlinks = headSnapshotRes.value.symlinks
-      stagedSymlinks = stagedSnapshotRes.value.symlinks
-      stagedTreePaths = stagedSnapshotRes.value.treePaths
-      symlinkAliases.push(...resolveSymlinkAliasedPaths(
-        changedPathList,
-        headSymlinks,
-        stagedSymlinks,
-        headSnapshotRes.value.treePaths,
-        stagedTreePaths,
-      ))
+    const rawStaged = await runInspectGit(['diff', '--cached', '--raw', '--no-renames', '-z'], 4 * 1024 * 1024, true)
+    if (rawStaged._tag === 'Err') {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+      return rawStaged
     }
+    const rawTokens = rawStaged.value.split('\0')
+    for (let idx = 0; idx < rawTokens.length; idx++) {
+      const header = rawTokens[idx]!
+      if (!header.startsWith(':'))
+        continue
+      const parts = header.slice(1).split(' ')
+      const oldMode = parts[0] ?? ''
+      const newMode = parts[1] ?? ''
+      const filePath = rawTokens[idx + 1] ?? ''
+      idx += 1
+      if (!filePath)
+        continue
+      allStagedPaths.add(filePath)
+      if (isGuardedManifestPath(filePath) && (!REGULAR_FILE_MODES.has(oldMode) || !REGULAR_FILE_MODES.has(newMode)))
+        nonRegularManifestProblems.push(`${filePath}: non-regular manifest file mode (${oldMode} -> ${newMode})`)
+    }
+
+    const collectTreeSnapshot = async (
+      listArgs: string[],
+      blobPrefix: 'HEAD:' | ':',
+    ): Promise<Result<{ symlinks: Map<string, string>, treePaths: string[] }, TaskFailure>> => {
+      const listRes = await runInspectGit(listArgs, 16 * 1024 * 1024, true)
+      if (listRes._tag === 'Err')
+        return listRes
+      const symlinks = new Map<string, string>()
+      const treePaths: string[] = []
+      for (const record of listRes.value.split('\0')) {
+        const tabIdx = record.indexOf('\t')
+        if (tabIdx === -1)
+          continue
+        const entryPath = record.slice(tabIdx + 1)
+        if (!entryPath)
+          continue
+        treePaths.push(entryPath)
+        if (!record.startsWith('120000 '))
+          continue
+        const targetRes = await runInspectGit(['show', `${blobPrefix}${entryPath}`], 64 * 1024, true)
+        if (targetRes._tag === 'Err')
+          return targetRes
+        symlinks.set(entryPath, targetRes.value)
+      }
+      return ok({ symlinks, treePaths })
+    }
+    const changedPathList = [...allStagedPaths]
+    const [headSnapshotRes, stagedSnapshotRes] = await Promise.all([
+      collectTreeSnapshot(['ls-tree', '-r', '-z', 'HEAD'], 'HEAD:'),
+      collectTreeSnapshot(['ls-files', '--stage', '-z'], ':'),
+    ])
+    if (headSnapshotRes._tag === 'Err') {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+      return headSnapshotRes
+    }
+    if (stagedSnapshotRes._tag === 'Err') {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+      return stagedSnapshotRes
+    }
+    const headSymlinks = headSnapshotRes.value.symlinks
+    const stagedSymlinks = stagedSnapshotRes.value.symlinks
+    const stagedTreePaths = stagedSnapshotRes.value.treePaths
+    const symlinkAliases = resolveSymlinkAliasedPaths(
+      changedPathList,
+      headSymlinks,
+      stagedSymlinks,
+      headSnapshotRes.value.treePaths,
+      stagedTreePaths,
+    )
 
     const blockedStaged = [
       ...[...allStagedPaths].filter(path => isUnsafeRawDiffPath(path) || isProtectedPath(path, options.protectedPaths)),
@@ -568,20 +538,13 @@ export async function publishProposePatch(
               return err(`symlink path ${rawRel} escapes repository root`)
             effectiveSpec = `${isHead ? 'HEAD:' : ':'}${resolved.resolved}`
           }
-          return execFileAsync('git', ['show', effectiveSpec], {
-            cwd: options.workspaceDir!,
-            encoding: 'buffer',
-            maxBuffer,
-          }).then(({ stdout }) => ok<string | null>(UTF8_DECODER_KEEP_BOM.decode(stdout)), (error: unknown) => {
-            const detail = typeof error === 'object' && error !== null && 'stderr' in error
-              ? String(error.stderr).trim()
-              : error instanceof Error
-                ? error.message
-                : String(error)
-            if (isMissingGitBlobError(detail))
+          const blobRes = await runInspectGit(['show', effectiveSpec], maxBuffer, false)
+          if (blobRes._tag === 'Err') {
+            if (isMissingGitBlobError(blobRes.error.message))
               return ok<string | null>(null)
-            return err(detail || 'unknown git show error')
-          })
+            return err(blobRes.error.message || 'unknown git show error')
+          }
+          return ok<string | null>(blobRes.value)
         }
         const validatedLockfiles = new Set<string>()
         const changedDepManifests: Array<{ path: string, after: string }> = []
@@ -662,11 +625,11 @@ export async function publishProposePatch(
             || lowerManifestPath.endsWith('/npm-shrinkwrap.json')
           const isPackageJson = lowerManifestPath === 'package.json' || lowerManifestPath.endsWith('/package.json')
           const isWorkspaceYaml = lowerManifestPath === 'pnpm-workspace.yaml' || lowerManifestPath.endsWith('/pnpm-workspace.yaml')
-          if (!options.runGit && isPackageJson && pair.value.after !== null && (pair.value.before === null || hasPackageDependencyChanges(pair.value.before, pair.value.after)))
+          if (isPackageJson && pair.value.after !== null && (pair.value.before === null || hasPackageDependencyChanges(pair.value.before, pair.value.after)))
             changedDepManifests.push({ path: manifestPath, after: pair.value.after })
-          if (!options.runGit && isWorkspaceYaml && pair.value.after !== null && hasWorkspaceConfigChanges(pair.value.before, pair.value.after))
+          if (isWorkspaceYaml && pair.value.after !== null && hasWorkspaceConfigChanges(pair.value.before, pair.value.after))
             changedWorkspaceConfigs.push({ path: manifestPath, after: pair.value.after })
-          if (!options.runGit && (isPnpmLock || isNpmLock)) {
+          if (isPnpmLock || isNpmLock) {
             validatedLockfiles.add(manifestPath)
             const lockDir = manifestPath.includes('/') ? manifestPath.slice(0, manifestPath.lastIndexOf('/')) : ''
             if (isPnpmLock)

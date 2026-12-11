@@ -1781,5 +1781,57 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     if (wsMissingPublishRes._tag === 'Err')
       expect(wsMissingPublishRes.error._tag).toBe('Authorization')
     expect(fetchSpy).not.toHaveBeenCalled()
+
+    // 13. Passing a custom `runGit` runner must enforce the exact same symlink and lockfile guards.
+    const passthroughRunGit = async (args: string[], cwd: string) => {
+      try {
+        const { stdout } = await execFileAsync('git', args, { cwd, maxBuffer: 16 * 1024 * 1024 })
+        return { _tag: 'Ok' as const, value: stdout }
+      }
+      catch (error: unknown) {
+        const message = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr)
+          : String(error)
+        return { _tag: 'Err' as const, error: { _tag: 'Permanent' as const, message } }
+      }
+    }
+    const customRunnerSymlinkPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      workspaceDir: nestedLinkRepo,
+      baseRef: 'main',
+      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+      runGit: passthroughRunGit,
+    })
+    const customRunnerSymlinkRes = await customRunnerSymlinkPub.publish({
+      type: 'propose_patch',
+      title: 'chore: edit nested symlink via custom runGit',
+      body: 'Body',
+      diff: editNestedTargetDiff,
+    })
+    expect(customRunnerSymlinkRes._tag).toBe('Err')
+    if (customRunnerSymlinkRes._tag === 'Err')
+      expect(customRunnerSymlinkRes.error._tag).toBe('Authorization')
+
+    const customRunnerWsPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      workspaceDir: wsRepo,
+      baseRef: 'main',
+      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+      runGit: passthroughRunGit,
+    })
+    const customRunnerWsRes = await customRunnerWsPub.publish({
+      type: 'propose_patch',
+      title: 'chore: add workspace pkg via custom runGit',
+      body: 'Body',
+      diff: addWsPkgDiff,
+    })
+    expect(customRunnerWsRes._tag).toBe('Err')
+    if (customRunnerWsRes._tag === 'Err')
+      expect(customRunnerWsRes.error._tag).toBe('Authorization')
+    expect(fetchSpy).not.toHaveBeenCalled()
   })
 })
