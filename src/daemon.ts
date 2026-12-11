@@ -805,6 +805,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     return until
   }
 
+  const outerSandboxRaw = env.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
+  const inOuterSandbox = outerSandboxRaw === '1' || outerSandboxRaw === 'true'
+  // Codex forces `-s read-only` on untrusted jobs, which spawns a nested Linux bwrap user namespace
+  // that fails inside an outer bwrap/container sandbox. Route untrusted jobs to drivers with
+  // in-process read-only tools (claude, agy, opencode) instead.
+  const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean =>
+    id === 'codex' && job.trustTier === 'untrusted' && inOuterSandbox
+
   const selectDriver = async (
     job: JobSpec,
     selectOptions: { excludeIds?: ReadonlySet<ConcreteAgentBackend>, allowCooledFallback?: boolean } = {},
@@ -821,7 +829,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     const isReady = (id: ConcreteAgentBackend): boolean => driverStatuses.get(id)?.ready === true
 
     if (job.backend !== 'auto') {
-      if (excludeIds?.has(job.backend))
+      if (excludeIds?.has(job.backend) || isDriverBlockedForJob(job.backend, job))
         return null
       const exact = byId.get(job.backend)
       return exact && isReady(exact.id) ? exact : null
@@ -840,7 +848,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
 
     const readyCandidates = candidates.filter(
-      id => !excludeIds?.has(id) && byId.has(id) && isReady(id),
+      id => !excludeIds?.has(id) && !isDriverBlockedForJob(id, job) && byId.has(id) && isReady(id),
     )
     if (readyCandidates.length === 0)
       return null
@@ -998,7 +1006,21 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
       let activeDriver = await selectDriver(job)
       if (!activeDriver) {
-        finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
+        if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
+          finishWithStatus(
+            'failed',
+            'Codex read-only sandbox cannot run untrusted jobs inside PULLD_OUTER_SANDBOX=1; use backend "auto" or "claude".',
+          )
+        }
+        else if (job.backend === 'auto' && job.trustTier === 'untrusted' && inOuterSandbox && driverStatuses.get('codex')?.ready === true) {
+          finishWithStatus(
+            'failed',
+            'No ready driver can run untrusted jobs inside PULLD_OUTER_SANDBOX=1 (codex skipped because its read-only sandbox requires nested namespaces; enable claude, agy, or opencode).',
+          )
+        }
+        else {
+          finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
+        }
         return
       }
 
