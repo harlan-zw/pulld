@@ -430,10 +430,10 @@ export async function publishProposePatch(
       escaped: boolean
     }> = []
     if (!options.runGit) {
-      const collectSymlinkMap = async (
+      const collectTreeSnapshot = async (
         listArgs: string[],
         blobPrefix: 'HEAD:' | ':',
-      ): Promise<Result<Map<string, string>, TaskFailure>> => {
+      ): Promise<Result<{ symlinks: Map<string, string>, treePaths: string[] }, TaskFailure>> => {
         const listRes = await execFileAsync('git', listArgs, {
           cwd: options.workspaceDir!,
           maxBuffer: 16 * 1024 * 1024,
@@ -451,20 +451,22 @@ export async function publishProposePatch(
         if (listRes._tag === 'Err')
           return listRes
         const symlinks = new Map<string, string>()
+        const treePaths: string[] = []
         for (const record of listRes.value.split('\0')) {
-          if (!record.startsWith('120000 '))
-            continue
           const tabIdx = record.indexOf('\t')
           if (tabIdx === -1)
             continue
-          const linkPath = record.slice(tabIdx + 1)
-          if (!linkPath)
+          const entryPath = record.slice(tabIdx + 1)
+          if (!entryPath)
             continue
-          const targetRes = await execFileAsync('git', ['show', `${blobPrefix}${linkPath}`], {
+          treePaths.push(entryPath)
+          if (!record.startsWith('120000 '))
+            continue
+          const targetRes = await execFileAsync('git', ['show', `${blobPrefix}${entryPath}`], {
             cwd: options.workspaceDir!,
             encoding: 'buffer',
             maxBuffer: 64 * 1024,
-          }).then(({ stdout }) => ok(stdout.toString('utf8').trim()), (error: unknown) => {
+          }).then(({ stdout }) => ok(stdout.toString('utf8')), (error: unknown) => {
             const detail = typeof error === 'object' && error !== null && 'stderr' in error
               ? String(error.stderr).trim()
               : error instanceof Error
@@ -472,31 +474,37 @@ export async function publishProposePatch(
                 : String(error)
             return err<TaskFailure>({
               _tag: 'Permanent',
-              message: `git show ${blobPrefix}${linkPath} failed: ${detail || 'unknown error'}.`,
+              message: `git show ${blobPrefix}${entryPath} failed: ${detail || 'unknown error'}.`,
             })
           })
           if (targetRes._tag === 'Err')
             return targetRes
-          symlinks.set(linkPath, targetRes.value)
+          symlinks.set(entryPath, targetRes.value)
         }
-        return ok(symlinks)
+        return ok({ symlinks, treePaths })
       }
       const changedPathList = [...allStagedPaths]
-      const [headSymlinksRes, stagedSymlinksRes] = await Promise.all([
-        collectSymlinkMap(['ls-tree', '-r', '-z', 'HEAD'], 'HEAD:'),
-        collectSymlinkMap(['ls-files', '--stage', '-z'], ':'),
+      const [headSnapshotRes, stagedSnapshotRes] = await Promise.all([
+        collectTreeSnapshot(['ls-tree', '-r', '-z', 'HEAD'], 'HEAD:'),
+        collectTreeSnapshot(['ls-files', '--stage', '-z'], ':'),
       ])
-      if (headSymlinksRes._tag === 'Err') {
+      if (headSnapshotRes._tag === 'Err') {
         await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
-        return headSymlinksRes
+        return headSnapshotRes
       }
-      if (stagedSymlinksRes._tag === 'Err') {
+      if (stagedSnapshotRes._tag === 'Err') {
         await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
-        return stagedSymlinksRes
+        return stagedSnapshotRes
       }
-      headSymlinks = headSymlinksRes.value
-      stagedSymlinks = stagedSymlinksRes.value
-      symlinkAliases.push(...resolveSymlinkAliasedPaths(changedPathList, headSymlinks, stagedSymlinks))
+      headSymlinks = headSnapshotRes.value.symlinks
+      stagedSymlinks = stagedSnapshotRes.value.symlinks
+      symlinkAliases.push(...resolveSymlinkAliasedPaths(
+        changedPathList,
+        headSymlinks,
+        stagedSymlinks,
+        headSnapshotRes.value.treePaths,
+        stagedSnapshotRes.value.treePaths,
+      ))
     }
 
     const blockedStaged = [

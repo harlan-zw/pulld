@@ -648,11 +648,11 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         appliedEntries.push({ oldMode, newMode, path: filePath })
     }
 
-    const collectSymlinkMap = async (
+    const collectTreeSnapshot = async (
       listArgs: string[],
       blobPrefix: 'HEAD:' | ':',
       env?: NodeJS.ProcessEnv,
-    ): Promise<Result<Map<string, string>, string>> => {
+    ): Promise<Result<{ symlinks: Map<string, string>, treePaths: string[] }, string>> => {
       const listRes = await execFileAsync('git', listArgs, {
         cwd: input.workspaceDir,
         ...(env ? { env } : {}),
@@ -668,21 +668,23 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       if (listRes._tag === 'Err')
         return listRes
       const symlinks = new Map<string, string>()
+      const treePaths: string[] = []
       for (const record of listRes.value.split('\0')) {
-        if (!record.startsWith('120000 '))
-          continue
         const tabIdx = record.indexOf('\t')
         if (tabIdx === -1)
           continue
-        const linkPath = record.slice(tabIdx + 1)
-        if (!linkPath)
+        const entryPath = record.slice(tabIdx + 1)
+        if (!entryPath)
           continue
-        const targetRes = await execFileAsync('git', ['show', `${blobPrefix}${linkPath}`], {
+        treePaths.push(entryPath)
+        if (!record.startsWith('120000 '))
+          continue
+        const targetRes = await execFileAsync('git', ['show', `${blobPrefix}${entryPath}`], {
           cwd: input.workspaceDir,
           ...(env ? { env } : {}),
           encoding: 'buffer',
           maxBuffer: 64 * 1024,
-        }).then(({ stdout }) => ok(stdout.toString('utf8').trim()), (error: unknown) => {
+        }).then(({ stdout }) => ok(stdout.toString('utf8')), (error: unknown) => {
           const detail = typeof error === 'object' && error !== null && 'stderr' in error
             ? String(error.stderr).trim()
             : error instanceof Error
@@ -692,25 +694,33 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         })
         if (targetRes._tag === 'Err')
           return targetRes
-        symlinks.set(linkPath, targetRes.value)
+        symlinks.set(entryPath, targetRes.value)
       }
-      return ok(symlinks)
+      return ok({ symlinks, treePaths })
     }
 
     const changedPaths = appliedEntries.map(entry => entry.path)
-    const [headSymlinksRes, stagedSymlinksRes] = await Promise.all([
-      collectSymlinkMap(['ls-tree', '-r', '-z', 'HEAD'], 'HEAD:'),
-      collectSymlinkMap(['ls-files', '--stage', '-z'], ':', verifyIndexEnv),
+    const [headSnapshotRes, stagedSnapshotRes] = await Promise.all([
+      collectTreeSnapshot(['ls-tree', '-r', '-z', 'HEAD'], 'HEAD:'),
+      collectTreeSnapshot(['ls-files', '--stage', '-z'], ':', verifyIndexEnv),
     ])
-    if (headSymlinksRes._tag === 'Err' || stagedSymlinksRes._tag === 'Err') {
-      const detail = headSymlinksRes._tag === 'Err' ? headSymlinksRes.error : (stagedSymlinksRes._tag === 'Err' ? stagedSymlinksRes.error : '')
+    if (headSnapshotRes._tag === 'Err' || stagedSnapshotRes._tag === 'Err') {
+      const detail = headSnapshotRes._tag === 'Err' ? headSnapshotRes.error : (stagedSnapshotRes._tag === 'Err' ? stagedSnapshotRes.error : '')
       return {
         passed: false,
         output: `Failed to inspect tracked symlinks in verify round ${input.round}:\n${detail}`,
         ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
       }
     }
-    const symlinkAliases = resolveSymlinkAliasedPaths(changedPaths, headSymlinksRes.value, stagedSymlinksRes.value)
+    const headSymlinks = headSnapshotRes.value.symlinks
+    const stagedSymlinks = stagedSnapshotRes.value.symlinks
+    const symlinkAliases = resolveSymlinkAliasedPaths(
+      changedPaths,
+      headSymlinks,
+      stagedSymlinks,
+      headSnapshotRes.value.treePaths,
+      stagedSnapshotRes.value.treePaths,
+    )
 
     const blockedVerifyPaths = [
       ...changedPaths.filter(filePath => isProtectedPath(filePath)),
@@ -773,7 +783,7 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       ): Promise<Result<string | null, string>> => {
         const isHead = objectSpec.startsWith('HEAD:')
         const rawRel = isHead ? objectSpec.slice('HEAD:'.length) : (objectSpec.startsWith(':') ? objectSpec.slice(1) : objectSpec)
-        const symlinkMap = isHead ? headSymlinksRes.value : stagedSymlinksRes.value
+        const symlinkMap = isHead ? headSymlinks : stagedSymlinks
         let effectiveSpec = objectSpec
         if (symlinkMap.size > 0 && (isHead || objectSpec.startsWith(':'))) {
           const resolved = resolvePathThroughSymlinks(rawRel, symlinkMap)
