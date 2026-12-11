@@ -38,6 +38,11 @@ on:
         required: false
         default: ''
         type: string
+      collect-outputs:
+        description: Optional comma- or newline-separated repo-relative report file paths written by collect-command to export from the install stage into the workspace (in addition to .checkin.json and CHECKIN_REPORT_PATH).
+        required: false
+        default: ''
+        type: string
       verify:
         description: Optional shell command run in-runner to verify agent patches before publishing.
         required: false
@@ -396,12 +401,16 @@ jobs:
           WORKSPACE="$(pwd -P)"
           HOST_HOME="$(cd "${HOME:-/home/runner}" 2>/dev/null && pwd -P || printf '%s' "${HOME:-/home/runner}")"
           STAGE_DIR=""
+          STAGE_DEPS_DIR=""
           STAGE_NM_MANIFEST=""
           KEEP_STAGE=false
           cleanup_stage() {
             if [ "$KEEP_STAGE" != "true" ]; then
               if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
                 rm -rf "$STAGE_DIR"
+              fi
+              if [ -n "$STAGE_DEPS_DIR" ] && [ -d "$STAGE_DEPS_DIR" ]; then
+                rm -rf "$STAGE_DEPS_DIR"
               fi
               if [ -n "$STAGE_NM_MANIFEST" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
                 rm -f "$STAGE_NM_MANIFEST"
@@ -557,11 +566,21 @@ jobs:
               # Restore every tracked source file from HEAD so install lifecycle scripts cannot tamper with repo collectors.
               git -C "$WORKSPACE" archive HEAD | tar --unlink-first -x -C "$STAGE_DIR"
             fi
-            # Capture the exact pre-collection node_modules set outside STAGE_DIR so the collector cannot add or replace verify dependencies.
+            # Move installed node_modules OUT of STAGE_DIR into a separate directory so the collector's writable mount can never modify or swap the verification dependency tree.
+            STAGE_DEPS_DIR="${STAGE_DIR}.deps"
             STAGE_NM_MANIFEST="${STAGE_DIR}.node_modules"
-            find "$STAGE_DIR" -name node_modules -type d -prune -print | sed "s#^${STAGE_DIR}/##" > "$STAGE_NM_MANIFEST"
+            mkdir -p "$STAGE_DEPS_DIR"
+            : > "$STAGE_NM_MANIFEST"
+            while IFS= read -r -d '' nm_dir; do
+              rel_nm="${nm_dir#"${STAGE_DIR}/"}"
+              printf '%s\n' "$rel_nm" >> "$STAGE_NM_MANIFEST"
+              mkdir -p "$(dirname "${STAGE_DEPS_DIR}/${rel_nm}")"
+              mv "$nm_dir" "${STAGE_DEPS_DIR}/${rel_nm}"
+              mkdir -p "$nm_dir"
+            done < <(find "$STAGE_DIR" -name node_modules -type d -prune -print0)
             KEEP_STAGE=true
             printf 'stage_dir=%s\n' "$STAGE_DIR" >> "$GITHUB_OUTPUT"
+            printf 'stage_deps_dir=%s\n' "$STAGE_DEPS_DIR" >> "$GITHUB_OUTPUT"
             printf 'stage_nm_manifest=%s\n' "$STAGE_NM_MANIFEST" >> "$GITHUB_OUTPUT"
           fi
 
@@ -571,8 +590,11 @@ jobs:
         shell: bash
         env:
           COLLECT_COMMAND: ${{ inputs.collect-command }}
+          COLLECT_OUTPUTS: ${{ inputs.collect-outputs }}
           COLLECT_SECRETS: ${{ secrets.collect-secrets }}
           COLLECT_STAGE_DIR: ${{ steps.install-deps.outputs.stage_dir }}
+          COLLECT_STAGE_DEPS_DIR: ${{ steps.install-deps.outputs.stage_deps_dir }}
+          COLLECT_STAGE_NM_MANIFEST: ${{ steps.install-deps.outputs.stage_nm_manifest }}
           COLLECT_SCRIPT_ENV: ${{ inputs.script-env }}
           GITHUB_ENV: /dev/null
           GITHUB_PATH: /dev/null
@@ -709,17 +731,16 @@ jobs:
             for (const value of secretValues) {
               addScrubVariant(value)
               addEncodedVariants(value)
+              addBase64Variants(value)
+              addBase64Variants(`${value}:`)
+              addBase64Variants(`:${value}`)
               for (const line of value.split(/\r?\n/)) {
                 if (line.length > 0) {
                   process.stdout.write(`::add-mask::${line}\n`)
                   addScrubVariant(line)
                   addEncodedVariants(line)
+                  addBase64Variants(line)
                 }
-              }
-              if (value.length >= 8) {
-                addBase64Variants(value)
-                addBase64Variants(`${value}:`)
-                addBase64Variants(`:${value}`)
               }
             }
             if (secretValues.length >= 2 && secretValues.length <= 16) {
@@ -727,9 +748,7 @@ jobs:
                 for (let j = 0; j < secretValues.length; j++) {
                   if (i === j)
                     continue
-                  const combined = `${secretValues[i]}:${secretValues[j]}`
-                  if (combined.length >= 6)
-                    addBase64Variants(combined)
+                  addBase64Variants(`${secretValues[i]}:${secretValues[j]}`)
                 }
               }
             }
@@ -933,6 +952,12 @@ jobs:
             const stageRoot = process.env.COLLECT_STAGE_DIR && fs.existsSync(process.env.COLLECT_STAGE_DIR)
               ? fs.realpathSync(process.env.COLLECT_STAGE_DIR)
               : ""
+            const stageDepsRoot = process.env.COLLECT_STAGE_DEPS_DIR && fs.existsSync(process.env.COLLECT_STAGE_DEPS_DIR)
+              ? fs.realpathSync(process.env.COLLECT_STAGE_DEPS_DIR)
+              : ""
+            const stageNmManifestPath = process.env.COLLECT_STAGE_NM_MANIFEST && fs.existsSync(process.env.COLLECT_STAGE_NM_MANIFEST)
+              ? process.env.COLLECT_STAGE_NM_MANIFEST
+              : ""
             const collectRoot = stageRoot || workspaceRoot
             const hostHome = (() => {
               const rawHome = process.env.HOME || "/home/runner"
@@ -999,6 +1024,8 @@ jobs:
               if (workspaceRoot === candidate || workspaceRoot.startsWith(`${candidate}/`))
                 return false
               if (collectRoot === candidate || collectRoot.startsWith(`${candidate}/`))
+                return false
+              if (stageDepsRoot && (stageDepsRoot === candidate || stageDepsRoot.startsWith(`${candidate}/`)))
                 return false
               return true
             }
@@ -1100,8 +1127,30 @@ jobs:
               }
             }
             bwrapArgs.push("--bind", collectRoot, collectRoot)
-            for (const protectedDir of [...roProtectedDirs].sort((a, b) => a.length - b.length))
-              bwrapArgs.push("--ro-bind", protectedDir, protectedDir)
+            const externalDepBinds = new Set()
+            if (stageRoot && stageDepsRoot && stageNmManifestPath) {
+              const nmRels = fs.readFileSync(stageNmManifestPath, "utf8")
+                .split(/\r?\n/)
+                .map(l => l.trim())
+                .filter(Boolean)
+                .sort((a, b) => a.length - b.length)
+              for (const rel of nmRels) {
+                const segs = rel.split("/")
+                if (segs.length === 0 || segs[segs.length - 1] !== "node_modules" || segs.some(s => !s || s === "." || s === ".." || s === ".git"))
+                  continue
+                const srcDep = path.join(stageDepsRoot, rel)
+                const dstDep = path.join(stageRoot, rel)
+                if (fs.existsSync(srcDep) && fs.existsSync(dstDep)) {
+                  bwrapArgs.push("--ro-bind", srcDep, dstDep)
+                  externalDepBinds.add(dstDep)
+                  roProtectedDirs.add(dstDep)
+                }
+              }
+            }
+            for (const protectedDir of [...roProtectedDirs].sort((a, b) => a.length - b.length)) {
+              if (!externalDepBinds.has(protectedDir))
+                bwrapArgs.push("--ro-bind", protectedDir, protectedDir)
+            }
             bwrapArgs.push("--chdir", collectRoot, "--", "bash", "-c", process.env.COLLECT_COMMAND)
 
             const outFd = fs.openSync(process.env.COLLECT_OUTPUT_FILE, "w")
@@ -1162,24 +1211,46 @@ jobs:
 
             const usingStage = Boolean(stageRoot && stageRoot !== workspaceRoot)
             const declaredReportPaths = new Set([".checkin.json"])
+            const explicitDeclaredReportPaths = new Set()
+            const normalizeDeclaredReport = (rawVal, strict) => {
+              if (typeof rawVal !== "string")
+                return null
+              const trimmed = rawVal.trim()
+              if (!trimmed)
+                return null
+              const norm = path.posix.normalize(trimmed.replace(/\\/g, "/").replace(/^\.\//, ""))
+              const segs = norm.split("/")
+              if (!norm || norm === "." || norm.startsWith("..") || path.posix.isAbsolute(norm) || segs.includes(".git") || segs.includes("node_modules")) {
+                if (strict)
+                  throw new Error(`Invalid collect-outputs report path "${trimmed}": must be a safe repo-relative path outside .git and node_modules.`)
+                return null
+              }
+              return norm
+            }
+            const rawCollectOutputs = (process.env.COLLECT_OUTPUTS || "").trim()
+            if (rawCollectOutputs) {
+              for (const entry of rawCollectOutputs.split(/[\r\n,]+/)) {
+                const norm = normalizeDeclaredReport(entry, true)
+                if (norm) {
+                  declaredReportPaths.add(norm)
+                  explicitDeclaredReportPaths.add(norm)
+                }
+              }
+            }
             const rawScriptEnv = (process.env.COLLECT_SCRIPT_ENV || "").trim()
             if (rawScriptEnv) {
-              const addDeclaredReport = (rawVal) => {
-                if (typeof rawVal !== "string")
-                  return
-                const norm = path.posix.normalize(rawVal.trim().replace(/\\/g, "/").replace(/^\.\//, ""))
-                if (!norm || norm === "." || norm.startsWith("..") || path.posix.isAbsolute(norm))
-                  return
-                const segs = norm.split("/")
-                if (segs.includes(".git") || segs.includes("node_modules"))
-                  return
-                declaredReportPaths.add(norm)
+              const addScriptReport = (rawVal) => {
+                const norm = normalizeDeclaredReport(rawVal, false)
+                if (norm) {
+                  declaredReportPaths.add(norm)
+                  explicitDeclaredReportPaths.add(norm)
+                }
               }
               if (rawScriptEnv.startsWith("{")) {
                 try {
                   const obj = JSON.parse(rawScriptEnv)
                   if (obj && typeof obj === "object" && !Array.isArray(obj))
-                    addDeclaredReport(obj.CHECKIN_REPORT_PATH)
+                    addScriptReport(obj.CHECKIN_REPORT_PATH)
                 }
                 catch {
                   // Invalid script-env JSON is rejected later by the action.
@@ -1189,7 +1260,7 @@ jobs:
                 for (const line of rawScriptEnv.split(/\r?\n/)) {
                   const m = /^\s*(?:export\s+)?CHECKIN_REPORT_PATH\s*=\s*(.+)\s*$/.exec(line)
                   if (m)
-                    addDeclaredReport(m[1].replace(/^["\x27]|["\x27]$/g, ""))
+                    addScriptReport(m[1].replace(/^["\x27]|["\x27]$/g, ""))
                 }
               }
             }
@@ -1201,6 +1272,12 @@ jobs:
                   if (entry)
                     trackedWorkspaceFiles.add(entry)
                 }
+              }
+            }
+            if (usingStage) {
+              for (const explicitPath of explicitDeclaredReportPaths) {
+                if (trackedWorkspaceFiles.has(explicitPath))
+                  throw new Error(`Refusing to export collector report "${explicitPath}" because it is a tracked repository file.`)
               }
             }
             if (sortedTargets.length > 0 || usingStage) {
@@ -1226,8 +1303,10 @@ jobs:
                 const st = fs.lstatSync(fullPath)
                 if (!st.isFile())
                   continue
-                if (usingStage && (!isDeclaredReport || trackedWorkspaceFiles.has(posixRel)))
+                if (usingStage && !isDeclaredReport)
                   continue
+                if (usingStage && trackedWorkspaceFiles.has(posixRel))
+                  throw new Error(`Refusing to export collector report "${posixRel}" because it is a tracked repository file.`)
                 if (st.size > MAX_SCRUB_FILE_BYTES)
                   throw new Error(`Collector report "${relPath}" exceeds ${MAX_SCRUB_FILE_BYTES} bytes and cannot be verified secret-free.`)
                 if (st.size === 0) {
@@ -1286,6 +1365,7 @@ jobs:
         shell: bash
         env:
           STAGE_DIR: ${{ steps.install-deps.outputs.stage_dir }}
+          STAGE_DEPS_DIR: ${{ steps.install-deps.outputs.stage_deps_dir }}
           STAGE_NM_MANIFEST: ${{ steps.install-deps.outputs.stage_nm_manifest }}
           NEEDS_VERIFY: ${{ inputs.verify != '' && 'true' || 'false' }}
           COLLECT_OUTCOME: ${{ steps.collect.outcome }}
@@ -1298,17 +1378,20 @@ jobs:
             if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
               rm -rf "$STAGE_DIR"
             fi
+            if [ -n "$STAGE_DEPS_DIR" ] && [ -d "$STAGE_DEPS_DIR" ]; then
+              rm -rf "$STAGE_DEPS_DIR"
+            fi
             if [ -n "$STAGE_NM_MANIFEST" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
               rm -f "$STAGE_NM_MANIFEST"
             fi
           }
           trap cleanup_stage EXIT
-          if [ "$NEEDS_VERIFY" = "true" ] && [ "$COLLECT_OUTCOME" != "failure" ] && [ -d "$STAGE_DIR" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
-            # Transfer ONLY pre-collection node_modules captured in STAGE_NM_MANIFEST (mounted read-only during collection).
-            STAGE_DIR="$STAGE_DIR" STAGE_NM_MANIFEST="$STAGE_NM_MANIFEST" WORKSPACE="$WORKSPACE" /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
+          if [ "$NEEDS_VERIFY" = "true" ] && [ "$COLLECT_OUTCOME" != "failure" ] && [ -d "$STAGE_DEPS_DIR" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
+            # Transfer ONLY the original pre-collection dependency tree stored outside the collector's writable mount.
+            STAGE_DEPS_DIR="$STAGE_DEPS_DIR" STAGE_NM_MANIFEST="$STAGE_NM_MANIFEST" WORKSPACE="$WORKSPACE" /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
               const fs = require("node:fs")
               const path = require("node:path")
-              const stageRoot = fs.realpathSync(process.env.STAGE_DIR)
+              const depsRoot = fs.realpathSync(process.env.STAGE_DEPS_DIR)
               const workspaceRoot = fs.realpathSync(process.env.WORKSPACE)
               const manifestLines = fs.readFileSync(process.env.STAGE_NM_MANIFEST, "utf8")
                 .split(/\r?\n/)
@@ -1337,7 +1420,7 @@ jobs:
                 return mustBeLeaf ? cur : path.join(cur, segments[segments.length - 1])
               }
               for (const rel of manifestLines) {
-                const src = validateSegments(stageRoot, rel, true)
+                const src = validateSegments(depsRoot, rel, true)
                 const dest = validateSegments(workspaceRoot, rel, false)
                 if (!src || !dest)
                   continue

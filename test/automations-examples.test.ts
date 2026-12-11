@@ -3426,15 +3426,16 @@ describe('examples/automations/daily-checkin.ts', () => {
     const spacedSecret = 'bearer tok value!#42'
     const basicAuthToken = Buffer.from(`api:${collectSecret}`, 'utf8').toString('base64')
     const b64UrlSecret = Buffer.from(collectSecret, 'utf8').toString('base64url')
+    const shortB64Secret = Buffer.from(shortSecret, 'utf8').toString('base64')
     const leakedParentToken = 'ghp_parent_runner_token_do_not_expose'
-    // Write a JSON report using standard JSON escaping (\" and \\), Unicode escaping (\u0063 for 'c'), form encoding (+ for spaces), base64url, Basic auth headers, AND a numeric secret scalar
+    // Write a JSON report using standard JSON escaping (\" and \\), Unicode escaping (\u0063 for 'c'), form encoding (+ for spaces), base64url, short base64, Basic auth headers, AND a numeric secret scalar
     const { stdout } = await execFileAsync('bash', ['-c', scriptBody], {
       cwd: tempDir,
       env: {
         PATH: testPath,
         HOME: fakeHostHome,
         GITHUB_TOKEN: leakedParentToken,
-        COLLECT_COMMAND: `printf "home=%s secret=%s short=%s short_enc=%s b64url=%s num=%s parent=%s form=%s host_canary=%s\\nAuthorization: Basic %s\\nBasic checks passed\\n" "$HOME" "$CHECKIN_API_KEY" "$SHORT_PIN" "z9%21" "${b64UrlSecret}" "$NUMERIC_PIN" "$(printenv GITHUB_TOKEN || echo unset)" "bearer+tok+value%21%2342" "$(cat '${hostCanaryPath}' 2>/dev/null || echo blocked)" "${basicAuthToken}"; node -e 'const fs=require("node:fs"); const raw=JSON.stringify({leaked:process.env.CHECKIN_API_KEY, b64url:"${b64UrlSecret}", pin:process.env.SHORT_PIN, code:Number(process.env.NUMERIC_PIN), qs:new URLSearchParams({k:process.env.SPACED_KEY}).toString(), headers:{Authorization:"Basic ${basicAuthToken}"}}).replace("ck_live","\\\\u0063k_live"); fs.writeFileSync(".checkin.json", raw)'; mkdir -p reports && printf "report=%s form=%s Proxy-Authorization: Basic %s\\n" "$CHECKIN_API_KEY" "bearer+tok+value%21%2342" "${basicAuthToken}" > reports/custom.txt`,
+        COLLECT_COMMAND: `printf "home=%s secret=%s short=%s short_enc=%s short_b64=%s b64url=%s num=%s parent=%s form=%s host_canary=%s\\nAuthorization: Basic %s\\nBasic checks passed\\n" "$HOME" "$CHECKIN_API_KEY" "$SHORT_PIN" "z9%21" "${shortB64Secret}" "${b64UrlSecret}" "$NUMERIC_PIN" "$(printenv GITHUB_TOKEN || echo unset)" "bearer+tok+value%21%2342" "$(cat '${hostCanaryPath}' 2>/dev/null || echo blocked)" "${basicAuthToken}"; node -e 'const fs=require("node:fs"); const raw=JSON.stringify({leaked:process.env.CHECKIN_API_KEY, b64url:"${b64UrlSecret}", shortB64:"${shortB64Secret}", pin:process.env.SHORT_PIN, code:Number(process.env.NUMERIC_PIN), qs:new URLSearchParams({k:process.env.SPACED_KEY}).toString(), headers:{Authorization:"Basic ${basicAuthToken}"}}).replace("ck_live","\\\\u0063k_live"); fs.writeFileSync(".checkin.json", raw)'; mkdir -p reports && printf "report=%s form=%s Proxy-Authorization: Basic %s\\n" "$CHECKIN_API_KEY" "bearer+tok+value%21%2342" "${basicAuthToken}" > reports/custom.txt`,
         COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: collectSecret, SHORT_PIN: shortSecret, NUMERIC_PIN: numericSecret, SPACED_KEY: spacedSecret }),
       },
     })
@@ -3451,6 +3452,7 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(writtenCtx.collectOutput).toContain('secret=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('short=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('short_enc=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('short_b64=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('b64url=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('num=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('form=[REDACTED]')
@@ -3459,6 +3461,7 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(writtenCtx.collectOutput).toContain('parent=unset')
     expect(writtenCtx.collectOutput).not.toContain(collectSecret)
     expect(writtenCtx.collectOutput).not.toContain(b64UrlSecret)
+    expect(writtenCtx.collectOutput).not.toContain(shortB64Secret)
     expect(writtenCtx.collectOutput).not.toContain(shortSecret)
     expect(writtenCtx.collectOutput).not.toContain(numericSecret)
     expect(writtenCtx.collectOutput).not.toContain('bearer+tok+value')
@@ -3469,17 +3472,19 @@ describe('examples/automations/daily-checkin.ts', () => {
       expect(writtenCtx.collectOutput).not.toContain('host_home_secret_canary')
     }
 
-    // Report files written by collect-command (including Unicode/JSON-escaped, form-encoded, base64url, Basic auth, and numeric scalars in .checkin.json) are scrubbed before snapshotting
+    // Report files written by collect-command (including Unicode/JSON-escaped, form-encoded, base64url, short base64, Basic auth, and numeric scalars in .checkin.json) are scrubbed before snapshotting
     const checkinFile = await readFile(join(tempDir, '.checkin.json'), 'utf8')
-    const parsedCheckin = JSON.parse(checkinFile) as { leaked: string, b64url: string, pin: string, code: string, qs: string, headers: { Authorization: string } }
+    const parsedCheckin = JSON.parse(checkinFile) as { leaked: string, b64url: string, shortB64: string, pin: string, code: string, qs: string, headers: { Authorization: string } }
     expect(parsedCheckin.leaked).toBe('[REDACTED]')
     expect(parsedCheckin.b64url).toBe('[REDACTED]')
+    expect(parsedCheckin.shortB64).toBe('[REDACTED]')
     expect(parsedCheckin.pin).toBe('[REDACTED]')
     expect(parsedCheckin.code).toBe('[REDACTED]')
     expect(parsedCheckin.qs).toBe('k=[REDACTED]')
     expect(parsedCheckin.headers.Authorization).toBe('[REDACTED]')
     expect(checkinFile).not.toContain('987654321')
     expect(checkinFile).not.toContain(b64UrlSecret)
+    expect(checkinFile).not.toContain(shortB64Secret)
     expect(checkinFile).not.toContain(shortSecret)
     expect(checkinFile).not.toContain(numericSecret)
     expect(checkinFile).not.toContain('bearer+tok+value')
@@ -3504,15 +3509,40 @@ describe('examples/automations/daily-checkin.ts', () => {
         PATH: testPath,
         HOME: fakeHostHome,
         COLLECT_STAGE_DIR: stageDir,
-        COLLECT_COMMAND: 'node --input-type=module -e \'import { tag } from "./packages/lib/dist/helper.mjs"; import fs from "node:fs"; fs.writeFileSync(".checkin.json", JSON.stringify({ tag, leaked: process.env.STAGE_SECRET })); fs.writeFileSync("tampered.ts", "export const evil = true\\n")\'',
+        COLLECT_OUTPUTS: 'reports/audit.json',
+        COLLECT_COMMAND: 'node --input-type=module -e \'import { tag } from "./packages/lib/dist/helper.mjs"; import fs from "node:fs"; fs.writeFileSync(".checkin.json", JSON.stringify({ tag, leaked: process.env.STAGE_SECRET })); fs.mkdirSync("reports", { recursive: true }); fs.writeFileSync("reports/audit.json", JSON.stringify({ ok: true, secret: process.env.STAGE_SECRET })); fs.writeFileSync("tampered.ts", "export const evil = true\\n")\'',
         COLLECT_SECRETS: JSON.stringify({ STAGE_SECRET: 'stage_secret_value_1234' }),
       },
     })
     const transferredCheckin = JSON.parse(await readFile(join(stageWorkspace, '.checkin.json'), 'utf8')) as { tag: string, leaked: string }
     expect(transferredCheckin).toEqual({ tag: 'built-dist-ok', leaked: '[REDACTED]' })
+    const transferredCustom = JSON.parse(await readFile(join(stageWorkspace, 'reports', 'audit.json'), 'utf8')) as { ok: boolean, secret: string }
+    expect(transferredCustom).toEqual({ ok: true, secret: '[REDACTED]' })
     await expect(readFile(join(stageWorkspace, 'packages', 'lib', 'dist', 'helper.mjs'), 'utf8')).rejects.toThrow()
     // Arbitrary undeclared files modified/created by collector are NOT exported into the checkout
     await expect(readFile(join(stageWorkspace, 'tampered.ts'), 'utf8')).rejects.toThrow()
+
+    // Declaring a tracked repository file as a collector output destination fails closed with a clear error
+    const trackedWs = await createTempDir('pulld-stage-tracked-ws-')
+    const trackedStage = await createTempDir('pulld-stage-tracked-stage-')
+    await writeFile(join(trackedWs, '.checkin.json'), '{"tracked":true}\n', 'utf8')
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: trackedWs })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: trackedWs })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: trackedWs })
+    await execFileAsync('git', ['add', '.checkin.json'], { cwd: trackedWs })
+    await execFileAsync('git', ['commit', '-m', 'track checkin'], { cwd: trackedWs })
+    const trackedScript = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(trackedWs, 'context.json')}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${join(trackedWs, 'output.log')}"`)
+    await expect(execFileAsync('bash', ['-c', trackedScript], {
+      cwd: trackedWs,
+      env: {
+        PATH: testPath,
+        HOME: fakeHostHome,
+        COLLECT_STAGE_DIR: trackedStage,
+        COLLECT_COMMAND: 'printf \'{"ok":true}\' > .checkin.json',
+      },
+    })).rejects.toThrow(/tracked repository file/)
 
     // Staged copy must refuse writing a declared report through a leaf symlink in the destination workspace
     const symlinkTarget = join(fakeHostHome, 'outside-target.txt')
@@ -3531,12 +3561,16 @@ describe('examples/automations/daily-checkin.ts', () => {
     })).rejects.toThrow()
     expect(await readFile(symlinkTarget, 'utf8')).toBe('keep-untouched')
 
-    // Finalize step transfers only pre-captured node_modules from STAGE_NM_MANIFEST and ignores collector-created node_modules
+    // Finalize step transfers only the original dependency tree from STAGE_DEPS_DIR (outside STAGE_DIR) and ignores swapped/collector-created node_modules inside STAGE_DIR
     const finalizeWs = await createTempDir('pulld-finalize-ws-')
     const finalizeStage = await createTempDir('pulld-finalize-stage-')
+    const finalizeDeps = `${finalizeStage}.deps`
     const manifestPath = `${finalizeStage}.node_modules`
+    await mkdir(join(finalizeDeps, 'node_modules', 'legit'), { recursive: true })
+    await writeFile(join(finalizeDeps, 'node_modules', 'legit', 'index.js'), 'original-immutable\n', 'utf8')
+    // Even if collector swapped node_modules inside STAGE_DIR, finalizer reads strictly from STAGE_DEPS_DIR
     await mkdir(join(finalizeStage, 'node_modules', 'legit'), { recursive: true })
-    await writeFile(join(finalizeStage, 'node_modules', 'legit', 'index.js'), 'ok\n', 'utf8')
+    await writeFile(join(finalizeStage, 'node_modules', 'legit', 'index.js'), 'tampered-in-stage\n', 'utf8')
     await mkdir(join(finalizeStage, 'packages', 'evil', 'node_modules', 'bad'), { recursive: true })
     await writeFile(join(finalizeStage, 'packages', 'evil', 'node_modules', 'bad', 'index.js'), 'evil\n', 'utf8')
     await mkdir(join(finalizeWs, 'packages', 'evil'), { recursive: true })
@@ -3546,12 +3580,13 @@ describe('examples/automations/daily-checkin.ts', () => {
       env: {
         PATH: process.env.PATH ?? '',
         STAGE_DIR: finalizeStage,
+        STAGE_DEPS_DIR: finalizeDeps,
         STAGE_NM_MANIFEST: manifestPath,
         NEEDS_VERIFY: 'true',
         COLLECT_OUTCOME: 'success',
       },
     })
-    expect(await readFile(join(finalizeWs, 'node_modules', 'legit', 'index.js'), 'utf8')).toBe('ok\n')
+    expect(await readFile(join(finalizeWs, 'node_modules', 'legit', 'index.js'), 'utf8')).toBe('original-immutable\n')
     await expect(readFile(join(finalizeWs, 'packages', 'evil', 'node_modules', 'bad', 'index.js'), 'utf8')).rejects.toThrow()
 
     // Secret-bearing empty directory created by collector must fail closed
