@@ -134,6 +134,9 @@ on:
       tool-secrets:
         description: Optional multiline KEY=VALUE lines or JSON object of secrets scoped only to declared automation scripts and custom tools.
         required: false
+      collect-secrets:
+        description: Optional multiline KEY=VALUE lines or JSON object of secrets scoped only to collect-command (never passed to the Pulld action or LLM agent).
+        required: false
 
 jobs:
   automation:
@@ -330,28 +333,27 @@ jobs:
           LAZY_VERIFY_DEPS="false"
           NEEDS_PNPM_SETUP="false"
           NEEDS_BWRAP="true"
-          if [ -n "${VERIFY_CMD//[[:space:]]/}" ]; then
+          if [ -n "${COLLECT_CMD//[[:space:]]/}" ]; then
+            NEEDS_PNPM_SETUP="true"
+            NEEDS_VERIFY_DEPS="true"
+          elif [ -n "${VERIFY_CMD//[[:space:]]/}" ]; then
             NEEDS_PNPM_SETUP="true"
             # Without collect-command, install verify dependencies lazily inside Bubblewrap only when propose_patch runs.
-            if [ -z "${COLLECT_CMD//[[:space:]]/}" ]; then
-              LAZY_VERIFY_DEPS="true"
-              if [ "$ROUTINE" = "ci-review" ] && [ -z "${SCRIPT//[[:space:]]/}" ] && [ -f "$CONTEXT_PATH" ]; then
-                ACTIONABLE_COUNT=$(CONTEXT_PATH="$CONTEXT_PATH" node -e '
-                  const fs = require("node:fs")
-                  try {
-                    const ctx = JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
-                    console.log(Array.isArray(ctx.failedRuns) ? ctx.failedRuns.length : -1)
-                  }
-                  catch {
-                    console.log(-1)
-                  }
-                ')
-                if [ "$ACTIONABLE_COUNT" = "0" ]; then
-                  NEEDS_PNPM_SETUP="false"
-                fi
+            LAZY_VERIFY_DEPS="true"
+            if [ "$ROUTINE" = "ci-review" ] && [ -z "${SCRIPT//[[:space:]]/}" ] && [ -f "$CONTEXT_PATH" ]; then
+              ACTIONABLE_COUNT=$(CONTEXT_PATH="$CONTEXT_PATH" node -e '
+                const fs = require("node:fs")
+                try {
+                  const ctx = JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
+                  console.log(Array.isArray(ctx.failedRuns) ? ctx.failedRuns.length : -1)
+                }
+                catch {
+                  console.log(-1)
+                }
+              ')
+              if [ "$ACTIONABLE_COUNT" = "0" ]; then
+                NEEDS_PNPM_SETUP="false"
               fi
-            else
-              NEEDS_VERIFY_DEPS="true"
             fi
           fi
           echo "needs_bwrap=${NEEDS_BWRAP}" >> "$GITHUB_OUTPUT"
@@ -401,6 +403,7 @@ jobs:
         shell: bash
         env:
           COLLECT_COMMAND: ${{ inputs.collect-command }}
+          COLLECT_SECRETS: ${{ secrets.collect-secrets }}
           GITHUB_ENV: /dev/null
           GITHUB_PATH: /dev/null
         run: |
@@ -408,29 +411,152 @@ jobs:
           CONTEXT_PATH="/tmp/pulld-schedule-context.json"
           COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"
           : > "$COLLECT_OUTPUT_FILE"
-          set +e
-          env -i \
-            PATH="$PATH" \
-            HOME="$HOME" \
-            USER="${USER:-runner}" \
-            LANG="${LANG:-C.UTF-8}" \
-            TMPDIR="${TMPDIR:-/tmp}" \
-            CI="true" \
-            bash -c "$COLLECT_COMMAND" > "$COLLECT_OUTPUT_FILE" 2>&1
-          COLLECT_EXIT_CODE="$?"
-          set -e
           CONTEXT_PATH="$CONTEXT_PATH" \
           COLLECT_OUTPUT_FILE="$COLLECT_OUTPUT_FILE" \
-          COLLECT_EXIT_CODE="$COLLECT_EXIT_CODE" \
-          node -e '
+          /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
             const fs = require("node:fs")
+            const { spawnSync } = require("node:child_process")
+
+            const VALID_KEY = /^[A-Z][A-Z0-9_]{0,127}$/
+            const RESERVED_EXACT = new Set([
+              "GITHUB_TOKEN",
+              "GH_TOKEN",
+              "GITHUB_ENV",
+              "GITHUB_PATH",
+              "GITHUB_OUTPUT",
+              "GITHUB_STEP_SUMMARY",
+              "GITHUB_STATE",
+              "NODE_OPTIONS",
+              "LD_PRELOAD",
+              "LD_LIBRARY_PATH",
+              "DYLD_INSERT_LIBRARIES",
+              "DYLD_LIBRARY_PATH",
+              "PATH",
+              "HOME",
+              "USER",
+              "LOGNAME",
+              "SHELL",
+              "TMPDIR",
+              "LANG",
+              "CI",
+              "BASH_ENV",
+              "ENV",
+              "PROMPT_COMMAND",
+              "CDPATH",
+              "IFS",
+            ])
+            const RESERVED_PREFIXES = ["PULLD_", "ACTIONS_", "GITHUB_", "INPUT_", "RUNNER_", "LD_", "DYLD_", "BASH_FUNC_"]
+            const isReserved = (key) => RESERVED_EXACT.has(key) || RESERVED_PREFIXES.some(p => key.startsWith(p))
+
+            const parseCollectSecrets = (raw) => {
+              if (!raw || !raw.trim())
+                return Object.create(null)
+              const trimmed = raw.trim()
+              const out = Object.create(null)
+              if (trimmed.startsWith("{")) {
+                let parsed
+                try {
+                  parsed = JSON.parse(trimmed)
+                }
+                catch {
+                  throw new Error("collect-secrets JSON input is invalid.")
+                }
+                if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+                  throw new Error("collect-secrets JSON input must be a flat object mapping secret names to strings.")
+                for (const [key, value] of Object.entries(parsed)) {
+                  if (!VALID_KEY.test(key))
+                    throw new Error(`Invalid collect-secrets key name: "${key}".`)
+                  if (isReserved(key))
+                    throw new Error(`Secret key "${key}" is reserved and cannot be set via collect-secrets.`)
+                  if (typeof value !== "string")
+                    throw new Error(`collect-secrets value for "${key}" must be a string.`)
+                  if (value.trim().length > 0)
+                    out[key] = value
+                }
+                return out
+              }
+              const lines = raw.split(/\r?\n/)
+              for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim()
+                if (!line || line.startsWith("#"))
+                  continue
+                const normalized = line.startsWith("export ") ? line.slice("export ".length).trim() : line
+                const eqIdx = normalized.indexOf("=")
+                if (eqIdx === -1)
+                  throw new Error(`Invalid collect-secrets entry on line ${i + 1}: expected KEY=VALUE.`)
+                const key = normalized.slice(0, eqIdx).trim()
+                if (!VALID_KEY.test(key))
+                  throw new Error(`Invalid collect-secrets key name on line ${i + 1}: "${key}".`)
+                if (isReserved(key))
+                  throw new Error(`Secret key "${key}" is reserved and cannot be set via collect-secrets.`)
+                let val = normalized.slice(eqIdx + 1).trim()
+                if ((val.startsWith("\"") && val.endsWith("\"") && val.length >= 2) || (val.startsWith("\x27") && val.endsWith("\x27") && val.length >= 2))
+                  val = val.slice(1, -1)
+                if (val.length > 0)
+                  out[key] = val
+              }
+              return out
+            }
+
+            const parsedSecrets = parseCollectSecrets(process.env.COLLECT_SECRETS || "")
+            const scrubTargets = new Set()
+            for (const value of Object.values(parsedSecrets)) {
+              if (value.length === 0)
+                continue
+              for (const line of value.split(/\r?\n/)) {
+                if (line.length > 0)
+                  process.stdout.write(`::add-mask::${line}\n`)
+                if (line.length >= 4)
+                  scrubTargets.add(line)
+              }
+              if (value.length >= 4) {
+                scrubTargets.add(value)
+                const encoded = encodeURIComponent(value)
+                if (encoded.length >= 4)
+                  scrubTargets.add(encoded)
+              }
+              if (value.length >= 8)
+                scrubTargets.add(Buffer.from(value, "utf8").toString("base64"))
+            }
+
+            const cleanEnv = {
+              PATH: process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+              HOME: process.env.HOME || "/home/runner",
+              USER: process.env.USER || "runner",
+              LANG: process.env.LANG || "C.UTF-8",
+              TMPDIR: process.env.TMPDIR || "/tmp",
+              CI: "true",
+              GITHUB_ENV: "/dev/null",
+              GITHUB_PATH: "/dev/null",
+              ...parsedSecrets,
+            }
+
+            const outFd = fs.openSync(process.env.COLLECT_OUTPUT_FILE, "w")
+            let exitCode = 1
+            try {
+              const res = spawnSync("bash", ["-c", process.env.COLLECT_COMMAND], {
+                env: cleanEnv,
+                stdio: ["ignore", outFd, outFd],
+              })
+              exitCode = typeof res.status === "number" ? res.status : 1
+            }
+            finally {
+              fs.closeSync(outFd)
+            }
+
+            let raw = fs.readFileSync(process.env.COLLECT_OUTPUT_FILE, "utf8")
+            fs.rmSync(process.env.COLLECT_OUTPUT_FILE, { force: true })
+            const sortedTargets = [...scrubTargets].sort((a, b) => b.length - a.length)
+            for (const secret of sortedTargets)
+              raw = raw.replaceAll(secret, "[REDACTED]")
+            const scrubbedOutput = raw.length > 32000 ? raw.slice(-32000) : raw
+
             const ctx = fs.existsSync(process.env.CONTEXT_PATH)
               ? JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
               : {}
-            const raw = fs.readFileSync(process.env.COLLECT_OUTPUT_FILE, "utf8")
             ctx.collectCommand = process.env.COLLECT_COMMAND
-            ctx.collectExitCode = Number(process.env.COLLECT_EXIT_CODE)
-            ctx.collectOutput = raw.length > 32000 ? raw.slice(-32000) : raw
+            ctx.collectExitCode = exitCode
+            ctx.collectOutput = scrubbedOutput
             fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
           '
 

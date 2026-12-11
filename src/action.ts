@@ -268,6 +268,8 @@ export interface RunActionOptions {
   summaryPath?: string
   maxReconnects?: number
   reconnectDelayMs?: number
+  maxReconnectDelayMs?: number
+  keepaliveIntervalMs?: number
   fetch?: typeof globalThis.fetch
   createWebSocket?: (url: string, options?: ActionWebSocketOptions) => ActionWebSocket
   runVerify?: (input: VerifyExecutionInput) => Promise<VerifyExecutionResult>
@@ -2700,6 +2702,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const waitForDaemonMs = Math.max(100, effectiveClaimWaitSec * 1000)
   const maxReconnects = options.maxReconnects ?? 5
   const reconnectDelayMs = options.reconnectDelayMs ?? 500
+  const maxReconnectDelayMs = Math.max(reconnectDelayMs, options.maxReconnectDelayMs ?? 15_000)
+  const keepaliveIntervalMs = options.keepaliveIntervalMs ?? 25_000
   const verifyCommand = effectiveVerifyCommand
   const verifyExecutor = options.runVerify ?? defaultVerifyPatch
 
@@ -2725,9 +2729,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const defaultBaseBranch = normalizeActionBaseBranch(options.baseRef)
   const VERIFY_BATCH_SETTLE_MS = 200
 
-  const sendFrame = (frame: unknown): void => {
-    if (activeSocket && activeSocket.readyState === 1)
-      activeSocket.send(JSON.stringify(frame))
+  const pendingOutboundFrames: string[] = []
+  const sendFrame = (frame: unknown, sendOpts?: { queueIfDisconnected?: boolean }): void => {
+    const serialized = JSON.stringify(frame)
+    if (activeSocket && activeSocket.readyState === 1) {
+      try {
+        activeSocket.send(serialized)
+        return
+      }
+      catch {
+        // Socket transitioned out of OPEN mid-send; queue reliable frames for the reconnected socket.
+      }
+    }
+    if (sendOpts?.queueIfDisconnected)
+      pendingOutboundFrames.push(serialized)
   }
 
   const maxInvalidToolCalls = 20
@@ -2801,7 +2816,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           callId: frame.callId,
           ok: true,
           output: truncateOutput(scrubToolText(result.output, scrubOpts), MAX_TOOL_OUTPUT_CHARS),
-        })
+        }, { queueIfDisconnected: true })
       }
       else {
         sendFrame({
@@ -2811,7 +2826,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           callId: frame.callId,
           ok: false,
           error: truncateOutput(scrubToolText(result.error, scrubOpts), MAX_TOOL_ERROR_CHARS),
-        })
+        }, { queueIfDisconnected: true })
       }
     }
 
@@ -2907,7 +2922,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       verifiedBaseCommits.clear()
       verifiedExpectedBaseBranches.clear()
       verifyRounds.push({ round, passed: false, outputTail })
-      sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail })
+      sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail }, { queueIfDisconnected: true })
     }
     for (let i = 0; i < batch.length; i++) {
       const rawPatch = batch[i]!
@@ -3030,7 +3045,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           round,
           passed: false,
           outputTail,
-        })
+        }, { queueIfDisconnected: true })
         return
       }
 
@@ -3049,7 +3064,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           round,
           passed: false,
           outputTail,
-        })
+        }, { queueIfDisconnected: true })
         return
       }
 
@@ -3115,7 +3130,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           round,
           passed: false,
           outputTail,
-        })
+        }, { queueIfDisconnected: true })
         return
       }
       if (chain.remoteBaseRef && !existingPinnedSha && outcome.resolvedBaseSha)
@@ -3140,7 +3155,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       round,
       passed: true,
       outputTail,
-    })
+    }, { queueIfDisconnected: true })
   }
 
   const schedulePendingVerify = (round: number): void => {
@@ -3252,6 +3267,43 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     let finished = false
     let reconnects = 0
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+    let keepaliveTimer: ReturnType<typeof setInterval> | undefined
+
+    const clearKeepaliveTimer = () => {
+      if (keepaliveTimer !== undefined) {
+        clearInterval(keepaliveTimer)
+        keepaliveTimer = undefined
+      }
+    }
+
+    const startKeepaliveTimer = (socket: ActionWebSocket) => {
+      clearKeepaliveTimer()
+      if (keepaliveIntervalMs <= 0)
+        return
+      keepaliveTimer = setInterval(() => {
+        if (finished || activeSocket !== socket || socket.readyState !== 1)
+          return
+        sendFrame({ _tag: 'ClientPing', ts: Date.now() })
+      }, keepaliveIntervalMs)
+      keepaliveTimer.unref?.()
+    }
+
+    const refreshRelayTokenForReconnect = async () => {
+      if (options.relayToken?.trim() || !options.oidcRequestUrl || !options.oidcRequestToken)
+        return
+      const audience = options.oidcAudience?.trim() || originResult.value
+      const refreshed = await mintGitHubOidcToken({
+        requestUrl: options.oidcRequestUrl,
+        requestToken: options.oidcRequestToken,
+        audience,
+        fetch: fetchFn,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      if (refreshed._tag === 'Ok') {
+        relayAuthToken = refreshed.value
+        addActionPrivateDetail(relayAuthToken)
+      }
+    }
 
     const finish = (result: Result<void, TaskFailure>) => {
       if (finished)
@@ -3259,9 +3311,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       finished = true
       toolAbortController.abort()
       clearPendingVerifyTimer()
+      clearKeepaliveTimer()
       clearTimeout(daemonTimer)
       if (reconnectTimer)
         clearTimeout(reconnectTimer)
+      pendingOutboundFrames.length = 0
       options.signal?.removeEventListener('abort', onAbort)
       if (activeSocket) {
         const sock = activeSocket
@@ -3317,6 +3371,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ? { supportsTools: true, toolClientToken }
             : {}),
         })
+        while (pendingOutboundFrames.length > 0) {
+          if (activeSocket !== socket || socket.readyState !== 1)
+            break
+          const nextSerialized = pendingOutboundFrames[0]!
+          try {
+            socket.send(nextSerialized)
+            pendingOutboundFrames.shift()
+          }
+          catch {
+            break
+          }
+        }
+        startKeepaliveTimer(socket)
       })
 
       socket.addEventListener('message', (msgEvent) => {
@@ -3329,7 +3396,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         const frame = parseRelayClientFrame(text)
         if (!frame)
           return
+        if (frame._tag === 'RelayPong') {
+          reconnects = 0
+          return
+        }
         if (frame._tag === 'RelayEvent') {
+          reconnects = 0
           if (frame.event.seq <= lastSeq)
             return
           lastSeq = frame.event.seq
@@ -3340,6 +3412,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           })
         }
         else if (frame._tag === 'RelayReplayDone') {
+          reconnects = 0
           if (frame.lastSeq > lastSeq)
             lastSeq = frame.lastSeq
           if (frame.state === 'succeeded' || frame.state === 'failed' || frame.state === 'cancelled') {
@@ -3352,6 +3425,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           }
         }
         else if (frame._tag === 'ToolRequest') {
+          reconnects = 0
           const reqPromise = handleToolRequest(frame)
             .catch((error: unknown) => {
               const msg = error instanceof Error ? error.message : String(error)
@@ -3375,14 +3449,22 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         if (finished || activeSocket !== socket)
           return
         activeSocket = null
+        clearKeepaliveTimer()
         if (terminalStatus) {
           eventQueue = eventQueue.then(() => finish(ok(undefined)))
           return
         }
         if (reconnects < maxReconnects) {
           reconnects++
-          log(`[pulld] system: WebSocket disconnected at seq ${lastSeq}; reconnecting (${reconnects}/${maxReconnects})...`)
-          reconnectTimer = setTimeout(connect, reconnectDelayMs)
+          const delayMs = Math.min(maxReconnectDelayMs, reconnectDelayMs * (2 ** (reconnects - 1)))
+          log(`[pulld] system: WebSocket disconnected at seq ${lastSeq}; reconnecting (${reconnects}/${maxReconnects}) in ${delayMs}ms...`)
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = undefined
+            void refreshRelayTokenForReconnect().finally(() => {
+              if (!finished)
+                connect()
+            })
+          }, delayMs)
         }
         else {
           finish(err({ _tag: 'Transient', message: 'Relay WebSocket disconnected before job completed.' }))

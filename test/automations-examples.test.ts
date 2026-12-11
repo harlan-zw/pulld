@@ -2,11 +2,12 @@ import type { StateIssueContext } from '../src/action.ts'
 import type { AutomationProcessRunner } from '../src/automation.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
-import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
+import { parse as parseYaml } from 'yaml'
 import { parseScriptEnvInput, runAction, runActionFromEnv } from '../src/action.ts'
 import { loadRepoToolModule, runAutomationModule, runBuiltinAutomationModule } from '../src/automation.ts'
 import { stripSqlLiterals } from '../src/automations/d1-query-review.ts'
@@ -200,8 +201,10 @@ describe('examples/automations/sentry.ts', () => {
       expect(active.value.tools.map(t => t.name)).toEqual(['sentry-issue'])
       expect(active.value.decision._tag).toBe('InvokeAgent')
       if (active.value.decision._tag === 'InvokeAgent') {
-        expect(active.value.decision.allowedTools).toEqual(['sentry-issue'])
+        expect(active.value.decision.allowedTools).toEqual(['sentry-issue', 'pr-list'])
         expect(active.value.decision.allowedOutputs).toEqual(['propose_patch', 'upsert_issue', 'comment'])
+        expect(active.value.decision.prompt).toContain('shortId')
+        expect(active.value.decision.prompt).toContain('permalink')
         expect(active.value.decision.context?.projects).toEqual(['web', 'worker'])
         expect(Array.isArray(active.value.decision.context?.issues)).toBe(true)
         expect((active.value.decision.context?.issues as unknown[]).length).toBe(2)
@@ -227,6 +230,256 @@ describe('examples/automations/sentry.ts', () => {
     if (closed._tag === 'Ok') {
       expect(closed.value.decision._tag).toBe('CloseStateIssue')
     }
+  })
+
+  it('enforces weekly zero-token dedup, top-8 frequency sorting, org-scoped tool lookup, project allowlist, and event PII redaction', async () => {
+    const requestedUrls: string[] = []
+    let eventStatus = 200
+    let issueProjectSlug = 'web'
+
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url = requestUrl(input)
+      requestedUrls.push(url)
+      if (url.includes('/projects/acme/web/issues/')) {
+        return jsonResponse([
+          { id: '101', shortId: 'WEB-1', title: 'Low freq', count: '3', culprit: 'a.ts', lastSeen: '2026-12-10T01:00:00Z', permalink: 'https://sentry.io/issues/101/' },
+          { id: '102', shortId: 'WEB-2', title: 'Top crash', count: '500', culprit: 'b.ts', lastSeen: '2026-12-10T02:00:00Z', permalink: 'https://sentry.io/issues/102/' },
+          { id: '103', shortId: 'WEB-3', title: 'Mid 1', count: '50', culprit: 'c.ts', lastSeen: '2026-12-10T03:00:00Z', permalink: 'https://sentry.io/issues/103/' },
+          { id: '104', shortId: 'WEB-4', title: 'Mid 2', count: '40', culprit: 'd.ts', lastSeen: '2026-12-10T04:00:00Z', permalink: 'https://sentry.io/issues/104/' },
+          { id: '105', shortId: 'WEB-5', title: 'Mid 3', count: '30', culprit: 'e.ts', lastSeen: '2026-12-10T05:00:00Z', permalink: 'https://sentry.io/issues/105/' },
+        ])
+      }
+      if (url.includes('/projects/acme/worker/issues/')) {
+        return jsonResponse([
+          { id: '201', shortId: 'WRK-1', title: 'Worker 1', count: '250', culprit: 'w1.ts', lastSeen: '2026-12-10T01:00:00Z', permalink: 'https://sentry.io/issues/201/' },
+          { id: '202', shortId: 'WRK-2', title: 'Worker 2', count: '120', culprit: 'w2.ts', lastSeen: '2026-12-10T02:00:00Z', permalink: 'https://sentry.io/issues/202/' },
+          { id: '203', shortId: 'WRK-3', title: 'Worker 3', count: '90', culprit: 'w3.ts', lastSeen: '2026-12-10T03:00:00Z', permalink: 'https://sentry.io/issues/203/' },
+          { id: '204', shortId: 'WRK-4', title: 'Worker 4', count: '20', culprit: 'w4.ts', lastSeen: '2026-12-10T04:00:00Z', permalink: 'https://sentry.io/issues/204/' },
+          { id: '205', shortId: 'WRK-5', title: 'Worker 5', count: '10', culprit: 'w5.ts', lastSeen: '2026-12-10T05:00:00Z', permalink: 'https://sentry.io/issues/205/' },
+        ])
+      }
+      if (url.endsWith('/organizations/acme/issues/102/')) {
+        return jsonResponse({
+          id: '102',
+          shortId: 'WEB-2',
+          title: 'Top crash',
+          culprit: 'b.ts',
+          level: 'error',
+          status: 'unresolved',
+          count: '500',
+          userCount: 42,
+          firstSeen: '2026-12-01T00:00:00Z',
+          lastSeen: '2026-12-10T02:00:00Z',
+          permalink: 'https://sentry.io/issues/102/',
+          project: { slug: issueProjectSlug },
+          metadata: { rawPiiField: 'customer@example.com' },
+          assignedTo: { email: 'owner@example.com' },
+        })
+      }
+      if (url.endsWith('/organizations/acme/issues/102/events/latest/')) {
+        if (eventStatus !== 200)
+          return new Response('event failure', { status: eventStatus })
+        return jsonResponse({
+          eventID: 'evt-1',
+          dateCreated: '2026-12-10T02:00:00Z',
+          message: 'TypeError boom',
+          release: { version: '1.2.3' },
+          tags: [
+            { key: 'environment', value: 'production' },
+            { key: 'url', value: 'https://example.com/app' },
+            { key: 'user_email', value: 'pii-tag@example.com' },
+            { key: 'client_ip', value: '198.51.100.42' },
+          ],
+          context: {
+            authToken: 'secret-jwt-value',
+            userEmail: 'alice@example.com',
+            cookieHeader: 'sid=abc',
+            sessionDsn: 'https://dsn',
+            nestedObj: { shouldDrop: true },
+            safeStr: 'x'.repeat(250),
+            safeNum: 7,
+            safeBool: true,
+            k4: 'v4',
+            k5: 'v5',
+            k6: 'v6',
+            k7: 'v7',
+            k8: 'v8',
+            k9: 'dropped-beyond-8',
+          },
+          entries: [{
+            type: 'exception',
+            data: {
+              values: Array.from({ length: 4 }, (_, exIdx) => ({
+                type: `Err${exIdx}`,
+                value: `msg-${exIdx}`,
+                stacktrace: {
+                  frames: Array.from({ length: 15 }, (_, fIdx) => ({
+                    filename: `file-${fIdx}.ts`,
+                    function: `fn${fIdx}`,
+                    lineNo: fIdx + 1,
+                    colNo: 2,
+                    inApp: fIdx === 14,
+                    pre_context: exIdx === 0 && fIdx === 14 ? ['p1', 'p2', 'p3', 'p4', 'p5'.repeat(150)] : undefined,
+                    context_line: exIdx === 0 && fIdx === 14 ? 'c'.repeat(300) : undefined,
+                    post_context: exIdx === 0 && fIdx === 14 ? ['a1'.repeat(150), 'a2', 'a3', 'a4'] : undefined,
+                  })),
+                },
+              })),
+            },
+          }],
+        })
+      }
+      return jsonResponse({ error: 'unexpected' }, 404)
+    }
+
+    for (const mode of ['builtin', 'example'] as const) {
+      const env = { PATH: process.env.PATH, SENTRY_ORG: 'acme', SENTRY_PROJECTS: 'web,worker' }
+      const runSentry = (stateIssue: StateIssueContext | null = null) => mode === 'builtin'
+        ? runBuiltinAutomationModule({
+            routine: 'sentry',
+            workspaceDir: REPO_ROOT,
+            repository: 'acme/site',
+            headSha: 'abc1234',
+            stateIssue,
+            scriptEnv: { SENTRY_ORG: 'acme', SENTRY_PROJECTS: 'web,worker' },
+            toolSecrets: { SENTRY_AUTH_TOKEN: secret },
+            strictToolSecrets: true,
+            fetch: mockFetch,
+          })
+        : runAutomationModule({
+            scriptPath: 'examples/automations/sentry.ts',
+            workspaceDir: REPO_ROOT,
+            repository: 'acme/site',
+            headSha: 'abc1234',
+            stateIssue,
+            env,
+            toolSecrets: { SENTRY_AUTH_TOKEN: secret },
+            strictToolSecrets: true,
+            fetch: mockFetch,
+          })
+
+      // 1. Sorts descending by count and caps to top 8 across projects
+      const active = await runSentry(null)
+      expect(active._tag).toBe('Ok')
+      if (active._tag !== 'Ok')
+        throw new Error('expected Ok')
+      expect(active.value.decision._tag).toBe('InvokeAgent')
+      if (active.value.decision._tag === 'InvokeAgent') {
+        expect(active.value.decision.allowedTools).toEqual(['sentry-issue', 'pr-list'])
+        const issues = active.value.decision.context?.issues as Array<Record<string, unknown>>
+        expect(issues).toHaveLength(8)
+        expect(issues.map(i => i.shortId)).toEqual(['WEB-2', 'WRK-1', 'WRK-2', 'WRK-3', 'WEB-3', 'WEB-4', 'WEB-5', 'WRK-4'])
+        expect(issues[0]).toMatchObject({
+          project: 'web',
+          id: '102',
+          shortId: 'WEB-2',
+          count: '500',
+          lastSeen: '2026-12-10T02:00:00Z',
+          permalink: 'https://sentry.io/issues/102/',
+        })
+      }
+
+      // 2. Recent state issue tracking all top 8 issues -> zero-token Skip
+      const recentTrackedIssue: StateIssueContext = {
+        ...makeStateIssue('sentry', 'Tracked: WEB-2 WRK-1 WRK-2 WRK-3 WEB-3 WEB-4 WEB-5 204'),
+        updatedAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(),
+      }
+      const skipped = await runSentry(recentTrackedIssue)
+      expect(skipped._tag).toBe('Ok')
+      if (skipped._tag === 'Ok')
+        expect(skipped.value.decision).toEqual({ _tag: 'Skip' })
+
+      // 3. Weekly refresh (>= 7 days old) -> invokes agent even when all issues are tracked
+      const staleTrackedIssue: StateIssueContext = {
+        ...recentTrackedIssue,
+        updatedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+      }
+      const refreshed = await runSentry(staleTrackedIssue)
+      expect(refreshed._tag).toBe('Ok')
+      if (refreshed._tag === 'Ok')
+        expect(refreshed.value.decision._tag).toBe('InvokeAgent')
+
+      // 4. sentry-issue tool validation, org-scoped endpoints, allowlists, and PII redaction
+      const registry = createPulldToolRegistry(active.value.tools)
+      const toolCtx = {
+        repository: 'acme/site',
+        workspaceDir: REPO_ROOT,
+        scriptEnv: { SENTRY_ORG: 'acme', SENTRY_PROJECTS: 'web,worker' },
+        toolSecrets: { SENTRY_AUTH_TOKEN: secret },
+        strictToolSecrets: true,
+        fetch: mockFetch,
+      }
+
+      const badId = await registry.execute('sentry-issue', { 'issue-id': '../102' }, toolCtx)
+      expect(badId.ok).toBe(false)
+
+      issueProjectSlug = 'web'
+      eventStatus = 200
+      const okLookup = await registry.execute('sentry-issue', { 'issue-id': '102' }, toolCtx)
+      expect(okLookup.ok).toBe(true)
+      if (okLookup.ok) {
+        const parsed = JSON.parse(okLookup.output) as {
+          issue: Record<string, unknown>
+          latestEvent: {
+            tags: Array<{ key: string, value: string }>
+            extra: Record<string, unknown>
+            exceptions: Array<{ frames: Array<{ preContext?: string[], contextLine?: string, postContext?: string[] }> }>
+          }
+        }
+        expect(Object.keys(parsed.issue).sort()).toEqual([
+          'count',
+          'culprit',
+          'firstSeen',
+          'id',
+          'lastSeen',
+          'level',
+          'permalink',
+          'project',
+          'shortId',
+          'status',
+          'title',
+          'userCount',
+        ])
+        expect(okLookup.output).not.toContain('customer@example.com')
+        expect(okLookup.output).not.toContain('pii-tag@example.com')
+        expect(okLookup.output).not.toContain('198.51.100.42')
+        expect(okLookup.output).not.toContain('secret-jwt-value')
+        expect(okLookup.output).not.toContain('alice@example.com')
+        expect(okLookup.output).not.toContain('dropped-beyond-8')
+        expect(parsed.latestEvent.tags.map(t => t.key)).toEqual(['environment', 'url'])
+        expect(Object.keys(parsed.latestEvent.extra)).toHaveLength(8)
+        expect(String(parsed.latestEvent.extra.safeStr)).toHaveLength(200)
+        expect(parsed.latestEvent.exceptions).toHaveLength(3)
+        expect(parsed.latestEvent.exceptions[0]!.frames).toHaveLength(12)
+        const lastFrame = parsed.latestEvent.exceptions[0]!.frames[11]!
+        expect(lastFrame.preContext).toHaveLength(3)
+        expect(lastFrame.preContext![2]).toHaveLength(240)
+        expect(lastFrame.contextLine).toHaveLength(240)
+        expect(lastFrame.postContext).toHaveLength(3)
+        expect(lastFrame.postContext![0]).toHaveLength(240)
+      }
+
+      // 404 on latest event returns latestEvent: null
+      eventStatus = 404
+      const noEvent = await registry.execute('sentry-issue', { 'issue-id': '102' }, toolCtx)
+      expect(noEvent.ok).toBe(true)
+      if (noEvent.ok)
+        expect((JSON.parse(noEvent.output) as { latestEvent: unknown }).latestEvent).toBeNull()
+
+      // Non-404 on latest event throws
+      eventStatus = 500
+      const eventErr = await registry.execute('sentry-issue', { 'issue-id': '102' }, toolCtx)
+      expect(eventErr.ok).toBe(false)
+
+      // Out-of-scope project in same org is rejected
+      eventStatus = 200
+      issueProjectSlug = 'billing-private'
+      const forbiddenProject = await registry.execute('sentry-issue', { 'issue-id': '102' }, toolCtx)
+      expect(forbiddenProject.ok).toBe(false)
+    }
+
+    expect(requestedUrls.some(u => u.endsWith('/organizations/acme/issues/102/'))).toBe(true)
+    expect(requestedUrls.some(u => u.endsWith('/organizations/acme/issues/102/events/latest/'))).toBe(true)
   })
 
   it('does not leak SENTRY_AUTH_TOKEN on HTTP failure', async () => {
@@ -1007,6 +1260,27 @@ describe('examples/automations/d1-query-review.ts', () => {
     expect(stripSqlLiterals('UPDATE "users" SET "name" = "Alice" WHERE id = 7')).toBe(
       'UPDATE "users" SET "name" = ? WHERE id = ?',
     )
+    expect(stripSqlLiterals('UPDATE "users" SET "name" = \'Alice\', "email" = \'alice@example.com\' WHERE id = 7')).toBe(
+      'UPDATE "users" SET "name" = \'?\', "email" = \'?\' WHERE id = ?',
+    )
+    expect(stripSqlLiterals('UPDATE "users" SET "name" = \'Bob\', "bio" = \'hi\' WHERE id = 8')).toBe(
+      'UPDATE "users" SET "name" = \'?\', "bio" = \'?\' WHERE id = ?',
+    )
+    expect(stripSqlLiterals('UPDATE "users" SET "name" = "Alice", "email" = "alice@example.com" WHERE "bob@example.com" = name')).toBe(
+      'UPDATE "users" SET "name" = ?, "email" = ? WHERE ? = name',
+    )
+    expect(stripSqlLiterals('UPDATE "users" SET ("name", "email") = ("Alice", "alice@example.com") WHERE id = 1')).toBe(
+      'UPDATE "users" SET ("name", "email") = (?, ?) WHERE id = ?',
+    )
+    expect(stripSqlLiterals('UPDATE "users" SET "a" = fn(1, "secret" = 2), "b" = CASE WHEN x = 1 THEN 2 ELSE 3 END, "c" = (SELECT 1 FROM "t" WHERE "secret2" = k), "d" = "secret3"')).toBe(
+      'UPDATE "users" SET "a" = fn(?, ? = ?), "b" = CASE WHEN x = ? THEN ? ELSE ? END, "c" = (SELECT ? FROM "t" WHERE ? = k), "d" = ?',
+    )
+    expect(stripSqlLiterals('INSERT INTO "users" VALUES (1) ON CONFLICT(id) DO UPDATE SET "a" = excluded."a", "b" = "secret"')).toBe(
+      'INSERT INTO "users" VALUES (?) ON CONFLICT(id) DO UPDATE SET "a" = excluded."a", "b" = ?',
+    )
+    expect(stripSqlLiterals('SELECT a, "secret" = 1 FROM "users"')).toBe(
+      'SELECT a, ? = ? FROM "users"',
+    )
     expect(stripSqlLiterals('INSERT INTO "audit_log" VALUES ("secret@example.com", "token-xyz")')).toBe(
       'INSERT INTO "audit_log" VALUES (?, ?)',
     )
@@ -1350,6 +1624,37 @@ describe('examples/automations/d1-query-review.ts', () => {
     expect(nextDayResumeRes._tag).toBe('Ok')
     if (nextDayResumeRes._tag === 'Ok')
       expect(nextDayResumeRes.value.decision._tag).toBe('CloseStateIssue')
+
+    // 2b. Exact 7-day weekly continuation (2026-12-17 after 2026-12-10): opens fresh current weekly window
+    // (currentStart 2026-12-10) instead of skipping the week by reusing 2026-12-10, advances round-robin to db-03..db-04,
+    // and clears cursor without prematurely closing the issue.
+    queriedDbs = []
+    observedCurrentStarts = []
+    const exactWeeklyCursorRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: makeStateIssue('d1-query-review', savedBody),
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-17',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '10',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(queriedDbs).toEqual(['db-03', 'db-04'])
+    expect(observedCurrentStarts).toEqual(['2026-12-10', '2026-12-10'])
+    expect(exactWeeklyCursorRes._tag).toBe('Ok')
+    if (exactWeeklyCursorRes._tag === 'Ok') {
+      expect(exactWeeklyCursorRes.value.decision._tag).toBe('UpsertStateIssue')
+      if (exactWeeklyCursorRes.value.decision._tag === 'UpsertStateIssue')
+        expect(exactWeeklyCursorRes.value.decision.preserveBodyWithMarker).toEqual({ key: 'd1-sweep', value: null })
+    }
 
     // 3. Weekly/expired cursor (>7 days old): 2026-12-18 still advances round-robin to db-03..db-04 with fresh windows
     // (never starves tail), and clears the cursor WITHOUT closing the stateIssue until a full coherent sweep passes.
@@ -2923,6 +3228,168 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(conflictingRes._tag).toBe('Ok')
     if (conflictingRes._tag === 'Ok')
       expect(conflictingRes.value.decision._tag).toBe('InvokeAgent')
+  })
+
+  it('supports nested @harlan-zw/nuxt-checkin results, per-item incomplete coverage, and report.prompts', async () => {
+    // 1. Clean nested Pass + Skipped with empty prompts -> Skip (or CloseStateIssue)
+    const nestedGreenDir = await createCheckinWorkspace({
+      observedAt: '2026-12-10T00:00:00Z',
+      severity: 'green',
+      exitCode: 0,
+      coverage: 'complete',
+      results: [
+        { id: 'uptime', durationMs: 42, result: { _tag: 'Pass' } },
+        { id: 'optional-probe', durationMs: 1, result: { _tag: 'Skipped', reason: 'Not configured' } },
+      ],
+      prompts: [],
+    })
+    const nestedClean = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
+      workspaceDir: nestedGreenDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+    })
+    expect(nestedClean._tag).toBe('Ok')
+    if (nestedClean._tag === 'Ok')
+      expect(nestedClean.value.decision).toEqual({ _tag: 'Skip' })
+
+    // 2. Nested Warn / Fail / Unavailable -> InvokeAgent with failingResults mapped from result._tag and result.reason
+    const nestedFailDir = await createCheckinWorkspace({
+      observedAt: '2026-12-10T00:00:00Z',
+      severity: 'green',
+      exitCode: 0,
+      coverage: 'complete',
+      results: [
+        { id: 'uptime', durationMs: 42, result: { _tag: 'Pass' } },
+        { id: 'latency', durationMs: 88, result: { _tag: 'Warn', reason: 'p95 above 800ms' } },
+        { id: 'sentry', durationMs: 12, result: { _tag: 'Unavailable', reason: 'Token expired' } },
+        { id: 'db', durationMs: 55, result: { _tag: 'Fail', reason: 'Migration drift' } },
+      ],
+    })
+    const nestedFail = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
+      workspaceDir: nestedFailDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+    })
+    expect(nestedFail._tag).toBe('Ok')
+    if (nestedFail._tag === 'Ok' && nestedFail.value.decision._tag === 'InvokeAgent') {
+      expect(nestedFail.value.decision.context?.failingResults).toEqual([
+        { id: 'latency', status: 'Warn', severity: null, reason: 'p95 above 800ms' },
+        { id: 'sentry', status: 'Unavailable', severity: null, reason: 'Token expired' },
+        { id: 'db', status: 'Fail', severity: null, reason: 'Migration drift' },
+      ])
+    }
+
+    // 3. Nested Pass with coverage: 'incomplete' forces incompleteCoverage: true and InvokeAgent
+    const nestedIncompleteDir = await createCheckinWorkspace({
+      observedAt: '2026-12-10T00:00:00Z',
+      severity: 'green',
+      exitCode: 0,
+      coverage: 'complete',
+      results: [
+        { id: 'analytics', durationMs: 90, result: { _tag: 'Pass', coverage: 'incomplete', reason: 'Only 2/4 shards replied' } },
+      ],
+    })
+    const nestedIncomplete = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
+      workspaceDir: nestedIncompleteDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+    })
+    expect(nestedIncomplete._tag).toBe('Ok')
+    if (nestedIncomplete._tag === 'Ok') {
+      expect(nestedIncomplete.value.decision._tag).toBe('InvokeAgent')
+      if (nestedIncomplete.value.decision._tag === 'InvokeAgent') {
+        expect(nestedIncomplete.value.decision.context?.incompleteCoverage).toBe(true)
+        expect(nestedIncomplete.value.decision.context?.failingResults).toEqual([
+          { id: 'analytics', status: 'Pass', severity: null, reason: 'Only 2/4 shards replied', coverage: 'incomplete' },
+        ])
+      }
+    }
+
+    // 4. Non-empty report.prompts triggers InvokeAgent even when all nested checks Pass
+    const promptsDir = await createCheckinWorkspace({
+      observedAt: '2026-12-10T00:00:00Z',
+      severity: 'green',
+      exitCode: 0,
+      coverage: 'complete',
+      results: [{ id: 'uptime', durationMs: 10, result: { _tag: 'Pass' } }],
+      prompts: [{ id: 'stripe-webhook', message: 'Inspect 2 failed deliveries' }],
+    })
+    const promptsRes = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
+      workspaceDir: promptsDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+    })
+    expect(promptsRes._tag).toBe('Ok')
+    if (promptsRes._tag === 'Ok') {
+      expect(promptsRes.value.decision._tag).toBe('InvokeAgent')
+      if (promptsRes.value.decision._tag === 'InvokeAgent') {
+        expect(promptsRes.value.decision.context?.promptsCount).toBe(1)
+        expect(promptsRes.value.decision.context?.actionItemsCount).toBe(1)
+        expect(promptsRes.value.decision.context?.prompts).toEqual([{ id: 'stripe-webhook', message: 'Inspect 2 failed deliveries' }])
+      }
+    }
+  })
+
+  it('scopes collect-secrets strictly to collect-command in automations.yml, masks and scrubs values, and rejects reserved keys', async () => {
+    const workflowRaw = await readFile(join(REPO_ROOT, '.github/workflows/automations.yml'), 'utf8')
+    const workflow = parseYaml(workflowRaw) as {
+      on: { workflow_call: { secrets: Record<string, unknown> } }
+      jobs: { automation: { steps: Array<{ name?: string, env?: Record<string, string>, run?: string }> } }
+    }
+    expect(workflow.on.workflow_call.secrets['collect-secrets']).toBeDefined()
+    const steps = workflow.jobs.automation.steps
+    const actionStep = steps.find(s => s.name === 'Run Pulld Automation Action')
+    expect(actionStep?.env).toBeDefined()
+    expect(JSON.stringify(actionStep?.env)).not.toContain('collect-secrets')
+
+    const collectStep = steps.find(s => s.name === 'Collect custom automation context')
+    expect(collectStep?.run).toBeDefined()
+    const tempDir = await createTempDir('pulld-collect-step-')
+    const contextPath = join(tempDir, 'context.json')
+    const outputFile = join(tempDir, 'output.log')
+    const scriptBody = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${contextPath}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${outputFile}"`)
+
+    const collectSecret = 'ck_live_secret_value_987654321'
+    const leakedParentToken = 'ghp_parent_runner_token_do_not_expose'
+    const { stdout } = await execFileAsync('bash', ['-c', scriptBody], {
+      cwd: tempDir,
+      env: {
+        PATH: process.env.PATH,
+        HOME: tempDir,
+        GITHUB_TOKEN: leakedParentToken,
+        COLLECT_COMMAND: 'printf "secret=%s parent=%s\\n" "$CHECKIN_API_KEY" "$(printenv GITHUB_TOKEN || echo unset)"',
+        COLLECT_SECRETS: `CHECKIN_API_KEY=${collectSecret}`,
+      },
+    })
+    expect(stdout).toContain(`::add-mask::${collectSecret}`)
+    const writtenCtx = JSON.parse(await readFile(contextPath, 'utf8')) as {
+      collectExitCode: number
+      collectOutput: string
+    }
+    expect(writtenCtx.collectExitCode).toBe(0)
+    expect(writtenCtx.collectOutput).toContain('secret=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('parent=unset')
+    expect(writtenCtx.collectOutput).not.toContain(collectSecret)
+    expect(writtenCtx.collectOutput).not.toContain(leakedParentToken)
+
+    // Reserved keys like GITHUB_TOKEN, PULLD_*, NODE_OPTIONS, LD_PRELOAD, PATH, BASH_ENV must fail closed
+    for (const forbidden of ['GITHUB_TOKEN=bad', 'PULLD_RELAY_URL=bad', 'NODE_OPTIONS=--eval=1', 'LD_PRELOAD=/tmp/x.so', 'PATH=/tmp', 'BASH_ENV=/tmp/x']) {
+      await expect(execFileAsync('bash', ['-c', scriptBody], {
+        cwd: tempDir,
+        env: {
+          PATH: process.env.PATH,
+          HOME: tempDir,
+          COLLECT_COMMAND: 'true',
+          COLLECT_SECRETS: forbidden,
+        },
+      })).rejects.toThrow()
+    }
   })
 })
 

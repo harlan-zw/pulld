@@ -6051,4 +6051,149 @@ export default async function () {
     expect(byCallId.get('c-over-1')?.ok).toBe(false)
     expect(String(byCallId.get('c-over-1')?.error ?? '')).toContain('Maximum brokered tool call limit (1)')
   })
+
+  it('sends periodic ClientPing keepalives during async verify, handles RelayPong, and flushes queued ClientVerifyResult after reconnect with refreshed OIDC token and exponential backoff', async () => {
+    let oidcMintCount = 0
+    let registeredJobId = 'job-keepalive-1'
+    const fetchFn: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.startsWith('https://oidc.example/token')) {
+        oidcMintCount++
+        return new Response(JSON.stringify({ value: `oidc-jwt-${oidcMintCount}` }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+        const spec = JSON.parse(String(init.body ?? '{}')) as { id?: string }
+        if (spec.id)
+          registeredJobId = spec.id
+        return new Response(JSON.stringify({ jobId: registeredJobId, state: 'queued', daemonOnline: true, connectedWorkers: 1 }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 })
+    }
+
+    const sockets: MockActionSocket[] = []
+    const authHeaders: Array<string | undefined> = []
+    const logs: string[] = []
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-keepalive-ws-'))
+    let verifyRelease!: () => void
+    const verifyStarted = new Promise<void>((resolveStarted) => {
+      verifyRelease = resolveStarted
+    })
+    let finishVerify!: () => void
+    const verifyDoneGate = new Promise<void>((resolveDone) => {
+      finishVerify = resolveDone
+    })
+
+    try {
+      const resPromise = runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+        workspaceDir: wsDir,
+        prompt: 'Fix bug',
+        verifyCommand: 'pnpm test:run',
+        allowedOutputs: ['propose_patch'],
+        skipSnapshot: true,
+        dryRun: true,
+        oidcRequestUrl: 'https://oidc.example/token',
+        oidcRequestToken: 'actions-request-token',
+        keepaliveIntervalMs: 25,
+        reconnectDelayMs: 15,
+        maxReconnectDelayMs: 60,
+        fetch: fetchFn,
+        onLog: line => logs.push(line),
+        runVerify: async () => {
+          verifyRelease()
+          await verifyDoneGate
+          return { passed: true, output: 'all tests passed' }
+        },
+        createWebSocket: (url, wsOpts) => {
+          const sock = new MockActionSocket(url)
+          const idx = sockets.length
+          sockets.push(sock)
+          authHeaders.push(wsOpts?.headers?.authorization)
+          const originalSend = sock.send.bind(sock)
+          sock.send = (data: string) => {
+            originalSend(data)
+            const frame = JSON.parse(data) as Record<string, unknown>
+            if (frame._tag === 'ClientPing') {
+              sock.receive({ _tag: 'RelayPong', ts: Number(frame.ts) })
+            }
+            else if (frame._tag === 'ClientVerifyResult' && frame.passed === true) {
+              queueMicrotask(() => {
+                sock.receive({
+                  _tag: 'RelayEvent',
+                  event: { seq: 3, ts: Date.now(), jobId: registeredJobId, type: 'job.completed', status: 'succeeded' },
+                })
+              })
+            }
+          }
+          queueMicrotask(() => {
+            if (idx === 1) {
+              // Simulate a transient connect failure before attempt 2 succeeds (tests exponential backoff)
+              sock.close()
+              return
+            }
+            sock.open()
+            if (idx === 0) {
+              sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId: registeredJobId, type: 'job.claimed', daemonId: 'd1', backend: 'codex' } })
+              sock.receive({
+                _tag: 'RelayEvent',
+                event: {
+                  seq: 2,
+                  ts: 2,
+                  jobId: registeredJobId,
+                  type: 'job.proposal',
+                  round: 1,
+                  proposal: {
+                    type: 'propose_patch',
+                    title: 'Fix test',
+                    body: 'Body',
+                    diff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n',
+                  },
+                },
+              })
+            }
+          })
+          return sock
+        },
+      })
+
+      await verifyStarted
+      // Allow multiple ClientPing/RelayPong keepalive ticks while verify is running
+      await new Promise(resolveWait => setTimeout(resolveWait, 85))
+      const firstPings = sockets[0]!.sent.filter(f => f._tag === 'ClientPing')
+      expect(firstPings.length).toBeGreaterThanOrEqual(2)
+
+      // Drop socket 0 mid-verify, then finish verify while disconnected -> ClientVerifyResult must queue & flush on reconnect
+      sockets[0]!.close()
+      finishVerify()
+
+      const res = await resPromise
+      expect(res._tag).toBe('Ok')
+      if (res._tag === 'Ok') {
+        expect(res.value.status).toBe('succeeded')
+        expect(res.value.verifyRounds).toHaveLength(1)
+        expect(res.value.verifyRounds[0]?.passed).toBe(true)
+      }
+      // Reconnect attempted twice (15ms then 30ms backoff) and refreshed OIDC tokens
+      expect(sockets.length).toBeGreaterThanOrEqual(3)
+      expect(authHeaders[0]).toBe('Bearer oidc-jwt-1')
+      expect(authHeaders[2]).toBe('Bearer oidc-jwt-3')
+      expect(logs.some(l => l.includes('in 15ms'))).toBe(true)
+      expect(logs.some(l => l.includes('in 30ms'))).toBe(true)
+      // Final reconnected socket sent ClientSubscribe followed by the queued ClientVerifyResult
+      const finalSent = sockets[2]!.sent
+      expect(finalSent[0]?._tag).toBe('ClientSubscribe')
+      expect(finalSent.some(f => f._tag === 'ClientVerifyResult' && f.passed === true)).toBe(true)
+    }
+    finally {
+      await rm(wsDir, { recursive: true, force: true })
+    }
+  })
 })
