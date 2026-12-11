@@ -3378,6 +3378,10 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(installStep?.run).toBeDefined()
     expect(installStep!.run).not.toContain('--ro-bind / /')
     expect(installStep!.run).toContain('HOME="/tmp/pulld-verify-home"')
+    expect(installStep!.run).toContain('HAS_COLLECT_COMMAND')
+    expect(installStep!.run).toContain('git -C "$WORKSPACE" archive HEAD')
+    expect(installStep!.run).toContain('pnpm install --frozen-lockfile --ignore-scripts')
+    expect(installStep!.run).toContain('npm ci --ignore-scripts')
 
     const collectStep = steps.find(s => s.name === 'Collect custom automation context')
     expect(collectStep?.run).toBeDefined()
@@ -3417,7 +3421,7 @@ describe('examples/automations/daily-checkin.ts', () => {
         PATH: testPath,
         HOME: fakeHostHome,
         GITHUB_TOKEN: leakedParentToken,
-        COLLECT_COMMAND: `printf "home=%s secret=%s short=%s num=%s parent=%s form=%s host_canary=%s\\nAuthorization: Basic %s\\nBasic checks passed\\n" "$HOME" "$CHECKIN_API_KEY" "$SHORT_PIN" "$NUMERIC_PIN" "$(printenv GITHUB_TOKEN || echo unset)" "bearer+tok+value%21%2342" "$(cat '${hostCanaryPath}' 2>/dev/null || echo blocked)" "${basicAuthToken}"; node -e 'const fs=require("node:fs"); const raw=JSON.stringify({leaked:process.env.CHECKIN_API_KEY, pin:process.env.SHORT_PIN, code:Number(process.env.NUMERIC_PIN), qs:new URLSearchParams({k:process.env.SPACED_KEY}).toString(), headers:{Authorization:"Basic ${basicAuthToken}"}}).replace("ck_live","\\\\u0063k_live"); fs.writeFileSync(".checkin.json", raw)'; mkdir -p reports && printf "report=%s form=%s Proxy-Authorization: Basic %s\\n" "$CHECKIN_API_KEY" "bearer+tok+value%21%2342" "${basicAuthToken}" > reports/custom.txt`,
+        COLLECT_COMMAND: `printf "home=%s secret=%s short=%s short_enc=%s num=%s parent=%s form=%s host_canary=%s\\nAuthorization: Basic %s\\nBasic checks passed\\n" "$HOME" "$CHECKIN_API_KEY" "$SHORT_PIN" "z9%21" "$NUMERIC_PIN" "$(printenv GITHUB_TOKEN || echo unset)" "bearer+tok+value%21%2342" "$(cat '${hostCanaryPath}' 2>/dev/null || echo blocked)" "${basicAuthToken}"; node -e 'const fs=require("node:fs"); const raw=JSON.stringify({leaked:process.env.CHECKIN_API_KEY, pin:process.env.SHORT_PIN, code:Number(process.env.NUMERIC_PIN), qs:new URLSearchParams({k:process.env.SPACED_KEY}).toString(), headers:{Authorization:"Basic ${basicAuthToken}"}}).replace("ck_live","\\\\u0063k_live"); fs.writeFileSync(".checkin.json", raw)'; mkdir -p reports && printf "report=%s form=%s Proxy-Authorization: Basic %s\\n" "$CHECKIN_API_KEY" "bearer+tok+value%21%2342" "${basicAuthToken}" > reports/custom.txt`,
         COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: collectSecret, SHORT_PIN: shortSecret, NUMERIC_PIN: numericSecret, SPACED_KEY: spacedSecret }),
       },
     })
@@ -3433,6 +3437,7 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(writtenCtx.collectOutput).toContain('home=/tmp/pulld-collect-home')
     expect(writtenCtx.collectOutput).toContain('secret=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('short=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('short_enc=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('num=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('form=[REDACTED]')
     expect(writtenCtx.collectOutput).toContain('Authorization: [REDACTED]')
