@@ -1366,10 +1366,10 @@ export function checkLockfileChange(
     return yamlProblems
 
   const rawDocs = parseAllDocuments(after).map(doc => doc.toJS() as unknown)
-  if (rawDocs.length === 0 || !rawDocs.every(isObject))
-    return [`${filePath}: does not parse as valid pnpm lockfile YAML mappings`]
+  if (rawDocs.length !== 1 || !isObject(rawDocs[0]))
+    return [`${filePath}: must be a single valid pnpm lockfile YAML mapping`]
 
-  const newDocs = rawDocs
+  const newDocs = [rawDocs[0]]
   if (!newDocs.some(doc => typeof doc.lockfileVersion === 'string' || typeof doc.lockfileVersion === 'number'))
     return [`${filePath}: missing lockfileVersion`]
   const oldDocs = before === null ? [] : parseLockfileDocs(before)

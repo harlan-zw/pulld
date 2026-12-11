@@ -1002,6 +1002,10 @@ describe('manifest-guard semantic checks', () => {
     const nullImporter = lockBefore.replace('  packages/app: {}', '  packages/app: null')
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, nullImporter).length).toBeGreaterThan(0)
 
+    // Multi-document YAML pnpm-lock.yaml must be rejected.
+    const multiDocLock = `${lockBefore}\n---\nlockfileVersion: '9.0'\nimporters:\n  .: {}\n`
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, multiDocLock).length).toBeGreaterThan(0)
+
     const workspacePackageNames = new Map([
       ['packages/shared', 'shared'],
       ['packages/other', 'other'],
