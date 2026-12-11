@@ -386,16 +386,59 @@ jobs:
         if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && steps.pkg-manager.outputs.manager != 'none' }}
         shell: bash
         env:
+          PKG_MANAGER: ${{ steps.pkg-manager.outputs.manager }}
           GITHUB_ENV: /dev/null
           GITHUB_PATH: /dev/null
         run: |
-          if [ "${{ steps.pkg-manager.outputs.manager }}" = "pnpm" ]; then
-            if ! pnpm install --frozen-lockfile; then
+          set -euo pipefail
+          WORKSPACE="$(pwd -P)"
+          BWRAP_ARGS=(
+            --die-with-parent
+            --unshare-pid
+            --unshare-ipc
+            --ro-bind / /
+            --proc /proc
+            --dev /dev
+            --tmpfs /tmp
+            --perms 0700
+            --dir /tmp/pulld-verify-runtime
+            --bind "$WORKSPACE" "$WORKSPACE"
+          )
+          if [ -e "${WORKSPACE}/.git" ]; then
+            BWRAP_ARGS+=(--ro-bind "${WORKSPACE}/.git" "${WORKSPACE}/.git")
+          fi
+          BWRAP_ARGS+=(--chdir "$WORKSPACE" --)
+          run_isolated() {
+            env -i \
+              PATH="$PATH" \
+              HOME="$HOME" \
+              USER="${USER:-runner}" \
+              LANG="${LANG:-C.UTF-8}" \
+              TMPDIR=/tmp \
+              TMP=/tmp \
+              TEMP=/tmp \
+              CI=true \
+              XDG_CACHE_HOME=/tmp/pulld-verify-cache \
+              XDG_CONFIG_HOME=/tmp/pulld-verify-config \
+              XDG_STATE_HOME=/tmp/pulld-verify-state \
+              XDG_DATA_HOME=/tmp/pulld-verify-data \
+              XDG_RUNTIME_DIR=/tmp/pulld-verify-runtime \
+              COREPACK_HOME=/tmp/pulld-verify-corepack \
+              npm_config_cache=/tmp/pulld-verify-npm-cache \
+              pnpm_config_store_dir=/tmp/pulld-verify-pnpm-store \
+              pnpm_config_manage_package_manager_versions=false \
+              pnpm_config_verify_deps_before_run=false \
+              GITHUB_ENV=/dev/null \
+              GITHUB_PATH=/dev/null \
+              bwrap "${BWRAP_ARGS[@]}" bash -lc "$1"
+          }
+          if [ "$PKG_MANAGER" = "pnpm" ]; then
+            if ! run_isolated 'pnpm install --frozen-lockfile'; then
               echo "::warning::pnpm install --frozen-lockfile failed (likely a workspace/example postinstall script); retrying with --ignore-scripts."
-              pnpm install --frozen-lockfile --ignore-scripts
+              run_isolated 'pnpm install --frozen-lockfile --ignore-scripts'
             fi
-          elif [ "${{ steps.pkg-manager.outputs.manager }}" = "npm" ]; then
-            npm ci
+          elif [ "$PKG_MANAGER" = "npm" ]; then
+            run_isolated 'npm ci'
           fi
 
       - name: Collect custom automation context
@@ -501,14 +544,21 @@ jobs:
 
             const parsedSecrets = parseCollectSecrets(process.env.COLLECT_SECRETS || "")
             const scrubTargets = new Set()
+            const addScrubVariant = (candidate) => {
+              if (candidate.length > 0)
+                scrubTargets.add(candidate)
+              const jsonEscaped = JSON.stringify(candidate).slice(1, -1)
+              if (jsonEscaped.length > 0 && jsonEscaped !== candidate)
+                scrubTargets.add(jsonEscaped)
+            }
             for (const value of Object.values(parsedSecrets)) {
               if (value.length === 0)
                 continue
-              scrubTargets.add(value)
+              addScrubVariant(value)
               for (const line of value.split(/\r?\n/)) {
                 if (line.length > 0) {
                   process.stdout.write(`::add-mask::${line}\n`)
-                  scrubTargets.add(line)
+                  addScrubVariant(line)
                 }
               }
               if (value.length >= 4) {
@@ -525,6 +575,44 @@ jobs:
               for (const target of sortedTargets)
                 out = out.replaceAll(target, "[REDACTED]")
               return out
+            }
+            const scrubJsonTree = (node) => {
+              let changed = false
+              const walk = (val) => {
+                if (typeof val === "string") {
+                  const next = scrubText(val)
+                  if (next !== val)
+                    changed = true
+                  return next
+                }
+                if (Array.isArray(val))
+                  return val.map(walk)
+                if (val !== null && typeof val === "object") {
+                  const out = {}
+                  for (const [k, v] of Object.entries(val)) {
+                    const nextKey = scrubText(k)
+                    if (nextKey !== k)
+                      changed = true
+                    out[nextKey] = walk(v)
+                  }
+                  return out
+                }
+                return val
+              }
+              return { value: walk(node), changed }
+            }
+            const scrubFileText = (text) => {
+              try {
+                const parsed = JSON.parse(text)
+                const { value, changed } = scrubJsonTree(parsed)
+                if (changed)
+                  return { text: scrubText(JSON.stringify(value, null, 2)), changed: true }
+              }
+              catch {
+                // Non-JSON text falls back to raw string scrubbing.
+              }
+              const scrubbed = scrubText(text)
+              return { text: scrubbed, changed: scrubbed !== text }
             }
 
             const SKIP_DIRS = new Set([".git", "node_modules"])
@@ -562,7 +650,7 @@ jobs:
               return map
             }
 
-            const workspaceRoot = process.cwd()
+            const workspaceRoot = fs.realpathSync(process.cwd())
             const beforeFiles = sortedTargets.length > 0 ? snapshotWorkspace(workspaceRoot) : null
 
             const cleanEnv = {
@@ -570,17 +658,41 @@ jobs:
               HOME: process.env.HOME || "/home/runner",
               USER: process.env.USER || "runner",
               LANG: process.env.LANG || "C.UTF-8",
-              TMPDIR: process.env.TMPDIR || "/tmp",
+              TMPDIR: "/tmp",
+              TMP: "/tmp",
+              TEMP: "/tmp",
+              XDG_CACHE_HOME: "/tmp/pulld-collect-cache",
+              XDG_CONFIG_HOME: "/tmp/pulld-collect-config",
+              XDG_STATE_HOME: "/tmp/pulld-collect-state",
+              XDG_DATA_HOME: "/tmp/pulld-collect-data",
+              XDG_RUNTIME_DIR: "/tmp/pulld-collect-runtime",
               CI: "true",
               GITHUB_ENV: "/dev/null",
               GITHUB_PATH: "/dev/null",
               ...parsedSecrets,
             }
 
+            const bwrapArgs = [
+              "--die-with-parent",
+              "--unshare-pid",
+              "--unshare-ipc",
+              "--ro-bind", "/", "/",
+              "--proc", "/proc",
+              "--dev", "/dev",
+              "--tmpfs", "/tmp",
+              "--perms", "0700",
+              "--dir", "/tmp/pulld-collect-runtime",
+              "--bind", workspaceRoot, workspaceRoot,
+            ]
+            const gitPath = path.join(workspaceRoot, ".git")
+            if (fs.existsSync(gitPath))
+              bwrapArgs.push("--ro-bind", gitPath, gitPath)
+            bwrapArgs.push("--chdir", workspaceRoot, "--", "bash", "-c", process.env.COLLECT_COMMAND)
+
             const outFd = fs.openSync(process.env.COLLECT_OUTPUT_FILE, "w")
             let exitCode = 1
             try {
-              const res = spawnSync("bash", ["-c", process.env.COLLECT_COMMAND], {
+              const res = spawnSync("bwrap", bwrapArgs, {
                 env: cleanEnv,
                 stdio: ["ignore", outFd, outFd],
               })
@@ -605,9 +717,9 @@ jobs:
                   if (buf.includes(0))
                     continue
                   const text = buf.toString("utf8")
-                  const scrubbed = scrubText(text)
-                  if (scrubbed !== text)
-                    fs.writeFileSync(fullPath, scrubbed, "utf8")
+                  const result = scrubFileText(text)
+                  if (result.changed)
+                    fs.writeFileSync(fullPath, result.text, "utf8")
                 }
                 catch {
                   // Ignore unreadable or removed files
@@ -617,7 +729,7 @@ jobs:
 
             let raw = fs.readFileSync(process.env.COLLECT_OUTPUT_FILE, "utf8")
             fs.rmSync(process.env.COLLECT_OUTPUT_FILE, { force: true })
-            raw = scrubText(raw)
+            raw = scrubFileText(raw).text
             const scrubbedOutput = raw.length > 32000 ? raw.slice(-32000) : raw
 
             const ctx = fs.existsSync(process.env.CONTEXT_PATH)

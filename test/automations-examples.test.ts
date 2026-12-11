@@ -2,7 +2,7 @@ import type { StateIssueContext } from '../src/action.ts'
 import type { AutomationProcessRunner } from '../src/automation.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -3355,17 +3355,29 @@ describe('examples/automations/daily-checkin.ts', () => {
       .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${contextPath}"`)
       .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${outputFile}"`)
 
-    const collectSecret = 'ck_live_secret_value_987654321'
+    const hasRealBwrap = await execFileAsync('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', '--proc', '/proc', '/bin/true'])
+      .then(() => true, () => false)
+    let testPath = process.env.PATH ?? ''
+    if (!hasRealBwrap) {
+      const shimDir = await createTempDir('pulld-bwrap-shim-')
+      const shimPath = join(shimDir, 'bwrap')
+      await writeFile(shimPath, '#!/usr/bin/env bash\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "--" ]; then shift; exec "$@"; fi\n  shift\ndone\nexit 1\n', 'utf8')
+      await chmod(shimPath, 0o755)
+      testPath = `${shimDir}:${testPath}`
+    }
+
+    const collectSecret = 'ck_live_secret_"quoted"\\987654321'
     const shortSecret = 'z9!'
     const leakedParentToken = 'ghp_parent_runner_token_do_not_expose'
+    // Write a JSON report using both standard JSON escaping (\" and \\) AND Unicode escaping (\u0063 for 'c')
     const { stdout } = await execFileAsync('bash', ['-c', scriptBody], {
       cwd: tempDir,
       env: {
-        PATH: process.env.PATH,
+        PATH: testPath,
         HOME: tempDir,
         GITHUB_TOKEN: leakedParentToken,
-        COLLECT_COMMAND: 'printf "secret=%s short=%s parent=%s\\n" "$CHECKIN_API_KEY" "$SHORT_PIN" "$(printenv GITHUB_TOKEN || echo unset)"; printf \'{"leaked":"%s","pin":"%s"}\\n\' "$CHECKIN_API_KEY" "$SHORT_PIN" > .checkin.json; mkdir -p reports && printf "report=%s\\n" "$CHECKIN_API_KEY" > reports/custom.txt',
-        COLLECT_SECRETS: `CHECKIN_API_KEY=${collectSecret}\nSHORT_PIN=${shortSecret}`,
+        COLLECT_COMMAND: 'printf "secret=%s short=%s parent=%s\\n" "$CHECKIN_API_KEY" "$SHORT_PIN" "$(printenv GITHUB_TOKEN || echo unset)"; node -e \'const fs=require("node:fs"); const raw=JSON.stringify({leaked:process.env.CHECKIN_API_KEY, pin:process.env.SHORT_PIN}).replace("ck_live","\\\\u0063k_live"); fs.writeFileSync(".checkin.json", raw)\'; mkdir -p reports && printf "report=%s\\n" "$CHECKIN_API_KEY" > reports/custom.txt',
+        COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: collectSecret, SHORT_PIN: shortSecret }),
       },
     })
     expect(stdout).toContain(`::add-mask::${collectSecret}`)
@@ -3382,11 +3394,13 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(writtenCtx.collectOutput).not.toContain(shortSecret)
     expect(writtenCtx.collectOutput).not.toContain(leakedParentToken)
 
-    // Report files written by collect-command (including .checkin.json and nested files) are also scrubbed before snapshotting
+    // Report files written by collect-command (including Unicode/JSON-escaped secrets in .checkin.json and nested files) are scrubbed before snapshotting
     const checkinFile = await readFile(join(tempDir, '.checkin.json'), 'utf8')
-    expect(checkinFile).not.toContain(collectSecret)
+    const parsedCheckin = JSON.parse(checkinFile) as { leaked: string, pin: string }
+    expect(parsedCheckin.leaked).toBe('[REDACTED]')
+    expect(parsedCheckin.pin).toBe('[REDACTED]')
+    expect(checkinFile).not.toContain('987654321')
     expect(checkinFile).not.toContain(shortSecret)
-    expect(checkinFile).toContain('[REDACTED]')
     const nestedReport = await readFile(join(tempDir, 'reports/custom.txt'), 'utf8')
     expect(nestedReport).not.toContain(collectSecret)
     expect(nestedReport).toContain('[REDACTED]')
@@ -3396,7 +3410,7 @@ describe('examples/automations/daily-checkin.ts', () => {
       await expect(execFileAsync('bash', ['-c', scriptBody], {
         cwd: tempDir,
         env: {
-          PATH: process.env.PATH,
+          PATH: testPath,
           HOME: tempDir,
           COLLECT_COMMAND: 'true',
           COLLECT_SECRETS: forbidden,
