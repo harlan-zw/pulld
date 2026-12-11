@@ -1634,7 +1634,56 @@ describe('cloudflare DO Relay v1', () => {
     expect(untrustedCapableDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_pinned_auto')).toBe(false)
     expect(claudeFirstDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_untrusted_pinned_auto')).toBe(false)
 
-    // 4. Health exposes trustTiers on codex while leaving claude unrestricted.
+    // 4. Pinned OpenCode model (`provider/model`) resolves to opencode and sends resolved backend in JobAssign.
+    const opencodeDaemon = await h.connectDaemon({
+      daemonId: 'daemon-opencode-ready',
+      maxConcurrency: 4,
+      drivers: [
+        { kind: 'codex', id: 'codex', ready: true, trustTiers: ['trusted'] },
+        { kind: 'opencode', id: 'opencode', ready: true },
+      ],
+    })
+    const opencodePinnedRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tier_opencode_pinned',
+        backend: 'auto',
+        model: 'openai/gpt-5',
+        trustTier: 'untrusted',
+      })),
+    })
+    expect(opencodePinnedRes.status).toBe(201)
+    const opencodePinnedJson = await opencodePinnedRes.json() as { state: string, connectedWorkers: number }
+    expect(opencodePinnedJson.state).toBe('running')
+    expect(opencodePinnedJson.connectedWorkers).toBe(1)
+    const assignedOpencode = opencodeDaemon.frames().find(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_opencode_pinned')
+    expect(assignedOpencode?._tag === 'JobAssign' ? assignedOpencode.job.backend : undefined).toBe('opencode')
+
+    // 5. Missing inferred backend (e.g. pinned Gemini model when no agy driver is ready) reports incompatibleWorkers > 0.
+    const missingBackendRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tier_missing_agy',
+        backend: 'auto',
+        model: 'gemini-2.5-pro',
+        trustTier: 'untrusted',
+      })),
+    })
+    expect(missingBackendRes.status).toBe(201)
+    const missingBackendJson = await missingBackendRes.json() as { state: string, connectedWorkers: number, incompatibleWorkers?: number }
+    expect(missingBackendJson.state).toBe('queued')
+    expect(missingBackendJson.connectedWorkers).toBe(0)
+    expect(missingBackendJson.incompatibleWorkers).toBeGreaterThan(0)
+
+    // 6. Health exposes trustTiers on codex while leaving claude unrestricted.
     const healthRes = await h.fetch('/health')
     expect(healthRes.status).toBe(200)
     const health = await healthRes.json() as { providers: Array<{ kind: string, trustTiers?: string[] }> }

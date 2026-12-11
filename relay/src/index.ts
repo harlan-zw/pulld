@@ -509,14 +509,8 @@ function resolveTargetBackendForSpec(spec: Pick<JobSpec, 'backend' | 'model'>): 
   return inferBackendFromModel(spec.model) ?? 'auto'
 }
 
-function daemonMatchesBackendOnly(
-  drivers: readonly DaemonDriverStatus[],
-  spec: Pick<JobSpec, 'backend' | 'model'>,
-): boolean {
-  const targetBackend = resolveTargetBackendForSpec(spec)
-  if (targetBackend === 'auto')
-    return drivers.some(driver => driver.ready)
-  return drivers.some(driver => driver.kind === targetBackend && driver.ready)
+function daemonHasAnyReadyDriver(drivers: readonly DaemonDriverStatus[]): boolean {
+  return drivers.some(driver => driver.ready)
 }
 
 function daemonMatchesJob(
@@ -1521,7 +1515,7 @@ export class BridgeRelay extends DurableObject<Env> {
     ).length
     const incompatibleWorkers = connectedWorkers === 0
       ? authenticatedDaemons.filter(daemon =>
-        daemonMatchesBackendOnly(daemon.attachment.drivers, spec),
+        daemonHasAnyReadyDriver(daemon.attachment.drivers),
       ).length
       : 0
     return jsonResponse({
@@ -2347,7 +2341,11 @@ export class BridgeRelay extends DurableObject<Env> {
         if (!chosen)
           break
 
-        if (sendDaemonFrame(chosen.socket, { _tag: 'JobAssign', job: spec })) {
+        const resolvedBackend = resolveTargetBackendForSpec(spec)
+        const assignedSpec = resolvedBackend !== 'auto' && spec.backend === 'auto'
+          ? { ...spec, backend: resolvedBackend }
+          : spec
+        if (sendDaemonFrame(chosen.socket, { _tag: 'JobAssign', job: assignedSpec })) {
           const now = Date.now()
           this.ctx.storage.sql.exec(
             'UPDATE jobs SET state = \'running\', daemon_id = ?, updated_at = ? WHERE id = ?',

@@ -777,8 +777,10 @@ export function parseToolResultFrame(raw: unknown): Result<ToolResultFrame, Task
  */
 export function inferBackendFromModel(model: string | undefined): ConcreteAgentBackend | undefined {
   const trimmed = model?.trim().toLowerCase()
-  if (!trimmed || trimmed.includes('/'))
+  if (!trimmed)
     return undefined
+  if (/^[^/\s]+\/[^/\s]+$/.test(trimmed))
+    return 'opencode'
   if (/^claude(?:[-.]|$)/.test(trimmed))
     return 'claude'
   if (/^(?:gpt-|o[134](?:[-.]|$)|codex(?:[-.]|$))/.test(trimmed))
