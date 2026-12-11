@@ -651,12 +651,13 @@ export function checkLockfileChange(
   }
 
   // 4. Check transitive dependency aliases:
-  //    - Existing snapshots/packages compare strictly against their own exact baseline entry key.
-  //    - Brand-new snapshot versions accept an alias only when every baseline snapshot of that
-  //      parent package unambiguously mapped the same (field, name) edge to that exact target.
+  //    - Existing snapshots/packages compare strictly against their own exact baseline entry key,
+  //      blocking both adding a new alias and dropping an existing alias to a different package.
+  //    - Brand-new snapshot versions preserve an unambiguous baseline parent alias and otherwise
+  //      require dependencies to resolve to their own package name.
   const oldExactSnapshots = new Set<string>()
   const oldExactEdgeVersions = new Set<string>()
-  const oldExactEdgeTargets = new Set<string>()
+  const oldExactEdgeTargetMap = new Map<string, string>()
   const oldParentEdgeTargets = new Map<string, Set<string>>()
   for (const doc of oldDocs) {
     for (const section of ['packages', 'snapshots'] as const) {
@@ -673,7 +674,7 @@ export function checkLockfileChange(
     oldExactEdgeVersions.add(JSON.stringify([edge.section, edge.entryKey, edge.field, edge.name, edge.version]))
     const target = resolvedLockfilePackage(edge.name, edge.version)
     if (target !== null) {
-      oldExactEdgeTargets.add(JSON.stringify([edge.section, edge.entryKey, edge.field, edge.name, target]))
+      oldExactEdgeTargetMap.set(JSON.stringify([edge.section, edge.entryKey, edge.field, edge.name]), target)
       const parentEdgeKey = JSON.stringify([edge.section, edge.parentPkg, edge.field, edge.name])
       let targets = oldParentEdgeTargets.get(parentEdgeKey)
       if (!targets) {
@@ -695,17 +696,20 @@ export function checkLockfileChange(
       problems.push(`${filePath}: ${edge.where} resolves ${show(edge.version)}, which is not a registry version`)
       continue
     }
-    if (target === edge.name.toLowerCase())
-      continue
     const snapshotExisted = oldExactSnapshots.has(JSON.stringify([edge.section, edge.entryKey]))
     if (snapshotExisted) {
-      if (!oldExactEdgeTargets.has(JSON.stringify([edge.section, edge.entryKey, edge.field, edge.name, target])))
-        problems.push(`${filePath}: ${edge.where} resolves ${show(edge.version)}, swapping package from ${edge.name}`)
+      const priorTarget = oldExactEdgeTargetMap.get(JSON.stringify([edge.section, edge.entryKey, edge.field, edge.name]))
+      const expectedTarget = priorTarget ?? edge.name.toLowerCase()
+      if (target !== expectedTarget)
+        problems.push(`${filePath}: ${edge.where} resolves ${show(edge.version)}, swapping package from ${expectedTarget}`)
     }
     else {
       const baselineTargets = oldParentEdgeTargets.get(JSON.stringify([edge.section, edge.parentPkg, edge.field, edge.name]))
-      if (!baselineTargets || baselineTargets.size !== 1 || !baselineTargets.has(target))
-        problems.push(`${filePath}: ${edge.where} resolves ${show(edge.version)}, swapping package from ${edge.name}`)
+      const expectedTarget = baselineTargets && baselineTargets.size === 1
+        ? [...baselineTargets][0]!
+        : edge.name.toLowerCase()
+      if (target !== expectedTarget)
+        problems.push(`${filePath}: ${edge.where} resolves ${show(edge.version)}, swapping package from ${expectedTarget}`)
     }
   }
 

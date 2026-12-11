@@ -444,6 +444,13 @@ describe('manifest-guard semantic checks', () => {
     )
     expect(checkManifestChange('pnpm-lock.yaml', multiSnapshotBefore, multiSnapshotHijack).length).toBeGreaterThan(0)
 
+    // Dropping an existing transitive alias (`pkg-a@1.0.0` foo: bar@1.0.0 -> 1.0.0) swaps the installed package -> MUST BE BLOCKED.
+    const dropTransitiveAlias = lockBefore.replace(
+      '  pkg-a@1.0.0:\n    dependencies:\n      foo: bar@1.0.0',
+      '  pkg-a@1.0.0:\n    dependencies:\n      foo: 1.0.0',
+    )
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, dropTransitiveAlias).length).toBeGreaterThan(0)
+
     // Null importer replacement must be rejected.
     const nullImporter = lockBefore.replace('  packages/app: {}', '  packages/app: null')
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, nullImporter).length).toBeGreaterThan(0)
