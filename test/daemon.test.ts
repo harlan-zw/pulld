@@ -1818,5 +1818,39 @@ describe('startPulldDaemon', () => {
     finally {
       await handle.stop()
     }
+
+    // Untrusted-only codex driver inside PULLD_OUTER_SANDBOX=1 has empty trust-tier overlap and must be marked unavailable (never promoted to trusted).
+    const emptyOverlapSockets: MockWebSocket[] = []
+    const untrustedOnlyCodex: AgentDriver = {
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true, trustTiers: ['untrusted'] }),
+      run: async () => ok({ finalText: 'should not run', proposals: [] }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const overlapHandle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-empty-overlap',
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['codex'], concurrency: 1 },
+      drivers: [untrustedOnlyCodex],
+      env: { ...process.env, PULLD_OUTER_SANDBOX: '1' },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        emptyOverlapSockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+      fetch: async () => new Response('not needed', { status: 404 }),
+    })
+    try {
+      const ws = emptyOverlapSockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      const hello = ws.sentFrames.find(f => f._tag === 'DaemonHello')
+      const codexStatus = hello?._tag === 'DaemonHello' ? hello.drivers.find(d => d.kind === 'codex') : undefined
+      expect(codexStatus?.ready).toBe(false)
+    }
+    finally {
+      await overlapHandle.stop()
+    }
   })
 })

@@ -3414,7 +3414,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   if (neutralOffline) {
     if (!daemonOnlineAtQueue && relayIncompatibleWorkers > 0) {
-      const incompatibleMessage = `Connected Pulld worker(s) (${relayIncompatibleWorkers}) cannot run ${trustTier} jobs for backend "${effectiveAgent}"${effectiveModel ? ` (model "${effectiveModel}")` : ''}; no compatible worker claimed the job within ${offlineWaitSec}s.`
+      const incompatibleMessage = redactSecrets(
+        `Connected Pulld worker(s) (${relayIncompatibleWorkers}) cannot run ${trustTier} jobs for backend "${effectiveAgent}"${effectiveModel ? ` (model "${effectiveModel}")` : ''}; no compatible worker claimed the job within ${offlineWaitSec}s.`,
+        { privateDetails: actionPrivateDetails },
+      )
       await cleanupPreFlightFailure(
         '🟠 **Blocked** · no compatible Pulld worker for this trust tier',
         'Incompatible worker',

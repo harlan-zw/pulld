@@ -816,7 +816,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         })
         if (inOuterSandbox && probed.kind === 'codex') {
           const filteredTiers = (probed.trustTiers ?? ['trusted', 'untrusted']).filter(tier => tier === 'trusted')
-          return { ...probed, trustTiers: filteredTiers.length > 0 ? filteredTiers : ['trusted'] }
+          if (filteredTiers.length === 0) {
+            return {
+              kind: probed.kind,
+              id: probed.id,
+              ready: false,
+              detail: 'Codex driver trust tiers have no overlap with PULLD_OUTER_SANDBOX=1.',
+            }
+          }
+          return { ...probed, trustTiers: filteredTiers }
         }
         return probed
       }),
