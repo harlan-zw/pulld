@@ -433,6 +433,21 @@ describe('manifest-guard semantic checks', () => {
       .replace('        version: 1.0.0', '        version: 1.1.0')
     expect(checkManifestChange('pnpm-lock.yaml', lockBefore, sameParentBump)).toEqual([])
 
+    // Multi-snapshot same-parent hijack: pkg-a@1.0.0 aliases foo -> bar, while pkg-a@2.0.0 depends on foo -> 1.0.0.
+    // Swapping pkg-a@2.0.0's foo to bar@1.0.0 MUST BE BLOCKED even though pkg-a@1.0.0 had that alias.
+    const multiSnapshotBefore = lockBefore
+      .replace('  pkg-b@1.0.0:', '  pkg-a@2.0.0:\n    resolution: {integrity: sha512-a2}\n  pkg-b@1.0.0:')
+      .replace('  pkg-b@1.0.0:\n    dependencies:', '  pkg-a@2.0.0:\n    dependencies:\n      foo: 1.0.0\n  pkg-b@1.0.0:\n    dependencies:')
+    const multiSnapshotHijack = multiSnapshotBefore.replace(
+      '  pkg-a@2.0.0:\n    dependencies:\n      foo: 1.0.0',
+      '  pkg-a@2.0.0:\n    dependencies:\n      foo: bar@1.0.0',
+    )
+    expect(checkManifestChange('pnpm-lock.yaml', multiSnapshotBefore, multiSnapshotHijack).length).toBeGreaterThan(0)
+
+    // Null importer replacement must be rejected.
+    const nullImporter = lockBefore.replace('  packages/app: {}', '  packages/app: null')
+    expect(checkManifestChange('pnpm-lock.yaml', lockBefore, nullImporter).length).toBeGreaterThan(0)
+
     const workspacePackageNames = new Map([
       ['packages/shared', 'shared'],
       ['packages/other', 'other'],

@@ -122,7 +122,7 @@ function parseOpeningFence(line: string): { char: '`' | '~', len: number } | nul
  * Locates unambiguous fenced code blocks (` ``` ` / `~~~`), failing closed (returns null) on
  * lone `\r`, unclosed fences, HTML block openers, or ambiguous nested fences.
  */
-function findFencedBlocks(text: string, startsLine: boolean): Span[] | null {
+function findFencedBlocks(text: string, startsLine: boolean, checkHtmlBlocks = true): Span[] | null {
   if (/\r(?!\n)/.test(text))
     return null
   const blocks: Span[] = []
@@ -147,7 +147,7 @@ function findFencedBlocks(text: string, startsLine: boolean): Span[] | null {
       }
       else {
         const inner = stripBlockPrefixes(line)
-        if (inner.startsWith('```') || inner.startsWith('~~~') || /^<[a-z/!?]/i.test(inner))
+        if (inner.startsWith('```') || inner.startsWith('~~~') || (checkHtmlBlocks && /^<[a-z/!?]/i.test(inner)))
           return null
       }
     }
@@ -340,7 +340,7 @@ export function extractClosingIssueRefs(text: string): Set<string> {
   // Exclude HTML comments (`<!-- ... -->`) and code blocks/spans so hidden or example text
   // cannot allowlist closing keywords during PR conformance edits.
   const visible = text.replace(/<!--[\s\S]*?-->/g, ' ')
-  const fences = findFencedBlocks(visible, true)
+  const fences = findFencedBlocks(visible, true, false)
   if (fences === null)
     return refs
   const codeSpans: Span[] = [...fences, ...findInlineCodeSpans(visible, fences)]

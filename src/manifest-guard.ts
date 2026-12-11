@@ -437,6 +437,7 @@ function lockfileEntryParentPackage(entryKey: string): string {
 interface LockfileDependencyEdge {
   where: string
   section: 'packages' | 'snapshots'
+  entryKey: string | null
   parentPkg: string | null
   field: string | null
   name: string | null
@@ -450,14 +451,14 @@ function* lockfilePackageDependencies(docs: readonly JsonObject[]): Generator<Lo
       if (entries === undefined || entries === null)
         continue
       if (!isObject(entries)) {
-        yield { where: section, section, parentPkg: null, field: null, name: null, version: entries }
+        yield { where: section, section, entryKey: null, parentPkg: null, field: null, name: null, version: entries }
         continue
       }
       for (const [key, entry] of Object.entries(entries)) {
         if (entry === null)
           continue
         if (!isObject(entry)) {
-          yield { where: `${section}.${key}`, section, parentPkg: null, field: null, name: null, version: entry }
+          yield { where: `${section}.${key}`, section, entryKey: key, parentPkg: null, field: null, name: null, version: entry }
           continue
         }
         const parentPkg = lockfileEntryParentPackage(key)
@@ -466,11 +467,11 @@ function* lockfilePackageDependencies(docs: readonly JsonObject[]): Generator<Lo
           if (deps === undefined)
             continue
           if (!isObject(deps)) {
-            yield { where: `${section}.${key}.${field}`, section, parentPkg, field, name: null, version: deps }
+            yield { where: `${section}.${key}.${field}`, section, entryKey: key, parentPkg, field, name: null, version: deps }
             continue
           }
           for (const [name, version] of Object.entries(deps))
-            yield { where: `${section}.${key}.${field}.${name}`, section, parentPkg, field, name, version }
+            yield { where: `${section}.${key}.${field}.${name}`, section, entryKey: key, parentPkg, field, name, version }
         }
       }
     }
@@ -545,9 +546,22 @@ export function checkLockfileChange(
   if (baselineImporters.size > 0) {
     const nextImporters = new Set<string>()
     for (const doc of newDocs) {
+      if (doc.importers !== undefined && !isObject(doc.importers)) {
+        problems.push(`${filePath}: importers is not a mapping`)
+        continue
+      }
       if (isObject(doc.importers)) {
-        for (const importer of Object.keys(doc.importers))
+        for (const [importer, fields] of Object.entries(doc.importers)) {
+          if (!isObject(fields)) {
+            problems.push(`${filePath}: importer ${show(importer)} is not a mapping`)
+            continue
+          }
+          for (const depField of DEPENDENCY_FIELDS) {
+            if (fields[depField] !== undefined && !isObject(fields[depField]))
+              problems.push(`${filePath}: importer ${show(importer)} ${depField} is not a mapping`)
+          }
           nextImporters.add(importer)
+        }
       }
     }
     for (const importer of baselineImporters) {
@@ -636,32 +650,62 @@ export function checkLockfileChange(
       problems.push(`${filePath}: modifies \`patchedDependencies\``)
   }
 
-  // 4. Check transitive dependency aliases scoped per (section, parent package, dependency field, dep name).
-  const oldScopedEdges = new Set<string>()
+  // 4. Check transitive dependency aliases:
+  //    - Existing snapshots/packages compare strictly against their own exact baseline entry key.
+  //    - Brand-new snapshot versions accept an alias only when every baseline snapshot of that
+  //      parent package unambiguously mapped the same (field, name) edge to that exact target.
+  const oldExactSnapshots = new Set<string>()
+  const oldExactEdgeVersions = new Set<string>()
+  const oldExactEdgeTargets = new Set<string>()
+  const oldParentEdgeTargets = new Map<string, Set<string>>()
+  for (const doc of oldDocs) {
+    for (const section of ['packages', 'snapshots'] as const) {
+      const entries = doc[section]
+      if (!isObject(entries))
+        continue
+      for (const key of Object.keys(entries))
+        oldExactSnapshots.add(JSON.stringify([section, key]))
+    }
+  }
   for (const edge of lockfilePackageDependencies(oldDocs)) {
-    if (edge.name === null || edge.parentPkg === null || edge.field === null)
+    if (edge.name === null || edge.entryKey === null || edge.parentPkg === null || edge.field === null)
       continue
-    oldScopedEdges.add(JSON.stringify([edge.section, edge.parentPkg, edge.field, edge.name, edge.version]))
+    oldExactEdgeVersions.add(JSON.stringify([edge.section, edge.entryKey, edge.field, edge.name, edge.version]))
     const target = resolvedLockfilePackage(edge.name, edge.version)
-    if (target !== null)
-      oldScopedEdges.add(JSON.stringify([edge.section, edge.parentPkg, edge.field, edge.name, target]))
+    if (target !== null) {
+      oldExactEdgeTargets.add(JSON.stringify([edge.section, edge.entryKey, edge.field, edge.name, target]))
+      const parentEdgeKey = JSON.stringify([edge.section, edge.parentPkg, edge.field, edge.name])
+      let targets = oldParentEdgeTargets.get(parentEdgeKey)
+      if (!targets) {
+        targets = new Set<string>()
+        oldParentEdgeTargets.set(parentEdgeKey, targets)
+      }
+      targets.add(target)
+    }
   }
   for (const edge of lockfilePackageDependencies(newDocs)) {
-    if (edge.name === null || edge.parentPkg === null || edge.field === null) {
+    if (edge.name === null || edge.entryKey === null || edge.parentPkg === null || edge.field === null) {
       problems.push(`${filePath}: ${edge.where} is not a mapping`)
       continue
     }
-    if (oldScopedEdges.has(JSON.stringify([edge.section, edge.parentPkg, edge.field, edge.name, edge.version])))
+    if (oldExactEdgeVersions.has(JSON.stringify([edge.section, edge.entryKey, edge.field, edge.name, edge.version])))
       continue
     const target = resolvedLockfilePackage(edge.name, edge.version)
     if (target === null) {
       problems.push(`${filePath}: ${edge.where} resolves ${show(edge.version)}, which is not a registry version`)
+      continue
     }
-    else if (
-      target !== edge.name.toLowerCase()
-      && !oldScopedEdges.has(JSON.stringify([edge.section, edge.parentPkg, edge.field, edge.name, target]))
-    ) {
-      problems.push(`${filePath}: ${edge.where} resolves ${show(edge.version)}, swapping package from ${edge.name}`)
+    if (target === edge.name.toLowerCase())
+      continue
+    const snapshotExisted = oldExactSnapshots.has(JSON.stringify([edge.section, edge.entryKey]))
+    if (snapshotExisted) {
+      if (!oldExactEdgeTargets.has(JSON.stringify([edge.section, edge.entryKey, edge.field, edge.name, target])))
+        problems.push(`${filePath}: ${edge.where} resolves ${show(edge.version)}, swapping package from ${edge.name}`)
+    }
+    else {
+      const baselineTargets = oldParentEdgeTargets.get(JSON.stringify([edge.section, edge.parentPkg, edge.field, edge.name]))
+      if (!baselineTargets || baselineTargets.size !== 1 || !baselineTargets.has(target))
+        problems.push(`${filePath}: ${edge.where} resolves ${show(edge.version)}, swapping package from ${edge.name}`)
     }
   }
 
