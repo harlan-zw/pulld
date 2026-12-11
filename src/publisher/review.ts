@@ -309,7 +309,7 @@ export async function publishPostReview(
         ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
         ...(options.scoreBreakdown ? { scoreBreakdown: options.scoreBreakdown } : {}),
         ...(options.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
-        ...(safeBody.trim() ? { summaryNote: safeBody.trim() } : {}),
+        ...(proposal.body.trim() ? { summaryNote: neutralizeGitHubMarkdown(proposal.body.trim(), { mode: 'pr-body' }) } : {}),
         ...(options.backend ? { backend: options.backend } : {}),
         ...(options.model ? { model: options.model } : {}),
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),

@@ -487,6 +487,45 @@ describe('manifest-guard semantic checks', () => {
     expect(checkManifestChange('package-lock.json', before, evilRegistryTarballSwap).length).toBeGreaterThan(0)
     expect(checkManifestChange('npm-shrinkwrap.json', before, evilAlias).length).toBeGreaterThan(0)
     expect(checkManifestChange('package-lock.json', before, null).length).toBeGreaterThan(0)
+
+    // Pre-existing direct tarball origin must NOT authorize other packages to pull from that host.
+    const beforeWithDirect = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^2.9.1', legacy: 'https://downloads.example/legacy/-/legacy-1.0.0.tgz' } },
+        'node_modules/legacy': {
+          version: '1.0.0',
+          resolved: 'https://downloads.example/legacy/-/legacy-1.0.0.tgz',
+          integrity: 'sha512-old',
+        },
+        'node_modules/yaml': {
+          version: '2.9.1',
+          resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz',
+          integrity: 'sha512-aaa',
+        },
+      },
+    })
+    const hijackViaExistingOrigin = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^2.9.2', legacy: 'https://downloads.example/legacy/-/legacy-1.0.0.tgz' } },
+        'node_modules/legacy': {
+          version: '1.0.0',
+          resolved: 'https://downloads.example/legacy/-/legacy-1.0.0.tgz',
+          integrity: 'sha512-old',
+        },
+        'node_modules/yaml': {
+          version: '2.9.2',
+          resolved: 'https://downloads.example/yaml/-/yaml-2.9.2.tgz',
+          integrity: 'sha512-bbb',
+        },
+      },
+    })
+    expect(checkManifestChange('package-lock.json', beforeWithDirect, hijackViaExistingOrigin).length).toBeGreaterThan(0)
+    // Truncated packages graph in lockfileVersion 3 must be rejected.
+    expect(checkManifestChange('package-lock.json', before, JSON.stringify({ name: 'demo', lockfileVersion: 3, packages: {} })).length).toBeGreaterThan(0)
   })
 
   it('scopes lockfile transitive alias approvals per parent package and validates new workspace links against existing importers', () => {

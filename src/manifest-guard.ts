@@ -853,43 +853,10 @@ function npmLockNodeModulesPackage(pkgKey: string): string | null {
   return pkg.length > 0 ? pkg.toLowerCase() : null
 }
 
-function collectNpmLockAllowedOrigins(doc: JsonObject): Set<string> {
-  const origins = new Set<string>(['https://registry.npmjs.org'])
-  const addUrl = (value: unknown) => {
-    if (typeof value !== 'string')
-      return
-    try {
-      const parsed = new URL(value)
-      if (parsed.protocol === 'https:' && parsed.username === '' && parsed.password === '')
-        origins.add(parsed.origin.toLowerCase())
-    }
-    catch {
-      // Ignore non-URL values.
-    }
-  }
-  if (isObject(doc.packages)) {
-    for (const entry of Object.values(doc.packages)) {
-      if (isObject(entry))
-        addUrl(entry.resolved)
-    }
-  }
-  const walkDeps = (deps: unknown) => {
-    if (!isObject(deps))
-      return
-    for (const entry of Object.values(deps)) {
-      if (!isObject(entry))
-        continue
-      addUrl(entry.resolved)
-      walkDeps(entry.dependencies)
-    }
-  }
-  walkDeps(doc.dependencies)
-  return origins
-}
+const TRUSTED_NPM_REGISTRY_ORIGIN = 'https://registry.npmjs.org'
 
 function isAllowedNpmRegistryResolvedUrl(
   resolved: unknown,
-  allowedOrigins: ReadonlySet<string>,
   expectedPackage: string,
 ): boolean {
   if (typeof resolved !== 'string')
@@ -905,7 +872,7 @@ function isAllowedNpmRegistryResolvedUrl(
     parsed.protocol !== 'https:'
     || parsed.username !== ''
     || parsed.password !== ''
-    || !allowedOrigins.has(parsed.origin.toLowerCase())
+    || parsed.origin.toLowerCase() !== TRUSTED_NPM_REGISTRY_ORIGIN
   ) {
     return false
   }
@@ -919,19 +886,7 @@ function isAllowedNpmRegistryResolvedUrl(
   catch {
     return false
   }
-  if (decodedPrefix === `/${expectedPackage}`)
-    return true
-  if (parsed.origin.toLowerCase() === 'https://registry.npmjs.org')
-    return false
-  if (!decodedPrefix.endsWith(`/${expectedPackage}`))
-    return false
-  if (!expectedPackage.startsWith('@')) {
-    const preceding = decodedPrefix.slice(0, -(expectedPackage.length + 1))
-    const prevSegment = preceding.slice(preceding.lastIndexOf('/') + 1)
-    if (prevSegment.startsWith('@'))
-      return false
-  }
-  return true
+  return decodedPrefix === `/${expectedPackage}`
 }
 
 export function checkNpmLockfileChange(
@@ -951,49 +906,54 @@ export function checkNpmLockfileChange(
   if (typeof next.lockfileVersion !== 'number' || ![1, 2, 3].includes(next.lockfileVersion))
     return [`${filePath}: missing valid lockfileVersion`]
 
-  const allowedOrigins = collectNpmLockAllowedOrigins(old)
   const problems: string[] = []
+  const oldPackages = isObject(old.packages) ? old.packages : {}
+
+  // Require the version-appropriate dependency graph section to remain intact.
+  if (next.lockfileVersion >= 2) {
+    if (!isObject(next.packages) || (Object.keys(oldPackages).length > 0 && Object.keys(next.packages).length === 0))
+      problems.push(`${filePath}: missing required packages graph for lockfileVersion ${next.lockfileVersion}`)
+  }
+  else if (next.lockfileVersion === 1) {
+    const oldDeps = isObject(old.dependencies) ? old.dependencies : {}
+    if (!isObject(next.dependencies) || (Object.keys(oldDeps).length > 0 && Object.keys(next.dependencies).length === 0))
+      problems.push(`${filePath}: missing required dependencies graph for lockfileVersion 1`)
+  }
 
   // Validate lockfile v2/v3 `packages` entries.
-  const oldPackages = isObject(old.packages) ? old.packages : {}
-  if (next.packages !== undefined) {
-    if (!isObject(next.packages)) {
-      problems.push(`${filePath}: packages is not an object`)
-    }
-    else {
-      for (const [pkgKey, entry] of Object.entries(next.packages)) {
-        const oldEntry = oldPackages[pkgKey]
-        if (Object.hasOwn(oldPackages, pkgKey) && deepEqual(oldEntry, entry))
-          continue
-        if (!isObject(entry)) {
-          problems.push(`${filePath}: packages.${pkgKey} is not an object`)
-          continue
+  if (next.packages !== undefined && isObject(next.packages)) {
+    for (const [pkgKey, entry] of Object.entries(next.packages)) {
+      const oldEntry = oldPackages[pkgKey]
+      if (Object.hasOwn(oldPackages, pkgKey) && deepEqual(oldEntry, entry))
+        continue
+      if (!isObject(entry)) {
+        problems.push(`${filePath}: packages.${pkgKey} is not an object`)
+        continue
+      }
+      if (entry.link === true)
+        problems.push(`${filePath}: packages.${pkgKey} adds untrusted link entry`)
+      const keyPkg = npmLockNodeModulesPackage(pkgKey)
+      if (keyPkg !== null) {
+        const oldAlias = isObject(oldEntry) && typeof oldEntry.name === 'string' ? oldEntry.name.toLowerCase() : keyPkg
+        const nextAlias = typeof entry.name === 'string' ? entry.name.toLowerCase() : keyPkg
+        if (nextAlias !== oldAlias)
+          problems.push(`${filePath}: packages.${pkgKey} swaps package from ${show(oldAlias)} to ${show(nextAlias)}`)
+        if (entry.resolved !== undefined) {
+          if (!isAllowedNpmRegistryResolvedUrl(entry.resolved, oldAlias))
+            problems.push(`${filePath}: packages.${pkgKey} resolves untrusted URL ${show(entry.resolved)}`)
+          if (typeof entry.integrity !== 'string' || entry.integrity.trim().length === 0)
+            problems.push(`${filePath}: packages.${pkgKey} is missing registry integrity`)
         }
-        if (entry.link === true)
-          problems.push(`${filePath}: packages.${pkgKey} adds untrusted link entry`)
-        const keyPkg = npmLockNodeModulesPackage(pkgKey)
-        if (keyPkg !== null) {
-          const oldAlias = isObject(oldEntry) && typeof oldEntry.name === 'string' ? oldEntry.name.toLowerCase() : keyPkg
-          const nextAlias = typeof entry.name === 'string' ? entry.name.toLowerCase() : keyPkg
-          if (nextAlias !== oldAlias)
-            problems.push(`${filePath}: packages.${pkgKey} swaps package from ${show(oldAlias)} to ${show(nextAlias)}`)
-          if (entry.resolved !== undefined) {
-            if (!isAllowedNpmRegistryResolvedUrl(entry.resolved, allowedOrigins, oldAlias))
-              problems.push(`${filePath}: packages.${pkgKey} resolves untrusted URL ${show(entry.resolved)}`)
-            if (typeof entry.integrity !== 'string' || entry.integrity.trim().length === 0)
-              problems.push(`${filePath}: packages.${pkgKey} is missing registry integrity`)
-          }
-          else if (entry.inBundle !== true && entry.extraneous !== true) {
-            problems.push(`${filePath}: packages.${pkgKey} is missing registry resolved URL`)
-          }
+        else if (entry.inBundle !== true && entry.extraneous !== true) {
+          problems.push(`${filePath}: packages.${pkgKey} is missing registry resolved URL`)
         }
-        else {
-          // Root or workspace importer entry in `packages`.
-          const oldObj = isObject(oldEntry) ? oldEntry : {}
-          for (const field of DEPENDENCY_FIELDS) {
-            if (!deepEqual(oldObj[field], entry[field]))
-              problems.push(...checkSpecifierMap(`${filePath}: packages.${pkgKey || '(root)'}.${field}`, oldObj[field], entry[field]))
-          }
+      }
+      else {
+        // Root or workspace importer entry in `packages`.
+        const oldObj = isObject(oldEntry) ? oldEntry : {}
+        for (const field of DEPENDENCY_FIELDS) {
+          if (!deepEqual(oldObj[field], entry[field]))
+            problems.push(...checkSpecifierMap(`${filePath}: packages.${pkgKey || '(root)'}.${field}`, oldObj[field], entry[field]))
         }
       }
     }
@@ -1016,11 +976,19 @@ export function checkNpmLockfileChange(
         problems.push(`${where}.${name} is not an object`)
         continue
       }
-      if (typeof entry.version === 'string' && !isSafeRegistrySpecifier(entry.version))
-        problems.push(`${where}.${name} has untrusted non-registry version ${show(entry.version)}`)
+      const expectedPkg = isObject(oldEntry) ? installedPackage(name, oldEntry.version) : name.toLowerCase()
+      if (typeof entry.version === 'string') {
+        if (!isSafeRegistrySpecifier(entry.version)) {
+          problems.push(`${where}.${name} has untrusted non-registry version ${show(entry.version)}`)
+        }
+        else {
+          const actualPkg = installedPackage(name, entry.version)
+          if (actualPkg !== expectedPkg)
+            problems.push(`${where}.${name} swaps package from ${show(expectedPkg)} to ${show(actualPkg)}`)
+        }
+      }
       if (entry.resolved !== undefined) {
-        const expectedPkg = isObject(oldEntry) ? installedPackage(name, oldEntry.version) : name.toLowerCase()
-        if (!isAllowedNpmRegistryResolvedUrl(entry.resolved, allowedOrigins, expectedPkg))
+        if (!isAllowedNpmRegistryResolvedUrl(entry.resolved, expectedPkg))
           problems.push(`${where}.${name} resolves untrusted URL ${show(entry.resolved)}`)
         if (typeof entry.integrity !== 'string' || entry.integrity.trim().length === 0)
           problems.push(`${where}.${name} is missing registry integrity`)
