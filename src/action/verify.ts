@@ -728,6 +728,15 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       stagedSnapshotRes.value.treePaths,
     )
 
+    const truncatedSymlinkAliases = symlinkAliases.filter(alias => alias.truncated)
+    if (truncatedSymlinkAliases.length > 0) {
+      return {
+        passed: false,
+        output: `Blocked by protected path policy in verify round ${input.round}: symlink alias scan exceeded safety limits (${[...new Set(truncatedSymlinkAliases.map(a => a.effectivePath))].slice(0, 5).join(', ')}).`,
+        ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+      }
+    }
+
     const blockedVerifyPaths = [
       ...changedPaths.filter(filePath => isProtectedPath(filePath, input.protectedPaths)),
       ...symlinkAliases

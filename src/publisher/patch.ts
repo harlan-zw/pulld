@@ -483,6 +483,15 @@ export async function publishProposePatch(
       stagedTreePaths,
     )
 
+    const truncatedSymlinkAliases = symlinkAliases.filter(alias => alias.truncated)
+    if (truncatedSymlinkAliases.length > 0) {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+      return err({
+        _tag: 'Authorization',
+        message: `Staged patch symlink alias scan exceeded safety limits (${[...new Set(truncatedSymlinkAliases.map(a => a.effectivePath))].slice(0, 5).join(', ')}).`,
+      })
+    }
+
     const blockedStaged = [
       ...[...allStagedPaths].filter(path => isUnsafeRawDiffPath(path) || isProtectedPath(path, options.protectedPaths)),
       ...symlinkAliases

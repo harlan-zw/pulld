@@ -2648,6 +2648,8 @@ export interface SymlinkAliasedPath {
   targetPath: string
   /** True when the symlink chain escapes the repository root or loops. */
   escaped: boolean
+  /** True when the symlink alias scan hit an expansion/propagation limit and could not finish. */
+  truncated?: boolean
 }
 
 const MAX_SYMLINK_EXPANSIONS = 40
@@ -2659,7 +2661,7 @@ const MAX_SYMLINK_EXPANSIONS = 40
 export function resolvePathThroughSymlinks(
   logicalPath: string,
   symlinks: ReadonlyMap<string, string>,
-): { resolved: string | null, traversedLinks: string[], escaped: boolean } {
+): { resolved: string | null, traversedLinks: string[], escaped: boolean, limitExceeded?: boolean } {
   const normalized = logicalPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
   const queue = normalized.split('/').filter(Boolean)
   const resolvedParts: string[] = []
@@ -2682,7 +2684,7 @@ export function resolvePathThroughSymlinks(
       traversedLinks.push(currentPath)
       expansions++
       if (expansions > MAX_SYMLINK_EXPANSIONS)
-        return { resolved: null, traversedLinks, escaped: true }
+        return { resolved: null, traversedLinks, escaped: true, limitExceeded: true }
       if (linkTarget.length === 0 || linkTarget.startsWith('/'))
         return { resolved: null, traversedLinks, escaped: true }
       resolvedParts.pop()
@@ -2721,7 +2723,7 @@ export function resolveSymlinkAliasedPaths(
   const results: SymlinkAliasedPath[] = []
   const seen = new Set<string>()
   const addAlias = (alias: SymlinkAliasedPath) => {
-    const key = `${alias.effectivePath}\0${alias.beforeTargetPath ?? ''}\0${alias.afterTargetPath ?? ''}\0${alias.escaped}`
+    const key = `${alias.effectivePath}\0${alias.beforeTargetPath ?? ''}\0${alias.afterTargetPath ?? ''}\0${alias.escaped}\0${alias.truncated === true}`
     if (!seen.has(key)) {
       seen.add(key)
       results.push(alias)
@@ -2751,6 +2753,7 @@ export function resolveSymlinkAliasedPaths(
         afterTargetPath: stagedRes.resolved,
         targetPath: normalizedChanged[0] ?? linkPath,
         escaped: true,
+        ...(headRes.limitExceeded || stagedRes.limitExceeded ? { truncated: true } : {}),
       })
     }
     const touchedIntermediate = [...headRes.traversedLinks, ...stagedRes.traversedLinks]
@@ -2832,6 +2835,7 @@ export function resolveSymlinkAliasedPaths(
           afterTargetPath: stagedRes.resolved,
           targetPath: triggerPath,
           escaped: true,
+          truncated: true,
         })
       }
       for (const suffix of descendantSuffixes) {
@@ -2931,6 +2935,7 @@ export function resolveSymlinkAliasedPaths(
         afterTargetPath: stagedRes.resolved,
         targetPath: normalizedChanged[0] ?? linkPath,
         escaped: true,
+        truncated: true,
       })
     }
   }

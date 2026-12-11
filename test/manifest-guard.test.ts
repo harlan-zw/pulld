@@ -311,7 +311,7 @@ describe('manifest-guard semantic checks', () => {
     for (let i = 0; i < 41; i++)
       deepSymlinks.set(`hop${i}`, `hop${i + 1}`)
     const deepAliases = resolveSymlinkAliasedPaths(['hop41/workflows/ci.yml'], deepSymlinks, deepSymlinks)
-    expect(deepAliases.some(a => a.effectivePath === '.github' && a.escaped)).toBe(true)
+    expect(deepAliases.some(a => a.effectivePath === '.github' && a.escaped && a.truncated === true)).toBe(true)
 
     const dropOverride = JSON.stringify({
       name: 'demo',
