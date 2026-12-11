@@ -308,6 +308,8 @@ export interface DaemonDriverStatus {
   id: string
   ready: boolean
   detail?: string
+  /** Optional trust tiers this driver can execute on this daemon (defaults to both trusted and untrusted when omitted). */
+  trustTiers?: TrustTier[]
 }
 
 export interface DaemonStatus {
@@ -768,6 +770,26 @@ export function parseToolResultFrame(raw: unknown): Result<ToolResultFrame, Task
   })
 }
 
+/**
+ * Infers the concrete backend for well-known provider-specific model IDs so pinned `backend: 'auto'`
+ * jobs never cross providers across daemons or sandbox fallbacks. Returns `undefined` for
+ * provider-prefixed (`provider/model`) or unrecognized custom model IDs.
+ */
+export function inferBackendFromModel(model: string | undefined): ConcreteAgentBackend | undefined {
+  const trimmed = model?.trim().toLowerCase()
+  if (!trimmed)
+    return undefined
+  if (/^[^/\s]+\/[^/\s]+$/.test(trimmed))
+    return 'opencode'
+  if (/^claude(?:[-.]|$)/.test(trimmed))
+    return 'claude'
+  if (/^(?:gpt-|o[134](?:[-.]|$)|codex(?:[-.]|$))/.test(trimmed))
+    return 'codex'
+  if (/^gemini(?:[-.]|$)/.test(trimmed))
+    return 'agy'
+  return undefined
+}
+
 export function parseDriverStatuses(raw: unknown): Result<DaemonDriverStatus[], TaskFailure> {
   if (!Array.isArray(raw) || raw.length > 32)
     return err({ _tag: 'Configuration', message: 'drivers must be an array of at most 32 driver statuses.' })
@@ -781,11 +803,25 @@ export function parseDriverStatuses(raw: unknown): Result<DaemonDriverStatus[], 
       return err({ _tag: 'Configuration', message: 'Driver status requires non-empty id and boolean ready.' })
     if (item.detail !== undefined && (typeof item.detail !== 'string' || item.detail.length > 512))
       return err({ _tag: 'Configuration', message: 'Driver detail must be a string up to 512 chars.' })
+    let trustTiers: TrustTier[] | undefined
+    if (item.trustTiers !== undefined) {
+      if (!Array.isArray(item.trustTiers) || item.trustTiers.length > 2)
+        return err({ _tag: 'Configuration', message: 'Driver trustTiers must be an array of at most 2 valid trust tiers.' })
+      const deduped: TrustTier[] = []
+      for (const rawTier of item.trustTiers) {
+        if (typeof rawTier !== 'string' || !VALID_TRUST_TIERS.has(rawTier as TrustTier))
+          return err({ _tag: 'Configuration', message: 'Driver trustTiers entries must be trusted or untrusted.' })
+        if (!deduped.includes(rawTier as TrustTier))
+          deduped.push(rawTier as TrustTier)
+      }
+      trustTiers = deduped
+    }
     out.push({
       kind: item.kind as ConcreteAgentBackend,
       id: item.id.trim(),
       ready: item.ready,
       ...(item.detail !== undefined ? { detail: item.detail } : {}),
+      ...(trustTiers !== undefined ? { trustTiers } : {}),
     })
   }
   return ok(out)

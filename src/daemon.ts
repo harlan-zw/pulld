@@ -27,6 +27,7 @@ import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
   clampToolDescriptorsForTrustTier,
+  inferBackendFromModel,
   isValidToolName,
   MAX_SNAPSHOT_BYTES,
   MAX_TOOL_ARGS_BYTES,
@@ -779,19 +780,57 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
   }
 
+  const outerSandboxRaw = env.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
+  const inOuterSandbox = outerSandboxRaw === '1' || outerSandboxRaw === 'true'
+  // Codex forces `-s read-only` on untrusted jobs, which spawns a nested Linux bwrap user namespace
+  // that fails inside an outer bwrap/container sandbox. Also honor any trustTiers declared by drivers.
+  const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean => {
+    if (id === 'codex' && job.trustTier === 'untrusted' && inOuterSandbox)
+      return true
+    const tiers = driverStatuses.get(id)?.trustTiers
+    if (tiers !== undefined && !tiers.includes(job.trustTier))
+      return true
+    return false
+  }
+
+  const orderedCandidateIds = (): ConcreteAgentBackend[] => {
+    const ordered: ConcreteAgentBackend[] = []
+    if (effectiveProfile.defaultAgent !== 'auto')
+      ordered.push(effectiveProfile.defaultAgent)
+    for (const id of effectiveProfile.driverOrder) {
+      if (!ordered.includes(id))
+        ordered.push(id)
+    }
+    for (const driver of options.drivers) {
+      if (!ordered.includes(driver.id))
+        ordered.push(driver.id)
+    }
+    return ordered
+  }
+
   const probeAllDrivers = async (): Promise<DaemonDriverStatus[]> => {
     const statuses = await Promise.all(
       options.drivers.map(async (driver): Promise<DaemonDriverStatus> => {
-        return driver.probe().catch((error: unknown): DaemonDriverStatus => {
+        const probed = await driver.probe().catch((error: unknown): DaemonDriverStatus => {
           const detail = error instanceof Error ? error.message : String(error)
           return { kind: driver.id, id: driver.id, ready: false, detail }
         })
+        if (inOuterSandbox && probed.kind === 'codex') {
+          const filteredTiers = (probed.trustTiers ?? ['trusted', 'untrusted']).filter(tier => tier === 'trusted')
+          return {
+            ...probed,
+            trustTiers: filteredTiers,
+          }
+        }
+        return probed
       }),
     )
     driverStatuses.clear()
     for (const status of statuses)
       driverStatuses.set(status.kind, status)
-    return statuses
+    // Advertise drivers in daemon selection order so the relay evaluates pinned `auto` jobs consistently.
+    const orderRank = new Map<ConcreteAgentBackend, number>(orderedCandidateIds().map((id, idx) => [id, idx]))
+    return [...statuses].sort((left, right) => (orderRank.get(left.kind) ?? 999) - (orderRank.get(right.kind) ?? 999))
   }
 
   const getCooldownUntil = (id: ConcreteAgentBackend, currentTime: number): number | undefined => {
@@ -804,14 +843,6 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
     return until
   }
-
-  const outerSandboxRaw = env.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
-  const inOuterSandbox = outerSandboxRaw === '1' || outerSandboxRaw === 'true'
-  // Codex forces `-s read-only` on untrusted jobs, which spawns a nested Linux bwrap user namespace
-  // that fails inside an outer bwrap/container sandbox. Route untrusted jobs to drivers with
-  // in-process read-only tools (claude, agy, opencode) instead.
-  const isDriverBlockedForJob = (id: ConcreteAgentBackend, job: JobSpec): boolean =>
-    id === 'codex' && job.trustTier === 'untrusted' && inOuterSandbox
 
   const selectDriver = async (
     job: JobSpec,
@@ -835,16 +866,22 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       return exact && isReady(exact.id) ? exact : null
     }
 
-    const candidates: ConcreteAgentBackend[] = []
-    if (effectiveProfile.defaultAgent !== 'auto')
-      candidates.push(effectiveProfile.defaultAgent)
-    for (const ordered of effectiveProfile.driverOrder) {
-      if (!candidates.includes(ordered))
-        candidates.push(ordered)
-    }
-    for (const driver of options.drivers) {
-      if (!candidates.includes(driver.id))
-        candidates.push(driver.id)
+    const candidates = orderedCandidateIds()
+
+    // Preserve provider binding when an explicit model is set; never cross providers or
+    // forward a pinned model to a different fallback provider when its target is sandbox-blocked.
+    if (job.model?.trim()) {
+      const inferred = inferBackendFromModel(job.model)
+      if (inferred) {
+        if (excludeIds?.has(inferred) || isDriverBlockedForJob(inferred, job))
+          return null
+        const target = byId.get(inferred)
+        return target && isReady(target.id) ? target : null
+      }
+      const preferred = candidates.find(id => !excludeIds?.has(id) && byId.has(id) && isReady(id))
+      if (!preferred || isDriverBlockedForJob(preferred, job))
+        return null
+      return byId.get(preferred)!
     }
 
     const readyCandidates = candidates.filter(
@@ -852,10 +889,6 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     )
     if (readyCandidates.length === 0)
       return null
-
-    // Preserve normal provider order when an explicit provider-specific model is set.
-    if (job.model?.trim())
-      return byId.get(readyCandidates[0]!)!
 
     const currentTime = now()
     let leastRecentlyCooled: { id: ConcreteAgentBackend, until: number } | null = null
@@ -1011,6 +1044,24 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             'failed',
             'Codex read-only sandbox cannot run untrusted jobs inside PULLD_OUTER_SANDBOX=1; use backend "auto" or "claude".',
           )
+        }
+        else if (job.backend !== 'auto' && isDriverBlockedForJob(job.backend, job)) {
+          finishWithStatus(
+            'failed',
+            `Driver "${job.backend}" does not support "${job.trustTier}" jobs on this daemon.`,
+          )
+        }
+        else if (job.backend === 'auto' && job.model?.trim()) {
+          const target = inferBackendFromModel(job.model) ?? orderedCandidateIds().find(id => driverStatuses.get(id)?.ready === true)
+          if (target && isDriverBlockedForJob(target, job)) {
+            finishWithStatus(
+              'failed',
+              `Pinned model "${job.model.trim()}" targets ${target}, which cannot run ${job.trustTier} jobs on this daemon${inOuterSandbox && target === 'codex' ? ' inside PULLD_OUTER_SANDBOX=1' : ''}; omit model or select a compatible backend.`,
+            )
+          }
+          else {
+            finishWithStatus('failed', `No ready driver available for backend "${job.backend}".`)
+          }
         }
         else if (job.backend === 'auto' && job.trustTier === 'untrusted' && inOuterSandbox && driverStatuses.get('codex')?.ready === true) {
           finishWithStatus(
