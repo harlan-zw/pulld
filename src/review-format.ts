@@ -1245,13 +1245,16 @@ export function renderInlineFindingComment(
   const detail = `${formatFindingBadge(finding)} · ${blocking ? 'blocks merge' : 'does not block merge'}`
   const proof = cleanText(finding.proof)
   const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
-  const rawSuggestion = finding.suggestion
+  const cleanedSuggestion = finding.suggestion
     ? finding.suggestion
         .replaceAll('\r\n', '\n')
         // eslint-disable-next-line no-control-regex
         .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
-        .replaceAll(/(<)(!--\s*pulld:)/gi, '$1\u200B$2')
     : ''
+  const suggestionHasReservedMarker = /<!--\s*pulld:/i.test(cleanedSuggestion)
+  const rawSuggestion = suggestionHasReservedMarker
+    ? cleanedSuggestion.replaceAll(/(<)(!--\s*pulld:)/gi, '$1\u200B$2')
+    : cleanedSuggestion
   const hasSuggestion = rawSuggestion.trim().length > 0 && !rawSuggestion.includes('```')
 
   const lines: string[] = [
@@ -1266,7 +1269,7 @@ export function renderInlineFindingComment(
     lines.push('', `**Fix:** ${fixText}`)
 
   if (hasSuggestion)
-    lines.push('', '```suggestion', rawSuggestion, '```')
+    lines.push('', suggestionHasReservedMarker ? '```text' : '```suggestion', rawSuggestion, '```')
 
   lines.push(
     '',

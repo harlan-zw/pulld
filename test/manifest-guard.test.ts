@@ -684,6 +684,68 @@ describe('manifest-guard semantic checks', () => {
       workspaceConfig: { overrides: new Map([['yaml', '^2.9.2']]) },
       importerManifestDeps: new Map([['.', { dependencies: new Map([['yaml', '^2.9.0']]) }]]),
     }).length).toBeGreaterThan(0)
+    // pnpm 11 records matching override value directly as the importer specifier; valid lockfiles must pass.
+    const pnpm11OverrideLock = [
+      'lockfileVersion: \'9.0\'',
+      'overrides:',
+      '  yaml: 7.0.0',
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      '      yaml:',
+      '        specifier: 7.0.0',
+      '        version: 7.0.0',
+      'packages:',
+      '  yaml@7.0.0:',
+      '    resolution: {integrity: sha512-v7}',
+      'snapshots:',
+      '  yaml@7.0.0: {}',
+      '',
+    ].join('\n')
+    const pnpm11ManifestSpecs = extractManifestDependencySpecs(JSON.stringify({
+      name: 'demo',
+      dependencies: { yaml: '^6.0.0' },
+      pnpm: { overrides: { yaml: '7.0.0' } },
+    }))!
+    expect(checkManifestChange('pnpm-lock.yaml', pnpm11OverrideLock, pnpm11OverrideLock, {
+      importerManifestDeps: new Map([['.', pnpm11ManifestSpecs]]),
+    })).toEqual([])
+    // npm override bump from 6.0.0 to 7.0.0 with 6.0.0 still locked must be rejected, and 7.0.0 passes.
+    const npmOverrideStaleLock = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^6.0.0' } },
+        'node_modules/yaml': {
+          version: '6.0.0',
+          resolved: 'https://registry.npmjs.org/yaml/-/yaml-6.0.0.tgz',
+          integrity: 'sha512-v6',
+        },
+      },
+    })
+    const npmOverrideUpdatedLock = JSON.stringify({
+      name: 'demo',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', dependencies: { yaml: '^6.0.0' } },
+        'node_modules/yaml': {
+          version: '7.0.0',
+          resolved: 'https://registry.npmjs.org/yaml/-/yaml-7.0.0.tgz',
+          integrity: 'sha512-v7',
+        },
+      },
+    })
+    const npmOverrideSpecs = extractManifestDependencySpecs(JSON.stringify({
+      name: 'demo',
+      dependencies: { yaml: '^6.0.0' },
+      overrides: { yaml: '7.0.0' },
+    }))!
+    expect(checkManifestChange('package-lock.json', npmOverrideStaleLock, npmOverrideStaleLock, {
+      importerManifestDeps: new Map([['.', npmOverrideSpecs]]),
+    }).length).toBeGreaterThan(0)
+    expect(checkManifestChange('package-lock.json', npmOverrideStaleLock, npmOverrideUpdatedLock, {
+      importerManifestDeps: new Map([['.', npmOverrideSpecs]]),
+    })).toEqual([])
     // npm lockfile optionalDependencies bump with stale resolution must be rejected.
     const npmOptBefore = JSON.stringify({
       name: 'demo',

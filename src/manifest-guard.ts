@@ -13,6 +13,14 @@ import {
   visit,
 } from 'yaml'
 
+export interface NpmNestedOverrideRule {
+  parent: string
+  parentRange: string | null
+  child: string
+  childRange: string | null
+  target: string
+}
+
 export interface ManifestDependencySpecs {
   dependencies?: ReadonlyMap<string, string>
   devDependencies?: ReadonlyMap<string, string>
@@ -20,6 +28,8 @@ export interface ManifestDependencySpecs {
   peerDependencies?: ReadonlyMap<string, string>
   optionalPeerDependencies?: ReadonlySet<string>
   overriddenDeps?: ReadonlySet<string>
+  npmOverrides?: ReadonlyMap<string, string>
+  npmNestedOverrides?: readonly NpmNestedOverrideRule[]
   pnpmOverrides?: ReadonlyMap<string, string>
 }
 
@@ -903,7 +913,49 @@ function resolveCatalogSpecifier(doc: JsonObject, specifier: string, key: string
   return null
 }
 
-function resolveUnconditionalOverride(overrides: unknown, depName: string): string | null {
+function resolveDollarOverrideRef(
+  spec: string,
+  rootSpecs: ManifestDependencySpecs | undefined,
+): string | null {
+  if (!spec.startsWith('$'))
+    return spec
+  const refName = spec.slice(1)
+  if (!refName || !rootSpecs)
+    return null
+  return rootSpecs.dependencies?.get(refName)
+    ?? rootSpecs.devDependencies?.get(refName)
+    ?? rootSpecs.optionalDependencies?.get(refName)
+    ?? null
+}
+
+function findMatchingTopLevelOverrideSpecs(
+  overrides: unknown,
+  depName: string,
+  rootSpecs: ManifestDependencySpecs | undefined,
+): string[] {
+  if (!isObject(overrides))
+    return []
+  const target = depName.toLowerCase()
+  const matches: string[] = []
+  for (const [selector, value] of Object.entries(overrides)) {
+    if (selector.includes('>') || typeof value !== 'string' || value === '-')
+      continue
+    if (entryPackage(selector) !== target)
+      continue
+    const resolved = resolveDollarOverrideRef(value, rootSpecs)
+    if (resolved !== null)
+      matches.push(resolved)
+    if (value.startsWith('$'))
+      matches.push(value)
+  }
+  return matches
+}
+
+function resolveUnconditionalOverride(
+  overrides: unknown,
+  depName: string,
+  rootSpecs?: ManifestDependencySpecs,
+): string | null {
   if (!isObject(overrides))
     return null
   const target = depName.toLowerCase()
@@ -913,8 +965,8 @@ function resolveUnconditionalOverride(overrides: unknown, depName: string): stri
     const at = selector.indexOf('@', 1)
     if (at !== -1)
       continue
-    if (selector.toLowerCase() === target && typeof value === 'string' && !value.startsWith('$') && value !== '-')
-      return value
+    if (selector.toLowerCase() === target && typeof value === 'string' && value !== '-')
+      return resolveDollarOverrideRef(value, rootSpecs)
   }
   return null
 }
@@ -1041,6 +1093,8 @@ export function extractManifestDependencySpecs(packageJsonText: string): Manifes
     peerDependencies?: Map<string, string>
     optionalPeerDependencies?: Set<string>
     overriddenDeps?: Set<string>
+    npmOverrides?: Map<string, string>
+    npmNestedOverrides?: NpmNestedOverrideRule[]
     pnpmOverrides?: Map<string, string>
   } = {}
   for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const) {
@@ -1063,18 +1117,46 @@ export function extractManifestDependencySpecs(packageJsonText: string): Manifes
       result.optionalPeerDependencies = optionalPeers
   }
   const overridden = new Set<string>()
-  const collectOverrides = (raw: unknown) => {
+  const npmOv = new Map<string, string>()
+  const npmNested: NpmNestedOverrideRule[] = []
+  const collectOverrides = (raw: unknown, captureNpm: boolean) => {
     if (!isObject(raw))
       return
-    for (const selector of Object.keys(raw)) {
+    for (const [selector, value] of Object.entries(raw)) {
       if (!selector.includes('>'))
         overridden.add(entryPackage(selector))
+      if (!captureNpm)
+        continue
+      if (typeof value === 'string') {
+        if (!selector.includes('>'))
+          npmOv.set(selector, value)
+      }
+      else if (isObject(value)) {
+        const parentInfo = splitOverrideSelector(selector)
+        for (const [childSel, childVal] of Object.entries(value)) {
+          if (typeof childVal !== 'string')
+            continue
+          if (childSel === '.') {
+            npmOv.set(selector, childVal)
+          }
+          else {
+            const childInfo = splitOverrideSelector(childSel)
+            npmNested.push({
+              parent: parentInfo.pkgName,
+              parentRange: parentInfo.selectorRange,
+              child: childInfo.pkgName,
+              childRange: childInfo.selectorRange,
+              target: childVal,
+            })
+          }
+        }
+      }
     }
   }
-  collectOverrides(parsed.overrides)
-  collectOverrides(parsed.resolutions)
+  collectOverrides(parsed.overrides, true)
+  collectOverrides(parsed.resolutions, true)
   if (isObject(parsed.pnpm) && isObject(parsed.pnpm.overrides)) {
-    collectOverrides(parsed.pnpm.overrides)
+    collectOverrides(parsed.pnpm.overrides, false)
     const pnpmOv = new Map<string, string>()
     for (const [selector, spec] of Object.entries(parsed.pnpm.overrides)) {
       if (typeof spec === 'string')
@@ -1085,6 +1167,10 @@ export function extractManifestDependencySpecs(packageJsonText: string): Manifes
   }
   if (overridden.size > 0)
     result.overriddenDeps = overridden
+  if (npmOv.size > 0)
+    result.npmOverrides = npmOv
+  if (npmNested.length > 0)
+    result.npmNestedOverrides = npmNested
   return result
 }
 
@@ -1333,6 +1419,7 @@ export function checkLockfileChange(
   const autoInstallPeers = wsAutoInstallPeers ?? oldAutoInstallPeers ?? nextAutoInstallPeers ?? true
 
   if (options.importerManifestDeps) {
+    const rootDepSpecs = options.importerManifestDeps.get('.')
     for (const [importer, depSpecs] of options.importerManifestDeps) {
       const optionalSpecs = depSpecs.optionalDependencies
       const peerSpecs = depSpecs.peerDependencies
@@ -1348,7 +1435,11 @@ export function checkLockfileChange(
         const catalogSpec = manifestSpec.startsWith('catalog:')
           ? resolveCatalogSpecifier(lockInfo.doc, manifestSpec, depName)
           : null
-        const specMatches = lockSpec === manifestSpec || (catalogSpec !== null && lockSpec === catalogSpec)
+        // pnpm 11+ records matching top-level override values directly as the importer specifier.
+        const matchingOverrideSpecs = findMatchingTopLevelOverrideSpecs(mergedOverrides, depName, rootDepSpecs)
+        const specMatches = lockSpec === manifestSpec
+          || (catalogSpec !== null && lockSpec === catalogSpec)
+          || (lockSpec !== undefined && matchingOverrideSpecs.includes(lockSpec))
         if (!specMatches)
           problems.push(`${filePath}: ${importer} ${field}.${depName} has stale specifier ${show(lockSpec)} (manifest declares ${show(manifestSpec)})`)
         const effectiveSpec = catalogSpec ?? manifestSpec
@@ -1358,7 +1449,7 @@ export function checkLockfileChange(
           && deepEqual(lockOld[1], lockInfo.entry)
         if (!isUnchangedNonRegistry && typeof lockInfo.entry.version === 'string') {
           const concreteVer = extractConcreteLockfileVersion(lockInfo.entry.version)
-          const unconditionalOv = resolveUnconditionalOverride(mergedOverrides, depName)
+          const unconditionalOv = resolveUnconditionalOverride(mergedOverrides, depName, rootDepSpecs)
           if (unconditionalOv !== null) {
             if (concreteVer !== null && isSafeRegistrySpecifier(unconditionalOv) && !satisfiesSemverSpecifier(concreteVer, unconditionalOv))
               problems.push(`${filePath}: ${importer} ${field}.${depName} resolves stale version ${show(lockInfo.entry.version)} for override ${show(unconditionalOv)}`)
@@ -1977,9 +2068,15 @@ export function checkNpmLockfileChange(
   if (next.dependencies !== undefined)
     checkDepTree(`${filePath}: dependencies`, old.dependencies, next.dependencies, [], [])
 
-  // Validate retained manifest dependencies, specifiers, and resolved versions against the patched npm lockfile graph.
+  // Validate retained manifest dependencies, specifiers, overrides, and resolved versions against the patched npm lockfile graph.
   if (options.importerManifestDeps) {
-    const rootOverridden = options.importerManifestDeps.get('.')?.overriddenDeps
+    const rootDepSpecs = options.importerManifestDeps.get('.')
+    const rootOverridden = rootDepSpecs?.overriddenDeps
+    const rootNpmOverridesObj: JsonObject = {}
+    if (rootDepSpecs?.npmOverrides) {
+      for (const [selector, spec] of rootDepSpecs.npmOverrides)
+        rootNpmOverridesObj[selector] = spec
+    }
     for (const [importer, depSpecs] of options.importerManifestDeps) {
       const npmImporterKey = importer === '.' ? '' : importer
       const optionalSpecs = depSpecs.optionalDependencies
@@ -2003,27 +2100,38 @@ export function checkNpmLockfileChange(
               if (lockField[depName] !== manifestSpec)
                 problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} has stale specifier ${show(lockField[depName])} (manifest declares ${show(manifestSpec)})`)
               const resolvedEntry = npmLockResolvePackageEntry(next.packages, npmImporterKey, depName)
-              if (
-                resolvedEntry
-                && !depSpecs.overriddenDeps?.has(depName.toLowerCase())
-                && !rootOverridden?.has(depName.toLowerCase())
-              ) {
-                if (!isSafeRegistrySpecifier(manifestSpec)) {
-                  const oldImporterEntry = oldPackages[npmImporterKey]
-                  const oldField = isObject(oldImporterEntry) && isObject(oldImporterEntry[field]) ? oldImporterEntry[field] : {}
-                  const oldResolvedEntry = npmLockResolvePackageEntry(oldPackages, npmImporterKey, depName)
-                  const preservedSource = oldField[depName] === manifestSpec
-                    && oldResolvedEntry !== null
-                    && deepEqual(oldResolvedEntry, resolvedEntry)
-                    && (!/^https?:\/\//i.test(manifestSpec) || resolvedEntry.resolved === manifestSpec)
-                  if (!preservedSource)
-                    problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} has mismatched non-registry source ${show(manifestSpec)}`)
+              if (resolvedEntry) {
+                const unconditionalOv = resolveUnconditionalOverride(rootNpmOverridesObj, depName, rootDepSpecs)
+                if (unconditionalOv !== null) {
+                  if (
+                    isSafeRegistrySpecifier(unconditionalOv)
+                    && typeof resolvedEntry.version === 'string'
+                    && !satisfiesSemverSpecifier(resolvedEntry.version, unconditionalOv)
+                  ) {
+                    problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} resolves stale version ${show(resolvedEntry.version)} for override ${show(unconditionalOv)}`)
+                  }
                 }
                 else if (
-                  typeof resolvedEntry.version === 'string'
-                  && !satisfiesSemverSpecifier(resolvedEntry.version, manifestSpec)
+                  !depSpecs.overriddenDeps?.has(depName.toLowerCase())
+                  && !rootOverridden?.has(depName.toLowerCase())
                 ) {
-                  problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} resolves stale version ${show(resolvedEntry.version)} for manifest specifier ${show(manifestSpec)}`)
+                  if (!isSafeRegistrySpecifier(manifestSpec)) {
+                    const oldImporterEntry = oldPackages[npmImporterKey]
+                    const oldField = isObject(oldImporterEntry) && isObject(oldImporterEntry[field]) ? oldImporterEntry[field] : {}
+                    const oldResolvedEntry = npmLockResolvePackageEntry(oldPackages, npmImporterKey, depName)
+                    const preservedSource = oldField[depName] === manifestSpec
+                      && oldResolvedEntry !== null
+                      && deepEqual(oldResolvedEntry, resolvedEntry)
+                      && (!/^https?:\/\//i.test(manifestSpec) || resolvedEntry.resolved === manifestSpec)
+                    if (!preservedSource)
+                      problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} has mismatched non-registry source ${show(manifestSpec)}`)
+                  }
+                  else if (
+                    typeof resolvedEntry.version === 'string'
+                    && !satisfiesSemverSpecifier(resolvedEntry.version, manifestSpec)
+                  ) {
+                    problems.push(`${filePath}: packages.${npmImporterKey || '(root)'}.${field}.${depName} resolves stale version ${show(resolvedEntry.version)} for manifest specifier ${show(manifestSpec)}`)
+                  }
                 }
               }
             }
@@ -2051,7 +2159,18 @@ export function checkNpmLockfileChange(
                 problems.push(`${filePath}: dependencies is missing retained manifest dependency ${show(depName)}`)
               continue
             }
-            if (
+            const unconditionalOv = resolveUnconditionalOverride(rootNpmOverridesObj, depName, rootDepSpecs)
+            if (unconditionalOv !== null) {
+              if (typeof depEntry.version !== 'string' || depEntry.version.trim().length === 0) {
+                problems.push(`${filePath}: dependencies.${depName} is missing valid locked version`)
+              }
+              else if (isSafeRegistrySpecifier(unconditionalOv)) {
+                const concreteVer = extractConcreteLockfileVersion(depEntry.version)
+                if (concreteVer === null || !satisfiesSemverSpecifier(concreteVer, unconditionalOv))
+                  problems.push(`${filePath}: dependencies.${depName} resolves stale version ${show(depEntry.version)} for override ${show(unconditionalOv)}`)
+              }
+            }
+            else if (
               !depSpecs.overriddenDeps?.has(depName.toLowerCase())
               && !rootOverridden?.has(depName.toLowerCase())
             ) {
@@ -2064,6 +2183,75 @@ export function checkNpmLockfileChange(
                   problems.push(`${filePath}: dependencies.${depName} resolves stale version ${show(depEntry.version)} for manifest specifier ${show(manifestSpec)}`)
               }
             }
+          }
+        }
+      }
+    }
+
+    // Validate all locked npm packages against staged root npm `overrides` / `resolutions`.
+    if (rootDepSpecs?.npmOverrides && rootDepSpecs.npmOverrides.size > 0) {
+      for (const [selector, rawTarget] of rootDepSpecs.npmOverrides) {
+        const resolvedTarget = resolveDollarOverrideRef(rawTarget, rootDepSpecs)
+        if (resolvedTarget === null || !isSafeRegistrySpecifier(resolvedTarget) || aliasTarget(resolvedTarget) !== null)
+          continue
+        const { pkgName, selectorRange } = splitOverrideSelector(selector)
+        if (next.lockfileVersion >= 2 && isObject(next.packages)) {
+          for (const [pkgKey, pkgEntry] of Object.entries(next.packages)) {
+            if (npmLockNodeModulesPackage(pkgKey) !== pkgName || !isObject(pkgEntry) || typeof pkgEntry.version !== 'string')
+              continue
+            if (selectorRange === null) {
+              if (!satisfiesSemverSpecifier(pkgEntry.version, resolvedTarget))
+                problems.push(`${filePath}: packages.${pkgKey} resolves ${show(pkgEntry.version)}, which does not satisfy override ${selector}: ${show(resolvedTarget)}`)
+            }
+            else if (satisfiesSemverSpecifier(pkgEntry.version, selectorRange) && !satisfiesSemverSpecifier(pkgEntry.version, resolvedTarget)) {
+              problems.push(`${filePath}: packages.${pkgKey} resolves ${show(pkgEntry.version)}, which does not satisfy versioned override ${selector}: ${show(resolvedTarget)}`)
+            }
+          }
+        }
+        else if (next.lockfileVersion === 1 && isObject(next.dependencies)) {
+          const checkV1Overrides = (where: string, depsObj: JsonObject) => {
+            for (const [depName, depEntry] of Object.entries(depsObj)) {
+              if (!isObject(depEntry))
+                continue
+              if (depName.toLowerCase() === pkgName && typeof depEntry.version === 'string') {
+                const concreteVer = extractConcreteLockfileVersion(depEntry.version)
+                if (concreteVer !== null) {
+                  if (selectorRange === null) {
+                    if (!satisfiesSemverSpecifier(concreteVer, resolvedTarget))
+                      problems.push(`${where}.${depName} resolves ${show(depEntry.version)}, which does not satisfy override ${selector}: ${show(resolvedTarget)}`)
+                  }
+                  else if (satisfiesSemverSpecifier(concreteVer, selectorRange) && !satisfiesSemverSpecifier(concreteVer, resolvedTarget)) {
+                    problems.push(`${where}.${depName} resolves ${show(depEntry.version)}, which does not satisfy versioned override ${selector}: ${show(resolvedTarget)}`)
+                  }
+                }
+              }
+              if (isObject(depEntry.dependencies))
+                checkV1Overrides(`${where}.${depName}.dependencies`, depEntry.dependencies)
+            }
+          }
+          checkV1Overrides(`${filePath}: dependencies`, next.dependencies)
+        }
+      }
+    }
+    if (rootDepSpecs?.npmNestedOverrides && rootDepSpecs.npmNestedOverrides.length > 0 && next.lockfileVersion >= 2 && isObject(next.packages)) {
+      for (const rule of rootDepSpecs.npmNestedOverrides) {
+        const resolvedTarget = resolveDollarOverrideRef(rule.target, rootDepSpecs)
+        if (resolvedTarget === null || !isSafeRegistrySpecifier(resolvedTarget) || aliasTarget(resolvedTarget) !== null)
+          continue
+        for (const [pkgKey, pkgEntry] of Object.entries(next.packages)) {
+          if (npmLockNodeModulesPackage(pkgKey) !== rule.parent || !isObject(pkgEntry))
+            continue
+          if (rule.parentRange !== null && (typeof pkgEntry.version !== 'string' || !satisfiesSemverSpecifier(pkgEntry.version, rule.parentRange)))
+            continue
+          const childEntry = npmLockResolvePackageEntry(next.packages, pkgKey, rule.child)
+          if (!childEntry || typeof childEntry.version !== 'string')
+            continue
+          if (rule.childRange === null) {
+            if (!satisfiesSemverSpecifier(childEntry.version, resolvedTarget))
+              problems.push(`${filePath}: packages.${pkgKey} -> ${rule.child} resolves ${show(childEntry.version)}, which does not satisfy override ${show(resolvedTarget)}`)
+          }
+          else if (satisfiesSemverSpecifier(childEntry.version, rule.childRange) && !satisfiesSemverSpecifier(childEntry.version, resolvedTarget)) {
+            problems.push(`${filePath}: packages.${pkgKey} -> ${rule.child} resolves ${show(childEntry.version)}, which does not satisfy versioned override ${show(resolvedTarget)}`)
           }
         }
       }
