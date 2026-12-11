@@ -870,7 +870,7 @@ describe('cloudflare DO Relay v1', () => {
       drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
     })
 
-    // Case A: cancelOnDisconnect cancels running job when client socket drops
+    // Case A: cancelOnDisconnect grants a 30s reconnect grace window, then cancels running job once grace expires
     await h.fetch('/v1/jobs', {
       method: 'POST',
       headers: {
@@ -886,14 +886,26 @@ describe('cloudflare DO Relay v1', () => {
     )
     expect(actionsClient.res.status).toBe(101)
 
-    await actionsClient.close!(1001, 'GitHub Actions step cancelled')
+    vi.useFakeTimers()
+    try {
+      await actionsClient.close!(1001, 'GitHub Actions step cancelled')
 
-    const cancelFrame = daemon.frames().find(f => f._tag === 'JobCancel' && f.jobId === 'job_cancel_drop')
-    expect(cancelFrame).toEqual({
-      _tag: 'JobCancel',
-      jobId: 'job_cancel_drop',
-      reason: 'Client disconnected.',
-    })
+      // Still alive during the 30s reconnect grace window
+      expect(daemon.frames().find(f => f._tag === 'JobCancel' && f.jobId === 'job_cancel_drop')).toBeUndefined()
+
+      vi.advanceTimersByTime(31_000)
+      await h.relay.alarm()
+
+      const cancelFrame = daemon.frames().find(f => f._tag === 'JobCancel' && f.jobId === 'job_cancel_drop')
+      expect(cancelFrame).toEqual({
+        _tag: 'JobCancel',
+        jobId: 'job_cancel_drop',
+        reason: 'Client disconnected.',
+      })
+    }
+    finally {
+      vi.useRealTimers()
+    }
 
     // Case B: POST /v1/jobs/:id/cancel cancels job and notifies both daemon and subscribed client
     await h.fetch('/v1/jobs', {
@@ -958,6 +970,106 @@ describe('cloudflare DO Relay v1', () => {
         _tag: 'RelayEvent',
         event: { type: 'job.completed', status: 'failed', message: 'Daemon disconnected.' },
       })
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves running jobs across cancelOnDisconnect client reconnect within grace and rebinds pending tool calls after auth', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-client-grace',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+
+    const createdRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_client_grace',
+        trustTier: 'trusted',
+        allowedTools: ['pr-list'],
+      })),
+    })
+    expect(createdRes.status).toBe(201)
+    const created = await createdRes.json() as { toolClientToken?: string }
+    expect(typeof created.toolClientToken).toBe('string')
+
+    const client1 = await h.connectClient(
+      '/ws/client?jobId=job_client_grace&cancelOnDisconnect=1',
+      { authorization: `Bearer ${BRIDGE_SECRET}` },
+    )
+    await client1.send!({
+      _tag: 'ClientSubscribe',
+      jobId: 'job_client_grace',
+      afterSeq: 0,
+      cancelOnDisconnect: true,
+      supportsTools: true,
+      toolClientToken: created.toolClientToken,
+    })
+
+    // Daemon dispatches a tool request to client1
+    await daemon.send({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job_client_grace',
+      callId: 'call_reconnect_1',
+      tool: 'pr-list',
+      args: {},
+    })
+    expect(client1.frames!().some(f => f._tag === 'ToolRequest' && f.callId === 'call_reconnect_1')).toBe(true)
+
+    vi.useFakeTimers()
+    try {
+      // Client1 drops mid-tool and mid-verify
+      await client1.close!(1006, 'Idle edge disconnect')
+      vi.advanceTimersByTime(10_000)
+
+      // Job must NOT be cancelled during grace window
+      expect(daemon.frames().some(f => f._tag === 'JobCancel' && f.jobId === 'job_client_grace')).toBe(false)
+
+      // Replacement client2 reconnects within grace, re-authenticates tool channel, and flushes queued ToolResult + ClientVerifyResult
+      const client2 = await h.connectClient(
+        '/ws/client?jobId=job_client_grace&afterSeq=0&cancelOnDisconnect=1',
+        { authorization: `Bearer ${BRIDGE_SECRET}` },
+      )
+      await client2.send!({
+        _tag: 'ClientSubscribe',
+        jobId: 'job_client_grace',
+        afterSeq: 0,
+        cancelOnDisconnect: true,
+        supportsTools: true,
+        toolClientToken: created.toolClientToken,
+      })
+      expect(client2.frames!().some(f => f._tag === 'RelayReplayDone' && f.toolsBound === true)).toBe(true)
+      await client2.send!({
+        _tag: 'ToolResult',
+        type: 'tool.result',
+        jobId: 'job_client_grace',
+        callId: 'call_reconnect_1',
+        ok: true,
+        output: '[{"number":1}]',
+      })
+      await client2.send!({
+        _tag: 'ClientVerifyResult',
+        jobId: 'job_client_grace',
+        round: 1,
+        passed: true,
+        outputTail: 'tests passed',
+      })
+
+      // Grace alarm later fires but client2 is active -> must NOT cancel
+      vi.advanceTimersByTime(31_000)
+      await h.relay.alarm()
+
+      expect(daemon.frames().some(f => f._tag === 'JobCancel' && f.jobId === 'job_client_grace')).toBe(false)
+      expect(daemon.frames().some(f => f._tag === 'ToolResult' && f.callId === 'call_reconnect_1' && f.ok === true)).toBe(true)
+      expect(daemon.frames().some(f => f._tag === 'JobVerifyFeedback' && f.jobId === 'job_client_grace' && f.passed === true)).toBe(true)
     }
     finally {
       vi.useRealTimers()
@@ -1544,6 +1656,118 @@ describe('cloudflare DO Relay v1', () => {
       ok: false,
       error: expect.stringContaining('untrusted'),
     })
+  })
+
+  it('acknowledges and deduplicates ClientVerifyResult and ToolResult retries and retires prior tool sockets on reconnect', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon()
+    await daemon.send({
+      _tag: 'DaemonHello',
+      protocolVersion: 1,
+      daemonId: 'daemon-dedup',
+      hostname: 'host-dedup',
+      drivers: [{ backend: 'claude', ready: true }],
+      capabilities: {
+        backends: ['claude'],
+        maxConcurrency: 2,
+        acceptsUntrusted: true,
+        supportsVerifyLoop: true,
+      },
+    })
+
+    const createRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_ack_dedup',
+        trustTier: 'trusted',
+        backend: 'claude',
+        allowedTools: ['pr-list'],
+      })),
+    })
+    expect(createRes.status).toBe(201)
+    const created = await createRes.json() as { toolClientToken: string }
+
+    const client1 = await h.connectClient('/ws/client?jobId=job_ack_dedup', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
+    await client1.send!({
+      _tag: 'ClientSubscribe',
+      jobId: 'job_ack_dedup',
+      afterSeq: 0,
+      supportsTools: true,
+      toolClientToken: created.toolClientToken,
+    })
+
+    // 1. ToolRequest dispatched to client1, then client2 reconnects and takes over
+    await daemon.send({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job_ack_dedup',
+      callId: 'call-dedup-1',
+      tool: 'pr-list',
+      args: {},
+    })
+    expect(client1.frames!().some(f => f._tag === 'ToolRequest' && f.callId === 'call-dedup-1')).toBe(true)
+
+    const client2 = await h.connectClient('/ws/client?jobId=job_ack_dedup', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
+    await client2.send!({
+      _tag: 'ClientSubscribe',
+      jobId: 'job_ack_dedup',
+      afterSeq: 0,
+      supportsTools: true,
+      toolClientToken: created.toolClientToken,
+    })
+    expect(client2.frames!().some(f => f._tag === 'RelayReplayDone' && f.toolsBound === true)).toBe(true)
+
+    // Subsequent ToolRequest must route to client2, not retired client1
+    await daemon.send({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job_ack_dedup',
+      callId: 'call-dedup-2',
+      tool: 'pr-list',
+      args: {},
+    })
+    expect(client2.frames!().some(f => f._tag === 'ToolRequest' && f.callId === 'call-dedup-2')).toBe(true)
+    expect(client1.frames!().some(f => f._tag === 'ToolRequest' && f.callId === 'call-dedup-2')).toBe(false)
+
+    // 2. Sending ToolResult twice on client2 ACKs both and delivers once to daemon without RelayError
+    const toolResultFrame = {
+      _tag: 'ToolResult' as const,
+      type: 'tool.result' as const,
+      jobId: 'job_ack_dedup',
+      callId: 'call-dedup-1',
+      ok: true,
+      output: '[]',
+    }
+    await client2.send!(toolResultFrame)
+    await client2.send!(toolResultFrame)
+
+    const toolAcks = client2.frames!().filter(f => f._tag === 'RelayAck' && f.kind === 'tool_result' && f.callId === 'call-dedup-1')
+    expect(toolAcks).toHaveLength(2)
+    expect(client2.frames!().some(f => f._tag === 'RelayError')).toBe(false)
+    expect(daemon.frames().filter(f => f._tag === 'ToolResult' && f.callId === 'call-dedup-1')).toHaveLength(1)
+
+    // 3. Sending ClientVerifyResult twice for round 1 ACKs both and delivers JobVerifyFeedback once
+    const verifyFrame = {
+      _tag: 'ClientVerifyResult' as const,
+      jobId: 'job_ack_dedup',
+      round: 1,
+      passed: true,
+      outputTail: 'all green',
+    }
+    await client2.send!(verifyFrame)
+    await client2.send!(verifyFrame)
+
+    const verifyAcks = client2.frames!().filter(f => f._tag === 'RelayAck' && f.kind === 'verify_result' && f.round === 1)
+    expect(verifyAcks).toHaveLength(2)
+    expect(daemon.frames().filter(f => f._tag === 'JobVerifyFeedback' && f.round === 1)).toHaveLength(1)
   })
 
   it('matches daemons to jobs using per-driver trustTiers eligibility', async () => {

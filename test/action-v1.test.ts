@@ -6051,4 +6051,403 @@ export default async function () {
     expect(byCallId.get('c-over-1')?.ok).toBe(false)
     expect(String(byCallId.get('c-over-1')?.error ?? '')).toContain('Maximum brokered tool call limit (1)')
   })
+
+  it('sends periodic ClientPing keepalives during async verify, handles RelayPong, and flushes queued ClientVerifyResult after reconnect with refreshed OIDC token and exponential backoff', async () => {
+    let oidcMintCount = 0
+    let registeredJobId = 'job-keepalive-1'
+    const fetchFn: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.startsWith('https://oidc.example/token')) {
+        oidcMintCount++
+        return new Response(JSON.stringify({ value: `oidc-jwt-${oidcMintCount}` }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+        const spec = JSON.parse(String(init.body ?? '{}')) as { id?: string }
+        if (spec.id)
+          registeredJobId = spec.id
+        return new Response(JSON.stringify({ jobId: registeredJobId, state: 'queued', daemonOnline: true, connectedWorkers: 1 }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 })
+    }
+
+    const sockets: MockActionSocket[] = []
+    const authHeaders: Array<string | undefined> = []
+    const logs: string[] = []
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-keepalive-ws-'))
+    let verifyRelease!: () => void
+    const verifyStarted = new Promise<void>((resolveStarted) => {
+      verifyRelease = resolveStarted
+    })
+    let finishVerify!: () => void
+    const verifyDoneGate = new Promise<void>((resolveDone) => {
+      finishVerify = resolveDone
+    })
+
+    try {
+      const resPromise = runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+        workspaceDir: wsDir,
+        prompt: 'Fix bug',
+        verifyCommand: 'pnpm test:run',
+        allowedOutputs: ['propose_patch'],
+        skipSnapshot: true,
+        dryRun: true,
+        oidcRequestUrl: 'https://oidc.example/token',
+        oidcRequestToken: 'actions-request-token',
+        keepaliveIntervalMs: 25,
+        reconnectDelayMs: 15,
+        maxReconnectDelayMs: 60,
+        fetch: fetchFn,
+        onLog: line => logs.push(line),
+        runVerify: async () => {
+          verifyRelease()
+          await verifyDoneGate
+          return { passed: true, output: 'all tests passed' }
+        },
+        createWebSocket: (url, wsOpts) => {
+          const sock = new MockActionSocket(url)
+          const idx = sockets.length
+          sockets.push(sock)
+          authHeaders.push(wsOpts?.headers?.authorization)
+          const originalSend = sock.send.bind(sock)
+          sock.send = (data: string) => {
+            originalSend(data)
+            const frame = JSON.parse(data) as Record<string, unknown>
+            if (frame._tag === 'ClientPing') {
+              sock.receive({ _tag: 'RelayPong', ts: Number(frame.ts) })
+            }
+            else if (frame._tag === 'ClientVerifyResult' && frame.passed === true) {
+              queueMicrotask(() => {
+                sock.receive({
+                  _tag: 'RelayEvent',
+                  event: { seq: 3, ts: Date.now(), jobId: registeredJobId, type: 'job.completed', status: 'succeeded' },
+                })
+              })
+            }
+          }
+          queueMicrotask(() => {
+            if (idx === 1) {
+              // Simulate a transient connect failure before attempt 2 succeeds (tests exponential backoff)
+              sock.close()
+              return
+            }
+            sock.open()
+            if (idx === 0) {
+              sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId: registeredJobId, type: 'job.claimed', daemonId: 'd1', backend: 'codex' } })
+              sock.receive({
+                _tag: 'RelayEvent',
+                event: {
+                  seq: 2,
+                  ts: 2,
+                  jobId: registeredJobId,
+                  type: 'job.proposal',
+                  round: 1,
+                  proposal: {
+                    type: 'propose_patch',
+                    title: 'Fix test',
+                    body: 'Body',
+                    diff: 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n',
+                  },
+                },
+              })
+            }
+          })
+          return sock
+        },
+      })
+
+      await verifyStarted
+      // Allow multiple ClientPing/RelayPong keepalive ticks while verify is running
+      await new Promise(resolveWait => setTimeout(resolveWait, 85))
+      const firstPings = sockets[0]!.sent.filter(f => f._tag === 'ClientPing')
+      expect(firstPings.length).toBeGreaterThanOrEqual(2)
+
+      // Drop socket 0 mid-verify, then finish verify while disconnected -> ClientVerifyResult must queue & flush on reconnect
+      sockets[0]!.close()
+      finishVerify()
+
+      const res = await resPromise
+      expect(res._tag).toBe('Ok')
+      if (res._tag === 'Ok') {
+        expect(res.value.status).toBe('succeeded')
+        expect(res.value.verifyRounds).toHaveLength(1)
+        expect(res.value.verifyRounds[0]?.passed).toBe(true)
+      }
+      // Reconnect attempted twice (15ms then 30ms backoff) and refreshed OIDC tokens
+      expect(sockets.length).toBeGreaterThanOrEqual(3)
+      expect(authHeaders[0]).toBe('Bearer oidc-jwt-1')
+      expect(authHeaders[2]).toBe('Bearer oidc-jwt-3')
+      expect(logs.some(l => l.includes('in 15ms'))).toBe(true)
+      expect(logs.some(l => l.includes('in 30ms'))).toBe(true)
+      // Final reconnected socket sent ClientSubscribe followed by the queued ClientVerifyResult
+      const finalSent = sockets[2]!.sent
+      expect(finalSent[0]?._tag).toBe('ClientSubscribe')
+      expect(finalSent.some(f => f._tag === 'ClientVerifyResult' && f.passed === true)).toBe(true)
+    }
+    finally {
+      await rm(wsDir, { recursive: true, force: true })
+    }
+  })
+
+  it('queues ToolResult across reconnect until RelayReplayDone acknowledges toolsBound', async () => {
+    let registeredJobId = 'job-tool-rebind-1'
+    const fetchFn: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+        const spec = JSON.parse(String(init.body ?? '{}')) as { id?: string }
+        if (spec.id)
+          registeredJobId = spec.id
+        return new Response(JSON.stringify({
+          jobId: registeredJobId,
+          state: 'queued',
+          daemonOnline: true,
+          connectedWorkers: 1,
+          toolClientToken: 'tool-chan-tok-1',
+        }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 })
+    }
+
+    let toolStartedResolve!: () => void
+    const toolStarted = new Promise<void>((resolveStarted) => {
+      toolStartedResolve = resolveStarted
+    })
+    let toolFinishResolve!: () => void
+    const toolFinishGate = new Promise<void>((resolveFinish) => {
+      toolFinishResolve = resolveFinish
+    })
+    const customRegistry = createPulldToolRegistry([
+      definePulldTool({
+        name: 'slow-probe',
+        description: 'Slow read tool',
+        run: async () => {
+          toolStartedResolve()
+          await toolFinishGate
+          return '{"ok":true}'
+        },
+      }),
+    ])
+
+    const sockets: MockActionSocket[] = []
+    let sawPrematureToolResult = false
+
+    const resPromise = runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Inspect',
+      allowedTools: ['slow-probe'],
+      toolRegistry: customRegistry,
+      skipSnapshot: true,
+      dryRun: true,
+      relayToken: 'static-client-token',
+      reconnectDelayMs: 10,
+      fetch: fetchFn,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const idx = sockets.length
+        sockets.push(sock)
+        let toolsBoundAcked = false
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as Record<string, unknown>
+          if (idx === 1 && frame._tag === 'ToolResult') {
+            if (!toolsBoundAcked)
+              sawPrematureToolResult = true
+            queueMicrotask(() => {
+              sock.receive({
+                _tag: 'RelayEvent',
+                event: { seq: 2, ts: Date.now(), jobId: registeredJobId, type: 'job.completed', status: 'succeeded' },
+              })
+            })
+          }
+          if (idx === 1 && frame._tag === 'ClientSubscribe') {
+            // Simulate initial connect RelayReplayDone (toolsBound absent) followed by async auth RelayReplayDone (toolsBound: true)
+            setTimeout(() => {
+              sock.receive({ _tag: 'RelayReplayDone', jobId: registeredJobId, lastSeq: 1, state: 'running' })
+              setTimeout(() => {
+                toolsBoundAcked = true
+                sock.receive({ _tag: 'RelayReplayDone', jobId: registeredJobId, lastSeq: 1, state: 'running', toolsBound: true })
+              }, 20)
+            }, 15)
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          if (idx === 0) {
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId: registeredJobId, type: 'job.claimed', daemonId: 'd1', backend: 'codex' } })
+            sock.receive({ _tag: 'ToolRequest', type: 'tool.request', jobId: registeredJobId, callId: 'call-rebind-1', tool: 'slow-probe', args: {} })
+          }
+        })
+        return sock
+      },
+    })
+
+    await toolStarted
+    // Drop socket 0 while tool is in flight, then finish tool while disconnected
+    sockets[0]!.close()
+    toolFinishResolve()
+
+    const res = await resPromise
+    expect(res._tag).toBe('Ok')
+    expect(sawPrematureToolResult).toBe(false)
+    expect(sockets).toHaveLength(2)
+    expect(sockets[1]!.sent[0]?._tag).toBe('ClientSubscribe')
+    expect(sockets[1]!.sent.some(f => f._tag === 'ToolResult' && f.callId === 'call-rebind-1' && f.ok === true)).toBe(true)
+  })
+
+  it('retains ClientVerifyResult and ToolResult across socket drop until RelayAck arrives', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-ack-retry-ws-'))
+    let registeredJobId = 'job-ack-retry-1'
+    let toolResultCount = 0
+    let verifyResultCount = 0
+    const sockets: MockActionSocket[] = []
+
+    const customRegistry = createPulldToolRegistry([
+      definePulldTool({
+        name: 'fast-probe',
+        description: 'Fast probe for ack retry test',
+        args: {},
+        async run() {
+          return 'probe-ok'
+        },
+      }),
+    ])
+
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as { id?: string }
+        if (body.id)
+          registeredJobId = body.id
+        return new Response(JSON.stringify({
+          jobId: registeredJobId,
+          state: 'queued',
+          daemonOnline: true,
+          connectedWorkers: 1,
+          toolClientToken: 'tool-token-ack-retry',
+        }), { status: 201, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const diff = 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n # test\n+ack-retry\n'
+
+    try {
+      const res = await runAction({
+        relayUrl: 'https://relay.example.com',
+        repository: 'acme/app',
+        headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+        workspaceDir: wsDir,
+        prompt: 'Test ack-retained replay',
+        trustTier: 'trusted',
+        allowedTools: ['fast-probe'],
+        allowedOutputs: ['propose_patch'],
+        toolRegistry: customRegistry,
+        verifyCommand: 'pnpm test:run',
+        runVerify: async () => ({ passed: true, output: 'ack-retry verified' }),
+        skipSnapshot: true,
+        dryRun: true,
+        relayToken: 'static-client-token',
+        reconnectDelayMs: 10,
+        fetch: fetchFn,
+        onLog: () => {},
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          const idx = sockets.length
+          sockets.push(sock)
+          const originalSend = sock.send.bind(sock)
+          sock.send = (data: string) => {
+            originalSend(data)
+            const frame = JSON.parse(data) as Record<string, unknown>
+            if (frame._tag === 'ToolResult') {
+              toolResultCount++
+              if (idx === 0) {
+                // Socket 0 accepted send() locally, then dropped BEFORE Relay acknowledged it
+                queueMicrotask(() => sock.close())
+              }
+              else if (idx === 1) {
+                // Socket 1 receives RelayAck for the replayed ToolResult, then emits a patch proposal to trigger verify
+                queueMicrotask(() => {
+                  sock.receive({ _tag: 'RelayAck', jobId: registeredJobId, kind: 'tool_result', callId: 'call-ack-1' })
+                  sock.receive({
+                    _tag: 'RelayEvent',
+                    event: {
+                      seq: 2,
+                      ts: Date.now(),
+                      jobId: registeredJobId,
+                      type: 'job.proposal',
+                      round: 1,
+                      proposal: {
+                        type: 'propose_patch',
+                        branchName: 'pulld/ack-retry',
+                        title: 'Ack retry patch',
+                        body: 'Test',
+                        diff,
+                      },
+                    },
+                  })
+                })
+              }
+            }
+            else if (frame._tag === 'ClientVerifyResult') {
+              verifyResultCount++
+              if (idx === 1) {
+                // Socket 1 accepted ClientVerifyResult locally, then dropped BEFORE Relay acknowledged it
+                queueMicrotask(() => sock.close())
+              }
+              else if (idx === 2) {
+                // Socket 2 receives RelayAck for the replayed ClientVerifyResult and completes job
+                queueMicrotask(() => {
+                  sock.receive({ _tag: 'RelayAck', jobId: registeredJobId, kind: 'verify_result', round: 1 })
+                  sock.receive({
+                    _tag: 'RelayEvent',
+                    event: { seq: 3, ts: Date.now(), jobId: registeredJobId, type: 'job.completed', status: 'succeeded' },
+                  })
+                })
+              }
+            }
+            else if (frame._tag === 'ClientSubscribe' && idx >= 1) {
+              queueMicrotask(() => {
+                sock.receive({ _tag: 'RelayReplayDone', jobId: registeredJobId, lastSeq: idx, state: 'running', toolsBound: true })
+              })
+            }
+          }
+          queueMicrotask(() => {
+            sock.open()
+            if (idx === 0) {
+              sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId: registeredJobId, type: 'job.claimed', daemonId: 'd1', backend: 'codex' } })
+              sock.receive({ _tag: 'ToolRequest', type: 'tool.request', jobId: registeredJobId, callId: 'call-ack-1', tool: 'fast-probe', args: {} })
+            }
+          })
+          return sock
+        },
+      })
+
+      expect(res._tag).toBe('Ok')
+      expect(sockets).toHaveLength(3)
+      // ToolResult was sent on socket 0 (dropped unacked), replayed on socket 1 (acked), and NOT replayed on socket 2
+      expect(toolResultCount).toBe(2)
+      expect(sockets[2]!.sent.some(f => f._tag === 'ToolResult')).toBe(false)
+      // ClientVerifyResult was sent on socket 1 (dropped unacked) and replayed on socket 2 (acked)
+      expect(verifyResultCount).toBe(2)
+      expect(sockets[2]!.sent.some(f => f._tag === 'ClientVerifyResult' && f.round === 1 && f.passed === true)).toBe(true)
+    }
+    finally {
+      await rm(wsDir, { recursive: true, force: true })
+    }
+  })
 })

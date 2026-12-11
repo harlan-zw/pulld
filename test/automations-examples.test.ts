@@ -2,11 +2,12 @@ import type { StateIssueContext } from '../src/action.ts'
 import type { AutomationProcessRunner } from '../src/automation.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
-import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
+import { parse as parseYaml } from 'yaml'
 import { parseScriptEnvInput, runAction, runActionFromEnv } from '../src/action.ts'
 import { loadRepoToolModule, runAutomationModule, runBuiltinAutomationModule } from '../src/automation.ts'
 import { stripSqlLiterals } from '../src/automations/d1-query-review.ts'
@@ -200,8 +201,10 @@ describe('examples/automations/sentry.ts', () => {
       expect(active.value.tools.map(t => t.name)).toEqual(['sentry-issue'])
       expect(active.value.decision._tag).toBe('InvokeAgent')
       if (active.value.decision._tag === 'InvokeAgent') {
-        expect(active.value.decision.allowedTools).toEqual(['sentry-issue'])
+        expect(active.value.decision.allowedTools).toEqual(['sentry-issue', 'pr-list'])
         expect(active.value.decision.allowedOutputs).toEqual(['propose_patch', 'upsert_issue', 'comment'])
+        expect(active.value.decision.prompt).toContain('shortId')
+        expect(active.value.decision.prompt).toContain('permalink')
         expect(active.value.decision.context?.projects).toEqual(['web', 'worker'])
         expect(Array.isArray(active.value.decision.context?.issues)).toBe(true)
         expect((active.value.decision.context?.issues as unknown[]).length).toBe(2)
@@ -227,6 +230,282 @@ describe('examples/automations/sentry.ts', () => {
     if (closed._tag === 'Ok') {
       expect(closed.value.decision._tag).toBe('CloseStateIssue')
     }
+  })
+
+  it('enforces weekly zero-token dedup, top-8 frequency sorting, org-scoped tool lookup, project allowlist, and event PII redaction', async () => {
+    const requestedUrls: string[] = []
+    let eventStatus = 200
+    let issueProjectSlug = 'web'
+
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url = requestUrl(input)
+      requestedUrls.push(url)
+      if (url.includes('/projects/acme/web/issues/')) {
+        return jsonResponse([
+          { id: '101', shortId: 'WEB-1', title: 'Low freq', count: '3', culprit: 'a.ts', lastSeen: '2026-12-10T01:00:00Z', permalink: 'https://sentry.io/issues/101/' },
+          { id: '102', shortId: 'WEB-2', title: 'Top crash', count: '500', culprit: 'b.ts', lastSeen: '2026-12-10T02:00:00Z', permalink: 'https://sentry.io/issues/102/' },
+          { id: '103', shortId: 'WEB-3', title: 'Mid 1', count: '50', culprit: 'c.ts', lastSeen: '2026-12-10T03:00:00Z', permalink: 'https://sentry.io/issues/103/' },
+          { id: '104', shortId: 'WEB-4', title: 'Mid 2', count: '40', culprit: 'd.ts', lastSeen: '2026-12-10T04:00:00Z', permalink: 'https://sentry.io/issues/104/' },
+          { id: '105', shortId: 'WEB-5', title: 'Mid 3', count: '30', culprit: 'e.ts', lastSeen: '2026-12-10T05:00:00Z', permalink: 'https://sentry.io/issues/105/' },
+        ])
+      }
+      if (url.includes('/projects/acme/worker/issues/')) {
+        return jsonResponse([
+          { id: '201', shortId: 'WRK-1', title: 'Worker 1', count: '250', culprit: 'w1.ts', lastSeen: '2026-12-10T01:00:00Z', permalink: 'https://sentry.io/issues/201/' },
+          { id: '202', shortId: 'WRK-2', title: 'Worker 2', count: '120', culprit: 'w2.ts', lastSeen: '2026-12-10T02:00:00Z', permalink: 'https://sentry.io/issues/202/' },
+          { id: '203', shortId: 'WRK-3', title: 'Worker 3', count: '90', culprit: 'w3.ts', lastSeen: '2026-12-10T03:00:00Z', permalink: 'https://sentry.io/issues/203/' },
+          { id: '204', shortId: 'WRK-4', title: 'Worker 4', count: '20', culprit: 'w4.ts', lastSeen: '2026-12-10T04:00:00Z', permalink: 'https://sentry.io/issues/204/' },
+          { id: '205', shortId: 'WRK-5', title: 'Worker 5', count: '10', culprit: 'w5.ts', lastSeen: '2026-12-10T05:00:00Z', permalink: 'https://sentry.io/issues/205/' },
+        ])
+      }
+      if (url.endsWith('/organizations/acme/issues/102/')) {
+        return jsonResponse({
+          id: '102',
+          shortId: 'WEB-2',
+          title: 'Top crash',
+          culprit: 'b.ts',
+          level: 'error',
+          status: 'unresolved',
+          count: '500',
+          userCount: 42,
+          firstSeen: '2026-12-01T00:00:00Z',
+          lastSeen: '2026-12-10T02:00:00Z',
+          permalink: 'https://sentry.io/issues/102/',
+          project: { slug: issueProjectSlug },
+          metadata: { rawPiiField: 'customer@example.com' },
+          assignedTo: { email: 'owner@example.com' },
+        })
+      }
+      if (url.endsWith('/organizations/acme/issues/102/events/latest/')) {
+        if (eventStatus !== 200)
+          return new Response('event failure', { status: eventStatus })
+        return jsonResponse({
+          eventID: 'evt-1',
+          dateCreated: '2026-12-10T02:00:00Z',
+          message: 'TypeError boom for customer-msg@example.com from 203.0.113.42 and 2001:db8::42',
+          release: { version: '1.2.3 (dev@release.example.com)' },
+          tags: [
+            { key: 'environment', value: 'production' },
+            { key: 'url', value: 'https://user:pass@example.com/app?email=query@example.com&token=abc#frag' },
+            { key: 'user_email', value: 'pii-tag@example.com' },
+            { key: 'client_ip', value: '198.51.100.42' },
+          ],
+          context: {
+            authToken: 'secret-jwt-value',
+            userEmail: 'alice@example.com',
+            cookieHeader: 'sid=abc',
+            sessionDsn: 'https://dsn',
+            customerName: 'Jane Customer',
+            phone: '+1-555-0199',
+            nestedObj: { shouldDrop: true },
+            component: 'x'.repeat(250),
+            statusCode: 500,
+            handled: false,
+            method: 'POST',
+            route: '/api/check',
+            stage: 'render',
+            service: 'web',
+            region: 'iad',
+            version: 'dropped-beyond-8',
+          },
+          entries: [{
+            type: 'exception',
+            data: {
+              values: Array.from({ length: 4 }, (_, exIdx) => ({
+                type: `Err${exIdx}`,
+                value: `msg-${exIdx} for ex-pii@example.com`,
+                stacktrace: {
+                  frames: Array.from({ length: 15 }, (_, fIdx) => ({
+                    filename: `file-${fIdx}.ts`,
+                    function: `fn${fIdx}`,
+                    lineNo: fIdx + 1,
+                    colNo: 2,
+                    inApp: fIdx === 14,
+                    pre_context: exIdx === 0 && fIdx === 14 ? ['p1', 'p2', 'p3', 'p4', 'p5'.repeat(150)] : undefined,
+                    context_line: exIdx === 0 && fIdx === 14 ? 'c'.repeat(300) : undefined,
+                    post_context: exIdx === 0 && fIdx === 14 ? ['a1'.repeat(150), 'a2', 'a3', 'a4'] : undefined,
+                  })),
+                },
+              })),
+            },
+          }],
+        })
+      }
+      return jsonResponse({ error: 'unexpected' }, 404)
+    }
+
+    for (const mode of ['builtin', 'example'] as const) {
+      const env = { PATH: process.env.PATH, SENTRY_ORG: 'acme', SENTRY_PROJECTS: 'web,worker' }
+      const runSentry = (stateIssue: StateIssueContext | null = null, allowedTools?: readonly string[]) => mode === 'builtin'
+        ? runBuiltinAutomationModule({
+            routine: 'sentry',
+            workspaceDir: REPO_ROOT,
+            repository: 'acme/site',
+            headSha: 'abc1234',
+            stateIssue,
+            ...(allowedTools !== undefined ? { allowedTools } : {}),
+            scriptEnv: { SENTRY_ORG: 'acme', SENTRY_PROJECTS: 'web,worker' },
+            toolSecrets: { SENTRY_AUTH_TOKEN: secret },
+            strictToolSecrets: true,
+            fetch: mockFetch,
+          })
+        : runAutomationModule({
+            scriptPath: 'examples/automations/sentry.ts',
+            workspaceDir: REPO_ROOT,
+            repository: 'acme/site',
+            headSha: 'abc1234',
+            stateIssue,
+            ...(allowedTools !== undefined ? { allowedTools } : {}),
+            env,
+            toolSecrets: { SENTRY_AUTH_TOKEN: secret },
+            strictToolSecrets: true,
+            fetch: mockFetch,
+          })
+
+      // 1. Sorts descending by count and caps to top 8 across projects
+      const active = await runSentry(null)
+      expect(active._tag).toBe('Ok')
+      if (active._tag !== 'Ok')
+        throw new Error('expected Ok')
+      expect(active.value.decision._tag).toBe('InvokeAgent')
+      if (active.value.decision._tag === 'InvokeAgent') {
+        expect(active.value.decision.allowedTools).toEqual(['sentry-issue', 'pr-list'])
+        const issues = active.value.decision.context?.issues as Array<Record<string, unknown>>
+        expect(issues).toHaveLength(8)
+        expect(issues.map(i => i.shortId)).toEqual(['WEB-2', 'WRK-1', 'WRK-2', 'WRK-3', 'WEB-3', 'WEB-4', 'WEB-5', 'WRK-4'])
+        expect(issues[0]).toMatchObject({
+          project: 'web',
+          id: '102',
+          shortId: 'WEB-2',
+          count: '500',
+          lastSeen: '2026-12-10T02:00:00Z',
+          permalink: 'https://sentry.io/issues/102/',
+        })
+      }
+
+      // 1b. Respects explicit workflow tool allowlist ceiling omitting pr-list
+      const restrictedTools = await runSentry(null, ['sentry-issue'])
+      expect(restrictedTools._tag).toBe('Ok')
+      if (restrictedTools._tag === 'Ok' && restrictedTools.value.decision._tag === 'InvokeAgent')
+        expect(restrictedTools.value.decision.allowedTools).toEqual(['sentry-issue'])
+
+      // 2. Recent state issue tracking all top 8 issues -> zero-token Skip
+      const recentTrackedIssue: StateIssueContext = {
+        ...makeStateIssue('sentry', 'Tracked: WEB-2 WRK-1 WRK-2 WRK-3 WEB-3 WEB-4 WEB-5 204'),
+        updatedAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(),
+      }
+      const skipped = await runSentry(recentTrackedIssue)
+      expect(skipped._tag).toBe('Ok')
+      if (skipped._tag === 'Ok')
+        expect(skipped.value.decision).toEqual({ _tag: 'Skip' })
+
+      // 3. Weekly refresh (>= 7 days old) -> invokes agent even when all issues are tracked
+      const staleTrackedIssue: StateIssueContext = {
+        ...recentTrackedIssue,
+        updatedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+      }
+      const refreshed = await runSentry(staleTrackedIssue)
+      expect(refreshed._tag).toBe('Ok')
+      if (refreshed._tag === 'Ok')
+        expect(refreshed.value.decision._tag).toBe('InvokeAgent')
+
+      // 4. sentry-issue tool validation, org-scoped endpoints, allowlists, and PII redaction
+      const registry = createPulldToolRegistry(active.value.tools)
+      const toolCtx = {
+        repository: 'acme/site',
+        workspaceDir: REPO_ROOT,
+        scriptEnv: { SENTRY_ORG: 'acme', SENTRY_PROJECTS: 'web,worker' },
+        toolSecrets: { SENTRY_AUTH_TOKEN: secret },
+        strictToolSecrets: true,
+        fetch: mockFetch,
+      }
+
+      const badId = await registry.execute('sentry-issue', { 'issue-id': '../102' }, toolCtx)
+      expect(badId.ok).toBe(false)
+
+      issueProjectSlug = 'web'
+      eventStatus = 200
+      const okLookup = await registry.execute('sentry-issue', { 'issue-id': '102' }, toolCtx)
+      expect(okLookup.ok).toBe(true)
+      if (okLookup.ok) {
+        const parsed = JSON.parse(okLookup.output) as {
+          issue: Record<string, unknown>
+          latestEvent: {
+            dateCreated: string
+            release: string
+            tags: Array<{ key: string, value: string }>
+            extra: Record<string, unknown>
+            exceptions: Array<{ frames: Array<{ preContext?: string[], contextLine?: string, postContext?: string[] }> }>
+          }
+        }
+        expect(Object.keys(parsed.issue).sort()).toEqual([
+          'count',
+          'culprit',
+          'firstSeen',
+          'id',
+          'lastSeen',
+          'level',
+          'permalink',
+          'project',
+          'shortId',
+          'status',
+          'title',
+          'userCount',
+        ])
+        expect(okLookup.output).not.toContain('customer@example.com')
+        expect(okLookup.output).not.toContain('customer-msg@example.com')
+        expect(okLookup.output).not.toContain('203.0.113.42')
+        expect(okLookup.output).not.toContain('2001:db8::42')
+        expect(okLookup.output).not.toContain('dev@release.example.com')
+        expect(parsed.latestEvent.dateCreated).toBe('2026-12-10T02:00:00Z')
+        expect(parsed.latestEvent.release).toContain('1.2.3')
+        expect(okLookup.output).not.toContain('query@example.com')
+        expect(okLookup.output).not.toContain('ex-pii@example.com')
+        expect(okLookup.output).not.toContain('user:pass')
+        expect(okLookup.output).not.toContain('pii-tag@example.com')
+        expect(okLookup.output).not.toContain('198.51.100.42')
+        expect(okLookup.output).not.toContain('secret-jwt-value')
+        expect(okLookup.output).not.toContain('alice@example.com')
+        expect(okLookup.output).not.toContain('Jane Customer')
+        expect(okLookup.output).not.toContain('+1-555-0199')
+        expect(okLookup.output).not.toContain('dropped-beyond-8')
+        expect(parsed.latestEvent.tags).toEqual([
+          { key: 'environment', value: 'production' },
+          { key: 'url', value: 'https://example.com' },
+        ])
+        expect(Object.keys(parsed.latestEvent.extra)).toHaveLength(8)
+        expect(String(parsed.latestEvent.extra.component)).toHaveLength(200)
+        expect(parsed.latestEvent.exceptions).toHaveLength(3)
+        expect(parsed.latestEvent.exceptions[0]!.frames).toHaveLength(12)
+        const lastFrame = parsed.latestEvent.exceptions[0]!.frames[11]!
+        expect(lastFrame.preContext).toHaveLength(3)
+        expect(lastFrame.preContext![2]).toHaveLength(240)
+        expect(lastFrame.contextLine).toHaveLength(240)
+        expect(lastFrame.postContext).toHaveLength(3)
+        expect(lastFrame.postContext![0]).toHaveLength(240)
+      }
+
+      // 404 on latest event returns latestEvent: null
+      eventStatus = 404
+      const noEvent = await registry.execute('sentry-issue', { 'issue-id': '102' }, toolCtx)
+      expect(noEvent.ok).toBe(true)
+      if (noEvent.ok)
+        expect((JSON.parse(noEvent.output) as { latestEvent: unknown }).latestEvent).toBeNull()
+
+      // Non-404 on latest event throws
+      eventStatus = 500
+      const eventErr = await registry.execute('sentry-issue', { 'issue-id': '102' }, toolCtx)
+      expect(eventErr.ok).toBe(false)
+
+      // Out-of-scope project in same org is rejected
+      eventStatus = 200
+      issueProjectSlug = 'billing-private'
+      const forbiddenProject = await registry.execute('sentry-issue', { 'issue-id': '102' }, toolCtx)
+      expect(forbiddenProject.ok).toBe(false)
+    }
+
+    expect(requestedUrls.some(u => u.endsWith('/organizations/acme/issues/102/'))).toBe(true)
+    expect(requestedUrls.some(u => u.endsWith('/organizations/acme/issues/102/events/latest/'))).toBe(true)
   })
 
   it('does not leak SENTRY_AUTH_TOKEN on HTTP failure', async () => {
@@ -1007,6 +1286,36 @@ describe('examples/automations/d1-query-review.ts', () => {
     expect(stripSqlLiterals('UPDATE "users" SET "name" = "Alice" WHERE id = 7')).toBe(
       'UPDATE "users" SET "name" = ? WHERE id = ?',
     )
+    expect(stripSqlLiterals('UPDATE "users" SET "name" = \'Alice\', "email" = \'alice@example.com\' WHERE id = 7')).toBe(
+      'UPDATE "users" SET "name" = \'?\', "email" = \'?\' WHERE id = ?',
+    )
+    expect(stripSqlLiterals('UPDATE "users" SET "name" = \'Bob\', "bio" = \'hi\' WHERE id = 8')).toBe(
+      'UPDATE "users" SET "name" = \'?\', "bio" = \'?\' WHERE id = ?',
+    )
+    expect(stripSqlLiterals('UPDATE "users" SET "name" = "Alice", "email" = "alice@example.com" WHERE "bob@example.com" = name')).toBe(
+      'UPDATE "users" SET "name" = ?, "email" = ? WHERE ? = name',
+    )
+    expect(stripSqlLiterals('UPDATE "users" SET ("name", "email") = ("Alice", "alice@example.com") WHERE id = 1')).toBe(
+      'UPDATE "users" SET ("name", "email") = (?, ?) WHERE id = ?',
+    )
+    expect(stripSqlLiterals('UPDATE "users" SET "a" = fn(1, "secret" = 2), "b" = CASE WHEN x = 1 THEN 2 ELSE 3 END, "c" = (SELECT 1 FROM "t" WHERE "secret2" = k), "d" = "secret3"')).toBe(
+      'UPDATE "users" SET "a" = fn(?, ? = ?), "b" = CASE WHEN x = ? THEN ? ELSE ? END, "c" = (SELECT ? FROM "t" WHERE ? = k), "d" = ?',
+    )
+    expect(stripSqlLiterals('INSERT INTO "users" VALUES (1) ON CONFLICT(id) DO UPDATE SET "a" = excluded."a", "b" = "secret"')).toBe(
+      'INSERT INTO "users" VALUES (?) ON CONFLICT(id) DO UPDATE SET "a" = excluded."a", "b" = ?',
+    )
+    expect(stripSqlLiterals('SELECT a, "secret" = 1 FROM "users"')).toBe(
+      'SELECT a, ? = ? FROM "users"',
+    )
+    expect(stripSqlLiterals('SELECT :set, "secret" = 1, ("secret1", "secret2") = (1, 2) FROM "users"')).toBe(
+      'SELECT :set, ? = ?, (?, ?) = (?, ?) FROM "users"',
+    )
+    expect(stripSqlLiterals('SELECT @set, "secret" = 1 FROM "users"')).toBe(
+      'SELECT @set, ? = ? FROM "users"',
+    )
+    expect(stripSqlLiterals('SELECT set, "secret" = 1 FROM "users"')).toBe(
+      'SELECT set, ? = ? FROM "users"',
+    )
     expect(stripSqlLiterals('INSERT INTO "audit_log" VALUES ("secret@example.com", "token-xyz")')).toBe(
       'INSERT INTO "audit_log" VALUES (?, ?)',
     )
@@ -1350,6 +1659,37 @@ describe('examples/automations/d1-query-review.ts', () => {
     expect(nextDayResumeRes._tag).toBe('Ok')
     if (nextDayResumeRes._tag === 'Ok')
       expect(nextDayResumeRes.value.decision._tag).toBe('CloseStateIssue')
+
+    // 2b. Exact 7-day weekly continuation (2026-12-17 after 2026-12-10): opens fresh current weekly window
+    // (currentStart 2026-12-10) instead of skipping the week by reusing 2026-12-10, advances round-robin to db-03..db-04,
+    // and clears cursor without prematurely closing the issue.
+    queriedDbs = []
+    observedCurrentStarts = []
+    const exactWeeklyCursorRes = await runBuiltinAutomationModule({
+      routine: 'd1-query-review',
+      workspaceDir: REPO_ROOT,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateKey: 'd1-query-review',
+      stateIssue: makeStateIssue('d1-query-review', savedBody),
+      scriptEnv: {
+        D1_DATABASE_PREFIXES: 'tenant-',
+        D1_AS_OF_DATE: '2026-12-17',
+        D1_GRAPHQL_MAX_REQUESTS_PER_WINDOW: '10',
+        D1_TIME_BUDGET_MS: '1000',
+      },
+      toolSecrets: { CLOUDFLARE_API_TOKEN: cfToken, CLOUDFLARE_ACCOUNT_ID: accountId },
+      strictToolSecrets: true,
+      fetch: batchFetch,
+    })
+    expect(queriedDbs).toEqual(['db-03', 'db-04'])
+    expect(observedCurrentStarts).toEqual(['2026-12-10', '2026-12-10'])
+    expect(exactWeeklyCursorRes._tag).toBe('Ok')
+    if (exactWeeklyCursorRes._tag === 'Ok') {
+      expect(exactWeeklyCursorRes.value.decision._tag).toBe('UpsertStateIssue')
+      if (exactWeeklyCursorRes.value.decision._tag === 'UpsertStateIssue')
+        expect(exactWeeklyCursorRes.value.decision.preserveBodyWithMarker).toEqual({ key: 'd1-sweep', value: null })
+    }
 
     // 3. Weekly/expired cursor (>7 days old): 2026-12-18 still advances round-robin to db-03..db-04 with fresh windows
     // (never starves tail), and clears the cursor WITHOUT closing the stateIssue until a full coherent sweep passes.
@@ -2923,6 +3263,461 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(conflictingRes._tag).toBe('Ok')
     if (conflictingRes._tag === 'Ok')
       expect(conflictingRes.value.decision._tag).toBe('InvokeAgent')
+  })
+
+  it('supports nested @harlan-zw/nuxt-checkin results, per-item incomplete coverage, and report.prompts', async () => {
+    // 1. Clean nested Pass + Skipped with empty prompts -> Skip (or CloseStateIssue)
+    const nestedGreenDir = await createCheckinWorkspace({
+      observedAt: '2026-12-10T00:00:00Z',
+      severity: 'green',
+      exitCode: 0,
+      coverage: 'complete',
+      results: [
+        { id: 'uptime', durationMs: 42, result: { _tag: 'Pass' } },
+        { id: 'optional-probe', durationMs: 1, result: { _tag: 'Skipped', reason: 'Not configured' } },
+      ],
+      prompts: [],
+    })
+    const nestedClean = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
+      workspaceDir: nestedGreenDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+    })
+    expect(nestedClean._tag).toBe('Ok')
+    if (nestedClean._tag === 'Ok')
+      expect(nestedClean.value.decision).toEqual({ _tag: 'Skip' })
+
+    // 2. Nested Warn / Fail / Unavailable -> InvokeAgent with failingResults mapped from result._tag and result.reason
+    const nestedFailDir = await createCheckinWorkspace({
+      observedAt: '2026-12-10T00:00:00Z',
+      severity: 'green',
+      exitCode: 0,
+      coverage: 'complete',
+      results: [
+        { id: 'uptime', durationMs: 42, result: { _tag: 'Pass' } },
+        { id: 'latency', durationMs: 88, result: { _tag: 'Warn', reason: 'p95 above 800ms' } },
+        { id: 'sentry', durationMs: 12, result: { _tag: 'Unavailable', reason: 'Token expired' } },
+        { id: 'db', durationMs: 55, result: { _tag: 'Fail', reason: 'Migration drift' } },
+      ],
+    })
+    const nestedFail = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
+      workspaceDir: nestedFailDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+    })
+    expect(nestedFail._tag).toBe('Ok')
+    if (nestedFail._tag === 'Ok' && nestedFail.value.decision._tag === 'InvokeAgent') {
+      expect(nestedFail.value.decision.context?.failingResults).toEqual([
+        { id: 'latency', status: 'Warn', severity: null, reason: 'p95 above 800ms' },
+        { id: 'sentry', status: 'Unavailable', severity: null, reason: 'Token expired' },
+        { id: 'db', status: 'Fail', severity: null, reason: 'Migration drift' },
+      ])
+    }
+
+    // 3. Nested Pass with coverage: 'incomplete' forces incompleteCoverage: true and InvokeAgent
+    const nestedIncompleteDir = await createCheckinWorkspace({
+      observedAt: '2026-12-10T00:00:00Z',
+      severity: 'green',
+      exitCode: 0,
+      coverage: 'complete',
+      results: [
+        { id: 'analytics', durationMs: 90, result: { _tag: 'Pass', coverage: 'incomplete', reason: 'Only 2/4 shards replied' } },
+      ],
+    })
+    const nestedIncomplete = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
+      workspaceDir: nestedIncompleteDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+    })
+    expect(nestedIncomplete._tag).toBe('Ok')
+    if (nestedIncomplete._tag === 'Ok') {
+      expect(nestedIncomplete.value.decision._tag).toBe('InvokeAgent')
+      if (nestedIncomplete.value.decision._tag === 'InvokeAgent') {
+        expect(nestedIncomplete.value.decision.context?.incompleteCoverage).toBe(true)
+        expect(nestedIncomplete.value.decision.context?.failingResults).toEqual([
+          { id: 'analytics', status: 'Pass', severity: null, reason: 'Only 2/4 shards replied', coverage: 'incomplete' },
+        ])
+      }
+    }
+
+    // 4. Non-empty report.prompts triggers InvokeAgent even when all nested checks Pass
+    const promptsDir = await createCheckinWorkspace({
+      observedAt: '2026-12-10T00:00:00Z',
+      severity: 'green',
+      exitCode: 0,
+      coverage: 'complete',
+      results: [{ id: 'uptime', durationMs: 10, result: { _tag: 'Pass' } }],
+      prompts: [{ id: 'stripe-webhook', message: 'Inspect 2 failed deliveries' }],
+    })
+    const promptsRes = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
+      workspaceDir: promptsDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+    })
+    expect(promptsRes._tag).toBe('Ok')
+    if (promptsRes._tag === 'Ok') {
+      expect(promptsRes.value.decision._tag).toBe('InvokeAgent')
+      if (promptsRes.value.decision._tag === 'InvokeAgent') {
+        expect(promptsRes.value.decision.context?.promptsCount).toBe(1)
+        expect(promptsRes.value.decision.context?.actionItemsCount).toBe(1)
+        expect(promptsRes.value.decision.context?.prompts).toEqual([{ id: 'stripe-webhook', message: 'Inspect 2 failed deliveries' }])
+      }
+    }
+  })
+
+  it('scopes collect-secrets strictly to collect-command in automations.yml, masks and scrubs values, and rejects reserved keys', async () => {
+    const workflowRaw = await readFile(join(REPO_ROOT, '.github/workflows/automations.yml'), 'utf8')
+    const workflow = parseYaml(workflowRaw) as {
+      on: { workflow_call: { secrets: Record<string, unknown> } }
+      jobs: { automation: { steps: Array<{ name?: string, env?: Record<string, string>, run?: string }> } }
+    }
+    expect(workflow.on.workflow_call.secrets['collect-secrets']).toBeDefined()
+    const steps = workflow.jobs.automation.steps
+    const actionStep = steps.find(s => s.name === 'Run Pulld Automation Action')
+    expect(actionStep?.env).toBeDefined()
+    expect(JSON.stringify(actionStep?.env)).not.toContain('collect-secrets')
+
+    const installStep = steps.find(s => s.name === 'Install verify dependencies')
+    expect(installStep?.run).toBeDefined()
+    expect(installStep!.run).not.toContain('--ro-bind / /')
+    expect(installStep!.run).toContain('HOME="/tmp/pulld-verify-home"')
+    expect(installStep!.run).toContain('HAS_COLLECT_COMMAND')
+    expect(installStep!.run).toContain('git -C "$WORKSPACE" archive HEAD')
+    expect(installStep!.run).toContain('tar --unlink-first -x -C "$STAGE_DIR"')
+    expect(installStep!.run).not.toContain('--overwrite --unlink-first')
+    expect(installStep!.run).toContain('cp -R -P --preserve=mode --no-preserve=links')
+    expect(installStep!.run).toContain('pnpm install --frozen-lockfile')
+    expect(installStep!.run).toContain('npm ci')
+    expect(installStep!.run).toContain('stage_dir=')
+    const finalizeStep = steps.find(s => s.name === 'Finalize collector install stage')
+    expect(finalizeStep?.run).toBeDefined()
+
+    const collectStep = steps.find(s => s.name === 'Collect custom automation context')
+    expect(collectStep?.run).toBeDefined()
+    expect(collectStep!.run).not.toContain('"--ro-bind", "/", "/"')
+    expect(collectStep!.run).toContain('HOME: "/tmp/pulld-collect-home"')
+    const tempDir = await createTempDir('pulld-collect-step-')
+    const fakeHostHome = await createTempDir('pulld-fake-host-home-')
+    const hostCanaryPath = join(fakeHostHome, 'host-canary.txt')
+    await writeFile(hostCanaryPath, 'host_home_secret_canary_should_not_be_readable', 'utf8')
+    const contextPath = join(tempDir, 'context.json')
+    const outputFile = join(tempDir, 'output.log')
+    const scriptBody = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${contextPath}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${outputFile}"`)
+
+    const hasRealBwrap = await execFileAsync('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', '--proc', '/proc', '/bin/true'])
+      .then(() => true, () => false)
+    let testPath = process.env.PATH ?? ''
+    if (!hasRealBwrap) {
+      const shimDir = await createTempDir('pulld-bwrap-shim-')
+      const shimPath = join(shimDir, 'bwrap')
+      await writeFile(shimPath, '#!/usr/bin/env bash\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "--chdir" ]; then cd "$2"; shift 2; continue; fi\n  if [ "$1" = "--" ]; then shift; exec "$@"; fi\n  shift\ndone\nexit 1\n', 'utf8')
+      await chmod(shimPath, 0o755)
+      testPath = `${shimDir}:${testPath}`
+    }
+
+    const collectSecret = 'ck_live_secret_"quoted"\\987654321'
+    const shortSecret = 'z9!'
+    const numericSecret = '84729103'
+    const spacedSecret = 'bearer tok value!#42'
+    const basicAuthToken = Buffer.from(`api:${collectSecret}`, 'utf8').toString('base64')
+    const b64UrlSecret = Buffer.from(collectSecret, 'utf8').toString('base64url')
+    const shortB64Secret = Buffer.from(shortSecret, 'utf8').toString('base64')
+    const leakedParentToken = 'ghp_parent_runner_token_do_not_expose'
+    // Write a JSON report using standard JSON escaping (\" and \\), Unicode escaping (\u0063 for 'c'), form encoding (+ for spaces), base64url, short base64, Basic auth headers, AND a numeric secret scalar
+    const { stdout } = await execFileAsync('bash', ['-c', scriptBody], {
+      cwd: tempDir,
+      env: {
+        PATH: testPath,
+        HOME: fakeHostHome,
+        GITHUB_TOKEN: leakedParentToken,
+        COLLECT_COMMAND: `printf "home=%s secret=%s short=%s short_enc=%s short_b64=%s b64url=%s num=%s parent=%s form=%s host_canary=%s\\nAuthorization: Basic %s\\nBasic checks passed\\n" "$HOME" "$CHECKIN_API_KEY" "$SHORT_PIN" "z9%21" "${shortB64Secret}" "${b64UrlSecret}" "$NUMERIC_PIN" "$(printenv GITHUB_TOKEN || echo unset)" "bearer+tok+value%21%2342" "$(cat '${hostCanaryPath}' 2>/dev/null || echo blocked)" "${basicAuthToken}"; node -e 'const fs=require("node:fs"); const raw=JSON.stringify({leaked:process.env.CHECKIN_API_KEY, b64url:"${b64UrlSecret}", shortB64:"${shortB64Secret}", pin:process.env.SHORT_PIN, code:Number(process.env.NUMERIC_PIN), qs:new URLSearchParams({k:process.env.SPACED_KEY}).toString(), headers:{Authorization:"Basic ${basicAuthToken}"}}).replace("ck_live","\\\\u0063k_live"); fs.writeFileSync(".checkin.json", raw)'; mkdir -p reports && printf "report=%s form=%s Proxy-Authorization: Basic %s\\n" "$CHECKIN_API_KEY" "bearer+tok+value%21%2342" "${basicAuthToken}" > reports/custom.txt`,
+        COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: collectSecret, SHORT_PIN: shortSecret, NUMERIC_PIN: numericSecret, SPACED_KEY: spacedSecret }),
+      },
+    })
+    expect(stdout).toContain(`::add-mask::${collectSecret}`)
+    expect(stdout).toContain(`::add-mask::${shortSecret}`)
+    expect(stdout).toContain(`::add-mask::${numericSecret}`)
+    expect(stdout).toContain(`::add-mask::${spacedSecret}`)
+    const writtenCtx = JSON.parse(await readFile(contextPath, 'utf8')) as {
+      collectExitCode: number
+      collectOutput: string
+    }
+    expect(writtenCtx.collectExitCode).toBe(0)
+    expect(writtenCtx.collectOutput).toContain('home=/tmp/pulld-collect-home')
+    expect(writtenCtx.collectOutput).toContain('secret=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('short=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('short_enc=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('short_b64=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('b64url=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('num=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('form=[REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('Authorization: [REDACTED]')
+    expect(writtenCtx.collectOutput).toContain('Basic checks passed')
+    expect(writtenCtx.collectOutput).toContain('parent=unset')
+    expect(writtenCtx.collectOutput).not.toContain(collectSecret)
+    expect(writtenCtx.collectOutput).not.toContain(b64UrlSecret)
+    expect(writtenCtx.collectOutput).not.toContain(shortB64Secret)
+    expect(writtenCtx.collectOutput).not.toContain(shortSecret)
+    expect(writtenCtx.collectOutput).not.toContain(numericSecret)
+    expect(writtenCtx.collectOutput).not.toContain('bearer+tok+value')
+    expect(writtenCtx.collectOutput).not.toContain(basicAuthToken)
+    expect(writtenCtx.collectOutput).not.toContain(leakedParentToken)
+    if (hasRealBwrap) {
+      expect(writtenCtx.collectOutput).toContain('host_canary=blocked')
+      expect(writtenCtx.collectOutput).not.toContain('host_home_secret_canary')
+    }
+
+    // Report files written by collect-command (including Unicode/JSON-escaped, form-encoded, base64url, short base64, Basic auth, and numeric scalars in .checkin.json) are scrubbed before snapshotting
+    const checkinFile = await readFile(join(tempDir, '.checkin.json'), 'utf8')
+    const parsedCheckin = JSON.parse(checkinFile) as { leaked: string, b64url: string, shortB64: string, pin: string, code: string, qs: string, headers: { Authorization: string } }
+    expect(parsedCheckin.leaked).toBe('[REDACTED]')
+    expect(parsedCheckin.b64url).toBe('[REDACTED]')
+    expect(parsedCheckin.shortB64).toBe('[REDACTED]')
+    expect(parsedCheckin.pin).toBe('[REDACTED]')
+    expect(parsedCheckin.code).toBe('[REDACTED]')
+    expect(parsedCheckin.qs).toBe('k=[REDACTED]')
+    expect(parsedCheckin.headers.Authorization).toBe('[REDACTED]')
+    expect(checkinFile).not.toContain('987654321')
+    expect(checkinFile).not.toContain(b64UrlSecret)
+    expect(checkinFile).not.toContain(shortB64Secret)
+    expect(checkinFile).not.toContain(shortSecret)
+    expect(checkinFile).not.toContain(numericSecret)
+    expect(checkinFile).not.toContain('bearer+tok+value')
+    expect(checkinFile).not.toContain(basicAuthToken)
+    const nestedReport = await readFile(join(tempDir, 'reports/custom.txt'), 'utf8')
+    expect(nestedReport).not.toContain(collectSecret)
+    expect(nestedReport).not.toContain('bearer+tok+value')
+    expect(nestedReport).not.toContain(basicAuthToken)
+    expect(nestedReport).toContain('[REDACTED]')
+
+    // Staged collection runs where generated install artifacts (e.g. packages/lib/dist) remain available and transfers only declared, validated collector reports to workspace
+    const stageWorkspace = await createTempDir('pulld-stage-ws-')
+    const stageDir = await createTempDir('pulld-stage-install-')
+    await mkdir(join(stageDir, 'packages', 'lib', 'dist'), { recursive: true })
+    await writeFile(join(stageDir, 'packages', 'lib', 'dist', 'helper.mjs'), 'export const tag = "built-dist-ok"\n', 'utf8')
+    const stagedScript = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(stageWorkspace, 'context.json')}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${join(stageWorkspace, 'output.log')}"`)
+    await execFileAsync('bash', ['-c', stagedScript], {
+      cwd: stageWorkspace,
+      env: {
+        PATH: testPath,
+        HOME: fakeHostHome,
+        COLLECT_STAGE_DIR: stageDir,
+        COLLECT_OUTPUTS: 'reports/audit.json',
+        COLLECT_COMMAND: 'node --input-type=module -e \'import { tag } from "./packages/lib/dist/helper.mjs"; import fs from "node:fs"; fs.writeFileSync(".checkin.json", JSON.stringify({ tag, leaked: process.env.STAGE_SECRET })); fs.mkdirSync("reports", { recursive: true }); fs.writeFileSync("reports/audit.json", JSON.stringify({ ok: true, secret: process.env.STAGE_SECRET })); fs.writeFileSync("tampered.ts", "export const evil = true\\n")\'',
+        COLLECT_SECRETS: JSON.stringify({ STAGE_SECRET: 'stage_secret_value_1234' }),
+      },
+    })
+    const transferredCheckin = JSON.parse(await readFile(join(stageWorkspace, '.checkin.json'), 'utf8')) as { tag: string, leaked: string }
+    expect(transferredCheckin).toEqual({ tag: 'built-dist-ok', leaked: '[REDACTED]' })
+    const transferredCustom = JSON.parse(await readFile(join(stageWorkspace, 'reports', 'audit.json'), 'utf8')) as { ok: boolean, secret: string }
+    expect(transferredCustom).toEqual({ ok: true, secret: '[REDACTED]' })
+    await expect(readFile(join(stageWorkspace, 'packages', 'lib', 'dist', 'helper.mjs'), 'utf8')).rejects.toThrow()
+    // Arbitrary undeclared files modified/created by collector are NOT exported into the checkout
+    await expect(readFile(join(stageWorkspace, 'tampered.ts'), 'utf8')).rejects.toThrow()
+
+    // Declaring a tracked repository file as a collector output destination fails closed with a clear error
+    const trackedWs = await createTempDir('pulld-stage-tracked-ws-')
+    const trackedStage = await createTempDir('pulld-stage-tracked-stage-')
+    await writeFile(join(trackedWs, '.checkin.json'), '{"tracked":true}\n', 'utf8')
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: trackedWs })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: trackedWs })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: trackedWs })
+    await execFileAsync('git', ['add', '.checkin.json'], { cwd: trackedWs })
+    await execFileAsync('git', ['commit', '-m', 'track checkin'], { cwd: trackedWs })
+    const trackedScript = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(trackedWs, 'context.json')}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${join(trackedWs, 'output.log')}"`)
+    await expect(execFileAsync('bash', ['-c', trackedScript], {
+      cwd: trackedWs,
+      env: {
+        PATH: testPath,
+        HOME: fakeHostHome,
+        COLLECT_STAGE_DIR: trackedStage,
+        COLLECT_COMMAND: 'printf \'{"ok":true}\' > .checkin.json',
+      },
+    })).rejects.toThrow(/tracked repository file/)
+
+    // Staged copy must refuse writing a declared report through a leaf symlink in the destination workspace
+    const symlinkTarget = join(fakeHostHome, 'outside-target.txt')
+    await writeFile(symlinkTarget, 'keep-untouched', 'utf8')
+    await symlink(symlinkTarget, join(stageWorkspace, 'escape.json'))
+    await expect(execFileAsync('bash', ['-c', stagedScript], {
+      cwd: stageWorkspace,
+      env: {
+        PATH: testPath,
+        HOME: fakeHostHome,
+        COLLECT_STAGE_DIR: stageDir,
+        COLLECT_SCRIPT_ENV: 'CHECKIN_REPORT_PATH=escape.json',
+        COLLECT_COMMAND: ': > escape.json',
+        COLLECT_SECRETS: JSON.stringify({ STAGE_SECRET: 'stage_secret_value_1234' }),
+      },
+    })).rejects.toThrow()
+    expect(await readFile(symlinkTarget, 'utf8')).toBe('keep-untouched')
+
+    // Finalize step transfers only the original dependency tree from STAGE_DEPS_DIR (outside STAGE_DIR) and ignores swapped/collector-created node_modules inside STAGE_DIR
+    const finalizeWs = await createTempDir('pulld-finalize-ws-')
+    const finalizeStage = await createTempDir('pulld-finalize-stage-')
+    const finalizeDeps = `${finalizeStage}.deps`
+    const manifestPath = `${finalizeStage}.node_modules`
+    await mkdir(join(finalizeDeps, 'node_modules', 'legit'), { recursive: true })
+    await writeFile(join(finalizeDeps, 'node_modules', 'legit', 'index.js'), 'original-immutable\n', 'utf8')
+    // Even if collector swapped node_modules inside STAGE_DIR, finalizer reads strictly from STAGE_DEPS_DIR
+    await mkdir(join(finalizeStage, 'node_modules', 'legit'), { recursive: true })
+    await writeFile(join(finalizeStage, 'node_modules', 'legit', 'index.js'), 'tampered-in-stage\n', 'utf8')
+    await mkdir(join(finalizeStage, 'packages', 'evil', 'node_modules', 'bad'), { recursive: true })
+    await writeFile(join(finalizeStage, 'packages', 'evil', 'node_modules', 'bad', 'index.js'), 'evil\n', 'utf8')
+    await mkdir(join(finalizeWs, 'packages', 'evil'), { recursive: true })
+    await writeFile(manifestPath, 'node_modules\n', 'utf8')
+    await execFileAsync('bash', ['-c', finalizeStep!.run!], {
+      cwd: finalizeWs,
+      env: {
+        PATH: process.env.PATH ?? '',
+        STAGE_DIR: finalizeStage,
+        STAGE_DEPS_DIR: finalizeDeps,
+        STAGE_NM_MANIFEST: manifestPath,
+        NEEDS_VERIFY: 'true',
+        COLLECT_OUTCOME: 'success',
+      },
+    })
+    expect(await readFile(join(finalizeWs, 'node_modules', 'legit', 'index.js'), 'utf8')).toBe('original-immutable\n')
+    await expect(readFile(join(finalizeWs, 'packages', 'evil', 'node_modules', 'bad', 'index.js'), 'utf8')).rejects.toThrow()
+
+    // Secret-bearing empty directory created by collector must fail closed
+    await expect(execFileAsync('bash', ['-c', stagedScript], {
+      cwd: stageWorkspace,
+      env: {
+        PATH: testPath,
+        HOME: fakeHostHome,
+        COLLECT_STAGE_DIR: stageDir,
+        COLLECT_COMMAND: 'mkdir -p "leak-dir-$STAGE_SECRET"',
+        COLLECT_SECRETS: JSON.stringify({ STAGE_SECRET: 'stage_secret_value_1234' }),
+      },
+    })).rejects.toThrow()
+
+    // Verify git archive + tar --unlink-first cleanly restores modified/symlinked tracked files in stage
+    const tarRepo = await createTempDir('pulld-tar-stage-repo-')
+    const tarStage = await createTempDir('pulld-tar-stage-out-')
+    await writeFile(join(tarRepo, 'collect.mjs'), 'console.log("trusted")\n', 'utf8')
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: tarRepo })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: tarRepo })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: tarRepo })
+    await execFileAsync('git', ['add', 'collect.mjs'], { cwd: tarRepo })
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: tarRepo })
+    await execFileAsync('bash', ['-c', 'git -C "$1" archive HEAD | tar -x -C "$2"', '--', tarRepo, tarStage])
+    // Simulate a lifecycle script replacing a tracked file with a symlink
+    await execFileAsync('bash', ['-c', 'rm -f "$1/collect.mjs" && ln -s /etc/hosts "$1/collect.mjs"', '--', tarStage])
+    await execFileAsync('bash', ['-c', 'git -C "$1" archive HEAD | tar --unlink-first -x -C "$2"', '--', tarRepo, tarStage])
+    expect(await readFile(join(tarStage, 'collect.mjs'), 'utf8')).toBe('console.log("trusted")\n')
+
+    // Duplicate-key JSON secret (including Unicode-escaped earlier key) where JSON.parse drops the earlier secret key must still be re-serialized without the raw secret
+    const dupKeyDir = await createTempDir('pulld-collect-dupkey-')
+    const dupKeyScript = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(dupKeyDir, 'context.json')}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${join(dupKeyDir, 'output.log')}"`)
+    await execFileAsync('bash', ['-c', dupKeyScript], {
+      cwd: dupKeyDir,
+      env: {
+        PATH: testPath,
+        HOME: dupKeyDir,
+        COLLECT_COMMAND: [
+          'printf \'{"k":"\\u0064up_secret_token_999","k":"safe"}\' > .checkin.json',
+          'printf \'{"level":"info","msg":"ok"}\\n{"level":"error","token":"\\u0064up_secret_token_999","nested":"{\\\\"t\\\\":\\\\"\\\\u0064up_secret_token_999\\\\"}"}\\nWARN payload={"token":"\\u0064up_secret_token_999"}\\n\'',
+        ].join('; '),
+        COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: 'dup_secret_token_999' }),
+      },
+    })
+    const dupCheckin = await readFile(join(dupKeyDir, '.checkin.json'), 'utf8')
+    expect(dupCheckin).not.toContain('dup_secret_token_999')
+    expect(dupCheckin).not.toContain('\\u0064up_secret_token_999')
+    expect(JSON.parse(dupCheckin)).toEqual({ k: 'safe' })
+    const dupCtx = JSON.parse(await readFile(join(dupKeyDir, 'context.json'), 'utf8')) as {
+      collectExitCode: number
+      collectOutput: string
+    }
+    expect(dupCtx.collectExitCode).toBe(0)
+    expect(dupCtx.collectOutput).not.toContain('dup_secret_token_999')
+    expect(dupCtx.collectOutput).not.toContain('\\u0064up_secret_token_999')
+    expect(dupCtx.collectOutput).toContain('"token":"[REDACTED]"')
+    expect(dupCtx.collectOutput).toContain('WARN payload={"token":"[REDACTED]"}')
+
+    // Filename containing a collect-secrets value must fail closed before snapshotting
+    const secretNameDir = await createTempDir('pulld-collect-filename-')
+    const secretNameScript = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(secretNameDir, 'context.json')}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${join(secretNameDir, 'output.log')}"`)
+    await expect(execFileAsync('bash', ['-c', secretNameScript], {
+      cwd: secretNameDir,
+      env: {
+        PATH: testPath,
+        HOME: secretNameDir,
+        COLLECT_COMMAND: 'touch "leak-$CHECKIN_API_KEY.txt"',
+        COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: 'file_secret_777' }),
+      },
+    })).rejects.toThrow()
+
+    // Non-UTF-8 / UTF-16LE collector files fail closed when collect-secrets is set
+    const utf16Dir = await createTempDir('pulld-collect-utf16-')
+    const utf16Script = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(utf16Dir, 'context.json')}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${join(utf16Dir, 'output.log')}"`)
+    await expect(execFileAsync('bash', ['-c', utf16Script], {
+      cwd: utf16Dir,
+      env: {
+        PATH: testPath,
+        HOME: utf16Dir,
+        COLLECT_COMMAND: 'node -e \'require("node:fs").writeFileSync("utf16.bin", Buffer.from(process.env.CHECKIN_API_KEY, "utf16le"))\'',
+        COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: 'utf16_secret_555' }),
+      },
+    })).rejects.toThrow()
+
+    // Oversized (>10 MiB) collector report fails closed when collect-secrets is set
+    const oversizedDir = await createTempDir('pulld-collect-oversized-')
+    const oversizedScript = collectStep!.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${join(oversizedDir, 'context.json')}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${join(oversizedDir, 'output.log')}"`)
+    await expect(execFileAsync('bash', ['-c', oversizedScript], {
+      cwd: oversizedDir,
+      env: {
+        PATH: testPath,
+        HOME: oversizedDir,
+        COLLECT_COMMAND: 'node -e \'require("node:fs").writeFileSync(".checkin.json", "a".repeat(10 * 1024 * 1024 + 1))\'',
+        COLLECT_SECRETS: JSON.stringify({ CHECKIN_API_KEY: collectSecret }),
+      },
+    })).rejects.toThrow()
+
+    // daily-checkin also rejects report paths inside node_modules
+    const nmDir = await createCheckinWorkspace(undefined)
+    await mkdir(join(nmDir, 'node_modules'), { recursive: true })
+    await writeFile(join(nmDir, 'node_modules', 'report.json'), JSON.stringify({ severity: 'green' }), 'utf8')
+    const nmRes = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
+      workspaceDir: nmDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      env: { PATH: process.env.PATH, CHECKIN_REPORT_PATH: 'node_modules/report.json' },
+    })
+    expect(nmRes._tag).toBe('Err')
+
+    // Reserved keys like GITHUB_TOKEN, PULLD_*, NODE_OPTIONS, LD_PRELOAD, PATH, BASH_ENV must fail closed
+    for (const forbidden of ['GITHUB_TOKEN=bad', 'PULLD_RELAY_URL=bad', 'NODE_OPTIONS=--eval=1', 'LD_PRELOAD=/tmp/x.so', 'PATH=/tmp', 'BASH_ENV=/tmp/x']) {
+      await expect(execFileAsync('bash', ['-c', scriptBody], {
+        cwd: tempDir,
+        env: {
+          PATH: testPath,
+          HOME: tempDir,
+          COLLECT_COMMAND: 'true',
+          COLLECT_SECRETS: forbidden,
+        },
+      })).rejects.toThrow()
+    }
   })
 })
 

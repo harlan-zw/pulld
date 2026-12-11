@@ -942,6 +942,7 @@ export default async function () {
         id: '009182',
         title: 'TypeError: cannot read property',
         permalink: 'https://sentry.io/issues/009182/',
+        project: { slug: 'widget' },
       }))
     })
 
@@ -957,7 +958,7 @@ export default async function () {
         GITHUB_TOKEN: 'ghp_parent_should_never_be_visible_1234',
       }
 
-      // 1. Unresolved issues -> InvokeAgent with allowedTools: ['sentry-issue'] + scrubbed sntrys_ token
+      // 1. Unresolved issues -> InvokeAgent with allowedTools: ['sentry-issue', 'pr-list'] + scrubbed sntrys_ token
       const result = await runAutomationModule({
         scriptPath: 'examples/automations/sentry.ts',
         workspaceDir: repoRoot,
@@ -972,7 +973,7 @@ export default async function () {
         expect(result.value.tools.map(t => t.name)).toEqual(['sentry-issue'])
         expect(result.value.decision._tag).toBe('InvokeAgent')
         if (result.value.decision._tag === 'InvokeAgent') {
-          expect(result.value.decision.allowedTools).toEqual(['sentry-issue'])
+          expect(result.value.decision.allowedTools).toEqual(['sentry-issue', 'pr-list'])
           expect(JSON.stringify(result.value.decision.context)).not.toContain(sentrySecret)
         }
 

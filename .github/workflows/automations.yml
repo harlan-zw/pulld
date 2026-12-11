@@ -38,6 +38,11 @@ on:
         required: false
         default: ''
         type: string
+      collect-outputs:
+        description: Optional comma- or newline-separated repo-relative report file paths written by collect-command to export from the install stage into the workspace (in addition to .checkin.json and CHECKIN_REPORT_PATH).
+        required: false
+        default: ''
+        type: string
       verify:
         description: Optional shell command run in-runner to verify agent patches before publishing.
         required: false
@@ -133,6 +138,9 @@ on:
         required: false
       tool-secrets:
         description: Optional multiline KEY=VALUE lines or JSON object of secrets scoped only to declared automation scripts and custom tools.
+        required: false
+      collect-secrets:
+        description: Optional multiline KEY=VALUE lines or JSON object of secrets scoped only to collect-command (never passed to the Pulld action or LLM agent).
         required: false
 
 jobs:
@@ -330,28 +338,27 @@ jobs:
           LAZY_VERIFY_DEPS="false"
           NEEDS_PNPM_SETUP="false"
           NEEDS_BWRAP="true"
-          if [ -n "${VERIFY_CMD//[[:space:]]/}" ]; then
+          if [ -n "${COLLECT_CMD//[[:space:]]/}" ]; then
+            NEEDS_PNPM_SETUP="true"
+            NEEDS_VERIFY_DEPS="true"
+          elif [ -n "${VERIFY_CMD//[[:space:]]/}" ]; then
             NEEDS_PNPM_SETUP="true"
             # Without collect-command, install verify dependencies lazily inside Bubblewrap only when propose_patch runs.
-            if [ -z "${COLLECT_CMD//[[:space:]]/}" ]; then
-              LAZY_VERIFY_DEPS="true"
-              if [ "$ROUTINE" = "ci-review" ] && [ -z "${SCRIPT//[[:space:]]/}" ] && [ -f "$CONTEXT_PATH" ]; then
-                ACTIONABLE_COUNT=$(CONTEXT_PATH="$CONTEXT_PATH" node -e '
-                  const fs = require("node:fs")
-                  try {
-                    const ctx = JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
-                    console.log(Array.isArray(ctx.failedRuns) ? ctx.failedRuns.length : -1)
-                  }
-                  catch {
-                    console.log(-1)
-                  }
-                ')
-                if [ "$ACTIONABLE_COUNT" = "0" ]; then
-                  NEEDS_PNPM_SETUP="false"
-                fi
+            LAZY_VERIFY_DEPS="true"
+            if [ "$ROUTINE" = "ci-review" ] && [ -z "${SCRIPT//[[:space:]]/}" ] && [ -f "$CONTEXT_PATH" ]; then
+              ACTIONABLE_COUNT=$(CONTEXT_PATH="$CONTEXT_PATH" node -e '
+                const fs = require("node:fs")
+                try {
+                  const ctx = JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
+                  console.log(Array.isArray(ctx.failedRuns) ? ctx.failedRuns.length : -1)
+                }
+                catch {
+                  console.log(-1)
+                }
+              ')
+              if [ "$ACTIONABLE_COUNT" = "0" ]; then
+                NEEDS_PNPM_SETUP="false"
               fi
-            else
-              NEEDS_VERIFY_DEPS="true"
             fi
           fi
           echo "needs_bwrap=${NEEDS_BWRAP}" >> "$GITHUB_OUTPUT"
@@ -381,26 +388,216 @@ jobs:
           version: ${{ steps.pkg-manager.outputs.pnpm_version }}
 
       - name: Install verify dependencies
+        id: install-deps
         if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && steps.pkg-manager.outputs.manager != 'none' }}
         shell: bash
         env:
+          PKG_MANAGER: ${{ steps.pkg-manager.outputs.manager }}
+          HAS_COLLECT_COMMAND: ${{ inputs.collect-command != '' && 'true' || 'false' }}
           GITHUB_ENV: /dev/null
           GITHUB_PATH: /dev/null
         run: |
-          if [ "${{ steps.pkg-manager.outputs.manager }}" = "pnpm" ]; then
-            if ! pnpm install --frozen-lockfile; then
-              echo "::warning::pnpm install --frozen-lockfile failed (likely a workspace/example postinstall script); retrying with --ignore-scripts."
-              pnpm install --frozen-lockfile --ignore-scripts
+          set -euo pipefail
+          WORKSPACE="$(pwd -P)"
+          HOST_HOME="$(cd "${HOME:-/home/runner}" 2>/dev/null && pwd -P || printf '%s' "${HOME:-/home/runner}")"
+          STAGE_DIR=""
+          STAGE_DEPS_DIR=""
+          STAGE_NM_MANIFEST=""
+          KEEP_STAGE=false
+          cleanup_stage() {
+            if [ "$KEEP_STAGE" != "true" ]; then
+              if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+                rm -rf "$STAGE_DIR"
+              fi
+              if [ -n "$STAGE_DEPS_DIR" ] && [ -d "$STAGE_DEPS_DIR" ]; then
+                rm -rf "$STAGE_DEPS_DIR"
+              fi
+              if [ -n "$STAGE_NM_MANIFEST" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
+                rm -f "$STAGE_NM_MANIFEST"
+              fi
             fi
-          elif [ "${{ steps.pkg-manager.outputs.manager }}" = "npm" ]; then
-            npm ci
+          }
+          trap cleanup_stage EXIT
+          INSTALL_TARGET="$WORKSPACE"
+          if [ "$HAS_COLLECT_COMMAND" = "true" ]; then
+            STAGE_DIR="$(mktemp -d "${WORKSPACE}.pulld-install-XXXXXX")"
+            if [ -e "${WORKSPACE}/.git" ]; then
+              git -C "$WORKSPACE" archive HEAD | tar -x -C "$STAGE_DIR"
+            else
+              cp -a "${WORKSPACE}/." "$STAGE_DIR/"
+            fi
+            INSTALL_TARGET="$STAGE_DIR"
+          fi
+          BWRAP_ARGS=(
+            --die-with-parent
+            --new-session
+            --unshare-pid
+            --unshare-ipc
+            --cap-drop ALL
+            --proc /proc
+            --dev /dev
+            --tmpfs /tmp
+            --tmpfs /run
+            --perms 0700
+            --dir /tmp/pulld-verify-home
+            --dir /tmp/pulld-verify-runtime
+          )
+          BOUND_PREFIXES=()
+          is_covered() {
+            local candidate="$1" p
+            for p in "${BOUND_PREFIXES[@]}"; do
+              if [ "$candidate" = "$p" ] || [[ "$candidate" == "$p/"* ]]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          add_ro_bind() {
+            local target="$1"
+            [ -e "$target" ] || return 0
+            local resolved
+            resolved="$(realpath -e "$target" 2>/dev/null)" || return 0
+            case "$resolved" in
+              /|"$HOST_HOME"|"${HOST_HOME}/.local"|"${HOST_HOME}/.config"|/home|/root|/var|/tmp|/etc|/opt)
+                return 0
+                ;;
+            esac
+            if [ "$WORKSPACE" = "$resolved" ] || [[ "$WORKSPACE" == "$resolved/"* ]] || [ "$INSTALL_TARGET" = "$resolved" ] || [[ "$INSTALL_TARGET" == "$resolved/"* ]]; then
+              return 0
+            fi
+            if ! is_covered "$resolved"; then
+              BWRAP_ARGS+=(--ro-bind "$resolved" "$resolved")
+              BOUND_PREFIXES+=("$resolved")
+            fi
+            if [ "$target" != "$resolved" ] && ! is_covered "$target"; then
+              case "$target" in
+                /|"$HOST_HOME"|"${HOST_HOME}/.local"|"${HOST_HOME}/.config"|/home|/root|/var|/tmp|/etc|/opt)
+                  return 0
+                  ;;
+              esac
+              if [ "$WORKSPACE" != "$target" ] && [[ "$WORKSPACE" != "$target/"* ]] && [ "$INSTALL_TARGET" != "$target" ] && [[ "$INSTALL_TARGET" != "$target/"* ]]; then
+                BWRAP_ARGS+=(--ro-bind "$resolved" "$target")
+                BOUND_PREFIXES+=("$target")
+              fi
+            fi
+          }
+          for sys_path in /usr /lib /lib64 /bin /sbin /etc/hosts /etc/nsswitch.conf /etc/ssl /etc/ca-certificates /etc/ld.so.cache /etc/ld.so.conf /etc/ld.so.conf.d /etc/alternatives /etc/passwd /etc/group; do
+            if [ -e "$sys_path" ]; then
+              BWRAP_ARGS+=(--ro-bind "$sys_path" "$sys_path")
+              BOUND_PREFIXES+=("$sys_path")
+            fi
+          done
+          for etc_file in /etc/resolv.conf /etc/localtime; do
+            if [ -e "$etc_file" ]; then
+              resolved_etc="$(realpath -e "$etc_file" 2>/dev/null || true)"
+              if [ -n "$resolved_etc" ]; then
+                BWRAP_ARGS+=(--ro-bind "$resolved_etc" "$etc_file")
+              fi
+            fi
+          done
+          IFS=':' read -ra PATH_ENTRIES <<< "${PATH}:${PNPM_HOME:-}"
+          for entry in "${PATH_ENTRIES[@]}"; do
+            [ -n "$entry" ] && [ -d "$entry" ] || continue
+            add_ro_bind "$entry"
+            resolved_entry="$(realpath -e "$entry" 2>/dev/null || true)"
+            [ -n "$resolved_entry" ] || continue
+            base_name="$(basename "$resolved_entry")"
+            parent_dir="$(dirname "$resolved_entry")"
+            if [ "$base_name" = ".bin" ] && [ "$(basename "$parent_dir")" = "node_modules" ]; then
+              add_ro_bind "$(dirname "$parent_dir")"
+            elif [ "$base_name" = "bin" ] && { [ -d "${parent_dir}/lib" ] || [ -d "${parent_dir}/node_modules" ]; }; then
+              add_ro_bind "$parent_dir"
+            fi
+            for tool_bin in node npm npx pnpm yarn bun corepack; do
+              if [ -x "${entry}/${tool_bin}" ]; then
+                resolved_bin="$(realpath -e "${entry}/${tool_bin}" 2>/dev/null || true)"
+                if [ -n "$resolved_bin" ]; then
+                  bin_dir="$(dirname "$resolved_bin")"
+                  add_ro_bind "$bin_dir"
+                  bin_parent="$(dirname "$bin_dir")"
+                  if [ "$(basename "$bin_dir")" = "bin" ] && { [ -d "${bin_parent}/lib" ] || [ -d "${bin_parent}/node_modules" ]; }; then
+                    add_ro_bind "$bin_parent"
+                  elif [ -f "${bin_parent}/package.json" ]; then
+                    add_ro_bind "$bin_parent"
+                  fi
+                fi
+              fi
+            done
+          done
+          BWRAP_ARGS+=(--bind "$INSTALL_TARGET" "$INSTALL_TARGET")
+          if [ "$INSTALL_TARGET" = "$WORKSPACE" ] && [ -e "${WORKSPACE}/.git" ]; then
+            BWRAP_ARGS+=(--ro-bind "${WORKSPACE}/.git" "${WORKSPACE}/.git")
+          fi
+          BWRAP_ARGS+=(--chdir "$INSTALL_TARGET" --)
+          run_isolated() {
+            env -i \
+              PATH="$PATH" \
+              HOME="/tmp/pulld-verify-home" \
+              USER="${USER:-runner}" \
+              LANG="${LANG:-C.UTF-8}" \
+              TMPDIR=/tmp \
+              TMP=/tmp \
+              TEMP=/tmp \
+              CI=true \
+              XDG_CACHE_HOME=/tmp/pulld-verify-cache \
+              XDG_CONFIG_HOME=/tmp/pulld-verify-config \
+              XDG_STATE_HOME=/tmp/pulld-verify-state \
+              XDG_DATA_HOME=/tmp/pulld-verify-data \
+              XDG_RUNTIME_DIR=/tmp/pulld-verify-runtime \
+              COREPACK_HOME=/tmp/pulld-verify-corepack \
+              npm_config_cache=/tmp/pulld-verify-npm-cache \
+              pnpm_config_store_dir=/tmp/pulld-verify-pnpm-store \
+              pnpm_config_manage_package_manager_versions=false \
+              pnpm_config_verify_deps_before_run=false \
+              GITHUB_ENV=/dev/null \
+              GITHUB_PATH=/dev/null \
+              bwrap "${BWRAP_ARGS[@]}" bash -c "$1"
+          }
+          if [ "$PKG_MANAGER" = "pnpm" ]; then
+            if ! run_isolated 'pnpm install --frozen-lockfile'; then
+              echo "::warning::pnpm install --frozen-lockfile failed (likely a workspace/example postinstall script); retrying with --ignore-scripts."
+              run_isolated 'pnpm install --frozen-lockfile --ignore-scripts'
+            fi
+          elif [ "$PKG_MANAGER" = "npm" ]; then
+            run_isolated 'npm ci'
+          fi
+          if [ "$HAS_COLLECT_COMMAND" = "true" ]; then
+            if [ -e "${WORKSPACE}/.git" ]; then
+              # Restore every tracked source file from HEAD so install lifecycle scripts cannot tamper with repo collectors.
+              git -C "$WORKSPACE" archive HEAD | tar --unlink-first -x -C "$STAGE_DIR"
+            fi
+            # Move installed node_modules OUT of STAGE_DIR into a separate directory so the collector's writable mount can never modify or swap the verification dependency tree.
+            STAGE_DEPS_DIR="${STAGE_DIR}.deps"
+            STAGE_NM_MANIFEST="${STAGE_DIR}.node_modules"
+            mkdir -p "$STAGE_DEPS_DIR"
+            : > "$STAGE_NM_MANIFEST"
+            while IFS= read -r -d '' nm_dir; do
+              rel_nm="${nm_dir#"${STAGE_DIR}/"}"
+              printf '%s\n' "$rel_nm" >> "$STAGE_NM_MANIFEST"
+              mkdir -p "$(dirname "${STAGE_DEPS_DIR}/${rel_nm}")"
+              # Copy to fresh inodes (breaking any hard links from STAGE_DIR) before mounting read-only during collection.
+              cp -R -P --preserve=mode --no-preserve=links "$nm_dir" "${STAGE_DEPS_DIR}/${rel_nm}"
+              rm -rf "$nm_dir"
+              mkdir -p "$nm_dir"
+            done < <(find "$STAGE_DIR" -name node_modules -type d -prune -print0)
+            KEEP_STAGE=true
+            printf 'stage_dir=%s\n' "$STAGE_DIR" >> "$GITHUB_OUTPUT"
+            printf 'stage_deps_dir=%s\n' "$STAGE_DEPS_DIR" >> "$GITHUB_OUTPUT"
+            printf 'stage_nm_manifest=%s\n' "$STAGE_NM_MANIFEST" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Collect custom automation context
+        id: collect
         if: ${{ inputs.collect-command != '' }}
         shell: bash
         env:
           COLLECT_COMMAND: ${{ inputs.collect-command }}
+          COLLECT_OUTPUTS: ${{ inputs.collect-outputs }}
+          COLLECT_SECRETS: ${{ secrets.collect-secrets }}
+          COLLECT_STAGE_DIR: ${{ steps.install-deps.outputs.stage_dir }}
+          COLLECT_STAGE_DEPS_DIR: ${{ steps.install-deps.outputs.stage_deps_dir }}
+          COLLECT_STAGE_NM_MANIFEST: ${{ steps.install-deps.outputs.stage_nm_manifest }}
+          COLLECT_SCRIPT_ENV: ${{ inputs.script-env }}
           GITHUB_ENV: /dev/null
           GITHUB_PATH: /dev/null
         run: |
@@ -408,31 +605,844 @@ jobs:
           CONTEXT_PATH="/tmp/pulld-schedule-context.json"
           COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"
           : > "$COLLECT_OUTPUT_FILE"
-          set +e
-          env -i \
-            PATH="$PATH" \
-            HOME="$HOME" \
-            USER="${USER:-runner}" \
-            LANG="${LANG:-C.UTF-8}" \
-            TMPDIR="${TMPDIR:-/tmp}" \
-            CI="true" \
-            bash -c "$COLLECT_COMMAND" > "$COLLECT_OUTPUT_FILE" 2>&1
-          COLLECT_EXIT_CODE="$?"
-          set -e
           CONTEXT_PATH="$CONTEXT_PATH" \
           COLLECT_OUTPUT_FILE="$COLLECT_OUTPUT_FILE" \
-          COLLECT_EXIT_CODE="$COLLECT_EXIT_CODE" \
-          node -e '
+          /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
             const fs = require("node:fs")
+            const path = require("node:path")
+            const { spawnSync } = require("node:child_process")
+
+            const VALID_KEY = /^[A-Z][A-Z0-9_]{0,127}$/
+            const RESERVED_EXACT = new Set([
+              "GITHUB_TOKEN",
+              "GH_TOKEN",
+              "GITHUB_ENV",
+              "GITHUB_PATH",
+              "GITHUB_OUTPUT",
+              "GITHUB_STEP_SUMMARY",
+              "GITHUB_STATE",
+              "NODE_OPTIONS",
+              "LD_PRELOAD",
+              "LD_LIBRARY_PATH",
+              "DYLD_INSERT_LIBRARIES",
+              "DYLD_LIBRARY_PATH",
+              "PATH",
+              "HOME",
+              "USER",
+              "LOGNAME",
+              "SHELL",
+              "TMPDIR",
+              "LANG",
+              "CI",
+              "BASH_ENV",
+              "ENV",
+              "PROMPT_COMMAND",
+              "CDPATH",
+              "IFS",
+            ])
+            const RESERVED_PREFIXES = ["PULLD_", "ACTIONS_", "GITHUB_", "INPUT_", "RUNNER_", "LD_", "DYLD_", "BASH_FUNC_"]
+            const isReserved = (key) => RESERVED_EXACT.has(key) || RESERVED_PREFIXES.some(p => key.startsWith(p))
+
+            const parseCollectSecrets = (raw) => {
+              if (!raw || !raw.trim())
+                return Object.create(null)
+              const trimmed = raw.trim()
+              const out = Object.create(null)
+              if (trimmed.startsWith("{")) {
+                let parsed
+                try {
+                  parsed = JSON.parse(trimmed)
+                }
+                catch {
+                  throw new Error("collect-secrets JSON input is invalid.")
+                }
+                if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+                  throw new Error("collect-secrets JSON input must be a flat object mapping secret names to strings.")
+                for (const [key, value] of Object.entries(parsed)) {
+                  if (!VALID_KEY.test(key))
+                    throw new Error(`Invalid collect-secrets key name: "${key}".`)
+                  if (isReserved(key))
+                    throw new Error(`Secret key "${key}" is reserved and cannot be set via collect-secrets.`)
+                  if (typeof value !== "string")
+                    throw new Error(`collect-secrets value for "${key}" must be a string.`)
+                  if (value.trim().length > 0)
+                    out[key] = value
+                }
+                return out
+              }
+              const lines = raw.split(/\r?\n/)
+              for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim()
+                if (!line || line.startsWith("#"))
+                  continue
+                const normalized = line.startsWith("export ") ? line.slice("export ".length).trim() : line
+                const eqIdx = normalized.indexOf("=")
+                if (eqIdx === -1)
+                  throw new Error(`Invalid collect-secrets entry on line ${i + 1}: expected KEY=VALUE.`)
+                const key = normalized.slice(0, eqIdx).trim()
+                if (!VALID_KEY.test(key))
+                  throw new Error(`Invalid collect-secrets key name on line ${i + 1}: "${key}".`)
+                if (isReserved(key))
+                  throw new Error(`Secret key "${key}" is reserved and cannot be set via collect-secrets.`)
+                let val = normalized.slice(eqIdx + 1).trim()
+                if ((val.startsWith("\"") && val.endsWith("\"") && val.length >= 2) || (val.startsWith("\x27") && val.endsWith("\x27") && val.length >= 2))
+                  val = val.slice(1, -1)
+                if (val.length > 0)
+                  out[key] = val
+              }
+              return out
+            }
+
+            const parsedSecrets = parseCollectSecrets(process.env.COLLECT_SECRETS || "")
+            const scrubTargets = new Set()
+            const addScrubVariant = (candidate) => {
+              if (candidate.length > 0)
+                scrubTargets.add(candidate)
+              const jsonEscaped = JSON.stringify(candidate).slice(1, -1)
+              if (jsonEscaped.length > 0 && jsonEscaped !== candidate)
+                scrubTargets.add(jsonEscaped)
+            }
+            const addEncodedVariants = (candidate) => {
+              if (candidate.length === 0)
+                return
+              const addPercentVariants = (encoded) => {
+                if (encoded.length === 0 || encoded === candidate)
+                  return
+                scrubTargets.add(encoded)
+                const lower = encoded.replace(/%[0-9A-F]{2}/g, m => m.toLowerCase())
+                if (lower !== encoded)
+                  scrubTargets.add(lower)
+              }
+              const uriEncoded = encodeURIComponent(candidate)
+              addPercentVariants(uriEncoded)
+              const plusEncoded = uriEncoded.replace(/%20/g, "+")
+              if (plusEncoded !== uriEncoded)
+                addPercentVariants(plusEncoded)
+              const formEncoded = new URLSearchParams([["", candidate]]).toString().slice(1)
+              if (formEncoded !== uriEncoded && formEncoded !== plusEncoded)
+                addPercentVariants(formEncoded)
+            }
+            const addBase64Variants = (candidate) => {
+              const b64 = Buffer.from(candidate, "utf8").toString("base64")
+              scrubTargets.add(b64)
+              const b64url = Buffer.from(candidate, "utf8").toString("base64url")
+              if (b64url !== b64)
+                scrubTargets.add(b64url)
+            }
+            const secretValues = Object.values(parsedSecrets).filter(v => v.length > 0)
+            for (const value of secretValues) {
+              addScrubVariant(value)
+              addEncodedVariants(value)
+              addBase64Variants(value)
+              addBase64Variants(`${value}:`)
+              addBase64Variants(`:${value}`)
+              for (const line of value.split(/\r?\n/)) {
+                if (line.length > 0) {
+                  process.stdout.write(`::add-mask::${line}\n`)
+                  addScrubVariant(line)
+                  addEncodedVariants(line)
+                  addBase64Variants(line)
+                }
+              }
+            }
+            if (secretValues.length >= 2 && secretValues.length <= 16) {
+              for (let i = 0; i < secretValues.length; i++) {
+                for (let j = 0; j < secretValues.length; j++) {
+                  if (i === j)
+                    continue
+                  addBase64Variants(`${secretValues[i]}:${secretValues[j]}`)
+                }
+              }
+            }
+            const sortedTargets = [...scrubTargets].sort((a, b) => b.length - a.length)
+            const containsTarget = (input) => sortedTargets.some(t => input.includes(t))
+            const AUTH_HEADER_KEY = /^(?:proxy-)?authorization$/i
+            const AUTH_HEADER_INLINE_RE = /\b((?:proxy-)?authorization\s*[:=]\s*)(?:(?:basic|bearer|digest|token|apikey)\s+)?[^\r\n"\x27,;}\]\\]+/gi
+            const BASIC_AUTH_TOKEN_RE = /\b(basic\s+)([A-Za-z0-9+/]{4,}={0,2})\b/gi
+            const scrubAuthCredentials = (input) => {
+              let out = input.replace(AUTH_HEADER_INLINE_RE, "$1[REDACTED]")
+              out = out.replace(BASIC_AUTH_TOKEN_RE, (match, prefix, token) => {
+                try {
+                  const decoded = Buffer.from(token, "base64").toString("utf8")
+                  const isPrintableBasicPair = decoded.includes(":") && /^[\x20-\x7E]+$/.test(decoded)
+                  if (isPrintableBasicPair || containsTarget(decoded))
+                    return `${prefix}[REDACTED]`
+                }
+                catch {
+                  // Ignore non-base64 tokens.
+                }
+                return match
+              })
+              return out
+            }
+            const scrubText = (input) => {
+              let out = scrubAuthCredentials(input)
+              for (const target of sortedTargets)
+                out = out.replaceAll(target, "[REDACTED]")
+              return out
+            }
+            const decodeTextEscapes = (input) => input
+              .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (match, hex) => {
+                const cp = Number.parseInt(hex, 16)
+                return cp <= 0x10FFFF ? String.fromCodePoint(cp) : match
+              })
+              .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+              .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(Number.parseInt(hex, 16)))
+              .replace(/\\\//g, "/")
+            const scrubEscapedText = (input) => {
+              let next = scrubText(input)
+              for (let pass = 0; pass < 3; pass++) {
+                const decoded = decodeTextEscapes(next)
+                if (decoded === next || (!containsTarget(decoded) && scrubAuthCredentials(decoded) === decoded))
+                  break
+                next = scrubText(decoded)
+              }
+              return next
+            }
+            const scrubJsonTree = (node) => {
+              let changed = false
+              const walk = (val) => {
+                if (typeof val === "string") {
+                  const next = scrubEscapedText(val)
+                  if (next !== val)
+                    changed = true
+                  return next
+                }
+                if (typeof val === "number" || typeof val === "boolean") {
+                  const rawScalar = String(val)
+                  if (scrubText(rawScalar) !== rawScalar) {
+                    changed = true
+                    return "[REDACTED]"
+                  }
+                  return val
+                }
+                if (Array.isArray(val))
+                  return val.map(walk)
+                if (val !== null && typeof val === "object") {
+                  const out = {}
+                  for (const [k, v] of Object.entries(val)) {
+                    const nextKey = scrubEscapedText(k)
+                    if (nextKey !== k)
+                      changed = true
+                    if (AUTH_HEADER_KEY.test(nextKey) && (typeof v === "string" || Array.isArray(v))) {
+                      changed = true
+                      out[nextKey] = Array.isArray(v) ? v.map(() => "[REDACTED]") : "[REDACTED]"
+                    }
+                    else {
+                      out[nextKey] = walk(v)
+                    }
+                  }
+                  return out
+                }
+                return val
+              }
+              return { value: walk(node), changed }
+            }
+            const scrubJsonDocument = (text, indent) => {
+              const parsed = JSON.parse(text)
+              const { value, changed } = scrubJsonTree(parsed)
+              const hasEscapes = /\\(?:u[0-9a-f]{4}|u\{[0-9a-f]{1,6}\}|x[0-9a-f]{2}|\/)/i.test(text)
+              const decodedEscapes = hasEscapes ? decodeTextEscapes(text) : text
+              if (
+                changed
+                || containsTarget(text)
+                || scrubAuthCredentials(text) !== text
+                || (hasEscapes && (containsTarget(decodedEscapes) || scrubAuthCredentials(decodedEscapes) !== decodedEscapes))
+              ) {
+                const serialized = JSON.stringify(value, null, indent)
+                if (containsTarget(serialized) || containsTarget(decodeTextEscapes(serialized)))
+                  throw new Error("Collector JSON output still matches a collect-secrets value after tree redaction.")
+                return { text: serialized, changed: true }
+              }
+              return { text, changed: false }
+            }
+            const scrubStructuredLine = (line) => {
+              const trimmed = line.trim()
+              if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith("\"")) {
+                try {
+                  return scrubJsonDocument(line, undefined)
+                }
+                catch (err) {
+                  if (err instanceof Error && err.message.includes("still matches a collect-secrets value"))
+                    throw err
+                }
+              }
+              let next = line.replace(/"(?:\\.|[^"\\])*"/g, (literal) => {
+                try {
+                  const decoded = JSON.parse(literal)
+                  if (typeof decoded === "string") {
+                    const scrubbedLiteral = scrubEscapedText(decoded)
+                    if (scrubbedLiteral !== decoded)
+                      return JSON.stringify(scrubbedLiteral)
+                  }
+                }
+                catch {
+                  // Not a valid JSON string literal; fall through to raw scrubbing.
+                }
+                return literal
+              })
+              next = scrubEscapedText(next)
+              if (containsTarget(next) || containsTarget(decodeTextEscapes(next)))
+                throw new Error("Collector output line still matches a collect-secrets value after redaction.")
+              return { text: next, changed: next !== line }
+            }
+            const scrubFileText = (text) => {
+              try {
+                return scrubJsonDocument(text, 2)
+              }
+              catch (err) {
+                if (err instanceof Error && err.message.includes("still matches a collect-secrets value"))
+                  throw err
+                // Non-JSON text (including NDJSON and mixed logs) falls back to per-record/per-line scrubbing.
+              }
+              const parts = text.split(/(\r?\n)/)
+              let changed = false
+              for (let i = 0; i < parts.length; i += 2) {
+                const lineResult = scrubStructuredLine(parts[i])
+                if (lineResult.changed) {
+                  parts[i] = lineResult.text
+                  changed = true
+                }
+              }
+              let joined = changed ? parts.join("") : text
+              if (containsTarget(joined) || containsTarget(decodeTextEscapes(joined))) {
+                joined = scrubEscapedText(joined)
+                changed = true
+                if (containsTarget(joined) || containsTarget(decodeTextEscapes(joined)))
+                  throw new Error("Collector output still matches a collect-secrets value after redaction.")
+              }
+              return { text: joined, changed }
+            }
+
+            const MAX_SCRUB_FILE_BYTES = 10 * 1024 * 1024
+            const RO_PROTECTED_DIR_NAMES = new Set([".git", "node_modules"])
+            const snapshotWorkspace = (rootDir, skipDirs, collectRoDirs) => {
+              const map = new Map()
+              const walk = (dir) => {
+                const entries = fs.readdirSync(dir, { withFileTypes: true })
+                for (const entry of entries) {
+                  const full = path.join(dir, entry.name)
+                  if (entry.isSymbolicLink()) {
+                    const st = fs.lstatSync(full)
+                    map.set(full, `symlink:${st.mtimeMs}:${st.ctimeMs}:${fs.readlinkSync(full)}`)
+                    continue
+                  }
+                  if (entry.isDirectory()) {
+                    if (collectRoDirs && RO_PROTECTED_DIR_NAMES.has(entry.name)) {
+                      collectRoDirs.add(full)
+                      continue
+                    }
+                    if (skipDirs && skipDirs.has(full))
+                      continue
+                    map.set(full, "dir")
+                    walk(full)
+                    continue
+                  }
+                  if (!entry.isFile()) {
+                    map.set(full, "special")
+                    continue
+                  }
+                  const st = fs.lstatSync(full)
+                  map.set(full, `file:${st.size}:${st.mtimeMs}:${st.ctimeMs}`)
+                }
+              }
+              walk(rootDir)
+              return map
+            }
+
+            const workspaceRoot = fs.realpathSync(process.cwd())
+            const stageRoot = process.env.COLLECT_STAGE_DIR && fs.existsSync(process.env.COLLECT_STAGE_DIR)
+              ? fs.realpathSync(process.env.COLLECT_STAGE_DIR)
+              : ""
+            const stageDepsRoot = process.env.COLLECT_STAGE_DEPS_DIR && fs.existsSync(process.env.COLLECT_STAGE_DEPS_DIR)
+              ? fs.realpathSync(process.env.COLLECT_STAGE_DEPS_DIR)
+              : ""
+            const stageNmManifestPath = process.env.COLLECT_STAGE_NM_MANIFEST && fs.existsSync(process.env.COLLECT_STAGE_NM_MANIFEST)
+              ? process.env.COLLECT_STAGE_NM_MANIFEST
+              : ""
+            const collectRoot = stageRoot || workspaceRoot
+            const hostHome = (() => {
+              const rawHome = process.env.HOME || "/home/runner"
+              try {
+                return fs.realpathSync(rawHome)
+              }
+              catch {
+                return path.resolve(rawHome)
+              }
+            })()
+            const roProtectedDirs = new Set()
+            const beforeFiles = snapshotWorkspace(collectRoot, null, roProtectedDirs)
+
+            const cleanEnv = {
+              PATH: process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+              HOME: "/tmp/pulld-collect-home",
+              USER: process.env.USER || "runner",
+              LANG: process.env.LANG || "C.UTF-8",
+              TMPDIR: "/tmp",
+              TMP: "/tmp",
+              TEMP: "/tmp",
+              XDG_CACHE_HOME: "/tmp/pulld-collect-cache",
+              XDG_CONFIG_HOME: "/tmp/pulld-collect-config",
+              XDG_STATE_HOME: "/tmp/pulld-collect-state",
+              XDG_DATA_HOME: "/tmp/pulld-collect-data",
+              XDG_RUNTIME_DIR: "/tmp/pulld-collect-runtime",
+              CI: "true",
+              GITHUB_ENV: "/dev/null",
+              GITHUB_PATH: "/dev/null",
+              ...parsedSecrets,
+            }
+
+            const bwrapArgs = [
+              "--die-with-parent",
+              "--new-session",
+              "--unshare-pid",
+              "--unshare-ipc",
+              "--cap-drop", "ALL",
+              "--proc", "/proc",
+              "--dev", "/dev",
+              "--tmpfs", "/tmp",
+              "--tmpfs", "/run",
+              "--perms", "0700",
+              "--dir", "/tmp/pulld-collect-home",
+              "--dir", "/tmp/pulld-collect-runtime",
+            ]
+            const boundRoPrefixes = []
+            const disallowedToolRoots = new Set([
+              "/",
+              hostHome,
+              path.join(hostHome, ".local"),
+              path.join(hostHome, ".config"),
+              "/home",
+              "/root",
+              "/var",
+              "/tmp",
+              "/etc",
+              "/opt",
+            ])
+            const isCoveredPrefix = (candidate) => boundRoPrefixes.some(p => candidate === p || candidate.startsWith(`${p}/`))
+            const isSafeToolBind = (candidate) => {
+              if (!candidate || disallowedToolRoots.has(candidate))
+                return false
+              if (workspaceRoot === candidate || workspaceRoot.startsWith(`${candidate}/`))
+                return false
+              if (collectRoot === candidate || collectRoot.startsWith(`${candidate}/`))
+                return false
+              if (stageDepsRoot && (stageDepsRoot === candidate || stageDepsRoot.startsWith(`${candidate}/`)))
+                return false
+              return true
+            }
+            const addToolRoBind = (targetPath) => {
+              if (!targetPath || !fs.existsSync(targetPath))
+                return
+              let resolved
+              try {
+                resolved = fs.realpathSync(targetPath)
+              }
+              catch {
+                return
+              }
+              if (!isSafeToolBind(resolved))
+                return
+              if (!isCoveredPrefix(resolved)) {
+                bwrapArgs.push("--ro-bind", resolved, resolved)
+                boundRoPrefixes.push(resolved)
+              }
+              const normalizedTarget = path.resolve(targetPath)
+              if (normalizedTarget !== resolved && isSafeToolBind(normalizedTarget) && !isCoveredPrefix(normalizedTarget)) {
+                bwrapArgs.push("--ro-bind", resolved, normalizedTarget)
+                boundRoPrefixes.push(normalizedTarget)
+              }
+            }
+            for (const sysPath of [
+              "/usr",
+              "/lib",
+              "/lib64",
+              "/bin",
+              "/sbin",
+              "/etc/hosts",
+              "/etc/nsswitch.conf",
+              "/etc/ssl",
+              "/etc/ca-certificates",
+              "/etc/ld.so.cache",
+              "/etc/ld.so.conf",
+              "/etc/ld.so.conf.d",
+              "/etc/alternatives",
+              "/etc/passwd",
+              "/etc/group",
+            ]) {
+              if (fs.existsSync(sysPath)) {
+                bwrapArgs.push("--ro-bind", sysPath, sysPath)
+                boundRoPrefixes.push(sysPath)
+              }
+            }
+            for (const etcFile of ["/etc/resolv.conf", "/etc/localtime"]) {
+              if (fs.existsSync(etcFile)) {
+                try {
+                  const resolvedEtc = fs.realpathSync(etcFile)
+                  bwrapArgs.push("--ro-bind", resolvedEtc, etcFile)
+                }
+                catch {
+                  // Ignore broken symlink.
+                }
+              }
+            }
+            const pathEntries = [
+              ...(cleanEnv.PATH || "").split(":"),
+              ...(process.env.PNPM_HOME ? [process.env.PNPM_HOME] : []),
+            ].filter(Boolean)
+            for (const entry of pathEntries) {
+              if (!fs.existsSync(entry))
+                continue
+              addToolRoBind(entry)
+              let resolvedEntry
+              try {
+                resolvedEntry = fs.realpathSync(entry)
+              }
+              catch {
+                continue
+              }
+              const baseName = path.basename(resolvedEntry)
+              const parentDir = path.dirname(resolvedEntry)
+              if (baseName === ".bin" && path.basename(parentDir) === "node_modules") {
+                addToolRoBind(path.dirname(parentDir))
+              }
+              else if (baseName === "bin" && (fs.existsSync(path.join(parentDir, "lib")) || fs.existsSync(path.join(parentDir, "node_modules")))) {
+                addToolRoBind(parentDir)
+              }
+              for (const toolBin of ["node", "npm", "npx", "pnpm", "yarn", "bun", "corepack"]) {
+                const candidateBin = path.join(entry, toolBin)
+                if (!fs.existsSync(candidateBin))
+                  continue
+                try {
+                  const resolvedBin = fs.realpathSync(candidateBin)
+                  const binDir = path.dirname(resolvedBin)
+                  addToolRoBind(binDir)
+                  const binParent = path.dirname(binDir)
+                  if (path.basename(binDir) === "bin" && (fs.existsSync(path.join(binParent, "lib")) || fs.existsSync(path.join(binParent, "node_modules"))))
+                    addToolRoBind(binParent)
+                  else if (fs.existsSync(path.join(binParent, "package.json")))
+                    addToolRoBind(binParent)
+                }
+                catch {
+                  // Ignore broken tool symlinks.
+                }
+              }
+            }
+            bwrapArgs.push("--bind", collectRoot, collectRoot)
+            const externalDepBinds = new Set()
+            if (stageRoot && stageDepsRoot && stageNmManifestPath) {
+              const nmRels = fs.readFileSync(stageNmManifestPath, "utf8")
+                .split(/\r?\n/)
+                .map(l => l.trim())
+                .filter(Boolean)
+                .sort((a, b) => a.length - b.length)
+              for (const rel of nmRels) {
+                const segs = rel.split("/")
+                if (segs.length === 0 || segs[segs.length - 1] !== "node_modules" || segs.some(s => !s || s === "." || s === ".." || s === ".git"))
+                  continue
+                const srcDep = path.join(stageDepsRoot, rel)
+                const dstDep = path.join(stageRoot, rel)
+                if (fs.existsSync(srcDep) && fs.existsSync(dstDep)) {
+                  bwrapArgs.push("--ro-bind", srcDep, dstDep)
+                  externalDepBinds.add(dstDep)
+                  roProtectedDirs.add(dstDep)
+                }
+              }
+            }
+            for (const protectedDir of [...roProtectedDirs].sort((a, b) => a.length - b.length)) {
+              if (!externalDepBinds.has(protectedDir))
+                bwrapArgs.push("--ro-bind", protectedDir, protectedDir)
+            }
+            bwrapArgs.push("--chdir", collectRoot, "--", "bash", "-c", process.env.COLLECT_COMMAND)
+
+            const outFd = fs.openSync(process.env.COLLECT_OUTPUT_FILE, "w")
+            let exitCode = 1
+            try {
+              const res = spawnSync("bwrap", bwrapArgs, {
+                env: cleanEnv,
+                stdio: ["ignore", outFd, outFd],
+              })
+              exitCode = typeof res.status === "number" ? res.status : 1
+            }
+            finally {
+              fs.closeSync(outFd)
+            }
+
+            const writeValidatedStageFile = (relPath, content) => {
+              const segments = relPath.split(path.sep)
+              if (segments.length === 0 || segments.some(s => !s || s === "." || s === ".." || s === ".git"))
+                throw new Error(`Collector produced an unsafe output path "${relPath}"; refusing to pass it to Pulld.`)
+              let cur = workspaceRoot
+              for (let i = 0; i < segments.length - 1; i++) {
+                cur = path.join(cur, segments[i])
+                let st = null
+                try {
+                  st = fs.lstatSync(cur)
+                }
+                catch (err) {
+                  if (!err || err.code !== "ENOENT")
+                    throw err
+                }
+                if (st === null) {
+                  fs.mkdirSync(cur)
+                }
+                else if (st.isSymbolicLink() || !st.isDirectory()) {
+                  throw new Error(`Refusing to write collector output through symlink or non-directory "${relPath}".`)
+                }
+              }
+              const destPath = path.join(cur, segments[segments.length - 1])
+              let leafStat = null
+              try {
+                leafStat = fs.lstatSync(destPath)
+              }
+              catch (err) {
+                if (!err || err.code !== "ENOENT")
+                  throw err
+              }
+              if (leafStat !== null && (leafStat.isSymbolicLink() || !leafStat.isFile()))
+                throw new Error(`Refusing to write collector output through symlink or non-file "${relPath}".`)
+              const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0)
+              const fd = fs.openSync(destPath, flags, 0o644)
+              try {
+                fs.writeFileSync(fd, content, "utf8")
+              }
+              finally {
+                fs.closeSync(fd)
+              }
+            }
+
+            const usingStage = Boolean(stageRoot && stageRoot !== workspaceRoot)
+            const declaredReportPaths = new Set([".checkin.json"])
+            const explicitDeclaredReportPaths = new Set()
+            const normalizeDeclaredReport = (rawVal, strict) => {
+              if (typeof rawVal !== "string")
+                return null
+              const trimmed = rawVal.trim()
+              if (!trimmed)
+                return null
+              const norm = path.posix.normalize(trimmed.replace(/\\/g, "/").replace(/^\.\//, ""))
+              const segs = norm.split("/")
+              if (!norm || norm === "." || norm.startsWith("..") || path.posix.isAbsolute(norm) || segs.includes(".git") || segs.includes("node_modules")) {
+                if (strict)
+                  throw new Error(`Invalid collect-outputs report path "${trimmed}": must be a safe repo-relative path outside .git and node_modules.`)
+                return null
+              }
+              return norm
+            }
+            const rawCollectOutputs = (process.env.COLLECT_OUTPUTS || "").trim()
+            if (rawCollectOutputs) {
+              for (const entry of rawCollectOutputs.split(/[\r\n,]+/)) {
+                const norm = normalizeDeclaredReport(entry, true)
+                if (norm) {
+                  declaredReportPaths.add(norm)
+                  explicitDeclaredReportPaths.add(norm)
+                }
+              }
+            }
+            const rawScriptEnv = (process.env.COLLECT_SCRIPT_ENV || "").trim()
+            if (rawScriptEnv) {
+              const addScriptReport = (rawVal) => {
+                const norm = normalizeDeclaredReport(rawVal, false)
+                if (norm) {
+                  declaredReportPaths.add(norm)
+                  explicitDeclaredReportPaths.add(norm)
+                }
+              }
+              if (rawScriptEnv.startsWith("{")) {
+                try {
+                  const obj = JSON.parse(rawScriptEnv)
+                  if (obj && typeof obj === "object" && !Array.isArray(obj))
+                    addScriptReport(obj.CHECKIN_REPORT_PATH)
+                }
+                catch {
+                  // Invalid script-env JSON is rejected later by the action.
+                }
+              }
+              else {
+                for (const line of rawScriptEnv.split(/\r?\n/)) {
+                  const m = /^\s*(?:export\s+)?CHECKIN_REPORT_PATH\s*=\s*(.+)\s*$/.exec(line)
+                  if (m)
+                    addScriptReport(m[1].replace(/^["\x27]|["\x27]$/g, ""))
+                }
+              }
+            }
+            const trackedWorkspaceFiles = new Set()
+            if (usingStage && fs.existsSync(path.join(workspaceRoot, ".git"))) {
+              const ls = spawnSync("git", ["-C", workspaceRoot, "ls-files", "-z"], { encoding: "utf8" })
+              if (ls.status !== 0 || typeof ls.stdout !== "string")
+                throw new Error("Failed to enumerate tracked repository files via git ls-files; refusing to export staged collector outputs.")
+              for (const entry of ls.stdout.split("\0")) {
+                if (entry)
+                  trackedWorkspaceFiles.add(entry)
+              }
+            }
+            if (usingStage) {
+              for (const explicitPath of explicitDeclaredReportPaths) {
+                if (trackedWorkspaceFiles.has(explicitPath))
+                  throw new Error(`Refusing to export collector report "${explicitPath}" because it is a tracked repository file.`)
+              }
+            }
+            if (sortedTargets.length > 0 || usingStage) {
+              const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
+              const afterFiles = snapshotWorkspace(collectRoot, roProtectedDirs, null)
+              for (const [fullPath, sig] of afterFiles.entries()) {
+                const changed = beforeFiles.get(fullPath) !== sig
+                const relPath = path.relative(collectRoot, fullPath)
+                const posixRel = relPath.split(path.sep).join("/")
+                const isDeclaredReport = declaredReportPaths.has(posixRel)
+                if (!changed && !isDeclaredReport)
+                  continue
+                if (!relPath || relPath.startsWith("..") || path.isAbsolute(relPath) || relPath.split(path.sep).includes(".git"))
+                  throw new Error(`Collector produced an unsafe output path "${relPath}"; refusing to pass it to Pulld.`)
+                if (sortedTargets.length > 0 && containsTarget(relPath))
+                  throw new Error("Collector created or modified a path containing a collect-secrets value; refusing to pass it to Pulld.")
+                if (sig === "special")
+                  throw new Error(`Collector created special file "${relPath}"; refusing to pass unverified output to Pulld.`)
+                if (sig === "dir")
+                  continue
+                if (sig.startsWith("symlink:"))
+                  throw new Error(`Collector created or modified symlink "${relPath}"; refusing to pass unscrubbed path to Pulld.`)
+                const st = fs.lstatSync(fullPath)
+                if (!st.isFile())
+                  continue
+                if (usingStage && !isDeclaredReport)
+                  continue
+                if (usingStage && trackedWorkspaceFiles.has(posixRel))
+                  throw new Error(`Refusing to export collector report "${posixRel}" because it is a tracked repository file.`)
+                if (st.size > MAX_SCRUB_FILE_BYTES)
+                  throw new Error(`Collector report "${relPath}" exceeds ${MAX_SCRUB_FILE_BYTES} bytes and cannot be verified secret-free.`)
+                if (st.size === 0) {
+                  if (usingStage)
+                    writeValidatedStageFile(relPath, "")
+                  continue
+                }
+                const buf = fs.readFileSync(fullPath)
+                if (buf.includes(0))
+                  throw new Error(`Collector wrote binary or NUL-containing file "${relPath}"; refusing to pass unverified binary output to Pulld.`)
+                let text
+                try {
+                  text = utf8Decoder.decode(buf)
+                }
+                catch {
+                  throw new Error(`Collector wrote non-UTF-8 file "${relPath}"; refusing to pass undecodable output to Pulld.`)
+                }
+                const result = scrubFileText(text)
+                if (result.changed)
+                  fs.writeFileSync(fullPath, result.text, "utf8")
+                if (usingStage)
+                  writeValidatedStageFile(relPath, result.text)
+              }
+            }
+
+            const outBuf = fs.readFileSync(process.env.COLLECT_OUTPUT_FILE)
+            fs.rmSync(process.env.COLLECT_OUTPUT_FILE, { force: true })
+            let raw
+            if (sortedTargets.length > 0) {
+              if (outBuf.includes(0))
+                throw new Error("Collector stdout/stderr contained binary or NUL bytes while collect-secrets is set; refusing to forward unverified output.")
+              try {
+                raw = new TextDecoder("utf-8", { fatal: true }).decode(outBuf)
+              }
+              catch {
+                throw new Error("Collector stdout/stderr contained non-UTF-8 bytes while collect-secrets is set; refusing to forward undecodable output.")
+              }
+            }
+            else {
+              raw = outBuf.toString("utf8")
+            }
+            raw = scrubFileText(raw).text
+            const scrubbedOutput = raw.length > 32000 ? raw.slice(-32000) : raw
+
             const ctx = fs.existsSync(process.env.CONTEXT_PATH)
               ? JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
               : {}
-            const raw = fs.readFileSync(process.env.COLLECT_OUTPUT_FILE, "utf8")
             ctx.collectCommand = process.env.COLLECT_COMMAND
-            ctx.collectExitCode = Number(process.env.COLLECT_EXIT_CODE)
-            ctx.collectOutput = raw.length > 32000 ? raw.slice(-32000) : raw
+            ctx.collectExitCode = exitCode
+            ctx.collectOutput = scrubbedOutput
             fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
           '
+
+      - name: Finalize collector install stage
+        if: ${{ always() && steps.install-deps.outputs.stage_dir != '' }}
+        shell: bash
+        env:
+          STAGE_DIR: ${{ steps.install-deps.outputs.stage_dir }}
+          STAGE_DEPS_DIR: ${{ steps.install-deps.outputs.stage_deps_dir }}
+          STAGE_NM_MANIFEST: ${{ steps.install-deps.outputs.stage_nm_manifest }}
+          NEEDS_VERIFY: ${{ inputs.verify != '' && 'true' || 'false' }}
+          COLLECT_OUTCOME: ${{ steps.collect.outcome }}
+          GITHUB_ENV: /dev/null
+          GITHUB_PATH: /dev/null
+        run: |
+          set -euo pipefail
+          WORKSPACE="$(pwd -P)"
+          cleanup_stage() {
+            if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+              rm -rf "$STAGE_DIR"
+            fi
+            if [ -n "$STAGE_DEPS_DIR" ] && [ -d "$STAGE_DEPS_DIR" ]; then
+              rm -rf "$STAGE_DEPS_DIR"
+            fi
+            if [ -n "$STAGE_NM_MANIFEST" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
+              rm -f "$STAGE_NM_MANIFEST"
+            fi
+          }
+          trap cleanup_stage EXIT
+          if [ "$NEEDS_VERIFY" = "true" ] && [ "$COLLECT_OUTCOME" != "failure" ] && [ -d "$STAGE_DEPS_DIR" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
+            # Transfer ONLY the original pre-collection dependency tree stored outside the collector's writable mount.
+            STAGE_DEPS_DIR="$STAGE_DEPS_DIR" STAGE_NM_MANIFEST="$STAGE_NM_MANIFEST" WORKSPACE="$WORKSPACE" /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
+              const fs = require("node:fs")
+              const path = require("node:path")
+              const depsRoot = fs.realpathSync(process.env.STAGE_DEPS_DIR)
+              const workspaceRoot = fs.realpathSync(process.env.WORKSPACE)
+              const manifestLines = fs.readFileSync(process.env.STAGE_NM_MANIFEST, "utf8")
+                .split(/\r?\n/)
+                .map(l => l.trim())
+                .filter(Boolean)
+              const validateSegments = (root, relDir, mustBeLeaf) => {
+                const segments = relDir.split("/")
+                if (segments.length === 0 || segments[segments.length - 1] !== "node_modules")
+                  return null
+                if (segments.some(s => !s || s === "." || s === ".." || s === ".git"))
+                  return null
+                let cur = root
+                const limit = mustBeLeaf ? segments.length : segments.length - 1
+                for (let i = 0; i < limit; i++) {
+                  cur = path.join(cur, segments[i])
+                  let st = null
+                  try {
+                    st = fs.lstatSync(cur)
+                  }
+                  catch {
+                    return null
+                  }
+                  if (st.isSymbolicLink() || !st.isDirectory())
+                    return null
+                }
+                return mustBeLeaf ? cur : path.join(cur, segments[segments.length - 1])
+              }
+              for (const rel of manifestLines) {
+                const src = validateSegments(depsRoot, rel, true)
+                const dest = validateSegments(workspaceRoot, rel, false)
+                if (!src || !dest)
+                  continue
+                let existing = null
+                try {
+                  existing = fs.lstatSync(dest)
+                }
+                catch (err) {
+                  if (!err || err.code !== "ENOENT")
+                    throw err
+                }
+                if (existing !== null) {
+                  if (existing.isSymbolicLink())
+                    throw new Error(`Refusing to replace symlinked dependency path "${rel}".`)
+                  fs.rmSync(dest, { recursive: true, force: true })
+                }
+                fs.renameSync(src, dest)
+              }
+            '
+          fi
 
       - name: Run Pulld Automation Action
         shell: bash

@@ -454,11 +454,19 @@ export type RelayToClientFrame
     jobId: string
     lastSeq: number
     state: JobState
+    toolsBound?: boolean
   }
   | ToolRequestFrame
   | {
     _tag: 'RelayPong'
     ts: number
+  }
+  | {
+    _tag: 'RelayAck'
+    jobId: string
+    kind: 'verify_result' | 'tool_result'
+    round?: number
+    callId?: string
   }
   | {
     _tag: 'RelayError'
@@ -1553,17 +1561,35 @@ export function parseRelayToClientFrame(raw: unknown): RelayToClientFrame | null
         return null
       if (typeof raw.state !== 'string' || !VALID_JOB_STATES.has(raw.state as JobState))
         return null
+      if (raw.toolsBound !== undefined && typeof raw.toolsBound !== 'boolean')
+        return null
       return {
         _tag: 'RelayReplayDone',
         jobId: raw.jobId,
         lastSeq: raw.lastSeq,
         state: raw.state as JobState,
+        ...(raw.toolsBound !== undefined ? { toolsBound: raw.toolsBound } : {}),
       }
     }
     case 'RelayPong': {
       if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts))
         return null
       return { _tag: 'RelayPong', ts: raw.ts }
+    }
+    case 'RelayAck': {
+      if (!isNonEmptyString(raw.jobId, 128))
+        return null
+      if (raw.kind === 'verify_result') {
+        if (!isNonNegativeInt(raw.round) || raw.round < 1)
+          return null
+        return { _tag: 'RelayAck', jobId: raw.jobId, kind: 'verify_result', round: raw.round }
+      }
+      if (raw.kind === 'tool_result') {
+        if (typeof raw.callId !== 'string' || !TOOL_CALL_ID_PATTERN.test(raw.callId))
+          return null
+        return { _tag: 'RelayAck', jobId: raw.jobId, kind: 'tool_result', callId: raw.callId }
+      }
+      return null
     }
     case 'RelayError': {
       if (typeof raw.message !== 'string')

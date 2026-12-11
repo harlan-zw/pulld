@@ -149,6 +149,30 @@ const SQL_CLAUSE_PAREN_PREFIXES = new Set([
   'AS',
 ])
 
+const UPDATE_SET_BOUNDARY_KEYWORDS = new Set([
+  'SELECT',
+  'WHERE',
+  'FROM',
+  'HAVING',
+  'GROUP',
+  'ORDER',
+  'VALUES',
+  'LIMIT',
+  'RETURNING',
+  'ON',
+  'JOIN',
+  'UNION',
+  'INTERSECT',
+  'EXCEPT',
+  'INTO',
+  'DELETE',
+  'INSERT',
+  'CREATE',
+  'ALTER',
+  'DROP',
+  'UPDATE',
+])
+
 interface CloudflareD1Database {
   uuid: string
   name: string
@@ -203,6 +227,7 @@ interface ToolRunContext {
 type SqlToken
   = | { kind: 'space', text: ' ' }
     | { kind: 'word', text: string, upper: string }
+    | { kind: 'param', text: string }
     | { kind: 'double-quoted', text: string }
     | { kind: 'quoted-ident', text: string }
     | { kind: 'literal', text: string }
@@ -293,6 +318,123 @@ function isInsideFunctionCallArgs(tokens: readonly SqlToken[], index: number): b
   return false
 }
 
+function isSingleAssignmentEquals(tokens: readonly SqlToken[], eqIdx: number): boolean {
+  if (eqIdx < 0)
+    return false
+  const eq = tokens[eqIdx]
+  if (eq?.kind !== 'punct' || eq.text !== '=')
+    return false
+  const immediateNext = tokens[eqIdx + 1]
+  return !(immediateNext?.kind === 'punct' && immediateNext.text === '=')
+}
+
+function isUpdateSetKeyword(tokens: readonly SqlToken[], setIdx: number): boolean {
+  const setToken = tokens[setIdx]
+  if (setToken?.kind !== 'word' || setToken.upper !== 'SET')
+    return false
+  let depth = 0
+  for (let idx = setIdx - 1; idx >= 0; idx--) {
+    const token = tokens[idx]!
+    if (token.kind === 'punct' && token.text === ')') {
+      depth++
+      continue
+    }
+    if (token.kind === 'punct' && token.text === '(') {
+      if (depth > 0) {
+        depth--
+        continue
+      }
+      return false
+    }
+    if (depth > 0)
+      continue
+    if (token.kind === 'punct' && token.text === ';')
+      return false
+    if (token.kind === 'word') {
+      if (token.upper === 'UPDATE')
+        return true
+      if (token.upper === 'SET' || UPDATE_SET_BOUNDARY_KEYWORDS.has(token.upper))
+        return false
+    }
+  }
+  return false
+}
+
+function isInUpdateSetClause(tokens: readonly SqlToken[], startIdx: number): boolean {
+  let depth = 0
+  for (let idx = startIdx; idx >= 0; idx--) {
+    const token = tokens[idx]!
+    if (token.kind === 'punct' && token.text === ')') {
+      depth++
+      continue
+    }
+    if (token.kind === 'punct' && token.text === '(') {
+      if (depth > 0) {
+        depth--
+        continue
+      }
+      return false
+    }
+    if (depth > 0)
+      continue
+    if (token.kind === 'punct' && token.text === ';')
+      return false
+    if (token.kind === 'word') {
+      if (token.upper === 'SET')
+        return isUpdateSetKeyword(tokens, idx)
+      if (UPDATE_SET_BOUNDARY_KEYWORDS.has(token.upper))
+        return false
+    }
+  }
+  return false
+}
+
+function isUpdateSetRowValueColumn(tokens: readonly SqlToken[], index: number): boolean {
+  let openIdx = -1
+  for (let idx = index - 1; idx >= 0; idx--) {
+    const token = tokens[idx]!
+    if (token.kind === 'space' || token.kind === 'word' || token.kind === 'double-quoted' || token.kind === 'quoted-ident')
+      continue
+    if (token.kind === 'punct' && token.text === ',')
+      continue
+    if (token.kind === 'punct' && token.text === '(') {
+      openIdx = idx
+      break
+    }
+    return false
+  }
+  if (openIdx < 0)
+    return false
+
+  let closeIdx = -1
+  for (let idx = index + 1; idx < tokens.length; idx++) {
+    const token = tokens[idx]!
+    if (token.kind === 'space' || token.kind === 'word' || token.kind === 'double-quoted' || token.kind === 'quoted-ident')
+      continue
+    if (token.kind === 'punct' && token.text === ',')
+      continue
+    if (token.kind === 'punct' && token.text === ')') {
+      closeIdx = idx
+      break
+    }
+    return false
+  }
+  if (closeIdx < 0)
+    return false
+
+  const afterCloseIdx = findNonSpaceTokenIndex(tokens, closeIdx + 1, 1)
+  if (!isSingleAssignmentEquals(tokens, afterCloseIdx))
+    return false
+
+  const beforeOpenIdx = findNonSpaceTokenIndex(tokens, openIdx - 1, -1)
+  const beforeOpen = beforeOpenIdx >= 0 ? tokens[beforeOpenIdx] : undefined
+  if (beforeOpenIdx >= 0 && isUpdateSetKeyword(tokens, beforeOpenIdx))
+    return true
+  if (beforeOpen?.kind === 'punct' && beforeOpen.text === ',')
+    return isInUpdateSetClause(tokens, beforeOpenIdx - 1)
+  return false
+}
+
 function isUnambiguousDoubleQuotedIdentifier(tokens: readonly SqlToken[], index: number): boolean {
   const prevIdx = findNonSpaceTokenIndex(tokens, index - 1, -1)
   const nextIdx = findNonSpaceTokenIndex(tokens, index + 1, 1)
@@ -303,6 +445,18 @@ function isUnambiguousDoubleQuotedIdentifier(tokens: readonly SqlToken[], index:
   if (prev?.kind === 'punct' && prev.text === '.')
     return true
   if (next?.kind === 'punct' && next.text === '.')
+    return true
+
+  // UPDATE "t" SET "col1" = ?, "col2" = ? (including ON CONFLICT ... DO UPDATE SET)
+  if (isSingleAssignmentEquals(tokens, nextIdx)) {
+    if (prevIdx >= 0 && isUpdateSetKeyword(tokens, prevIdx))
+      return true
+    if (prev?.kind === 'punct' && prev.text === ',' && isInUpdateSetClause(tokens, prevIdx - 1))
+      return true
+  }
+
+  // UPDATE "t" SET ("col1", "col2") = (?, ?)
+  if (isUpdateSetRowValueColumn(tokens, index))
     return true
 
   if (prev?.kind === 'word') {
@@ -327,10 +481,6 @@ function isUnambiguousDoubleQuotedIdentifier(tokens: readonly SqlToken[], index:
       if (prev2?.kind === 'word' && prev2.upper === 'RENAME')
         return true
     }
-
-    // UPDATE "t" SET "col" = ?
-    if (prev.upper === 'SET' && next?.kind === 'punct' && next.text === '=')
-      return true
 
     // CREATE/DROP TABLE IF [NOT] EXISTS "t"
     if (prev.upper === 'EXISTS') {
@@ -513,6 +663,25 @@ export function stripSqlLiterals(rawQuery: string): string {
         }
       }
       tokens.push({ kind: 'literal', text: '?' })
+      continue
+    }
+
+    // SQLite named bind parameters: :name, @name, $name (must never be mistaken for SQL keywords such as SET)
+    if ((ch === ':' || ch === '@' || ch === '$') && isIdentStart(next)) {
+      const start = i
+      i += 2
+      while (i < len) {
+        if (isIdentCont(rawQuery[i]!)) {
+          i++
+          continue
+        }
+        if (rawQuery[i] === ':' && rawQuery[i + 1] === ':') {
+          i += 2
+          continue
+        }
+        break
+      }
+      tokens.push({ kind: 'param', text: rawQuery.slice(start, i) })
       continue
     }
 
@@ -1267,9 +1436,10 @@ export default async function d1QueryReview(ctx: AutomationContext): Promise<Aut
 
       const priorAnchorUtcMs = resolveAnchorUtcMs(priorSweep.asOfDate)
       const ageMs = todayUtcMs - priorAnchorUtcMs
+      // Strict `<` ensures a 7-day weekly cron opens the fresh current weekly window instead of re-scanning last week's window.
       const isCoherentFreshSweep = priorSweep.fleetKey === currentFleetKey
         && ageMs >= 0
-        && ageMs <= MAX_SWEEP_AGE_DAYS * 86_400_000
+        && ageMs < MAX_SWEEP_AGE_DAYS * 86_400_000
       if (isCoherentFreshSweep) {
         activeAsOfDate = priorSweep.asOfDate
         priorBatchClean = priorSweep.clean

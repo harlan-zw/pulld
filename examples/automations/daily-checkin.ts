@@ -1,37 +1,56 @@
-import type { AutomationContext, AutomationScriptReturn } from 'pulldemon'
-import { readFile, realpath } from 'node:fs/promises'
+import type { AutomationContext, AutomationScriptReturn, JsonValue } from 'pulldemon'
+import { readFile, realpath, stat } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path'
 
 export const secrets = [] as const
 
 const DEFAULT_REPORT_PATH = '.checkin.json'
+const MAX_REPORT_BYTES = 10 * 1024 * 1024
+const FORBIDDEN_REPORT_SEGMENTS = new Set(['.git', 'node_modules'])
+
+type CheckinCoverage = string | {
+  complete?: boolean
+  status?: string
+  missing?: string[]
+}
+
+interface NestedCheckinResult {
+  _tag?: 'Pass' | 'Warn' | 'Fail' | 'Unavailable' | 'Skipped' | string
+  reason?: string
+  summary?: string
+  evidence?: JsonValue
+  coverage?: CheckinCoverage
+}
 
 interface CheckinResultItem {
   id?: string
   name?: string
+  durationMs?: number
   status?: string
   severity?: string
   reason?: string
   summary?: string
   actionable?: boolean
+  result?: NestedCheckinResult
 }
 
 interface CheckinReport {
   observedAt?: string
   severity?: string
   exitCode?: number
-  coverage?: string | {
-    complete?: boolean
-    status?: string
-    missing?: string[]
-  }
+  coverage?: CheckinCoverage
   results?: CheckinResultItem[]
+  prompts?: JsonValue[]
   actionItems?: unknown[]
   findings?: unknown[]
 }
 
 const GREEN_SEVERITIES = new Set(['green', 'ok', 'pass', 'passed', 'healthy'])
 const PASSING_STATUSES = new Set(['green', 'ok', 'pass', 'passed', 'healthy', 'skipped'])
+
+function hasForbiddenReportSegment(relPath: string): boolean {
+  return relPath.split(/[\\/]/).some(segment => FORBIDDEN_REPORT_SEGMENTS.has(segment))
+}
 
 function resolveReportPath(workspaceDir: string, rawPath: string | undefined): string {
   const requested = rawPath?.trim() || DEFAULT_REPORT_PATH
@@ -41,10 +60,12 @@ function resolveReportPath(workspaceDir: string, rawPath: string | undefined): s
   const rel = relative(workspaceDir, resolved)
   if (!rel || rel.startsWith('..') || isAbsolute(rel))
     throw new Error(`CHECKIN_REPORT_PATH escapes workspace directory (got "${requested}").`)
+  if (hasForbiddenReportSegment(rel))
+    throw new Error(`CHECKIN_REPORT_PATH cannot reside inside .git or node_modules (got "${requested}").`)
   return resolved
 }
 
-function isCoverageComplete(coverage: CheckinReport['coverage']): boolean {
+function isCoverageComplete(coverage: CheckinCoverage | undefined): boolean {
   if (coverage === undefined || coverage === null)
     return false
   if (typeof coverage === 'string') {
@@ -64,8 +85,32 @@ function isCoverageComplete(coverage: CheckinReport['coverage']): boolean {
   return coverage.complete === true || hasStatus
 }
 
+function isItemCoverageIncomplete(item: CheckinResultItem): boolean {
+  const cov = item.result?.coverage
+  if (cov === undefined || cov === null)
+    return false
+  return !isCoverageComplete(cov)
+}
+
+function formatCoverageLabel(cov: CheckinCoverage | undefined): string | null {
+  if (cov === undefined || cov === null)
+    return null
+  if (typeof cov === 'string')
+    return cov
+  if (typeof cov.status === 'string' && cov.status.trim().length > 0)
+    return cov.status.trim()
+  if (cov.complete === false || (Array.isArray(cov.missing) && cov.missing.length > 0))
+    return 'incomplete'
+  return cov.complete === true ? 'complete' : null
+}
+
 function isNonPassingResult(item: CheckinResultItem): boolean {
   if (item.actionable === true)
+    return true
+  if (isItemCoverageIncomplete(item))
+    return true
+  const nestedTag = item.result?._tag?.trim().toLowerCase()
+  if (nestedTag && !PASSING_STATUSES.has(nestedTag))
     return true
   const status = item.status?.trim().toLowerCase()
   if (status && !PASSING_STATUSES.has(status))
@@ -92,11 +137,22 @@ export default async function dailyCheckin(ctx: AutomationContext): Promise<Auto
     const realRel = relative(workspaceReal, reportReal)
     if (!realRel || realRel.startsWith('..') || isAbsolute(realRel))
       throw new Error(`CHECKIN_REPORT_PATH symlink escapes workspace directory.`)
+    if (hasForbiddenReportSegment(realRel))
+      throw new Error(`CHECKIN_REPORT_PATH symlink resolves inside .git or node_modules.`)
+    const reportStat = await stat(reportReal)
+    if (reportStat.size > MAX_REPORT_BYTES)
+      throw new Error(`Daily check-in report exceeds ${MAX_REPORT_BYTES} bytes.`)
     rawText = await readFile(reportReal, 'utf8')
   }
   catch (error: unknown) {
-    if (error instanceof Error && error.message.includes('symlink escapes workspace'))
+    if (
+      error instanceof Error
+      && (error.message.includes('symlink escapes workspace')
+        || error.message.includes('resolves inside .git or node_modules')
+        || error.message.includes('exceeds '))
+    ) {
       throw error
+    }
     throw new Error(`Daily check-in report not found at "${ctx.env?.CHECKIN_REPORT_PATH?.trim() || DEFAULT_REPORT_PATH}". Collect it before invoking automations.yml.`)
   }
 
@@ -112,10 +168,14 @@ export default async function dailyCheckin(ctx: AutomationContext): Promise<Auto
   const severityGreen = normalizedSeverity !== '' && GREEN_SEVERITIES.has(normalizedSeverity)
   const results = Array.isArray(report.results) ? report.results : []
   const hasResults = results.length > 0
-  const incompleteCoverage = !isCoverageComplete(report.coverage) || !hasResults || report.exitCode === 2
+  const hasIncompleteItemCoverage = results.some(isItemCoverageIncomplete)
+  const incompleteCoverage = !isCoverageComplete(report.coverage) || !hasResults || report.exitCode === 2 || hasIncompleteItemCoverage
   const nonZeroExit = typeof report.exitCode === 'number' && report.exitCode !== 0
   const failingResults = results.filter(isNonPassingResult)
-  const actionItemsCount = (report.actionItems?.length ?? 0) + (report.findings?.length ?? 0)
+  const prompts = Array.isArray(report.prompts) ? report.prompts : []
+  const actionItemsCount = (Array.isArray(report.actionItems) ? report.actionItems.length : 0)
+    + (Array.isArray(report.findings) ? report.findings.length : 0)
+    + prompts.length
 
   const isClean = severityGreen && hasResults && !incompleteCoverage && !nonZeroExit && failingResults.length === 0 && actionItemsCount === 0
 
@@ -149,12 +209,18 @@ export default async function dailyCheckin(ctx: AutomationContext): Promise<Auto
       severity: report.severity ?? (incompleteCoverage ? 'amber' : 'red'),
       exitCode: report.exitCode ?? null,
       incompleteCoverage,
-      failingResults: failingResults.slice(0, 25).map(item => ({
-        id: item.id ?? item.name ?? 'unknown',
-        status: item.status ?? null,
-        severity: item.severity ?? null,
-        reason: item.reason ?? item.summary ?? null,
-      })),
+      failingResults: failingResults.slice(0, 25).map((item) => {
+        const itemCoverage = formatCoverageLabel(item.result?.coverage)
+        return {
+          id: item.id ?? item.name ?? 'unknown',
+          status: item.status ?? item.result?._tag ?? null,
+          severity: item.severity ?? null,
+          reason: item.reason ?? item.summary ?? item.result?.reason ?? item.result?.summary ?? null,
+          ...(itemCoverage !== null ? { coverage: itemCoverage } : {}),
+        }
+      }),
+      promptsCount: prompts.length,
+      ...(prompts.length > 0 ? { prompts: prompts.slice(0, 25) } : {}),
       actionItemsCount,
     },
     allowedOutputs: ['propose_patch', 'upsert_issue', 'comment'],
