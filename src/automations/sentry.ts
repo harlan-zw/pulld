@@ -45,6 +45,8 @@ const EMAIL_PATTERN = /[\w.%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi
 const BEARER_OR_JWT_PATTERN = /\b(?:Bearer\s+[\w.~+/=-]{8,}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})\b/g
 const INLINE_URL_QUERY_PATTERN = /(https?:\/\/[^\s"'<>?#]+)[?#][^\s"'<>]*/gi
 const INLINE_URL_CREDS_PATTERN = /(https?:\/\/)[^\s/@"'<>]+@([^\s"'<>]+)/gi
+const IPV4_PATTERN = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g
+const IPV6_PATTERN = /(?<![\w:])(?:(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5})?|:(?::[0-9a-f]{1,4}){1,7}|(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4})(?![\w:])/gi
 const ALLOWED_EVENT_TAG_KEYS = new Set([
   'environment',
   'level',
@@ -150,6 +152,8 @@ function redactEventText(raw: string): string {
     .replace(INLINE_URL_QUERY_PATTERN, '$1?[REDACTED]')
     .replace(BEARER_OR_JWT_PATTERN, '[REDACTED]')
     .replace(EMAIL_PATTERN, '[REDACTED_EMAIL]')
+    .replace(IPV4_PATTERN, '[REDACTED_IP]')
+    .replace(IPV6_PATTERN, match => /\d/.test(match) || (match.match(/:/g)?.length ?? 0) >= 3 ? '[REDACTED_IP]' : match)
 }
 
 function sanitizeEventUrl(raw: string): string {
@@ -213,7 +217,7 @@ function summarizeEvent(event: SentryEventPayload) {
     .flatMap(entry => entry.data?.values ?? [])
     .slice(0, 3)
     .map(ex => ({
-      type: ex.type ?? '',
+      type: redactEventText(ex.type ?? ''),
       value: redactEventText(ex.value ?? ''),
       frames: (ex.stacktrace?.frames ?? []).slice(-12).map((frame) => {
         const contextLine = frame.context_line ?? frame.contextLine
@@ -234,13 +238,15 @@ function summarizeEvent(event: SentryEventPayload) {
 
   const extra = sanitizeExtra(event.context)
 
+  const rawRelease = typeof event.release === 'string'
+    ? event.release
+    : (event.release?.version ?? '')
+
   return {
-    eventID: event.eventID ?? '',
-    dateCreated: event.dateCreated ?? '',
+    eventID: redactEventText(event.eventID ?? ''),
+    dateCreated: redactEventText(event.dateCreated ?? ''),
     message: redactEventText(event.message ?? ''),
-    release: typeof event.release === 'string'
-      ? event.release
-      : (event.release?.version ?? ''),
+    release: redactEventText(rawRelease),
     tags,
     ...(Object.keys(extra).length > 0 ? { extra } : {}),
     exceptions,
@@ -288,10 +294,10 @@ export const tools = {
         issue: {
           id: issue.id,
           shortId: issue.shortId ?? '',
-          title: issue.title,
-          culprit: issue.culprit ?? '',
-          level: issue.level ?? '',
-          status: issue.status ?? '',
+          title: redactEventText(issue.title),
+          culprit: redactEventText(issue.culprit ?? ''),
+          level: redactEventText(issue.level ?? ''),
+          status: redactEventText(issue.status ?? ''),
           count: issue.count ?? '',
           userCount: issue.userCount ?? 0,
           firstSeen: issue.firstSeen ?? '',
@@ -327,9 +333,9 @@ export default async function sentryCheckin(ctx: AutomationContext): Promise<Aut
       project,
       id: row.id,
       shortId: row.shortId ?? '',
-      title: row.title,
+      title: redactEventText(row.title),
       count: row.count ?? '',
-      culprit: row.culprit ?? '',
+      culprit: redactEventText(row.culprit ?? ''),
       lastSeen: row.lastSeen ?? '',
       permalink: row.permalink ?? '',
     }))

@@ -282,8 +282,8 @@ describe('examples/automations/sentry.ts', () => {
         return jsonResponse({
           eventID: 'evt-1',
           dateCreated: '2026-12-10T02:00:00Z',
-          message: 'TypeError boom for customer-msg@example.com',
-          release: { version: '1.2.3' },
+          message: 'TypeError boom for customer-msg@example.com from 203.0.113.42 and 2001:db8::42',
+          release: { version: '1.2.3 (dev@release.example.com)' },
           tags: [
             { key: 'environment', value: 'production' },
             { key: 'url', value: 'https://user:pass@example.com/app?email=query@example.com&token=abc#frag' },
@@ -431,6 +431,8 @@ describe('examples/automations/sentry.ts', () => {
         const parsed = JSON.parse(okLookup.output) as {
           issue: Record<string, unknown>
           latestEvent: {
+            dateCreated: string
+            release: string
             tags: Array<{ key: string, value: string }>
             extra: Record<string, unknown>
             exceptions: Array<{ frames: Array<{ preContext?: string[], contextLine?: string, postContext?: string[] }> }>
@@ -452,6 +454,11 @@ describe('examples/automations/sentry.ts', () => {
         ])
         expect(okLookup.output).not.toContain('customer@example.com')
         expect(okLookup.output).not.toContain('customer-msg@example.com')
+        expect(okLookup.output).not.toContain('203.0.113.42')
+        expect(okLookup.output).not.toContain('2001:db8::42')
+        expect(okLookup.output).not.toContain('dev@release.example.com')
+        expect(parsed.latestEvent.dateCreated).toBe('2026-12-10T02:00:00Z')
+        expect(parsed.latestEvent.release).toContain('1.2.3')
         expect(okLookup.output).not.toContain('query@example.com')
         expect(okLookup.output).not.toContain('ex-pii@example.com')
         expect(okLookup.output).not.toContain('user:pass')
@@ -3380,8 +3387,10 @@ describe('examples/automations/daily-checkin.ts', () => {
     expect(installStep!.run).toContain('HOME="/tmp/pulld-verify-home"')
     expect(installStep!.run).toContain('HAS_COLLECT_COMMAND')
     expect(installStep!.run).toContain('git -C "$WORKSPACE" archive HEAD')
-    expect(installStep!.run).toContain('pnpm install --frozen-lockfile --ignore-scripts')
-    expect(installStep!.run).toContain('npm ci --ignore-scripts')
+    expect(installStep!.run).toContain('pnpm install --frozen-lockfile')
+    expect(installStep!.run).toContain('npm ci')
+    expect(installStep!.run).toContain('transfer_stage_dir')
+    expect(installStep!.run).toContain('.nuxt')
 
     const collectStep = steps.find(s => s.name === 'Collect custom automation context')
     expect(collectStep?.run).toBeDefined()

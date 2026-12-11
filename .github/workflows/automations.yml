@@ -536,38 +536,46 @@ jobs:
               GITHUB_PATH=/dev/null \
               bwrap "${BWRAP_ARGS[@]}" bash -c "$1"
           }
-          if [ "$HAS_COLLECT_COMMAND" = "true" ]; then
-            if [ "$PKG_MANAGER" = "pnpm" ]; then
-              run_isolated 'pnpm install --frozen-lockfile --ignore-scripts'
-            elif [ "$PKG_MANAGER" = "npm" ]; then
-              run_isolated 'npm ci --ignore-scripts'
-            fi
-            while IFS= read -r -d '' nm_dir; do
-              rel_nm="${nm_dir#"${STAGE_DIR}/"}"
-              dest_nm="${WORKSPACE}/${rel_nm}"
-              dest_parent="$(dirname "$dest_nm")"
-              if [ -L "$dest_nm" ] || [ -L "$dest_parent" ]; then
-                echo "::error::Refusing to copy node_modules into symlinked path ${rel_nm}."
-                exit 1
-              fi
-              if [ ! -d "$dest_parent" ]; then
-                continue
-              fi
-              resolved_parent="$(realpath -e "$dest_parent")"
-              if [ "$resolved_parent" != "$WORKSPACE" ] && [[ "$resolved_parent" != "${WORKSPACE}/"* ]]; then
-                echo "::error::Refusing to copy node_modules outside workspace: ${rel_nm}."
-                exit 1
-              fi
-              rm -rf "$dest_nm"
-              mv "$nm_dir" "$dest_nm"
-            done < <(find "$STAGE_DIR" -name node_modules -type d -prune -print0)
-          elif [ "$PKG_MANAGER" = "pnpm" ]; then
+          if [ "$PKG_MANAGER" = "pnpm" ]; then
             if ! run_isolated 'pnpm install --frozen-lockfile'; then
               echo "::warning::pnpm install --frozen-lockfile failed (likely a workspace/example postinstall script); retrying with --ignore-scripts."
               run_isolated 'pnpm install --frozen-lockfile --ignore-scripts'
             fi
           elif [ "$PKG_MANAGER" = "npm" ]; then
             run_isolated 'npm ci'
+          fi
+          if [ "$HAS_COLLECT_COMMAND" = "true" ]; then
+            transfer_stage_dir() {
+              local stage_dir="$1"
+              local rel_dir="${stage_dir#"${STAGE_DIR}/"}"
+              local dest_dir="${WORKSPACE}/${rel_dir}"
+              local dest_parent
+              dest_parent="$(dirname "$dest_dir")"
+              if [ -L "$dest_dir" ] || [ -L "$dest_parent" ]; then
+                echo "::error::Refusing to transfer install output into symlinked path ${rel_dir}."
+                exit 1
+              fi
+              if [ ! -d "$dest_parent" ]; then
+                return 0
+              fi
+              if [ -e "${WORKSPACE}/.git" ] && git -C "$WORKSPACE" ls-files --error-unmatch "$rel_dir" >/dev/null 2>&1; then
+                return 0
+              fi
+              local resolved_parent
+              resolved_parent="$(realpath -e "$dest_parent")"
+              if [ "$resolved_parent" != "$WORKSPACE" ] && [[ "$resolved_parent" != "${WORKSPACE}/"* ]]; then
+                echo "::error::Refusing to transfer install output outside workspace: ${rel_dir}."
+                exit 1
+              fi
+              rm -rf "$dest_dir"
+              mv "$stage_dir" "$dest_dir"
+            }
+            while IFS= read -r -d '' nm_dir; do
+              transfer_stage_dir "$nm_dir"
+            done < <(find "$STAGE_DIR" -name node_modules -type d -prune -print0)
+            while IFS= read -r -d '' gen_dir; do
+              transfer_stage_dir "$gen_dir"
+            done < <(find "$STAGE_DIR" \( -name .nuxt -o -name .nitro \) -type d -prune -print0)
           fi
 
       - name: Collect custom automation context
