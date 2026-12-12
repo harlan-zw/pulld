@@ -1092,6 +1092,51 @@ describe('agy driver', () => {
     expect(events.some(e => e.type === 'agent.log' && e.stream === 'tool' && e.summary === 'run_command')).toBe(true)
     expect(events.some(e => e.type === 'agent.log' && e.summary.includes('Authorization'))).toBe(false)
   })
+
+  it('requires explicit SUCCESS on nested results and ignores non-response text_delta for proposals', async () => {
+    const { spawn } = createMockSpawn([
+      {
+        pid: 33020,
+        stdoutChunks: [
+          `${JSON.stringify({
+            event: 'result',
+            result: { conversation_id: 'conv-missing-status', response: VALID_COMMENT_BLOCK },
+          })}\n`,
+        ],
+      },
+      {
+        pid: 33021,
+        stdoutChunks: [
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-tool-delta',
+              step_type: 'tool',
+              tool_name: 'view_file',
+              tool_info: { name: 'view_file', parameters: { path: 'src/a.ts\n::error::injected' } },
+              text_delta: VALID_COMMENT_BLOCK,
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'result',
+            result: { conversation_id: 'conv-tool-delta', status: 'SUCCESS', response: '' },
+          })}\n`,
+        ],
+      },
+    ])
+
+    const driver = createAgyDriver({ spawn })
+    const { ctx: missingStatusCtx } = makeContext({ trustTier: 'untrusted' })
+    const missingStatusRes = await driver.run(missingStatusCtx)
+    expect(missingStatusRes._tag).toBe('Err')
+
+    const { ctx: toolDeltaCtx, events } = makeContext({ trustTier: 'untrusted' })
+    const toolDeltaRes = await driver.run(toolDeltaCtx)
+    expect(toolDeltaRes._tag).toBe('Ok')
+    if (toolDeltaRes._tag === 'Ok')
+      expect(toolDeltaRes.value.proposals).toHaveLength(0)
+    expect(events.some(e => e.type === 'agent.log' && e.summary.includes('\n'))).toBe(false)
+  })
 })
 
 describe('opencode driver', () => {

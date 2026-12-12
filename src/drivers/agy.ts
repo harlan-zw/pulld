@@ -67,7 +67,7 @@ function isNonNegativeInt(value: unknown): value is number {
 }
 
 function truncateSummary(text: string): string {
-  const trimmed = text.trim()
+  const trimmed = text.replace(/[\r\n]+/g, ' ').trim()
   if (trimmed.length <= MAX_LOG_SUMMARY_CHARS)
     return trimmed
   return `${trimmed.slice(0, MAX_LOG_SUMMARY_CHARS - 3)}...`
@@ -344,19 +344,27 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
         sessionId = cid.trim()
 
       if (eventKind === 'step_update') {
-        const hasTextDelta = typeof stepPayload.text_delta === 'string' && stepPayload.text_delta.length > 0
-        if (hasTextDelta)
+        const isAssistantResponseDelta = typeof stepPayload.text_delta === 'string'
+          && stepPayload.text_delta.length > 0
+          && stepPayload.step_type === 'agent_response'
+        if (isAssistantResponseDelta)
           textParts.push(stepPayload.text_delta as string)
         const log = extractStepLog(stepPayload)
         if (log) {
           ctx.onEvent({ type: 'agent.log', stream: log.stream, summary: log.summary })
-          if (log.stream === 'text' && !hasTextDelta)
+          if (log.stream === 'text' && !isAssistantResponseDelta && typeof stepPayload.step_type !== 'string')
             textParts.push(`${log.summary}\n`)
         }
         return
       }
 
       if (eventKind === 'result') {
+        const isNestedProtocol = parsed.event === 'result'
+        if (isNestedProtocol && !isPlainObject(parsed.result)) {
+          isError = true
+          errorLines.push('Antigravity result event is missing its result payload.')
+          return
+        }
         sawTerminalResult = true
         const parsedUsage = parseAgyUsage(resultPayload)
         if (parsedUsage)
@@ -370,8 +378,13 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
               : undefined
         if (body !== undefined)
           responseText = body
-        if (resultPayload.is_error === true || (typeof resultPayload.status === 'string' && resultPayload.status.trim().length > 0 && resultPayload.status.trim().toUpperCase() !== 'SUCCESS'))
+        if (isNestedProtocol) {
+          if (resultPayload.is_error === true || typeof resultPayload.status !== 'string' || resultPayload.status.trim().toUpperCase() !== 'SUCCESS')
+            isError = true
+        }
+        else if (resultPayload.is_error === true || (typeof resultPayload.status === 'string' && resultPayload.status.trim().length > 0 && resultPayload.status.trim().toUpperCase() !== 'SUCCESS')) {
           isError = true
+        }
         if (typeof resultPayload.error === 'string' && resultPayload.error.trim().length > 0) {
           isError = true
           errorLines.push(resultPayload.error.trim())
