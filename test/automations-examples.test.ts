@@ -3568,15 +3568,21 @@ describe('examples/automations/daily-checkin.ts', () => {
     const finalizeStage = await createTempDir('pulld-finalize-stage-')
     const finalizeDeps = `${finalizeStage}.deps`
     const manifestPath = `${finalizeStage}.node_modules`
+    const prepareManifestPath = `${finalizeStage}.prepare`
     await mkdir(join(finalizeDeps, 'node_modules', 'legit'), { recursive: true })
     await writeFile(join(finalizeDeps, 'node_modules', 'legit', 'index.js'), 'original-immutable\n', 'utf8')
-    // Even if collector swapped node_modules inside STAGE_DIR, finalizer reads strictly from STAGE_DEPS_DIR
+    await mkdir(join(finalizeDeps, '.nuxt', 'cf-jobs'), { recursive: true })
+    await writeFile(join(finalizeDeps, '.nuxt', 'cf-jobs', 'registry.js'), 'export const jobs = {}\n', 'utf8')
+    // Even if collector swapped node_modules or .nuxt inside STAGE_DIR, finalizer reads strictly from STAGE_DEPS_DIR
     await mkdir(join(finalizeStage, 'node_modules', 'legit'), { recursive: true })
     await writeFile(join(finalizeStage, 'node_modules', 'legit', 'index.js'), 'tampered-in-stage\n', 'utf8')
+    await mkdir(join(finalizeStage, '.nuxt', 'cf-jobs'), { recursive: true })
+    await writeFile(join(finalizeStage, '.nuxt', 'cf-jobs', 'registry.js'), 'tampered-nuxt-in-stage\n', 'utf8')
     await mkdir(join(finalizeStage, 'packages', 'evil', 'node_modules', 'bad'), { recursive: true })
     await writeFile(join(finalizeStage, 'packages', 'evil', 'node_modules', 'bad', 'index.js'), 'evil\n', 'utf8')
     await mkdir(join(finalizeWs, 'packages', 'evil'), { recursive: true })
     await writeFile(manifestPath, 'node_modules\n', 'utf8')
+    await writeFile(prepareManifestPath, '.nuxt\n', 'utf8')
     await execFileAsync('bash', ['-c', finalizeStep!.run!], {
       cwd: finalizeWs,
       env: {
@@ -3584,11 +3590,13 @@ describe('examples/automations/daily-checkin.ts', () => {
         STAGE_DIR: finalizeStage,
         STAGE_DEPS_DIR: finalizeDeps,
         STAGE_NM_MANIFEST: manifestPath,
+        STAGE_PREPARE_MANIFEST: prepareManifestPath,
         NEEDS_VERIFY: 'true',
         COLLECT_OUTCOME: 'success',
       },
     })
     expect(await readFile(join(finalizeWs, 'node_modules', 'legit', 'index.js'), 'utf8')).toBe('original-immutable\n')
+    expect(await readFile(join(finalizeWs, '.nuxt', 'cf-jobs', 'registry.js'), 'utf8')).toBe('export const jobs = {}\n')
     await expect(readFile(join(finalizeWs, 'packages', 'evil', 'node_modules', 'bad', 'index.js'), 'utf8')).rejects.toThrow()
 
     // Secret-bearing empty directory created by collector must fail closed
