@@ -1988,7 +1988,15 @@ describe('createSafeOutputsPublisher', () => {
 
   it('aborts and resets propose_patch when staged paths touch a protected path after git apply', async () => {
     const gitCalls: string[][] = []
-    const fetchSpy = vi.fn()
+    const fetchMutations: string[] = []
+    const fetchSpy = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (method === 'GET' && url.includes('/pulls?state=open'))
+        return new Response('[]', { status: 200 })
+      fetchMutations.push(`${method} ${url}`)
+      return new Response('{}', { status: 500 })
+    })
 
     const publisher = createSafeOutputsPublisher({
       repository: 'harlan-zw/pulld',
@@ -2017,7 +2025,7 @@ describe('createSafeOutputsPublisher', () => {
     expect(gitCalls).toContainEqual(['diff', '--cached', '--name-only', '-z'])
     expect(gitCalls).toContainEqual(['reset', '--hard', 'HEAD'])
     expect(gitCalls.some(args => args.includes('commit') || args[0] === 'push')).toBe(false)
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(fetchMutations).toHaveLength(0)
   })
 
   it('never overwrites human comments on idempotent comment and ignores untrusted decoy issues on create_issue', async () => {
@@ -3261,6 +3269,187 @@ describe('createSafeOutputsPublisher', () => {
         expect(driftedRes.error._tag).toBe('Permanent')
         expect(driftedRes.error.message).toContain('changed from verified')
       }
+    }
+    finally {
+      await rm(rootDir, { recursive: true, force: true })
+    }
+  })
+
+  it('resolves existing PR base branch before staging and manifest validation when baseBranch is omitted', async () => {
+    const execGit = promisify(execFile)
+    const rootDir = await mkdtemp(join(tmpdir(), 'pulld-existing-pr-base-'))
+    try {
+      const originDir = join(rootDir, 'origin.git')
+      const repoDir = join(rootDir, 'work')
+      await execGit('git', ['init', '--bare', '--initial-branch=main', originDir])
+      await execGit('git', ['clone', originDir, repoDir])
+      await execGit('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+      await execGit('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+
+      const strictWorkspaceYaml = 'packages:\n  - packages/*\n'
+      const strictLockfile = [
+        'lockfileVersion: \'9.0\'',
+        'importers:',
+        '  .:',
+        '    dependencies:',
+        '      yaml:',
+        '        specifier: ^2.9.1',
+        '        version: 2.9.1',
+        'packages:',
+        '  yaml@2.9.1:',
+        '    resolution: {integrity: sha512-aaa}',
+        'snapshots:',
+        '  yaml@2.9.1: {}',
+        '',
+      ].join('\n')
+      await writeFile(join(repoDir, 'package.json'), `${JSON.stringify({ name: 'root', version: '1.0.0', dependencies: { yaml: '^2.9.1' } }, null, 2)}\n`, 'utf8')
+      await writeFile(join(repoDir, 'pnpm-workspace.yaml'), strictWorkspaceYaml, 'utf8')
+      await writeFile(join(repoDir, 'pnpm-lock.yaml'), strictLockfile, 'utf8')
+      await execGit('git', ['add', 'package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml'], { cwd: repoDir })
+      await execGit('git', ['commit', '-m', 'init main with packages/* workspace'], { cwd: repoDir })
+      await execGit('git', ['push', '-u', 'origin', 'main'], { cwd: repoDir })
+
+      // Create an alternate base branch where `packages/*` is NOT a workspace glob.
+      await execGit('git', ['checkout', '-b', 'feat/standalone-base'], { cwd: repoDir })
+      await writeFile(join(repoDir, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n', 'utf8')
+      await execGit('git', ['commit', '-am', 'narrow workspace glob to apps/*'], { cwd: repoDir })
+      await execGit('git', ['push', '-u', 'origin', 'feat/standalone-base'], { cwd: repoDir })
+      const { stdout: standaloneBaseSha } = await execGit('git', ['rev-parse', 'HEAD'], { cwd: repoDir })
+      await execGit('git', ['checkout', 'main'], { cwd: repoDir })
+      await execGit('git', ['branch', '-D', 'feat/standalone-base'], { cwd: repoDir })
+
+      const addExtraPackageDiff = [
+        'diff --git a/packages/extra/package.json b/packages/extra/package.json',
+        'new file mode 100644',
+        '--- /dev/null',
+        '+++ b/packages/extra/package.json',
+        '@@ -0,0 +1,7 @@',
+        '+{',
+        '+  "name": "extra",',
+        '+  "version": "1.0.0",',
+        '+  "dependencies": {',
+        '+    "yaml": "^2.9.1"',
+        '+  }',
+        '+}',
+        '',
+      ].join('\n')
+
+      const requests: Array<{ method: string, path: string, body: Record<string, unknown> | null }> = []
+      const openPrsByHead = new Map<string, { number: number, base: string }>([
+        ['harlan-zw:pulld/add-extra-pkg', { number: 701, base: 'feat/standalone-base' }],
+        ['harlan-zw:pulld/add-strict-pkg', { number: 702, base: 'main' }],
+      ])
+
+      const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null
+        requests.push({ method, path: url.pathname + url.search, body })
+
+        if (method === 'GET' && url.pathname.endsWith('/pulls')) {
+          const head = url.searchParams.get('head') ?? ''
+          const existing = openPrsByHead.get(head)
+          return new Response(
+            JSON.stringify(existing
+              ? [{ number: existing.number, html_url: `https://github.com/harlan-zw/pulld/pull/${existing.number}`, draft: true, base: { ref: existing.base } }]
+              : []),
+            { status: 200 },
+          )
+        }
+        if (method === 'PATCH' && /\/pulls\/\d+$/.test(url.pathname)) {
+          const num = Number(url.pathname.split('/').pop())
+          return new Response(
+            JSON.stringify({ number: num, html_url: `https://github.com/harlan-zw/pulld/pull/${num}`, draft: true }),
+            { status: 200 },
+          )
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      // 1. Default base (`main`) rejects `packages/extra/package.json` under its workspace glob,
+      //    but the existing PR targets `feat/standalone-base` where it is valid.
+      const publisherOnMain = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: repoDir,
+        baseRef: 'origin/main',
+        fetch: mockFetch,
+      })
+
+      const updateRes = await publisherOnMain.publish({
+        type: 'propose_patch',
+        branchName: 'add-extra-pkg',
+        title: 'feat: add extra package',
+        body: 'Valid on existing PR base branch.',
+        diff: addExtraPackageDiff,
+      })
+      expect(updateRes._tag).toBe('Ok')
+      if (updateRes._tag === 'Ok') {
+        expect(updateRes.value).toMatchObject({
+          type: 'propose_patch',
+          branch: 'pulld/add-extra-pkg',
+          baseBranch: 'feat/standalone-base',
+          prNumber: 701,
+          created: false,
+        })
+      }
+      const { stdout: parentSha } = await execGit('git', ['rev-parse', 'refs/heads/pulld/add-extra-pkg^'], { cwd: repoDir })
+      expect(parentSha.trim()).toBe(standaloneBaseSha.trim())
+      const patch701 = requests.find(r => r.method === 'PATCH' && r.path === '/repos/harlan-zw/pulld/pulls/701')
+      expect(patch701?.body).not.toHaveProperty('base')
+
+      // 2. Inverse: default base (`feat/standalone-base`) would accept the patch,
+      //    but the existing PR targets `main` where manifest guard must reject it without mutating GitHub.
+      const mutationsBefore = requests.filter(r => r.method !== 'GET').length
+      const publisherOnStandalone = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: repoDir,
+        baseRef: 'origin/feat/standalone-base',
+        fetch: mockFetch,
+      })
+
+      const blockedRes = await publisherOnStandalone.publish({
+        type: 'propose_patch',
+        branchName: 'add-strict-pkg',
+        title: 'feat: add workspace package without lockfile update',
+        body: 'Must fail manifest guard against existing PR base.',
+        diff: addExtraPackageDiff,
+      })
+      expect(blockedRes._tag).toBe('Err')
+      if (blockedRes._tag === 'Err') {
+        expect(blockedRes.error._tag).toBe('Authorization')
+        expect(blockedRes.error.message).toContain('manifest guard')
+      }
+      expect(requests.filter(r => r.method !== 'GET')).toHaveLength(mutationsBefore)
+      const { stdout: status } = await execGit('git', ['status', '--porcelain'], { cwd: repoDir })
+      expect(status.trim()).toBe('')
+
+      // 3. Rejects pushing to a branch equal to the configured baseRef BEFORE resolving any existing PR.
+      const rejectFetch = vi.fn()
+      const selfConfiguredBasePublisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: repoDir,
+        baseRef: 'origin/pulld/add-extra-pkg',
+        fetch: rejectFetch as unknown as typeof globalThis.fetch,
+      })
+      const selfBaseRes = await selfConfiguredBasePublisher.publish({
+        type: 'propose_patch',
+        branchName: 'add-extra-pkg',
+        title: 'feat: collide with configured baseRef',
+        body: 'Must fail before looking up existing PR.',
+        diff: addExtraPackageDiff,
+      })
+      expect(selfBaseRes._tag).toBe('Err')
+      if (selfBaseRes._tag === 'Err') {
+        expect(selfBaseRes.error._tag).toBe('Configuration')
+        expect(selfBaseRes.error.message).toContain('cannot equal baseBranch')
+      }
+      expect(rejectFetch).not.toHaveBeenCalled()
     }
     finally {
       await rm(rootDir, { recursive: true, force: true })

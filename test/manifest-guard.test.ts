@@ -1139,6 +1139,19 @@ describe('manifest-guard semantic checks', () => {
 })
 
 describe('publisher propose_patch manifest-guard enforcement', () => {
+  function createReadOnlyNoOpenPrFetch() {
+    const mutations: string[] = []
+    const fetchSpy = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (method === 'GET' && url.includes('/pulls?state=open'))
+        return new Response('[]', { status: 200 })
+      mutations.push(`${method} ${url}`)
+      return new Response('{}', { status: 500 })
+    })
+    return { fetchSpy: fetchSpy as unknown as typeof globalThis.fetch, mutations }
+  }
+
   it('blocks malicious package.json postinstall script and resets git index without committing or pushing', async () => {
     const repoDir = await makeTempGitRepo({
       'package.json': `${JSON.stringify({
@@ -1149,7 +1162,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
       }, null, 2)}\n`,
     })
 
-    const fetchSpy = vi.fn()
+    const { fetchSpy, mutations } = createReadOnlyNoOpenPrFetch()
     const publisher = createSafeOutputsPublisher({
       repository: 'harlan-zw/pulld',
       allowedOutputs: ['propose_patch'],
@@ -1188,7 +1201,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
       expect(res.error._tag).toBe('Authorization')
       expect(res.error.message).toContain('scripts')
     }
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
 
     const { stdout: status } = await execFileAsync('git', ['status', '--porcelain'], { cwd: repoDir })
     expect(status.trim()).toBe('')
@@ -1199,7 +1212,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
       'pnpm-workspace.yaml': 'packages:\n  - packages/*\ncatalog:\n  vitest: ^5.0.3\n',
     })
 
-    const fetchSpy = vi.fn()
+    const { fetchSpy, mutations } = createReadOnlyNoOpenPrFetch()
     const publisher = createSafeOutputsPublisher({
       repository: 'harlan-zw/pulld',
       allowedOutputs: ['propose_patch'],
@@ -1236,7 +1249,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
       expect(res.error._tag).toBe('Authorization')
       expect(res.error.message).toMatch(/anchor|merge key|alias/i)
     }
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
   })
 
   it('allows legitimate dependency-updates semver bump in package.json through propose_patch', async () => {
@@ -1406,7 +1419,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
       'rename to backup.json',
       '',
     ].join('\n')
-    const fetchSpy = vi.fn()
+    const { fetchSpy, mutations } = createReadOnlyNoOpenPrFetch()
     const publisher = createSafeOutputsPublisher({
       repository: 'harlan-zw/pulld',
       allowedOutputs: ['propose_patch'],
@@ -1424,7 +1437,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(deleteViaRenameRes._tag).toBe('Err')
     if (deleteViaRenameRes._tag === 'Err')
       expect(deleteViaRenameRes.error._tag).toBe('Authorization')
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
 
     // 5. Manifest-only patch bumping a dependency to a new major without updating package-lock.json must be blocked in both verify and publisher.
     const staleLockRepo = await makeTempGitRepo({
@@ -1483,7 +1496,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(stalePublishRes._tag).toBe('Err')
     if (stalePublishRes._tag === 'Err')
       expect(stalePublishRes.error._tag).toBe('Authorization')
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
 
     // 6. Workspace-only override bump in pnpm-workspace.yaml without updating pnpm-lock.yaml must be blocked in both verify and publisher.
     const staleWsRepo = await makeTempGitRepo({
@@ -1546,7 +1559,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(staleWsPublishRes._tag).toBe('Err')
     if (staleWsPublishRes._tag === 'Err')
       expect(staleWsPublishRes.error._tag).toBe('Authorization')
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
 
     // 7. Editing the target of an existing tracked manifest symlink (`package.json -> config/pkg.json`)
     // must still trigger manifest guards in both verify and publisher.
@@ -1599,7 +1612,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(symlinkTargetPublishRes._tag).toBe('Err')
     if (symlinkTargetPublishRes._tag === 'Err')
       expect(symlinkTargetPublishRes.error._tag).toBe('Authorization')
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
 
     // 8. Redirecting an intermediate symlink inside a protected-path symlink chain
     // (`.github -> links/ci`, `links/ci -> ../safe-ci` redirected to `../evil-ci`) must be blocked.
@@ -1652,11 +1665,11 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(chainPublishRes._tag).toBe('Err')
     if (chainPublishRes._tag === 'Err')
       expect(chainPublishRes.error._tag).toBe('Authorization')
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
   })
 
   it('preserves whitespace in symlink targets and checks guarded descendants when a directory symlink retargets', async () => {
-    const fetchSpy = vi.fn()
+    const { fetchSpy, mutations } = createReadOnlyNoOpenPrFetch()
 
     // 9. Symlink targets with leading/trailing whitespace must be preserved verbatim in both
     // Git readers and the resolver so edits to `"config/pkg.json "` still hit the manifest guard.
@@ -1704,7 +1717,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(wsPublishRes._tag).toBe('Err')
     if (wsPublishRes._tag === 'Err')
       expect(wsPublishRes.error._tag).toBe('Authorization')
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
 
     // 10. Retargeting a directory symlink (`packages/app -> ../safe-pkg` to `../evil-pkg`) without
     // modifying either target tree must still compare guarded logical descendants (`packages/app/package.json`).
@@ -1756,11 +1769,11 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(dirRetargetPublishRes._tag).toBe('Err')
     if (dirRetargetPublishRes._tag === 'Err')
       expect(dirRetargetPublishRes.error._tag).toBe('Authorization')
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
   })
 
   it('blocks edits behind unchanged nested directory symlinks and missing workspace lockfile importers', async () => {
-    const fetchSpy = vi.fn()
+    const { fetchSpy, mutations } = createReadOnlyNoOpenPrFetch()
 
     // 11. Unchanged nested directory symlinks (`.github -> dirA`, `dirA/workflows -> ../dirB`)
     // must still map edits to `dirB/ci.yml` back to `.github/workflows/ci.yml`.
@@ -1811,7 +1824,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(nestedPublishRes._tag).toBe('Err')
     if (nestedPublishRes._tag === 'Err')
       expect(nestedPublishRes.error._tag).toBe('Authorization')
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
 
     // 12. Adding a new workspace package matched by existing `pnpm-workspace.yaml` without adding
     // its importer to `pnpm-lock.yaml` must fail manifest validation in both verify and publish.
@@ -1865,7 +1878,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(wsMissingPublishRes._tag).toBe('Err')
     if (wsMissingPublishRes._tag === 'Err')
       expect(wsMissingPublishRes.error._tag).toBe('Authorization')
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
 
     // 13. Passing a custom `runGit` runner must enforce the exact same symlink and lockfile guards.
     const passthroughRunGit = async (args: string[], cwd: string) => {
@@ -1917,7 +1930,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(customRunnerWsRes._tag).toBe('Err')
     if (customRunnerWsRes._tag === 'Err')
       expect(customRunnerWsRes.error._tag).toBe('Authorization')
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
 
     // 14. Verification enforces repository-configured `protectedPaths` on both staged paths and symlink aliases.
     const customProtectedRepo = await makeTempGitRepo({
@@ -1992,6 +2005,6 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     expect(stageSyntaxPublishRes._tag).toBe('Err')
     if (stageSyntaxPublishRes._tag === 'Err')
       expect(stageSyntaxPublishRes.error._tag).toBe('Authorization')
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(mutations).toHaveLength(0)
   })
 })

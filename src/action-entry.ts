@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import type { JsonValue, Result } from './types.ts'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
+import { mkdir, open, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { runActionFromEnv } from './action.ts'
 import { parseCliArguments } from './cli-arguments.ts'
-import { collectRoutineContext } from './collectors.ts'
+import { collectMainBranchWorkflowRunsSnapshot, collectRoutineContext } from './collectors.ts'
 import { err, ok } from './types.ts'
 
 function writeResult(result: Result<JsonValue>, json: boolean): number {
@@ -19,6 +20,46 @@ function writeResult(result: Result<JsonValue>, json: boolean): number {
 }
 
 async function main(args: string[]): Promise<number> {
+  if (args[0] === 'collect-github-runs') {
+    let repoArg: string | undefined
+    let branchArg: string | undefined
+    let outArg: string | undefined
+    for (let i = 1; i < args.length; i++) {
+      const flag = args[i]
+      if (flag === '--repo' && i + 1 < args.length)
+        repoArg = args[++i]
+      else if (flag === '--branch' && i + 1 < args.length)
+        branchArg = args[++i]
+      else if (flag === '--out' && i + 1 < args.length)
+        outArg = args[++i]
+    }
+    const repo = repoArg?.trim() || process.env.GITHUB_REPOSITORY?.trim() || ''
+    const branch = branchArg?.trim() || process.env.DEFAULT_BRANCH?.trim() || 'main'
+    const outFile = outArg?.trim() || ''
+    if (!outFile)
+      return writeResult(err({ _tag: 'Configuration', message: 'collect-github-runs requires --out FILE.' }), false)
+    const snapshot = await collectMainBranchWorkflowRunsSnapshot({
+      repository: repo,
+      branch,
+      ...(process.env.GITHUB_TOKEN?.trim() ? { githubToken: process.env.GITHUB_TOKEN.trim() } : {}),
+      ...(process.env.GITHUB_API_URL?.trim() ? { apiUrl: process.env.GITHUB_API_URL.trim() } : {}),
+      ...(process.env.GITHUB_SERVER_URL?.trim() ? { serverUrl: process.env.GITHUB_SERVER_URL.trim() } : {}),
+    })
+    const outPath = resolve(process.cwd(), outFile)
+    await mkdir(dirname(outPath), { recursive: true })
+    await rm(outPath, { force: true })
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
+    const fd = await open(outPath, flags, 0o444)
+    try {
+      await fd.writeFile(`${JSON.stringify(snapshot, null, 2)}\n`, 'utf8')
+      await fd.chmod(0o444)
+    }
+    finally {
+      await fd.close()
+    }
+    return 0
+  }
+
   if (args[0] === 'collect') {
     const parsed = parseCliArguments(args)
     if (parsed._tag === 'Err')
