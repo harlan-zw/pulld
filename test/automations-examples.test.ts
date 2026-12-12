@@ -3775,6 +3775,130 @@ describe('examples/automations/daily-checkin.ts', () => {
       })).rejects.toThrow()
     }
   })
+
+  it('snapshots main-branch workflow runs for daily-checkin before collect-command and binds it read-only inside bwrap', async () => {
+    const workflowRaw = await readFile(join(REPO_ROOT, '.github/workflows/automations.yml'), 'utf8')
+    const workflow = parseYaml(workflowRaw) as {
+      jobs: {
+        automation: {
+          steps: Array<{
+            id?: string
+            name?: string
+            if?: string
+            env?: Record<string, string>
+            run?: string
+          }>
+        }
+      }
+    }
+    const steps = workflow.jobs.automation.steps
+    const snapshotIdx = steps.findIndex(s => s.id === 'collect-github-runs')
+    const collectIdx = steps.findIndex(s => s.name === 'Collect custom automation context')
+    const cleanupIdx = steps.findIndex(s => s.name === 'Cleanup daily-checkin workflow runs snapshot')
+    const actionStep = steps.find(s => s.name === 'Run Pulld Automation Action')
+
+    expect(snapshotIdx).toBeGreaterThan(-1)
+    expect(collectIdx).toBeGreaterThan(snapshotIdx)
+    expect(cleanupIdx).toBeGreaterThan(collectIdx)
+
+    const snapshotStep = steps[snapshotIdx]!
+    expect(snapshotStep.if).toContain('daily-checkin')
+    expect(snapshotStep.if).toContain('collect-command')
+    expect(snapshotStep.env?.GITHUB_TOKEN).toMatch(/^\$\{\{\s*github\.token\s*\}\}$/)
+
+    const collectStep = steps[collectIdx]!
+    expect(collectStep.env?.PULLD_GITHUB_RUNS_SNAPSHOT_PATH).toMatch(/^\$\{\{\s*steps\.collect-github-runs\.outputs\.snapshot_path\s*\}\}$/)
+    expect(JSON.stringify(collectStep.env)).not.toContain('github.token')
+    expect(JSON.stringify(actionStep?.env)).not.toContain('PULLD_GITHUB_RUNS_SNAPSHOT_PATH')
+
+    // Execute the collect step with a read-only snapshot file and verify bwrap exposes it read-only without leaking GITHUB_TOKEN
+    const workDir = await createTempDir('pulld-checkin-runs-work-')
+    const runnerTempDir = await createTempDir('pulld-checkin-runs-tmp-')
+    const snapshotPath = join(runnerTempDir, 'pulld-github-runs.json')
+    const snapshotPayload = {
+      schemaVersion: 1,
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      observedAt: '2026-12-12T02:00:00.000Z',
+      workflowRuns: {
+        _tag: 'Available',
+        truncated: false,
+        entries: [{
+          id: 901,
+          name: 'Deploy to Cloudflare',
+          head_branch: 'main',
+          head_sha: 'a'.repeat(40),
+          status: 'completed',
+          conclusion: 'success',
+          created_at: '2026-12-12T01:55:00Z',
+          updated_at: '2026-12-12T01:56:00Z',
+          html_url: 'https://github.com/harlan-zw/gscdump.com/actions/runs/901',
+        }],
+      },
+    }
+    await writeFile(snapshotPath, `${JSON.stringify(snapshotPayload, null, 2)}\n`, 'utf8')
+    await chmod(snapshotPath, 0o444)
+
+    const hasRealBwrap = await execFileAsync('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', '--proc', '/proc', '/bin/true'])
+      .then(() => true, () => false)
+    let testPath = process.env.PATH ?? ''
+    if (!hasRealBwrap) {
+      const shimDir = await createTempDir('pulld-bwrap-shim-snap-')
+      const shimPath = join(shimDir, 'bwrap')
+      await writeFile(shimPath, '#!/usr/bin/env bash\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "--chdir" ]; then cd "$2"; shift 2; continue; fi\n  if [ "$1" = "--" ]; then shift; exec "$@"; fi\n  shift\ndone\nexit 1\n', 'utf8')
+      await chmod(shimPath, 0o755)
+      testPath = `${shimDir}:${testPath}`
+    }
+
+    const contextPath = join(workDir, 'context.json')
+    const outputFile = join(workDir, 'output.log')
+    const scriptBody = collectStep.run!
+      .replace('CONTEXT_PATH="/tmp/pulld-schedule-context.json"', `CONTEXT_PATH="${contextPath}"`)
+      .replace('COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"', `COLLECT_OUTPUT_FILE="${outputFile}"`)
+
+    try {
+      await execFileAsync('bash', ['-c', scriptBody], {
+        cwd: workDir,
+        env: {
+          PATH: testPath,
+          HOME: workDir,
+          GITHUB_TOKEN: 'ghs_should_never_leak',
+          PULLD_GITHUB_RUNS_SNAPSHOT_PATH: snapshotPath,
+          COLLECT_COMMAND: 'node -e \'const fs=require("node:fs"); const p=process.env.PULLD_GITHUB_RUNS_SNAPSHOT_PATH; const snap=JSON.parse(fs.readFileSync(p,"utf8")); let writable=false; try { fs.appendFileSync(p, "x"); writable=true } catch {} fs.writeFileSync(".checkin.json", JSON.stringify({ repo: snap.repository, count: snap.workflowRuns.entries.length, truncated: snap.workflowRuns.truncated, writable, token: process.env.GITHUB_TOKEN || "unset" }))\'',
+        },
+      })
+      const result = JSON.parse(await readFile(join(workDir, '.checkin.json'), 'utf8')) as {
+        repo: string
+        count: number
+        truncated: boolean
+        writable: boolean
+        token: string
+      }
+      expect(result).toEqual({
+        repo: 'harlan-zw/gscdump.com',
+        count: 1,
+        truncated: false,
+        writable: false,
+        token: 'unset',
+      })
+
+      // Symlink snapshot paths must be rejected before launching bwrap
+      const symlinkSnap = join(runnerTempDir, 'symlink-runs.json')
+      await symlink(snapshotPath, symlinkSnap)
+      await expect(execFileAsync('bash', ['-c', scriptBody], {
+        cwd: workDir,
+        env: {
+          PATH: testPath,
+          HOME: workDir,
+          PULLD_GITHUB_RUNS_SNAPSHOT_PATH: symlinkSnap,
+          COLLECT_COMMAND: 'true',
+        },
+      })).rejects.toThrow(/regular non-symlink file/)
+    }
+    finally {
+      await chmod(snapshotPath, 0o644).catch(() => {})
+    }
+  })
 })
 
 describe('built-in routine resolution and action wiring', () => {

@@ -705,6 +705,39 @@ jobs:
             printf 'stage_prepare_manifest=%s\n' "$STAGE_PREPARE_MANIFEST" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Snapshot main-branch workflow runs for daily-checkin
+        id: collect-github-runs
+        if: ${{ inputs.routine == 'daily-checkin' && inputs.collect-command != '' }}
+        shell: bash
+        env:
+          PINNED_NODE_BIN: ${{ steps.pulld-runtime.outputs.node_bin }}
+          EXPECTED_BUNDLE_SHA256: ${{ steps.pulld-runtime.outputs.bundle_sha256 }}
+          GITHUB_TOKEN: ${{ github.token }}
+          COLLECT_REPO: ${{ github.repository }}
+          COLLECT_DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_ENV: /dev/null
+          GITHUB_PATH: /dev/null
+        run: |
+          set -euo pipefail
+          BUNDLE_PATH="${RUNNER_TEMP}/pulld-action/dist/action.mjs"
+          ACTUAL_SHA256=$(/usr/bin/sha256sum "$BUNDLE_PATH" | /usr/bin/awk '{print $1}')
+          if [ -z "$EXPECTED_BUNDLE_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_BUNDLE_SHA256" ]; then
+            echo "::error::Pulld runtime bundle integrity check failed before collecting workflow runs snapshot."
+            exit 1
+          fi
+          if [ -z "$PINNED_NODE_BIN" ] || [ ! -x "$PINNED_NODE_BIN" ]; then
+            echo "::error::Pinned Node.js runtime binary is unavailable."
+            exit 1
+          fi
+          SNAPSHOT_PATH="${RUNNER_TEMP}/pulld-github-runs.json"
+          /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD "$PINNED_NODE_BIN" "$BUNDLE_PATH" collect-github-runs \
+            --repo "$COLLECT_REPO" \
+            --branch "$COLLECT_DEFAULT_BRANCH" \
+            --out "$SNAPSHOT_PATH"
+          printf 'snapshot_path=%s\n' "$SNAPSHOT_PATH" >> "$GITHUB_OUTPUT"
+
       - name: Collect custom automation context
         id: collect
         if: ${{ inputs.collect-command != '' }}
@@ -717,6 +750,7 @@ jobs:
           COLLECT_STAGE_DEPS_DIR: ${{ steps.install-deps.outputs.stage_deps_dir }}
           COLLECT_STAGE_NM_MANIFEST: ${{ steps.install-deps.outputs.stage_nm_manifest }}
           COLLECT_SCRIPT_ENV: ${{ inputs.script-env }}
+          PULLD_GITHUB_RUNS_SNAPSHOT_PATH: ${{ steps.collect-github-runs.outputs.snapshot_path }}
           GITHUB_ENV: /dev/null
           GITHUB_PATH: /dev/null
         run: |
@@ -1092,6 +1126,15 @@ jobs:
             const roProtectedDirs = new Set()
             const beforeFiles = snapshotWorkspace(collectRoot, null, roProtectedDirs)
 
+            const rawGithubRunsSnapshot = (process.env.PULLD_GITHUB_RUNS_SNAPSHOT_PATH || "").trim()
+            let githubRunsSnapshotPath = ""
+            if (rawGithubRunsSnapshot) {
+              const snapStat = fs.lstatSync(rawGithubRunsSnapshot)
+              if (snapStat.isSymbolicLink() || !snapStat.isFile())
+                throw new Error("PULLD_GITHUB_RUNS_SNAPSHOT_PATH must point to a regular non-symlink file.")
+              githubRunsSnapshotPath = fs.realpathSync(rawGithubRunsSnapshot)
+            }
+
             const cleanEnv = {
               PATH: process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
               HOME: "/tmp/pulld-collect-home",
@@ -1109,6 +1152,7 @@ jobs:
               GITHUB_ENV: "/dev/null",
               GITHUB_PATH: "/dev/null",
               ...parsedSecrets,
+              ...(githubRunsSnapshotPath ? { PULLD_GITHUB_RUNS_SNAPSHOT_PATH: githubRunsSnapshotPath } : {}),
             }
 
             const bwrapArgs = [
@@ -1272,6 +1316,8 @@ jobs:
               if (!externalDepBinds.has(protectedDir))
                 bwrapArgs.push("--ro-bind", protectedDir, protectedDir)
             }
+            if (githubRunsSnapshotPath)
+              bwrapArgs.push("--ro-bind", githubRunsSnapshotPath, githubRunsSnapshotPath)
             bwrapArgs.push("--chdir", collectRoot, "--", "bash", "-c", process.env.COLLECT_COMMAND)
 
             const outFd = fs.openSync(process.env.COLLECT_OUTPUT_FILE, "w")
@@ -1480,6 +1526,19 @@ jobs:
             ctx.collectOutput = scrubbedOutput
             fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
           '
+
+      - name: Cleanup daily-checkin workflow runs snapshot
+        if: ${{ always() && steps.collect-github-runs.outputs.snapshot_path != '' }}
+        shell: bash
+        env:
+          SNAPSHOT_PATH: ${{ steps.collect-github-runs.outputs.snapshot_path }}
+          GITHUB_ENV: /dev/null
+          GITHUB_PATH: /dev/null
+        run: |
+          if [ -n "$SNAPSHOT_PATH" ] && { [ -e "$SNAPSHOT_PATH" ] || [ -L "$SNAPSHOT_PATH" ]; }; then
+            chmod u+w "$SNAPSHOT_PATH" 2>/dev/null || true
+            rm -f "$SNAPSHOT_PATH"
+          fi
 
       - name: Finalize collector install stage
         if: ${{ always() && steps.install-deps.outputs.stage_dir != '' }}

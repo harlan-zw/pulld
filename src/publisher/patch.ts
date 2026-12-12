@@ -1058,18 +1058,9 @@ export async function publishProposePatch(
     existingPr = lookupRes.value
   }
   else {
-    const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
-    if (checkedOut._tag === 'Err')
-      return checkedOut
-    const stagedOnDefault = await applyAndStage()
-    if (stagedOnDefault._tag === 'Err' && stagedOnDefault.error._tag === 'Authorization')
-      return stagedOnDefault
-
     const lookupRes = await lookupExistingOpenPr()
-    if (lookupRes._tag === 'Err') {
-      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir)
+    if (lookupRes._tag === 'Err')
       return lookupRes
-    }
     existingPr = lookupRes.value
     const existingBaseObj = existingPr ? githubObject(existingPr.base) : null
     const existingPrBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
@@ -1078,30 +1069,20 @@ export async function publishProposePatch(
     const verifiedExpectedBase = options.verifiedExpectedBaseBranches?.get(branchName)
     const observedBase = existingPrBaseRef ?? baseBranch
     if (verifiedExpectedBase !== undefined && observedBase !== verifiedExpectedBase) {
-      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir)
       return err({
         _tag: 'Permanent',
         message: `PR base branch for "${branchName}" changed from verified "${verifiedExpectedBase}" to "${observedBase}"; aborting publish.`,
       })
     }
-
-    if (existingPrBaseRef && existingPrBaseRef !== effectiveBaseBranch) {
+    if (existingPrBaseRef && existingPrBaseRef !== effectiveBaseBranch)
       effectiveBaseBranch = existingPrBaseRef
-      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir)
-      const checkedOutStack = await checkoutBranchFromBase(effectiveBaseBranch)
-      if (checkedOutStack._tag === 'Err')
-        return checkedOutStack
-      const pushedResult = await applyCommitAndPush(branchName)
-      if (pushedResult._tag === 'Err')
-        return pushedResult
-    }
-    else {
-      if (stagedOnDefault._tag === 'Err')
-        return stagedOnDefault
-      const pushedResult = await commitAndPush(branchName)
-      if (pushedResult._tag === 'Err')
-        return pushedResult
-    }
+
+    const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
+    if (checkedOut._tag === 'Err')
+      return checkedOut
+    const pushedResult = await applyCommitAndPush(branchName)
+    if (pushedResult._tag === 'Err')
+      return pushedResult
   }
 
   publishedLocalBranches.add(branchName)

@@ -1,6 +1,7 @@
 import type { ScrubberOptions } from './scrubber.ts'
 import type { PulldToolProcessRunner } from './tools.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
+import { Buffer } from 'node:buffer'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -514,4 +515,319 @@ export function collectRoutineContext(
     case 'stale-prs':
       return collectStalePrs(deps)
   }
+}
+
+export const WORKFLOW_RUNS_SNAPSHOT_MAX_ENTRIES = 10
+export const WORKFLOW_RUNS_SNAPSHOT_MAX_NAME_LENGTH = 500
+export const WORKFLOW_RUNS_SNAPSHOT_MAX_BYTES = 60 * 1024
+export const WORKFLOW_RUNS_SNAPSHOT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+const VALID_WORKFLOW_RUN_STATUSES = new Set([
+  'queued',
+  'in_progress',
+  'completed',
+  'waiting',
+  'requested',
+  'pending',
+])
+
+export type WorkflowRunSnapshotStatus = 'queued' | 'in_progress' | 'completed' | 'waiting' | 'requested' | 'pending'
+
+export interface WorkflowRunsSnapshotEntry {
+  id: number
+  name: string
+  head_branch: string
+  head_sha: string
+  status: WorkflowRunSnapshotStatus
+  conclusion: string | null
+  created_at: string
+  updated_at: string
+  html_url: string
+}
+
+export type WorkflowRunsSnapshotSection
+  = | {
+    _tag: 'Available'
+    truncated: boolean
+    entries: WorkflowRunsSnapshotEntry[]
+  }
+  | {
+    _tag: 'Unavailable'
+    reason: string
+  }
+
+export interface MainBranchWorkflowRunsSnapshot {
+  schemaVersion: 1
+  repository: string
+  branch: string
+  observedAt: string
+  workflowRuns: WorkflowRunsSnapshotSection
+}
+
+export interface BuildWorkflowRunsSnapshotInput {
+  repository: string
+  branch: string
+  observedAt: string
+  payload: unknown
+  serverUrl?: string
+  limit?: number
+}
+
+export interface CollectWorkflowRunsSnapshotDeps {
+  repository: string
+  branch: string
+  githubToken?: string
+  apiUrl?: string
+  serverUrl?: string
+  fetch?: typeof globalThis.fetch
+  now?: () => number
+  limit?: number
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
+function isValidIsoTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && Number.isFinite(Date.parse(value))
+}
+
+function normalizeHttpsOrigin(raw: string | undefined, fallback: string): string | null {
+  const candidate = (raw ?? fallback).trim().replace(/\/+$/, '')
+  let parsed: URL
+  try {
+    parsed = new URL(candidate)
+  }
+  catch {
+    return null
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash)
+    return null
+  return candidate
+}
+
+export function buildMainBranchWorkflowRunsSnapshot(
+  input: BuildWorkflowRunsSnapshotInput,
+): MainBranchWorkflowRunsSnapshot {
+  const serverUrl = normalizeHttpsOrigin(input.serverUrl, 'https://github.com') ?? 'https://github.com'
+  const limit = Math.max(1, Math.min(20, input.limit ?? WORKFLOW_RUNS_SNAPSHOT_MAX_ENTRIES))
+  const unavailable = (reason: string): MainBranchWorkflowRunsSnapshot => ({
+    schemaVersion: 1,
+    repository: input.repository,
+    branch: input.branch,
+    observedAt: input.observedAt,
+    workflowRuns: { _tag: 'Unavailable', reason: reason.slice(0, 200) },
+  })
+
+  if (!isPlainObject(input.payload) || !Array.isArray(input.payload.workflow_runs))
+    return unavailable('GitHub returned an invalid workflow runs payload.')
+
+  let truncated = false
+  let droppedMalformed = 0
+  let matchingBranchSeen = 0
+  let entries: WorkflowRunsSnapshotEntry[] = []
+
+  for (const raw of input.payload.workflow_runs) {
+    if (!isPlainObject(raw)) {
+      droppedMalformed++
+      continue
+    }
+    if (typeof raw.head_branch === 'string' && raw.head_branch !== input.branch)
+      continue
+    matchingBranchSeen++
+
+    const id = typeof raw.id === 'number' && Number.isSafeInteger(raw.id) && raw.id > 0 ? raw.id : null
+    const rawName = typeof raw.name === 'string' && raw.name.length > 0 ? raw.name : null
+    const headBranch = raw.head_branch === input.branch ? raw.head_branch : null
+    const headSha = typeof raw.head_sha === 'string' && /^[a-f\d]{40}$/i.test(raw.head_sha) ? raw.head_sha : null
+    const status = typeof raw.status === 'string' && VALID_WORKFLOW_RUN_STATUSES.has(raw.status)
+      ? raw.status as WorkflowRunSnapshotStatus
+      : null
+    const rawConclusion = raw.conclusion === undefined ? null : raw.conclusion
+    const validConclusion = rawConclusion === null || typeof rawConclusion === 'string'
+    const createdAt = isValidIsoTimestamp(raw.created_at) ? raw.created_at : null
+    const updatedAt = isValidIsoTimestamp(raw.updated_at) ? raw.updated_at : null
+
+    if (id === null || rawName === null || headBranch === null || headSha === null || status === null || !validConclusion || createdAt === null || updatedAt === null) {
+      droppedMalformed++
+      continue
+    }
+
+    let name = rawName
+    if (name.length > WORKFLOW_RUNS_SNAPSHOT_MAX_NAME_LENGTH) {
+      name = name.slice(0, WORKFLOW_RUNS_SNAPSHOT_MAX_NAME_LENGTH)
+      truncated = true
+    }
+
+    let conclusion = rawConclusion
+    if (typeof conclusion === 'string' && conclusion.length > 200) {
+      conclusion = conclusion.slice(0, 200)
+      truncated = true
+    }
+
+    entries.push({
+      id,
+      name,
+      head_branch: headBranch,
+      head_sha: headSha,
+      status,
+      conclusion,
+      created_at: createdAt,
+      updated_at: updatedAt,
+      html_url: `${serverUrl}/${input.repository}/actions/runs/${id}`,
+    })
+  }
+
+  if (droppedMalformed > 0) {
+    if (entries.length === 0 && matchingBranchSeen > 0)
+      return unavailable('GitHub returned malformed workflow run entries.')
+    truncated = true
+  }
+
+  entries.sort((left, right) => {
+    const timeDelta = Date.parse(right.created_at) - Date.parse(left.created_at)
+    return timeDelta !== 0 ? timeDelta : right.id - left.id
+  })
+
+  if (entries.length > limit) {
+    entries = entries.slice(0, limit)
+    truncated = true
+  }
+
+  const buildDoc = (): MainBranchWorkflowRunsSnapshot => ({
+    schemaVersion: 1,
+    repository: input.repository,
+    branch: input.branch,
+    observedAt: input.observedAt,
+    workflowRuns: {
+      _tag: 'Available',
+      truncated,
+      entries,
+    },
+  })
+
+  while (entries.length > 0 && Buffer.byteLength(JSON.stringify(buildDoc()), 'utf8') > WORKFLOW_RUNS_SNAPSHOT_MAX_BYTES) {
+    entries.pop()
+    truncated = true
+  }
+
+  return buildDoc()
+}
+
+async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string | null> {
+  const contentLength = Number(response.headers.get('content-length'))
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await response.body?.cancel().catch(() => {})
+    return null
+  }
+  if (!response.body) {
+    const text = await response.text()
+    return Buffer.byteLength(text, 'utf8') > maxBytes ? null : text
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done)
+        break
+      if (!value)
+        continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return null
+      }
+      chunks.push(value)
+    }
+  }
+  finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+export async function collectMainBranchWorkflowRunsSnapshot(
+  deps: CollectWorkflowRunsSnapshotDeps,
+): Promise<MainBranchWorkflowRunsSnapshot> {
+  const observedAt = new Date((deps.now ?? Date.now)()).toISOString()
+  const repository = deps.repository.trim()
+  const branch = deps.branch.trim()
+  const unavailable = (reason: string): MainBranchWorkflowRunsSnapshot => ({
+    schemaVersion: 1,
+    repository,
+    branch,
+    observedAt,
+    workflowRuns: { _tag: 'Unavailable', reason: reason.slice(0, 200) },
+  })
+
+  if (!isValidRepoSlug(repository))
+    return unavailable('Invalid repository slug.')
+  if (!branch)
+    return unavailable('Default branch is required.')
+
+  const token = deps.githubToken?.trim()
+  if (!token)
+    return unavailable('GitHub token is unavailable.')
+
+  const apiUrl = normalizeHttpsOrigin(deps.apiUrl, 'https://api.github.com')
+  if (!apiUrl)
+    return unavailable('Invalid GitHub API URL.')
+
+  const limit = Math.max(1, Math.min(20, deps.limit ?? WORKFLOW_RUNS_SNAPSHOT_MAX_ENTRIES))
+  const timeoutMs = deps.timeoutMs ?? 15_000
+  const fetchFn = deps.fetch ?? globalThis.fetch
+  const url = `${apiUrl}/repos/${repository}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=${limit}`
+  const signal = deps.signal
+    ? AbortSignal.any([deps.signal, AbortSignal.timeout(timeoutMs)])
+    : AbortSignal.timeout(timeoutMs)
+
+  let response: Response
+  try {
+    response = await fetchFn(url, {
+      method: 'GET',
+      redirect: 'error',
+      headers: {
+        'Accept': 'application/vnd.github+json',
+        'Authorization': `Bearer ${token}`,
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'pulld-automation',
+      },
+      signal,
+    })
+  }
+  catch {
+    return unavailable('Failed to fetch GitHub workflow runs.')
+  }
+
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {})
+    return unavailable(`GitHub workflow runs API returned HTTP ${response.status}.`)
+  }
+
+  let bodyText: string | null
+  try {
+    bodyText = await readBoundedResponseText(response, WORKFLOW_RUNS_SNAPSHOT_MAX_RESPONSE_BYTES)
+  }
+  catch {
+    return unavailable('Failed to read GitHub workflow runs response.')
+  }
+  if (bodyText === null)
+    return unavailable('GitHub workflow runs response exceeded size limit.')
+
+  let payload: unknown
+  try {
+    payload = JSON.parse(bodyText)
+  }
+  catch {
+    return unavailable('GitHub workflow runs response was not valid JSON.')
+  }
+
+  return buildMainBranchWorkflowRunsSnapshot({
+    repository,
+    branch,
+    observedAt,
+    payload,
+    ...(deps.serverUrl ? { serverUrl: deps.serverUrl } : {}),
+    limit,
+  })
 }

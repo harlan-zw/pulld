@@ -1,8 +1,10 @@
 import type { PulldToolExecRequest } from '../src/tools.ts'
 import { describe, expect, it } from 'vitest'
 import {
+  buildMainBranchWorkflowRunsSnapshot,
   collectCiReview,
   collectDependencyUpdates,
+  collectMainBranchWorkflowRunsSnapshot,
   collectStalePrs,
   filterActiveFailedRuns,
 } from '../src/collectors.ts'
@@ -387,5 +389,257 @@ describe('collectDependencyUpdates and collectStalePrs', () => {
     expect(bwrapCall?.env?.GH_TOKEN).toBeUndefined()
     expect(bwrapCall?.env?.npm_config_ignore_scripts).toBe('true')
     expect(bwrapCall?.env?.PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS).toBe('false')
+  })
+})
+
+describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsSnapshot', () => {
+  const observedAt = '2026-12-12T02:00:00.000Z'
+  const shaA = 'a'.repeat(40)
+  const shaB = 'b'.repeat(40)
+
+  it('sorts runs descending, keeps truncated false when total_count exceeds page size, and normalizes entries', () => {
+    const snapshot = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      observedAt,
+      payload: {
+        total_count: 420,
+        workflow_runs: [
+          {
+            id: 101,
+            name: 'CI',
+            head_branch: 'main',
+            head_sha: shaA,
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:00:00Z',
+            updated_at: '2026-12-12T01:02:00Z',
+            html_url: 'https://github.com/harlan-zw/gscdump.com/actions/runs/101',
+          },
+          {
+            id: 102,
+            name: 'Deploy to Cloudflare',
+            head_branch: 'main',
+            head_sha: shaB,
+            status: 'in_progress',
+            created_at: '2026-12-12T01:30:00Z',
+            updated_at: '2026-12-12T01:31:00Z',
+          },
+          {
+            id: 103,
+            name: 'PR Check',
+            head_branch: 'feat/other',
+            head_sha: shaB,
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:45:00Z',
+            updated_at: '2026-12-12T01:46:00Z',
+          },
+        ],
+      },
+    })
+
+    expect(snapshot).toEqual({
+      schemaVersion: 1,
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      observedAt,
+      workflowRuns: {
+        _tag: 'Available',
+        truncated: false,
+        entries: [
+          {
+            id: 102,
+            name: 'Deploy to Cloudflare',
+            head_branch: 'main',
+            head_sha: shaB,
+            status: 'in_progress',
+            conclusion: null,
+            created_at: '2026-12-12T01:30:00Z',
+            updated_at: '2026-12-12T01:31:00Z',
+            html_url: 'https://github.com/harlan-zw/gscdump.com/actions/runs/102',
+          },
+          {
+            id: 101,
+            name: 'CI',
+            head_branch: 'main',
+            head_sha: shaA,
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:00:00Z',
+            updated_at: '2026-12-12T01:02:00Z',
+            html_url: 'https://github.com/harlan-zw/gscdump.com/actions/runs/101',
+          },
+        ],
+      },
+    })
+  })
+
+  it('marks truncated when run names exceed 500 chars, page exceeds limit, or malformed entries are dropped', () => {
+    const longNameSnapshot = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      observedAt,
+      payload: {
+        total_count: 1,
+        workflow_runs: [
+          {
+            id: 201,
+            name: 'x'.repeat(550),
+            head_branch: 'main',
+            head_sha: shaA,
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:00:00Z',
+            updated_at: '2026-12-12T01:01:00Z',
+          },
+        ],
+      },
+    })
+    expect(longNameSnapshot.workflowRuns._tag).toBe('Available')
+    if (longNameSnapshot.workflowRuns._tag === 'Available') {
+      expect(longNameSnapshot.workflowRuns.truncated).toBe(true)
+      expect(longNameSnapshot.workflowRuns.entries[0]?.name).toHaveLength(500)
+    }
+
+    const cappedSnapshot = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      observedAt,
+      limit: 2,
+      payload: {
+        total_count: 3,
+        workflow_runs: [1, 2, 3].map(id => ({
+          id,
+          name: `Run ${id}`,
+          head_branch: 'main',
+          head_sha: shaA,
+          status: 'completed',
+          conclusion: 'success',
+          created_at: `2026-12-12T01:0${id}:00Z`,
+          updated_at: `2026-12-12T01:0${id}:30Z`,
+        })),
+      },
+    })
+    expect(cappedSnapshot.workflowRuns._tag).toBe('Available')
+    if (cappedSnapshot.workflowRuns._tag === 'Available') {
+      expect(cappedSnapshot.workflowRuns.truncated).toBe(true)
+      expect(cappedSnapshot.workflowRuns.entries.map(e => e.id)).toEqual([3, 2])
+    }
+
+    const droppedMalformed = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      observedAt,
+      payload: {
+        total_count: 2,
+        workflow_runs: [
+          {
+            id: 301,
+            name: 'Valid',
+            head_branch: 'main',
+            head_sha: shaA,
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:00:00Z',
+            updated_at: '2026-12-12T01:01:00Z',
+          },
+          {
+            id: 302,
+            name: 'Bad SHA',
+            head_branch: 'main',
+            head_sha: 'not-a-sha',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:02:00Z',
+            updated_at: '2026-12-12T01:03:00Z',
+          },
+        ],
+      },
+    })
+    expect(droppedMalformed.workflowRuns._tag).toBe('Available')
+    if (droppedMalformed.workflowRuns._tag === 'Available') {
+      expect(droppedMalformed.workflowRuns.truncated).toBe(true)
+      expect(droppedMalformed.workflowRuns.entries).toHaveLength(1)
+    }
+  })
+
+  it('fetches via GitHub REST API and degrades to Unavailable without throwing on errors', async () => {
+    const requestedUrls: string[] = []
+    const authHeaders: string[] = []
+    const okSnapshot = await collectMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      githubToken: 'ghs_test_actions_read_token',
+      now: () => Date.parse(observedAt),
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        requestedUrls.push(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const headers = new Headers(init?.headers)
+        authHeaders.push(headers.get('authorization') ?? '')
+        return new Response(JSON.stringify({
+          total_count: 99,
+          workflow_runs: [
+            {
+              id: 555,
+              name: 'Deploy to Cloudflare',
+              head_branch: 'main',
+              head_sha: shaA,
+              status: 'completed',
+              conclusion: 'success',
+              created_at: '2026-12-12T01:50:00Z',
+              updated_at: '2026-12-12T01:52:00Z',
+            },
+          ],
+        }), { status: 200 })
+      }) as unknown as typeof globalThis.fetch,
+    })
+
+    expect(requestedUrls).toEqual([
+      'https://api.github.com/repos/harlan-zw/gscdump.com/actions/runs?branch=main&per_page=10',
+    ])
+    expect(authHeaders).toEqual(['Bearer ghs_test_actions_read_token'])
+    expect(okSnapshot.workflowRuns).toMatchObject({
+      _tag: 'Available',
+      truncated: false,
+      entries: [{ id: 555, name: 'Deploy to Cloudflare' }],
+    })
+
+    const httpErrSnapshot = await collectMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      githubToken: 'ghs_test_actions_read_token',
+      now: () => Date.parse(observedAt),
+      fetch: (async () => new Response('Forbidden', { status: 403 })) as unknown as typeof globalThis.fetch,
+    })
+    expect(httpErrSnapshot).toEqual({
+      schemaVersion: 1,
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      observedAt,
+      workflowRuns: {
+        _tag: 'Unavailable',
+        reason: 'GitHub workflow runs API returned HTTP 403.',
+      },
+    })
+
+    const networkErrSnapshot = await collectMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      githubToken: 'ghs_test_actions_read_token',
+      now: () => Date.parse(observedAt),
+      fetch: (async () => {
+        throw new Error('ECONNRESET ghs_test_actions_read_token')
+      }) as unknown as typeof globalThis.fetch,
+    })
+    expect(networkErrSnapshot.workflowRuns._tag).toBe('Unavailable')
+    if (networkErrSnapshot.workflowRuns._tag === 'Unavailable')
+      expect(networkErrSnapshot.workflowRuns.reason).not.toContain('ghs_test_actions_read_token')
+
+    const missingTokenSnapshot = await collectMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      now: () => Date.parse(observedAt),
+    })
+    expect(missingTokenSnapshot.workflowRuns._tag).toBe('Unavailable')
   })
 })
