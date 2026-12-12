@@ -2,7 +2,7 @@ import type { StateIssueContext } from '../src/action.ts'
 import type { AutomationProcessRunner } from '../src/automation.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -4085,5 +4085,136 @@ describe('built-in routine resolution and action wiring', () => {
     expect(createdIssuePayloads[0]).toMatchObject({ title: 'Perf watch' })
     expect(String(createdIssuePayloads[0]?.body ?? '')).toContain('1 suspect found')
     expect(relayCalls).toBe(0)
+  })
+
+  it('rewrites staged STAGE_DIR paths in restored .nuxt files while skipping symlinks and binary files', async () => {
+    const workflowRaw = await readFile(join(REPO_ROOT, '.github/workflows/automations.yml'), 'utf8')
+    const workflow = parseYaml(workflowRaw) as {
+      jobs: { automation: { steps: Array<{ name?: string, run?: string }> } }
+    }
+    const finalizeStep = workflow.jobs.automation.steps.find(s => s.name === 'Finalize collector install stage')
+    expect(finalizeStep?.run).toBeDefined()
+
+    const rootDir = await createTempDir('pulld-nuxt-rewrite-')
+    const finalizeWs = join(rootDir, 'ws-$&-app')
+    const realStageDir = join(rootDir, 'stage-real.pulld-install-AbC123')
+    const stageLink = join(rootDir, 'stage-link.pulld-install-AbC123')
+    const finalizeDeps = `${stageLink}.deps`
+    const manifestPath = `${stageLink}.node_modules`
+    const prepareManifestPath = `${stageLink}.prepare`
+    const outsideDir = await createTempDir('pulld-nuxt-outside-')
+    const outsideFile = join(outsideDir, 'outside.ts')
+    const outsideNestedDir = join(outsideDir, 'nested')
+    const outsideNestedFile = join(outsideNestedDir, 'nested.ts')
+
+    await mkdir(join(finalizeWs, 'apps', 'web'), { recursive: true })
+    await mkdir(realStageDir, { recursive: true })
+    await symlink(realStageDir, stageLink)
+    await mkdir(outsideNestedDir, { recursive: true })
+
+    const canonicalWs = await realpath(finalizeWs)
+    const canonicalStage = await realpath(realStageDir)
+    const rawStage = resolve(stageLink)
+
+    // Outside targets referenced by symlinks inside .nuxt must remain untouched
+    await writeFile(outsideFile, `export const keep = '${canonicalStage}/outside-file'\n`, 'utf8')
+    await writeFile(outsideNestedFile, `export const keepNested = '${rawStage}/outside-dir'\n`, 'utf8')
+
+    // Populate staged node_modules + root and nested .nuxt in STAGE_DEPS_DIR
+    await mkdir(join(finalizeDeps, 'node_modules', 'pkg'), { recursive: true })
+    await writeFile(join(finalizeDeps, 'node_modules', 'pkg', 'index.js'), 'export default 1\n', 'utf8')
+    await mkdir(join(finalizeDeps, '.nuxt', 'schema-org'), { recursive: true })
+    await writeFile(
+      join(finalizeDeps, '.nuxt', 'schema-org', 'components.ts'),
+      [
+        `import { SchemaOrgDebug } from '${canonicalStage}/node_modules/.pnpm/nuxt-schema-org@5.0.0/node_modules/nuxt-schema-org/dist/runtime/app/components/SchemaOrgDebug.vue'`,
+        `import { Other } from "${rawStage}/node_modules/other/index.js"`,
+        'export { SchemaOrgDebug, Other }',
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(finalizeDeps, '.nuxt', 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          rootDir: canonicalStage,
+          paths: {
+            '#build/*': [`${canonicalStage}/.nuxt/*`],
+            '#raw/*': [`${rawStage}/.nuxt/*`],
+            '#sibling/*': [`${canonicalStage}.deps/keep/*`],
+          },
+        },
+      }, null, 2),
+      'utf8',
+    )
+    const binaryPayload = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x00]),
+      Buffer.from(`${canonicalStage}/node_modules/bin.wasm`),
+      Buffer.from([0x00, 0x01]),
+    ])
+    await writeFile(join(finalizeDeps, '.nuxt', 'cache.bin'), binaryPayload)
+    const invalidUtf8Payload = Buffer.concat([
+      Buffer.from([0xFF, 0xFE]),
+      Buffer.from(`${canonicalStage}/node_modules/raw.dat`),
+    ])
+    await writeFile(join(finalizeDeps, '.nuxt', 'invalid.bin'), invalidUtf8Payload)
+    const readonlyPath = join(finalizeDeps, '.nuxt', 'readonly.d.ts')
+    await writeFile(readonlyPath, `export type T = typeof import('${canonicalStage}/node_modules/pkg')\n`, 'utf8')
+    await chmod(readonlyPath, 0o444)
+    await symlink(outsideFile, join(finalizeDeps, '.nuxt', 'escape-file.ts'))
+    await symlink(outsideNestedDir, join(finalizeDeps, '.nuxt', 'escape-dir'))
+
+    // Nested workspace .nuxt
+    await mkdir(join(finalizeDeps, 'apps', 'web', '.nuxt', 'types'), { recursive: true })
+    await writeFile(
+      join(finalizeDeps, 'apps', 'web', '.nuxt', 'types', 'schema.d.ts'),
+      `import '${canonicalStage}/node_modules/.pnpm/schema/index.d.ts'\n`,
+      'utf8',
+    )
+
+    await writeFile(manifestPath, 'node_modules\n', 'utf8')
+    await writeFile(prepareManifestPath, '.nuxt\napps/web/.nuxt\n', 'utf8')
+
+    await execFileAsync('bash', ['-c', finalizeStep!.run!], {
+      cwd: finalizeWs,
+      env: {
+        PATH: process.env.PATH ?? '',
+        STAGE_DIR: stageLink,
+        STAGE_DEPS_DIR: finalizeDeps,
+        STAGE_NM_MANIFEST: manifestPath,
+        STAGE_PREPARE_MANIFEST: prepareManifestPath,
+        NEEDS_VERIFY: 'true',
+        COLLECT_OUTCOME: 'success',
+      },
+    })
+
+    const componentsTs = await readFile(join(finalizeWs, '.nuxt', 'schema-org', 'components.ts'), 'utf8')
+    expect(componentsTs).toContain(`'${canonicalWs}/node_modules/.pnpm/nuxt-schema-org@5.0.0/node_modules/nuxt-schema-org/dist/runtime/app/components/SchemaOrgDebug.vue'`)
+    expect(componentsTs).toContain(`"${canonicalWs}/node_modules/other/index.js"`)
+    expect(componentsTs).not.toContain(canonicalStage)
+    expect(componentsTs).not.toContain(rawStage)
+
+    const tsconfig = JSON.parse(await readFile(join(finalizeWs, '.nuxt', 'tsconfig.json'), 'utf8')) as {
+      compilerOptions: { rootDir: string, paths: Record<string, string[]> }
+    }
+    expect(tsconfig.compilerOptions.rootDir).toBe(canonicalWs)
+    expect(tsconfig.compilerOptions.paths['#build/*']).toEqual([`${canonicalWs}/.nuxt/*`])
+    expect(tsconfig.compilerOptions.paths['#raw/*']).toEqual([`${canonicalWs}/.nuxt/*`])
+    expect(tsconfig.compilerOptions.paths['#sibling/*']).toEqual([`${canonicalStage}.deps/keep/*`])
+
+    const nestedSchema = await readFile(join(finalizeWs, 'apps', 'web', '.nuxt', 'types', 'schema.d.ts'), 'utf8')
+    expect(nestedSchema).toBe(`import '${canonicalWs}/node_modules/.pnpm/schema/index.d.ts'\n`)
+
+    const readonlyAfter = join(finalizeWs, '.nuxt', 'readonly.d.ts')
+    expect(await readFile(readonlyAfter, 'utf8')).toBe(`export type T = typeof import('${canonicalWs}/node_modules/pkg')\n`)
+    expect((await stat(readonlyAfter)).mode & 0o777).toBe(0o444)
+
+    // Symlink targets outside .nuxt must stay untouched
+    expect(await readFile(outsideFile, 'utf8')).toBe(`export const keep = '${canonicalStage}/outside-file'\n`)
+    expect(await readFile(outsideNestedFile, 'utf8')).toBe(`export const keepNested = '${rawStage}/outside-dir'\n`)
+
+    // Binary and invalid-UTF-8 files must stay byte-for-byte untouched
+    expect(await readFile(join(finalizeWs, '.nuxt', 'cache.bin'))).toEqual(binaryPayload)
+    expect(await readFile(join(finalizeWs, '.nuxt', 'invalid.bin'))).toEqual(invalidUtf8Payload)
   })
 })
