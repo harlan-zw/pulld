@@ -32,6 +32,8 @@ export interface ClassifierPolicyInput {
   hasBinaryFiles?: boolean
   /** Findings from review; any blocking or advisory finding prevents Reviewable -> Contained relaxation. */
   findings?: ReadonlyArray<Pick<ScoringFindingInput, 'severity' | 'confidence'>>
+  /** When explicitly false in enforce mode, prevents relaxing Reviewable -> Contained without structured findings. */
+  hasExplicitFindings?: boolean
   /** Explicit blocking finding count; prevents Reviewable -> Contained relaxation when > 0. */
   blockingCount?: number
   /** Active max changed files limit used for the 2x hard relaxation ceiling. */
@@ -237,6 +239,8 @@ export function evaluateClassifierPolicy(input: ClassifierPolicyInput): Classifi
     relaxationBlocker = hardSensitiveRisk?.reason ?? 'Hard security floor prevents relaxation.'
   else if (!hasNonEmptyDiff)
     relaxationBlocker = 'Pull request changes no inspectable files.'
+  else if (input.mode === 'enforce' && input.hasExplicitFindings === false)
+    relaxationBlocker = 'Structured post_review findings are required before relaxing merge risk in enforce mode.'
   else if (effectiveBlockingCount > 0)
     relaxationBlocker = `${effectiveBlockingCount} blocking finding(s) prevent relaxing merge risk to Contained.`
   else if (advisoryRisk)

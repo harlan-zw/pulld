@@ -2488,9 +2488,9 @@ describe('createSafeOutputsPublisher', () => {
     expect(dirty.gqlCalls).toHaveLength(0)
 
     // 5. Verified classifierMode: enforce soft-floor override permits missing-test and <= 2x size overshoot,
-    //    while STILL failing closed on hard invariants (sensitive, protected, dirty, binary, > 2x size, deleted tests).
+    //    while STILL failing closed on hard invariants (sensitive, protected, dirty, binary, unknown binary status, > 2x size, deleted tests).
     const softNoTest = makeHarness(basePr, [
-      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2 },
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2, patch: '@@ -1,2 +1,5 @@\n-old\n+new' },
     ])
     const softNoTestPub = createSafeOutputsPublisher({
       repository: 'harlan-zw/pulld',
@@ -2511,8 +2511,8 @@ describe('createSafeOutputsPublisher', () => {
     expect(softNoTest.gqlCalls).toHaveLength(1)
 
     const softModestSize = makeHarness(basePr, [
-      ...Array.from({ length: 14 }, (_, i) => ({ filename: `src/ui/c-${i}.ts`, status: 'modified', additions: 5, deletions: 1 })),
-      { filename: 'test/ui.test.ts', status: 'modified', additions: 10, deletions: 0 },
+      ...Array.from({ length: 14 }, (_, i) => ({ filename: `src/ui/c-${i}.ts`, status: 'modified', additions: 5, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' })),
+      { filename: 'test/ui.test.ts', status: 'modified', additions: 10, deletions: 0, patch: '@@ -0,0 +1,10 @@\n+test' },
     ])
     const softModestSizePub = createSafeOutputsPublisher({
       repository: 'harlan-zw/pulld',
@@ -2525,6 +2525,82 @@ describe('createSafeOutputsPublisher', () => {
       graphql: softModestSize.graphql,
     })
     expect((await softModestSizePub.publish({ type: 'enable_auto_merge', prNumber: 55 }))._tag).toBe('Ok')
+
+    // GitHub REST API binary file (additions: 0, deletions: 0, no patch) fails closed even without undocumented binary field.
+    const restBinary = makeHarness(basePr, [
+      { filename: 'assets/logo.png', status: 'modified', additions: 0, deletions: 0, changes: 0 },
+    ])
+    const restBinaryPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      classifierMode: 'enforce',
+      classifierSoftFloorApproved: true,
+      fetch: restBinary.fetch,
+      graphql: restBinary.graphql,
+    })
+    expect(await restBinaryPub.publish({ type: 'enable_auto_merge', prNumber: 55 })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(restBinary.gqlCalls).toHaveLength(0)
+
+    // Patchless file with unknown binary status fails closed for enforce soft-floor override when git verification is unavailable.
+    const unknownBinary = makeHarness(basePr, [
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2 },
+    ])
+    const unknownBinaryPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      classifierMode: 'enforce',
+      classifierSoftFloorApproved: true,
+      fetch: unknownBinary.fetch,
+      graphql: unknownBinary.graphql,
+    })
+    expect(await unknownBinaryPub.publish({ type: 'enable_auto_merge', prNumber: 55 })).toMatchObject({
+      _tag: 'Err',
+      error: { _tag: 'Authorization', message: expect.stringContaining('Binary file status could not be verified') },
+    })
+    expect(unknownBinary.gqlCalls).toHaveLength(0)
+
+    // Patchless file verified via git diff --numstat passes when clean and fails closed when binary.
+    const shaBase = '1'.repeat(40)
+    const shaHead = '2'.repeat(40)
+    const prWithShas = { ...basePr, base: { ref: 'main', sha: shaBase }, head: { ...basePr.head, sha: shaHead } }
+    const gitVerifiedClean = makeHarness(prWithShas, [
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2 },
+    ])
+    const gitVerifiedCleanPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      classifierMode: 'enforce',
+      classifierSoftFloorApproved: true,
+      workspaceDir: '/tmp/repo',
+      runGit: async () => ok('5\t2\tsrc/util.ts\n'),
+      fetch: gitVerifiedClean.fetch,
+      graphql: gitVerifiedClean.graphql,
+    })
+    expect((await gitVerifiedCleanPub.publish({ type: 'enable_auto_merge', prNumber: 55 }))._tag).toBe('Ok')
+
+    const gitVerifiedBinary = makeHarness(prWithShas, [
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2 },
+    ])
+    const gitVerifiedBinaryPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      classifierMode: 'enforce',
+      classifierSoftFloorApproved: true,
+      workspaceDir: '/tmp/repo',
+      runGit: async () => ok('-\t-\tassets/data.bin\n'),
+      fetch: gitVerifiedBinary.fetch,
+      graphql: gitVerifiedBinary.graphql,
+    })
+    expect(await gitVerifiedBinaryPub.publish({ type: 'enable_auto_merge', prNumber: 55 })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(gitVerifiedBinary.gqlCalls).toHaveLength(0)
 
     // Hard cap > 2x files (25 > 24) STILL fails closed even with classifierSoftFloorApproved.
     const over2xFiles = makeHarness(basePr, Array.from({ length: 25 }, (_, i) => ({ filename: `src/ui/c-${i}.ts`, status: 'modified', additions: 2, deletions: 0 })))

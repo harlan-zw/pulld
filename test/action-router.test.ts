@@ -1293,5 +1293,84 @@ describe('report_harness_issue handling in runAction', () => {
     expect(enforceMonotonic.autoMergeAllowed).toBe(false)
     expect(enforceMonotonic.classifierSoftFloorApproved).toBe(false)
     expect(enforceMonotonic.riskFlag).toMatchObject({ kind: 'delicate' })
+
+    // 6. Enforce mode requires structured classification (no legacy prose fallback) and explicit findings array.
+    const enforceLegacyProseOnly = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 306,
+        event: 'COMMENT',
+        body: 'Low risk change; architecture preserved; no human decision required.',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+      },
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+    })
+    expect(enforceLegacyProseOnly.autoMergeAllowed).toBe(false)
+    expect(enforceLegacyProseOnly.autoMergeDenyReason).toContain('classification is missing')
+
+    const enforceMissingFindings = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 307,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        classification: {
+          risk: { level: 'low', reason: 'Isolated helper.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+        },
+      },
+      floor: missingTestFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+    })
+    expect(enforceMissingFindings.autoMergeAllowed).toBe(false)
+    expect(enforceMissingFindings.classifierSoftFloorApproved).toBe(false)
+    expect(enforceMissingFindings.autoMergeDenyReason).toContain('findings are missing')
+
+    // 7. Required human decision on an already-Reviewable floor still sets Review riskFlag and scrubs privateDetails.
+    const enforceHumanDecisionOnReviewable = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 308,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        classification: {
+          risk: { level: 'low', reason: 'UI change.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: true, question: 'Confirm rollout on secret-internal-host.lan with ghp_1234567890abcdef1234?' },
+        },
+      },
+      floor: missingTestFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+      privateDetails: ['secret-internal-host.lan'],
+    })
+    expect(enforceHumanDecisionOnReviewable.autoMergeAllowed).toBe(false)
+    expect(enforceHumanDecisionOnReviewable.riskFlag).toMatchObject({ kind: 'review', label: 'human decision' })
+    expect(enforceHumanDecisionOnReviewable.riskFlag?.reason).not.toContain('secret-internal-host.lan')
+    expect(enforceHumanDecisionOnReviewable.riskFlag?.reason).not.toContain('ghp_1234567890abcdef1234')
+    expect(enforceHumanDecisionOnReviewable.riskFlag?.reason).toContain('[REDACTED_PRIVATE]')
   })
 })

@@ -71,6 +71,7 @@ import {
   inspectBotPrComments,
   loadStateIssue,
   toStateIssueJson,
+  verifyGitCommitRangeBinaryStatus,
   verifyPendingCiBlockedByGitHub,
 } from './action/state.ts'
 import {
@@ -1798,13 +1799,24 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const isPrPreFlight = trigger === 'pr_review'
     || (effectivePrNumber !== undefined && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'))
   if (isPrPreFlight) {
-    let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean } | null = null
+    let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean, allFilesHaveTextPatch?: boolean } | null = null
     if (hasGitHubAuth && effectivePrNumber !== undefined) {
       const filesRes = await fetchPullRequestFiles(repoPath, effectivePrNumber, githubHelper)
-      if (filesRes._tag === 'Ok')
+      if (filesRes._tag === 'Ok') {
         collectedFiles = filesRes.value
-      else
+        if (!collectedFiles.hasBinaryFiles && !collectedFiles.allFilesHaveTextPatch && options.workspaceDir && verifiedPayloadBaseSha && options.headSha) {
+          const gitBinaryStatus = await verifyGitCommitRangeBinaryStatus(
+            options.workspaceDir,
+            verifiedPayloadBaseSha,
+            options.headSha,
+          )
+          if (gitBinaryStatus === 'binary')
+            collectedFiles = { ...collectedFiles, hasBinaryFiles: true }
+        }
+      }
+      else {
         log(`[pulld] system: Warning: failed to fetch pull request files for merge risk floor: ${filesRes.error.message}`)
+      }
     }
     else if (!hasGitHubAuth && !options.skipSnapshot && options.workspaceDir) {
       collectedFiles = await collectPullRequestFilesFromGit(options.workspaceDir, options.baseRef)
@@ -3828,18 +3840,27 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       else
         effectiveRequiredChecksEnforced = verifiedBlock.blocked
     }
-    const postReviewClassification = postReviewProposal
-      ? resolveReviewClassification(postReviewProposal.classification, postReviewProposal.body)
-      : undefined
-    const postReviewActiveFindings = postReviewProposal?.findings !== undefined
-      ? (dismissedFingerprints.size > 0
-          ? postReviewProposal.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
-          : postReviewProposal.findings)
+    const scrubbedPostReviewForGovernance = postReviewProposal
+      ? scrubProposal(
+        postReviewProposal,
+        actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {},
+      ) as Extract<SafeOutputProposal, { type: 'post_review' }>
       : undefined
     const postReviewClassifierMode: ClassifierMode | undefined = repoConfig.classifierMode
       ?? (repoConfig.systemProfile !== undefined ? 'observe' : undefined)
+    // Enforce mode accepts structured classification only; observe mode retains legacy prose fallback for shadow telemetry.
+    const postReviewClassification = scrubbedPostReviewForGovernance
+      ? (postReviewClassifierMode === 'enforce'
+          ? scrubbedPostReviewForGovernance.classification
+          : resolveReviewClassification(scrubbedPostReviewForGovernance.classification, scrubbedPostReviewForGovernance.body))
+      : undefined
+    const postReviewActiveFindings = scrubbedPostReviewForGovernance?.findings !== undefined
+      ? (dismissedFingerprints.size > 0
+          ? scrubbedPostReviewForGovernance.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
+          : scrubbedPostReviewForGovernance.findings)
+      : undefined
     const postReviewClassifierDecision: ClassifierPolicyDecision | undefined = mergeRiskFloor
-      && postReviewProposal
+      && scrubbedPostReviewForGovernance
       && postReviewClassifierMode !== undefined
       && postReviewClassification !== undefined
       ? evaluateClassifierPolicy({
@@ -3852,13 +3873,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(preFlightHasMergeConflicts ? { hasMergeConflicts: true } : {}),
           ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
           ...(postReviewActiveFindings !== undefined ? { findings: postReviewActiveFindings } : {}),
-          ...(postReviewActiveFindings === undefined && postReviewProposal.event === 'REQUEST_CHANGES' ? { blockingCount: 1 } : {}),
+          hasExplicitFindings: postReviewActiveFindings !== undefined,
+          ...(postReviewActiveFindings === undefined && scrubbedPostReviewForGovernance.event === 'REQUEST_CHANGES' ? { blockingCount: 1 } : {}),
           mergeRiskPolicy: repoConfig.policy.mergeRisk,
         })
       : undefined
 
     const governance = evaluatePostReviewGovernance({
-      postReview: postReviewProposal,
+      postReview: scrubbedPostReviewForGovernance,
       floor: mergeRiskFloor,
       ...(allPrChangedPaths ? { allChangedPaths: allPrChangedPaths } : {}),
       trustTier,
@@ -3870,6 +3892,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
       repairLineage: priorRepairLineage,
       ...(postReviewClassifierDecision ? { classifierDecision: postReviewClassifierDecision } : {}),
+      ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
       ...(preFlightHasMergeConflicts ? { hasMergeConflicts: true } : {}),
       ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
@@ -4337,8 +4360,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       else if (postReviewGovernance?.riskFlag) {
         const riskWord = postReviewGovernance.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review'
         const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
-        const riskSummary = postReviewGovernance.riskFlag.reason
-          ? `No blocking review findings found (${postReviewGovernance.riskFlag.label}). ${postReviewGovernance.riskFlag.reason}`
+        const safeRiskReason = postReviewGovernance.riskFlag.reason
+          ? redactSecrets(
+              postReviewGovernance.riskFlag.reason,
+              actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {},
+            )
+          : undefined
+        const riskSummary = safeRiskReason
+          ? `No blocking review findings found (${postReviewGovernance.riskFlag.label}). ${safeRiskReason}`
           : `No blocking review findings found (${postReviewGovernance.riskFlag.label}).`
         await completeCheckRun('success', `${riskWord}${valueSuffix}`, riskSummary)
       }

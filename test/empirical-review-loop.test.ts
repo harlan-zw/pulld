@@ -980,8 +980,9 @@ describe('structured post_review classification in observe mode', () => {
 
   it('enforces classifierMode: enforce end-to-end in runAction for escalation, soft-floor relaxation, and Sensitive monotonicity', async () => {
     const runEnforceCase = async (options: {
-      files: Array<{ filename: string, status: string, additions: number, deletions: number }>
+      files: Array<{ filename: string, status: string, additions: number, deletions: number, patch?: string }>
       proposals: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
+      privateDetails?: string[]
     }) => {
       const repoDir = await makeTempDir('pulld-enforce-class-')
       execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
@@ -993,6 +994,7 @@ describe('structured post_review classification in observe mode', () => {
 
       let lastJobId = ''
       const postedComments: string[] = []
+      const completedCheckSummaries: string[] = []
       let autoMergeGraphqlCalls = 0
       const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
 
@@ -1061,8 +1063,12 @@ describe('structured post_review classification in observe mode', () => {
         }
         if (method === 'POST' && url.includes('/check-runs'))
           return new Response(JSON.stringify({ id: 929 }), { status: 201, headers: { 'content-type': 'application/json' } })
-        if (method === 'PATCH' && url.includes('/check-runs/929'))
+        if (method === 'PATCH' && url.includes('/check-runs/929')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { output?: { summary?: string } }
+          if (body.output?.summary)
+            completedCheckSummaries.push(body.output.summary)
           return new Response(JSON.stringify({ id: 929 }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
         return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
       }
 
@@ -1080,6 +1086,7 @@ describe('structured post_review classification in observe mode', () => {
         postWorkingComment: false,
         autoRepair: false,
         relayToken: 'static-client-token',
+        ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
         appAuth: makeMockAppAuth(),
         fetch: mockFetch,
         onLog: () => {},
@@ -1101,15 +1108,16 @@ describe('structured post_review classification in observe mode', () => {
         },
       })
 
-      return { res, postedComments, autoMergeGraphqlCalls }
+      return { res, postedComments, completedCheckSummaries, autoMergeGraphqlCalls }
     }
 
-    // 1. Contained floor escalated to Sensitive -> blocks auto-merge, renders Delicate, no observe-shadow marker.
+    // 1. Contained floor escalated to Sensitive -> blocks auto-merge, renders Delicate, scrubs privateDetails in comment & check summary, no observe-shadow marker.
     const escalatedSensitive = await runEnforceCase({
       files: [
-        { filename: 'src/helper.ts', status: 'modified', additions: 10, deletions: 2 },
-        { filename: 'test/helper.test.ts', status: 'modified', additions: 8, deletions: 0 },
+        { filename: 'src/helper.ts', status: 'modified', additions: 10, deletions: 2, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/helper.test.ts', status: 'modified', additions: 8, deletions: 0, patch: '@@ -1 +1 @@\n-a\n+b' },
       ],
+      privateDetails: ['hogwild.internal.lan'],
       proposals: [
         {
           type: 'post_review',
@@ -1122,7 +1130,7 @@ describe('structured post_review classification in observe mode', () => {
           visionFit: 'Aligned',
           scopeFit: 'Focused',
           classification: {
-            risk: { level: 'high', reason: 'Alters shared retry invariant.' },
+            risk: { level: 'high', reason: 'Alters shared retry invariant on hogwild.internal.lan.' },
             architecture: { status: 'preserved', reason: 'Clean.' },
             decisions: { needsHuman: false },
           },
@@ -1134,11 +1142,13 @@ describe('structured post_review classification in observe mode', () => {
     expect(escalatedSensitive.autoMergeGraphqlCalls).toBe(0)
     expect(escalatedSensitive.postedComments[0]).toContain('⚪ **Delicate**')
     expect(escalatedSensitive.postedComments[0]).not.toContain('pulld:observe-shadow')
+    expect(escalatedSensitive.postedComments[0]).not.toContain('hogwild.internal.lan')
+    expect(escalatedSensitive.completedCheckSummaries.at(-1)).not.toContain('hogwild.internal.lan')
 
     // 2. Soft-floor Reviewable (missing test) relaxed to Contained -> enables auto-merge end-to-end.
     const relaxedSoftFloor = await runEnforceCase({
       files: [
-        { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2 },
+        { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2, patch: '@@ -1,2 +1,4 @@\n-old\n+new' },
       ],
       proposals: [
         {

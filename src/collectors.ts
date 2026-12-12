@@ -1255,14 +1255,21 @@ export async function collectMainBranchWorkflowRunsSnapshot(
   const workflowsUrl = `${apiUrl}/repos/${repository}/actions/workflows?per_page=100`
   const allRunsUrl = `${apiUrl}/repos/${repository}/actions/runs?per_page=${WORKFLOW_VERDICTS_RUNS_PAGE_SIZE}`
   const branchRefUrl = `${apiUrl}/repos/${repository}/git/ref/heads/${encodeURIComponent(branch)}`
-  const [workflowsRes, allRunsRes, branchRefRes] = await Promise.all([
-    fetchGitHubSnapshotJson(workflowsUrl, 'GitHub workflows', token, fetchFn, signal),
-    fetchGitHubSnapshotJson(allRunsUrl, 'GitHub multi-branch workflow runs', token, fetchFn, signal),
-    fetchGitHubSnapshotJson(branchRefUrl, 'GitHub branch ref', token, fetchFn, signal),
-  ])
-  const branchHeadSha = branchRefRes.ok ? parseBranchHeadShaFromRefPayload(branchRefRes.payload) : undefined
+  const branchRefSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.min(timeoutMs, 5_000))])
+  const workflowsPromise = fetchGitHubSnapshotJson(workflowsUrl, 'GitHub workflows', token, fetchFn, signal)
+  const allRunsPromise = fetchGitHubSnapshotJson(allRunsUrl, 'GitHub multi-branch workflow runs', token, fetchFn, signal)
+  // Run optional branch ref lookup concurrently with its own bounded timeout so a slow ref call never blocks verdict fallback.
+  const branchRefPromise = fetchGitHubSnapshotJson(branchRefUrl, 'GitHub branch ref', token, fetchFn, branchRefSignal)
+
+  const [workflowsRes, allRunsRes] = await Promise.all([workflowsPromise, allRunsPromise])
+
+  const resolveBranchHeadSha = async (): Promise<string | undefined> => {
+    const branchRefRes = await branchRefPromise
+    return branchRefRes.ok ? parseBranchHeadShaFromRefPayload(branchRefRes.payload) : undefined
+  }
 
   if (!workflowsRes.ok) {
+    const branchHeadSha = await resolveBranchHeadSha()
     return buildMainBranchWorkflowRunsSnapshot({
       repository,
       branch,
@@ -1276,6 +1283,7 @@ export async function collectMainBranchWorkflowRunsSnapshot(
   }
 
   if (!allRunsRes.ok) {
+    const branchHeadSha = await resolveBranchHeadSha()
     return buildMainBranchWorkflowRunsSnapshot({
       repository,
       branch,
@@ -1333,6 +1341,7 @@ export async function collectMainBranchWorkflowRunsSnapshot(
     fallbackTruncated = true
   }
 
+  const branchHeadSha = await resolveBranchHeadSha()
   return buildMainBranchWorkflowRunsSnapshot({
     repository,
     branch,

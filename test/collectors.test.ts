@@ -1775,5 +1775,62 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
     })
     expect(bounded.branchHeadSha).toBe(shaB)
     expect(Buffer.byteLength(`${JSON.stringify(bounded, null, 2)}\n`, 'utf8')).toBeLessThanOrEqual(60 * 1024)
+
+    // Slow branch ref lookup does not block or suppress per-workflow verdict fallback fetches.
+    let releaseSlowRef!: () => void
+    let fallbackStartedBeforeRefResolved = false
+    const slowRefSnapshotPromise = collectMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/unlighthouse.dev',
+      branch: 'main',
+      githubToken: 'ghs_test_token',
+      now: () => Date.parse(observedAt),
+      fetch: (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.includes('/git/ref/heads/main')) {
+          await new Promise<void>((resolve) => {
+            releaseSlowRef = resolve
+          })
+          return new Response(JSON.stringify({ object: { sha: shaB } }), { status: 200 })
+        }
+        if (url.includes('/actions/runs?branch=main'))
+          return new Response(JSON.stringify({ total_count: 0, workflow_runs: [] }), { status: 200 })
+        if (url.includes('/actions/workflows?')) {
+          return new Response(JSON.stringify({
+            total_count: 1,
+            workflows: [{ id: 9, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' }],
+          }), { status: 200 })
+        }
+        if (url.includes('/actions/runs?per_page=100'))
+          return new Response(JSON.stringify({ total_count: 150, workflow_runs: [] }), { status: 200 })
+        if (url.includes('/actions/workflows/9/runs?per_page=10')) {
+          fallbackStartedBeforeRefResolved = true
+          releaseSlowRef()
+          return new Response(JSON.stringify({
+            total_count: 1,
+            workflow_runs: [{
+              id: 999,
+              workflow_id: 9,
+              name: 'Deploy',
+              head_branch: 'main',
+              head_repository: { full_name: 'harlan-zw/unlighthouse.dev' },
+              head_sha: shaA,
+              event: 'push',
+              status: 'completed',
+              conclusion: 'success',
+              created_at: '2026-12-12T01:50:00Z',
+              updated_at: '2026-12-12T01:52:00Z',
+            }],
+          }), { status: 200 })
+        }
+        return new Response('Not Found', { status: 404 })
+      }) as unknown as typeof globalThis.fetch,
+    })
+
+    const slowRefSnapshot = await slowRefSnapshotPromise
+    expect(fallbackStartedBeforeRefResolved).toBe(true)
+    expect(slowRefSnapshot.branchHeadSha).toBe(shaB)
+    expect(slowRefSnapshot.latestByWorkflow?._tag).toBe('Available')
+    if (slowRefSnapshot.latestByWorkflow?._tag === 'Available')
+      expect(slowRefSnapshot.latestByWorkflow.entries[0]?.latestNonSkipped?.id).toBe(999)
   })
 })

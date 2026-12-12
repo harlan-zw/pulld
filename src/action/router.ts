@@ -8,7 +8,7 @@ import type { RepairLineageState, ReviewRiskFlag } from '../review-format.ts'
 import type { JsonObject, WorthTier } from '../types.ts'
 import { readFile } from 'node:fs/promises'
 import { githubId, githubObject } from '../github-auth.ts'
-import { evaluateClassifierPolicy, resolveReviewClassification } from '../presets/classifier.ts'
+import { evaluateClassifierPolicy } from '../presets/classifier.ts'
 import { isLockfilePath, isProsePath, isTestFilePath } from '../presets/merge-risk.ts'
 import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding, resolvePullRequestValue, sanitizeConfidence, sortReviewFindings } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
@@ -24,6 +24,7 @@ import {
   hasRepairLineage,
   MAX_REPAIR_LINEAGE_FINGERPRINTS,
 } from '../review-format.ts'
+import { neutralizeGitHubMarkdown, redactSecrets } from '../scrubber.ts'
 import { isJsonValue, isPlainObject } from '../types.ts'
 
 export const ZERO_TOUCH_EVENTS = new Set([
@@ -620,6 +621,8 @@ export function evaluatePostReviewGovernance(input: {
   repairLineage?: RepairLineageState
   /** Optional pre-evaluated 4-axis classifier decision; derived automatically when omitted in enforce mode. */
   classifierDecision?: ClassifierPolicyDecision
+  /** Optional host/action private details scrubbed from classifier reasons before publishing to GitHub. */
+  privateDetails?: readonly string[]
   /** Optional pre-flight flags used when deriving classifierDecision inside governance. */
   hasMergeConflicts?: boolean
   hasBinaryFiles?: boolean
@@ -642,6 +645,12 @@ export function evaluatePostReviewGovernance(input: {
   classifierSoftFloorApproved: boolean
 } {
   const { postReview, floor, trustTier, dismissedFingerprints, repoConfig } = input
+  const sanitizeClassifierReason = (raw: string): string => {
+    const scrubbed = redactSecrets(raw, input.privateDetails && input.privateDetails.length > 0
+      ? { privateDetails: input.privateDetails }
+      : {})
+    return neutralizeGitHubMarkdown(scrubbed, { mode: 'pr-body' }).trim()
+  }
   const ciStatus: GovernanceCiStatus = input.ciStatus ?? 'pending'
   const effectiveAutoMergeLabel = input.autoMergeLabel ?? repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
   const autoMergeOptIn = hasAutoMergeOptInLabel(input.prLabels, effectiveAutoMergeLabel)
@@ -657,14 +666,15 @@ export function evaluatePostReviewGovernance(input: {
       ? 1
       : 0
   const advisoryRisk = activeFindings !== undefined ? hasAdvisoryFindingRisk(activeFindings) : false
-  const resolvedClassification = postReview
-    ? resolveReviewClassification(postReview.classification, postReview.body)
-    : undefined
+  // Enforce mode strictly requires structured `post_review.classification` and explicit `findings` array (never prose fallback).
+  const structuredClassification = postReview?.classification
+  const enforceModeActive = repoConfig.classifierMode === 'enforce'
+  const hasStructuredEnforceEvidence = structuredClassification !== undefined && activeFindings !== undefined
   const classifierDecision: ClassifierPolicyDecision | undefined = input.classifierDecision
-    ?? (floor && repoConfig.classifierMode === 'enforce' && resolvedClassification
+    ?? (floor && enforceModeActive && structuredClassification !== undefined
       ? evaluateClassifierPolicy({
           floor,
-          classification: resolvedClassification,
+          classification: structuredClassification,
           mode: 'enforce',
           ...(input.isRevert ? { isRevert: true } : {}),
           ...(input.prLabels ? { labels: input.prLabels } : {}),
@@ -672,42 +682,50 @@ export function evaluatePostReviewGovernance(input: {
           ...(input.hasMergeConflicts ? { hasMergeConflicts: true } : {}),
           ...(input.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
           ...(activeFindings !== undefined ? { findings: activeFindings } : {}),
+          hasExplicitFindings: activeFindings !== undefined,
           blockingCount,
           mergeRiskPolicy: repoConfig.policy.mergeRisk,
         })
       : undefined)
 
-  const classifierEnforced = classifierDecision?.mode === 'enforce' && floor !== undefined
+  const classifierEnforced = classifierDecision?.mode === 'enforce' && floor !== undefined && structuredClassification !== undefined
   const classifierRelaxedToContained = classifierEnforced
+    && hasStructuredEnforceEvidence
     && floor.risk._tag === 'Reviewable'
     && classifierDecision.effectiveRisk._tag === 'Contained'
     && !floor.hasProtectedPaths
     && !floor.hasSensitivePaths
-  const classifierEscalatedToReviewable = classifierEnforced
-    && floor.risk._tag === 'Contained'
-    && classifierDecision.effectiveRisk._tag === 'Reviewable'
 
   const effectiveFloor: MergeRiskFloorResult | undefined = (() => {
     if (!floor || !classifierEnforced)
       return floor
     const effectiveRisk = classifierDecision.effectiveRisk
     if (effectiveRisk._tag === 'Sensitive') {
+      const safeReason = sanitizeClassifierReason(effectiveRisk.reason)
+      const safeRisk = { _tag: 'Sensitive' as const, reason: safeReason }
       return {
         ...floor,
-        risk: effectiveRisk,
+        risk: safeRisk,
         easeFloor: Math.min(floor.easeFloor, 2) as EaseTier,
         reasons: floor.risk._tag !== 'Sensitive'
-          ? [effectiveRisk.reason, ...floor.reasons]
+          ? [safeReason, ...floor.reasons]
           : floor.reasons,
       }
     }
     if (effectiveRisk._tag === 'Reviewable') {
+      const safeReason = sanitizeClassifierReason(effectiveRisk.reason)
+      const safeRisk = { _tag: 'Reviewable' as const, reason: safeReason }
+      const classifierAddedReviewReason = floor.risk._tag === 'Contained'
+        || structuredClassification.decisions.needsHuman
+        || structuredClassification.decisions.hasUnverifiedAssumptions === true
+        || structuredClassification.architecture.status === 'concern'
+        || structuredClassification.risk.level === 'medium'
       return {
         ...floor,
-        risk: effectiveRisk,
+        risk: safeRisk,
         easeFloor: Math.min(floor.easeFloor, 3) as EaseTier,
-        reasons: floor.risk._tag === 'Contained'
-          ? [effectiveRisk.reason, ...floor.reasons]
+        reasons: classifierAddedReviewReason
+          ? [safeReason, ...floor.reasons]
           : floor.reasons,
       }
     }
@@ -724,6 +742,16 @@ export function evaluatePostReviewGovernance(input: {
     }
     return floor
   })()
+
+  const classifierRequiresReview = classifierEnforced
+    && effectiveFloor?.risk._tag === 'Reviewable'
+    && (
+      floor.risk._tag === 'Contained'
+      || structuredClassification.decisions.needsHuman
+      || structuredClassification.decisions.hasUnverifiedAssumptions === true
+      || structuredClassification.architecture.status === 'concern'
+      || structuredClassification.risk.level === 'medium'
+    )
 
   const isContinuousValue = postReview?.value !== undefined || postReview?.valueSignals !== undefined
   const worth = isContinuousValue
@@ -845,12 +873,12 @@ export function evaluatePostReviewGovernance(input: {
         ...(effectiveFloor.reasons[0] ? { reason: effectiveFloor.reasons[0] } : {}),
       }
     }
-    else if (classifierEscalatedToReviewable && effectiveFloor?.risk._tag === 'Reviewable') {
-      const label = resolvedClassification?.decisions.needsHuman
+    else if (classifierRequiresReview && effectiveFloor?.risk._tag === 'Reviewable') {
+      const label = structuredClassification?.decisions.needsHuman
         ? 'human decision'
-        : resolvedClassification?.decisions.hasUnverifiedAssumptions
+        : structuredClassification?.decisions.hasUnverifiedAssumptions
           ? 'unverified assumptions'
-          : resolvedClassification?.architecture.status === 'concern'
+          : structuredClassification?.architecture.status === 'concern'
             ? 'architecture concern'
             : 'medium risk'
       riskFlag = {
@@ -866,6 +894,10 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason = `repository autoMerge is disabled and pull request lacks "${effectiveAutoMergeLabel}" label`
   else if (!effectiveFloor)
     autoMergeDenyReason = 'merge risk floor could not be verified'
+  else if (enforceModeActive && structuredClassification === undefined)
+    autoMergeDenyReason = 'classifierMode is enforce but structured post_review classification is missing'
+  else if (enforceModeActive && activeFindings === undefined)
+    autoMergeDenyReason = 'classifierMode is enforce but structured post_review findings are missing'
   else if (effectiveFloor.risk._tag !== 'Contained')
     autoMergeDenyReason = `merge risk is ${effectiveFloor.risk._tag} (${effectiveFloor.reasons[0] ?? effectiveFloor.risk.reason})`
   else if (effectiveFloor.hasProtectedPaths)
