@@ -521,6 +521,13 @@ export const WORKFLOW_RUNS_SNAPSHOT_MAX_ENTRIES = 20
 export const WORKFLOW_RUNS_SNAPSHOT_MAX_NAME_LENGTH = 500
 export const WORKFLOW_RUNS_SNAPSHOT_MAX_BYTES = 60 * 1024
 export const WORKFLOW_RUNS_SNAPSHOT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+export const WORKFLOW_VERDICTS_MAX_WORKFLOWS = 30
+export const WORKFLOW_VERDICTS_RUNS_PAGE_SIZE = 100
+export const WORKFLOW_VERDICTS_MAX_FALLBACK_FETCHES = 10
+export const WORKFLOW_VERDICTS_FALLBACK_PER_PAGE = 10
+export const WORKFLOW_VERDICTS_FALLBACK_CONCURRENCY = 4
+export const WORKFLOW_VERDICTS_MAX_BRANCH_LENGTH = 256
+export const WORKFLOW_VERDICTS_MAX_EVENT_LENGTH = 100
 
 const VALID_WORKFLOW_RUN_STATUSES = new Set([
   'queued',
@@ -529,6 +536,12 @@ const VALID_WORKFLOW_RUN_STATUSES = new Set([
   'waiting',
   'requested',
   'pending',
+])
+
+const NON_VERDICT_CONCLUSIONS = new Set([
+  'skipped',
+  'cancelled',
+  'neutral',
 ])
 
 export type WorkflowRunSnapshotStatus = 'queued' | 'in_progress' | 'completed' | 'waiting' | 'requested' | 'pending'
@@ -556,12 +569,45 @@ export type WorkflowRunsSnapshotSection
     reason: string
   }
 
+export interface WorkflowVerdictRunEntry {
+  id: number
+  name: string
+  head_branch: string | null
+  head_sha: string
+  event: string
+  status: WorkflowRunSnapshotStatus
+  conclusion: string | null
+  created_at: string
+  updated_at: string
+  html_url: string
+}
+
+export interface WorkflowLatestVerdictEntry {
+  workflowId: number
+  name: string
+  path: string
+  latest: WorkflowVerdictRunEntry | null
+  latestNonSkipped: WorkflowVerdictRunEntry | null
+}
+
+export type WorkflowVerdictsSnapshotSection
+  = | {
+    _tag: 'Available'
+    truncated: boolean
+    entries: WorkflowLatestVerdictEntry[]
+  }
+  | {
+    _tag: 'Unavailable'
+    reason: string
+  }
+
 export interface MainBranchWorkflowRunsSnapshot {
   schemaVersion: 1
   repository: string
   branch: string
   observedAt: string
   workflowRuns: WorkflowRunsSnapshotSection
+  latestByWorkflow?: WorkflowVerdictsSnapshotSection
 }
 
 export interface BuildWorkflowRunsSnapshotInput {
@@ -571,6 +617,12 @@ export interface BuildWorkflowRunsSnapshotInput {
   payload: unknown
   serverUrl?: string
   limit?: number
+  workflowsPayload?: unknown
+  allRunsPayload?: unknown
+  perWorkflowRunsPayloads?: ReadonlyMap<number, unknown>
+  latestByWorkflowUnavailableReason?: string
+  latestByWorkflowTruncated?: boolean
+  maxWorkflows?: number
 }
 
 export interface CollectWorkflowRunsSnapshotDeps {
@@ -582,6 +634,8 @@ export interface CollectWorkflowRunsSnapshotDeps {
   fetch?: typeof globalThis.fetch
   now?: () => number
   limit?: number
+  maxWorkflows?: number
+  maxFallbackFetches?: number
   timeoutMs?: number
   signal?: AbortSignal
 }
@@ -602,6 +656,335 @@ function normalizeHttpsOrigin(raw: string | undefined, fallback: string): string
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash)
     return null
   return candidate
+}
+
+interface ParsedActiveWorkflow {
+  id: number
+  name: string
+  path: string
+}
+
+type ParseActiveWorkflowsResult
+  = | { ok: true, workflows: ParsedActiveWorkflow[], truncated: boolean }
+    | { ok: false, reason: string }
+
+function compareWorkflowPaths(left: ParsedActiveWorkflow, right: ParsedActiveWorkflow): number {
+  const leftRepo = left.path.startsWith('.github/workflows/')
+  const rightRepo = right.path.startsWith('.github/workflows/')
+  if (leftRepo !== rightRepo)
+    return leftRepo ? -1 : 1
+  if (left.path !== right.path)
+    return left.path < right.path ? -1 : 1
+  return left.id - right.id
+}
+
+function parseActiveWorkflows(payload: unknown, maxWorkflows: number): ParseActiveWorkflowsResult {
+  if (!isPlainObject(payload) || !Array.isArray(payload.workflows))
+    return { ok: false, reason: 'GitHub returned an invalid workflows payload.' }
+
+  let truncated = typeof payload.total_count === 'number' && payload.total_count > payload.workflows.length
+  let droppedMalformed = 0
+  let activeSeen = 0
+  const byId = new Map<number, ParsedActiveWorkflow>()
+
+  for (const raw of payload.workflows) {
+    if (!isPlainObject(raw)) {
+      droppedMalformed++
+      continue
+    }
+    if (raw.state !== 'active')
+      continue
+    activeSeen++
+
+    const id = typeof raw.id === 'number' && Number.isSafeInteger(raw.id) && raw.id > 0 ? raw.id : null
+    const rawName = typeof raw.name === 'string' && raw.name.trim().length > 0 ? raw.name.trim() : null
+    const rawPath = typeof raw.path === 'string' && raw.path.trim().length > 0 ? raw.path.trim() : null
+    if (id === null || rawName === null || rawPath === null) {
+      droppedMalformed++
+      continue
+    }
+
+    let name = rawName
+    if (name.length > WORKFLOW_RUNS_SNAPSHOT_MAX_NAME_LENGTH) {
+      name = name.slice(0, WORKFLOW_RUNS_SNAPSHOT_MAX_NAME_LENGTH)
+      truncated = true
+    }
+
+    let path = rawPath
+    if (path.length > WORKFLOW_RUNS_SNAPSHOT_MAX_NAME_LENGTH) {
+      path = path.slice(0, WORKFLOW_RUNS_SNAPSHOT_MAX_NAME_LENGTH)
+      truncated = true
+    }
+
+    if (!byId.has(id))
+      byId.set(id, { id, name, path })
+  }
+
+  if (droppedMalformed > 0) {
+    if (byId.size === 0 && activeSeen > 0)
+      return { ok: false, reason: 'GitHub returned malformed workflow entries.' }
+    truncated = true
+  }
+
+  let workflows = [...byId.values()].sort(compareWorkflowPaths)
+  if (workflows.length > maxWorkflows) {
+    workflows = workflows.slice(0, maxWorkflows)
+    truncated = true
+  }
+
+  return { ok: true, workflows, truncated }
+}
+
+type ParseVerdictRunResult
+  = | { status: 'skip' }
+    | { status: 'malformed' }
+    | {
+      status: 'ok'
+      run: WorkflowVerdictRunEntry
+      workflowId: number | null
+      path: string | null
+      truncated: boolean
+    }
+
+function parseVerdictRun(
+  raw: unknown,
+  expectedRepoLower: string,
+  serverUrl: string,
+  repository: string,
+): ParseVerdictRunResult {
+  if (!isPlainObject(raw))
+    return { status: 'malformed' }
+
+  const headRepo = isPlainObject(raw.head_repository) ? raw.head_repository : null
+  const headRepoFullName = typeof headRepo?.full_name === 'string' ? headRepo.full_name.trim() : ''
+  if (!headRepoFullName || headRepoFullName.toLowerCase() !== expectedRepoLower)
+    return { status: 'skip' }
+
+  const id = typeof raw.id === 'number' && Number.isSafeInteger(raw.id) && raw.id > 0 ? raw.id : null
+  const rawName = typeof raw.name === 'string' && raw.name.trim().length > 0 ? raw.name : null
+  const headSha = typeof raw.head_sha === 'string' && /^[a-f\d]{40}$/i.test(raw.head_sha) ? raw.head_sha : null
+  const status = typeof raw.status === 'string' && VALID_WORKFLOW_RUN_STATUSES.has(raw.status)
+    ? raw.status as WorkflowRunSnapshotStatus
+    : null
+  const rawConclusion = raw.conclusion === undefined ? null : raw.conclusion
+  const validConclusion = rawConclusion === null || typeof rawConclusion === 'string'
+  const createdAt = isValidIsoTimestamp(raw.created_at) ? raw.created_at : null
+  const updatedAt = isValidIsoTimestamp(raw.updated_at) ? raw.updated_at : null
+
+  let headBranch: string | null
+  let truncated = false
+  if (raw.head_branch === null || raw.head_branch === undefined) {
+    headBranch = null
+  }
+  else if (typeof raw.head_branch === 'string') {
+    const trimmed = raw.head_branch.trim()
+    if (trimmed.length === 0) {
+      headBranch = null
+    }
+    else if (trimmed.length > WORKFLOW_VERDICTS_MAX_BRANCH_LENGTH) {
+      headBranch = trimmed.slice(0, WORKFLOW_VERDICTS_MAX_BRANCH_LENGTH)
+      truncated = true
+    }
+    else {
+      headBranch = trimmed
+    }
+  }
+  else {
+    return { status: 'malformed' }
+  }
+
+  let event: string
+  if (raw.event === undefined) {
+    event = 'unknown'
+  }
+  else if (typeof raw.event === 'string' && raw.event.trim().length > 0) {
+    const trimmed = raw.event.trim()
+    if (trimmed.length > WORKFLOW_VERDICTS_MAX_EVENT_LENGTH) {
+      event = trimmed.slice(0, WORKFLOW_VERDICTS_MAX_EVENT_LENGTH)
+      truncated = true
+    }
+    else {
+      event = trimmed
+    }
+  }
+  else {
+    return { status: 'malformed' }
+  }
+
+  if (id === null || rawName === null || headSha === null || status === null || !validConclusion || createdAt === null || updatedAt === null)
+    return { status: 'malformed' }
+
+  let name = rawName
+  if (name.length > WORKFLOW_RUNS_SNAPSHOT_MAX_NAME_LENGTH) {
+    name = name.slice(0, WORKFLOW_RUNS_SNAPSHOT_MAX_NAME_LENGTH)
+    truncated = true
+  }
+
+  let conclusion = rawConclusion
+  if (typeof conclusion === 'string' && conclusion.length > 200) {
+    conclusion = conclusion.slice(0, 200)
+    truncated = true
+  }
+
+  const workflowId = typeof raw.workflow_id === 'number' && Number.isSafeInteger(raw.workflow_id) && raw.workflow_id > 0
+    ? raw.workflow_id
+    : null
+  const path = typeof raw.path === 'string' && raw.path.trim().length > 0 ? raw.path.trim() : null
+
+  return {
+    status: 'ok',
+    workflowId,
+    path,
+    truncated,
+    run: {
+      id,
+      name,
+      head_branch: headBranch,
+      head_sha: headSha,
+      event,
+      status,
+      conclusion,
+      created_at: createdAt,
+      updated_at: updatedAt,
+      html_url: `${serverUrl}/${repository}/actions/runs/${id}`,
+    },
+  }
+}
+
+function isNonSkippedVerdict(run: WorkflowVerdictRunEntry): boolean {
+  return run.status === 'completed' && run.conclusion !== null && !NON_VERDICT_CONCLUSIONS.has(run.conclusion)
+}
+
+function compareSnapshotRunsDesc(
+  left: { created_at: string, id: number },
+  right: { created_at: string, id: number },
+): number {
+  const timeDelta = Date.parse(right.created_at) - Date.parse(left.created_at)
+  return timeDelta !== 0 ? timeDelta : right.id - left.id
+}
+
+function buildLatestByWorkflowSection(
+  input: BuildWorkflowRunsSnapshotInput,
+  serverUrl: string,
+): WorkflowVerdictsSnapshotSection | undefined {
+  if (input.latestByWorkflowUnavailableReason !== undefined) {
+    return {
+      _tag: 'Unavailable',
+      reason: input.latestByWorkflowUnavailableReason.slice(0, 200),
+    }
+  }
+  if (input.workflowsPayload === undefined && input.allRunsPayload === undefined)
+    return undefined
+
+  const maxWorkflows = Math.max(1, Math.min(WORKFLOW_VERDICTS_MAX_WORKFLOWS, input.maxWorkflows ?? WORKFLOW_VERDICTS_MAX_WORKFLOWS))
+  const parsedWorkflows = parseActiveWorkflows(input.workflowsPayload, maxWorkflows)
+  if (!parsedWorkflows.ok)
+    return { _tag: 'Unavailable', reason: parsedWorkflows.reason.slice(0, 200) }
+
+  if (!isPlainObject(input.allRunsPayload) || !Array.isArray(input.allRunsPayload.workflow_runs))
+    return { _tag: 'Unavailable', reason: 'GitHub returned an invalid multi-branch workflow runs payload.' }
+
+  let truncated = parsedWorkflows.truncated || input.latestByWorkflowTruncated === true
+  const expectedRepoLower = input.repository.toLowerCase()
+  const workflowById = new Map<number, ParsedActiveWorkflow>()
+  const workflowIdByPath = new Map<string, number>()
+  const runsByWorkflowId = new Map<number, Map<number, WorkflowVerdictRunEntry>>()
+  const perWorkflowHasMore = new Map<number, boolean>()
+
+  for (const wf of parsedWorkflows.workflows) {
+    workflowById.set(wf.id, wf)
+    workflowIdByPath.set(wf.path, wf.id)
+    runsByWorkflowId.set(wf.id, new Map())
+  }
+
+  const allRunsHasMore = typeof input.allRunsPayload.total_count === 'number'
+    ? input.allRunsPayload.total_count > input.allRunsPayload.workflow_runs.length
+    : input.allRunsPayload.workflow_runs.length >= WORKFLOW_VERDICTS_RUNS_PAGE_SIZE
+
+  for (const raw of input.allRunsPayload.workflow_runs) {
+    const parsed = parseVerdictRun(raw, expectedRepoLower, serverUrl, input.repository)
+    if (parsed.status === 'skip')
+      continue
+    if (parsed.status === 'malformed') {
+      truncated = true
+      continue
+    }
+    if (parsed.truncated)
+      truncated = true
+
+    let targetWorkflowId: number | null = null
+    if (parsed.workflowId !== null && workflowById.has(parsed.workflowId))
+      targetWorkflowId = parsed.workflowId
+    else if (parsed.workflowId === null && parsed.path !== null)
+      targetWorkflowId = workflowIdByPath.get(parsed.path) ?? null
+
+    if (targetWorkflowId !== null)
+      runsByWorkflowId.get(targetWorkflowId)?.set(parsed.run.id, parsed.run)
+  }
+
+  if (input.perWorkflowRunsPayloads) {
+    for (const [workflowId, perWorkflowPayload] of input.perWorkflowRunsPayloads) {
+      const bucket = runsByWorkflowId.get(workflowId)
+      if (!bucket)
+        continue
+      if (!isPlainObject(perWorkflowPayload) || !Array.isArray(perWorkflowPayload.workflow_runs)) {
+        truncated = true
+        continue
+      }
+      const hasMore = typeof perWorkflowPayload.total_count === 'number'
+        ? perWorkflowPayload.total_count > perWorkflowPayload.workflow_runs.length
+        : perWorkflowPayload.workflow_runs.length >= WORKFLOW_VERDICTS_FALLBACK_PER_PAGE
+      perWorkflowHasMore.set(workflowId, hasMore)
+      for (const raw of perWorkflowPayload.workflow_runs) {
+        const parsed = parseVerdictRun(raw, expectedRepoLower, serverUrl, input.repository)
+        if (parsed.status === 'skip')
+          continue
+        if (parsed.status === 'malformed') {
+          truncated = true
+          continue
+        }
+        if (parsed.workflowId !== null && parsed.workflowId !== workflowId)
+          continue
+        if (parsed.truncated)
+          truncated = true
+        bucket.set(parsed.run.id, parsed.run)
+      }
+    }
+  }
+
+  const entries: WorkflowLatestVerdictEntry[] = parsedWorkflows.workflows.map((wf) => {
+    const sorted = [...(runsByWorkflowId.get(wf.id)?.values() ?? [])].sort(compareSnapshotRunsDesc)
+    const latest = sorted[0] ?? null
+    const matchedNonSkipped = sorted.find(isNonSkippedVerdict) ?? null
+    if (matchedNonSkipped === null) {
+      if (perWorkflowHasMore.has(wf.id)) {
+        if (perWorkflowHasMore.get(wf.id))
+          truncated = true
+      }
+      else if (allRunsHasMore) {
+        truncated = true
+      }
+    }
+    return {
+      workflowId: wf.id,
+      name: wf.name,
+      path: wf.path,
+      latest,
+      latestNonSkipped: matchedNonSkipped
+        ? (matchedNonSkipped === latest ? { ...matchedNonSkipped } : matchedNonSkipped)
+        : null,
+    }
+  })
+
+  return {
+    _tag: 'Available',
+    truncated,
+    entries,
+  }
+}
+
+function snapshotSerializedBytes(doc: MainBranchWorkflowRunsSnapshot): number {
+  return Buffer.byteLength(`${JSON.stringify(doc, null, 2)}\n`, 'utf8')
 }
 
 export function buildMainBranchWorkflowRunsSnapshot(
@@ -687,15 +1070,14 @@ export function buildMainBranchWorkflowRunsSnapshot(
     truncated = true
   }
 
-  entries.sort((left, right) => {
-    const timeDelta = Date.parse(right.created_at) - Date.parse(left.created_at)
-    return timeDelta !== 0 ? timeDelta : right.id - left.id
-  })
+  entries.sort(compareSnapshotRunsDesc)
 
   if (entries.length > limit) {
     entries = entries.slice(0, limit)
     truncated = true
   }
+
+  let latestByWorkflow = buildLatestByWorkflowSection(input, serverUrl)
 
   const buildDoc = (): MainBranchWorkflowRunsSnapshot => ({
     schemaVersion: 1,
@@ -707,9 +1089,17 @@ export function buildMainBranchWorkflowRunsSnapshot(
       truncated,
       entries,
     },
+    ...(latestByWorkflow !== undefined ? { latestByWorkflow } : {}),
   })
 
-  while (entries.length > 0 && Buffer.byteLength(JSON.stringify(buildDoc()), 'utf8') > WORKFLOW_RUNS_SNAPSHOT_MAX_BYTES) {
+  if (latestByWorkflow?._tag === 'Available' && snapshotSerializedBytes(buildDoc()) > WORKFLOW_RUNS_SNAPSHOT_MAX_BYTES) {
+    latestByWorkflow = {
+      _tag: 'Unavailable',
+      reason: 'Workflow verdicts snapshot exceeded size limit.',
+    }
+  }
+
+  while (entries.length > 0 && snapshotSerializedBytes(buildDoc()) > WORKFLOW_RUNS_SNAPSHOT_MAX_BYTES) {
     entries.pop()
     truncated = true
   }
@@ -751,6 +1141,58 @@ async function readBoundedResponseText(response: Response, maxBytes: number): Pr
   return Buffer.concat(chunks).toString('utf8')
 }
 
+type FetchSnapshotJsonResult
+  = | { ok: true, payload: unknown }
+    | { ok: false, reason: string }
+
+async function fetchGitHubSnapshotJson(
+  url: string,
+  label: string,
+  token: string,
+  fetchFn: typeof globalThis.fetch,
+  signal: AbortSignal,
+): Promise<FetchSnapshotJsonResult> {
+  let response: Response
+  try {
+    response = await fetchFn(url, {
+      method: 'GET',
+      redirect: 'error',
+      headers: {
+        'Accept': 'application/vnd.github+json',
+        'Authorization': `Bearer ${token}`,
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'pulld-automation',
+      },
+      signal,
+    })
+  }
+  catch {
+    return { ok: false, reason: `Failed to fetch ${label}.` }
+  }
+
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {})
+    return { ok: false, reason: `${label} API returned HTTP ${response.status}.` }
+  }
+
+  let bodyText: string | null
+  try {
+    bodyText = await readBoundedResponseText(response, WORKFLOW_RUNS_SNAPSHOT_MAX_RESPONSE_BYTES)
+  }
+  catch {
+    return { ok: false, reason: `Failed to read ${label} response.` }
+  }
+  if (bodyText === null)
+    return { ok: false, reason: `${label} response exceeded size limit.` }
+
+  try {
+    return { ok: true, payload: JSON.parse(bodyText) }
+  }
+  catch {
+    return { ok: false, reason: `${label} response was not valid JSON.` }
+  }
+}
+
 export async function collectMainBranchWorkflowRunsSnapshot(
   deps: CollectWorkflowRunsSnapshotDeps,
 ): Promise<MainBranchWorkflowRunsSnapshot> {
@@ -779,60 +1221,107 @@ export async function collectMainBranchWorkflowRunsSnapshot(
     return unavailable('Invalid GitHub API URL.')
 
   const limit = Math.max(1, Math.min(20, deps.limit ?? WORKFLOW_RUNS_SNAPSHOT_MAX_ENTRIES))
+  const maxWorkflows = Math.max(1, Math.min(WORKFLOW_VERDICTS_MAX_WORKFLOWS, deps.maxWorkflows ?? WORKFLOW_VERDICTS_MAX_WORKFLOWS))
+  const maxFallbackFetches = Math.max(0, Math.min(WORKFLOW_VERDICTS_MAX_WORKFLOWS, deps.maxFallbackFetches ?? WORKFLOW_VERDICTS_MAX_FALLBACK_FETCHES))
   const timeoutMs = deps.timeoutMs ?? 15_000
   const fetchFn = deps.fetch ?? globalThis.fetch
-  const url = `${apiUrl}/repos/${repository}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=${limit}`
+  const serverUrl = normalizeHttpsOrigin(deps.serverUrl, 'https://github.com') ?? 'https://github.com'
   const signal = deps.signal
     ? AbortSignal.any([deps.signal, AbortSignal.timeout(timeoutMs)])
     : AbortSignal.timeout(timeoutMs)
 
-  let response: Response
-  try {
-    response = await fetchFn(url, {
-      method: 'GET',
-      redirect: 'error',
-      headers: {
-        'Accept': 'application/vnd.github+json',
-        'Authorization': `Bearer ${token}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': 'pulld-automation',
-      },
-      signal,
+  const mainRunsUrl = `${apiUrl}/repos/${repository}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=${limit}`
+  const mainRunsRes = await fetchGitHubSnapshotJson(mainRunsUrl, 'GitHub workflow runs', token, fetchFn, signal)
+  if (!mainRunsRes.ok)
+    return unavailable(mainRunsRes.reason)
+
+  const workflowsUrl = `${apiUrl}/repos/${repository}/actions/workflows?per_page=100`
+  const allRunsUrl = `${apiUrl}/repos/${repository}/actions/runs?per_page=${WORKFLOW_VERDICTS_RUNS_PAGE_SIZE}`
+  const [workflowsRes, allRunsRes] = await Promise.all([
+    fetchGitHubSnapshotJson(workflowsUrl, 'GitHub workflows', token, fetchFn, signal),
+    fetchGitHubSnapshotJson(allRunsUrl, 'GitHub multi-branch workflow runs', token, fetchFn, signal),
+  ])
+
+  if (!workflowsRes.ok) {
+    return buildMainBranchWorkflowRunsSnapshot({
+      repository,
+      branch,
+      observedAt,
+      payload: mainRunsRes.payload,
+      ...(deps.serverUrl ? { serverUrl: deps.serverUrl } : {}),
+      limit,
+      latestByWorkflowUnavailableReason: workflowsRes.reason,
     })
   }
-  catch {
-    return unavailable('Failed to fetch GitHub workflow runs.')
+
+  if (!allRunsRes.ok) {
+    return buildMainBranchWorkflowRunsSnapshot({
+      repository,
+      branch,
+      observedAt,
+      payload: mainRunsRes.payload,
+      ...(deps.serverUrl ? { serverUrl: deps.serverUrl } : {}),
+      limit,
+      latestByWorkflowUnavailableReason: allRunsRes.reason,
+    })
   }
 
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {})
-    return unavailable(`GitHub workflow runs API returned HTTP ${response.status}.`)
-  }
+  const perWorkflowRunsPayloads = new Map<number, unknown>()
+  let fallbackTruncated = false
 
-  let bodyText: string | null
-  try {
-    bodyText = await readBoundedResponseText(response, WORKFLOW_RUNS_SNAPSHOT_MAX_RESPONSE_BYTES)
-  }
-  catch {
-    return unavailable('Failed to read GitHub workflow runs response.')
-  }
-  if (bodyText === null)
-    return unavailable('GitHub workflow runs response exceeded size limit.')
+  const initialVerdicts = buildLatestByWorkflowSection({
+    repository,
+    branch,
+    observedAt,
+    payload: mainRunsRes.payload,
+    workflowsPayload: workflowsRes.payload,
+    allRunsPayload: allRunsRes.payload,
+    maxWorkflows,
+  }, serverUrl)
 
-  let payload: unknown
-  try {
-    payload = JSON.parse(bodyText)
+  if (initialVerdicts?._tag === 'Available' && maxFallbackFetches > 0) {
+    const missingVerdictWorkflowIds = initialVerdicts.entries
+      .filter(entry => entry.latestNonSkipped === null)
+      .map(entry => entry.workflowId)
+
+    if (missingVerdictWorkflowIds.length > maxFallbackFetches)
+      fallbackTruncated = true
+
+    const toFetch = missingVerdictWorkflowIds.slice(0, maxFallbackFetches)
+    for (let i = 0; i < toFetch.length; i += WORKFLOW_VERDICTS_FALLBACK_CONCURRENCY) {
+      if (signal.aborted) {
+        fallbackTruncated = true
+        break
+      }
+      const batch = toFetch.slice(i, i + WORKFLOW_VERDICTS_FALLBACK_CONCURRENCY)
+      const batchResults = await Promise.all(batch.map(async (workflowId) => {
+        const wfRunsUrl = `${apiUrl}/repos/${repository}/actions/workflows/${workflowId}/runs?per_page=${WORKFLOW_VERDICTS_FALLBACK_PER_PAGE}`
+        const res = await fetchGitHubSnapshotJson(wfRunsUrl, 'GitHub workflow runs', token, fetchFn, signal)
+        return { workflowId, res }
+      }))
+      for (const { workflowId, res } of batchResults) {
+        if (res.ok)
+          perWorkflowRunsPayloads.set(workflowId, res.payload)
+        else
+          fallbackTruncated = true
+      }
+    }
   }
-  catch {
-    return unavailable('GitHub workflow runs response was not valid JSON.')
+  else if (initialVerdicts?._tag === 'Available' && initialVerdicts.entries.some(entry => entry.latestNonSkipped === null)) {
+    fallbackTruncated = true
   }
 
   return buildMainBranchWorkflowRunsSnapshot({
     repository,
     branch,
     observedAt,
-    payload,
+    payload: mainRunsRes.payload,
     ...(deps.serverUrl ? { serverUrl: deps.serverUrl } : {}),
     limit,
+    workflowsPayload: workflowsRes.payload,
+    allRunsPayload: allRunsRes.payload,
+    perWorkflowRunsPayloads,
+    latestByWorkflowTruncated: fallbackTruncated,
+    maxWorkflows,
   })
 }

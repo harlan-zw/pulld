@@ -1,4 +1,5 @@
 import type { PulldToolExecRequest } from '../src/tools.ts'
+import { Buffer } from 'node:buffer'
 import { describe, expect, it } from 'vitest'
 import {
   buildMainBranchWorkflowRunsSnapshot,
@@ -602,18 +603,35 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
       githubToken: 'ghs_test_actions_read_token',
       now: () => Date.parse(observedAt),
       fetch: (async (input: string | URL | Request, init?: RequestInit) => {
-        requestedUrls.push(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        requestedUrls.push(url)
         const headers = new Headers(init?.headers)
         authHeaders.push(headers.get('authorization') ?? '')
+        if (url.includes('/actions/workflows?')) {
+          return new Response(JSON.stringify({
+            total_count: 1,
+            workflows: [
+              {
+                id: 77,
+                name: 'Deploy to Cloudflare',
+                path: '.github/workflows/deploy.yml',
+                state: 'active',
+              },
+            ],
+          }), { status: 200 })
+        }
         return new Response(JSON.stringify({
           total_count: 99,
           workflow_runs: [
             {
               id: 555,
+              workflow_id: 77,
               name: 'Deploy to Cloudflare',
+              path: '.github/workflows/deploy.yml',
               head_branch: 'main',
               head_repository: { full_name: 'harlan-zw/gscdump.com' },
               head_sha: shaA,
+              event: 'push',
               status: 'completed',
               conclusion: 'success',
               created_at: '2026-12-12T01:50:00Z',
@@ -626,12 +644,31 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
 
     expect(requestedUrls).toEqual([
       'https://api.github.com/repos/harlan-zw/gscdump.com/actions/runs?branch=main&per_page=20',
+      'https://api.github.com/repos/harlan-zw/gscdump.com/actions/workflows?per_page=100',
+      'https://api.github.com/repos/harlan-zw/gscdump.com/actions/runs?per_page=100',
     ])
-    expect(authHeaders).toEqual(['Bearer ghs_test_actions_read_token'])
+    expect(authHeaders).toEqual([
+      'Bearer ghs_test_actions_read_token',
+      'Bearer ghs_test_actions_read_token',
+      'Bearer ghs_test_actions_read_token',
+    ])
     expect(okSnapshot.workflowRuns).toMatchObject({
       _tag: 'Available',
       truncated: false,
       entries: [{ id: 555, name: 'Deploy to Cloudflare' }],
+    })
+    expect(okSnapshot.latestByWorkflow).toMatchObject({
+      _tag: 'Available',
+      truncated: false,
+      entries: [
+        {
+          workflowId: 77,
+          name: 'Deploy to Cloudflare',
+          path: '.github/workflows/deploy.yml',
+          latest: { id: 555, conclusion: 'success', event: 'push' },
+          latestNonSkipped: { id: 555, conclusion: 'success', event: 'push' },
+        },
+      ],
     })
 
     const httpErrSnapshot = await collectMainBranchWorkflowRunsSnapshot({
@@ -671,5 +708,910 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
       now: () => Date.parse(observedAt),
     })
     expect(missingTokenSnapshot.workflowRuns._tag).toBe('Unavailable')
+  })
+
+  it('captures same-repo PR-branch verdicts in latestByWorkflow while rejecting fork PR runs', () => {
+    const snapshot = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/skilld.dev',
+      branch: 'main',
+      observedAt,
+      payload: {
+        total_count: 1,
+        workflow_runs: [
+          {
+            id: 401,
+            workflow_id: 12,
+            name: 'Deploy',
+            head_branch: 'main',
+            head_repository: { full_name: 'harlan-zw/skilld.dev' },
+            head_sha: shaA,
+            event: 'push',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:00:00Z',
+            updated_at: '2026-12-12T01:02:00Z',
+          },
+        ],
+      },
+      workflowsPayload: {
+        total_count: 3,
+        workflows: [
+          { id: 12, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' },
+          { id: 11, name: 'CI', path: '.github/workflows/ci.yml', state: 'active' },
+          { id: 13, name: 'Legacy', path: '.github/workflows/legacy.yml', state: 'disabled_manually' },
+        ],
+      },
+      allRunsPayload: {
+        total_count: 4,
+        workflow_runs: [
+          {
+            id: 404,
+            workflow_id: 11,
+            name: 'CI',
+            path: '.github/workflows/ci.yml',
+            head_branch: 'feat/spoof',
+            head_repository: { full_name: 'attacker/skilld.dev' },
+            head_sha: shaB,
+            event: 'pull_request',
+            status: 'completed',
+            conclusion: 'failure',
+            created_at: '2026-12-12T01:55:00Z',
+            updated_at: '2026-12-12T01:56:00Z',
+            html_url: 'https://evil.example/runs/404',
+          },
+          {
+            id: 403,
+            workflow_id: 11,
+            name: 'CI',
+            path: '.github/workflows/ci.yml',
+            head_branch: 'feat/deleted-fork',
+            head_repository: null,
+            head_sha: shaB,
+            event: 'pull_request',
+            status: 'completed',
+            conclusion: 'failure',
+            created_at: '2026-12-12T01:50:00Z',
+            updated_at: '2026-12-12T01:51:00Z',
+          },
+          {
+            id: 402,
+            workflow_id: 11,
+            name: 'CI',
+            path: '.github/workflows/ci.yml',
+            head_branch: 'feat/foo',
+            head_repository: { full_name: 'Harlan-ZW/skilld.dev' },
+            head_sha: shaB,
+            event: 'pull_request',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:40:00Z',
+            updated_at: '2026-12-12T01:42:00Z',
+            html_url: 'https://evil.example/runs/402',
+          },
+          {
+            id: 401,
+            workflow_id: 12,
+            name: 'Deploy',
+            path: '.github/workflows/deploy.yml',
+            head_branch: 'main',
+            head_repository: { full_name: 'harlan-zw/skilld.dev' },
+            head_sha: shaA,
+            event: 'push',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:00:00Z',
+            updated_at: '2026-12-12T01:02:00Z',
+          },
+        ],
+      },
+    })
+
+    expect(snapshot.latestByWorkflow).toEqual({
+      _tag: 'Available',
+      truncated: false,
+      entries: [
+        {
+          workflowId: 11,
+          name: 'CI',
+          path: '.github/workflows/ci.yml',
+          latest: {
+            id: 402,
+            name: 'CI',
+            head_branch: 'feat/foo',
+            head_sha: shaB,
+            event: 'pull_request',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:40:00Z',
+            updated_at: '2026-12-12T01:42:00Z',
+            html_url: 'https://github.com/harlan-zw/skilld.dev/actions/runs/402',
+          },
+          latestNonSkipped: {
+            id: 402,
+            name: 'CI',
+            head_branch: 'feat/foo',
+            head_sha: shaB,
+            event: 'pull_request',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:40:00Z',
+            updated_at: '2026-12-12T01:42:00Z',
+            html_url: 'https://github.com/harlan-zw/skilld.dev/actions/runs/402',
+          },
+        },
+        {
+          workflowId: 12,
+          name: 'Deploy',
+          path: '.github/workflows/deploy.yml',
+          latest: {
+            id: 401,
+            name: 'Deploy',
+            head_branch: 'main',
+            head_sha: shaA,
+            event: 'push',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:00:00Z',
+            updated_at: '2026-12-12T01:02:00Z',
+            html_url: 'https://github.com/harlan-zw/skilld.dev/actions/runs/401',
+          },
+          latestNonSkipped: {
+            id: 401,
+            name: 'Deploy',
+            head_branch: 'main',
+            head_sha: shaA,
+            event: 'push',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:00:00Z',
+            updated_at: '2026-12-12T01:02:00Z',
+            html_url: 'https://github.com/harlan-zw/skilld.dev/actions/runs/401',
+          },
+        },
+      ],
+    })
+  })
+
+  it('preserves latestNonSkipped when the newest runs are skipped, cancelled, neutral, or in_progress', () => {
+    const snapshot = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/unlighthouse.dev',
+      branch: 'main',
+      observedAt,
+      payload: { total_count: 0, workflow_runs: [] },
+      workflowsPayload: {
+        total_count: 2,
+        workflows: [
+          { id: 21, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' },
+          { id: 22, name: 'First Run', path: '.github/workflows/first.yml', state: 'active' },
+        ],
+      },
+      allRunsPayload: {
+        total_count: 5,
+        workflow_runs: [
+          {
+            id: 503,
+            workflow_id: 21,
+            name: 'Deploy',
+            head_branch: 'feat/docs',
+            head_repository: { full_name: 'harlan-zw/unlighthouse.dev' },
+            head_sha: shaB,
+            event: 'workflow_run',
+            status: 'completed',
+            conclusion: 'skipped',
+            created_at: '2026-12-12T01:50:00Z',
+            updated_at: '2026-12-12T01:50:10Z',
+          },
+          {
+            id: 502,
+            workflow_id: 21,
+            name: 'Deploy',
+            head_branch: 'main',
+            head_repository: { full_name: 'harlan-zw/unlighthouse.dev' },
+            head_sha: shaB,
+            event: 'push',
+            status: 'completed',
+            conclusion: 'cancelled',
+            created_at: '2026-12-12T01:40:00Z',
+            updated_at: '2026-12-12T01:40:10Z',
+          },
+          {
+            id: 501,
+            workflow_id: 21,
+            name: 'Deploy',
+            head_branch: 'main',
+            head_repository: { full_name: 'harlan-zw/unlighthouse.dev' },
+            head_sha: shaB,
+            event: 'push',
+            status: 'completed',
+            conclusion: 'neutral',
+            created_at: '2026-12-12T01:30:00Z',
+            updated_at: '2026-12-12T01:30:10Z',
+          },
+          {
+            id: 500,
+            workflow_id: 21,
+            name: 'Deploy',
+            head_branch: 'main',
+            head_repository: { full_name: 'harlan-zw/unlighthouse.dev' },
+            head_sha: shaA,
+            event: 'push',
+            status: 'completed',
+            conclusion: 'failure',
+            created_at: '2026-12-12T01:20:00Z',
+            updated_at: '2026-12-12T01:25:00Z',
+          },
+          {
+            id: 504,
+            workflow_id: 22,
+            name: 'First Run',
+            head_branch: 'main',
+            head_repository: { full_name: 'harlan-zw/unlighthouse.dev' },
+            head_sha: shaA,
+            event: 'workflow_dispatch',
+            status: 'in_progress',
+            conclusion: null,
+            created_at: '2026-12-12T01:55:00Z',
+            updated_at: '2026-12-12T01:55:30Z',
+          },
+        ],
+      },
+    })
+
+    expect(snapshot.latestByWorkflow?._tag).toBe('Available')
+    if (snapshot.latestByWorkflow?._tag === 'Available') {
+      const deploy = snapshot.latestByWorkflow.entries.find(e => e.workflowId === 21)
+      const first = snapshot.latestByWorkflow.entries.find(e => e.workflowId === 22)
+      expect(deploy?.latest?.id).toBe(503)
+      expect(deploy?.latest?.conclusion).toBe('skipped')
+      expect(deploy?.latestNonSkipped?.id).toBe(500)
+      expect(deploy?.latestNonSkipped?.conclusion).toBe('failure')
+      expect(first?.latest?.id).toBe(504)
+      expect(first?.latest?.status).toBe('in_progress')
+      expect(first?.latestNonSkipped).toBeNull()
+    }
+  })
+
+  it('fetches bounded per-workflow runs for active workflows missing verdicts from the first page', async () => {
+    const requestedUrls: string[] = []
+    const snapshot = await collectMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/skilld.dev',
+      branch: 'main',
+      githubToken: 'ghs_test_token',
+      now: () => Date.parse(observedAt),
+      maxFallbackFetches: 2,
+      fetch: (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        requestedUrls.push(url)
+        if (url.includes('/actions/workflows?')) {
+          return new Response(JSON.stringify({
+            total_count: 4,
+            workflows: [
+              { id: 1, name: 'CI', path: '.github/workflows/ci.yml', state: 'active' },
+              { id: 2, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' },
+              { id: 3, name: 'SEO Review', path: '.github/workflows/seo-review.yml', state: 'active' },
+              { id: 4, name: 'Vitals Review', path: '.github/workflows/vitals-review.yml', state: 'active' },
+            ],
+          }), { status: 200 })
+        }
+        if (url.includes('/actions/runs?branch=main')) {
+          return new Response(JSON.stringify({
+            total_count: 1,
+            workflow_runs: [
+              {
+                id: 601,
+                workflow_id: 2,
+                name: 'Deploy',
+                head_branch: 'main',
+                head_repository: { full_name: 'harlan-zw/skilld.dev' },
+                head_sha: shaA,
+                event: 'push',
+                status: 'completed',
+                conclusion: 'skipped',
+                created_at: '2026-12-12T01:50:00Z',
+                updated_at: '2026-12-12T01:50:05Z',
+              },
+            ],
+          }), { status: 200 })
+        }
+        if (url.includes('/actions/runs?per_page=100')) {
+          return new Response(JSON.stringify({
+            total_count: 2,
+            workflow_runs: [
+              {
+                id: 600,
+                workflow_id: 1,
+                name: 'CI',
+                head_branch: 'feat/pr',
+                head_repository: { full_name: 'harlan-zw/skilld.dev' },
+                head_sha: shaB,
+                event: 'pull_request',
+                status: 'completed',
+                conclusion: 'success',
+                created_at: '2026-12-12T01:55:00Z',
+                updated_at: '2026-12-12T01:56:00Z',
+              },
+              {
+                id: 601,
+                workflow_id: 2,
+                name: 'Deploy',
+                head_branch: 'main',
+                head_repository: { full_name: 'harlan-zw/skilld.dev' },
+                head_sha: shaA,
+                event: 'push',
+                status: 'completed',
+                conclusion: 'skipped',
+                created_at: '2026-12-12T01:50:00Z',
+                updated_at: '2026-12-12T01:50:05Z',
+              },
+            ],
+          }), { status: 200 })
+        }
+        if (url.includes('/actions/workflows/2/runs?per_page=10')) {
+          return new Response(JSON.stringify({
+            total_count: 2,
+            workflow_runs: [
+              {
+                id: 601,
+                workflow_id: 2,
+                name: 'Deploy',
+                head_branch: 'main',
+                head_repository: { full_name: 'harlan-zw/skilld.dev' },
+                head_sha: shaA,
+                event: 'push',
+                status: 'completed',
+                conclusion: 'skipped',
+                created_at: '2026-12-12T01:50:00Z',
+                updated_at: '2026-12-12T01:50:05Z',
+              },
+              {
+                id: 599,
+                workflow_id: 2,
+                name: 'Deploy',
+                head_branch: 'main',
+                head_repository: { full_name: 'harlan-zw/skilld.dev' },
+                head_sha: shaA,
+                event: 'push',
+                status: 'completed',
+                conclusion: 'success',
+                created_at: '2026-12-11T01:00:00Z',
+                updated_at: '2026-12-11T01:05:00Z',
+              },
+            ],
+          }), { status: 200 })
+        }
+        if (url.includes('/actions/workflows/3/runs?per_page=10')) {
+          return new Response(JSON.stringify({
+            total_count: 2,
+            workflow_runs: [
+              {
+                id: 598,
+                workflow_id: 3,
+                name: 'SEO Review',
+                head_branch: 'main',
+                head_repository: { full_name: 'attacker/skilld.dev' },
+                head_sha: shaB,
+                event: 'pull_request',
+                status: 'completed',
+                conclusion: 'failure',
+                created_at: '2026-12-10T01:00:00Z',
+                updated_at: '2026-12-10T01:05:00Z',
+              },
+              {
+                id: 597,
+                workflow_id: 3,
+                name: 'SEO Review',
+                head_branch: 'main',
+                head_repository: { full_name: 'harlan-zw/skilld.dev' },
+                head_sha: shaA,
+                event: 'schedule',
+                status: 'completed',
+                conclusion: 'success',
+                created_at: '2026-12-08T01:00:00Z',
+                updated_at: '2026-12-08T01:05:00Z',
+              },
+            ],
+          }), { status: 200 })
+        }
+        return new Response('Unexpected URL', { status: 404 })
+      }) as unknown as typeof globalThis.fetch,
+    })
+
+    // CI (id: 1) already had a non-skipped run on page 1; Deploy (2) and SEO Review (3) fetched; Vitals (4) capped by maxFallbackFetches=2.
+    expect(requestedUrls).toEqual([
+      'https://api.github.com/repos/harlan-zw/skilld.dev/actions/runs?branch=main&per_page=20',
+      'https://api.github.com/repos/harlan-zw/skilld.dev/actions/workflows?per_page=100',
+      'https://api.github.com/repos/harlan-zw/skilld.dev/actions/runs?per_page=100',
+      'https://api.github.com/repos/harlan-zw/skilld.dev/actions/workflows/2/runs?per_page=10',
+      'https://api.github.com/repos/harlan-zw/skilld.dev/actions/workflows/3/runs?per_page=10',
+    ])
+    expect(snapshot.latestByWorkflow?._tag).toBe('Available')
+    if (snapshot.latestByWorkflow?._tag === 'Available') {
+      expect(snapshot.latestByWorkflow.truncated).toBe(true)
+      const byId = new Map(snapshot.latestByWorkflow.entries.map(e => [e.workflowId, e]))
+      expect(byId.get(1)?.latestNonSkipped?.id).toBe(600)
+      expect(byId.get(2)?.latest?.id).toBe(601)
+      expect(byId.get(2)?.latestNonSkipped?.id).toBe(599)
+      expect(byId.get(3)?.latest?.id).toBe(597)
+      expect(byId.get(3)?.latestNonSkipped?.id).toBe(597)
+      expect(byId.get(4)?.latest).toBeNull()
+    }
+  })
+
+  it('enforces the 60 KiB byte budget by degrading latestByWorkflow without breaking workflowRuns', () => {
+    const longPrefix = 'w'.repeat(450)
+    const mainRuns = Array.from({ length: 20 }, (_, i) => ({
+      id: 700 + i,
+      workflow_id: 100 + i,
+      name: `${longPrefix}-${i}`,
+      head_branch: 'main',
+      head_repository: { full_name: 'harlan-zw/gscdump.com' },
+      head_sha: shaA,
+      event: 'push',
+      status: 'completed',
+      conclusion: 'success',
+      created_at: `2026-12-12T01:${String(i).padStart(2, '0')}:00Z`,
+      updated_at: `2026-12-12T01:${String(i).padStart(2, '0')}:30Z`,
+    }))
+    const workflows = Array.from({ length: 30 }, (_, i) => ({
+      id: 100 + i,
+      name: `${longPrefix}-wf-${i}`,
+      path: `.github/workflows/${'p'.repeat(400)}-${i}.yml`,
+      state: 'active',
+    }))
+    const allRuns = workflows.map((wf, i) => ({
+      id: 800 + i,
+      workflow_id: wf.id,
+      name: wf.name,
+      path: wf.path,
+      head_branch: `feat/${'b'.repeat(200)}-${i}`,
+      head_repository: { full_name: 'harlan-zw/gscdump.com' },
+      head_sha: shaB,
+      event: 'pull_request',
+      status: 'completed',
+      conclusion: 'success',
+      created_at: `2026-12-12T01:${String(i % 60).padStart(2, '0')}:00Z`,
+      updated_at: `2026-12-12T01:${String(i % 60).padStart(2, '0')}:30Z`,
+    }))
+
+    const snapshot = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      observedAt,
+      payload: { total_count: 20, workflow_runs: mainRuns },
+      workflowsPayload: { total_count: 30, workflows },
+      allRunsPayload: { total_count: 30, workflow_runs: allRuns },
+    })
+
+    const prettyBytes = Buffer.byteLength(`${JSON.stringify(snapshot, null, 2)}\n`, 'utf8')
+    expect(prettyBytes).toBeLessThanOrEqual(60 * 1024)
+    expect(prettyBytes).toBeLessThan(64 * 1024)
+    expect(snapshot.workflowRuns._tag).toBe('Available')
+    if (snapshot.workflowRuns._tag === 'Available')
+      expect(snapshot.workflowRuns.entries).toHaveLength(20)
+    expect(snapshot.latestByWorkflow).toEqual({
+      _tag: 'Unavailable',
+      reason: 'Workflow verdicts snapshot exceeded size limit.',
+    })
+  })
+
+  it('degrades only latestByWorkflow when secondary workflow or multi-branch runs API calls fail', async () => {
+    const mainResponse = () => new Response(JSON.stringify({
+      total_count: 1,
+      workflow_runs: [
+        {
+          id: 901,
+          workflow_id: 1,
+          name: 'Deploy',
+          head_branch: 'main',
+          head_repository: { full_name: 'harlan-zw/gscdump.com' },
+          head_sha: shaA,
+          status: 'completed',
+          conclusion: 'success',
+          created_at: '2026-12-12T01:50:00Z',
+          updated_at: '2026-12-12T01:52:00Z',
+        },
+      ],
+    }), { status: 200 })
+
+    const workflowsHttpErr = await collectMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      githubToken: 'ghs_secret_token',
+      now: () => Date.parse(observedAt),
+      fetch: (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.includes('/actions/runs?branch=main'))
+          return mainResponse()
+        if (url.includes('/actions/workflows?'))
+          return new Response('Internal Server Error', { status: 500 })
+        return mainResponse()
+      }) as unknown as typeof globalThis.fetch,
+    })
+
+    expect(workflowsHttpErr.workflowRuns).toMatchObject({
+      _tag: 'Available',
+      entries: [{ id: 901, name: 'Deploy' }],
+    })
+    expect(workflowsHttpErr.latestByWorkflow).toEqual({
+      _tag: 'Unavailable',
+      reason: 'GitHub workflows API returned HTTP 500.',
+    })
+
+    const allRunsNetworkErr = await collectMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      githubToken: 'ghs_secret_token',
+      now: () => Date.parse(observedAt),
+      fetch: (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.includes('/actions/runs?branch=main'))
+          return mainResponse()
+        if (url.includes('/actions/workflows?')) {
+          return new Response(JSON.stringify({
+            total_count: 1,
+            workflows: [{ id: 1, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' }],
+          }), { status: 200 })
+        }
+        throw new Error('ECONNRESET ghs_secret_token')
+      }) as unknown as typeof globalThis.fetch,
+    })
+
+    expect(allRunsNetworkErr.workflowRuns).toMatchObject({
+      _tag: 'Available',
+      entries: [{ id: 901, name: 'Deploy' }],
+    })
+    expect(allRunsNetworkErr.latestByWorkflow?._tag).toBe('Unavailable')
+    if (allRunsNetworkErr.latestByWorkflow?._tag === 'Unavailable')
+      expect(allRunsNetworkErr.latestByWorkflow.reason).not.toContain('ghs_secret_token')
+  })
+
+  it('remains backwards-compatible with existing consumer schema v1 validation', () => {
+    const snapshot = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/gscdump.com',
+      branch: 'main',
+      observedAt,
+      payload: {
+        total_count: 1,
+        workflow_runs: [
+          {
+            id: 950,
+            workflow_id: 1,
+            name: 'Deploy to Cloudflare',
+            head_branch: 'main',
+            head_repository: { full_name: 'harlan-zw/gscdump.com' },
+            head_sha: shaA,
+            event: 'push',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:50:00Z',
+            updated_at: '2026-12-12T01:52:00Z',
+          },
+        ],
+      },
+      workflowsPayload: {
+        total_count: 2,
+        workflows: [
+          { id: 1, name: 'Deploy to Cloudflare', path: '.github/workflows/deploy.yml', state: 'active' },
+          { id: 2, name: 'CI', path: '.github/workflows/ci.yml', state: 'active' },
+        ],
+      },
+      allRunsPayload: {
+        total_count: 2,
+        workflow_runs: [
+          {
+            id: 951,
+            workflow_id: 2,
+            name: 'CI',
+            head_branch: 'feat/check',
+            head_repository: { full_name: 'harlan-zw/gscdump.com' },
+            head_sha: shaB,
+            event: 'pull_request',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:55:00Z',
+            updated_at: '2026-12-12T01:56:00Z',
+          },
+          {
+            id: 950,
+            workflow_id: 1,
+            name: 'Deploy to Cloudflare',
+            head_branch: 'main',
+            head_repository: { full_name: 'harlan-zw/gscdump.com' },
+            head_sha: shaA,
+            event: 'push',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:50:00Z',
+            updated_at: '2026-12-12T01:52:00Z',
+          },
+        ],
+      },
+    })
+
+    // Mirror gscdump.com readCheckinGitHubSnapshot checks verbatim.
+    const serialized = `${JSON.stringify(snapshot, null, 2)}\n`
+    expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThanOrEqual(64 * 1024)
+    const body = JSON.parse(serialized) as Record<string, unknown>
+    expect(body.schemaVersion).toBe(1)
+    expect(body.repository).toBe('harlan-zw/gscdump.com')
+    expect(body.branch).toBe('main')
+    expect(Number.isFinite(Date.parse(String(body.observedAt)))).toBe(true)
+    const section = body.workflowRuns as { _tag: string, truncated: boolean, entries: Array<Record<string, unknown>> }
+    expect(section._tag).toBe('Available')
+    expect(typeof section.truncated).toBe('boolean')
+    expect(section.entries.length).toBeLessThanOrEqual(20)
+    for (const entry of section.entries) {
+      expect(Number.isSafeInteger(entry.id) && (entry.id as number) > 0).toBe(true)
+      expect(typeof entry.name === 'string' && entry.name.length > 0 && entry.name.length <= 500).toBe(true)
+      expect(entry.head_branch).toBe('main')
+      expect(/^[a-f\d]{40}$/i.test(String(entry.head_sha))).toBe(true)
+      expect(['queued', 'in_progress', 'completed', 'waiting', 'requested', 'pending']).toContain(entry.status)
+      expect(entry.conclusion === null || typeof entry.conclusion === 'string').toBe(true)
+      expect(Number.isFinite(Date.parse(String(entry.created_at)))).toBe(true)
+      expect(Number.isFinite(Date.parse(String(entry.updated_at)))).toBe(true)
+      expect(entry.html_url).toBe(`https://github.com/harlan-zw/gscdump.com/actions/runs/${entry.id}`)
+    }
+    const verdicts = body.latestByWorkflow as { _tag: string, entries: Array<{ workflowId: number }> }
+    expect(verdicts._tag).toBe('Available')
+    expect(verdicts.entries).toHaveLength(2)
+  })
+
+  it('prioritizes .github/workflows over dynamic workflows when capped and marks fallback errors truncated', async () => {
+    const capped = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/skilld.dev',
+      branch: 'main',
+      observedAt,
+      maxWorkflows: 2,
+      payload: { total_count: 0, workflow_runs: [] },
+      workflowsPayload: {
+        total_count: 3,
+        workflows: [
+          { id: 1, name: 'Dependabot', path: 'dynamic/dependabot/dependabot-updates', state: 'active' },
+          { id: 2, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' },
+          { id: 3, name: 'CI', path: '.github/workflows/ci.yml', state: 'active' },
+        ],
+      },
+      allRunsPayload: { total_count: 0, workflow_runs: [] },
+    })
+
+    expect(capped.latestByWorkflow?._tag).toBe('Available')
+    if (capped.latestByWorkflow?._tag === 'Available') {
+      expect(capped.latestByWorkflow.truncated).toBe(true)
+      expect(capped.latestByWorkflow.entries.map(e => e.path)).toEqual([
+        '.github/workflows/ci.yml',
+        '.github/workflows/deploy.yml',
+      ])
+    }
+
+    const partialFallback = await collectMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/skilld.dev',
+      branch: 'main',
+      githubToken: 'ghs_test_token',
+      now: () => Date.parse(observedAt),
+      fetch: (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.includes('/actions/runs?branch=main'))
+          return new Response(JSON.stringify({ total_count: 0, workflow_runs: [] }), { status: 200 })
+        if (url.includes('/actions/workflows?')) {
+          return new Response(JSON.stringify({
+            total_count: 2,
+            workflows: [
+              { id: 1, name: 'CI', path: '.github/workflows/ci.yml', state: 'active' },
+              { id: 2, name: 'Broken', path: '.github/workflows/broken.yml', state: 'active' },
+            ],
+          }), { status: 200 })
+        }
+        if (url.includes('/actions/runs?per_page=100')) {
+          return new Response(JSON.stringify({
+            total_count: 1,
+            workflow_runs: [
+              {
+                id: 960,
+                workflow_id: 1,
+                name: 'CI',
+                head_branch: 'feat/ok',
+                head_repository: { full_name: 'harlan-zw/skilld.dev' },
+                head_sha: shaA,
+                event: 'pull_request',
+                status: 'completed',
+                conclusion: 'success',
+                created_at: '2026-12-12T01:55:00Z',
+                updated_at: '2026-12-12T01:56:00Z',
+              },
+            ],
+          }), { status: 200 })
+        }
+        return new Response('Not Found', { status: 404 })
+      }) as unknown as typeof globalThis.fetch,
+    })
+
+    expect(partialFallback.latestByWorkflow?._tag).toBe('Available')
+    if (partialFallback.latestByWorkflow?._tag === 'Available') {
+      expect(partialFallback.latestByWorkflow.truncated).toBe(true)
+      expect(partialFallback.latestByWorkflow.entries.map(e => e.path)).toEqual([
+        '.github/workflows/broken.yml',
+        '.github/workflows/ci.yml',
+      ])
+      expect(partialFallback.latestByWorkflow.entries[0]?.latest).toBeNull()
+      expect(partialFallback.latestByWorkflow.entries[1]?.latestNonSkipped?.id).toBe(960)
+    }
+  })
+
+  it('fetches fallback even when an older main-branch success exists and marks unresolved page limits truncated', async () => {
+    const requestedUrls: string[] = []
+    const staleMainSnapshot = await collectMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/skilld.dev',
+      branch: 'main',
+      githubToken: 'ghs_test_token',
+      now: () => Date.parse(observedAt),
+      fetch: (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        requestedUrls.push(url)
+        if (url.includes('/actions/runs?branch=main')) {
+          return new Response(JSON.stringify({
+            total_count: 1,
+            workflow_runs: [
+              {
+                id: 100,
+                workflow_id: 1,
+                name: 'CI',
+                head_branch: 'main',
+                head_repository: { full_name: 'harlan-zw/skilld.dev' },
+                head_sha: shaA,
+                event: 'push',
+                status: 'completed',
+                conclusion: 'success',
+                created_at: '2026-12-01T01:00:00Z',
+                updated_at: '2026-12-01T01:02:00Z',
+              },
+            ],
+          }), { status: 200 })
+        }
+        if (url.includes('/actions/workflows?')) {
+          return new Response(JSON.stringify({
+            total_count: 2,
+            workflows: [
+              { id: 1, name: 'CI', path: '.github/workflows/ci.yml', state: 'active' },
+              { id: 2, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' },
+            ],
+          }), { status: 200 })
+        }
+        if (url.includes('/actions/runs?per_page=100')) {
+          // Global page has 100 newer runs from other workflows; CI (1) is absent.
+          return new Response(JSON.stringify({
+            total_count: 150,
+            workflow_runs: [
+              {
+                id: 250,
+                workflow_id: 2,
+                name: 'Deploy',
+                head_branch: 'main',
+                head_repository: { full_name: 'harlan-zw/skilld.dev' },
+                head_sha: shaB,
+                event: 'push',
+                status: 'completed',
+                conclusion: 'success',
+                created_at: '2026-12-12T01:55:00Z',
+                updated_at: '2026-12-12T01:56:00Z',
+              },
+            ],
+          }), { status: 200 })
+        }
+        if (url.includes('/actions/workflows/1/runs?per_page=10')) {
+          return new Response(JSON.stringify({
+            total_count: 2,
+            workflow_runs: [
+              {
+                id: 240,
+                workflow_id: 1,
+                name: 'CI',
+                head_branch: 'feat/broken',
+                head_repository: { full_name: 'harlan-zw/skilld.dev' },
+                head_sha: shaB,
+                event: 'pull_request',
+                status: 'completed',
+                conclusion: 'failure',
+                created_at: '2026-12-11T01:00:00Z',
+                updated_at: '2026-12-11T01:05:00Z',
+              },
+              {
+                id: 100,
+                workflow_id: 1,
+                name: 'CI',
+                head_branch: 'main',
+                head_repository: { full_name: 'harlan-zw/skilld.dev' },
+                head_sha: shaA,
+                event: 'push',
+                status: 'completed',
+                conclusion: 'success',
+                created_at: '2026-12-01T01:00:00Z',
+                updated_at: '2026-12-01T01:02:00Z',
+              },
+            ],
+          }), { status: 200 })
+        }
+        return new Response('Unexpected URL', { status: 404 })
+      }) as unknown as typeof globalThis.fetch,
+    })
+
+    expect(requestedUrls).toContain('https://api.github.com/repos/harlan-zw/skilld.dev/actions/workflows/1/runs?per_page=10')
+    expect(staleMainSnapshot.latestByWorkflow?._tag).toBe('Available')
+    if (staleMainSnapshot.latestByWorkflow?._tag === 'Available') {
+      expect(staleMainSnapshot.latestByWorkflow.truncated).toBe(false)
+      const ci = staleMainSnapshot.latestByWorkflow.entries.find(e => e.workflowId === 1)
+      expect(ci?.latest?.id).toBe(240)
+      expect(ci?.latest?.conclusion).toBe('failure')
+      expect(ci?.latestNonSkipped?.id).toBe(240)
+    }
+
+    // Ten skipped runs in a fallback page with total_count > 10 hides an 11th verdict -> truncated=true.
+    const skippedRuns = Array.from({ length: 10 }, (_, idx) => ({
+      id: 900 + idx,
+      workflow_id: 2,
+      name: 'Deploy',
+      head_branch: 'feat/docs',
+      head_repository: { full_name: 'harlan-zw/skilld.dev' },
+      head_sha: shaB,
+      event: 'workflow_run',
+      status: 'completed',
+      conclusion: 'skipped',
+      created_at: `2026-12-12T01:${String(idx).padStart(2, '0')}:00Z`,
+      updated_at: `2026-12-12T01:${String(idx).padStart(2, '0')}:10Z`,
+    }))
+
+    const hiddenByFallbackPage = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/skilld.dev',
+      branch: 'main',
+      observedAt,
+      payload: { total_count: 0, workflow_runs: [] },
+      workflowsPayload: {
+        total_count: 1,
+        workflows: [{ id: 2, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' }],
+      },
+      allRunsPayload: { total_count: 150, workflow_runs: [] },
+      perWorkflowRunsPayloads: new Map([
+        [2, { total_count: 15, workflow_runs: skippedRuns }],
+      ]),
+    })
+    expect(hiddenByFallbackPage.latestByWorkflow?._tag).toBe('Available')
+    if (hiddenByFallbackPage.latestByWorkflow?._tag === 'Available') {
+      expect(hiddenByFallbackPage.latestByWorkflow.truncated).toBe(true)
+      expect(hiddenByFallbackPage.latestByWorkflow.entries[0]?.latestNonSkipped).toBeNull()
+    }
+
+    // Same 10 skipped runs when total_count === 10 (complete history) -> truncated=false.
+    const completeFallbackPage = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/skilld.dev',
+      branch: 'main',
+      observedAt,
+      payload: { total_count: 0, workflow_runs: [] },
+      workflowsPayload: {
+        total_count: 1,
+        workflows: [{ id: 2, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' }],
+      },
+      allRunsPayload: { total_count: 150, workflow_runs: [] },
+      perWorkflowRunsPayloads: new Map([
+        [2, { total_count: 10, workflow_runs: skippedRuns }],
+      ]),
+    })
+    expect(completeFallbackPage.latestByWorkflow?._tag).toBe('Available')
+    if (completeFallbackPage.latestByWorkflow?._tag === 'Available')
+      expect(completeFallbackPage.latestByWorkflow.truncated).toBe(false)
+
+    // Missing workflow on a truncated global page with no fallback payload -> truncated=true.
+    const unresolvedGlobalPage = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/skilld.dev',
+      branch: 'main',
+      observedAt,
+      payload: { total_count: 0, workflow_runs: [] },
+      workflowsPayload: {
+        total_count: 1,
+        workflows: [{ id: 2, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' }],
+      },
+      allRunsPayload: { total_count: 150, workflow_runs: [] },
+    })
+    expect(unresolvedGlobalPage.latestByWorkflow?._tag).toBe('Available')
+    if (unresolvedGlobalPage.latestByWorkflow?._tag === 'Available')
+      expect(unresolvedGlobalPage.latestByWorkflow.truncated).toBe(true)
   })
 })
