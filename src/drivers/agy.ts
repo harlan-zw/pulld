@@ -303,8 +303,15 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     let usage: Usage | undefined
     let sawTerminalResult = false
     let isError = false
+    let pendingResponseStepText = ''
     const textParts: string[] = []
     const errorLines: string[] = []
+
+    const flushPendingResponseLog = (): void => {
+      if (pendingResponseStepText.trim().length > 0)
+        ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(pendingResponseStepText) })
+      pendingResponseStepText = ''
+    }
 
     const handleNdjsonLine = (rawLine: string): void => {
       const trimmed = rawLine.trim()
@@ -344,21 +351,37 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
         sessionId = cid.trim()
 
       if (eventKind === 'step_update') {
-        const isAssistantResponseDelta = typeof stepPayload.text_delta === 'string'
-          && stepPayload.text_delta.length > 0
-          && stepPayload.step_type === 'agent_response'
-        if (isAssistantResponseDelta)
-          textParts.push(stepPayload.text_delta as string)
+        const isAssistantResponseStep = stepPayload.step_type === 'agent_response'
+        if (isAssistantResponseStep) {
+          if (typeof stepPayload.text_delta === 'string' && stepPayload.text_delta.length > 0) {
+            textParts.push(stepPayload.text_delta)
+            pendingResponseStepText += stepPayload.text_delta
+          }
+          const state = typeof stepPayload.state === 'string' ? stepPayload.state.trim().toUpperCase() : ''
+          if (state === 'DONE' || state === '')
+            flushPendingResponseLog()
+          return
+        }
+        flushPendingResponseLog()
         const log = extractStepLog(stepPayload)
         if (log) {
           ctx.onEvent({ type: 'agent.log', stream: log.stream, summary: log.summary })
-          if (log.stream === 'text' && !isAssistantResponseDelta && typeof stepPayload.step_type !== 'string')
-            textParts.push(`${log.summary}\n`)
+          if (log.stream === 'text' && typeof stepPayload.step_type !== 'string') {
+            const rawLegacyText = typeof stepPayload.text === 'string'
+              ? stepPayload.text
+              : typeof stepPayload.summary === 'string'
+                ? stepPayload.summary
+                : typeof stepPayload.message === 'string'
+                  ? stepPayload.message
+                  : log.summary
+            textParts.push(`${rawLegacyText}\n`)
+          }
         }
         return
       }
 
       if (eventKind === 'result') {
+        flushPendingResponseLog()
         const isNestedProtocol = parsed.event === 'result'
         if (isNestedProtocol && !isPlainObject(parsed.result)) {
           isError = true
