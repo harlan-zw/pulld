@@ -620,6 +620,7 @@ export function buildMainBranchWorkflowRunsSnapshot(
   if (!isPlainObject(input.payload) || !Array.isArray(input.payload.workflow_runs))
     return unavailable('GitHub returned an invalid workflow runs payload.')
 
+  const expectedRepoLower = input.repository.toLowerCase()
   let truncated = false
   let droppedMalformed = 0
   let matchingBranchSeen = 0
@@ -631,6 +632,10 @@ export function buildMainBranchWorkflowRunsSnapshot(
       continue
     }
     if (typeof raw.head_branch === 'string' && raw.head_branch !== input.branch)
+      continue
+    const headRepo = isPlainObject(raw.head_repository) ? raw.head_repository : null
+    const headRepoFullName = typeof headRepo?.full_name === 'string' ? headRepo.full_name.trim() : ''
+    if (!headRepoFullName || headRepoFullName.toLowerCase() !== expectedRepoLower)
       continue
     matchingBranchSeen++
 

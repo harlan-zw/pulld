@@ -3426,6 +3426,30 @@ describe('createSafeOutputsPublisher', () => {
       expect(requests.filter(r => r.method !== 'GET')).toHaveLength(mutationsBefore)
       const { stdout: status } = await execGit('git', ['status', '--porcelain'], { cwd: repoDir })
       expect(status.trim()).toBe('')
+
+      // 3. Rejects pushing to a branch equal to the configured baseRef BEFORE resolving any existing PR.
+      const rejectFetch = vi.fn()
+      const selfConfiguredBasePublisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: repoDir,
+        baseRef: 'origin/pulld/add-extra-pkg',
+        fetch: rejectFetch as unknown as typeof globalThis.fetch,
+      })
+      const selfBaseRes = await selfConfiguredBasePublisher.publish({
+        type: 'propose_patch',
+        branchName: 'add-extra-pkg',
+        title: 'feat: collide with configured baseRef',
+        body: 'Must fail before looking up existing PR.',
+        diff: addExtraPackageDiff,
+      })
+      expect(selfBaseRes._tag).toBe('Err')
+      if (selfBaseRes._tag === 'Err') {
+        expect(selfBaseRes.error._tag).toBe('Configuration')
+        expect(selfBaseRes.error.message).toContain('cannot equal baseBranch')
+      }
+      expect(rejectFetch).not.toHaveBeenCalled()
     }
     finally {
       await rm(rootDir, { recursive: true, force: true })

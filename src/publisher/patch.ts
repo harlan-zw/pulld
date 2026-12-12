@@ -947,7 +947,7 @@ export async function publishProposePatch(
         message: `Invalid propose_patch baseBranch ref: "${targetBaseBranch}".`,
       })
     }
-    if (branchName === targetBaseBranch) {
+    if (branchName.toLowerCase() === targetBaseBranch.toLowerCase()) {
       return err({
         _tag: 'Configuration',
         message: `propose_patch branchName "${branchName}" cannot equal baseBranch "${targetBaseBranch}".`,
@@ -1036,6 +1036,13 @@ export async function publishProposePatch(
           .find(item => item !== null && githubId(item.number))
       : undefined
     return ok(found ?? undefined)
+  }
+
+  if (branchName.toLowerCase() === baseBranch.toLowerCase()) {
+    return err({
+      _tag: 'Configuration',
+      message: `propose_patch branchName "${branchName}" cannot equal baseBranch "${baseBranch}".`,
+    })
   }
 
   let effectiveBaseBranch = rawBaseBranch !== undefined
