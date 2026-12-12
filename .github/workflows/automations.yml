@@ -1572,7 +1572,7 @@ jobs:
           trap cleanup_stage EXIT
           if [ "$NEEDS_VERIFY" = "true" ] && [ "$COLLECT_OUTCOME" != "failure" ] && [ -d "$STAGE_DEPS_DIR" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
             # Transfer ONLY the original pre-collection dependency and postinstall-prepare trees stored outside the collector's writable mount.
-            STAGE_DEPS_DIR="$STAGE_DEPS_DIR" STAGE_NM_MANIFEST="$STAGE_NM_MANIFEST" STAGE_PREPARE_MANIFEST="${STAGE_PREPARE_MANIFEST:-}" WORKSPACE="$WORKSPACE" /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
+            STAGE_DIR="${STAGE_DIR:-}" STAGE_DEPS_DIR="$STAGE_DEPS_DIR" STAGE_NM_MANIFEST="$STAGE_NM_MANIFEST" STAGE_PREPARE_MANIFEST="${STAGE_PREPARE_MANIFEST:-}" WORKSPACE="$WORKSPACE" /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
               const fs = require("node:fs")
               const path = require("node:path")
               const { execFileSync } = require("node:child_process")
@@ -1604,8 +1604,9 @@ jobs:
                 return mustBeLeaf ? cur : path.join(cur, segments[segments.length - 1])
               }
               const restoreFromManifest = (manifestFile, allowedLeaf, skipTracked) => {
+                const restored = []
                 if (!manifestFile || !fs.existsSync(manifestFile))
-                  return
+                  return restored
                 const manifestLines = fs.readFileSync(manifestFile, "utf8")
                   .split(/\r?\n/)
                   .map(l => l.trim())
@@ -1634,10 +1635,131 @@ jobs:
                     fs.rmSync(dest, { recursive: true, force: true })
                   }
                   fs.renameSync(src, dest)
+                  restored.push(dest)
                 }
+                return restored
+              }
+              const MAX_REWRITE_DEPTH = 32
+              const MAX_REWRITE_FILE_BYTES = 8 * 1024 * 1024
+              const utf8Decoder = new TextDecoder("utf-8", { fatal: true })
+              const buildStagePatterns = () => {
+                const candidates = new Set()
+                const rawStageDir = process.env.STAGE_DIR ? path.resolve(process.env.STAGE_DIR) : ""
+                if (rawStageDir.length > 1 && rawStageDir !== workspaceRoot)
+                  candidates.add(rawStageDir)
+                if (rawStageDir) {
+                  try {
+                    const realStageDir = fs.realpathSync(rawStageDir)
+                    if (realStageDir.length > 1 && realStageDir !== workspaceRoot)
+                      candidates.add(realStageDir)
+                  }
+                  catch {}
+                }
+                return [...candidates]
+                  .sort((a, b) => b.length - a.length)
+                  .map(prefix => new RegExp(
+                    "(?<=^|file://|[\"\\x27`\\s(\\[{=,;:<>])"
+                    + prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+                    + "(?=$|[/\"\\x27`\\s),;\\]}>]|\\\\[\"\\x27`])",
+                    "g",
+                  ))
+              }
+              const rewriteStagedPathsInDir = (rootDir, patterns) => {
+                if (patterns.length === 0)
+                  return
+                let rootSt = null
+                try {
+                  rootSt = fs.lstatSync(rootDir)
+                }
+                catch {
+                  return
+                }
+                if (rootSt.isSymbolicLink() || !rootSt.isDirectory())
+                  return
+                const walk = (dir, depth) => {
+                  if (depth > MAX_REWRITE_DEPTH)
+                    return
+                  for (const name of fs.readdirSync(dir)) {
+                    const entryPath = path.join(dir, name)
+                    let st = null
+                    try {
+                      st = fs.lstatSync(entryPath)
+                    }
+                    catch {
+                      continue
+                    }
+                    if (st.isSymbolicLink())
+                      continue
+                    if (st.isDirectory()) {
+                      walk(entryPath, depth + 1)
+                      continue
+                    }
+                    if (!st.isFile() || st.size === 0 || st.size > MAX_REWRITE_FILE_BYTES)
+                      continue
+                    let readFd
+                    try {
+                      readFd = fs.openSync(entryPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+                    }
+                    catch (err) {
+                      if (err && (err.code === "ELOOP" || err.code === "ENOENT"))
+                        continue
+                      throw err
+                    }
+                    try {
+                      const fdSt = fs.fstatSync(readFd)
+                      if (!fdSt.isFile() || fdSt.nlink > 1 || fdSt.size === 0 || fdSt.size > MAX_REWRITE_FILE_BYTES)
+                        continue
+                      const buf = fs.readFileSync(readFd)
+                      if (buf.includes(0))
+                        continue
+                      let text
+                      try {
+                        text = utf8Decoder.decode(buf)
+                      }
+                      catch {
+                        continue
+                      }
+                      let next = text
+                      for (const pattern of patterns) {
+                        next = next.replace(pattern, () => workspaceRoot)
+                      }
+                      if (next === text)
+                        continue
+                      const origMode = fdSt.mode & 0o777
+                      const wasReadOnly = (origMode & 0o200) === 0
+                      if (wasReadOnly)
+                        fs.fchmodSync(readFd, origMode | 0o200)
+                      let writeFd = null
+                      try {
+                        writeFd = fs.openSync(entryPath, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW)
+                        const writeSt = fs.fstatSync(writeFd)
+                        if (writeSt.dev !== fdSt.dev || writeSt.ino !== fdSt.ino)
+                          continue
+                        fs.ftruncateSync(writeFd, 0)
+                        fs.writeFileSync(writeFd, Buffer.from(next, "utf8"))
+                      }
+                      finally {
+                        if (writeFd !== null)
+                          fs.closeSync(writeFd)
+                        if (wasReadOnly)
+                          fs.fchmodSync(readFd, origMode)
+                      }
+                    }
+                    finally {
+                      fs.closeSync(readFd)
+                    }
+                  }
+                }
+                walk(rootDir, 0)
               }
               restoreFromManifest(process.env.STAGE_NM_MANIFEST, "node_modules", false)
-              restoreFromManifest(process.env.STAGE_PREPARE_MANIFEST, ".nuxt", true)
+              const restoredPrepareDirs = restoreFromManifest(process.env.STAGE_PREPARE_MANIFEST, ".nuxt", true)
+              if (restoredPrepareDirs.length > 0) {
+                const stagePatterns = buildStagePatterns()
+                for (const restoredDir of restoredPrepareDirs) {
+                  rewriteStagedPathsInDir(restoredDir, stagePatterns)
+                }
+              }
             '
           fi
 
