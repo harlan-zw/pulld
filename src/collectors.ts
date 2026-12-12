@@ -889,6 +889,7 @@ function buildLatestByWorkflowSection(
   const workflowById = new Map<number, ParsedActiveWorkflow>()
   const workflowIdByPath = new Map<string, number>()
   const runsByWorkflowId = new Map<number, Map<number, WorkflowVerdictRunEntry>>()
+  const perWorkflowHasMore = new Map<number, boolean>()
 
   for (const wf of parsedWorkflows.workflows) {
     workflowById.set(wf.id, wf)
@@ -896,14 +897,17 @@ function buildLatestByWorkflowSection(
     runsByWorkflowId.set(wf.id, new Map())
   }
 
-  const ingestRun = (raw: unknown, reportMalformed: boolean): void => {
+  const allRunsHasMore = typeof input.allRunsPayload.total_count === 'number'
+    ? input.allRunsPayload.total_count > input.allRunsPayload.workflow_runs.length
+    : input.allRunsPayload.workflow_runs.length >= WORKFLOW_VERDICTS_RUNS_PAGE_SIZE
+
+  for (const raw of input.allRunsPayload.workflow_runs) {
     const parsed = parseVerdictRun(raw, expectedRepoLower, serverUrl, input.repository)
     if (parsed.status === 'skip')
-      return
+      continue
     if (parsed.status === 'malformed') {
-      if (reportMalformed)
-        truncated = true
-      return
+      truncated = true
+      continue
     }
     if (parsed.truncated)
       truncated = true
@@ -918,14 +922,6 @@ function buildLatestByWorkflowSection(
       runsByWorkflowId.get(targetWorkflowId)?.set(parsed.run.id, parsed.run)
   }
 
-  if (isPlainObject(input.payload) && Array.isArray(input.payload.workflow_runs)) {
-    for (const raw of input.payload.workflow_runs)
-      ingestRun(raw, false)
-  }
-
-  for (const raw of input.allRunsPayload.workflow_runs)
-    ingestRun(raw, true)
-
   if (input.perWorkflowRunsPayloads) {
     for (const [workflowId, perWorkflowPayload] of input.perWorkflowRunsPayloads) {
       const bucket = runsByWorkflowId.get(workflowId)
@@ -935,6 +931,10 @@ function buildLatestByWorkflowSection(
         truncated = true
         continue
       }
+      const hasMore = typeof perWorkflowPayload.total_count === 'number'
+        ? perWorkflowPayload.total_count > perWorkflowPayload.workflow_runs.length
+        : perWorkflowPayload.workflow_runs.length >= WORKFLOW_VERDICTS_FALLBACK_PER_PAGE
+      perWorkflowHasMore.set(workflowId, hasMore)
       for (const raw of perWorkflowPayload.workflow_runs) {
         const parsed = parseVerdictRun(raw, expectedRepoLower, serverUrl, input.repository)
         if (parsed.status === 'skip')
@@ -956,6 +956,15 @@ function buildLatestByWorkflowSection(
     const sorted = [...(runsByWorkflowId.get(wf.id)?.values() ?? [])].sort(compareSnapshotRunsDesc)
     const latest = sorted[0] ?? null
     const matchedNonSkipped = sorted.find(isNonSkippedVerdict) ?? null
+    if (matchedNonSkipped === null) {
+      if (perWorkflowHasMore.has(wf.id)) {
+        if (perWorkflowHasMore.get(wf.id))
+          truncated = true
+      }
+      else if (allRunsHasMore) {
+        truncated = true
+      }
+    }
     return {
       workflowId: wf.id,
       name: wf.name,
