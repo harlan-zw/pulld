@@ -3,6 +3,7 @@ import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
+import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { formatVerifyFeedbackPrompt, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
 
@@ -67,10 +68,10 @@ function isNonNegativeInt(value: unknown): value is number {
 }
 
 function truncateSummary(text: string): string {
-  const trimmed = text.replace(/[\r\n]+/g, ' ').trim()
-  if (trimmed.length <= MAX_LOG_SUMMARY_CHARS)
-    return trimmed
-  return `${trimmed.slice(0, MAX_LOG_SUMMARY_CHARS - 3)}...`
+  const redacted = redactSecrets(text).replace(/[\r\n]+/g, ' ').trim()
+  if (redacted.length <= MAX_LOG_SUMMARY_CHARS)
+    return redacted
+  return `${redacted.slice(0, MAX_LOG_SUMMARY_CHARS - 3)}...`
 }
 
 function sanitizeAgyEnv(source: NodeJS.ProcessEnv): Record<string, string> {
@@ -328,31 +329,24 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       if (!isPlainObject(parsed))
         return
 
-      const eventKind = typeof parsed.event === 'string'
-        ? parsed.event
-        : typeof parsed.type === 'string'
-          ? parsed.type
-          : ''
-      const stepPayload = isPlainObject(parsed.step_update) ? parsed.step_update : parsed
-      const resultPayload = isPlainObject(parsed.result) ? parsed.result : parsed
+      const eventKind = typeof parsed.event === 'string' ? parsed.event : ''
 
-      const cid = typeof parsed.conversation_id === 'string'
-        ? parsed.conversation_id
-        : typeof parsed.session_id === 'string'
-          ? parsed.session_id
-          : typeof stepPayload.conversation_id === 'string'
-            ? stepPayload.conversation_id
-            : typeof resultPayload.conversation_id === 'string'
-              ? resultPayload.conversation_id
-              : typeof resultPayload.session_id === 'string'
-                ? resultPayload.session_id
-                : undefined
-      if (cid && cid.trim().length > 0)
-        sessionId = cid.trim()
+      const topCid = typeof parsed.conversation_id === 'string' ? parsed.conversation_id.trim() : ''
+      if (topCid.length > 0)
+        sessionId = topCid
+
+      if (eventKind === 'init')
+        return
 
       if (eventKind === 'step_update') {
-        const isAssistantResponseStep = stepPayload.step_type === 'agent_response'
-        if (isAssistantResponseStep) {
+        if (!isPlainObject(parsed.step_update))
+          return
+        const stepPayload = parsed.step_update
+        const stepCid = typeof stepPayload.conversation_id === 'string' ? stepPayload.conversation_id.trim() : ''
+        if (stepCid.length > 0)
+          sessionId = stepCid
+
+        if (stepPayload.step_type === 'agent_response') {
           if (typeof stepPayload.text_delta === 'string' && stepPayload.text_delta.length > 0) {
             textParts.push(stepPayload.text_delta)
             pendingResponseStepText += stepPayload.text_delta
@@ -364,50 +358,30 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
         }
         flushPendingResponseLog()
         const log = extractStepLog(stepPayload)
-        if (log) {
+        if (log)
           ctx.onEvent({ type: 'agent.log', stream: log.stream, summary: log.summary })
-          if (log.stream === 'text' && typeof stepPayload.step_type !== 'string') {
-            const rawLegacyText = typeof stepPayload.text === 'string'
-              ? stepPayload.text
-              : typeof stepPayload.summary === 'string'
-                ? stepPayload.summary
-                : typeof stepPayload.message === 'string'
-                  ? stepPayload.message
-                  : log.summary
-            textParts.push(`${rawLegacyText}\n`)
-          }
-        }
         return
       }
 
       if (eventKind === 'result') {
         flushPendingResponseLog()
-        const isNestedProtocol = parsed.event === 'result'
-        if (isNestedProtocol && !isPlainObject(parsed.result)) {
+        if (!isPlainObject(parsed.result)) {
           isError = true
           errorLines.push('Antigravity result event is missing its result payload.')
           return
         }
         sawTerminalResult = true
+        const resultPayload = parsed.result
+        const resultCid = typeof resultPayload.conversation_id === 'string' ? resultPayload.conversation_id.trim() : ''
+        if (resultCid.length > 0)
+          sessionId = resultCid
         const parsedUsage = parseAgyUsage(resultPayload)
         if (parsedUsage)
           usage = parsedUsage
-        const body = typeof resultPayload.response === 'string'
-          ? resultPayload.response
-          : typeof resultPayload.result === 'string'
-            ? resultPayload.result
-            : typeof resultPayload.text === 'string'
-              ? resultPayload.text
-              : undefined
-        if (body !== undefined)
-          responseText = body
-        if (isNestedProtocol) {
-          if (resultPayload.is_error === true || typeof resultPayload.status !== 'string' || resultPayload.status.trim().toUpperCase() !== 'SUCCESS')
-            isError = true
-        }
-        else if (resultPayload.is_error === true || (typeof resultPayload.status === 'string' && resultPayload.status.trim().length > 0 && resultPayload.status.trim().toUpperCase() !== 'SUCCESS')) {
+        if (typeof resultPayload.response === 'string')
+          responseText = resultPayload.response
+        if (resultPayload.is_error === true || typeof resultPayload.status !== 'string' || resultPayload.status.trim().toUpperCase() !== 'SUCCESS')
           isError = true
-        }
         if (typeof resultPayload.error === 'string' && resultPayload.error.trim().length > 0) {
           isError = true
           errorLines.push(resultPayload.error.trim())
@@ -416,6 +390,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       }
 
       if (eventKind === 'error') {
+        flushPendingResponseLog()
         isError = true
         const message = typeof parsed.message === 'string'
           ? parsed.message

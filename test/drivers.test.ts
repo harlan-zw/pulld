@@ -1147,6 +1147,48 @@ describe('agy driver', () => {
       expect(toolDeltaRes.value.proposals).toHaveLength(0)
     expect(events.some(e => e.type === 'agent.log' && e.summary.includes('\n'))).toBe(false)
   })
+
+  it('redacts secrets spanning the log truncation boundary before emitting agent.log', async () => {
+    const fakeToken = `ghp_${'A'.repeat(36)}`
+    const { spawn } = createMockSpawn([
+      {
+        pid: 33030,
+        stdoutChunks: [
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-redact',
+              step_type: 'agent_response',
+              state: 'ACTIVE',
+              text_delta: `${'x'.repeat(1985)} ghp_${'A'.repeat(15)}`,
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-redact',
+              step_type: 'agent_response',
+              state: 'DONE',
+              text_delta: 'A'.repeat(21),
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'result',
+            result: { conversation_id: 'conv-redact', status: 'SUCCESS', response: VALID_COMMENT_BLOCK },
+          })}\n`,
+        ],
+      },
+    ])
+
+    const driver = createAgyDriver({ spawn })
+    const { ctx, events } = makeContext({ trustTier: 'trusted' })
+    const res = await driver.run(ctx)
+    expect(res._tag).toBe('Ok')
+    const logTexts = events.filter(e => e.type === 'agent.log').map(e => e.summary)
+    expect(logTexts).toHaveLength(1)
+    expect(logTexts[0]).toContain('ghp_***')
+    expect(logTexts[0]).not.toContain(fakeToken.slice(0, 16))
+  })
 })
 
 describe('opencode driver', () => {
