@@ -42,6 +42,7 @@ export interface FourAxisClassification {
   }
   decisions: {
     needsHuman: boolean
+    hasUnverifiedAssumptions?: boolean
     question?: string
   }
   breakGlass?: {

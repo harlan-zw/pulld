@@ -2,6 +2,7 @@ import type { RequiredContextsRead } from './action/router.ts'
 import type { LoadStateIssueOptions, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
+import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
 import type { PublisherIdentity } from './profile.ts'
 import type {
@@ -70,6 +71,7 @@ import {
   inspectBotPrComments,
   loadStateIssue,
   toStateIssueJson,
+  verifyGitCommitRangeBinaryStatus,
   verifyPendingCiBlockedByGitHub,
 } from './action/state.ts'
 import {
@@ -827,6 +829,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const repoPolicyTrusted = !options.workspaceDir || repoConfigPinnedToBaseRef
+  if (!repoPolicyTrusted && repoConfig.classifierMode === 'enforce') {
+    repoConfig = { ...repoConfig, classifierMode: 'observe' }
+    log('[pulld] system: Clamping classifierMode from enforce to observe because .pulld.yaml was not loaded from a verified baseRef.')
+  }
   let effectiveVerifyCommand = options.verifyCommand?.trim() || repoConfig.verify || undefined
   const effectiveInlineFollowUps = options.inlineFollowUps ?? repoConfig.inlineFollowUps ?? false
   const effectiveAllowPushToPrBranch = options.allowPushToPrBranch ?? repoConfig.allowPushToPrBranch ?? false
@@ -1788,6 +1794,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let allPrChangedPaths: string[] | undefined
   let preFlightHasMergeConflicts = false
   let preFlightHasBinaryFiles = false
+  let preFlightBinaryStatusUnknown = false
   let breakGlassRelaxNonEssential = false
   let pendingSecurityPass: Extract<ReturnType<typeof shouldRunDedicatedSecurityPass>, { _tag: 'Run' }> | undefined
   let effectiveModelTier: ModelTier | undefined
@@ -1797,13 +1804,26 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const isPrPreFlight = trigger === 'pr_review'
     || (effectivePrNumber !== undefined && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'))
   if (isPrPreFlight) {
-    let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean } | null = null
+    let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean, allFilesHaveTextPatch?: boolean } | null = null
     if (hasGitHubAuth && effectivePrNumber !== undefined) {
       const filesRes = await fetchPullRequestFiles(repoPath, effectivePrNumber, githubHelper)
-      if (filesRes._tag === 'Ok')
+      if (filesRes._tag === 'Ok') {
         collectedFiles = filesRes.value
-      else
+        if (!collectedFiles.hasBinaryFiles && collectedFiles.files.length > 0 && !collectedFiles.allFilesHaveTextPatch) {
+          const gitBinaryStatus = await verifyGitCommitRangeBinaryStatus(
+            options.workspaceDir,
+            verifiedPayloadBaseSha,
+            options.headSha,
+          )
+          if (gitBinaryStatus === 'binary')
+            collectedFiles = { ...collectedFiles, hasBinaryFiles: true }
+          else if (gitBinaryStatus === 'unknown')
+            preFlightBinaryStatusUnknown = true
+        }
+      }
+      else {
         log(`[pulld] system: Warning: failed to fetch pull request files for merge risk floor: ${filesRes.error.message}`)
+      }
     }
     else if (!hasGitHubAuth && !options.skipSnapshot && options.workspaceDir) {
       collectedFiles = await collectPullRequestFilesFromGit(options.workspaceDir, options.baseRef)
@@ -1852,6 +1872,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
         ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
         ...(collectedFiles.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
+        ...(preFlightBinaryStatusUnknown ? { binaryStatusUnknown: true } : {}),
+        mergeRiskPolicy: repoConfig.policy.mergeRisk,
       })
       breakGlassRelaxNonEssential = classifierDecision.relaxNonEssentialGates
 
@@ -3662,9 +3684,26 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let securityPassIncompleteReason: string | undefined
   let securityFailureCheckCompleted = false
   let securityFailureStatusUpdated = false
+  let enforceIncompleteReason: string | undefined
+  let enforceFailureCheckCompleted = false
+  let enforceFailureStatusUpdated = false
   if (finalStatus === 'succeeded' && !options.dryRun && securityPassRequired && finalProposals.length === 0) {
     securityPassIncompleteReason = 'primary review emitted no structured post_review verdict before required security pass'
     log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
+  }
+  if (
+    finalStatus === 'succeeded'
+    && !options.dryRun
+    && trigger === 'pr_review'
+    && !options.isSecurityPass
+    && repoConfig.classifierMode === 'enforce'
+    && !securityPassIncompleteReason
+    && finalProposals.length === 0
+  ) {
+    enforceIncompleteReason = mergeRiskFloor === undefined
+      ? 'Classifier enforce mode requires a verified merge risk floor.'
+      : 'Classifier enforce mode requires a structured post_review proposal.'
+    log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
   }
   if (finalStatus === 'succeeded' && !options.dryRun && finalProposals.length > 0) {
     const postReviewProposals = finalProposals.filter(
@@ -3674,11 +3713,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const samePrReviews = targetReviewPrNumber !== undefined
       ? postReviewProposals.filter(proposal => proposal.prNumber === targetReviewPrNumber)
       : []
+    const allowLegacyProseClassification = repoConfig.classifierMode !== 'enforce'
+    const scrubActionPostReview = (
+      proposal: Extract<SafeOutputProposal, { type: 'post_review' }>,
+    ): Extract<SafeOutputProposal, { type: 'post_review' }> =>
+      scrubProposal(
+        proposal,
+        actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {},
+      ) as Extract<SafeOutputProposal, { type: 'post_review' }>
+
     let postReviewProposal: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined = samePrReviews[0]
     let primaryHasUnstructuredReview = postReviewProposal !== undefined && postReviewProposal.findings === undefined
     if (trigger === 'pr_review' && samePrReviews.length > 1) {
       // Consolidate duplicate post_review proposals for the same PR while preserving every merge veto and finding.
-      const consolidated = consolidatePrPostReviews(samePrReviews)
+      const consolidated = consolidatePrPostReviews(samePrReviews, { allowLegacyProseClassification })
       postReviewProposal = consolidated.proposal
       primaryHasUnstructuredReview = consolidated.hasUnstructured
       let kept = false
@@ -3695,12 +3743,40 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         }
       }
     }
+    if (postReviewProposal !== undefined) {
+      const scrubbedPrimary = scrubActionPostReview(postReviewProposal)
+      const primaryIdx = finalProposals.indexOf(postReviewProposal)
+      if (primaryIdx >= 0)
+        finalProposals[primaryIdx] = scrubbedPrimary
+      postReviewProposal = scrubbedPrimary
+    }
+
+    // In enforce mode, require structured classification and findings from the primary review
+    // before running or merging the dedicated security pass so the secondary pass cannot backfill it.
+    const primaryMissingEnforceEvidence = trigger === 'pr_review'
+      && !options.isSecurityPass
+      && repoConfig.classifierMode === 'enforce'
+      && (
+        mergeRiskFloor === undefined
+        || postReviewProposal === undefined
+        || postReviewProposal.classification === undefined
+        || postReviewProposal.findings === undefined
+      )
+    if (primaryMissingEnforceEvidence && !securityPassIncompleteReason) {
+      enforceIncompleteReason = mergeRiskFloor === undefined
+        ? 'Classifier enforce mode requires a verified merge risk floor.'
+        : postReviewProposal === undefined
+          ? 'Classifier enforce mode requires a structured post_review proposal.'
+          : postReviewProposal.classification === undefined
+            ? 'Classifier enforce mode requires structured post_review classification from the primary review.'
+            : 'Classifier enforce mode requires structured post_review findings from the primary review.'
+    }
 
     // Risk-gated dedicated second security turn: runs in an isolated turn when primary review
     // passed with zero blocking findings, merging any discovered security findings before governance/auto-merge.
     const primaryAlreadyBlocked = postReviewProposal !== undefined
       && hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
-    if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked) {
+    if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked && !enforceIncompleteReason) {
       if (postReviewProposal === undefined || postReviewProposal.findings === undefined || primaryHasUnstructuredReview) {
         securityPassIncompleteReason = 'primary review emitted no complete structured post_review verdict before required security pass'
         log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
@@ -3775,7 +3851,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
           }
           else {
-            const merged = consolidatePrPostReviews([postReviewProposal, matchingSecReview]).proposal
+            const merged = scrubActionPostReview(
+              consolidatePrPostReviews([postReviewProposal, matchingSecReview], { allowLegacyProseClassification }).proposal,
+            )
             const idx = finalProposals.indexOf(postReviewProposal)
             if (idx >= 0)
               finalProposals[idx] = merged
@@ -3826,6 +3904,40 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       else
         effectiveRequiredChecksEnforced = verifiedBlock.blocked
     }
+    const postReviewClassifierMode: ClassifierMode | undefined = repoConfig.classifierMode
+      ?? (repoConfig.systemProfile !== undefined ? 'observe' : undefined)
+    // Enforce mode accepts structured classification only; observe mode retains legacy prose fallback for shadow telemetry.
+    const postReviewClassification = postReviewProposal
+      ? (postReviewClassifierMode === 'enforce'
+          ? postReviewProposal.classification
+          : resolveReviewClassification(postReviewProposal.classification, postReviewProposal.body))
+      : undefined
+    const postReviewActiveFindings = postReviewProposal?.findings !== undefined
+      ? (dismissedFingerprints.size > 0
+          ? postReviewProposal.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
+          : postReviewProposal.findings)
+      : undefined
+    const postReviewClassifierDecision: ClassifierPolicyDecision | undefined = mergeRiskFloor
+      && postReviewProposal
+      && postReviewClassifierMode !== undefined
+      && postReviewClassification !== undefined
+      ? evaluateClassifierPolicy({
+          floor: mergeRiskFloor,
+          classification: postReviewClassification,
+          mode: postReviewClassifierMode,
+          isRevert: Boolean(effectiveContextJson?.revertTarget),
+          labels: effectivePrLabels,
+          ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
+          ...(preFlightHasMergeConflicts ? { hasMergeConflicts: true } : {}),
+          ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
+          ...(preFlightBinaryStatusUnknown ? { binaryStatusUnknown: true } : {}),
+          ...(postReviewActiveFindings !== undefined ? { findings: postReviewActiveFindings } : {}),
+          hasExplicitFindings: postReviewActiveFindings !== undefined,
+          ...(postReviewActiveFindings === undefined && postReviewProposal.event === 'REQUEST_CHANGES' ? { blockingCount: 1 } : {}),
+          mergeRiskPolicy: repoConfig.policy.mergeRisk,
+        })
+      : undefined
+
     const governance = evaluatePostReviewGovernance({
       postReview: postReviewProposal,
       floor: mergeRiskFloor,
@@ -3838,8 +3950,31 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
       ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
       repairLineage: priorRepairLineage,
+      ...(postReviewClassifierDecision ? { classifierDecision: postReviewClassifierDecision } : {}),
+      ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
+      ...(preFlightHasMergeConflicts ? { hasMergeConflicts: true } : {}),
+      ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
+      ...(preFlightBinaryStatusUnknown ? { binaryStatusUnknown: true } : {}),
+      ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
     postReviewGovernance = governance
+
+    // Fail closed: when classifierMode: enforce lacks required structured classification or findings,
+    // fail the check run and withhold post_review (no Ready verdict or reviewed-SHA marker) and auto-merge.
+    if (trigger === 'pr_review' && !securityPassIncompleteReason && (enforceIncompleteReason || governance.incompleteEnforceEvidenceReason)) {
+      enforceIncompleteReason = enforceIncompleteReason ?? governance.incompleteEnforceEvidenceReason
+      log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
+      postReviewProposal = undefined
+      if (workingCommentId !== undefined) {
+        await updateWorkingCommentStatus(`🔴 **Review incomplete** · ${enforceIncompleteReason}`)
+        enforceFailureStatusUpdated = true
+      }
+      enforceFailureCheckCompleted = await completeCheckRun(
+        'failure',
+        'Review incomplete',
+        `${enforceIncompleteReason} Re-run \`@pulld review\` once structured review evidence can complete.`,
+      )
+    }
 
     const payloadPrHead = githubObject(payloadPr?.head)
     const payloadHeadRepo = githubObject(payloadPrHead?.repo)
@@ -3917,12 +4052,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(valueAdjustments !== undefined ? { valueAdjustments } : {}),
             ...(visionFit !== undefined ? { visionFit } : {}),
             ...(scopeFit !== undefined ? { scopeFit } : {}),
-            ...(mergeRiskFloor
-              ? {
-                  easeFloor: mergeRiskFloor.easeFloor,
-                  risk: mergeRiskFloor.risk._tag,
-                  ...(mergeRiskFloor.reasons.length > 0 ? { riskReasons: [...mergeRiskFloor.reasons] } : {}),
-                }
+            ...(governance.effectiveFloor ?? mergeRiskFloor
+              ? (() => {
+                  const displayFloor = (governance.effectiveFloor ?? mergeRiskFloor)!
+                  return {
+                    easeFloor: displayFloor.easeFloor,
+                    risk: displayFloor.risk._tag,
+                    ...(displayFloor.reasons.length > 0 ? { riskReasons: [...displayFloor.reasons] } : {}),
+                  }
+                })()
               : {}),
             ...(repoConfig.policy.name ? { preset: repoConfig.policy.name } : {}),
             ...(backend ? { backend } : {}),
@@ -3938,7 +4076,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         proposal => proposal.type !== 'enable_auto_merge'
           && proposal.type !== 'update_pr'
           && proposal.type !== 'report_harness_issue'
-          && (!securityPassIncompleteReason || proposal.type !== 'post_review'),
+          && ((!securityPassIncompleteReason && !enforceIncompleteReason) || proposal.type !== 'post_review'),
       )
       .map((proposal) => {
         if (proposal.type !== 'post_review')
@@ -3966,24 +4104,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const observeShadowMarker: ObserveShadowMarkerState | undefined = (() => {
       const observeModeActive = repoConfig.classifierMode === 'observe'
         || (repoConfig.systemProfile !== undefined && repoConfig.classifierMode !== 'enforce')
-      if (!observeModeActive || !mergeRiskFloor || !postReviewProposal)
+      if (!observeModeActive || !mergeRiskFloor || !postReviewClassifierDecision)
         return undefined
-      const parsedClassification = resolveReviewClassification(postReviewProposal.classification, postReviewProposal.body)
-      if (!parsedClassification)
-        return undefined
-      const shadowEval = evaluateClassifierPolicy({
-        floor: mergeRiskFloor,
-        classification: parsedClassification,
-        mode: 'observe',
-        isRevert: Boolean(effectiveContextJson?.revertTarget),
-        labels: effectivePrLabels,
-        ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
-        ...(preFlightHasMergeConflicts ? { hasMergeConflicts: true } : {}),
-        ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
-      })
       const rank = { Contained: 0, Reviewable: 1, Sensitive: 2 } as const
       const floorTag = mergeRiskFloor.risk._tag
-      const shadowTag = shadowEval.shadowRisk._tag
+      const shadowTag = postReviewClassifierDecision.shadowRisk._tag
       const delta: ObserveShadowMarkerState['delta'] = rank[shadowTag] < rank[floorTag]
         ? 'would_relax'
         : rank[shadowTag] > rank[floorTag]
@@ -3998,6 +4123,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       autoMergeEnabled?: boolean
       repairLineage?: RepairLineageState
       observeShadow?: ObserveShadowMarkerState
+      classifierMode?: ClassifierMode
+      classifierSoftFloorApproved?: boolean
+      hasBinaryFiles?: boolean
     } = {}): SafeOutputsPublisher =>
       options.publisher ?? createSafeOutputsPublisher({
         repository: options.repository,
@@ -4032,6 +4160,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(extra.riskFlag ? { riskFlag: extra.riskFlag } : {}),
         ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
         ...(extra.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
+        ...(extra.classifierMode ? { classifierMode: extra.classifierMode } : {}),
+        ...(extra.classifierSoftFloorApproved === true ? { classifierSoftFloorApproved: true } : {}),
+        ...(extra.hasBinaryFiles === true ? { hasBinaryFiles: true } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,
@@ -4055,6 +4186,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
               'failure',
               'Security pass incomplete',
               `${securityPassIncompleteReason}. Re-run \`@pulld review\` once the dedicated security pass can complete.`,
+            )
+          }
+        }
+        else if (enforceIncompleteReason) {
+          if (!enforceFailureCheckCompleted) {
+            await completeCheckRun(
+              'failure',
+              'Review incomplete',
+              `${enforceIncompleteReason} Re-run \`@pulld review\` once structured review evidence can complete.`,
             )
           }
         }
@@ -4087,12 +4227,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     // and treat GraphQL rejections as non-fatal so the posted review is preserved.
     let autoMergeEnabled = false
     const autoMergePublished: PublishedOutput[] = []
-    if (autoMergeProposals.length > 0) {
+    if (autoMergeProposals.length > 0 && !enforceIncompleteReason) {
       if (!governance.autoMergeAllowed) {
         log(`[pulld] system: Dropping enable_auto_merge proposal(s): ${governance.autoMergeDenyReason ?? 'safety gate not satisfied'}.`)
       }
       else {
-        const autoMergePublisher = buildPublisher()
+        const autoMergePublisher = buildPublisher({
+          ...(governance.classifierSoftFloorApproved
+            ? { classifierMode: 'enforce', classifierSoftFloorApproved: true }
+            : {}),
+          ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
+        })
         for (const autoMergeProposal of autoMergeProposals) {
           const autoMergeRes = await autoMergePublisher.publish(autoMergeProposal, options.signal)
           if (autoMergeRes._tag === 'Err') {
@@ -4134,7 +4279,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     // Automatic Repair handoff: dispatch a separate, fresh Repair session strictly after the read-only Review completes.
     const postReviewPublished = published.some(item => item.type === 'post_review')
-    if (postReviewPublished && autoRepairHandoff._tag === 'Dispatch' && !securityPassIncompleteReason) {
+    if (postReviewPublished && autoRepairHandoff._tag === 'Dispatch' && !securityPassIncompleteReason && !enforceIncompleteReason) {
       log(`[pulld] system: Handing off ${autoRepairHandoff.blockingFindings.length} blocking finding(s) on PR #${autoRepairHandoff.prNumber} to fresh Repair job (round ${autoRepairHandoff.round}/${autoRepairHandoff.maxRounds})...`)
       const repairAllowedOutputs: SafeOutputType[] = workflowAllowedOutputs !== undefined
         ? (['propose_patch', 'comment'] as const).filter(output => workflowAllowedOutputs.includes(output))
@@ -4270,6 +4415,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         )
       }
     }
+    else if (enforceIncompleteReason) {
+      if (!enforceFailureStatusUpdated && workingCommentId !== undefined) {
+        await updateWorkingCommentStatus(`🔴 **Review incomplete** · ${enforceIncompleteReason}`)
+        enforceFailureStatusUpdated = true
+      }
+      if (!enforceFailureCheckCompleted) {
+        await completeCheckRun(
+          'failure',
+          'Review incomplete',
+          `${enforceIncompleteReason} Re-run \`@pulld review\` once structured review evidence can complete.`,
+        )
+      }
+    }
     else {
       if (workingCommentId !== undefined && !postReviewPublished)
         await updateWorkingCommentStatus('⚪ **Skipped** · review produced no output')
@@ -4301,8 +4459,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       else if (postReviewGovernance?.riskFlag) {
         const riskWord = postReviewGovernance.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review'
         const valueSuffix = postReviewScoreBreakdown?.value !== undefined ? ` · V${postReviewScoreBreakdown.value}` : ''
-        const riskSummary = postReviewGovernance.riskFlag.reason
-          ? `No blocking review findings found (${postReviewGovernance.riskFlag.label}). ${postReviewGovernance.riskFlag.reason}`
+        const safeRiskReason = postReviewGovernance.riskFlag.reason
+          ? redactSecrets(
+              postReviewGovernance.riskFlag.reason,
+              actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {},
+            )
+          : undefined
+        const riskSummary = safeRiskReason
+          ? `No blocking review findings found (${postReviewGovernance.riskFlag.label}). ${safeRiskReason}`
           : `No blocking review findings found (${postReviewGovernance.riskFlag.label}).`
         await completeCheckRun('success', `${riskWord}${valueSuffix}`, riskSummary)
       }
@@ -4331,7 +4495,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     proposals: finalProposals,
     published,
     ...(autoRepairSummary ? { autoRepair: autoRepairSummary } : {}),
-    shouldFail: finalStatus === 'failed' || securityPassIncompleteReason !== undefined || autoMergeUnsafeStateReason !== undefined,
+    shouldFail: finalStatus === 'failed' || securityPassIncompleteReason !== undefined || enforceIncompleteReason !== undefined || autoMergeUnsafeStateReason !== undefined,
   }
 
   await writeSummaryIfConfigured(options.summaryPath, result, agentTrace)
@@ -4388,6 +4552,11 @@ function mergeReviewClassifications(
     ...(next.architecture.invariantsChecked ?? []),
   ])]
   const needsHuman = current.decisions.needsHuman || next.decisions.needsHuman
+  const hasUnverifiedAssumptions = current.decisions.hasUnverifiedAssumptions === true || next.decisions.hasUnverifiedAssumptions === true
+    ? true
+    : (current.decisions.hasUnverifiedAssumptions !== undefined || next.decisions.hasUnverifiedAssumptions !== undefined
+        ? false
+        : undefined)
   const question = current.decisions.needsHuman
     ? (current.decisions.question ?? next.decisions.question)
     : (next.decisions.question ?? current.decisions.question)
@@ -4405,6 +4574,7 @@ function mergeReviewClassifications(
     },
     decisions: {
       needsHuman,
+      ...(hasUnverifiedAssumptions !== undefined ? { hasUnverifiedAssumptions } : {}),
       ...(question !== undefined ? { question } : {}),
     },
     ...(breakGlass !== undefined ? { breakGlass: { ...breakGlass } } : {}),
@@ -4413,7 +4583,9 @@ function mergeReviewClassifications(
 
 function consolidatePrPostReviews(
   reviews: readonly Extract<SafeOutputProposal, { type: 'post_review' }>[],
+  options: { allowLegacyProseClassification?: boolean } = {},
 ): { proposal: Extract<SafeOutputProposal, { type: 'post_review' }>, hasUnstructured: boolean } {
+  const allowLegacyProse = options.allowLegacyProseClassification !== false
   const first = reviews[0]!
   let event = first.event
   let worth = first.worth
@@ -4460,7 +4632,9 @@ function consolidatePrPostReviews(
       scopeFit = review.scopeFit
     classification = mergeReviewClassifications(
       classification,
-      resolveReviewClassification(review.classification, review.body),
+      allowLegacyProse
+        ? resolveReviewClassification(review.classification, review.body)
+        : review.classification,
     )
     const trimmedBody = review.body.trim()
     if (trimmedBody.length > 0 && !bodies.includes(trimmedBody))

@@ -872,8 +872,13 @@ function defaultPullRequestReviewPrompt(config: RepoPulldConfig, fullReview = fa
       mode: config.classifierMode ?? 'observe',
     }))
   }
-  if (config.autoMerge === true)
-    parts.push('Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.')
+  if (config.autoMerge === true) {
+    parts.push(
+      config.classifierMode === 'enforce'
+        ? 'Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained (or soft-floor Reviewable within 2x limits with low risk, preserved architecture, and no human decisions or unverified assumptions).'
+        : 'Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.',
+    )
+  }
   return parts.join(' ')
 }
 

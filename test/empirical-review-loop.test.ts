@@ -977,6 +977,495 @@ describe('structured post_review classification in observe mode', () => {
     expect(postedComments).toHaveLength(1)
     expect(postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Contained","shadow":"Sensitive","delta":"would_escalate"} -->')
   })
+
+  it('enforces classifierMode: enforce end-to-end in runAction for escalation, soft-floor relaxation, and Sensitive monotonicity', async () => {
+    const runEnforceCase = async (options: {
+      files: Array<{ filename: string, status: string, additions: number, deletions: number, patch?: string }> | null
+      proposals: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
+      securityPassProposals?: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
+      privateDetails?: string[]
+      omitBaseRef?: boolean
+    }) => {
+      const repoDir = await makeTempDir('pulld-enforce-class-')
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' })
+      await writeFile(join(repoDir, '.pulld.yaml'), 'preset: balanced\nautoMerge: true\nclassifierMode: enforce\n', 'utf8')
+      execFileSync('git', ['add', '.pulld.yaml'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '-m', 'chore: add enforce classifier policy'], { cwd: repoDir, stdio: 'ignore' })
+
+      let lastJobId = ''
+      let jobCount = 0
+      const postedComments: string[] = []
+      const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
+      let autoMergeGraphqlCalls = 0
+      const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+
+      const mockFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (method === 'POST' && url.endsWith('/v1/jobs')) {
+          const submitted = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          lastJobId = String(submitted.id ?? '')
+          jobCount++
+          return new Response(JSON.stringify({ id: lastJobId }), { status: 201 })
+        }
+        if (url.endsWith('/pulls/29')) {
+          return new Response(JSON.stringify({
+            number: 29,
+            state: 'open',
+            node_id: 'PR_kwDO_29',
+            mergeable_state: 'clean',
+            base: { ref: 'main', sha: '1111111111111111111111111111111111111111' },
+            head: { ref: 'feat/enforce', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes('/pulls/29/files')) {
+          if (options.files === null)
+            return new Response('Internal Server Error', { status: 500 })
+          return new Response(JSON.stringify(options.files), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes(`/commits/${headSha}/check-runs`)) {
+          return new Response(JSON.stringify({
+            check_runs: [{ name: 'CI / test', status: 'completed', conclusion: 'success' }],
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes(`/commits/${headSha}/status`))
+          return new Response(JSON.stringify({ state: 'success', statuses: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (url.includes('/rules/branches/main'))
+          return new Response(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI / test' }] } }]), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (url.includes('/branches/main'))
+          return new Response(JSON.stringify({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } }), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (method === 'GET' && url.includes('/issues/29/comments'))
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (method === 'POST' && url.includes('/issues/29/comments')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+          postedComments.push(body.body ?? '')
+          return new Response(JSON.stringify({ id: 701, html_url: 'https://github.com/harlan-zw/pulld/pull/29#issuecomment-701' }), { status: 201, headers: { 'content-type': 'application/json' } })
+        }
+        if (method === 'PATCH' && url.includes('/issues/comments/701')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+          postedComments.push(body.body ?? '')
+          return new Response(JSON.stringify({ id: 701, html_url: 'https://github.com/harlan-zw/pulld/pull/29#issuecomment-701' }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (method === 'POST' && url.includes('/graphql')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string }
+          if (body.query?.includes('enablePullRequestAutoMerge')) {
+            autoMergeGraphqlCalls++
+            return new Response(JSON.stringify({
+              data: {
+                enablePullRequestAutoMerge: {
+                  pullRequest: {
+                    id: 'PR_kwDO_29',
+                    baseRefName: 'main',
+                    baseRefOid: '1111111111111111111111111111111111111111',
+                    headRefOid: headSha,
+                    autoMergeRequest: { enabledAt: '2026-12-12T00:00:00Z', mergeMethod: 'SQUASH' },
+                  },
+                },
+              },
+            }), { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+          return new Response(JSON.stringify({ data: {} }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (method === 'POST' && url.includes('/check-runs'))
+          return new Response(JSON.stringify({ id: 929 }), { status: 201, headers: { 'content-type': 'application/json' } })
+        if (method === 'PATCH' && url.includes('/check-runs/929')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string, summary?: string } }
+          completedCheckRuns.push({
+            ...(body.conclusion ? { conclusion: body.conclusion } : {}),
+            ...(body.output?.title ? { title: body.output.title } : {}),
+            ...(body.output?.summary ? { summary: body.output.summary } : {}),
+          })
+          return new Response(JSON.stringify({ id: 929 }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+
+      const res = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha,
+        workspaceDir: repoDir,
+        ...(options.omitBaseRef ? {} : { baseRef: 'main' }),
+        trigger: 'pr_review',
+        prNumber: 29,
+        prompt: 'Review this PR.',
+        allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+        skipSnapshot: true,
+        postWorkingComment: false,
+        autoRepair: false,
+        relayToken: 'static-client-token',
+        ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
+        appAuth: makeMockAppAuth(),
+        fetch: mockFetch,
+        onLog: () => {},
+        createWebSocket: (url) => {
+          const sock = new MockReviewSocket(url)
+          const turnNumber = jobCount
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = lastJobId
+            const turnProposals = turnNumber > 1 && options.securityPassProposals
+              ? options.securityPassProposals
+              : options.proposals
+            const emit = (seq: number, payload: JobEventPayload) => {
+              sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+            }
+            emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+            turnProposals.forEach((proposal, idx) => {
+              emit(idx + 2, { type: 'job.proposal', round: 1, proposal })
+            })
+            emit(turnProposals.length + 2, { type: 'job.completed', status: 'succeeded' })
+          })
+          return sock
+        },
+      })
+
+      return { res, postedComments, completedCheckRuns, autoMergeGraphqlCalls, jobCount }
+    }
+
+    // 1. Contained floor escalated to Sensitive -> blocks auto-merge, renders Delicate, scrubs privateDetails in comment & check summary, no observe-shadow marker.
+    const escalatedSensitive = await runEnforceCase({
+      files: [
+        { filename: 'src/helper.ts', status: 'modified', additions: 10, deletions: 2, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/helper.test.ts', status: 'modified', additions: 8, deletions: 0, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      privateDetails: ['hogwild.internal.lan'],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 82,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'high', reason: 'Alters shared retry invariant on hogwild.internal.lan.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(escalatedSensitive.res._tag).toBe('Ok')
+    expect(escalatedSensitive.autoMergeGraphqlCalls).toBe(0)
+    expect(escalatedSensitive.postedComments[0]).toContain('⚪ **Delicate**')
+    expect(escalatedSensitive.postedComments[0]).not.toContain('pulld:observe-shadow')
+    expect(escalatedSensitive.postedComments[0]).not.toContain('hogwild.internal.lan')
+    expect(escalatedSensitive.completedCheckRuns.at(-1)?.summary).not.toContain('hogwild.internal.lan')
+
+    // 2. Soft-floor Reviewable (missing test) relaxed to Contained -> enables auto-merge end-to-end.
+    const relaxedSoftFloor = await runEnforceCase({
+      files: [
+        { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2, patch: '@@ -1,2 +1,4 @@\n-old\n+new' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 78,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'low', reason: 'Isolated display label tweak.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(relaxedSoftFloor.res._tag).toBe('Ok')
+    expect(relaxedSoftFloor.autoMergeGraphqlCalls).toBe(1)
+    expect(relaxedSoftFloor.postedComments.at(-1)).toContain('🟢 **Ready** · auto-merge · V78')
+
+    // 3. Contained floor escalated to Reviewable -> blocks auto-merge and renders Review badge.
+    const escalatedReviewable = await runEnforceCase({
+      files: [
+        { filename: 'src/helper.ts', status: 'modified', additions: 10, deletions: 2, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/helper.test.ts', status: 'modified', additions: 8, deletions: 0, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'medium', reason: 'Changes public timeout behavior.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(escalatedReviewable.res._tag).toBe('Ok')
+    expect(escalatedReviewable.autoMergeGraphqlCalls).toBe(0)
+    expect(escalatedReviewable.postedComments[0]).toContain('⚪ **Review**')
+
+    // 4. Sensitive path rated medium stays Delicate and blocks auto-merge (monotonic).
+    const monotonicSensitive = await runEnforceCase({
+      files: [
+        { filename: 'src/auth/token.ts', status: 'modified', additions: 8, deletions: 2, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/auth.test.ts', status: 'modified', additions: 10, deletions: 0, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'medium', reason: 'Token expiry helper tweak.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(monotonicSensitive.res._tag).toBe('Ok')
+    expect(monotonicSensitive.autoMergeGraphqlCalls).toBe(0)
+    expect(monotonicSensitive.postedComments[0]).toContain('⚪ **Delicate**')
+
+    // 5. Duplicate prose-only reviews and legacy APPROVE without findings fail the check run and withhold Ready / reviewed-sha / auto-merge.
+    const proseConsolidation = await runEnforceCase({
+      files: [
+        { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2, patch: '@@ -1,2 +1,4 @@\n-old\n+new' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: 'Low risk change; architecture preserved; no human decision required.',
+          comments: [],
+          findings: [],
+          value: 78,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: 'Low risk change; architecture preserved; no human decision required.',
+          comments: [],
+          findings: [],
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(proseConsolidation.res._tag).toBe('Ok')
+    if (proseConsolidation.res._tag === 'Ok')
+      expect(proseConsolidation.res.value.shouldFail).toBe(true)
+    expect(proseConsolidation.autoMergeGraphqlCalls).toBe(0)
+    expect(proseConsolidation.postedComments).toHaveLength(0)
+    expect(proseConsolidation.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Review incomplete',
+    })
+
+    const legacyApproveNoFindings = await runEnforceCase({
+      files: [
+        { filename: 'src/helper.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/helper.test.ts', status: 'modified', additions: 5, deletions: 0, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'APPROVE',
+          body: 'Looks good.',
+          comments: [],
+          classification: {
+            risk: { level: 'low', reason: 'Small tweak.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false },
+          },
+        },
+      ],
+    })
+    expect(legacyApproveNoFindings.res._tag).toBe('Ok')
+    if (legacyApproveNoFindings.res._tag === 'Ok')
+      expect(legacyApproveNoFindings.res.value.shouldFail).toBe(true)
+    expect(legacyApproveNoFindings.postedComments).toHaveLength(0)
+    expect(legacyApproveNoFindings.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Review incomplete',
+    })
+
+    // 6. Missing PR file list (undefined mergeRiskFloor) or empty proposals list fails enforce check closed.
+    const missingFloor = await runEnforceCase({
+      files: null,
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          classification: {
+            risk: { level: 'high', reason: 'Critical change.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false },
+          },
+        },
+      ],
+    })
+    expect(missingFloor.res._tag).toBe('Ok')
+    if (missingFloor.res._tag === 'Ok')
+      expect(missingFloor.res.value.shouldFail).toBe(true)
+    expect(missingFloor.postedComments).toHaveLength(0)
+    expect(missingFloor.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Review incomplete',
+    })
+
+    const noProposals = await runEnforceCase({
+      files: [
+        { filename: 'src/helper.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [],
+    })
+    expect(noProposals.res._tag).toBe('Ok')
+    if (noProposals.res._tag === 'Ok')
+      expect(noProposals.res.value.shouldFail).toBe(true)
+    expect(noProposals.postedComments).toHaveLength(0)
+    expect(noProposals.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Review incomplete',
+    })
+
+    // 7. Primary review without classification fails before merging security pass (security pass cannot backfill classification).
+    const missingPrimaryClass = await runEnforceCase({
+      files: [
+        { filename: 'src/helper.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/helper.test.ts', status: 'modified', additions: 5, deletions: 0, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+      securityPassProposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          classification: {
+            risk: { level: 'low', reason: 'Security pass clean.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false },
+          },
+        },
+      ],
+    })
+    expect(missingPrimaryClass.res._tag).toBe('Ok')
+    if (missingPrimaryClass.res._tag === 'Ok')
+      expect(missingPrimaryClass.res.value.shouldFail).toBe(true)
+    expect(missingPrimaryClass.jobCount).toBe(1)
+    expect(missingPrimaryClass.autoMergeGraphqlCalls).toBe(0)
+    expect(missingPrimaryClass.postedComments).toHaveLength(0)
+    expect(missingPrimaryClass.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Review incomplete',
+    })
+
+    // 8. Patchless file with unknown binary status blocks relaxation and withholds Ready in enforce mode.
+    const unknownBinaryEnforce = await runEnforceCase({
+      files: [
+        { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2 },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 78,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'low', reason: 'Isolated display label tweak.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(unknownBinaryEnforce.res._tag).toBe('Ok')
+    expect(unknownBinaryEnforce.autoMergeGraphqlCalls).toBe(0)
+    expect(unknownBinaryEnforce.postedComments[0]).toContain('⚪ **Review** · binary status unverified')
+    expect(unknownBinaryEnforce.postedComments[0]).not.toContain('🟢 **Ready**')
+
+    // 9. Untrusted workspace .pulld.yaml without baseRef clamps classifierMode: enforce down to observe (never relaxes auto-merge).
+    const untrustedPolicy = await runEnforceCase({
+      omitBaseRef: true,
+      files: [
+        { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2, patch: '@@ -1,2 +1,4 @@\n-old\n+new' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 78,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'low', reason: 'Isolated display label tweak.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(untrustedPolicy.res._tag).toBe('Ok')
+    expect(untrustedPolicy.autoMergeGraphqlCalls).toBe(0)
+    expect(untrustedPolicy.postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Reviewable","shadow":"Contained","delta":"would_relax"} -->')
+  })
 })
 
 describe('incomplete required security pass fails closed', () => {

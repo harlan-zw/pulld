@@ -62,6 +62,8 @@ export interface PullRequestAssessmentInput {
   requiredCheckHung?: boolean
   /** True when the pull request includes or ran a targeted test for the changed behavior. */
   hasTargetedTest?: boolean
+  /** True when classifierMode: enforce safely relaxed a soft-floor Reviewable PR to Contained. */
+  classifierRelaxedToContained?: boolean
   /** True when the diff is pure documentation/prose. */
   isProseOnly?: boolean
   /** Diff coverage completeness. */
@@ -317,7 +319,10 @@ export function assessPullRequest(input: PullRequestAssessmentInput): PullReques
 
   let confidence = 75
   if (input.ciStatus === 'passing') {
-    confidence = input.hasTargetedTest || input.isProseOnly ? 95 : 75
+    const strictDocsAllowsRelax = !policy.fastMerge.docsAndDepsOnly || input.isProseOnly === true || input.floor.prodFiles === 0
+    confidence = input.hasTargetedTest || input.isProseOnly || (input.classifierRelaxedToContained === true && strictDocsAllowsRelax)
+      ? 95
+      : 75
   }
   else if (input.ciStatus === 'pending') {
     confidence = input.hasTargetedTest ? 75 : 65

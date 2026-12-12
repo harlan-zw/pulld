@@ -605,6 +605,7 @@ export interface MainBranchWorkflowRunsSnapshot {
   schemaVersion: 1
   repository: string
   branch: string
+  branchHeadSha?: string
   observedAt: string
   workflowRuns: WorkflowRunsSnapshotSection
   latestByWorkflow?: WorkflowVerdictsSnapshotSection
@@ -613,6 +614,7 @@ export interface MainBranchWorkflowRunsSnapshot {
 export interface BuildWorkflowRunsSnapshotInput {
   repository: string
   branch: string
+  branchHeadSha?: string
   observedAt: string
   payload: unknown
   serverUrl?: string
@@ -983,6 +985,16 @@ function buildLatestByWorkflowSection(
   }
 }
 
+const FULL_COMMIT_SHA_PATTERN = /^[a-f\d]{40}$/i
+
+function parseBranchHeadShaFromRefPayload(payload: unknown): string | undefined {
+  if (!isPlainObject(payload))
+    return undefined
+  const object = isPlainObject(payload.object) ? payload.object : null
+  const sha = typeof object?.sha === 'string' ? object.sha.trim() : ''
+  return FULL_COMMIT_SHA_PATTERN.test(sha) ? sha : undefined
+}
+
 function snapshotSerializedBytes(doc: MainBranchWorkflowRunsSnapshot): number {
   return Buffer.byteLength(`${JSON.stringify(doc, null, 2)}\n`, 'utf8')
 }
@@ -992,10 +1004,14 @@ export function buildMainBranchWorkflowRunsSnapshot(
 ): MainBranchWorkflowRunsSnapshot {
   const serverUrl = normalizeHttpsOrigin(input.serverUrl, 'https://github.com') ?? 'https://github.com'
   const limit = Math.max(1, Math.min(20, input.limit ?? WORKFLOW_RUNS_SNAPSHOT_MAX_ENTRIES))
+  const branchHeadSha = typeof input.branchHeadSha === 'string' && FULL_COMMIT_SHA_PATTERN.test(input.branchHeadSha.trim())
+    ? input.branchHeadSha.trim()
+    : undefined
   const unavailable = (reason: string): MainBranchWorkflowRunsSnapshot => ({
     schemaVersion: 1,
     repository: input.repository,
     branch: input.branch,
+    ...(branchHeadSha !== undefined ? { branchHeadSha } : {}),
     observedAt: input.observedAt,
     workflowRuns: { _tag: 'Unavailable', reason: reason.slice(0, 200) },
   })
@@ -1083,6 +1099,7 @@ export function buildMainBranchWorkflowRunsSnapshot(
     schemaVersion: 1,
     repository: input.repository,
     branch: input.branch,
+    ...(branchHeadSha !== undefined ? { branchHeadSha } : {}),
     observedAt: input.observedAt,
     workflowRuns: {
       _tag: 'Available',
@@ -1237,15 +1254,26 @@ export async function collectMainBranchWorkflowRunsSnapshot(
 
   const workflowsUrl = `${apiUrl}/repos/${repository}/actions/workflows?per_page=100`
   const allRunsUrl = `${apiUrl}/repos/${repository}/actions/runs?per_page=${WORKFLOW_VERDICTS_RUNS_PAGE_SIZE}`
-  const [workflowsRes, allRunsRes] = await Promise.all([
-    fetchGitHubSnapshotJson(workflowsUrl, 'GitHub workflows', token, fetchFn, signal),
-    fetchGitHubSnapshotJson(allRunsUrl, 'GitHub multi-branch workflow runs', token, fetchFn, signal),
-  ])
+  const branchRefUrl = `${apiUrl}/repos/${repository}/git/ref/heads/${encodeURIComponent(branch)}`
+  const branchRefSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.min(timeoutMs, 5_000))])
+  const workflowsPromise = fetchGitHubSnapshotJson(workflowsUrl, 'GitHub workflows', token, fetchFn, signal)
+  const allRunsPromise = fetchGitHubSnapshotJson(allRunsUrl, 'GitHub multi-branch workflow runs', token, fetchFn, signal)
+  // Run optional branch ref lookup concurrently with its own bounded timeout so a slow ref call never blocks verdict fallback.
+  const branchRefPromise = fetchGitHubSnapshotJson(branchRefUrl, 'GitHub branch ref', token, fetchFn, branchRefSignal)
+
+  const [workflowsRes, allRunsRes] = await Promise.all([workflowsPromise, allRunsPromise])
+
+  const resolveBranchHeadSha = async (): Promise<string | undefined> => {
+    const branchRefRes = await branchRefPromise
+    return branchRefRes.ok ? parseBranchHeadShaFromRefPayload(branchRefRes.payload) : undefined
+  }
 
   if (!workflowsRes.ok) {
+    const branchHeadSha = await resolveBranchHeadSha()
     return buildMainBranchWorkflowRunsSnapshot({
       repository,
       branch,
+      ...(branchHeadSha !== undefined ? { branchHeadSha } : {}),
       observedAt,
       payload: mainRunsRes.payload,
       ...(deps.serverUrl ? { serverUrl: deps.serverUrl } : {}),
@@ -1255,9 +1283,11 @@ export async function collectMainBranchWorkflowRunsSnapshot(
   }
 
   if (!allRunsRes.ok) {
+    const branchHeadSha = await resolveBranchHeadSha()
     return buildMainBranchWorkflowRunsSnapshot({
       repository,
       branch,
+      ...(branchHeadSha !== undefined ? { branchHeadSha } : {}),
       observedAt,
       payload: mainRunsRes.payload,
       ...(deps.serverUrl ? { serverUrl: deps.serverUrl } : {}),
@@ -1311,9 +1341,11 @@ export async function collectMainBranchWorkflowRunsSnapshot(
     fallbackTruncated = true
   }
 
+  const branchHeadSha = await resolveBranchHeadSha()
   return buildMainBranchWorkflowRunsSnapshot({
     repository,
     branch,
+    ...(branchHeadSha !== undefined ? { branchHeadSha } : {}),
     observedAt,
     payload: mainRunsRes.payload,
     ...(deps.serverUrl ? { serverUrl: deps.serverUrl } : {}),

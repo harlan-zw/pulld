@@ -10,6 +10,9 @@ import { promisify } from 'node:util'
 import { githubId, githubObject, parseRepositoryName } from '../github-auth.ts'
 import {
   createGitHubRestHelper,
+  everyGitHubPullRequestFileHasTextPatch,
+  hasBinaryNumstatEntry,
+  hasGitHubPullRequestBinaryFile,
   mapGitHubPullRequestFiles,
   parseGitHubLinkHeader,
   toSameOriginApiPath,
@@ -482,7 +485,7 @@ export async function fetchPullRequestFiles(
   repoPath: string,
   prNumber: number,
   github: GitHubRestHelper,
-): Promise<Result<{ files: PullRequestFile[], hasBinaryFiles: boolean }, TaskFailure>> {
+): Promise<Result<{ files: PullRequestFile[], hasBinaryFiles: boolean, allFilesHaveTextPatch?: boolean }, TaskFailure>> {
   const pageRes = await github.paginate(
     'read',
     `${repoPath}/pulls/${prNumber}/files?per_page=100`,
@@ -502,7 +505,7 @@ export async function fetchPullRequestFiles(
   }
 
   const files = mapGitHubPullRequestFiles(pageRes.value.items)
-  let hasBinaryFiles = false
+  let hasBinaryFiles = hasGitHubPullRequestBinaryFile(pageRes.value.items)
   if (pageRes.value.truncated) {
     // Fail closed when PR exceeds 5 file pages so risk floor never underestimates.
     hasBinaryFiles = true
@@ -514,7 +517,52 @@ export async function fetchPullRequestFiles(
       previousFilename: null,
     })
   }
-  return ok({ files, hasBinaryFiles })
+  return ok({
+    files,
+    hasBinaryFiles,
+    allFilesHaveTextPatch: !pageRes.value.truncated && everyGitHubPullRequestFileHasTextPatch(pageRes.value.items),
+  })
+}
+
+const COMMIT_SHA_40_PATTERN = /^[a-f\d]{40}$/i
+
+/**
+ * Verifies binary diff status between two exact 40-char commit SHAs in a local git workspace
+ * using `git diff --numstat <baseSha>..<headSha>`. Fails closed as `'unknown'` when commits or
+ * git execution are unavailable.
+ */
+export async function verifyGitCommitRangeBinaryStatus(
+  workspaceDir: string | undefined,
+  baseSha: string | undefined,
+  headSha: string | undefined,
+  runGit?: (args: string[], cwd: string) => Promise<Result<string, TaskFailure>>,
+): Promise<'binary' | 'clean' | 'unknown'> {
+  if (!workspaceDir || !baseSha || !headSha)
+    return 'unknown'
+  const cleanBase = baseSha.trim()
+  const cleanHead = headSha.trim()
+  if (!COMMIT_SHA_40_PATTERN.test(cleanBase) || !COMMIT_SHA_40_PATTERN.test(cleanHead))
+    return 'unknown'
+
+  const args = ['diff', '--numstat', `${cleanBase}...${cleanHead}`]
+  if (runGit) {
+    const res = await runGit(args, workspaceDir)
+    if (res._tag === 'Err')
+      return 'unknown'
+    return hasBinaryNumstatEntry(res.value) ? 'binary' : 'clean'
+  }
+
+  try {
+    const { stdout } = await execFileAsync('git', args, {
+      cwd: workspaceDir,
+      timeout: 10_000,
+      maxBuffer: 2 * 1024 * 1024,
+    })
+    return hasBinaryNumstatEntry(stdout) ? 'binary' : 'clean'
+  }
+  catch {
+    return 'unknown'
+  }
 }
 
 function mapGitStatusCode(rawCode: string): PullRequestFile['status'] {

@@ -51,8 +51,12 @@ export interface MergeRiskFloorResult {
   prodLines: number
   testFiles: number
   lockFiles: number
+  /** True when any raw touched path (current or previous, before ignorePaths filtering) is a lockfile. */
+  hasLockfiles?: boolean
   isProseOnly: boolean
   reasons: string[]
+  /** Non-relaxable structural floor reasons that classifierMode: enforce must never relax to Contained. */
+  hardFloorReasons?: string[]
 }
 
 const TEST_PATH = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i
@@ -127,8 +131,10 @@ export function evaluateMergeRiskFloor(
       prodLines: 0,
       testFiles: 0,
       lockFiles: 0,
+      hasLockfiles: false,
       isProseOnly: false,
       reasons: [reason],
+      hardFloorReasons: [reason],
     }
   }
 
@@ -138,6 +144,9 @@ export function evaluateMergeRiskFloor(
 
   const sensitivePath = touched.find(path => policy.sensitivePaths.some(pattern => matchesGlob(path, pattern)))
   const hasSensitivePaths = sensitivePath !== undefined
+
+  const touchedLockfilePath = touched.find(isLockfilePath)
+  const hasLockfiles = touchedLockfilePath !== undefined
 
   const isProtectedOrSensitive = (path: string): boolean =>
     isProtectedPath(path, extraProtected) || policy.sensitivePaths.some(pattern => matchesGlob(path, pattern))
@@ -171,6 +180,41 @@ export function evaluateMergeRiskFloor(
   const testDeletionRisk = removedAnyTest || (prodFileEntries.length === 0 && testDeletions > 20)
   const addedOrUpdatedTests = testFileEntries.filter(file => file.status !== 'removed' && file.additions > 0)
 
+  const moved = prodFileEntries.find(file => file.status === 'removed' || file.status === 'renamed')
+  const hasContainedPathPolicy = policy.perFileContainedPaths !== undefined
+    || (policy.containedPathGroups !== undefined && policy.containedPathGroups.length > 0)
+    || policy.containedPaths.length > 0
+  const outsidePath = hasContainedPathPolicy
+    ? effectiveTouched.find((path) => {
+        const perFileGroups = policy.perFileContainedPaths?.[path]
+        if (perFileGroups !== undefined)
+          return perFileGroups.some(group => group.length > 0 && !group.some(pattern => matchesGlob(path, pattern)))
+        if (policy.containedPathGroups !== undefined && policy.containedPathGroups.length > 0)
+          return policy.containedPathGroups.some(group => group.length > 0 && !group.some(pattern => matchesGlob(path, pattern)))
+        if (policy.containedPaths.length > 0)
+          return !policy.containedPaths.some(pattern => matchesGlob(path, pattern))
+        return false
+      })
+    : undefined
+
+  const hardFloorReasons: string[] = []
+  if (protectedPath !== undefined)
+    hardFloorReasons.push(`\`${protectedPath}\` is a protected path.`)
+  if (sensitivePath !== undefined)
+    hardFloorReasons.push(`\`${sensitivePath}\` is a sensitive path for this repository.`)
+  if (policy.maximumChangedFiles > 0 && prodFileEntries.length > policy.maximumChangedFiles * 2)
+    hardFloorReasons.push(`The pull request changes ${prodFileEntries.length} files, above the 2x hard limit (${policy.maximumChangedFiles * 2}).`)
+  if (policy.maximumChangedLines > 0 && prodLines > policy.maximumChangedLines * 2)
+    hardFloorReasons.push(`The pull request changes ${prodLines} lines, above the 2x hard limit (${policy.maximumChangedLines * 2}).`)
+  if (moved !== undefined)
+    hardFloorReasons.push(`\`${moved.path}\` is ${moved.status}, so something outside the diff may still reference it.`)
+  if (removedLockfile !== undefined)
+    hardFloorReasons.push(`\`${removedLockfile.path}\` is removed, so dependency resolution requires human review.`)
+  if (outsidePath !== undefined)
+    hardFloorReasons.push(`\`${outsidePath}\` is outside the paths this repository lets auto-merge cover.`)
+  if (testDeletionRisk)
+    hardFloorReasons.push('Removing test coverage requires human review.')
+
   let risk: MergeRisk = { _tag: 'Contained' }
   if (protectedPath !== undefined) {
     const reason = `\`${protectedPath}\` is a protected path.`
@@ -193,7 +237,6 @@ export function evaluateMergeRiskFloor(
     reasons.push(reason)
   }
   else {
-    const moved = prodFileEntries.find(file => file.status === 'removed' || file.status === 'renamed')
     if (moved !== undefined) {
       const reason = `\`${moved.path}\` is ${moved.status}, so something outside the diff may still reference it.`
       risk = { _tag: 'Reviewable', reason }
@@ -204,28 +247,10 @@ export function evaluateMergeRiskFloor(
       risk = { _tag: 'Reviewable', reason }
       reasons.push(reason)
     }
-    else if (
-      policy.perFileContainedPaths !== undefined
-      || (policy.containedPathGroups !== undefined && policy.containedPathGroups.length > 0)
-      || policy.containedPaths.length > 0
-    ) {
-      const outsidePath = effectiveTouched.find((path) => {
-        const perFileGroups = policy.perFileContainedPaths?.[path]
-        if (perFileGroups !== undefined) {
-          return perFileGroups.some(group => group.length > 0 && !group.some(pattern => matchesGlob(path, pattern)))
-        }
-        if (policy.containedPathGroups !== undefined && policy.containedPathGroups.length > 0) {
-          return policy.containedPathGroups.some(group => group.length > 0 && !group.some(pattern => matchesGlob(path, pattern)))
-        }
-        if (policy.containedPaths.length > 0)
-          return !policy.containedPaths.some(pattern => matchesGlob(path, pattern))
-        return false
-      })
-      if (outsidePath !== undefined) {
-        const reason = `\`${outsidePath}\` is outside the paths this repository lets auto-merge cover.`
-        risk = { _tag: 'Reviewable', reason }
-        reasons.push(reason)
-      }
+    else if (outsidePath !== undefined) {
+      const reason = `\`${outsidePath}\` is outside the paths this repository lets auto-merge cover.`
+      risk = { _tag: 'Reviewable', reason }
+      reasons.push(reason)
     }
     if (risk._tag === 'Contained' && testDeletionRisk) {
       const reason = 'Removing test coverage requires human review.'
@@ -239,22 +264,31 @@ export function evaluateMergeRiskFloor(
     }
   }
 
+  if (risk._tag === 'Reviewable' && touchedLockfilePath !== undefined)
+    hardFloorReasons.push(`\`${touchedLockfilePath}\` is a lockfile and cannot be relaxed by classifier mode.`)
+
   let easeFloor: EaseTier = 5
   if (prodFileEntries.length > 4 || prodLines > 150)
     easeFloor = Math.min(easeFloor, 4) as EaseTier
   if (risk._tag === 'Reviewable')
     easeFloor = Math.min(easeFloor, 3) as EaseTier
-  if (prodFileEntries.length > policy.maximumChangedFiles * 2 || prodLines > policy.maximumChangedLines * 2)
+  if (
+    (policy.maximumChangedFiles > 0 && prodFileEntries.length > policy.maximumChangedFiles * 2)
+    || (policy.maximumChangedLines > 0 && prodLines > policy.maximumChangedLines * 2)
+  ) {
     easeFloor = Math.min(easeFloor, 2) as EaseTier
+  }
   if (risk._tag === 'Sensitive' || hasProtectedPaths || hasSensitivePaths)
     easeFloor = Math.min(easeFloor, 2) as EaseTier
   if (options.hasBinaryFiles) {
     easeFloor = Math.min(easeFloor, 2) as EaseTier
     reasons.push('Binary file changes require manual review.')
+    hardFloorReasons.push('Binary file changes require manual review.')
   }
   if (options.hasMergeConflicts) {
     easeFloor = 0
     reasons.push('Pull request has merge conflicts.')
+    hardFloorReasons.push('Pull request has merge conflicts.')
   }
 
   return {
@@ -266,7 +300,9 @@ export function evaluateMergeRiskFloor(
     prodLines,
     testFiles: testFileEntries.length,
     lockFiles: lockFileEntries.length,
+    hasLockfiles,
     isProseOnly,
     reasons,
+    ...(hardFloorReasons.length > 0 ? { hardFloorReasons } : {}),
   }
 }

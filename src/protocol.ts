@@ -897,6 +897,13 @@ export function parseReviewClassification(raw: unknown): Result<ReviewClassifica
   if (typeof raw.decisions.needsHuman !== 'boolean')
     return err({ _tag: 'Configuration', message: 'post_review classification.decisions.needsHuman must be a boolean.' })
 
+  let hasUnverifiedAssumptions: boolean | undefined
+  if (raw.decisions.hasUnverifiedAssumptions !== undefined && raw.decisions.hasUnverifiedAssumptions !== null) {
+    if (typeof raw.decisions.hasUnverifiedAssumptions !== 'boolean')
+      return err({ _tag: 'Configuration', message: 'post_review classification.decisions.hasUnverifiedAssumptions must be a boolean.' })
+    hasUnverifiedAssumptions = raw.decisions.hasUnverifiedAssumptions
+  }
+
   let question: string | undefined
   if (raw.decisions.question !== undefined && raw.decisions.question !== null) {
     if (typeof raw.decisions.question !== 'string' || raw.decisions.question.length > MAX_CLASSIFICATION_TEXT_CHARS)
@@ -945,6 +952,7 @@ export function parseReviewClassification(raw: unknown): Result<ReviewClassifica
     },
     decisions: {
       needsHuman: raw.decisions.needsHuman,
+      ...(hasUnverifiedAssumptions !== undefined ? { hasUnverifiedAssumptions } : {}),
       ...(question !== undefined ? { question } : {}),
     },
     ...(breakGlass !== undefined ? { breakGlass } : {}),

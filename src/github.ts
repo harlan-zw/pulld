@@ -88,6 +88,66 @@ export function mapGitHubPullRequestFiles(rawFiles: unknown): PullRequestFile[] 
   return files
 }
 
+/**
+ * Detects binary or non-line-auditable entries from GitHub's `/pulls/{n}/files` REST payload.
+ * GitHub omits `patch` and reports `additions: 0, deletions: 0` for binary files, mode-only
+ * changes, submodules, and empty files.
+ */
+export function hasGitHubPullRequestBinaryFile(rawFiles: unknown): boolean {
+  if (!Array.isArray(rawFiles))
+    return false
+  for (const entry of rawFiles) {
+    const obj = githubObject(entry)
+    if (!obj)
+      continue
+    if (obj.binary === true)
+      return true
+    const rawStatus = typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : 'modified'
+    const additions = typeof obj.additions === 'number' && Number.isFinite(obj.additions) && obj.additions >= 0
+      ? Math.trunc(obj.additions)
+      : 0
+    const deletions = typeof obj.deletions === 'number' && Number.isFinite(obj.deletions) && obj.deletions >= 0
+      ? Math.trunc(obj.deletions)
+      : 0
+    const hasPatch = typeof obj.patch === 'string' && obj.patch.length > 0
+    if (rawStatus !== 'unchanged' && additions === 0 && deletions === 0 && !hasPatch)
+      return true
+  }
+  return false
+}
+
+/**
+ * Returns true when every entry in GitHub's `/pulls/{n}/files` payload carries a non-empty
+ * textual `patch` diff (GitHub never emits a textual `patch` for binary files).
+ */
+export function everyGitHubPullRequestFileHasTextPatch(rawFiles: unknown): boolean {
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0)
+    return false
+  for (const entry of rawFiles) {
+    const obj = githubObject(entry)
+    if (!obj)
+      return false
+    if (obj.binary === true)
+      return false
+    if (typeof obj.patch !== 'string' || obj.patch.length === 0)
+      return false
+  }
+  return true
+}
+
+/** Returns true when `git diff --numstat` output contains any binary diff line (`-\t-\t<path>`). */
+export function hasBinaryNumstatEntry(numstatOutput: string): boolean {
+  for (const rawLine of numstatOutput.split(/\r?\n/)) {
+    const line = rawLine.trimEnd()
+    if (!line)
+      continue
+    const parts = line.split('\t')
+    if (parts.length >= 3 && parts[0] === '-' && parts[1] === '-')
+      return true
+  }
+  return false
+}
+
 export interface GitHubRestResponse {
   status: number
   data: unknown

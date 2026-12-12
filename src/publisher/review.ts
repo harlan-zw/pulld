@@ -1,10 +1,11 @@
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
+import { verifyGitCommitRangeBinaryStatus } from '../action/state.ts'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
-import { mapGitHubPullRequestFiles } from '../github.ts'
-import { evaluateMergeRiskFloor } from '../presets/merge-risk.ts'
+import { everyGitHubPullRequestFileHasTextPatch, hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from '../github.ts'
+import { evaluateMergeRiskFloor, isLockfilePath } from '../presets/merge-risk.ts'
 import { isBlockingFinding, resolvePullRequestValue } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
 import {
@@ -800,13 +801,56 @@ export async function publishEnableAutoMerge(
 
   if (options.mergeRiskPolicy) {
     const hasMergeConflicts = prObj.mergeable_state === 'dirty'
+    let hasBinaryFiles = options.hasBinaryFiles === true
+      || hasGitHubPullRequestBinaryFile(filesRes.value.items)
+    let binaryStatusUnknownReason: string | undefined
+    const wantsEnforceSoftFloor = options.classifierMode === 'enforce' && options.classifierSoftFloorApproved === true
+    if (!hasBinaryFiles && wantsEnforceSoftFloor && !everyGitHubPullRequestFileHasTextPatch(filesRes.value.items)) {
+      // GitHub omitted textual patch data for at least one file: verify binary status from git for the exact reviewed commits, or fail closed.
+      const gitBinaryStatus = await verifyGitCommitRangeBinaryStatus(
+        options.workspaceDir,
+        liveBaseSha || options.baseSha,
+        liveHeadSha || options.headSha,
+        options.runGit,
+      )
+      if (gitBinaryStatus === 'binary')
+        hasBinaryFiles = true
+      else if (gitBinaryStatus === 'unknown')
+        binaryStatusUnknownReason = 'Binary file status could not be verified for the reviewed commits.'
+    }
     const floor = evaluateMergeRiskFloor(prFiles, options.mergeRiskPolicy, {
       ...(options.protectedPaths ? { extraProtectedPaths: options.protectedPaths } : {}),
       ...(options.mergeRiskPolicy.ignorePaths ? { ignorePaths: options.mergeRiskPolicy.ignorePaths } : {}),
       ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
+      ...(hasBinaryFiles ? { hasBinaryFiles: true } : {}),
     })
-    if (floor.risk._tag !== 'Contained' || floor.hasProtectedPaths || floor.hasSensitivePaths || hasMergeConflicts) {
-      const detail = floor.reasons[0] ?? (floor.risk._tag !== 'Contained' ? floor.risk.reason : 'Pull request is not contained.')
+    const maxFiles = options.mergeRiskPolicy.maximumChangedFiles
+    const maxLines = options.mergeRiskPolicy.maximumChangedLines
+    const exceedsHardSizeCap = (maxFiles > 0 && floor.prodFiles > maxFiles * 2)
+      || (maxLines > 0 && floor.prodLines > maxLines * 2)
+    const hasHardFloorReasons = (floor.hardFloorReasons?.length ?? 0) > 0
+    const hardInvariantFailed = floor.hasProtectedPaths
+      || floor.hasSensitivePaths
+      || hasMergeConflicts
+      || hasBinaryFiles
+      || binaryStatusUnknownReason !== undefined
+      || floor.risk._tag === 'Sensitive'
+      || exceedsHardSizeCap
+      || hasHardFloorReasons
+    const hasTouchedLockfiles = prFiles.some(file => (
+      isLockfilePath(file.path) || (file.previousFilename !== null && isLockfilePath(file.previousFilename))
+    ))
+    const allowEnforceSoftFloor = wantsEnforceSoftFloor
+      && floor.risk._tag === 'Reviewable'
+      && !hasTouchedLockfiles
+      && floor.hasLockfiles !== true
+      && floor.lockFiles === 0
+      && !hardInvariantFailed
+    if (hardInvariantFailed || (floor.risk._tag !== 'Contained' && !allowEnforceSoftFloor)) {
+      const detail = binaryStatusUnknownReason
+        ?? floor.hardFloorReasons?.[0]
+        ?? floor.reasons[0]
+        ?? (floor.risk._tag !== 'Contained' ? floor.risk.reason : 'Pull request is not contained.')
       return err({
         _tag: 'Authorization',
         message: `Cannot enable auto-merge on PR #${proposal.prNumber}: ${detail}`,
