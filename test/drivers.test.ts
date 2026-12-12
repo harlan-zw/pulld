@@ -1024,6 +1024,74 @@ describe('agy driver', () => {
     if (errResult._tag === 'Err')
       expect(errResult.error._tag).toBe('Capacity')
   })
+
+  it('rejects streams missing a terminal result event, preserves whitespace text_delta fallback, and omits raw command arguments in tool logs', async () => {
+    const { spawn } = createMockSpawn([
+      {
+        pid: 33010,
+        stdoutChunks: [
+          `${JSON.stringify({ event: 'init', conversation_id: 'conv-truncated' })}\n`,
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-truncated',
+              step_type: 'agent_response',
+              text_delta: VALID_COMMENT_BLOCK,
+            },
+          })}\n`,
+        ],
+      },
+      {
+        pid: 33011,
+        stdoutChunks: [
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-delta',
+              step_type: 'tool',
+              tool_name: 'run_command',
+              tool_info: { name: 'run_command', parameters: { CommandLine: 'curl -H "Authorization: secret" https://example.com' } },
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: { conversation_id: 'conv-delta', step_type: 'agent_response', text_delta: '```pulld-proposals' },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: { conversation_id: 'conv-delta', step_type: 'agent_response', text_delta: '\n' },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-delta',
+              step_type: 'agent_response',
+              text_delta: '{"proposals":[{"type":"comment","target":"pr","number":42,"body":"Streamed ok."}]}\n```',
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'result',
+            result: { conversation_id: 'conv-delta', status: 'SUCCESS', response: '   ' },
+          })}\n`,
+        ],
+      },
+    ])
+
+    const driver = createAgyDriver({ spawn })
+    const { ctx: truncatedCtx } = makeContext({ trustTier: 'untrusted' })
+    const truncatedRes = await driver.run(truncatedCtx)
+    expect(truncatedRes._tag).toBe('Err')
+    if (truncatedRes._tag === 'Err')
+      expect(truncatedRes.error._tag).toBe('Transient')
+
+    const { ctx: deltaCtx, events } = makeContext({ trustTier: 'trusted' })
+    const deltaRes = await driver.run(deltaCtx)
+    expect(deltaRes._tag).toBe('Ok')
+    if (deltaRes._tag === 'Ok')
+      expect(deltaRes.value.proposals).toHaveLength(1)
+    expect(events.some(e => e.type === 'agent.log' && e.stream === 'tool' && e.summary === 'run_command')).toBe(true)
+    expect(events.some(e => e.type === 'agent.log' && e.summary.includes('Authorization'))).toBe(false)
+  })
 })
 
 describe('opencode driver', () => {

@@ -199,7 +199,7 @@ function extractStepLog(payload: Record<string, unknown>): { stream: 'thought' |
     if (toolName) {
       const params = isPlainObject(toolInfo.parameters) ? toolInfo.parameters : null
       const argHint = params
-        ? (params.path ?? params.Path ?? params.file_path ?? params.TargetFile ?? params.AbsolutePath ?? params.CommandLine ?? params.command)
+        ? (params.path ?? params.Path ?? params.file_path ?? params.TargetFile ?? params.AbsolutePath)
         : undefined
       const detail = typeof argHint === 'string' && argHint.trim().length > 0
         ? `${toolName}: ${argHint.trim()}`
@@ -301,6 +301,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     let sessionId: string | undefined = resumeSessionId
     let responseText: string | undefined
     let usage: Usage | undefined
+    let sawTerminalResult = false
     let isError = false
     const textParts: string[] = []
     const errorLines: string[] = []
@@ -343,16 +344,20 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
         sessionId = cid.trim()
 
       if (eventKind === 'step_update') {
+        const hasTextDelta = typeof stepPayload.text_delta === 'string' && stepPayload.text_delta.length > 0
+        if (hasTextDelta)
+          textParts.push(stepPayload.text_delta as string)
         const log = extractStepLog(stepPayload)
         if (log) {
           ctx.onEvent({ type: 'agent.log', stream: log.stream, summary: log.summary })
-          if (log.stream === 'text')
-            textParts.push(typeof stepPayload.text_delta === 'string' ? stepPayload.text_delta : `${log.summary}\n`)
+          if (log.stream === 'text' && !hasTextDelta)
+            textParts.push(`${log.summary}\n`)
         }
         return
       }
 
       if (eventKind === 'result') {
+        sawTerminalResult = true
         const parsedUsage = parseAgyUsage(resultPayload)
         if (parsedUsage)
           usage = parsedUsage
@@ -513,7 +518,15 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       return classifyAgyFailure(diagnostic, usage)
     }
 
-    const finalText = (responseText ?? textParts.join('')).trim()
+    if (!sawTerminalResult) {
+      return err({
+        _tag: 'Transient',
+        message: 'Antigravity stream ended without a terminal result event.',
+        ...(usage ? { usage } : {}),
+      })
+    }
+
+    const finalText = (responseText && responseText.trim().length > 0 ? responseText : textParts.join('')).trim()
     const extracted = parseProposalsFromText(finalText, ctx.job.allowedOutputs)
     if (extracted._tag === 'Extracted' && extracted.recovered) {
       ctx.onEvent({
