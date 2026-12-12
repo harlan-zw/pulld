@@ -2,6 +2,7 @@ import type { RequiredContextsRead } from './action/router.ts'
 import type { LoadStateIssueOptions, StateIssueComment, StateIssueContext } from './action/state.ts'
 import type { BuildVerifyEnvOptions, EnsureVerifyDependenciesOptions, VerifyExecutionInput, VerifyExecutionResult, VerifyRoundSummary } from './action/verify.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
+import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
 import type { PublisherIdentity } from './profile.ts'
 import type {
@@ -1852,6 +1853,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
         ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
         ...(collectedFiles.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
+        mergeRiskPolicy: repoConfig.policy.mergeRisk,
       })
       breakGlassRelaxNonEssential = classifierDecision.relaxNonEssentialGates
 
@@ -3826,6 +3828,35 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       else
         effectiveRequiredChecksEnforced = verifiedBlock.blocked
     }
+    const postReviewClassification = postReviewProposal
+      ? resolveReviewClassification(postReviewProposal.classification, postReviewProposal.body)
+      : undefined
+    const postReviewActiveFindings = postReviewProposal?.findings !== undefined
+      ? (dismissedFingerprints.size > 0
+          ? postReviewProposal.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
+          : postReviewProposal.findings)
+      : undefined
+    const postReviewClassifierMode: ClassifierMode | undefined = repoConfig.classifierMode
+      ?? (repoConfig.systemProfile !== undefined ? 'observe' : undefined)
+    const postReviewClassifierDecision: ClassifierPolicyDecision | undefined = mergeRiskFloor
+      && postReviewProposal
+      && postReviewClassifierMode !== undefined
+      && postReviewClassification !== undefined
+      ? evaluateClassifierPolicy({
+          floor: mergeRiskFloor,
+          classification: postReviewClassification,
+          mode: postReviewClassifierMode,
+          isRevert: Boolean(effectiveContextJson?.revertTarget),
+          labels: effectivePrLabels,
+          ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
+          ...(preFlightHasMergeConflicts ? { hasMergeConflicts: true } : {}),
+          ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
+          ...(postReviewActiveFindings !== undefined ? { findings: postReviewActiveFindings } : {}),
+          ...(postReviewActiveFindings === undefined && postReviewProposal.event === 'REQUEST_CHANGES' ? { blockingCount: 1 } : {}),
+          mergeRiskPolicy: repoConfig.policy.mergeRisk,
+        })
+      : undefined
+
     const governance = evaluatePostReviewGovernance({
       postReview: postReviewProposal,
       floor: mergeRiskFloor,
@@ -3838,6 +3869,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(effectivePrLabels.length > 0 ? { prLabels: effectivePrLabels } : {}),
       ...(repoConfig.autoMergeLabel ? { autoMergeLabel: repoConfig.autoMergeLabel } : {}),
       repairLineage: priorRepairLineage,
+      ...(postReviewClassifierDecision ? { classifierDecision: postReviewClassifierDecision } : {}),
+      ...(preFlightHasMergeConflicts ? { hasMergeConflicts: true } : {}),
+      ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
+      ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
     postReviewGovernance = governance
 
@@ -3917,12 +3952,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(valueAdjustments !== undefined ? { valueAdjustments } : {}),
             ...(visionFit !== undefined ? { visionFit } : {}),
             ...(scopeFit !== undefined ? { scopeFit } : {}),
-            ...(mergeRiskFloor
-              ? {
-                  easeFloor: mergeRiskFloor.easeFloor,
-                  risk: mergeRiskFloor.risk._tag,
-                  ...(mergeRiskFloor.reasons.length > 0 ? { riskReasons: [...mergeRiskFloor.reasons] } : {}),
-                }
+            ...(governance.effectiveFloor ?? mergeRiskFloor
+              ? (() => {
+                  const displayFloor = (governance.effectiveFloor ?? mergeRiskFloor)!
+                  return {
+                    easeFloor: displayFloor.easeFloor,
+                    risk: displayFloor.risk._tag,
+                    ...(displayFloor.reasons.length > 0 ? { riskReasons: [...displayFloor.reasons] } : {}),
+                  }
+                })()
               : {}),
             ...(repoConfig.policy.name ? { preset: repoConfig.policy.name } : {}),
             ...(backend ? { backend } : {}),
@@ -3966,24 +4004,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const observeShadowMarker: ObserveShadowMarkerState | undefined = (() => {
       const observeModeActive = repoConfig.classifierMode === 'observe'
         || (repoConfig.systemProfile !== undefined && repoConfig.classifierMode !== 'enforce')
-      if (!observeModeActive || !mergeRiskFloor || !postReviewProposal)
+      if (!observeModeActive || !mergeRiskFloor || !postReviewClassifierDecision)
         return undefined
-      const parsedClassification = resolveReviewClassification(postReviewProposal.classification, postReviewProposal.body)
-      if (!parsedClassification)
-        return undefined
-      const shadowEval = evaluateClassifierPolicy({
-        floor: mergeRiskFloor,
-        classification: parsedClassification,
-        mode: 'observe',
-        isRevert: Boolean(effectiveContextJson?.revertTarget),
-        labels: effectivePrLabels,
-        ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
-        ...(preFlightHasMergeConflicts ? { hasMergeConflicts: true } : {}),
-        ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
-      })
       const rank = { Contained: 0, Reviewable: 1, Sensitive: 2 } as const
       const floorTag = mergeRiskFloor.risk._tag
-      const shadowTag = shadowEval.shadowRisk._tag
+      const shadowTag = postReviewClassifierDecision.shadowRisk._tag
       const delta: ObserveShadowMarkerState['delta'] = rank[shadowTag] < rank[floorTag]
         ? 'would_relax'
         : rank[shadowTag] > rank[floorTag]
@@ -3998,6 +4023,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       autoMergeEnabled?: boolean
       repairLineage?: RepairLineageState
       observeShadow?: ObserveShadowMarkerState
+      classifierMode?: ClassifierMode
+      classifierSoftFloorApproved?: boolean
+      hasBinaryFiles?: boolean
     } = {}): SafeOutputsPublisher =>
       options.publisher ?? createSafeOutputsPublisher({
         repository: options.repository,
@@ -4032,6 +4060,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(extra.riskFlag ? { riskFlag: extra.riskFlag } : {}),
         ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
         ...(extra.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
+        ...(extra.classifierMode ? { classifierMode: extra.classifierMode } : {}),
+        ...(extra.classifierSoftFloorApproved === true ? { classifierSoftFloorApproved: true } : {}),
+        ...(extra.hasBinaryFiles === true ? { hasBinaryFiles: true } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
         jobId: effectiveJobId,
@@ -4092,7 +4123,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         log(`[pulld] system: Dropping enable_auto_merge proposal(s): ${governance.autoMergeDenyReason ?? 'safety gate not satisfied'}.`)
       }
       else {
-        const autoMergePublisher = buildPublisher()
+        const autoMergePublisher = buildPublisher({
+          ...(governance.classifierSoftFloorApproved
+            ? { classifierMode: 'enforce', classifierSoftFloorApproved: true }
+            : {}),
+          ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
+        })
         for (const autoMergeProposal of autoMergeProposals) {
           const autoMergeRes = await autoMergePublisher.publish(autoMergeProposal, options.signal)
           if (autoMergeRes._tag === 'Err') {
@@ -4388,6 +4424,11 @@ function mergeReviewClassifications(
     ...(next.architecture.invariantsChecked ?? []),
   ])]
   const needsHuman = current.decisions.needsHuman || next.decisions.needsHuman
+  const hasUnverifiedAssumptions = current.decisions.hasUnverifiedAssumptions === true || next.decisions.hasUnverifiedAssumptions === true
+    ? true
+    : (current.decisions.hasUnverifiedAssumptions !== undefined || next.decisions.hasUnverifiedAssumptions !== undefined
+        ? false
+        : undefined)
   const question = current.decisions.needsHuman
     ? (current.decisions.question ?? next.decisions.question)
     : (next.decisions.question ?? current.decisions.question)
@@ -4405,6 +4446,7 @@ function mergeReviewClassifications(
     },
     decisions: {
       needsHuman,
+      ...(hasUnverifiedAssumptions !== undefined ? { hasUnverifiedAssumptions } : {}),
       ...(question !== undefined ? { question } : {}),
     },
     ...(breakGlass !== undefined ? { breakGlass: { ...breakGlass } } : {}),

@@ -1,6 +1,8 @@
 import type { ArchitectureStatus, BreakGlassTrigger, FourAxisClassification, Result, RiskLevel, TaskFailure } from '../types.ts'
-import type { MergeRisk, MergeRiskFloorResult } from './merge-risk.ts'
+import type { MergeRisk, MergeRiskFloorResult, MergeRiskPolicy } from './merge-risk.ts'
+import type { ScoringFindingInput } from './scoring.ts'
 import { err, isPlainObject, ok } from '../types.ts'
+import { hasAdvisoryFindingRisk, isBlockingFinding } from './scoring.ts'
 
 export type { ArchitectureStatus, BreakGlassTrigger, FourAxisClassification, RiskLevel }
 
@@ -28,6 +30,16 @@ export interface ClassifierPolicyInput {
   breakGlassLabels?: readonly string[]
   hasMergeConflicts?: boolean
   hasBinaryFiles?: boolean
+  /** Findings from review; any blocking or advisory finding prevents Reviewable -> Contained relaxation. */
+  findings?: ReadonlyArray<Pick<ScoringFindingInput, 'severity' | 'confidence'>>
+  /** Explicit blocking finding count; prevents Reviewable -> Contained relaxation when > 0. */
+  blockingCount?: number
+  /** Active max changed files limit used for the 2x hard relaxation ceiling. */
+  maximumChangedFiles?: number
+  /** Active max changed lines limit used for the 2x hard relaxation ceiling. */
+  maximumChangedLines?: number
+  /** Optional merge risk policy providing maximumChangedFiles and maximumChangedLines for the 2x hard ceiling. */
+  mergeRiskPolicy?: Pick<MergeRiskPolicy, 'maximumChangedFiles' | 'maximumChangedLines'>
 }
 
 export interface ClassifierPolicyDecision {
@@ -158,12 +170,18 @@ function hasBreakGlassLabel(labels: readonly string[] | undefined, breakGlassLab
   return labels.some(label => allowed.has(label.trim().toLowerCase()))
 }
 
+const MERGE_RISK_RANK: Record<MergeRisk['_tag'], number> = {
+  Contained: 0,
+  Reviewable: 1,
+  Sensitive: 2,
+}
+
 /**
  * Evaluates the 4-axis classifier (`risk`, `architecture`, `decisions`, `breakGlass`)
  * alongside the deterministic floor.
  *
- * Hard security invariants (`hasProtectedPaths`, merge conflicts, binary diffs)
- * are never relaxed in any mode, including `enforce` and `breakGlass`.
+ * Hard security invariants (`hasProtectedPaths`, `hasSensitivePaths`, merge conflicts, binary diffs)
+ * are monotonically pinned at `Sensitive` and never relaxed in any mode, including `enforce` and `breakGlass`.
  */
 export function evaluateClassifierPolicy(input: ClassifierPolicyInput): ClassifierPolicyDecision {
   const reasons: string[] = []
@@ -181,45 +199,106 @@ export function evaluateClassifierPolicy(input: ClassifierPolicyInput): Classifi
   else if (breakGlassActive)
     reasons.push(`Break glass active (${breakGlassTrigger === 'revert' ? 'verified revert' : 'incident label'}): non-essential gates relaxed; CI and post-merge smoke remain required.`)
 
-  let shadowRisk: MergeRisk = input.floor.risk
+  const findingsBlockingCount = input.findings ? input.findings.filter(isBlockingFinding).length : 0
+  const effectiveBlockingCount = Math.max(input.blockingCount ?? 0, findingsBlockingCount)
+  const advisoryRisk = input.findings ? hasAdvisoryFindingRisk(input.findings) : false
 
-  if (input.floor.hasProtectedPaths) {
-    shadowRisk = input.floor.risk
-  }
-  else if (input.hasMergeConflicts || input.hasBinaryFiles) {
-    shadowRisk = input.floor.risk
+  const maxFiles = input.maximumChangedFiles ?? input.mergeRiskPolicy?.maximumChangedFiles
+  const maxLines = input.maximumChangedLines ?? input.mergeRiskPolicy?.maximumChangedLines
+  const exceedsHardFileCeiling = typeof maxFiles === 'number' && Number.isFinite(maxFiles) && maxFiles > 0 && input.floor.prodFiles > maxFiles * 2
+  const exceedsHardLineCeiling = typeof maxLines === 'number' && Number.isFinite(maxLines) && maxLines > 0 && input.floor.prodLines > maxLines * 2
+
+  const hasHardSensitiveMin = input.floor.hasProtectedPaths
+    || input.floor.hasSensitivePaths
+    || input.floor.risk._tag === 'Sensitive'
+    || input.hasMergeConflicts === true
+    || input.hasBinaryFiles === true
+
+  const hardSensitiveRisk: MergeRisk | undefined = hasHardSensitiveMin
+    ? (input.floor.risk._tag === 'Sensitive'
+        ? input.floor.risk
+        : {
+            _tag: 'Sensitive',
+            reason: input.hasMergeConflicts
+              ? 'Pull request has merge conflicts.'
+              : input.hasBinaryFiles
+                ? 'Binary file changes require manual review.'
+                : input.floor.reasons[0] ?? (input.floor.hasProtectedPaths
+                  ? 'Protected paths require human review.'
+                  : 'Sensitive paths require human review.'),
+          })
+    : undefined
+
+  const hasNonEmptyDiff = input.floor.prodFiles > 0 || input.floor.testFiles > 0 || input.floor.lockFiles > 0
+  const hasHardFloorReasons = (input.floor.hardFloorReasons?.length ?? 0) > 0
+
+  let relaxationBlocker: string | undefined
+  if (hasHardSensitiveMin)
+    relaxationBlocker = hardSensitiveRisk?.reason ?? 'Hard security floor prevents relaxation.'
+  else if (!hasNonEmptyDiff)
+    relaxationBlocker = 'Pull request changes no inspectable files.'
+  else if (effectiveBlockingCount > 0)
+    relaxationBlocker = `${effectiveBlockingCount} blocking finding(s) prevent relaxing merge risk to Contained.`
+  else if (advisoryRisk)
+    relaxationBlocker = 'Advisory finding risk prevents relaxing merge risk to Contained.'
+  else if (exceedsHardFileCeiling)
+    relaxationBlocker = `Changed production files (${input.floor.prodFiles}) exceed the 2x hard ceiling (${maxFiles! * 2}).`
+  else if (exceedsHardLineCeiling)
+    relaxationBlocker = `Changed production lines (${input.floor.prodLines}) exceed the 2x hard ceiling (${maxLines! * 2}).`
+  else if (hasHardFloorReasons)
+    relaxationBlocker = input.floor.hardFloorReasons![0]
+
+  const canRelaxToContained = relaxationBlocker === undefined
+
+  let shadowRisk: MergeRisk = hardSensitiveRisk ?? input.floor.risk
+
+  if (input.floor.hasProtectedPaths || input.hasMergeConflicts || input.hasBinaryFiles) {
+    shadowRisk = hardSensitiveRisk!
   }
   else if (input.classification) {
     const c = input.classification
+    let candidateRisk: MergeRisk = shadowRisk
     if (c.risk.level === 'high' || c.architecture.status === 'violated') {
       const reason = c.architecture.status === 'violated'
         ? `Architecture invariant violated: ${c.architecture.reason}`
         : `Classifier rated risk high: ${c.risk.reason}`
-      shadowRisk = { _tag: 'Sensitive', reason }
+      candidateRisk = { _tag: 'Sensitive', reason }
       reasons.push(reason)
     }
-    else if (c.decisions.needsHuman) {
-      const reason = c.decisions.question
-        ? `Human decision required: ${c.decisions.question}`
-        : 'Classifier flagged a design or product decision requiring human input.'
-      shadowRisk = { _tag: 'Reviewable', reason }
+    else if (c.decisions.needsHuman || c.decisions.hasUnverifiedAssumptions === true) {
+      const reason = c.decisions.needsHuman
+        ? (c.decisions.question
+            ? `Human decision required: ${c.decisions.question}`
+            : 'Classifier flagged a design or product decision requiring human input.')
+        : 'Classifier flagged unverified assumptions requiring human review.'
+      candidateRisk = { _tag: 'Reviewable', reason }
       reasons.push(reason)
     }
     else if (c.risk.level === 'medium' || c.architecture.status === 'concern') {
       const reason = c.architecture.status === 'concern'
         ? `Architecture concern: ${c.architecture.reason}`
         : `Classifier rated risk medium: ${c.risk.reason}`
-      shadowRisk = { _tag: 'Reviewable', reason }
+      candidateRisk = { _tag: 'Reviewable', reason }
       reasons.push(reason)
     }
-    else if (c.risk.level === 'low' && c.architecture.status === 'preserved' && !input.floor.hasSensitivePaths) {
-      // Soft size/file/test floor can relax to Contained when classifier confirms low risk + preserved invariants.
-      shadowRisk = { _tag: 'Contained' }
-      if (input.floor.risk._tag !== 'Contained')
-        reasons.push(`Classifier confirmed low risk and preserved invariants (${c.risk.reason}); soft size/path floor would relax to Contained.`)
+    else if (c.risk.level === 'low' && c.architecture.status === 'preserved') {
+      if (canRelaxToContained) {
+        candidateRisk = { _tag: 'Contained' }
+        if (input.floor.risk._tag !== 'Contained')
+          reasons.push(`Classifier confirmed low risk and preserved invariants (${c.risk.reason}); soft size/path floor would relax to Contained.`)
+      }
+      else if (input.floor.risk._tag === 'Reviewable' && relaxationBlocker) {
+        reasons.push(`Classifier low-risk relaxation blocked: ${relaxationBlocker}`)
+      }
     }
+
+    // Enforce monotonicity: never downgrade below Sensitive when hard sensitive floor is active.
+    if (hardSensitiveRisk && MERGE_RISK_RANK[candidateRisk._tag] < MERGE_RISK_RANK.Sensitive)
+      shadowRisk = hardSensitiveRisk
+    else
+      shadowRisk = candidateRisk
   }
-  else if (breakGlassActive && !input.floor.hasSensitivePaths && input.floor.risk._tag === 'Reviewable') {
+  else if (breakGlassActive && canRelaxToContained && input.floor.risk._tag === 'Reviewable') {
     shadowRisk = { _tag: 'Contained' }
   }
 
@@ -266,6 +345,8 @@ export function buildFourAxisClassifierPrompt(
     lines.push('Break glass is active: prioritize safety-critical defects and rollback regressions; skip non-essential style or conformance nits.')
   if (options?.mode === 'observe')
     lines.push('Classifier policy mode is observe (shadow): report classification objectively without forcing extra findings.')
+  else if (options?.mode === 'enforce')
+    lines.push('Classifier policy mode is enforce: classification directly governs merge risk and auto-merge eligibility; set decisions.hasUnverifiedAssumptions when key assumptions are unverified.')
   return lines.join(' ')
 }
 

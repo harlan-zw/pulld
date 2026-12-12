@@ -607,6 +607,12 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
         requestedUrls.push(url)
         const headers = new Headers(init?.headers)
         authHeaders.push(headers.get('authorization') ?? '')
+        if (url.includes('/git/ref/heads/')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/main',
+            object: { sha: shaA, type: 'commit' },
+          }), { status: 200 })
+        }
         if (url.includes('/actions/workflows?')) {
           return new Response(JSON.stringify({
             total_count: 1,
@@ -646,12 +652,15 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
       'https://api.github.com/repos/harlan-zw/gscdump.com/actions/runs?branch=main&per_page=20',
       'https://api.github.com/repos/harlan-zw/gscdump.com/actions/workflows?per_page=100',
       'https://api.github.com/repos/harlan-zw/gscdump.com/actions/runs?per_page=100',
+      'https://api.github.com/repos/harlan-zw/gscdump.com/git/ref/heads/main',
     ])
     expect(authHeaders).toEqual([
       'Bearer ghs_test_actions_read_token',
       'Bearer ghs_test_actions_read_token',
       'Bearer ghs_test_actions_read_token',
+      'Bearer ghs_test_actions_read_token',
     ])
+    expect(okSnapshot.branchHeadSha).toBe(shaA)
     expect(okSnapshot.workflowRuns).toMatchObject({
       _tag: 'Available',
       truncated: false,
@@ -982,6 +991,12 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
       fetch: (async (input: string | URL | Request) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         requestedUrls.push(url)
+        if (url.includes('/git/ref/heads/')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/main',
+            object: { sha: shaA, type: 'commit' },
+          }), { status: 200 })
+        }
         if (url.includes('/actions/workflows?')) {
           return new Response(JSON.stringify({
             total_count: 4,
@@ -1121,6 +1136,7 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
       'https://api.github.com/repos/harlan-zw/skilld.dev/actions/runs?branch=main&per_page=20',
       'https://api.github.com/repos/harlan-zw/skilld.dev/actions/workflows?per_page=100',
       'https://api.github.com/repos/harlan-zw/skilld.dev/actions/runs?per_page=100',
+      'https://api.github.com/repos/harlan-zw/skilld.dev/git/ref/heads/main',
       'https://api.github.com/repos/harlan-zw/skilld.dev/actions/workflows/2/runs?per_page=10',
       'https://api.github.com/repos/harlan-zw/skilld.dev/actions/workflows/3/runs?per_page=10',
     ])
@@ -1246,6 +1262,12 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         if (url.includes('/actions/runs?branch=main'))
           return mainResponse()
+        if (url.includes('/git/ref/heads/')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/main',
+            object: { sha: shaA, type: 'commit' },
+          }), { status: 200 })
+        }
         if (url.includes('/actions/workflows?')) {
           return new Response(JSON.stringify({
             total_count: 1,
@@ -1392,6 +1414,12 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
         if (url.includes('/actions/runs?branch=main'))
           return new Response(JSON.stringify({ total_count: 0, workflow_runs: [] }), { status: 200 })
+        if (url.includes('/git/ref/heads/')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/main',
+            object: { sha: shaA, type: 'commit' },
+          }), { status: 200 })
+        }
         if (url.includes('/actions/workflows?')) {
           return new Response(JSON.stringify({
             total_count: 2,
@@ -1465,6 +1493,12 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
                 updated_at: '2026-12-01T01:02:00Z',
               },
             ],
+          }), { status: 200 })
+        }
+        if (url.includes('/git/ref/heads/')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/main',
+            object: { sha: shaA, type: 'commit' },
           }), { status: 200 })
         }
         if (url.includes('/actions/workflows?')) {
@@ -1613,5 +1647,133 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
     expect(unresolvedGlobalPage.latestByWorkflow?._tag).toBe('Available')
     if (unresolvedGlobalPage.latestByWorkflow?._tag === 'Available')
       expect(unresolvedGlobalPage.latestByWorkflow.truncated).toBe(true)
+  })
+
+  it('collects validated branchHeadSha, URL-encodes branch names, omits on errors/invalid SHA, and keeps 60 KiB cap', async () => {
+    const requestedUrls: string[] = []
+    const mainRunsBody = {
+      total_count: 1,
+      workflow_runs: [
+        {
+          id: 970,
+          workflow_id: 1,
+          name: 'Deploy',
+          head_branch: 'release/v1',
+          head_repository: { full_name: 'harlan-zw/unlighthouse.dev' },
+          head_sha: shaA,
+          event: 'push',
+          status: 'completed',
+          conclusion: 'success',
+          created_at: '2026-12-12T01:50:00Z',
+          updated_at: '2026-12-12T01:52:00Z',
+        },
+      ],
+    }
+
+    const withEncodedBranch = await collectMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/unlighthouse.dev',
+      branch: 'release/v1',
+      githubToken: 'ghs_test_token',
+      now: () => Date.parse(observedAt),
+      fetch: (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        requestedUrls.push(url)
+        if (url.includes('/git/ref/heads/release%2Fv1'))
+          return new Response(JSON.stringify({ object: { sha: shaB } }), { status: 200 })
+        if (url.includes('/actions/workflows?')) {
+          return new Response(JSON.stringify({
+            total_count: 1,
+            workflows: [{ id: 1, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' }],
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify(mainRunsBody), { status: 200 })
+      }) as unknown as typeof globalThis.fetch,
+    })
+
+    expect(requestedUrls).toContain('https://api.github.com/repos/harlan-zw/unlighthouse.dev/git/ref/heads/release%2Fv1')
+    expect(withEncodedBranch.branchHeadSha).toBe(shaB)
+    expect(withEncodedBranch.workflowRuns._tag).toBe('Available')
+    expect(withEncodedBranch.latestByWorkflow?._tag).toBe('Available')
+
+    // Invalid ref SHA (short/non-hex) and HTTP failure omit branchHeadSha cleanly without failing workflowRuns or latestByWorkflow.
+    for (const refResponder of [
+      () => new Response(JSON.stringify({ object: { sha: 'abc123' } }), { status: 200 }),
+      () => new Response(JSON.stringify({ object: { sha: 'z'.repeat(40) } }), { status: 200 }),
+      () => new Response('Not Found', { status: 404 }),
+      () => { throw new Error('network down') },
+    ]) {
+      const degraded = await collectMainBranchWorkflowRunsSnapshot({
+        repository: 'harlan-zw/unlighthouse.dev',
+        branch: 'release/v1',
+        githubToken: 'ghs_test_token',
+        now: () => Date.parse(observedAt),
+        fetch: (async (input: string | URL | Request) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+          if (url.includes('/git/ref/heads/'))
+            return refResponder()
+          if (url.includes('/actions/workflows?')) {
+            return new Response(JSON.stringify({
+              total_count: 1,
+              workflows: [{ id: 1, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' }],
+            }), { status: 200 })
+          }
+          return new Response(JSON.stringify(mainRunsBody), { status: 200 })
+        }) as unknown as typeof globalThis.fetch,
+      })
+
+      expect(degraded.branchHeadSha).toBeUndefined()
+      expect('branchHeadSha' in degraded).toBe(false)
+      expect(degraded.workflowRuns._tag).toBe('Available')
+      expect(degraded.latestByWorkflow?._tag).toBe('Available')
+    }
+
+    // 60 KiB serialized size guard stays intact with branchHeadSha present.
+    const hugeRuns = Array.from({ length: 20 }, (_, i) => ({
+      id: 1000 + i,
+      workflow_id: 1,
+      name: `${'X'.repeat(480)}-${i}`,
+      head_branch: 'main',
+      head_repository: { full_name: 'harlan-zw/unlighthouse.dev' },
+      head_sha: shaA,
+      event: 'push',
+      status: 'completed',
+      conclusion: 'success',
+      created_at: '2026-12-12T01:50:00Z',
+      updated_at: '2026-12-12T01:52:00Z',
+    }))
+    const bounded = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/unlighthouse.dev',
+      branch: 'main',
+      branchHeadSha: shaB,
+      observedAt,
+      payload: { total_count: 20, workflow_runs: hugeRuns },
+      workflowsPayload: {
+        total_count: 30,
+        workflows: Array.from({ length: 30 }, (_, i) => ({
+          id: i + 1,
+          name: `${'W'.repeat(450)}-${i}`,
+          path: `.github/workflows/${'p'.repeat(200)}-${i}.yml`,
+          state: 'active',
+        })),
+      },
+      allRunsPayload: {
+        total_count: 30,
+        workflow_runs: Array.from({ length: 30 }, (_, i) => ({
+          id: 2000 + i,
+          workflow_id: i + 1,
+          name: `${'W'.repeat(450)}-${i}`,
+          head_branch: 'main',
+          head_repository: { full_name: 'harlan-zw/unlighthouse.dev' },
+          head_sha: shaA,
+          event: 'push',
+          status: 'completed',
+          conclusion: 'success',
+          created_at: '2026-12-12T01:50:00Z',
+          updated_at: '2026-12-12T01:52:00Z',
+        })),
+      },
+    })
+    expect(bounded.branchHeadSha).toBe(shaB)
+    expect(Buffer.byteLength(`${JSON.stringify(bounded, null, 2)}\n`, 'utf8')).toBeLessThanOrEqual(60 * 1024)
   })
 })

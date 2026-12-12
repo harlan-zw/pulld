@@ -977,6 +977,253 @@ describe('structured post_review classification in observe mode', () => {
     expect(postedComments).toHaveLength(1)
     expect(postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Contained","shadow":"Sensitive","delta":"would_escalate"} -->')
   })
+
+  it('enforces classifierMode: enforce end-to-end in runAction for escalation, soft-floor relaxation, and Sensitive monotonicity', async () => {
+    const runEnforceCase = async (options: {
+      files: Array<{ filename: string, status: string, additions: number, deletions: number }>
+      proposals: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
+    }) => {
+      const repoDir = await makeTempDir('pulld-enforce-class-')
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' })
+      await writeFile(join(repoDir, '.pulld.yaml'), 'preset: balanced\nautoMerge: true\nclassifierMode: enforce\n', 'utf8')
+      execFileSync('git', ['add', '.pulld.yaml'], { cwd: repoDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '-m', 'chore: add enforce classifier policy'], { cwd: repoDir, stdio: 'ignore' })
+
+      let lastJobId = ''
+      const postedComments: string[] = []
+      let autoMergeGraphqlCalls = 0
+      const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+
+      const mockFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (method === 'POST' && url.endsWith('/v1/jobs')) {
+          const submitted = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          lastJobId = String(submitted.id ?? '')
+          return new Response(JSON.stringify({ id: lastJobId }), { status: 201 })
+        }
+        if (url.endsWith('/pulls/29')) {
+          return new Response(JSON.stringify({
+            number: 29,
+            state: 'open',
+            node_id: 'PR_kwDO_29',
+            mergeable_state: 'clean',
+            base: { ref: 'main', sha: '1111111111111111111111111111111111111111' },
+            head: { ref: 'feat/enforce', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes('/pulls/29/files'))
+          return new Response(JSON.stringify(options.files), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (url.includes(`/commits/${headSha}/check-runs`)) {
+          return new Response(JSON.stringify({
+            check_runs: [{ name: 'CI / test', status: 'completed', conclusion: 'success' }],
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes(`/commits/${headSha}/status`))
+          return new Response(JSON.stringify({ state: 'success', statuses: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (url.includes('/rules/branches/main'))
+          return new Response(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI / test' }] } }]), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (url.includes('/branches/main'))
+          return new Response(JSON.stringify({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } }), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (method === 'GET' && url.includes('/issues/29/comments'))
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (method === 'POST' && url.includes('/issues/29/comments')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+          postedComments.push(body.body ?? '')
+          return new Response(JSON.stringify({ id: 701, html_url: 'https://github.com/harlan-zw/pulld/pull/29#issuecomment-701' }), { status: 201, headers: { 'content-type': 'application/json' } })
+        }
+        if (method === 'PATCH' && url.includes('/issues/comments/701')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+          postedComments.push(body.body ?? '')
+          return new Response(JSON.stringify({ id: 701, html_url: 'https://github.com/harlan-zw/pulld/pull/29#issuecomment-701' }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (method === 'POST' && url.includes('/graphql')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string }
+          if (body.query?.includes('enablePullRequestAutoMerge')) {
+            autoMergeGraphqlCalls++
+            return new Response(JSON.stringify({
+              data: {
+                enablePullRequestAutoMerge: {
+                  pullRequest: {
+                    id: 'PR_kwDO_29',
+                    baseRefName: 'main',
+                    baseRefOid: '1111111111111111111111111111111111111111',
+                    headRefOid: headSha,
+                    autoMergeRequest: { enabledAt: '2026-12-12T00:00:00Z', mergeMethod: 'SQUASH' },
+                  },
+                },
+              },
+            }), { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+          return new Response(JSON.stringify({ data: {} }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (method === 'POST' && url.includes('/check-runs'))
+          return new Response(JSON.stringify({ id: 929 }), { status: 201, headers: { 'content-type': 'application/json' } })
+        if (method === 'PATCH' && url.includes('/check-runs/929'))
+          return new Response(JSON.stringify({ id: 929 }), { status: 200, headers: { 'content-type': 'application/json' } })
+        return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+
+      const res = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha,
+        workspaceDir: repoDir,
+        baseRef: 'main',
+        trigger: 'pr_review',
+        prNumber: 29,
+        prompt: 'Review this PR.',
+        allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+        skipSnapshot: true,
+        postWorkingComment: false,
+        autoRepair: false,
+        relayToken: 'static-client-token',
+        appAuth: makeMockAppAuth(),
+        fetch: mockFetch,
+        onLog: () => {},
+        createWebSocket: (url) => {
+          const sock = new MockReviewSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = lastJobId
+            const emit = (seq: number, payload: JobEventPayload) => {
+              sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+            }
+            emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+            options.proposals.forEach((proposal, idx) => {
+              emit(idx + 2, { type: 'job.proposal', round: 1, proposal })
+            })
+            emit(options.proposals.length + 2, { type: 'job.completed', status: 'succeeded' })
+          })
+          return sock
+        },
+      })
+
+      return { res, postedComments, autoMergeGraphqlCalls }
+    }
+
+    // 1. Contained floor escalated to Sensitive -> blocks auto-merge, renders Delicate, no observe-shadow marker.
+    const escalatedSensitive = await runEnforceCase({
+      files: [
+        { filename: 'src/helper.ts', status: 'modified', additions: 10, deletions: 2 },
+        { filename: 'test/helper.test.ts', status: 'modified', additions: 8, deletions: 0 },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 82,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'high', reason: 'Alters shared retry invariant.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(escalatedSensitive.res._tag).toBe('Ok')
+    expect(escalatedSensitive.autoMergeGraphqlCalls).toBe(0)
+    expect(escalatedSensitive.postedComments[0]).toContain('⚪ **Delicate**')
+    expect(escalatedSensitive.postedComments[0]).not.toContain('pulld:observe-shadow')
+
+    // 2. Soft-floor Reviewable (missing test) relaxed to Contained -> enables auto-merge end-to-end.
+    const relaxedSoftFloor = await runEnforceCase({
+      files: [
+        { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2 },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 78,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'low', reason: 'Isolated display label tweak.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(relaxedSoftFloor.res._tag).toBe('Ok')
+    expect(relaxedSoftFloor.autoMergeGraphqlCalls).toBe(1)
+    expect(relaxedSoftFloor.postedComments.at(-1)).toContain('🟢 **Ready** · auto-merge · V78')
+
+    // 3. Contained floor escalated to Reviewable -> blocks auto-merge and renders Review badge.
+    const escalatedReviewable = await runEnforceCase({
+      files: [
+        { filename: 'src/helper.ts', status: 'modified', additions: 10, deletions: 2 },
+        { filename: 'test/helper.test.ts', status: 'modified', additions: 8, deletions: 0 },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'medium', reason: 'Changes public timeout behavior.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(escalatedReviewable.res._tag).toBe('Ok')
+    expect(escalatedReviewable.autoMergeGraphqlCalls).toBe(0)
+    expect(escalatedReviewable.postedComments[0]).toContain('⚪ **Review**')
+
+    // 4. Sensitive path rated medium stays Delicate and blocks auto-merge (monotonic).
+    const monotonicSensitive = await runEnforceCase({
+      files: [
+        { filename: 'src/auth/token.ts', status: 'modified', additions: 8, deletions: 2 },
+        { filename: 'test/auth.test.ts', status: 'modified', additions: 10, deletions: 0 },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'medium', reason: 'Token expiry helper tweak.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(monotonicSensitive.res._tag).toBe('Ok')
+    expect(monotonicSensitive.autoMergeGraphqlCalls).toBe(0)
+    expect(monotonicSensitive.postedComments[0]).toContain('⚪ **Delicate**')
+  })
 })
 
 describe('incomplete required security pass fails closed', () => {

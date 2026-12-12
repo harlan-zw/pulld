@@ -702,6 +702,7 @@ describe('parseJobSpec', () => {
         },
         decisions: {
           needsHuman: true,
+          hasUnverifiedAssumptions: true,
           question: 'Confirm fallback for sk-ant-1234567890?',
         },
         breakGlass: {
@@ -718,6 +719,7 @@ describe('parseJobSpec', () => {
       if (scrubbed.type === 'post_review') {
         expect(scrubbed.classification?.risk.reason).toBe('Touches auth token ghp_***.')
         expect(scrubbed.classification?.architecture.reason).toBe('Relaxes check near Bearer ***.')
+        expect(scrubbed.classification?.decisions.hasUnverifiedAssumptions).toBe(true)
         expect(scrubbed.classification?.decisions.question).toBe('Confirm fallback for sk-ant-***?')
         expect(scrubbed.classification?.breakGlass?.reason).toBe('Reverting incident ghp_***.')
       }
@@ -750,6 +752,7 @@ describe('parseJobSpec', () => {
       { ...baseClassification, architecture: { status: 'preserved', reason: '' } },
       { ...baseClassification, architecture: { status: 'preserved', reason: 'ok', invariantsChecked: [''] } },
       { ...baseClassification, decisions: { needsHuman: 'no' } },
+      { ...baseClassification, decisions: { needsHuman: false, hasUnverifiedAssumptions: 'yes' } },
       { ...baseClassification, decisions: { needsHuman: true, question: 123 } },
       { ...baseClassification, breakGlass: { active: 'yes' } },
       { ...baseClassification, breakGlass: { active: true, trigger: 'hotfix' } },

@@ -1135,4 +1135,163 @@ describe('report_harness_issue handling in runAction', () => {
     expect(lowerPreservesOwnSignals).toContain('🟢 **Ready** · V73')
     expect(lowerPreservesOwnSignals).toContain('impact 70 · craft 76 · proof 74')
   })
+
+  it('enforces classifierMode: enforce in evaluatePostReviewGovernance while preserving observe mode behavior', () => {
+    const balanced = BUILTIN_REVIEW_POLICIES.balanced
+    const observeConfig = { ...defaultRepoPulldConfig(), autoMerge: true, classifierMode: 'observe' as const }
+    const enforceConfig = { ...defaultRepoPulldConfig(), autoMerge: true, classifierMode: 'enforce' as const }
+
+    const containedFloor = evaluateMergeRiskFloor([
+      { path: 'src/util.ts', status: 'modified', additions: 10, deletions: 2, previousFilename: null },
+      { path: 'test/util.test.ts', status: 'modified', additions: 12, deletions: 0, previousFilename: null },
+    ], balanced.mergeRisk)
+    const missingTestFloor = evaluateMergeRiskFloor([
+      { path: 'src/ui.ts', status: 'modified', additions: 10, deletions: 2, previousFilename: null },
+    ], balanced.mergeRisk)
+    const sensitiveFloor = evaluateMergeRiskFloor([
+      { path: 'src/auth/session.ts', status: 'modified', additions: 8, deletions: 2, previousFilename: null },
+      { path: 'test/auth.test.ts', status: 'modified', additions: 12, deletions: 0, previousFilename: null },
+    ], balanced.mergeRisk)
+
+    // 1. Observe mode: high risk classification does NOT change active gate.
+    const observeEscalation = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 301,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        classification: {
+          risk: { level: 'high', reason: 'Subtle state machine regression risk.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: false },
+        },
+      },
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: observeConfig,
+      ciStatus: 'passed',
+    })
+    expect(observeEscalation.autoMergeAllowed).toBe(true)
+    expect(observeEscalation.riskFlag).toBeUndefined()
+
+    // 2. Enforce mode: Contained -> Sensitive blocks auto-merge and upgrades badge to Delicate.
+    const enforceSensitive = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 302,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        classification: {
+          risk: { level: 'high', reason: 'Subtle state machine regression risk.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: false },
+        },
+      },
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+    })
+    expect(enforceSensitive.autoMergeAllowed).toBe(false)
+    expect(enforceSensitive.autoMergeDenyReason).toContain('Sensitive')
+    expect(enforceSensitive.riskFlag).toMatchObject({ kind: 'delicate' })
+    expect(enforceSensitive.assessment?.verdict).toBe('Delicate')
+
+    // 3. Enforce mode: Contained -> Reviewable blocks auto-merge and upgrades badge to Review.
+    const enforceReviewable = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 303,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        classification: {
+          risk: { level: 'medium', reason: 'Changes public retry timeout behavior.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: false },
+        },
+      },
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+    })
+    expect(enforceReviewable.autoMergeAllowed).toBe(false)
+    expect(enforceReviewable.autoMergeDenyReason).toContain('Reviewable')
+    expect(enforceReviewable.riskFlag).toMatchObject({ kind: 'review' })
+    expect(enforceReviewable.assessment?.verdict).toBe('Review')
+
+    // 4. Enforce mode: soft-floor Reviewable (missing test) safely relaxes to Contained and allows auto-merge.
+    const enforceRelaxed = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 304,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 78,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        classification: {
+          risk: { level: 'low', reason: 'Minor CSS tweak with zero runtime logic.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+        },
+      },
+      floor: missingTestFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+    })
+    expect(enforceRelaxed.autoMergeAllowed).toBe(true)
+    expect(enforceRelaxed.classifierSoftFloorApproved).toBe(true)
+    expect(enforceRelaxed.riskFlag).toBeUndefined()
+
+    // 5. Enforce mode: Sensitive path rated medium stays Delicate and blocks auto-merge (monotonic).
+    const enforceMonotonic = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 305,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        classification: {
+          risk: { level: 'medium', reason: 'Session token helper update.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: false },
+        },
+      },
+      floor: sensitiveFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+    })
+    expect(enforceMonotonic.autoMergeAllowed).toBe(false)
+    expect(enforceMonotonic.classifierSoftFloorApproved).toBe(false)
+    expect(enforceMonotonic.riskFlag).toMatchObject({ kind: 'delicate' })
+  })
 })

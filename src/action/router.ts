@@ -1,5 +1,6 @@
 import type { GitHubRestHelper } from '../github.ts'
-import type { MergeRiskFloorResult } from '../presets/merge-risk.ts'
+import type { ClassifierPolicyDecision } from '../presets/classifier.ts'
+import type { EaseTier, MergeRiskFloorResult } from '../presets/merge-risk.ts'
 import type { CiEvidenceStatus, PullRequestAssessment } from '../presets/scoring.ts'
 import type { AgentBackend, JobTrigger, ReviewFindingProposal, SafeOutputProposal, SafeOutputType, TrustTier } from '../protocol.ts'
 import type { RepoPulldConfig } from '../repo-policy.ts'
@@ -7,6 +8,7 @@ import type { RepairLineageState, ReviewRiskFlag } from '../review-format.ts'
 import type { JsonObject, WorthTier } from '../types.ts'
 import { readFile } from 'node:fs/promises'
 import { githubId, githubObject } from '../github-auth.ts'
+import { evaluateClassifierPolicy, resolveReviewClassification } from '../presets/classifier.ts'
 import { isLockfilePath, isProsePath, isTestFilePath } from '../presets/merge-risk.ts'
 import { assessPullRequest, hasAdvisoryFindingRisk, isBlockingFinding, resolvePullRequestValue, sanitizeConfidence, sortReviewFindings } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
@@ -616,6 +618,12 @@ export function evaluatePostReviewGovernance(input: {
   prLabels?: readonly string[]
   autoMergeLabel?: string
   repairLineage?: RepairLineageState
+  /** Optional pre-evaluated 4-axis classifier decision; derived automatically when omitted in enforce mode. */
+  classifierDecision?: ClassifierPolicyDecision
+  /** Optional pre-flight flags used when deriving classifierDecision inside governance. */
+  hasMergeConflicts?: boolean
+  hasBinaryFiles?: boolean
+  isRevert?: boolean
 }): {
   riskFlag: ReviewRiskFlag | undefined
   autoMergeAllowed: boolean
@@ -629,6 +637,9 @@ export function evaluatePostReviewGovernance(input: {
   repairRound: number
   repeatedBlockingFindings: number
   repeatedFingerprints: string[]
+  effectiveFloor: MergeRiskFloorResult | undefined
+  classifierDecision: ClassifierPolicyDecision | undefined
+  classifierSoftFloorApproved: boolean
 } {
   const { postReview, floor, trustTier, dismissedFingerprints, repoConfig } = input
   const ciStatus: GovernanceCiStatus = input.ciStatus ?? 'pending'
@@ -646,10 +657,78 @@ export function evaluatePostReviewGovernance(input: {
       ? 1
       : 0
   const advisoryRisk = activeFindings !== undefined ? hasAdvisoryFindingRisk(activeFindings) : false
+  const resolvedClassification = postReview
+    ? resolveReviewClassification(postReview.classification, postReview.body)
+    : undefined
+  const classifierDecision: ClassifierPolicyDecision | undefined = input.classifierDecision
+    ?? (floor && repoConfig.classifierMode === 'enforce' && resolvedClassification
+      ? evaluateClassifierPolicy({
+          floor,
+          classification: resolvedClassification,
+          mode: 'enforce',
+          ...(input.isRevert ? { isRevert: true } : {}),
+          ...(input.prLabels ? { labels: input.prLabels } : {}),
+          ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
+          ...(input.hasMergeConflicts ? { hasMergeConflicts: true } : {}),
+          ...(input.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
+          ...(activeFindings !== undefined ? { findings: activeFindings } : {}),
+          blockingCount,
+          mergeRiskPolicy: repoConfig.policy.mergeRisk,
+        })
+      : undefined)
+
+  const classifierEnforced = classifierDecision?.mode === 'enforce' && floor !== undefined
+  const classifierRelaxedToContained = classifierEnforced
+    && floor.risk._tag === 'Reviewable'
+    && classifierDecision.effectiveRisk._tag === 'Contained'
+    && !floor.hasProtectedPaths
+    && !floor.hasSensitivePaths
+  const classifierEscalatedToReviewable = classifierEnforced
+    && floor.risk._tag === 'Contained'
+    && classifierDecision.effectiveRisk._tag === 'Reviewable'
+
+  const effectiveFloor: MergeRiskFloorResult | undefined = (() => {
+    if (!floor || !classifierEnforced)
+      return floor
+    const effectiveRisk = classifierDecision.effectiveRisk
+    if (effectiveRisk._tag === 'Sensitive') {
+      return {
+        ...floor,
+        risk: effectiveRisk,
+        easeFloor: Math.min(floor.easeFloor, 2) as EaseTier,
+        reasons: floor.risk._tag !== 'Sensitive'
+          ? [effectiveRisk.reason, ...floor.reasons]
+          : floor.reasons,
+      }
+    }
+    if (effectiveRisk._tag === 'Reviewable') {
+      return {
+        ...floor,
+        risk: effectiveRisk,
+        easeFloor: Math.min(floor.easeFloor, 3) as EaseTier,
+        reasons: floor.risk._tag === 'Contained'
+          ? [effectiveRisk.reason, ...floor.reasons]
+          : floor.reasons,
+      }
+    }
+    if (classifierRelaxedToContained) {
+      const liftedEase: EaseTier = floor.easeFloor === 3
+        ? ((floor.prodFiles > 4 || floor.prodLines > 150) ? 4 : 5) as EaseTier
+        : floor.easeFloor
+      return {
+        ...floor,
+        risk: effectiveRisk,
+        easeFloor: liftedEase,
+        reasons: [],
+      }
+    }
+    return floor
+  })()
+
   const isContinuousValue = postReview?.value !== undefined || postReview?.valueSignals !== undefined
   const worth = isContinuousValue
     ? postReview?.worth
-    : capWorthForNonProductionFloor(postReview?.worth, floor, input.allChangedPaths)
+    : capWorthForNonProductionFloor(postReview?.worth, effectiveFloor, input.allChangedPaths)
   const visionFit = postReview?.visionFit
   const scopeFit = postReview?.scopeFit
   const rawContinuousValue = isContinuousValue
@@ -660,7 +739,7 @@ export function evaluatePostReviewGovernance(input: {
     : undefined
   const isHardReject = worth === 0 || rawContinuousValue === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise'
 
-  const baseAssessmentInput = floor
+  const baseAssessmentInput = effectiveFloor
     ? {
         ...(isContinuousValue
           ? {
@@ -671,12 +750,13 @@ export function evaluatePostReviewGovernance(input: {
           : { worth: worth ?? 3 }),
         ...(visionFit !== undefined ? { visionFit } : {}),
         ...(scopeFit !== undefined ? { scopeFit } : {}),
-        floor,
+        floor: effectiveFloor,
         ...(activeFindings !== undefined ? { findings: activeFindings } : {}),
         isUntrustedAuthor: trustTier === 'untrusted',
         isFork: trustTier === 'untrusted',
-        isProseOnly: floor.isProseOnly,
-        hasTargetedTest: floor.testFiles > 0,
+        isProseOnly: effectiveFloor.isProseOnly,
+        hasTargetedTest: effectiveFloor.testFiles > 0,
+        ...(classifierRelaxedToContained ? { classifierRelaxedToContained: true } : {}),
         repairRound: lineageStats.repairRound,
         repeatedBlockingFindings: lineageStats.repeatedBlockingFindings,
         policy: repoConfig.policy,
@@ -700,7 +780,7 @@ export function evaluatePostReviewGovernance(input: {
         ...(assessment?.scopeFit !== undefined ? { scopeFit: assessment.scopeFit } : scopeFit !== undefined ? { scopeFit } : {}),
         blockingFindings: blockingCount,
         advisoryRisk,
-        ...(isContinuousValue && floor?.isProseOnly ? { isProseOnly: true } : {}),
+        ...(isContinuousValue && effectiveFloor?.isProseOnly ? { isProseOnly: true } : {}),
         isHardReject,
       })
     : undefined
@@ -716,18 +796,18 @@ export function evaluatePostReviewGovernance(input: {
 
   let riskFlag: ReviewRiskFlag | undefined
   if (blockingCount === 0 && !isHardReject) {
-    if (floor?.hasProtectedPaths) {
+    if (effectiveFloor?.hasProtectedPaths) {
       riskFlag = {
         kind: 'delicate',
         label: 'protected path',
-        ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
+        ...(effectiveFloor.reasons[0] ? { reason: effectiveFloor.reasons[0] } : {}),
       }
     }
-    else if (floor?.hasSensitivePaths) {
+    else if (effectiveFloor?.hasSensitivePaths) {
       riskFlag = {
         kind: 'delicate',
         label: 'sensitive path',
-        ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
+        ...(effectiveFloor.reasons[0] ? { reason: effectiveFloor.reasons[0] } : {}),
       }
     }
     else if (!isContinuousValue && worth === 5) {
@@ -758,11 +838,25 @@ export function evaluatePostReviewGovernance(input: {
         reason: 'Alignment with repository direction needs confirmation.',
       }
     }
-    else if (floor && (floor.risk._tag === 'Sensitive' || floor.easeFloor <= 2)) {
+    else if (effectiveFloor && (effectiveFloor.risk._tag === 'Sensitive' || effectiveFloor.easeFloor <= 2)) {
       riskFlag = {
         kind: 'delicate',
         label: 'high risk',
-        ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
+        ...(effectiveFloor.reasons[0] ? { reason: effectiveFloor.reasons[0] } : {}),
+      }
+    }
+    else if (classifierEscalatedToReviewable && effectiveFloor?.risk._tag === 'Reviewable') {
+      const label = resolvedClassification?.decisions.needsHuman
+        ? 'human decision'
+        : resolvedClassification?.decisions.hasUnverifiedAssumptions
+          ? 'unverified assumptions'
+          : resolvedClassification?.architecture.status === 'concern'
+            ? 'architecture concern'
+            : 'medium risk'
+      riskFlag = {
+        kind: 'review',
+        label,
+        reason: effectiveFloor.risk.reason,
       }
     }
   }
@@ -770,13 +864,13 @@ export function evaluatePostReviewGovernance(input: {
   let autoMergeDenyReason: string | undefined
   if (repoConfig.autoMerge === false && !autoMergeOptIn)
     autoMergeDenyReason = `repository autoMerge is disabled and pull request lacks "${effectiveAutoMergeLabel}" label`
-  else if (!floor)
+  else if (!effectiveFloor)
     autoMergeDenyReason = 'merge risk floor could not be verified'
-  else if (floor.risk._tag !== 'Contained')
-    autoMergeDenyReason = `merge risk is ${floor.risk._tag} (${floor.reasons[0] ?? floor.risk.reason})`
-  else if (floor.hasProtectedPaths)
+  else if (effectiveFloor.risk._tag !== 'Contained')
+    autoMergeDenyReason = `merge risk is ${effectiveFloor.risk._tag} (${effectiveFloor.reasons[0] ?? effectiveFloor.risk.reason})`
+  else if (effectiveFloor.hasProtectedPaths)
     autoMergeDenyReason = 'pull request touches protected paths'
-  else if (floor.hasSensitivePaths)
+  else if (effectiveFloor.hasSensitivePaths)
     autoMergeDenyReason = 'pull request touches sensitive paths'
   else if (trustTier === 'untrusted')
     autoMergeDenyReason = 'untrusted or external fork pull requests are not eligible'
@@ -796,14 +890,16 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason = `value V${effectiveValue} is below auto-merge minimum (V35)`
   else if (!isContinuousValue && worth !== undefined && (worth <= 1 || worth >= 5))
     autoMergeDenyReason = `worth ${worth} is outside auto-merge range (2 to 4)`
-  else if (floor.easeFloor < repoConfig.policy.fastMerge.minEase)
-    autoMergeDenyReason = `ease floor ${floor.easeFloor} is below fastMerge.minEase ${repoConfig.policy.fastMerge.minEase}`
+  else if (effectiveFloor.easeFloor < repoConfig.policy.fastMerge.minEase)
+    autoMergeDenyReason = `ease floor ${effectiveFloor.easeFloor} is below fastMerge.minEase ${repoConfig.policy.fastMerge.minEase}`
   else if (effectiveConfidence < repoConfig.policy.fastMerge.minConfidence)
     autoMergeDenyReason = `confidence ${effectiveConfidence} is below fastMerge.minConfidence ${repoConfig.policy.fastMerge.minConfidence}`
 
+  const autoMergeAllowed = autoMergeDenyReason === undefined
+
   return {
     riskFlag,
-    autoMergeAllowed: autoMergeDenyReason === undefined,
+    autoMergeAllowed,
     autoMergeDenyReason,
     autoMergeOptIn,
     effectiveWorth: worth,
@@ -814,6 +910,9 @@ export function evaluatePostReviewGovernance(input: {
     repairRound: lineageStats.repairRound,
     repeatedBlockingFindings: lineageStats.repeatedBlockingFindings,
     repeatedFingerprints: lineageStats.repeatedFingerprints,
+    effectiveFloor,
+    classifierDecision,
+    classifierSoftFloorApproved: classifierRelaxedToContained && autoMergeAllowed,
   }
 }
 

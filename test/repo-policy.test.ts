@@ -314,6 +314,14 @@ describe('resolveZeroTouchDefaults', () => {
     expect(autoMerge?.prompt).toContain('Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.')
     expect(pr?.prompt).not.toContain('enable_auto_merge')
 
+    const enforceAutoMerge = resolveZeroTouchDefaults({
+      eventName: 'pull_request',
+      config: { ...baseConfig, autoMerge: true, classifierMode: 'enforce' },
+    })
+    expect(enforceAutoMerge?.allowedOutputs).toEqual(['post_review', 'comment', 'enable_auto_merge'])
+    expect(enforceAutoMerge?.prompt).toContain('Classifier policy mode is enforce:')
+    expect(enforceAutoMerge?.prompt).toContain('soft-floor Reviewable within 2x limits')
+
     const strictPr = resolveZeroTouchDefaults({
       eventName: 'pull_request',
       config: { policy: BUILTIN_REVIEW_POLICIES.strict },

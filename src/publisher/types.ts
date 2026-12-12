@@ -1,5 +1,6 @@
 import type { GitHubAccess, GitHubAppAuth } from '../github-auth.ts'
 import type { GitHubRestHelper } from '../github.ts'
+import type { ClassifierMode } from '../presets/classifier.ts'
 import type { MergeRiskPolicy } from '../presets/merge-risk.ts'
 import type { ReviewPolicy } from '../presets/policy.ts'
 import type { PublisherIdentity } from '../profile.ts'
@@ -76,6 +77,12 @@ export interface SafePublisherOptions {
   autoMergeEnabled?: boolean
   /** Optional merge risk policy enforced on direct `enable_auto_merge` publication. */
   mergeRiskPolicy?: MergeRiskPolicy
+  /** Active 4-axis classifier mode (`observe` | `enforce`). */
+  classifierMode?: ClassifierMode
+  /** True only when post-review governance in `enforce` mode approved relaxing a soft-floor Reviewable PR to Contained. */
+  classifierSoftFloorApproved?: boolean
+  /** True when diff inspection detected binary files (always fails closed on auto-merge). */
+  hasBinaryFiles?: boolean
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
   reviewPolicy?: ReviewPolicy
   fetch?: typeof globalThis.fetch

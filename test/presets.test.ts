@@ -5,6 +5,7 @@ import {
   BUILTIN_REVIEW_POLICIES,
   BUILTIN_SENSITIVE_PATHS,
   detectImplementationDrift,
+  evaluateClassifierPolicy,
   evaluateIssueIntake,
   evaluateIssueScore,
   evaluateMergeRiskFloor,
@@ -524,5 +525,213 @@ describe('pulld/presets merge-risk floor and W · C · E scoring', () => {
     const verifiedMisaligned = assess({ value: 91, visionFit: 'Misaligned', citedVisionDoc: 'VISION.md' })
     expect(verifiedMisaligned.verdict).toBe('Reject')
     expect(verifiedMisaligned.value).toBe(0)
+  })
+})
+
+describe('pulld/presets 4-axis classifier monotonicity and relaxation guards', () => {
+  const policy = BUILTIN_REVIEW_POLICIES.balanced.mergeRisk
+
+  it('never downgrades Sensitive paths, protected paths, conflicts, or binary diffs below Sensitive', () => {
+    const sensitiveCases = [
+      prFile('db/migrations/001_init.sql'),
+      prFile('src/auth/session.ts'),
+      prFile('layers/admin/users.ts'),
+      prFile('package.json'),
+    ]
+
+    for (const file of sensitiveCases) {
+      const sensitiveFloor = evaluateMergeRiskFloor([file], policy)
+      expect(sensitiveFloor.risk._tag).toBe('Sensitive')
+      expect(sensitiveFloor.hasSensitivePaths).toBe(true)
+
+      for (const classification of [
+        { risk: { level: 'medium' as const, reason: 'Moderate blast radius.' }, architecture: { status: 'preserved' as const, reason: 'Clean.' }, decisions: { needsHuman: false } },
+        { risk: { level: 'low' as const, reason: 'Small change.' }, architecture: { status: 'concern' as const, reason: 'Minor coupling.' }, decisions: { needsHuman: false } },
+        { risk: { level: 'low' as const, reason: 'Small change.' }, architecture: { status: 'preserved' as const, reason: 'Clean.' }, decisions: { needsHuman: true, question: 'Confirm migration?' } },
+        { risk: { level: 'low' as const, reason: 'Small change.' }, architecture: { status: 'preserved' as const, reason: 'Clean.' }, decisions: { needsHuman: false } },
+      ]) {
+        const observed = evaluateClassifierPolicy({ floor: sensitiveFloor, classification, mode: 'observe', mergeRiskPolicy: policy })
+        expect(observed.shadowRisk._tag).toBe('Sensitive')
+        expect(observed.effectiveRisk._tag).toBe('Sensitive')
+        expect(observed.wouldChangeGate).toBe(false)
+
+        const enforced = evaluateClassifierPolicy({ floor: sensitiveFloor, classification, mode: 'enforce', mergeRiskPolicy: policy })
+        expect(enforced.shadowRisk._tag).toBe('Sensitive')
+        expect(enforced.effectiveRisk._tag).toBe('Sensitive')
+        expect(enforced.wouldChangeGate).toBe(false)
+      }
+    }
+
+    const containedFloor = evaluateMergeRiskFloor([
+      prFile('src/util.ts', { additions: 5, deletions: 2 }),
+      prFile('test/util.test.ts', { additions: 10, deletions: 0 }),
+    ], policy)
+    const lowClean = {
+      risk: { level: 'low' as const, reason: 'Isolated helper.' },
+      architecture: { status: 'preserved' as const, reason: 'Clean.' },
+      decisions: { needsHuman: false },
+    }
+    const conflictDecision = evaluateClassifierPolicy({
+      floor: containedFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      hasMergeConflicts: true,
+      mergeRiskPolicy: policy,
+    })
+    expect(conflictDecision.effectiveRisk._tag).toBe('Sensitive')
+
+    const binaryDecision = evaluateClassifierPolicy({
+      floor: containedFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      hasBinaryFiles: true,
+      mergeRiskPolicy: policy,
+    })
+    expect(binaryDecision.effectiveRisk._tag).toBe('Sensitive')
+  })
+
+  it('gates Reviewable -> Contained relaxation on findings, 2x size cap, unverified assumptions, and soft-floor reasons', () => {
+    const lowClean = {
+      risk: { level: 'low' as const, reason: 'Isolated UI update.' },
+      architecture: { status: 'preserved' as const, reason: 'Invariants preserved.' },
+      decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+    }
+
+    // Soft-floor 1: missing test change relaxes to Contained when clean with 0 findings.
+    const missingTestFloor = evaluateMergeRiskFloor([prFile('src/ui.ts', { additions: 8, deletions: 2 })], policy)
+    expect(missingTestFloor.risk._tag).toBe('Reviewable')
+    expect(evaluateClassifierPolicy({
+      floor: missingTestFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      findings: [],
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Contained')
+
+    // Soft-floor 2: modest size overshoot within 2x (14 files <= 24, 98 lines <= 600) relaxes to Contained.
+    const modestFiles = [
+      ...Array.from({ length: 14 }, (_, i) => prFile(`src/ui/item-${i}.ts`, { additions: 5, deletions: 2 })),
+      prFile('test/ui.test.ts', { additions: 10, deletions: 0 }),
+    ]
+    const modestFloor = evaluateMergeRiskFloor(modestFiles, policy)
+    expect(modestFloor.risk._tag).toBe('Reviewable')
+    expect(evaluateClassifierPolicy({
+      floor: modestFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      findings: [],
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Contained')
+
+    // Blocked by blockingCount > 0 (explicit or via findings).
+    expect(evaluateClassifierPolicy({
+      floor: missingTestFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      blockingCount: 1,
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Reviewable')
+
+    expect(evaluateClassifierPolicy({
+      floor: missingTestFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      findings: [{ severity: 'high', confidence: 85 }],
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Reviewable')
+
+    // Blocked by advisory finding risk (high @ 70%, or 2x medium @ 85%).
+    expect(evaluateClassifierPolicy({
+      floor: missingTestFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      findings: [{ severity: 'high', confidence: 70 }],
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Reviewable')
+
+    expect(evaluateClassifierPolicy({
+      floor: missingTestFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      findings: [
+        { severity: 'medium', confidence: 85 },
+        { severity: 'medium', confidence: 82 },
+      ],
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Reviewable')
+
+    // Blocked by > 2x file ceiling (25 > 12 * 2) and > 2x line ceiling (601 > 300 * 2).
+    const tooManyFilesFloor = evaluateMergeRiskFloor(
+      Array.from({ length: 25 }, (_, i) => prFile(`src/ui/f-${i}.ts`, { additions: 2, deletions: 0 })),
+      policy,
+    )
+    expect(evaluateClassifierPolicy({
+      floor: tooManyFilesFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Reviewable')
+
+    const tooManyLinesFloor = evaluateMergeRiskFloor(
+      [prFile('src/big.ts', { additions: 601, deletions: 0 }), prFile('test/big.test.ts', { additions: 10, deletions: 0 })],
+      policy,
+    )
+    expect(evaluateClassifierPolicy({
+      floor: tooManyLinesFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Reviewable')
+
+    // Synthetic floor without hardFloorReasons still enforces explicit maximumChangedLines * 2 ceiling.
+    expect(evaluateClassifierPolicy({
+      floor: floor({ risk: { _tag: 'Reviewable', reason: 'Large diff' }, easeFloor: 3, prodFiles: 2, prodLines: 601 }),
+      classification: lowClean,
+      mode: 'enforce',
+      maximumChangedFiles: 12,
+      maximumChangedLines: 300,
+    }).effectiveRisk._tag).toBe('Reviewable')
+
+    // Blocked by decisions.hasUnverifiedAssumptions === true (and escalates Contained -> Reviewable).
+    const unverifiedClassification = {
+      ...lowClean,
+      decisions: { needsHuman: false, hasUnverifiedAssumptions: true },
+    }
+    expect(evaluateClassifierPolicy({
+      floor: missingTestFloor,
+      classification: unverifiedClassification,
+      mode: 'enforce',
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Reviewable')
+
+    expect(evaluateClassifierPolicy({
+      floor: floor(),
+      classification: unverifiedClassification,
+      mode: 'enforce',
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Reviewable')
+
+    // Blocked for non-soft structural Reviewable reasons (test deletion, removed prod file, outside containedPaths).
+    const deletedTestsFloor = evaluateMergeRiskFloor([
+      prFile('src/ui.ts', { additions: 2, deletions: 0 }),
+      prFile('test/old.test.ts', { status: 'removed', additions: 0, deletions: 25 }),
+    ], policy)
+    expect(evaluateClassifierPolicy({
+      floor: deletedTestsFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Reviewable')
+
+    const outsideContainedFloor = evaluateMergeRiskFloor(
+      [prFile('scripts/tool.ts', { additions: 5, deletions: 1 })],
+      { ...policy, containedPaths: ['src/**'] },
+    )
+    expect(evaluateClassifierPolicy({
+      floor: outsideContainedFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Reviewable')
   })
 })

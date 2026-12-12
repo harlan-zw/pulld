@@ -800,13 +800,34 @@ export async function publishEnableAutoMerge(
 
   if (options.mergeRiskPolicy) {
     const hasMergeConflicts = prObj.mergeable_state === 'dirty'
+    const hasBinaryFiles = options.hasBinaryFiles === true
+      || filesRes.value.items.some(item => githubObject(item)?.binary === true)
     const floor = evaluateMergeRiskFloor(prFiles, options.mergeRiskPolicy, {
       ...(options.protectedPaths ? { extraProtectedPaths: options.protectedPaths } : {}),
       ...(options.mergeRiskPolicy.ignorePaths ? { ignorePaths: options.mergeRiskPolicy.ignorePaths } : {}),
       ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
+      ...(hasBinaryFiles ? { hasBinaryFiles: true } : {}),
     })
-    if (floor.risk._tag !== 'Contained' || floor.hasProtectedPaths || floor.hasSensitivePaths || hasMergeConflicts) {
-      const detail = floor.reasons[0] ?? (floor.risk._tag !== 'Contained' ? floor.risk.reason : 'Pull request is not contained.')
+    const maxFiles = options.mergeRiskPolicy.maximumChangedFiles
+    const maxLines = options.mergeRiskPolicy.maximumChangedLines
+    const exceedsHardSizeCap = (maxFiles > 0 && floor.prodFiles > maxFiles * 2)
+      || (maxLines > 0 && floor.prodLines > maxLines * 2)
+    const hasHardFloorReasons = (floor.hardFloorReasons?.length ?? 0) > 0
+    const hardInvariantFailed = floor.hasProtectedPaths
+      || floor.hasSensitivePaths
+      || hasMergeConflicts
+      || hasBinaryFiles
+      || floor.risk._tag === 'Sensitive'
+      || exceedsHardSizeCap
+      || hasHardFloorReasons
+    const allowEnforceSoftFloor = options.classifierMode === 'enforce'
+      && options.classifierSoftFloorApproved === true
+      && floor.risk._tag === 'Reviewable'
+      && !hardInvariantFailed
+    if (hardInvariantFailed || (floor.risk._tag !== 'Contained' && !allowEnforceSoftFloor)) {
+      const detail = floor.hardFloorReasons?.[0]
+        ?? floor.reasons[0]
+        ?? (floor.risk._tag !== 'Contained' ? floor.risk.reason : 'Pull request is not contained.')
       return err({
         _tag: 'Authorization',
         message: `Cannot enable auto-merge on PR #${proposal.prNumber}: ${detail}`,

@@ -2486,6 +2486,113 @@ describe('createSafeOutputsPublisher', () => {
     const dirtyRes = await dirtyPub.publish({ type: 'enable_auto_merge', prNumber: 55 })
     expect(dirtyRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
     expect(dirty.gqlCalls).toHaveLength(0)
+
+    // 5. Verified classifierMode: enforce soft-floor override permits missing-test and <= 2x size overshoot,
+    //    while STILL failing closed on hard invariants (sensitive, protected, dirty, binary, > 2x size, deleted tests).
+    const softNoTest = makeHarness(basePr, [
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2 },
+    ])
+    const softNoTestPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      classifierMode: 'enforce',
+      classifierSoftFloorApproved: true,
+      fetch: softNoTest.fetch,
+      graphql: softNoTest.graphql,
+    })
+    expect(await softNoTestPub.publish({ type: 'enable_auto_merge', prNumber: 55 })).toEqual(ok({
+      type: 'enable_auto_merge',
+      prNumber: 55,
+      mergeMethod: 'SQUASH',
+      enabled: true,
+    }))
+    expect(softNoTest.gqlCalls).toHaveLength(1)
+
+    const softModestSize = makeHarness(basePr, [
+      ...Array.from({ length: 14 }, (_, i) => ({ filename: `src/ui/c-${i}.ts`, status: 'modified', additions: 5, deletions: 1 })),
+      { filename: 'test/ui.test.ts', status: 'modified', additions: 10, deletions: 0 },
+    ])
+    const softModestSizePub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      classifierMode: 'enforce',
+      classifierSoftFloorApproved: true,
+      fetch: softModestSize.fetch,
+      graphql: softModestSize.graphql,
+    })
+    expect((await softModestSizePub.publish({ type: 'enable_auto_merge', prNumber: 55 }))._tag).toBe('Ok')
+
+    // Hard cap > 2x files (25 > 24) STILL fails closed even with classifierSoftFloorApproved.
+    const over2xFiles = makeHarness(basePr, Array.from({ length: 25 }, (_, i) => ({ filename: `src/ui/c-${i}.ts`, status: 'modified', additions: 2, deletions: 0 })))
+    const over2xFilesPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      classifierMode: 'enforce',
+      classifierSoftFloorApproved: true,
+      fetch: over2xFiles.fetch,
+      graphql: over2xFiles.graphql,
+    })
+    expect(await over2xFilesPub.publish({ type: 'enable_auto_merge', prNumber: 55 })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(over2xFiles.gqlCalls).toHaveLength(0)
+
+    // Sensitive path STILL fails closed even with classifierSoftFloorApproved.
+    const hardSensitive = makeHarness(basePr, [
+      { filename: 'src/auth/token.ts', status: 'modified', additions: 5, deletions: 1 },
+    ])
+    const hardSensitivePub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      classifierMode: 'enforce',
+      classifierSoftFloorApproved: true,
+      fetch: hardSensitive.fetch,
+      graphql: hardSensitive.graphql,
+    })
+    expect(await hardSensitivePub.publish({ type: 'enable_auto_merge', prNumber: 55 })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(hardSensitive.gqlCalls).toHaveLength(0)
+
+    // Binary diff STILL fails closed even with classifierSoftFloorApproved.
+    const hardBinary = makeHarness(basePr, [
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 1 },
+    ])
+    const hardBinaryPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      classifierMode: 'enforce',
+      classifierSoftFloorApproved: true,
+      hasBinaryFiles: true,
+      fetch: hardBinary.fetch,
+      graphql: hardBinary.graphql,
+    })
+    expect(await hardBinaryPub.publish({ type: 'enable_auto_merge', prNumber: 55 })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(hardBinary.gqlCalls).toHaveLength(0)
+
+    // Deleted tests STILL fail closed even with classifierSoftFloorApproved.
+    const hardDeletedTests = makeHarness(basePr, [
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 1 },
+      { filename: 'test/old.test.ts', status: 'removed', additions: 0, deletions: 30 },
+    ])
+    const hardDeletedTestsPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      classifierMode: 'enforce',
+      classifierSoftFloorApproved: true,
+      fetch: hardDeletedTests.fetch,
+      graphql: hardDeletedTests.graphql,
+    })
+    expect(await hardDeletedTestsPub.publish({ type: 'enable_auto_merge', prNumber: 55 })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(hardDeletedTests.gqlCalls).toHaveLength(0)
   })
 
   it('deterministically demotes triage_issue via reviewPolicy, suppresses implement checkbox, and syncs/cleans triage labels', async () => {

@@ -117,6 +117,7 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
           },
           decisions: {
             needsHuman: c.decisions.needsHuman,
+            ...(c.decisions.hasUnverifiedAssumptions !== undefined ? { hasUnverifiedAssumptions: c.decisions.hasUnverifiedAssumptions } : {}),
             ...(scrubbedQuestion !== undefined ? { question: scrubbedQuestion } : {}),
           },
           ...(c.breakGlass !== undefined
