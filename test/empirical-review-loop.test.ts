@@ -984,6 +984,7 @@ describe('structured post_review classification in observe mode', () => {
       proposals: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
       securityPassProposals?: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
       privateDetails?: string[]
+      omitBaseRef?: boolean
     }) => {
       const repoDir = await makeTempDir('pulld-enforce-class-')
       execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
@@ -1086,7 +1087,7 @@ describe('structured post_review classification in observe mode', () => {
         repository: 'harlan-zw/pulld',
         headSha,
         workspaceDir: repoDir,
-        baseRef: 'main',
+        ...(options.omitBaseRef ? {} : { baseRef: 'main' }),
         trigger: 'pr_review',
         prNumber: 29,
         prompt: 'Review this PR.',
@@ -1434,6 +1435,36 @@ describe('structured post_review classification in observe mode', () => {
     expect(unknownBinaryEnforce.autoMergeGraphqlCalls).toBe(0)
     expect(unknownBinaryEnforce.postedComments[0]).toContain('⚪ **Review** · binary status unverified')
     expect(unknownBinaryEnforce.postedComments[0]).not.toContain('🟢 **Ready**')
+
+    // 9. Untrusted workspace .pulld.yaml without baseRef clamps classifierMode: enforce down to observe (never relaxes auto-merge).
+    const untrustedPolicy = await runEnforceCase({
+      omitBaseRef: true,
+      files: [
+        { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2, patch: '@@ -1,2 +1,4 @@\n-old\n+new' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 78,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'low', reason: 'Isolated display label tweak.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(untrustedPolicy.res._tag).toBe('Ok')
+    expect(untrustedPolicy.autoMergeGraphqlCalls).toBe(0)
+    expect(untrustedPolicy.postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Reviewable","shadow":"Contained","delta":"would_relax"} -->')
   })
 })
 

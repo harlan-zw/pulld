@@ -829,6 +829,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const repoPolicyTrusted = !options.workspaceDir || repoConfigPinnedToBaseRef
+  if (!repoPolicyTrusted && repoConfig.classifierMode === 'enforce') {
+    repoConfig = { ...repoConfig, classifierMode: 'observe' }
+    log('[pulld] system: Clamping classifierMode from enforce to observe because .pulld.yaml was not loaded from a verified baseRef.')
+  }
   let effectiveVerifyCommand = options.verifyCommand?.trim() || repoConfig.verify || undefined
   const effectiveInlineFollowUps = options.inlineFollowUps ?? repoConfig.inlineFollowUps ?? false
   const effectiveAllowPushToPrBranch = options.allowPushToPrBranch ?? repoConfig.allowPushToPrBranch ?? false
