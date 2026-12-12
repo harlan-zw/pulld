@@ -51,6 +51,8 @@ export interface MergeRiskFloorResult {
   prodLines: number
   testFiles: number
   lockFiles: number
+  /** True when any raw touched path (current or previous, before ignorePaths filtering) is a lockfile. */
+  hasLockfiles?: boolean
   isProseOnly: boolean
   reasons: string[]
   /** Non-relaxable structural floor reasons that classifierMode: enforce must never relax to Contained. */
@@ -129,6 +131,7 @@ export function evaluateMergeRiskFloor(
       prodLines: 0,
       testFiles: 0,
       lockFiles: 0,
+      hasLockfiles: false,
       isProseOnly: false,
       reasons: [reason],
       hardFloorReasons: [reason],
@@ -141,6 +144,9 @@ export function evaluateMergeRiskFloor(
 
   const sensitivePath = touched.find(path => policy.sensitivePaths.some(pattern => matchesGlob(path, pattern)))
   const hasSensitivePaths = sensitivePath !== undefined
+
+  const touchedLockfilePath = touched.find(isLockfilePath)
+  const hasLockfiles = touchedLockfilePath !== undefined
 
   const isProtectedOrSensitive = (path: string): boolean =>
     isProtectedPath(path, extraProtected) || policy.sensitivePaths.some(pattern => matchesGlob(path, pattern))
@@ -258,8 +264,8 @@ export function evaluateMergeRiskFloor(
     }
   }
 
-  if (risk._tag === 'Reviewable' && lockFileEntries.length > 0)
-    hardFloorReasons.push(`\`${lockFileEntries[0]!.path}\` is a lockfile and cannot be relaxed by classifier mode.`)
+  if (risk._tag === 'Reviewable' && touchedLockfilePath !== undefined)
+    hardFloorReasons.push(`\`${touchedLockfilePath}\` is a lockfile and cannot be relaxed by classifier mode.`)
 
   let easeFloor: EaseTier = 5
   if (prodFileEntries.length > 4 || prodLines > 150)
@@ -294,6 +300,7 @@ export function evaluateMergeRiskFloor(
     prodLines,
     testFiles: testFileEntries.length,
     lockFiles: lockFileEntries.length,
+    hasLockfiles,
     isProseOnly,
     reasons,
     ...(hardFloorReasons.length > 0 ? { hardFloorReasons } : {}),

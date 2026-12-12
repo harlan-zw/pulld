@@ -994,7 +994,7 @@ describe('structured post_review classification in observe mode', () => {
 
       let lastJobId = ''
       const postedComments: string[] = []
-      const completedCheckSummaries: string[] = []
+      const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
       let autoMergeGraphqlCalls = 0
       const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
 
@@ -1064,9 +1064,12 @@ describe('structured post_review classification in observe mode', () => {
         if (method === 'POST' && url.includes('/check-runs'))
           return new Response(JSON.stringify({ id: 929 }), { status: 201, headers: { 'content-type': 'application/json' } })
         if (method === 'PATCH' && url.includes('/check-runs/929')) {
-          const body = JSON.parse(String(init?.body ?? '{}')) as { output?: { summary?: string } }
-          if (body.output?.summary)
-            completedCheckSummaries.push(body.output.summary)
+          const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string, summary?: string } }
+          completedCheckRuns.push({
+            ...(body.conclusion ? { conclusion: body.conclusion } : {}),
+            ...(body.output?.title ? { title: body.output.title } : {}),
+            ...(body.output?.summary ? { summary: body.output.summary } : {}),
+          })
           return new Response(JSON.stringify({ id: 929 }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
         return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
@@ -1108,7 +1111,7 @@ describe('structured post_review classification in observe mode', () => {
         },
       })
 
-      return { res, postedComments, completedCheckSummaries, autoMergeGraphqlCalls }
+      return { res, postedComments, completedCheckRuns, autoMergeGraphqlCalls }
     }
 
     // 1. Contained floor escalated to Sensitive -> blocks auto-merge, renders Delicate, scrubs privateDetails in comment & check summary, no observe-shadow marker.
@@ -1143,7 +1146,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(escalatedSensitive.postedComments[0]).toContain('⚪ **Delicate**')
     expect(escalatedSensitive.postedComments[0]).not.toContain('pulld:observe-shadow')
     expect(escalatedSensitive.postedComments[0]).not.toContain('hogwild.internal.lan')
-    expect(escalatedSensitive.completedCheckSummaries.at(-1)).not.toContain('hogwild.internal.lan')
+    expect(escalatedSensitive.completedCheckRuns.at(-1)?.summary).not.toContain('hogwild.internal.lan')
 
     // 2. Soft-floor Reviewable (missing test) relaxed to Contained -> enables auto-merge end-to-end.
     const relaxedSoftFloor = await runEnforceCase({
@@ -1234,7 +1237,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(monotonicSensitive.autoMergeGraphqlCalls).toBe(0)
     expect(monotonicSensitive.postedComments[0]).toContain('⚪ **Delicate**')
 
-    // 5. Duplicate prose-only reviews in enforce mode never promote prose into structured classification, block auto-merge, and report incomplete review (not Ready).
+    // 5. Duplicate prose-only reviews and legacy APPROVE without findings fail the check run and withhold Ready / reviewed-sha / auto-merge.
     const proseConsolidation = await runEnforceCase({
       files: [
         { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2, patch: '@@ -1,2 +1,4 @@\n-old\n+new' },
@@ -1263,9 +1266,43 @@ describe('structured post_review classification in observe mode', () => {
       ],
     })
     expect(proseConsolidation.res._tag).toBe('Ok')
+    if (proseConsolidation.res._tag === 'Ok')
+      expect(proseConsolidation.res.value.shouldFail).toBe(true)
     expect(proseConsolidation.autoMergeGraphqlCalls).toBe(0)
-    expect(proseConsolidation.postedComments[0]).toContain('⚪ **Review** · incomplete review')
-    expect(proseConsolidation.postedComments[0]).not.toContain('🟢 **Ready**')
+    expect(proseConsolidation.postedComments).toHaveLength(0)
+    expect(proseConsolidation.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Review incomplete',
+    })
+
+    const legacyApproveNoFindings = await runEnforceCase({
+      files: [
+        { filename: 'src/helper.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/helper.test.ts', status: 'modified', additions: 5, deletions: 0, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'APPROVE',
+          body: 'Looks good.',
+          comments: [],
+          classification: {
+            risk: { level: 'low', reason: 'Small tweak.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false },
+          },
+        },
+      ],
+    })
+    expect(legacyApproveNoFindings.res._tag).toBe('Ok')
+    if (legacyApproveNoFindings.res._tag === 'Ok')
+      expect(legacyApproveNoFindings.res.value.shouldFail).toBe(true)
+    expect(legacyApproveNoFindings.postedComments).toHaveLength(0)
+    expect(legacyApproveNoFindings.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Review incomplete',
+    })
   })
 })
 

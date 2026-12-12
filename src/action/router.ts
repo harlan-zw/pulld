@@ -643,6 +643,7 @@ export function evaluatePostReviewGovernance(input: {
   effectiveFloor: MergeRiskFloorResult | undefined
   classifierDecision: ClassifierPolicyDecision | undefined
   classifierSoftFloorApproved: boolean
+  incompleteEnforceEvidenceReason: string | undefined
 } {
   const { postReview, floor, trustTier, dismissedFingerprints, repoConfig } = input
   const sanitizeClassifierReason = (raw: string): string => {
@@ -670,6 +671,13 @@ export function evaluatePostReviewGovernance(input: {
   const structuredClassification = postReview?.classification
   const enforceModeActive = repoConfig.classifierMode === 'enforce'
   const hasStructuredEnforceEvidence = structuredClassification !== undefined && activeFindings !== undefined
+  const incompleteEnforceEvidenceReason: string | undefined = enforceModeActive && postReview
+    ? (structuredClassification === undefined
+        ? 'Classifier enforce mode requires structured post_review classification.'
+        : activeFindings === undefined
+          ? 'Classifier enforce mode requires structured post_review findings.'
+          : undefined)
+    : undefined
   const classifierDecision: ClassifierPolicyDecision | undefined = input.classifierDecision
     ?? (floor && enforceModeActive && structuredClassification !== undefined
       ? evaluateClassifierPolicy({
@@ -873,13 +881,11 @@ export function evaluatePostReviewGovernance(input: {
         ...(effectiveFloor.reasons[0] ? { reason: effectiveFloor.reasons[0] } : {}),
       }
     }
-    else if (enforceModeActive && postReview && (structuredClassification === undefined || activeFindings === undefined)) {
+    else if (incompleteEnforceEvidenceReason !== undefined) {
       riskFlag = {
         kind: 'review',
         label: 'incomplete review',
-        reason: structuredClassification === undefined
-          ? 'Classifier enforce mode requires structured post_review classification.'
-          : 'Classifier enforce mode requires structured post_review findings.',
+        reason: incompleteEnforceEvidenceReason,
       }
     }
     else if (classifierRequiresReview && effectiveFloor?.risk._tag === 'Reviewable') {
@@ -954,6 +960,7 @@ export function evaluatePostReviewGovernance(input: {
     effectiveFloor,
     classifierDecision,
     classifierSoftFloorApproved: classifierRelaxedToContained && autoMergeAllowed,
+    incompleteEnforceEvidenceReason,
   }
 }
 

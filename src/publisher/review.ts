@@ -5,7 +5,7 @@ import { verifyGitCommitRangeBinaryStatus } from '../action/state.ts'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
 import { everyGitHubPullRequestFileHasTextPatch, hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from '../github.ts'
-import { evaluateMergeRiskFloor } from '../presets/merge-risk.ts'
+import { evaluateMergeRiskFloor, isLockfilePath } from '../presets/merge-risk.ts'
 import { isBlockingFinding, resolvePullRequestValue } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
 import {
@@ -837,8 +837,13 @@ export async function publishEnableAutoMerge(
       || floor.risk._tag === 'Sensitive'
       || exceedsHardSizeCap
       || hasHardFloorReasons
+    const hasTouchedLockfiles = prFiles.some(file => (
+      isLockfilePath(file.path) || (file.previousFilename !== null && isLockfilePath(file.previousFilename))
+    ))
     const allowEnforceSoftFloor = wantsEnforceSoftFloor
       && floor.risk._tag === 'Reviewable'
+      && !hasTouchedLockfiles
+      && floor.hasLockfiles !== true
       && floor.lockFiles === 0
       && !hardInvariantFailed
     if (hardInvariantFailed || (floor.risk._tag !== 'Contained' && !allowEnforceSoftFloor)) {

@@ -241,7 +241,7 @@ export function evaluateClassifierPolicy(input: ClassifierPolicyInput): Classifi
     relaxationBlocker = 'Pull request changes no inspectable files.'
   else if (input.mode === 'enforce' && input.hasExplicitFindings === false)
     relaxationBlocker = 'Structured post_review findings are required before relaxing merge risk in enforce mode.'
-  else if (input.floor.lockFiles > 0)
+  else if (input.floor.hasLockfiles === true || input.floor.lockFiles > 0)
     relaxationBlocker = 'Lockfile changes cannot be relaxed to Contained by classifier mode.'
   else if (effectiveBlockingCount > 0)
     relaxationBlocker = `${effectiveBlockingCount} blocking finding(s) prevent relaxing merge risk to Contained.`

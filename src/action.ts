@@ -3676,6 +3676,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let securityPassIncompleteReason: string | undefined
   let securityFailureCheckCompleted = false
   let securityFailureStatusUpdated = false
+  let enforceIncompleteReason: string | undefined
+  let enforceFailureCheckCompleted = false
+  let enforceFailureStatusUpdated = false
   if (finalStatus === 'succeeded' && !options.dryRun && securityPassRequired && finalProposals.length === 0) {
     securityPassIncompleteReason = 'primary review emitted no structured post_review verdict before required security pass'
     log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
@@ -3911,6 +3914,23 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     })
     postReviewGovernance = governance
 
+    // Fail closed: when classifierMode: enforce lacks required structured classification or findings,
+    // fail the check run and withhold post_review (no Ready verdict or reviewed-SHA marker) and auto-merge.
+    if (trigger === 'pr_review' && !securityPassIncompleteReason && governance.incompleteEnforceEvidenceReason) {
+      enforceIncompleteReason = governance.incompleteEnforceEvidenceReason
+      log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
+      postReviewProposal = undefined
+      if (workingCommentId !== undefined) {
+        await updateWorkingCommentStatus(`🔴 **Review incomplete** · ${enforceIncompleteReason}`)
+        enforceFailureStatusUpdated = true
+      }
+      enforceFailureCheckCompleted = await completeCheckRun(
+        'failure',
+        'Review incomplete',
+        `${enforceIncompleteReason} Re-run \`@pulld review\` once structured review evidence can complete.`,
+      )
+    }
+
     const payloadPrHead = githubObject(payloadPr?.head)
     const payloadHeadRepo = githubObject(payloadPrHead?.repo)
     const payloadHeadFullName = typeof payloadHeadRepo?.full_name === 'string' ? payloadHeadRepo.full_name.trim() : ''
@@ -4011,7 +4031,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         proposal => proposal.type !== 'enable_auto_merge'
           && proposal.type !== 'update_pr'
           && proposal.type !== 'report_harness_issue'
-          && (!securityPassIncompleteReason || proposal.type !== 'post_review'),
+          && ((!securityPassIncompleteReason && !enforceIncompleteReason) || proposal.type !== 'post_review'),
       )
       .map((proposal) => {
         if (proposal.type !== 'post_review')
@@ -4124,6 +4144,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             )
           }
         }
+        else if (enforceIncompleteReason) {
+          if (!enforceFailureCheckCompleted) {
+            await completeCheckRun(
+              'failure',
+              'Review incomplete',
+              `${enforceIncompleteReason} Re-run \`@pulld review\` once structured review evidence can complete.`,
+            )
+          }
+        }
         else {
           await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
         }
@@ -4153,7 +4182,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     // and treat GraphQL rejections as non-fatal so the posted review is preserved.
     let autoMergeEnabled = false
     const autoMergePublished: PublishedOutput[] = []
-    if (autoMergeProposals.length > 0) {
+    if (autoMergeProposals.length > 0 && !enforceIncompleteReason) {
       if (!governance.autoMergeAllowed) {
         log(`[pulld] system: Dropping enable_auto_merge proposal(s): ${governance.autoMergeDenyReason ?? 'safety gate not satisfied'}.`)
       }
@@ -4205,7 +4234,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     // Automatic Repair handoff: dispatch a separate, fresh Repair session strictly after the read-only Review completes.
     const postReviewPublished = published.some(item => item.type === 'post_review')
-    if (postReviewPublished && autoRepairHandoff._tag === 'Dispatch' && !securityPassIncompleteReason) {
+    if (postReviewPublished && autoRepairHandoff._tag === 'Dispatch' && !securityPassIncompleteReason && !enforceIncompleteReason) {
       log(`[pulld] system: Handing off ${autoRepairHandoff.blockingFindings.length} blocking finding(s) on PR #${autoRepairHandoff.prNumber} to fresh Repair job (round ${autoRepairHandoff.round}/${autoRepairHandoff.maxRounds})...`)
       const repairAllowedOutputs: SafeOutputType[] = workflowAllowedOutputs !== undefined
         ? (['propose_patch', 'comment'] as const).filter(output => workflowAllowedOutputs.includes(output))
@@ -4341,6 +4370,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         )
       }
     }
+    else if (enforceIncompleteReason) {
+      if (!enforceFailureStatusUpdated && workingCommentId !== undefined) {
+        await updateWorkingCommentStatus(`🔴 **Review incomplete** · ${enforceIncompleteReason}`)
+        enforceFailureStatusUpdated = true
+      }
+      if (!enforceFailureCheckCompleted) {
+        await completeCheckRun(
+          'failure',
+          'Review incomplete',
+          `${enforceIncompleteReason} Re-run \`@pulld review\` once structured review evidence can complete.`,
+        )
+      }
+    }
     else {
       if (workingCommentId !== undefined && !postReviewPublished)
         await updateWorkingCommentStatus('⚪ **Skipped** · review produced no output')
@@ -4408,7 +4450,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     proposals: finalProposals,
     published,
     ...(autoRepairSummary ? { autoRepair: autoRepairSummary } : {}),
-    shouldFail: finalStatus === 'failed' || securityPassIncompleteReason !== undefined || autoMergeUnsafeStateReason !== undefined,
+    shouldFail: finalStatus === 'failed' || securityPassIncompleteReason !== undefined || enforceIncompleteReason !== undefined || autoMergeUnsafeStateReason !== undefined,
   }
 
   await writeSummaryIfConfigured(options.summaryPath, result, agentTrace)

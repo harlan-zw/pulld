@@ -734,12 +734,13 @@ describe('pulld/presets 4-axis classifier monotonicity and relaxation guards', (
       mergeRiskPolicy: policy,
     }).effectiveRisk._tag).toBe('Reviewable')
 
-    // Modified lockfile alongside a Reviewable change (no tests) cannot relax to Contained.
+    // Modified lockfile alongside a Reviewable change (no tests) cannot relax to Contained, even if ignorePaths matches the lockfile.
     const lockfilePlusProdFloor = evaluateMergeRiskFloor([
       prFile('src/ui.ts', { additions: 4, deletions: 1 }),
       prFile('pnpm-lock.yaml', { additions: 20, deletions: 10 }),
-    ], policy)
+    ], { ...policy, ignorePaths: ['**/*.yaml'] })
     expect(lockfilePlusProdFloor.risk._tag).toBe('Reviewable')
+    expect(lockfilePlusProdFloor.hasLockfiles).toBe(true)
     expect(evaluateClassifierPolicy({
       floor: lockfilePlusProdFloor,
       classification: lowClean,
