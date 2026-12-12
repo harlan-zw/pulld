@@ -1658,7 +1658,9 @@ jobs:
                 return [...candidates]
                   .sort((a, b) => b.length - a.length)
                   .map(prefix => new RegExp(
-                    prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?=$|[/\"\\x27`\\\\\\s),;\\]}?#:>])",
+                    "(?<=^|file://|[\"\\x27`\\s(\\[{=,;:<>])"
+                    + prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+                    + "(?=$|[/\"\\x27`\\s),;\\]}>]|\\\\[\"\\x27`])",
                     "g",
                   ))
               }

@@ -4129,7 +4129,12 @@ describe('built-in routine resolution and action wiring', () => {
       [
         `import { SchemaOrgDebug } from '${canonicalStage}/node_modules/.pnpm/nuxt-schema-org@5.0.0/node_modules/nuxt-schema-org/dist/runtime/app/components/SchemaOrgDebug.vue'`,
         `import { Other } from "${rawStage}/node_modules/other/index.js"`,
-        'export { SchemaOrgDebug, Other }',
+        `import { UrlMod } from 'file://${canonicalStage}/node_modules/url-mod/index.mjs'`,
+        `const escapedJson = "{\\"rootDir\\":\\"${canonicalStage}\\"}"`,
+        `const mirrorPath = '/mirror${canonicalStage}/data.ts'`,
+        `const hashDirPath = '${canonicalStage}#cache/data.ts'`,
+        `const backslashDirPath = '${canonicalStage}\\\\cache/data.ts'`,
+        'export { SchemaOrgDebug, Other, UrlMod, escapedJson, mirrorPath, hashDirPath, backslashDirPath }',
       ].join('\n'),
       'utf8',
     )
@@ -4191,7 +4196,11 @@ describe('built-in routine resolution and action wiring', () => {
     const componentsTs = await readFile(join(finalizeWs, '.nuxt', 'schema-org', 'components.ts'), 'utf8')
     expect(componentsTs).toContain(`'${canonicalWs}/node_modules/.pnpm/nuxt-schema-org@5.0.0/node_modules/nuxt-schema-org/dist/runtime/app/components/SchemaOrgDebug.vue'`)
     expect(componentsTs).toContain(`"${canonicalWs}/node_modules/other/index.js"`)
-    expect(componentsTs).not.toContain(canonicalStage)
+    expect(componentsTs).toContain(`'file://${canonicalWs}/node_modules/url-mod/index.mjs'`)
+    expect(componentsTs).toContain(`"{\\"rootDir\\":\\"${canonicalWs}\\"}"`)
+    expect(componentsTs).toContain(`const mirrorPath = '/mirror${canonicalStage}/data.ts'`)
+    expect(componentsTs).toContain(`const hashDirPath = '${canonicalStage}#cache/data.ts'`)
+    expect(componentsTs).toContain(`const backslashDirPath = '${canonicalStage}\\\\cache/data.ts'`)
     expect(componentsTs).not.toContain(rawStage)
 
     const tsconfig = JSON.parse(await readFile(join(finalizeWs, '.nuxt', 'tsconfig.json'), 'utf8')) as {
