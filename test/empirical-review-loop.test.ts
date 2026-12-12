@@ -980,7 +980,7 @@ describe('structured post_review classification in observe mode', () => {
 
   it('enforces classifierMode: enforce end-to-end in runAction for escalation, soft-floor relaxation, and Sensitive monotonicity', async () => {
     const runEnforceCase = async (options: {
-      files: Array<{ filename: string, status: string, additions: number, deletions: number, patch?: string }>
+      files: Array<{ filename: string, status: string, additions: number, deletions: number, patch?: string }> | null
       proposals: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
       privateDetails?: string[]
     }) => {
@@ -1016,8 +1016,11 @@ describe('structured post_review classification in observe mode', () => {
             head: { ref: 'feat/enforce', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
           }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
-        if (url.includes('/pulls/29/files'))
+        if (url.includes('/pulls/29/files')) {
+          if (options.files === null)
+            return new Response('Internal Server Error', { status: 500 })
           return new Response(JSON.stringify(options.files), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
         if (url.includes(`/commits/${headSha}/check-runs`)) {
           return new Response(JSON.stringify({
             check_runs: [{ name: 'CI / test', status: 'completed', conclusion: 'success' }],
@@ -1300,6 +1303,50 @@ describe('structured post_review classification in observe mode', () => {
       expect(legacyApproveNoFindings.res.value.shouldFail).toBe(true)
     expect(legacyApproveNoFindings.postedComments).toHaveLength(0)
     expect(legacyApproveNoFindings.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Review incomplete',
+    })
+
+    // 6. Missing PR file list (undefined mergeRiskFloor) or empty proposals list fails enforce check closed.
+    const missingFloor = await runEnforceCase({
+      files: null,
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          classification: {
+            risk: { level: 'high', reason: 'Critical change.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false },
+          },
+        },
+      ],
+    })
+    expect(missingFloor.res._tag).toBe('Ok')
+    if (missingFloor.res._tag === 'Ok')
+      expect(missingFloor.res.value.shouldFail).toBe(true)
+    expect(missingFloor.postedComments).toHaveLength(0)
+    expect(missingFloor.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Review incomplete',
+    })
+
+    const noProposals = await runEnforceCase({
+      files: [
+        { filename: 'src/helper.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [],
+    })
+    expect(noProposals.res._tag).toBe('Ok')
+    if (noProposals.res._tag === 'Ok')
+      expect(noProposals.res.value.shouldFail).toBe(true)
+    expect(noProposals.postedComments).toHaveLength(0)
+    expect(noProposals.completedCheckRuns.at(-1)).toMatchObject({
       conclusion: 'failure',
       title: 'Review incomplete',
     })

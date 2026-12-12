@@ -1376,5 +1376,80 @@ describe('report_harness_issue handling in runAction', () => {
     expect(enforceHumanDecisionOnReviewable.riskFlag?.reason).not.toContain('secret-internal-host.lan')
     expect(enforceHumanDecisionOnReviewable.riskFlag?.reason).not.toContain('ghp_1234567890abcdef1234')
     expect(enforceHumanDecisionOnReviewable.riskFlag?.reason).toContain('[REDACTED_PRIVATE]')
+
+    // 8. Strict preset fastMerge.docsAndDepsOnly blocks auto-merge and soft-floor override on prod files even with classifier relaxation.
+    const strictEnforceConfig = {
+      ...defaultRepoPulldConfig(),
+      policy: BUILTIN_REVIEW_POLICIES.strict,
+      autoMerge: true,
+      classifierMode: 'enforce' as const,
+    }
+    const strictProdMissingTestFloor = evaluateMergeRiskFloor([
+      { path: 'src/ui.ts', status: 'modified', additions: 5, deletions: 1, previousFilename: null },
+    ], BUILTIN_REVIEW_POLICIES.strict.mergeRisk)
+    const strictProdRelaxed = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 309,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 82,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        classification: {
+          risk: { level: 'low', reason: 'Tiny UI copy tweak.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+        },
+      },
+      floor: strictProdMissingTestFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: strictEnforceConfig,
+      ciStatus: 'passed',
+    })
+    expect(strictProdRelaxed.autoMergeAllowed).toBe(false)
+    expect(strictProdRelaxed.classifierSoftFloorApproved).toBe(false)
+    expect(strictProdRelaxed.autoMergeDenyReason).toContain('docsAndDepsOnly')
+    expect(strictProdRelaxed.assessment?.confidence).toBe(75)
+
+    // 9. Enforce mode marks missing floor or missing postReview as incomplete evidence.
+    const enforceMissingFloor = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 310,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        classification: {
+          risk: { level: 'high', reason: 'Critical routing change.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: false },
+        },
+      },
+      floor: undefined,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+    })
+    expect(enforceMissingFloor.autoMergeAllowed).toBe(false)
+    expect(enforceMissingFloor.incompleteEnforceEvidenceReason).toContain('merge risk floor')
+    expect(enforceMissingFloor.riskFlag).toMatchObject({ kind: 'review', label: 'incomplete review' })
+
+    const enforceMissingPostReview = evaluatePostReviewGovernance({
+      postReview: undefined,
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+    })
+    expect(enforceMissingPostReview.autoMergeAllowed).toBe(false)
+    expect(enforceMissingPostReview.incompleteEnforceEvidenceReason).toContain('post_review')
   })
 })

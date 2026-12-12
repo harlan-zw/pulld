@@ -671,12 +671,16 @@ export function evaluatePostReviewGovernance(input: {
   const structuredClassification = postReview?.classification
   const enforceModeActive = repoConfig.classifierMode === 'enforce'
   const hasStructuredEnforceEvidence = structuredClassification !== undefined && activeFindings !== undefined
-  const incompleteEnforceEvidenceReason: string | undefined = enforceModeActive && postReview
-    ? (structuredClassification === undefined
-        ? 'Classifier enforce mode requires structured post_review classification.'
-        : activeFindings === undefined
-          ? 'Classifier enforce mode requires structured post_review findings.'
-          : undefined)
+  const incompleteEnforceEvidenceReason: string | undefined = enforceModeActive
+    ? (floor === undefined
+        ? 'Classifier enforce mode requires a verified merge risk floor.'
+        : postReview === undefined
+          ? 'Classifier enforce mode requires a structured post_review proposal.'
+          : structuredClassification === undefined
+            ? 'Classifier enforce mode requires structured post_review classification.'
+            : activeFindings === undefined
+              ? 'Classifier enforce mode requires structured post_review findings.'
+              : undefined)
     : undefined
   const classifierDecision: ClassifierPolicyDecision | undefined = input.classifierDecision
     ?? (floor && enforceModeActive && structuredClassification !== undefined
@@ -937,6 +941,8 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason = `value V${effectiveValue} is below auto-merge minimum (V35)`
   else if (!isContinuousValue && worth !== undefined && (worth <= 1 || worth >= 5))
     autoMergeDenyReason = `worth ${worth} is outside auto-merge range (2 to 4)`
+  else if (repoConfig.policy.fastMerge.docsAndDepsOnly && !effectiveFloor.isProseOnly && effectiveFloor.prodFiles > 0)
+    autoMergeDenyReason = 'repository fastMerge.docsAndDepsOnly policy does not allow auto-merging production code changes'
   else if (effectiveFloor.easeFloor < repoConfig.policy.fastMerge.minEase)
     autoMergeDenyReason = `ease floor ${effectiveFloor.easeFloor} is below fastMerge.minEase ${repoConfig.policy.fastMerge.minEase}`
   else if (effectiveConfidence < repoConfig.policy.fastMerge.minConfidence)

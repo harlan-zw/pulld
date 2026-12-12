@@ -3683,6 +3683,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     securityPassIncompleteReason = 'primary review emitted no structured post_review verdict before required security pass'
     log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
   }
+  if (
+    finalStatus === 'succeeded'
+    && !options.dryRun
+    && trigger === 'pr_review'
+    && !options.isSecurityPass
+    && repoConfig.classifierMode === 'enforce'
+    && !securityPassIncompleteReason
+    && finalProposals.length === 0
+  ) {
+    enforceIncompleteReason = mergeRiskFloor === undefined
+      ? 'Classifier enforce mode requires a verified merge risk floor.'
+      : 'Classifier enforce mode requires a structured post_review proposal.'
+    log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
+  }
   if (finalStatus === 'succeeded' && !options.dryRun && finalProposals.length > 0) {
     const postReviewProposals = finalProposals.filter(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',

@@ -319,7 +319,10 @@ export function assessPullRequest(input: PullRequestAssessmentInput): PullReques
 
   let confidence = 75
   if (input.ciStatus === 'passing') {
-    confidence = input.hasTargetedTest || input.isProseOnly || input.classifierRelaxedToContained ? 95 : 75
+    const strictDocsAllowsRelax = !policy.fastMerge.docsAndDepsOnly || input.isProseOnly === true || input.floor.prodFiles === 0
+    confidence = input.hasTargetedTest || input.isProseOnly || (input.classifierRelaxedToContained === true && strictDocsAllowsRelax)
+      ? 95
+      : 75
   }
   else if (input.ciStatus === 'pending') {
     confidence = input.hasTargetedTest ? 75 : 65
