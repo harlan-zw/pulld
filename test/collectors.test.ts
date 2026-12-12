@@ -625,7 +625,7 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
     })
 
     expect(requestedUrls).toEqual([
-      'https://api.github.com/repos/harlan-zw/gscdump.com/actions/runs?branch=main&per_page=10',
+      'https://api.github.com/repos/harlan-zw/gscdump.com/actions/runs?branch=main&per_page=20',
     ])
     expect(authHeaders).toEqual(['Bearer ghs_test_actions_read_token'])
     expect(okSnapshot.workflowRuns).toMatchObject({

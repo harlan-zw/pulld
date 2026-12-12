@@ -104,13 +104,15 @@ function parseAgyUsage(payload: Record<string, unknown>): Usage | undefined {
         : null
   if (input === null || output === null)
     return undefined
-  const cached = isNonNegativeInt(raw.cached_input_tokens)
-    ? raw.cached_input_tokens
-    : isNonNegativeInt(raw.cache_read_input_tokens)
-      ? raw.cache_read_input_tokens
-      : isNonNegativeInt(raw.cachedInputTokens)
-        ? raw.cachedInputTokens
-        : 0
+  const cached = isNonNegativeInt(raw.cache_read_tokens)
+    ? raw.cache_read_tokens
+    : isNonNegativeInt(raw.cached_input_tokens)
+      ? raw.cached_input_tokens
+      : isNonNegativeInt(raw.cache_read_input_tokens)
+        ? raw.cache_read_input_tokens
+        : isNonNegativeInt(raw.cachedInputTokens)
+          ? raw.cachedInputTokens
+          : 0
   const cost = typeof payload.total_cost_usd === 'number' && Number.isFinite(payload.total_cost_usd) && payload.total_cost_usd >= 0
     ? payload.total_cost_usd
     : typeof raw.cost_usd === 'number' && Number.isFinite(raw.cost_usd) && raw.cost_usd >= 0
@@ -168,7 +170,11 @@ function buildCombinedPrompt(systemPrompt: string, userPrompt: string): string {
 }
 
 function extractStepLog(payload: Record<string, unknown>): { stream: 'thought' | 'tool' | 'text', summary: string } | null {
-  const step = isPlainObject(payload.step) ? payload.step : payload
+  const step = isPlainObject(payload.step_update)
+    ? payload.step_update
+    : isPlainObject(payload.step)
+      ? payload.step
+      : payload
 
   const thought = typeof step.thought === 'string'
     ? step.thought
@@ -182,7 +188,25 @@ function extractStepLog(payload: Record<string, unknown>): { stream: 'thought' |
   if (thought && thought.trim().length > 0)
     return { stream: 'thought', summary: truncateSummary(thought) }
 
+  const toolInfo = isPlainObject(step.tool_info) ? step.tool_info : null
   const toolRaw = step.tool ?? step.tool_name ?? step.toolName ?? payload.tool ?? payload.tool_name ?? payload.toolName
+  if (toolInfo) {
+    const toolName = typeof toolInfo.name === 'string' && toolInfo.name.trim().length > 0
+      ? toolInfo.name.trim()
+      : typeof toolRaw === 'string' && toolRaw.trim().length > 0
+        ? toolRaw.trim()
+        : ''
+    if (toolName) {
+      const params = isPlainObject(toolInfo.parameters) ? toolInfo.parameters : null
+      const argHint = params
+        ? (params.path ?? params.Path ?? params.file_path ?? params.TargetFile ?? params.AbsolutePath ?? params.CommandLine ?? params.command)
+        : undefined
+      const detail = typeof argHint === 'string' && argHint.trim().length > 0
+        ? `${toolName}: ${argHint.trim()}`
+        : toolName
+      return { stream: 'tool', summary: truncateSummary(detail) }
+    }
+  }
   if (typeof toolRaw === 'string' && toolRaw.trim().length > 0) {
     const detail = typeof step.summary === 'string' && step.summary.trim().length > 0
       ? `${toolRaw.trim()}: ${step.summary.trim()}`
@@ -201,20 +225,28 @@ function extractStepLog(payload: Record<string, unknown>): { stream: 'thought' |
     return { stream: 'tool', summary: truncateSummary(detail) }
   }
 
-  const kind = typeof step.kind === 'string' ? step.kind : typeof payload.kind === 'string' ? payload.kind : ''
-  const text = typeof step.text === 'string'
-    ? step.text
-    : typeof step.summary === 'string'
-      ? step.summary
-      : typeof step.message === 'string'
-        ? step.message
-        : typeof payload.text === 'string'
-          ? payload.text
-          : typeof payload.summary === 'string'
-            ? payload.summary
-            : typeof payload.message === 'string'
-              ? payload.message
-              : ''
+  const kind = typeof step.kind === 'string'
+    ? step.kind
+    : typeof step.step_type === 'string'
+      ? step.step_type
+      : typeof payload.kind === 'string'
+        ? payload.kind
+        : ''
+  const text = typeof step.text_delta === 'string'
+    ? step.text_delta
+    : typeof step.text === 'string'
+      ? step.text
+      : typeof step.summary === 'string'
+        ? step.summary
+        : typeof step.message === 'string'
+          ? step.message
+          : typeof payload.text === 'string'
+            ? payload.text
+            : typeof payload.summary === 'string'
+              ? payload.summary
+              : typeof payload.message === 'string'
+                ? payload.message
+                : ''
 
   if (!text.trim())
     return null
@@ -241,7 +273,8 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
 
     const model = ctx.model ?? ctx.job.model
     const args: string[] = [
-      '--print',
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       '--disable-slash-commands',
@@ -287,47 +320,61 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       if (!isPlainObject(parsed))
         return
 
+      const eventKind = typeof parsed.event === 'string'
+        ? parsed.event
+        : typeof parsed.type === 'string'
+          ? parsed.type
+          : ''
+      const stepPayload = isPlainObject(parsed.step_update) ? parsed.step_update : parsed
+      const resultPayload = isPlainObject(parsed.result) ? parsed.result : parsed
+
       const cid = typeof parsed.conversation_id === 'string'
         ? parsed.conversation_id
         : typeof parsed.session_id === 'string'
           ? parsed.session_id
-          : undefined
+          : typeof stepPayload.conversation_id === 'string'
+            ? stepPayload.conversation_id
+            : typeof resultPayload.conversation_id === 'string'
+              ? resultPayload.conversation_id
+              : typeof resultPayload.session_id === 'string'
+                ? resultPayload.session_id
+                : undefined
       if (cid && cid.trim().length > 0)
         sessionId = cid.trim()
 
-      if (parsed.type === 'step_update') {
-        const log = extractStepLog(parsed)
+      if (eventKind === 'step_update') {
+        const log = extractStepLog(stepPayload)
         if (log) {
           ctx.onEvent({ type: 'agent.log', stream: log.stream, summary: log.summary })
           if (log.stream === 'text')
-            textParts.push(log.summary)
+            textParts.push(typeof stepPayload.text_delta === 'string' ? stepPayload.text_delta : `${log.summary}\n`)
         }
         return
       }
 
-      if (parsed.type === 'result') {
-        const parsedUsage = parseAgyUsage(parsed)
+      if (eventKind === 'result') {
+        const parsedUsage = parseAgyUsage(resultPayload)
         if (parsedUsage)
           usage = parsedUsage
-        const body = typeof parsed.response === 'string'
-          ? parsed.response
-          : typeof parsed.result === 'string'
-            ? parsed.result
-            : typeof parsed.text === 'string'
-              ? parsed.text
+        const body = typeof resultPayload.response === 'string'
+          ? resultPayload.response
+          : typeof resultPayload.result === 'string'
+            ? resultPayload.result
+            : typeof resultPayload.text === 'string'
+              ? resultPayload.text
               : undefined
         if (body !== undefined)
           responseText = body
-        if (parsed.is_error === true)
+        if (resultPayload.is_error === true || (typeof resultPayload.status === 'string' && resultPayload.status.trim().length > 0 && resultPayload.status.trim().toUpperCase() !== 'SUCCESS'))
           isError = true
-        if (typeof parsed.error === 'string' && parsed.error.trim().length > 0) {
+        if (typeof resultPayload.error === 'string' && resultPayload.error.trim().length > 0) {
           isError = true
-          errorLines.push(parsed.error.trim())
+          errorLines.push(resultPayload.error.trim())
         }
         return
       }
 
-      if (parsed.type === 'error') {
+      if (eventKind === 'error') {
         isError = true
         const message = typeof parsed.message === 'string'
           ? parsed.message
@@ -450,7 +497,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       if (ctx.signal.aborted)
         stop('cancelled')
       else
-        child.stdin?.end(prompt)
+        child.stdin?.end(`${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`)
     })
 
     if (outcome._tag === 'Unavailable')
@@ -466,7 +513,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       return classifyAgyFailure(diagnostic, usage)
     }
 
-    const finalText = (responseText ?? textParts.join('\n')).trim()
+    const finalText = (responseText ?? textParts.join('')).trim()
     const extracted = parseProposalsFromText(finalText, ctx.job.allowedOutputs)
     if (extracted._tag === 'Extracted' && extracted.recovered) {
       ctx.onEvent({
