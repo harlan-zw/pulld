@@ -3,6 +3,7 @@ import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
+import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { formatVerifyFeedbackPrompt, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
 
@@ -67,10 +68,10 @@ function isNonNegativeInt(value: unknown): value is number {
 }
 
 function truncateSummary(text: string): string {
-  const trimmed = text.trim()
-  if (trimmed.length <= MAX_LOG_SUMMARY_CHARS)
-    return trimmed
-  return `${trimmed.slice(0, MAX_LOG_SUMMARY_CHARS - 3)}...`
+  const redacted = redactSecrets(text).replace(/[\r\n]+/g, ' ').trim()
+  if (redacted.length <= MAX_LOG_SUMMARY_CHARS)
+    return redacted
+  return `${redacted.slice(0, MAX_LOG_SUMMARY_CHARS - 3)}...`
 }
 
 function sanitizeAgyEnv(source: NodeJS.ProcessEnv): Record<string, string> {
@@ -104,13 +105,15 @@ function parseAgyUsage(payload: Record<string, unknown>): Usage | undefined {
         : null
   if (input === null || output === null)
     return undefined
-  const cached = isNonNegativeInt(raw.cached_input_tokens)
-    ? raw.cached_input_tokens
-    : isNonNegativeInt(raw.cache_read_input_tokens)
-      ? raw.cache_read_input_tokens
-      : isNonNegativeInt(raw.cachedInputTokens)
-        ? raw.cachedInputTokens
-        : 0
+  const cached = isNonNegativeInt(raw.cache_read_tokens)
+    ? raw.cache_read_tokens
+    : isNonNegativeInt(raw.cached_input_tokens)
+      ? raw.cached_input_tokens
+      : isNonNegativeInt(raw.cache_read_input_tokens)
+        ? raw.cache_read_input_tokens
+        : isNonNegativeInt(raw.cachedInputTokens)
+          ? raw.cachedInputTokens
+          : 0
   const cost = typeof payload.total_cost_usd === 'number' && Number.isFinite(payload.total_cost_usd) && payload.total_cost_usd >= 0
     ? payload.total_cost_usd
     : typeof raw.cost_usd === 'number' && Number.isFinite(raw.cost_usd) && raw.cost_usd >= 0
@@ -168,7 +171,11 @@ function buildCombinedPrompt(systemPrompt: string, userPrompt: string): string {
 }
 
 function extractStepLog(payload: Record<string, unknown>): { stream: 'thought' | 'tool' | 'text', summary: string } | null {
-  const step = isPlainObject(payload.step) ? payload.step : payload
+  const step = isPlainObject(payload.step_update)
+    ? payload.step_update
+    : isPlainObject(payload.step)
+      ? payload.step
+      : payload
 
   const thought = typeof step.thought === 'string'
     ? step.thought
@@ -182,7 +189,25 @@ function extractStepLog(payload: Record<string, unknown>): { stream: 'thought' |
   if (thought && thought.trim().length > 0)
     return { stream: 'thought', summary: truncateSummary(thought) }
 
+  const toolInfo = isPlainObject(step.tool_info) ? step.tool_info : null
   const toolRaw = step.tool ?? step.tool_name ?? step.toolName ?? payload.tool ?? payload.tool_name ?? payload.toolName
+  if (toolInfo) {
+    const toolName = typeof toolInfo.name === 'string' && toolInfo.name.trim().length > 0
+      ? toolInfo.name.trim()
+      : typeof toolRaw === 'string' && toolRaw.trim().length > 0
+        ? toolRaw.trim()
+        : ''
+    if (toolName) {
+      const params = isPlainObject(toolInfo.parameters) ? toolInfo.parameters : null
+      const argHint = params
+        ? (params.path ?? params.Path ?? params.file_path ?? params.TargetFile ?? params.AbsolutePath)
+        : undefined
+      const detail = typeof argHint === 'string' && argHint.trim().length > 0
+        ? `${toolName}: ${argHint.trim()}`
+        : toolName
+      return { stream: 'tool', summary: truncateSummary(detail) }
+    }
+  }
   if (typeof toolRaw === 'string' && toolRaw.trim().length > 0) {
     const detail = typeof step.summary === 'string' && step.summary.trim().length > 0
       ? `${toolRaw.trim()}: ${step.summary.trim()}`
@@ -201,20 +226,28 @@ function extractStepLog(payload: Record<string, unknown>): { stream: 'thought' |
     return { stream: 'tool', summary: truncateSummary(detail) }
   }
 
-  const kind = typeof step.kind === 'string' ? step.kind : typeof payload.kind === 'string' ? payload.kind : ''
-  const text = typeof step.text === 'string'
-    ? step.text
-    : typeof step.summary === 'string'
-      ? step.summary
-      : typeof step.message === 'string'
-        ? step.message
-        : typeof payload.text === 'string'
-          ? payload.text
-          : typeof payload.summary === 'string'
-            ? payload.summary
-            : typeof payload.message === 'string'
-              ? payload.message
-              : ''
+  const kind = typeof step.kind === 'string'
+    ? step.kind
+    : typeof step.step_type === 'string'
+      ? step.step_type
+      : typeof payload.kind === 'string'
+        ? payload.kind
+        : ''
+  const text = typeof step.text_delta === 'string'
+    ? step.text_delta
+    : typeof step.text === 'string'
+      ? step.text
+      : typeof step.summary === 'string'
+        ? step.summary
+        : typeof step.message === 'string'
+          ? step.message
+          : typeof payload.text === 'string'
+            ? payload.text
+            : typeof payload.summary === 'string'
+              ? payload.summary
+              : typeof payload.message === 'string'
+                ? payload.message
+                : ''
 
   if (!text.trim())
     return null
@@ -241,7 +274,8 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
 
     const model = ctx.model ?? ctx.job.model
     const args: string[] = [
-      '--print',
+      '--input-format',
+      'stream-json',
       '--output-format',
       'stream-json',
       '--disable-slash-commands',
@@ -268,9 +302,17 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     let sessionId: string | undefined = resumeSessionId
     let responseText: string | undefined
     let usage: Usage | undefined
+    let sawTerminalResult = false
     let isError = false
+    let pendingResponseStepText = ''
     const textParts: string[] = []
     const errorLines: string[] = []
+
+    const flushPendingResponseLog = (): void => {
+      if (pendingResponseStepText.trim().length > 0)
+        ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(pendingResponseStepText) })
+      pendingResponseStepText = ''
+    }
 
     const handleNdjsonLine = (rawLine: string): void => {
       const trimmed = rawLine.trim()
@@ -287,47 +329,68 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       if (!isPlainObject(parsed))
         return
 
-      const cid = typeof parsed.conversation_id === 'string'
-        ? parsed.conversation_id
-        : typeof parsed.session_id === 'string'
-          ? parsed.session_id
-          : undefined
-      if (cid && cid.trim().length > 0)
-        sessionId = cid.trim()
+      const eventKind = typeof parsed.event === 'string' ? parsed.event : ''
 
-      if (parsed.type === 'step_update') {
-        const log = extractStepLog(parsed)
-        if (log) {
-          ctx.onEvent({ type: 'agent.log', stream: log.stream, summary: log.summary })
-          if (log.stream === 'text')
-            textParts.push(log.summary)
+      const topCid = typeof parsed.conversation_id === 'string' ? parsed.conversation_id.trim() : ''
+      if (topCid.length > 0)
+        sessionId = topCid
+
+      if (eventKind === 'init')
+        return
+
+      if (eventKind === 'step_update') {
+        if (!isPlainObject(parsed.step_update))
+          return
+        const stepPayload = parsed.step_update
+        const stepCid = typeof stepPayload.conversation_id === 'string' ? stepPayload.conversation_id.trim() : ''
+        if (stepCid.length > 0)
+          sessionId = stepCid
+
+        if (stepPayload.step_type === 'agent_response') {
+          if (typeof stepPayload.text_delta === 'string' && stepPayload.text_delta.length > 0) {
+            textParts.push(stepPayload.text_delta)
+            pendingResponseStepText += stepPayload.text_delta
+          }
+          const state = typeof stepPayload.state === 'string' ? stepPayload.state.trim().toUpperCase() : ''
+          if (state === 'DONE' || state === '')
+            flushPendingResponseLog()
+          return
         }
+        flushPendingResponseLog()
+        const log = extractStepLog(stepPayload)
+        if (log)
+          ctx.onEvent({ type: 'agent.log', stream: log.stream, summary: log.summary })
         return
       }
 
-      if (parsed.type === 'result') {
-        const parsedUsage = parseAgyUsage(parsed)
+      if (eventKind === 'result') {
+        flushPendingResponseLog()
+        if (!isPlainObject(parsed.result)) {
+          isError = true
+          errorLines.push('Antigravity result event is missing its result payload.')
+          return
+        }
+        sawTerminalResult = true
+        const resultPayload = parsed.result
+        const resultCid = typeof resultPayload.conversation_id === 'string' ? resultPayload.conversation_id.trim() : ''
+        if (resultCid.length > 0)
+          sessionId = resultCid
+        const parsedUsage = parseAgyUsage(resultPayload)
         if (parsedUsage)
           usage = parsedUsage
-        const body = typeof parsed.response === 'string'
-          ? parsed.response
-          : typeof parsed.result === 'string'
-            ? parsed.result
-            : typeof parsed.text === 'string'
-              ? parsed.text
-              : undefined
-        if (body !== undefined)
-          responseText = body
-        if (parsed.is_error === true)
+        if (typeof resultPayload.response === 'string')
+          responseText = resultPayload.response
+        if (resultPayload.is_error === true || typeof resultPayload.status !== 'string' || resultPayload.status.trim().toUpperCase() !== 'SUCCESS')
           isError = true
-        if (typeof parsed.error === 'string' && parsed.error.trim().length > 0) {
+        if (typeof resultPayload.error === 'string' && resultPayload.error.trim().length > 0) {
           isError = true
-          errorLines.push(parsed.error.trim())
+          errorLines.push(resultPayload.error.trim())
         }
         return
       }
 
-      if (parsed.type === 'error') {
+      if (eventKind === 'error') {
+        flushPendingResponseLog()
         isError = true
         const message = typeof parsed.message === 'string'
           ? parsed.message
@@ -450,7 +513,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       if (ctx.signal.aborted)
         stop('cancelled')
       else
-        child.stdin?.end(prompt)
+        child.stdin?.end(`${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`)
     })
 
     if (outcome._tag === 'Unavailable')
@@ -466,7 +529,15 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       return classifyAgyFailure(diagnostic, usage)
     }
 
-    const finalText = (responseText ?? textParts.join('\n')).trim()
+    if (!sawTerminalResult) {
+      return err({
+        _tag: 'Transient',
+        message: 'Antigravity stream ended without a terminal result event.',
+        ...(usage ? { usage } : {}),
+      })
+    }
+
+    const finalText = (responseText && responseText.trim().length > 0 ? responseText : textParts.join('')).trim()
     const extracted = parseProposalsFromText(finalText, ctx.job.allowedOutputs)
     if (extracted._tag === 'Extracted' && extracted.recovered) {
       ctx.onEvent({

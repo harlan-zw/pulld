@@ -867,32 +867,85 @@ describe('codex driver', () => {
 })
 
 describe('agy driver', () => {
-  it('probes with --version, enforces --mode plan on untrusted, passes --settings on trusted, streams step_update, and resumes with --conversation', async () => {
+  it('probes with --version, streams prompts via --input-format stream-json, enforces --mode plan on untrusted, passes --settings on trusted, parses nested event envelopes, and resumes with --conversation', async () => {
     const { spawn, calls } = createMockSpawn([
-      { stdoutChunks: ['agy 0.9.1\n'], exitCode: 0 },
+      { stdoutChunks: ['agy 1.5.23\n'], exitCode: 0 },
       {
         pid: 33001,
         stdoutChunks: [
-          `${JSON.stringify({ type: 'step_update', thought: 'Reading changed files.' })}\n`,
-          `${JSON.stringify({ type: 'step_update', tool: { name: 'view_file', input: { path: 'src/app.ts' } } })}\n`,
+          `${JSON.stringify({ event: 'init', conversation_id: 'conv-agy-99', init: { cwd: '/tmp/ws' } })}\n`,
           `${JSON.stringify({
-            type: 'result',
-            conversation_id: 'conv-agy-99',
-            response: VALID_COMMENT_BLOCK,
-            usage: { input_tokens: 300, output_tokens: 75, cost_usd: 0.005 },
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-agy-99',
+              step_index: 1,
+              state: 'DONE',
+              step_type: 'tool',
+              tool_name: 'view_file',
+              tool_info: { name: 'view_file', parameters: { path: 'src/app.ts' } },
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-agy-99',
+              step_index: 2,
+              state: 'ACTIVE',
+              step_type: 'agent_response',
+              text_delta: 'Checking ',
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-agy-99',
+              step_index: 2,
+              state: 'DONE',
+              step_type: 'agent_response',
+              text_delta: 'diff.',
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'result',
+            result: {
+              conversation_id: 'conv-agy-99',
+              status: 'SUCCESS',
+              response: VALID_COMMENT_BLOCK,
+              usage: { input_tokens: 300, output_tokens: 75, cache_read_tokens: 120, cost_usd: 0.005 },
+            },
           })}\n`,
         ],
       },
       {
         pid: 33002,
         stdoutChunks: [
-          `${JSON.stringify({ type: 'result', conversation_id: 'conv-agy-99', response: VALID_COMMENT_BLOCK })}\n`,
+          `${JSON.stringify({
+            event: 'result',
+            result: { conversation_id: 'conv-agy-99', status: 'SUCCESS', response: VALID_COMMENT_BLOCK },
+          })}\n`,
         ],
       },
       {
         pid: 33003,
         stdoutChunks: [
-          `${JSON.stringify({ type: 'result', session_id: 'conv-trusted', response: VALID_COMMENT_BLOCK })}\n`,
+          `${JSON.stringify({
+            event: 'result',
+            result: { conversation_id: 'conv-trusted', status: 'SUCCESS', response: VALID_COMMENT_BLOCK },
+          })}\n`,
+        ],
+      },
+      {
+        pid: 33004,
+        stdoutChunks: [
+          `${JSON.stringify({
+            event: 'result',
+            result: {
+              conversation_id: 'conv-err',
+              status: 'ERROR',
+              response: '',
+              error: 'rate_limit exceeded (429)',
+            },
+          })}\n`,
         ],
       },
     ])
@@ -902,7 +955,7 @@ describe('agy driver', () => {
       kind: 'agy',
       id: 'agy',
       ready: true,
-      detail: 'agy 0.9.1',
+      detail: 'agy 1.5.23',
     })
 
     const { ctx, events, pids } = makeContext({
@@ -920,28 +973,41 @@ describe('agy driver', () => {
       return
 
     expect(runResult.value.sessionId).toBe('conv-agy-99')
-    expect(runResult.value.usage).toEqual({ inputTokens: 300, outputTokens: 75, costUsd: 0.005 })
+    expect(runResult.value.usage).toEqual({
+      inputTokens: 300,
+      outputTokens: 75,
+      cachedInputTokens: 120,
+      costUsd: 0.005,
+    })
     expect(runResult.value.proposals).toHaveLength(1)
     expect(pids).toEqual([33001])
     expect(events).toEqual([
-      { type: 'agent.log', stream: 'thought', summary: 'Reading changed files.' },
       { type: 'agent.log', stream: 'tool', summary: 'view_file: src/app.ts' },
+      { type: 'agent.log', stream: 'text', summary: 'Checking diff.' },
     ])
 
     const untrustedCall = calls[1]!
     expect(untrustedCall.options.detached).toBe(true)
+    expect(untrustedCall.args).not.toContain('--print')
+    expect(untrustedCall.args).not.toContain('-p')
+    expect(untrustedCall.args.slice(0, 4)).toEqual(['--input-format', 'stream-json', '--output-format', 'stream-json'])
     expect(untrustedCall.args).toContain('--mode')
     expect(untrustedCall.args).toContain('plan')
     expect(untrustedCall.args).toContain('--disable-slash-commands')
     expect(untrustedCall.args).toContain('--dangerously-skip-permissions')
     expect(untrustedCall.args).not.toContain('--settings')
+    const untrustedStdin = JSON.parse(untrustedCall.stdinText.trim()) as { event: string, message: { content: string } }
+    expect(untrustedStdin.event).toBe('user')
+    expect(untrustedStdin.message.content).toContain('Review PR #42 for regressions.')
 
     const resumeResult = await driver.resume(ctx, 'conv-agy-99', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
     const resumeCall = calls[2]!
     expect(resumeCall.args).toContain('--conversation')
     expect(resumeCall.args).toContain('conv-agy-99')
-    expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
+    const resumeStdin = JSON.parse(resumeCall.stdinText.trim()) as { event: string, message: { content: string } }
+    expect(resumeStdin.event).toBe('user')
+    expect(resumeStdin.message.content).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
     const { ctx: trustedCtx } = makeContext({
       trustTier: 'trusted',
@@ -962,6 +1028,166 @@ describe('agy driver', () => {
     expect(settingsIdx).toBeGreaterThan(-1)
     const parsedSettings = JSON.parse(trustedCall.args[settingsIdx + 1]!) as { mcpServers: Record<string, unknown> }
     expect(parsedSettings.mcpServers).toEqual({ site: { url: 'http://127.0.0.1:4000/mcp' } })
+
+    const errResult = await driver.run(trustedCtx)
+    expect(errResult._tag).toBe('Err')
+    if (errResult._tag === 'Err')
+      expect(errResult.error._tag).toBe('Capacity')
+  })
+
+  it('rejects streams missing a terminal result event, preserves whitespace text_delta fallback, and omits raw command arguments in tool logs', async () => {
+    const { spawn } = createMockSpawn([
+      {
+        pid: 33010,
+        stdoutChunks: [
+          `${JSON.stringify({ event: 'init', conversation_id: 'conv-truncated' })}\n`,
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-truncated',
+              step_type: 'agent_response',
+              text_delta: VALID_COMMENT_BLOCK,
+            },
+          })}\n`,
+        ],
+      },
+      {
+        pid: 33011,
+        stdoutChunks: [
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-delta',
+              step_type: 'tool',
+              tool_name: 'run_command',
+              tool_info: { name: 'run_command', parameters: { CommandLine: 'curl -H "Authorization: secret" https://example.com' } },
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: { conversation_id: 'conv-delta', step_type: 'agent_response', text_delta: '```pulld-proposals' },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: { conversation_id: 'conv-delta', step_type: 'agent_response', text_delta: '\n' },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-delta',
+              step_type: 'agent_response',
+              text_delta: '{"proposals":[{"type":"comment","target":"pr","number":42,"body":"Streamed ok."}]}\n```',
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'result',
+            result: { conversation_id: 'conv-delta', status: 'SUCCESS', response: '   ' },
+          })}\n`,
+        ],
+      },
+    ])
+
+    const driver = createAgyDriver({ spawn })
+    const { ctx: truncatedCtx } = makeContext({ trustTier: 'untrusted' })
+    const truncatedRes = await driver.run(truncatedCtx)
+    expect(truncatedRes._tag).toBe('Err')
+    if (truncatedRes._tag === 'Err')
+      expect(truncatedRes.error._tag).toBe('Transient')
+
+    const { ctx: deltaCtx, events } = makeContext({ trustTier: 'trusted' })
+    const deltaRes = await driver.run(deltaCtx)
+    expect(deltaRes._tag).toBe('Ok')
+    if (deltaRes._tag === 'Ok')
+      expect(deltaRes.value.proposals).toHaveLength(1)
+    expect(events.some(e => e.type === 'agent.log' && e.stream === 'tool' && e.summary === 'run_command')).toBe(true)
+    expect(events.some(e => e.type === 'agent.log' && e.summary.includes('Authorization'))).toBe(false)
+  })
+
+  it('requires explicit SUCCESS on nested results and ignores non-response text_delta for proposals', async () => {
+    const { spawn } = createMockSpawn([
+      {
+        pid: 33020,
+        stdoutChunks: [
+          `${JSON.stringify({
+            event: 'result',
+            result: { conversation_id: 'conv-missing-status', response: VALID_COMMENT_BLOCK },
+          })}\n`,
+        ],
+      },
+      {
+        pid: 33021,
+        stdoutChunks: [
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-tool-delta',
+              step_type: 'tool',
+              tool_name: 'view_file',
+              tool_info: { name: 'view_file', parameters: { path: 'src/a.ts\n::error::injected' } },
+              text_delta: VALID_COMMENT_BLOCK,
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'result',
+            result: { conversation_id: 'conv-tool-delta', status: 'SUCCESS', response: '' },
+          })}\n`,
+        ],
+      },
+    ])
+
+    const driver = createAgyDriver({ spawn })
+    const { ctx: missingStatusCtx } = makeContext({ trustTier: 'untrusted' })
+    const missingStatusRes = await driver.run(missingStatusCtx)
+    expect(missingStatusRes._tag).toBe('Err')
+
+    const { ctx: toolDeltaCtx, events } = makeContext({ trustTier: 'untrusted' })
+    const toolDeltaRes = await driver.run(toolDeltaCtx)
+    expect(toolDeltaRes._tag).toBe('Ok')
+    if (toolDeltaRes._tag === 'Ok')
+      expect(toolDeltaRes.value.proposals).toHaveLength(0)
+    expect(events.some(e => e.type === 'agent.log' && e.summary.includes('\n'))).toBe(false)
+  })
+
+  it('redacts secrets spanning the log truncation boundary before emitting agent.log', async () => {
+    const fakeToken = `ghp_${'A'.repeat(36)}`
+    const { spawn } = createMockSpawn([
+      {
+        pid: 33030,
+        stdoutChunks: [
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-redact',
+              step_type: 'agent_response',
+              state: 'ACTIVE',
+              text_delta: `${'x'.repeat(1985)} ghp_${'A'.repeat(15)}`,
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              conversation_id: 'conv-redact',
+              step_type: 'agent_response',
+              state: 'DONE',
+              text_delta: 'A'.repeat(21),
+            },
+          })}\n`,
+          `${JSON.stringify({
+            event: 'result',
+            result: { conversation_id: 'conv-redact', status: 'SUCCESS', response: VALID_COMMENT_BLOCK },
+          })}\n`,
+        ],
+      },
+    ])
+
+    const driver = createAgyDriver({ spawn })
+    const { ctx, events } = makeContext({ trustTier: 'trusted' })
+    const res = await driver.run(ctx)
+    expect(res._tag).toBe('Ok')
+    const logTexts = events.filter(e => e.type === 'agent.log').map(e => e.summary)
+    expect(logTexts).toHaveLength(1)
+    expect(logTexts[0]).toContain('ghp_***')
+    expect(logTexts[0]).not.toContain(fakeToken.slice(0, 16))
   })
 })
 
