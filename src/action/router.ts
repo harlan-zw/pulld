@@ -626,6 +626,8 @@ export function evaluatePostReviewGovernance(input: {
   /** Optional pre-flight flags used when deriving classifierDecision inside governance. */
   hasMergeConflicts?: boolean
   hasBinaryFiles?: boolean
+  /** True when preflight could not verify binary diff status from GitHub patches or local git. */
+  binaryStatusUnknown?: boolean
   isRevert?: boolean
 }): {
   riskFlag: ReviewRiskFlag | undefined
@@ -693,6 +695,7 @@ export function evaluatePostReviewGovernance(input: {
           ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
           ...(input.hasMergeConflicts ? { hasMergeConflicts: true } : {}),
           ...(input.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
+          ...(input.binaryStatusUnknown ? { binaryStatusUnknown: true } : {}),
           ...(activeFindings !== undefined ? { findings: activeFindings } : {}),
           hasExplicitFindings: activeFindings !== undefined,
           blockingCount,
@@ -703,6 +706,7 @@ export function evaluatePostReviewGovernance(input: {
   const classifierEnforced = classifierDecision?.mode === 'enforce' && floor !== undefined && structuredClassification !== undefined
   const classifierRelaxedToContained = classifierEnforced
     && hasStructuredEnforceEvidence
+    && input.binaryStatusUnknown !== true
     && floor.risk._tag === 'Reviewable'
     && classifierDecision.effectiveRisk._tag === 'Contained'
     && !floor.hasProtectedPaths
@@ -892,6 +896,13 @@ export function evaluatePostReviewGovernance(input: {
         reason: incompleteEnforceEvidenceReason,
       }
     }
+    else if (enforceModeActive && input.binaryStatusUnknown === true) {
+      riskFlag = {
+        kind: 'review',
+        label: 'binary status unverified',
+        reason: 'Binary file status could not be verified for the reviewed commits.',
+      }
+    }
     else if (classifierRequiresReview && effectiveFloor?.risk._tag === 'Reviewable') {
       const label = structuredClassification?.decisions.needsHuman
         ? 'human decision'
@@ -917,6 +928,8 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason = 'classifierMode is enforce but structured post_review classification is missing'
   else if (enforceModeActive && activeFindings === undefined)
     autoMergeDenyReason = 'classifierMode is enforce but structured post_review findings are missing'
+  else if (enforceModeActive && input.binaryStatusUnknown === true)
+    autoMergeDenyReason = 'binary file status could not be verified for the reviewed commits'
   else if (effectiveFloor.risk._tag !== 'Contained')
     autoMergeDenyReason = `merge risk is ${effectiveFloor.risk._tag} (${effectiveFloor.reasons[0] ?? effectiveFloor.risk.reason})`
   else if (effectiveFloor.hasProtectedPaths)

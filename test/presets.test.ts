@@ -747,5 +747,14 @@ describe('pulld/presets 4-axis classifier monotonicity and relaxation guards', (
       mode: 'enforce',
       mergeRiskPolicy: policy,
     }).effectiveRisk._tag).toBe('Reviewable')
+
+    // Unknown binary status blocks Reviewable -> Contained relaxation.
+    expect(evaluateClassifierPolicy({
+      floor: missingTestFloor,
+      classification: lowClean,
+      mode: 'enforce',
+      binaryStatusUnknown: true,
+      mergeRiskPolicy: policy,
+    }).effectiveRisk._tag).toBe('Reviewable')
   })
 })

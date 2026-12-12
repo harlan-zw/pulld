@@ -1790,6 +1790,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let allPrChangedPaths: string[] | undefined
   let preFlightHasMergeConflicts = false
   let preFlightHasBinaryFiles = false
+  let preFlightBinaryStatusUnknown = false
   let breakGlassRelaxNonEssential = false
   let pendingSecurityPass: Extract<ReturnType<typeof shouldRunDedicatedSecurityPass>, { _tag: 'Run' }> | undefined
   let effectiveModelTier: ModelTier | undefined
@@ -1804,7 +1805,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const filesRes = await fetchPullRequestFiles(repoPath, effectivePrNumber, githubHelper)
       if (filesRes._tag === 'Ok') {
         collectedFiles = filesRes.value
-        if (!collectedFiles.hasBinaryFiles && !collectedFiles.allFilesHaveTextPatch && options.workspaceDir && verifiedPayloadBaseSha && options.headSha) {
+        if (!collectedFiles.hasBinaryFiles && collectedFiles.files.length > 0 && !collectedFiles.allFilesHaveTextPatch) {
           const gitBinaryStatus = await verifyGitCommitRangeBinaryStatus(
             options.workspaceDir,
             verifiedPayloadBaseSha,
@@ -1812,6 +1813,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           )
           if (gitBinaryStatus === 'binary')
             collectedFiles = { ...collectedFiles, hasBinaryFiles: true }
+          else if (gitBinaryStatus === 'unknown')
+            preFlightBinaryStatusUnknown = true
         }
       }
       else {
@@ -1865,6 +1868,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
         ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
         ...(collectedFiles.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
+        ...(preFlightBinaryStatusUnknown ? { binaryStatusUnknown: true } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
       })
       breakGlassRelaxNonEssential = classifierDecision.relaxNonEssentialGates
@@ -3743,11 +3747,32 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       postReviewProposal = scrubbedPrimary
     }
 
+    // In enforce mode, require structured classification and findings from the primary review
+    // before running or merging the dedicated security pass so the secondary pass cannot backfill it.
+    const primaryMissingEnforceEvidence = trigger === 'pr_review'
+      && !options.isSecurityPass
+      && repoConfig.classifierMode === 'enforce'
+      && (
+        mergeRiskFloor === undefined
+        || postReviewProposal === undefined
+        || postReviewProposal.classification === undefined
+        || postReviewProposal.findings === undefined
+      )
+    if (primaryMissingEnforceEvidence && !securityPassIncompleteReason) {
+      enforceIncompleteReason = mergeRiskFloor === undefined
+        ? 'Classifier enforce mode requires a verified merge risk floor.'
+        : postReviewProposal === undefined
+          ? 'Classifier enforce mode requires a structured post_review proposal.'
+          : postReviewProposal.classification === undefined
+            ? 'Classifier enforce mode requires structured post_review classification from the primary review.'
+            : 'Classifier enforce mode requires structured post_review findings from the primary review.'
+    }
+
     // Risk-gated dedicated second security turn: runs in an isolated turn when primary review
     // passed with zero blocking findings, merging any discovered security findings before governance/auto-merge.
     const primaryAlreadyBlocked = postReviewProposal !== undefined
       && hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
-    if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked) {
+    if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked && !enforceIncompleteReason) {
       if (postReviewProposal === undefined || postReviewProposal.findings === undefined || primaryHasUnstructuredReview) {
         securityPassIncompleteReason = 'primary review emitted no complete structured post_review verdict before required security pass'
         log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
@@ -3901,6 +3926,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(repoConfig.breakGlassLabels ? { breakGlassLabels: repoConfig.breakGlassLabels } : {}),
           ...(preFlightHasMergeConflicts ? { hasMergeConflicts: true } : {}),
           ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
+          ...(preFlightBinaryStatusUnknown ? { binaryStatusUnknown: true } : {}),
           ...(postReviewActiveFindings !== undefined ? { findings: postReviewActiveFindings } : {}),
           hasExplicitFindings: postReviewActiveFindings !== undefined,
           ...(postReviewActiveFindings === undefined && postReviewProposal.event === 'REQUEST_CHANGES' ? { blockingCount: 1 } : {}),
@@ -3924,14 +3950,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
       ...(preFlightHasMergeConflicts ? { hasMergeConflicts: true } : {}),
       ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
+      ...(preFlightBinaryStatusUnknown ? { binaryStatusUnknown: true } : {}),
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
     postReviewGovernance = governance
 
     // Fail closed: when classifierMode: enforce lacks required structured classification or findings,
     // fail the check run and withhold post_review (no Ready verdict or reviewed-SHA marker) and auto-merge.
-    if (trigger === 'pr_review' && !securityPassIncompleteReason && governance.incompleteEnforceEvidenceReason) {
-      enforceIncompleteReason = governance.incompleteEnforceEvidenceReason
+    if (trigger === 'pr_review' && !securityPassIncompleteReason && (enforceIncompleteReason || governance.incompleteEnforceEvidenceReason)) {
+      enforceIncompleteReason = enforceIncompleteReason ?? governance.incompleteEnforceEvidenceReason
       log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
       postReviewProposal = undefined
       if (workingCommentId !== undefined) {

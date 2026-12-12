@@ -30,6 +30,8 @@ export interface ClassifierPolicyInput {
   breakGlassLabels?: readonly string[]
   hasMergeConflicts?: boolean
   hasBinaryFiles?: boolean
+  /** True when binary file status could not be verified from GitHub patches or git numstat. */
+  binaryStatusUnknown?: boolean
   /** Findings from review; any blocking or advisory finding prevents Reviewable -> Contained relaxation. */
   findings?: ReadonlyArray<Pick<ScoringFindingInput, 'severity' | 'confidence'>>
   /** When explicitly false in enforce mode, prevents relaxing Reviewable -> Contained without structured findings. */
@@ -243,6 +245,8 @@ export function evaluateClassifierPolicy(input: ClassifierPolicyInput): Classifi
     relaxationBlocker = 'Structured post_review findings are required before relaxing merge risk in enforce mode.'
   else if (input.floor.hasLockfiles === true || input.floor.lockFiles > 0)
     relaxationBlocker = 'Lockfile changes cannot be relaxed to Contained by classifier mode.'
+  else if (input.binaryStatusUnknown === true)
+    relaxationBlocker = 'Binary file status could not be verified for the reviewed commits.'
   else if (effectiveBlockingCount > 0)
     relaxationBlocker = `${effectiveBlockingCount} blocking finding(s) prevent relaxing merge risk to Contained.`
   else if (advisoryRisk)

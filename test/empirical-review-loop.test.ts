@@ -982,6 +982,7 @@ describe('structured post_review classification in observe mode', () => {
     const runEnforceCase = async (options: {
       files: Array<{ filename: string, status: string, additions: number, deletions: number, patch?: string }> | null
       proposals: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
+      securityPassProposals?: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
       privateDetails?: string[]
     }) => {
       const repoDir = await makeTempDir('pulld-enforce-class-')
@@ -993,6 +994,7 @@ describe('structured post_review classification in observe mode', () => {
       execFileSync('git', ['commit', '-m', 'chore: add enforce classifier policy'], { cwd: repoDir, stdio: 'ignore' })
 
       let lastJobId = ''
+      let jobCount = 0
       const postedComments: string[] = []
       const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
       let autoMergeGraphqlCalls = 0
@@ -1004,6 +1006,7 @@ describe('structured post_review classification in observe mode', () => {
         if (method === 'POST' && url.endsWith('/v1/jobs')) {
           const submitted = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
           lastJobId = String(submitted.id ?? '')
+          jobCount++
           return new Response(JSON.stringify({ id: lastJobId }), { status: 201 })
         }
         if (url.endsWith('/pulls/29')) {
@@ -1098,23 +1101,27 @@ describe('structured post_review classification in observe mode', () => {
         onLog: () => {},
         createWebSocket: (url) => {
           const sock = new MockReviewSocket(url)
+          const turnNumber = jobCount
           queueMicrotask(() => {
             sock.open()
             const jobId = lastJobId
+            const turnProposals = turnNumber > 1 && options.securityPassProposals
+              ? options.securityPassProposals
+              : options.proposals
             const emit = (seq: number, payload: JobEventPayload) => {
               sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
             }
             emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
-            options.proposals.forEach((proposal, idx) => {
+            turnProposals.forEach((proposal, idx) => {
               emit(idx + 2, { type: 'job.proposal', round: 1, proposal })
             })
-            emit(options.proposals.length + 2, { type: 'job.completed', status: 'succeeded' })
+            emit(turnProposals.length + 2, { type: 'job.completed', status: 'succeeded' })
           })
           return sock
         },
       })
 
-      return { res, postedComments, completedCheckRuns, autoMergeGraphqlCalls }
+      return { res, postedComments, completedCheckRuns, autoMergeGraphqlCalls, jobCount }
     }
 
     // 1. Contained floor escalated to Sensitive -> blocks auto-merge, renders Delicate, scrubs privateDetails in comment & check summary, no observe-shadow marker.
@@ -1183,8 +1190,8 @@ describe('structured post_review classification in observe mode', () => {
     // 3. Contained floor escalated to Reviewable -> blocks auto-merge and renders Review badge.
     const escalatedReviewable = await runEnforceCase({
       files: [
-        { filename: 'src/helper.ts', status: 'modified', additions: 10, deletions: 2 },
-        { filename: 'test/helper.test.ts', status: 'modified', additions: 8, deletions: 0 },
+        { filename: 'src/helper.ts', status: 'modified', additions: 10, deletions: 2, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/helper.test.ts', status: 'modified', additions: 8, deletions: 0, patch: '@@ -1 +1 @@\n-a\n+b' },
       ],
       proposals: [
         {
@@ -1213,8 +1220,8 @@ describe('structured post_review classification in observe mode', () => {
     // 4. Sensitive path rated medium stays Delicate and blocks auto-merge (monotonic).
     const monotonicSensitive = await runEnforceCase({
       files: [
-        { filename: 'src/auth/token.ts', status: 'modified', additions: 8, deletions: 2 },
-        { filename: 'test/auth.test.ts', status: 'modified', additions: 10, deletions: 0 },
+        { filename: 'src/auth/token.ts', status: 'modified', additions: 8, deletions: 2, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/auth.test.ts', status: 'modified', additions: 10, deletions: 0, patch: '@@ -1 +1 @@\n-a\n+b' },
       ],
       proposals: [
         {
@@ -1350,6 +1357,83 @@ describe('structured post_review classification in observe mode', () => {
       conclusion: 'failure',
       title: 'Review incomplete',
     })
+
+    // 7. Primary review without classification fails before merging security pass (security pass cannot backfill classification).
+    const missingPrimaryClass = await runEnforceCase({
+      files: [
+        { filename: 'src/helper.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/helper.test.ts', status: 'modified', additions: 5, deletions: 0, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+      securityPassProposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          classification: {
+            risk: { level: 'low', reason: 'Security pass clean.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false },
+          },
+        },
+      ],
+    })
+    expect(missingPrimaryClass.res._tag).toBe('Ok')
+    if (missingPrimaryClass.res._tag === 'Ok')
+      expect(missingPrimaryClass.res.value.shouldFail).toBe(true)
+    expect(missingPrimaryClass.jobCount).toBe(1)
+    expect(missingPrimaryClass.autoMergeGraphqlCalls).toBe(0)
+    expect(missingPrimaryClass.postedComments).toHaveLength(0)
+    expect(missingPrimaryClass.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Review incomplete',
+    })
+
+    // 8. Patchless file with unknown binary status blocks relaxation and withholds Ready in enforce mode.
+    const unknownBinaryEnforce = await runEnforceCase({
+      files: [
+        { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2 },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 78,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'low', reason: 'Isolated display label tweak.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(unknownBinaryEnforce.res._tag).toBe('Ok')
+    expect(unknownBinaryEnforce.autoMergeGraphqlCalls).toBe(0)
+    expect(unknownBinaryEnforce.postedComments[0]).toContain('⚪ **Review** · binary status unverified')
+    expect(unknownBinaryEnforce.postedComments[0]).not.toContain('🟢 **Ready**')
   })
 })
 

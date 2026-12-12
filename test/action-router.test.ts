@@ -1451,5 +1451,35 @@ describe('report_harness_issue handling in runAction', () => {
     })
     expect(enforceMissingPostReview.autoMergeAllowed).toBe(false)
     expect(enforceMissingPostReview.incompleteEnforceEvidenceReason).toContain('post_review')
+
+    // 10. Unknown binary status in enforce mode blocks relaxation, denies auto-merge, and sets Review riskFlag.
+    const enforceUnknownBinary = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 311,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        classification: {
+          risk: { level: 'low', reason: 'Isolated UI tweak.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+        },
+      },
+      floor: missingTestFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+      binaryStatusUnknown: true,
+    })
+    expect(enforceUnknownBinary.autoMergeAllowed).toBe(false)
+    expect(enforceUnknownBinary.classifierSoftFloorApproved).toBe(false)
+    expect(enforceUnknownBinary.autoMergeDenyReason).toContain('binary file status')
+    expect(enforceUnknownBinary.riskFlag).toMatchObject({ kind: 'review', label: 'binary status unverified' })
   })
 })
