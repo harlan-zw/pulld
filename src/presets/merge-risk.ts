@@ -258,6 +258,9 @@ export function evaluateMergeRiskFloor(
     }
   }
 
+  if (risk._tag === 'Reviewable' && lockFileEntries.length > 0)
+    hardFloorReasons.push(`\`${lockFileEntries[0]!.path}\` is a lockfile and cannot be relaxed by classifier mode.`)
+
   let easeFloor: EaseTier = 5
   if (prodFileEntries.length > 4 || prodLines > 150)
     easeFloor = Math.min(easeFloor, 4) as EaseTier

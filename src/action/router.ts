@@ -873,6 +873,15 @@ export function evaluatePostReviewGovernance(input: {
         ...(effectiveFloor.reasons[0] ? { reason: effectiveFloor.reasons[0] } : {}),
       }
     }
+    else if (enforceModeActive && postReview && (structuredClassification === undefined || activeFindings === undefined)) {
+      riskFlag = {
+        kind: 'review',
+        label: 'incomplete review',
+        reason: structuredClassification === undefined
+          ? 'Classifier enforce mode requires structured post_review classification.'
+          : 'Classifier enforce mode requires structured post_review findings.',
+      }
+    }
     else if (classifierRequiresReview && effectiveFloor?.risk._tag === 'Reviewable') {
       const label = structuredClassification?.decisions.needsHuman
         ? 'human decision'

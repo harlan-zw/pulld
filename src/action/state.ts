@@ -544,7 +544,7 @@ export async function verifyGitCommitRangeBinaryStatus(
   if (!COMMIT_SHA_40_PATTERN.test(cleanBase) || !COMMIT_SHA_40_PATTERN.test(cleanHead))
     return 'unknown'
 
-  const args = ['diff', '--numstat', `${cleanBase}..${cleanHead}`]
+  const args = ['diff', '--numstat', `${cleanBase}...${cleanHead}`]
   if (runGit) {
     const res = await runGit(args, workspaceDir)
     if (res._tag === 'Err')

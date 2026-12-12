@@ -2563,10 +2563,11 @@ describe('createSafeOutputsPublisher', () => {
     })
     expect(unknownBinary.gqlCalls).toHaveLength(0)
 
-    // Patchless file verified via git diff --numstat passes when clean and fails closed when binary.
+    // Patchless file verified via git diff --numstat (merge-base three-dot range) passes when clean and fails closed when binary.
     const shaBase = '1'.repeat(40)
     const shaHead = '2'.repeat(40)
     const prWithShas = { ...basePr, base: { ref: 'main', sha: shaBase }, head: { ...basePr.head, sha: shaHead } }
+    const gitDiffArgs: string[][] = []
     const gitVerifiedClean = makeHarness(prWithShas, [
       { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2 },
     ])
@@ -2578,11 +2579,33 @@ describe('createSafeOutputsPublisher', () => {
       classifierMode: 'enforce',
       classifierSoftFloorApproved: true,
       workspaceDir: '/tmp/repo',
-      runGit: async () => ok('5\t2\tsrc/util.ts\n'),
+      runGit: async (args) => {
+        gitDiffArgs.push(args)
+        return ok('5\t2\tsrc/util.ts\n')
+      },
       fetch: gitVerifiedClean.fetch,
       graphql: gitVerifiedClean.graphql,
     })
     expect((await gitVerifiedCleanPub.publish({ type: 'enable_auto_merge', prNumber: 55 }))._tag).toBe('Ok')
+    expect(gitDiffArgs[0]).toEqual(['diff', '--numstat', `${shaBase}...${shaHead}`])
+
+    // Modified lockfile + prod file without tests fails closed even with classifierSoftFloorApproved.
+    const lockfileNoTest = makeHarness(basePr, [
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2, patch: '@@ -1 +1 @@\n-a\n+b' },
+      { filename: 'pnpm-lock.yaml', status: 'modified', additions: 10, deletions: 5, patch: '@@ -1 +1 @@\n-a\n+b' },
+    ])
+    const lockfileNoTestPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      classifierMode: 'enforce',
+      classifierSoftFloorApproved: true,
+      fetch: lockfileNoTest.fetch,
+      graphql: lockfileNoTest.graphql,
+    })
+    expect(await lockfileNoTestPub.publish({ type: 'enable_auto_merge', prNumber: 55 })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(lockfileNoTest.gqlCalls).toHaveLength(0)
 
     const gitVerifiedBinary = makeHarness(prWithShas, [
       { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2 },

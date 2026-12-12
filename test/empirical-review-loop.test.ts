@@ -1233,6 +1233,39 @@ describe('structured post_review classification in observe mode', () => {
     expect(monotonicSensitive.res._tag).toBe('Ok')
     expect(monotonicSensitive.autoMergeGraphqlCalls).toBe(0)
     expect(monotonicSensitive.postedComments[0]).toContain('⚪ **Delicate**')
+
+    // 5. Duplicate prose-only reviews in enforce mode never promote prose into structured classification, block auto-merge, and report incomplete review (not Ready).
+    const proseConsolidation = await runEnforceCase({
+      files: [
+        { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2, patch: '@@ -1,2 +1,4 @@\n-old\n+new' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: 'Low risk change; architecture preserved; no human decision required.',
+          comments: [],
+          findings: [],
+          value: 78,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: 'Low risk change; architecture preserved; no human decision required.',
+          comments: [],
+          findings: [],
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(proseConsolidation.res._tag).toBe('Ok')
+    expect(proseConsolidation.autoMergeGraphqlCalls).toBe(0)
+    expect(proseConsolidation.postedComments[0]).toContain('⚪ **Review** · incomplete review')
+    expect(proseConsolidation.postedComments[0]).not.toContain('🟢 **Ready**')
   })
 })
 

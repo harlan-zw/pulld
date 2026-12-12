@@ -839,6 +839,7 @@ export async function publishEnableAutoMerge(
       || hasHardFloorReasons
     const allowEnforceSoftFloor = wantsEnforceSoftFloor
       && floor.risk._tag === 'Reviewable'
+      && floor.lockFiles === 0
       && !hardInvariantFailed
     if (hardInvariantFailed || (floor.risk._tag !== 'Contained' && !allowEnforceSoftFloor)) {
       const detail = binaryStatusUnknownReason

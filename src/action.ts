@@ -3688,11 +3688,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const samePrReviews = targetReviewPrNumber !== undefined
       ? postReviewProposals.filter(proposal => proposal.prNumber === targetReviewPrNumber)
       : []
+    const allowLegacyProseClassification = repoConfig.classifierMode !== 'enforce'
+    const scrubActionPostReview = (
+      proposal: Extract<SafeOutputProposal, { type: 'post_review' }>,
+    ): Extract<SafeOutputProposal, { type: 'post_review' }> =>
+      scrubProposal(
+        proposal,
+        actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {},
+      ) as Extract<SafeOutputProposal, { type: 'post_review' }>
+
     let postReviewProposal: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined = samePrReviews[0]
     let primaryHasUnstructuredReview = postReviewProposal !== undefined && postReviewProposal.findings === undefined
     if (trigger === 'pr_review' && samePrReviews.length > 1) {
       // Consolidate duplicate post_review proposals for the same PR while preserving every merge veto and finding.
-      const consolidated = consolidatePrPostReviews(samePrReviews)
+      const consolidated = consolidatePrPostReviews(samePrReviews, { allowLegacyProseClassification })
       postReviewProposal = consolidated.proposal
       primaryHasUnstructuredReview = consolidated.hasUnstructured
       let kept = false
@@ -3708,6 +3717,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           }
         }
       }
+    }
+    if (postReviewProposal !== undefined) {
+      const scrubbedPrimary = scrubActionPostReview(postReviewProposal)
+      const primaryIdx = finalProposals.indexOf(postReviewProposal)
+      if (primaryIdx >= 0)
+        finalProposals[primaryIdx] = scrubbedPrimary
+      postReviewProposal = scrubbedPrimary
     }
 
     // Risk-gated dedicated second security turn: runs in an isolated turn when primary review
@@ -3789,7 +3805,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
           }
           else {
-            const merged = consolidatePrPostReviews([postReviewProposal, matchingSecReview]).proposal
+            const merged = scrubActionPostReview(
+              consolidatePrPostReviews([postReviewProposal, matchingSecReview], { allowLegacyProseClassification }).proposal,
+            )
             const idx = finalProposals.indexOf(postReviewProposal)
             if (idx >= 0)
               finalProposals[idx] = merged
@@ -3840,27 +3858,21 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       else
         effectiveRequiredChecksEnforced = verifiedBlock.blocked
     }
-    const scrubbedPostReviewForGovernance = postReviewProposal
-      ? scrubProposal(
-        postReviewProposal,
-        actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {},
-      ) as Extract<SafeOutputProposal, { type: 'post_review' }>
-      : undefined
     const postReviewClassifierMode: ClassifierMode | undefined = repoConfig.classifierMode
       ?? (repoConfig.systemProfile !== undefined ? 'observe' : undefined)
     // Enforce mode accepts structured classification only; observe mode retains legacy prose fallback for shadow telemetry.
-    const postReviewClassification = scrubbedPostReviewForGovernance
+    const postReviewClassification = postReviewProposal
       ? (postReviewClassifierMode === 'enforce'
-          ? scrubbedPostReviewForGovernance.classification
-          : resolveReviewClassification(scrubbedPostReviewForGovernance.classification, scrubbedPostReviewForGovernance.body))
+          ? postReviewProposal.classification
+          : resolveReviewClassification(postReviewProposal.classification, postReviewProposal.body))
       : undefined
-    const postReviewActiveFindings = scrubbedPostReviewForGovernance?.findings !== undefined
+    const postReviewActiveFindings = postReviewProposal?.findings !== undefined
       ? (dismissedFingerprints.size > 0
-          ? scrubbedPostReviewForGovernance.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
-          : scrubbedPostReviewForGovernance.findings)
+          ? postReviewProposal.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
+          : postReviewProposal.findings)
       : undefined
     const postReviewClassifierDecision: ClassifierPolicyDecision | undefined = mergeRiskFloor
-      && scrubbedPostReviewForGovernance
+      && postReviewProposal
       && postReviewClassifierMode !== undefined
       && postReviewClassification !== undefined
       ? evaluateClassifierPolicy({
@@ -3874,13 +3886,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
           ...(postReviewActiveFindings !== undefined ? { findings: postReviewActiveFindings } : {}),
           hasExplicitFindings: postReviewActiveFindings !== undefined,
-          ...(postReviewActiveFindings === undefined && scrubbedPostReviewForGovernance.event === 'REQUEST_CHANGES' ? { blockingCount: 1 } : {}),
+          ...(postReviewActiveFindings === undefined && postReviewProposal.event === 'REQUEST_CHANGES' ? { blockingCount: 1 } : {}),
           mergeRiskPolicy: repoConfig.policy.mergeRisk,
         })
       : undefined
 
     const governance = evaluatePostReviewGovernance({
-      postReview: scrubbedPostReviewForGovernance,
+      postReview: postReviewProposal,
       floor: mergeRiskFloor,
       ...(allPrChangedPaths ? { allChangedPaths: allPrChangedPaths } : {}),
       trustTier,
@@ -4484,7 +4496,9 @@ function mergeReviewClassifications(
 
 function consolidatePrPostReviews(
   reviews: readonly Extract<SafeOutputProposal, { type: 'post_review' }>[],
+  options: { allowLegacyProseClassification?: boolean } = {},
 ): { proposal: Extract<SafeOutputProposal, { type: 'post_review' }>, hasUnstructured: boolean } {
+  const allowLegacyProse = options.allowLegacyProseClassification !== false
   const first = reviews[0]!
   let event = first.event
   let worth = first.worth
@@ -4531,7 +4545,9 @@ function consolidatePrPostReviews(
       scopeFit = review.scopeFit
     classification = mergeReviewClassifications(
       classification,
-      resolveReviewClassification(review.classification, review.body),
+      allowLegacyProse
+        ? resolveReviewClassification(review.classification, review.body)
+        : review.classification,
     )
     const trimmedBody = review.body.trim()
     if (trimmedBody.length > 0 && !bodies.includes(trimmedBody))

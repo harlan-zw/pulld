@@ -1315,6 +1315,7 @@ describe('report_harness_issue handling in runAction', () => {
     })
     expect(enforceLegacyProseOnly.autoMergeAllowed).toBe(false)
     expect(enforceLegacyProseOnly.autoMergeDenyReason).toContain('classification is missing')
+    expect(enforceLegacyProseOnly.riskFlag).toMatchObject({ kind: 'review', label: 'incomplete review' })
 
     const enforceMissingFindings = evaluatePostReviewGovernance({
       postReview: {
@@ -1341,6 +1342,7 @@ describe('report_harness_issue handling in runAction', () => {
     expect(enforceMissingFindings.autoMergeAllowed).toBe(false)
     expect(enforceMissingFindings.classifierSoftFloorApproved).toBe(false)
     expect(enforceMissingFindings.autoMergeDenyReason).toContain('findings are missing')
+    expect(enforceMissingFindings.riskFlag).toMatchObject({ kind: 'review', label: 'incomplete review' })
 
     // 7. Required human decision on an already-Reviewable floor still sets Review riskFlag and scrubs privateDetails.
     const enforceHumanDecisionOnReviewable = evaluatePostReviewGovernance({
