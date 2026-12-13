@@ -2806,7 +2806,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     addActionPrivateDetail(repoConfig.licenseKey)
 
   const completeCheckRun = async (conclusion: 'success' | 'neutral' | 'failure', title: string, summary: string): Promise<boolean> => {
-    progressProjector?.stop()
+    await progressProjector?.stop()
     if (checkRunId === undefined || !derivedAppAuth)
       return true
     const telemetryParts: string[] = []
@@ -2855,7 +2855,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     summary: string,
     conclusion: 'neutral' | 'failure' = 'neutral',
   ): Promise<void> => {
-    progressProjector?.stop()
+    await progressProjector?.stop()
     await updateWorkingCommentStatus(statusText)
     await completeCheckRun(conclusion, checkTitle, summary)
     await reviewLabels?.set(null)
@@ -4416,6 +4416,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     // other publication and withhold all post_review and enable_auto_merge outputs.
     if (securityPassIncompleteReason) {
       postReviewProposal = undefined
+      await progressProjector?.stop()
       if (workingCommentId !== undefined) {
         await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
         securityFailureStatusUpdated = true
@@ -4515,6 +4516,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       enforceIncompleteReason = enforceIncompleteReason ?? governance.incompleteEnforceEvidenceReason
       log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
       postReviewProposal = undefined
+      await progressProjector?.stop()
       if (workingCommentId !== undefined) {
         await updateWorkingCommentStatus(`🔴 **Review incomplete** · ${enforceIncompleteReason}`)
         enforceFailureStatusUpdated = true
@@ -4695,7 +4697,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return { mode: 'observe', floor: floorTag, shadow: shadowTag, delta }
     })()
 
-    progressProjector?.stop()
+    await progressProjector?.stop()
     const publisherBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
     const buildPublisher = (extra: {
       riskFlag?: ReviewRiskFlag
@@ -4987,6 +4989,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       log(`[pulld] system: Skipping automatic repair: ${autoRepairHandoff.reason}`)
     }
   }
+
+  await progressProjector?.stop()
 
   if (finalStatus === 'succeeded') {
     const postReviewPublished = published.some(item => item.type === 'post_review')
@@ -5711,6 +5715,7 @@ export async function runActionFromEnv(
   const runUrl = overrides.runUrl ?? (serverUrl && repository.trim() && runId ? `${serverUrl}/${repository.trim()}/actions/runs/${runId}` : undefined)
   const aiPolicyUrl = overrides.aiPolicyUrl ?? (env.INPUT_AI_POLICY_URL?.trim() || env.PULLD_AI_POLICY_URL?.trim() || undefined)
   const licenseKey = overrides.licenseKey ?? (env.INPUT_LICENSE_KEY?.trim() || env.PULLD_LICENSE_KEY?.trim() || undefined)
+  const licensePublicKeyPem = overrides.licensePublicKeyPem ?? (env.PULLD_LICENSE_PUBLIC_KEY?.trim() || undefined)
 
   let priority = overrides.priority
   const rawPriority = env.INPUT_PRIORITY?.trim()
@@ -5830,6 +5835,7 @@ export async function runActionFromEnv(
     ...(runUrl ? { runUrl } : {}),
     ...(aiPolicyUrl ? { aiPolicyUrl } : {}),
     ...(licenseKey ? { licenseKey } : {}),
+    ...(licensePublicKeyPem ? { licensePublicKeyPem } : {}),
     ...(automationScript ? { automationScript } : {}),
     ...(routine ? { routine } : {}),
     ...(baseRef ? { baseRef } : {}),

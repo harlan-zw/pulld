@@ -730,6 +730,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       else {
         const resolvedLicense = resolvePulldLicense({
           ...(env.PULLD_LICENSE_KEY ? { envKey: env.PULLD_LICENSE_KEY } : {}),
+          ...(env.PULLD_LICENSE_PUBLIC_KEY ? { envPublicKeyPem: env.PULLD_LICENSE_PUBLIC_KEY } : {}),
         })
         stdout(formatLocalReviewTerminalOutput(reviewRes.value, {
           ...(resolvedLicense.valid ? { hideBranding: true } : {}),

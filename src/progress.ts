@@ -54,7 +54,8 @@ export interface ProgressProjector {
   recordToolCall: () => void
   getSnapshot: () => ProgressSnapshot
   flush: (options?: { force?: boolean }) => Promise<void>
-  stop: () => void
+  /** Stops future progress ticks and drains any in-flight emission before resolving. */
+  stop: () => Promise<void>
 }
 
 function pluralToolCalls(count: number): string {
@@ -327,10 +328,11 @@ export function createProgressProjector(options: ProgressProjectorOptions): Prog
         await emitChain
     },
 
-    stop() {
+    async stop() {
       stopped = true
       dirty = false
       clearTrailingTimer()
+      await emitChain
     },
   }
 }

@@ -7,6 +7,8 @@ import {
   buildGitHubAppManifest,
   buildGitHubAppManifestActionUrl,
   filterVisibleDriverStatuses,
+  formatAppCreateTextOutput,
+  probeRelayWebhookReadiness,
   renderAppManifestFormHtml,
   runDoctor,
   runGitHubAppCreate,
@@ -108,6 +110,8 @@ describe('github app manifest builder and localhost flow', () => {
     const openedUrls: string[] = []
     const mockFetch: typeof globalThis.fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/health'))
+        return new Response(JSON.stringify({ ok: true, webhooks: true }), { status: 200 })
       if (url.endsWith('/app-manifests/conv_code_123/conversions') && init?.method === 'POST') {
         return new Response(JSON.stringify({
           id: 987654,
@@ -177,14 +181,19 @@ describe('github app manifest builder and localhost flow', () => {
       relayUrl: 'https://relay.example.workers.dev',
       noOpen: true,
       secretsDir: dir,
-      fetch: async () => new Response(JSON.stringify({
-        id: 111222,
-        slug: 'my-pulld',
-        name: 'My Pulld',
-        pem: '-----BEGIN RSA PRIVATE KEY-----\nSECRET_PEM\n-----END RSA PRIVATE KEY-----',
-        webhook_secret: 'whsec_local_123',
-        html_url: 'https://github.com/apps/my-pulld',
-      }), { status: 201 }),
+      fetch: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/health'))
+          return new Response(JSON.stringify({ ok: true, connectedWorkers: 1 }), { status: 200 })
+        return new Response(JSON.stringify({
+          id: 111222,
+          slug: 'my-pulld',
+          name: 'My Pulld',
+          pem: '-----BEGIN RSA PRIVATE KEY-----\nSECRET_PEM\n-----END RSA PRIVATE KEY-----',
+          webhook_secret: 'whsec_local_123',
+          html_url: 'https://github.com/apps/my-pulld',
+        }), { status: 201 })
+      },
       onReady: (info) => {
         void globalThis.fetch(`http://127.0.0.1:${info.port}/callback?code=code_999&state=${info.state}`)
       },
@@ -194,12 +203,26 @@ describe('github app manifest builder and localhost flow', () => {
     if (result._tag !== 'Ok')
       return
     expect(result.value.wranglerConfigured).toBe(false)
+    expect(result.value.webhookReadiness).toBe('unverified')
+    expect(formatAppCreateTextOutput(result.value)).toContain('POST /webhooks/github')
     expect(result.value.secretFiles).toBeDefined()
     expect(await readFile(result.value.secretFiles!.privateKeyPath, 'utf8')).toContain('SECRET_PEM')
     expect(await readFile(result.value.secretFiles!.webhookSecretPath, 'utf8')).toBe('whsec_local_123')
     expect(result.value.commands.join('\n')).toContain('wrangler secret put PULLD_APP_ID')
     expect(result.value.commands.join('\n')).toContain('wrangler secret put PULLD_APP_PRIVATE_KEY')
     expect(result.value.commands.join('\n')).toContain('wrangler secret put PULLD_WEBHOOK_SECRET')
+
+    const supported = await probeRelayWebhookReadiness(
+      'https://relay.example.workers.dev',
+      async () => new Response(JSON.stringify({ ok: true, webhooks: true }), { status: 200 }),
+    )
+    expect(supported.status).toBe('supported')
+    const unreachable = await probeRelayWebhookReadiness(
+      'https://relay.example.workers.dev',
+      async () => new Response('down', { status: 503 }),
+    )
+    expect(unreachable.status).toBe('unreachable')
+    expect(unreachable.note).toContain('/webhooks/github')
   })
 })
 

@@ -1,5 +1,7 @@
+import { createPublicKey } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import {
+  DEFAULT_PULLD_LICENSE_PUBLIC_KEY_PEM,
   generatePulldLicenseKeyPair,
   PULLD_LICENSE_PREFIX,
   resolvePulldLicense,
@@ -16,6 +18,37 @@ import {
 } from '../src/review-format.ts'
 
 describe('offline Ed25519 license verification', () => {
+  it('ships a valid Ed25519 default public key and supports envPublicKeyPem overrides', () => {
+    const parsedDefaultKey = createPublicKey(DEFAULT_PULLD_LICENSE_PUBLIC_KEY_PEM)
+    expect(parsedDefaultKey.asymmetricKeyType).toBe('ed25519')
+
+    const customKeys = generatePulldLicenseKeyPair()
+    const signed = signPulldLicense({
+      tier: 'pro',
+      sub: 'custom-issuer',
+      hideBranding: true,
+    }, customKeys.privateKeyPem)
+    expect(signed._tag).toBe('Ok')
+    if (signed._tag !== 'Ok')
+      return
+
+    // Verifying against the default key must reach Ed25519 signature verification (never invalid_public_key).
+    expect(verifyPulldLicense(signed.value)).toMatchObject({
+      _tag: 'Err',
+      error: { _tag: 'InvalidLicense', reason: 'invalid_signature' },
+    })
+
+    // Passing envPublicKeyPem (PULLD_LICENSE_PUBLIC_KEY) verifies the real signed fixture cleanly.
+    expect(resolvePulldLicense({
+      envKey: signed.value,
+      envPublicKeyPem: customKeys.publicKeyPem,
+    })).toMatchObject({
+      valid: true,
+      source: 'env',
+      payload: { tier: 'pro', sub: 'custom-issuer', hideBranding: true },
+    })
+  })
+
   it('signs and verifies pro and team licenses offline without network calls', () => {
     const keys = generatePulldLicenseKeyPair()
     const signed = signPulldLicense({

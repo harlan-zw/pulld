@@ -17,6 +17,7 @@ export {
   filterVisibleDriverStatuses,
   formatAppCreateTextOutput,
   formatDoctorReport,
+  probeRelayWebhookReadiness,
   renderAppManifestFormHtml,
   runDoctor,
   runGitHubAppCreate,
@@ -30,6 +31,7 @@ export type {
   DoctorReport,
   GitHubAppConversion,
   GitHubAppManifest,
+  RelayWebhookReadiness,
   RunAppCreateOptions,
   RunDoctorOptions,
 } from './app-manifest.ts'
@@ -112,6 +114,7 @@ export type {
 } from './license.ts'
 export {
   formatLocalReviewTerminalOutput,
+  parseGitDiffFilesZ,
   parseGitNumstat,
   parseReviewTarget,
   runLocalReview,

@@ -101,9 +101,45 @@ describe('live throttled PR progress projector', () => {
     // Stop cancels any queued trailing update so nothing fires after completion.
     nowMs += 2_000
     projector.transition('security_pass')
-    projector.stop()
+    await projector.stop()
     nowMs += 10_000
     await vi.advanceTimersByTimeAsync(10_000)
     expect(emitted).toHaveLength(2)
+  })
+
+  it('drains any in-flight async progress write in stop() before terminal publication proceeds', async () => {
+    const order: string[] = []
+    let releaseInFlight!: () => void
+    const inFlightGate = new Promise<void>((resolve) => {
+      releaseInFlight = resolve
+    })
+
+    const projector = createProgressProjector({
+      minIntervalMs: 8_000,
+      now: () => 1_000,
+      onEmit: async () => {
+        order.push('progress-start')
+        await inFlightGate
+        order.push('progress-end')
+      },
+    })
+
+    projector.transition('claimed', { backend: 'claude' })
+    // Let the async emit enter onEmit and pause on inFlightGate before calling stop().
+    await Promise.resolve()
+    expect(order).toEqual(['progress-start'])
+
+    let stopResolved = false
+    const stopPromise = projector.stop().then(() => {
+      stopResolved = true
+      order.push('terminal-publish')
+    })
+
+    await Promise.resolve()
+    expect(stopResolved).toBe(false)
+
+    releaseInFlight()
+    await stopPromise
+    expect(order).toEqual(['progress-start', 'progress-end', 'terminal-publish'])
   })
 })

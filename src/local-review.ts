@@ -2,7 +2,7 @@ import type { AgentDriver } from './drivers/types.ts'
 import type { OnboardExecFn } from './onboard.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
 import type { PresetBucket } from './presets/policy.ts'
-import type { PullRequestAssessment } from './presets/scoring.ts'
+import type { CiEvidenceStatus, PullRequestAssessment } from './presets/scoring.ts'
 import type { DaemonProfile } from './profile.ts'
 import type {
   AgentBackend,
@@ -11,21 +11,40 @@ import type {
   ReviewFindingProposal,
   SafeOutputProposal,
 } from './protocol.ts'
-import type { Result, TaskFailure, Usage } from './types.ts'
-import { spawn } from 'node:child_process'
+import type { PolicyFileReader } from './repo-policy.ts'
+import type { ReviewRiskFlag } from './review-format.ts'
+import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
+import { Buffer } from 'node:buffer'
+import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { buildDriverSystemPrompt, createDefaultDrivers, probeAllDrivers, selectReadyDriver } from './drivers/index.ts'
+import { dirname, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
+import {
+  buildDriverSystemPrompt,
+  createDefaultDrivers,
+  extractProposalsFromText,
+  probeAllDrivers,
+  selectReadyDriver,
+} from './drivers/index.ts'
 import { githubObject } from './github-auth.ts'
+import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { resolvePulldLicense } from './license.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket, resolveReviewPolicy } from './presets/policy.ts'
-import { assessPullRequest, isBlockingFinding, resolvePullRequestValue, sanitizeConfidence, sortReviewFindings } from './presets/scoring.ts'
-import { loadDaemonProfile } from './profile.ts'
+import {
+  assessPullRequest,
+  hasAdvisoryFindingRisk,
+  isBlockingFinding,
+  resolvePullRequestValue,
+  sanitizeConfidence,
+  sortReviewFindings,
+} from './presets/scoring.ts'
+import { probeBwrapAvailable } from './process-runner.ts'
+import { DEFAULT_DAEMON_PROFILE, loadDaemonProfile } from './profile.ts'
 import { MAX_PROMPT_CHARS } from './protocol.ts'
-import { loadRepoPulldConfig } from './repo-policy.ts'
+import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import {
   cleanFindingSummary,
   formatAttributionFooter,
@@ -33,14 +52,23 @@ import {
   plural,
   renderCanonicalReviewComment,
 } from './review-format.ts'
+import { prepareJobSandbox } from './sandbox.ts'
+import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
+import { buildStrippedSnapshot } from './snapshot.ts'
 import { err, ok } from './types.ts'
+
+const execFileAsync = promisify(execFile)
 
 const MAX_DIFF_CHARS = 120_000
 const MAX_RULE_FILE_CHARS = 4_000
 const MAX_TOTAL_RULE_CHARS = 16_000
 const LOCAL_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
+const LOCAL_BRANCH_SYNTHETIC_PR_NUMBER = 1
+const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
 const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
+const FAILING_CHECK_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale'])
+const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
 
 export type ParsedReviewTarget
   = | { _tag: 'LocalDiff' }
@@ -63,6 +91,8 @@ export interface LocalReviewOptions {
   licensePublicKeyPem?: string
   drivers?: readonly AgentDriver[]
   exec?: OnboardExecFn
+  /** Optional Bubblewrap availability override (probed automatically when omitted). */
+  bwrapAvailable?: boolean
   signal?: AbortSignal
   onLog?: (line: string) => void
 }
@@ -73,11 +103,14 @@ export interface LocalReviewResult {
   repository?: string
   prNumber?: number
   baseRef?: string
+  baseSha?: string
   headSha?: string
   preset: string
   backend?: ConcreteAgentBackend
   model?: string
+  ciStatus?: CiEvidenceStatus
   verdict: 'ready' | 'review' | 'blocked' | 'dismiss' | 'no_changes'
+  riskFlag?: ReviewRiskFlag
   summary: string
   worth?: number
   value?: number
@@ -119,7 +152,27 @@ export function parseReviewTarget(target: string | undefined): ParsedReviewTarge
   return { _tag: 'GitRef', ref: trimmed }
 }
 
-/** Parses `git diff --numstat` output into structured `PullRequestFile` entries. */
+function expandRenameExpression(rawPath: string): { path: string, previousFilename: string | null } {
+  const braceMatch = /^(.*)\{([^{}]*) => ([^{}]*)\}(.*)$/.exec(rawPath)
+  if (braceMatch) {
+    const prefix = braceMatch[1] ?? ''
+    const oldPart = braceMatch[2] ?? ''
+    const newPart = braceMatch[3] ?? ''
+    const suffix = braceMatch[4] ?? ''
+    const oldPath = `${prefix}${oldPart}${suffix}`.replaceAll('//', '/').replace(/^\//, '')
+    const newPath = `${prefix}${newPart}${suffix}`.replaceAll('//', '/').replace(/^\//, '')
+    return { path: newPath, previousFilename: oldPath || null }
+  }
+  const arrowIdx = rawPath.indexOf(' => ')
+  if (arrowIdx !== -1) {
+    const oldPath = rawPath.slice(0, arrowIdx).trim()
+    const newPath = rawPath.slice(arrowIdx + 4).trim()
+    return { path: newPath, previousFilename: oldPath || null }
+  }
+  return { path: rawPath, previousFilename: null }
+}
+
+/** Parses `git diff --numstat` output into structured `PullRequestFile` entries, preserving rename source paths. */
 export function parseGitNumstat(output: string): PullRequestFile[] {
   const files: PullRequestFile[] = []
   for (const rawLine of output.replaceAll('\r\n', '\n').split('\n')) {
@@ -135,20 +188,114 @@ export function parseGitNumstat(output: string): PullRequestFile[] {
       continue
     const additions = addRaw === '-' ? 0 : (Number.parseInt(addRaw, 10) || 0)
     const deletions = delRaw === '-' ? 0 : (Number.parseInt(delRaw, 10) || 0)
-    const isRenamed = rawPath.includes(' => ')
-    // Normalize git rename format `dir/{old => new}/file.ts` or `old => new` to destination path.
-    const normalizedPath = isRenamed
-      ? rawPath.replace(/\{[^{}]* => ([^{}]*)\}/g, '$1').replace(/^.* => /, '')
-      : rawPath
+    const expanded = expandRenameExpression(rawPath)
     files.push({
-      path: normalizedPath.replaceAll('//', '/'),
-      status: isRenamed ? 'renamed' : 'modified',
+      path: expanded.path.replaceAll('//', '/'),
+      status: expanded.previousFilename ? 'renamed' : 'modified',
       additions,
       deletions,
-      previousFilename: null,
+      previousFilename: expanded.previousFilename,
     })
   }
   return files
+}
+
+function mapGitStatusCode(code: string): PullRequestFile['status'] {
+  const lead = code.trim().charAt(0).toUpperCase()
+  switch (lead) {
+    case 'A':
+      return 'added'
+    case 'D':
+      return 'removed'
+    case 'R':
+      return 'renamed'
+    case 'C':
+      return 'copied'
+    default:
+      return 'modified'
+  }
+}
+
+/**
+ * Parses NUL-delimited `git diff -M --numstat -z` and optional `git diff -M --name-status -z`
+ * output, preserving exact `status`, `previousFilename` on renames/copies, and binary flags.
+ */
+export function parseGitDiffFilesZ(
+  numstatZ: string,
+  nameStatusZ?: string,
+): { files: PullRequestFile[], hasBinaryFiles: boolean } {
+  const statusByPath = new Map<string, { status: PullRequestFile['status'], previousFilename: string | null }>()
+  if (nameStatusZ && nameStatusZ.length > 0) {
+    const tokens = nameStatusZ.split('\0')
+    for (let i = 0; i < tokens.length; i++) {
+      const code = tokens[i]
+      if (!code)
+        continue
+      const lead = code.charAt(0).toUpperCase()
+      if (lead === 'R' || lead === 'C') {
+        const oldPath = tokens[i + 1] ?? ''
+        const newPath = tokens[i + 2] ?? ''
+        i += 2
+        if (newPath)
+          statusByPath.set(newPath, { status: mapGitStatusCode(code), previousFilename: oldPath || null })
+      }
+      else {
+        const filePath = tokens[i + 1] ?? ''
+        i += 1
+        if (filePath)
+          statusByPath.set(filePath, { status: mapGitStatusCode(code), previousFilename: null })
+      }
+    }
+  }
+
+  const files: PullRequestFile[] = []
+  let hasBinaryFiles = false
+  const tokens = numstatZ.split('\0')
+  for (let i = 0; i < tokens.length; i++) {
+    const record = tokens[i]
+    if (!record)
+      continue
+    const firstTab = record.indexOf('\t')
+    const secondTab = firstTab >= 0 ? record.indexOf('\t', firstTab + 1) : -1
+    if (firstTab < 0 || secondTab < 0)
+      continue
+    const addRaw = record.slice(0, firstTab).trim()
+    const delRaw = record.slice(firstTab + 1, secondTab).trim()
+    const pathField = record.slice(secondTab + 1)
+    if (addRaw === '-' && delRaw === '-')
+      hasBinaryFiles = true
+    const additions = addRaw === '-' ? 0 : (Number.parseInt(addRaw, 10) || 0)
+    const deletions = delRaw === '-' ? 0 : (Number.parseInt(delRaw, 10) || 0)
+
+    let path = pathField
+    let previousFilename: string | null = null
+    let status: PullRequestFile['status'] = 'modified'
+    if (pathField === '') {
+      // In `git diff --numstat -z`, renames/copies emit `add\tdel\t\0oldPath\0newPath\0`.
+      const oldPath = tokens[i + 1] ?? ''
+      const newPath = tokens[i + 2] ?? ''
+      i += 2
+      path = newPath
+      previousFilename = oldPath || null
+      status = 'renamed'
+    }
+    if (!path)
+      continue
+    const fromNameStatus = statusByPath.get(path)
+    if (fromNameStatus) {
+      status = fromNameStatus.status
+      previousFilename = fromNameStatus.previousFilename ?? previousFilename
+    }
+    files.push({
+      path,
+      status,
+      additions,
+      deletions,
+      previousFilename,
+    })
+  }
+
+  return { files, hasBinaryFiles }
 }
 
 async function defaultLocalExec(
@@ -226,11 +373,24 @@ async function safeExec(
 
 async function detectOriginRepository(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
   const res = await safeExec(execFn, 'git', ['remote', 'get-url', 'origin'], { cwd })
-  if (res._tag !== 'Ok' || res.value.exitCode !== 0)
-    return undefined
-  const remoteUrl = res.value.stdout.trim()
-  const match = /[:/]([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100}?)(?:\.git)?$/i.exec(remoteUrl)
-  return match?.[1]
+  if (res._tag === 'Ok' && res.value.exitCode === 0) {
+    const remoteUrl = res.value.stdout.trim()
+    const match = /[:/]([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100}?)(?:\.git)?$/i.exec(remoteUrl)
+    if (match?.[1])
+      return match[1]
+  }
+  const ghRepo = await safeExec(execFn, 'gh', ['repo', 'view', '--json', 'nameWithOwner'], { cwd })
+  if (ghRepo._tag === 'Ok' && ghRepo.value.exitCode === 0) {
+    try {
+      const obj = githubObject(JSON.parse(ghRepo.value.stdout))
+      if (typeof obj?.nameWithOwner === 'string' && obj.nameWithOwner.includes('/'))
+        return obj.nameWithOwner.trim()
+    }
+    catch {
+      // Fall through cleanly when gh repo view is unavailable.
+    }
+  }
+  return undefined
 }
 
 async function detectDefaultBaseRef(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
@@ -246,14 +406,86 @@ async function detectDefaultBaseRef(execFn: OnboardExecFn, cwd: string): Promise
   return undefined
 }
 
-async function loadTrustedRuleContext(cwd: string): Promise<Array<{ name: string, content: string }>> {
+function extractBaseSpecFromRange(ref: string): string {
+  const threeDot = ref.indexOf('...')
+  if (threeDot !== -1)
+    return ref.slice(0, threeDot).trim() || 'HEAD'
+  const twoDot = ref.indexOf('..')
+  if (twoDot !== -1)
+    return ref.slice(0, twoDot).trim() || 'HEAD'
+  return ref.trim()
+}
+
+function createGitCommitFileReader(execFn: OnboardExecFn, cwd: string, commitSha: string): PolicyFileReader {
+  return async (relativePath: string): Promise<Result<string | null, TaskFailure>> => {
+    const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
+    const treeRes = await safeExec(execFn, 'git', ['ls-tree', '--', commitSha, normalizedPath], { cwd })
+    if (treeRes._tag === 'Err')
+      return treeRes
+    if (treeRes.value.exitCode !== 0)
+      return err({ _tag: 'Configuration', message: `Cannot inspect ${normalizedPath} at base commit ${commitSha.slice(0, 7)}.` })
+    const trimmed = treeRes.value.stdout.trim()
+    if (trimmed.length === 0)
+      return ok(null)
+    const firstLine = trimmed.split('\n')[0] ?? ''
+    const tabIndex = firstLine.indexOf('\t')
+    const meta = tabIndex >= 0 ? firstLine.slice(0, tabIndex) : ''
+    const pathCol = tabIndex >= 0 ? firstLine.slice(tabIndex + 1) : ''
+    const match = /^(\d{6}) (\w+) [0-9a-f]+$/.exec(meta)
+    if (!match || (match[1] !== '100644' && match[1] !== '100755') || match[2] !== 'blob' || pathCol !== normalizedPath)
+      return err({ _tag: 'Configuration', message: `${normalizedPath} at base commit ${commitSha.slice(0, 7)} must be a regular file.` })
+
+    const showRes = await safeExec(execFn, 'git', ['show', `${commitSha}:${normalizedPath}`], { cwd })
+    if (showRes._tag === 'Err')
+      return showRes
+    if (showRes.value.exitCode !== 0)
+      return err({ _tag: 'Configuration', message: `Cannot read ${normalizedPath} from base commit ${commitSha.slice(0, 7)}.` })
+    return ok(showRes.value.stdout)
+  }
+}
+
+function createGhCommitFileReader(execFn: OnboardExecFn, cwd: string, repository: string, commitSha: string): PolicyFileReader {
+  return async (relativePath: string): Promise<Result<string | null, TaskFailure>> => {
+    const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
+    const encodedPath = normalizedPath.split('/').map(encodeURIComponent).join('/')
+    const res = await safeExec(execFn, 'gh', ['api', `repos/${repository}/contents/${encodedPath}?ref=${encodeURIComponent(commitSha)}`], { cwd })
+    if (res._tag === 'Err')
+      return res
+    if (res.value.exitCode !== 0) {
+      const detail = `${res.value.stderr} ${res.value.stdout}`.toLowerCase()
+      if (detail.includes('404') || detail.includes('not found'))
+        return ok(null)
+      return err({ _tag: 'Permanent', message: `Cannot read ${normalizedPath} at base commit ${commitSha.slice(0, 7)} via gh api.` })
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(res.value.stdout)
+    }
+    catch {
+      return err({ _tag: 'Permanent', message: `Invalid JSON reading ${normalizedPath} at ${commitSha.slice(0, 7)}.` })
+    }
+    const obj = githubObject(parsed)
+    if (!obj || obj.type !== 'file' || typeof obj.content !== 'string')
+      return err({ _tag: 'Configuration', message: `${normalizedPath} at base commit ${commitSha.slice(0, 7)} must be a regular file.` })
+    const decoded = obj.encoding === 'base64'
+      ? Buffer.from(obj.content.replaceAll(/\s+/g, ''), 'base64').toString('utf8')
+      : obj.content
+    return ok(decoded)
+  }
+}
+
+async function loadTrustedRuleContextFromReader(
+  readFileAtBase: PolicyFileReader,
+): Promise<Result<Array<{ name: string, content: string }>, TaskFailure>> {
   const loaded: Array<{ name: string, content: string }> = []
   let totalChars = 0
   for (const fileName of TRUSTED_RULE_FILES) {
     if (totalChars >= MAX_TOTAL_RULE_CHARS)
       break
-    const content = await readFile(join(cwd, fileName), 'utf8').catch(() => '')
-    const trimmed = content.trim()
+    const fileRes = await readFileAtBase(fileName)
+    if (fileRes._tag === 'Err')
+      return fileRes
+    const trimmed = fileRes.value?.trim() ?? ''
     if (!trimmed)
       continue
     const remaining = MAX_TOTAL_RULE_CHARS - totalChars
@@ -261,7 +493,140 @@ async function loadTrustedRuleContext(cwd: string): Promise<Array<{ name: string
     loaded.push({ name: fileName, content: snippet })
     totalChars += snippet.length
   }
-  return loaded
+  return ok(loaded)
+}
+
+async function fetchPrCiStatusViaGh(
+  execFn: OnboardExecFn,
+  cwd: string,
+  repository: string,
+  headSha: string,
+): Promise<CiEvidenceStatus> {
+  const [checksRes, statusRes] = await Promise.all([
+    safeExec(execFn, 'gh', ['api', `repos/${repository}/commits/${encodeURIComponent(headSha)}/check-runs`], { cwd }),
+    safeExec(execFn, 'gh', ['api', `repos/${repository}/commits/${encodeURIComponent(headSha)}/status`], { cwd }),
+  ])
+
+  let sawAnyCheck = false
+  let hasPending = false
+
+  if (checksRes._tag === 'Ok' && checksRes.value.exitCode === 0) {
+    try {
+      const parsed = githubObject(JSON.parse(checksRes.value.stdout))
+      const runs = Array.isArray(parsed?.check_runs) ? parsed.check_runs : []
+      for (const rawRun of runs) {
+        const run = githubObject(rawRun)
+        if (!run || typeof run.name !== 'string')
+          continue
+        if (/^pulld(?=$|[\s/:_-])/i.test(run.name.trim()))
+          continue
+        sawAnyCheck = true
+        const status = typeof run.status === 'string' ? run.status.trim().toLowerCase() : ''
+        const conclusion = typeof run.conclusion === 'string' ? run.conclusion.trim().toLowerCase() : ''
+        if (status === 'completed') {
+          if (FAILING_CHECK_CONCLUSIONS.has(conclusion))
+            return 'failing'
+          if (!PASSING_CHECK_CONCLUSIONS.has(conclusion))
+            hasPending = true
+        }
+        else {
+          hasPending = true
+        }
+      }
+    }
+    catch {
+      return 'missing'
+    }
+  }
+  else {
+    return 'missing'
+  }
+
+  if (statusRes._tag === 'Ok' && statusRes.value.exitCode === 0) {
+    try {
+      const parsed = githubObject(JSON.parse(statusRes.value.stdout))
+      const statuses = Array.isArray(parsed?.statuses) ? parsed.statuses : []
+      for (const rawStatus of statuses) {
+        const st = githubObject(rawStatus)
+        if (!st || typeof st.context !== 'string')
+          continue
+        if (/^pulld(?=$|[\s/:_-])/i.test(st.context.trim()))
+          continue
+        sawAnyCheck = true
+        const state = typeof st.state === 'string' ? st.state.trim().toLowerCase() : ''
+        if (state === 'failure' || state === 'error')
+          return 'failing'
+        if (state !== 'success')
+          hasPending = true
+      }
+    }
+    catch {
+      return 'missing'
+    }
+  }
+
+  if (!sawAnyCheck)
+    return 'missing'
+  return hasPending ? 'pending' : 'passing'
+}
+
+async function packMinimalStrippedArchive(input: {
+  contextJson: JsonObject
+  diffText: string
+  rules: readonly { name: string, content: string }[]
+}): Promise<Result<Buffer, TaskFailure>> {
+  const tempRoot = await mkdtemp(join(tmpdir(), 'pulld-local-snap-'))
+  const stagingDir = join(tempRoot, 'staging')
+  const archivePath = join(tempRoot, 'snapshot.tar.gz')
+  try {
+    await mkdir(stagingDir, { recursive: true })
+    await writeFile(join(stagingDir, '.pulld-context.json'), JSON.stringify(input.contextJson, null, 2), 'utf8')
+    await writeFile(join(stagingDir, '.pulld-diff.patch'), input.diffText, 'utf8')
+    for (const rule of input.rules) {
+      const dest = join(stagingDir, rule.name)
+      await mkdir(dirname(dest), { recursive: true })
+      await writeFile(dest, rule.content, 'utf8')
+    }
+    const packed = await execFileAsync('tar', ['-czf', archivePath, '-C', stagingDir, '.'], {
+      maxBuffer: 1024 * 1024,
+    }).then(() => ok(undefined), (error: unknown) => err<TaskFailure>({
+      _tag: 'Permanent',
+      message: `Failed to pack stripped local review snapshot: ${error instanceof Error ? error.message : String(error)}.`,
+    }))
+    if (packed._tag === 'Err')
+      return packed
+    const archive = await readFile(archivePath)
+    return ok(archive)
+  }
+  finally {
+    await rm(tempRoot, { recursive: true, force: true }).catch(() => {
+      // Best-effort temp archive cleanup.
+    })
+  }
+}
+
+function extractStructuredPostReview(
+  proposals: readonly SafeOutputProposal[],
+  finalText: string,
+  expectedPrNumber: number,
+  isLocalBranchReview: boolean,
+): Extract<SafeOutputProposal, { type: 'post_review' }> | undefined {
+  const direct = proposals.find(
+    (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> =>
+      proposal.type === 'post_review' && proposal.findings !== undefined,
+  )
+  if (direct)
+    return direct
+
+  // If a driver emitted `prNumber: 0` for a local branch review, normalize inside fenced JSON before strict parsing.
+  const candidateText = isLocalBranchReview
+    ? finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${expectedPrNumber}`)
+    : finalText
+  const extracted = extractProposalsFromText(candidateText, ['post_review'])
+  return extracted.find(
+    (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> =>
+      proposal.type === 'post_review' && proposal.findings !== undefined,
+  )
 }
 
 function buildLocalReviewPrompt(input: {
@@ -292,9 +657,8 @@ function buildLocalReviewPrompt(input: {
     'Report only concrete, diff-verified defects. Do not fabricate issues.',
   ]
 
-  if (input.customPrompt) {
+  if (input.customPrompt)
     sections.push('', 'Repository review instructions:', input.customPrompt)
-  }
 
   if (input.prTitle || input.prBody) {
     sections.push('', 'Pull request context:')
@@ -305,15 +669,17 @@ function buildLocalReviewPrompt(input: {
   }
 
   if (input.rules.length > 0) {
-    sections.push('', 'Trusted repository rule files:')
+    sections.push('', 'Trusted base-commit repository rule files:')
     for (const rule of input.rules)
       sections.push(`--- ${rule.name} ---\n${rule.content}`)
   }
 
   if (input.files.length > 0) {
     sections.push('', `Changed files (${input.files.length}):`)
-    for (const file of input.files.slice(0, 100))
-      sections.push(`- ${file.path} (+${file.additions} / -${file.deletions})`)
+    for (const file of input.files.slice(0, 100)) {
+      const renameSuffix = file.previousFilename ? ` (from ${file.previousFilename})` : ''
+      sections.push(`- ${file.path}${renameSuffix} [${file.status}] (+${file.additions} / -${file.deletions})`)
+    }
   }
 
   const headerText = sections.join('\n')
@@ -335,7 +701,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
 
   const verdictLabel: Record<LocalReviewResult['verdict'], string> = {
     ready: 'Ready',
-    review: 'Review',
+    review: result.riskFlag?.kind === 'delicate' ? 'Delicate' : 'Review',
     blocked: 'Blocked',
     dismiss: 'Dismissal recommended',
     no_changes: 'No changes',
@@ -354,11 +720,16 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     metrics.push(`E=${result.easeFloor}/5`)
   if (result.risk)
     metrics.push(`risk=${result.risk}`)
+  if (result.ciStatus)
+    metrics.push(`ci=${result.ciStatus}`)
 
   const lines: string[] = [
     `${verdictLabel[result.verdict]} (${result.targetLabel})${metrics.length > 0 ? ` · ${metrics.join(' · ')}` : ''}`,
     `Preset: ${result.preset}${result.backend ? ` · Driver: ${result.backend}${result.model ? ` (${result.model})` : ''}` : ''}`,
   ]
+
+  if (result.riskFlag?.reason && result.verdict === 'review')
+    lines.push(`Needs human review: ${result.riskFlag.reason}`)
 
   if (result.summary)
     lines.push('', result.summary)
@@ -425,8 +796,9 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
 
 /**
  * Runs a local-first pull request or branch diff review with zero Cloudflare Relay and zero GitHub Actions.
- * Reads `.pulld.yaml` and trusted rule files, invokes a signed-in local driver, evaluates W·C·E risk/verdict,
- * renders the canonical review summary, and optionally posts it to GitHub with `--post`.
+ * Isolates the driver inside `prepareJobSandbox` (`trustTier: 'untrusted'`) over a stripped snapshot,
+ * pins `.pulld.yaml` and trusted rule files to the reviewed base commit SHA, verifies real CI evidence,
+ * scrubs output before posting, and re-checks PR head commit binding before `--post`.
  */
 export async function runLocalReview(options: LocalReviewOptions = {}): Promise<Result<LocalReviewResult, TaskFailure>> {
   const cwd = resolve(options.cwd ?? process.cwd())
@@ -434,73 +806,96 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const execFn = options.exec ?? defaultLocalExec
 
   const parsedTarget = parseReviewTarget(options.target)
-  let prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
+  const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
   let repository = parsedTarget._tag === 'PullRequest' ? parsedTarget.repository : undefined
   let baseRef = options.baseRef?.trim() || (parsedTarget._tag === 'GitRef' ? parsedTarget.ref : undefined)
+  let baseSha: string | undefined
   let headSha: string | undefined
   let prTitle: string | undefined
   let prBody: string | undefined
   let diffText = ''
   let files: PullRequestFile[] = []
+  let hasBinaryFiles = false
   let targetLabel = ''
+  let ciStatus: CiEvidenceStatus = 'missing'
+  let readBaseFile: PolicyFileReader
 
   if (prNumber !== undefined) {
-    const ghArgs = ['pr', 'view', String(prNumber), '--json', 'number,title,body,baseRefName,headRefOid,url,files']
-    if (repository)
-      ghArgs.push('-R', repository)
-    const viewRes = await safeExec(execFn, 'gh', ghArgs, { cwd })
-    if (viewRes._tag === 'Err')
-      return viewRes
-    if (viewRes.value.exitCode !== 0) {
-      const detail = (viewRes.value.stderr || viewRes.value.stdout).trim() || `exit code ${viewRes.value.exitCode}`
-      return err({ _tag: 'Permanent', message: `Failed to inspect PR #${prNumber} via gh: ${detail}` })
+    if (!repository)
+      repository = await detectOriginRepository(execFn, cwd)
+    if (!repository) {
+      return err({
+        _tag: 'Configuration',
+        message: `Cannot determine owner/repo for PR #${prNumber}. Pass a full GitHub PR URL or run inside a git repository with an origin remote.`,
+      })
+    }
+
+    const prMetaRes = await safeExec(execFn, 'gh', ['api', `repos/${repository}/pulls/${prNumber}`], { cwd })
+    if (prMetaRes._tag === 'Err')
+      return prMetaRes
+    if (prMetaRes.value.exitCode !== 0) {
+      const detail = (prMetaRes.value.stderr || prMetaRes.value.stdout).trim() || `exit code ${prMetaRes.value.exitCode}`
+      return err({ _tag: 'Permanent', message: `Failed to inspect PR #${prNumber} via gh api: ${detail}` })
     }
     let parsedMeta: unknown
     try {
-      parsedMeta = JSON.parse(viewRes.value.stdout)
+      parsedMeta = JSON.parse(prMetaRes.value.stdout)
     }
     catch {
-      return err({ _tag: 'Permanent', message: `gh pr view returned invalid JSON for PR #${prNumber}.` })
+      return err({ _tag: 'Permanent', message: `gh api returned invalid JSON for PR #${prNumber}.` })
     }
     const prObj = githubObject(parsedMeta)
+    const baseObj = githubObject(prObj?.base)
+    const headObj = githubObject(prObj?.head)
     prTitle = typeof prObj?.title === 'string' ? prObj.title : undefined
     prBody = typeof prObj?.body === 'string' ? prObj.body : undefined
-    baseRef = baseRef ?? (typeof prObj?.baseRefName === 'string' ? prObj.baseRefName : undefined)
-    headSha = typeof prObj?.headRefOid === 'string' ? prObj.headRefOid : undefined
-    if (!repository && typeof prObj?.url === 'string') {
-      const urlMatch = PR_URL_PATTERN.exec(prObj.url)
-      if (urlMatch?.[1])
-        repository = urlMatch[1]
-    }
-    if (Array.isArray(prObj?.files)) {
-      files = prObj.files
-        .map(githubObject)
-        .filter((f): f is Record<string, unknown> => f !== null && typeof f.path === 'string')
-        .map(f => ({
-          path: String(f.path),
-          status: 'modified' as const,
-          additions: typeof f.additions === 'number' ? f.additions : 0,
-          deletions: typeof f.deletions === 'number' ? f.deletions : 0,
-          previousFilename: null,
-        }))
+    baseRef = baseRef ?? (typeof baseObj?.ref === 'string' ? baseObj.ref.trim() : undefined)
+    baseSha = typeof baseObj?.sha === 'string' ? baseObj.sha.trim() : undefined
+    headSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : undefined
+    if (!baseSha || !COMMIT_SHA_40_PATTERN.test(baseSha) || !headSha || !COMMIT_SHA_40_PATTERN.test(headSha)) {
+      return err({
+        _tag: 'Permanent',
+        message: `PR #${prNumber} did not return valid 40-char base and head commit SHAs.`,
+      })
     }
 
-    const diffArgs = ['pr', 'diff', String(prNumber)]
-    if (repository)
-      diffArgs.push('-R', repository)
-    const diffRes = await safeExec(execFn, 'gh', diffArgs, { cwd })
-    if (diffRes._tag === 'Err')
-      return diffRes
-    if (diffRes.value.exitCode !== 0) {
-      const detail = (diffRes.value.stderr || diffRes.value.stdout).trim() || `exit code ${diffRes.value.exitCode}`
-      return err({ _tag: 'Permanent', message: `Failed to read PR #${prNumber} diff via gh: ${detail}` })
+    // Fetch pinned file list (with previous_filename & binary flags) and pinned diff for exact baseSha...headSha.
+    const comparePath = `repos/${repository}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`
+    const [compareJsonRes, compareDiffRes] = await Promise.all([
+      safeExec(execFn, 'gh', ['api', comparePath], { cwd }),
+      safeExec(execFn, 'gh', ['api', '-H', 'Accept: application/vnd.github.v3.diff', comparePath], { cwd }),
+    ])
+    if (compareJsonRes._tag === 'Err')
+      return compareJsonRes
+    if (compareJsonRes.value.exitCode !== 0) {
+      const detail = (compareJsonRes.value.stderr || compareJsonRes.value.stdout).trim() || `exit code ${compareJsonRes.value.exitCode}`
+      return err({ _tag: 'Permanent', message: `Failed to fetch pinned PR #${prNumber} compare metadata: ${detail}` })
     }
-    diffText = diffRes.value.stdout
-    targetLabel = repository ? `${repository}#${prNumber}` : `PR #${prNumber}`
+    if (compareDiffRes._tag === 'Err')
+      return compareDiffRes
+    if (compareDiffRes.value.exitCode !== 0) {
+      const detail = (compareDiffRes.value.stderr || compareDiffRes.value.stdout).trim() || `exit code ${compareDiffRes.value.exitCode}`
+      return err({ _tag: 'Permanent', message: `Failed to fetch pinned PR #${prNumber} diff: ${detail}` })
+    }
+
+    let compareObj: Record<string, unknown> | null = null
+    try {
+      compareObj = githubObject(JSON.parse(compareJsonRes.value.stdout))
+    }
+    catch {
+      return err({ _tag: 'Permanent', message: `gh api compare returned invalid JSON for PR #${prNumber}.` })
+    }
+    const rawFiles = Array.isArray(compareObj?.files) ? compareObj.files : []
+    files = mapGitHubPullRequestFiles(rawFiles)
+    hasBinaryFiles = hasGitHubPullRequestBinaryFile(rawFiles)
+    diffText = compareDiffRes.value.stdout
+    targetLabel = `${repository}#${prNumber}`
+    ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, headSha)
+    readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha)
   }
   else {
     repository = await detectOriginRepository(execFn, cwd)
-    const headRes = await safeExec(execFn, 'git', ['rev-parse', 'HEAD'], { cwd })
+    const headRes = await safeExec(execFn, 'git', ['rev-parse', '--verify', 'HEAD^{commit}'], { cwd })
     if (headRes._tag === 'Ok' && headRes.value.exitCode === 0)
       headSha = headRes.value.stdout.trim() || undefined
 
@@ -508,57 +903,81 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     baseRef = resolvedBase
 
     const isExplicitRange = Boolean(resolvedBase && resolvedBase.includes('..'))
+    const baseSpec = resolvedBase ? extractBaseSpecFromRange(resolvedBase) : 'HEAD'
+    const resolvedBaseShaRes = await safeExec(execFn, 'git', ['rev-parse', '--verify', `${baseSpec}^{commit}`], { cwd })
+    if (resolvedBaseShaRes._tag === 'Err')
+      return resolvedBaseShaRes
+    if (resolvedBaseShaRes.value.exitCode !== 0 || !COMMIT_SHA_40_PATTERN.test(resolvedBaseShaRes.value.stdout.trim())) {
+      return err({
+        _tag: 'Configuration',
+        message: `Cannot resolve base commit "${baseSpec}" in local git repository; refusing to load untrusted working-tree policy.`,
+      })
+    }
+    baseSha = resolvedBaseShaRes.value.stdout.trim()
+
     const diffRange = resolvedBase
       ? (isExplicitRange ? resolvedBase : `${resolvedBase}...HEAD`)
       : 'HEAD'
 
-    const diffArgs = ['diff', '--unified=3', diffRange]
-    const diffRes = await safeExec(execFn, 'git', diffArgs, { cwd })
-    if (diffRes._tag === 'Err')
-      return diffRes
-    if (diffRes.value.exitCode !== 0 && resolvedBase && !isExplicitRange) {
-      // Fallback to two-dot diff when merge-base is unavailable (e.g. shallow clone).
-      const fallbackRes = await safeExec(execFn, 'git', ['diff', '--unified=3', `${resolvedBase}..HEAD`], { cwd })
-      if (fallbackRes._tag === 'Err')
-        return fallbackRes
-      if (fallbackRes.value.exitCode !== 0) {
-        const detail = (fallbackRes.value.stderr || fallbackRes.value.stdout).trim() || `exit code ${fallbackRes.value.exitCode}`
-        return err({ _tag: 'Configuration', message: `Failed to compute git diff against "${resolvedBase}": ${detail}` })
+    const collectLocalDiff = async (rangeArg: string): Promise<Result<{ diff: string, files: PullRequestFile[], hasBinaryFiles: boolean }, TaskFailure>> => {
+      const diffRes = await safeExec(execFn, 'git', ['diff', '-M', '--unified=3', rangeArg], { cwd })
+      if (diffRes._tag === 'Err')
+        return diffRes
+      if (diffRes.value.exitCode !== 0) {
+        const detail = (diffRes.value.stderr || diffRes.value.stdout).trim() || `exit code ${diffRes.value.exitCode}`
+        return err({ _tag: 'Configuration', message: `Failed to compute git diff for "${rangeArg}": ${detail}` })
       }
-      diffText = fallbackRes.value.stdout
-      const numstatRes = await safeExec(execFn, 'git', ['diff', '--numstat', `${resolvedBase}..HEAD`], { cwd })
-      if (numstatRes._tag === 'Ok' && numstatRes.value.exitCode === 0)
-        files = parseGitNumstat(numstatRes.value.stdout)
+      const [numstatZRes, nameStatusZRes] = await Promise.all([
+        safeExec(execFn, 'git', ['diff', '-M', '--numstat', '-z', rangeArg], { cwd }),
+        safeExec(execFn, 'git', ['diff', '-M', '--name-status', '-z', rangeArg], { cwd }),
+      ])
+      if (numstatZRes._tag === 'Ok' && numstatZRes.value.exitCode === 0) {
+        const parsedFiles = parseGitDiffFilesZ(
+          numstatZRes.value.stdout,
+          nameStatusZRes._tag === 'Ok' && nameStatusZRes.value.exitCode === 0 ? nameStatusZRes.value.stdout : undefined,
+        )
+        return ok({ diff: diffRes.value.stdout, files: parsedFiles.files, hasBinaryFiles: parsedFiles.hasBinaryFiles })
+      }
+      const plainNumstatRes = await safeExec(execFn, 'git', ['diff', '-M', '--numstat', rangeArg], { cwd })
+      const fallbackFiles = plainNumstatRes._tag === 'Ok' && plainNumstatRes.value.exitCode === 0
+        ? parseGitNumstat(plainNumstatRes.value.stdout)
+        : []
+      const fallbackBinary = plainNumstatRes._tag === 'Ok' && /^-\t-\t/m.test(plainNumstatRes.value.stdout)
+      return ok({ diff: diffRes.value.stdout, files: fallbackFiles, hasBinaryFiles: fallbackBinary })
     }
-    else if (diffRes.value.exitCode !== 0) {
-      const detail = (diffRes.value.stderr || diffRes.value.stdout).trim() || `exit code ${diffRes.value.exitCode}`
-      return err({ _tag: 'Configuration', message: `Failed to compute git diff: ${detail}` })
-    }
-    else {
-      diffText = diffRes.value.stdout
-      const numstatRes = await safeExec(execFn, 'git', ['diff', '--numstat', diffRange], { cwd })
-      if (numstatRes._tag === 'Ok' && numstatRes.value.exitCode === 0)
-        files = parseGitNumstat(numstatRes.value.stdout)
-    }
+
+    let collected = await collectLocalDiff(diffRange)
+    if (collected._tag === 'Err' && resolvedBase && !isExplicitRange)
+      collected = await collectLocalDiff(`${resolvedBase}..HEAD`)
+    if (collected._tag === 'Err')
+      return collected
+
+    diffText = collected.value.diff
+    files = collected.value.files
+    hasBinaryFiles = collected.value.hasBinaryFiles
 
     // If committed branch diff is empty, inspect unstaged + staged working tree diff against HEAD.
     if (diffText.trim().length === 0 && !isExplicitRange) {
-      const wtDiff = await safeExec(execFn, 'git', ['diff', '--unified=3', 'HEAD'], { cwd })
-      if (wtDiff._tag === 'Ok' && wtDiff.value.exitCode === 0 && wtDiff.value.stdout.trim().length > 0) {
-        diffText = wtDiff.value.stdout
-        const wtNumstat = await safeExec(execFn, 'git', ['diff', '--numstat', 'HEAD'], { cwd })
-        if (wtNumstat._tag === 'Ok' && wtNumstat.value.exitCode === 0)
-          files = parseGitNumstat(wtNumstat.value.stdout)
+      const wtCollected = await collectLocalDiff('HEAD')
+      if (wtCollected._tag === 'Ok' && wtCollected.value.diff.trim().length > 0) {
+        diffText = wtCollected.value.diff
+        files = wtCollected.value.files
+        hasBinaryFiles = wtCollected.value.hasBinaryFiles
+        if (headSha && COMMIT_SHA_40_PATTERN.test(headSha))
+          baseSha = headSha
         targetLabel = 'working tree'
       }
     }
 
     if (!targetLabel)
       targetLabel = resolvedBase ? `${resolvedBase}..HEAD` : 'HEAD'
+    ciStatus = 'missing'
+    readBaseFile = createGitCommitFileReader(execFn, cwd, baseSha)
   }
 
-  // Load repository policy and optional preset override.
-  const configRes = await loadRepoPulldConfig(cwd)
+  // Load root + nested `.pulld.yaml` strictly from the pinned base commit SHA (never mutable working tree).
+  const touchedPaths = files.flatMap(file => [file.path, ...(file.previousFilename ? [file.previousFilename] : [])])
+  const configRes = await loadEffectiveRepoPulldConfigFromReader(touchedPaths, readBaseFile)
   if (configRes._tag === 'Err')
     return configRes
   let repoConfig = configRes.value
@@ -579,8 +998,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(repository ? { repository } : {}),
       ...(prNumber !== undefined ? { prNumber } : {}),
       ...(baseRef ? { baseRef } : {}),
+      ...(baseSha ? { baseSha } : {}),
       ...(headSha ? { headSha } : {}),
       preset: repoConfig.policy.name,
+      ciStatus,
       verdict: 'no_changes',
       summary: 'No changes to review.',
       findings: [],
@@ -601,13 +1022,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const floor = evaluateMergeRiskFloor(files, repoConfig.policy.mergeRisk, {
     ...(repoConfig.protectedPaths ? { extraProtectedPaths: repoConfig.protectedPaths } : {}),
     ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
+    ...(hasBinaryFiles ? { hasBinaryFiles: true } : {}),
   })
 
-  const rules = await loadTrustedRuleContext(cwd)
-  const effectivePrNum = prNumber ?? 0
+  const rulesRes = await loadTrustedRuleContextFromReader(readBaseFile)
+  if (rulesRes._tag === 'Err')
+    return rulesRes
+  const rules = rulesRes.value
+
+  const isLocalBranchReview = prNumber === undefined
+  const driverPrNumber = prNumber ?? LOCAL_BRANCH_SYNTHETIC_PR_NUMBER
   const reviewPrompt = buildLocalReviewPrompt({
     targetLabel,
-    prNumber: effectivePrNum,
+    prNumber: driverPrNumber,
     ...(prTitle ? { prTitle } : {}),
     ...(prBody ? { prBody } : {}),
     preset: repoConfig.policy.name,
@@ -644,10 +1071,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       name: repoParts[1] || 'workspace',
       headSha: headSha ?? '0000000000000000000000000000000000000000',
       ...(baseRef ? { baseRef } : {}),
-      ...(prNumber !== undefined ? { prNumber } : {}),
+      prNumber: driverPrNumber,
     },
     trigger: 'pr_review',
-    trustTier: 'trusted',
+    // Always run local reviews as untrusted (read-only tools, zero MCPs, stripped workspace, bwrap when available).
+    trustTier: 'untrusted',
     prompt: reviewPrompt,
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
@@ -655,8 +1083,59 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     limits: { timeoutSec: 300 },
   }
 
-  const agentConfigDir = join(tmpdir(), `pulld-local-review-${randomUUID().slice(0, 8)}`)
-  await mkdir(agentConfigDir, { recursive: true })
+  const contextJson: JsonObject = {
+    targetLabel,
+    ...(repository ? { repository } : {}),
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(baseRef ? { baseRef } : {}),
+    ...(baseSha ? { baseSha } : {}),
+    ...(headSha ? { headSha } : {}),
+    preset: repoConfig.policy.name,
+    diffFile: '.pulld-diff.patch',
+  }
+
+  let snapshotArchive: Buffer
+  if (isLocalBranchReview && options.exec === undefined) {
+    const builtSnapshot = await buildStrippedSnapshot({
+      workspaceDir: cwd,
+      baseRef: baseSha,
+      contextJson,
+      extraFiles: { '.pulld-diff.patch': diffText },
+    })
+    if (builtSnapshot._tag === 'Ok') {
+      snapshotArchive = builtSnapshot.value.archive
+    }
+    else {
+      const minimal = await packMinimalStrippedArchive({ contextJson, diffText, rules })
+      if (minimal._tag === 'Err')
+        return minimal
+      snapshotArchive = minimal.value
+    }
+  }
+  else {
+    const minimal = await packMinimalStrippedArchive({ contextJson, diffText, rules })
+    if (minimal._tag === 'Err')
+      return minimal
+    snapshotArchive = minimal.value
+  }
+
+  const bwrapAvailable = options.bwrapAvailable !== undefined
+    ? options.bwrapAvailable
+    : await probeBwrapAvailable()
+
+  const sandboxRes = await prepareJobSandbox({
+    job: jobSpec,
+    profile: {
+      ...(profile ?? DEFAULT_DAEMON_PROFILE),
+      mcps: {},
+      repoMcps: {},
+    },
+    snapshotArchive,
+    bwrapAvailable,
+  })
+  if (sandboxRes._tag === 'Err')
+    return sandboxRes
+
   const abortController = new AbortController()
   const effectiveSignal = options.signal
     ? AbortSignal.any([options.signal, abortController.signal])
@@ -666,16 +1145,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     turnResult = await selectedDriver.run({
       job: jobSpec,
-      trustTier: 'trusted',
+      trustTier: 'untrusted',
       round: 1,
       ...(effectiveModel ? { model: effectiveModel } : {}),
       systemPrompt: buildDriverSystemPrompt(jobSpec),
       userPrompt: reviewPrompt,
-      sandbox: {
-        workspaceDir: cwd,
-        agentConfigDir,
-        mcps: {},
-      },
+      sandbox: sandboxRes.value.paths,
       signal: effectiveSignal,
       onEvent: (event) => {
         if (event.type === 'agent.log')
@@ -684,82 +1159,153 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
   finally {
-    await rm(agentConfigDir, { recursive: true, force: true }).catch(() => {
-      // Temp config dir cleanup is best-effort.
+    await sandboxRes.value.cleanup().catch(() => {
+      // Best-effort temp sandbox cleanup.
     })
   }
 
   if (turnResult._tag === 'Err')
     return turnResult
 
-  const postReviewProposal = turnResult.value.proposals.find(
-    (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
+  const rawPostReview = extractStructuredPostReview(
+    turnResult.value.proposals,
+    turnResult.value.finalText,
+    driverPrNumber,
+    isLocalBranchReview,
   )
+  // Fail closed whenever the driver fails to produce a structured post_review verdict with explicit findings.
+  if (!rawPostReview) {
+    return err({
+      _tag: 'Permanent',
+      message: 'Local review driver did not emit a valid structured post_review proposal with a findings array; refusing to report Ready.',
+    })
+  }
 
-  const findings: ReviewFindingProposal[] = postReviewProposal?.findings ? [...postReviewProposal.findings] : []
+  const effectiveEnvLicenseKey = options.licenseKey ?? env.PULLD_LICENSE_KEY
+  const effectiveEnvLicensePublicKey = options.licensePublicKeyPem ?? env.PULLD_LICENSE_PUBLIC_KEY
+  const privateDetails = [
+    ...(profile?.privateDetails ?? []),
+    cwd,
+    homedir(),
+    ...(effectiveEnvLicenseKey ? [effectiveEnvLicenseKey] : []),
+    ...(repoConfig.licenseKey ? [repoConfig.licenseKey] : []),
+    ...(profile?.licenseKey ? [profile.licenseKey] : []),
+  ]
+
+  const scrubbedProposal = scrubProposal(rawPostReview, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
+  const findings: ReviewFindingProposal[] = (scrubbedProposal.findings ?? []).map(finding => ({
+    ...finding,
+    summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body' }),
+    proof: neutralizeGitHubMarkdown(finding.proof, { mode: finding.fix ? 'comment' : 'pr-body' }),
+    ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
+  }))
   const blockingCount = findings.filter(isBlockingFinding).length
   const followUpCount = findings.filter(isListedFollowUpFinding).length
-  const summaryNote = postReviewProposal?.body?.trim() || (!postReviewProposal ? turnResult.value.finalText.trim() : '')
+  const advisoryRisk = hasAdvisoryFindingRisk(findings)
+  const summaryNote = scrubbedProposal.body.trim()
+    ? neutralizeGitHubMarkdown(scrubbedProposal.body.trim(), { mode: 'pr-body' })
+    : ''
 
-  const resolvedValue = postReviewProposal && (
-    postReviewProposal.value !== undefined
-    || postReviewProposal.valueSignals !== undefined
-    || postReviewProposal.worth !== undefined
+  const resolvedValue = (
+    scrubbedProposal.value !== undefined
+    || scrubbedProposal.valueSignals !== undefined
+    || scrubbedProposal.worth !== undefined
   )
     ? resolvePullRequestValue({
-        ...(postReviewProposal.value !== undefined ? { value: postReviewProposal.value } : {}),
-        ...(postReviewProposal.valueSignals !== undefined ? { valueSignals: postReviewProposal.valueSignals } : {}),
-        ...(postReviewProposal.worth !== undefined ? { worth: postReviewProposal.worth } : {}),
-        ...(postReviewProposal.visionFit !== undefined ? { visionFit: postReviewProposal.visionFit } : {}),
-        ...(postReviewProposal.scopeFit !== undefined ? { scopeFit: postReviewProposal.scopeFit } : {}),
+        ...(scrubbedProposal.value !== undefined ? { value: scrubbedProposal.value } : {}),
+        ...(scrubbedProposal.valueSignals !== undefined ? { valueSignals: scrubbedProposal.valueSignals } : {}),
+        ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
+        ...(scrubbedProposal.visionFit !== undefined ? { visionFit: scrubbedProposal.visionFit } : {}),
+        ...(scrubbedProposal.scopeFit !== undefined ? { scopeFit: scrubbedProposal.scopeFit } : {}),
         blockingFindings: blockingCount,
+        advisoryRisk,
       })
     : undefined
 
   const assessment = assessPullRequest({
-    worth: postReviewProposal?.worth ?? 3,
+    worth: scrubbedProposal.worth ?? 3,
     ...(resolvedValue ? { value: resolvedValue.value } : {}),
-    ...(postReviewProposal?.valueSignals ? { valueSignals: postReviewProposal.valueSignals } : {}),
-    ...(postReviewProposal?.visionFit ? { visionFit: postReviewProposal.visionFit } : {}),
-    ...(postReviewProposal?.scopeFit ? { scopeFit: postReviewProposal.scopeFit } : {}),
+    ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
+    ...(scrubbedProposal.visionFit ? { visionFit: scrubbedProposal.visionFit } : {}),
+    ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
     floor,
     findings,
-    ciStatus: 'passing',
+    ciStatus,
     policy: repoConfig.policy,
   })
 
-  const isHardReject = postReviewProposal?.worth === 0
-    || postReviewProposal?.value === 0
-    || postReviewProposal?.visionFit === 'Misaligned'
-    || postReviewProposal?.scopeFit === 'WrongPremise'
+  const isHardReject = scrubbedProposal.worth === 0
+    || scrubbedProposal.value === 0
+    || (scrubbedProposal.value === undefined && scrubbedProposal.valueSignals !== undefined && resolvedValue?.rawValue === 0)
+    || scrubbedProposal.visionFit === 'Misaligned'
+    || scrubbedProposal.scopeFit === 'WrongPremise'
+
+  // Derive ONE single gated riskFlag and verdict shared by terminal stdout and --post GitHub comment.
+  let riskFlag: ReviewRiskFlag | undefined
+  if (!isHardReject && blockingCount === 0 && scrubbedProposal.event !== 'REQUEST_CHANGES') {
+    if (floor.risk._tag === 'Sensitive' || floor.hasProtectedPaths || floor.hasSensitivePaths) {
+      riskFlag = {
+        kind: 'delicate',
+        label: floor.hasProtectedPaths ? 'protected paths' : 'sensitive changes',
+        reason: floor.reasons[0] ?? (floor.risk._tag === 'Sensitive' ? floor.risk.reason : 'Sensitive or protected paths require human review.'),
+      }
+    }
+    else if (floor.risk._tag === 'Reviewable') {
+      riskFlag = {
+        kind: 'review',
+        label: hasBinaryFiles ? 'binary changes' : 'needs human review',
+        reason: floor.reasons[0] ?? floor.risk.reason,
+      }
+    }
+    else if (advisoryRisk) {
+      riskFlag = {
+        kind: 'review',
+        label: 'advisory findings',
+        reason: 'Advisory findings require human review before merge.',
+      }
+    }
+    else if (ciStatus !== 'passing') {
+      const ciReason = ciStatus === 'failing'
+        ? 'CI checks failed on the reviewed commit.'
+        : ciStatus === 'pending'
+          ? 'CI checks are still pending on the reviewed commit.'
+          : 'CI checks are not verified for this diff.'
+      riskFlag = {
+        kind: 'review',
+        label: ciStatus === 'failing' ? 'CI failing' : ciStatus === 'pending' ? 'CI pending' : 'CI unverified',
+        reason: ciReason,
+      }
+    }
+  }
 
   const verdict: LocalReviewResult['verdict'] = isHardReject
     ? 'dismiss'
-    : blockingCount > 0 || postReviewProposal?.event === 'REQUEST_CHANGES'
+    : blockingCount > 0 || scrubbedProposal.event === 'REQUEST_CHANGES'
       ? 'blocked'
-      : floor.risk._tag !== 'Contained'
+      : riskFlag !== undefined
         ? 'review'
         : 'ready'
 
-  const effectiveEnvLicenseKey = options.licenseKey ?? env.PULLD_LICENSE_KEY
   const resolvedLicense = resolvePulldLicense({
     ...(effectiveEnvLicenseKey ? { envKey: effectiveEnvLicenseKey } : {}),
     ...(repoConfig.licenseKey ? { repoConfigKey: repoConfig.licenseKey } : {}),
     ...(profile?.licenseKey ? { profileKey: profile.licenseKey } : {}),
-    ...(options.licensePublicKeyPem ? { publicKeyPem: options.licensePublicKeyPem } : {}),
+    ...(effectiveEnvLicensePublicKey ? { envPublicKeyPem: effectiveEnvLicensePublicKey } : {}),
   })
 
-  const renderedMarkdown = renderCanonicalReviewComment({
+  const rawRenderedMarkdown = renderCanonicalReviewComment({
     ...(repository ? { repository } : {}),
     ...(headSha ? { headSha } : {}),
+    ...(baseSha ? { reviewedBaseSha: baseSha } : {}),
     ...(baseRef ? { baseRef } : {}),
-    prNumber: effectivePrNum,
+    prNumber: driverPrNumber,
     findings,
-    ...(postReviewProposal?.worth !== undefined ? { worth: postReviewProposal.worth } : {}),
+    ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
     ...(resolvedValue ? { value: resolvedValue.value } : {}),
-    ...(postReviewProposal?.valueSignals ? { valueSignals: postReviewProposal.valueSignals } : {}),
-    ...(postReviewProposal?.visionFit ? { visionFit: postReviewProposal.visionFit } : {}),
-    ...(postReviewProposal?.scopeFit ? { scopeFit: postReviewProposal.scopeFit } : {}),
+    ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
+    ...(scrubbedProposal.visionFit ? { visionFit: scrubbedProposal.visionFit } : {}),
+    ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
+    ...(riskFlag ? { riskFlag } : {}),
     ...(summaryNote ? { summaryNote } : {}),
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
@@ -767,7 +1313,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
     showControls: false,
     scoreBreakdown: {
-      ...(postReviewProposal?.worth !== undefined ? { worth: postReviewProposal.worth } : {}),
+      ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
       ...(resolvedValue ? { value: resolvedValue.value } : {}),
       easeFloor: floor.easeFloor,
       risk: floor.risk._tag,
@@ -777,31 +1323,64 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(effectiveModel ? { model: effectiveModel } : {}),
     },
   })
+  const renderedMarkdown = redactSecrets(rawRenderedMarkdown, { privateDetails })
 
   let postedUrl: string | undefined
   if (options.post) {
     if (prNumber === undefined) {
-      const inferRes = await safeExec(execFn, 'gh', ['pr', 'view', '--json', 'number'], { cwd })
-      if (inferRes._tag === 'Ok' && inferRes.value.exitCode === 0) {
-        try {
-          const obj = githubObject(JSON.parse(inferRes.value.stdout))
-          if (typeof obj?.number === 'number' && Number.isSafeInteger(obj.number) && obj.number > 0)
-            prNumber = obj.number
-        }
-        catch {
-          // Handled by missing prNumber check below.
-        }
-      }
-    }
-    if (prNumber === undefined) {
       return err({
         _tag: 'Configuration',
-        message: '--post requires a pull request (--pr <number>, PR URL target, or an open PR for the current branch).',
+        message: '--post requires a pull request target (--pr <number> or a GitHub PR URL) so commits can be verified before posting.',
       })
     }
-    const commentArgs = ['pr', 'comment', String(prNumber), '--body-file', '-']
-    if (repository)
-      commentArgs.push('-R', repository)
+    if (!repository || !headSha || !baseSha) {
+      return err({
+        _tag: 'Configuration',
+        message: 'Cannot verify pull request commit binding before posting.',
+      })
+    }
+
+    // Re-verify live PR head and base commit SHAs right before posting; fail closed if new commits were pushed.
+    const verifyPrRes = await safeExec(execFn, 'gh', ['api', `repos/${repository}/pulls/${prNumber}`], { cwd })
+    if (verifyPrRes._tag === 'Err')
+      return verifyPrRes
+    if (verifyPrRes.value.exitCode !== 0) {
+      const detail = (verifyPrRes.value.stderr || verifyPrRes.value.stdout).trim() || `exit code ${verifyPrRes.value.exitCode}`
+      return err({ _tag: 'Permanent', message: `Failed to re-verify PR #${prNumber} head commit before posting: ${detail}` })
+    }
+    let livePrObj: Record<string, unknown> | null = null
+    try {
+      livePrObj = githubObject(JSON.parse(verifyPrRes.value.stdout))
+    }
+    catch {
+      return err({ _tag: 'Permanent', message: `gh api returned invalid JSON when re-verifying PR #${prNumber}.` })
+    }
+    const liveHeadSha = typeof githubObject(livePrObj?.head)?.sha === 'string'
+      ? String(githubObject(livePrObj?.head)?.sha).trim()
+      : ''
+    const liveBaseSha = typeof githubObject(livePrObj?.base)?.sha === 'string'
+      ? String(githubObject(livePrObj?.base)?.sha).trim()
+      : ''
+    if (livePrObj?.state !== 'open') {
+      return err({
+        _tag: 'Authorization',
+        message: `Refusing to post review to PR #${prNumber}: pull request is no longer open.`,
+      })
+    }
+    if (liveHeadSha.toLowerCase() !== headSha.toLowerCase()) {
+      return err({
+        _tag: 'Authorization',
+        message: `Refusing to post stale review to PR #${prNumber}: head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)} during review.`,
+      })
+    }
+    if (liveBaseSha.toLowerCase() !== baseSha.toLowerCase()) {
+      return err({
+        _tag: 'Authorization',
+        message: `Refusing to post stale review to PR #${prNumber}: base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`,
+      })
+    }
+
+    const commentArgs = ['pr', 'comment', String(prNumber), '--body-file', '-', '-R', repository]
     const postRes = await safeExec(execFn, 'gh', commentArgs, { cwd, input: renderedMarkdown })
     if (postRes._tag === 'Err')
       return postRes
@@ -818,13 +1397,16 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(repository ? { repository } : {}),
     ...(prNumber !== undefined ? { prNumber } : {}),
     ...(baseRef ? { baseRef } : {}),
+    ...(baseSha ? { baseSha } : {}),
     ...(headSha ? { headSha } : {}),
     preset: repoConfig.policy.name,
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
+    ciStatus,
     verdict,
+    ...(riskFlag ? { riskFlag } : {}),
     summary: summaryNote,
-    ...(postReviewProposal?.worth !== undefined ? { worth: postReviewProposal.worth } : {}),
+    ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
     ...(resolvedValue ? { value: resolvedValue.value } : {}),
     easeFloor: floor.easeFloor,
     risk: floor.risk._tag,

@@ -8,11 +8,12 @@ export const MAX_CUSTOM_FOOTER_CHARS = 240
 
 /**
  * Default Ed25519 SPKI public key used for offline verification of `pulld_lic_v1` tokens.
- * Replace this constant with the production Ed25519 public key before issuing paid licenses.
+ * Replace this constant (or set `PULLD_LICENSE_PUBLIC_KEY` in the environment) with your
+ * production Ed25519 SPKI public key PEM before issuing paid licenses.
  */
 export const DEFAULT_PULLD_LICENSE_PUBLIC_KEY_PEM = [
   '-----BEGIN PUBLIC KEY-----',
-  'MCowBQYDK2VwAyEAuV7w5V9L4x9c4jF4l8P4vN6m6l0o4n2e0k1r3s5t7u8=',
+  'MCowBQYDK2VwAyEA8ZNUoLiRAYXVHma87sVzCHw1MFLM7or0tyZo2FXzRNA=',
   '-----END PUBLIC KEY-----',
 ].join('\n')
 
@@ -232,8 +233,12 @@ export function resolvePulldLicense(sources: {
   repoConfigKey?: string
   profileKey?: string
   publicKeyPem?: string
+  envPublicKeyPem?: string
   nowSec?: number
 }): ResolvedPulldLicense {
+  const effectivePublicKey = sources.publicKeyPem?.trim()
+    || sources.envPublicKeyPem?.trim()
+    || DEFAULT_PULLD_LICENSE_PUBLIC_KEY_PEM
   const candidates: Array<{ source: 'env' | 'repo' | 'profile', raw: string | undefined }> = [
     { source: 'env', raw: sources.envKey },
     { source: 'repo', raw: sources.repoConfigKey },
@@ -245,7 +250,7 @@ export function resolvePulldLicense(sources: {
     const trimmed = candidate.raw?.trim()
     if (!trimmed)
       continue
-    const verified = verifyPulldLicense(trimmed, sources.publicKeyPem, sources.nowSec)
+    const verified = verifyPulldLicense(trimmed, effectivePublicKey, sources.nowSec)
     if (verified._tag === 'Ok') {
       return {
         valid: true,

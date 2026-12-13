@@ -81,6 +81,8 @@ export interface RunAppCreateOptions {
   onLog?: (line: string) => void
 }
 
+export type RelayWebhookReadiness = 'supported' | 'unverified' | 'unreachable'
+
 export interface AppCreateResult {
   appId: number
   slug: string
@@ -90,6 +92,8 @@ export interface AppCreateResult {
   relayUrl: string
   allowPatches: boolean
   wranglerConfigured: boolean
+  webhookReadiness: RelayWebhookReadiness
+  webhookReadinessNote?: string
   secretFiles?: {
     privateKeyPath: string
     webhookSecretPath: string
@@ -438,6 +442,45 @@ function defaultOpenBrowser(url: string): void {
 }
 
 /**
+ * Probes `<relay>/health` to check whether the target relay is reachable and advertises
+ * Plane 1 `POST /webhooks/github` support. Never blocks app creation.
+ */
+export async function probeRelayWebhookReadiness(
+  relayUrl: string,
+  fetchFn: typeof globalThis.fetch = globalThis.fetch,
+): Promise<{ status: RelayWebhookReadiness, note?: string }> {
+  const healthUrl = `${relayUrl.replace(/\/+$/, '')}/health`
+  const res = await Promise.resolve().then(() => fetchFn(healthUrl, {
+    method: 'GET',
+    headers: { accept: 'application/json' },
+    signal: AbortSignal.timeout(5_000),
+  })).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'unreachable' }))
+  if (res._tag === 'Err' || !res.value.ok) {
+    return {
+      status: 'unreachable',
+      note: `Could not verify ${healthUrl}; ensure the relay is deployed with Plane 1 POST /webhooks/github support.`,
+    }
+  }
+  const json = await res.value.json().catch(() => null)
+  if (!isPlainObject(json) || json.ok !== true) {
+    return {
+      status: 'unverified',
+      note: `Relay ${healthUrl} did not return a Pulld health payload; ensure the deployed relay supports POST /webhooks/github.`,
+    }
+  }
+  const features = isPlainObject(json.features) ? json.features : undefined
+  const explicitlySupported = json.webhooks === true
+    || json.plane1 === true
+    || features?.webhooks === true
+  if (explicitlySupported)
+    return { status: 'supported' }
+  return {
+    status: 'unverified',
+    note: 'Relay /health is reachable, but did not advertise Plane 1 webhook capability; ensure your deployed relay includes POST /webhooks/github.',
+  }
+}
+
+/**
  * Runs the 60-second localhost GitHub App Manifest creation flow:
  * starts a loopback server, redirects to GitHub's manifest creation page, exchanges `?code=`,
  * configures or exports Wrangler secrets, and returns the App installation URL.
@@ -467,6 +510,10 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
   })
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_CALLBACK_TIMEOUT_MS
+  const webhookProbe = await probeRelayWebhookReadiness(relayRes.value, options.fetch ?? globalThis.fetch)
+  if (webhookProbe.note)
+    options.onLog?.(`Note: ${webhookProbe.note}`)
+
   let manifest: GitHubAppManifest | undefined
   let conversionResult: Result<GitHubAppConversion, TaskFailure> | undefined
 
@@ -626,6 +673,8 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
       relayUrl: relayRes.value,
       allowPatches: options.allowPatches === true,
       wranglerConfigured: true,
+      webhookReadiness: webhookProbe.status,
+      ...(webhookProbe.note ? { webhookReadinessNote: webhookProbe.note } : {}),
       commands: [
         `wrangler secret put PULLD_APP_ID # configured (${app.id})`,
         'wrangler secret put PULLD_APP_PRIVATE_KEY # configured',
@@ -673,6 +722,8 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
     relayUrl: relayRes.value,
     allowPatches: options.allowPatches === true,
     wranglerConfigured: false,
+    webhookReadiness: webhookProbe.status,
+    ...(webhookProbe.note ? { webhookReadinessNote: webhookProbe.note } : {}),
     secretFiles: {
       privateKeyPath,
       webhookSecretPath,
@@ -686,6 +737,7 @@ export function formatAppCreateTextOutput(result: AppCreateResult): string {
     `Created private GitHub App "${result.name}" (ID ${result.appId}, slug ${result.slug}).`,
     `Webhook URL: ${result.relayUrl}/webhooks/github`,
     `Permissions: ${result.allowPatches ? 'reviews + verified patches' : 'reviews only (least privilege)'}`,
+    ...(result.webhookReadinessNote ? [`Note: ${result.webhookReadinessNote}`] : []),
     '',
   ]
 
