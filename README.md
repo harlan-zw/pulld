@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://pulld.dev">
-    <img src="./website/public/brand/github-banner.jpg" alt="Pulldemon: Stop paying for PR bots. Run GitHub PR reviews with your local claude, codex, agy, or opencode. Sandboxed in bwrap. Zero CI keys." width="100%">
+    <img src="./website/public/brand/github-banner.jpg" alt="Pulldemon" width="100%">
   </a>
 </p>
 
@@ -29,6 +29,14 @@
 AI pull request review in GitHub Actions usually means paying for a hosted SaaS, storing provider API keys in GitHub secrets, or locking into one model.
 
 Pulld keeps your local `claude`, `codex`, `agy`, and `opencode` logins on your own machine behind an outbound daemon. GitHub Actions authenticates to your Cloudflare relay with short-lived OIDC tokens, uploads a stripped snapshot, verifies proposed patches in-runner (inside Bubblewrap when available), and publishes policy-checked outputs so repository secrets never reach the daemon.
+
+## How it works
+
+<p align="center">
+  <a href="https://pulld.dev/#how-it-works">
+    <img src="./website/public/brand/github-how-it-works.png" alt="How Pulldemon works: GitHub PR sends OIDC and diff to your Cloudflare Relay with zero CI API keys, your machine dials out over outbound WSS inside a bwrap sandbox running local claude, codex, or ollama, and findings return verified in CI." width="100%">
+  </a>
+</p>
 
 ## Features
 
