@@ -317,10 +317,28 @@ describe('buildStrippedSnapshot', () => {
       expect(await readFile(join(outDir, 'AGENTS.md'), 'utf8')).toBe('TRUSTED_V1_RULES\n')
     }
 
-    // Also add a dirty commit on top of prHead to prove headSha pins the diff.
+    // Also add an extra commit on top of prHead to prove both snapshot and diff pin to prHead.
     await writeFile(join(repo, 'extra.ts'), 'export const extra = 999\n', 'utf8')
     await execFileAsync('git', ['add', 'extra.ts'], { cwd: repo })
     await execFileAsync('git', ['commit', '-m', 'extra head commit'], { cwd: repo })
+
+    const headPinnedSnap = await buildStrippedSnapshot({
+      workspaceDir: repo,
+      baseRef: 'main',
+      baseRefIsLiteralBranch: true,
+      baseSha: baseV1,
+      headSha: prHead,
+    })
+    expect(headPinnedSnap._tag).toBe('Ok')
+    if (headPinnedSnap._tag === 'Ok') {
+      const entries = await listTarEntries(headPinnedSnap.value.archive)
+      expect(entries).toContain('app.ts')
+      expect(entries).toContain('AGENTS.md')
+      expect(entries).not.toContain('extra.ts')
+      const outDir = await extractTarToDir(headPinnedSnap.value.archive)
+      expect(await readFile(join(outDir, 'AGENTS.md'), 'utf8')).toBe('TRUSTED_V1_RULES\n')
+      expect(await readFile(join(outDir, 'app.ts'), 'utf8')).toBe('export const v = 2\n')
+    }
 
     const pinnedDiff = await capturePullRequestDiffText(repo, 'main', { baseSha: baseV1, headSha: prHead })
     expect(pinnedDiff).toBeDefined()

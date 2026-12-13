@@ -1974,5 +1974,107 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
       expect(deployEntry?.latestNonSkippedOnBranch?.conclusion).toBe('failure')
     }
     expect(requestedUrls.some(u => u.includes('/actions/workflows/20/runs?branch=main'))).toBe(true)
+
+    // Older duplicate run record must not overwrite a newer updated_at verdict, and partial branch lookup marks truncated.
+    const dupAndPartial = buildMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/pulld',
+      branch: 'main',
+      observedAt,
+      payload: {
+        total_count: 2,
+        workflow_runs: [
+          {
+            id: 810,
+            workflow_id: 10,
+            name: 'Check',
+            head_branch: 'main',
+            head_repository: { full_name: 'harlan-zw/pulld' },
+            head_sha: shaA,
+            event: 'push',
+            status: 'in_progress',
+            conclusion: null,
+            created_at: '2026-12-12T01:00:00Z',
+            updated_at: '2026-12-12T01:01:00Z',
+          },
+          {
+            id: 811,
+            workflow_id: 20,
+            name: 'Deploy',
+            head_branch: 'main',
+            head_repository: { full_name: 'harlan-zw/pulld' },
+            head_sha: shaA,
+            event: 'push',
+            status: 'completed',
+            conclusion: 'skipped',
+            created_at: '2026-12-12T01:00:00Z',
+            updated_at: '2026-12-12T01:01:00Z',
+          },
+        ],
+      },
+      workflowsPayload: {
+        total_count: 2,
+        workflows: [
+          { id: 10, name: 'Check', path: '.github/workflows/check.yml', state: 'active' },
+          { id: 20, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' },
+        ],
+      },
+      allRunsPayload: {
+        total_count: 2,
+        workflow_runs: [
+          {
+            id: 810,
+            workflow_id: 10,
+            name: 'Check',
+            head_branch: 'main',
+            head_repository: { full_name: 'harlan-zw/pulld' },
+            head_sha: shaA,
+            event: 'push',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T01:00:00Z',
+            updated_at: '2026-12-12T01:05:00Z',
+          },
+          {
+            id: 911,
+            workflow_id: 20,
+            name: 'Deploy',
+            head_branch: 'feat/pr',
+            head_repository: { full_name: 'harlan-zw/pulld' },
+            head_sha: shaB,
+            event: 'pull_request',
+            status: 'completed',
+            conclusion: 'success',
+            created_at: '2026-12-12T02:00:00Z',
+            updated_at: '2026-12-12T02:05:00Z',
+          },
+        ],
+      },
+      perWorkflowRunsPayloads: new Map([
+        [20, {
+          total_count: 25,
+          workflow_runs: [
+            {
+              id: 811,
+              workflow_id: 20,
+              name: 'Deploy',
+              head_branch: 'main',
+              head_repository: { full_name: 'harlan-zw/pulld' },
+              head_sha: shaA,
+              event: 'push',
+              status: 'completed',
+              conclusion: 'skipped',
+              created_at: '2026-12-12T01:00:00Z',
+              updated_at: '2026-12-12T01:01:00Z',
+            },
+          ],
+        }],
+      ]),
+    })
+    expect(dupAndPartial.latestByWorkflow?._tag).toBe('Available')
+    if (dupAndPartial.latestByWorkflow?._tag === 'Available') {
+      const checkEntry = dupAndPartial.latestByWorkflow.entries.find(e => e.workflowId === 10)
+      expect(checkEntry?.latest?.conclusion).toBe('success')
+      expect(dupAndPartial.latestByWorkflow.truncated).toBe(true)
+    }
   })
 })

@@ -906,6 +906,15 @@ function buildLatestByWorkflowSection(
     ? input.allRunsPayload.total_count > input.allRunsPayload.workflow_runs.length
     : input.allRunsPayload.workflow_runs.length >= WORKFLOW_VERDICTS_RUNS_PAGE_SIZE
 
+  const upsertRun = (bucket: Map<number, WorkflowVerdictRunEntry> | undefined, run: WorkflowVerdictRunEntry): void => {
+    if (!bucket)
+      return
+    const existing = bucket.get(run.id)
+    if (existing && Date.parse(run.updated_at) < Date.parse(existing.updated_at))
+      return
+    bucket.set(run.id, run)
+  }
+
   const ingestRunsPayload = (runs: readonly unknown[]): void => {
     for (const raw of runs) {
       const parsed = parseVerdictRun(raw, expectedRepoLower, serverUrl, input.repository)
@@ -925,7 +934,7 @@ function buildLatestByWorkflowSection(
         targetWorkflowId = workflowIdByPath.get(parsed.path) ?? null
 
       if (targetWorkflowId !== null)
-        runsByWorkflowId.get(targetWorkflowId)?.set(parsed.run.id, parsed.run)
+        upsertRun(runsByWorkflowId.get(targetWorkflowId), parsed.run)
     }
   }
 
@@ -958,7 +967,7 @@ function buildLatestByWorkflowSection(
           continue
         if (parsed.truncated)
           truncated = true
-        bucket.set(parsed.run.id, parsed.run)
+        upsertRun(bucket, parsed.run)
       }
     }
   }
@@ -970,7 +979,8 @@ function buildLatestByWorkflowSection(
     const branchRuns = sorted.filter(run => run.head_branch === input.branch)
     const latestBranchRun = branchRuns[0] ?? null
     const latestNonSkippedBranchRun = branchRuns.find(isNonSkippedVerdict) ?? null
-    if (matchedNonSkipped === null) {
+    const hasUnresolvedBranchVerdict = latestBranchRun !== null && latestNonSkippedBranchRun === null
+    if (matchedNonSkipped === null || hasUnresolvedBranchVerdict) {
       if (perWorkflowHasMore.has(wf.id)) {
         if (perWorkflowHasMore.get(wf.id))
           truncated = true

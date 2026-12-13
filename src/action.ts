@@ -2792,6 +2792,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       workspaceDir: options.workspaceDir,
       ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
       ...(pinnedSnapshotBaseSha ? { baseSha: pinnedSnapshotBaseSha } : {}),
+      ...(pinnedDiffHeadSha ? { headSha: pinnedDiffHeadSha } : {}),
       ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
       ...(Object.keys(snapshotExtraFiles).length > 0 ? { extraFiles: snapshotExtraFiles } : {}),
     })

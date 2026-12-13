@@ -3905,6 +3905,58 @@ describe('createSafeOutputsPublisher', () => {
           created: false,
         })
       }
+
+      // Retry after a previous run pushed the remote branch but failed before PR creation:
+      // open-PR lookup returns [] while GET /git/ref/heads/pulld/fix-lease returns the remote SHA.
+      const { stdout: latestRemoteShaRaw } = await execGit('git', ['rev-parse', 'refs/heads/pulld/fix-lease'], { cwd: bareDir })
+      const latestRemoteSha = latestRemoteShaRaw.trim()
+      const retryFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        if (method === 'GET' && url.pathname.endsWith('/pulls'))
+          return new Response('[]', { status: 200 })
+        if (method === 'GET' && url.pathname.endsWith('/git/ref/heads/pulld/fix-lease')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/pulld/fix-lease',
+            object: { sha: latestRemoteSha, type: 'commit' },
+          }), { status: 200 })
+        }
+        if (method === 'POST' && url.pathname.endsWith('/pulls')) {
+          return new Response(JSON.stringify({
+            number: 809,
+            html_url: 'https://github.com/harlan-zw/pulld/pull/809',
+            draft: true,
+          }), { status: 201 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const retryPublisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: freshDir,
+        baseRef: 'origin/main',
+        fetch: retryFetch,
+      })
+
+      const retryRes = await retryPublisher.publish({
+        type: 'propose_patch',
+        branchName: 'fix-lease',
+        baseBranch: 'main',
+        title: 'fix: retry PR creation after prior push',
+        body: 'Should discover existing remote branch SHA and succeed.',
+        diff: updateDiff,
+      })
+      expect(retryRes._tag).toBe('Ok')
+      if (retryRes._tag === 'Ok') {
+        expect(retryRes.value).toMatchObject({
+          type: 'propose_patch',
+          branch: 'pulld/fix-lease',
+          prNumber: 809,
+          created: true,
+        })
+      }
     }
     finally {
       await rm(rootDir, { recursive: true, force: true })

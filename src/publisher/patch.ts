@@ -854,10 +854,25 @@ export async function publishProposePatch(
     return ok(undefined)
   }
 
-  const applyCommitAndPush = async (targetBranch: string, expectedRemoteSha?: string): Promise<Result<void, TaskFailure>> => {
+  const applyCommitAndPush = async (
+    targetBranch: string,
+    expectedRemoteShaOrLookup?: string | (() => Promise<Result<string | undefined, TaskFailure>>),
+  ): Promise<Result<void, TaskFailure>> => {
     const stagedResult = await applyAndStage()
     if (stagedResult._tag === 'Err')
       return stagedResult
+    let expectedRemoteSha: string | undefined
+    if (typeof expectedRemoteShaOrLookup === 'function') {
+      const resolved = await expectedRemoteShaOrLookup()
+      if (resolved._tag === 'Err') {
+        await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+        return resolved
+      }
+      expectedRemoteSha = resolved.value
+    }
+    else {
+      expectedRemoteSha = expectedRemoteShaOrLookup
+    }
     return commitAndPush(targetBranch, expectedRemoteSha)
   }
 
@@ -1070,12 +1085,25 @@ export async function publishProposePatch(
         : (publishedBranchAliases.get(rawBaseBranch) ?? rawBaseBranch))
     : baseBranch
 
-  const resolveExpectedRemoteSha = (pr: Record<string, unknown> | undefined): string | undefined => {
-    if (!pr)
-      return ''
-    const headObj = githubObject(pr.head)
-    const sha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
-    return /^[0-9a-f]{40}$/i.test(sha) ? sha : undefined
+  const resolveExpectedRemoteSha = async (
+    pr: Record<string, unknown> | undefined,
+  ): Promise<Result<string | undefined, TaskFailure>> => {
+    if (pr) {
+      const headObj = githubObject(pr.head)
+      const sha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
+      return ok(/^[0-9a-f]{40}$/i.test(sha) ? sha : undefined)
+    }
+    const encodedRefPath = branchName.split('/').map(encodeURIComponent).join('/')
+    const refRes = await github.request('contents_write', `${repoPath}/git/ref/heads/${encodedRefPath}`, { signal })
+    if (refRes._tag === 'Err') {
+      if (refRes.error.status === 404)
+        return ok('')
+      return refRes
+    }
+    const refObj = githubObject(refRes.value.data)
+    const objectObj = githubObject(refObj?.object)
+    const sha = typeof objectObj?.sha === 'string' ? objectObj.sha.trim() : ''
+    return ok(/^[0-9a-f]{40}$/i.test(sha) ? sha : '')
   }
 
   let existingPr: Record<string, unknown> | undefined
@@ -1087,7 +1115,7 @@ export async function publishProposePatch(
     if (lookupRes._tag === 'Err')
       return lookupRes
     existingPr = lookupRes.value
-    const pushedResult = await applyCommitAndPush(branchName, resolveExpectedRemoteSha(existingPr))
+    const pushedResult = await applyCommitAndPush(branchName, () => resolveExpectedRemoteSha(existingPr))
     if (pushedResult._tag === 'Err')
       return pushedResult
   }
@@ -1114,7 +1142,7 @@ export async function publishProposePatch(
     const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
     if (checkedOut._tag === 'Err')
       return checkedOut
-    const pushedResult = await applyCommitAndPush(branchName, resolveExpectedRemoteSha(existingPr))
+    const pushedResult = await applyCommitAndPush(branchName, () => resolveExpectedRemoteSha(existingPr))
     if (pushedResult._tag === 'Err')
       return pushedResult
   }
