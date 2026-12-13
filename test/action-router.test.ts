@@ -1606,5 +1606,53 @@ describe('report_harness_issue handling in runAction', () => {
     expect(enforceUnknownBinary.classifierSoftFloorApproved).toBe(false)
     expect(enforceUnknownBinary.autoMergeDenyReason).toContain('binary file status')
     expect(enforceUnknownBinary.riskFlag).toMatchObject({ kind: 'review', label: 'binary status unverified' })
+
+    // 11. Unverified base policy and unverified ambiguous zero-line binary files withhold Ready and block auto-merge even in observe mode.
+    const observeUnverifiedPolicy = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 312,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+      },
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: observeConfig,
+      ciStatus: 'passed',
+      basePolicyUnverifiedReason: 'Repository policy could not be verified at PR base commit 9999999.',
+    })
+    expect(observeUnverifiedPolicy.autoMergeAllowed).toBe(false)
+    expect(observeUnverifiedPolicy.autoMergeDenyReason).toContain('9999999')
+    expect(observeUnverifiedPolicy.riskFlag).toMatchObject({ kind: 'review', label: 'policy unverified' })
+
+    const observeUnverifiedBinary = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 313,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+      },
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: observeConfig,
+      ciStatus: 'passed',
+      binaryStatusUnknown: true,
+      ambiguousBinaryUnverified: true,
+    })
+    expect(observeUnverifiedBinary.autoMergeAllowed).toBe(false)
+    expect(observeUnverifiedBinary.autoMergeDenyReason).toContain('binary file status')
+    expect(observeUnverifiedBinary.riskFlag).toMatchObject({ kind: 'review', label: 'binary status unverified' })
   })
 })

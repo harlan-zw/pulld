@@ -1803,18 +1803,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (trigger === 'pr_review' && allowedOutputs.includes('propose_patch') && allowedOutputs.includes('post_review'))
     allowedOutputs = allowedOutputs.filter(output => output !== 'propose_patch')
   let effectiveAutoMergeLabel = repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
-  if (
-    trigger === 'pr_review'
-    && trustTier === 'trusted'
-    && effectivePrNumber !== undefined
-    && workflowAllowedOutputs === undefined
-    && hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel)
-  ) {
-    if (!allowedOutputs.includes('enable_auto_merge'))
-      allowedOutputs = [...allowedOutputs, 'enable_auto_merge']
-    if (!/\benable_auto_merge\b/i.test(effectivePrompt))
-      effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${autoMergeEligibilityInstruction(repoConfig.classifierMode)}`
-  }
 
   // PR pre-flight deterministic merge risk floor and modelTier routing.
   let mergeRiskFloor: MergeRiskFloorResult | undefined
@@ -1822,6 +1810,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let preFlightHasMergeConflicts = false
   let preFlightHasBinaryFiles = false
   let preFlightBinaryStatusUnknown = false
+  let preFlightAmbiguousBinaryUnverified = false
+  let basePolicyUnverifiedReason: string | undefined
   let breakGlassRelaxNonEssential = false
   let pendingSecurityPass: Extract<ReturnType<typeof shouldRunDedicatedSecurityPass>, { _tag: 'Run' }> | undefined
   let effectiveModelTier: ModelTier | undefined
@@ -1850,7 +1840,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
 
-    let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean, allFilesHaveTextPatch?: boolean } | null = null
+    let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean, allFilesHaveTextPatch?: boolean, hasAmbiguousZeroLineFiles?: boolean } | null = null
     if (hasGitHubAuth && effectivePrNumber !== undefined) {
       const filesRes = await fetchPullRequestFiles(repoPath, effectivePrNumber, githubHelper)
       if (filesRes._tag === 'Ok') {
@@ -1861,10 +1851,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             prBaseSha,
             options.headSha,
           )
-          if (gitBinaryStatus === 'binary')
+          if (gitBinaryStatus === 'binary') {
             collectedFiles = { ...collectedFiles, hasBinaryFiles: true }
-          else if (gitBinaryStatus === 'unknown')
+          }
+          else if (gitBinaryStatus === 'unknown') {
             preFlightBinaryStatusUnknown = true
+            if (collectedFiles.hasAmbiguousZeroLineFiles)
+              preFlightAmbiguousBinaryUnverified = true
+          }
         }
       }
       else {
@@ -1879,7 +1873,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const touchedPathsForPolicy = collectedFiles !== null
       ? collectedFiles.files.flatMap(file => (file.previousFilename ? [file.path, file.previousFilename] : [file.path]))
       : []
+    const applyLoadedRepoConfig = (loaded: typeof repoConfig): void => {
+      repoConfig = loaded
+      if (repoConfig.autoMergeLabel)
+        effectiveAutoMergeLabel = repoConfig.autoMergeLabel
+      const refreshedProtected = [...new Set([
+        ...(options.protectedPaths ?? []),
+        ...(repoConfig.protectedPaths ?? []),
+      ])]
+      effectiveProtectedPaths = refreshedProtected.length > 0 ? refreshedProtected : undefined
+    }
     if (options.workspaceDir && effectivePolicyBaseRef) {
+      let loadedFromBaseCommit = false
       if (prBaseSha !== undefined) {
         const layeredRes = collectedFiles !== null
           ? await loadEffectiveRepoPulldConfig(
@@ -1890,22 +1895,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             )
           : await loadRepoPulldConfig(options.workspaceDir, undefined, { commitSha: prBaseSha })
         if (layeredRes._tag === 'Ok') {
-          repoConfig = layeredRes.value
+          applyLoadedRepoConfig(layeredRes.value)
           verifiedPolicyBaseSha = prBaseSha
           allPolicyLayersVerifiedOnBaseCommit = true
-          if (repoConfig.autoMergeLabel)
-            effectiveAutoMergeLabel = repoConfig.autoMergeLabel
-          const refreshedProtected = [...new Set([
-            ...(options.protectedPaths ?? []),
-            ...(repoConfig.protectedPaths ?? []),
-          ])]
-          effectiveProtectedPaths = refreshedProtected.length > 0 ? refreshedProtected : undefined
+          loadedFromBaseCommit = true
         }
         else {
+          basePolicyUnverifiedReason = `Repository policy could not be verified at PR base commit ${prBaseSha.slice(0, 7)}.`
           log(`[pulld] system: Warning: failed to load repository policy layers from verified PR base commit ${prBaseSha.slice(0, 7)} (${layeredRes.error.message}).`)
         }
       }
-      else if (collectedFiles !== null && collectedFiles.files.length > 0) {
+      if (!loadedFromBaseCommit && collectedFiles !== null && touchedPathsForPolicy.length > 0) {
+        // Still load readable branch nested overrides so protected/sensitive paths are never dropped while base policy stays unverified.
         const nestedRes = await loadEffectiveRepoPulldConfig(
           options.workspaceDir,
           effectivePolicyBaseRef,
@@ -1913,16 +1914,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           { literalBranchName: policyBaseRefIsLiteralBranch },
         )
         if (nestedRes._tag === 'Ok') {
-          repoConfig = nestedRes.value
-          if (repoConfig.autoMergeLabel)
-            effectiveAutoMergeLabel = repoConfig.autoMergeLabel
-          const refreshedProtected = [...new Set([
-            ...(options.protectedPaths ?? []),
-            ...(repoConfig.protectedPaths ?? []),
-          ])]
-          effectiveProtectedPaths = refreshedProtected.length > 0 ? refreshedProtected : undefined
+          applyLoadedRepoConfig(nestedRes.value)
         }
         else {
+          basePolicyUnverifiedReason = basePolicyUnverifiedReason ?? 'Nested repository policy could not be loaded from the base branch.'
           log(`[pulld] system: Warning: failed to load nested .pulld.yaml layers (${nestedRes.error.message}).`)
         }
       }
@@ -1930,6 +1925,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (options.workspaceDir && repoConfig.classifierMode === 'enforce' && !allPolicyLayersVerifiedOnBaseCommit) {
       repoConfig = { ...repoConfig, classifierMode: 'observe' }
       log('[pulld] system: Clamping classifierMode from enforce to observe because all policy layers could not be loaded from the verified PR base commit.')
+    }
+
+    if (
+      trigger === 'pr_review'
+      && trustTier === 'trusted'
+      && effectivePrNumber !== undefined
+      && workflowAllowedOutputs === undefined
+      && hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel)
+    ) {
+      if (!allowedOutputs.includes('enable_auto_merge'))
+        allowedOutputs = [...allowedOutputs, 'enable_auto_merge']
+      if (!/\benable_auto_merge\b/i.test(effectivePrompt))
+        effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${autoMergeEligibilityInstruction(repoConfig.classifierMode)}`
     }
 
     if (collectedFiles !== null) {
@@ -4039,6 +4047,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(preFlightHasMergeConflicts ? { hasMergeConflicts: true } : {}),
       ...(preFlightHasBinaryFiles ? { hasBinaryFiles: true } : {}),
       ...(preFlightBinaryStatusUnknown ? { binaryStatusUnknown: true } : {}),
+      ...(preFlightAmbiguousBinaryUnverified ? { ambiguousBinaryUnverified: true } : {}),
+      ...(basePolicyUnverifiedReason ? { basePolicyUnverifiedReason } : {}),
       ...(effectiveContextJson?.revertTarget ? { isRevert: true } : {}),
     })
     postReviewGovernance = governance

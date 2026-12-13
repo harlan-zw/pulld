@@ -628,6 +628,10 @@ export function evaluatePostReviewGovernance(input: {
   hasBinaryFiles?: boolean
   /** True when preflight could not verify binary diff status from GitHub patches or local git. */
   binaryStatusUnknown?: boolean
+  /** True when an ambiguous zero-line file lacked a textual patch and Git binary verification was unavailable. */
+  ambiguousBinaryUnverified?: boolean
+  /** Non-empty when repository policy layers could not be verified at the PR base commit. */
+  basePolicyUnverifiedReason?: string
   isRevert?: boolean
 }): {
   riskFlag: ReviewRiskFlag | undefined
@@ -907,7 +911,14 @@ export function evaluatePostReviewGovernance(input: {
         reason: incompleteEnforceEvidenceReason,
       }
     }
-    else if (enforceModeActive && input.binaryStatusUnknown === true) {
+    else if (input.basePolicyUnverifiedReason) {
+      riskFlag = {
+        kind: 'review',
+        label: 'policy unverified',
+        reason: input.basePolicyUnverifiedReason,
+      }
+    }
+    else if (input.ambiguousBinaryUnverified === true || (enforceModeActive && input.binaryStatusUnknown === true)) {
       riskFlag = {
         kind: 'review',
         label: 'binary status unverified',
@@ -957,7 +968,9 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason = 'classifierMode is enforce but structured post_review classification is missing'
   else if (enforceModeActive && activeFindings === undefined)
     autoMergeDenyReason = 'classifierMode is enforce but structured post_review findings are missing'
-  else if (enforceModeActive && input.binaryStatusUnknown === true)
+  else if (input.basePolicyUnverifiedReason)
+    autoMergeDenyReason = input.basePolicyUnverifiedReason
+  else if (input.ambiguousBinaryUnverified === true || (enforceModeActive && input.binaryStatusUnknown === true))
     autoMergeDenyReason = 'binary file status could not be verified for the reviewed commits'
   else if (effectiveFloor.risk._tag !== 'Contained')
     autoMergeDenyReason = `merge risk is ${effectiveFloor.risk._tag} (${effectiveFloor.reasons[0] ?? effectiveFloor.risk.reason})`

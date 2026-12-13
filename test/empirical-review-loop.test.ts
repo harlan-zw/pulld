@@ -989,6 +989,7 @@ describe('structured post_review classification in observe mode', () => {
       liveBaseShaOverride?: string
       eventPayloadBaseSha?: string
       rootYamlOnSecondBaseCommit?: string
+      nestedBaseYaml?: { dir: string, content: string }
       nestedWorkingTreeYaml?: { dir: string, content: string }
       prLabels?: string[]
       omitPrompt?: boolean
@@ -998,7 +999,11 @@ describe('structured post_review classification in observe mode', () => {
       execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' })
       execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' })
       await writeFile(join(repoDir, '.pulld.yaml'), 'preset: balanced\nautoMerge: true\nclassifierMode: enforce\n', 'utf8')
-      execFileSync('git', ['add', '.pulld.yaml'], { cwd: repoDir, stdio: 'ignore' })
+      if (options.nestedBaseYaml) {
+        await mkdir(join(repoDir, options.nestedBaseYaml.dir), { recursive: true })
+        await writeFile(join(repoDir, options.nestedBaseYaml.dir, '.pulld.yaml'), options.nestedBaseYaml.content, 'utf8')
+      }
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
       execFileSync('git', ['commit', '-m', 'chore: add enforce classifier policy'], { cwd: repoDir, stdio: 'ignore' })
       const firstCommitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
       let liveBaseSha = firstCommitSha
@@ -1651,6 +1656,90 @@ describe('structured post_review classification in observe mode', () => {
     })
     expect(labelOptInEnforce.res._tag).toBe('Ok')
     expect(labelOptInEnforce.lastSubmittedPrompt).toContain('soft-floor Reviewable within 2x limits')
+
+    // 14. Missing advertised base commit still preserves branch nested protections and withholds Ready / auto-merge.
+    const missingBasePreservesNested = await runEnforceCase({
+      nestedBaseYaml: { dir: 'packages/secret', content: 'protectedPaths:\n  - "**/*"\n' },
+      liveBaseShaOverride: '8'.repeat(40),
+      eventPayloadBaseSha: '8'.repeat(40),
+      files: [
+        { filename: 'packages/secret/key.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/key.test.ts', status: 'modified', additions: 4, deletions: 0, patch: '@@ -1 +1 @@\n+t' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(missingBasePreservesNested.res._tag).toBe('Ok')
+    expect(missingBasePreservesNested.autoMergeGraphqlCalls).toBe(0)
+    expect(missingBasePreservesNested.postedComments[0]).toContain('⚪ **Delicate**')
+    expect(missingBasePreservesNested.postedComments[0]).not.toContain('🟢 **Ready**')
+
+    // 15. Observe mode withholds Ready and blocks auto-merge for unverified ambiguous zero-line binary changes.
+    const observeZeroLineUnverified = await runEnforceCase({
+      rootYamlOnSecondBaseCommit: 'preset: balanced\nautoMerge: true\nclassifierMode: observe\n',
+      files: [
+        { filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/util.test.ts', status: 'modified', additions: 4, deletions: 0, patch: '@@ -1 +1 @@\n+t' },
+        { filename: 'assets/logo.png', status: 'modified', additions: 0, deletions: 0 },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(observeZeroLineUnverified.res._tag).toBe('Ok')
+    expect(observeZeroLineUnverified.autoMergeGraphqlCalls).toBe(0)
+    expect(observeZeroLineUnverified.postedComments[0]).toContain('⚪ **Review** · binary status unverified')
+    expect(observeZeroLineUnverified.postedComments[0]).not.toContain('🟢 **Ready**')
+
+    // 16. Label opt-in uses the final effective nested classifierMode (not the pre-nested root classifierMode).
+    const labelOptInNestedObserve = await runEnforceCase({
+      rootYamlOnSecondBaseCommit: 'preset: balanced\nautoMerge: false\nclassifierMode: enforce\n',
+      nestedBaseYaml: { dir: 'packages/billing', content: 'classifierMode: observe\n' },
+      prLabels: ['harlan-agent-auto-merge'],
+      omitPrompt: true,
+      files: [
+        { filename: 'packages/billing/charge.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+      ],
+    })
+    expect(labelOptInNestedObserve.res._tag).toBe('Ok')
+    expect(labelOptInNestedObserve.lastSubmittedPrompt).toContain('Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.')
+    expect(labelOptInNestedObserve.lastSubmittedPrompt).not.toContain('soft-floor Reviewable within 2x limits')
   })
 })
 
