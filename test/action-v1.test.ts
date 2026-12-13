@@ -132,6 +132,9 @@ describe('pulld action v1', () => {
     ['clean', 'missing namesake', 'working'],
     ['clean', 'status namesake', 'blocked'],
     ['new policy', 'passed', null],
+    ['no workspace', 'passed', null],
+    ['new base', 'passed', null],
+    ['already reviewed', 'passed', 'ready'],
     ['untrusted comment', 'passed', null],
     ['repair', 'passed', null],
     ['publish failed', 'passed', null],
@@ -143,21 +146,21 @@ describe('pulld action v1', () => {
     const sha = 'a'.repeat(40)
     const labels = new Set(['bug', 'pulld:review', 'harlan-agent-auto-merge', 'pulld:ready'])
     const writes: string[] = []
-    const reused = scenario === 'already reviewed' || scenario === 'new policy' || scenario === 'missing files'
+    const reused = scenario === 'already reviewed' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
     const mergeSha = 'c'.repeat(40)
     const runUrl = 'https://github.com/owner/repo/actions/runs/123'
     const base = { ref: 'main', sha: 'b'.repeat(40) }
-    const workspaceDir = reused && scenario !== 'missing files' ? await mkdtemp(join(tmpdir(), 'pulld-review-policy-')) : undefined
+    const workspaceDir = scenario !== 'no workspace' && scenario !== 'missing files' ? await mkdtemp(join(tmpdir(), 'pulld-review-policy-')) : undefined
     if (workspaceDir) {
       tempDirs.push(workspaceDir)
       await execFileAsync('git', ['init', '-b', 'main'], { cwd: workspaceDir })
-      await writeFile(join(workspaceDir, '.pulld.yaml'), 'preset: strict\n')
+      await writeFile(join(workspaceDir, '.pulld.yaml'), scenario === 'new policy' ? 'preset: strict\n' : 'preset: balanced\n')
       await execFileAsync('git', ['add', '.pulld.yaml'], { cwd: workspaceDir })
       await execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init'], { cwd: workspaceDir })
       base.sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspaceDir })).stdout.trim()
     }
     let overview = reused
-      ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: sha, baseRef: 'main', prNumber: 47, findings: [] })
+      ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: sha, baseRef: 'main', reviewedBaseSha: scenario === 'new base' ? 'e'.repeat(40) : base.sha, prNumber: 47, findings: [] })
       : ''
     let liveHead = sha
     let checks = 0
@@ -273,7 +276,7 @@ describe('pulld action v1', () => {
           queueMicrotask(() => {
             sock.open()
             const jobId = relay.getJobId()
-            if (scenario !== 'skipped' && scenario !== 'repair' && scenario !== 'new policy') {
+            if (scenario !== 'skipped' && scenario !== 'repair' && !reused) {
               sock.receive({
                 _tag: 'RelayEvent',
                 event: {
@@ -299,8 +302,10 @@ describe('pulld action v1', () => {
           return sock
         },
       })
-      if (late)
+      if (late) {
+        await vi.waitFor(() => expect(checks).toBe(1), { timeout: 3000 })
         await vi.advanceTimersByTimeAsync(60_000)
+      }
       expect((await action)._tag).toBe(scenario === 'publish failed' ? 'Err' : 'Ok')
       if (scenario === 'already reviewed' || scenario === 'missing files')
         expect(relay.getJobId()).toBe('')

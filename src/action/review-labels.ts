@@ -2,7 +2,7 @@ import type { GitHubRestHelper } from '../github.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import { githubObject } from '../github-auth.ts'
 import { isTrustedBotAuthor } from '../publisher.ts'
-import { extractReviewedBaseRef, extractReviewedSha, extractStatusHeadline, formatOverviewMarker } from '../review-format.ts'
+import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, extractStatusHeadline, formatOverviewMarker } from '../review-format.ts'
 import { computeHeadCiAssessment, extractLabelNames } from './router.ts'
 import { fetchHeadCiEvidence, fetchRequiredContexts } from './state.ts'
 
@@ -121,6 +121,8 @@ export function createReviewLabels(target: ReviewTarget) {
       }
       if (extractReviewedSha(body) !== headSha || (extractReviewedBaseRef(body) ?? live.base) !== live.base)
         return
+      if (!target.baseSha || extractReviewedBaseSha(body) !== target.baseSha)
+        return set(null, live.base)
       const verdict = extractStatusHeadline(body)?.split(' · ')[0]
       if (verdict === 'Blocked' || verdict === 'Changes needed' || verdict === 'Dismissal recommended')
         return set('pulld:blocked', live.base)

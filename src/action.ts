@@ -156,6 +156,7 @@ import {
   extractFindingSummaryByFingerprint,
   extractRepairLineage,
   extractReviewedBaseRef,
+  extractReviewedBaseSha,
   extractReviewedSha,
   findingFingerprint,
   formatDismissedMarker,
@@ -2148,8 +2149,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         applyLoadedRepoConfig(defaultRepoPulldConfig(), false, false)
       }
     }
-    verifiedReviewInputs = fileListComplete && collectedFiles !== null && collectedFiles.files.length > 0
-      && (!options.workspaceDir || allPolicyLayersVerifiedOnBaseCommit)
+    verifiedReviewInputs = allPolicyLayersVerifiedOnBaseCommit && verifiedPolicyBaseSha !== undefined
+      && collectedFiles !== null && collectedFiles.files.length > 0
     if (options.workspaceDir && repoConfig.classifierMode === 'enforce' && !allPolicyLayersVerifiedOnBaseCommit) {
       // Allow enforce mode to fail closed on missing floor when root was verified on prBaseSha and only file list failed.
       if (!(collectedFiles === null && verifiedPolicyBaseSha !== undefined && verifiedPolicyBaseSha === prBaseSha)) {
@@ -2562,9 +2563,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       || (options.eventPayload?.action === 'edited' && isPlainObject(options.eventPayload?.changes) && 'base' in options.eventPayload.changes),
     )
     // An old overview cannot prove that today's required passes ran.
-    const needsFreshEvidence = (pendingSecurityPass && options.dedicatedSecurityPass !== false) || repoConfig.classifierMode === 'enforce'
+    const sameHead = lastReviewedSha?.toLowerCase() === options.headSha.toLowerCase()
+    const reviewBaseChanged = sameHead && verifiedReviewInputs && existingOverview
+      && extractReviewedBaseSha(existingOverview.body) !== verifiedPolicyBaseSha
+    const needsFreshEvidence = reviewBaseChanged || (pendingSecurityPass && options.dedicatedSecurityPass !== false) || repoConfig.classifierMode === 'enforce'
     if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason && !needsFreshEvidence) {
-      if (isAutomaticPrEvent && lastReviewedSha.toLowerCase() === options.headSha.toLowerCase()) {
+      if (isAutomaticPrEvent && sameHead) {
         if (existingOverview && verifiedReviewInputs && verifiedPolicyBaseSha && lastReviewedBaseRef === explicitPolicyBaseBranch)
           await reviewLabels?.settle(existingOverview.id)
         else
@@ -4616,6 +4620,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
         ...(publisherBaseSha ? { baseSha: publisherBaseSha } : {}),
+        ...(verifiedReviewInputs && verifiedPolicyBaseSha && trigger === 'pr_review' ? { reviewedBaseSha: verifiedPolicyBaseSha } : {}),
         ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
         ...(verifiedExpectedBaseBranches.size > 0 ? { verifiedExpectedBaseBranches } : {}),
         headSha: options.headSha,
