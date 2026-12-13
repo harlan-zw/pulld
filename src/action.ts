@@ -3152,8 +3152,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const verifiedBaseCommits = new Map<string, string>()
   const verifiedExpectedBaseBranches = new Map<string, string>()
   const frozenVerifiedPatches = new Map<string, { round: number, output: string, resolvedBaseSha?: string }>()
-  const workspaceExecutedDiffs: string[] = []
-  let workspaceContaminated = false
+  let workspaceHasRunVerify = false
   const trustedGitHubServerOrigin = resolveTrustedGitHubServerOrigin(options.githubServerUrl, options.githubApiUrl)
   let patchVerified = false
   const verifyRounds: VerifyRoundSummary[] = []
@@ -3639,9 +3638,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         storedOrReusedFrozen = true
       }
       else {
-        const workspaceMatchesAncestors = !workspaceContaminated
-          && workspaceExecutedDiffs.length === ancestorDiffs.length
-          && workspaceExecutedDiffs.every((diff, idx) => diff === ancestorDiffs[idx])
+        const canFreezeOnPristineWorkspace = !workspaceHasRunVerify && ancestorDiffs.length === 0
         let verifyGitAuthToken: string | undefined
         if (chain.remoteBaseRef && !existingPinnedSha && trustedGitHubServerOrigin) {
           if (derivedAppAuth) {
@@ -3658,6 +3655,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         if (verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable === undefined)
           sessionBwrapAvailable = await probeBwrapAvailable()
         log(`[pulld] system: Running verify round ${round}${safeLabel}: ${verifyCommand}`)
+        workspaceHasRunVerify = true
         outcome = await withWorkspaceLock(() => verifyExecutor({
           round,
           proposal: patch,
@@ -3676,17 +3674,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(verifyExecutor === defaultVerifyPatch ? { onLog: log } : {}),
           ...(options.signal ? { signal: options.signal } : {}),
         }))
-        if (outcome.passed && freezeKey && workspaceMatchesAncestors) {
-          workspaceExecutedDiffs.push(patch.diff)
+        if (outcome.passed && freezeKey && canFreezeOnPristineWorkspace) {
           frozenVerifiedPatches.set(freezeKey, {
             round,
             output: outcome.output,
             ...(outcome.resolvedBaseSha ? { resolvedBaseSha: outcome.resolvedBaseSha } : {}),
           })
           storedOrReusedFrozen = true
-        }
-        else {
-          workspaceContaminated = true
         }
       }
       if (!outcome.passed) {

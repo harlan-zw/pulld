@@ -539,8 +539,8 @@ export function normalizeVerifyFailureSignature(outputTail: string): string {
     return ''
   const normalized = cleaned
     .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/g, '<ts>')
-    .replace(/\(\s*\d+(?:\.\d+)?\s*(?:ms|s)\s*\)/g, '(<dur>)')
-    .replace(/\b(?:Duration|Time)\s+\d+(?:\.\d+)?\s*(?:ms|s)\b/gi, 'Duration <dur>')
+    .replace(/(\.(?:test|spec)\.[cm]?[jt]sx?\s*)\(\s*\d+(?:\.\d+)?\s*(?:ms|s)\s*\)/gi, '$1(<dur>)')
+    .replace(/(^|\n)[ \t]*(?:Duration|Time)[ \t]+\d+(?:\.\d+)?\s*(?:ms|s)\b/gi, '$1Duration <dur>')
     .replace(/\/tmp\/pulld-[\w.-]+/gi, '/tmp/pulld-<tmp>')
     .replace(/\bverify round \d+\b/gi, 'verify round <n>')
     .replace(/\s+/g, ' ')

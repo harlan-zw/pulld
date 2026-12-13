@@ -592,8 +592,8 @@ describe('proposals & prompts', () => {
     const first = '\u001B[31mFAIL\u001B[0m 2026-12-14T02:10:01.123Z test/auth.test.ts (142ms) in /tmp/pulld-verify-abc123/src/auth.ts\nAssertionError: expected 302 to equal 200'
     const second = 'FAIL 2026-12-14T02:11:55.999Z test/auth.test.ts (89ms) in /tmp/pulld-verify-xyz987/src/auth.ts\nAssertionError: expected 302 to equal 200'
     const different = 'FAIL test/auth.test.ts\nAssertionError: expected 401 to equal 200'
-    const timeoutA = 'FAIL test/retry.test.ts (12ms)\nAssertionError: expected 500ms to equal 1000ms'
-    const timeoutB = 'FAIL test/retry.test.ts (18ms)\nAssertionError: expected 200ms to equal 1000ms'
+    const timeoutA = 'FAIL test/retry.test.ts (12ms)\nAssertionError: expected timeout (500ms) to equal (1000ms)'
+    const timeoutB = 'FAIL test/retry.test.ts (18ms)\nAssertionError: expected timeout (200ms) to equal (1000ms)'
 
     const sig1 = normalizeVerifyFailureSignature(first)
     const sig2 = normalizeVerifyFailureSignature(second)
