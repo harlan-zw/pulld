@@ -769,6 +769,18 @@ export function evaluatePostReviewGovernance(input: {
       || structuredClassification.risk.level === 'medium'
     )
 
+  const enforceHardFloorReviewReason = (() => {
+    if (!classifierEnforced || effectiveFloor?.risk._tag !== 'Reviewable' || classifierRequiresReview)
+      return undefined
+    if (effectiveFloor.hardFloorReasons && effectiveFloor.hardFloorReasons.length > 0)
+      return effectiveFloor.hardFloorReasons[0]
+    if (effectiveFloor.hasLockfiles || effectiveFloor.lockFiles > 0)
+      return 'Lockfile changes require human review.'
+    if (advisoryRisk)
+      return 'Advisory finding risk requires human review.'
+    return effectiveFloor.reasons[0] ?? effectiveFloor.risk.reason
+  })()
+
   const isContinuousValue = postReview?.value !== undefined || postReview?.valueSignals !== undefined
   const worth = isContinuousValue
     ? postReview?.worth
@@ -800,7 +812,6 @@ export function evaluatePostReviewGovernance(input: {
         isFork: trustTier === 'untrusted',
         isProseOnly: effectiveFloor.isProseOnly,
         hasTargetedTest: effectiveFloor.testFiles > 0,
-        ...(classifierRelaxedToContained ? { classifierRelaxedToContained: true } : {}),
         repairRound: lineageStats.repairRound,
         repeatedBlockingFindings: lineageStats.repeatedBlockingFindings,
         policy: repoConfig.policy,
@@ -915,6 +926,24 @@ export function evaluatePostReviewGovernance(input: {
         kind: 'review',
         label,
         reason: effectiveFloor.risk.reason,
+      }
+    }
+    else if (enforceHardFloorReviewReason !== undefined) {
+      riskFlag = {
+        kind: 'review',
+        label: effectiveFloor?.hasLockfiles || (effectiveFloor?.lockFiles ?? 0) > 0
+          ? 'lockfile change'
+          : advisoryRisk
+            ? 'advisory findings'
+            : 'review required',
+        reason: enforceHardFloorReviewReason,
+      }
+    }
+    else if (classifierEnforced && repoConfig.policy.fastMerge.docsAndDepsOnly && effectiveFloor && !effectiveFloor.isProseOnly && effectiveFloor.prodFiles > 0) {
+      riskFlag = {
+        kind: 'review',
+        label: 'production change',
+        reason: 'Repository fastMerge.docsAndDepsOnly policy requires human review for production code changes.',
       }
     }
   }

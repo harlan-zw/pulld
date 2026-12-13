@@ -341,13 +341,35 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
   })
 }
 
+export interface LoadRepoPulldConfigOptions {
+  literalBranchName?: boolean
+  /** Exact 40-char git commit SHA to read `.pulld.yaml` layers from instead of resolving a mutable branch ref. */
+  commitSha?: string
+}
+
+const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
+
 async function resolveGitBaseRef(
   workspaceRoot: string,
-  baseRef: string,
-  options?: { literalBranchName?: boolean },
+  baseRef: string | undefined,
+  options?: LoadRepoPulldConfigOptions,
 ): Promise<Result<string, TaskFailure>> {
-  if (!isValidGitRef(baseRef))
-    return err(configError(`Invalid baseRef for repository policy: ${baseRef}.`))
+  if (options?.commitSha !== undefined) {
+    const trimmedSha = options.commitSha.trim()
+    if (!COMMIT_SHA_40_PATTERN.test(trimmedSha))
+      return err(configError(`Invalid commitSha for repository policy: ${options.commitSha}.`))
+    const verifiedCommit = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${trimmedSha}^{commit}`], {
+      cwd: workspaceRoot,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024,
+    }).then(res => res.stdout.trim(), () => null)
+    if (!verifiedCommit || verifiedCommit.toLowerCase() !== trimmedSha.toLowerCase())
+      return err(configError(`Cannot resolve base commit "${trimmedSha}" in workspace.`))
+    return ok(verifiedCommit)
+  }
+
+  if (!baseRef || !isValidGitRef(baseRef))
+    return err(configError(`Invalid baseRef for repository policy: ${baseRef ?? ''}.`))
 
   const literal = options?.literalBranchName === true
   if (!literal && baseRef.startsWith('refs/') && !baseRef.startsWith('refs/heads/') && !baseRef.startsWith('refs/remotes/'))
@@ -684,9 +706,23 @@ export async function loadEffectiveRepoPulldConfig(
   workspaceDir: string,
   baseRef: string | undefined,
   touchedPaths: readonly string[],
-  options?: { literalBranchName?: boolean },
+  options?: LoadRepoPulldConfigOptions,
 ): Promise<Result<RepoPulldConfig, TaskFailure>> {
-  const rootRes = await loadRepoPulldConfig(workspaceDir, baseRef, options)
+  const workspaceRoot = resolve(workspaceDir)
+  let resolvedRef: string | undefined
+  if (options?.commitSha !== undefined || baseRef !== undefined) {
+    const trimmedBaseRef = baseRef?.trim()
+    if (options?.commitSha === undefined && (!trimmedBaseRef || trimmedBaseRef.length === 0))
+      return err(configError('baseRef must be a non-empty git ref when provided.'))
+    const refRes = await resolveGitBaseRef(workspaceRoot, trimmedBaseRef, options)
+    if (refRes._tag === 'Err')
+      return refRes
+    resolvedRef = refRes.value
+  }
+
+  const rootRes = resolvedRef !== undefined
+    ? await loadRepoPulldConfig(workspaceDir, undefined, { commitSha: resolvedRef })
+    : await loadRepoPulldConfig(workspaceDir)
   if (rootRes._tag === 'Err')
     return rootRes
 
@@ -697,15 +733,6 @@ export async function loadEffectiveRepoPulldConfig(
   const ancestorDirs = ancestorDirectoriesForPaths(touchedPaths)
   if (ancestorDirs.length === 0)
     return ok(rootConfig)
-
-  const workspaceRoot = resolve(workspaceDir)
-  let resolvedRef: string | undefined
-  if (baseRef !== undefined) {
-    const refRes = await resolveGitBaseRef(workspaceRoot, baseRef.trim(), options)
-    if (refRes._tag === 'Err')
-      return refRes
-    resolvedRef = refRes.value
-  }
 
   const parsedByDir = new Map<string, RepoPulldConfig>()
   for (const dir of ancestorDirs) {
@@ -804,13 +831,13 @@ export async function loadEffectiveRepoPulldConfig(
 export async function loadRepoPulldConfig(
   workspaceDir: string,
   baseRef?: string,
-  options?: { literalBranchName?: boolean },
+  options?: LoadRepoPulldConfigOptions,
 ): Promise<Result<RepoPulldConfig, TaskFailure>> {
   const workspaceRoot = resolve(workspaceDir)
 
-  if (baseRef !== undefined) {
-    const trimmedBaseRef = baseRef.trim()
-    if (trimmedBaseRef.length === 0)
+  if (options?.commitSha !== undefined || baseRef !== undefined) {
+    const trimmedBaseRef = baseRef?.trim()
+    if (options?.commitSha === undefined && (!trimmedBaseRef || trimmedBaseRef.length === 0))
       return err(configError('baseRef must be a non-empty git ref when provided.'))
 
     const resolvedRef = await resolveGitBaseRef(workspaceRoot, trimmedBaseRef, options)
@@ -852,6 +879,13 @@ export async function loadRepoPulldConfig(
   return parseRepoPulldConfigYaml(rawText.value)
 }
 
+/** Mode-aware auto-merge prompt instruction shared by repository policy and label opt-in paths. */
+export function autoMergeEligibilityInstruction(classifierMode?: ClassifierMode): string {
+  return classifierMode === 'enforce'
+    ? 'Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained (or soft-floor Reviewable within 2x limits with low risk, preserved architecture, and no human decisions or unverified assumptions).'
+    : 'Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.'
+}
+
 function defaultPullRequestReviewPrompt(config: RepoPulldConfig, fullReview = false): string {
   const reviewers = config.policy.reviewers.length > 0
     ? config.policy.reviewers.join(', ')
@@ -872,13 +906,8 @@ function defaultPullRequestReviewPrompt(config: RepoPulldConfig, fullReview = fa
       mode: config.classifierMode ?? 'observe',
     }))
   }
-  if (config.autoMerge === true) {
-    parts.push(
-      config.classifierMode === 'enforce'
-        ? 'Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained (or soft-floor Reviewable within 2x limits with low risk, preserved architecture, and no human decisions or unverified assumptions).'
-        : 'Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.',
-    )
-  }
+  if (config.autoMerge === true)
+    parts.push(autoMergeEligibilityInstruction(config.classifierMode))
   return parts.join(' ')
 }
 

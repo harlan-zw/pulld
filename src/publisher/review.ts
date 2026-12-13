@@ -4,7 +4,7 @@ import type { PublishedOutput, PublisherContext } from './types.ts'
 import { verifyGitCommitRangeBinaryStatus } from '../action/state.ts'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
-import { everyGitHubPullRequestFileHasTextPatch, hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from '../github.ts'
+import { everyGitHubPullRequestFileHasTextPatch, hasAmbiguousZeroLinePullRequestFile, hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from '../github.ts'
 import { evaluateMergeRiskFloor, isLockfilePath } from '../presets/merge-risk.ts'
 import { isBlockingFinding, resolvePullRequestValue } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
@@ -805,8 +805,9 @@ export async function publishEnableAutoMerge(
       || hasGitHubPullRequestBinaryFile(filesRes.value.items)
     let binaryStatusUnknownReason: string | undefined
     const wantsEnforceSoftFloor = options.classifierMode === 'enforce' && options.classifierSoftFloorApproved === true
-    if (!hasBinaryFiles && wantsEnforceSoftFloor && !everyGitHubPullRequestFileHasTextPatch(filesRes.value.items)) {
-      // GitHub omitted textual patch data for at least one file: verify binary status from git for the exact reviewed commits, or fail closed.
+    const hasAmbiguousZeroLineFiles = hasAmbiguousZeroLinePullRequestFile(filesRes.value.items)
+    if (!hasBinaryFiles && (hasAmbiguousZeroLineFiles || (wantsEnforceSoftFloor && !everyGitHubPullRequestFileHasTextPatch(filesRes.value.items)))) {
+      // GitHub omitted textual patch data for an ambiguous zero-line file or enforce-mode candidate: verify binary status from git, or fail closed.
       const gitBinaryStatus = await verifyGitCommitRangeBinaryStatus(
         options.workspaceDir,
         liveBaseSha || options.baseSha,

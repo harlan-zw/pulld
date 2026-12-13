@@ -985,6 +985,13 @@ describe('structured post_review classification in observe mode', () => {
       securityPassProposals?: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
       privateDetails?: string[]
       omitBaseRef?: boolean
+      allowedOutputs?: Array<'post_review' | 'comment' | 'enable_auto_merge'>
+      liveBaseShaOverride?: string
+      eventPayloadBaseSha?: string
+      rootYamlOnSecondBaseCommit?: string
+      nestedWorkingTreeYaml?: { dir: string, content: string }
+      prLabels?: string[]
+      omitPrompt?: boolean
     }) => {
       const repoDir = await makeTempDir('pulld-enforce-class-')
       execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
@@ -993,8 +1000,28 @@ describe('structured post_review classification in observe mode', () => {
       await writeFile(join(repoDir, '.pulld.yaml'), 'preset: balanced\nautoMerge: true\nclassifierMode: enforce\n', 'utf8')
       execFileSync('git', ['add', '.pulld.yaml'], { cwd: repoDir, stdio: 'ignore' })
       execFileSync('git', ['commit', '-m', 'chore: add enforce classifier policy'], { cwd: repoDir, stdio: 'ignore' })
+      const firstCommitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
+      let liveBaseSha = firstCommitSha
+
+      if (options.rootYamlOnSecondBaseCommit !== undefined) {
+        execFileSync('git', ['checkout', '-b', 'live-base'], { cwd: repoDir, stdio: 'ignore' })
+        await writeFile(join(repoDir, '.pulld.yaml'), options.rootYamlOnSecondBaseCommit, 'utf8')
+        execFileSync('git', ['add', '.pulld.yaml'], { cwd: repoDir, stdio: 'ignore' })
+        execFileSync('git', ['commit', '-m', 'chore: update policy on live base'], { cwd: repoDir, stdio: 'ignore' })
+        liveBaseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
+        // Leave local `main` pointing at the stale firstCommitSha (where enforce was enabled).
+        execFileSync('git', ['checkout', 'main'], { cwd: repoDir, stdio: 'ignore' })
+      }
+      if (options.liveBaseShaOverride !== undefined)
+        liveBaseSha = options.liveBaseShaOverride
+
+      if (options.nestedWorkingTreeYaml) {
+        await mkdir(join(repoDir, options.nestedWorkingTreeYaml.dir), { recursive: true })
+        await writeFile(join(repoDir, options.nestedWorkingTreeYaml.dir, '.pulld.yaml'), options.nestedWorkingTreeYaml.content, 'utf8')
+      }
 
       let lastJobId = ''
+      let lastSubmittedPrompt = ''
       let jobCount = 0
       const postedComments: string[] = []
       const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
@@ -1007,6 +1034,7 @@ describe('structured post_review classification in observe mode', () => {
         if (method === 'POST' && url.endsWith('/v1/jobs')) {
           const submitted = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
           lastJobId = String(submitted.id ?? '')
+          lastSubmittedPrompt = String(submitted.prompt ?? '')
           jobCount++
           return new Response(JSON.stringify({ id: lastJobId }), { status: 201 })
         }
@@ -1016,7 +1044,7 @@ describe('structured post_review classification in observe mode', () => {
             state: 'open',
             node_id: 'PR_kwDO_29',
             mergeable_state: 'clean',
-            base: { ref: 'main', sha: '1111111111111111111111111111111111111111' },
+            base: { ref: 'main', sha: liveBaseSha },
             head: { ref: 'feat/enforce', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
           }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
@@ -1058,7 +1086,7 @@ describe('structured post_review classification in observe mode', () => {
                   pullRequest: {
                     id: 'PR_kwDO_29',
                     baseRefName: 'main',
-                    baseRefOid: '1111111111111111111111111111111111111111',
+                    baseRefOid: liveBaseSha,
                     headRefOid: headSha,
                     autoMergeRequest: { enabledAt: '2026-12-12T00:00:00Z', mergeMethod: 'SQUASH' },
                   },
@@ -1082,16 +1110,28 @@ describe('structured post_review classification in observe mode', () => {
         return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
       }
 
+      const eventPayload = (options.eventPayloadBaseSha !== undefined || options.prLabels !== undefined)
+        ? {
+            pull_request: {
+              number: 29,
+              base: { ref: 'main', sha: options.eventPayloadBaseSha ?? liveBaseSha },
+              head: { ref: 'feat/enforce', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+              ...(options.prLabels ? { labels: options.prLabels.map(name => ({ name })) } : {}),
+            },
+          }
+        : undefined
+
       const res = await runAction({
         relayUrl: 'https://relay.pulld.dev',
         repository: 'harlan-zw/pulld',
         headSha,
         workspaceDir: repoDir,
         ...(options.omitBaseRef ? {} : { baseRef: 'main' }),
+        ...(eventPayload ? { eventName: 'pull_request', eventPayload } : {}),
         trigger: 'pr_review',
         prNumber: 29,
-        prompt: 'Review this PR.',
-        allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+        ...(options.omitPrompt ? {} : { prompt: 'Review this PR.' }),
+        ...(options.allowedOutputs ? { allowedOutputs: options.allowedOutputs } : options.omitPrompt ? {} : { allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'] }),
         skipSnapshot: true,
         postWorkingComment: false,
         autoRepair: false,
@@ -1122,7 +1162,7 @@ describe('structured post_review classification in observe mode', () => {
         },
       })
 
-      return { res, postedComments, completedCheckRuns, autoMergeGraphqlCalls, jobCount }
+      return { res, postedComments, completedCheckRuns, autoMergeGraphqlCalls, jobCount, lastSubmittedPrompt }
     }
 
     // 1. Contained floor escalated to Sensitive -> blocks auto-merge, renders Delicate, scrubs privateDetails in comment & check summary, no observe-shadow marker.
@@ -1159,10 +1199,17 @@ describe('structured post_review classification in observe mode', () => {
     expect(escalatedSensitive.postedComments[0]).not.toContain('hogwild.internal.lan')
     expect(escalatedSensitive.completedCheckRuns.at(-1)?.summary).not.toContain('hogwild.internal.lan')
 
-    // 2. Soft-floor Reviewable (missing test) relaxed to Contained -> enables auto-merge end-to-end.
+    // 2. Soft-floor Reviewable (<= 2x size overshoot WITH targeted test) relaxed to Contained -> enables auto-merge end-to-end.
     const relaxedSoftFloor = await runEnforceCase({
       files: [
-        { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2, patch: '@@ -1,2 +1,4 @@\n-old\n+new' },
+        ...Array.from({ length: 14 }, (_, i) => ({
+          filename: `src/ui/c-${i}.ts`,
+          status: 'modified',
+          additions: 4,
+          deletions: 2,
+          patch: '@@ -1,2 +1,4 @@\n-old\n+new',
+        })),
+        { filename: 'test/ui.test.ts', status: 'modified', additions: 8, deletions: 0, patch: '@@ -1 +1 @@\n+expect(1).toBe(1)' },
       ],
       proposals: [
         {
@@ -1176,7 +1223,7 @@ describe('structured post_review classification in observe mode', () => {
           visionFit: 'Aligned',
           scopeFit: 'Focused',
           classification: {
-            risk: { level: 'low', reason: 'Isolated display label tweak.' },
+            risk: { level: 'low', reason: 'Mechanical display label rename with test coverage.' },
             architecture: { status: 'preserved', reason: 'Clean.' },
             decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
           },
@@ -1465,6 +1512,145 @@ describe('structured post_review classification in observe mode', () => {
     expect(untrustedPolicy.res._tag).toBe('Ok')
     expect(untrustedPolicy.autoMergeGraphqlCalls).toBe(0)
     expect(untrustedPolicy.postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Reviewable","shadow":"Contained","delta":"would_relax"} -->')
+
+    // 10. Stale local `main` (enforce) cannot authorize relaxation when the live PR base commit disabled enforce (observe) or is missing locally.
+    const softSizeFilesWithTest = [
+      ...Array.from({ length: 14 }, (_, i) => ({
+        filename: `src/ui/c-${i}.ts`,
+        status: 'modified',
+        additions: 4,
+        deletions: 2,
+        patch: '@@ -1,2 +1,4 @@\n-old\n+new',
+      })),
+      { filename: 'test/ui.test.ts', status: 'modified', additions: 8, deletions: 0, patch: '@@ -1 +1 @@\n+expect(1).toBe(1)' },
+    ]
+    const staleLocalBaseDisabled = await runEnforceCase({
+      rootYamlOnSecondBaseCommit: 'preset: balanced\nautoMerge: true\nclassifierMode: observe\n',
+      files: softSizeFilesWithTest,
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 78,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'low', reason: 'Mechanical UI rename.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(staleLocalBaseDisabled.res._tag).toBe('Ok')
+    expect(staleLocalBaseDisabled.autoMergeGraphqlCalls).toBe(0)
+    expect(staleLocalBaseDisabled.postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Reviewable","shadow":"Contained","delta":"would_relax"} -->')
+
+    const missingBaseCommitClamped = await runEnforceCase({
+      liveBaseShaOverride: '9'.repeat(40),
+      eventPayloadBaseSha: '9'.repeat(40),
+      files: softSizeFilesWithTest,
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 78,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'low', reason: 'Mechanical UI rename.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(missingBaseCommitClamped.res._tag).toBe('Ok')
+    expect(missingBaseCommitClamped.autoMergeGraphqlCalls).toBe(0)
+    expect(missingBaseCommitClamped.postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Reviewable","shadow":"Contained","delta":"would_relax"} -->')
+
+    // 11. PR working-tree nested `.pulld.yaml` cannot weaken policy or enable enforce when live base commit uses observe.
+    const workingTreeNestedIgnored = await runEnforceCase({
+      rootYamlOnSecondBaseCommit: 'preset: balanced\nautoMerge: true\nclassifierMode: observe\n',
+      nestedWorkingTreeYaml: { dir: 'src/ui', content: 'preset: rapid\nclassifierMode: enforce\n' },
+      files: softSizeFilesWithTest,
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 78,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'low', reason: 'Mechanical UI rename.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(workingTreeNestedIgnored.res._tag).toBe('Ok')
+    expect(workingTreeNestedIgnored.autoMergeGraphqlCalls).toBe(0)
+    expect(workingTreeNestedIgnored.postedComments[0]).toContain('pulld:observe-shadow')
+
+    // 12. Comment-only workflow (`allowedOutputs: ['comment']`) under classifierMode: enforce does not require post_review evidence.
+    const commentOnlyEnforce = await runEnforceCase({
+      allowedOutputs: ['comment'],
+      files: [
+        { filename: 'src/helper.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [
+        { type: 'comment', target: 'pr', number: 29, body: 'Summary comment only.' },
+      ],
+    })
+    expect(commentOnlyEnforce.res._tag).toBe('Ok')
+    if (commentOnlyEnforce.res._tag === 'Ok')
+      expect(commentOnlyEnforce.res.value.shouldFail).toBe(false)
+    expect(commentOnlyEnforce.postedComments[0]).toContain('Summary comment only.')
+    expect(commentOnlyEnforce.completedCheckRuns.at(-1)?.conclusion).not.toBe('failure')
+
+    // 13. Label opt-in auto-merge uses mode-aware classifier relaxation instructions when classifierMode: enforce is active.
+    const labelOptInEnforce = await runEnforceCase({
+      rootYamlOnSecondBaseCommit: 'preset: balanced\nautoMerge: false\nclassifierMode: enforce\n',
+      prLabels: ['harlan-agent-auto-merge'],
+      omitPrompt: true,
+      files: softSizeFilesWithTest,
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 78,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'low', reason: 'Mechanical UI rename.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+          },
+        },
+      ],
+    })
+    expect(labelOptInEnforce.res._tag).toBe('Ok')
+    expect(labelOptInEnforce.lastSubmittedPrompt).toContain('soft-floor Reviewable within 2x limits')
   })
 })
 

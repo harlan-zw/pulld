@@ -140,6 +140,7 @@ import {
   validateProposalPolicy,
 } from './publisher.ts'
 import {
+  autoMergeEligibilityInstruction,
   defaultRepoPulldConfig,
   loadEffectiveRepoPulldConfig,
   loadRepoPulldConfig,
@@ -790,9 +791,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const payloadBaseRef = typeof githubObject(payloadPrForPolicy?.base)?.ref === 'string'
     ? (githubObject(payloadPrForPolicy?.base)!.ref as string).trim() || undefined
     : undefined
-  const payloadBaseSha = typeof githubObject(payloadPrForPolicy?.base)?.sha === 'string'
-    ? (githubObject(payloadPrForPolicy?.base)!.sha as string).trim() || undefined
-    : undefined
+  const rawPayloadBaseSha = typeof githubObject(payloadPrForPolicy?.base)?.sha === 'string'
+    ? (githubObject(payloadPrForPolicy?.base)!.sha as string).trim()
+    : ''
+  const payloadBaseSha = /^[0-9a-f]{40}$/i.test(rawPayloadBaseSha) ? rawPayloadBaseSha : undefined
   const payloadDefaultBranch = isPlainObject(options.eventPayload?.repository) && typeof options.eventPayload.repository.default_branch === 'string'
     ? options.eventPayload.repository.default_branch.trim() || undefined
     : undefined
@@ -813,25 +815,50 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     : undefined
   let repoConfig = defaultRepoPulldConfig()
   let repoConfigPinnedToBaseRef = false
+  let verifiedPolicyBaseSha: string | undefined
   if (options.workspaceDir) {
-    const loadedConfig = await loadRepoPulldConfig(
-      options.workspaceDir,
-      effectivePolicyBaseRef,
-      policyBaseRefIsLiteralBranch ? { literalBranchName: true } : undefined,
-    )
-    if (loadedConfig._tag === 'Ok') {
-      repoConfig = loadedConfig.value
-      repoConfigPinnedToBaseRef = effectivePolicyBaseRef !== undefined
+    if (verifiedPayloadBaseSha !== undefined) {
+      const pinnedCommitConfig = await loadRepoPulldConfig(options.workspaceDir, undefined, { commitSha: verifiedPayloadBaseSha })
+      if (pinnedCommitConfig._tag === 'Ok') {
+        repoConfig = pinnedCommitConfig.value
+        repoConfigPinnedToBaseRef = true
+        verifiedPolicyBaseSha = verifiedPayloadBaseSha
+      }
+      else {
+        log(`[pulld] system: Warning: failed to load .pulld.yaml from verified PR base commit ${verifiedPayloadBaseSha.slice(0, 7)} (${pinnedCommitConfig.error.message}) Falling back without enforce authorization.`)
+        if (effectivePolicyBaseRef) {
+          const branchConfig = await loadRepoPulldConfig(
+            options.workspaceDir,
+            effectivePolicyBaseRef,
+            policyBaseRefIsLiteralBranch ? { literalBranchName: true } : undefined,
+          )
+          if (branchConfig._tag === 'Ok') {
+            repoConfig = branchConfig.value
+            repoConfigPinnedToBaseRef = true
+          }
+        }
+      }
     }
     else {
-      log(`[pulld] system: Warning: failed to load .pulld.yaml (${loadedConfig.error.message}) Falling back to default policy.`)
+      const loadedConfig = await loadRepoPulldConfig(
+        options.workspaceDir,
+        effectivePolicyBaseRef,
+        policyBaseRefIsLiteralBranch ? { literalBranchName: true } : undefined,
+      )
+      if (loadedConfig._tag === 'Ok') {
+        repoConfig = loadedConfig.value
+        repoConfigPinnedToBaseRef = effectivePolicyBaseRef !== undefined
+      }
+      else {
+        log(`[pulld] system: Warning: failed to load .pulld.yaml (${loadedConfig.error.message}) Falling back to default policy.`)
+      }
     }
   }
 
   const repoPolicyTrusted = !options.workspaceDir || repoConfigPinnedToBaseRef
-  if (!repoPolicyTrusted && repoConfig.classifierMode === 'enforce') {
+  if (repoConfig.classifierMode === 'enforce' && (!repoPolicyTrusted || (verifiedPayloadBaseSha !== undefined && verifiedPolicyBaseSha !== verifiedPayloadBaseSha))) {
     repoConfig = { ...repoConfig, classifierMode: 'observe' }
-    log('[pulld] system: Clamping classifierMode from enforce to observe because .pulld.yaml was not loaded from a verified baseRef.')
+    log('[pulld] system: Clamping classifierMode from enforce to observe because .pulld.yaml was not loaded from the verified PR base commit.')
   }
   let effectiveVerifyCommand = options.verifyCommand?.trim() || repoConfig.verify || undefined
   const effectiveInlineFollowUps = options.inlineFollowUps ?? repoConfig.inlineFollowUps ?? false
@@ -1786,7 +1813,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (!allowedOutputs.includes('enable_auto_merge'))
       allowedOutputs = [...allowedOutputs, 'enable_auto_merge']
     if (!/\benable_auto_merge\b/i.test(effectivePrompt))
-      effectivePrompt = `${effectivePrompt.trimEnd()}\n\nEmit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.`
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${autoMergeEligibilityInstruction(repoConfig.classifierMode)}`
   }
 
   // PR pre-flight deterministic merge risk floor and modelTier routing.
@@ -1804,6 +1831,25 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const isPrPreFlight = trigger === 'pr_review'
     || (effectivePrNumber !== undefined && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'))
   if (isPrPreFlight) {
+    let prBaseSha: string | undefined = verifiedPayloadBaseSha
+    if (prBaseSha === undefined && resolvedCheckRunPr) {
+      const checkRunBase = githubObject(resolvedCheckRunPr.base)
+      const checkRunBaseRef = typeof checkRunBase?.ref === 'string' ? checkRunBase.ref.trim() : ''
+      const checkRunBaseSha = typeof checkRunBase?.sha === 'string' ? checkRunBase.sha.trim() : ''
+      if (/^[0-9a-f]{40}$/i.test(checkRunBaseSha) && (!effectivePolicyBaseBranch || !checkRunBaseRef || checkRunBaseRef === effectivePolicyBaseBranch))
+        prBaseSha = checkRunBaseSha
+    }
+    if (prBaseSha === undefined && hasGitHubAuth && effectivePrNumber !== undefined && options.workspaceDir && effectivePolicyBaseRef) {
+      const prBaseMetaRes = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
+      if (prBaseMetaRes._tag === 'Ok') {
+        const fetchedPrBase = githubObject(githubObject(prBaseMetaRes.value.data)?.base)
+        const fetchedBaseRef = typeof fetchedPrBase?.ref === 'string' ? fetchedPrBase.ref.trim() : ''
+        const fetchedBaseSha = typeof fetchedPrBase?.sha === 'string' ? fetchedPrBase.sha.trim() : ''
+        if (/^[0-9a-f]{40}$/i.test(fetchedBaseSha) && (!effectivePolicyBaseBranch || !fetchedBaseRef || fetchedBaseRef === effectivePolicyBaseBranch))
+          prBaseSha = fetchedBaseSha
+      }
+    }
+
     let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean, allFilesHaveTextPatch?: boolean } | null = null
     if (hasGitHubAuth && effectivePrNumber !== undefined) {
       const filesRes = await fetchPullRequestFiles(repoPath, effectivePrNumber, githubHelper)
@@ -1812,7 +1858,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         if (!collectedFiles.hasBinaryFiles && collectedFiles.files.length > 0 && !collectedFiles.allFilesHaveTextPatch) {
           const gitBinaryStatus = await verifyGitCommitRangeBinaryStatus(
             options.workspaceDir,
-            verifiedPayloadBaseSha,
+            prBaseSha,
             options.headSha,
           )
           if (gitBinaryStatus === 'binary')
@@ -1829,12 +1875,41 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       collectedFiles = await collectPullRequestFilesFromGit(options.workspaceDir, options.baseRef)
     }
 
-    if (collectedFiles !== null) {
-      if (options.workspaceDir && collectedFiles.files.length > 0 && effectivePolicyBaseRef) {
+    let allPolicyLayersVerifiedOnBaseCommit = false
+    const touchedPathsForPolicy = collectedFiles !== null
+      ? collectedFiles.files.flatMap(file => (file.previousFilename ? [file.path, file.previousFilename] : [file.path]))
+      : []
+    if (options.workspaceDir && effectivePolicyBaseRef) {
+      if (prBaseSha !== undefined) {
+        const layeredRes = collectedFiles !== null
+          ? await loadEffectiveRepoPulldConfig(
+              options.workspaceDir,
+              undefined,
+              touchedPathsForPolicy,
+              { commitSha: prBaseSha },
+            )
+          : await loadRepoPulldConfig(options.workspaceDir, undefined, { commitSha: prBaseSha })
+        if (layeredRes._tag === 'Ok') {
+          repoConfig = layeredRes.value
+          verifiedPolicyBaseSha = prBaseSha
+          allPolicyLayersVerifiedOnBaseCommit = true
+          if (repoConfig.autoMergeLabel)
+            effectiveAutoMergeLabel = repoConfig.autoMergeLabel
+          const refreshedProtected = [...new Set([
+            ...(options.protectedPaths ?? []),
+            ...(repoConfig.protectedPaths ?? []),
+          ])]
+          effectiveProtectedPaths = refreshedProtected.length > 0 ? refreshedProtected : undefined
+        }
+        else {
+          log(`[pulld] system: Warning: failed to load repository policy layers from verified PR base commit ${prBaseSha.slice(0, 7)} (${layeredRes.error.message}).`)
+        }
+      }
+      else if (collectedFiles !== null && collectedFiles.files.length > 0) {
         const nestedRes = await loadEffectiveRepoPulldConfig(
           options.workspaceDir,
           effectivePolicyBaseRef,
-          collectedFiles.files.map(file => file.path),
+          touchedPathsForPolicy,
           { literalBranchName: policyBaseRefIsLiteralBranch },
         )
         if (nestedRes._tag === 'Ok') {
@@ -1847,8 +1922,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ])]
           effectiveProtectedPaths = refreshedProtected.length > 0 ? refreshedProtected : undefined
         }
+        else {
+          log(`[pulld] system: Warning: failed to load nested .pulld.yaml layers (${nestedRes.error.message}).`)
+        }
       }
+    }
+    if (options.workspaceDir && repoConfig.classifierMode === 'enforce' && !allPolicyLayersVerifiedOnBaseCommit) {
+      repoConfig = { ...repoConfig, classifierMode: 'observe' }
+      log('[pulld] system: Clamping classifierMode from enforce to observe because all policy layers could not be loaded from the verified PR base commit.')
+    }
 
+    if (collectedFiles !== null) {
       const hasMergeConflicts = payloadPr?.mergeable_state === 'dirty'
         || effectiveContextJson?.mergeable_state === 'dirty'
         || effectiveContextJson?.mergeableState === 'dirty'
@@ -3684,6 +3768,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let securityPassIncompleteReason: string | undefined
   let securityFailureCheckCompleted = false
   let securityFailureStatusUpdated = false
+  const enforceReviewEvidenceRequired = trigger === 'pr_review'
+    && !options.isSecurityPass
+    && repoConfig.classifierMode === 'enforce'
+    && allowedOutputs.includes('post_review')
   let enforceIncompleteReason: string | undefined
   let enforceFailureCheckCompleted = false
   let enforceFailureStatusUpdated = false
@@ -3694,9 +3782,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (
     finalStatus === 'succeeded'
     && !options.dryRun
-    && trigger === 'pr_review'
-    && !options.isSecurityPass
-    && repoConfig.classifierMode === 'enforce'
+    && enforceReviewEvidenceRequired
     && !securityPassIncompleteReason
     && finalProposals.length === 0
   ) {
@@ -3753,9 +3839,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     // In enforce mode, require structured classification and findings from the primary review
     // before running or merging the dedicated security pass so the secondary pass cannot backfill it.
-    const primaryMissingEnforceEvidence = trigger === 'pr_review'
-      && !options.isSecurityPass
-      && repoConfig.classifierMode === 'enforce'
+    const primaryMissingEnforceEvidence = enforceReviewEvidenceRequired
       && (
         mergeRiskFloor === undefined
         || postReviewProposal === undefined
@@ -3961,7 +4045,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     // Fail closed: when classifierMode: enforce lacks required structured classification or findings,
     // fail the check run and withhold post_review (no Ready verdict or reviewed-SHA marker) and auto-merge.
-    if (trigger === 'pr_review' && !securityPassIncompleteReason && (enforceIncompleteReason || governance.incompleteEnforceEvidenceReason)) {
+    if (enforceReviewEvidenceRequired && !securityPassIncompleteReason && (enforceIncompleteReason || governance.incompleteEnforceEvidenceReason)) {
       enforceIncompleteReason = enforceIncompleteReason ?? governance.incompleteEnforceEvidenceReason
       log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
       postReviewProposal = undefined
@@ -4117,6 +4201,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return { mode: 'observe', floor: floorTag, shadow: shadowTag, delta }
     })()
 
+    const publisherBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
     const buildPublisher = (extra: {
       riskFlag?: ReviewRiskFlag
       scoreBreakdown?: ReviewScoreBreakdown
@@ -4141,7 +4226,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
-        ...(verifiedPayloadBaseSha ? { baseSha: verifiedPayloadBaseSha } : {}),
+        ...(publisherBaseSha ? { baseSha: publisherBaseSha } : {}),
         ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
         ...(verifiedExpectedBaseBranches.size > 0 ? { verifiedExpectedBaseBranches } : {}),
         headSha: options.headSha,

@@ -89,19 +89,33 @@ export function mapGitHubPullRequestFiles(rawFiles: unknown): PullRequestFile[] 
 }
 
 /**
- * Detects binary or non-line-auditable entries from GitHub's `/pulls/{n}/files` REST payload.
- * GitHub omits `patch` and reports `additions: 0, deletions: 0` for binary files, mode-only
- * changes, submodules, and empty files.
+ * Detects explicit binary flags from GitHub's `/pulls/{n}/files` payload.
+ * Ambiguous patchless zero-line entries (binary files, mode-only changes, submodules, empty files)
+ * are flagged separately via `hasAmbiguousZeroLinePullRequestFile` so Git verification can distinguish them.
  */
 export function hasGitHubPullRequestBinaryFile(rawFiles: unknown): boolean {
   if (!Array.isArray(rawFiles))
     return false
   for (const entry of rawFiles) {
     const obj = githubObject(entry)
+    if (obj?.binary === true)
+      return true
+  }
+  return false
+}
+
+/**
+ * Returns true when GitHub's `/pulls/{n}/files` payload includes a non-unchanged entry
+ * with `additions: 0, deletions: 0` and no textual `patch`, which could be either a binary
+ * file or a non-binary mode-only/empty-file change requiring Git `--numstat` verification.
+ */
+export function hasAmbiguousZeroLinePullRequestFile(rawFiles: unknown): boolean {
+  if (!Array.isArray(rawFiles))
+    return false
+  for (const entry of rawFiles) {
+    const obj = githubObject(entry)
     if (!obj)
       continue
-    if (obj.binary === true)
-      return true
     const rawStatus = typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : 'modified'
     const additions = typeof obj.additions === 'number' && Number.isFinite(obj.additions) && obj.additions >= 0
       ? Math.trunc(obj.additions)
