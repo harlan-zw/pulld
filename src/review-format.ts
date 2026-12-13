@@ -136,6 +136,7 @@ export interface RepairLineageState {
 export interface CanonicalReviewInput {
   repository?: string
   headSha?: string
+  reviewedBaseSha?: string
   baseRef?: string
   prNumber: number
   findings: readonly ReviewFindingProposal[]
@@ -166,6 +167,7 @@ export interface CanonicalReviewInput {
 export interface LegacyReviewInput {
   repository?: string
   headSha?: string
+  reviewedBaseSha?: string
   baseRef?: string
   prNumber: number
   event: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES'
@@ -327,6 +329,20 @@ export function formatFindingMarker(fingerprint: string): string {
 
 export function formatReviewedShaMarker(headSha: string): string {
   return `<!-- pulld:reviewed-sha:${headSha} -->`
+}
+
+function reviewedCommitMarkers(input: CanonicalReviewInput | LegacyReviewInput): string[] {
+  if (input.omitReviewedShaMarker || !input.headSha?.trim())
+    return []
+  const markers = [formatReviewedShaMarker(input.headSha.trim())]
+  if (input.reviewedBaseSha && /^[a-f\d]{40}$/i.test(input.reviewedBaseSha))
+    markers.push(`<!-- pulld:reviewed-base-sha:${input.reviewedBaseSha} -->`)
+  return markers
+}
+
+// Only accept the pair in the overview header, never text inside a finding.
+export function extractReviewedBaseSha(body: string): string | undefined {
+  return /^<!-- pulld:overview:pr-\d+ -->\r?\n<!-- pulld:reviewed-sha:[a-f\d]{40} -->\r?\n<!-- pulld:reviewed-base-sha:([a-f\d]{40}) -->/i.exec(body.trimStart())?.[1]
 }
 
 export function normalizeBranchRefName(baseRef: string): string {
@@ -1089,7 +1105,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
 
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
-    ...(input.omitReviewedShaMarker !== true && input.headSha && input.headSha.trim().length > 0 ? [formatReviewedShaMarker(input.headSha.trim())] : []),
+    ...reviewedCommitMarkers(input),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
     ...(input.observeShadow ? [formatObserveShadowMarker(input.observeShadow)] : []),
@@ -1203,7 +1219,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
 
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
-    ...(input.omitReviewedShaMarker !== true && input.headSha && input.headSha.trim().length > 0 ? [formatReviewedShaMarker(input.headSha.trim())] : []),
+    ...reviewedCommitMarkers(input),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
   ]

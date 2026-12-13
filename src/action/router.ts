@@ -137,7 +137,7 @@ export function enforcedRequiredContexts(read: RequiredContextsRead): string[] {
 }
 
 /** Required check specs that GitHub enforces on the base branch, preserving source app pinning when known. */
-export function enforcedRequiredChecks(read: RequiredContextsRead): RequiredCheckSpec[] {
+export function enforcedRequiredChecks(read: RequiredContextsRead, excludePulld = true): RequiredCheckSpec[] {
   if (read._tag === 'Unknown')
     return []
   const raw: readonly RequiredCheckSpec[] = read.checks
@@ -152,7 +152,7 @@ export function enforcedRequiredChecks(read: RequiredContextsRead): RequiredChec
       ? item.appId
       : undefined
     // Exclude only exact Pulld self-checks; never drop similar names like `pulld-integration`.
-    if (isPulldOwnedCiContext(context))
+    if (excludePulld && isPulldOwnedCiContext(context))
       continue
     const key = `${context}\0${appId ?? ''}`
     if (seen.has(key))
@@ -186,10 +186,14 @@ export function computeHeadCiAssessment(input: {
   checkRuns: readonly HeadCheckRunInput[]
   commitStatuses?: readonly HeadCommitStatusInput[]
   requiredContexts: RequiredContextsRead
+  /** Label reads identify their own check runs by ID and must retain every required context. */
+  excludePulld?: boolean
 }): HeadCiAssessment {
-  const enforcedChecks = enforcedRequiredChecks(input.requiredContexts)
-  const externalCheckRuns = input.checkRuns.filter(run => run.name.trim().length > 0 && !isPulldOwnedCiContext(run.name))
-  const externalStatuses = (input.commitStatuses ?? []).filter(status => status.context.trim().length > 0 && !isPulldOwnedCiContext(status.context))
+  const excludePulld = input.excludePulld ?? true
+  const enforcedChecks = enforcedRequiredChecks(input.requiredContexts, excludePulld)
+  const include = (name: string) => name.trim().length > 0 && !(excludePulld && isPulldOwnedCiContext(name))
+  const externalCheckRuns = input.checkRuns.filter(run => include(run.name))
+  const externalStatuses = (input.commitStatuses ?? []).filter(status => include(status.context))
   const passingRuns: Array<{ name: string, appId?: number | null }> = []
   const unresolvedRuns: Array<{ name: string, appId?: number | null }> = []
   const passingStatuses: Array<{ context: string }> = []

@@ -34,6 +34,8 @@ export interface SafePublisherOptions {
   /** When true, `baseRef` is already a literal GitHub branch name and must not have `origin/` or `refs/` qualifiers stripped. */
   baseRefIsLiteralBranch?: boolean
   baseSha?: string
+  /** Exact base commit with verified review policy and file list. */
+  reviewedBaseSha?: string
   /** Optional map of remote baseBranch names to exact commit SHAs verified during the warm verify loop. */
   verifiedBaseCommits?: ReadonlyMap<string, string>
   /** Optional map of patch head branch names to the exact base branch resolved during verification. */

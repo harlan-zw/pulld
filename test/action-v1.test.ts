@@ -111,6 +111,264 @@ function makeRelayFetch() {
 }
 
 describe('pulld action v1', () => {
+  it.each([
+    ['clean', 'passed', 'ready'],
+    ['delicate', 'passed', 'needs-review'],
+    ['rejected', 'passed', 'blocked'],
+    ['clean', 'failed', 'blocked'],
+    ['clean', 'missing', 'working'],
+    ['clean', 'settling', 'ready'],
+    ['delicate', 'late failure', 'blocked'],
+    ['clean', 'unreadable', 'needs-review'],
+    ['clean', 'merge failed', 'blocked'],
+    ['clean', 'merge pending', 'working'],
+    ['clean', 'merge empty', 'ready'],
+    ['clean', 'merge unreadable', 'needs-review'],
+    ['fork', 'passed', null],
+    ['missing files', 'passed', null],
+    ['clean', 'status failed', 'blocked'],
+    ['clean', 'wrong app', 'working'],
+    ['clean', 'failed namesake', 'blocked'],
+    ['clean', 'missing namesake', 'working'],
+    ['clean', 'status namesake', 'blocked'],
+    ['new policy', 'passed', null],
+    ['no workspace', 'passed', null],
+    ['new base', 'passed', null],
+    ['already reviewed', 'passed', 'ready'],
+    ['already reviewed', 'only previous review', 'working'],
+    ['already reviewed', 'previous App removed', 'working'],
+    ['already reviewed', 'prior review with failing namesake', 'blocked'],
+    ['already reviewed', 'superseded', 'blocked'],
+    ['clean', 'superseded during label creation', null],
+    ['clean', 'superseded during label write', 'blocked'],
+    ['clean', 'merge self only', 'ready'],
+    ['clean', 'required merge job failed', 'blocked'],
+    ['clean', 'head changed during write', null],
+    ['clean', 'base changed during write', null],
+    ['clean', 'merge changed during write', null],
+    ['untrusted comment', 'passed', null],
+    ['repair', 'passed', null],
+    ['publish failed', 'passed', null],
+    ['already reviewed', 'failed', 'blocked'],
+    ['skipped', 'passed', null],
+    ['new head', 'passed', 'working'],
+    ['dry run', 'passed', 'ready'],
+  ] as const)('labels a %s review with %s CI for the current head', async (scenario, ci, expected) => {
+    const sha = 'a'.repeat(40)
+    const labels = new Set(['bug', 'pulld:review', 'harlan-agent-auto-merge', 'pulld:ready'])
+    const writes: string[] = []
+    const reused = scenario === 'already reviewed' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
+    let mergeSha = 'c'.repeat(40)
+    const runUrl = 'https://github.com/owner/repo/actions/runs/123'
+    const base = { ref: 'main', sha: 'b'.repeat(40) }
+    const workspaceDir = scenario !== 'no workspace' && scenario !== 'missing files' ? await mkdtemp(join(tmpdir(), 'pulld-review-policy-')) : undefined
+    if (workspaceDir) {
+      tempDirs.push(workspaceDir)
+      await execFileAsync('git', ['init', '-b', 'main'], { cwd: workspaceDir })
+      await writeFile(join(workspaceDir, '.pulld.yaml'), scenario === 'new policy' ? 'preset: strict\n' : 'preset: balanced\n')
+      await execFileAsync('git', ['add', '.pulld.yaml'], { cwd: workspaceDir })
+      await execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init'], { cwd: workspaceDir })
+      base.sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspaceDir })).stdout.trim()
+    }
+    let overview = reused
+      ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: sha, baseRef: 'main', reviewedBaseSha: scenario === 'new base' ? 'e'.repeat(40) : base.sha, prNumber: 47, findings: [] })
+      : ''
+    let liveHead = sha
+    const supersede = () => {
+      overview = overview.replace('**Ready**', '**Blocked**')
+      labels.delete('pulld:ready')
+      labels.delete('pulld:working')
+      labels.add('pulld:blocked')
+    }
+    let checks = 0
+    const late = ci === 'settling' || ci === 'late failure'
+    const relay = makeRelayFetch()
+    const fetchFn: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input))
+      const path = url.pathname.replace('/repos/owner/repo', '')
+      const method = init?.method ?? 'GET'
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (url.hostname === 'relay.pulld.dev')
+        return relay.fetchFn(input, init)
+      if (path === '/pulls/47') {
+        const head = { sha: liveHead, repo: { full_name: scenario === 'fork' ? 'other/repo' : 'owner/repo' } }
+        return Response.json({ state: 'open', head, base, merge_commit_sha: mergeSha, labels: [...labels].map(name => ({ name })) })
+      }
+      if (path === '/pulls/47/files' && scenario === 'missing files')
+        return Response.json({}, { status: 503 })
+      if (path === '/pulls/47/files' && scenario === 'new policy')
+        return Response.json([{ filename: 'src/math.ts', patch: '+export const n = 1', status: 'modified', additions: 1, deletions: 0 }])
+      if (path === '/pulls/47/files')
+        return Response.json([{ filename: scenario === 'delicate' ? 'package.json' : 'README.md', status: 'modified', additions: 2, deletions: 1 }])
+      if (path === '/issues/47/comments' && method === 'POST') {
+        if (scenario === 'publish failed')
+          return Response.json({}, { status: 403 })
+        overview = body.body
+        if (scenario === 'new head')
+          liveHead = 'b'.repeat(40)
+        return Response.json({ id: 91 })
+      }
+      const comment = { id: 91, body: overview, user: { login: scenario === 'untrusted comment' ? 'other' : 'github-actions[bot]' } }
+      if (path === '/issues/comments/91')
+        return Response.json(comment)
+      if (path === '/issues/47/comments')
+        return Response.json(overview ? [comment] : [])
+      if (path === '/pulls/47/comments' || path === '/rules/branches/main')
+        return Response.json([])
+      if (path === '/branches/main') {
+        if (ci === 'only previous review' || ci === 'previous App removed')
+          return Response.json({ protection: { required_status_checks: { checks: [] } } })
+        return Response.json({ protection: { required_status_checks: { checks: [
+          { context: 'test', app_id: 12 },
+          ...(ci.endsWith('namesake') || ci === 'required merge job failed' ? [{ context: 'review / pulld', app_id: 42 }] : []),
+        ] } } })
+      }
+      if (path === `/commits/${mergeSha}/check-runs`) {
+        if (ci === 'required merge job failed')
+          return Response.json({ check_runs: [{ name: 'review / pulld', status: 'completed', conclusion: 'failure', app: { id: 42, slug: 'github-actions' }, details_url: `${runUrl}/job/2` }] })
+        if (ci === 'merge self only')
+          return Response.json({ check_runs: [{ name: 'review / pulld', status: 'in_progress', app: { slug: 'github-actions' }, details_url: `${runUrl}/job/2` }] })
+        if (ci === 'merge unreadable')
+          return Response.json({}, { status: 403 })
+        return Response.json({ check_runs: ci === 'merge pending' ? [{ name: 'other', status: 'completed', conclusion: 'success' }] : [] })
+      }
+      if (path === `/commits/${mergeSha}/status`)
+        return Response.json({ statuses: ci === 'merge failed' ? [{ context: 'test', state: 'failure' }] : [] })
+      if (path === `/commits/${sha}/check-runs`) {
+        if (ci === 'superseded')
+          supersede()
+        if (ci === 'only previous review' || ci === 'previous App removed' || ci === 'prior review with failing namesake') {
+          return Response.json({ check_runs: [
+            { name: 'pulld / review', app: { id: 88 }, id: 1234, status: 'completed', conclusion: 'neutral', details_url: 'https://github.com/owner/repo/actions/runs/99' },
+            { name: 'review / pulld', app: { slug: 'github-actions' }, status: 'completed', conclusion: 'success', details_url: 'https://github.com/owner/repo/actions/runs/99/job/2' },
+            ...(ci === 'prior review with failing namesake' ? [{ name: 'pulld / review', app: { id: 89 }, status: 'completed', conclusion: 'failure' }] : []),
+          ] })
+        }
+        const running = late && checks++ === 0
+        return Response.json({ check_runs: [
+          { name: 'pulld / pulld', status: 'in_progress', app: { slug: 'github-actions' }, details_url: `${runUrl}/job/1` },
+          ...(ci === 'required merge job failed' ? [{ name: 'review / pulld', app: { id: 42 }, status: 'completed', conclusion: 'success' }] : []),
+          ...(ci === 'failed namesake' ? [{ name: 'review / pulld', app: { id: 42 }, status: 'completed', conclusion: 'failure' }] : []),
+          ...(ci === 'missing'
+            ? []
+            : [{
+                name: 'test',
+                app: { id: ci === 'wrong app' ? 25 : 12 },
+                status: running ? 'in_progress' : 'completed',
+                conclusion: ci === 'failed' || ci === 'late failure' ? 'failure' : 'success',
+              }]),
+        ] })
+      }
+      if (path === `/commits/${sha}/status`) {
+        if (ci === 'unreadable')
+          return Response.json({}, { status: 403 })
+        if (ci === 'status namesake')
+          return Response.json({ statuses: [{ context: 'pulld / review', state: 'failure' }] })
+        return Response.json({ statuses: ci === 'status failed' ? [{ context: 'build', state: 'failure' }] : [] })
+      }
+      if (method === 'POST' && path === '/labels' && ci === 'superseded during label creation' && body.name === 'pulld:ready') {
+        overview = overview.replace('**Ready**', '**Blocked**')
+        return Response.json(body, { status: 201 })
+      }
+      if (method === 'POST' && path === '/labels')
+        return Response.json(body, { status: 201 })
+      if (method === 'POST' && path === '/issues/47/labels') {
+        if (body.labels.includes('pulld:ready')) {
+          if (ci === 'head changed during write')
+            liveHead = 'd'.repeat(40)
+          if (ci === 'base changed during write')
+            base.sha = 'e'.repeat(40)
+          if (ci === 'merge changed during write')
+            mergeSha = 'f'.repeat(40)
+        }
+        if (ci === 'superseded during label write' && body.labels.includes('pulld:ready'))
+          supersede()
+        for (const name of body.labels) {
+          labels.add(name)
+          writes.push(name)
+        }
+        return Response.json([...labels].map(name => ({ name })))
+      }
+      if (method === 'DELETE' && path.startsWith('/issues/47/labels/')) {
+        const name = decodeURIComponent(path.split('/').pop()!)
+        writes.push(`remove ${name}`)
+        labels.delete(name)
+        return Response.json([])
+      }
+      return Response.json({}, { status: 404 })
+    }
+    if (late)
+      vi.useFakeTimers({ toFake: ['setTimeout'] })
+    try {
+      const action = runAction({
+        repository: 'owner/repo',
+        headSha: sha,
+        prNumber: 47,
+        trigger: scenario === 'repair' ? 'repair' : 'pr_review',
+        ...(ci === 'previous App removed' ? {} : { identity: { appId: 88 } }),
+        runUrl,
+        ...(reused ? { eventName: 'pull_request' } : {}),
+        ...(workspaceDir ? { workspaceDir, eventPayload: { action: 'reopened', pull_request: { base, head: { sha }, labels: ['harlan-agent-auto-merge'] } } } : {}),
+        ...(scenario === 'repair' ? { allowedOutputs: ['propose_patch', 'comment'] } : {}),
+        relayUrl: 'https://relay.pulld.dev',
+        relayToken: 'relay-token',
+        githubToken: 'gh-token',
+        prompt: 'Review PR.',
+        skipSnapshot: true,
+        postWorkingComment: false,
+        fetch: fetchFn,
+        dryRun: scenario === 'dry run',
+        onLog: () => {},
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = relay.getJobId()
+            if (scenario !== 'skipped' && scenario !== 'repair' && !reused) {
+              sock.receive({
+                _tag: 'RelayEvent',
+                event: {
+                  seq: 1,
+                  ts: 1,
+                  jobId,
+                  type: 'job.proposal',
+                  round: 1,
+                  proposal: {
+                    type: 'post_review',
+                    prNumber: 47,
+                    event: 'COMMENT',
+                    body: '',
+                    comments: [],
+                    findings: [],
+                    worth: scenario === 'rejected' ? 0 : scenario === 'delicate' ? 5 : 3,
+                  },
+                },
+              })
+            }
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+          })
+          return sock
+        },
+      })
+      if (late) {
+        await vi.waitFor(() => expect(checks).toBe(1), { timeout: 3000 })
+        await vi.advanceTimersByTimeAsync(60_000)
+      }
+      expect((await action)._tag).toBe(scenario === 'publish failed' ? 'Err' : 'Ok')
+      if (scenario === 'already reviewed' || scenario === 'missing files')
+        expect(relay.getJobId()).toBe('')
+      else if (scenario === 'fork')
+        expect(writes).toEqual(['remove pulld:ready'])
+      else
+        expect(writes.slice(0, 2)).toEqual(scenario === 'dry run' ? [] : ['remove pulld:ready', 'pulld:working'])
+      expect([...labels]).toEqual(['bug', 'pulld:review', 'harlan-agent-auto-merge', ...(expected ? [`pulld:${expected}`] : [])])
+    }
+    finally {
+      if (late)
+        vi.useRealTimers()
+    }
+  })
+
   it('mints GitHub Actions OIDC token for relay origin audience', async () => {
     const capturedUrls: string[] = []
     const fetchFn = vi.fn(async (input: string | URL | Request) => {

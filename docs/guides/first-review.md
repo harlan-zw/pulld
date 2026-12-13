@@ -93,6 +93,31 @@ pulld watch <jobId> --relay https://pulld-relay.<your-subdomain>.workers.dev
 pulld cancel <jobId> --relay https://pulld-relay.<your-subdomain>.workers.dev
 ```
 
+## Read the pull request list
+
+Pulld creates these GitHub labels as needed for open, non-draft pull requests within the repository.
+Fork reviews use the overview comment because fork pushes can skip automatic review.
+
+| Label | Meaning |
+| --- | --- |
+| `pulld:ready` | Pulld marked the current commit Ready and CI passed. |
+| `pulld:needs-review` | Pulld marked the change Review or Delicate, or could not read CI. |
+| `pulld:blocked` | Pulld found a blocker, recommended dismissal or saw a failed check. |
+| `pulld:working` | Pulld is reviewing, repairing or waiting for CI. |
+
+Filter the list with `is:pr is:open label:"pulld:ready"`.
+The separate `pulld:review` label requests a review. Status labels never request a merge.
+
+Pulld checks the current commit before it changes labels. A skipped new commit has no verdict.
+The publishing identity needs label write access and read access to checks, commit statuses and branch rules.
+The shared workflows keep their existing job permissions so older callers still run.
+For private CI, configure the Pulld GitHub App or a token with these reads.
+Caller permissions alone cannot expand the shared job's token.
+Pulld uses checks on GitHub's test merge commit when available. Otherwise it checks the branch commit.
+Missing CI never counts as passing.
+Pulld rechecks active CI every 30 seconds for up to four minutes after review.
+If CI finishes later or you rerun a check, rerun the Pulld workflow to refresh the status.
+
 ## Next steps
 
 - [Configure workflows](workflows.md) for `.pulld.yaml`, presets, fork reviews, and plugins.
