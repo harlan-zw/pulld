@@ -342,7 +342,8 @@ describe('phase 1 red-team security suite', () => {
     await mkdir(join(fakeHomeParent, '.cargo', 'bin'), { recursive: true })
     await mkdir(join(fakeHomeParent, 'fake-pnpm', 'bin'), { recursive: true })
     await mkdir(join(fakeHomeParent, 'fake-pnpm', 'node_modules', '.bin'), { recursive: true })
-    await mkdir(join(fakeHomeParent, '.cache', 'pnpm'), { recursive: true })
+    await mkdir(join(fakeHomeParent, 'fake-pnpm', 'node_modules', 'pkg', 'deep'), { recursive: true })
+    await mkdir(join(fakeHomeParent, '.cache', 'pnpm', 'a', 'b', 'c'), { recursive: true })
     await mkdir(join(fakeHomeParent, 'work', 'repo', '.git'), { recursive: true })
 
     const fakeRunnerTemp = await mkdtemp('/var/tmp/pulld-rt-runner-temp-').catch(() => makeTempDir('pulld-rt-runner-temp-'))
@@ -364,7 +365,10 @@ describe('phase 1 red-team security suite', () => {
     await writeFile(join(fakeHomeParent, 'fake-pnpm', 'bin', 'pnpm'), '#!/bin/sh\necho fake-pnpm-ok\n', 'utf8')
     await chmod(join(fakeHomeParent, 'fake-pnpm', 'bin', 'pnpm'), 0o755)
     await writeFile(join(fakeHomeParent, 'fake-pnpm', 'node_modules', '.bin', '.npmrc'), '//registry.npmjs.org/:_authToken=nm_bin_secret\n', 'utf8')
+    await writeFile(join(fakeHomeParent, 'fake-pnpm', 'node_modules', 'pkg', 'ok.txt'), 'pkg-ok\n', 'utf8')
+    await writeFile(join(fakeHomeParent, 'fake-pnpm', 'node_modules', 'pkg', 'deep', '.npmrc'), '//registry.npmjs.org/:_authToken=deep_nm_secret\n', 'utf8')
     await writeFile(join(fakeHomeParent, '.cache', 'pnpm', 'store-marker'), 'cache-ok\n', 'utf8')
+    await writeFile(join(fakeHomeParent, '.cache', 'pnpm', 'a', 'b', 'c', '.npmrc'), '//registry.npmjs.org/:_authToken=deep_cache_secret\n', 'utf8')
     await writeFile(join(fakeHomeParent, 'work', 'repo', 'hello.txt'), 'workspace-ok\n', 'utf8')
     await writeFile(join(fakeHomeParent, 'work', 'repo', '.git', 'config'), '[core]\n', 'utf8')
 
@@ -399,11 +403,14 @@ describe('phase 1 red-team security suite', () => {
         `test ! -e "${fakeHomeParent}/fake-pnpm/.npmrc"`,
         `test ! -e "${fakeHomeParent}/fake-pnpm/bin/.npmrc"`,
         `test ! -e "${fakeHomeParent}/fake-pnpm/node_modules/.bin/.npmrc"`,
+        `test ! -e "${fakeHomeParent}/fake-pnpm/node_modules/pkg/deep/.npmrc"`,
+        `test ! -e "${fakeHomeParent}/.cache/pnpm/a/b/c/.npmrc"`,
         `test ! -e "${fakeRunnerTemp}/action-token.txt"`,
         `test "$("${fakeHomeParent}/.cargo/bin/cargo")" = "cargo-ok"`,
         `test "$("${fakeHomeParent}/fake-pnpm/bin/pnpm")" = "fake-pnpm-ok"`,
+        `test "$(cat "${fakeHomeParent}/fake-pnpm/node_modules/pkg/ok.txt")" = "pkg-ok"`,
         `test "$(cat "${fakeHomeParent}/.cache/pnpm/store-marker")" = "cache-ok"`,
-        `(! touch "${fakeHomeParent}/.cache/pnpm/pwned" 2>/dev/null)`,
+        `(! touch "${fakeHomeParent}/.cache/pnpm/store-marker" 2>/dev/null)`,
         `test "$(cat hello.txt)" = "workspace-ok"`,
         'echo ok > created.txt',
         'test "$(cat created.txt)" = "ok"',

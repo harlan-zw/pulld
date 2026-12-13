@@ -4250,14 +4250,15 @@ describe('createSafeOutputsPublisher', () => {
     }
     expect(allowlistedWithoutPush.gitCalls.some(args => args[0] === 'push')).toBe(false)
 
-    // 3b. Existing unmarked PR explicitly authorized via allowedTargetNumbers + allowPushToPrBranch succeeds.
+    // 3b. Existing unmarked PR explicitly authorized via allowedTargetNumbers + allowPushToPrBranch succeeds
+    //     WITHOUT injecting Pulld ownership/idempotency markers that would grant permanent ownership later.
     const allowlisted = await runScenario({
       openPrs: [{
         number: 911,
         html_url: 'https://github.com/harlan-zw/pulld/pull/911',
         draft: false,
-        body: 'Human-authored PR body without Pulld marker.',
-        user: { login: 'alice' },
+        body: 'External workflow PR body without Pulld marker.',
+        user: { login: 'github-actions[bot]' },
         base: { ref: 'main' },
         head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
       }],
@@ -4266,6 +4267,9 @@ describe('createSafeOutputsPublisher', () => {
     })
     expect(allowlisted.res._tag).toBe('Ok')
     expect(allowlisted.gitCalls.some(args => args[0] === 'push')).toBe(true)
+    const allowlistedPatch = allowlisted.httpCalls.find(c => c.method === 'PATCH' && c.path.endsWith('/pulls/911'))
+    expect(String(allowlistedPatch?.body?.body ?? '')).not.toContain('<!-- pulld:patch -->')
+    expect(String(allowlistedPatch?.body?.body ?? '')).not.toContain('<!-- pulld:idempotency:')
 
     // 4. Unauthorized unmarked human PR on the same branch is rejected BEFORE any git push or PR PATCH.
     const unmarkedHuman = await runScenario({

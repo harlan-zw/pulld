@@ -40,6 +40,16 @@ import {
 
 const PULLD_PATCH_OWNERSHIP_MARKER_RE = /^\s*<!--\s*pulld:(?:patch|idempotency:[^\s<>]+)\s*-->\s*$/m
 
+function isPulldOwnedPatchPr(
+  pr: Record<string, unknown>,
+  trustOptions: TrustedStateAuthorOptions,
+): boolean {
+  const rawBody = typeof pr.body === 'string' ? pr.body : ''
+  if (!PULLD_PATCH_OWNERSHIP_MARKER_RE.test(rawBody))
+    return false
+  return isTrustedBotAuthor(pr, trustOptions)
+}
+
 export function isAuthorizedExistingPatchPr(
   pr: Record<string, unknown>,
   options: {
@@ -64,10 +74,7 @@ export function isAuthorizedExistingPatchPr(
   ) {
     return true
   }
-  const rawBody = typeof pr.body === 'string' ? pr.body : ''
-  if (!PULLD_PATCH_OWNERSHIP_MARKER_RE.test(rawBody))
-    return false
-  return isTrustedBotAuthor(pr, trustOptions)
+  return isPulldOwnedPatchPr(pr, trustOptions)
 }
 
 const execFileAsync = promisify(execFile)
@@ -1128,7 +1135,7 @@ export async function publishProposePatch(
     return checkoutRes._tag === 'Err' ? checkoutRes : ok(undefined)
   }
 
-  const lookupExistingOpenPr = async (): Promise<Result<Record<string, unknown> | undefined, TaskFailure>> => {
+  const lookupExistingOpenPr = async (): Promise<Result<{ pr: Record<string, unknown>, pulldOwned: boolean } | undefined, TaskFailure>> => {
     const existingPrs = await github.paginate(
       'contents_write',
       `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branchName}`)}&per_page=100`,
@@ -1155,7 +1162,8 @@ export async function publishProposePatch(
         message: `Refusing to overwrite existing open PR #${unauthorized.number} on branch "${branchName}": pull request is not owned by Pulld or authorized for push.`,
       })
     }
-    return ok(openPrs[0])
+    const primaryPr = openPrs[0]!
+    return ok({ pr: primaryPr, pulldOwned: isPulldOwnedPatchPr(primaryPr, trustOptions) })
   }
 
   if (branchName.toLowerCase() === baseBranch.toLowerCase()) {
@@ -1250,13 +1258,15 @@ export async function publishProposePatch(
   }
 
   let existingPr: Record<string, unknown> | undefined
+  let existingPrPulldOwned = false
   let reusedRemoteSha: string | undefined
   if (rawBaseBranch !== undefined) {
     const initialRemoteRefRes = await lookupRemoteBranchRef()
     const lookupRes = await lookupExistingOpenPr()
     if (lookupRes._tag === 'Err')
       return lookupRes
-    existingPr = lookupRes.value
+    existingPr = lookupRes.value?.pr
+    existingPrPulldOwned = lookupRes.value?.pulldOwned === true
     const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
     if (checkedOut._tag === 'Err')
       return checkedOut
@@ -1270,7 +1280,8 @@ export async function publishProposePatch(
     const lookupRes = await lookupExistingOpenPr()
     if (lookupRes._tag === 'Err')
       return lookupRes
-    existingPr = lookupRes.value
+    existingPr = lookupRes.value?.pr
+    existingPrPulldOwned = lookupRes.value?.pulldOwned === true
     const existingBaseObj = existingPr ? githubObject(existingPr.base) : null
     const existingPrBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
       ? existingBaseObj.ref.trim()
@@ -1299,7 +1310,10 @@ export async function publishProposePatch(
   if (proposal.branchName?.trim() && proposal.branchName.trim() !== branchName)
     publishedBranchAliases.set(proposal.branchName.trim(), branchName)
 
-  const body = decorateBody(safeBody, [PULLD_PATCH_MARKER, marker], options.identity?.disclosure)
+  // Only attach Pulld ownership/idempotency markers when creating a new PR or updating a PR
+  // Pulld already owns, so one-off allowlisted updates to unrelated PRs never grant permanent ownership.
+  const bodyMarkers = !existingPr || existingPrPulldOwned ? [PULLD_PATCH_MARKER, marker] : []
+  const body = decorateBody(safeBody, bodyMarkers, options.identity?.disclosure)
   const draft = proposal.draft ?? true
 
   if (existingPr && githubId(existingPr.number)) {

@@ -773,7 +773,25 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (botIdentityLookupAttempted)
       return
     botIdentityLookupAttempted = true
-    if (!options.githubToken?.trim() || derivedAppAuth || options.identity?.actorLogin?.trim())
+    if (options.identity?.actorLogin?.trim())
+      return
+    if (derivedAppAuth) {
+      const appIdentity = await derivedAppAuth.identity(options.signal).catch(() =>
+        err<TaskFailure>({ _tag: 'Transient', message: 'GitHub App identity lookup failed.' }),
+      )
+      if (appIdentity._tag === 'Ok') {
+        const slug = appIdentity.value.slug.trim()
+        if (slug.length > 0) {
+          const actorLogin = slug.toLowerCase().endsWith('[bot]') ? slug : `${slug}[bot]`
+          resolvedIdentity = {
+            ...(resolvedIdentity ?? {}),
+            actorLogin,
+          }
+        }
+      }
+      return
+    }
+    if (!options.githubToken?.trim())
       return
     const userRes = await githubRest('read', '/user')
     if (userRes._tag === 'Ok' && userRes.value.status === 200) {
@@ -3493,6 +3511,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         const openPrs = existingRes.value.items
           .map(githubObject)
           .filter((item): item is Record<string, unknown> => item !== null && githubId(item.number))
+        if (openPrs.length > 0)
+          await ensureBotIdentityResolved()
         const unauthorizedPr = openPrs.find(pr => !isAuthorizedExistingPatchPr(pr, {
           repository: options.repository,
           allowPushToPrBranch: batchPatchPolicy.allowPushToPrBranch,
