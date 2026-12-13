@@ -3326,6 +3326,82 @@ describe('incomplete required security pass fails closed', () => {
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
     expect(finalCheck?.title).toBe('Security pass incomplete')
+
+    // Advancing the live PR base commit between the primary pass and the dedicated security pass must also fail closed.
+    await writeFile(join(repoDir, 'README.md'), '# updated base\n', 'utf8')
+    execFileSync('git', ['add', 'README.md'], { cwd: repoDir })
+    execFileSync('git', ['commit', '-m', 'chore: advance main'], { cwd: repoDir })
+    const advancedBaseSha = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
+    expect(advancedBaseSha).not.toBe(baseSha)
+    prMetaRequests = 0
+    jobCount = 0
+    autoMergeAttempted = false
+    completedCheckRuns.length = 0
+    const movedBaseFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET' && url.endsWith('/pulls/8')) {
+        prMetaRequests += 1
+        return new Response(JSON.stringify({
+          state: 'open',
+          head: { sha: headSha, ref: 'feat/auth', repo: { full_name: 'harlan-zw/pulld' } },
+          base: { ref: 'main', sha: prMetaRequests <= 2 ? baseSha : advancedBaseSha },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return mockFetch(input, init)
+    }
+    const movedBaseRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 8,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+      skipSnapshot: true,
+      postWorkingComment: true,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: movedBaseFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = lastJobId
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'post_review',
+              prNumber: 8,
+              event: 'COMMENT',
+              body: '',
+              comments: [],
+              findings: [],
+            },
+          })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+    expect(movedBaseRes._tag).toBe('Ok')
+    if (movedBaseRes._tag === 'Ok') {
+      expect(movedBaseRes.value.shouldFail).toBe(true)
+      expect(movedBaseRes.value.published.some(item => item.type === 'post_review')).toBe(false)
+    }
+    expect(jobCount).toBe(2)
+    expect(autoMergeAttempted).toBe(false)
+    expect(completedCheckRuns.at(-1)?.conclusion).toBe('failure')
+    expect(completedCheckRuns.at(-1)?.title).toBe('Security pass incomplete')
   })
 
   it('publishes only one canonical post_review with merged security findings when primary review emits duplicate reviews', async () => {

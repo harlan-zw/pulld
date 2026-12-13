@@ -226,6 +226,8 @@ export interface RunActionOptions {
   toolRegistry?: PulldToolRegistry
   maxToolCalls?: number
   baseRef?: string
+  /** Optional pinned base commit SHA expected across multi-pass PR reviews (fails closed if live base moved). */
+  expectedBaseSha?: string
   baseRefIsLiteralBranch?: boolean
   prNumber?: number
   issueNumber?: number
@@ -854,9 +856,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const explicitPolicyBaseBranch = explicitPolicyBaseRef
     ? (policyBaseRefIsLiteralBranch ? explicitPolicyBaseRef.trim() : normalizeBranchRefName(explicitPolicyBaseRef))
     : undefined
-  const verifiedPayloadBaseSha = payloadBaseSha && (!payloadBaseRef || !explicitPolicyBaseBranch || payloadBaseRef === explicitPolicyBaseBranch)
-    ? payloadBaseSha
-    : undefined
+  const rawExpectedBaseSha = options.expectedBaseSha?.trim() ?? ''
+  const verifiedExpectedBaseShaOption = /^[0-9a-f]{40}$/i.test(rawExpectedBaseSha) ? rawExpectedBaseSha : undefined
+  const verifiedPayloadBaseSha = verifiedExpectedBaseShaOption
+    ?? (payloadBaseSha && (!payloadBaseRef || !explicitPolicyBaseBranch || payloadBaseRef === explicitPolicyBaseBranch)
+      ? payloadBaseSha
+      : undefined)
   let repoConfig = defaultRepoPulldConfig()
   let repoConfigPinnedToBaseRef = false
   let verifiedPolicyBaseSha: string | undefined
@@ -1970,13 +1975,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (preListHeadSha === undefined && /^[0-9a-f]{40}$/i.test(checkRunHeadSha))
         preListHeadSha = checkRunHeadSha
     }
+    let preListBaseMatches = true
     if ((prBaseSha === undefined || preListHeadSha === undefined) && options.workspaceDir) {
       await fetchLivePrMeta(true)
       if (preListHeadSha === undefined && livePrHeadSha !== undefined)
         preListHeadSha = livePrHeadSha
+      if (prBaseSha !== undefined && livePrBaseSha !== undefined && livePrBaseSha.toLowerCase() !== prBaseSha.toLowerCase())
+        preListBaseMatches = false
     }
     const preListBaseSha = prBaseSha
-    const preListVerified = preListBaseSha !== undefined
+    const preListVerified = preListBaseMatches
+      && preListBaseSha !== undefined
       && preListHeadSha !== undefined
       && preListHeadSha.toLowerCase() === options.headSha.toLowerCase()
 
@@ -4176,6 +4185,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       else {
         log(`[pulld] system: Running dedicated security pass (${pendingSecurityPass.reasons.join(', ')})...`)
+        const securityExpectedBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
         const securityRes = await runAction({
           relayUrl: options.relayUrl,
           repository: options.repository,
@@ -4187,6 +4197,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(effectiveModel ? { model: effectiveModel } : {}),
           allowedOutputs: ['post_review', 'comment'],
           ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
+          ...(securityExpectedBaseSha ? { expectedBaseSha: securityExpectedBaseSha } : {}),
           ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
           ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
           ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
