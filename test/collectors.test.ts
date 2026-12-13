@@ -1833,4 +1833,146 @@ describe('buildMainBranchWorkflowRunsSnapshot and collectMainBranchWorkflowRunsS
     if (slowRefSnapshot.latestByWorkflow?._tag === 'Available')
       expect(slowRefSnapshot.latestByWorkflow.entries[0]?.latestNonSkipped?.id).toBe(999)
   })
+
+  it('preserves default-branch latest verdicts in latestByWorkflow when PR runs interleave', async () => {
+    const requestedUrls: string[] = []
+    const snapshot = await collectMainBranchWorkflowRunsSnapshot({
+      repository: 'harlan-zw/pulld',
+      branch: 'main',
+      githubToken: 'ghs_test_branch_verdict',
+      now: () => Date.parse(observedAt),
+      fetch: (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        requestedUrls.push(url)
+        if (url.includes('/actions/runs?branch=main')) {
+          return new Response(JSON.stringify({
+            total_count: 2,
+            workflow_runs: [
+              {
+                id: 801,
+                workflow_id: 10,
+                name: 'Check',
+                head_branch: 'main',
+                head_repository: { full_name: 'harlan-zw/pulld' },
+                head_sha: shaA,
+                event: 'push',
+                status: 'completed',
+                conclusion: 'failure',
+                created_at: '2026-12-12T01:00:00Z',
+                updated_at: '2026-12-12T01:02:00Z',
+              },
+              {
+                id: 802,
+                workflow_id: 20,
+                name: 'Deploy',
+                head_branch: 'main',
+                head_repository: { full_name: 'harlan-zw/pulld' },
+                head_sha: shaA,
+                event: 'push',
+                status: 'completed',
+                conclusion: 'skipped',
+                created_at: '2026-12-12T01:05:00Z',
+                updated_at: '2026-12-12T01:05:05Z',
+              },
+            ],
+          }), { status: 200 })
+        }
+        if (url.includes('/actions/workflows?per_page=100')) {
+          return new Response(JSON.stringify({
+            total_count: 2,
+            workflows: [
+              { id: 10, name: 'Check', path: '.github/workflows/check.yml', state: 'active' },
+              { id: 20, name: 'Deploy', path: '.github/workflows/deploy.yml', state: 'active' },
+            ],
+          }), { status: 200 })
+        }
+        if (url.includes('/actions/runs?per_page=100')) {
+          // Global runs page filled by newer PR runs that pushed Check's main run off page 1.
+          return new Response(JSON.stringify({
+            total_count: 150,
+            workflow_runs: [
+              {
+                id: 901,
+                workflow_id: 10,
+                name: 'Check',
+                head_branch: 'feat/pr-a',
+                head_repository: { full_name: 'harlan-zw/pulld' },
+                head_sha: shaB,
+                event: 'pull_request',
+                status: 'completed',
+                conclusion: 'success',
+                created_at: '2026-12-12T02:00:00Z',
+                updated_at: '2026-12-12T02:01:00Z',
+              },
+              {
+                id: 902,
+                workflow_id: 20,
+                name: 'Deploy',
+                head_branch: 'feat/pr-b',
+                head_repository: { full_name: 'harlan-zw/pulld' },
+                head_sha: shaB,
+                event: 'pull_request',
+                status: 'completed',
+                conclusion: 'success',
+                created_at: '2026-12-12T02:05:00Z',
+                updated_at: '2026-12-12T02:06:00Z',
+              },
+            ],
+          }), { status: 200 })
+        }
+        if (url.includes('/actions/workflows/20/runs?branch=main')) {
+          return new Response(JSON.stringify({
+            total_count: 2,
+            workflow_runs: [
+              {
+                id: 802,
+                workflow_id: 20,
+                name: 'Deploy',
+                head_branch: 'main',
+                head_repository: { full_name: 'harlan-zw/pulld' },
+                head_sha: shaA,
+                event: 'push',
+                status: 'completed',
+                conclusion: 'skipped',
+                created_at: '2026-12-12T01:05:00Z',
+                updated_at: '2026-12-12T01:05:05Z',
+              },
+              {
+                id: 799,
+                workflow_id: 20,
+                name: 'Deploy',
+                head_branch: 'main',
+                head_repository: { full_name: 'harlan-zw/pulld' },
+                head_sha: shaA,
+                event: 'push',
+                status: 'completed',
+                conclusion: 'failure',
+                created_at: '2026-12-11T23:00:00Z',
+                updated_at: '2026-12-11T23:02:00Z',
+              },
+            ],
+          }), { status: 200 })
+        }
+        if (url.includes('/git/ref/heads/main'))
+          return new Response(JSON.stringify({ object: { sha: shaA } }), { status: 200 })
+        return new Response('Not Found', { status: 404 })
+      }) as unknown as typeof globalThis.fetch,
+    })
+
+    expect(snapshot.latestByWorkflow?._tag).toBe('Available')
+    if (snapshot.latestByWorkflow?._tag === 'Available') {
+      const checkEntry = snapshot.latestByWorkflow.entries.find(e => e.workflowId === 10)
+      const deployEntry = snapshot.latestByWorkflow.entries.find(e => e.workflowId === 20)
+      expect(checkEntry?.latest?.id).toBe(901)
+      expect(checkEntry?.latestOnBranch?.id).toBe(801)
+      expect(checkEntry?.latestNonSkippedOnBranch?.id).toBe(801)
+      expect(checkEntry?.latestNonSkippedOnBranch?.conclusion).toBe('failure')
+
+      expect(deployEntry?.latest?.id).toBe(902)
+      expect(deployEntry?.latestOnBranch?.id).toBe(802)
+      expect(deployEntry?.latestNonSkippedOnBranch?.id).toBe(799)
+      expect(deployEntry?.latestNonSkippedOnBranch?.conclusion).toBe('failure')
+    }
+    expect(requestedUrls.some(u => u.includes('/actions/workflows/20/runs?branch=main'))).toBe(true)
+  })
 })

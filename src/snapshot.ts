@@ -110,6 +110,7 @@ export interface BuildSnapshotOptions {
   workspaceDir: string
   baseRef?: string
   baseRefIsLiteralBranch?: boolean
+  baseSha?: string
   contextJson?: JsonObject
   extraFiles?: Readonly<Record<string, string>>
   maxBytes?: number
@@ -256,9 +257,27 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
   if (!rootStat.value.isDirectory())
     return err({ _tag: 'Configuration', message: `Workspace path is not a directory: ${workspaceRoot}.` })
 
+  const rawBaseSha = options.baseSha?.trim()
   const rawBaseRef = options.baseRef?.trim()
   let baseRef: string | undefined
-  if (rawBaseRef !== undefined && rawBaseRef.length > 0) {
+  if (rawBaseSha !== undefined && rawBaseSha.length > 0) {
+    const verifiedSha = /^[0-9a-f]{40}$/i.test(rawBaseSha)
+      ? await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${rawBaseSha}^{commit}`], {
+          cwd: workspaceRoot,
+          maxBuffer: 64 * 1024,
+        }).then(() => rawBaseSha, () => null)
+      : null
+    if (verifiedSha !== null) {
+      baseRef = verifiedSha
+    }
+    else if (rawBaseRef === undefined || rawBaseRef.length === 0) {
+      return err({
+        _tag: 'Configuration',
+        message: `Cannot resolve baseSha "${rawBaseSha}" in workspace.`,
+      })
+    }
+  }
+  if (baseRef === undefined && rawBaseRef !== undefined && rawBaseRef.length > 0) {
     const verified = await resolveGitRef(workspaceRoot, rawBaseRef, options.baseRefIsLiteralBranch === true)
     if (verified._tag === 'Err')
       return verified

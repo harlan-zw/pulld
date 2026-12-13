@@ -176,7 +176,6 @@ export default async function dailyCheckin(ctx: AutomationContext): Promise<Auto
   const prompts = Array.isArray(report.prompts) ? report.prompts : []
   const actionItemsCount = (Array.isArray(report.actionItems) ? report.actionItems.length : 0)
     + (Array.isArray(report.findings) ? report.findings.length : 0)
-    + prompts.length
 
   const isClean = severityGreen && hasResults && !incompleteCoverage && !nonZeroExit && failingResults.length === 0 && actionItemsCount === 0
 

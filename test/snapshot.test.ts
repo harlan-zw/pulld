@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
+import { capturePullRequestDiffText } from '../src/action/state.ts'
 import { buildStrippedSnapshot, isStrippedSnapshotPath } from '../src/snapshot.ts'
 
 const execFileAsync = promisify(execFile)
@@ -272,5 +273,58 @@ describe('buildStrippedSnapshot', () => {
     expect(bad._tag).toBe('Err')
     if (bad._tag === 'Err')
       expect(bad.error._tag).toBe('Configuration')
+  })
+
+  it('pins trusted snapshot rules and PR diff text to verified base/head SHAs when branch refs move', async () => {
+    const repo = await makeTempDir('pulld-snap-sha-pin-')
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repo })
+    await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: repo })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo })
+    await writeFile(join(repo, 'AGENTS.md'), 'TRUSTED_V1_RULES\n', 'utf8')
+    await writeFile(join(repo, 'app.ts'), 'export const v = 1\n', 'utf8')
+    await execFileAsync('git', ['add', '.'], { cwd: repo })
+    await execFileAsync('git', ['commit', '-m', 'base v1'], { cwd: repo })
+    const { stdout: baseV1Raw } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repo })
+    const baseV1 = baseV1Raw.trim()
+
+    // Create a PR branch off baseV1.
+    await execFileAsync('git', ['checkout', '-b', 'feat/pr'], { cwd: repo })
+    await writeFile(join(repo, 'AGENTS.md'), 'PR_UNTRUSTED_RULES\n', 'utf8')
+    await writeFile(join(repo, 'app.ts'), 'export const v = 2\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'pr commit'], { cwd: repo })
+    const { stdout: prHeadRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repo })
+    const prHead = prHeadRaw.trim()
+
+    // Advance main past baseV1 to simulate base branch moving after PR opened.
+    await execFileAsync('git', ['checkout', 'main'], { cwd: repo })
+    await writeFile(join(repo, 'AGENTS.md'), 'MOVED_MAIN_V2_RULES\n', 'utf8')
+    await writeFile(join(repo, 'other.ts'), 'export const other = true\n', 'utf8')
+    await execFileAsync('git', ['add', '.'], { cwd: repo })
+    await execFileAsync('git', ['commit', '-m', 'advance main'], { cwd: repo })
+
+    // Checkout PR head again.
+    await execFileAsync('git', ['checkout', prHead], { cwd: repo })
+
+    const snap = await buildStrippedSnapshot({
+      workspaceDir: repo,
+      baseRef: 'main',
+      baseRefIsLiteralBranch: true,
+      baseSha: baseV1,
+    })
+    expect(snap._tag).toBe('Ok')
+    if (snap._tag === 'Ok') {
+      const outDir = await extractTarToDir(snap.value.archive)
+      expect(await readFile(join(outDir, 'AGENTS.md'), 'utf8')).toBe('TRUSTED_V1_RULES\n')
+    }
+
+    // Also add a dirty commit on top of prHead to prove headSha pins the diff.
+    await writeFile(join(repo, 'extra.ts'), 'export const extra = 999\n', 'utf8')
+    await execFileAsync('git', ['add', 'extra.ts'], { cwd: repo })
+    await execFileAsync('git', ['commit', '-m', 'extra head commit'], { cwd: repo })
+
+    const pinnedDiff = await capturePullRequestDiffText(repo, 'main', { baseSha: baseV1, headSha: prHead })
+    expect(pinnedDiff).toBeDefined()
+    expect(pinnedDiff).toContain('+export const v = 2')
+    expect(pinnedDiff).not.toContain('extra.ts')
   })
 })

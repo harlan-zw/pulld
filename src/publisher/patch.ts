@@ -336,7 +336,7 @@ export async function publishProposePatch(
     const stagedPaths = staged.value.split('\0').filter(path => path.length > 0)
     const REGULAR_FILE_MODES = new Set(['000000', '100644', '100755'])
     const allStagedPaths = new Set<string>(stagedPaths)
-    const nonRegularManifestProblems: string[] = []
+    const nonRegularModeProblems: string[] = []
     const runInspectGit = async (
       args: string[],
       maxBuffer: number,
@@ -381,8 +381,18 @@ export async function publishProposePatch(
         continue
       allStagedPaths.add(filePath)
       rawModeByPath.set(filePath, { oldMode, newMode })
-      if (isGuardedManifestPath(filePath) && (!REGULAR_FILE_MODES.has(oldMode) || !REGULAR_FILE_MODES.has(newMode)))
-        nonRegularManifestProblems.push(`${filePath}: non-regular manifest file mode (${oldMode} -> ${newMode})`)
+      if (!REGULAR_FILE_MODES.has(oldMode) || !REGULAR_FILE_MODES.has(newMode)) {
+        const label = isGuardedManifestPath(filePath) ? 'non-regular manifest file mode' : 'non-regular file mode'
+        nonRegularModeProblems.push(`${filePath}: ${label} (${oldMode} -> ${newMode})`)
+      }
+    }
+
+    if (nonRegularModeProblems.length > 0) {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+      return err({
+        _tag: 'Authorization',
+        message: `Staged patch contains disallowed non-regular file mode(s): ${nonRegularModeProblems.join('; ')}.`,
+      })
     }
 
     const collectTreeSnapshot = async (
@@ -463,6 +473,15 @@ export async function publishProposePatch(
       })
     }
 
+    const escapedSymlinkAliases = symlinkAliases.filter(alias => alias.escaped)
+    if (escapedSymlinkAliases.length > 0) {
+      await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+      return err({
+        _tag: 'Authorization',
+        message: `Staged patch contains symlink chain escaping repository root (${[...new Set(escapedSymlinkAliases.map(a => a.effectivePath))].slice(0, 5).join(', ')}).`,
+      })
+    }
+
     const blockedStaged = [
       ...[...allStagedPaths].filter(path => isUnsafeRawDiffPath(path) || isProtectedPath(path, options.protectedPaths)),
       ...symlinkAliases
@@ -502,7 +521,7 @@ export async function publishProposePatch(
       }
     }
     if (guardedManifestTargets.length > 0) {
-      const manifestProblems: string[] = [...nonRegularManifestProblems]
+      const manifestProblems: string[] = []
       if (manifestProblems.length === 0) {
         const readGitBlobOrMissing = async (
           objectSpec: string,
@@ -822,7 +841,7 @@ export async function publishProposePatch(
     if (committed._tag === 'Err')
       return committed
 
-    const leaseArg = expectedRemoteSha
+    const leaseArg = expectedRemoteSha !== undefined
       ? `--force-with-lease=refs/heads/${targetBranch}:${expectedRemoteSha}`
       : '--force-with-lease'
     const pushed = await runGit(
@@ -1051,18 +1070,26 @@ export async function publishProposePatch(
         : (publishedBranchAliases.get(rawBaseBranch) ?? rawBaseBranch))
     : baseBranch
 
+  const resolveExpectedRemoteSha = (pr: Record<string, unknown> | undefined): string | undefined => {
+    if (!pr)
+      return ''
+    const headObj = githubObject(pr.head)
+    const sha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
+    return /^[0-9a-f]{40}$/i.test(sha) ? sha : undefined
+  }
+
   let existingPr: Record<string, unknown> | undefined
   if (rawBaseBranch !== undefined) {
     const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
     if (checkedOut._tag === 'Err')
       return checkedOut
-    const pushedResult = await applyCommitAndPush(branchName)
-    if (pushedResult._tag === 'Err')
-      return pushedResult
     const lookupRes = await lookupExistingOpenPr()
     if (lookupRes._tag === 'Err')
       return lookupRes
     existingPr = lookupRes.value
+    const pushedResult = await applyCommitAndPush(branchName, resolveExpectedRemoteSha(existingPr))
+    if (pushedResult._tag === 'Err')
+      return pushedResult
   }
   else {
     const lookupRes = await lookupExistingOpenPr()
@@ -1087,7 +1114,7 @@ export async function publishProposePatch(
     const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
     if (checkedOut._tag === 'Err')
       return checkedOut
-    const pushedResult = await applyCommitAndPush(branchName)
+    const pushedResult = await applyCommitAndPush(branchName, resolveExpectedRemoteSha(existingPr))
     if (pushedResult._tag === 'Err')
       return pushedResult
   }

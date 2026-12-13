@@ -308,20 +308,44 @@ export function buildIncrementalExcludePathspecs(ignorePaths?: readonly string[]
   return specs
 }
 
-export async function capturePullRequestDiffText(workspaceDir: string, baseRef: string | undefined): Promise<string | undefined> {
-  if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
+export async function capturePullRequestDiffText(
+  workspaceDir: string,
+  baseRef: string | undefined,
+  options?: { baseSha?: string, headSha?: string },
+): Promise<string | undefined> {
+  const validBaseSha = options?.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
+    ? options.baseSha.trim()
+    : undefined
+  const validHeadSha = options?.headSha && GIT_SHA_PATTERN.test(options.headSha.trim())
+    ? options.headSha.trim()
+    : undefined
+
+  const candidates: string[] = []
+  if (validBaseSha)
+    candidates.push(validBaseSha)
+  if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
+    const refCandidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+      ? [baseRef]
+      : [`origin/${baseRef}`, baseRef]
+    for (const ref of refCandidates) {
+      if (!candidates.includes(ref))
+        candidates.push(ref)
+    }
+  }
+  if (candidates.length === 0)
     return undefined
-  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
-    ? [baseRef]
-    : [`origin/${baseRef}`, baseRef]
-  for (const candidate of candidates) {
-    const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`, '--', '.', ':!dist/action.mjs'], {
-      cwd: workspaceDir,
-      encoding: 'utf8',
-      maxBuffer: 8 * 1024 * 1024,
-    }).then(r => r.stdout, () => null)
-    if (diff !== null)
-      return diff.length > 0 ? diff.slice(0, 200_000) : undefined
+
+  const headTargets = validHeadSha ? [validHeadSha, 'HEAD'] : ['HEAD']
+  for (const headTarget of headTargets) {
+    for (const candidate of candidates) {
+      const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...${headTarget}`, '--', '.', ':!dist/action.mjs'], {
+        cwd: workspaceDir,
+        encoding: 'utf8',
+        maxBuffer: 8 * 1024 * 1024,
+      }).then(r => r.stdout, () => null)
+      if (diff !== null)
+        return diff.length > 0 ? diff.slice(0, 200_000) : undefined
+    }
   }
   return undefined
 }

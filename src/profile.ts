@@ -94,7 +94,7 @@ const PACKAGE_SUPPLY_CHAIN_PATTERN = /(?:^|\/)(?:\.pnpmfile\.[^/]+|\.npmrc|[^/]*
 const GIT_INTERNALS_PATTERN = /(?:^|\/)\.git(?:\/|$)/
 
 export function normalizeRepoRelativePath(rawPath: string): string {
-  return rawPath.replace(/\\/g, '/').replace(/^a\/|^b\//, '').replace(/^\.\//, '').replace(/^\/+/, '')
+  return rawPath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '')
 }
 
 export function matchesGlob(filePath: string, pattern: string): boolean {

@@ -348,6 +348,9 @@ export interface JobSummary {
   backend: AgentBackend
   state: JobState
   daemonId?: string
+  prNumber?: number
+  issueNumber?: number
+  runUrl?: string
   createdAt: number
   updatedAt: number
   lastSeq: number

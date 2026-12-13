@@ -758,6 +758,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
     ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
     fetch: fetchFn,
+    fallbackToTokenOnReadError: true,
     ...(options.signal ? { signal: options.signal } : {}),
   })
   const githubRest = githubHelper.request
@@ -2741,8 +2742,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     await completeCheckRun(conclusion, checkTitle, summary)
   }
 
-  const diffText = options.workspaceDir && options.baseRef && (trigger === 'pr_review' || allowedOutputs.includes('post_review'))
-    ? await capturePullRequestDiffText(options.workspaceDir, options.baseRef)
+  const pinnedSnapshotBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
+  const pinnedDiffHeadSha = /^[0-9a-f]{40}$/i.test(options.headSha.trim()) ? options.headSha.trim() : undefined
+  const diffText = options.workspaceDir && (options.baseRef || pinnedSnapshotBaseSha) && (trigger === 'pr_review' || allowedOutputs.includes('post_review'))
+    ? await capturePullRequestDiffText(options.workspaceDir, options.baseRef, {
+        ...(pinnedSnapshotBaseSha ? { baseSha: pinnedSnapshotBaseSha } : {}),
+        ...(pinnedDiffHeadSha ? { headSha: pinnedDiffHeadSha } : {}),
+      })
     : undefined
 
   const snapshotExtraFiles: Record<string, string> = {}
@@ -2785,6 +2791,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const built = await buildStrippedSnapshot({
       workspaceDir: options.workspaceDir,
       ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
+      ...(pinnedSnapshotBaseSha ? { baseSha: pinnedSnapshotBaseSha } : {}),
       ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
       ...(Object.keys(snapshotExtraFiles).length > 0 ? { extraFiles: snapshotExtraFiles } : {}),
     })

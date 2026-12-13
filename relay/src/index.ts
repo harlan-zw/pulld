@@ -327,7 +327,72 @@ function driverStatusToJson(driver: DaemonDriverStatus): JsonObject {
   }
 }
 
+const SAFE_REPO_SLUG_PATTERN = /^[\w.-]+\/[\w.-]+$/
+const SAFE_OWNER_RUN_PATTERN = /^run:(\d{1,20})$/
+const SAFE_GITHUB_RUN_PATH_PATTERN = /^\/([\w.-]+\/[\w.-]+)\/actions\/runs\/(\d{1,20})$/i
+
+function isSafeRepoSlug(repo: string): boolean {
+  if (!SAFE_REPO_SLUG_PATTERN.test(repo))
+    return false
+  const [owner, name] = repo.split('/')
+  return Boolean(owner && name && owner !== '.' && owner !== '..' && name !== '.' && name !== '..')
+}
+
+function extractSafeRunUrlFromMetadata(rawUrl: unknown, repo: string): string | undefined {
+  if (typeof rawUrl !== 'string' || !isSafeRepoSlug(repo))
+    return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl.trim())
+  }
+  catch {
+    return undefined
+  }
+  if (
+    parsed.protocol !== 'https:'
+    || parsed.hostname !== 'github.com'
+    || parsed.port !== ''
+    || parsed.username !== ''
+    || parsed.password !== ''
+    || parsed.search !== ''
+    || parsed.hash !== ''
+  ) {
+    return undefined
+  }
+  const match = SAFE_GITHUB_RUN_PATH_PATTERN.exec(parsed.pathname)
+  if (!match?.[1] || !match[2] || match[1].toLowerCase() !== repo.toLowerCase())
+    return undefined
+  return `https://github.com/${repo}/actions/runs/${match[2]}`
+}
+
 function jobRowToSummary(row: JobRow): JobSummary {
+  let prNumber: number | undefined
+  let issueNumber: number | undefined
+  let runUrl: string | undefined
+
+  if (row.owner_run !== null && isSafeRepoSlug(row.repo)) {
+    const runMatch = SAFE_OWNER_RUN_PATTERN.exec(row.owner_run)
+    if (runMatch?.[1])
+      runUrl = `https://github.com/${row.repo}/actions/runs/${runMatch[1]}`
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(row.spec_json)
+    if (isPlainObject(parsed)) {
+      if (isPlainObject(parsed.repo)) {
+        if (isPositiveInt(parsed.repo.prNumber))
+          prNumber = parsed.repo.prNumber
+        if (isPositiveInt(parsed.repo.issueNumber))
+          issueNumber = parsed.repo.issueNumber
+      }
+      if (runUrl === undefined && isPlainObject(parsed.metadata))
+        runUrl = extractSafeRunUrlFromMetadata(parsed.metadata.runUrl, row.repo)
+    }
+  }
+  catch {
+    // Malformed spec_json must never break /v1/ps listing.
+  }
+
   return {
     id: row.id,
     repo: row.repo,
@@ -336,6 +401,9 @@ function jobRowToSummary(row: JobRow): JobSummary {
     backend: row.backend as AgentBackend,
     state: row.state as JobState,
     ...(row.daemon_id !== null ? { daemonId: row.daemon_id } : {}),
+    ...(prNumber !== undefined ? { prNumber } : {}),
+    ...(issueNumber !== undefined ? { issueNumber } : {}),
+    ...(runUrl !== undefined ? { runUrl } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     lastSeq: row.last_seq,
@@ -1349,11 +1417,20 @@ export class BridgeRelay extends DurableObject<Env> {
       }
     }
 
+    const effectiveAllowedOutputs = clampAllowedOutputsForTrustTier(spec.allowedOutputs, spec.trustTier)
+    if (effectiveAllowedOutputs.length === 0) {
+      return errorResponse(
+        403,
+        'authorization_error',
+        `No requested allowedOutputs are permitted for trust tier "${spec.trustTier}".`,
+      )
+    }
+
     const effectiveAllowedTools = clampAllowedToolsForTrustTier(spec.allowedTools, spec.trustTier)
     const effectiveToolDescriptors = clampToolDescriptorsForTrustTier(spec.toolDescriptors, effectiveAllowedTools, spec.trustTier)
     spec = {
       ...spec,
-      allowedOutputs: clampAllowedOutputsForTrustTier(spec.allowedOutputs, spec.trustTier),
+      allowedOutputs: effectiveAllowedOutputs,
       ...(spec.allowedTools !== undefined || effectiveAllowedTools.length > 0
         ? { allowedTools: effectiveAllowedTools }
         : {}),
@@ -1750,10 +1827,16 @@ export class BridgeRelay extends DurableObject<Env> {
         daemonId: hello.daemonId,
         pool: attachment.pool,
       })) {
+        ws.serializeAttachment({
+          role: 'daemon',
+          authenticated: false,
+          pool: attachment.pool,
+        } satisfies DaemonSocketAttachment)
         safeClose(ws, 1011, 'Failed to send RelayWelcome.')
         return
       }
 
+      this.evictDuplicateDaemonSockets(hello.daemonId, ws)
       await this.reconcileReconnectedDaemon(ws, hello.daemonId, hello.activeJobIds)
       this.dispatchQueuedJobs()
       return
@@ -1784,6 +1867,7 @@ export class BridgeRelay extends DurableObject<Env> {
           drivers: frame.drivers,
           connectedAt: attachment.connectedAt,
         } satisfies AuthenticatedDaemonAttachment)
+        this.evictDuplicateDaemonSockets(frame.daemonId, ws)
         await this.reconcileReconnectedDaemon(ws, frame.daemonId, frame.activeJobIds)
         this.dispatchQueuedJobs()
         return
@@ -2503,6 +2587,29 @@ export class BridgeRelay extends DurableObject<Env> {
     for (const row of rows)
       counts.set(row.daemon_id, row.count)
     return counts
+  }
+
+  private evictDuplicateDaemonSockets(daemonId: string, activeWs: WebSocket): void {
+    for (const socket of this.ctx.getWebSockets('daemon')) {
+      if (socket === activeWs)
+        continue
+      const otherAttachment = parseSocketAttachment(socket.deserializeAttachment())
+      if (otherAttachment?.role !== 'daemon' || !otherAttachment.authenticated)
+        continue
+      if (otherAttachment.daemonId !== daemonId)
+        continue
+      try {
+        socket.serializeAttachment({
+          role: 'daemon',
+          authenticated: false,
+          pool: otherAttachment.pool,
+        } satisfies DaemonSocketAttachment)
+      }
+      catch {
+        // Socket may already be closing; proceed with safeClose.
+      }
+      safeClose(socket, 1000, 'Superseded by newer daemon connection.')
+    }
   }
 
   private listAuthenticatedDaemons(): DaemonCandidate[] {
