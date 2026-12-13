@@ -134,6 +134,7 @@ jobs:
         env:
           WORKFLOW_REPO: ${{ job.workflow_repository }}
           WORKFLOW_SHA: ${{ job.workflow_sha }}
+          GH_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN || github.token }}
         run: |
           set -euo pipefail
           if [[ ! "$WORKFLOW_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
@@ -153,11 +154,26 @@ jobs:
           fi
           mkdir -p "$PULLD_ACTION_DIR"
           GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" init -q
-          GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" \
-            -c protocol.allow=never \
-            -c protocol.https.allow=always \
-            -c credential.helper= \
-            fetch --depth 1 --no-tags -- "${SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          if [ -n "${GH_TOKEN:-}" ]; then
+            AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_NOSYSTEM=1 \
+            GIT_CONFIG_GLOBAL=/dev/null \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="$AUTH_HEADER" \
+            git -C "$PULLD_ACTION_DIR" \
+              -c protocol.allow=never \
+              -c protocol.https.allow=always \
+              -c credential.helper= \
+              fetch --depth 1 --no-tags -- "${SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          else
+            GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" \
+              -c protocol.allow=never \
+              -c protocol.https.allow=always \
+              -c credential.helper= \
+              fetch --depth 1 --no-tags -- "${SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          fi
           git -C "$PULLD_ACTION_DIR" checkout -q --detach FETCH_HEAD
           test -f "${PULLD_ACTION_DIR}/dist/action.mjs"
           NODE_BIN=$(command -v node)

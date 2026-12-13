@@ -63,6 +63,7 @@ import {
   proxyCodeloadSnapshot,
   publishWebhookJobOutputs,
   resolveGitHubAppAuth,
+  verifyLivePullRequestHead,
 } from './webhook.ts'
 
 export type {
@@ -273,6 +274,7 @@ interface WebhookJobRow extends Record<string, SqlStorageValue> {
   trusted_policy_yaml: string | null
   nested_policies_json: string | null
   changed_files_json: string | null
+  compare_complete: number
   check_run_id: number | null
   is_fork: number
   allowed_outputs_json: string
@@ -1007,10 +1009,14 @@ export class BridgeRelay extends DurableObject<Env> {
         delivery_id TEXT PRIMARY KEY,
         event_name TEXT NOT NULL,
         repo TEXT,
+        state TEXT NOT NULL DEFAULT 'received',
         received_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
       )
     `)
+    const webhookDeliveryCols = sql.exec<{ name: string }>('PRAGMA table_info(webhook_deliveries)').toArray()
+    if (!webhookDeliveryCols.some(col => col.name === 'state'))
+      sql.exec('ALTER TABLE webhook_deliveries ADD COLUMN state TEXT NOT NULL DEFAULT \'processed\'')
     sql.exec(`
       CREATE TABLE IF NOT EXISTS webhook_jobs (
         job_id TEXT PRIMARY KEY,
@@ -1023,6 +1029,7 @@ export class BridgeRelay extends DurableObject<Env> {
         trusted_policy_yaml TEXT,
         nested_policies_json TEXT,
         changed_files_json TEXT,
+        compare_complete INTEGER NOT NULL DEFAULT 1,
         check_run_id INTEGER,
         is_fork INTEGER NOT NULL DEFAULT 0,
         allowed_outputs_json TEXT NOT NULL,
@@ -1044,6 +1051,8 @@ export class BridgeRelay extends DurableObject<Env> {
       sql.exec('ALTER TABLE webhook_jobs ADD COLUMN nested_policies_json TEXT')
     if (!webhookJobCols.some(col => col.name === 'changed_files_json'))
       sql.exec('ALTER TABLE webhook_jobs ADD COLUMN changed_files_json TEXT')
+    if (!webhookJobCols.some(col => col.name === 'compare_complete'))
+      sql.exec('ALTER TABLE webhook_jobs ADD COLUMN compare_complete INTEGER NOT NULL DEFAULT 1')
     if (!webhookJobCols.some(col => col.name === 'publish_state'))
       sql.exec('ALTER TABLE webhook_jobs ADD COLUMN publish_state TEXT NOT NULL DEFAULT \'pending\'')
     if (!webhookJobCols.some(col => col.name === 'publish_attempts'))
@@ -2103,11 +2112,61 @@ export class BridgeRelay extends DurableObject<Env> {
         auth.value.identity.sha !== undefined
         && spec.repo.headSha.trim().toLowerCase() !== auth.value.identity.sha.toLowerCase()
       ) {
-        return errorResponse(
-          403,
-          'authorization_error',
-          `OIDC token revision ${auth.value.identity.sha} does not match job headSha ${spec.repo.headSha}.`,
-        )
+        const eventName = auth.value.identity.eventName?.trim().toLowerCase()
+        const isPrWorkflowEvent = (
+          eventName === 'issue_comment'
+          || eventName === 'workflow_dispatch'
+          || eventName === 'pull_request_target'
+        ) && spec.repo.prNumber !== undefined
+
+        if (!isPrWorkflowEvent) {
+          return errorResponse(
+            403,
+            'authorization_error',
+            `OIDC token revision ${auth.value.identity.sha} does not match job headSha ${spec.repo.headSha}.`,
+          )
+        }
+
+        // For PR-targeting workflow events (`issue_comment`, `workflow_dispatch`, `pull_request_target`),
+        // `oidc.sha` is the default/base branch workflow SHA; verify `spec.repo.headSha` separately
+        // against the live PR head (via GitHub App) or a recent HMAC-verified webhook record.
+        let prHeadVerified = false
+        const appAuth = resolveGitHubAppAuth(this.env)
+        if (appAuth) {
+          const prCheck = await verifyLivePullRequestHead({
+            repo: repoFull,
+            prNumber: spec.repo.prNumber!,
+            expectedHeadSha: spec.repo.headSha,
+            appAuth,
+            requireOpen: eventName === 'workflow_dispatch' || eventName === 'pull_request_target',
+            ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+          })
+          if (prCheck._tag === 'Ok' && prCheck.value.matches)
+            prHeadVerified = true
+        }
+        else {
+          const verifiedRow = this.ctx.storage.sql
+            .exec<{ job_id: string }>(
+              `SELECT job_id FROM webhook_jobs
+               WHERE LOWER(repo) = ? AND pr_number = ? AND LOWER(head_sha) = ? AND created_at >= ?
+               LIMIT 1`,
+              repoFull.toLowerCase(),
+              spec.repo.prNumber!,
+              spec.repo.headSha.trim().toLowerCase(),
+              Date.now() - 15 * 60 * 1000,
+            )
+            .toArray()[0]
+          if (verifiedRow)
+            prHeadVerified = true
+        }
+
+        if (!prHeadVerified) {
+          return errorResponse(
+            403,
+            'authorization_error',
+            `PR #${spec.repo.prNumber} headSha ${spec.repo.headSha} could not be verified against the live pull request head.`,
+          )
+        }
       }
 
       const maxTier = deriveMaxTrustTier(auth.value.identity, auth.value.policy)
@@ -3750,6 +3809,40 @@ export class BridgeRelay extends DurableObject<Env> {
       return
     }
 
+    // Superseded-job guard: never allow an older slow webhook job to overwrite a newer review for the same PR.
+    if (row.pr_number !== null) {
+      const latestForPr = this.ctx.storage.sql
+        .exec<{ job_id: string }>(
+          `SELECT job_id FROM webhook_jobs
+           WHERE LOWER(repo) = ? AND pr_number = ?
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT 1`,
+          row.repo.toLowerCase(),
+          row.pr_number,
+        )
+        .toArray()[0]
+      if (latestForPr && latestForPr.job_id !== row.job_id) {
+        this.ctx.storage.sql.exec(
+          'UPDATE webhook_jobs SET published = 0, publish_state = \'superseded\', next_publish_at = NULL WHERE job_id = ?',
+          row.job_id,
+        )
+        if (row.check_run_id !== null) {
+          await completeReviewCheckRun({
+            repo: row.repo,
+            checkRunId: row.check_run_id,
+            conclusion: 'cancelled',
+            title: '⚪ Review superseded',
+            summary: `Superseded by newer review job ${latestForPr.job_id}.`,
+            appAuth,
+            ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+          }).catch(() => {
+            // Best-effort check run cancellation for superseded job.
+          })
+        }
+        return
+      }
+    }
+
     const eventRows = this.ctx.storage.sql
       .exec<EventRow>('SELECT job_id, seq, ts, payload_json FROM events WHERE job_id = ? ORDER BY seq ASC', row.job_id)
       .toArray()
@@ -3826,6 +3919,7 @@ export class BridgeRelay extends DurableObject<Env> {
       ...(row.trusted_policy_yaml !== null ? { trustedPolicyYaml: row.trusted_policy_yaml } : {}),
       ...(nestedPolicies !== undefined ? { nestedPolicies } : {}),
       ...(changedFiles !== undefined ? { changedFiles } : {}),
+      compareComplete: row.compare_complete !== 0,
       ...(row.check_run_id !== null ? { checkRunId: row.check_run_id } : {}),
       isFork: row.is_fork === 1,
       allowedOutputs,
@@ -3919,10 +4013,16 @@ export class BridgeRelay extends DurableObject<Env> {
     const now = Date.now()
     this.ctx.storage.sql.exec('DELETE FROM webhook_deliveries WHERE expires_at <= ?', now)
     const existingDelivery = this.ctx.storage.sql
-      .exec<{ delivery_id: string }>('SELECT delivery_id FROM webhook_deliveries WHERE delivery_id = ? LIMIT 1', deliveryId)
+      .exec<{ delivery_id: string, state: string, received_at: number }>(
+        'SELECT delivery_id, state, received_at FROM webhook_deliveries WHERE delivery_id = ? LIMIT 1',
+        deliveryId,
+      )
       .toArray()[0]
     if (existingDelivery) {
-      return jsonResponse({ ok: true, duplicate: true, deliveryId }, 200)
+      const isProcessed = existingDelivery.state === 'processed'
+      const isInFlight = existingDelivery.state === 'received' && (now - existingDelivery.received_at) < 30_000
+      if (isProcessed || isInFlight)
+        return jsonResponse({ ok: true, duplicate: true, deliveryId }, 200)
     }
 
     let parsedPayload: unknown
@@ -3941,17 +4041,22 @@ export class BridgeRelay extends DurableObject<Env> {
 
     const repoName = classified._tag !== 'Ignore' ? classified.repo : null
     const deliveryExpiresAt = now + WEBHOOK_DELIVERY_TTL_MS
-    this.ctx.storage.sql.exec(
-      'INSERT OR IGNORE INTO webhook_deliveries (delivery_id, event_name, repo, received_at, expires_at) VALUES (?, ?, ?, ?, ?)',
-      deliveryId,
-      eventName,
-      repoName,
-      now,
-      deliveryExpiresAt,
-    )
-    await this.scheduleCleanupAlarm(deliveryExpiresAt)
+    const markDeliveryState = (state: 'received' | 'processed' | 'failed'): void => {
+      this.ctx.storage.sql.exec(
+        `INSERT OR REPLACE INTO webhook_deliveries (delivery_id, event_name, repo, state, received_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        deliveryId,
+        eventName,
+        repoName,
+        state,
+        now,
+        deliveryExpiresAt,
+      )
+    }
 
     if (classified._tag === 'Ignore') {
+      markDeliveryState('processed')
+      await this.scheduleCleanupAlarm(deliveryExpiresAt)
       return jsonResponse({ ok: true, ignored: true, deliveryId, reason: classified.reason }, 200)
     }
 
@@ -3965,6 +4070,8 @@ export class BridgeRelay extends DurableObject<Env> {
         mergedAt: classified.mergedAt,
         autoMerged: classified.autoMerged,
       })
+      markDeliveryState('processed')
+      await this.scheduleCleanupAlarm(deliveryExpiresAt)
       return jsonResponse({
         ok: true,
         accepted: true,
@@ -3980,18 +4087,27 @@ export class BridgeRelay extends DurableObject<Env> {
     if (!appAuth)
       return errorResponse(503, 'configuration_error', 'GitHub App credentials (PULLD_APP_ID / PULLD_APP_PRIVATE_KEY) are not configured.')
 
+    markDeliveryState('received')
+    await this.scheduleCleanupAlarm(deliveryExpiresAt)
+
     const url = new URL(request.url)
     const poolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? url.searchParams.get('pool'))
     const pool = poolResult._tag === 'Ok' ? poolResult.value : DEFAULT_POOL_NAME
 
     if (classified._tag === 'CheckSuiteCompleted') {
-      this.scheduleBackgroundWork(
-        handleCheckSuiteCompletedWebhook({
-          event: classified,
-          appAuth,
-          ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
-        }),
-      )
+      this.scheduleBackgroundWork((async () => {
+        try {
+          const res = await handleCheckSuiteCompletedWebhook({
+            event: classified,
+            appAuth,
+            ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+          })
+          markDeliveryState(res._tag === 'Ok' ? 'processed' : 'failed')
+        }
+        catch {
+          markDeliveryState('failed')
+        }
+      })())
       return jsonResponse({ ok: true, accepted: true, deliveryId, action: 'check_suite_status' }, 202)
     }
 
@@ -4005,119 +4121,150 @@ export class BridgeRelay extends DurableObject<Env> {
       const defaultBranch = typeof payloadRepo?.default_branch === 'string' && payloadRepo.default_branch.trim()
         ? payloadRepo.default_branch.trim()
         : 'main'
-      this.scheduleBackgroundWork(
-        dispatchPlane2Workflow({
-          event: classified,
-          deliveryId,
-          appAuth,
-          defaultBranch,
-          ...(this.env.PULLD_EXEC_WORKFLOW_FILE ? { workflowFile: this.env.PULLD_EXEC_WORKFLOW_FILE } : {}),
-          ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
-        }),
-      )
+      this.scheduleBackgroundWork((async () => {
+        try {
+          const res = await dispatchPlane2Workflow({
+            event: classified,
+            deliveryId,
+            appAuth,
+            defaultBranch,
+            ...(this.env.PULLD_EXEC_WORKFLOW_FILE ? { workflowFile: this.env.PULLD_EXEC_WORKFLOW_FILE } : {}),
+            ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+          })
+          markDeliveryState(res._tag === 'Ok' ? 'processed' : 'failed')
+        }
+        catch {
+          markDeliveryState('failed')
+        }
+      })())
       return jsonResponse({ ok: true, accepted: true, deliveryId, action: 'plane2_dispatch' }, 202)
     }
 
     if (classified._tag === 'InteractiveControl') {
+      markDeliveryState('processed')
       return jsonResponse({ ok: true, accepted: true, deliveryId, action: 'interactive_control_noop' }, 202)
     }
 
     const autoMergePaused = this.isAutoMergePausedForRepo(classified.repo)
     const work = async (): Promise<void> => {
-      const prepared = await preparePlane1WebhookJob({
-        event: classified,
-        deliveryId,
-        origin: url.origin,
-        pool,
-        appAuth,
-        autoMergePaused,
-        ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
-      })
-      if (prepared._tag === 'Err')
-        return
-
-      const { spec, allowedOutputs, checkRunId, isFork, baseSha, trustedPolicyYaml, nestedPolicies, changedFiles, lazySnapshot } = prepared.value
-      const ts = Date.now()
-      if (this.getJob(spec.id))
-        return
-
-      if (lazySnapshot) {
-        this.ctx.storage.sql.exec(
-          `INSERT OR REPLACE INTO lazy_snapshots (snapshot_id, job_id, repo, ref_sha, installation_id, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          lazySnapshot.snapshotId,
-          lazySnapshot.jobId,
-          lazySnapshot.repo,
-          lazySnapshot.refSha,
-          lazySnapshot.installationId ?? null,
-          lazySnapshot.expiresAt,
-        )
-        await this.scheduleCleanupAlarm(lazySnapshot.expiresAt)
-      }
-
-      const repoFull = `${spec.repo.owner}/${spec.repo.name}`
-      const queuedEvent: JobEventPayload = {
-        type: 'job.queued',
-        repo: repoFull,
-        trigger: spec.trigger,
-        trustTier: spec.trustTier,
-      }
-      this.ctx.storage.sql.exec(
-        `INSERT INTO jobs (id, repo, trigger, trust_tier, backend, state, daemon_id, owner_run, spec_json, created_at, updated_at, last_seq)
-         VALUES (?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, 1)`,
-        spec.id,
-        repoFull,
-        spec.trigger,
-        spec.trustTier,
-        spec.backend,
-        `webhook:${deliveryId}`,
-        JSON.stringify(spec),
-        ts,
-        ts,
-      )
-      this.ctx.storage.sql.exec(
-        'INSERT INTO events (job_id, seq, ts, payload_json) VALUES (?, 1, ?, ?)',
-        spec.id,
-        ts,
-        JSON.stringify(queuedEvent),
-      )
-      this.ctx.storage.sql.exec(
-        `INSERT OR REPLACE INTO webhook_jobs (
-           job_id, repo, pr_number, issue_number, head_sha, base_ref, base_sha,
-           trusted_policy_yaml, nested_policies_json, changed_files_json,
-           check_run_id, is_fork, allowed_outputs_json,
-           published, publish_state, publish_attempts, next_publish_at, job_status, job_message, created_at
-         )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', 0, NULL, NULL, NULL, ?)`,
-        spec.id,
-        repoFull,
-        spec.repo.prNumber ?? null,
-        spec.repo.issueNumber ?? null,
-        spec.repo.headSha,
-        spec.repo.baseRef ?? null,
-        baseSha ?? null,
-        trustedPolicyYaml ?? null,
-        nestedPolicies ? JSON.stringify(nestedPolicies) : null,
-        changedFiles ? JSON.stringify(changedFiles) : null,
-        checkRunId ?? null,
-        isFork ? 1 : 0,
-        JSON.stringify(allowedOutputs),
-        ts,
-      )
-
-      const dispatchDeadline = this.dispatchQueuedJobs()
-      if (dispatchDeadline !== null)
-        await this.scheduleCleanupAlarm(dispatchDeadline)
-
-      const live = this.getJob(spec.id)
-      if (live?.state === 'queued') {
-        const dispatchableDaemons = this.listAuthenticatedDaemons().filter(daemon => !daemon.attachment.draining)
-        const matchingWorkers = dispatchableDaemons.filter(daemon => daemonMatchesSpecRouting(daemon.attachment, spec)).length
-        if (matchingWorkers === 0) {
-          const fallbackConfig = resolveFallbackConfig(this.env)
-          if (fallbackConfig && isFallbackEligibleJob(spec))
-            this.startFallbackExecution(spec, fallbackConfig)
+      try {
+        const prepared = await preparePlane1WebhookJob({
+          event: classified,
+          deliveryId,
+          origin: url.origin,
+          pool,
+          appAuth,
+          autoMergePaused,
+          ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+        })
+        if (prepared._tag === 'Err') {
+          markDeliveryState('failed')
+          return
         }
+
+        const { spec, allowedOutputs, checkRunId, isFork, baseSha, trustedPolicyYaml, nestedPolicies, changedFiles, compareComplete, lazySnapshot } = prepared.value
+        const ts = Date.now()
+        if (this.getJob(spec.id)) {
+          markDeliveryState('processed')
+          return
+        }
+
+        if (lazySnapshot) {
+          this.ctx.storage.sql.exec(
+            `INSERT OR REPLACE INTO lazy_snapshots (snapshot_id, job_id, repo, ref_sha, installation_id, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            lazySnapshot.snapshotId,
+            lazySnapshot.jobId,
+            lazySnapshot.repo,
+            lazySnapshot.refSha,
+            lazySnapshot.installationId ?? null,
+            lazySnapshot.expiresAt,
+          )
+          await this.scheduleCleanupAlarm(lazySnapshot.expiresAt)
+        }
+
+        const repoFull = `${spec.repo.owner}/${spec.repo.name}`
+        if (spec.repo.prNumber !== undefined) {
+          // Supersede any earlier unpublished webhook review jobs for the same PR.
+          this.ctx.storage.sql.exec(
+            `UPDATE webhook_jobs
+             SET publish_state = 'superseded', next_publish_at = NULL
+             WHERE LOWER(repo) = ? AND pr_number = ? AND job_id != ? AND published = 0 AND publish_state IN ('pending', 'publishing')`,
+            repoFull.toLowerCase(),
+            spec.repo.prNumber,
+            spec.id,
+          )
+        }
+
+        const queuedEvent: JobEventPayload = {
+          type: 'job.queued',
+          repo: repoFull,
+          trigger: spec.trigger,
+          trustTier: spec.trustTier,
+        }
+        this.ctx.storage.sql.exec(
+          `INSERT INTO jobs (id, repo, trigger, trust_tier, backend, state, daemon_id, owner_run, spec_json, created_at, updated_at, last_seq)
+           VALUES (?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, 1)`,
+          spec.id,
+          repoFull,
+          spec.trigger,
+          spec.trustTier,
+          spec.backend,
+          `webhook:${deliveryId}`,
+          JSON.stringify(spec),
+          ts,
+          ts,
+        )
+        this.ctx.storage.sql.exec(
+          'INSERT INTO events (job_id, seq, ts, payload_json) VALUES (?, 1, ?, ?)',
+          spec.id,
+          ts,
+          JSON.stringify(queuedEvent),
+        )
+        this.ctx.storage.sql.exec(
+          `INSERT OR REPLACE INTO webhook_jobs (
+             job_id, repo, pr_number, issue_number, head_sha, base_ref, base_sha,
+             trusted_policy_yaml, nested_policies_json, changed_files_json, compare_complete,
+             check_run_id, is_fork, allowed_outputs_json,
+             published, publish_state, publish_attempts, next_publish_at, job_status, job_message, created_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', 0, NULL, NULL, NULL, ?)`,
+          spec.id,
+          repoFull,
+          spec.repo.prNumber ?? null,
+          spec.repo.issueNumber ?? null,
+          spec.repo.headSha,
+          spec.repo.baseRef ?? null,
+          baseSha ?? null,
+          trustedPolicyYaml ?? null,
+          nestedPolicies ? JSON.stringify(nestedPolicies) : null,
+          changedFiles ? JSON.stringify(changedFiles) : null,
+          compareComplete === false ? 0 : 1,
+          checkRunId ?? null,
+          isFork ? 1 : 0,
+          JSON.stringify(allowedOutputs),
+          ts,
+        )
+
+        markDeliveryState('processed')
+
+        const dispatchDeadline = this.dispatchQueuedJobs()
+        if (dispatchDeadline !== null)
+          await this.scheduleCleanupAlarm(dispatchDeadline)
+
+        const live = this.getJob(spec.id)
+        if (live?.state === 'queued') {
+          const dispatchableDaemons = this.listAuthenticatedDaemons().filter(daemon => !daemon.attachment.draining)
+          const matchingWorkers = dispatchableDaemons.filter(daemon => daemonMatchesSpecRouting(daemon.attachment, spec)).length
+          if (matchingWorkers === 0) {
+            const fallbackConfig = resolveFallbackConfig(this.env)
+            if (fallbackConfig && isFallbackEligibleJob(spec))
+              this.startFallbackExecution(spec, fallbackConfig)
+          }
+        }
+      }
+      catch {
+        markDeliveryState('failed')
       }
     }
 
