@@ -1228,7 +1228,7 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
 
   const lines: string[] = [
     `${verdictLabel[result.verdict]} (${result.targetLabel})${metrics.length > 0 ? ` · ${metrics.join(' · ')}` : ''}`,
-    `Preset: ${result.preset}${result.backend ? ` · Driver: ${result.backend}${result.model ? ` (${result.model})` : ''}` : ''}`,
+    `Preset: ${result.preset}${result.backend ? ` · Agent provider: ${result.backend}${result.model ? ` (${result.model})` : ''}` : ''}`,
   ]
 
   if (result.riskFlag?.reason && result.verdict === 'review')
@@ -1331,7 +1331,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (!repository) {
       return err({
         _tag: 'Configuration',
-        message: `Cannot determine owner/repo for PR #${prNumber}. Pass a full GitHub PR URL or run inside a git repository with an origin remote.`,
+        message: `Cannot determine owner/repo for PR #${prNumber}. Pass a GitHub PR URL, or run inside a git repo with an origin remote.`,
       })
     }
 
@@ -1424,7 +1424,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (resolvedBaseShaRes.value.exitCode !== 0 || !COMMIT_SHA_40_PATTERN.test(resolvedBaseShaRes.value.stdout.trim())) {
       return err({
         _tag: 'Configuration',
-        message: `Cannot resolve base commit "${baseSpec}" in local git repository; refusing to load untrusted working-tree policy.`,
+        message: `Cannot resolve base commit "${baseSpec}" in this git repository. Refusing to load policy from the working tree.`,
       })
     }
     baseSha = resolvedBaseShaRes.value.stdout.trim()
@@ -1498,7 +1498,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (options.preset) {
     const trimmedPreset = options.preset.trim()
     if (!isPresetBucket(trimmedPreset))
-      return err({ _tag: 'Configuration', message: `Unsupported preset "${options.preset}". Expected one of: strict, balanced, frugal, rapid.` })
+      return err({ _tag: 'Configuration', message: `Unsupported preset "${options.preset}". Use strict, balanced, frugal, or rapid.` })
     const policyRes = resolveReviewPolicy({ preset: trimmedPreset })
     if (policyRes._tag === 'Err')
       return policyRes
@@ -1594,11 +1594,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const selectedDriver = selectReadyDriver(drivers, statuses, requestedDriver, driverOrder)
   if (!selectedDriver) {
     const requestedNote = requestedDriver === 'auto'
-      ? 'No signed-in local agent CLI found (claude, codex, or opencode).'
-      : `Requested driver "${requestedDriver}" is not installed or signed in.`
+      ? 'No signed-in local agent provider found (claude, codex, or opencode).'
+      : `Requested agent provider "${requestedDriver}" is not installed or signed in.`
     return err({
       _tag: 'Configuration',
-      message: `${requestedNote} Run "pulld doctor" to inspect local setup.`,
+      message: `${requestedNote} Run "pulld doctor" to check local setup.`,
     })
   }
 
@@ -1689,7 +1689,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
     return err({
       _tag: 'Configuration',
-      message: 'OS filesystem isolation (Bubblewrap / bwrap) is required for untrusted local reviews. Install Bubblewrap or pass --unsafe-no-sandbox to run without OS isolation.',
+      message: 'Bubblewrap (bwrap) is required to isolate untrusted local reviews. Install Bubblewrap, or pass --unsafe-no-sandbox to run without OS isolation.',
     })
   }
 
@@ -1822,7 +1822,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (!rawPostReview) {
     return err({
       _tag: 'Permanent',
-      message: `Local review driver did not emit a valid structured post_review proposal targeting PR #${driverPrNumber} with a findings array; refusing to report Ready.`,
+      message: `The agent provider did not return a structured review for PR #${driverPrNumber}. Refusing to report Ready.`,
     })
   }
 
@@ -2003,7 +2003,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (prNumber === undefined) {
       return err({
         _tag: 'Configuration',
-        message: '--post requires a pull request target (--pr <number> or a GitHub PR URL) so commits can be verified before posting.',
+        message: '--post requires a pull request target. Pass --pr <number> or a GitHub PR URL.',
       })
     }
     if (!repository || !headSha || !baseSha) {
@@ -2037,19 +2037,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (livePrObj?.state !== 'open') {
       return err({
         _tag: 'Authorization',
-        message: `Refusing to post review to PR #${prNumber}: pull request is no longer open.`,
+        message: `Refusing to post to PR #${prNumber}: the pull request is no longer open.`,
       })
     }
     if (liveHeadSha.toLowerCase() !== headSha.toLowerCase()) {
       return err({
         _tag: 'Authorization',
-        message: `Refusing to post stale review to PR #${prNumber}: head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)} during review.`,
+        message: `Refusing to post stale review to PR #${prNumber}: head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)}. Re-run pulld review.`,
       })
     }
     if (liveBaseSha.toLowerCase() !== baseSha.toLowerCase()) {
       return err({
         _tag: 'Authorization',
-        message: `Refusing to post stale review to PR #${prNumber}: base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`,
+        message: `Refusing to post stale review to PR #${prNumber}: base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)}. Re-run pulld review.`,
       })
     }
 

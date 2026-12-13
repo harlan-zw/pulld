@@ -280,9 +280,10 @@ export function renderAppManifestFormHtml(options: {
 <head>
   <meta charset="utf-8">
   <title>Create ${safeName} GitHub App</title>
+  <style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;line-height:1.5}</style>
 </head>
 <body>
-  <p>Redirecting to GitHub to create private app <strong>${safeName}</strong>...</p>
+  <p>Redirecting to GitHub to create private app <strong>${safeName}</strong>.</p>
   <form id="manifest-form" action="${safeAction}" method="post">
     <input type="hidden" name="manifest" value="${safeManifest}">
     <noscript><button type="submit">Continue to GitHub</button></noscript>
@@ -461,14 +462,14 @@ export async function probeRelayWebhookReadiness(
   if (healthRes._tag === 'Err' || !healthRes.value.ok) {
     return {
       status: 'unreachable',
-      note: `Target relay ${healthUrl} is unreachable. Deploy a Plane 1 webhook-capable relay first, or pass --skip-relay-check for pre-deploy setup.`,
+      note: `Cannot reach ${healthUrl}. Deploy a Plane 1 relay first, or pass --skip-relay-check.`,
     }
   }
   const json = await healthRes.value.json().catch(() => null)
   if (!isPlainObject(json) || json.ok !== true) {
     return {
       status: 'unsupported',
-      note: `Relay ${healthUrl} did not return a valid Pulld health payload. Deploy a Plane 1 relay or pass --skip-relay-check.`,
+      note: `${healthUrl} did not return a valid Pulld health response. Deploy a Plane 1 relay, or pass --skip-relay-check.`,
     }
   }
   const features = isPlainObject(json.features) ? json.features : undefined
@@ -490,13 +491,13 @@ export async function probeRelayWebhookReadiness(
   if (webhookRes._tag === 'Err') {
     return {
       status: 'unreachable',
-      note: `Could not probe ${webhookUrl}. Deploy a Plane 1 webhook-capable relay first, or pass --skip-relay-check.`,
+      note: `Cannot reach ${webhookUrl}. Deploy a Plane 1 relay first, or pass --skip-relay-check.`,
     }
   }
   if (webhookRes.value.status === 404 || webhookRes.value.status === 405) {
     return {
       status: 'unsupported',
-      note: `Target relay returned HTTP ${webhookRes.value.status} for POST /webhooks/github (Plane 1 webhooks not deployed). Upgrade the relay or pass --skip-relay-check for pre-deploy setup.`,
+      note: `Relay returned HTTP ${webhookRes.value.status} for POST /webhooks/github (Plane 1 webhooks not enabled). Upgrade the relay, or pass --skip-relay-check.`,
     }
   }
   if (webhookRes.value.status === 400 || webhookRes.value.status === 401 || webhookRes.value.status === 403 || webhookRes.value.status === 503)
@@ -504,7 +505,7 @@ export async function probeRelayWebhookReadiness(
 
   return {
     status: 'unverified',
-    note: `Relay returned unexpected HTTP ${webhookRes.value.status} for POST /webhooks/github. Verify Plane 1 webhook support or pass --skip-relay-check.`,
+    note: `Relay returned HTTP ${webhookRes.value.status} for POST /webhooks/github. Verify Plane 1 webhook support, or pass --skip-relay-check.`,
   }
 }
 
@@ -541,14 +542,14 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
   const webhookProbe: { status: RelayWebhookReadiness, note?: string } = options.skipRelayCheck === true
     ? {
         status: 'unverified',
-        note: 'Skipped relay webhook pre-flight check (--skip-relay-check); ensure the relay supports POST /webhooks/github before installing the app.',
+        note: 'Skipped relay webhook check (--skip-relay-check). Confirm the relay supports POST /webhooks/github before installing the app.',
       }
     : await probeRelayWebhookReadiness(relayRes.value, options.fetch ?? globalThis.fetch)
 
   if (options.skipRelayCheck !== true && webhookProbe.status !== 'supported') {
     return err({
       _tag: 'Configuration',
-      message: webhookProbe.note ?? `Target relay ${relayRes.value} does not support POST /webhooks/github. Deploy a Plane 1 relay or pass --skip-relay-check.`,
+      message: webhookProbe.note ?? `Relay ${relayRes.value} does not support POST /webhooks/github. Deploy a Plane 1 relay, or pass --skip-relay-check.`,
     })
   }
   if (webhookProbe.note)
@@ -578,12 +579,12 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
         const code = parsedUrl.searchParams.get('code') ?? ''
         if (!constantTimeEquals(receivedState, state)) {
           res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
-          res.end('State mismatch. Restart "pulld app create".')
+          res.end('State mismatch. Run "pulld app create" again.')
           return
         }
         if (!code) {
           res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
-          res.end('Missing conversion code from GitHub.')
+          res.end('GitHub did not return a conversion code. Run "pulld app create" again.')
           return
         }
 
@@ -597,7 +598,7 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
             const safeInstall = escapeHtmlAttribute(result.value.installUrl)
             const safeAppName = escapeHtmlAttribute(result.value.name)
             res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
-            res.end(`<!doctype html><html lang="en"><body><h2>Created ${safeAppName}</h2><p>Return to your terminal to finish setup, then install the app:</p><p><a href="${safeInstall}">${safeInstall}</a></p></body></html>`)
+            res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${safeAppName} created</title><style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;line-height:1.5}</style></head><body><h2>Created ${safeAppName}</h2><p>Return to your terminal to finish setup, then install the app on your repositories:</p><p><a href="${safeInstall}">${safeInstall}</a></p></body></html>`)
           }
           else {
             res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
@@ -613,7 +614,7 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
     })
 
     const timer = setTimeout(() => {
-      finish(err({ _tag: 'Transient', message: 'Timed out waiting for GitHub App Manifest callback.' }))
+      finish(err({ _tag: 'Transient', message: 'Timed out waiting for GitHub callback. Run "pulld app create" again.' }))
     }, timeoutMs)
     timer.unref?.()
 
@@ -652,7 +653,7 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
       }
       manifest = manifestRes.value
       const localUrl = `http://127.0.0.1:${boundPort}/`
-      options.onLog?.(`Open ${localUrl} to create your private GitHub App on GitHub.`)
+      options.onLog?.(`Open ${localUrl} to create your private GitHub App.`)
       options.onReady?.({
         localUrl,
         port: boundPort,
@@ -776,24 +777,24 @@ export function formatAppCreateTextOutput(result: AppCreateResult): string {
   const lines: string[] = [
     `Created private GitHub App "${result.name}" (ID ${result.appId}, slug ${result.slug}).`,
     `Webhook URL: ${result.relayUrl}/webhooks/github`,
-    `Permissions: ${result.allowPatches ? 'reviews + verified patches' : 'reviews only (least privilege)'}`,
+    `Permissions: ${result.allowPatches ? 'reviews and verified patches' : 'reviews only (least privilege)'}`,
     ...(result.webhookReadinessNote ? [`Note: ${result.webhookReadinessNote}`] : []),
     '',
   ]
 
   if (result.wranglerConfigured) {
-    lines.push('Configured Cloudflare Worker secrets via Wrangler: PULLD_APP_ID, PULLD_APP_PRIVATE_KEY, PULLD_WEBHOOK_SECRET.')
+    lines.push('Configured Worker secrets via Wrangler: PULLD_APP_ID, PULLD_APP_PRIVATE_KEY, PULLD_WEBHOOK_SECRET.')
   }
   else {
-    lines.push('Run these commands in your relay directory to configure Cloudflare Worker secrets:')
+    lines.push('Run these commands in your relay directory to set Cloudflare Worker secrets:')
     for (const cmd of result.commands)
       lines.push(`  ${cmd}`)
     if (result.secretFiles) {
       lines.push('')
-      lines.push(`Saved credentials with mode 0600 in:`)
+      lines.push('Saved local secret files (mode 0600):')
       lines.push(`  ${result.secretFiles.privateKeyPath}`)
       lines.push(`  ${result.secretFiles.webhookSecretPath}`)
-      lines.push('Delete these local secret files after configuring Wrangler.')
+      lines.push('Delete these local secret files after setting Wrangler secrets.')
     }
   }
 
@@ -847,7 +848,7 @@ function defaultCheckSandbox(platform: NodeJS.Platform, env: NodeJS.ProcessEnv):
       return {
         status: 'warn',
         detail: 'Bubblewrap (bwrap) is unavailable on this Linux host.',
-        remedy: 'Install Bubblewrap ("sudo apt install bubblewrap") or run the daemon inside Docker.',
+        remedy: 'Install Bubblewrap ("sudo apt install bubblewrap"), or run the daemon in Docker.',
       }
     }
   }
@@ -860,14 +861,14 @@ function defaultCheckSandbox(platform: NodeJS.Platform, env: NodeJS.ProcessEnv):
       return {
         status: 'warn',
         detail: 'macOS Seatbelt (sandbox-exec) check failed.',
-        remedy: 'Run the daemon inside Docker or Colima for isolated untrusted PR execution.',
+        remedy: 'Run the daemon in Docker or Colima to isolate untrusted pull request runs.',
       }
     }
   }
   return {
     status: 'warn',
     detail: `Native OS sandbox is unavailable on platform "${platform}".`,
-    remedy: 'Run "pulld start" inside a Linux container or WSL2 with Bubblewrap.',
+    remedy: 'Run "pulld start" in a Linux container or WSL2 with Bubblewrap.',
   }
 }
 
@@ -919,7 +920,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
   if (readyDrivers.length > 0) {
     checks.push({
       id: 'drivers',
-      label: 'Agent drivers',
+      label: 'Agent providers',
       status: 'pass',
       detail: `Ready: ${readyDrivers.map(d => d.kind).join(', ')}.`,
     })
@@ -927,9 +928,9 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
   else {
     checks.push({
       id: 'drivers',
-      label: 'Agent drivers',
+      label: 'Agent providers',
       status: 'fail',
-      detail: 'No signed-in local agent CLI found (claude, codex, or opencode).',
+      detail: 'No signed-in local agent provider found (claude, codex, or opencode).',
       remedy: 'Install and sign in to claude, codex, or opencode, then run "pulld auth".',
     })
   }
@@ -953,8 +954,8 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       id: 'relay',
       label: 'Relay health',
       status: 'skip',
-      detail: 'No relay URL set (not required for local "pulld review").',
-      remedy: 'Pass --relay <url> or set PULLD_RELAY_URL to verify your Cloudflare relay.',
+      detail: 'No relay URL set. Not required for local "pulld review".',
+      remedy: 'To check your relay, pass --relay <url> or set PULLD_RELAY_URL.',
     })
   }
   else {
@@ -994,7 +995,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
           label: 'Relay health',
           status: 'fail',
           detail: res.error.message,
-          remedy: 'Verify the relay URL and deploy the Worker with "cd relay && pnpm deploy".',
+          remedy: 'Check the relay URL, or deploy the Worker with "cd relay && pnpm deploy".',
         })
       }
       else if (!res.value.ok) {
@@ -1003,7 +1004,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
           label: 'Relay health',
           status: 'fail',
           detail: `${healthUrl} returned HTTP ${res.value.status}.`,
-          remedy: 'Inspect Cloudflare Worker logs and confirm the relay deployment is healthy.',
+          remedy: 'Check Cloudflare Worker logs and confirm the relay deployment is healthy.',
         })
       }
       else {
@@ -1013,19 +1014,21 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
             id: 'relay',
             label: 'Relay health',
             status: 'fail',
-            detail: `${healthUrl} returned an unexpected response payload.`,
-            remedy: 'Confirm the URL points to a Pulld Cloudflare relay Worker.',
+            detail: `${healthUrl} returned an unexpected response.`,
+            remedy: 'Confirm the URL points to a Pulld Cloudflare Relay Worker.',
           })
         }
         else {
           const connected = typeof json.connectedWorkers === 'number' ? json.connectedWorkers : 0
           const active = typeof json.activeJobs === 'number' ? json.activeJobs : 0
+          const daemonCount = `${connected} ${connected === 1 ? 'daemon' : 'daemons'}`
+          const jobCount = `${active} active ${active === 1 ? 'job' : 'jobs'}`
           if (connected > 0) {
             checks.push({
               id: 'relay',
               label: 'Relay health',
               status: 'pass',
-              detail: `${rawRelay} is healthy (${connected} daemon(s) connected, ${active} active job(s)).`,
+              detail: `${rawRelay} is healthy (${daemonCount} connected, ${jobCount}).`,
             })
           }
           else {
@@ -1033,8 +1036,8 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
               id: 'relay',
               label: 'Relay health',
               status: 'warn',
-              detail: `${rawRelay} is healthy, but 0 daemons are connected.`,
-              remedy: `Start your local daemon with "pulld start --relay ${rawRelay}".`,
+              detail: `${rawRelay} is healthy, with 0 daemons connected.`,
+              remedy: `Start your local daemon: pulld start --relay ${rawRelay}`,
             })
           }
         }
@@ -1064,7 +1067,7 @@ export function formatDoctorReport(report: DoctorReport): string {
   }
   if (report.drivers.length > 0) {
     lines.push('')
-    lines.push('Drivers:')
+    lines.push('Agent providers:')
     for (const driver of report.drivers) {
       const state = driver.ready ? 'ready' : 'missing'
       lines.push(`  ${driver.kind.padEnd(9)}  ${state.padEnd(7)}  ${driver.detail ?? ''}`.trimEnd())

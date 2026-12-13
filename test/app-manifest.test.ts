@@ -352,7 +352,7 @@ describe('pulld doctor and agy visibility filtering', () => {
     const rendered = out.join('')
     expect(rendered).toContain('[FAIL] Node.js:')
     expect(rendered).toContain('Fix: Install Node.js 24')
-    expect(rendered).toContain('[FAIL] Agent drivers:')
+    expect(rendered).toContain('[FAIL] Agent providers:')
     expect(rendered).toContain('[WARN] OS sandbox:')
     expect(rendered).toContain('[FAIL] Relay health:')
     expect(rendered).not.toContain('agy')

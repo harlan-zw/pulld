@@ -6737,4 +6737,94 @@ export default async function () {
       await rm(wsDir, { recursive: true, force: true })
     }
   })
+
+  it('scopes live progress comment updates to the active working run and never overwrites a completed review', async () => {
+    let clockMs = 1_000_000
+    let registeredJobId = 'job-progress-scope-1'
+    let liveCommentBody = ''
+    let progressPatches = 0
+    let overwrittenCompletedReview = false
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      trigger: 'pr_review',
+      prNumber: 88,
+      prompt: 'Review PR #88.',
+      postWorkingComment: true,
+      skipSnapshot: true,
+      githubToken: 'ghp_1234567890abcdef1234567890abcdef1234',
+      relayToken: 'static-client-token',
+      progressMinIntervalMs: 8_000,
+      progressNow: () => clockMs,
+      fetch: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = init?.method ?? 'GET'
+        if (url.endsWith('/v1/jobs') && method === 'POST') {
+          const spec = JSON.parse(String(init?.body ?? '{}')) as { id?: string }
+          if (spec.id)
+            registeredJobId = spec.id
+          return new Response(JSON.stringify({ jobId: registeredJobId, state: 'queued', daemonOnline: true, connectedWorkers: 1 }), {
+            status: 201,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url.includes('/issues/88/comments') && method === 'GET')
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (url.includes('/issues/88/comments') && method === 'POST') {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+          liveCommentBody = parsed.body ?? ''
+          return new Response(JSON.stringify({ id: 8801, body: liveCommentBody }), { status: 201, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes('/issues/comments/8801') && method === 'GET') {
+          return new Response(JSON.stringify({ id: 8801, body: liveCommentBody }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes('/issues/comments/8801') && method === 'PATCH') {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+          const nextBody = parsed.body ?? ''
+          if (liveCommentBody.includes('🟢 **Ready**'))
+            overwrittenCompletedReview = true
+          if (nextBody.includes('Claimed by claude'))
+            progressPatches++
+          liveCommentBody = nextBody
+          return new Response(JSON.stringify({ id: 8801, body: liveCommentBody }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (url.includes('/pulls/88/comments') && method === 'GET')
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (url.includes('/pulls/88/reviews') && method === 'GET')
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: clockMs, jobId: registeredJobId } as JobEvent })
+          }
+          // 1. Advance past minIntervalMs while this run still owns comment 8801 -> live progress PATCH succeeds.
+          clockMs += 10_000
+          emit(1, { type: 'job.claimed', daemonId: 'd1', backend: 'claude' })
+          emit(2, { type: 'agent.log', stream: 'tool', summary: 'Read: src/app.ts' })
+          setTimeout(() => {
+            // 2. Simulate a newer completed review overwriting comment 8801 (no working-run marker).
+            liveCommentBody = '<!-- pulld:overview:pr-88 -->\n<!-- pulld:reviewed-sha:9999999999999999999999999999999999999999 -->\n🟢 **Ready**\n'
+            clockMs += 10_000
+            emit(3, { type: 'agent.log', stream: 'tool', summary: 'Grep: src/' })
+            setTimeout(() => {
+              emit(4, { type: 'job.completed', status: 'succeeded' })
+            }, 30)
+          }, 30)
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(progressPatches).toBe(1)
+    expect(overwrittenCompletedReview).toBe(false)
+    expect(liveCommentBody).toContain('🟢 **Ready**')
+  })
 })

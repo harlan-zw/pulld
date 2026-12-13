@@ -89,7 +89,7 @@ jobs:
           }
 
           if (repos.length === 0) {
-            console.error('::error::Set PULLD_FLEET_REPOS repository variable or pass workflow_dispatch inputs.repos.')
+            console.error('::error::Set the PULLD_FLEET_REPOS repository variable, or pass inputs.repos on workflow_dispatch.')
             process.exit(1)
           }
 

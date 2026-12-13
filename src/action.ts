@@ -2466,6 +2466,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
   let workingCommentId: number | undefined
+  let activeWorkingRunMarker: string | undefined
   let checkRunId: number | undefined
   let dismissedFingerprints: Set<string> = new Set()
   let incrementalDiffText: string | undefined
@@ -2674,9 +2675,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
 
+    const workingRunMarker = `<!-- pulld:working-run:${options.headSha.trim().slice(0, 12)}:${randomUUID().slice(0, 8)} -->`
+    const injectWorkingRunMarker = (body: string): string => {
+      const nl = body.indexOf('\n')
+      return nl === -1 ? `${body}\n${workingRunMarker}` : `${body.slice(0, nl)}\n${workingRunMarker}${body.slice(nl)}`
+    }
+
     await reviewLabels?.set('pulld:working')
     if (effectivePostWorkingComment && !options.dryRun) {
-      const workingBody = renderWorkingReviewComment({
+      const workingBody = injectWorkingRunMarker(renderWorkingReviewComment({
         repository: options.repository,
         headSha: options.headSha,
         ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -2686,7 +2693,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
         ...(previousHeadline ? { previousHeadline } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
-      })
+      }))
       if (existingOverview) {
         const patched = await githubRest('comment', `${repoPath}/issues/comments/${existingOverview.id}`, {
           method: 'PATCH',
@@ -2736,12 +2743,35 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         log(`[pulld] system: Warning: failed to create Check Run "pulld / review": ${createdCheck.error.message}`)
       }
     }
+
+    // Preserve active working-run marker so live progress updates stay scoped to this head/run.
+    activeWorkingRunMarker = workingRunMarker
   }
 
-  const updateWorkingCommentStatus = async (statusText: string): Promise<void> => {
-    if (workingCommentId === undefined || effectivePrNumber === undefined)
+  let workingCommentSuperseded = false
+
+  const updateWorkingCommentStatus = async (
+    statusText: string,
+    opts?: { scopedLiveProgress?: boolean },
+  ): Promise<void> => {
+    if (workingCommentId === undefined || effectivePrNumber === undefined || workingCommentSuperseded)
       return
-    const statusBody = renderWorkingStatusComment({
+    if (opts?.scopedLiveProgress && activeWorkingRunMarker) {
+      const currentComment = await githubRest('comment', `${repoPath}/issues/comments/${workingCommentId}`, {
+        method: 'GET',
+      })
+      if (currentComment._tag === 'Err') {
+        log(`[pulld] system: Warning: skipped live progress update (could not verify current status comment): ${currentComment.error.message}`)
+        return
+      }
+      const liveObj = githubObject(currentComment.value.data)
+      const liveBody = typeof liveObj?.body === 'string' ? liveObj.body : ''
+      if (!liveBody.includes(activeWorkingRunMarker)) {
+        workingCommentSuperseded = true
+        return
+      }
+    }
+    const rawStatusBody = renderWorkingStatusComment({
       prNumber: effectivePrNumber,
       statusText,
       ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -2751,6 +2781,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
       ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
     })
+    const statusBody = opts?.scopedLiveProgress && activeWorkingRunMarker
+      ? (() => {
+          const nl = rawStatusBody.indexOf('\n')
+          return nl === -1
+            ? `${rawStatusBody}\n${activeWorkingRunMarker}`
+            : `${rawStatusBody.slice(0, nl)}\n${activeWorkingRunMarker}${rawStatusBody.slice(nl)}`
+        })()
+      : rawStatusBody
     const patched = await githubRest('comment', `${repoPath}/issues/comments/${workingCommentId}`, {
       method: 'PATCH',
       body: { body: statusBody },
@@ -2760,7 +2798,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const updateInProgressCheckRun = async (statusLine: string): Promise<void> => {
-    if (checkRunId === undefined || !derivedAppAuth || options.dryRun)
+    if (checkRunId === undefined || !derivedAppAuth || options.dryRun || workingCommentSuperseded)
       return
     const patched = await githubRest('check', `${repoPath}/check-runs/${checkRunId}`, {
       method: 'PATCH',
@@ -2785,7 +2823,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         // Initial working comment / check run was just posted; wait one full interval before patching again.
         initialLastEmitAtMs: progressNow(),
         onEmit: async (payload) => {
-          await updateWorkingCommentStatus(payload.workingStatusText)
+          await updateWorkingCommentStatus(payload.workingStatusText, { scopedLiveProgress: true })
           await updateInProgressCheckRun(payload.statusLine)
         },
         onError: (error) => {

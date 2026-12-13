@@ -10,8 +10,8 @@ You can deploy your own Worker below or use the optional universal relay at `htt
 
 ## Two-Plane Relay Roles
 
-- **Plane 1 (Zero-YAML GitHub App Reviews):** Receives signed GitHub App webhooks at `POST /webhooks/github` and dispatches read-only review jobs to your connected daemon without adding workflow YAML files to repositories.
-- **Plane 2 (GitHub Actions Verified Patches & Tools):** Authenticates GitHub Actions runners with short-lived OIDC JWTs (`POST /v1/jobs`, `PUT /v1/snapshots/:id`), streams live events, and brokers in-runner verification and isolated `tool-secrets`.
+- **Plane 1, GitHub App reviews:** Receives signed webhooks at `POST /webhooks/github` and sends read-only review jobs to your daemon. Requires a Plane 1 relay deployment and needs no workflow YAML in target repos.
+- **Plane 2, GitHub Actions patches and tools:** Verifies short-lived OIDC JWTs on `POST /v1/jobs` and `PUT /v1/snapshots/:id`. Streams live events and brokers in-runner verification and isolated `tool-secrets`.
 
 ## Setup in 4 Steps
 
@@ -29,17 +29,19 @@ Note the deployed URL, such as `https://pulld-relay.<your-subdomain>.workers.dev
 
 ### 2. Create Your Private GitHub App (Plane 1)
 
-Run the 60-second manifest wizard from your local machine to register a private, least-privilege GitHub App pointed at `<relay>/webhooks/github`:
+Run the manifest wizard locally to create a private, least-privilege GitHub App pointed at `<relay>/webhooks/github`.
+Your deployed relay must support Plane 1 `POST /webhooks/github` (or pass `--skip-relay-check` before deploying):
 
 ```bash
 pulld app create --relay https://pulld-relay.<your-subdomain>.workers.dev --wrangler-dir ./relay
 ```
 
-This sets `PULLD_APP_ID`, `PULLD_APP_PRIVATE_KEY`, and `PULLD_WEBHOOK_SECRET` on your Worker and prints the GitHub App installation link.
+This sets `PULLD_APP_ID`, `PULLD_APP_PRIVATE_KEY`, and `PULLD_WEBHOOK_SECRET` on your Worker and prints the install link.
 
 ### 3. Configure Daemon Token and OIDC Allowlist (Plane 2)
 
-Generate a strong random daemon token and configure your OIDC allowlist (`PULLD_OIDC_ALLOWED_REPOS` or `PULLD_OIDC_ALLOWED_OWNERS`) so GitHub Actions workflows authenticate with short-lived OIDC JWTs and zero repository secrets:
+Create a strong random daemon token and configure your OIDC allowlist (`PULLD_OIDC_ALLOWED_REPOS` or `PULLD_OIDC_ALLOWED_OWNERS`).
+GitHub Actions workflows then sign in with short-lived OIDC JWTs and zero repository secrets:
 
 ```bash
 pnpm exec wrangler secret put PULLD_DAEMON_TOKEN
@@ -88,7 +90,7 @@ To offload large snapshots to R2, uncomment the `SNAPSHOTS` bucket binding in `r
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Returns connected daemon count (`connectedWorkers`), active job count, and aggregated `providers` readiness. |
-| `POST` | `/webhooks/github` | Receives signed Plane 1 GitHub App webhook deliveries. |
+| `POST` | `/webhooks/github` | Receives signed Plane 1 GitHub App webhooks (requires a Plane 1 relay deployment). |
 | `GET` | `/v1/ps` | Lists connected daemons and recent jobs. Accepts GitHub Actions OIDC JWTs or `PULLD_DAEMON_TOKEN`. |
 | `POST` | `/v1/jobs` | Creates a job, clamps trust tier and outputs for OIDC callers, and dispatches it to a ready daemon. |
 | `POST` | `/v1/jobs/:id/cancel` | Cancels a queued or running job and notifies subscribed clients and the assigned daemon. |

@@ -7,24 +7,24 @@ Never upload personal provider credentials, OAuth tokens, or API keys to remote 
 
 ## Two-Plane Architecture
 
-Pulld separates lightweight review dispatch from sandboxed patch verification across two planes.
+Pulld separates fast review dispatch from sandboxed patch verification across two planes.
 
-- **Plane 1 (Zero-YAML Reviews):** A private self-hosted GitHub App delivers webhook events to your Cloudflare Relay (or the optional universal relay at `relay.pulld.dev`). Your local daemon runs the review using your local CLI logins and publishes structured findings directly to GitHub.
-- **Plane 2 (Verified Patches & Isolated Tools):** GitHub Actions authenticates to your relay with short-lived OIDC tokens, runs `verify` commands inside Bubblewrap, and keeps `tool-secrets` inside the runner so repository secrets never reach the daemon.
+- **Plane 1, Zero-YAML reviews:** A private GitHub App sends webhook events to a Plane 1 Cloudflare Relay (self-hosted or `relay.pulld.dev`). Your local daemon runs the review with your local logins and posts structured findings to GitHub.
+- **Plane 2, verified patches and tools:** GitHub Actions signs in to your relay with short-lived OIDC tokens. It runs `verify` inside Bubblewrap and keeps `tool-secrets` off your daemon.
 
 ## What belongs
 
-- Zero-infrastructure local reviews (`pulld review`) and 60-second self-hosted GitHub App onboarding (`pulld app create`, `pulld doctor`).
-- Typed workflow planning, gated pull request reviews, finding deduplication, live throttled progress updates, and sandboxed proof execution.
-- Local CLI bridges (`claude`, `codex`, `opencode`) with clean credential isolation and automatic rate-limit failover.
-- Zero-phone-home offline Ed25519 license verification (`PULLD_LICENSE_KEY`) for optional white-labeling.
-- Lean, zero-bloat runtime modules and clear entry points under `src/` and `relay/`.
+- Local reviews (`pulld review`) with no cloud setup, plus private GitHub App setup (`pulld app create`, `pulld doctor`).
+- Typed workflow planning, gated pull request reviews, finding deduplication, live throttled progress, and sandboxed proof runs.
+- Local CLI agent providers (`claude`, `codex`, `opencode`) with credential isolation and automatic rate-limit failover.
+- Offline Ed25519 license verification (`PULLD_LICENSE_KEY`) for optional white-labeling, with no network calls.
+- Lean runtime modules and clear entry points under `src/` and `relay/`.
 
 ## What to reject
 
-- Letting repository configuration execute arbitrary shell commands, JavaScript, or unallowlisted actions.
+- Letting repository configuration run arbitrary shell commands, JavaScript, or unallowlisted actions.
 - Uploading personal OAuth tokens or provider API keys to remote relays or GitHub Actions secrets.
 - Running untrusted pull request code unsandboxed on local hosts.
-- Vendor lock-in to a single hosted model, proprietary review SaaS, or phone-home license server.
+- Lock-in to a single hosted model, proprietary review SaaS, or phone-home license server.
 - Expanding a workflow or preset beyond its operator repository policy.
 - Heavy runtime dependencies or opaque prompt frameworks that hide what the agent provider sends and receives.

@@ -744,7 +744,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     case 'AppCreate': {
       const relayUrl = command.relayUrl ?? env.PULLD_RELAY_URL
       if (!relayUrl)
-        return emitError({ _tag: 'Configuration', message: 'app create requires --relay <url> (or PULLD_RELAY_URL).' }, command.json)
+        return emitError({ _tag: 'Configuration', message: 'Missing relay URL for "pulld app create". Pass --relay <url> or set PULLD_RELAY_URL.' }, command.json)
 
       const appRes = await runGitHubAppCreate({
         relayUrl,
