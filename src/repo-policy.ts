@@ -16,7 +16,6 @@ import {
 } from './presets/classifier.ts'
 import { BUILTIN_REVIEW_POLICIES, BUILTIN_SENSITIVE_PATHS, parseReviewPolicyYaml } from './presets/policy.ts'
 import { rankNeedsYouPullRequests } from './presets/scoring.ts'
-import { normalizeRepoRelativePath } from './profile.ts'
 import { VALID_BACKENDS } from './protocol.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -109,6 +108,11 @@ function configError(message: string): TaskFailure {
 
 function isValidGitRef(ref: string): boolean {
   return ref.length > 0 && ref.length <= 256 && !ref.startsWith('-') && !/[\s\0~^:?*[\\]/.test(ref) && !ref.includes('..')
+}
+
+/** Normalizes a decoded repo-relative path without stripping literal `a/` or `b/` directory names. */
+function normalizeLiteralRepoPath(rawPath: string): string {
+  return rawPath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
 }
 
 export function defaultRepoPulldConfig(): RepoPulldConfig {
@@ -409,7 +413,7 @@ async function readGitConfigFile(
   resolvedBaseRef: string,
   relativeConfigPath = PULLD_CONFIG_FILENAME,
 ): Promise<Result<string | null, TaskFailure>> {
-  const normalizedPath = normalizeRepoRelativePath(relativeConfigPath)
+  const normalizedPath = normalizeLiteralRepoPath(relativeConfigPath)
   const treeResult = await execFileAsync('git', ['ls-tree', '--', resolvedBaseRef, normalizedPath], {
     cwd: workspaceRoot,
     encoding: 'utf8',
@@ -453,7 +457,7 @@ function scopeNestedPatterns(patterns: readonly string[] | undefined, folderPref
   if (!folderPrefix)
     return [...patterns]
   return patterns.map((pattern) => {
-    const clean = normalizeRepoRelativePath(pattern)
+    const clean = normalizeLiteralRepoPath(pattern)
     if (clean.startsWith('**/') || clean.startsWith(`${folderPrefix}/`))
       return clean
     return `${folderPrefix}/${clean}`
@@ -472,7 +476,7 @@ export function mergeNestedRepoPulldConfig(
   childDir: string,
 ): RepoPulldConfig {
   const inherit = parent.nested !== 'overwrite'
-  const folderPrefix = childDir === '.' ? '' : normalizeRepoRelativePath(childDir)
+  const folderPrefix = childDir === '.' ? '' : normalizeLiteralRepoPath(childDir)
 
   const childSensitive = scopeNestedPatterns(child.policy.mergeRisk.sensitivePaths, folderPrefix)
   const childContained = scopeNestedPatterns(child.policy.mergeRisk.containedPaths, folderPrefix)
@@ -704,7 +708,7 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
 function ancestorDirectoriesForPaths(touchedPaths: readonly string[]): string[] {
   const dirs = new Set<string>()
   for (const raw of touchedPaths) {
-    const normalized = normalizeRepoRelativePath(raw)
+    const normalized = normalizeLiteralRepoPath(raw)
     if (!normalized)
       continue
     let dir = dirname(normalized)
@@ -779,7 +783,7 @@ export async function loadEffectiveRepoPulldConfigFromReader(
   const perFileContainedPaths: Record<string, ReadonlyArray<readonly string[]>> = {}
   const perFileIgnorePaths: Record<string, readonly string[]> = {}
   for (const raw of touchedPaths) {
-    const normalized = normalizeRepoRelativePath(raw)
+    const normalized = normalizeLiteralRepoPath(raw)
     const chain: string[] = []
     let dir = dirname(normalized)
     while (dir && dir !== '.' && dir !== '/') {

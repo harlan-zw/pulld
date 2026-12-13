@@ -357,6 +357,32 @@ describe('nested per-folder .pulld.yaml federation and protection', () => {
     expect(combinedBothEnabled.autoRepair).toBe(true)
     expect(combinedBothEnabled.allowPushToPrBranch).toBe(true)
   })
+
+  it('preserves literal a/ and b/ directory names when loading commit-pinned nested policies', async () => {
+    const dir = await makeTempDir('pulld-literal-ab-dirs-')
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir })
+    execFileSync('git', ['config', 'user.email', 'test@pulld.dev'], { cwd: dir })
+    execFileSync('git', ['config', 'user.name', 'Pulld Test'], { cwd: dir })
+
+    await mkdir(join(dir, 'a'), { recursive: true })
+    await mkdir(join(dir, 'b/sub'), { recursive: true })
+    await writeFile(join(dir, '.pulld.yaml'), 'preset: balanced\nallowPushToPrBranch: true\n', 'utf8')
+    await writeFile(join(dir, 'a/.pulld.yaml'), 'allowPushToPrBranch: false\nprotectedPaths:\n  - secret.ts\n', 'utf8')
+    await writeFile(join(dir, 'b/.pulld.yaml'), 'protectedPaths:\n  - sub/key.ts\n', 'utf8')
+    await writeFile(join(dir, 'a/secret.ts'), 'export const a = 1\n', 'utf8')
+    await writeFile(join(dir, 'b/sub/key.ts'), 'export const b = 1\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: dir })
+    execFileSync('git', ['commit', '-m', 'chore: base'], { cwd: dir })
+    const commitSha = execFileSync('git', ['rev-parse', 'main'], { cwd: dir, encoding: 'utf8' }).trim()
+
+    const res = await loadEffectiveRepoPulldConfig(dir, undefined, ['a/secret.ts', 'b/sub/key.ts'], { commitSha })
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value.allowPushToPrBranch).toBe(false)
+      expect(res.value.protectedPaths).toEqual(expect.arrayContaining(['a/secret.ts', 'b/sub/key.ts']))
+      expect(res.value.sourcePolicyFiles).toEqual(expect.arrayContaining(['a/.pulld.yaml', 'b/.pulld.yaml']))
+    }
+  })
 })
 
 describe('risk-gated dedicated security pass and CVE dependency fast-track', () => {
