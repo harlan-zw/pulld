@@ -102,6 +102,7 @@ async function buildHttpWorkspaceContext(
   options: {
     incremental?: boolean
     hasSnapshot?: boolean
+    snapshotHeadVerified?: boolean
     metadataPrDiff?: string
     metadataPrDiffTruncated?: boolean
   } = {},
@@ -177,27 +178,31 @@ async function buildHttpWorkspaceContext(
     })
   }
 
-  const changedPaths = new Set<string>()
-  if (activePatch !== null) {
-    for (const relPath of extractChangedPathsFromPatch(activePatch))
-      changedPaths.add(relPath)
-  }
-  if (contextJson !== null) {
-    for (const relPath of extractChangedPathsFromContextJson(contextJson))
-      changedPaths.add(relPath)
-  }
+  // Only include changed-file excerpts from workspaceDir when the snapshot checkout was
+  // verified at headSha; otherwise send only the verified diff + context to avoid stale files.
+  if (options.snapshotHeadVerified === true) {
+    const changedPaths = new Set<string>()
+    if (activePatch !== null) {
+      for (const relPath of extractChangedPathsFromPatch(activePatch))
+        changedPaths.add(relPath)
+    }
+    if (contextJson !== null) {
+      for (const relPath of extractChangedPathsFromContextJson(contextJson))
+        changedPaths.add(relPath)
+    }
 
-  let includedFiles = 0
-  for (const relPath of changedPaths) {
-    if (includedFiles >= MAX_HTTP_CHANGED_FILES || usedChars >= MAX_HTTP_WORKSPACE_CONTEXT_CHARS - 256)
-      break
-    if (relPath.startsWith('.pulld-') || relPath === '.git' || relPath.startsWith('.git/'))
-      continue
-    const fileContent = await readSafeWorkspaceTextFile(workspaceDir, relPath, MAX_HTTP_CHANGED_FILE_CHARS)
-    if (fileContent === null)
-      continue
-    appendSection(`Workspace File: ${relPath}`, fileContent)
-    includedFiles += 1
+    let includedFiles = 0
+    for (const relPath of changedPaths) {
+      if (includedFiles >= MAX_HTTP_CHANGED_FILES || usedChars >= MAX_HTTP_WORKSPACE_CONTEXT_CHARS - 256)
+        break
+      if (relPath.startsWith('.pulld-') || relPath === '.git' || relPath.startsWith('.git/'))
+        continue
+      const fileContent = await readSafeWorkspaceTextFile(workspaceDir, relPath, MAX_HTTP_CHANGED_FILE_CHARS)
+      if (fileContent === null)
+        continue
+      appendSection(`Workspace File: ${relPath}`, fileContent)
+      includedFiles += 1
+    }
   }
 
   if (sections.length === 0)
@@ -534,6 +539,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
         {
           incremental: ctx.job.metadata?.incremental === true,
           hasSnapshot: Boolean(ctx.job.snapshotUrl?.trim()),
+          snapshotHeadVerified: ctx.job.metadata?.snapshotHeadVerified === true,
           ...(typeof ctx.job.metadata?.prDiff === 'string' ? { metadataPrDiff: ctx.job.metadata.prDiff } : {}),
           ...(ctx.job.metadata?.prDiffTruncated === true ? { metadataPrDiffTruncated: true } : {}),
         },

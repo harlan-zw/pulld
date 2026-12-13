@@ -3005,16 +3005,22 @@ describe('startPulldDaemon', () => {
     const stateDir = await mkdtemp(join(tmpdir(), 'pulld-daemon-persist-state-'))
     const pendingFile = join(stateDir, 'pending-containers.json')
     try {
-      // Run 1: container removal fails across initial cleanup and shutdown, so ID is persisted to 0600 JSON.
+      // Run 1: container ID is persisted to 0600 JSON BEFORE launch (inside wrapCommand),
+      // and remains persisted across failed cleanup/shutdown.
       const sockets1: MockWebSocket[] = []
       let capturedContainerId = ''
+      let persistedBeforeLaunch: string[] = []
       const driver: AgentDriver = {
         id: 'codex',
         probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
         run: async (ctx) => {
           const wrapped = ctx.sandbox.wrapCommand?.('codex', ['exec', '-'], {})
-          if (wrapped)
+          if (wrapped) {
             capturedContainerId = wrapped.args[wrapped.args.indexOf('--name') + 1] ?? ''
+            // Must already be persisted on disk synchronously before spawn launches docker run.
+            if (existsSync(pendingFile))
+              persistedBeforeLaunch = JSON.parse(await readFile(pendingFile, 'utf8')) as string[]
+          }
           return ok({ finalText: 'done', proposals: [] })
         },
         resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
@@ -3057,6 +3063,7 @@ describe('startPulldDaemon', () => {
       await handle1.stop()
 
       expect(capturedContainerId).toMatch(/^pulld-job-persist-01-/)
+      expect(persistedBeforeLaunch).toEqual([capturedContainerId])
       expect(existsSync(pendingFile)).toBe(true)
       const fileStat = await stat(pendingFile)
       expect(fileStat.mode & 0o777).toBe(0o600)

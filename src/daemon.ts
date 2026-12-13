@@ -16,6 +16,7 @@ import type { PreparedSandbox, SandboxBackend } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { homedir, hostname as osHostname, tmpdir } from 'node:os'
@@ -547,6 +548,33 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
   }
 
+  const persistPendingContainersSync = (): void => {
+    if (!pendingContainersFilePath || !effectiveStateDir)
+      return
+    const ids = [...persistedPendingContainers]
+    try {
+      if (ids.length === 0) {
+        rmSync(pendingContainersFilePath, { force: true })
+        return
+      }
+      mkdirSync(effectiveStateDir, { recursive: true, mode: 0o700 })
+      writeFileSync(pendingContainersFilePath, `${JSON.stringify(ids, null, 2)}\n`, { mode: 0o600 })
+      chmodSync(pendingContainersFilePath, 0o600)
+    }
+    catch (error: unknown) {
+      if (!loggedStateDirReadOnly) {
+        loggedStateDirReadOnly = true
+        const message = error instanceof Error ? error.message : String(error)
+        log(`Unable to persist pending Docker container list in "${effectiveStateDir}" (${message}); continuing in memory.`)
+      }
+    }
+  }
+
+  const recordScheduledContainer = (containerId: string): void => {
+    persistedPendingContainers.add(containerId)
+    persistPendingContainersSync()
+  }
+
   const persistPendingContainers = async (): Promise<void> => {
     if (!pendingContainersFilePath || !effectiveStateDir)
       return
@@ -671,22 +699,36 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     jobId: string,
     contextLabel: string,
   ): Promise<void> => {
+    const trackedBeforeCleanup = [...targetSandbox.dockerContainers]
     await targetSandbox.cleanup().catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error)
       log(`Sandbox cleanup failed ${contextLabel} for job ${jobId}: ${message}`)
     })
+    const remainingSet = new Set(targetSandbox.dockerContainers)
+    let persistedChanged = false
+    for (const id of trackedBeforeCleanup) {
+      if (!remainingSet.has(id) && persistedPendingContainers.delete(id))
+        persistedChanged = true
+    }
     if (targetSandbox.dockerContainers.length > 0) {
       for (const id of targetSandbox.dockerContainers) {
         pendingContainerCleanups.set(id, {
           stopContainers: targetSandbox.stopContainers,
           attempts: 0,
         })
-        persistedPendingContainers.add(id)
+        if (!persistedPendingContainers.has(id)) {
+          persistedPendingContainers.add(id)
+          persistedChanged = true
+        }
       }
-      await persistPendingContainers()
+      if (persistedChanged)
+        await persistPendingContainers()
       log(`Scheduling retry to remove Docker container(s) for job ${jobId}: ${targetSandbox.dockerContainers.join(', ')}.`)
       scheduleContainerCleanupRetry()
+      return
     }
+    if (persistedChanged)
+      await persistPendingContainers()
   }
 
   const bufferOutboundFrame = (frame: DaemonToRelayFrame): void => {
@@ -1331,6 +1373,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
         ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
         ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
+        onContainerScheduled: recordScheduledContainer,
       })
       if (entry.cancelled) {
         if (sandboxResult._tag === 'Ok')
@@ -1517,6 +1560,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
                   ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
                   ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
+                  onContainerScheduled: recordScheduledContainer,
                 })
                 if (entry.cancelled) {
                   if (freshSandboxResult._tag === 'Ok')

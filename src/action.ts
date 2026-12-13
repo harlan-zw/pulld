@@ -72,6 +72,7 @@ import {
   findOpenPullRequestByHeadSha,
   formatStatePromptInstructions,
   inspectBotPrComments,
+  isWorkspaceCheckedOutAtSha,
   loadStateIssue,
   toStateIssueJson,
   verifyGitCommitRangeBinaryStatus,
@@ -2875,7 +2876,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // 2. Build and upload stripped snapshot unless skipped.
   let snapshotUrl: string | undefined
+  let snapshotHeadVerified: boolean | undefined
   if (!options.skipSnapshot && options.workspaceDir) {
+    snapshotHeadVerified = await isWorkspaceCheckedOutAtSha(options.workspaceDir, options.headSha)
     const built = await buildStrippedSnapshot({
       workspaceDir: options.workspaceDir,
       ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
@@ -3041,6 +3044,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     || allowIncrementalCoverage
     || metadataPrDiff !== undefined
     || metadataPrDiffTruncated
+    || snapshotHeadVerified !== undefined
   )
     ? {
         ...(baseMetadata ?? {}),
@@ -3048,6 +3052,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(allowIncrementalCoverage ? { incremental: true } : {}),
         ...(metadataPrDiff !== undefined ? { prDiff: metadataPrDiff } : {}),
         ...(metadataPrDiffTruncated ? { prDiffTruncated: true } : {}),
+        ...(snapshotHeadVerified !== undefined ? { snapshotHeadVerified } : {}),
       }
     : baseMetadata
 

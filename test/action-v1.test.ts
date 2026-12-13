@@ -2215,6 +2215,7 @@ describe('pulld action v1', () => {
     expect(res._tag).toBe('Ok')
     expect(submittedMetadata?.incremental).toBeUndefined()
     expect(submittedMetadata?.passType).toBe('security')
+    expect(submittedMetadata?.snapshotHeadVerified).toBe(true)
     expect(submittedPrompt).not.toContain('Incremental review:')
     expect(uploadedArchive).not.toBeNull()
 
@@ -2250,9 +2251,11 @@ describe('pulld action v1', () => {
     await execFileAsync('git', ['commit', '-am', 'stale head'], { cwd: repoDir })
 
     let uploadedArchive: Uint8Array | null = null
+    let submittedMetadata: Record<string, unknown> | undefined
     const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
       if (method === 'GET' && url.endsWith('/pulls/80')) {
         return new Response(JSON.stringify({
           number: 80,
@@ -2272,8 +2275,10 @@ describe('pulld action v1', () => {
         uploadedArchive = init?.body instanceof Uint8Array ? init.body : null
         return new Response(JSON.stringify({ url }), { status: 200 })
       }
-      if (method === 'POST' && url.endsWith('/v1/jobs'))
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        submittedMetadata = body?.metadata as Record<string, unknown> | undefined
         return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
       return new Response('{}', { status: 404 })
     }) as unknown as typeof globalThis.fetch
 
@@ -2298,6 +2303,7 @@ describe('pulld action v1', () => {
     })
 
     expect(res._tag).toBe('Ok')
+    expect(submittedMetadata?.snapshotHeadVerified).toBe(false)
     expect(uploadedArchive).not.toBeNull()
     const extractDir = await mkdtemp(join(tmpdir(), 'pulld-sec-sha-extract-'))
     tempDirs.push(extractDir)

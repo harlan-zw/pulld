@@ -1484,6 +1484,7 @@ export interface PrepareSandboxOptions {
   requireSandbox?: boolean
   baseTempDir?: string
   removeContainer?: (containerName: string) => Promise<boolean | void>
+  onContainerScheduled?: (containerName: string) => void
 }
 
 export interface PreparedSandbox {
@@ -1810,6 +1811,7 @@ export async function prepareJobSandbox(
       wrapCommand = (command: string, args: string[], env: Record<string, string>) => {
         const containerName = `pulld-${safeJobSlug}-${randomUUID().slice(0, 8)}`
         activeDockerContainers.push(containerName)
+        options.onContainerScheduled?.(containerName)
         return buildDockerCommand({
           workspaceDir,
           agentConfigDir,

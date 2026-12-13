@@ -1837,7 +1837,8 @@ describe('http driver', () => {
         expect(oversizedRes.error.message).toContain('full review coverage')
       }
 
-      // 1. Non-incremental review ignores any PR-committed .pulld-incremental.patch and uses .pulld-diff.patch
+      // 1. Non-incremental review ignores any PR-committed .pulld-incremental.patch and uses .pulld-diff.patch;
+      // without metadata.snapshotHeadVerified === true, workspace file excerpts are omitted.
       const { ctx: fullCtx } = makeContext({
         trustTier: 'trusted',
         job: makeJob({ allowedOutputs: ['comment', 'post_review'] }),
@@ -1850,11 +1851,15 @@ describe('http driver', () => {
       expect(fullUserMsg).toContain('### .pulld-diff.patch')
       expect(fullUserMsg).toContain('+full')
       expect(fullUserMsg).not.toContain('### .pulld-incremental.patch')
+      expect(fullUserMsg).not.toContain('### Workspace File:')
 
-      // 2. Trusted incremental review (metadata.incremental === true) prefers .pulld-incremental.patch
+      // 2. Trusted incremental review with snapshotHeadVerified: true includes .pulld-incremental.patch + file excerpts
       const { ctx, events } = makeContext({
         trustTier: 'trusted',
-        job: makeJob({ allowedOutputs: ['comment', 'post_review'], metadata: { incremental: true } }),
+        job: makeJob({
+          allowedOutputs: ['comment', 'post_review'],
+          metadata: { incremental: true, snapshotHeadVerified: true },
+        }),
         sandbox: { workspaceDir: wsDir, agentConfigDir: '/tmp/cfg', mcps: {} },
       })
       const runRes = await driver.run(ctx)

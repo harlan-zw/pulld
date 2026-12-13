@@ -310,6 +310,20 @@ export function buildIncrementalExcludePathspecs(ignorePaths?: readonly string[]
 
 export const MAX_CAPTURED_PR_DIFF_CHARS = 200_000
 
+export async function isWorkspaceCheckedOutAtSha(
+  workspaceDir: string,
+  headSha: string | undefined,
+): Promise<boolean> {
+  if (!headSha || !GIT_SHA_PATTERN.test(headSha.trim()))
+    return false
+  const checkedOut = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+    cwd: workspaceDir,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024,
+  }).then(r => r.stdout.trim(), () => null)
+  return checkedOut !== null && checkedOut.toLowerCase() === headSha.trim().toLowerCase()
+}
+
 export interface CapturedPullRequestDiff {
   diff: string
   truncated: boolean
