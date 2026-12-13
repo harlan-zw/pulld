@@ -2,6 +2,7 @@ import type { ActionWebSocket } from '../src/action.ts'
 import type { ClientToRelayFrame, JobEvent, JobEventPayload, RelayToClientFrame, SafeOutputProposal } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1911,6 +1912,7 @@ describe('pulld action v1', () => {
     const patchedBodies: string[] = []
     let uploadedArchive: Uint8Array | null = null
     let submittedPrompt = ''
+    let submittedMetadata: Record<string, unknown> | undefined
 
     const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -1956,6 +1958,7 @@ describe('pulld action v1', () => {
       }
       if (method === 'POST' && url.endsWith('/v1/jobs')) {
         submittedPrompt = String(body?.prompt ?? '')
+        submittedMetadata = body?.metadata as Record<string, unknown> | undefined
         return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
       }
       return new Response('{}', { status: 404 })
@@ -1995,6 +1998,7 @@ describe('pulld action v1', () => {
     expect(patchedBodies[1]).toContain('<sub>Previous: Blocked · 1 issue to fix before merge</sub>')
 
     // 2. Prompt and .pulld-context.json received incremental review diff since reviewedSha
+    expect(submittedMetadata?.incremental).toBe(true)
     expect(submittedPrompt).toContain(`Incremental review: focus on changes since \`${reviewedSha.slice(0, 7)}\``)
     expect(uploadedArchive).not.toBeNull()
 
@@ -2019,6 +2023,105 @@ describe('pulld action v1', () => {
     const rawIncrementalPatch = await readFile(join(extractDir, '.pulld-incremental.patch'), 'utf8')
     expect(rawIncrementalPatch).toContain('-export const version = 2')
     expect(rawIncrementalPatch).toContain('+export const version = 3')
+  })
+
+  it('omits metadata.incremental and .pulld-incremental.patch when FullReviewRequired triggers', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-full-req-repo-'))
+    tempDirs.push(repoDir)
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 1\n', 'utf8')
+    await execFileAsync('git', ['add', 'app.ts'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+
+    await execFileAsync('git', ['checkout', '-b', 'feat/full-req'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 2\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'first pr commit'], { cwd: repoDir })
+    const reviewedSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    // Touching a workflow file forces FullReviewRequired even when a prior reviewedSha exists.
+    await mkdir(join(repoDir, '.github', 'workflows'), { recursive: true })
+    await writeFile(join(repoDir, '.github', 'workflows', 'ci.yml'), 'name: CI\n', 'utf8')
+    await execFileAsync('git', ['add', '.github/workflows/ci.yml'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'add workflow'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+    const mainBaseSha = (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
+
+    let uploadedArchive: Uint8Array | null = null
+    let submittedMetadata: Record<string, unknown> | undefined
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.endsWith('/pulls/78')) {
+        return new Response(JSON.stringify({
+          number: 78,
+          state: 'open',
+          base: { ref: 'main', sha: mainBaseSha },
+          head: { ref: 'feat/full-req', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/78/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'app.ts', status: 'modified', additions: 1, deletions: 1 },
+          { filename: '.github/workflows/ci.yml', status: 'added', additions: 1, deletions: 0 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/78/comments')) {
+        return new Response(JSON.stringify([
+          {
+            id: 7801,
+            user: { login: 'github-actions[bot]' },
+            body: [
+              '<!-- pulld:overview:pr-78 -->',
+              `<!-- pulld:reviewed-sha:${reviewedSha} -->`,
+              '🟢 **Ready** · no blocking issues',
+            ].join('\n'),
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'PATCH' && url.includes('/issues/comments/7801'))
+        return new Response(JSON.stringify({ id: 7801 }), { status: 200 })
+      if (method === 'PUT' && url.includes('/v1/snapshots/')) {
+        uploadedArchive = init?.body instanceof Uint8Array ? init.body : null
+        return new Response(JSON.stringify({ url }), { status: 200 })
+      }
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        submittedMetadata = body?.metadata as Record<string, unknown> | undefined
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      prNumber: 78,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(submittedMetadata?.incremental).toBeUndefined()
+    expect(uploadedArchive).not.toBeNull()
+
+    const extractDir = await mkdtemp(join(tmpdir(), 'pulld-full-req-extract-'))
+    tempDirs.push(extractDir)
+    const archivePath = join(extractDir, 'snap.tar.gz')
+    await writeFile(archivePath, Buffer.from(uploadedArchive!))
+    await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
+    expect(existsSync(join(extractDir, '.pulld-diff.patch'))).toBe(true)
+    expect(existsSync(join(extractDir, '.pulld-incremental.patch'))).toBe(false)
   })
 
   it('mirrors pulld / review Check Run via appAuth, injects revert/review_comment context, and formats new summary outputs', async () => {

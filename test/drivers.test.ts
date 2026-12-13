@@ -1798,10 +1798,11 @@ describe('http driver', () => {
       await writeFile(join(wsDir, 'src/app.ts'), 'export const state = "incremental"\n', 'utf8')
       await writeFile(join(oversizedWsDir, '.pulld-diff.patch'), `diff --git a/big.ts b/big.ts\n+${'x'.repeat(70_000)}\n`, 'utf8')
 
-      // Fails closed on post_review when workspaceDir has no readable diff or context and prompt has no inline diff
+      // Fails closed on post_review when workspaceDir has no diff file, even if prompt has inline diff text
       const { ctx: missingCtx } = makeContext({
         trustTier: 'trusted',
         job: makeJob({ allowedOutputs: ['post_review'] }),
+        userPrompt: 'Review this:\ndiff --git a/foo.ts b/foo.ts\n@@ -1 +1 @@\n-old\n+new\n',
         sandbox: { workspaceDir: emptyWsDir, agentConfigDir: '/tmp/cfg', mcps: {} },
       })
       const missingRes = await driver.run(missingCtx)
@@ -1811,7 +1812,16 @@ describe('http driver', () => {
         expect(missingRes.error.message).toContain('.pulld-diff.patch')
       }
 
-      // Fails closed on post_review when the diff exceeds HTTP context budget (complete diff coverage required)
+      // Fails closed on post_review when only .pulld-context.json exists without a diff file
+      await writeFile(join(emptyWsDir, '.pulld-context.json'), JSON.stringify({ prNumber: 42 }), 'utf8')
+      const contextOnlyRes = await driver.run(missingCtx)
+      expect(contextOnlyRes._tag).toBe('Err')
+      if (contextOnlyRes._tag === 'Err') {
+        expect(contextOnlyRes.error._tag).toBe('Permanent')
+        expect(contextOnlyRes.error.message).toContain('.pulld-diff.patch')
+      }
+
+      // Fails closed on post_review when the diff exceeds HTTP provider limit (full coverage required)
       const { ctx: oversizedCtx } = makeContext({
         trustTier: 'trusted',
         job: makeJob({ allowedOutputs: ['post_review'] }),
@@ -1821,7 +1831,7 @@ describe('http driver', () => {
       expect(oversizedRes._tag).toBe('Err')
       if (oversizedRes._tag === 'Err') {
         expect(oversizedRes.error._tag).toBe('Permanent')
-        expect(oversizedRes.error.message).toContain('complete diff coverage')
+        expect(oversizedRes.error.message).toContain('full review coverage')
       }
 
       // 1. Non-incremental review ignores any PR-committed .pulld-incremental.patch and uses .pulld-diff.patch

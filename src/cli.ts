@@ -751,7 +751,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       if (rawEnvSandbox && rawEnvSandbox !== 'auto' && !VALID_SANDBOX_BACKENDS.has(rawEnvSandbox as SandboxBackend)) {
         return emitError({
           _tag: 'Configuration',
-          message: `Unsupported PULLD_SANDBOX value "${rawEnvSandbox}". Expected one of: auto, bwrap, seatbelt, docker, none.`,
+          message: `Unknown PULLD_SANDBOX value "${rawEnvSandbox}". Set auto, bwrap, seatbelt, docker, or none.`,
         }, command.json)
       }
       const requestedSandbox: SandboxBackend | 'auto' = command.sandbox ?? (rawEnvSandbox as SandboxBackend | 'auto' | undefined) ?? 'auto'

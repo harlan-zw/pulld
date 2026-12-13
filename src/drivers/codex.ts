@@ -531,7 +531,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           kind: 'codex',
           id: 'codex',
           ready: false,
-          detail: 'Codex inside a per-job sandbox requires OPENAI_API_KEY or CODEX_API_KEY (operator auth.json is never copied into job sandboxes).',
+          detail: 'Codex in a sandbox requires OPENAI_API_KEY or CODEX_API_KEY. Pulld does not copy host auth.json into job sandboxes.',
         })
       }
       return new Promise<DaemonDriverStatus>((resolveStatus) => {

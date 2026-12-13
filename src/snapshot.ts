@@ -44,6 +44,9 @@ const STRIPPED_EXACT_FILES = new Set([
   'opencode.json',
   'opencode.jsonc',
   '.env',
+  '.pulld-diff.patch',
+  '.pulld-incremental.patch',
+  '.pulld-context.json',
 ])
 
 export const MAX_SNAPSHOT_FILE_BYTES = 1 * 1024 * 1024

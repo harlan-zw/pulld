@@ -79,7 +79,7 @@ export async function probeBinaryInDockerImage(
     },
   ).then(
     () => ({ ready: true, detail: `Available in Docker image ${image}.` }),
-    () => ({ ready: false, detail: `CLI "${binary}" not found in Docker image "${image}".` }),
+    () => ({ ready: false, detail: `Agent provider CLI "${binary}" not found in Docker image "${image}".` }),
   )
 }
 
@@ -99,7 +99,7 @@ function withDockerImageProbe(
           kind: 'codex',
           id: 'codex',
           ready: false,
-          detail: 'Codex inside a per-job sandbox requires OPENAI_API_KEY or CODEX_API_KEY (operator auth.json is never copied into job sandboxes).',
+          detail: 'Codex in a sandbox requires OPENAI_API_KEY or CODEX_API_KEY. Pulld does not copy host auth.json into job sandboxes.',
         }
       }
       const checked = await probeFn(dockerImage, driver.id, signal)

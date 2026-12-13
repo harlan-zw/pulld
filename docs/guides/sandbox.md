@@ -117,8 +117,9 @@ Expected output ends with `SANDBOX_OK` and lists only `.claude`, `.codex`, and `
 
 ## Option 2: Hardened container (`docker run`)
 
-Use Docker on macOS, Windows (WSL2 or Docker Desktop), or Linux hosts where `bwrap` is unavailable.
-Build from the repository `Dockerfile` (Node.js 24, `pulld`, `git`, and `bubblewrap` for per-job isolation inside the container), then run it with a read-only root filesystem, dropped capabilities, and scoped mounts:
+Use Docker on macOS, Windows (WSL2 or Docker Desktop), or Linux hosts without `bwrap`.
+Build the repository `Dockerfile`. It includes Node.js 24, `pulld`, `git`, and `bubblewrap` for per-job isolation.
+Run the container with a read-only root filesystem, dropped capabilities, and scoped mounts:
 
 ```bash
 docker run --rm -it \
@@ -135,11 +136,12 @@ docker run --rm -it \
   start --profile /home/pulld/.config/pulld/profile.yaml
 ```
 
-`pulld start` fails closed if nested `bwrap` cannot create user namespaces inside your container runtime.
-Only pass `-e PULLD_OUTER_SANDBOX=1` when you intentionally rely on the container itself as the outer isolation boundary.
-To run per-job Docker isolation from a host daemon (`--sandbox docker`), pass `--docker-image <image>` (or `PULLD_SANDBOX_DOCKER_IMAGE`) pointing to an image that includes your chosen agent CLI.
+If your container runtime blocks nested `bwrap` user namespaces, `pulld start` exits with an error.
+If you rely on the container itself for isolation, pass `-e PULLD_OUTER_SANDBOX=1`.
+To run per-job Docker isolation from a host daemon, pass `--sandbox docker --docker-image <image>`.
+The image must include your chosen agent provider CLI.
 
-Create `~/.claude` and `~/.codex` on the host before starting the container so Docker does not create root-owned directories.
+Create `~/.claude` and `~/.codex` on the host before starting Docker so those mounts stay owned by your user.
 Never mount host `~/.ssh`, `~/.config/gh`, repositories, or `daemon.env` into the container.
 
 ## Troubleshooting

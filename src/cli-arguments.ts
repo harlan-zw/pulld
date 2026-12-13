@@ -405,7 +405,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       if (rawSandbox !== undefined && rawSandbox !== 'auto' && !VALID_SANDBOX_BACKENDS.has(rawSandbox as SandboxBackend)) {
         return err({
           _tag: 'Configuration',
-          message: `Unsupported --sandbox value "${rawSandbox}". Expected one of: auto, bwrap, seatbelt, docker, none.`,
+          message: `Unknown --sandbox value "${rawSandbox}". Use auto, bwrap, seatbelt, docker, or none.`,
         })
       }
       const relayUrl = tokens.value.values.get('--relay')

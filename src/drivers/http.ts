@@ -31,7 +31,6 @@ const MAX_HTTP_CONTEXT_JSON_CHARS = 16_000
 const MAX_HTTP_PATCH_CHARS = 64_000
 const MAX_HTTP_CHANGED_FILE_CHARS = 12_000
 const MAX_HTTP_CHANGED_FILES = 16
-const INLINE_DIFF_RE = /(?:^|\n)(?:diff --git |@@ -\d+)/
 
 async function readSafeWorkspaceTextFile(
   workspaceDir: string,
@@ -99,7 +98,6 @@ function extractChangedPathsFromContextJson(rawJson: string): string[] {
 
 async function buildHttpWorkspaceContext(
   workspaceDir: string,
-  userPrompt: string,
   allowedOutputs: readonly SafeOutputType[],
   options: { incremental?: boolean } = {},
 ): Promise<Result<string, TaskFailure>> {
@@ -138,7 +136,7 @@ async function buildHttpWorkspaceContext(
     if (isReview && activePatch.length > MAX_HTTP_PATCH_CHARS) {
       return err({
         _tag: 'Permanent',
-        message: 'PR diff exceeds HTTP driver context budget; complete diff coverage is required for review.',
+        message: 'PR diff exceeds the HTTP agent provider limit. Use a CLI agent provider for full review coverage.',
       })
     }
     const boundedPatch = activePatch.length <= MAX_HTTP_PATCH_CHARS
@@ -150,11 +148,12 @@ async function buildHttpWorkspaceContext(
   if (contextJson !== null)
     appendSection('.pulld-context.json', contextJson)
 
-  const hasDiffOrContext = contextJson !== null || activePatch !== null
-  if (isReview && !hasDiffOrContext && !INLINE_DIFF_RE.test(userPrompt)) {
+  if (isReview && activePatch === null) {
     return err({
       _tag: 'Permanent',
-      message: 'HTTP review job has no readable diff or context (.pulld-diff.patch, .pulld-incremental.patch, or .pulld-context.json) in workspaceDir.',
+      message: isIncremental
+        ? 'HTTP review requires a complete .pulld-incremental.patch or .pulld-diff.patch file in the workspace.'
+        : 'HTTP review requires a complete .pulld-diff.patch file in the workspace.',
     })
   }
 
@@ -201,17 +200,17 @@ function truncateSummary(text: string): string {
 function normalizeHttpBaseUrl(raw: string | undefined): Result<string, TaskFailure> {
   const trimmed = raw?.trim() ?? ''
   if (!trimmed)
-    return err({ _tag: 'Configuration', message: 'Set PULLD_HTTP_BASE_URL or OLLAMA_HOST to enable the HTTP driver.' })
+    return err({ _tag: 'Configuration', message: 'Set PULLD_HTTP_BASE_URL or OLLAMA_HOST to enable the HTTP agent provider.' })
   const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`
   let parsed: URL
   try {
     parsed = new URL(withScheme)
   }
   catch {
-    return err({ _tag: 'Configuration', message: `Invalid HTTP driver base URL: "${trimmed}".` })
+    return err({ _tag: 'Configuration', message: `Invalid HTTP agent provider URL "${trimmed}". Use a valid http:// or https:// address.` })
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
-    return err({ _tag: 'Configuration', message: `Unsupported HTTP driver protocol "${parsed.protocol}". Use http:// or https://.` })
+    return err({ _tag: 'Configuration', message: `Unsupported URL protocol "${parsed.protocol}". Use http:// or https://.` })
   return ok(parsed.toString().replace(/\/+$/, ''))
 }
 
@@ -311,16 +310,16 @@ function extractErrorMessage(bodyText: string): string {
 function classifyHttpErrorStatus(status: number, diagnostic: string): Result<never, TaskFailure> {
   const clean = redactSecrets(diagnostic).trim()
   if (isContentPolicyRefusal(clean))
-    return err({ _tag: 'ContentPolicy', message: 'HTTP provider refused the request under its content policy.' })
+    return err({ _tag: 'ContentPolicy', message: 'HTTP agent provider refused the request under its content policy.' })
   if (status === 401 || status === 403)
-    return err({ _tag: 'Authorization', message: `HTTP provider authentication failed (HTTP ${status}). Check PULLD_HTTP_API_KEY.` })
+    return err({ _tag: 'Authorization', message: `HTTP agent provider rejected credentials (HTTP ${status}). Check PULLD_HTTP_API_KEY.` })
   if (status === 429)
-    return err({ _tag: 'Capacity', message: 'HTTP provider reached its rate or usage limit (HTTP 429). Retry later.' })
+    return err({ _tag: 'Capacity', message: 'HTTP agent provider hit a rate limit (HTTP 429). Retry later.' })
   if (status >= 500 || status === 408)
-    return err({ _tag: 'Transient', message: `HTTP provider returned HTTP ${status}${clean ? `: ${clean}` : '.'}` })
+    return err({ _tag: 'Transient', message: `HTTP agent provider returned HTTP ${status}${clean ? `: ${clean}` : '.'}` })
   if (status === 400 || status === 404 || status === 422)
-    return err({ _tag: 'Configuration', message: `HTTP provider rejected the request (HTTP ${status})${clean ? `: ${clean}` : '.'}` })
-  return err({ _tag: 'Permanent', message: clean || `HTTP provider failed with HTTP ${status}.` })
+    return err({ _tag: 'Configuration', message: `HTTP agent provider rejected the request (HTTP ${status})${clean ? `: ${clean}` : '.'}` })
+  return err({ _tag: 'Permanent', message: clean || `HTTP agent provider failed with HTTP ${status}.` })
 }
 
 /**
@@ -373,7 +372,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
     if (!model) {
       return err({
         _tag: 'Configuration',
-        message: 'HTTP driver requires a model (set job model, PULLD_HTTP_MODEL, or OLLAMA_MODEL).',
+        message: 'HTTP agent provider needs a model name. Set PULLD_HTTP_MODEL or OLLAMA_MODEL.',
       })
     }
 
@@ -482,9 +481,9 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
             if (signal?.aborted)
               return err('Probe cancelled.')
             if (timeoutSignal.aborted)
-              return err('HTTP endpoint probe timed out.')
+              return err('HTTP agent provider probe timed out. Check that the server is running.')
             const message = error instanceof Error ? error.message : String(error)
-            return err(`Cannot reach HTTP endpoint: ${redactSecrets(message)}`)
+            return err(`Cannot reach HTTP agent provider: ${redactSecrets(message)}`)
           })
 
       let res = await checkEndpoint(probeUrl)
@@ -505,13 +504,12 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
         }
       }
       if (res.value.status === 401 || res.value.status === 403)
-        return { kind: 'http', id: 'http', ready: false, detail: `HTTP endpoint rejected credentials (HTTP ${res.value.status}).` }
-      return { kind: 'http', id: 'http', ready: false, detail: `HTTP endpoint probe returned HTTP ${res.value.status}.` }
+        return { kind: 'http', id: 'http', ready: false, detail: `HTTP agent provider rejected credentials (HTTP ${res.value.status}). Check PULLD_HTTP_API_KEY.` }
+      return { kind: 'http', id: 'http', ready: false, detail: `HTTP agent provider probe returned HTTP ${res.value.status}.` }
     },
     async run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
       const workspaceContextRes = await buildHttpWorkspaceContext(
         ctx.sandbox.workspaceDir,
-        ctx.userPrompt,
         ctx.job.allowedOutputs,
         { incremental: ctx.job.metadata?.incremental === true },
       )

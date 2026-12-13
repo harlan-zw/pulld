@@ -438,7 +438,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
       return ok('none')
     return err({
       _tag: 'Configuration',
-      message: 'Sandbox backend "none" requires --unsafe-no-sandbox (or PULLD_UNSAFE_NO_SANDBOX=1) or PULLD_OUTER_SANDBOX=1.',
+      message: 'Sandbox mode "none" is blocked by default. Pass --unsafe-no-sandbox or set PULLD_OUTER_SANDBOX=1.',
     })
   }
 
@@ -446,14 +446,14 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
     if (platform !== 'linux') {
       return err({
         _tag: 'Configuration',
-        message: 'Bubblewrap (bwrap) sandbox is only supported on Linux. Use --sandbox seatbelt on macOS or --sandbox docker.',
+        message: 'Bubblewrap runs only on Linux. On macOS, pass --sandbox seatbelt or --sandbox docker.',
       })
     }
     if (probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
       return ok('bwrap')
     return err({
       _tag: 'Configuration',
-      message: 'Requested sandbox backend "bwrap" is unavailable. Install bubblewrap or run inside an outer sandbox with PULLD_OUTER_SANDBOX=1.',
+      message: 'Bubblewrap (bwrap) is not available on this host. Install bubblewrap, or set PULLD_OUTER_SANDBOX=1 inside a container.',
     })
   }
 
@@ -461,14 +461,14 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
     if (platform !== 'darwin') {
       return err({
         _tag: 'Configuration',
-        message: 'Seatbelt (sandbox-exec) sandbox is only supported on macOS. Use --sandbox bwrap on Linux or --sandbox docker.',
+        message: 'Seatbelt runs only on macOS. On Linux, pass --sandbox bwrap or --sandbox docker.',
       })
     }
     if (probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
       return ok('seatbelt')
     return err({
       _tag: 'Configuration',
-      message: 'Requested sandbox backend "seatbelt" (sandbox-exec) is unavailable on this host.',
+      message: 'Seatbelt (sandbox-exec) is not available on this host. Pass --sandbox docker instead.',
     })
   }
 
@@ -477,19 +477,19 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
     if (!dockerImage) {
       return err({
         _tag: 'Configuration',
-        message: 'Sandbox backend "docker" requires an explicit --docker-image <image> (or PULLD_SANDBOX_DOCKER_IMAGE) containing your agent CLI.',
+        message: 'Docker sandbox needs an image with your agent provider CLI. Pass --docker-image <image> or set PULLD_SANDBOX_DOCKER_IMAGE.',
       })
     }
     if (!probe('docker', ['info', '--format', '{{.ServerVersion}}'])) {
       return err({
         _tag: 'Configuration',
-        message: 'Requested sandbox backend "docker" is unavailable. Start the Docker daemon or choose another sandbox backend.',
+        message: 'Docker is not reachable on this host. Start Docker, or pass --sandbox auto.',
       })
     }
     if (!probe('docker', ['image', 'inspect', dockerImage])) {
       return err({
         _tag: 'Configuration',
-        message: `Docker sandbox image "${dockerImage}" is not available locally. Build or pull an image containing your agent CLI, then retry.`,
+        message: `Docker image "${dockerImage}" is not found locally. Build or pull the image, then run pulld start again.`,
       })
     }
     const binaries = (options.requiredBinaries ?? []).filter(b => /^[\w.-]+$/.test(b))
@@ -498,7 +498,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
       if (!probe('docker', ['run', '--rm', '--entrypoint', '/bin/sh', dockerImage, '-c', checkCmd])) {
         return err({
           _tag: 'Configuration',
-          message: `Docker sandbox image "${dockerImage}" does not contain any configured agent CLI (${binaries.join(', ')}). Build an image with your agent CLI installed or use another sandbox backend.`,
+          message: `Docker image "${dockerImage}" lacks your configured agent provider CLI (${binaries.join(', ')}). Install a CLI in the image, then retry.`,
         })
       }
     }
@@ -520,7 +520,7 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
 
   return err({
     _tag: 'Configuration',
-    message: 'No OS sandbox is available. Install bubblewrap (Linux), run on macOS with sandbox-exec, use --sandbox docker, or set PULLD_OUTER_SANDBOX=1 inside a hardened container. Pass --unsafe-no-sandbox (or PULLD_UNSAFE_NO_SANDBOX=1) only for local development.',
+    message: 'No OS sandbox is available. On Linux, install bubblewrap; on macOS, enable sandbox-exec; or pass --sandbox docker. For local testing only, pass --unsafe-no-sandbox.',
   })
 }
 
@@ -548,13 +548,21 @@ export interface SeatbeltOptions {
   homeDir?: string
 }
 
+export const DOCKER_GUEST_WORKSPACE_DIR = '/pulld/workspace'
+export const DOCKER_GUEST_AGENT_CONFIG_DIR = '/pulld/agent-config'
+export const DOCKER_GUEST_SESSION_DIR = '/pulld/session'
+export const DOCKER_GUEST_TMP_DIR = '/pulld/tmp'
+export const DOCKER_GUEST_TOOL_SOCKET_PATH = '/pulld/run/tool-broker.sock'
+
 export interface DockerSandboxOptions {
   workspaceDir: string
   agentConfigDir: string
   sessionDir?: string
+  tmpDir?: string
   trustTier: TrustTier
   dockerImage: string
   containerName?: string
+  user?: string
   extraRoBinds?: ReadonlyArray<{ host: string, guest?: string }>
   writableAuthDirs?: ReadonlyArray<string>
   unshareNet?: boolean
@@ -956,6 +964,127 @@ const DOCKER_EXCLUDED_HOST_ENV_KEYS = new Set([
   'OLDPWD',
 ])
 
+function isPathStartBoundary(ch: string | undefined): boolean {
+  return (
+    ch === undefined
+    || ch === '"'
+    || ch === '\''
+    || ch === ' '
+    || ch === '\t'
+    || ch === '\n'
+    || ch === '\r'
+    || ch === '='
+    || ch === ','
+    || ch === '['
+    || ch === '{'
+    || ch === ':'
+    || ch === ';'
+    || ch === '('
+  )
+}
+
+function isPathEndBoundary(ch: string | undefined): boolean {
+  return (
+    ch === undefined
+    || ch === '/'
+    || ch === '\\'
+    || ch === '"'
+    || ch === '\''
+    || ch === ' '
+    || ch === '\t'
+    || ch === '\n'
+    || ch === '\r'
+    || ch === ','
+    || ch === '}'
+    || ch === ']'
+    || ch === ':'
+    || ch === ';'
+    || ch === ')'
+  )
+}
+
+function replacePathPrefix(value: string, pattern: string, guest: string, normalizeBackslashes: boolean): string {
+  if (!pattern || !value.includes(pattern))
+    return value
+  let out = ''
+  let cursor = 0
+  while (cursor < value.length) {
+    const idx = value.indexOf(pattern, cursor)
+    if (idx === -1) {
+      out += value.slice(cursor)
+      break
+    }
+    const before = idx > 0 ? value[idx - 1] : undefined
+    const after = value[idx + pattern.length]
+    if (!isPathStartBoundary(before) || !isPathEndBoundary(after)) {
+      out += value.slice(cursor, idx + 1)
+      cursor = idx + 1
+      continue
+    }
+    out += value.slice(cursor, idx) + guest
+    cursor = idx + pattern.length
+    if (normalizeBackslashes && (value[cursor] === '\\' || value[cursor] === '/')) {
+      // Convert trailing Windows separators inside the same path token to POSIX `/`.
+      while (cursor < value.length) {
+        const ch = value[cursor]!
+        if (ch === '"' || ch === '\'' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === ',' || ch === '}' || ch === ']' || ch === ';' || ch === ')')
+          break
+        if (ch === '\\') {
+          if (value[cursor + 1] === '\\')
+            cursor += 2
+          else
+            cursor += 1
+          out += '/'
+        }
+        else {
+          out += ch
+          cursor += 1
+        }
+      }
+    }
+  }
+  return out
+}
+
+function translateHostPathsToGuest(
+  value: string,
+  mappings: ReadonlyArray<{ host: string, guest: string }>,
+): string {
+  let translated = value
+  for (const { host, guest } of mappings) {
+    const trimmedHost = host.length > 1 ? host.replace(/[\\/]+$/, '') : host
+    const isWindowsStyle = trimmedHost.includes('\\')
+    if (isWindowsStyle) {
+      const jsonEscaped = trimmedHost.replace(/\\/g, '\\\\')
+      translated = replacePathPrefix(translated, jsonEscaped, guest, true)
+    }
+    translated = replacePathPrefix(translated, trimmedHost, guest, isWindowsStyle)
+  }
+  return translated
+}
+
+function addHostGuestMapping(
+  mappings: Array<{ host: string, guest: string }>,
+  hostPath: string,
+  guestPath: string,
+): void {
+  const seen = new Set(mappings.map(entry => entry.host))
+  if (!seen.has(hostPath)) {
+    mappings.push({ host: hostPath, guest: guestPath })
+    seen.add(hostPath)
+  }
+  if (existsSync(hostPath)) {
+    try {
+      const realHost = realpathSync(hostPath)
+      if (!seen.has(realHost))
+        mappings.push({ host: realHost, guest: guestPath })
+    }
+    catch {
+      // Ignore realpath failures for ephemeral or synthetic test paths.
+    }
+  }
+}
+
 export function buildDockerCommand(
   options: DockerSandboxOptions,
   command: string,
@@ -967,7 +1096,11 @@ export function buildDockerCommand(
   const resolvedHome = resolve(getEffectiveHome())
   const image = options.dockerImage.trim()
   if (!image)
-    throw new Error('Docker sandbox requires a non-empty dockerImage containing the agent CLI.')
+    throw new Error('Docker sandbox needs an image with your agent provider CLI.')
+
+  const pathMappings: Array<{ host: string, guest: string }> = []
+  addHostGuestMapping(pathMappings, resolvedWorkspace, DOCKER_GUEST_WORKSPACE_DIR)
+  addHostGuestMapping(pathMappings, resolvedAgentConfig, DOCKER_GUEST_AGENT_CONFIG_DIR)
 
   const dockerArgs: string[] = [
     'run',
@@ -978,37 +1111,65 @@ export function buildDockerCommand(
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
     '--tmpfs',
-    '/tmp:rw,noexec,nosuid',
+    '/tmp:rw,noexec,nosuid,mode=1777',
   ]
+
+  const containerUser = options.user?.trim()
+    || (typeof process.getuid === 'function' && typeof process.getgid === 'function'
+      ? `${process.getuid()}:${process.getgid()}`
+      : undefined)
+  if (containerUser)
+    dockerArgs.push('--user', containerUser)
 
   if (options.unshareNet === true)
     dockerArgs.push('--network=none')
 
-  dockerArgs.push('-v', `${resolvedWorkspace}:${resolvedWorkspace}:rw`)
-  dockerArgs.push('-v', `${resolvedAgentConfig}:${resolvedAgentConfig}:ro`)
+  dockerArgs.push('-v', `${resolvedWorkspace}:${DOCKER_GUEST_WORKSPACE_DIR}:rw`)
+  dockerArgs.push('-v', `${resolvedAgentConfig}:${DOCKER_GUEST_AGENT_CONFIG_DIR}:ro`)
 
   if (options.sessionDir && options.sessionDir.trim().length > 0) {
     const resolvedSession = resolve(options.sessionDir)
-    if (resolvedSession !== '/' && resolvedSession !== resolvedHome)
-      dockerArgs.push('-v', `${resolvedSession}:${resolvedSession}:rw`)
+    if (resolvedSession !== '/' && resolvedSession !== resolvedHome) {
+      dockerArgs.push('-v', `${resolvedSession}:${DOCKER_GUEST_SESSION_DIR}:rw`)
+      addHostGuestMapping(pathMappings, resolvedSession, DOCKER_GUEST_SESSION_DIR)
+    }
+  }
+
+  if (options.tmpDir && options.tmpDir.trim().length > 0) {
+    const resolvedTmp = resolve(options.tmpDir)
+    if (resolvedTmp !== '/' && resolvedTmp !== resolvedHome) {
+      dockerArgs.push('-v', `${resolvedTmp}:${DOCKER_GUEST_TMP_DIR}:rw`)
+      addHostGuestMapping(pathMappings, resolvedTmp, DOCKER_GUEST_TMP_DIR)
+    }
+  }
+  else {
+    dockerArgs.push('--tmpfs', `${DOCKER_GUEST_TMP_DIR}:rw,noexec,nosuid,mode=1777`)
   }
 
   if (options.extraRoBinds) {
+    let extraIndex = 0
     for (const bind of options.extraRoBinds) {
       const hostPath = resolve(bind.host)
       if (hostPath === '/' || hostPath === resolvedHome)
         continue
-      const guestPath = bind.guest ? resolve(bind.guest) : hostPath
+      const guestPath = bind.guest?.trim()
+        || (hostPath.startsWith('/') ? hostPath : `/pulld/ro/${extraIndex++}`)
       dockerArgs.push('-v', `${hostPath}:${guestPath}:ro`)
+      if (guestPath !== hostPath)
+        addHostGuestMapping(pathMappings, hostPath, guestPath)
     }
   }
 
   if (options.writableAuthDirs) {
+    let authIndex = 0
     for (const authDir of options.writableAuthDirs) {
       const resolvedAuth = resolve(authDir)
       if (resolvedAuth === '/' || resolvedAuth === resolvedHome)
         continue
-      dockerArgs.push('-v', `${resolvedAuth}:${resolvedAuth}:rw`)
+      const guestAuth = resolvedAuth.startsWith('/') ? resolvedAuth : `/pulld/auth/${authIndex++}`
+      dockerArgs.push('-v', `${resolvedAuth}:${guestAuth}:rw`)
+      if (guestAuth !== resolvedAuth)
+        addHostGuestMapping(pathMappings, resolvedAuth, guestAuth)
     }
   }
 
@@ -1021,23 +1182,38 @@ export function buildDockerCommand(
     && existsSync(toolSocketPath)
   ) {
     const resolvedSocket = resolve(toolSocketPath)
-    dockerArgs.push('-v', `${resolvedSocket}:${resolvedSocket}:rw`)
+    dockerArgs.push('-v', `${resolvedSocket}:${DOCKER_GUEST_TOOL_SOCKET_PATH}:rw`)
+    addHostGuestMapping(pathMappings, resolvedSocket, DOCKER_GUEST_TOOL_SOCKET_PATH)
   }
 
-  for (const key of Object.keys(env)) {
+  pathMappings.sort((a, b) => b.host.length - a.host.length)
+
+  const translatedEnv: Record<string, string> = {}
+  for (const [key, value] of Object.entries(env))
+    translatedEnv[key] = translateHostPathsToGuest(value, pathMappings)
+  translatedEnv.TMPDIR = DOCKER_GUEST_TMP_DIR
+
+  const forwardedEnvKeys = new Set<string>()
+  for (const key of Object.keys(translatedEnv)) {
     if (DOCKER_EXCLUDED_HOST_ENV_KEYS.has(key))
       continue
+    forwardedEnvKeys.add(key)
+  }
+  for (const key of forwardedEnvKeys) {
     // Pass variable name only so Docker inherits the value from the child process env
     // without exposing provider keys or broker tokens on argv / ps.
     dockerArgs.push('-e', key)
   }
 
-  dockerArgs.push('-w', resolvedWorkspace, '--entrypoint', command, image, ...args)
+  const translatedCommand = translateHostPathsToGuest(command, pathMappings)
+  const translatedArgs = args.map(arg => translateHostPathsToGuest(arg, pathMappings))
+
+  dockerArgs.push('-w', DOCKER_GUEST_WORKSPACE_DIR, '--entrypoint', translatedCommand, image, ...translatedArgs)
 
   return {
     command: 'docker',
     args: dockerArgs,
-    env: { ...env },
+    env: translatedEnv,
   }
 }
 
@@ -1279,16 +1455,26 @@ export async function captureWorkspaceDiff(
   }
 }
 
+const DOCKER_NO_SUCH_CONTAINER_RE = /no such container|not found|already in progress/i
+
 export async function removeDockerContainer(
   containerName: string,
   execImpl: typeof execFileAsync = execFileAsync,
-): Promise<void> {
+): Promise<boolean> {
   const trimmed = containerName.trim()
   if (!trimmed || !/^[a-z0-9][\w.-]{0,127}$/i.test(trimmed))
-    return
-  await execImpl('docker', ['rm', '-f', trimmed], { timeout: 5_000 }).catch(() => {
-    // Container may already have exited and been removed by --rm.
-  })
+    return true
+  return execImpl('docker', ['rm', '-f', trimmed], { timeout: 5_000 }).then(
+    () => true,
+    (error: unknown) => {
+      const errObj = error as { stderr?: unknown, message?: unknown } | null
+      const detail = [
+        typeof errObj?.stderr === 'string' ? errObj.stderr : '',
+        typeof errObj?.message === 'string' ? errObj.message : String(error),
+      ].join(' ')
+      return DOCKER_NO_SUCH_CONTAINER_RE.test(detail)
+    },
+  )
 }
 
 export interface PrepareSandboxOptions {
@@ -1300,7 +1486,7 @@ export interface PrepareSandboxOptions {
   dockerImage?: string
   requireSandbox?: boolean
   baseTempDir?: string
-  removeContainer?: (containerName: string) => Promise<void>
+  removeContainer?: (containerName: string) => Promise<boolean | void>
 }
 
 export interface PreparedSandbox {
@@ -1434,13 +1620,13 @@ export async function prepareJobSandbox(
   if (options.requireSandbox === true && effectiveBackend === 'none') {
     return err({
       _tag: 'Configuration',
-      message: 'OS sandbox is required to run jobs, but sandboxBackend is "none".',
+      message: 'Job execution requires an OS sandbox, but sandbox mode is "none". Enable bwrap, seatbelt, or docker.',
     })
   }
   if (effectiveBackend === 'docker' && !options.dockerImage?.trim()) {
     return err({
       _tag: 'Configuration',
-      message: 'Docker sandbox requires an explicit --docker-image <image> (or PULLD_SANDBOX_DOCKER_IMAGE) containing your agent CLI.',
+      message: 'Docker sandbox needs an image with your agent provider CLI. Pass --docker-image <image> or set PULLD_SANDBOX_DOCKER_IMAGE.',
     })
   }
 
@@ -1453,15 +1639,46 @@ export async function prepareJobSandbox(
 
   const activeDockerContainers: string[] = []
   const removeContainerFn = options.removeContainer ?? (name => removeDockerContainer(name))
+  let inFlightStop: Promise<void> | null = null
 
-  const stopContainers = async (): Promise<void> => {
+  const runStopPass = async (): Promise<void> => {
     if (activeDockerContainers.length === 0)
       return
-    const toRemove = [...activeDockerContainers]
-    activeDockerContainers.length = 0
-    await Promise.all(toRemove.map(name => removeContainerFn(name).catch(() => {
-      // Best-effort container cleanup on cancellation or sandbox teardown.
-    })))
+    const snapshot = [...activeDockerContainers]
+    const results = await Promise.all(
+      snapshot.map(async (name) => {
+        try {
+          const outcome = await removeContainerFn(name)
+          return { name, removed: outcome !== false }
+        }
+        catch {
+          return { name, removed: false }
+        }
+      }),
+    )
+    for (const { name, removed } of results) {
+      if (!removed)
+        continue
+      const idx = activeDockerContainers.indexOf(name)
+      if (idx !== -1)
+        activeDockerContainers.splice(idx, 1)
+    }
+  }
+
+  const stopContainers = async (): Promise<void> => {
+    if (inFlightStop)
+      await inFlightStop
+    if (activeDockerContainers.length === 0)
+      return
+    const pass = runStopPass()
+    inFlightStop = pass
+    try {
+      await pass
+    }
+    finally {
+      if (inFlightStop === pass)
+        inFlightStop = null
+    }
   }
 
   const cleanup = async (): Promise<void> => {
@@ -1516,18 +1733,11 @@ export async function prepareJobSandbox(
 
       await stripUntrustedWorkspaceArtifacts(workspaceDir)
 
-      // Strip PR-committed review diff/context artifacts on untrusted jobs, and strip any
-      // PR-committed .pulld-incremental.patch whenever the job was not marked incremental.
-      if (options.job.trustTier === 'untrusted') {
-        await Promise.all([
-          rm(join(workspaceDir, '.pulld-diff.patch'), { force: true }),
-          rm(join(workspaceDir, '.pulld-incremental.patch'), { force: true }),
-          rm(join(workspaceDir, '.pulld-context.json'), { force: true }),
-        ])
-      }
-      else if (options.job.metadata?.incremental !== true) {
+      // Preserve action-generated .pulld-diff.patch and .pulld-context.json across both trusted and
+      // fork/untrusted reviews (buildStrippedSnapshot strips repo-committed copies before writing
+      // action-generated artifacts). Strip .pulld-incremental.patch unless incremental coverage is enabled.
+      if (options.job.metadata?.incremental !== true)
         await rm(join(workspaceDir, '.pulld-incremental.patch'), { force: true })
-      }
     }
 
     let gitBaseline: WorkspaceGitBaseline | undefined
@@ -1549,7 +1759,8 @@ export async function prepareJobSandbox(
     await projectHostPaths(options.profile.skills, join(agentConfigDir, 'skills'))
 
     const guardScriptPath = join(agentConfigDir, 'path-guard.mjs')
-    await writeFile(guardScriptPath, createPathGuardHookScript(workspaceDir), { mode: 0o755 })
+    const guardWorkspaceRoot = effectiveBackend === 'docker' ? DOCKER_GUEST_WORKSPACE_DIR : workspaceDir
+    await writeFile(guardScriptPath, createPathGuardHookScript(guardWorkspaceRoot), { mode: 0o755 })
     await chmod(guardScriptPath, 0o755)
 
     const repoFullName = `${options.job.repo.owner}/${options.job.repo.name}`
@@ -1593,6 +1804,8 @@ export async function prepareJobSandbox(
     }
     else if (effectiveBackend === 'docker') {
       const dockerImage = options.dockerImage!.trim()
+      const jobTmpDir = join(rootDir, 'tmp')
+      await mkdir(jobTmpDir, { recursive: true, mode: 0o700 })
       const safeJobSlug = options.job.id.replace(/[^\w.-]/g, '-').slice(0, 32) || 'job'
       wrapCommand = (command: string, args: string[], env: Record<string, string>) => {
         const containerName = `pulld-${safeJobSlug}-${randomUUID().slice(0, 8)}`
@@ -1601,6 +1814,7 @@ export async function prepareJobSandbox(
           workspaceDir,
           agentConfigDir,
           sessionDir,
+          tmpDir: jobTmpDir,
           trustTier: options.job.trustTier,
           dockerImage,
           containerName,

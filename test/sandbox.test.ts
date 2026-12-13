@@ -18,12 +18,18 @@ import {
   captureWorkspaceDiff,
   createPathGuardHookScript,
   detectSandboxBackend,
+  DOCKER_GUEST_AGENT_CONFIG_DIR,
+  DOCKER_GUEST_SESSION_DIR,
+  DOCKER_GUEST_TMP_DIR,
+  DOCKER_GUEST_TOOL_SOCKET_PATH,
+  DOCKER_GUEST_WORKSPACE_DIR,
   FORBIDDEN_HOST_SUFFIXES,
   inspectTarArchiveSafety,
   isPermittedHostPath,
   MAX_SNAPSHOT_ENTRIES,
   MAX_SNAPSHOT_UNCOMPRESSED_BYTES,
   prepareJobSandbox,
+  removeDockerContainer,
   validateGuardPath,
 } from '../src/sandbox.ts'
 
@@ -761,10 +767,11 @@ describe('prepareJobSandbox', () => {
       try {
         expect(untrustedRes.value.paths.gitBaseline).toBeUndefined()
         expect(existsSync(join(untrustedRes.value.workspaceDir, '.git'))).toBe(false)
-        // Untrusted archive strips PR-committed .pulld-* review artifacts
-        expect(existsSync(join(untrustedRes.value.workspaceDir, '.pulld-diff.patch'))).toBe(false)
+        // Fork/untrusted review preserves action-generated .pulld-diff.patch and .pulld-context.json,
+        // while stripping .pulld-incremental.patch when metadata.incremental is not true.
+        expect(existsSync(join(untrustedRes.value.workspaceDir, '.pulld-diff.patch'))).toBe(true)
+        expect(existsSync(join(untrustedRes.value.workspaceDir, '.pulld-context.json'))).toBe(true)
         expect(existsSync(join(untrustedRes.value.workspaceDir, '.pulld-incremental.patch'))).toBe(false)
-        expect(existsSync(join(untrustedRes.value.workspaceDir, '.pulld-context.json'))).toBe(false)
       }
       finally {
         await untrustedRes.value.cleanup()
@@ -868,53 +875,115 @@ describe('prepareJobSandbox', () => {
     expect(seatbeltCmd.args).toEqual(['-f', '/tmp/pulld-sb-ws/seatbelt.sb', 'claude', '--print'])
     expect(seatbeltCmd.env.TMPDIR).toBe(jobTmpDir)
 
-    const dockerCmd = buildDockerCommand(
-      {
-        workspaceDir,
-        agentConfigDir,
-        sessionDir,
-        trustTier: 'trusted',
-        dockerImage: 'custom/pulld:v1',
-        unshareNet: true,
-      },
-      'codex',
-      ['exec', '-'],
-      { PATH: '/usr/bin', HOME: '/home/host', PULLD_TOOL_TOKEN: 'super-secret-broker-token', OPENAI_API_KEY: 'sk-secret-key' },
-    )
-    expect(dockerCmd.command).toBe('docker')
-    expect(dockerCmd.args).toContain('--read-only')
-    expect(dockerCmd.args).toContain('--cap-drop=ALL')
-    expect(dockerCmd.args).toContain('--security-opt=no-new-privileges')
-    expect(dockerCmd.args).toContain('--network=none')
-    expect(dockerCmd.args).toContain(`${workspaceDir}:${workspaceDir}:rw`)
-    expect(dockerCmd.args).toContain(`${agentConfigDir}:${agentConfigDir}:ro`)
-    expect(dockerCmd.args).toContain(`${sessionDir}:${sessionDir}:rw`)
-    // Env vars passed by name ONLY (-e KEY), never exposing secret values in argv
-    const tokenFlagIdx = dockerCmd.args.indexOf('PULLD_TOOL_TOKEN')
-    expect(tokenFlagIdx).toBeGreaterThan(0)
-    expect(dockerCmd.args[tokenFlagIdx - 1]).toBe('-e')
-    expect(dockerCmd.args.join(' ')).not.toContain('super-secret-broker-token')
-    expect(dockerCmd.args.join(' ')).not.toContain('sk-secret-key')
-    expect(dockerCmd.env.PULLD_TOOL_TOKEN).toBe('super-secret-broker-token')
-    expect(dockerCmd.env.OPENAI_API_KEY).toBe('sk-secret-key')
-    expect(dockerCmd.args).not.toContain('PATH')
-    expect(dockerCmd.args).not.toContain('HOME')
-    // Explicit --entrypoint overrides Dockerfile's ENTRYPOINT ["pulld"]
-    expect(dockerCmd.args.slice(-5)).toEqual(['--entrypoint', 'codex', 'custom/pulld:v1', 'exec', '-'])
+    const hostSocketFile = join(await mkdtemp(join(tmpdir(), 'pulld-docker-sock-')), 'tool-broker.sock')
+    await writeFile(hostSocketFile, '', 'utf8')
+    try {
+      const dockerCmd = buildDockerCommand(
+        {
+          workspaceDir,
+          agentConfigDir,
+          sessionDir,
+          tmpDir: jobTmpDir,
+          trustTier: 'trusted',
+          dockerImage: 'custom/pulld:v1',
+          user: '1000:1000',
+          unshareNet: true,
+        },
+        'codex',
+        [
+          'exec',
+          '--cd',
+          workspaceDir,
+          '--mcp-config',
+          `${agentConfigDir}/mcp.json`,
+          '--settings',
+          JSON.stringify({ hooks: { PreToolUse: [{ command: `node "${agentConfigDir}/path-guard.mjs"` }] } }),
+          '-',
+        ],
+        {
+          PATH: '/usr/bin',
+          HOME: '/home/host',
+          CODEX_HOME: sessionDir,
+          OPENCODE_CONFIG_CONTENT: JSON.stringify({ instructions: [`${agentConfigDir}/rules/*.md`] }),
+          PULLD_TOOL_SOCKET: hostSocketFile,
+          PULLD_TOOL_TOKEN: 'super-secret-broker-token',
+          OPENAI_API_KEY: 'sk-secret-key',
+        },
+      )
+      expect(dockerCmd.command).toBe('docker')
+      expect(dockerCmd.args).toContain('--read-only')
+      expect(dockerCmd.args).toContain('--cap-drop=ALL')
+      expect(dockerCmd.args).toContain('--security-opt=no-new-privileges')
+      expect(dockerCmd.args).toContain('--network=none')
+      expect(dockerCmd.args).toContain('--user')
+      expect(dockerCmd.args[dockerCmd.args.indexOf('--user') + 1]).toBe('1000:1000')
+      // Host paths map to fixed Linux guest paths inside the container
+      expect(dockerCmd.args).toContain(`${workspaceDir}:${DOCKER_GUEST_WORKSPACE_DIR}:rw`)
+      expect(dockerCmd.args).toContain(`${agentConfigDir}:${DOCKER_GUEST_AGENT_CONFIG_DIR}:ro`)
+      expect(dockerCmd.args).toContain(`${sessionDir}:${DOCKER_GUEST_SESSION_DIR}:rw`)
+      expect(dockerCmd.args).toContain(`${jobTmpDir}:${DOCKER_GUEST_TMP_DIR}:rw`)
+      expect(dockerCmd.args).toContain(`${hostSocketFile}:${DOCKER_GUEST_TOOL_SOCKET_PATH}:rw`)
+      expect(dockerCmd.args[dockerCmd.args.indexOf('-w') + 1]).toBe(DOCKER_GUEST_WORKSPACE_DIR)
+      // Agent args and env values translate host paths to guest paths
+      expect(dockerCmd.args).toContain(DOCKER_GUEST_WORKSPACE_DIR)
+      expect(dockerCmd.args).toContain(`${DOCKER_GUEST_AGENT_CONFIG_DIR}/mcp.json`)
+      expect(dockerCmd.args.some(arg => arg.includes(`${DOCKER_GUEST_AGENT_CONFIG_DIR}/path-guard.mjs`))).toBe(true)
+      expect(dockerCmd.env.CODEX_HOME).toBe(DOCKER_GUEST_SESSION_DIR)
+      expect(dockerCmd.env.OPENCODE_CONFIG_CONTENT).toContain(`${DOCKER_GUEST_AGENT_CONFIG_DIR}/rules/*.md`)
+      expect(dockerCmd.env.PULLD_TOOL_SOCKET).toBe(DOCKER_GUEST_TOOL_SOCKET_PATH)
+      expect(dockerCmd.env.TMPDIR).toBe(DOCKER_GUEST_TMP_DIR)
+      // Env vars passed by name ONLY (-e KEY), never exposing secret values in argv
+      const tokenFlagIdx = dockerCmd.args.indexOf('PULLD_TOOL_TOKEN')
+      expect(tokenFlagIdx).toBeGreaterThan(0)
+      expect(dockerCmd.args[tokenFlagIdx - 1]).toBe('-e')
+      expect(dockerCmd.args.join(' ')).not.toContain('super-secret-broker-token')
+      expect(dockerCmd.args.join(' ')).not.toContain('sk-secret-key')
+      expect(dockerCmd.env.PULLD_TOOL_TOKEN).toBe('super-secret-broker-token')
+      expect(dockerCmd.env.OPENAI_API_KEY).toBe('sk-secret-key')
+      expect(dockerCmd.args).not.toContain('PATH')
+      expect(dockerCmd.args).not.toContain('HOME')
+      // Explicit --entrypoint overrides Dockerfile's ENTRYPOINT ["pulld"]
+      const epIdx = dockerCmd.args.indexOf('--entrypoint')
+      expect(epIdx).toBeGreaterThan(-1)
+      expect(dockerCmd.args[epIdx + 1]).toBe('codex')
+      expect(dockerCmd.args[epIdx + 2]).toBe('custom/pulld:v1')
+    }
+    finally {
+      await rm(join(hostSocketFile, '..'), { recursive: true, force: true })
+    }
 
-    // Docker sandbox tracks unique container names per turn and removes them on cleanup/cancellation
-    const removedContainers: string[] = []
+    // removeDockerContainer treats "No such container" as removed, but returns false on daemon errors
+    expect(await removeDockerContainer('pulld-ok', (async () => ({ stdout: '', stderr: '' })) as never)).toBe(true)
+    expect(await removeDockerContainer('pulld-gone', (async () => {
+      throw Object.assign(new Error('exit 1'), { stderr: 'Error response from daemon: No such container: pulld-gone' })
+    }) as never)).toBe(true)
+    expect(await removeDockerContainer('pulld-err', (async () => {
+      throw Object.assign(new Error('exit 1'), { stderr: 'Cannot connect to the Docker daemon' })
+    }) as never)).toBe(false)
+
+    // Docker sandbox tracks unique container names, uses guest workspace path in path-guard.mjs,
+    // retains failed removals for retry, and removes them cleanly once removal succeeds.
+    const removalAttempts: string[] = []
+    let failFirstName2 = true
     const dockerSandbox = await prepareJobSandbox({
       job: makeJob({ id: 'job-docker-track', trustTier: 'trusted', allowedOutputs: ['comment'] }),
       profile: DEFAULT_DAEMON_PROFILE,
       sandboxBackend: 'docker',
       dockerImage: 'custom/pulld:v1',
       removeContainer: async (name) => {
-        removedContainers.push(name)
+        removalAttempts.push(name)
+        if (failFirstName2 && removalAttempts.length === 2) {
+          failFirstName2 = false
+          return false
+        }
+        return true
       },
     })
     expect(dockerSandbox._tag).toBe('Ok')
     if (dockerSandbox._tag === 'Ok') {
+      const guardContent = await readFile(dockerSandbox.value.paths.guardScriptPath!, 'utf8')
+      expect(guardContent).toContain(JSON.stringify(DOCKER_GUEST_WORKSPACE_DIR))
+
       const wrapped1 = dockerSandbox.value.paths.wrapCommand!('claude', ['--print'], {})
       const wrapped2 = dockerSandbox.value.paths.wrapCommand!('claude', ['--print'], {})
       const nameIdx1 = wrapped1.args.indexOf('--name')
@@ -926,8 +995,14 @@ describe('prepareJobSandbox', () => {
       expect(name1).not.toBe(name2)
       expect(dockerSandbox.value.dockerContainers).toEqual([name1, name2])
 
+      // First stopContainers fails on name2: name1 is cleared, name2 is retained for retry
+      await dockerSandbox.value.stopContainers()
+      expect(removalAttempts).toEqual([name1, name2])
+      expect(dockerSandbox.value.dockerContainers).toEqual([name2])
+
+      // Cleanup retries name2 and clears it once removal succeeds
       await dockerSandbox.value.cleanup()
-      expect(removedContainers).toEqual([name1, name2])
+      expect(removalAttempts).toEqual([name1, name2, name2])
       expect(dockerSandbox.value.dockerContainers).toEqual([])
     }
   })
@@ -985,7 +1060,7 @@ describe('prepareJobSandbox', () => {
     })
     expect(missingCliInImage._tag).toBe('Err')
     if (missingCliInImage._tag === 'Err')
-      expect(missingCliInImage.error.message).toContain('does not contain any configured agent CLI')
+      expect(missingCliInImage.error.message).toContain('lacks your configured agent provider CLI')
 
     expect(detectSandboxBackend({
       requested: 'none',

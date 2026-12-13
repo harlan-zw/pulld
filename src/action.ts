@@ -2611,10 +2611,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           return returnNeutralNoOp(`Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
         }
         if (incrementalResult._tag === 'Diff') {
-          incrementalDiffText = incrementalResult.diff
+          const candidateIncrementalDiff = incrementalResult.diff
           const priorVerdictReady = Boolean(previousHeadline && /^(?:ready|fast)\b/i.test(previousHeadline))
           const intentDecision = classifyDeterministicIntentDelta({
-            incrementalDiff: incrementalDiffText,
+            incrementalDiff: candidateIncrementalDiff,
             diffTruncated: incrementalResult.truncated,
             hasProtectedOrSensitivePaths: Boolean(mergeRiskFloor?.hasProtectedPaths || mergeRiskFloor?.hasSensitivePaths),
             priorVerdictReady,
@@ -2627,7 +2627,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             await postNoReviewableChangesCheckRun(lastReviewedSha)
             return returnNeutralNoOp(`${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
           }
-          if (intentDecision._tag === 'FullReviewRequired') {
+          if (intentDecision._tag === 'FullReviewRequired' || incrementalResult.truncated) {
             effectiveContextJson = {
               ...(effectiveContextJson ?? {}),
               intentDelta: {
@@ -2638,6 +2638,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             }
           }
           else {
+            incrementalDiffText = candidateIncrementalDiff
             const contextDiffPreview = incrementalDiffText.length <= 4_000
               ? incrementalDiffText
               : `${incrementalDiffText.slice(0, 4_000)}\n... (truncated; read .pulld-incremental.patch for full diff)`
@@ -2986,12 +2987,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
     ? (repoConfig.classifierMode ?? 'observe')
     : undefined
-  const hasIncrementalDiff = Boolean(incrementalDiffText)
-  const effectiveMetadata: JsonObject | undefined = (effectiveClassifierMode !== undefined || hasIncrementalDiff)
+  const allowIncrementalCoverage = Boolean(incrementalDiffText)
+  const effectiveMetadata: JsonObject | undefined = (effectiveClassifierMode !== undefined || allowIncrementalCoverage)
     ? {
         ...(options.metadata ?? {}),
         ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
-        ...(hasIncrementalDiff ? { incremental: true } : {}),
+        ...(allowIncrementalCoverage ? { incremental: true } : {}),
       }
     : options.metadata
 
