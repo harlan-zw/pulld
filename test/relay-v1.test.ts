@@ -2117,4 +2117,218 @@ describe('cloudflare DO Relay v1', () => {
     expect(issueJob?.prNumber).toBeUndefined()
     expect(issueJob?.runUrl).toBeUndefined()
   })
+
+  it('skips draining daemons for new job assignments across hibernation while delivering ToolResult, JobVerifyFeedback, and JobCancel to in-flight jobs', async () => {
+    const h = await createRelayHarness()
+    const drainingDaemon = await h.connectDaemon({
+      daemonId: 'daemon-drain-1',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+
+    // 1. Create two in-flight trusted jobs (one for tool+verify+complete, one for cancel) on daemon-drain-1.
+    const createJob1 = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_drain_active_1',
+        trustTier: 'trusted',
+        allowedOutputs: ['comment', 'propose_patch'],
+        allowedTools: ['ci-run-log'],
+        limits: { timeoutSec: 300, maxVerifyRounds: 2 },
+      })),
+    })
+    expect(createJob1.status).toBe(201)
+    const job1Meta = await createJob1.json() as { toolClientToken?: string }
+    expect(job1Meta.toolClientToken).toBeTruthy()
+
+    const createJob2 = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_drain_active_2',
+        trustTier: 'trusted',
+      })),
+    })
+    expect(createJob2.status).toBe(201)
+
+    expect(drainingDaemon.frames().filter(f => f._tag === 'JobAssign').map(f => f.job.id)).toEqual([
+      'job_drain_active_1',
+      'job_drain_active_2',
+    ])
+
+    // Subscribe client to job_drain_active_1 with tool channel bound.
+    const client1 = await h.connectClient('/ws/client?jobId=job_drain_active_1', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
+    await client1.send!({
+      _tag: 'ClientSubscribe',
+      jobId: 'job_drain_active_1',
+      afterSeq: 0,
+      supportsTools: true,
+      toolClientToken: job1Meta.toolClientToken,
+    })
+
+    // 2. Mark daemon-drain-1 as draining via DaemonDrain, then simulate DO hibernation.
+    await drainingDaemon.send({ _tag: 'DaemonDrain', reason: 'Received SIGTERM' })
+    h.simulateHibernation()
+
+    const psDraining = await (await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })).json() as { daemons: DaemonStatus[] }
+    expect(psDraining.daemons).toHaveLength(1)
+    expect(psDraining.daemons[0]?.daemonId).toBe('daemon-drain-1')
+    expect(psDraining.daemons[0]?.draining).toBe(true)
+
+    // 3. Submit a new job while only the draining daemon is connected -> stays queued, never assigned.
+    const createQueued = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_drain_queued_3' })),
+    })
+    expect(createQueued.status).toBe(201)
+    const queuedJson = await createQueued.json() as { state: string }
+    expect(queuedJson.state).toBe('queued')
+    expect(drainingDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_drain_queued_3')).toBe(false)
+
+    // 4. In-flight job_drain_active_1 still exchanges ToolRequest/ToolResult and JobVerifyFeedback normally.
+    await drainingDaemon.send({
+      _tag: 'ToolRequest',
+      type: 'tool.request',
+      jobId: 'job_drain_active_1',
+      callId: 'call_drain_1',
+      tool: 'ci-run-log',
+      args: {},
+    })
+    expect(client1.frames!().some(f => f._tag === 'ToolRequest' && f.callId === 'call_drain_1')).toBe(true)
+
+    await client1.send!({
+      _tag: 'ToolResult',
+      type: 'tool.result',
+      jobId: 'job_drain_active_1',
+      callId: 'call_drain_1',
+      ok: true,
+      output: 'tool output while draining',
+    })
+    expect(drainingDaemon.frames().some(
+      f => f._tag === 'ToolResult' && f.callId === 'call_drain_1' && f.ok && f.output === 'tool output while draining',
+    )).toBe(true)
+
+    await client1.send!({
+      _tag: 'ClientVerifyResult',
+      jobId: 'job_drain_active_1',
+      round: 1,
+      passed: true,
+      outputTail: 'verify ok',
+    })
+    expect(drainingDaemon.frames().some(
+      f => f._tag === 'JobVerifyFeedback' && f.jobId === 'job_drain_active_1' && f.passed,
+    )).toBe(true)
+
+    // 5. JobCancel is still delivered to job_drain_active_2 on the draining daemon.
+    const cancelRes = await h.fetch('/v1/jobs/job_drain_active_2/cancel', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ reason: 'Operator cancel' }),
+    })
+    expect(cancelRes.status).toBe(200)
+    expect(drainingDaemon.frames().some(
+      f => f._tag === 'JobCancel' && f.jobId === 'job_drain_active_2',
+    )).toBe(true)
+
+    // 6. Completing job_drain_active_1 still does NOT assign job_drain_queued_3 to the draining daemon.
+    await drainingDaemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_drain_active_1',
+      event: { type: 'job.completed', status: 'succeeded' },
+    })
+    expect(drainingDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_drain_queued_3')).toBe(false)
+
+    // 7. When a fresh non-draining daemon connects, job_drain_queued_3 is immediately dispatched to it.
+    const healthyDaemon = await h.connectDaemon({
+      daemonId: 'daemon-healthy-2',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+    expect(healthyDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_drain_queued_3')).toBe(true)
+
+    const psAfter = await (await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })).json() as { daemons: DaemonStatus[] }
+    expect(psAfter.daemons.find(d => d.daemonId === 'daemon-drain-1')?.draining).toBe(true)
+    expect(psAfter.daemons.find(d => d.daemonId === 'daemon-healthy-2')?.draining).toBe(false)
+  })
+
+  it('re-queues a job rejected as draining and marks the daemon draining, and honors draining: true on DaemonHello reconnect', async () => {
+    const h = await createRelayHarness()
+    const d1 = await h.connectDaemon({
+      daemonId: 'daemon-race-1',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+
+    const createRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_drain_race_01' })),
+    })
+    expect(createRes.status).toBe(201)
+    expect(d1.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_drain_race_01')).toBe(true)
+
+    // Daemon rejects the in-flight assignment because it just entered draining mode.
+    await d1.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_drain_race_01',
+      event: { type: 'job.completed', status: 'failed', message: 'Daemon is draining.' },
+    })
+
+    const psAfterReject = await (await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })).json() as { daemons: DaemonStatus[], jobs: JobSummary[] }
+    expect(psAfterReject.daemons.find(d => d.daemonId === 'daemon-race-1')?.draining).toBe(true)
+    expect(psAfterReject.jobs.find(j => j.id === 'job_drain_race_01')?.state).toBe('queued')
+
+    // Reconnecting with DaemonHello { draining: true } must preserve draining state and NOT claim queued jobs.
+    const reconnectedRes = await h.fetch('/ws/daemon', {
+      method: 'GET',
+      headers: { upgrade: 'websocket' },
+    })
+    expect(reconnectedRes.status).toBe(101)
+    const reconnectClient = reconnectedRes.webSocket!
+    const reconnectServer = reconnectClient.peer!
+    await h.relay.webSocketMessage(reconnectServer, JSON.stringify({
+      _tag: 'DaemonHello',
+      version: 1,
+      token: BRIDGE_SECRET,
+      daemonId: 'daemon-race-1',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+      activeJobIds: [],
+      draining: true,
+    }))
+    expect(reconnectClient.frames<RelayToDaemonFrame>().some(f => f._tag === 'JobAssign')).toBe(false)
+
+    // A healthy replacement daemon claims the re-queued job immediately.
+    const d2 = await h.connectDaemon({
+      daemonId: 'daemon-race-2',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+    expect(d2.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_drain_race_01')).toBe(true)
+  })
 })

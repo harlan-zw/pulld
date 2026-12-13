@@ -35,8 +35,8 @@ export type {
   BuiltinAutomationRoutineName,
   BuiltinAutomationToolDefinition,
 } from './automations/index.ts'
-export { startPulldDaemon } from './daemon.ts'
-export type { PulldDaemonHandle, PulldDaemonOptions } from './daemon.ts'
+export { DEFAULT_DRAIN_TIMEOUT_MS, startPulldDaemon } from './daemon.ts'
+export type { PulldDaemonHandle, PulldDaemonOptions, PulldDaemonStopOptions } from './daemon.ts'
 export {
   collectEvalFixturesFromGitHub,
   defaultEvalFixturePath,

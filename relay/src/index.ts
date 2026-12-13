@@ -82,6 +82,7 @@ type DaemonSocketAttachment
     maxConcurrency: number
     drivers: DaemonDriverStatus[]
     connectedAt: number
+    draining: boolean
   }
 
 type AuthenticatedDaemonAttachment = Extract<DaemonSocketAttachment, { authenticated: true }>
@@ -219,6 +220,10 @@ function isTerminalState(state: string): state is 'succeeded' | 'failed' | 'canc
 
 function isConcurrencyRejectionMessage(message: string | undefined): boolean {
   return typeof message === 'string' && /^daemon is at maximum concurrency\.?$/i.test(message.trim())
+}
+
+function isDrainingRejectionMessage(message: string | undefined): boolean {
+  return typeof message === 'string' && /^daemon is draining\.?$/i.test(message.trim())
 }
 
 function isKnownRoute(pathname: string): boolean {
@@ -437,6 +442,7 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
       maxConcurrency: raw.maxConcurrency,
       drivers,
       connectedAt: raw.connectedAt,
+      draining: raw.draining === true,
     }
   }
   if (raw.role === 'client' && raw.authenticated === true) {
@@ -613,7 +619,9 @@ function selectBestDaemon(
   let selectedConnectedAt = Number.POSITIVE_INFINITY
 
   for (const candidate of candidates) {
-    const { daemonId, maxConcurrency, drivers, connectedAt } = candidate.attachment
+    const { daemonId, maxConcurrency, drivers, connectedAt, draining } = candidate.attachment
+    if (draining)
+      continue
     if (!daemonMatchesJob(drivers, spec))
       continue
     const active = activeCounts.get(daemonId) ?? 0
@@ -1051,6 +1059,7 @@ export class BridgeRelay extends DurableObject<Env> {
       activeJobs: activeCounts.get(attachment.daemonId) ?? 0,
       drivers: attachment.drivers,
       connectedAt: attachment.connectedAt,
+      draining: attachment.draining,
     }))
 
     const jobRows = auth.value._tag === 'Oidc'
@@ -1819,6 +1828,7 @@ export class BridgeRelay extends DurableObject<Env> {
         maxConcurrency: hello.maxConcurrency,
         drivers: hello.drivers,
         connectedAt: Date.now(),
+        draining: hello.draining === true,
       }
       ws.serializeAttachment(nextAttachment)
 
@@ -1867,10 +1877,20 @@ export class BridgeRelay extends DurableObject<Env> {
           maxConcurrency: frame.maxConcurrency,
           drivers: frame.drivers,
           connectedAt: attachment.connectedAt,
+          draining: frame.draining ?? attachment.draining,
         } satisfies AuthenticatedDaemonAttachment)
         const evictedDuplicate = this.evictDuplicateDaemonSockets(frame.daemonId, ws)
         await this.reconcileReconnectedDaemon(ws, frame.daemonId, frame.activeJobIds, evictedDuplicate)
         this.dispatchQueuedJobs()
+        return
+      }
+      case 'DaemonDrain': {
+        if (!attachment.draining) {
+          ws.serializeAttachment({
+            ...attachment,
+            draining: true,
+          } satisfies AuthenticatedDaemonAttachment)
+        }
         return
       }
       case 'DaemonEvent': {
@@ -1979,10 +1999,42 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     if (isTerminalState(job.state)) {
-      if (payload.type === 'job.completed' && !isConcurrencyRejectionMessage(payload.message)) {
+      if (
+        payload.type === 'job.completed'
+        && !isConcurrencyRejectionMessage(payload.message)
+        && !isDrainingRejectionMessage(payload.message)
+      ) {
         this.daemonBackoffUntil.delete(attachment.daemonId)
         this.dispatchQueuedJobs()
       }
+      return
+    }
+
+    if (
+      payload.type === 'job.completed'
+      && payload.status === 'failed'
+      && payload.usage === undefined
+      && isDrainingRejectionMessage(payload.message)
+    ) {
+      if (!attachment.draining) {
+        ws.serializeAttachment({
+          ...attachment,
+          draining: true,
+        } satisfies AuthenticatedDaemonAttachment)
+      }
+      const event = this.appendJobEvent(
+        job,
+        {
+          type: 'job.queued',
+          repo: job.repo,
+          trigger: job.trigger as JobTrigger,
+          trustTier: job.trust_tier as TrustTier,
+        },
+        'queued',
+        null,
+      )
+      this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
+      this.dispatchQueuedJobs()
       return
     }
 
@@ -2516,7 +2568,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     let candidates = this.listAuthenticatedDaemons()
-      .filter(c => (this.daemonBackoffUntil.get(c.attachment.daemonId) ?? 0) <= now)
+      .filter(c => !c.attachment.draining && (this.daemonBackoffUntil.get(c.attachment.daemonId) ?? 0) <= now)
     if (candidates.length === 0)
       return
 

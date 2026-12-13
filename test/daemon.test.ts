@@ -2042,4 +2042,331 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
   })
+
+  it('gracefully drains on stop: exits immediately when idle, drains active jobs with verify/ping still processed, refuses late JobAssign, and force-aborts on timeout or force stop', async () => {
+    // 1. Idle daemon exits immediately and sends DaemonDrain before closing.
+    {
+      const sockets: MockWebSocket[] = []
+      const idleHandle = startPulldDaemon({
+        relayUrl: 'https://relay.example.com',
+        token: 'daemon-secret-token',
+        daemonId: 'daemon-idle-drain',
+        profile: DEFAULT_DAEMON_PROFILE,
+        drivers: [{
+          id: 'claude',
+          probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+          run: async () => ok({ finalText: 'ok', proposals: [] }),
+          resume: async () => ok({ finalText: 'ok', proposals: [] }),
+        }],
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets.push(ws)
+          return ws as unknown as WebSocket
+        },
+      })
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      await idleHandle.stop('Received SIGTERM')
+      expect(idleHandle.isDraining()).toBe(true)
+      expect(ws.sentFrames.some(f => f._tag === 'DaemonDrain' && f.reason === 'Received SIGTERM')).toBe(true)
+      expect(ws.closedWith?.code).toBe(1000)
+    }
+
+    // 2. Active job finishes during drain (including verify round + ping), late JobAssign is refused cleanly, then WS closes.
+    {
+      const sockets: MockWebSocket[] = []
+      const logs: string[] = []
+      let startedResolve = (): void => {}
+      const startedPromise = new Promise<void>((resolve) => {
+        startedResolve = resolve
+      })
+      let finishTurnResolve = (): void => {}
+      const finishTurnPromise = new Promise<void>((resolve) => {
+        finishTurnResolve = resolve
+      })
+      let lateJobRan = false
+
+      const driver: AgentDriver = {
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run: async (ctx) => {
+          if (ctx.job.id === 'job-late-assign') {
+            lateJobRan = true
+            return ok({ finalText: 'should never run', proposals: [] })
+          }
+          startedResolve()
+          await finishTurnPromise
+          return ok({
+            sessionId: 'sess-drain-1',
+            finalText: 'patch ready',
+            proposals: [{
+              type: 'propose_patch',
+              title: 'Fix during drain',
+              body: 'Drained cleanly',
+              diff: '--- a/a.ts\n+++ a/a.ts\n@@ -1 +1 @@\n-a\n+b',
+            }],
+          })
+        },
+        resume: async () => ok({ finalText: 'resumed', proposals: [] }),
+      }
+
+      const handle = startPulldDaemon({
+        relayUrl: 'https://relay.example.com',
+        token: 'daemon-secret-token',
+        daemonId: 'daemon-active-drain',
+        drainTimeoutMs: 10_000,
+        profile: { ...DEFAULT_DAEMON_PROFILE, concurrency: 2 },
+        drivers: [driver],
+        onLog: line => logs.push(line),
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets.push(ws)
+          return ws as unknown as WebSocket
+        },
+      })
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-drain-1' }) })
+      await startedPromise
+
+      // Start graceful drain while job-drain-1 is running.
+      let stopFinished = false
+      const stopPromise = handle.stop('Received SIGTERM').then(() => {
+        stopFinished = true
+      })
+
+      expect(handle.isDraining()).toBe(true)
+      expect(ws.sentFrames.some(f => f._tag === 'DaemonDrain' && f.reason === 'Received SIGTERM')).toBe(true)
+      expect(logs.some(line => line.includes('Draining: waiting for 1 active job(s) to finish (timeout 10s)'))).toBe(true)
+      expect(ws.closedWith).toBeNull()
+      expect(stopFinished).toBe(false)
+
+      // Late JobAssign arriving during drain is refused cleanly without running the driver.
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-late-assign' }) })
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent'
+          && f.jobId === 'job-late-assign'
+          && f.event.type === 'job.completed'
+          && f.event.status === 'failed'
+          && f.event.message === 'Daemon is draining.',
+      ))
+      expect(lateJobRan).toBe(false)
+
+      // RelayPing still receives DaemonPong while draining.
+      ws.receiveFromRelay({ _tag: 'RelayPing', ts: 987654 })
+      expect(ws.sentFrames.some(f => f._tag === 'DaemonPong' && f.ts === 987654)).toBe(true)
+
+      // Let the driver finish round 1 -> emits proposal -> waits for verify feedback.
+      finishTurnResolve()
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-drain-1' && f.event.type === 'job.proposal',
+      ))
+      expect(stopFinished).toBe(false)
+
+      // Relay sends passing JobVerifyFeedback while draining -> job completes and drain finishes cleanly.
+      ws.receiveFromRelay({
+        _tag: 'JobVerifyFeedback',
+        jobId: 'job-drain-1',
+        round: 1,
+        passed: true,
+        outputTail: 'ok',
+      })
+      await stopPromise
+
+      expect(ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent'
+          && f.jobId === 'job-drain-1'
+          && f.event.type === 'job.completed'
+          && f.event.status === 'succeeded',
+      )).toBe(true)
+      expect(ws.closedWith?.code).toBe(1000)
+      expect(handle.activeJobIds()).toEqual([])
+    }
+
+    // 3. Drain timeout force-aborts stuck active job.
+    {
+      const sockets: MockWebSocket[] = []
+      let aborted = false
+      let startedResolve = (): void => {}
+      const startedPromise = new Promise<void>((resolve) => {
+        startedResolve = resolve
+      })
+
+      const handle = startPulldDaemon({
+        relayUrl: 'https://relay.example.com',
+        token: 'daemon-secret-token',
+        daemonId: 'daemon-timeout-drain',
+        drainTimeoutMs: 50,
+        profile: DEFAULT_DAEMON_PROFILE,
+        drivers: [{
+          id: 'claude',
+          probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+          run: async (ctx) => {
+            startedResolve()
+            return new Promise((resolve) => {
+              ctx.signal.addEventListener('abort', () => {
+                aborted = true
+                resolve(err({ _tag: 'Transient', message: 'aborted' }))
+              }, { once: true })
+            })
+          },
+          resume: async () => ok({ finalText: 'ok', proposals: [] }),
+        }],
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets.push(ws)
+          return ws as unknown as WebSocket
+        },
+      })
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-stuck-timeout' }) })
+      await startedPromise
+
+      await handle.stop('Received SIGTERM')
+      expect(aborted).toBe(true)
+      expect(ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent'
+          && f.jobId === 'job-stuck-timeout'
+          && f.event.type === 'job.completed'
+          && f.event.status === 'cancelled',
+      )).toBe(true)
+      expect(ws.closedWith?.code).toBe(1000)
+    }
+
+    // 4. Second force stop interrupts an active long drain immediately.
+    {
+      const sockets: MockWebSocket[] = []
+      let aborted = false
+      let startedResolve = (): void => {}
+      const startedPromise = new Promise<void>((resolve) => {
+        startedResolve = resolve
+      })
+
+      const handle = startPulldDaemon({
+        relayUrl: 'https://relay.example.com',
+        token: 'daemon-secret-token',
+        daemonId: 'daemon-force-drain',
+        drainTimeoutMs: 60_000,
+        profile: DEFAULT_DAEMON_PROFILE,
+        drivers: [{
+          id: 'claude',
+          probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+          run: async (ctx) => {
+            startedResolve()
+            return new Promise((resolve) => {
+              ctx.signal.addEventListener('abort', () => {
+                aborted = true
+                resolve(err({ _tag: 'Transient', message: 'aborted' }))
+              }, { once: true })
+            })
+          },
+          resume: async () => ok({ finalText: 'ok', proposals: [] }),
+        }],
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets.push(ws)
+          return ws as unknown as WebSocket
+        },
+      })
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-stuck-force' }) })
+      await startedPromise
+
+      const firstStop = handle.stop('Received SIGTERM')
+      // Trigger second signal force-abort while long 60s drain is waiting.
+      await handle.stop('Received second SIGTERM', { force: true })
+      await firstStop
+
+      expect(aborted).toBe(true)
+      expect(ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent'
+          && f.jobId === 'job-stuck-force'
+          && f.event.type === 'job.completed'
+          && f.event.status === 'cancelled',
+      )).toBe(true)
+      expect(ws.closedWith?.code).toBe(1000)
+    }
+
+    // 5. Reconnecting during drain sends DaemonHello with draining: true and activeJobIds.
+    {
+      vi.useFakeTimers()
+      const sockets: MockWebSocket[] = []
+      let startedResolve = (): void => {}
+      const startedPromise = new Promise<void>((resolve) => {
+        startedResolve = resolve
+      })
+      let finishResolve = (): void => {}
+      const finishPromise = new Promise<void>((resolve) => {
+        finishResolve = resolve
+      })
+
+      const handle = startPulldDaemon({
+        relayUrl: 'https://relay.example.com',
+        token: 'daemon-secret-token',
+        daemonId: 'daemon-reconnect-drain',
+        drainTimeoutMs: 60_000,
+        profile: DEFAULT_DAEMON_PROFILE,
+        drivers: [{
+          id: 'claude',
+          probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+          run: async () => {
+            startedResolve()
+            await finishPromise
+            return ok({ finalText: 'done after reconnect', proposals: [] })
+          },
+          resume: async () => ok({ finalText: 'ok', proposals: [] }),
+        }],
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets.push(ws)
+          return ws as unknown as WebSocket
+        },
+      })
+
+      try {
+        const ws1 = sockets[0]!
+        ws1.open()
+        await vi.waitFor(() => expect(ws1.sentFrames.some(f => f._tag === 'DaemonHello')).toBe(true))
+
+        ws1.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-drain-reconnect', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }) })
+        await startedPromise
+
+        const stopPromise = handle.stop('Received SIGTERM')
+        ws1.close(1006, 'network drop')
+
+        await vi.advanceTimersByTimeAsync(2000)
+        expect(sockets).toHaveLength(2)
+        const ws2 = sockets[1]!
+        ws2.open()
+        await vi.waitFor(() => expect(ws2.sentFrames.some(f => f._tag === 'DaemonHello')).toBe(true))
+
+        const hello2 = ws2.sentFrames.find(f => f._tag === 'DaemonHello')
+        expect(hello2?._tag === 'DaemonHello' ? hello2.draining : undefined).toBe(true)
+        expect(hello2?._tag === 'DaemonHello' ? hello2.activeJobIds : undefined).toEqual(['job-drain-reconnect'])
+
+        finishResolve()
+        await stopPromise
+        expect(ws2.sentFrames.some(
+          f => f._tag === 'DaemonEvent'
+            && f.jobId === 'job-drain-reconnect'
+            && f.event.type === 'job.completed'
+            && f.event.status === 'succeeded',
+        )).toBe(true)
+        expect(ws2.closedWith?.code).toBe(1000)
+      }
+      finally {
+        vi.useRealTimers()
+      }
+    }
+  })
 })

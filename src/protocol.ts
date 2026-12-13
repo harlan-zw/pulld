@@ -339,6 +339,7 @@ export interface DaemonStatus {
   activeJobs: number
   drivers: DaemonDriverStatus[]
   connectedAt: number
+  draining?: boolean
 }
 
 export interface JobSummary {
@@ -394,6 +395,11 @@ export type DaemonToRelayFrame
     maxConcurrency: number
     drivers: DaemonDriverStatus[]
     activeJobIds?: string[]
+    draining?: boolean
+  }
+  | {
+    _tag: 'DaemonDrain'
+    reason?: string
   }
   | {
     _tag: 'DaemonEvent'
@@ -1581,6 +1587,8 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         }
         activeJobIds = parsedIds
       }
+      if (raw.draining !== undefined && typeof raw.draining !== 'boolean')
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonHello draining.' })
       return ok({
         _tag: 'DaemonHello',
         version: 1,
@@ -1590,6 +1598,15 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         maxConcurrency,
         drivers: drivers.value,
         ...(activeJobIds !== undefined ? { activeJobIds } : {}),
+        ...(raw.draining !== undefined ? { draining: raw.draining } : {}),
+      })
+    }
+    case 'DaemonDrain': {
+      if (raw.reason !== undefined && !isNonEmptyString(raw.reason, 512))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonDrain reason.' })
+      return ok({
+        _tag: 'DaemonDrain',
+        ...(raw.reason !== undefined ? { reason: raw.reason.trim() } : {}),
       })
     }
     case 'DaemonEvent': {

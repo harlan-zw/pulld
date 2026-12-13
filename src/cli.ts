@@ -36,7 +36,7 @@ import {
   parseOnboardCliArgs,
 } from './cli-arguments.ts'
 import { collectRoutineContext } from './collectors.ts'
-import { startPulldDaemon } from './daemon.ts'
+import { DEFAULT_DRAIN_TIMEOUT_MS, startPulldDaemon } from './daemon.ts'
 import { createDefaultDrivers, probeAllDrivers } from './drivers/index.ts'
 import { formatToolSignature } from './drivers/proposals.ts'
 import {
@@ -730,6 +730,18 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const drivers = createDefaultDrivers({ env })
       const daemonId = command.daemonId ?? env.PULLD_DAEMON_ID
       const pool = command.pool ?? env.PULLD_POOL
+
+      let drainTimeoutMs = DEFAULT_DRAIN_TIMEOUT_MS
+      if (command.drainTimeoutSec !== undefined) {
+        drainTimeoutMs = command.drainTimeoutSec * 1000
+      }
+      else if (env.PULLD_DRAIN_TIMEOUT_SECONDS?.trim()) {
+        const parsedEnvDrain = Number(env.PULLD_DRAIN_TIMEOUT_SECONDS.trim())
+        if (!Number.isSafeInteger(parsedEnvDrain) || parsedEnvDrain < 0 || parsedEnvDrain > 86_400)
+          return emitError({ _tag: 'Configuration', message: 'PULLD_DRAIN_TIMEOUT_SECONDS must be an integer between 0 and 86400.' }, command.json)
+        drainTimeoutMs = parsedEnvDrain * 1000
+      }
+
       let bwrapAvailable = false
       try {
         execFileSync('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true'], { stdio: 'ignore', timeout: 2000 })
@@ -746,6 +758,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         token,
         ...(daemonId ? { daemonId } : {}),
         ...(pool ? { pool } : {}),
+        drainTimeoutMs,
         profile,
         drivers,
         bwrapAvailable,
@@ -757,16 +770,23 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 
       await new Promise<void>((resolveStop) => {
         let stopping = false
+        let forceRequested = false
         const shutdown = (sig: string) => {
-          if (stopping)
+          if (!stopping) {
+            stopping = true
+            stdout(`[pulld] Received ${sig}; initiating graceful drain...\n`)
+            void daemon.stop(`Received ${sig}`).finally(() => {
+              process.off('SIGINT', onSigInt)
+              process.off('SIGTERM', onSigTerm)
+              resolveStop()
+            })
             return
-          stopping = true
-          stdout(`[pulld] Received ${sig}; draining ${daemon.activeJobIds().length} active job(s)...\n`)
-          void daemon.stop(`Received ${sig}`).finally(() => {
-            process.off('SIGINT', onSigInt)
-            process.off('SIGTERM', onSigTerm)
-            resolveStop()
-          })
+          }
+          if (!forceRequested) {
+            forceRequested = true
+            stdout(`[pulld] Received second ${sig}; forcing immediate shutdown...\n`)
+            void daemon.stop(`Received second ${sig}`, { force: true })
+          }
         }
         const onSigInt = () => shutdown('SIGINT')
         const onSigTerm = () => shutdown('SIGTERM')
@@ -814,7 +834,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       else {
         for (const d of daemons) {
           const readyDrivers = (d.drivers ?? []).filter(dr => dr.ready).map(dr => dr.kind).join(',') || 'none'
-          stdout(`  ${d.daemonId}  host=${d.hostname ?? '-'}  active=${d.activeJobs}/${d.maxConcurrency}  drivers=${readyDrivers}\n`)
+          stdout(`  ${d.daemonId}  host=${d.hostname ?? '-'}  active=${d.activeJobs}/${d.maxConcurrency}${d.draining ? '  draining' : ''}  drivers=${readyDrivers}\n`)
         }
       }
 
