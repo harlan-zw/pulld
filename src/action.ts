@@ -138,7 +138,9 @@ import {
 import {
   createSafeOutputsPublisher,
   extractPatchPaths,
+  isAuthorizedExistingPatchPr,
   isTrustedBotAuthor,
+  MAX_STATE_ISSUE_PAGES,
   resolvePatchBranchName,
   validateProposalPolicy,
 } from './publisher.ts'
@@ -771,7 +773,25 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (botIdentityLookupAttempted)
       return
     botIdentityLookupAttempted = true
-    if (!options.githubToken?.trim() || derivedAppAuth || options.identity?.actorLogin?.trim())
+    if (options.identity?.actorLogin?.trim())
+      return
+    if (derivedAppAuth) {
+      const appIdentity = await derivedAppAuth.identity(options.signal).catch(() =>
+        err<TaskFailure>({ _tag: 'Transient', message: 'GitHub App identity lookup failed.' }),
+      )
+      if (appIdentity._tag === 'Ok') {
+        const slug = appIdentity.value.slug.trim()
+        if (slug.length > 0) {
+          const actorLogin = slug.toLowerCase().endsWith('[bot]') ? slug : `${slug}[bot]`
+          resolvedIdentity = {
+            ...(resolvedIdentity ?? {}),
+            actorLogin,
+          }
+        }
+      }
+      return
+    }
+    if (!options.githubToken?.trim())
       return
     const userRes = await githubRest('read', '/user')
     if (userRes._tag === 'Ok' && userRes.value.status === 200) {
@@ -3475,32 +3495,46 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       // Whenever the branch-publishing path is used and baseBranch is omitted, resolve any existing open PR's base
       // before verification so verification and publishing use the exact same parent branch.
       else if (rawPatch.baseBranch === undefined && hasGitHubAuth) {
-        const existingRes = await githubRest(
+        const existingRes = await githubHelper.paginate(
           'read',
-          `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedRepo.value.owner}:${resolvedBranch}`)}`,
+          `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedRepo.value.owner}:${resolvedBranch}`)}&per_page=100`,
+          { maxPages: MAX_STATE_ISSUE_PAGES, requireArray: true },
         )
         if (existingRes._tag === 'Err') {
           failVerifyRound(`Failed to look up existing PR base for "${resolvedBranch}" before verify: ${existingRes.error.message}`)
           return
         }
-        if (Array.isArray(existingRes.value.data)) {
-          const existingPr = existingRes.value.data
-            .map(githubObject)
-            .find(item => item !== null && githubId(item.number))
-          const existingBaseObj = existingPr ? githubObject(existingPr.base) : null
-          const existingBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
-            ? existingBaseObj.ref.trim()
-            : undefined
-          if (existingBaseRef) {
-            batchExpectedBaseBranches.set(resolvedBranch, existingBaseRef)
-            if (existingBaseRef !== defaultBaseBranch) {
-              exactBaseRefIndices.add(i)
-              effectivePatch = { ...rawPatch, baseBranch: existingBaseRef }
-            }
+        if (existingRes.value.truncated) {
+          failVerifyRound(`Open pull request lookup for "${resolvedBranch}" was truncated; refusing to reuse branch before verify.`)
+          return
+        }
+        const openPrs = existingRes.value.items
+          .map(githubObject)
+          .filter((item): item is Record<string, unknown> => item !== null && githubId(item.number))
+        if (openPrs.length > 0)
+          await ensureBotIdentityResolved()
+        const unauthorizedPr = openPrs.find(pr => !isAuthorizedExistingPatchPr(pr, {
+          repository: options.repository,
+          branchName: resolvedBranch,
+        }, getTrustOptions()))
+        if (unauthorizedPr && githubId(unauthorizedPr.number)) {
+          failVerifyRound(`Refusing to replace branch "${resolvedBranch}" on existing open PR #${unauthorizedPr.number}: pull request is not owned by Pulld.`)
+          return
+        }
+        const existingPr = openPrs[0]
+        const existingBaseObj = existingPr ? githubObject(existingPr.base) : null
+        const existingBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
+          ? existingBaseObj.ref.trim()
+          : undefined
+        if (existingBaseRef) {
+          batchExpectedBaseBranches.set(resolvedBranch, existingBaseRef)
+          if (existingBaseRef !== defaultBaseBranch) {
+            exactBaseRefIndices.add(i)
+            effectivePatch = { ...rawPatch, baseBranch: existingBaseRef }
           }
-          else {
-            batchExpectedBaseBranches.set(resolvedBranch, defaultBaseBranch)
-          }
+        }
+        else {
+          batchExpectedBaseBranches.set(resolvedBranch, defaultBaseBranch)
         }
       }
       const finalDestinationBranch = destinationBranchByIndex.get(i) ?? resolvedBranch

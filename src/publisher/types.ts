@@ -136,6 +136,10 @@ export interface PublisherContext {
   readonly publishedLocalBranches: Set<string>
 }
 
+export function formatPatchMarker(repository: string, branchName: string): string {
+  return `<!-- pulld:patch:${repository.trim().toLowerCase()}:${branchName.trim()} -->`
+}
+
 export function formatIdempotencyMarker(key: string): string {
   return `<!-- pulld:idempotency:${key} -->`
 }

@@ -1,7 +1,7 @@
 import type { ManifestDependencySpecs, WorkspaceLockfileConfig } from '../manifest-guard.ts'
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
-import type { PublishedOutput, PublisherContext } from './types.ts'
+import type { PublishedOutput, PublisherContext, TrustedStateAuthorOptions } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -29,7 +29,81 @@ import { isProtectedPath } from '../profile.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
 import { neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
-import { decorateBody, isUnsafeRawDiffPath, normalizeBaseBranch } from './types.ts'
+import {
+  decorateBody,
+  formatPatchMarker,
+  isUnsafeRawDiffPath,
+  MAX_STATE_ISSUE_PAGES,
+  normalizeBaseBranch,
+} from './types.ts'
+
+function isStrictPulldPatchAuthor(
+  pr: Record<string, unknown>,
+  trustOptions: TrustedStateAuthorOptions,
+): boolean {
+  const configuredLogin = trustOptions.actorLogin?.trim().toLowerCase()
+  const configuredAppId = trustOptions.appId !== undefined && githubId(trustOptions.appId)
+    ? trustOptions.appId
+    : undefined
+  // Fail closed unless a dedicated GitHub App / non-shared actor identity is configured.
+  // Never accept the shared github-actions[bot] login for automatic branch replacement.
+  if (!configuredLogin && configuredAppId === undefined)
+    return false
+  if (configuredLogin === 'github-actions[bot]')
+    return false
+
+  const user = githubObject(pr.user)
+  const prLogin = typeof user?.login === 'string' ? user.login.trim().toLowerCase() : ''
+  if (configuredLogin && prLogin === configuredLogin)
+    return true
+  if (configuredAppId !== undefined) {
+    const performedVia = githubObject(pr.performed_via_github_app)
+    if (performedVia && githubId(performedVia.id) && performedVia.id === configuredAppId)
+      return true
+  }
+  return false
+}
+
+function hasBoundPatchOwnershipMarker(
+  rawBody: string,
+  repository: string,
+  branchName: string,
+): boolean {
+  const expectedMarker = formatPatchMarker(repository, branchName)
+  for (const line of rawBody.split(/\r?\n/)) {
+    if (line.trim() === expectedMarker)
+      return true
+  }
+  return false
+}
+
+export function isAuthorizedExistingPatchPr(
+  pr: Record<string, unknown>,
+  options: {
+    repository: string
+    branchName: string
+  },
+  trustOptions: TrustedStateAuthorOptions,
+): boolean {
+  const prNumber = githubId(pr.number) ? pr.number : undefined
+  if (!prNumber)
+    return false
+  const headObj = githubObject(pr.head)
+  const headRepoObj = githubObject(headObj?.repo)
+  const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
+  if (!headRepoFullName || headRepoFullName.toLowerCase() !== options.repository.toLowerCase())
+    return false
+  const headRef = typeof headObj?.ref === 'string' ? headObj.ref.trim() : ''
+  if (!headRef || headRef !== options.branchName)
+    return false
+  const headSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
+  if (!/^[0-9a-f]{40}$/i.test(headSha))
+    return false
+  const rawBody = typeof pr.body === 'string' ? pr.body : ''
+  if (!hasBoundPatchOwnershipMarker(rawBody, options.repository, options.branchName))
+    return false
+  return isStrictPulldPatchAuthor(pr, trustOptions)
+}
 
 const execFileAsync = promisify(execFile)
 const UTF8_DECODER_KEEP_BOM = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
@@ -1090,19 +1164,36 @@ export async function publishProposePatch(
   }
 
   const lookupExistingOpenPr = async (): Promise<Result<Record<string, unknown> | undefined, TaskFailure>> => {
-    const existingPrs = await github.request(
+    const existingPrs = await github.paginate(
       'contents_write',
-      `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branchName}`)}`,
-      { signal },
+      `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branchName}`)}&per_page=100`,
+      { maxPages: MAX_STATE_ISSUE_PAGES, requireArray: true, signal },
     )
     if (existingPrs._tag === 'Err')
       return existingPrs
-    const found = Array.isArray(existingPrs.value.data)
-      ? existingPrs.value.data
-          .map(githubObject)
-          .find(item => item !== null && githubId(item.number))
-      : undefined
-    return ok(found ?? undefined)
+    if (existingPrs.value.truncated) {
+      return err({
+        _tag: 'Permanent',
+        message: `Open pull request lookup for branch "${branchName}" was truncated after ${MAX_STATE_ISSUE_PAGES} pages; refusing to overwrite branch.`,
+      })
+    }
+    const openPrs = existingPrs.value.items
+      .map(githubObject)
+      .filter((item): item is Record<string, unknown> => item !== null && githubId(item.number))
+    if (openPrs.length === 0)
+      return ok(undefined)
+    const trustOptions = await ctx.resolveTrustOptions(signal)
+    const unauthorized = openPrs.find(pr => !isAuthorizedExistingPatchPr(pr, {
+      repository: options.repository,
+      branchName,
+    }, trustOptions))
+    if (unauthorized && githubId(unauthorized.number)) {
+      return err({
+        _tag: 'Authorization',
+        message: `Refusing to replace branch "${branchName}" on existing open PR #${unauthorized.number}: pull request is not owned by Pulld. Set targetPrNumber with allowPushToPrBranch to append commits on top of an allowlisted PR head.`,
+      })
+    }
+    return ok(openPrs[0])
   }
 
   if (branchName.toLowerCase() === baseBranch.toLowerCase()) {
@@ -1156,6 +1247,18 @@ export async function publishProposePatch(
           })
         }
       }
+      // Re-verify open PR ownership immediately before pushing to minimize the post-staging race window.
+      const recheckRes = await lookupExistingOpenPr()
+      if (recheckRes._tag === 'Err')
+        return recheckRes
+      const recheckedHeadObj = recheckRes.value ? githubObject(recheckRes.value.head) : null
+      const recheckedSha = typeof recheckedHeadObj?.sha === 'string' ? recheckedHeadObj.sha.trim() : ''
+      if (existingPrHeadSha !== undefined && recheckedSha.toLowerCase() !== existingPrHeadSha.toLowerCase()) {
+        return err({
+          _tag: 'Permanent',
+          message: `Remote branch "${branchName}" head moved before push (${existingPrHeadSha.slice(0, 7)} -> ${recheckedSha.slice(0, 7) || 'unknown'}); aborting push.`,
+        })
+      }
       return ok({ _tag: 'Push', ...(existingPrHeadSha !== undefined ? { expectedRemoteSha: existingPrHeadSha } : {}) })
     }
     if (initialRemoteRefRes.value === '')
@@ -1199,14 +1302,14 @@ export async function publishProposePatch(
   let existingPr: Record<string, unknown> | undefined
   let reusedRemoteSha: string | undefined
   if (rawBaseBranch !== undefined) {
-    const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
-    if (checkedOut._tag === 'Err')
-      return checkedOut
     const initialRemoteRefRes = await lookupRemoteBranchRef()
     const lookupRes = await lookupExistingOpenPr()
     if (lookupRes._tag === 'Err')
       return lookupRes
     existingPr = lookupRes.value
+    const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
+    if (checkedOut._tag === 'Err')
+      return checkedOut
     const pushedResult = await applyCommitAndPush(branchName, () => resolvePinnedPushPlan(initialRemoteRefRes, existingPr))
     if (pushedResult._tag === 'Err')
       return pushedResult
@@ -1246,7 +1349,8 @@ export async function publishProposePatch(
   if (proposal.branchName?.trim() && proposal.branchName.trim() !== branchName)
     publishedBranchAliases.set(proposal.branchName.trim(), branchName)
 
-  const body = decorateBody(safeBody, [marker], options.identity?.disclosure)
+  const patchMarker = formatPatchMarker(options.repository, branchName)
+  const body = decorateBody(safeBody, [patchMarker, marker], options.identity?.disclosure)
   const draft = proposal.draft ?? true
 
   if (existingPr && githubId(existingPr.number)) {

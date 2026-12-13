@@ -3302,7 +3302,7 @@ describe('createSafeOutputsPublisher', () => {
       ].join('\n')
 
       const prRequests: Array<{ method: string, path: string, body: Record<string, unknown> | null }> = []
-      const openPrsByHead = new Map<string, { number: number, base: string }>()
+      const openPrsByHead = new Map<string, { number: number, base: string, body: string }>()
       let nextPrNumber = 500
 
       const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -3311,19 +3311,44 @@ describe('createSafeOutputsPublisher', () => {
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null
         prRequests.push({ method, path: url.pathname + url.search, body })
 
+        if (method === 'GET' && url.pathname.includes('/git/ref/heads/')) {
+          const refName = decodeURIComponent(url.pathname.split('/git/ref/heads/')[1] ?? '')
+          const shaRes = await execGit('git', ['rev-parse', '--verify', `refs/heads/${refName}`], { cwd: originDir })
+            .then(({ stdout }) => stdout.trim(), () => '')
+          if (shaRes)
+            return new Response(JSON.stringify({ ref: `refs/heads/${refName}`, object: { sha: shaRes, type: 'commit' } }), { status: 200 })
+          return new Response('{}', { status: 404 })
+        }
         if (method === 'GET' && url.pathname.endsWith('/pulls')) {
           const head = url.searchParams.get('head') ?? ''
           const existing = openPrsByHead.get(head)
+          const branch = head.includes(':') ? head.slice(head.indexOf(':') + 1) : head
+          const branchSha = existing
+            ? await execGit('git', ['rev-parse', '--verify', `refs/heads/${branch}`], { cwd: originDir })
+                .then(({ stdout }) => stdout.trim(), () => 'a'.repeat(40))
+            : ''
           return new Response(
             JSON.stringify(existing
-              ? [{ number: existing.number, html_url: `https://github.com/harlan-zw/pulld/pull/${existing.number}`, draft: true, base: { ref: existing.base } }]
+              ? [{
+                  number: existing.number,
+                  html_url: `https://github.com/harlan-zw/pulld/pull/${existing.number}`,
+                  draft: true,
+                  body: existing.body,
+                  user: { login: 'harlan-github-agent[bot]' },
+                  base: { ref: existing.base },
+                  head: { ref: branch, sha: branchSha, repo: { full_name: 'harlan-zw/pulld' } },
+                }]
               : []),
             { status: 200 },
           )
         }
         if (method === 'POST' && url.pathname.endsWith('/pulls')) {
           const num = nextPrNumber++
-          openPrsByHead.set(`harlan-zw:${String(body?.head ?? '')}`, { number: num, base: String(body?.base ?? 'main') })
+          openPrsByHead.set(`harlan-zw:${String(body?.head ?? '')}`, {
+            number: num,
+            base: String(body?.base ?? 'main'),
+            body: String(body?.body ?? ''),
+          })
           return new Response(
             JSON.stringify({ number: num, html_url: `https://github.com/harlan-zw/pulld/pull/${num}`, draft: Boolean(body?.draft) }),
             { status: 201 },
@@ -3343,6 +3368,7 @@ describe('createSafeOutputsPublisher', () => {
         repository: 'harlan-zw/pulld',
         allowedOutputs: ['propose_patch'],
         token: 'ghs_test_token_1234567890123456',
+        identity: { actorLogin: 'harlan-github-agent[bot]' },
         workspaceDir: repoDir,
         baseRef: 'origin/main',
         fetch: mockFetch,
@@ -3501,6 +3527,7 @@ describe('createSafeOutputsPublisher', () => {
         repository: 'harlan-zw/pulld',
         allowedOutputs: ['propose_patch'],
         token: 'ghs_test_token_1234567890123456',
+        identity: { actorLogin: 'harlan-github-agent[bot]' },
         workspaceDir: repoDir,
         baseRef: 'origin/main',
         verifiedExpectedBaseBranches: new Map([['pulld/chore/deps-major', 'main']]),
@@ -3583,6 +3610,10 @@ describe('createSafeOutputsPublisher', () => {
         '',
       ].join('\n')
 
+      // Create the existing PR branch on origin so --force-with-lease matches its real remote SHA.
+      await execGit('git', ['push', 'origin', `${standaloneBaseSha.trim()}:refs/heads/pulld/add-extra-pkg`], { cwd: repoDir })
+      const existingHeadSha = standaloneBaseSha.trim()
+
       const requests: Array<{ method: string, path: string, body: Record<string, unknown> | null }> = []
       const openPrsByHead = new Map<string, { number: number, base: string }>([
         ['harlan-zw:pulld/add-extra-pkg', { number: 701, base: 'feat/standalone-base' }],
@@ -3595,12 +3626,31 @@ describe('createSafeOutputsPublisher', () => {
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null
         requests.push({ method, path: url.pathname + url.search, body })
 
+        if (method === 'GET' && url.pathname.includes('/git/ref/heads/')) {
+          const refName = decodeURIComponent(url.pathname.split('/git/ref/heads/')[1] ?? '')
+          if (openPrsByHead.has(`harlan-zw:${refName}`)) {
+            return new Response(
+              JSON.stringify({ ref: `refs/heads/${refName}`, object: { sha: existingHeadSha, type: 'commit' } }),
+              { status: 200 },
+            )
+          }
+          return new Response('{}', { status: 404 })
+        }
         if (method === 'GET' && url.pathname.endsWith('/pulls')) {
           const head = url.searchParams.get('head') ?? ''
           const existing = openPrsByHead.get(head)
+          const branch = head.includes(':') ? head.slice(head.indexOf(':') + 1) : head
           return new Response(
             JSON.stringify(existing
-              ? [{ number: existing.number, html_url: `https://github.com/harlan-zw/pulld/pull/${existing.number}`, draft: true, base: { ref: existing.base } }]
+              ? [{
+                  number: existing.number,
+                  html_url: `https://github.com/harlan-zw/pulld/pull/${existing.number}`,
+                  draft: true,
+                  body: `Automated patch.\n\n<!-- pulld:patch:harlan-zw/pulld:${branch} -->`,
+                  user: { login: 'harlan-github-agent[bot]' },
+                  base: { ref: existing.base },
+                  head: { ref: branch, sha: existingHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
+                }]
               : []),
             { status: 200 },
           )
@@ -3621,6 +3671,7 @@ describe('createSafeOutputsPublisher', () => {
         repository: 'harlan-zw/pulld',
         allowedOutputs: ['propose_patch'],
         token: 'ghs_test_token_1234567890123456',
+        identity: { actorLogin: 'harlan-github-agent[bot]' },
         workspaceDir: repoDir,
         baseRef: 'origin/main',
         fetch: mockFetch,
@@ -3655,6 +3706,7 @@ describe('createSafeOutputsPublisher', () => {
         repository: 'harlan-zw/pulld',
         allowedOutputs: ['propose_patch'],
         token: 'ghs_test_token_1234567890123456',
+        identity: { actorLogin: 'harlan-github-agent[bot]' },
         workspaceDir: repoDir,
         baseRef: 'origin/feat/standalone-base',
         fetch: mockFetch,
@@ -3873,8 +3925,10 @@ describe('createSafeOutputsPublisher', () => {
             number: 808,
             html_url: 'https://github.com/harlan-zw/pulld/pull/808',
             draft: true,
+            body: 'Automated patch.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/fix-lease -->',
+            user: { login: 'harlan-github-agent[bot]' },
             base: { ref: 'main' },
-            head: { ref: 'pulld/fix-lease', sha: existingHeadSha },
+            head: { ref: 'pulld/fix-lease', sha: existingHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
           }]), { status: 200 })
         }
         if (method === 'PATCH' && url.pathname.endsWith('/pulls/808')) {
@@ -3891,6 +3945,7 @@ describe('createSafeOutputsPublisher', () => {
         repository: 'harlan-zw/pulld',
         allowedOutputs: ['propose_patch'],
         token: 'ghs_test_token_1234567890123456',
+        identity: { actorLogin: 'harlan-github-agent[bot]' },
         workspaceDir: freshDir,
         baseRef: 'origin/main',
         fetch: mockFetch,
@@ -4092,8 +4147,10 @@ describe('createSafeOutputsPublisher', () => {
             number: 809,
             html_url: 'https://github.com/harlan-zw/pulld/pull/809',
             draft: true,
+            body: 'Automated patch.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/fix-lease -->',
+            user: { login: 'harlan-github-agent[bot]' },
             base: { ref: 'main' },
-            head: { ref: 'pulld/fix-lease', sha: '2'.repeat(40) },
+            head: { ref: 'pulld/fix-lease', sha: '2'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
           }]), { status: 200 })
         }
         return new Response('{}', { status: 404 })
@@ -4103,6 +4160,7 @@ describe('createSafeOutputsPublisher', () => {
         repository: 'harlan-zw/pulld',
         allowedOutputs: ['propose_patch'],
         token: 'ghs_test_token_1234567890123456',
+        identity: { actorLogin: 'harlan-github-agent[bot]' },
         workspaceDir: freshDir,
         baseRef: 'origin/main',
         fetch: conflictFetch,
@@ -4123,5 +4181,280 @@ describe('createSafeOutputsPublisher', () => {
     finally {
       await rm(rootDir, { recursive: true, force: true })
     }
+  })
+
+  it('authorizes existing open PR ownership before pushing or updating propose_patch branches', async () => {
+    const existingSha = 'a'.repeat(40)
+    const boundMarker = '<!-- pulld:patch:harlan-zw/pulld:pulld/fix-auth -->'
+    const runScenario = async (scenario: {
+      openPrs: Array<Record<string, unknown>>
+      allowedTargetNumbers?: readonly number[]
+      allowPushToPrBranch?: boolean
+      targetPrNumber?: number
+      identity?: { actorLogin?: string }
+    }) => {
+      const gitCalls: string[][] = []
+      const httpCalls: Array<{ method: string, path: string, body: Record<string, unknown> | null }> = []
+      const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null
+        httpCalls.push({ method, path: `${url.pathname}${url.search}`, body })
+        if (method === 'GET' && url.pathname.endsWith('/git/ref/heads/pulld/fix-auth')) {
+          return new Response(
+            scenario.openPrs.length > 0
+              ? JSON.stringify({ ref: 'refs/heads/pulld/fix-auth', object: { sha: existingSha, type: 'commit' } })
+              : '{}',
+            { status: scenario.openPrs.length > 0 ? 200 : 404 },
+          )
+        }
+        if (method === 'GET' && /\/pulls\/\d+$/.test(url.pathname)) {
+          const num = Number(url.pathname.split('/').pop())
+          const found = scenario.openPrs.find(pr => pr.number === num)
+          return new Response(JSON.stringify(found ?? {}), { status: found ? 200 : 404 })
+        }
+        if (method === 'GET' && url.pathname.endsWith('/pulls'))
+          return new Response(JSON.stringify(scenario.openPrs), { status: 200 })
+        if (method === 'POST' && url.pathname.endsWith('/pulls'))
+          return new Response(JSON.stringify({ number: 901, html_url: 'https://github.com/harlan-zw/pulld/pull/901', draft: true }), { status: 201 })
+        if (method === 'PATCH' && /\/pulls\/\d+$/.test(url.pathname)) {
+          const num = Number(url.pathname.split('/').pop())
+          return new Response(JSON.stringify({ number: num, html_url: `https://github.com/harlan-zw/pulld/pull/${num}`, draft: true }), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const publisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: '/tmp/fake-repo',
+        baseRef: 'origin/main',
+        ...(scenario.allowedTargetNumbers ? { allowedTargetNumbers: scenario.allowedTargetNumbers } : {}),
+        ...(scenario.allowPushToPrBranch !== undefined ? { allowPushToPrBranch: scenario.allowPushToPrBranch } : {}),
+        ...(scenario.identity ? { identity: scenario.identity } : {}),
+        fetch: mockFetch,
+        runGit: async (args) => {
+          gitCalls.push(args)
+          return ok('')
+        },
+      })
+
+      const res = await publisher.publish({
+        type: 'propose_patch',
+        branchName: 'fix-auth',
+        ...(scenario.targetPrNumber !== undefined ? { targetPrNumber: scenario.targetPrNumber } : {}),
+        title: 'fix: tighten auth check',
+        body: 'Hardens PR ownership checks.',
+        diff: CLEAN_DIFF,
+      })
+      return { res, gitCalls, httpCalls }
+    }
+
+    // 1. Newly created PR includes repo+branch-bound Pulld patch marker even without jobId/idempotencyKey.
+    const created = await runScenario({ openPrs: [] })
+    expect(created.res._tag).toBe('Ok')
+    const createCall = created.httpCalls.find(c => c.method === 'POST' && c.path.endsWith('/pulls'))
+    expect(String(createCall?.body?.body ?? '')).toContain(boundMarker)
+
+    // 2. Existing Pulld-owned PR (dedicated app login + repo+branch-bound marker) is authorized and updated.
+    const owned = await runScenario({
+      openPrs: [{
+        number: 910,
+        html_url: 'https://github.com/harlan-zw/pulld/pull/910',
+        draft: true,
+        body: `Automated patch.\n\n${boundMarker}`,
+        user: { login: 'harlan-github-agent[bot]' },
+        base: { ref: 'main' },
+        head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
+      }],
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+    })
+    expect(owned.res._tag).toBe('Ok')
+    expect(owned.gitCalls.some(args => args[0] === 'push')).toBe(true)
+    expect(owned.httpCalls.some(c => c.method === 'PATCH' && c.path.endsWith('/pulls/910'))).toBe(true)
+
+    // 3a. Branch replacement rejects an unmarked PR even when allowedTargetNumbers + allowPushToPrBranch are set
+    //     if targetPrNumber is omitted (prevents discarding existing PR commits via force-replace from base).
+    const allowlistedWithoutTarget = await runScenario({
+      openPrs: [{
+        number: 911,
+        state: 'open',
+        html_url: 'https://github.com/harlan-zw/pulld/pull/911',
+        draft: false,
+        body: 'Human-authored PR body without Pulld marker.',
+        user: { login: 'alice' },
+        base: { ref: 'main' },
+        head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
+      }],
+      allowedTargetNumbers: [911],
+      allowPushToPrBranch: true,
+    })
+    expect(allowlistedWithoutTarget.res._tag).toBe('Err')
+    if (allowlistedWithoutTarget.res._tag === 'Err') {
+      expect(allowlistedWithoutTarget.res.error._tag).toBe('Authorization')
+      expect(allowlistedWithoutTarget.res.error.message).toContain('#911')
+    }
+    expect(allowlistedWithoutTarget.gitCalls.some(args => args[0] === 'push')).toBe(false)
+
+    // 3b. Explicit targetPrNumber in allowedTargetNumbers + allowPushToPrBranch appends on top of PR head cleanly.
+    const allowlistedDirect = await runScenario({
+      openPrs: [{
+        number: 911,
+        state: 'open',
+        html_url: 'https://github.com/harlan-zw/pulld/pull/911',
+        draft: false,
+        body: 'Human-authored PR body without Pulld marker.',
+        user: { login: 'alice' },
+        base: { ref: 'main' },
+        head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
+      }],
+      allowedTargetNumbers: [911],
+      allowPushToPrBranch: true,
+      targetPrNumber: 911,
+    })
+    expect(allowlistedDirect.res._tag).toBe('Ok')
+    expect(allowlistedDirect.gitCalls.some(args => args[0] === 'fetch')).toBe(true)
+    expect(allowlistedDirect.gitCalls.some(args => args[0] === 'push')).toBe(true)
+    expect(allowlistedDirect.httpCalls.some(c => c.method === 'PATCH')).toBe(false)
+
+    // 4. Unauthorized unmarked human PR on the same branch is rejected BEFORE any git push or PR PATCH.
+    const unmarkedHuman = await runScenario({
+      openPrs: [{
+        number: 912,
+        html_url: 'https://github.com/harlan-zw/pulld/pull/912',
+        draft: false,
+        body: 'Unrelated human PR.',
+        user: { login: 'alice' },
+        base: { ref: 'main' },
+        head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
+      }],
+    })
+    expect(unmarkedHuman.res._tag).toBe('Err')
+    if (unmarkedHuman.res._tag === 'Err') {
+      expect(unmarkedHuman.res.error._tag).toBe('Authorization')
+      expect(unmarkedHuman.res.error.message).toContain('#912')
+    }
+    expect(unmarkedHuman.gitCalls.some(args => args[0] === 'push')).toBe(false)
+    expect(unmarkedHuman.httpCalls.some(c => c.method === 'PATCH' || c.method === 'POST')).toBe(false)
+
+    // 5. Human PR spoofing the bound marker is rejected because author is not the Pulld bot.
+    const spoofedHuman = await runScenario({
+      openPrs: [{
+        number: 913,
+        html_url: 'https://github.com/harlan-zw/pulld/pull/913',
+        draft: false,
+        body: `Spoofed PR.\n\n${boundMarker}`,
+        user: { login: 'alice' },
+        base: { ref: 'main' },
+        head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
+      }],
+    })
+    expect(spoofedHuman.res._tag).toBe('Err')
+    if (spoofedHuman.res._tag === 'Err')
+      expect(spoofedHuman.res.error._tag).toBe('Authorization')
+    expect(spoofedHuman.gitCalls.some(args => args[0] === 'push')).toBe(false)
+
+    // 6a. Shared github-actions[bot] PR is rejected fail-closed even when no dedicated App identity is configured.
+    const sharedBotNoApp = await runScenario({
+      openPrs: [{
+        number: 914,
+        html_url: 'https://github.com/harlan-zw/pulld/pull/914',
+        draft: false,
+        body: `Created by shared GITHUB_TOKEN.\n\n${boundMarker}`,
+        user: { login: 'github-actions[bot]' },
+        base: { ref: 'main' },
+        head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
+      }],
+    })
+    expect(sharedBotNoApp.res._tag).toBe('Err')
+    if (sharedBotNoApp.res._tag === 'Err')
+      expect(sharedBotNoApp.res.error._tag).toBe('Authorization')
+    expect(sharedBotNoApp.gitCalls.some(args => args[0] === 'push')).toBe(false)
+
+    // 6b. Shared github-actions[bot] PR is rejected when a dedicated GitHub App actorLogin is configured.
+    const sharedBotWhenAppConfigured = await runScenario({
+      openPrs: [{
+        number: 914,
+        html_url: 'https://github.com/harlan-zw/pulld/pull/914',
+        draft: false,
+        body: `Created by another workflow.\n\n${boundMarker}`,
+        user: { login: 'github-actions[bot]' },
+        base: { ref: 'main' },
+        head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
+      }],
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+    })
+    expect(sharedBotWhenAppConfigured.res._tag).toBe('Err')
+    if (sharedBotWhenAppConfigured.res._tag === 'Err')
+      expect(sharedBotWhenAppConfigured.res.error._tag).toBe('Authorization')
+    expect(sharedBotWhenAppConfigured.gitCalls.some(args => args[0] === 'push')).toBe(false)
+
+    // 7. Marker bound to a different branch or repository is rejected even for the dedicated GitHub App.
+    const wrongBranchMarker = await runScenario({
+      openPrs: [{
+        number: 915,
+        html_url: 'https://github.com/harlan-zw/pulld/pull/915',
+        draft: true,
+        body: 'Copied marker.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/other-branch -->',
+        user: { login: 'harlan-github-agent[bot]' },
+        base: { ref: 'main' },
+        head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
+      }],
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+    })
+    expect(wrongBranchMarker.res._tag).toBe('Err')
+    if (wrongBranchMarker.res._tag === 'Err')
+      expect(wrongBranchMarker.res.error._tag).toBe('Authorization')
+    expect(wrongBranchMarker.gitCalls.some(args => args[0] === 'push')).toBe(false)
+
+    // 8. Multiple open PRs on the same branch where one is unauthorized fails closed before pushing.
+    const mixedPrs = await runScenario({
+      openPrs: [
+        {
+          number: 916,
+          html_url: 'https://github.com/harlan-zw/pulld/pull/916',
+          draft: true,
+          body: `Owned PR.\n\n${boundMarker}`,
+          user: { login: 'harlan-github-agent[bot]' },
+          base: { ref: 'main' },
+          head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
+        },
+        {
+          number: 917,
+          html_url: 'https://github.com/harlan-zw/pulld/pull/917',
+          draft: false,
+          body: 'Human PR sharing the same head branch.',
+          user: { login: 'alice' },
+          base: { ref: 'release' },
+          head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
+        },
+      ],
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+    })
+    expect(mixedPrs.res._tag).toBe('Err')
+    if (mixedPrs.res._tag === 'Err') {
+      expect(mixedPrs.res.error._tag).toBe('Authorization')
+      expect(mixedPrs.res.error.message).toContain('#917')
+    }
+    expect(mixedPrs.gitCalls.some(args => args[0] === 'push')).toBe(false)
+
+    // 9. Incomplete head metadata (missing head.repo.full_name or invalid SHA) is rejected fail-closed.
+    const incompleteHead = await runScenario({
+      openPrs: [{
+        number: 918,
+        html_url: 'https://github.com/harlan-zw/pulld/pull/918',
+        draft: true,
+        body: `Owned PR.\n\n${boundMarker}`,
+        user: { login: 'harlan-github-agent[bot]' },
+        base: { ref: 'main' },
+        head: { ref: 'pulld/fix-auth', sha: existingSha },
+      }],
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+    })
+    expect(incompleteHead.res._tag).toBe('Err')
+    if (incompleteHead.res._tag === 'Err')
+      expect(incompleteHead.res.error._tag).toBe('Authorization')
+    expect(incompleteHead.gitCalls.some(args => args[0] === 'push')).toBe(false)
   })
 })
