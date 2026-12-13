@@ -108,7 +108,6 @@ export function buildDriverSystemPrompt(
     : [...allowed, 'report_harness_issue']
   const schemaLines = schemaTypes.map(type => `- ${type}: ${type === 'post_review' && classifierActive ? POST_REVIEW_SCHEMA_WITH_CLASSIFICATION : OUTPUT_SCHEMAS[type]}`)
 
-  const hasBaselineGit = job.trustTier === 'trusted' && allowed.includes('propose_patch')
   const sections: string[] = [
     'You are running inside an isolated Pulld job sandbox.',
     '',
@@ -119,9 +118,7 @@ export function buildDriverSystemPrompt(
     '',
     '## Job Context',
     ...contextLines,
-    hasBaselineGit
-      ? '- Workspace: stripped snapshot initialized with a single baseline git commit (no upstream history). Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.'
-      : '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
+    '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
   ]
 
   if (job.trustTier === 'trusted' && allowedTools.length > 0 && toolDescriptors.length > 0) {
@@ -518,11 +515,11 @@ export async function extractDriverTurnProposals(
 ): Promise<SafeOutputProposal[]> {
   let workspaceDiff: string | undefined
   if (
-    ctx.sandbox.hasBaselineGit === true
+    ctx.sandbox.gitBaseline !== undefined
     && ctx.trustTier === 'trusted'
     && ctx.job.allowedOutputs.includes('propose_patch')
   ) {
-    const diffRes = await captureWorkspaceDiff(ctx.sandbox.workspaceDir)
+    const diffRes = await captureWorkspaceDiff(ctx.sandbox.workspaceDir, ctx.sandbox.gitBaseline)
     if (diffRes._tag === 'Ok' && diffRes.value.trim().length > 0) {
       workspaceDiff = diffRes.value
     }

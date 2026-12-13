@@ -4,6 +4,10 @@ import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { chmod, copyFile, lstat, mkdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
@@ -65,6 +69,7 @@ const CODEX_ENV_ALLOWLIST = new Set([
   'pnpm_config_manage_package_manager_versions',
   'npm_config_cache',
   'CODEX_HOME',
+  'CODEX_API_KEY',
   'OPENAI_API_KEY',
   'OPENAI_ORG_ID',
   'OPENAI_PROJECT',
@@ -226,6 +231,44 @@ function describeCodexItem(item: Record<string, unknown>): { stream: 'thought' |
   return null
 }
 
+function resolveOperatorCodexHome(env: NodeJS.ProcessEnv): string {
+  const explicit = env.CODEX_HOME?.trim()
+  if (explicit)
+    return explicit
+  const home = env.HOME?.trim() || homedir()
+  return join(home, '.codex')
+}
+
+/**
+ * Copies only the operator's `auth.json` (never `config.toml`, hooks, or rules) into a
+ * per-job sandbox `sessionDir` so sandboxed turns share the same OAuth credentials that
+ * `probe()` verified while isolating user MCP and shell configuration.
+ */
+async function stageScopedCodexAuth(
+  sessionDir: string,
+  baseEnv: NodeJS.ProcessEnv,
+): Promise<Result<void, TaskFailure>> {
+  const targetAuthPath = join(sessionDir, 'auth.json')
+  if (existsSync(targetAuthPath))
+    return ok(undefined)
+
+  const sourceAuthPath = join(resolveOperatorCodexHome(baseEnv), 'auth.json')
+  const sourceStat = await lstat(sourceAuthPath).catch(() => null)
+  if (!sourceStat || !sourceStat.isFile())
+    return ok(undefined)
+
+  return mkdir(sessionDir, { recursive: true, mode: 0o700 })
+    .then(() => copyFile(sourceAuthPath, targetAuthPath))
+    .then(() => chmod(targetAuthPath, 0o600))
+    .then(
+      () => ok(undefined),
+      (error: unknown) => err<TaskFailure>({
+        _tag: 'Transient',
+        message: `Failed to stage scoped Codex auth.json into sandbox sessionDir: ${error instanceof Error ? error.message : String(error)}`,
+      }),
+    )
+}
+
 export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver {
   const binary = options.binary ?? 'codex'
   const baseEnv = options.env ?? process.env
@@ -281,6 +324,13 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       args.push(...buildCodexMcpConfigArgs(ctx.sandbox.mcps))
 
     args.push('-')
+
+    const hasApiKey = Boolean(sanitizedEnv.OPENAI_API_KEY?.trim() || sanitizedEnv.CODEX_API_KEY?.trim())
+    if (ctx.sandbox.wrapCommand && ctx.sandbox.sessionDir && !hasApiKey) {
+      const stagedAuth = await stageScopedCodexAuth(ctx.sandbox.sessionDir, baseEnv)
+      if (stagedAuth._tag === 'Err')
+        return stagedAuth
+    }
 
     const env: Record<string, string> = {
       ...sanitizedEnv,

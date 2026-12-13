@@ -9,6 +9,13 @@ import type {
 } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 
+export interface WorkspaceGitBaseline {
+  /** Path to the sealed bare git directory stored outside workspaceDir (never mounted into sandboxes). */
+  readonly gitDir: string
+  /** Pinned baseline commit SHA created before the agent turn ran. */
+  readonly baseSha: string
+}
+
 export interface DriverSandboxPaths {
   /** Writable workspace directory containing the unpacked stripped snapshot. */
   workspaceDir: string
@@ -16,8 +23,8 @@ export interface DriverSandboxPaths {
   agentConfigDir: string
   /** Per-job writable ephemeral session directory mounted into sandboxes for multi-round verify resume. */
   sessionDir?: string
-  /** True when workspaceDir was initialized with a sealed baseline git commit for auto diff capture. */
-  hasBaselineGit?: boolean
+  /** Sealed external baseline git metadata when workspace diff auto-capture is enabled. */
+  gitBaseline?: WorkspaceGitBaseline
   /** Optional path to a generated PreToolUse / path-guard hook or settings JSON. */
   guardScriptPath?: string
   /** Optional path to strict MCP JSON config (populated only for trusted jobs with allowlisted MCPs). */

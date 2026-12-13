@@ -24,6 +24,7 @@ export type ReviewVisionFit = VisionFit
 export type ReviewScopeFit = ScopeFit
 
 export const PROTOCOL_VERSION = 1 as const
+export const RELAY_CAPABILITY_ROUND_READY = 'round_ready' as const
 export const DAEMON_SUPERSEDED_CLOSE_CODE = 4009
 export const MAX_SNAPSHOT_BYTES = 25 * 1024 * 1024
 export const SNAPSHOT_TTL_MS = 15 * 60 * 1000
@@ -431,6 +432,7 @@ export type RelayToDaemonFrame
     version: 1
     daemonId: string
     pool: string
+    capabilities?: string[]
   }
   | {
     _tag: 'JobAssign'

@@ -1,8 +1,9 @@
-import type { DriverSandboxPaths } from './drivers/types.ts'
+import type { DriverSandboxPaths, WorkspaceGitBaseline } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { execFile, execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
 import {
   chmod,
@@ -513,8 +514,12 @@ export interface SeatbeltOptions {
   workspaceDir: string
   agentConfigDir: string
   sessionDir?: string
+  tmpDir?: string
+  socketPath?: string
   trustTier: TrustTier
+  extraRoPaths?: ReadonlyArray<string>
   writableAuthDirs?: ReadonlyArray<string>
+  env?: Record<string, string>
   unshareNet?: boolean
   homeDir?: string
 }
@@ -723,52 +728,156 @@ const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
   '.netrc',
 ]
 
+const SEATBELT_SYSTEM_READ_SUBPATHS: readonly string[] = [
+  '/usr',
+  '/System',
+  '/Library',
+  '/opt/homebrew',
+  '/bin',
+  '/sbin',
+  '/etc',
+  '/private/etc',
+  '/dev',
+  '/var/run',
+  '/private/var/run',
+]
+
 function escapeSeatbeltString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+}
+
+function collectAncestorLiterals(targetPath: string, out: Set<string>): void {
+  let current = dirname(resolve(targetPath))
+  while (current.length > 1) {
+    out.add(current)
+    const parent = dirname(current)
+    if (parent === current)
+      break
+    current = parent
+  }
+  out.add('/')
 }
 
 export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   const resolvedHome = resolve(options.homeDir ?? getEffectiveHome())
   const resolvedWorkspace = resolve(options.workspaceDir)
-  const resolvedTemp = resolve(tmpdir())
+  const resolvedAgentConfig = resolve(options.agentConfigDir)
+  const resolvedSystemTemp = resolve(tmpdir())
 
-  const writableSubpaths = new Set<string>([
-    resolvedWorkspace,
+  const deniedReadSubpaths = new Set<string>([
+    resolvedHome,
     '/tmp',
     '/private/tmp',
-    '/dev',
-    resolvedTemp,
+    '/var/folders',
+    '/private/var/folders',
+    resolvedSystemTemp,
   ])
 
-  const tryAddRealpath = (candidate: string): void => {
+  const allowedReadSubpaths = new Set<string>(SEATBELT_SYSTEM_READ_SUBPATHS)
+  const allowedReadLiterals = new Set<string>()
+  const allowedWriteSubpaths = new Set<string>(['/dev'])
+  const allowedWriteLiterals = new Set<string>()
+  const metadataLiterals = new Set<string>([
+    '/',
+    resolvedHome,
+    '/tmp',
+    '/private',
+    '/private/tmp',
+    '/var',
+    '/private/var',
+    '/var/folders',
+    '/private/var/folders',
+  ])
+
+  const addWithRealpath = (candidate: string, target: Set<string>): void => {
+    const resolved = resolve(candidate)
+    if (resolved === '/' || resolved === resolvedHome)
+      return
+    target.add(resolved)
+    collectAncestorLiterals(resolved, metadataLiterals)
     try {
-      const real = realpathSync(candidate)
-      if (real !== '/' && real !== resolvedHome)
-        writableSubpaths.add(real)
+      const real = realpathSync(resolved)
+      if (real !== '/' && real !== resolvedHome) {
+        target.add(real)
+        collectAncestorLiterals(real, metadataLiterals)
+      }
     }
     catch {
       // Path may not exist yet (e.g. unit test fixtures); lexical path is still included.
     }
   }
-  tryAddRealpath(resolvedWorkspace)
-  tryAddRealpath(resolvedTemp)
+
+  try {
+    const realHome = realpathSync(resolvedHome)
+    if (realHome !== '/') {
+      deniedReadSubpaths.add(realHome)
+      metadataLiterals.add(realHome)
+    }
+  }
+  catch {
+    // Home dir may be a synthetic path in unit tests.
+  }
+  try {
+    const realSysTemp = realpathSync(resolvedSystemTemp)
+    if (realSysTemp !== '/')
+      deniedReadSubpaths.add(realSysTemp)
+  }
+  catch {
+    // System tmpdir realpath fallback is optional.
+  }
+
+  // Job-scoped read/write paths
+  addWithRealpath(resolvedWorkspace, allowedReadSubpaths)
+  addWithRealpath(resolvedWorkspace, allowedWriteSubpaths)
+  addWithRealpath(resolvedAgentConfig, allowedReadSubpaths)
 
   if (options.sessionDir && options.sessionDir.trim().length > 0) {
-    const resolvedSession = resolve(options.sessionDir)
-    if (resolvedSession !== '/' && resolvedSession !== resolvedHome) {
-      writableSubpaths.add(resolvedSession)
-      tryAddRealpath(resolvedSession)
+    addWithRealpath(options.sessionDir, allowedReadSubpaths)
+    addWithRealpath(options.sessionDir, allowedWriteSubpaths)
+  }
+
+  if (options.tmpDir && options.tmpDir.trim().length > 0) {
+    addWithRealpath(options.tmpDir, allowedReadSubpaths)
+    addWithRealpath(options.tmpDir, allowedWriteSubpaths)
+  }
+
+  if (options.socketPath && options.socketPath.trim().length > 0) {
+    const resolvedSock = resolve(options.socketPath)
+    if (isPermittedHostPath(resolvedSock) && resolvedSock !== '/' && resolvedSock !== resolvedHome) {
+      allowedReadLiterals.add(resolvedSock)
+      allowedWriteLiterals.add(resolvedSock)
+      collectAncestorLiterals(resolvedSock, metadataLiterals)
     }
   }
 
+  const protectedRoots = [resolvedWorkspace, resolvedAgentConfig]
   if (options.writableAuthDirs) {
     for (const authDir of options.writableAuthDirs) {
       const resolvedAuth = resolve(authDir)
       if (resolvedAuth === '/' || resolvedAuth === resolvedHome)
         continue
-      writableSubpaths.add(resolvedAuth)
-      tryAddRealpath(resolvedAuth)
+      addWithRealpath(resolvedAuth, allowedReadSubpaths)
+      addWithRealpath(resolvedAuth, allowedWriteSubpaths)
+      protectedRoots.push(resolvedAuth)
     }
+  }
+
+  if (options.extraRoPaths) {
+    for (const roPath of options.extraRoPaths) {
+      if (!isPermittedHostPath(roPath))
+        continue
+      addWithRealpath(roPath, allowedReadSubpaths)
+    }
+  }
+
+  if (options.env) {
+    const toolDirs = collectPermittedToolRoBinds(
+      options.env,
+      [...SEATBELT_SYSTEM_READ_SUBPATHS, resolvedWorkspace, resolvedAgentConfig],
+      protectedRoots,
+    )
+    for (const toolDir of toolDirs)
+      addWithRealpath(toolDir, allowedReadSubpaths)
   }
 
   const lines: string[] = [
@@ -777,6 +886,24 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
     '(deny file-read*',
   ]
 
+  for (const subpath of deniedReadSubpaths)
+    lines.push(`  (subpath "${escapeSeatbeltString(subpath)}")`)
+  lines.push(')')
+
+  lines.push('(allow file-read-metadata')
+  for (const literal of metadataLiterals)
+    lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
+  lines.push(')')
+
+  lines.push('(allow file-read*')
+  for (const subpath of allowedReadSubpaths)
+    lines.push(`  (subpath "${escapeSeatbeltString(subpath)}")`)
+  for (const literal of allowedReadLiterals)
+    lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
+  lines.push(')')
+
+  // Defense-in-depth: keep high-value credential paths explicitly denied after allow rules.
+  lines.push('(deny file-read*')
   for (const relPath of SEATBELT_DENIED_HOME_SUBPATHS) {
     const fullPath = join(resolvedHome, relPath)
     lines.push(`  (subpath "${escapeSeatbeltString(fullPath)}")`)
@@ -788,8 +915,10 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
 
   lines.push('(deny file-write*)')
   lines.push('(allow file-write*')
-  for (const subpath of writableSubpaths)
+  for (const subpath of allowedWriteSubpaths)
     lines.push(`  (subpath "${escapeSeatbeltString(subpath)}")`)
+  for (const literal of allowedWriteLiterals)
+    lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
   lines.push(')')
 
   return `${lines.join('\n')}\n`
@@ -800,11 +929,16 @@ export function buildSeatbeltCommand(
   command: string,
   args: string[],
   env: Record<string, string>,
+  jobTmpDir?: string,
 ): { command: string, args: string[], env: Record<string, string> } {
+  const nextEnv: Record<string, string> = {
+    ...env,
+    ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir) } : {}),
+  }
   return {
     command: 'sandbox-exec',
     args: ['-f', resolve(profilePath), command, ...args],
-    env: { ...env },
+    env: nextEnv,
   }
 }
 
@@ -883,13 +1017,15 @@ export function buildDockerCommand(
     dockerArgs.push('-v', `${resolvedSocket}:${resolvedSocket}:rw`)
   }
 
-  for (const [key, value] of Object.entries(env)) {
+  for (const key of Object.keys(env)) {
     if (DOCKER_EXCLUDED_HOST_ENV_KEYS.has(key))
       continue
-    dockerArgs.push('-e', `${key}=${value}`)
+    // Pass variable name only so Docker inherits the value from the child process env
+    // without exposing provider keys or broker tokens on argv / ps.
+    dockerArgs.push('-e', key)
   }
 
-  dockerArgs.push('-w', resolvedWorkspace, image, command, ...args)
+  dockerArgs.push('-w', resolvedWorkspace, '--entrypoint', command, image, ...args)
 
   return {
     command: 'docker',
@@ -923,11 +1059,28 @@ function buildIsolatedGitEnv(): Record<string, string> {
   return clean
 }
 
-async function initSealedBaselineGit(workspaceDir: string): Promise<Result<void, TaskFailure>> {
-  const gitEnv = buildIsolatedGitEnv()
+const GIT_SHA40_RE = /^[0-9a-f]{40}$/i
+
+async function hasStageableWorkspaceEntries(workspaceDir: string): Promise<boolean> {
+  const entries = await readdir(workspaceDir)
+  return entries.some(entry => !entry.startsWith('.pulld-') && entry !== '.git')
+}
+
+async function initSealedBaselineGit(
+  workspaceDir: string,
+  baselineGitDir: string,
+): Promise<Result<WorkspaceGitBaseline, TaskFailure>> {
+  const resolvedWorkspace = resolve(workspaceDir)
+  const resolvedGitDir = resolve(baselineGitDir)
+  const indexPath = join(resolvedGitDir, 'index')
+  const gitEnv: Record<string, string> = {
+    ...buildIsolatedGitEnv(),
+    GIT_INDEX_FILE: indexPath,
+  }
+
   const runGit = (gitArgs: string[]): Promise<Result<string, TaskFailure>> =>
     execFileAsync('git', gitArgs, {
-      cwd: workspaceDir,
+      cwd: resolvedWorkspace,
       env: gitEnv,
       encoding: 'utf8',
       maxBuffer: 4 * 1024 * 1024,
@@ -942,38 +1095,56 @@ async function initSealedBaselineGit(workspaceDir: string): Promise<Result<void,
       },
     )
 
-  await rm(join(workspaceDir, '.git'), { recursive: true, force: true })
+  // Keep workspaceDir completely free of .git so agents can never tamper with repository config.
+  await rm(join(resolvedWorkspace, '.git'), { recursive: true, force: true })
+  await rm(resolvedGitDir, { recursive: true, force: true })
+  await mkdir(resolvedGitDir, { recursive: true, mode: 0o700 })
 
-  const initRes = await runGit(['init', '-q'])
+  const initRes = await runGit(['init', '--bare', '-q', resolvedGitDir])
   if (initRes._tag === 'Err')
     return initRes
 
-  await rm(join(workspaceDir, '.git', 'hooks'), { recursive: true, force: true })
+  await rm(join(resolvedGitDir, 'hooks'), { recursive: true, force: true })
 
-  const excludeDir = join(workspaceDir, '.git', 'info')
+  const excludeDir = join(resolvedGitDir, 'info')
   await mkdir(excludeDir, { recursive: true })
-  await writeFile(join(excludeDir, 'exclude'), '.pulld-*\n', 'utf8')
+  await writeFile(join(excludeDir, 'exclude'), '.pulld-*\n.git\n', 'utf8')
+
+  const baseGitFlags = [
+    `--git-dir=${resolvedGitDir}`,
+    `--work-tree=${resolvedWorkspace}`,
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.attributesfile=/dev/null',
+    '-c',
+    'commit.gpgsign=false',
+  ]
 
   for (const configArgs of [
     ['config', 'core.hooksPath', '/dev/null'],
+    ['config', 'core.fsmonitor', 'false'],
+    ['config', 'core.attributesfile', '/dev/null'],
     ['config', 'commit.gpgsign', 'false'],
     ['config', 'user.name', 'pulld'],
     ['config', 'user.email', 'pulld@localhost'],
   ]) {
-    const cfgRes = await runGit(configArgs)
+    const cfgRes = await runGit([`--git-dir=${resolvedGitDir}`, ...configArgs])
     if (cfgRes._tag === 'Err')
       return cfgRes
   }
 
-  const addRes = await runGit(['-c', 'core.hooksPath=/dev/null', 'add', '-A'])
-  if (addRes._tag === 'Err')
-    return addRes
+  if (await hasStageableWorkspaceEntries(resolvedWorkspace)) {
+    // Stage all unpacked snapshot files (including any matching .gitignore) while excluding .pulld-* metadata.
+    const addRes = await runGit([...baseGitFlags, 'add', '-f', '--', '.', ':(exclude).pulld-*', ':(exclude).git'])
+    if (addRes._tag === 'Err')
+      return addRes
+  }
 
   const commitRes = await runGit([
-    '-c',
-    'core.hooksPath=/dev/null',
-    '-c',
-    'commit.gpgsign=false',
+    ...baseGitFlags,
     'commit',
     '-qm',
     'pulld-baseline',
@@ -984,52 +1155,121 @@ async function initSealedBaselineGit(workspaceDir: string): Promise<Result<void,
   if (commitRes._tag === 'Err')
     return commitRes
 
-  return ok(undefined)
+  const shaRes = await runGit([`--git-dir=${resolvedGitDir}`, 'rev-parse', 'HEAD'])
+  if (shaRes._tag === 'Err')
+    return shaRes
+  const baseSha = shaRes.value.trim()
+  if (!GIT_SHA40_RE.test(baseSha)) {
+    return err({
+      _tag: 'Transient',
+      message: `Failed to resolve sealed baseline commit SHA: "${baseSha}".`,
+    })
+  }
+
+  return ok({
+    gitDir: resolvedGitDir,
+    baseSha,
+  })
 }
 
-export async function captureWorkspaceDiff(workspaceDir: string): Promise<Result<string, TaskFailure>> {
+export async function captureWorkspaceDiff(
+  workspaceDir: string,
+  baseline: WorkspaceGitBaseline,
+): Promise<Result<string, TaskFailure>> {
   const resolvedWorkspace = resolve(workspaceDir)
-  if (!existsSync(join(resolvedWorkspace, '.git')))
+  const resolvedGitDir = resolve(baseline.gitDir)
+  if (!existsSync(resolvedGitDir) || !GIT_SHA40_RE.test(baseline.baseSha))
     return ok('')
 
-  const gitEnv = buildIsolatedGitEnv()
-  const addIntent = await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'add', '-N', '.'], {
-    cwd: resolvedWorkspace,
-    env: gitEnv,
-    encoding: 'utf8',
-    maxBuffer: 4 * 1024 * 1024,
-  }).then(
-    () => ok(undefined),
-    (error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error)
-      return err<TaskFailure>({
-        _tag: 'Transient',
-        message: `Failed to stage untracked workspace files for diff capture: ${message}`,
-      })
-    },
-  )
-  if (addIntent._tag === 'Err')
-    return addIntent
+  // Copy the sealed baseline index to a fresh temporary index so diff capture is read-only
+  // against the sealed gitDir and never reads agent-writable workspaceDir/.git/config.
+  const baselineIndexPath = join(resolvedGitDir, 'index')
+  const tempIndexPath = join(dirname(resolvedGitDir), `diff-index-${randomUUID()}`)
+  if (existsSync(baselineIndexPath))
+    await copyFile(baselineIndexPath, tempIndexPath)
 
-  return execFileAsync(
-    'git',
-    ['-c', 'core.hooksPath=/dev/null', 'diff', 'HEAD', '--', '.', ':(exclude).pulld-*'],
-    {
-      cwd: resolvedWorkspace,
-      env: gitEnv,
-      encoding: 'utf8',
-      maxBuffer: 4 * 1024 * 1024,
-    },
-  ).then(
-    res => ok(res.stdout),
-    (error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error)
-      return err<TaskFailure>({
-        _tag: 'Transient',
-        message: `Failed to capture workspace diff: ${message}`,
-      })
-    },
-  )
+  const gitEnv: Record<string, string> = {
+    ...buildIsolatedGitEnv(),
+    GIT_INDEX_FILE: tempIndexPath,
+  }
+
+  const hardenedGitFlags = [
+    `--git-dir=${resolvedGitDir}`,
+    `--work-tree=${resolvedWorkspace}`,
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.attributesfile=/dev/null',
+    '-c',
+    'diff.external=',
+    '-c',
+    'diff.mnemonicPrefix=false',
+    '-c',
+    'diff.noprefix=false',
+  ]
+
+  try {
+    if (await hasStageableWorkspaceEntries(resolvedWorkspace)) {
+      const addIntent = await execFileAsync(
+        'git',
+        [...hardenedGitFlags, 'add', '-N', '--', '.', ':(exclude).pulld-*', ':(exclude).git'],
+        {
+          cwd: resolvedWorkspace,
+          env: gitEnv,
+          encoding: 'utf8',
+          maxBuffer: 4 * 1024 * 1024,
+        },
+      ).then(
+        () => ok(undefined),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error)
+          return err<TaskFailure>({
+            _tag: 'Transient',
+            message: `Failed to stage untracked workspace files for diff capture: ${message}`,
+          })
+        },
+      )
+      if (addIntent._tag === 'Err')
+        return addIntent
+    }
+
+    return await execFileAsync(
+      'git',
+      [
+        ...hardenedGitFlags,
+        'diff',
+        '--no-ext-diff',
+        '--no-textconv',
+        baseline.baseSha,
+        '--',
+        '.',
+        ':(exclude).pulld-*',
+        ':(exclude).git',
+      ],
+      {
+        cwd: resolvedWorkspace,
+        env: gitEnv,
+        encoding: 'utf8',
+        maxBuffer: 4 * 1024 * 1024,
+      },
+    ).then(
+      res => ok(res.stdout),
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        return err<TaskFailure>({
+          _tag: 'Transient',
+          message: `Failed to capture workspace diff: ${message}`,
+        })
+      },
+    )
+  }
+  finally {
+    await rm(tempIndexPath, { force: true }).catch(() => {
+      // Best-effort cleanup of temporary git index file.
+    })
+  }
 }
 
 export interface PrepareSandboxOptions {
@@ -1047,6 +1287,7 @@ export interface PreparedSandbox {
   rootDir: string
   paths: DriverSandboxPaths
   workspaceDir: string
+  gitBaseline?: WorkspaceGitBaseline
   sandboxBackend: SandboxBackend
   cleanup: () => Promise<void>
 }
@@ -1234,12 +1475,13 @@ export async function prepareJobSandbox(
       await stripUntrustedWorkspaceArtifacts(workspaceDir)
     }
 
-    let hasBaselineGit = false
+    let gitBaseline: WorkspaceGitBaseline | undefined
     if (options.job.trustTier === 'trusted' && options.job.allowedOutputs.includes('propose_patch')) {
-      const gitInitRes = await initSealedBaselineGit(workspaceDir)
+      const baselineGitDir = join(rootDir, 'baseline.git')
+      const gitInitRes = await initSealedBaselineGit(workspaceDir, baselineGitDir)
       if (gitInitRes._tag === 'Err')
         return gitInitRes
-      hasBaselineGit = true
+      gitBaseline = gitInitRes.value
     }
 
     await projectHostPaths(options.profile.globalRules, join(agentConfigDir, 'rules'))
@@ -1266,17 +1508,27 @@ export async function prepareJobSandbox(
         }, command, args, env)
     }
     else if (effectiveBackend === 'seatbelt') {
+      const jobTmpDir = join(rootDir, 'tmp')
+      await mkdir(jobTmpDir, { recursive: true, mode: 0o700 })
       const seatbeltProfilePath = join(agentConfigDir, 'seatbelt.sb')
+      const hostStringEnv: Record<string, string> = {}
+      for (const [k, v] of Object.entries(process.env)) {
+        if (v !== undefined)
+          hostStringEnv[k] = v
+      }
       const profileContent = buildSeatbeltProfile({
         workspaceDir,
         agentConfigDir,
         sessionDir,
+        tmpDir: jobTmpDir,
+        socketPath: join(rootDir, 'tool-broker.sock'),
         trustTier: options.job.trustTier,
+        env: hostStringEnv,
       })
       await writeFile(seatbeltProfilePath, profileContent, { mode: 0o600 })
       await chmod(seatbeltProfilePath, 0o600)
       wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
-        buildSeatbeltCommand(seatbeltProfilePath, command, args, env)
+        buildSeatbeltCommand(seatbeltProfilePath, command, args, env, jobTmpDir)
     }
     else if (effectiveBackend === 'docker') {
       wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
@@ -1293,7 +1545,7 @@ export async function prepareJobSandbox(
       workspaceDir,
       agentConfigDir,
       sessionDir,
-      hasBaselineGit,
+      ...(gitBaseline ? { gitBaseline } : {}),
       guardScriptPath,
       mcpConfigPath,
       mcps,
@@ -1304,6 +1556,7 @@ export async function prepareJobSandbox(
       rootDir,
       paths,
       workspaceDir,
+      ...(gitBaseline ? { gitBaseline } : {}),
       sandboxBackend: effectiveBackend,
       cleanup,
     })

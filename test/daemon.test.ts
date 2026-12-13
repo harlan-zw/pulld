@@ -2615,14 +2615,15 @@ describe('startPulldDaemon', () => {
     }
   })
 
-  it('auto-captures workspaceDiff from sealed baseline git edits, logs rejectedReasons on partial rejection, and emits job.round_ready', async () => {
+  it('auto-captures workspaceDiff from external sealed baseline git edits, logs rejectedReasons on partial rejection, and gates job.round_ready on relay capability', async () => {
     const sockets: MockWebSocket[] = []
 
     const driver: AgentDriver = {
       id: 'claude',
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
       run: async (ctx: DriverRunContext) => {
-        expect(ctx.sandbox.hasBaselineGit).toBe(true)
+        expect(ctx.sandbox.gitBaseline).toBeDefined()
+        expect(existsSync(join(ctx.sandbox.workspaceDir, '.git'))).toBe(false)
         await writeFile(join(ctx.sandbox.workspaceDir, 'hello.ts'), 'export const greeting = "hello"\n', 'utf8')
         await writeFile(join(ctx.sandbox.workspaceDir, '.pulld-ignore.txt'), 'metadata\n', 'utf8')
         return ok({
@@ -2661,6 +2662,38 @@ describe('startPulldDaemon', () => {
       ws.open()
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
 
+      // 1. Legacy v1 RelayWelcome without capabilities -> MUST NOT emit job.round_ready
+      ws.receiveFromRelay({
+        _tag: 'RelayWelcome',
+        version: 1,
+        daemonId: 'daemon-autodiff',
+        pool: 'default',
+      })
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-autodiff-v1',
+          trustTier: 'trusted',
+          allowedOutputs: ['propose_patch'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-autodiff-v1' && f.event.type === 'job.completed'),
+      )
+      const v1Events = ws.sentFrames
+        .filter((f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> => f._tag === 'DaemonEvent' && f.jobId === 'job-autodiff-v1')
+        .map(f => f.event)
+      expect(v1Events.some(e => e.type === 'job.round_ready')).toBe(false)
+
+      // 2. Upgraded RelayWelcome advertising capabilities: ['round_ready'] -> emits job.round_ready
+      ws.receiveFromRelay({
+        _tag: 'RelayWelcome',
+        version: 1,
+        daemonId: 'daemon-autodiff',
+        pool: 'default',
+        capabilities: ['round_ready'],
+      })
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({

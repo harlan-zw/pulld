@@ -1,7 +1,10 @@
-import type { DaemonDriverStatus } from '../protocol.ts'
+import type { DaemonDriverStatus, SafeOutputType } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { randomUUID } from 'node:crypto'
+import { lstat, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { validateGuardPath } from '../sandbox.ts'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
@@ -23,6 +26,148 @@ interface ChatMessage {
 const MAX_LOG_SUMMARY_CHARS = 2000
 const MAX_SESSIONS = 64
 const PROBE_TIMEOUT_MS = 5_000
+const MAX_HTTP_WORKSPACE_CONTEXT_CHARS = 120_000
+const MAX_HTTP_CONTEXT_JSON_CHARS = 16_000
+const MAX_HTTP_PATCH_CHARS = 64_000
+const MAX_HTTP_CHANGED_FILE_CHARS = 12_000
+const MAX_HTTP_CHANGED_FILES = 16
+const INLINE_DIFF_RE = /(?:^|\n)(?:diff --git |@@ -\d+)/
+
+async function readSafeWorkspaceTextFile(
+  workspaceDir: string,
+  relPath: string,
+  maxChars: number,
+): Promise<string | null> {
+  if (!validateGuardPath(workspaceDir, relPath))
+    return null
+  const fullPath = join(workspaceDir, relPath)
+  const info = await lstat(fullPath).catch(() => null)
+  if (!info || info.isSymbolicLink() || !info.isFile())
+    return null
+  const buf = await readFile(fullPath).catch(() => null)
+  if (!buf || buf.includes(0))
+    return null
+  const text = buf.toString('utf8')
+  if (text.trim().length === 0)
+    return null
+  if (text.length <= maxChars)
+    return text
+  return `${text.slice(0, maxChars)}\n...[truncated]`
+}
+
+function extractChangedPathsFromPatch(patch: string): string[] {
+  const paths: string[] = []
+  for (const line of patch.split(/\r?\n/)) {
+    if (!line.startsWith('+++ b/'))
+      continue
+    const relPath = line.slice('+++ b/'.length).trim()
+    if (relPath && relPath !== '/dev/null' && !paths.includes(relPath))
+      paths.push(relPath)
+  }
+  return paths
+}
+
+function extractChangedPathsFromContextJson(rawJson: string): string[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawJson) as unknown
+  }
+  catch {
+    return []
+  }
+  if (!isPlainObject(parsed))
+    return []
+  const candidates = Array.isArray(parsed.changedFiles)
+    ? parsed.changedFiles
+    : Array.isArray(parsed.files)
+      ? parsed.files
+      : []
+  const paths: string[] = []
+  for (const item of candidates) {
+    const relPath = typeof item === 'string'
+      ? item.trim()
+      : isPlainObject(item) && typeof item.path === 'string'
+        ? item.path.trim()
+        : isPlainObject(item) && typeof item.filename === 'string'
+          ? item.filename.trim()
+          : ''
+    if (relPath && !paths.includes(relPath))
+      paths.push(relPath)
+  }
+  return paths
+}
+
+async function buildHttpWorkspaceContext(
+  workspaceDir: string,
+  userPrompt: string,
+  allowedOutputs: readonly SafeOutputType[],
+): Promise<Result<string, TaskFailure>> {
+  const sections: string[] = []
+  let usedChars = 0
+
+  const appendSection = (heading: string, content: string): void => {
+    const remaining = MAX_HTTP_WORKSPACE_CONTEXT_CHARS - usedChars
+    if (remaining <= heading.length + 16)
+      return
+    const bodyBudget = remaining - heading.length - 8
+    const clipped = content.length <= bodyBudget
+      ? content
+      : `${content.slice(0, Math.max(0, bodyBudget - 15))}\n...[truncated]`
+    const block = `### ${heading}\n${clipped}`
+    sections.push(block)
+    usedChars += block.length + 2
+  }
+
+  const contextJson = await readSafeWorkspaceTextFile(workspaceDir, '.pulld-context.json', MAX_HTTP_CONTEXT_JSON_CHARS)
+  if (contextJson !== null)
+    appendSection('.pulld-context.json', contextJson)
+
+  const incrementalPatch = await readSafeWorkspaceTextFile(workspaceDir, '.pulld-incremental.patch', MAX_HTTP_PATCH_CHARS)
+  const fullPatch = incrementalPatch === null
+    ? await readSafeWorkspaceTextFile(workspaceDir, '.pulld-diff.patch', MAX_HTTP_PATCH_CHARS)
+    : null
+  const activePatch = incrementalPatch ?? fullPatch
+  const activePatchName = incrementalPatch !== null ? '.pulld-incremental.patch' : '.pulld-diff.patch'
+
+  if (activePatch !== null)
+    appendSection(activePatchName, activePatch)
+
+  const hasDiffOrContext = contextJson !== null || activePatch !== null
+  if (allowedOutputs.includes('post_review') && !hasDiffOrContext && !INLINE_DIFF_RE.test(userPrompt)) {
+    return err({
+      _tag: 'Permanent',
+      message: 'HTTP review job has no readable diff or context (.pulld-diff.patch, .pulld-incremental.patch, or .pulld-context.json) in workspaceDir.',
+    })
+  }
+
+  const changedPaths = new Set<string>()
+  if (activePatch !== null) {
+    for (const relPath of extractChangedPathsFromPatch(activePatch))
+      changedPaths.add(relPath)
+  }
+  if (contextJson !== null) {
+    for (const relPath of extractChangedPathsFromContextJson(contextJson))
+      changedPaths.add(relPath)
+  }
+
+  let includedFiles = 0
+  for (const relPath of changedPaths) {
+    if (includedFiles >= MAX_HTTP_CHANGED_FILES || usedChars >= MAX_HTTP_WORKSPACE_CONTEXT_CHARS - 256)
+      break
+    if (relPath.startsWith('.pulld-') || relPath === '.git' || relPath.startsWith('.git/'))
+      continue
+    const fileContent = await readSafeWorkspaceTextFile(workspaceDir, relPath, MAX_HTTP_CHANGED_FILE_CHARS)
+    if (fileContent === null)
+      continue
+    appendSection(`Workspace File: ${relPath}`, fileContent)
+    includedFiles += 1
+  }
+
+  if (sections.length === 0)
+    return ok('')
+
+  return ok(`<workspace_context untrusted="true">\n${sections.join('\n\n')}\n</workspace_context>`)
+}
 
 function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -345,11 +490,23 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
         return { kind: 'http', id: 'http', ready: false, detail: `HTTP endpoint rejected credentials (HTTP ${res.value.status}).` }
       return { kind: 'http', id: 'http', ready: false, detail: `HTTP endpoint probe returned HTTP ${res.value.status}.` }
     },
-    run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
+    async run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
+      const workspaceContextRes = await buildHttpWorkspaceContext(
+        ctx.sandbox.workspaceDir,
+        ctx.userPrompt,
+        ctx.job.allowedOutputs,
+      )
+      if (workspaceContextRes._tag === 'Err')
+        return workspaceContextRes
+
+      const hydratedUserPrompt = workspaceContextRes.value.length > 0
+        ? `${ctx.userPrompt}\n\n${workspaceContextRes.value}`
+        : ctx.userPrompt
+
       const messages: ChatMessage[] = []
       if (ctx.systemPrompt.trim().length > 0)
         messages.push({ role: 'system', content: ctx.systemPrompt })
-      messages.push({ role: 'user', content: ctx.userPrompt })
+      messages.push({ role: 'user', content: hydratedUserPrompt })
       const sessionId = `http-${randomUUID()}`
       return executeTurn(ctx, messages, sessionId)
     },

@@ -1,3 +1,4 @@
+import type { DaemonProfile } from '../profile.ts'
 import type { AgentBackend, ConcreteAgentBackend, DaemonDriverStatus } from '../protocol.ts'
 import type { AgentDriver } from './types.ts'
 import { createAgyDriver } from './agy.ts'
@@ -35,17 +36,41 @@ export type {
   DriverSandboxPaths,
   DriverTurnResult,
   VerifyFeedback,
+  WorkspaceGitBaseline,
 } from './types.ts'
 
-export function createDefaultDrivers(options?: { env?: NodeJS.ProcessEnv }): AgentDriver[] {
+export interface DefaultDriversOptions {
+  env?: NodeJS.ProcessEnv
+  profile?: Pick<DaemonProfile, 'defaultAgent' | 'driverOrder' | 'models'>
+}
+
+export function isHttpDriverEnabled(
+  env: NodeJS.ProcessEnv | undefined = process.env,
+  profile?: Pick<DaemonProfile, 'defaultAgent' | 'driverOrder' | 'models'>,
+): boolean {
+  if (env?.PULLD_HTTP_BASE_URL?.trim() || env?.OLLAMA_HOST?.trim())
+    return true
+  if (!profile)
+    return false
+  return (
+    profile.defaultAgent === 'http'
+    || profile.driverOrder.includes('http')
+    || Boolean(profile.models.http?.trim())
+  )
+}
+
+export function createDefaultDrivers(options?: DefaultDriversOptions): AgentDriver[] {
+  const effectiveEnv = options?.env ?? process.env
   const driverOptions = options?.env !== undefined ? { env: options.env } : {}
-  return [
+  const drivers: AgentDriver[] = [
     createClaudeDriver(driverOptions),
     createCodexDriver(driverOptions),
     createAgyDriver(driverOptions),
     createOpenCodeDriver(driverOptions),
-    createHttpDriver(driverOptions),
   ]
+  if (isHttpDriverEnabled(effectiveEnv, options?.profile))
+    drivers.push(createHttpDriver(driverOptions))
+  return drivers
 }
 
 export async function probeAllDrivers(

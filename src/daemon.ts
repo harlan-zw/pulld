@@ -37,6 +37,7 @@ import {
   parseJobSpec,
   parseToolResultFrame,
   PROTOCOL_VERSION,
+  RELAY_CAPABILITY_ROUND_READY,
 } from './protocol.ts'
 import { captureWorkspaceDiff, prepareJobSandbox } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
@@ -156,7 +157,19 @@ function parseRelayToDaemonFrame(raw: unknown): Result<RelayToDaemonFrame, TaskF
     case 'RelayWelcome': {
       if (raw.version !== 1 || typeof raw.daemonId !== 'string' || typeof raw.pool !== 'string')
         return err({ _tag: 'Configuration', message: 'Invalid RelayWelcome frame.' })
-      return ok({ _tag: 'RelayWelcome', version: 1, daemonId: raw.daemonId, pool: raw.pool })
+      let capabilities: string[] | undefined
+      if (raw.capabilities !== undefined) {
+        if (!Array.isArray(raw.capabilities) || raw.capabilities.some(cap => typeof cap !== 'string' || cap.trim().length === 0))
+          return err({ _tag: 'Configuration', message: 'Invalid RelayWelcome capabilities.' })
+        capabilities = raw.capabilities.map(cap => cap.trim())
+      }
+      return ok({
+        _tag: 'RelayWelcome',
+        version: 1,
+        daemonId: raw.daemonId,
+        pool: raw.pool,
+        ...(capabilities !== undefined ? { capabilities } : {}),
+      })
     }
     case 'JobAssign': {
       const parsedJob = parseJobSpec(raw.job)
@@ -482,6 +495,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
   let currentWs: WebSocket | null = null
   let helloSent = false
+  let relaySupportsRoundReady = false
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null
   let reconnectAttempt = 0
@@ -1404,11 +1418,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         const ensureWorkspaceDiff = async (): Promise<string | undefined> => {
           if (capturedWorkspaceDiff !== undefined)
             return capturedWorkspaceDiff || undefined
-          if (sandbox?.paths.hasBaselineGit !== true || job.trustTier !== 'trusted' || !clampedOutputs.includes('propose_patch')) {
+          const activeSandbox = sandbox
+          const baseline = activeSandbox?.gitBaseline ?? activeSandbox?.paths.gitBaseline
+          if (!activeSandbox || !baseline || job.trustTier !== 'trusted' || !clampedOutputs.includes('propose_patch')) {
             capturedWorkspaceDiff = ''
             return undefined
           }
-          const diffRes = await captureWorkspaceDiff(sandbox.workspaceDir)
+          const diffRes = await captureWorkspaceDiff(activeSandbox.workspaceDir, baseline)
           if (diffRes._tag === 'Err') {
             log(`Failed to capture workspace diff for job ${job.id}: ${diffRes.error.message}`)
             emitJobEvent(job.id, {
@@ -1428,7 +1444,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           && !effectiveProposals.some(p => p.type === 'propose_patch')
           && trimmedFinalText.length > 0
           && containsRawProposalsPayload(trimmedFinalText)
-          && sandbox?.paths.hasBaselineGit === true
+          && (sandbox?.gitBaseline ?? sandbox?.paths.gitBaseline) !== undefined
           && job.trustTier === 'trusted'
           && clampedOutputs.includes('propose_patch')
         ) {
@@ -1517,7 +1533,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           return
         }
 
-        if (proposalResult.value.hasPatchProposal) {
+        if (proposalResult.value.hasPatchProposal && relaySupportsRoundReady) {
           emitJobEvent(job.id, {
             type: 'job.round_ready',
             round,
@@ -1604,6 +1620,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       clearDisconnectGraceTimer()
     switch (frame._tag) {
       case 'RelayWelcome': {
+        relaySupportsRoundReady = frame.capabilities?.includes(RELAY_CAPABILITY_ROUND_READY) === true
         log(`Connected to relay pool "${frame.pool}" as daemon "${frame.daemonId}".`)
         flushPendingOutboundFrames()
         return
@@ -1683,6 +1700,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       if (stopped || currentWs !== ws)
         return
       helloSent = false
+      relaySupportsRoundReady = false
       reconnectAttempt = 0
       void probeAllDrivers().then((statuses) => {
         if (stopped || currentWs !== ws)
@@ -1746,6 +1764,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       currentWs = null
       helloSent = false
+      relaySupportsRoundReady = false
       if (closeCode === DAEMON_SUPERSEDED_CLOSE_CODE) {
         stopped = true
         clearDisconnectGraceTimer()

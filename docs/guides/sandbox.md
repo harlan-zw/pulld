@@ -118,7 +118,7 @@ Expected output ends with `SANDBOX_OK` and lists only `.claude`, `.codex`, and `
 ## Option 2: Hardened container (`docker run`)
 
 Use Docker on macOS, Windows (WSL2 or Docker Desktop), or Linux hosts where `bwrap` is unavailable.
-Build an image with Node.js 24, `pulld`, and your chosen CLI, then run it with a read-only root filesystem, dropped capabilities, and scoped mounts:
+Build from the repository `Dockerfile` (Node.js 24, `pulld`, `git`, and `bubblewrap` for per-job isolation inside the container), then run it with a read-only root filesystem, dropped capabilities, and scoped mounts:
 
 ```bash
 docker run --rm -it \
@@ -134,6 +134,9 @@ docker run --rm -it \
   pulld-daemon:latest \
   pulld start --profile /home/pulld/.config/pulld/profile.yaml
 ```
+
+`pulld start` fails closed if nested `bwrap` cannot create user namespaces inside your container runtime.
+Only pass `-e PULLD_OUTER_SANDBOX=1` when you intentionally rely on the container itself as the outer isolation boundary.
 
 Create `~/.claude` and `~/.codex` on the host before starting the container so Docker does not create root-owned directories.
 Never mount host `~/.ssh`, `~/.config/gh`, repositories, or `daemon.env` into the container.

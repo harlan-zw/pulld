@@ -733,7 +733,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ? { ...profileRes.value, concurrency: command.concurrency }
         : profileRes.value
 
-      const drivers = createDefaultDrivers({ env })
+      const drivers = createDefaultDrivers({ env, profile })
       const daemonId = command.daemonId ?? env.PULLD_DAEMON_ID
       const pool = command.pool ?? env.PULLD_POOL
 

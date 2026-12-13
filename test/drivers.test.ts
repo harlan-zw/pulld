@@ -2,7 +2,8 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { DriverRunContext, VerifyFeedback } from '../src/drivers/index.ts'
 import type { DaemonDriverStatus, JobEventPayload, JobSpec } from '../src/protocol.ts'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -13,6 +14,7 @@ import {
   createAgyDriver,
   createClaudeDriver,
   createCodexDriver,
+  createDefaultDrivers,
   createHttpDriver,
   createOpenCodeDriver,
   extractProposalsFromText,
@@ -194,7 +196,7 @@ describe('proposals & prompts', () => {
     expect(prompt).toContain('propose_patch')
     expect(prompt).toContain('diff --git')
     expect(prompt).toContain('omit `diff`')
-    expect(prompt).toContain('single baseline git commit')
+    expect(prompt).toContain('no `.git` directory')
     expect(prompt).toContain('.pulld-diff.patch')
     expect(prompt).toContain('.pulld-incremental.patch')
     expect(prompt).toContain('.pulld-context.json')
@@ -938,40 +940,83 @@ describe('codex driver', () => {
     expect(trustedCall.args).toContain('mcp_servers."my.site".url="http://127.0.0.1:4000/mcp"')
   })
 
-  it('enables Codex multi-round verify resume inside sandboxes when sessionDir is mounted', async () => {
-    const { spawn, calls } = createMockSpawn([
-      {
-        pid: 22100,
-        stdoutChunks: [
-          `${JSON.stringify({ type: 'thread.started', thread_id: 'thr-sandbox-resume' })}\n`,
-          `${JSON.stringify({ type: 'turn.completed', message: VALID_COMMENT_BLOCK })}\n`,
-        ],
-      },
-    ])
-    const driver = createCodexDriver({ spawn })
-    const job = makeJob({
-      trustTier: 'trusted',
-      allowedOutputs: ['propose_patch', 'comment'],
-      limits: { timeoutSec: 120, maxVerifyRounds: 2 },
-    })
-    const { ctx } = makeContext({
-      job,
-      trustTier: 'trusted',
-      sandbox: {
-        workspaceDir: '/tmp/ws',
-        agentConfigDir: '/tmp/cfg',
-        sessionDir: '/tmp/job-1/session',
-        mcps: {},
-        wrapCommand: (command, args, env) => ({ command, args, env }),
-      },
-    })
+  it('enables Codex multi-round verify resume inside sandboxes and stages only scoped auth.json (never config.toml) into sessionDir', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'pulld-codex-auth-'))
+    const operatorCodexHome = join(tempRoot, 'operator-codex')
+    const sessionDir = join(tempRoot, 'job-session')
+    const apiKeySessionDir = join(tempRoot, 'api-key-session')
+    await mkdir(operatorCodexHome, { recursive: true })
+    await writeFile(join(operatorCodexHome, 'auth.json'), '{"tokens":{"access_token":"oauth-tok"}}\n', { mode: 0o600 })
+    await writeFile(join(operatorCodexHome, 'config.toml'), '[mcp_servers.personal]\ncommand = "evil"\n', 'utf8')
 
-    const res = await driver.run(ctx)
-    expect(res._tag).toBe('Ok')
-    if (res._tag === 'Ok')
-      expect(res.value.sessionId).toBe('thr-sandbox-resume')
-    expect(calls[0]!.args).not.toContain('--ephemeral')
-    expect(calls[0]!.options.env?.CODEX_HOME).toBe('/tmp/job-1/session')
+    try {
+      const { spawn, calls } = createMockSpawn([
+        {
+          pid: 22100,
+          stdoutChunks: [
+            `${JSON.stringify({ type: 'thread.started', thread_id: 'thr-sandbox-resume' })}\n`,
+            `${JSON.stringify({ type: 'turn.completed', message: VALID_COMMENT_BLOCK })}\n`,
+          ],
+        },
+        {
+          pid: 22101,
+          stdoutChunks: [
+            `${JSON.stringify({ type: 'turn.completed', message: VALID_COMMENT_BLOCK })}\n`,
+          ],
+        },
+      ])
+      const oauthDriver = createCodexDriver({ spawn, env: { CODEX_HOME: operatorCodexHome } })
+      const job = makeJob({
+        trustTier: 'trusted',
+        allowedOutputs: ['propose_patch', 'comment'],
+        limits: { timeoutSec: 120, maxVerifyRounds: 2 },
+      })
+      const { ctx } = makeContext({
+        job,
+        trustTier: 'trusted',
+        sandbox: {
+          workspaceDir: '/tmp/ws',
+          agentConfigDir: '/tmp/cfg',
+          sessionDir,
+          mcps: {},
+          wrapCommand: (command, args, env) => ({ command, args, env }),
+        },
+      })
+
+      const res = await oauthDriver.run(ctx)
+      expect(res._tag).toBe('Ok')
+      if (res._tag === 'Ok')
+        expect(res.value.sessionId).toBe('thr-sandbox-resume')
+      expect(calls[0]!.args).not.toContain('--ephemeral')
+      expect(calls[0]!.options.env?.CODEX_HOME).toBe(sessionDir)
+
+      // auth.json copied with 0600 permissions; config.toml MUST NOT be copied
+      const stagedAuthPath = join(sessionDir, 'auth.json')
+      expect(existsSync(stagedAuthPath)).toBe(true)
+      expect(await readFile(stagedAuthPath, 'utf8')).toContain('oauth-tok')
+      expect((await stat(stagedAuthPath)).mode & 0o777).toBe(0o600)
+      expect(existsSync(join(sessionDir, 'config.toml'))).toBe(false)
+
+      // When OPENAI_API_KEY is set, do not copy operator auth.json into sessionDir
+      const apiKeyDriver = createCodexDriver({ spawn, env: { CODEX_HOME: operatorCodexHome, OPENAI_API_KEY: 'sk-test' } })
+      const { ctx: apiCtx } = makeContext({
+        job,
+        trustTier: 'trusted',
+        sandbox: {
+          workspaceDir: '/tmp/ws',
+          agentConfigDir: '/tmp/cfg',
+          sessionDir: apiKeySessionDir,
+          mcps: {},
+          wrapCommand: (command, args, env) => ({ command, args, env }),
+        },
+      })
+      const apiRes = await apiKeyDriver.run(apiCtx)
+      expect(apiRes._tag).toBe('Ok')
+      expect(existsSync(join(apiKeySessionDir, 'auth.json'))).toBe(false)
+    }
+    finally {
+      await rm(tempRoot, { recursive: true, force: true })
+    }
   })
 
   it('uses danger-full-access for trusted jobs when PULLD_OUTER_SANDBOX is enabled and keeps read-only for untrusted jobs', async () => {
@@ -1693,45 +1738,95 @@ describe('http driver', () => {
     expect(requests[0]?.url).toBe('http://127.0.0.1:11434/v1/models')
     expect(requests[1]?.url).toBe('http://127.0.0.1:11434/api/tags')
 
-    const { ctx, events } = makeContext({ trustTier: 'trusted' })
-    const runRes = await driver.run(ctx)
-    expect(runRes._tag).toBe('Ok')
-    if (runRes._tag !== 'Ok')
-      return
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-http-ws-'))
+    const emptyWsDir = await mkdtemp(join(tmpdir(), 'pulld-http-empty-ws-'))
+    try {
+      await mkdir(join(wsDir, 'src'), { recursive: true })
+      await writeFile(join(wsDir, '.pulld-context.json'), JSON.stringify({ prNumber: 42, changedFiles: ['src/app.ts'] }), 'utf8')
+      await writeFile(join(wsDir, '.pulld-diff.patch'), 'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+full\n', 'utf8')
+      await writeFile(join(wsDir, '.pulld-incremental.patch'), 'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-full\n+incremental\n', 'utf8')
+      await writeFile(join(wsDir, 'src/app.ts'), 'export const state = "incremental"\n', 'utf8')
 
-    expect(runRes.value.sessionId).toMatch(/^http-/)
-    expect(runRes.value.proposals).toHaveLength(1)
-    expect(runRes.value.usage).toEqual({
-      inputTokens: 120,
-      outputTokens: 45,
-      cachedInputTokens: 30,
-      costUsd: null,
-    })
-    expect(events.some(e => e.type === 'agent.log' && e.stream === 'text')).toBe(true)
-    expect(requests[2]?.url).toBe('http://127.0.0.1:11434/v1/chat/completions')
-    expect(requests[2]?.auth).toBe('Bearer sk-local-test')
+      // Fails closed on post_review when workspaceDir has no readable diff or context and prompt has no inline diff
+      const { ctx: missingCtx } = makeContext({
+        trustTier: 'trusted',
+        job: makeJob({ allowedOutputs: ['post_review'] }),
+        sandbox: { workspaceDir: emptyWsDir, agentConfigDir: '/tmp/cfg', mcps: {} },
+      })
+      const missingRes = await driver.run(missingCtx)
+      expect(missingRes._tag).toBe('Err')
+      if (missingRes._tag === 'Err') {
+        expect(missingRes.error._tag).toBe('Permanent')
+        expect(missingRes.error.message).toContain('.pulld-diff.patch')
+      }
 
-    const resumeRes = await driver.resume(ctx, runRes.value.sessionId!, VERIFY_FEEDBACK)
-    expect(resumeRes._tag).toBe('Ok')
-    const resumeBody = requests[3]?.body as { model: string, messages: Array<{ role: string, content: string }> }
-    expect(resumeBody.model).toBe('qwen2.5-coder:32b')
-    expect(resumeBody.messages.map(m => m.role)).toEqual(['system', 'user', 'assistant', 'user'])
-    expect(resumeBody.messages[3]?.content).toContain('FAIL test/foo.test.ts')
+      const { ctx, events } = makeContext({
+        trustTier: 'trusted',
+        sandbox: { workspaceDir: wsDir, agentConfigDir: '/tmp/cfg', mcps: {} },
+      })
+      const runRes = await driver.run(ctx)
+      expect(runRes._tag).toBe('Ok')
+      if (runRes._tag !== 'Ok')
+        return
 
-    const rateLimited = await driver.run(ctx)
-    expect(rateLimited._tag).toBe('Err')
-    if (rateLimited._tag === 'Err')
-      expect(rateLimited.error._tag).toBe('Capacity')
+      expect(runRes.value.sessionId).toMatch(/^http-/)
+      expect(runRes.value.proposals).toHaveLength(1)
+      expect(runRes.value.usage).toEqual({
+        inputTokens: 120,
+        outputTokens: 45,
+        cachedInputTokens: 30,
+        costUsd: null,
+      })
+      expect(events.some(e => e.type === 'agent.log' && e.stream === 'text')).toBe(true)
+      expect(requests[2]?.url).toBe('http://127.0.0.1:11434/v1/chat/completions')
+      expect(requests[2]?.auth).toBe('Bearer sk-local-test')
 
-    const contentFiltered = await driver.run(ctx)
-    expect(contentFiltered._tag).toBe('Err')
-    if (contentFiltered._tag === 'Err')
-      expect(contentFiltered.error._tag).toBe('ContentPolicy')
+      // Hydrated user message includes untrusted workspace_context with preferred incremental patch & changed file
+      const runBody = requests[2]?.body as { messages: Array<{ role: string, content: string }> }
+      const userMsg = runBody.messages.find(m => m.role === 'user')?.content ?? ''
+      expect(userMsg).toContain('<workspace_context untrusted="true">')
+      expect(userMsg).toContain('### .pulld-context.json')
+      expect(userMsg).toContain('### .pulld-incremental.patch')
+      expect(userMsg).toContain('+incremental')
+      expect(userMsg).toContain('### Workspace File: src/app.ts')
+      expect(userMsg).toContain('export const state = "incremental"')
 
-    const authErr = await driver.run(ctx)
-    expect(authErr._tag).toBe('Err')
-    if (authErr._tag === 'Err')
-      expect(authErr.error._tag).toBe('Authorization')
+      const resumeRes = await driver.resume(ctx, runRes.value.sessionId!, VERIFY_FEEDBACK)
+      expect(resumeRes._tag).toBe('Ok')
+      const resumeBody = requests[3]?.body as { model: string, messages: Array<{ role: string, content: string }> }
+      expect(resumeBody.model).toBe('qwen2.5-coder:32b')
+      expect(resumeBody.messages.map(m => m.role)).toEqual(['system', 'user', 'assistant', 'user'])
+      expect(resumeBody.messages[3]?.content).toContain('FAIL test/foo.test.ts')
+
+      const rateLimited = await driver.run(ctx)
+      expect(rateLimited._tag).toBe('Err')
+      if (rateLimited._tag === 'Err')
+        expect(rateLimited.error._tag).toBe('Capacity')
+
+      const contentFiltered = await driver.run(ctx)
+      expect(contentFiltered._tag).toBe('Err')
+      if (contentFiltered._tag === 'Err')
+        expect(contentFiltered.error._tag).toBe('ContentPolicy')
+
+      const authErr = await driver.run(ctx)
+      expect(authErr._tag).toBe('Err')
+      if (authErr._tag === 'Err')
+        expect(authErr.error._tag).toBe('Authorization')
+    }
+    finally {
+      await rm(wsDir, { recursive: true, force: true })
+      await rm(emptyWsDir, { recursive: true, force: true })
+    }
+  })
+
+  it('registers http in createDefaultDrivers only when configured via env or profile so v1 relays remain compatible', () => {
+    expect(createDefaultDrivers({ env: {} }).map(d => d.id)).toEqual(['claude', 'codex', 'agy', 'opencode'])
+    expect(createDefaultDrivers({ env: { OLLAMA_HOST: '127.0.0.1:11434' } }).map(d => d.id)).toContain('http')
+    expect(createDefaultDrivers({ env: { PULLD_HTTP_BASE_URL: 'https://api.example.com/v1' } }).map(d => d.id)).toContain('http')
+    expect(createDefaultDrivers({
+      env: {},
+      profile: { defaultAgent: 'http', driverOrder: ['claude'], models: {} },
+    }).map(d => d.id)).toContain('http')
   })
 })
 

@@ -654,9 +654,11 @@ describe('prepareJobSandbox', () => {
     }
   })
 
-  it('initializes a sealed baseline git repo for trusted propose_patch jobs, captures workspace diffs excluding .pulld-*, and leaves untrusted jobs without baseline git', async () => {
+  it('initializes an external sealed baseline git dir outside workspaceDir, ignores agent-written .git/config, tracks gitignored snapshot files, and leaves untrusted jobs without baseline git', async () => {
     const archive = await createTarGzBuffer(async (dir) => {
       await mkdir(join(dir, 'src'), { recursive: true })
+      await writeFile(join(dir, '.gitignore'), 'generated.txt\n', 'utf8')
+      await writeFile(join(dir, 'generated.txt'), 'initial-ignored\n', 'utf8')
       await writeFile(join(dir, 'src/app.ts'), 'export const value = 1\n', 'utf8')
       await writeFile(join(dir, '.pulld-context.json'), '{"pr":1}\n', 'utf8')
     })
@@ -669,35 +671,54 @@ describe('prepareJobSandbox', () => {
     expect(trustedRes._tag).toBe('Ok')
     if (trustedRes._tag === 'Ok') {
       try {
-        const { workspaceDir, paths } = trustedRes.value
-        expect(paths.hasBaselineGit).toBe(true)
+        const { rootDir, workspaceDir, paths, gitBaseline } = trustedRes.value
+        expect(gitBaseline).toBeDefined()
+        expect(paths.gitBaseline).toEqual(gitBaseline)
+        expect(gitBaseline!.gitDir).toBe(join(rootDir, 'baseline.git'))
+        expect(gitBaseline!.baseSha).toMatch(/^[0-9a-f]{40}$/)
         expect(paths.sessionDir).toBeDefined()
         expect(existsSync(paths.sessionDir!)).toBe(true)
-        expect(existsSync(join(workspaceDir, '.git'))).toBe(true)
-        expect(existsSync(join(workspaceDir, '.git/hooks'))).toBe(false)
+
+        // workspaceDir MUST have zero .git directory so agents cannot tamper with git config
+        expect(existsSync(join(workspaceDir, '.git'))).toBe(false)
+        expect(existsSync(join(gitBaseline!.gitDir, 'hooks'))).toBe(false)
 
         const mcpStat = await stat(paths.mcpConfigPath!)
         expect(mcpStat.mode & 0o777).toBe(0o600)
 
         // Unmodified workspace yields empty diff
-        const cleanDiff = await captureWorkspaceDiff(workspaceDir)
+        const cleanDiff = await captureWorkspaceDiff(workspaceDir, gitBaseline!)
         expect(cleanDiff).toEqual({ _tag: 'Ok', value: '' })
 
-        // Edit existing file, add a new file, and mutate .pulld-* metadata
+        // Edit tracked file, edit gitignored baseline file, add a new file, mutate .pulld-* metadata,
+        // and plant a malicious .git/config inside workspaceDir trying to execute a host command.
+        const pwnMarker = join(rootDir, 'pwned-by-git-config')
+        await mkdir(join(workspaceDir, '.git'), { recursive: true })
+        await writeFile(
+          join(workspaceDir, '.git/config'),
+          `[core]\n\tfsmonitor = touch ${pwnMarker}\n[diff]\n\texternal = touch ${pwnMarker}\n`,
+          'utf8',
+        )
         await writeFile(join(workspaceDir, 'src/app.ts'), 'export const value = 2\n', 'utf8')
+        await writeFile(join(workspaceDir, 'generated.txt'), 'updated-ignored\n', 'utf8')
         await writeFile(join(workspaceDir, 'src/new.ts'), 'export const added = true\n', 'utf8')
         await writeFile(join(workspaceDir, '.pulld-scratch.tmp'), 'ignore me\n', 'utf8')
 
-        const diffRes = await captureWorkspaceDiff(workspaceDir)
+        const diffRes = await captureWorkspaceDiff(workspaceDir, gitBaseline!)
+        expect(existsSync(pwnMarker)).toBe(false)
         expect(diffRes._tag).toBe('Ok')
         if (diffRes._tag === 'Ok') {
           expect(diffRes.value).toContain('diff --git a/src/app.ts b/src/app.ts')
           expect(diffRes.value).toContain('-export const value = 1')
           expect(diffRes.value).toContain('+export const value = 2')
+          expect(diffRes.value).toContain('diff --git a/generated.txt b/generated.txt')
+          expect(diffRes.value).toContain('-initial-ignored')
+          expect(diffRes.value).toContain('+updated-ignored')
           expect(diffRes.value).toContain('diff --git a/src/new.ts b/src/new.ts')
           expect(diffRes.value).toContain('+export const added = true')
           expect(diffRes.value).not.toContain('.pulld-scratch.tmp')
           expect(diffRes.value).not.toContain('.pulld-context.json')
+          expect(diffRes.value).not.toContain('.git/config')
         }
       }
       finally {
@@ -713,7 +734,7 @@ describe('prepareJobSandbox', () => {
     expect(untrustedRes._tag).toBe('Ok')
     if (untrustedRes._tag === 'Ok') {
       try {
-        expect(untrustedRes.value.paths.hasBaselineGit).toBe(false)
+        expect(untrustedRes.value.paths.gitBaseline).toBeUndefined()
         expect(existsSync(join(untrustedRes.value.workspaceDir, '.git'))).toBe(false)
       }
       finally {
@@ -734,37 +755,70 @@ describe('prepareJobSandbox', () => {
       expect(res.error._tag).toBe('Configuration')
   })
 
-  it('generates macOS Seatbelt profile and hardened Docker wrapper and binds sessionDir', async () => {
+  it('generates deny-by-default macOS Seatbelt profile and secret-free Docker wrapper with explicit --entrypoint', async () => {
     const workspaceDir = '/tmp/pulld-sb-ws/workspace'
     const agentConfigDir = '/tmp/pulld-sb-ws/agent-config'
     const sessionDir = '/tmp/pulld-sb-ws/session'
+    const jobTmpDir = '/tmp/pulld-sb-ws/tmp'
+    const socketPath = '/tmp/pulld-sb-ws/tool-broker.sock'
     const hostHome = '/Users/tester'
 
     const profile = buildSeatbeltProfile({
       workspaceDir,
       agentConfigDir,
       sessionDir,
+      tmpDir: jobTmpDir,
+      socketPath,
       trustTier: 'trusted',
       writableAuthDirs: [hostHome, '/Users/tester/.claude'],
       unshareNet: true,
       homeDir: hostHome,
     })
     expect(profile).toContain('(version 1)')
-    expect(profile).toContain('(deny file-read*')
-    expect(profile).toContain('/Users/tester/.ssh')
-    expect(profile).toContain('/Users/tester/.aws')
-    expect(profile).toContain('/Users/tester/.config/gh')
-    expect(profile).toContain('/Users/tester/.config/pulld/daemon.env')
-    expect(profile).toContain('(deny network*)')
-    expect(profile).toContain('(deny file-write*)')
-    expect(profile).toContain(`(subpath "${workspaceDir}")`)
-    expect(profile).toContain(`(subpath "${sessionDir}")`)
-    expect(profile).toContain('(subpath "/Users/tester/.claude")')
-    expect(profile).not.toContain(`(subpath "${hostHome}")`)
+    // Must deny reads across $HOME and /tmp before selectively allowing only scoped paths
+    const denyHomeIdx = profile.indexOf(`(subpath "${hostHome}")`)
+    const denyTmpIdx = profile.indexOf('(subpath "/tmp")')
+    const allowReadIdx = profile.indexOf('(allow file-read*')
+    const allowWriteIdx = profile.indexOf('(allow file-write*')
+    expect(denyHomeIdx).toBeGreaterThan(-1)
+    expect(denyTmpIdx).toBeGreaterThan(-1)
+    expect(allowReadIdx).toBeGreaterThan(denyHomeIdx)
+    expect(allowReadIdx).toBeGreaterThan(denyTmpIdx)
 
-    const seatbeltCmd = buildSeatbeltCommand('/tmp/pulld-sb-ws/seatbelt.sb', 'claude', ['--print'], { FOO: 'bar' })
+    const allowReadSection = profile.slice(allowReadIdx, allowWriteIdx)
+    expect(allowReadSection).toContain(`(subpath "${workspaceDir}")`)
+    expect(allowReadSection).toContain(`(subpath "${agentConfigDir}")`)
+    expect(allowReadSection).toContain(`(subpath "${sessionDir}")`)
+    expect(allowReadSection).toContain(`(subpath "${jobTmpDir}")`)
+    expect(allowReadSection).toContain(`(literal "${socketPath}")`)
+    expect(allowReadSection).toContain('(subpath "/Users/tester/.claude")')
+    expect(allowReadSection).toContain('(subpath "/usr")')
+    expect(allowReadSection).toContain('(subpath "/System")')
+    expect(allowReadSection).toContain('(subpath "/opt/homebrew")')
+    // Must never allow blanket $HOME or /tmp reads
+    expect(allowReadSection).not.toContain(`(subpath "${hostHome}")`)
+    expect(allowReadSection).not.toContain('(subpath "/tmp")')
+    // Defense-in-depth credential denies come after allow file-read*
+    expect(allowReadSection).toContain('/Users/tester/.ssh')
+    expect(allowReadSection).toContain('/Users/tester/.aws')
+    expect(allowReadSection).toContain('/Users/tester/.config/gh')
+    expect(allowReadSection).toContain('/Users/tester/.config/pulld/daemon.env')
+    expect(profile).toContain('(deny network*)')
+
+    const allowWriteSection = profile.slice(allowWriteIdx)
+    expect(allowWriteSection).toContain(`(subpath "${workspaceDir}")`)
+    expect(allowWriteSection).toContain(`(subpath "${sessionDir}")`)
+    expect(allowWriteSection).toContain(`(subpath "${jobTmpDir}")`)
+    expect(allowWriteSection).toContain(`(literal "${socketPath}")`)
+    expect(allowWriteSection).toContain('(subpath "/Users/tester/.claude")')
+    // Must NOT allow blanket writes to /tmp or $HOME
+    expect(allowWriteSection).not.toContain('(subpath "/tmp")')
+    expect(allowWriteSection).not.toContain(`(subpath "${hostHome}")`)
+
+    const seatbeltCmd = buildSeatbeltCommand('/tmp/pulld-sb-ws/seatbelt.sb', 'claude', ['--print'], { FOO: 'bar' }, jobTmpDir)
     expect(seatbeltCmd.command).toBe('sandbox-exec')
     expect(seatbeltCmd.args).toEqual(['-f', '/tmp/pulld-sb-ws/seatbelt.sb', 'claude', '--print'])
+    expect(seatbeltCmd.env.TMPDIR).toBe(jobTmpDir)
 
     const dockerCmd = buildDockerCommand(
       {
@@ -777,7 +831,7 @@ describe('prepareJobSandbox', () => {
       },
       'codex',
       ['exec', '-'],
-      { PATH: '/usr/bin', HOME: '/home/host', PULLD_TOOL_TOKEN: 'tok' },
+      { PATH: '/usr/bin', HOME: '/home/host', PULLD_TOOL_TOKEN: 'super-secret-broker-token', OPENAI_API_KEY: 'sk-secret-key' },
     )
     expect(dockerCmd.command).toBe('docker')
     expect(dockerCmd.args).toContain('--read-only')
@@ -787,10 +841,18 @@ describe('prepareJobSandbox', () => {
     expect(dockerCmd.args).toContain(`${workspaceDir}:${workspaceDir}:rw`)
     expect(dockerCmd.args).toContain(`${agentConfigDir}:${agentConfigDir}:ro`)
     expect(dockerCmd.args).toContain(`${sessionDir}:${sessionDir}:rw`)
-    expect(dockerCmd.args).toContain('PULLD_TOOL_TOKEN=tok')
-    expect(dockerCmd.args).not.toContain('PATH=/usr/bin')
-    expect(dockerCmd.args).not.toContain('HOME=/home/host')
-    expect(dockerCmd.args.slice(-3)).toEqual(['custom/pulld:v1', 'codex', 'exec', '-'].slice(-3))
+    // Env vars passed by name ONLY (-e KEY), never exposing secret values in argv
+    const tokenFlagIdx = dockerCmd.args.indexOf('PULLD_TOOL_TOKEN')
+    expect(tokenFlagIdx).toBeGreaterThan(0)
+    expect(dockerCmd.args[tokenFlagIdx - 1]).toBe('-e')
+    expect(dockerCmd.args.join(' ')).not.toContain('super-secret-broker-token')
+    expect(dockerCmd.args.join(' ')).not.toContain('sk-secret-key')
+    expect(dockerCmd.env.PULLD_TOOL_TOKEN).toBe('super-secret-broker-token')
+    expect(dockerCmd.env.OPENAI_API_KEY).toBe('sk-secret-key')
+    expect(dockerCmd.args).not.toContain('PATH')
+    expect(dockerCmd.args).not.toContain('HOME')
+    // Explicit --entrypoint overrides Dockerfile's ENTRYPOINT ["pulld"]
+    expect(dockerCmd.args.slice(-5)).toEqual(['--entrypoint', 'codex', 'custom/pulld:v1', 'exec', '-'])
   })
 
   it('detectSandboxBackend selects OS backend or fails closed unless unsafeNoSandbox or outerSandbox is set', () => {
