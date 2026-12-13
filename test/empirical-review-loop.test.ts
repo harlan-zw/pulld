@@ -2271,6 +2271,7 @@ describe('structured post_review classification in observe mode', () => {
         if (url.includes('/pulls/44/files')) {
           return new Response(JSON.stringify([
             { filename: 'packages/billing/charge.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+            { filename: 'a/secret.ts', status: 'modified', additions: 1, deletions: 0, patch: '@@ -0,0 +1 @@\n+x' },
           ]), { status: 200, headers: { 'content-type': 'application/json' } })
         }
         if (url.includes('/contents/')) {
@@ -2348,8 +2349,10 @@ describe('structured post_review classification in observe mode', () => {
       return { res, forkComments, forkChecks, submittedJobObj }
     }
 
+    const requestedForkContentsPaths: string[] = []
     const forkContentsOk = await runZeroCheckoutFork((rel, ref) => {
       expect(ref).toBe('a'.repeat(40))
+      requestedForkContentsPaths.push(rel)
       if (rel === '.pulld.yaml') {
         const text = 'preset: balanced\nclassifierMode: observe\nagent: claude\n'
         return new Response(JSON.stringify({
@@ -2376,6 +2379,7 @@ describe('structured post_review classification in observe mode', () => {
     expect(forkContentsOk.forkComments[0]).toContain('⚪ **Delicate**')
     expect(forkContentsOk.forkComments[0]).toContain(`<!-- pulld:reviewed-sha:${'b'.repeat(40)} -->`)
     expect(forkContentsOk.forkChecks.at(-1)?.conclusion).toBe('success')
+    expect(requestedForkContentsPaths).toContain('a/.pulld.yaml')
 
     const forkContentsSymlink = await runZeroCheckoutFork((rel) => {
       if (rel === '.pulld.yaml')

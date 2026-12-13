@@ -117,7 +117,6 @@ import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
 import { evaluateCveDependencyFastTrack, mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
-import { normalizeRepoRelativePath } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
@@ -794,7 +793,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   // Load repository `.pulld.yaml` defaults (best-effort fallback to balanced defaults).
   // Pin to baseRef (or PR base / default branch) whenever available so PR checkouts cannot self-authorize policy.
   const createGitHubPolicyFileReader = (commitSha: string): PolicyFileReader => async (relativePath) => {
-    const normalized = normalizeRepoRelativePath(relativePath)
+    const normalized = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
     if (!normalized)
       return err({ _tag: 'Configuration', message: `Invalid repository policy path: ${relativePath}.` })
     const encodedPath = normalized.split('/').map(encodeURIComponent).join('/')
