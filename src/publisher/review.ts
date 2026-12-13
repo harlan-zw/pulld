@@ -299,6 +299,7 @@ export async function publishPostReview(
   const renderedOverviewBody = scopedFindings !== undefined
     ? renderCanonicalReviewComment({
         repository: options.repository,
+        ...(options.reviewedBaseSha ? { reviewedBaseSha: options.reviewedBaseSha } : {}),
         ...(options.headSha ? { headSha: options.headSha } : {}),
         ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
         prNumber: proposal.prNumber,
@@ -326,6 +327,7 @@ export async function publishPostReview(
       })
     : renderLegacyReviewComment({
         repository: options.repository,
+        ...(options.reviewedBaseSha ? { reviewedBaseSha: options.reviewedBaseSha } : {}),
         ...(options.headSha ? { headSha: options.headSha } : {}),
         ...(reviewedBaseBranch ? { baseRef: reviewedBaseBranch } : {}),
         prNumber: proposal.prNumber,

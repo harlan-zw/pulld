@@ -968,11 +968,28 @@ export async function fetchHeadCiAssessment(
   requiredContexts: RequiredContextsRead,
   repository?: string,
 ): Promise<HeadCiAssessment> {
+  const { checkRuns, commitStatuses, readComplete } = await fetchHeadCiEvidence(repoPath, headSha, github, repository)
+  const assessment = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts })
+  if (!readComplete) {
+    return {
+      status: assessment.status === 'failed' ? 'failed' : 'pending',
+      pendingBlockedByGitHub: false,
+    }
+  }
+  return assessment
+}
+
+export async function fetchHeadCiEvidence(
+  repoPath: string,
+  headSha: string,
+  github: GitHubRestHelper,
+  repository?: string,
+) {
   const encodedSha = encodeURIComponent(headSha)
   const init = repository !== undefined ? { repository } : {}
   let readComplete = true
 
-  const checkRuns: HeadCheckRunInput[] = []
+  const checkRuns: (HeadCheckRunInput & { id?: number, detailsUrl?: string, isActions: boolean })[] = []
   let checkRunsComplete = false
   let seenCheckRuns = 0
   for (let page = 1; page <= MAX_CI_READ_PAGES; page++) {
@@ -989,6 +1006,9 @@ export async function fetchHeadCiAssessment(
       const runAppId = parseRequiredAppId(githubObject(run.app)?.id)
       checkRuns.push({
         name: run.name,
+        ...(githubId(run.id) ? { id: run.id } : {}),
+        isActions: githubObject(run.app)?.slug === 'github-actions',
+        ...(typeof run.details_url === 'string' ? { detailsUrl: run.details_url } : {}),
         status: run.status,
         conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
         ...(runAppId !== undefined ? { appId: runAppId } : {}),
@@ -1049,14 +1069,7 @@ export async function fetchHeadCiAssessment(
   if (!statusesComplete)
     readComplete = false
 
-  const assessment = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts })
-  if (!readComplete) {
-    return {
-      status: assessment.status === 'failed' ? 'failed' : 'pending',
-      pendingBlockedByGitHub: false,
-    }
-  }
-  return assessment
+  return { checkRuns, commitStatuses, readComplete }
 }
 
 /**

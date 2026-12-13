@@ -32,6 +32,7 @@ import { appendFile, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { evaluateMainHealthGate, fetchDefaultBranchHealth } from './action/baseline.ts'
+import { createReviewLabels } from './action/review-labels.ts'
 import {
   buildAutoRepairPrompt,
   computeNextRepairLineage,
@@ -157,6 +158,7 @@ import {
   extractFindingSummaryByFingerprint,
   extractRepairLineage,
   extractReviewedBaseRef,
+  extractReviewedBaseSha,
   extractReviewedSha,
   findingFingerprint,
   formatDismissedMarker,
@@ -1923,6 +1925,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let basePolicyUnverifiedReason: string | undefined
   let breakGlassRelaxNonEssential = false
   let pendingSecurityPass: Extract<ReturnType<typeof shouldRunDedicatedSecurityPass>, { _tag: 'Run' }> | undefined
+  let verifiedReviewInputs = false
   let effectiveModelTier: ModelTier | undefined
   let allowedPrConformanceAuthors: readonly string[] | undefined
   const agentTrace: AgentTraceEntry[] = []
@@ -2149,6 +2152,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         applyLoadedRepoConfig(defaultRepoPulldConfig(), false, false)
       }
     }
+    verifiedReviewInputs = allPolicyLayersVerifiedOnBaseCommit && verifiedPolicyBaseSha !== undefined
+      && collectedFiles !== null && collectedFiles.files.length > 0
     if (options.workspaceDir && repoConfig.classifierMode === 'enforce' && !allPolicyLayersVerifiedOnBaseCommit) {
       // Allow enforce mode to fail closed on missing floor when root was verified on prBaseSha and only file list failed.
       if (!(collectedFiles === null && verifiedPolicyBaseSha !== undefined && verifiedPolicyBaseSha === prBaseSha)) {
@@ -2441,7 +2446,32 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let terminalUsage: Usage | undefined
   let reportedHarnessIssues: HarnessIssueProposal[] = []
 
+  // The outer review owns status during its automatic repair and security passes.
+  const reviewLabels = hasGitHubAuth && !options.dryRun && !options.isSecurityPass
+    && effectivePrNumber !== undefined && /^[a-f\d]{40}$/i.test(options.headSha)
+    && ((trigger === 'pr_review' && allowedOutputs.includes('post_review'))
+      || (trigger === 'repair' && options.requirePatchTargetPrNumber === undefined && allowedOutputs.includes('propose_patch')))
+    ? createReviewLabels({
+        github: githubHelper,
+        repoPath,
+        prNumber: effectivePrNumber,
+        headSha: options.headSha,
+        baseRef: explicitPolicyBaseBranch,
+        baseSha: verifiedPolicyBaseSha,
+        repository: options.repository,
+        runUrl: safeRunUrl,
+        trust: trustOptions,
+        autoMergeLabel: effectiveAutoMergeLabel,
+        log,
+        signal: options.signal,
+      })
+    : undefined
+  if (trigger === 'repair')
+    await reviewLabels?.set('pulld:working')
+
   const postNoReviewableChangesCheckRun = async (sinceSha: string): Promise<void> => {
+    if (sinceSha !== options.headSha)
+      await reviewLabels?.set(null)
     if (!derivedAppAuth || options.dryRun)
       return
     const createdCheck = await githubRest('check', `${repoPath}/check-runs`, {
@@ -2535,8 +2565,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       (effectivePolicyBaseBranch && lastReviewedBaseRef && lastReviewedBaseRef !== effectivePolicyBaseBranch)
       || (options.eventPayload?.action === 'edited' && isPlainObject(options.eventPayload?.changes) && 'base' in options.eventPayload.changes),
     )
-    if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason) {
-      if (isAutomaticPrEvent && lastReviewedSha.toLowerCase() === options.headSha.toLowerCase()) {
+    // An old overview cannot prove that today's required passes ran.
+    const sameHead = lastReviewedSha?.toLowerCase() === options.headSha.toLowerCase()
+    const reviewBaseChanged = sameHead && verifiedReviewInputs && existingOverview
+      && extractReviewedBaseSha(existingOverview.body) !== verifiedPolicyBaseSha
+    const needsFreshEvidence = reviewBaseChanged || (pendingSecurityPass && options.dedicatedSecurityPass !== false) || repoConfig.classifierMode === 'enforce'
+    if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason && !needsFreshEvidence) {
+      if (isAutomaticPrEvent && sameHead) {
+        if (existingOverview && verifiedReviewInputs && verifiedPolicyBaseSha && lastReviewedBaseRef === explicitPolicyBaseBranch)
+          await reviewLabels?.settle(existingOverview.id)
+        else
+          await reviewLabels?.set(null)
         await postNoReviewableChangesCheckRun(lastReviewedSha)
         return returnNeutralNoOp(`Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
       }
@@ -2607,6 +2646,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
 
+    await reviewLabels?.set('pulld:working')
     if (effectivePostWorkingComment && !options.dryRun) {
       const workingBody = renderWorkingReviewComment({
         repository: options.repository,
@@ -2742,6 +2782,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   ): Promise<void> => {
     await updateWorkingCommentStatus(statusText)
     await completeCheckRun(conclusion, checkTitle, summary)
+    await reviewLabels?.set(null)
   }
 
   const diffText = options.workspaceDir && options.baseRef && (trigger === 'pr_review' || allowedOutputs.includes('post_review'))
@@ -4595,6 +4636,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
         ...(publisherBaseSha ? { baseSha: publisherBaseSha } : {}),
+        ...(verifiedReviewInputs && verifiedPolicyBaseSha && trigger === 'pr_review' ? { reviewedBaseSha: verifiedPolicyBaseSha } : {}),
         ...(verifiedBaseCommits.size > 0 ? { verifiedBaseCommits } : {}),
         ...(verifiedExpectedBaseBranches.size > 0 ? { verifiedExpectedBaseBranches } : {}),
         headSha: options.headSha,
@@ -4655,6 +4697,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         else {
           await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
         }
+        if (securityPassIncompleteReason || enforceIncompleteReason)
+          await reviewLabels?.set(null)
         return publishRes
       }
       published.push(...publishRes.value)
@@ -4965,6 +5009,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       || (basePolicyUnverifiedReason !== undefined && trigger === 'pr_review'),
   }
 
+  if (reviewLabels && finalStatus === 'succeeded') {
+    const overview = published.find(item => item.type === 'post_review')
+    if (trigger === 'pr_review' && overview?.id && !result.shouldFail && verifiedReviewInputs)
+      await reviewLabels.settle(overview.id, checkRunId)
+    else
+      await reviewLabels.set(null)
+  }
   await writeSummaryIfConfigured(options.summaryPath, result, agentTrace)
   return ok(result)
 }
