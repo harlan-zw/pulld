@@ -1326,10 +1326,10 @@ export class BridgeRelay extends DurableObject<Env> {
       this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
     }
 
-    // 0d. Fail running jobs whose overall `job_deadline_at` expired so zombie sockets never strand jobs forever.
+    // 0d. Fail queued or running jobs whose overall `job_deadline_at` expired so zombie sockets or claim retry loops never strand jobs forever.
     const expiredDeadlineJobs = this.ctx.storage.sql
       .exec<JobRow>(
-        'SELECT * FROM jobs WHERE state = \'running\' AND job_deadline_at IS NOT NULL AND job_deadline_at <= ?',
+        'SELECT * FROM jobs WHERE state IN (\'queued\', \'running\') AND job_deadline_at IS NOT NULL AND job_deadline_at <= ?',
         now,
       )
       .toArray()
@@ -1481,7 +1481,7 @@ export class BridgeRelay extends DurableObject<Env> {
       .toArray()[0]
       ?.min_ts ?? null
     const nextJobDeadline = this.ctx.storage.sql
-      .exec<MinTsRow>('SELECT MIN(job_deadline_at) AS min_ts FROM jobs WHERE state = \'running\' AND job_deadline_at IS NOT NULL')
+      .exec<MinTsRow>('SELECT MIN(job_deadline_at) AS min_ts FROM jobs WHERE state IN (\'queued\', \'running\') AND job_deadline_at IS NOT NULL')
       .toArray()[0]
       ?.min_ts ?? null
     const nextCompletedJobUpdated = this.ctx.storage.sql
@@ -2354,14 +2354,21 @@ export class BridgeRelay extends DurableObject<Env> {
         || eventName === 'pull_request_review_comment'
       ) && spec.repo.prNumber !== undefined
 
-      const verifySubmittedPrHead = async (prNumber: number, requireOpen: boolean): Promise<boolean> => {
-        const appAuth = resolveGitHubAppAuth(this.env)
+      const appAuth = resolveGitHubAppAuth(this.env)
+      const requiresExternalPrHeadVerification = isMultiTenantMode(this.env) || appAuth !== null
+
+      const verifySubmittedPrHead = async (
+        prNumber: number,
+        requireOpen: boolean,
+        mergeCommitSha?: string,
+      ): Promise<boolean> => {
         if (appAuth) {
           const prCheck = await verifyLivePullRequestHead({
             repo: repoFull,
             prNumber,
             expectedHeadSha: spec.repo.headSha,
             appAuth,
+            ...(mergeCommitSha !== undefined ? { mergeCommitSha } : {}),
             requireOpen,
             ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
           })
@@ -2399,8 +2406,14 @@ export class BridgeRelay extends DurableObject<Env> {
               : `OIDC token for pull_request event must include ref "${expectedMergeRef}".`,
           )
         }
-        if (auth.value.identity.sha !== undefined || isMultiTenantMode(this.env)) {
-          const prHeadVerified = await verifySubmittedPrHead(spec.repo.prNumber, false)
+        // Preserve standalone single-tenant OIDC (without GitHub App credentials) using OIDC allowlists + ref binding;
+        // enforce strict merge-commit parent / live PR head verification in multi-tenant mode or when App auth is configured.
+        if (requiresExternalPrHeadVerification && (auth.value.identity.sha !== undefined || isMultiTenantMode(this.env))) {
+          const prHeadVerified = await verifySubmittedPrHead(
+            spec.repo.prNumber,
+            false,
+            auth.value.identity.sha,
+          )
           if (!prHeadVerified) {
             return errorResponse(
               403,
@@ -2410,7 +2423,11 @@ export class BridgeRelay extends DurableObject<Env> {
           }
         }
       }
-      else if (isPrWorkflowEvent && (auth.value.identity.sha !== undefined || isMultiTenantMode(this.env))) {
+      else if (
+        isPrWorkflowEvent
+        && requiresExternalPrHeadVerification
+        && (auth.value.identity.sha !== undefined || isMultiTenantMode(this.env))
+      ) {
         // For PR-targeted workflow events, `oidc.sha` identifies the workflow branch, not the PR head.
         // Always verify `spec.repo.headSha` against the live pull request head (never short-circuit on sha equality).
         const prHeadVerified = await verifySubmittedPrHead(
@@ -2426,7 +2443,8 @@ export class BridgeRelay extends DurableObject<Env> {
         }
       }
       else if (
-        auth.value.identity.sha !== undefined
+        !isPrWorkflowEvent
+        && auth.value.identity.sha !== undefined
         && spec.repo.headSha.trim().toLowerCase() !== auth.value.identity.sha.toLowerCase()
       ) {
         return errorResponse(
@@ -2662,10 +2680,11 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     const jobOwnerRun = callerOwnerRun
+    const initialJobDeadlineAt = now + (spec.limits.timeoutSec * 1000) + JOB_DEADLINE_GRACE_MS
 
     this.ctx.storage.sql.exec(
-      `INSERT INTO jobs (id, repo, trigger, trust_tier, backend, state, daemon_id, owner_run, spec_json, created_at, updated_at, last_seq)
-       VALUES (?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, 1)`,
+      `INSERT INTO jobs (id, repo, trigger, trust_tier, backend, state, daemon_id, owner_run, spec_json, created_at, updated_at, last_seq, job_deadline_at)
+       VALUES (?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, 1, ?)`,
       spec.id,
       repoFull,
       spec.trigger,
@@ -2675,6 +2694,7 @@ export class BridgeRelay extends DurableObject<Env> {
       JSON.stringify(spec),
       now,
       now,
+      initialJobDeadlineAt,
     )
     this.ctx.storage.sql.exec(
       'INSERT INTO events (job_id, seq, ts, payload_json) VALUES (?, 1, ?, ?)',
@@ -2696,8 +2716,9 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     const dispatchDeadline = this.dispatchQueuedJobs()
-    if (dispatchDeadline !== null)
-      await this.scheduleCleanupAlarm(dispatchDeadline)
+    await this.scheduleCleanupAlarm(
+      dispatchDeadline !== null ? Math.min(dispatchDeadline, initialJobDeadlineAt) : initialJobDeadlineAt,
+    )
 
     let current = this.getJob(spec.id)
     let state = (current?.state ?? 'queued') as JobState
@@ -2716,10 +2737,10 @@ export class BridgeRelay extends DurableObject<Env> {
     if (state === 'queued' && connectedWorkers === 0) {
       const fallbackConfig = resolveFallbackConfig(this.env)
       if (fallbackConfig && isFallbackEligibleJob(spec) && await this.canUseOperatorFallback(spec, tenantOwnerId)) {
-        this.startFallbackExecution(spec, fallbackConfig)
+        if (this.startFallbackExecution(spec, fallbackConfig))
+          fallbackUsed = true
         current = this.getJob(spec.id)
-        state = (current?.state ?? 'running') as JobState
-        fallbackUsed = true
+        state = (current?.state ?? state) as JobState
       }
     }
 
@@ -3347,10 +3368,11 @@ export class BridgeRelay extends DurableObject<Env> {
     this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
 
     if (payload.type === 'job.claimed') {
-      const jobDeadlineAt = event.ts + this.parseJobTimeoutMs(job.spec_json) + JOB_DEADLINE_GRACE_MS
+      const fallbackDeadlineAt = event.ts + this.parseJobTimeoutMs(job.spec_json) + JOB_DEADLINE_GRACE_MS
+      const jobDeadlineAt = job.job_deadline_at ?? fallbackDeadlineAt
       this.ctx.storage.sql.exec(
-        'UPDATE jobs SET claim_deadline_at = NULL, job_deadline_at = ? WHERE id = ?',
-        jobDeadlineAt,
+        'UPDATE jobs SET claim_deadline_at = NULL, job_deadline_at = COALESCE(job_deadline_at, ?) WHERE id = ?',
+        fallbackDeadlineAt,
         jobId,
       )
       await this.scheduleCleanupAlarm(jobDeadlineAt)
@@ -3625,9 +3647,20 @@ export class BridgeRelay extends DurableObject<Env> {
       ts,
       JSON.stringify(payload),
     )
-    if (nextState === 'queued' || isTerminalState(nextState)) {
+    if (isTerminalState(nextState)) {
       this.ctx.storage.sql.exec(
         'UPDATE jobs SET state = ?, daemon_id = ?, last_seq = ?, updated_at = ?, claim_deadline_at = NULL, job_deadline_at = NULL WHERE id = ?',
+        nextState,
+        nextDaemonId,
+        seq,
+        ts,
+        job.id,
+      )
+    }
+    else if (nextState === 'queued') {
+      // Preserve absolute `job_deadline_at` across claim retries so dead sockets cannot extend jobs indefinitely.
+      this.ctx.storage.sql.exec(
+        'UPDATE jobs SET state = ?, daemon_id = ?, last_seq = ?, updated_at = ?, claim_deadline_at = NULL WHERE id = ?',
         nextState,
         nextDaemonId,
         seq,
@@ -3894,10 +3927,24 @@ export class BridgeRelay extends DurableObject<Env> {
       this.ctx.waitUntil(safeWork)
   }
 
-  private startFallbackExecution(spec: JobSpec, config: FallbackConfig): void {
+  private startFallbackExecution(spec: JobSpec, config: FallbackConfig): boolean {
+    // Atomically claim the job ONLY if still queued and unassigned so a daemon claiming
+    // during an async quota DO await is never replaced by fallback.
+    const claimed = this.ctx.storage.sql
+      .exec<{ id: string }>(
+        `UPDATE jobs
+         SET state = 'running', daemon_id = 'relay-fallback', claim_deadline_at = NULL
+         WHERE id = ? AND state = 'queued' AND daemon_id IS NULL
+         RETURNING id`,
+        spec.id,
+      )
+      .toArray()
+    if (claimed.length !== 1)
+      return false
+
     const job = this.getJob(spec.id)
-    if (!job || isTerminalState(job.state))
-      return
+    if (!job)
+      return false
 
     const claimEvent = this.appendJobEvent(
       job,
@@ -3958,6 +4005,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     this.scheduleBackgroundWork(run())
+    return true
   }
 
   private isAutoMergePausedForRepo(repo: string): boolean {
@@ -4604,9 +4652,10 @@ export class BridgeRelay extends DurableObject<Env> {
         trigger: spec.trigger,
         trustTier: spec.trustTier,
       }
+      const initialJobDeadlineAt = ts + (spec.limits.timeoutSec * 1000) + JOB_DEADLINE_GRACE_MS
       this.ctx.storage.sql.exec(
-        `INSERT INTO jobs (id, repo, trigger, trust_tier, backend, state, daemon_id, owner_run, spec_json, created_at, updated_at, last_seq)
-         VALUES (?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, 1)`,
+        `INSERT INTO jobs (id, repo, trigger, trust_tier, backend, state, daemon_id, owner_run, spec_json, created_at, updated_at, last_seq, job_deadline_at)
+         VALUES (?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, 1, ?)`,
         spec.id,
         repoFull,
         spec.trigger,
@@ -4616,6 +4665,7 @@ export class BridgeRelay extends DurableObject<Env> {
         JSON.stringify(spec),
         ts,
         ts,
+        initialJobDeadlineAt,
       )
       this.ctx.storage.sql.exec(
         'INSERT INTO events (job_id, seq, ts, payload_json) VALUES (?, 1, ?, ?)',
@@ -4653,8 +4703,9 @@ export class BridgeRelay extends DurableObject<Env> {
       markProcessed()
 
       const dispatchDeadline = this.dispatchQueuedJobs()
-      if (dispatchDeadline !== null)
-        await this.scheduleCleanupAlarm(dispatchDeadline)
+      await this.scheduleCleanupAlarm(
+        dispatchDeadline !== null ? Math.min(dispatchDeadline, initialJobDeadlineAt) : initialJobDeadlineAt,
+      )
 
       const live = this.getJob(spec.id)
       if (live?.state === 'queued') {
@@ -4720,13 +4771,14 @@ export class BridgeRelay extends DurableObject<Env> {
         if (sendDaemonFrame(chosen.socket, { _tag: 'JobAssign', job: assignedSpec })) {
           const assignNow = Date.now()
           const claimDeadlineAt = assignNow + JOB_CLAIM_DEADLINE_MS
-          const jobDeadlineAt = assignNow + (spec.limits.timeoutSec * 1000) + JOB_DEADLINE_GRACE_MS
+          const fallbackJobDeadlineAt = assignNow + (spec.limits.timeoutSec * 1000) + JOB_DEADLINE_GRACE_MS
+          const jobDeadlineAt = row.job_deadline_at ?? fallbackJobDeadlineAt
           this.ctx.storage.sql.exec(
-            'UPDATE jobs SET state = \'running\', daemon_id = ?, updated_at = ?, claim_deadline_at = ?, job_deadline_at = ? WHERE id = ?',
+            'UPDATE jobs SET state = \'running\', daemon_id = ?, updated_at = ?, claim_deadline_at = ?, job_deadline_at = COALESCE(job_deadline_at, ?) WHERE id = ?',
             chosen.attachment.daemonId,
             assignNow,
             claimDeadlineAt,
-            jobDeadlineAt,
+            fallbackJobDeadlineAt,
             row.id,
           )
           const minForJob = Math.min(claimDeadlineAt, jobDeadlineAt)

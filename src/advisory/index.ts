@@ -829,6 +829,7 @@ export async function fetchTrustedDefaultBranchRules(
 export type AdvisoryCiStatus = 'passed' | 'failed' | 'pending'
 
 export interface AdvisoryCheckRunInput {
+  id?: number
   name: string
   status: string
   conclusion: string | null
@@ -897,6 +898,10 @@ export function evaluateHeadCiStatus(input: {
   requiredContexts: AdvisoryRequiredContextsRead
   readComplete?: boolean
   excludePulld?: boolean
+  /** Exact in-progress review check run ID to exempt during preflight CI evaluation. */
+  exemptCheckRunId?: number
+  /** Expected GitHub App ID owning `exemptCheckRunId`. */
+  exemptCheckRunAppId?: number
 }): AdvisoryCiAssessment {
   const excludePulld = input.excludePulld ?? true
   const rawRequired: readonly AdvisoryRequiredCheckSpec[] = input.requiredContexts._tag === 'Known'
@@ -904,6 +909,28 @@ export function evaluateHeadCiStatus(input: {
     : []
   const enforcedRequired = rawRequired.filter(spec => spec.context.trim().length > 0)
   const requiredNames = new Set(enforcedRequired.map(spec => spec.context.trim()))
+
+  const exemptRun = input.exemptCheckRunId !== undefined
+    ? input.checkRuns.find(run =>
+        run.id === input.exemptCheckRunId
+        && (input.exemptCheckRunAppId === undefined || run.appId === undefined || run.appId === null || run.appId === input.exemptCheckRunAppId),
+      )
+    : undefined
+
+  const isExemptRun = (run: AdvisoryCheckRunInput): boolean =>
+    exemptRun !== undefined && run === exemptRun
+
+  const isExemptRequiredSpec = (spec: AdvisoryRequiredCheckSpec): boolean => {
+    if (!exemptRun)
+      return false
+    if (exemptRun.name.trim() !== spec.context)
+      return false
+    if (spec.appId !== undefined) {
+      const effectiveAppId = typeof exemptRun.appId === 'number' ? exemptRun.appId : input.exemptCheckRunAppId
+      return effectiveAppId !== undefined && effectiveAppId === spec.appId
+    }
+    return true
+  }
 
   const include = (name: string): boolean => {
     const trimmed = name.trim()
@@ -914,7 +941,7 @@ export function evaluateHeadCiStatus(input: {
     return !(excludePulld && isPulldOwnedContext(trimmed))
   }
 
-  const relevantRuns = input.checkRuns.filter(run => include(run.name))
+  const relevantRuns = input.checkRuns.filter(run => !isExemptRun(run) && include(run.name))
   const relevantStatuses = (input.commitStatuses ?? []).filter(status => include(status.context))
   const hasExternalCi = relevantRuns.some(run => !isPulldOwnedContext(run.name)) || relevantStatuses.length > 0
 
@@ -961,6 +988,8 @@ export function evaluateHeadCiStatus(input: {
   }
 
   for (const spec of enforcedRequired) {
+    if (isExemptRequiredSpec(spec))
+      continue
     const hasPassing = passingRuns.some(run => checkRunMatchesRequired(run, spec))
       || (spec.appId === undefined && passingStatuses.some(s => s.context.trim() === spec.context))
     const hasUnresolved = unresolvedRuns.some(run => checkRunMatchesRequired(run, spec))

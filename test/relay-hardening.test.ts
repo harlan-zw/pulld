@@ -2342,7 +2342,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(overviewBodyPosted).toContain('security pass pending')
     expect(labelPosts).toEqual([{ labels: ['pulld:needs-review'] }])
     expect(checkRunPatchBody).toMatchObject({
-      conclusion: 'neutral',
+      conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟡 Human review required (security pass pending)' }),
     })
 
@@ -2909,7 +2909,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(truncatedOverview).not.toContain('🟢 **Ready**')
     expect(truncatedOverview).toContain('incomplete diff coverage')
     expect(truncatedCheckPatch).toMatchObject({
-      conclusion: 'neutral',
+      conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟡 Human review required (incomplete diff)' }),
     })
   })
@@ -3212,7 +3212,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(pr103Comment).not.toContain('🟢 **Ready**')
     expect(pr103Comment).toContain('incomplete policy coverage')
     expect(checkPatches.find(p => p.id === pr103CheckId)?.body).toMatchObject({
-      conclusion: 'neutral',
+      conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟡 Human review required (incomplete policy coverage)' }),
     })
 
@@ -4127,7 +4127,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(pr115Overview).not.toContain('🟢 **Ready**')
     expect(pr115Overview).toContain('incomplete policy coverage')
     expect(pr115CheckPatch).toMatchObject({
-      conclusion: 'neutral',
+      conclusion: 'action_required',
       output: expect.objectContaining({ title: '🟡 Human review required (incomplete policy coverage)' }),
     })
   })
@@ -4351,5 +4351,550 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       conclusion: 'success',
       output: expect.objectContaining({ title: '🟢 Review complete' }),
     })
+  })
+
+  it('round 7 (1): preserves standalone single-tenant OIDC PR submissions without GitHub App credentials', async () => {
+    const jwksUrl = 'https://jwks-r7-standalone.example.test/jwks'
+    const { privateKey, publicKey } = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const publicJwk = await crypto.subtle.exportKey('jwk', publicKey)
+    const kid = 'kid-r7-standalone'
+
+    const signOidc = async (claims: Record<string, unknown>): Promise<string> => {
+      const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url')
+      const payload = Buffer.from(JSON.stringify({
+        iss: DEFAULT_GITHUB_OIDC_ISSUER,
+        aud: RELAY_ORIGIN,
+        exp: Math.floor(Date.now() / 1000) + 300,
+        iat: Math.floor(Date.now() / 1000) - 5,
+        nbf: Math.floor(Date.now() / 1000) - 5,
+        ...claims,
+      })).toString('base64url')
+      const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privateKey, new TextEncoder().encode(`${header}.${payload}`))
+      return `${header}.${payload}.${Buffer.from(sig).toString('base64url')}`
+    }
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === jwksUrl) {
+        return new Response(JSON.stringify({ keys: [{ ...publicJwk, kid, use: 'sig', alg: 'RS256' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response('not found', { status: 404 })
+    })
+
+    // Single-tenant standalone OIDC relay: NO PULLD_APP_ID / PULLD_APP_PRIVATE_KEY configured!
+    const h = await createDoHarness({
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_ALLOWED_REPOS: 'harlan-zw/pulld',
+      PULLD_OIDC_ALLOWED_WORKFLOW_REFS: 'harlan-zw/pulld/.github/workflows/review.yml@',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+    })
+
+    const pr120Jwt = await signOidc({
+      sub: 'repo:harlan-zw/pulld:pull_request',
+      repository: 'harlan-zw/pulld',
+      repository_owner: 'harlan-zw',
+      actor: 'harlan-zw',
+      job_workflow_ref: 'harlan-zw/pulld/.github/workflows/review.yml@refs/heads/main',
+      event_name: 'pull_request',
+      ref: 'refs/pull/120/merge',
+      sha: '9'.repeat(40), // synthetic merge commit SHA != PR headSha
+      run_id: '710',
+    })
+
+    // Matching PR number #120 succeeds without GitHub App credentials
+    const okRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${pr120Jwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r7-standalone-ok',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 120, headSha: 'a'.repeat(40) },
+      })),
+    })
+    expect(okRes.status).toBe(201)
+
+    // Mismatched PR number #121 is still rejected (403)
+    const badPrRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${pr120Jwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r7-standalone-bad-pr',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 121, headSha: 'a'.repeat(40) },
+      })),
+    })
+    expect(badPrRes.status).toBe(403)
+  })
+
+  it('round 7 (2): prevents fallback from overwriting a daemon assignment claimed during async quota check', async () => {
+    const jwksUrl = 'https://jwks-r7-race.example.test/jwks'
+    const { privateKey, publicKey } = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const publicJwk = await crypto.subtle.exportKey('jwk', publicKey)
+    const kid = 'kid-r7-race'
+
+    const signOidc = async (claims: Record<string, unknown>): Promise<string> => {
+      const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url')
+      const payload = Buffer.from(JSON.stringify({
+        iss: DEFAULT_GITHUB_OIDC_ISSUER,
+        aud: RELAY_ORIGIN,
+        exp: Math.floor(Date.now() / 1000) + 300,
+        iat: Math.floor(Date.now() / 1000) - 5,
+        nbf: Math.floor(Date.now() / 1000) - 5,
+        ...claims,
+      })).toString('base64url')
+      const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privateKey, new TextEncoder().encode(`${header}.${payload}`))
+      return `${header}.${payload}.${Buffer.from(sig).toString('base64url')}`
+    }
+
+    let llmCalls = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === jwksUrl) {
+        return new Response(JSON.stringify({ keys: [{ ...publicJwk, kid, use: 'sig', alg: 'RS256' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.startsWith('https://llm-r7-race.example.test/')) {
+        llmCalls += 1
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ summary: 'fallback', proposals: [] }) } }],
+        }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: 'mt-secret-r7-race',
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+      PULLD_FALLBACK_API_KEY: 'sk-r7-race',
+      PULLD_FALLBACK_PROVIDER: 'openai',
+      PULLD_FALLBACK_BASE_URL: 'https://llm-r7-race.example.test/v1',
+      PULLD_FALLBACK_ALLOWED_OWNERS: '72001',
+    })
+
+    // Intercept the quota DO call for `fallback:72001` so a daemon connects & claims the job mid-await!
+    const origGetByName = (h.env.BRIDGE_RELAY as { getByName: (name: string) => { fetch: (req: Request) => Promise<Response> } }).getByName
+    const daemonToken = await signTenantDaemonToken({
+      ownerId: '72001',
+      ownerLogin: 'race-org',
+      pool: 'default',
+      iat: Math.floor(Date.now() / 1000) - 5,
+    }, 'mt-secret-r7-race')
+
+    let daemonConnectedDuringQuota = false
+    ;(h.env.BRIDGE_RELAY as { getByName: (name: string) => { fetch: (req: Request) => Promise<Response> } }).getByName = (name: string) => {
+      const stub = origGetByName(name)
+      if (name !== 'quota:72001')
+        return stub
+      return {
+        async fetch(req: Request): Promise<Response> {
+          const cloned = req.clone()
+          const body = await cloned.json() as { bucket?: string }
+          const resp = await stub.fetch(req)
+          if (body.bucket === 'fallback:72001' && !daemonConnectedDuringQuota) {
+            daemonConnectedDuringQuota = true
+            await h.connectDaemon({
+              daemonId: 'daemon-r7-winner',
+              token: daemonToken,
+              ownerId: '72001',
+              maxConcurrency: 2,
+              drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+            })
+          }
+          return resp
+        },
+      }
+    }
+
+    const headSha = 'a'.repeat(40)
+    const jwt = await signOidc({
+      sub: 'repo:race-org/app:ref:refs/heads/main',
+      repository: 'race-org/app',
+      repository_owner: 'race-org',
+      repository_owner_id: '72001',
+      actor: 'dev-race',
+      event_name: 'push',
+      sha: headSha,
+      run_id: '720',
+    })
+
+    const res = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${jwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r7-race-1',
+        repo: { owner: 'race-org', name: 'app', headSha },
+        allowedOutputs: ['comment'],
+      })),
+    })
+    expect(res.status).toBe(201)
+    const json = await res.json() as { state: string, fallback?: boolean }
+    expect(daemonConnectedDuringQuota).toBe(true)
+    expect(json.fallback).toBeUndefined()
+    expect(json.state).toBe('running')
+
+    const row = h.getDo('tenant:72001:default').db.prepare('SELECT state, daemon_id FROM jobs WHERE id = ?').get('job-r7-race-1') as { state: string, daemon_id: string }
+    expect(row).toEqual({ state: 'running', daemon_id: 'daemon-r7-winner' })
+    expect(llmCalls).toBe(0)
+  })
+
+  it('round 7 (3): verifies pull_request OIDC synthetic merge commit parents[1].sha matches submitted headSha', async () => {
+    const jwksUrl = 'https://jwks-r7-mergeparent.example.test/jwks'
+    const { privateKey, publicKey } = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const publicJwk = await crypto.subtle.exportKey('jwk', publicKey)
+    const kid = 'kid-r7-mergeparent'
+
+    const { privateKey: appPriv } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = appPriv.export({ type: 'pkcs8', format: 'pem' }).toString()
+
+    const baseSha = '1'.repeat(40)
+    const testedHeadSha = '2'.repeat(40)
+    const newerMovedHeadSha = '3'.repeat(40)
+    const syntheticMergeSha = '9'.repeat(40)
+
+    const signOidc = async (claims: Record<string, unknown>): Promise<string> => {
+      const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url')
+      const payload = Buffer.from(JSON.stringify({
+        iss: DEFAULT_GITHUB_OIDC_ISSUER,
+        aud: RELAY_ORIGIN,
+        exp: Math.floor(Date.now() / 1000) + 300,
+        iat: Math.floor(Date.now() / 1000) - 5,
+        nbf: Math.floor(Date.now() / 1000) - 5,
+        ...claims,
+      })).toString('base64url')
+      const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privateKey, new TextEncoder().encode(`${header}.${payload}`))
+      return `${header}.${payload}.${Buffer.from(sig).toString('base64url')}`
+    }
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      if (url.toString() === jwksUrl) {
+        return new Response(JSON.stringify({ keys: [{ ...publicJwk, kid, use: 'sig', alg: 'RS256' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_r7_parent',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'read', pull_requests: 'read', checks: 'read' },
+          repositories: [{ full_name: 'org-r7/app' }],
+        }), { status: 201 })
+      }
+      if (url.pathname.endsWith(`/commits/${syntheticMergeSha}`)) {
+        return new Response(JSON.stringify({
+          sha: syntheticMergeSha,
+          parents: [{ sha: baseSha }, { sha: testedHeadSha }],
+        }), { status: 200 })
+      }
+      // Live PR moved to newerMovedHeadSha, proving verification uses parents[1].sha of the synthetic merge commit!
+      if (url.pathname.endsWith('/pulls/122')) {
+        return new Response(JSON.stringify({
+          number: 122,
+          state: 'open',
+          head: { sha: newerMovedHeadSha },
+          base: { ref: 'main', sha: baseSha },
+        }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: 'mt-secret-r7-parent',
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+
+    const jwt = await signOidc({
+      sub: 'repo:org-r7/app:pull_request',
+      repository: 'org-r7/app',
+      repository_owner: 'org-r7',
+      repository_owner_id: '73001',
+      actor: 'dev-r7',
+      event_name: 'pull_request',
+      ref: 'refs/pull/122/merge',
+      sha: syntheticMergeSha,
+      run_id: '730',
+    })
+
+    // Matches parents[1].sha (testedHeadSha) -> 201
+    const okRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${jwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r7-parent-ok',
+        repo: { owner: 'org-r7', name: 'app', prNumber: 122, headSha: testedHeadSha },
+      })),
+    })
+    expect(okRes.status).toBe(201)
+
+    // Does NOT match parents[1].sha (even if it matches live moved PR head!) -> 403
+    const mismatchRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${jwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r7-parent-mismatch',
+        repo: { owner: 'org-r7', name: 'app', prNumber: 122, headSha: newerMovedHeadSha },
+      })),
+    })
+    expect(mismatchRes.status).toBe(403)
+  })
+
+  it('round 7 (4 & 6): uses blocking action_required conclusion when security/diff gates block and exempts ONLY exact checkRunId in preflight CI', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const webhookSecret = 'whsec-round7-preflight'
+    const baseSha = 'b'.repeat(40)
+    const pr125Head = '5'.repeat(40)
+    const pr126Head = '6'.repeat(40)
+
+    const checkPatches: Record<string, unknown> = {}
+    let nextCheckId = 125001
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_r7_preflight',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (method === 'POST' && url.pathname === '/graphql') {
+        return new Response(JSON.stringify({
+          data: {
+            repository: {
+              defaultBranchRef: { name: 'main', target: { oid: baseSha } },
+              f7: { text: 'preset: balanced\nautoMerge: true\n', byteSize: 33, isBinary: false },
+            },
+          },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/125')) {
+        return new Response(JSON.stringify({
+          number: 125,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: pr125Head, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/126')) {
+        return new Response(JSON.stringify({
+          number: 126,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: pr126Head, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes('/compare/')) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+doc' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/rules/branches/main')) {
+        return new Response(JSON.stringify([{
+          type: 'required_status_checks',
+          parameters: {
+            required_status_checks: [
+              { context: 'ci' },
+              { context: 'pulld / review', integration_id: 12345 },
+            ],
+          },
+        }]), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/branches/main'))
+        return new Response(JSON.stringify({ protection: { required_status_checks: { checks: [] } } }), { status: 200 })
+
+      // PR #125: our OWN in-progress checkRunId (125001, app 12345) is exempted -> preflight CI passes!
+      if (method === 'GET' && url.pathname.endsWith(`/commits/${pr125Head}/check-runs`)) {
+        return new Response(JSON.stringify({
+          total_count: 2,
+          check_runs: [
+            { id: 125001, name: 'pulld / review', status: 'in_progress', conclusion: null, app: { id: 12345 } },
+            { id: 125099, name: 'ci', status: 'completed', conclusion: 'success', app: { id: 15368 } },
+          ],
+        }), { status: 200 })
+      }
+      // PR #126: our own checkRunId is 125002, PLUS ANOTHER app's failing check also named 'pulld / review' (id 999999, app 77777)!
+      // Must NOT be exempted by name -> preflight CI detects failure -> action_required!
+      if (method === 'GET' && url.pathname.endsWith(`/commits/${pr126Head}/check-runs`)) {
+        return new Response(JSON.stringify({
+          total_count: 3,
+          check_runs: [
+            { id: 125002, name: 'pulld / review', status: 'in_progress', conclusion: null, app: { id: 12345 } },
+            { id: 999999, name: 'pulld / review', status: 'completed', conclusion: 'failure', app: { id: 77777 } },
+            { id: 126099, name: 'ci', status: 'completed', conclusion: 'success', app: { id: 15368 } },
+          ],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/status'))
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: nextCheckId++ }), { status: 201 })
+      if (method === 'PATCH' && url.pathname.includes('/check-runs/')) {
+        checkPatches[url.pathname.split('/').pop() ?? ''] = parsedBody
+        return new Response(JSON.stringify({ status: 'completed' }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/comments'))
+        return new Response(JSON.stringify({ id: 125101 }), { status: 201 })
+      if (method === 'GET' && url.pathname.endsWith('/reviews'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/reviews'))
+        return new Response(JSON.stringify({ id: 125102 }), { status: 200 })
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-r7-pre',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    for (const [prNum, head, delivery] of [[125, pr125Head, 'deliv-r7-125'], [126, pr126Head, 'deliv-r7-126']] as const) {
+      const body = JSON.stringify({
+        action: 'opened',
+        installation: { id: 999 },
+        repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+        sender: { login: 'harlan-zw', type: 'User' },
+        pull_request: {
+          number: prNum,
+          draft: false,
+          head: { sha: head, repo: { full_name: 'harlan-zw/pulld' } },
+          base: { ref: 'main', sha: baseSha, repo: { full_name: 'harlan-zw/pulld' } },
+        },
+      })
+      expect((await h.fetch('/webhooks/github', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': 'pull_request',
+          'x-github-delivery': delivery,
+          'x-hub-signature-256': await signGitHubWebhookPayload(body, webhookSecret),
+        },
+        body,
+      })).status).toBe(202)
+      await h.flushWaitUntil('default')
+      const job = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === delivery)!
+      await daemon.send({ _tag: 'DaemonEvent', jobId: job.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r7-pre', backend: 'claude' } })
+      await daemon.send({
+        _tag: 'DaemonEvent',
+        jobId: job.job.id,
+        event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: prNum, event: 'COMMENT', body: 'ok', comments: [], findings: [] } },
+      })
+      await daemon.send({ _tag: 'DaemonEvent', jobId: job.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+      await h.flushWaitUntil('default')
+    }
+
+    expect(checkPatches['125001']).toMatchObject({
+      conclusion: 'success',
+      output: expect.objectContaining({ title: '🟢 Review complete' }),
+    })
+    expect(checkPatches['125002']).toMatchObject({
+      conclusion: 'action_required',
+      output: expect.objectContaining({ title: '🟠 Required checks failed' }),
+    })
+  })
+
+  it('round 7 (5): preserves absolute job_deadline_at across claim retries and fails expired queued and running jobs in alarm()', async () => {
+    vi.useFakeTimers()
+    const t0 = 1_800_000_000_000
+    vi.setSystemTime(t0)
+    try {
+      const h = await createDoHarness()
+      const doEntry = h.getDo('default')
+
+      // Connect a daemon that will NOT claim jobs (simulating a zombie socket)
+      await h.connectDaemon({
+        daemonId: 'daemon-r7-zombie',
+        maxConcurrency: 2,
+        drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+      })
+
+      const createRes = await h.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+        body: JSON.stringify(makeJobSpec({
+          id: 'job-r7-deadline',
+          limits: { timeoutSec: 60 },
+        })),
+      })
+      expect(createRes.status).toBe(201)
+
+      const initialRow = doEntry.db
+        .prepare('SELECT state, job_deadline_at FROM jobs WHERE id = ?')
+        .get('job-r7-deadline') as { state: string, job_deadline_at: number }
+      expect(initialRow.state).toBe('running')
+      const expectedAbsoluteDeadline = t0 + (60 * 1000) + 60_000
+      expect(initialRow.job_deadline_at).toBe(expectedAbsoluteDeadline)
+
+      // Advance past claim_deadline_at (30s): alarm() requeues the job WITHOUT clearing or extending job_deadline_at!
+      vi.setSystemTime(t0 + 35_000)
+      await doEntry.relay.alarm()
+
+      const requeuedRow = doEntry.db
+        .prepare('SELECT state, claim_deadline_at, job_deadline_at FROM jobs WHERE id = ?')
+        .get('job-r7-deadline') as { state: string, claim_deadline_at: number | null, job_deadline_at: number }
+      expect(requeuedRow.state).toBe('queued')
+      expect(requeuedRow.claim_deadline_at).toBeNull()
+      expect(requeuedRow.job_deadline_at).toBe(expectedAbsoluteDeadline)
+
+      // Advance past the original absolute job_deadline_at while the job is STILL queued -> alarm() fails it!
+      vi.setSystemTime(expectedAbsoluteDeadline + 1)
+      await doEntry.relay.alarm()
+
+      const expiredRow = doEntry.db
+        .prepare('SELECT state, job_deadline_at FROM jobs WHERE id = ?')
+        .get('job-r7-deadline') as { state: string, job_deadline_at: number | null }
+      expect(expiredRow.state).toBe('failed')
+      expect(expiredRow.job_deadline_at).toBeNull()
+    }
+    finally {
+      vi.useRealTimers()
+    }
   })
 })

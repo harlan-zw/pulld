@@ -502,7 +502,9 @@ async function fetchHeadCiEvidenceWorker(
       if (!run || typeof run.name !== 'string' || typeof run.status !== 'string')
         continue
       const runAppId = parseRequiredAppId(githubObject(run.app)?.id)
+      const runId = githubId(run.id) ? run.id : undefined
       checkRuns.push({
+        ...(runId !== undefined ? { id: runId } : {}),
         name: run.name,
         status: run.status,
         conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
@@ -681,6 +683,8 @@ export async function verifyLivePullRequestHead(options: {
   prNumber: number
   expectedHeadSha: string
   appAuth: GitHubAppAuth
+  /** Optional synthetic merge commit SHA (from GitHub Actions `pull_request` OIDC `sha` claim). */
+  mergeCommitSha?: string
   requireOpen?: boolean
   apiUrl?: string
   fetchFn?: typeof globalThis.fetch
@@ -695,6 +699,31 @@ export async function verifyLivePullRequestHead(options: {
     fetch: options.fetchFn ?? globalThis.fetch,
   })
   const repoPath = `/repos/${encodeURIComponent(parsed.value.owner)}/${encodeURIComponent(parsed.value.name)}`
+  const expectedLower = options.expectedHeadSha.trim().toLowerCase()
+
+  if (options.mergeCommitSha && FULL_SHA_PATTERN.test(options.mergeCommitSha.trim())) {
+    const commitRes = await github.request(
+      'read',
+      `${repoPath}/commits/${encodeURIComponent(options.mergeCommitSha.trim())}`,
+    )
+    if (commitRes._tag === 'Ok') {
+      const commitObj = githubObject(commitRes.value.data)
+      const parents = Array.isArray(commitObj?.parents) ? commitObj.parents : []
+      if (parents.length >= 2) {
+        const rawSecondParent = githubObject(parents[1])?.sha
+        const secondParentSha = typeof rawSecondParent === 'string' && FULL_SHA_PATTERN.test(rawSecondParent.trim())
+          ? rawSecondParent.trim().toLowerCase()
+          : undefined
+        if (!secondParentSha)
+          return ok({ matches: false })
+        return ok({
+          matches: secondParentSha === expectedLower,
+          liveHeadSha: secondParentSha,
+        })
+      }
+    }
+  }
+
   const prRes = await github.request('read', `${repoPath}/pulls/${options.prNumber}`)
   if (prRes._tag === 'Err')
     return prRes
@@ -709,7 +738,7 @@ export async function verifyLivePullRequestHead(options: {
   if (!liveHeadSha)
     return ok({ matches: false, ...(state !== undefined ? { state } : {}) })
   return ok({
-    matches: liveHeadSha === options.expectedHeadSha.trim().toLowerCase(),
+    matches: liveHeadSha === expectedLower,
     liveHeadSha,
     ...(state !== undefined ? { state } : {}),
   })
@@ -1686,22 +1715,16 @@ export async function publishWebhookJobOutputs(options: {
       fetchRequiredContextsWorker(repoPath, options.record.baseRef, github),
       fetchPrCiEvidenceWorker(repoPath, options.record.headSha, liveMergeCommitSha, github),
     ])
-    // Exclude Pulld's own still-running review check when evaluating pre-review external CI;
-    // post-check-run CI re-evaluation enforces all explicitly required contexts including Pulld / Review.
-    const preRequiredWithoutSelf: AdvisoryRequiredContextsRead = preRequiredContexts._tag === 'Known'
-      ? {
-          _tag: 'Known',
-          contexts: preRequiredContexts.contexts.filter(c => c.trim().toLowerCase() !== 'pulld / review'),
-          ...(preRequiredContexts.checks
-            ? { checks: preRequiredContexts.checks.filter(c => c.context.trim().toLowerCase() !== 'pulld / review') }
-            : {}),
-        }
-      : preRequiredContexts
+    // Exempt ONLY the exact in-progress review check run by checkRunId (and appId) during preflight CI,
+    // never by name string so another app's required check can never be silently exempted.
     const preCi = evaluateHeadCiStatus({
       checkRuns: preHeadEvidence.checkRuns,
       commitStatuses: preHeadEvidence.commitStatuses,
-      requiredContexts: preRequiredWithoutSelf,
+      requiredContexts: preRequiredContexts,
       readComplete: preHeadEvidence.readComplete,
+      ...(options.record.checkRunId !== undefined
+        ? { exemptCheckRunId: options.record.checkRunId, exemptCheckRunAppId: options.appAuth.appId }
+        : {}),
     })
     preCiChecked = true
     if (preCi.status === 'failed') {
@@ -1927,7 +1950,7 @@ export async function publishWebhookJobOutputs(options: {
       ? 'cancelled'
       : (options.status === 'failed' || missingRequiredReview)
           ? 'failure'
-          : (hasBlockingFindings || ciFailing)
+          : (hasBlockingFindings || ciFailing || securityPassPending || !coverageAndRevisionVerified)
               ? 'action_required'
               : needsHumanReview
                 ? 'neutral'
