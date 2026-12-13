@@ -988,6 +988,8 @@ describe('structured post_review classification in observe mode', () => {
       allowedOutputs?: Array<'post_review' | 'comment' | 'enable_auto_merge'>
       liveBaseShaOverride?: string
       liveHeadShaOverride?: string
+      failSecondPrMetaFetch?: boolean
+      workingTreeRootYaml?: string
       existingIssueComments?: Array<{ id: number, user: { login: string }, body: string }>
       omitPrMetaBaseSha?: boolean
       includeEventPayload?: boolean
@@ -1032,6 +1034,8 @@ describe('structured post_review classification in observe mode', () => {
       if (options.liveBaseShaOverride !== undefined)
         liveBaseSha = options.liveBaseShaOverride
 
+      if (options.workingTreeRootYaml !== undefined)
+        await writeFile(join(repoDir, '.pulld.yaml'), options.workingTreeRootYaml, 'utf8')
       if (options.nestedWorkingTreeYaml) {
         await mkdir(join(repoDir, options.nestedWorkingTreeYaml.dir), { recursive: true })
         await writeFile(join(repoDir, options.nestedWorkingTreeYaml.dir, '.pulld.yaml'), options.nestedWorkingTreeYaml.content, 'utf8')
@@ -1040,6 +1044,7 @@ describe('structured post_review classification in observe mode', () => {
       let lastJobId = ''
       let lastSubmittedPrompt = ''
       let jobCount = 0
+      let prMetaFetchCount = 0
       const postedComments: string[] = []
       const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
       let autoMergeGraphqlCalls = 0
@@ -1056,6 +1061,9 @@ describe('structured post_review classification in observe mode', () => {
           return new Response(JSON.stringify({ id: lastJobId }), { status: 201 })
         }
         if (url.endsWith('/pulls/29')) {
+          prMetaFetchCount++
+          if (options.failSecondPrMetaFetch && prMetaFetchCount >= 2)
+            return new Response('Service Unavailable', { status: 503 })
           return new Response(JSON.stringify({
             number: 29,
             state: 'open',
@@ -1506,9 +1514,11 @@ describe('structured post_review classification in observe mode', () => {
     expect(unknownBinaryEnforce.postedComments[0]).toContain('⚪ **Review** · binary status unverified')
     expect(unknownBinaryEnforce.postedComments[0]).not.toContain('🟢 **Ready**')
 
-    // 9. Untrusted workspace .pulld.yaml without baseRef clamps classifierMode: enforce down to observe (never relaxes auto-merge).
+    // 9. Reviews without baseRef still resolve base commit from GitHub and ignore working-tree `.pulld.yaml` (never trusting checkout policy).
     const untrustedPolicy = await runEnforceCase({
       omitBaseRef: true,
+      rootYamlOnFirstBaseCommit: 'preset: balanced\nautoMerge: true\nclassifierMode: observe\n',
+      workingTreeRootYaml: 'preset: rapid\nautoMerge: true\nclassifierMode: enforce\n',
       files: [
         { filename: 'src/ui-label.ts', status: 'modified', additions: 4, deletions: 2, patch: '@@ -1,2 +1,4 @@\n-old\n+new' },
       ],
@@ -1535,6 +1545,36 @@ describe('structured post_review classification in observe mode', () => {
     expect(untrustedPolicy.res._tag).toBe('Ok')
     expect(untrustedPolicy.autoMergeGraphqlCalls).toBe(0)
     expect(untrustedPolicy.postedComments[0]).toContain('<!-- pulld:observe-shadow:{"mode":"observe","floor":"Reviewable","shadow":"Contained","delta":"would_relax"} -->')
+
+    const noBaseRefUnverified = await runEnforceCase({
+      omitBaseRef: true,
+      omitPrMetaBaseSha: true,
+      workingTreeRootYaml: 'preset: rapid\nautoMerge: true\nclassifierMode: enforce\n',
+      files: [
+        { filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/util.test.ts', status: 'modified', additions: 4, deletions: 0, patch: '@@ -1 +1 @@\n+t' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(noBaseRefUnverified.res._tag).toBe('Ok')
+    if (noBaseRefUnverified.res._tag === 'Ok')
+      expect(noBaseRefUnverified.res.value.shouldFail).toBe(true)
+    expect(noBaseRefUnverified.autoMergeGraphqlCalls).toBe(0)
+    expect(noBaseRefUnverified.postedComments[0]).toContain('⚪ **Review** · policy unverified')
+    expect(noBaseRefUnverified.postedComments[0]).not.toContain('pulld:reviewed-sha:')
 
     // 10. Stale local `main` (enforce) cannot authorize relaxation when the live PR base commit disabled enforce (observe) or is missing locally.
     const softSizeFilesWithTest = [
@@ -2066,6 +2106,87 @@ describe('structured post_review classification in observe mode', () => {
     })
     expect(autoVerifyRes._tag).toBe('Ok')
     expect(verifyCommandsSeen).toEqual(['pnpm custom-verify'])
+
+    // 24. Failed post-`/files` metadata refresh clears cached SHAs and fails closed as Policy unverified.
+    const failedRefreshBlocked = await runEnforceCase({
+      failSecondPrMetaFetch: true,
+      files: [
+        { filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/util.test.ts', status: 'modified', additions: 4, deletions: 0, patch: '@@ -1 +1 @@\n+t' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'low', reason: 'Clean.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(failedRefreshBlocked.res._tag).toBe('Ok')
+    if (failedRefreshBlocked.res._tag === 'Ok')
+      expect(failedRefreshBlocked.res.value.shouldFail).toBe(true)
+    expect(failedRefreshBlocked.autoMergeGraphqlCalls).toBe(0)
+    expect(failedRefreshBlocked.postedComments[0]).not.toContain('pulld:reviewed-sha:')
+    expect(failedRefreshBlocked.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Policy unverified',
+    })
+
+    // 25. Retired custom autoMergeLabel from stale branch policy does NOT survive verified base policy reload.
+    const retiredAutoMergeLabel = await runEnforceCase({
+      rootYamlOnFirstBaseCommit: 'preset: balanced\nautoMerge: false\nautoMergeLabel: legacy-automerge\nclassifierMode: observe\n',
+      rootYamlOnSecondBaseCommit: 'preset: balanced\nautoMerge: false\nclassifierMode: observe\n',
+      prLabels: ['legacy-automerge'],
+      omitPrompt: true,
+      files: [
+        { filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/util.test.ts', status: 'modified', additions: 4, deletions: 0, patch: '@@ -1 +1 @@\n+t' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(retiredAutoMergeLabel.res._tag).toBe('Ok')
+    expect(retiredAutoMergeLabel.autoMergeGraphqlCalls).toBe(0)
+    expect(retiredAutoMergeLabel.lastSubmittedPrompt).not.toContain('enable_auto_merge')
+
+    // 26. Comment-only workflow on security-sensitive path completes without failing on missing security pass post_review.
+    const commentOnlySecurityPath = await runEnforceCase({
+      allowedOutputs: ['comment'],
+      files: [
+        { filename: 'src/auth/session.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [
+        { type: 'comment', target: 'pr', number: 29, body: 'Security checklist note.' },
+      ],
+    })
+    expect(commentOnlySecurityPath.res._tag).toBe('Ok')
+    if (commentOnlySecurityPath.res._tag === 'Ok')
+      expect(commentOnlySecurityPath.res.value.shouldFail).toBe(false)
+    expect(commentOnlySecurityPath.postedComments[0]).toContain('Security checklist note.')
   })
 })
 

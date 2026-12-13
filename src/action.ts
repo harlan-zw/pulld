@@ -1837,28 +1837,32 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     let prBaseSha: string | undefined = verifiedPayloadBaseSha
     let livePrBaseSha: string | undefined
     let livePrHeadSha: string | undefined
-    let livePrFetched = false
-    const readLivePrMeta = async (): Promise<void> => {
-      if (livePrFetched || !hasGitHubAuth || effectivePrNumber === undefined)
-        return
-      livePrFetched = true
+    let livePrMetaVerified = false
+    const fetchLivePrMeta = async (): Promise<boolean> => {
+      livePrBaseSha = undefined
+      livePrHeadSha = undefined
+      livePrMetaVerified = false
+      if (!hasGitHubAuth || effectivePrNumber === undefined)
+        return false
       const prBaseMetaRes = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
-      if (prBaseMetaRes._tag === 'Ok') {
-        const fetchedPrObj = githubObject(prBaseMetaRes.value.data)
-        const fetchedPrBase = githubObject(fetchedPrObj?.base)
-        const fetchedBaseRef = typeof fetchedPrBase?.ref === 'string' ? fetchedPrBase.ref.trim() : ''
-        const fetchedBaseSha = typeof fetchedPrBase?.sha === 'string' ? fetchedPrBase.sha.trim() : ''
-        if (/^[0-9a-f]{40}$/i.test(fetchedBaseSha) && (!effectivePolicyBaseBranch || !fetchedBaseRef || fetchedBaseRef === effectivePolicyBaseBranch)) {
-          livePrBaseSha = fetchedBaseSha
-          if (prBaseSha === undefined)
-            prBaseSha = fetchedBaseSha
-        }
-        const fetchedHeadSha = typeof githubObject(fetchedPrObj?.head)?.sha === 'string'
-          ? (githubObject(fetchedPrObj?.head)!.sha as string).trim()
-          : ''
-        if (/^[0-9a-f]{40}$/i.test(fetchedHeadSha))
-          livePrHeadSha = fetchedHeadSha
+      if (prBaseMetaRes._tag !== 'Ok')
+        return false
+      const fetchedPrObj = githubObject(prBaseMetaRes.value.data)
+      const fetchedPrBase = githubObject(fetchedPrObj?.base)
+      const fetchedBaseRef = typeof fetchedPrBase?.ref === 'string' ? fetchedPrBase.ref.trim() : ''
+      const fetchedBaseSha = typeof fetchedPrBase?.sha === 'string' ? fetchedPrBase.sha.trim() : ''
+      if (/^[0-9a-f]{40}$/i.test(fetchedBaseSha) && (!effectivePolicyBaseBranch || !fetchedBaseRef || fetchedBaseRef === effectivePolicyBaseBranch)) {
+        livePrBaseSha = fetchedBaseSha
+        if (prBaseSha === undefined)
+          prBaseSha = fetchedBaseSha
       }
+      const fetchedHeadSha = typeof githubObject(fetchedPrObj?.head)?.sha === 'string'
+        ? (githubObject(fetchedPrObj?.head)!.sha as string).trim()
+        : ''
+      if (/^[0-9a-f]{40}$/i.test(fetchedHeadSha))
+        livePrHeadSha = fetchedHeadSha
+      livePrMetaVerified = livePrBaseSha !== undefined && livePrHeadSha !== undefined
+      return livePrMetaVerified
     }
     if (prBaseSha === undefined && resolvedCheckRunPr) {
       const checkRunBase = githubObject(resolvedCheckRunPr.base)
@@ -1872,8 +1876,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (/^[0-9a-f]{40}$/i.test(checkRunHeadSha))
         livePrHeadSha = checkRunHeadSha
     }
-    if (prBaseSha === undefined && options.workspaceDir && effectivePolicyBaseRef)
-      await readLivePrMeta()
+    if (prBaseSha === undefined && options.workspaceDir)
+      await fetchLivePrMeta()
 
     let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean, truncated?: boolean, allFilesHaveTextPatch?: boolean, hasAmbiguousZeroLineFiles?: boolean } | null = null
     let fileListMatchesReviewedCommits = true
@@ -1881,25 +1885,28 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const filesRes = await fetchPullRequestFiles(repoPath, effectivePrNumber, githubHelper)
       if (filesRes._tag === 'Ok') {
         collectedFiles = filesRes.value
-        if (options.workspaceDir && effectivePolicyBaseRef) {
-          // Verify live PR head and base SHAs after fetching `/pulls/{n}/files` so a concurrent push
-          // cannot supply a mismatched file list for nested policy, security pass, or binary checks.
-          livePrFetched = false
-          await readLivePrMeta()
-          const headMatchesFileList = livePrHeadSha !== undefined
+        if (options.workspaceDir) {
+          // Always perform a fresh metadata read after `/pulls/{n}/files` and fail closed if unavailable or mismatched.
+          const refreshed = await fetchLivePrMeta()
+          const headMatchesFileList = refreshed
+            && livePrHeadSha !== undefined
             && livePrHeadSha.toLowerCase() === options.headSha.toLowerCase()
-          const baseMatchesFileList = prBaseSha !== undefined
+          const baseMatchesFileList = refreshed
+            && prBaseSha !== undefined
             && livePrBaseSha !== undefined
             && livePrBaseSha.toLowerCase() === prBaseSha.toLowerCase()
           fileListMatchesReviewedCommits = headMatchesFileList && baseMatchesFileList
         }
         if (!collectedFiles.hasBinaryFiles && collectedFiles.files.length > 0 && !collectedFiles.allFilesHaveTextPatch) {
-          if (!livePrFetched)
-            await readLivePrMeta()
-          const headMatchesFileList = livePrHeadSha !== undefined
+          if (!livePrMetaVerified)
+            await fetchLivePrMeta()
+          const headMatchesFileList = livePrMetaVerified
+            && livePrHeadSha !== undefined
             && livePrHeadSha.toLowerCase() === options.headSha.toLowerCase()
-          const baseMatchesFileList = prBaseSha !== undefined
-            && (livePrBaseSha === undefined || livePrBaseSha.toLowerCase() === prBaseSha.toLowerCase())
+          const baseMatchesFileList = livePrMetaVerified
+            && prBaseSha !== undefined
+            && livePrBaseSha !== undefined
+            && livePrBaseSha.toLowerCase() === prBaseSha.toLowerCase()
           const gitBinaryStatus = fileListMatchesReviewedCommits && headMatchesFileList && baseMatchesFileList
             ? await verifyGitCommitRangeBinaryStatus(
                 options.workspaceDir,
@@ -1932,8 +1939,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       : []
     const applyLoadedRepoConfig = (loaded: typeof repoConfig, mergeWithExisting = false, trusted = true): void => {
       repoConfig = mergeWithExisting ? combineEffectiveRepoPulldConfigs([repoConfig, loaded]) : loaded
-      if (repoConfig.autoMergeLabel)
-        effectiveAutoMergeLabel = repoConfig.autoMergeLabel
+      effectiveAutoMergeLabel = repoConfig.autoMergeLabel ?? DEFAULT_AUTO_MERGE_LABEL
       const refreshedProtected = [...new Set([
         ...(effectiveProtectedPaths ?? []),
         ...(options.protectedPaths ?? []),
@@ -1942,7 +1948,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       effectiveProtectedPaths = refreshedProtected.length > 0 ? refreshedProtected : undefined
       refreshPolicyDerivedOptions(trusted)
     }
-    if (options.workspaceDir && effectivePolicyBaseRef) {
+    if (options.workspaceDir) {
       let loadedFromBaseCommit = false
       if (prBaseSha !== undefined) {
         const layeredRes = collectedFiles !== null
@@ -1961,13 +1967,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         }
         else {
           basePolicyUnverifiedReason = `Repository policy could not be verified at PR base commit ${prBaseSha.slice(0, 7)}.`
-          refreshPolicyDerivedOptions(false)
+          if (!effectivePolicyBaseRef)
+            applyLoadedRepoConfig(defaultRepoPulldConfig(), false, false)
+          else
+            refreshPolicyDerivedOptions(false)
           log(`[pulld] system: Warning: failed to load repository policy layers from verified PR base commit ${prBaseSha.slice(0, 7)} (${layeredRes.error.message}).`)
         }
       }
       else if (hasGitHubAuth && effectivePrNumber !== undefined) {
         basePolicyUnverifiedReason = 'PR base commit SHA could not be verified before loading repository policy.'
-        refreshPolicyDerivedOptions(false)
+        if (!effectivePolicyBaseRef)
+          applyLoadedRepoConfig(defaultRepoPulldConfig(), false, false)
+        else
+          refreshPolicyDerivedOptions(false)
         log(`[pulld] system: Warning: ${basePolicyUnverifiedReason}`)
       }
       if (collectedFiles === null && hasGitHubAuth && effectivePrNumber !== undefined) {
@@ -1985,7 +1997,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ?? 'Pull request file list did not match the reviewed base and head commits; nested repository policy could not be verified.'
         refreshPolicyDerivedOptions(false)
       }
-      if (!loadedFromBaseCommit && collectedFiles !== null && touchedPathsForPolicy.length > 0) {
+      if (!loadedFromBaseCommit && effectivePolicyBaseRef && collectedFiles !== null && touchedPathsForPolicy.length > 0) {
         // Merge fallback branch overrides with strictest-wins semantics so previously verified root protections are never discarded.
         const nestedRes = await loadEffectiveRepoPulldConfig(
           options.workspaceDir,
@@ -2002,6 +2014,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           log(`[pulld] system: Warning: failed to load nested .pulld.yaml layers (${nestedRes.error.message}).`)
         }
       }
+      else if (!loadedFromBaseCommit && !effectivePolicyBaseRef) {
+        // Never trust working-tree `.pulld.yaml` when neither baseRef nor verified PR base commit could load policy.
+        applyLoadedRepoConfig(defaultRepoPulldConfig(), false, false)
+      }
     }
     if (options.workspaceDir && repoConfig.classifierMode === 'enforce' && !allPolicyLayersVerifiedOnBaseCommit) {
       // Allow enforce mode to fail closed on missing floor when root was verified on prBaseSha and only file list failed.
@@ -2011,17 +2027,22 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
 
-    if (
-      trigger === 'pr_review'
-      && trustTier === 'trusted'
-      && effectivePrNumber !== undefined
-      && workflowAllowedOutputs === undefined
-      && hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel)
-    ) {
-      if (!allowedOutputs.includes('enable_auto_merge'))
-        allowedOutputs = [...allowedOutputs, 'enable_auto_merge']
-      if (!/\benable_auto_merge\b/i.test(effectivePrompt))
-        effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${autoMergeEligibilityInstruction(repoConfig.classifierMode)}`
+    if (trigger === 'pr_review' && workflowAllowedOutputs === undefined) {
+      const verifiedLabelOptIn = trustTier === 'trusted'
+        && effectivePrNumber !== undefined
+        && hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel)
+      const shouldAllowAutoMerge = trustTier === 'trusted'
+        && !basePolicyUnverifiedReason
+        && (repoConfig.autoMerge === true || verifiedLabelOptIn)
+      if (shouldAllowAutoMerge) {
+        if (!allowedOutputs.includes('enable_auto_merge'))
+          allowedOutputs = [...allowedOutputs, 'enable_auto_merge']
+        if (verifiedLabelOptIn && !/\benable_auto_merge\b/i.test(effectivePrompt))
+          effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${autoMergeEligibilityInstruction(repoConfig.classifierMode)}`
+      }
+      else if (allowedOutputs.includes('enable_auto_merge')) {
+        allowedOutputs = allowedOutputs.filter(output => output !== 'enable_auto_merge')
+      }
     }
 
     if (collectedFiles !== null) {
@@ -3861,6 +3882,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     && pendingSecurityPass !== undefined
     && !options.isSecurityPass
     && options.dedicatedSecurityPass !== false
+    && (allowedOutputs.includes('post_review') || allowedOutputs.includes('enable_auto_merge'))
   let securityPassIncompleteReason: string | undefined
   let securityFailureCheckCompleted = false
   let securityFailureStatusUpdated = false
