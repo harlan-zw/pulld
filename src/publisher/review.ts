@@ -322,6 +322,7 @@ export async function publishPostReview(
         ...(dismissed ? { dismissedFingerprints: dismissed } : {}),
         ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
         ...(options.observeShadow ? { observeShadow: options.observeShadow } : {}),
+        ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
       })
     : renderLegacyReviewComment({
         repository: options.repository,
@@ -336,6 +337,7 @@ export async function publishPostReview(
         })),
         ...(options.backend ? { backend: options.backend } : {}),
         ...(options.model ? { model: options.model } : {}),
+        ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
         ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),

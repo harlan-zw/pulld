@@ -83,6 +83,8 @@ export interface SafePublisherOptions {
   classifierSoftFloorApproved?: boolean
   /** True when diff inspection detected binary files (always fails closed on auto-merge). */
   hasBinaryFiles?: boolean
+  /** Omit the `pulld:reviewed-sha` marker from overview comments when base policy was unverified. */
+  omitReviewedShaMarker?: boolean
   /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
   reviewPolicy?: ReviewPolicy
   fetch?: typeof globalThis.fetch

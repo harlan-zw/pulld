@@ -990,18 +990,21 @@ describe('structured post_review classification in observe mode', () => {
       omitPrMetaBaseSha?: boolean
       includeEventPayload?: boolean
       eventPayloadBaseSha?: string
+      rootYamlOnFirstBaseCommit?: string
       rootYamlOnSecondBaseCommit?: string
       nestedSecondBaseYaml?: { dir: string, content: string }
       nestedBaseYaml?: { dir: string, content: string }
       nestedWorkingTreeYaml?: { dir: string, content: string }
       prLabels?: string[]
       omitPrompt?: boolean
+      inheritAutoRepairFromPolicy?: boolean
+      truncateFiles?: boolean
     }) => {
       const repoDir = await makeTempDir('pulld-enforce-class-')
       execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
       execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' })
       execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' })
-      await writeFile(join(repoDir, '.pulld.yaml'), 'preset: balanced\nautoMerge: true\nclassifierMode: enforce\n', 'utf8')
+      await writeFile(join(repoDir, '.pulld.yaml'), options.rootYamlOnFirstBaseCommit ?? 'preset: balanced\nautoMerge: true\nclassifierMode: enforce\n', 'utf8')
       if (options.nestedBaseYaml) {
         await mkdir(join(repoDir, options.nestedBaseYaml.dir), { recursive: true })
         await writeFile(join(repoDir, options.nestedBaseYaml.dir, '.pulld.yaml'), options.nestedBaseYaml.content, 'utf8')
@@ -1063,7 +1066,13 @@ describe('structured post_review classification in observe mode', () => {
         if (url.includes('/pulls/29/files')) {
           if (options.files === null)
             return new Response('Internal Server Error', { status: 500 })
-          return new Response(JSON.stringify(options.files), { status: 200, headers: { 'content-type': 'application/json' } })
+          const headers: Record<string, string> = { 'content-type': 'application/json' }
+          if (options.truncateFiles) {
+            const pageMatch = /[?&]page=(\d+)/.exec(url)
+            const nextPage = (pageMatch ? Number(pageMatch[1]) : 1) + 1
+            headers.link = `<https://api.github.com/repos/harlan-zw/pulld/pulls/29/files?per_page=100&page=${nextPage}>; rel="next"`
+          }
+          return new Response(JSON.stringify(options.files), { status: 200, headers })
         }
         if (url.includes(`/commits/${headSha}/check-runs`)) {
           return new Response(JSON.stringify({
@@ -1146,7 +1155,7 @@ describe('structured post_review classification in observe mode', () => {
         ...(options.allowedOutputs ? { allowedOutputs: options.allowedOutputs } : options.omitPrompt ? {} : { allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'] }),
         skipSnapshot: true,
         postWorkingComment: false,
-        autoRepair: false,
+        ...(options.inheritAutoRepairFromPolicy ? {} : { autoRepair: false }),
         relayToken: 'static-client-token',
         ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
         appAuth: makeMockAppAuth(),
@@ -1771,9 +1780,16 @@ describe('structured post_review classification in observe mode', () => {
       ],
     })
     expect(missingBaseShaBlocked.res._tag).toBe('Ok')
+    if (missingBaseShaBlocked.res._tag === 'Ok')
+      expect(missingBaseShaBlocked.res.value.shouldFail).toBe(true)
     expect(missingBaseShaBlocked.autoMergeGraphqlCalls).toBe(0)
     expect(missingBaseShaBlocked.postedComments[0]).toContain('⚪ **Review** · policy unverified')
     expect(missingBaseShaBlocked.postedComments[0]).not.toContain('🟢 **Ready**')
+    expect(missingBaseShaBlocked.postedComments[0]).not.toContain('pulld:reviewed-sha:')
+    expect(missingBaseShaBlocked.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Policy unverified',
+    })
 
     // 18. Nested policy error on verified base commit merges fallback strictest-wins without discarding verified root protectedPaths.
     const invalidNestedKeepsVerifiedRootProtections = await runEnforceCase({
@@ -1800,9 +1816,89 @@ describe('structured post_review classification in observe mode', () => {
       ],
     })
     expect(invalidNestedKeepsVerifiedRootProtections.res._tag).toBe('Ok')
+    if (invalidNestedKeepsVerifiedRootProtections.res._tag === 'Ok')
+      expect(invalidNestedKeepsVerifiedRootProtections.res.value.shouldFail).toBe(true)
     expect(invalidNestedKeepsVerifiedRootProtections.autoMergeGraphqlCalls).toBe(0)
     expect(invalidNestedKeepsVerifiedRootProtections.postedComments[0]).toContain('⚪ **Delicate**')
     expect(invalidNestedKeepsVerifiedRootProtections.postedComments[0]).not.toContain('🟢 **Ready**')
+    expect(invalidNestedKeepsVerifiedRootProtections.postedComments[0]).not.toContain('pulld:reviewed-sha:')
+    expect(invalidNestedKeepsVerifiedRootProtections.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Policy unverified',
+    })
+
+    // 19. Truncated PR file list marks policy unverified, fails check without reviewed-sha, and blocks automatic repair.
+    const truncatedFilesBlocked = await runEnforceCase({
+      rootYamlOnFirstBaseCommit: 'preset: balanced\nautoRepair: true\nallowPushToPrBranch: true\nverify: pnpm test\nclassifierMode: observe\n',
+      truncateFiles: true,
+      inheritAutoRepairFromPolicy: true,
+      files: [
+        { filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [{
+            summary: 'Null dereference in helper',
+            proof: 'helper reads x.y without checking x.',
+            fix: 'Guard x before accessing y.',
+            severity: 'high',
+            confidence: 95,
+            path: 'src/util.ts',
+            line: 2,
+          }],
+          value: 60,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+      ],
+    })
+    expect(truncatedFilesBlocked.res._tag).toBe('Ok')
+    if (truncatedFilesBlocked.res._tag === 'Ok')
+      expect(truncatedFilesBlocked.res.value.shouldFail).toBe(true)
+    expect(truncatedFilesBlocked.jobCount).toBe(1)
+    expect(truncatedFilesBlocked.postedComments[0]).not.toContain('pulld:reviewed-sha:')
+    expect(truncatedFilesBlocked.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Policy unverified',
+    })
+
+    // 20. Verified base commit disabling autoRepair overrides stale local branch autoRepair: true.
+    const verifiedBaseDisablesRepair = await runEnforceCase({
+      rootYamlOnFirstBaseCommit: 'preset: balanced\nautoRepair: true\nallowPushToPrBranch: true\nverify: pnpm test\nclassifierMode: observe\n',
+      rootYamlOnSecondBaseCommit: 'preset: balanced\nautoRepair: false\nallowPushToPrBranch: false\nclassifierMode: observe\n',
+      inheritAutoRepairFromPolicy: true,
+      files: [
+        { filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [{
+            summary: 'Null dereference in helper',
+            proof: 'helper reads x.y without checking x.',
+            fix: 'Guard x before accessing y.',
+            severity: 'high',
+            confidence: 95,
+            path: 'src/util.ts',
+            line: 2,
+          }],
+          value: 60,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+      ],
+    })
+    expect(verifiedBaseDisablesRepair.res._tag).toBe('Ok')
+    expect(verifiedBaseDisablesRepair.jobCount).toBe(1)
   })
 })
 
@@ -2093,6 +2189,7 @@ describe('incomplete required security pass fails closed', () => {
     const postedComments: string[] = []
     const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
 
+    const repoDirBaseSha9 = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
     const mockFetch: typeof globalThis.fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       const method = (init?.method ?? 'GET').toUpperCase()
@@ -2101,6 +2198,14 @@ describe('incomplete required security pass fails closed', () => {
         lastJobId = body.id
         jobCount += 1
         return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.endsWith('/pulls/9')) {
+        return new Response(JSON.stringify({
+          number: 9,
+          state: 'open',
+          base: { ref: 'main', sha: repoDirBaseSha9 },
+          head: { ref: 'feat/auth', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       if (url.includes('/pulls/9/files')) {
         return new Response(JSON.stringify([
@@ -2218,6 +2323,7 @@ describe('incomplete required security pass fails closed', () => {
     const postedA: string[] = []
     const checksA: Array<{ conclusion?: string, title?: string }> = []
     let autoMergeA = false
+    const repoDirBaseSha10 = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
     const mockFetchA: typeof globalThis.fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       const method = (init?.method ?? 'GET').toUpperCase()
@@ -2225,6 +2331,14 @@ describe('incomplete required security pass fails closed', () => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
         jobIdA = body.id
         return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.endsWith('/pulls/10')) {
+        return new Response(JSON.stringify({
+          number: 10,
+          state: 'open',
+          base: { ref: 'main', sha: repoDirBaseSha10 },
+          head: { ref: 'feat/veto', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       if (url.includes('/pulls/10/files'))
         return new Response(JSON.stringify([{ filename: 'src/auth/veto.ts', status: 'modified', additions: 10, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })

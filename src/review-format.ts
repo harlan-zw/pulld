@@ -159,6 +159,8 @@ export interface CanonicalReviewInput {
   dismissedFingerprints?: ReadonlySet<string>
   repairLineage?: RepairLineageState
   observeShadow?: ObserveShadowMarkerState
+  /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
+  omitReviewedShaMarker?: boolean
 }
 
 export interface LegacyReviewInput {
@@ -175,6 +177,8 @@ export interface LegacyReviewInput {
   policyUrl?: string
   disclosure?: string
   repairLineage?: RepairLineageState
+  /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
+  omitReviewedShaMarker?: boolean
 }
 
 export interface InlineFindingRenderOptions {
@@ -1084,7 +1088,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
 
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
-    ...(input.headSha && input.headSha.trim().length > 0 ? [formatReviewedShaMarker(input.headSha.trim())] : []),
+    ...(input.omitReviewedShaMarker !== true && input.headSha && input.headSha.trim().length > 0 ? [formatReviewedShaMarker(input.headSha.trim())] : []),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
     ...(input.observeShadow ? [formatObserveShadowMarker(input.observeShadow)] : []),
@@ -1188,7 +1192,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
 
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
-    ...(input.headSha && input.headSha.trim().length > 0 ? [formatReviewedShaMarker(input.headSha.trim())] : []),
+    ...(input.omitReviewedShaMarker !== true && input.headSha && input.headSha.trim().length > 0 ? [formatReviewedShaMarker(input.headSha.trim())] : []),
     ...(input.baseRef && input.baseRef.trim().length > 0 ? [formatReviewedBaseMarker(input.baseRef.trim())] : []),
     ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
   ]
