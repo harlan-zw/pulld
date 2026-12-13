@@ -3,6 +3,9 @@
   "name": "pulld-relay",
   "main": "src/index.ts",
   "compatibility_date": "2026-01-01",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
   "observability": {
     "enabled": true
   },
@@ -41,5 +44,23 @@
   //   PULLD_OIDC_AUDIENCE: Optional expected OIDC audience (defaults to the relay origin).
   //   PULLD_OIDC_ISSUER: Optional OIDC issuer override (defaults to https://token.actions.githubusercontent.com).
   //   PULLD_OIDC_JWKS_URL: Optional OIDC JWKS URL override.
+  //
+  // Multi-tenant universal relay mode (optional; single-tenant is default):
+  //   PULLD_RELAY_MODE: Set to "multi_tenant" for per-tenant DO pool isolation with HMAC-signed daemon tokens.
+  //   PULLD_TENANT_SIGNING_SECRET: Secret used to verify HMAC-signed multi-tenant daemon tokens.
+  //   PULLD_TENANT_RATE_LIMIT_PER_MIN: Optional per-tenant request limit per minute (default 60).
+  //
+  // Optional BYO API-key sleep fallback (runs read-only advisory jobs when connectedWorkers === 0):
+  //   PULLD_FALLBACK_API_KEY: Operator Anthropic or OpenAI API key.
+  //   PULLD_FALLBACK_PROVIDER: "anthropic" | "openai".
+  //   PULLD_FALLBACK_BASE_URL: Optional API base URL override.
+  //   PULLD_FALLBACK_MODEL: Optional model override.
+  //
+  // Plane 1 Self-Hosted GitHub App (POST /webhooks/github):
+  //   PULLD_WEBHOOK_SECRET: GitHub App webhook secret for X-Hub-Signature-256 verification.
+  //   PULLD_APP_ID: Numeric GitHub App ID.
+  //   PULLD_APP_PRIVATE_KEY: GitHub App PEM private key.
+  //   PULLD_BOT_HANDLE: Optional bot mention handle (default "pulld").
+  //   PULLD_EXEC_WORKFLOW_FILE: Optional Plane 2 workflow filename (default "pulld-exec.yml").
   "vars": {}
 }

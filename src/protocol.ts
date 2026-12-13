@@ -340,6 +340,9 @@ export interface DaemonStatus {
   drivers: DaemonDriverStatus[]
   connectedAt: number
   draining?: boolean
+  priority?: number
+  tags?: string[]
+  repos?: string[]
 }
 
 export interface JobSummary {
@@ -397,6 +400,9 @@ export type DaemonToRelayFrame
     drivers: DaemonDriverStatus[]
     activeJobIds?: string[]
     draining?: boolean
+    priority?: number
+    tags?: string[]
+    repos?: string[]
   }
   | {
     _tag: 'DaemonDrain'
@@ -413,6 +419,10 @@ export type DaemonToRelayFrame
     event: JobEventPayload
   }
   | ToolRequestFrame
+  | {
+    _tag: 'DaemonPing'
+    ts: number
+  }
   | {
     _tag: 'DaemonPong'
     ts: number
@@ -444,6 +454,10 @@ export type RelayToDaemonFrame
   }
   | {
     _tag: 'RelayPing'
+    ts: number
+  }
+  | {
+    _tag: 'RelayPong'
     ts: number
   }
   | {
@@ -1597,6 +1611,50 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
       }
       if (raw.draining !== undefined && typeof raw.draining !== 'boolean')
         return err({ _tag: 'Configuration', message: 'Invalid DaemonHello draining.' })
+      let priority: number | undefined
+      if (raw.priority !== undefined) {
+        if (typeof raw.priority !== 'number' || !Number.isSafeInteger(raw.priority) || raw.priority < -1000 || raw.priority > 1000)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello priority.' })
+        priority = raw.priority
+      }
+      let tags: string[] | undefined
+      if (raw.tags !== undefined) {
+        if (!Array.isArray(raw.tags) || raw.tags.length > 32)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello tags.' })
+        const seenTags = new Set<string>()
+        const parsedTags: string[] = []
+        for (const item of raw.tags) {
+          if (typeof item !== 'string')
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello tags entry.' })
+          const trimmed = item.trim().toLowerCase()
+          if (!/^[a-z0-9][\w.:-]{0,63}$/i.test(trimmed))
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello tags entry.' })
+          if (!seenTags.has(trimmed)) {
+            seenTags.add(trimmed)
+            parsedTags.push(trimmed)
+          }
+        }
+        tags = parsedTags
+      }
+      let repos: string[] | undefined
+      if (raw.repos !== undefined) {
+        if (!Array.isArray(raw.repos) || raw.repos.length > 128)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello repos.' })
+        const seenRepos = new Set<string>()
+        const parsedRepos: string[] = []
+        for (const item of raw.repos) {
+          if (typeof item !== 'string')
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello repos entry.' })
+          const trimmed = item.trim().toLowerCase()
+          if (!/^[a-z0-9][a-z0-9-]{0,38}\/(?:\*|[\w.-]{1,100})$/i.test(trimmed))
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello repos entry.' })
+          if (!seenRepos.has(trimmed)) {
+            seenRepos.add(trimmed)
+            parsedRepos.push(trimmed)
+          }
+        }
+        repos = parsedRepos
+      }
       return ok({
         _tag: 'DaemonHello',
         version: 1,
@@ -1608,6 +1666,9 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         drivers: drivers.value,
         ...(activeJobIds !== undefined ? { activeJobIds } : {}),
         ...(raw.draining !== undefined ? { draining: raw.draining } : {}),
+        ...(priority !== undefined ? { priority } : {}),
+        ...(tags !== undefined ? { tags } : {}),
+        ...(repos !== undefined ? { repos } : {}),
       })
     }
     case 'DaemonDrain': {
@@ -1636,6 +1697,11 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
       if (event._tag === 'Err')
         return event
       return ok({ _tag: 'DaemonEvent', jobId: raw.jobId, event: event.value })
+    }
+    case 'DaemonPing': {
+      if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonPing ts.' })
+      return ok({ _tag: 'DaemonPing', ts: raw.ts })
     }
     case 'DaemonPong': {
       if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts))

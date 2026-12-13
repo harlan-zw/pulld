@@ -1,0 +1,1122 @@
+import type { JobSpec, RelayToClientFrame, RelayToDaemonFrame } from '../src/protocol.ts'
+import { generateKeyPairSync } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  DEFAULT_GITHUB_OIDC_ISSUER,
+  deriveTenantDoName,
+  signTenantDaemonToken,
+  verifyTenantDaemonToken,
+} from '../relay/src/oidc.ts'
+import { createByteCapTransformStream, proxyCodeloadSnapshot } from '../relay/src/webhook.ts'
+import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
+
+vi.mock('cloudflare:workers', () => {
+  return {
+    DurableObject: class DurableObject {
+      ctx: unknown
+      env: unknown
+      constructor(ctx: unknown, env: unknown) {
+        this.ctx = ctx
+        this.env = env
+      }
+    },
+  }
+})
+
+interface MockSocket {
+  readyState: number
+  received: string[]
+  closeCode?: number
+  closeReason?: string
+  attachment: unknown
+  peer: MockSocket | null
+  send: (text: string) => void
+  close: (code?: number, reason?: string) => void
+  serializeAttachment: (value: unknown) => void
+  deserializeAttachment: () => unknown
+  frames: <T>() => T[]
+}
+
+function createMockSocketPair(): [MockSocket, MockSocket] {
+  const makeSocket = (): MockSocket => ({
+    readyState: WebSocket.OPEN,
+    received: [],
+    attachment: null,
+    peer: null,
+    send(text: string) {
+      if (this.readyState !== WebSocket.OPEN)
+        throw new Error('Socket is not open.')
+      this.peer?.received.push(text)
+    },
+    close(code = 1000, reason = '') {
+      this.readyState = WebSocket.CLOSED
+      this.closeCode = code
+      this.closeReason = reason
+      if (this.peer) {
+        this.peer.readyState = WebSocket.CLOSED
+        this.peer.closeCode = code
+        this.peer.closeReason = reason
+      }
+    },
+    serializeAttachment(value: unknown) {
+      this.attachment = structuredClone(value)
+    },
+    deserializeAttachment() {
+      return structuredClone(this.attachment)
+    },
+    frames<T>(): T[] {
+      return this.received.map(raw => JSON.parse(raw) as T)
+    },
+  })
+
+  const client = makeSocket()
+  const server = makeSocket()
+  client.peer = server
+  server.peer = client
+  return [client, server]
+}
+
+interface RelayInstance {
+  fetch: (request: Request) => Promise<Response & { webSocket?: MockSocket }>
+  webSocketMessage: (ws: MockSocket, message: string | ArrayBuffer) => Promise<void>
+  webSocketClose: (ws: MockSocket, code: number, reason: string) => Promise<void>
+  webSocketError: (ws: MockSocket, error: unknown) => Promise<void>
+  alarm: () => Promise<void>
+}
+
+interface RelayModule {
+  BridgeRelay: new (ctx: unknown, env: unknown) => RelayInstance
+  JOB_CLAIM_DEADLINE_MS: number
+  JOB_DEADLINE_GRACE_MS: number
+  RELAY_WS_AUTO_PING: string
+  RELAY_WS_AUTO_PONG: string
+  default: { fetch: (request: Request, env: unknown) => Promise<Response & { webSocket?: MockSocket }> }
+}
+
+const OriginalResponse = globalThis.Response
+const OriginalWebSocketPair = (globalThis as unknown as Record<string, unknown>).WebSocketPair
+const OriginalAutoResponsePair = (globalThis as unknown as Record<string, unknown>).WebSocketRequestResponsePair
+
+function installCloudflareGlobals(): void {
+  ;(globalThis as unknown as Record<string, unknown>).WebSocketPair = class MockWebSocketPair {
+    0: MockSocket
+    1: MockSocket
+    constructor() {
+      const [client, server] = createMockSocketPair()
+      this[0] = client
+      this[1] = server
+    }
+  }
+
+  ;(globalThis as unknown as Record<string, unknown>).WebSocketRequestResponsePair = class MockWebSocketRequestResponsePair {
+    request: string
+    response: string
+    constructor(request: string, response: string) {
+      this.request = request
+      this.response = response
+    }
+  }
+
+  ;(globalThis as unknown as Record<string, unknown>).Response = class CloudflareCompatResponse extends OriginalResponse {
+    webSocket?: MockSocket
+    constructor(body?: BodyInit | null, init?: ResponseInit & { webSocket?: MockSocket }) {
+      if (init?.status === 101 && init.webSocket) {
+        super(null, { status: 200, ...(init.headers !== undefined ? { headers: init.headers } : {}) })
+        Object.defineProperty(this, 'status', { value: 101, enumerable: true })
+        Object.defineProperty(this, 'ok', { value: false, enumerable: true })
+        this.webSocket = init.webSocket
+        return
+      }
+      super(body, init)
+    }
+  }
+}
+
+function restoreCloudflareGlobals(): void {
+  globalThis.Response = OriginalResponse
+  if (OriginalWebSocketPair === undefined)
+    delete (globalThis as unknown as Record<string, unknown>).WebSocketPair
+  else
+    (globalThis as unknown as Record<string, unknown>).WebSocketPair = OriginalWebSocketPair
+  if (OriginalAutoResponsePair === undefined)
+    delete (globalThis as unknown as Record<string, unknown>).WebSocketRequestResponsePair
+  else
+    (globalThis as unknown as Record<string, unknown>).WebSocketRequestResponsePair = OriginalAutoResponsePair
+}
+
+function createSqlStorageAdapter(db: DatabaseSync) {
+  return {
+    exec(query: string, ...bindings: unknown[]) {
+      const normalized = bindings.map(arg => arg instanceof ArrayBuffer ? new Uint8Array(arg) : arg)
+      const stmt = db.prepare(query)
+      const rows = stmt.all(...(normalized as never[])).map((row) => {
+        const out: Record<string, unknown> = {}
+        for (const [key, value] of Object.entries(row as Record<string, unknown>))
+          out[key] = value instanceof Uint8Array ? value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength) : value
+        return out
+      })
+      return {
+        toArray: () => rows,
+        one: () => rows[0],
+        [Symbol.iterator]: () => rows[Symbol.iterator](),
+      }
+    },
+  }
+}
+
+const BRIDGE_SECRET = 'test-bridge-secret-hardening'
+const RELAY_ORIGIN = 'https://relay.example.com'
+
+function makeJobSpec(overrides: Partial<JobSpec> = {}): JobSpec {
+  return {
+    id: overrides.id ?? 'job_hardening_01',
+    repo: overrides.repo ?? {
+      owner: 'harlan-zw',
+      name: 'pulld',
+      headSha: 'a'.repeat(40),
+      prNumber: 42,
+    },
+    trigger: overrides.trigger ?? 'pr_review',
+    trustTier: overrides.trustTier ?? 'untrusted',
+    prompt: overrides.prompt ?? 'Review PR #42',
+    ...(overrides.snapshotUrl !== undefined ? { snapshotUrl: overrides.snapshotUrl } : {}),
+    backend: overrides.backend ?? 'claude',
+    ...(overrides.model !== undefined ? { model: overrides.model } : {}),
+    allowedOutputs: overrides.allowedOutputs ?? ['post_review', 'comment'],
+    limits: overrides.limits ?? { timeoutSec: 120 },
+    ...(overrides.priority !== undefined ? { priority: overrides.priority } : {}),
+    ...(overrides.metadata !== undefined ? { metadata: overrides.metadata } : {}),
+  }
+}
+
+async function createDoHarness(envOverrides: Record<string, unknown> = {}) {
+  installCloudflareGlobals()
+  const relayModulePath: string = '../relay/src/index.ts'
+  const relayModule = await import(relayModulePath) as unknown as RelayModule
+
+  const instances = new Map<string, {
+    relay: RelayInstance
+    db: DatabaseSync
+    sockets: Array<{ ws: MockSocket, tags: string[] }>
+    autoResponses: Array<{ request: string, response: string }>
+    waitUntils: Promise<unknown>[]
+    getAlarm: () => number | null
+    hibernate: () => void
+  }>()
+
+  const getOrCreateDo = (name: string) => {
+    const existing = instances.get(name)
+    if (existing)
+      return existing
+
+    const db = new DatabaseSync(':memory:')
+    const sockets: Array<{ ws: MockSocket, tags: string[] }> = []
+    const autoResponses: Array<{ request: string, response: string }> = []
+    const waitUntils: Promise<unknown>[] = []
+    let alarmTs: number | null = null
+
+    const ctx = {
+      storage: {
+        sql: createSqlStorageAdapter(db),
+        getAlarm: async () => alarmTs,
+        setAlarm: async (ts: number) => { alarmTs = ts },
+      },
+      acceptWebSocket(ws: MockSocket, tags: string[] = []) {
+        sockets.push({ ws, tags })
+      },
+      getWebSockets(tag?: string) {
+        return sockets
+          .filter(entry => !tag || entry.tags.includes(tag))
+          .map(entry => entry.ws)
+      },
+      setWebSocketAutoResponse(pair: { request: string, response: string }) {
+        autoResponses.push(pair)
+      },
+      waitUntil(promise: Promise<unknown>) {
+        waitUntils.push(promise)
+      },
+    }
+
+    const record = {
+      relay: new relayModule.BridgeRelay(ctx, env),
+      db,
+      sockets,
+      autoResponses,
+      waitUntils,
+      getAlarm: () => alarmTs,
+      hibernate() {
+        record.relay = new relayModule.BridgeRelay(ctx, env)
+      },
+    }
+    instances.set(name, record)
+    return record
+  }
+
+  const env: Record<string, unknown> = {
+    PULLD_BRIDGE_SECRET: BRIDGE_SECRET,
+    PULLD_OIDC_ALLOWED_OWNERS: 'harlan-zw',
+    ...envOverrides,
+    BRIDGE_RELAY: {
+      getByName: (name: string) => ({
+        fetch: (request: Request) => getOrCreateDo(name).relay.fetch(request),
+      }),
+    },
+  }
+
+  return {
+    relayModule,
+    env,
+    instances,
+    getDo: (name = 'default') => getOrCreateDo(name),
+    async flushWaitUntil(name = 'default') {
+      const entry = getOrCreateDo(name)
+      while (entry.waitUntils.length > 0) {
+        const batch = entry.waitUntils.splice(0)
+        await Promise.all(batch)
+      }
+    },
+    fetch: (path: string, init?: RequestInit) =>
+      relayModule.default.fetch(new Request(`${RELAY_ORIGIN}${path}`, init), env),
+    async connectDaemon(opts: {
+      daemonId: string
+      token?: string
+      pool?: string
+      ownerId?: string
+      maxConcurrency?: number
+      priority?: number
+      tags?: string[]
+      repos?: string[]
+      drivers: Array<{ kind: 'claude' | 'codex' | 'agy' | 'opencode', id: string, ready: boolean }>
+    }) {
+      const headers: Record<string, string> = { upgrade: 'websocket' }
+      const token = opts.token ?? BRIDGE_SECRET
+      const query = new URLSearchParams()
+      if (opts.pool)
+        query.set('pool', opts.pool)
+      if (opts.ownerId)
+        query.set('ownerId', opts.ownerId)
+      if (opts.token?.startsWith('pt1.'))
+        headers.authorization = `Bearer ${opts.token}`
+      const qs = query.toString() ? `?${query.toString()}` : ''
+      const res = await relayModule.default.fetch(new Request(`${RELAY_ORIGIN}/ws/daemon${qs}`, {
+        method: 'GET',
+        headers,
+      }), env)
+      expect(res.status).toBe(101)
+      const client = res.webSocket!
+      const server = client.peer!
+      const doName = opts.ownerId
+        ? deriveTenantDoName(opts.ownerId, opts.pool ?? 'default')
+        : (opts.pool ?? 'default')
+      const entry = getOrCreateDo(doName)
+      await entry.relay.webSocketMessage(server, JSON.stringify({
+        _tag: 'DaemonHello',
+        version: 1,
+        token,
+        daemonId: opts.daemonId,
+        maxConcurrency: opts.maxConcurrency ?? 1,
+        drivers: opts.drivers,
+        ...(opts.priority !== undefined ? { priority: opts.priority } : {}),
+        ...(opts.tags !== undefined ? { tags: opts.tags } : {}),
+        ...(opts.repos !== undefined ? { repos: opts.repos } : {}),
+      }))
+      return {
+        client,
+        server,
+        doEntry: entry,
+        send: (frame: unknown) => entry.relay.webSocketMessage(server, JSON.stringify(frame)),
+        frames: () => client.frames<RelayToDaemonFrame>(),
+      }
+    },
+  }
+}
+
+function toBase64Url(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function jsonBase64Url(value: unknown): string {
+  return toBase64Url(new TextEncoder().encode(JSON.stringify(value)))
+}
+
+async function createRsaTestKey(kid: string) {
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['sign', 'verify'],
+  )
+  const publicJwk = await crypto.subtle.exportKey('jwk', pair.publicKey)
+  return {
+    kid,
+    privateKey: pair.privateKey,
+    jwk: { ...publicJwk, kid, use: 'sig', alg: 'RS256' },
+  }
+}
+
+async function signJwt(
+  privateKey: CryptoKey,
+  header: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): Promise<string> {
+  const signingInput = `${jsonBase64Url(header)}.${jsonBase64Url(payload)}`
+  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privateKey, new TextEncoder().encode(signingInput))
+  return `${signingInput}.${toBase64Url(new Uint8Array(sig))}`
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  restoreCloudflareGlobals()
+})
+
+describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App', () => {
+  it('registers WebSocket hibernation auto-response pair and replies to DaemonPing', async () => {
+    const h = await createDoHarness()
+    const doEntry = h.getDo('default')
+    expect(doEntry.autoResponses).toEqual([
+      { request: h.relayModule.RELAY_WS_AUTO_PING, response: h.relayModule.RELAY_WS_AUTO_PONG },
+    ])
+
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-ping-1',
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    await daemon.send({ _tag: 'DaemonPing', ts: 123456 })
+    expect(daemon.frames()).toContainEqual({ _tag: 'RelayPong', ts: 123456 })
+  })
+
+  it('persists daemon_backoffs across DO hibernation and enforces claim_deadline_at and job_deadline_at in alarm()', async () => {
+    let fakeNow = 1_760_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow)
+
+    const h = await createDoHarness()
+    const sleepingDaemon = await h.connectDaemon({
+      daemonId: 'laptop-sleep-1',
+      priority: 100,
+      maxConcurrency: 1,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    // 1. Daemon rejects at_capacity -> backoff persists across DO hibernation.
+    const res1 = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({ id: 'job_backoff_persist' })),
+    })
+    expect(res1.status).toBe(201)
+    await sleepingDaemon.send({ _tag: 'DaemonJobRejected', jobId: 'job_backoff_persist', reason: 'at_capacity' })
+
+    // Simulate hibernation right after rejection: backoff must still be enforced from SQLite!
+    h.getDo('default').hibernate()
+    fakeNow += 500
+    await h.getDo('default').relay.alarm()
+    expect(sleepingDaemon.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_backoff_persist')).toHaveLength(1)
+
+    // Advance past 1s backoff -> alarm dispatches again.
+    fakeNow += 600
+    await h.getDo('default').relay.alarm()
+    expect(sleepingDaemon.frames().filter(f => f._tag === 'JobAssign' && f.job.id === 'job_backoff_persist')).toHaveLength(2)
+
+    // 2. Sleeping laptop never sends job.claimed -> claim_deadline_at expires in alarm(), re-queues to healthy backup daemon.
+    const backupDaemon = await h.connectDaemon({
+      daemonId: 'home-server-2',
+      priority: 50,
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    fakeNow += h.relayModule.JOB_CLAIM_DEADLINE_MS + 100
+    await h.getDo('default').relay.alarm()
+    expect(backupDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_backoff_persist')).toBe(true)
+
+    // 3. Backup daemon claims the job, then goes silent past timeoutSec + JOB_DEADLINE_GRACE_MS -> alarm() fails job so it never zombies.
+    await backupDaemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_backoff_persist',
+      event: { type: 'job.claimed', daemonId: 'home-server-2', backend: 'claude' },
+    })
+
+    fakeNow += 120_000 + h.relayModule.JOB_DEADLINE_GRACE_MS + 100
+    await h.getDo('default').relay.alarm()
+
+    const psRes = await h.fetch('/v1/ps', { headers: { authorization: `Bearer ${BRIDGE_SECRET}` } })
+    const ps = await psRes.json() as { jobs: Array<{ id: string, state: string }> }
+    expect(ps.jobs.find(j => j.id === 'job_backoff_persist')?.state).toBe('failed')
+    expect(backupDaemon.frames().some(f => f._tag === 'JobCancel' && f.jobId === 'job_backoff_persist')).toBe(true)
+  })
+
+  it('streams R2 snapshot responses directly from obj.body without calling arrayBuffer()', async () => {
+    const payload = new Uint8Array([9, 8, 7, 6, 5])
+    let arrayBufferCalled = false
+    const mockR2 = {
+      store: new Map<string, { data: Uint8Array, customMetadata: Record<string, string>, contentType: string }>(),
+      async put(key: string, value: ArrayBuffer | ArrayBufferView, opts?: { httpMetadata?: { contentType?: string }, customMetadata?: Record<string, string> }) {
+        const bytes = value instanceof Uint8Array ? new Uint8Array(value) : new Uint8Array(value as ArrayBuffer)
+        this.store.set(key, {
+          data: bytes,
+          contentType: opts?.httpMetadata?.contentType ?? 'application/octet-stream',
+          customMetadata: opts?.customMetadata ?? {},
+        })
+        return { key }
+      },
+      async head(key: string) {
+        const item = this.store.get(key)
+        return item ? { key, customMetadata: item.customMetadata, size: item.data.byteLength } : null
+      },
+      async get(key: string) {
+        const item = this.store.get(key)
+        if (!item)
+          return null
+        return {
+          key,
+          size: item.data.byteLength,
+          httpMetadata: { contentType: item.contentType },
+          customMetadata: item.customMetadata,
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(item.data)
+              controller.close()
+            },
+          }),
+          async arrayBuffer() {
+            arrayBufferCalled = true
+            return item.data.buffer
+          },
+        }
+      },
+      async delete(keys: string | string[]) {
+        for (const k of Array.isArray(keys) ? keys : [keys])
+          this.store.delete(k)
+      },
+      async list() {
+        return { objects: [], truncated: false }
+      },
+    }
+
+    const h = await createDoHarness({ SNAPSHOTS: mockR2 })
+    const putRes = await h.fetch('/v1/snapshots/snap_stream_r2', {
+      method: 'PUT',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/gzip' },
+      body: payload,
+    })
+    expect(putRes.status).toBe(201)
+
+    const getRes = await h.fetch('/v1/snapshots/snap_stream_r2', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    expect(getRes.status).toBe(200)
+    expect(getRes.headers.get('content-length')).toBe(String(payload.byteLength))
+    expect([...new Uint8Array(await getRes.arrayBuffer())]).toEqual([...payload])
+    expect(arrayBufferCalled).toBe(false)
+  })
+
+  it('reuses a shared ownerRun snapshot across multi-pass jobs while isolating other runs and ungranted jobs', async () => {
+    const h = await createDoHarness()
+    const putRes = await h.fetch('/v1/snapshots/snap_shared_run_01', {
+      method: 'PUT',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'x-pulld-snapshot-scope': 'run',
+        'x-pulld-owner-run': 'run:999111',
+        'x-pulld-repo': 'harlan-zw/pulld',
+        'content-type': 'application/gzip',
+      },
+      body: new Uint8Array([11, 22, 33, 44]),
+    })
+    expect(putRes.status).toBe(201)
+
+    // Pass 1 (Review) + Pass 2 (Security) + Pass 3 (Repair) all attach the same snapshot under run:999111
+    for (const jobId of ['job_pass_review', 'job_pass_security', 'job_pass_repair']) {
+      const res = await h.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: {
+          'authorization': `Bearer ${BRIDGE_SECRET}`,
+          'x-pulld-owner-run': 'run:999111',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(makeJobSpec({
+          id: jobId,
+          snapshotUrl: `${RELAY_ORIGIN}/v1/snapshots/snap_shared_run_01`,
+        })),
+      })
+      expect(res.status).toBe(201)
+    }
+
+    // Different ownerRun is blocked with 403
+    const otherRun = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'x-pulld-owner-run': 'run:888222',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_other_run',
+        snapshotUrl: `${RELAY_ORIGIN}/v1/snapshots/snap_shared_run_01`,
+      })),
+    })
+    expect(otherRun.status).toBe(403)
+
+    // Each granted jobId can download the snapshot; ungranted jobId gets 403
+    for (const jobId of ['job_pass_review', 'job_pass_security', 'job_pass_repair']) {
+      const dl = await h.fetch(`/v1/snapshots/snap_shared_run_01?jobId=${jobId}`, {
+        headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+      })
+      expect(dl.status).toBe(200)
+      expect([...new Uint8Array(await dl.arrayBuffer())]).toEqual([11, 22, 33, 44])
+    }
+    const ungranted = await h.fetch('/v1/snapshots/snap_shared_run_01?jobId=job_ungranted', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    expect(ungranted.status).toBe(403)
+  })
+
+  it('routes jobs across tiered daemons using priority, repos, and requiredTags', async () => {
+    const h = await createDoHarness()
+    const teamPool = await h.connectDaemon({
+      daemonId: 'team-pool',
+      priority: 0,
+      maxConcurrency: 4,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    const homeServer = await h.connectDaemon({
+      daemonId: 'home-server',
+      priority: 50,
+      maxConcurrency: 2,
+      tags: ['linux', 'gpu'],
+      repos: ['harlan-zw/*'],
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    const desktop = await h.connectDaemon({
+      daemonId: 'primary-desktop',
+      priority: 100,
+      maxConcurrency: 1,
+      repos: ['harlan-zw/pulld'],
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    // Job 1 goes to highest-priority matching desktop (priority 100)
+    await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({ id: 'job_tier_1' })),
+    })
+    expect(desktop.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_1')).toBe(true)
+
+    // Job 2 overflows to home-server (priority 50) since desktop is at maxConcurrency: 1
+    await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({ id: 'job_tier_2' })),
+    })
+    expect(homeServer.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_2')).toBe(true)
+
+    // Job 3 targeting another org skips desktop & homeServer (repo-scoped) and lands on team-pool
+    await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tier_other_org',
+        repo: { owner: 'other-org', name: 'app', headSha: 'c'.repeat(40) },
+      })),
+    })
+    expect(teamPool.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_other_org')).toBe(true)
+
+    // Job 4 requiring tag "gpu" routes specifically to home-server
+    await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tier_gpu',
+        metadata: { requiredTags: ['gpu'] },
+      })),
+    })
+    expect(homeServer.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tier_gpu')).toBe(true)
+  })
+
+  it('enforces multi-tenant HMAC token binding, per-tenant DO isolation, and per-tenant rate limits', async () => {
+    const signingSecret = 'tenant-hmac-signing-secret-01'
+    const nowSec = Math.floor(Date.now() / 1000)
+    const tokenA = await signTenantDaemonToken({
+      ownerId: '1001',
+      ownerLogin: 'tenant-a',
+      pool: 'default',
+      iat: nowSec - 5,
+      exp: nowSec + 3600,
+    }, signingSecret)
+    const tokenB = await signTenantDaemonToken({
+      ownerId: '2002',
+      ownerLogin: 'tenant-b',
+      pool: 'default',
+      iat: nowSec - 5,
+      exp: nowSec + 3600,
+    }, signingSecret)
+
+    const verifiedA = await verifyTenantDaemonToken(tokenA, signingSecret)
+    expect(verifiedA._tag).toBe('Ok')
+    expect((await verifyTenantDaemonToken(`${tokenA}x`, signingSecret))._tag).toBe('Err')
+
+    const key = await createRsaTestKey('mt-oidc-kid')
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).includes('/mt-jwks')) {
+        return new Response(JSON.stringify({ keys: [key.jwk] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`)
+    })
+
+    const h = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_OIDC_ALLOWED_OWNERS: undefined,
+      PULLD_TENANT_SIGNING_SECRET: signingSecret,
+      PULLD_TENANT_RATE_LIMIT_PER_MIN: '3',
+      PULLD_OIDC_JWKS_URL: 'https://oidc.example.com/mt-jwks',
+    })
+
+    const daemonA = await h.connectDaemon({
+      daemonId: 'daemon-a',
+      token: tokenA,
+      ownerId: '1001',
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    const daemonB = await h.connectDaemon({
+      daemonId: 'daemon-b',
+      token: tokenB,
+      ownerId: '2002',
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    // Tenant A OIDC JWT routes strictly to Tenant A's DO (`tenant:1001:default`)
+    const oidcA = await signJwt(
+      key.privateKey,
+      { alg: 'RS256', kid: key.kid },
+      {
+        iss: DEFAULT_GITHUB_OIDC_ISSUER,
+        aud: RELAY_ORIGIN,
+        sub: 'repo:tenant-a/repo:ref:refs/heads/main',
+        repository: 'tenant-a/repo',
+        repository_owner: 'tenant-a',
+        repository_owner_id: '1001',
+        actor: 'tenant-a',
+        event_name: 'pull_request',
+        run_id: '42',
+        iat: nowSec - 5,
+        exp: nowSec + 300,
+      },
+    )
+
+    const createA = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${oidcA}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_tenant_a_01',
+        repo: { owner: 'tenant-a', name: 'repo', headSha: 'a'.repeat(40) },
+      })),
+    })
+    expect(createA.status).toBe(201)
+    expect(daemonA.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_tenant_a_01')).toBe(true)
+    expect(daemonB.frames().some(f => f._tag === 'JobAssign')).toBe(false)
+
+    // Tenant B cannot see Tenant A's job in /v1/ps
+    const psB = await h.fetch('/v1/ps', { headers: { authorization: `Bearer ${tokenB}` } })
+    expect(psB.status).toBe(200)
+    const psBBody = await psB.json() as { jobs: Array<{ id: string }> }
+    expect(psBBody.jobs).toHaveLength(0)
+
+    // Rate limit (3/min) triggers 429 on 4th request for Tenant A while Tenant B remains unaffected
+    const req2 = await h.fetch('/v1/ps', { headers: { authorization: `Bearer ${tokenA}` } })
+    const req3 = await h.fetch('/v1/ps', { headers: { authorization: `Bearer ${tokenA}` } })
+    const req4 = await h.fetch('/v1/ps', { headers: { authorization: `Bearer ${tokenA}` } })
+    expect(req2.status).toBe(200)
+    expect(req3.status).toBe(200)
+    expect(req4.status).toBe(429)
+    expect(req4.headers.get('retry-after')).toBeTruthy()
+  })
+
+  it('executes eligible read-only jobs on BYO API-key sleep fallback when 0 workers are online, while skipping propose_patch jobs', async () => {
+    let apiCalls = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).startsWith('https://api.anthropic.com/v1/messages')) {
+        apiCalls++
+        return new Response(JSON.stringify({
+          content: [{
+            type: 'text',
+            text: '```json pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":42,"event":"COMMENT","body":"Looks clean from fallback.","comments":[]}]}\n```',
+          }],
+          usage: { input_tokens: 120, output_tokens: 45 },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`)
+    })
+
+    const h = await createDoHarness({
+      PULLD_FALLBACK_API_KEY: 'sk-ant-test-fallback',
+      PULLD_FALLBACK_PROVIDER: 'anthropic',
+      PULLD_FALLBACK_MODEL: 'claude-sonnet-4-5',
+    })
+
+    // 1. Eligible read-only job runs immediately via fallback
+    const readOnlyRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_fallback_ro',
+        allowedOutputs: ['post_review', 'comment'],
+      })),
+    })
+    expect(readOnlyRes.status).toBe(201)
+    const roJson = await readOnlyRes.json() as { state: string, fallback?: boolean }
+    expect(roJson.state).toBe('running')
+    expect(roJson.fallback).toBe(true)
+
+    await h.flushWaitUntil('default')
+    expect(apiCalls).toBe(1)
+
+    const clientRes = await h.fetch('/ws/client?jobId=job_fallback_ro&afterSeq=0', {
+      headers: { upgrade: 'websocket', authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    expect(clientRes.status).toBe(101)
+    const frames = clientRes.webSocket!.frames<RelayToClientFrame>()
+    const events = frames.filter((f): f is Extract<RelayToClientFrame, { _tag: 'RelayEvent' }> => f._tag === 'RelayEvent').map(f => f.event)
+    expect(events.some(e => e.type === 'job.proposal' && e.proposal.type === 'post_review')).toBe(true)
+    expect(events.some(e => e.type === 'job.completed' && e.status === 'succeeded')).toBe(true)
+
+    // 2. Write job with propose_patch is NOT eligible and stays queued without calling fallback API
+    const patchRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_fallback_patch',
+        trustTier: 'trusted',
+        allowedOutputs: ['post_review', 'propose_patch'],
+      })),
+    })
+    expect(patchRes.status).toBe(201)
+    const patchJson = await patchRes.json() as { state: string, fallback?: boolean }
+    expect(patchJson.state).toBe('queued')
+    expect(patchJson.fallback).toBeUndefined()
+    expect(apiCalls).toBe(1)
+  })
+
+  it('enforces 25 MiB byte cap in streaming codeload proxy without gunzip', async () => {
+    const cap = createByteCapTransformStream(10)
+    const input = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(6))
+        controller.enqueue(new Uint8Array(6))
+        controller.close()
+      },
+    })
+    const reader = input.pipeThrough(cap).getReader()
+    const first = await reader.read()
+    expect(first.value?.byteLength).toBe(6)
+    await expect(reader.read()).rejects.toThrow(/byte limit/i)
+
+    const res413 = await proxyCodeloadSnapshot({
+      repo: 'harlan-zw/pulld',
+      refSha: 'a'.repeat(40),
+      token: 'ghs_test',
+      maxBytes: 100,
+      fetch: async () => new Response(new Uint8Array(200), {
+        status: 200,
+        headers: { 'content-length': '200', 'content-type': 'application/gzip' },
+      }),
+    })
+    expect(res413.status).toBe(413)
+
+    const okRes = await proxyCodeloadSnapshot({
+      repo: 'harlan-zw/pulld',
+      refSha: 'a'.repeat(40),
+      token: 'ghs_test',
+      maxBytes: 100,
+      fetch: async () => new Response(new Uint8Array([0x1F, 0x8B, 0x08, 0x00]), {
+        status: 200,
+        headers: { 'content-type': 'application/gzip' },
+      }),
+    })
+    expect(okRes.status).toBe(200)
+    expect(okRes.headers.get('x-pulld-strip-top-level-dir')).toBe('1')
+    expect([...new Uint8Array(await okRes.arrayBuffer())]).toEqual([0x1F, 0x8B, 0x08, 0x00])
+  })
+
+  it('handles Plane 1 GitHub App webhooks end-to-end: HMAC verify, delivery dedupe, fork clamping, lazy codeload proxy, direct SafeOutputs publishing, check_suite labels, Plane 2 dispatch, and revert circuit breaker', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const webhookSecret = 'whsec_plane1_e2e_secret'
+
+    const githubCalls: Array<{ method: string, path: string, body?: unknown }> = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const rawBody = typeof init?.body === 'string' ? init.body : undefined
+      let parsedBody: unknown
+      if (rawBody) {
+        try {
+          parsedBody = JSON.parse(rawBody)
+        }
+        catch {
+          parsedBody = rawBody
+        }
+      }
+      githubCalls.push({ method, path: `${url.hostname}${url.pathname}`, body: parsedBody })
+
+      if (url.hostname === 'codeload.github.com') {
+        return new Response(new Uint8Array([0x1F, 0x8B, 1, 2, 3]), {
+          status: 200,
+          headers: { 'content-type': 'application/gzip' },
+        })
+      }
+      if (url.pathname === '/app') {
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      }
+      if (url.pathname.endsWith('/installation')) {
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      }
+      if (url.pathname === '/app/installations/999/access_tokens') {
+        return new Response(JSON.stringify({
+          token: 'ghs_installation_token_123',
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', actions: 'write' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (url.pathname === '/graphql') {
+        return new Response(JSON.stringify({
+          data: {
+            repository: {
+              defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40) } },
+              f0: { text: '# Default AGENTS rules', byteSize: 22, isBinary: false },
+            },
+          },
+        }), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/check-runs')) {
+        return new Response(JSON.stringify({ id: 55501 }), { status: 201 })
+      }
+      if (method === 'PATCH' && url.pathname.endsWith('/check-runs/55501')) {
+        return new Response(JSON.stringify({ id: 55501, status: 'completed' }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/issues/77/comments')) {
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues/77/comments')) {
+        return new Response(JSON.stringify({ id: 88801, html_url: 'https://github.com/harlan-zw/pulld/pull/77#issuecomment-88801' }), { status: 201 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/pulls/77/reviews')) {
+        return new Response(JSON.stringify({ id: 88802, html_url: 'https://github.com/harlan-zw/pulld/pull/77#pullrequestreview-88802' }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/77/reviews')) {
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/88')) {
+        return new Response(JSON.stringify({
+          number: 88,
+          state: 'open',
+          draft: false,
+          head: { sha: 'd'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [{ name: 'pulld:working' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/issues/88/comments')) {
+        return new Response(JSON.stringify([{
+          id: 9001,
+          user: { login: 'pulld-app[bot]' },
+          body: `<!-- pulld:overview:pr-88 -->\n<!-- pulld:reviewed-sha:${'d'.repeat(40)} -->\n🟢 **Ready**`,
+        }]), { status: 200 })
+      }
+      if (method === 'DELETE' && url.pathname.includes('/issues/88/labels/')) {
+        return new Response(null, { status: 204 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues/88/labels')) {
+        return new Response(JSON.stringify([{ name: 'pulld:ready' }]), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/collaborators/harlan-zw/permission')) {
+        return new Response(JSON.stringify({ permission: 'admin' }), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/actions/workflows/pulld-exec.yml/dispatches')) {
+        return new Response(null, { status: 204 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-wh-1',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    const sendWebhook = async (event: string, delivery: string, payload: unknown, sigOverride?: string) => {
+      const body = JSON.stringify(payload)
+      const sig = sigOverride ?? await signGitHubWebhookPayload(body, webhookSecret)
+      return h.fetch('/webhooks/github', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': event,
+          'x-github-delivery': delivery,
+          'x-hub-signature-256': sig,
+        },
+        body,
+      })
+    }
+
+    // 1. Invalid signature is rejected with 401
+    const badSig = await sendWebhook('pull_request', 'deliv-bad', { action: 'opened' }, `sha256=${'0'.repeat(64)}`)
+    expect(badSig.status).toBe(401)
+
+    // 2. Fork PR opened -> 202 Accepted, Check Run posted, trustedOverlay + stripTopLevelDir enqueued, fork clamped!
+    const forkPrPayload = {
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'contributor', type: 'User' },
+      pull_request: {
+        number: 77,
+        draft: false,
+        head: { sha: 'c'.repeat(40), repo: { full_name: 'contributor/pulld' } },
+        base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    }
+    const whRes = await sendWebhook('pull_request', 'deliv-fork-77', forkPrPayload)
+    expect(whRes.status).toBe(202)
+
+    // Duplicate delivery is deduplicated cleanly
+    const dupRes = await sendWebhook('pull_request', 'deliv-fork-77', forkPrPayload)
+    expect(dupRes.status).toBe(200)
+    expect(await dupRes.json()).toMatchObject({ ok: true, duplicate: true })
+
+    await h.flushWaitUntil('default')
+
+    // Verify Check Run creation + assigned JobSpec metadata
+    expect(githubCalls.some(c => c.method === 'POST' && c.path.endsWith('/check-runs'))).toBe(true)
+    const assigned = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')
+    expect(assigned).toBeDefined()
+    expect(assigned!.job.trustTier).toBe('untrusted')
+    expect(assigned!.job.allowedOutputs).toEqual(['post_review', 'comment'])
+    expect(assigned!.job.metadata).toMatchObject({
+      stripTopLevelDir: true,
+      trustedOverlay: { 'AGENTS.md': '# Default AGENTS rules' },
+      checkRunId: 55501,
+    })
+
+    // 3. Daemon fetches lazy codeload proxy snapshot via snapshotUrl
+    const snapUrl = new URL(assigned!.job.snapshotUrl!)
+    const snapRes = await h.fetch(`${snapUrl.pathname}${snapUrl.search}`, {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    expect(snapRes.status).toBe(200)
+    expect(snapRes.headers.get('x-pulld-strip-top-level-dir')).toBe('1')
+    expect([...new Uint8Array(await snapRes.arrayBuffer())]).toEqual([0x1F, 0x8B, 1, 2, 3])
+    expect(githubCalls.some(c => c.path.startsWith('codeload.github.com/harlan-zw/pulld/tar.gz/'))).toBe(true)
+
+    // 4. Daemon emits proposal + job.completed -> Relay publishes SafeOutputs directly and completes Check Run!
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned!.job.id,
+      event: { type: 'job.claimed', daemonId: 'daemon-wh-1', backend: 'claude' },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned!.job.id,
+      event: {
+        type: 'job.proposal',
+        round: 1,
+        proposal: {
+          type: 'comment',
+          target: 'pr',
+          number: 77,
+          body: 'Fork PR looks clean!',
+        },
+      },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned!.job.id,
+      event: { type: 'job.completed', status: 'succeeded' },
+    })
+    await h.flushWaitUntil('default')
+
+    expect(githubCalls.some(c => c.method === 'POST' && c.path.endsWith('/issues/77/comments'))).toBe(true)
+    expect(githubCalls.some(c => c.method === 'PATCH' && c.path.endsWith('/check-runs/55501'))).toBe(true)
+
+    // 5. check_suite.completed reactively transitions pulld:working -> pulld:ready
+    const suiteRes = await sendWebhook('check_suite', 'deliv-suite-88', {
+      action: 'completed',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login: 'github-actions[bot]', type: 'Bot' },
+      check_suite: { id: 901, head_sha: 'd'.repeat(40), conclusion: 'success', pull_requests: [{ number: 88 }] },
+    })
+    expect(suiteRes.status).toBe(202)
+    await h.flushWaitUntil('default')
+    expect(githubCalls.some(c => c.method === 'DELETE' && c.path.endsWith('/issues/88/labels/pulld%3Aworking'))).toBe(true)
+    expect(githubCalls.some(c => c.method === 'POST' && c.path.endsWith('/issues/88/labels'))).toBe(true)
+
+    // 6. Maintainer @pulld repair comment dispatches Plane 2 pulld-exec.yml workflow
+    const repairRes = await sendWebhook('issue_comment', 'deliv-repair-88', {
+      action: 'created',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      issue: { number: 88, pull_request: {} },
+      comment: { id: 7001, body: '@pulld repair fp_deadbeef', author_association: 'OWNER' },
+    })
+    expect(repairRes.status).toBe(202)
+    await h.flushWaitUntil('default')
+    expect(githubCalls.some(c => c.method === 'POST' && c.path.endsWith('/actions/workflows/pulld-exec.yml/dispatches'))).toBe(true)
+
+    // 7. Revert PR merge webhook persists outcome & auto-trips circuit breaker (pause_auto_merge)
+    const revertRes = await sendWebhook('pull_request', 'deliv-revert-99', {
+      action: 'closed',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 99,
+        merged: true,
+        merged_at: '2026-12-13T12:00:00Z',
+        title: 'Revert "feat: risky change"',
+        body: 'Reverts #88',
+        head: { sha: 'e'.repeat(40) },
+      },
+    })
+    expect(revertRes.status).toBe(202)
+    expect(await revertRes.json()).toMatchObject({
+      ok: true,
+      circuitBreaker: 'Tripped',
+      recommendedAction: 'pause_auto_merge',
+      isRevert: true,
+    })
+
+    // Next same-repo PR webhook has enable_auto_merge stripped because breaker is Tripped
+    const nextPrRes = await sendWebhook('pull_request', 'deliv-pr-100', {
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 100,
+        draft: false,
+        head: { sha: 'f'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    })
+    expect(nextPrRes.status).toBe(202)
+    await h.flushWaitUntil('default')
+    const assigned100 = daemon.frames().find(
+      (f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.repo.prNumber === 100,
+    )
+    expect(assigned100).toBeDefined()
+    expect(assigned100!.job.allowedOutputs).not.toContain('enable_auto_merge')
+  })
+})

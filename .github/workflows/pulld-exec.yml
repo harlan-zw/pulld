@@ -1,0 +1,199 @@
+name: Pulld Exec (Plane 2)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Plane 2 execution action (repair, implement, or run).
+        required: true
+        default: repair
+        type: choice
+        options:
+          - repair
+          - implement
+          - run
+      pr_number:
+        description: Optional target pull request number for verified repair patches.
+        required: false
+        default: ''
+        type: string
+      issue_number:
+        description: Optional target issue number for implementation patches.
+        required: false
+        default: ''
+        type: string
+      finding:
+        description: Optional finding fingerprint or workflow identifier.
+        required: false
+        default: ''
+        type: string
+      actor:
+        description: Maintainer login that triggered Plane 2 execution.
+        required: false
+        default: ''
+        type: string
+      delivery_id:
+        description: Webhook delivery ID for idempotency correlation.
+        required: false
+        default: ''
+        type: string
+      agent:
+        description: Optional agent backend override (auto, claude, codex, agy, or opencode).
+        required: false
+        default: auto
+        type: string
+      model:
+        description: Optional explicit model override.
+        required: false
+        default: ''
+        type: string
+      verify:
+        description: Optional shell command run inside bubblewrap to verify proposed patches.
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: pulld-exec-${{ inputs.action }}-${{ inputs.pr_number || inputs.issue_number || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: write
+  pull-requests: write
+  issues: write
+  checks: read
+  statuses: read
+
+jobs:
+  exec:
+    if: vars.PULLD_RELAY_URL != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Resolve pull request target
+        id: pr_meta
+        if: ${{ inputs.pr_number != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN || github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUM: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${PR_NUM}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid pr_number input."
+            exit 1
+          fi
+          pr_json="$(gh api "repos/${REPO}/pulls/${PR_NUM}")"
+          head_sha="$(printf '%s' "${pr_json}" | jq -r '.head.sha // ""')"
+          head_repo="$(printf '%s' "${pr_json}" | jq -r '.head.repo.full_name // ""')"
+          base_ref="$(printf '%s' "${pr_json}" | jq -r '.base.ref // ""')"
+          if [[ ! "${head_sha}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+            echo "::error::Pull request #${PR_NUM} has an invalid head SHA."
+            exit 1
+          fi
+          if [[ "${head_repo,,}" != "${REPO,,}" ]]; then
+            echo "::error::Plane 2 verified execution refuses cross-repository fork PR #${PR_NUM}."
+            exit 1
+          fi
+          echo "head_sha=${head_sha}" >> "${GITHUB_OUTPUT}"
+          echo "base_ref=${base_ref}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.pr_meta.outputs.head_sha || '' }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure bubblewrap for isolated patch verification
+        shell: bash
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
+          fi
+          if command -v bwrap >/dev/null 2>&1 && ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+          fi
+          if ! command -v bwrap >/dev/null 2>&1 || ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
+            echo "::error::Bubblewrap PID namespace isolation is required for Plane 2 patch verification."
+            exit 1
+          fi
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+
+      - name: Checkout Pulld runtime at pinned workflow SHA
+        id: pulld-runtime
+        shell: bash
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$WORKFLOW_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid job.workflow_repository: ${WORKFLOW_REPO}"
+            exit 1
+          fi
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid job.workflow_sha: ${WORKFLOW_SHA}"
+            exit 1
+          fi
+          SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+          SERVER_URL="${SERVER_URL%/}"
+          PULLD_ACTION_DIR="${RUNNER_TEMP}/pulld-action"
+          if [ -d "$PULLD_ACTION_DIR" ]; then
+            chmod -R u+w "$PULLD_ACTION_DIR" || true
+            rm -rf "$PULLD_ACTION_DIR"
+          fi
+          mkdir -p "$PULLD_ACTION_DIR"
+          GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" init -q
+          GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" \
+            -c protocol.allow=never \
+            -c protocol.https.allow=always \
+            -c credential.helper= \
+            fetch --depth 1 --no-tags -- "${SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$PULLD_ACTION_DIR" checkout -q --detach FETCH_HEAD
+          test -f "${PULLD_ACTION_DIR}/dist/action.mjs"
+          NODE_BIN=$(command -v node)
+          BUNDLE_SHA256=$(/usr/bin/sha256sum "${PULLD_ACTION_DIR}/dist/action.mjs" | /usr/bin/awk '{print $1}')
+          echo "node_bin=${NODE_BIN}" >> "$GITHUB_OUTPUT"
+          echo "bundle_sha256=${BUNDLE_SHA256}" >> "$GITHUB_OUTPUT"
+          chmod -R a-w "$PULLD_ACTION_DIR"
+
+      - name: Run Pulld Plane 2 Execution
+        shell: bash
+        env:
+          PINNED_NODE_BIN: ${{ steps.pulld-runtime.outputs.node_bin }}
+          EXPECTED_BUNDLE_SHA256: ${{ steps.pulld-runtime.outputs.bundle_sha256 }}
+          PULLD_HEAD_SHA: ${{ steps.pr_meta.outputs.head_sha }}
+          PULLD_BASE_REF: ${{ steps.pr_meta.outputs.base_ref }}
+          PULLD_PLANE2_ACTION: ${{ inputs.action }}
+          PULLD_PLANE2_PR_NUMBER: ${{ inputs.pr_number }}
+          PULLD_PLANE2_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          PULLD_PLANE2_FINDING: ${{ inputs.finding }}
+          PULLD_PLANE2_ACTOR: ${{ inputs.actor }}
+          PULLD_PLANE2_DELIVERY_ID: ${{ inputs.delivery_id }}
+          GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN || github.token }}
+          INPUT_RELAY_URL: ${{ vars.PULLD_RELAY_URL }}
+          INPUT_AGENT: ${{ inputs.agent }}
+          INPUT_MODEL: ${{ inputs.model }}
+          INPUT_TRUST_TIER: trusted
+          INPUT_VERIFY: ${{ inputs.verify }}
+          INPUT_REQUIRE_BWRAP: 'true'
+          INPUT_ALLOW_PUSH_TO_PR_BRANCH: ${{ inputs.action == 'repair' && 'true' || 'false' }}
+          INPUT_APP_ID: ${{ vars.PULLD_APP_ID }}
+          INPUT_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+          INPUT_AI_POLICY_URL: ${{ vars.PULLD_AI_POLICY_URL }}
+        run: |
+          set -euo pipefail
+          BUNDLE_PATH="${RUNNER_TEMP}/pulld-action/dist/action.mjs"
+          ACTUAL_SHA256=$(/usr/bin/sha256sum "$BUNDLE_PATH" | /usr/bin/awk '{print $1}')
+          if [ -z "$EXPECTED_BUNDLE_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_BUNDLE_SHA256" ]; then
+            echo "::error::Pulld runtime bundle integrity check failed before execution."
+            exit 1
+          fi
+          /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD "$PINNED_NODE_BIN" "$BUNDLE_PATH"

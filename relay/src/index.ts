@@ -1,3 +1,4 @@
+import type { OutcomeRecord } from '../../src/advisory/index.ts'
 import type {
   AgentBackend,
   ClientToRelayFrame,
@@ -12,12 +13,21 @@ import type {
   JobTrigger,
   RelayToClientFrame,
   RelayToDaemonFrame,
+  SafeOutputProposal,
+  SafeOutputType,
   ToolRequestFrame,
   TrustTier,
 } from '../../src/protocol.ts'
 import type { JsonObject, JsonValue, Result } from '../../src/types.ts'
-import type { OidcPolicy, VerifiedOidcIdentity } from './oidc.ts'
+import type { FallbackConfig } from './fallback.ts'
+import type { OidcPolicy, TenantDaemonTokenClaims, VerifiedOidcIdentity } from './oidc.ts'
+import type { WebhookJobRecord } from './webhook.ts'
 import { DurableObject } from 'cloudflare:workers'
+import {
+  applyMergedPrOutcome,
+  classifyWebhookEvent,
+  verifyGitHubWebhookSignature,
+} from '../../src/advisory/index.ts'
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
@@ -34,7 +44,24 @@ import {
   SNAPSHOT_TTL_MS,
 } from '../../src/protocol.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
-import { buildOidcPolicy, deriveMaxTrustTier, looksLikeJwt, verifyGitHubOidcJwt } from './oidc.ts'
+import { executeFallbackJob, isFallbackEligibleJob, resolveFallbackConfig } from './fallback.ts'
+import {
+  buildOidcPolicy,
+  deriveMaxTrustTier,
+  deriveTenantDoName,
+  looksLikeJwt,
+  looksLikeTenantDaemonToken,
+  verifyGitHubOidcJwt,
+  verifyTenantDaemonToken,
+} from './oidc.ts'
+import {
+  dispatchPlane2Workflow,
+  handleCheckSuiteCompletedWebhook,
+  preparePlane1WebhookJob,
+  proxyCodeloadSnapshot,
+  publishWebhookJobOutputs,
+  resolveGitHubAppAuth,
+} from './webhook.ts'
 
 export type {
   AgentBackend,
@@ -65,6 +92,20 @@ export interface Env {
   PULLD_OIDC_AUDIENCE?: string
   PULLD_OIDC_ISSUER?: string
   PULLD_OIDC_JWKS_URL?: string
+  PULLD_RELAY_MODE?: string
+  PULLD_TENANT_SIGNING_SECRET?: string
+  PULLD_TENANT_RATE_LIMIT_PER_MIN?: string
+  PULLD_FALLBACK_API_KEY?: string
+  PULLD_FALLBACK_PROVIDER?: string
+  PULLD_FALLBACK_BASE_URL?: string
+  PULLD_FALLBACK_MODEL?: string
+  PULLD_WEBHOOK_SECRET?: string
+  PULLD_APP_ID?: string
+  PULLD_APP_PRIVATE_KEY?: string
+  PULLD_BOT_HANDLE?: string
+  PULLD_GITHUB_API_URL?: string
+  PULLD_CODELOAD_BASE_URL?: string
+  PULLD_EXEC_WORKFLOW_FILE?: string
 }
 
 type DaemonSocketAttachment
@@ -72,11 +113,13 @@ type DaemonSocketAttachment
     role: 'daemon'
     authenticated: false
     pool: string
+    tenantOwnerId?: string
   }
   | {
     role: 'daemon'
     authenticated: true
     pool: string
+    tenantOwnerId?: string
     daemonId: string
     instanceId?: string
     hostname?: string
@@ -84,6 +127,9 @@ type DaemonSocketAttachment
     drivers: DaemonDriverStatus[]
     connectedAt: number
     draining: boolean
+    priority?: number
+    tags?: string[]
+    repos?: string[]
   }
 
 type AuthenticatedDaemonAttachment = Extract<DaemonSocketAttachment, { authenticated: true }>
@@ -91,7 +137,7 @@ type AuthenticatedDaemonAttachment = Extract<DaemonSocketAttachment, { authentic
 interface ClientSocketAttachment {
   role: 'client'
   authenticated: true
-  authKind: 'secret' | 'oidc'
+  authKind: 'secret' | 'oidc' | 'tenant'
   socketId: string
   repo?: string
   ownerRun?: string
@@ -105,6 +151,7 @@ type SocketAttachment = DaemonSocketAttachment | ClientSocketAttachment
 
 type CallerIdentity
   = | { _tag: 'BridgeSecret' }
+    | { _tag: 'TenantToken', claims: TenantDaemonTokenClaims }
     | { _tag: 'Oidc', identity: VerifiedOidcIdentity, policy: OidcPolicy }
 
 type ReadBodyError
@@ -130,6 +177,8 @@ interface JobRow extends Record<string, SqlStorageValue> {
   created_at: number
   updated_at: number
   last_seq: number
+  claim_deadline_at: number | null
+  job_deadline_at: number | null
 }
 
 interface EventRow extends Record<string, SqlStorageValue> {
@@ -197,10 +246,61 @@ interface DaemonPendingFrameRow extends Record<string, SqlStorageValue> {
   created_at: number
 }
 
+interface DaemonBackoffRow extends Record<string, SqlStorageValue> {
+  daemon_id: string
+  until_at: number
+}
+
+interface LazySnapshotRow extends Record<string, SqlStorageValue> {
+  snapshot_id: string
+  job_id: string
+  repo: string
+  ref_sha: string
+  installation_id: number | null
+  expires_at: number
+}
+
+interface WebhookJobRow extends Record<string, SqlStorageValue> {
+  job_id: string
+  repo: string
+  pr_number: number | null
+  issue_number: number | null
+  head_sha: string | null
+  base_ref: string | null
+  check_run_id: number | null
+  is_fork: number
+  allowed_outputs_json: string
+  published: number
+  created_at: number
+}
+
+interface CircuitBreakerRow extends Record<string, SqlStorageValue> {
+  repo: string
+  status_tag: string
+  recommended_action: string
+  reasons_json: string
+  updated_at: number
+}
+
+interface TenantRateLimitRow extends Record<string, SqlStorageValue> {
+  bucket: string
+  count: number
+  reset_at: number
+}
+
+export const RELAY_WS_AUTO_PING = '{"_tag":"ClientPing","ts":0}'
+export const RELAY_WS_AUTO_PONG = '{"_tag":"RelayPong","ts":0}'
+export const JOB_CLAIM_DEADLINE_MS = 30_000
+export const JOB_DEADLINE_GRACE_MS = 60_000
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024
 const COMPLETED_JOB_TTL_MS = 24 * 60 * 60 * 1000
+const WEBHOOK_DELIVERY_TTL_MS = 24 * 60 * 60 * 1000
 const CONCURRENCY_RETRY_DELAY_MS = 1_000
+const DEFAULT_TENANT_RATE_LIMIT_PER_MIN = 60
+const TENANT_RATE_WINDOW_MS = 60_000
+const INTERNAL_TENANT_OWNER_HEADER = 'x-pulld-internal-tenant-owner-id'
+const INTERNAL_TENANT_POOL_HEADER = 'x-pulld-internal-tenant-pool'
 export const DAEMON_DISCONNECT_GRACE_MS = 30_000
 export const CLIENT_DISCONNECT_GRACE_MS = 30_000
 const DEFAULT_POOL_NAME = 'default'
@@ -237,10 +337,22 @@ function isKnownRoute(pathname: string): boolean {
     || pathname === '/v1/jobs'
     || pathname === '/ws/daemon'
     || pathname === '/ws/client'
+    || pathname === '/webhooks/github'
   ) {
     return true
   }
   return SNAPSHOT_ROUTE_PATTERN.test(pathname) || JOB_CANCEL_ROUTE_PATTERN.test(pathname)
+}
+
+function isMultiTenantMode(env: Env): boolean {
+  return env.PULLD_RELAY_MODE?.trim().toLowerCase() === 'multi_tenant'
+}
+
+function tenantRateLimitPerMin(env: Env): number {
+  const parsed = Number(env.PULLD_TENANT_RATE_LIMIT_PER_MIN?.trim() ?? '')
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 10_000
+    ? parsed
+    : DEFAULT_TENANT_RATE_LIMIT_PER_MIN
 }
 
 function parsePoolName(raw: string | null): Result<string, string> {
@@ -425,22 +537,33 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
     return null
   if (raw.role === 'daemon') {
     const pool = isNonEmptyString(raw.pool) ? raw.pool : DEFAULT_POOL_NAME
+    const tenantOwnerId = isNonEmptyString(raw.tenantOwnerId) ? raw.tenantOwnerId : undefined
     if (raw.authenticated !== true)
-      return { role: 'daemon', authenticated: false, pool }
+      return { role: 'daemon', authenticated: false, pool, ...(tenantOwnerId !== undefined ? { tenantOwnerId } : {}) }
     if (
       !isNonEmptyString(raw.daemonId)
       || !isPositiveInt(raw.maxConcurrency)
       || typeof raw.connectedAt !== 'number'
       || !Number.isFinite(raw.connectedAt)
     ) {
-      return { role: 'daemon', authenticated: false, pool }
+      return { role: 'daemon', authenticated: false, pool, ...(tenantOwnerId !== undefined ? { tenantOwnerId } : {}) }
     }
     const parsedDrivers = raw.drivers !== undefined ? parseDriverStatuses(raw.drivers) : null
     const drivers: DaemonDriverStatus[] = parsedDrivers && parsedDrivers._tag === 'Ok' ? parsedDrivers.value : []
+    const priority = typeof raw.priority === 'number' && Number.isSafeInteger(raw.priority) && raw.priority >= -1000 && raw.priority <= 1000
+      ? raw.priority
+      : undefined
+    const tags = Array.isArray(raw.tags)
+      ? raw.tags.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : undefined
+    const repos = Array.isArray(raw.repos)
+      ? raw.repos.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : undefined
     return {
       role: 'daemon',
       authenticated: true,
       pool,
+      ...(tenantOwnerId !== undefined ? { tenantOwnerId } : {}),
       daemonId: raw.daemonId,
       ...(isNonEmptyString(raw.instanceId) ? { instanceId: raw.instanceId } : {}),
       ...(isNonEmptyString(raw.hostname) ? { hostname: raw.hostname } : {}),
@@ -448,10 +571,13 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
       drivers,
       connectedAt: raw.connectedAt,
       draining: raw.draining === true,
+      ...(priority !== undefined ? { priority } : {}),
+      ...(tags !== undefined && tags.length > 0 ? { tags } : {}),
+      ...(repos !== undefined && repos.length > 0 ? { repos } : {}),
     }
   }
   if (raw.role === 'client' && raw.authenticated === true) {
-    const authKind = raw.authKind === 'oidc' ? 'oidc' : 'secret'
+    const authKind = raw.authKind === 'oidc' ? 'oidc' : raw.authKind === 'tenant' ? 'tenant' : 'secret'
     return {
       role: 'client',
       authenticated: true,
@@ -614,27 +740,84 @@ function daemonMatchesJob(
   return drivers.some(driver => driver.kind === targetBackend && driver.ready && driverSupportsTrustTier(driver, spec.trustTier))
 }
 
+function daemonMatchesRepo(repos: readonly string[] | undefined, repoFull: string | undefined): boolean {
+  if (!repos || repos.length === 0 || !repoFull)
+    return true
+  const normalizedRepo = repoFull.trim().toLowerCase()
+  const [owner] = normalizedRepo.split('/')
+  for (const pattern of repos) {
+    const normalizedPattern = pattern.trim().toLowerCase()
+    if (normalizedPattern === normalizedRepo)
+      return true
+    if (owner && normalizedPattern === `${owner}/*`)
+      return true
+  }
+  return false
+}
+
+function extractRequiredTags(spec: Pick<JobSpec, 'metadata'>): string[] {
+  const raw = spec.metadata?.requiredTags
+  if (!Array.isArray(raw))
+    return []
+  const tags: string[] = []
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim().length > 0)
+      tags.push(item.trim().toLowerCase())
+  }
+  return tags
+}
+
+function daemonMatchesTags(daemonTags: readonly string[] | undefined, requiredTags: readonly string[]): boolean {
+  if (requiredTags.length === 0)
+    return true
+  if (!daemonTags || daemonTags.length === 0)
+    return false
+  const tagSet = new Set(daemonTags.map(tag => tag.trim().toLowerCase()))
+  return requiredTags.every(required => tagSet.has(required))
+}
+
+function daemonMatchesSpecRouting(
+  attachment: Pick<AuthenticatedDaemonAttachment, 'drivers' | 'tags' | 'repos'>,
+  spec: Pick<JobSpec, 'backend' | 'trustTier' | 'model' | 'metadata'> & { repo?: Pick<JobSpec['repo'], 'owner' | 'name'> },
+): boolean {
+  if (!daemonMatchesJob(attachment.drivers, spec))
+    return false
+  const repoFull = spec.repo ? `${spec.repo.owner}/${spec.repo.name}` : undefined
+  if (!daemonMatchesRepo(attachment.repos, repoFull))
+    return false
+  if (!daemonMatchesTags(attachment.tags, extractRequiredTags(spec)))
+    return false
+  return true
+}
+
 function selectBestDaemon(
   candidates: readonly DaemonCandidate[],
   activeCounts: ReadonlyMap<string, number>,
-  spec: Pick<JobSpec, 'backend' | 'trustTier' | 'model'>,
+  spec: Pick<JobSpec, 'backend' | 'trustTier' | 'model' | 'metadata'> & { repo?: Pick<JobSpec['repo'], 'owner' | 'name'> },
 ): DaemonCandidate | null {
   let selected: DaemonCandidate | null = null
+  let selectedPriority = Number.NEGATIVE_INFINITY
   let selectedLoad = Number.POSITIVE_INFINITY
   let selectedConnectedAt = Number.POSITIVE_INFINITY
 
   for (const candidate of candidates) {
-    const { daemonId, maxConcurrency, drivers, connectedAt, draining } = candidate.attachment
+    const { daemonId, maxConcurrency, connectedAt, draining } = candidate.attachment
     if (draining)
       continue
-    if (!daemonMatchesJob(drivers, spec))
+    if (!daemonMatchesSpecRouting(candidate.attachment, spec))
       continue
     const active = activeCounts.get(daemonId) ?? 0
     if (active >= maxConcurrency)
       continue
+    const priority = candidate.attachment.priority ?? 0
     const load = active / maxConcurrency
-    if (load < selectedLoad || (load === selectedLoad && connectedAt < selectedConnectedAt)) {
+    if (
+      priority > selectedPriority
+      || (priority === selectedPriority && load < selectedLoad)
+      || (priority === selectedPriority && load === selectedLoad && connectedAt < selectedConnectedAt)
+    ) {
       selected = candidate
+      selectedPriority = priority
       selectedLoad = load
       selectedConnectedAt = connectedAt
     }
@@ -645,10 +828,17 @@ function selectBestDaemon(
 
 export class BridgeRelay extends DurableObject<Env> {
   private schemaReady = false
-  private readonly daemonBackoffUntil = new Map<string, number>()
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
+    if (
+      typeof ctx?.setWebSocketAutoResponse === 'function'
+      && typeof WebSocketRequestResponsePair === 'function'
+    ) {
+      this.ctx.setWebSocketAutoResponse(
+        new WebSocketRequestResponsePair(RELAY_WS_AUTO_PING, RELAY_WS_AUTO_PONG),
+      )
+    }
   }
 
   private ensureSchema(): void {
@@ -668,12 +858,18 @@ export class BridgeRelay extends DurableObject<Env> {
         spec_json TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
-        last_seq INTEGER NOT NULL DEFAULT 0
+        last_seq INTEGER NOT NULL DEFAULT 0,
+        claim_deadline_at INTEGER,
+        job_deadline_at INTEGER
       )
     `)
     const jobColumns = sql.exec<{ name: string }>('PRAGMA table_info(jobs)').toArray()
     if (!jobColumns.some(col => col.name === 'owner_run'))
       sql.exec('ALTER TABLE jobs ADD COLUMN owner_run TEXT')
+    if (!jobColumns.some(col => col.name === 'claim_deadline_at'))
+      sql.exec('ALTER TABLE jobs ADD COLUMN claim_deadline_at INTEGER')
+    if (!jobColumns.some(col => col.name === 'job_deadline_at'))
+      sql.exec('ALTER TABLE jobs ADD COLUMN job_deadline_at INTEGER')
     sql.exec(`
       CREATE TABLE IF NOT EXISTS events (
         job_id TEXT NOT NULL,
@@ -701,12 +897,36 @@ export class BridgeRelay extends DurableObject<Env> {
         repo TEXT,
         owner_run TEXT,
         sealed INTEGER NOT NULL DEFAULT 0,
+        shared INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL
+      )
+    `)
+    const bindingColumns = sql.exec<{ name: string }>('PRAGMA table_info(snapshot_bindings)').toArray()
+    if (!bindingColumns.some(col => col.name === 'shared'))
+      sql.exec('ALTER TABLE snapshot_bindings ADD COLUMN shared INTEGER NOT NULL DEFAULT 0')
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS snapshot_job_grants (
+        snapshot_id TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        PRIMARY KEY (snapshot_id, job_id)
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS lazy_snapshots (
+        snapshot_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        ref_sha TEXT NOT NULL,
+        installation_id INTEGER,
         expires_at INTEGER NOT NULL
       )
     `)
     sql.exec('CREATE INDEX IF NOT EXISTS idx_jobs_state_created ON jobs (state, created_at)')
     sql.exec('CREATE INDEX IF NOT EXISTS idx_snapshots_expires ON snapshots (expires_at)')
     sql.exec('CREATE INDEX IF NOT EXISTS idx_snapshot_bindings_expires ON snapshot_bindings (expires_at)')
+    sql.exec('CREATE INDEX IF NOT EXISTS idx_snapshot_job_grants_expires ON snapshot_job_grants (expires_at)')
+    sql.exec('CREATE INDEX IF NOT EXISTS idx_lazy_snapshots_expires ON lazy_snapshots (expires_at)')
     sql.exec(`
       CREATE TABLE IF NOT EXISTS tool_channels (
         job_id TEXT PRIMARY KEY,
@@ -737,6 +957,12 @@ export class BridgeRelay extends DurableObject<Env> {
       )
     `)
     sql.exec(`
+      CREATE TABLE IF NOT EXISTS daemon_backoffs (
+        daemon_id TEXT PRIMARY KEY,
+        until_at INTEGER NOT NULL
+      )
+    `)
+    sql.exec(`
       CREATE TABLE IF NOT EXISTS daemon_owners (
         daemon_id TEXT PRIMARY KEY,
         instance_id TEXT,
@@ -760,12 +986,67 @@ export class BridgeRelay extends DurableObject<Env> {
       )
     `)
     sql.exec('CREATE INDEX IF NOT EXISTS idx_daemon_pending_frames_daemon ON daemon_pending_frames (daemon_id, id)')
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS webhook_deliveries (
+        delivery_id TEXT PRIMARY KEY,
+        event_name TEXT NOT NULL,
+        repo TEXT,
+        received_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS webhook_jobs (
+        job_id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        pr_number INTEGER,
+        issue_number INTEGER,
+        head_sha TEXT,
+        base_ref TEXT,
+        check_run_id INTEGER,
+        is_fork INTEGER NOT NULL DEFAULT 0,
+        allowed_outputs_json TEXT NOT NULL,
+        published INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS repo_outcomes (
+        repo TEXT NOT NULL,
+        pr_number INTEGER NOT NULL,
+        record_json TEXT NOT NULL,
+        merged_at TEXT NOT NULL,
+        PRIMARY KEY (repo, pr_number)
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS repo_circuit_breaker (
+        repo TEXT PRIMARY KEY,
+        status_tag TEXT NOT NULL,
+        recommended_action TEXT NOT NULL,
+        reasons_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS tenant_rate_limits (
+        bucket TEXT PRIMARY KEY,
+        count INTEGER NOT NULL,
+        reset_at INTEGER NOT NULL
+      )
+    `)
     this.schemaReady = true
   }
 
   override async fetch(request: Request): Promise<Response> {
     this.ensureSchema()
     const url = new URL(request.url)
+
+    if (url.pathname === '/webhooks/github') {
+      if (request.method !== 'POST')
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
+      return this.handleWebhook(request)
+    }
 
     if (url.pathname === '/health') {
       if (request.method !== 'GET')
@@ -855,9 +1136,9 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ensureSchema()
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
-      this.daemonBackoffUntil.delete(attachment.daemonId)
+      this.clearDaemonBackoff(attachment.daemonId)
       if (attachment.draining && !this.findDaemonSocket(attachment.daemonId, ws))
-        this.requeueUnclaimedJobsForDaemon(attachment.daemonId)
+        await this.requeueUnclaimedJobsForDaemon(attachment.daemonId)
       await this.scheduleDaemonDisconnectGrace(attachment.daemonId, ws)
     }
     else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
@@ -870,9 +1151,9 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ensureSchema()
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
-      this.daemonBackoffUntil.delete(attachment.daemonId)
+      this.clearDaemonBackoff(attachment.daemonId)
       if (attachment.draining && !this.findDaemonSocket(attachment.daemonId, ws))
-        this.requeueUnclaimedJobsForDaemon(attachment.daemonId)
+        await this.requeueUnclaimedJobsForDaemon(attachment.daemonId)
       await this.scheduleDaemonDisconnectGrace(attachment.daemonId, ws)
     }
     else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
@@ -885,7 +1166,10 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ensureSchema()
     const now = Date.now()
 
-    // 0. Fail jobs for daemons whose reconnect grace window expired without reconnecting.
+    // 0. Purge expired persisted daemon backoffs.
+    this.ctx.storage.sql.exec('DELETE FROM daemon_backoffs WHERE until_at <= ?', now)
+
+    // 0a. Fail jobs for daemons whose reconnect grace window expired without reconnecting.
     const expiredDisconnects = this.ctx.storage.sql
       .exec<DaemonDisconnectRow>('SELECT daemon_id, expires_at FROM daemon_disconnects WHERE expires_at <= ?', now)
       .toArray()
@@ -905,9 +1189,68 @@ export class BridgeRelay extends DurableObject<Env> {
         await this.cancelJob(row.job_id, 'Client disconnected.')
     }
 
-    // 1. Purge expired SQLite snapshots and snapshot ownership bindings.
+    // 0c. Re-queue running jobs whose daemon never sent `job.claimed` before `claim_deadline_at` (e.g. sleeping laptop socket).
+    const expiredClaimJobs = this.ctx.storage.sql
+      .exec<JobRow>(
+        'SELECT * FROM jobs WHERE state = \'running\' AND claim_deadline_at IS NOT NULL AND claim_deadline_at <= ?',
+        now,
+      )
+      .toArray()
+    for (const job of expiredClaimJobs) {
+      if (job.job_deadline_at !== null && job.job_deadline_at <= now)
+        continue
+      if (!this.isJobAssignmentUnclaimed(job.id)) {
+        this.ctx.storage.sql.exec('UPDATE jobs SET claim_deadline_at = NULL WHERE id = ?', job.id)
+        continue
+      }
+      if (job.daemon_id !== null)
+        this.setDaemonBackoff(job.daemon_id, now + CONCURRENCY_RETRY_DELAY_MS)
+      const event = this.appendJobEvent(
+        job,
+        {
+          type: 'job.queued',
+          repo: job.repo,
+          trigger: job.trigger as JobTrigger,
+          trustTier: job.trust_tier as TrustTier,
+        },
+        'queued',
+        null,
+      )
+      this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
+    }
+
+    // 0d. Fail running jobs whose overall `job_deadline_at` expired so zombie sockets never strand jobs forever.
+    const expiredDeadlineJobs = this.ctx.storage.sql
+      .exec<JobRow>(
+        'SELECT * FROM jobs WHERE state = \'running\' AND job_deadline_at IS NOT NULL AND job_deadline_at <= ?',
+        now,
+      )
+      .toArray()
+    for (const job of expiredDeadlineJobs) {
+      const reason = 'Job deadline exceeded (daemon unresponsive).'
+      const event = this.appendJobEvent(
+        job,
+        { type: 'job.completed', status: 'failed', message: reason },
+        'failed',
+        job.daemon_id,
+      )
+      this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
+      if (job.daemon_id !== null) {
+        const daemon = this.findDaemonSocket(job.daemon_id)
+        if (daemon)
+          sendDaemonFrame(daemon.socket, { _tag: 'JobCancel', jobId: job.id, reason })
+      }
+      this.cleanupJobAuxTables(job.id)
+      this.maybePublishWebhookJobCompletion(job.id, 'failed', reason)
+    }
+
+    // 1. Purge expired SQLite snapshots, grants, lazy snapshots, webhook deliveries, and rate limits.
     this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE expires_at <= ?', now)
     this.ctx.storage.sql.exec('DELETE FROM snapshot_bindings WHERE expires_at <= ?', now)
+    this.ctx.storage.sql.exec('DELETE FROM snapshot_job_grants WHERE expires_at <= ?', now)
+    this.ctx.storage.sql.exec('DELETE FROM lazy_snapshots WHERE expires_at <= ?', now)
+    this.ctx.storage.sql.exec('DELETE FROM webhook_deliveries WHERE expires_at <= ?', now)
+    this.ctx.storage.sql.exec('DELETE FROM tenant_rate_limits WHERE reset_at <= ?', now)
 
     // 2. Purge expired R2 snapshots if an R2 bucket is bound.
     let nextR2Snapshot: number | null = null
@@ -926,13 +1269,18 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ctx.storage.sql.exec('DELETE FROM tool_completed_calls WHERE job_id NOT IN (SELECT id FROM jobs)')
     this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id NOT IN (SELECT id FROM jobs)')
     this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id NOT IN (SELECT id FROM jobs)')
+    this.ctx.storage.sql.exec('DELETE FROM webhook_jobs WHERE job_id NOT IN (SELECT id FROM jobs)')
 
     // 4. Retry any queued jobs waiting on concurrency backoff or cleanup.
     this.dispatchQueuedJobs()
 
-    // 5. Reschedule next cleanup alarm if snapshots, disconnect graces, or completed jobs remain.
+    // 5. Reschedule next cleanup/deadline alarm if snapshots, deadlines, disconnect graces, backoffs, or completed jobs remain.
     const nextSnapshot = this.ctx.storage.sql
       .exec<MinTsRow>('SELECT MIN(expires_at) AS min_ts FROM snapshots')
+      .toArray()[0]
+      ?.min_ts ?? null
+    const nextLazySnapshot = this.ctx.storage.sql
+      .exec<MinTsRow>('SELECT MIN(expires_at) AS min_ts FROM lazy_snapshots')
       .toArray()[0]
       ?.min_ts ?? null
     const nextDisconnectGrace = this.ctx.storage.sql
@@ -941,6 +1289,14 @@ export class BridgeRelay extends DurableObject<Env> {
       ?.min_ts ?? null
     const nextClientDisconnectGrace = this.ctx.storage.sql
       .exec<MinTsRow>('SELECT MIN(expires_at) AS min_ts FROM client_disconnects')
+      .toArray()[0]
+      ?.min_ts ?? null
+    const nextClaimDeadline = this.ctx.storage.sql
+      .exec<MinTsRow>('SELECT MIN(claim_deadline_at) AS min_ts FROM jobs WHERE state = \'running\' AND claim_deadline_at IS NOT NULL')
+      .toArray()[0]
+      ?.min_ts ?? null
+    const nextJobDeadline = this.ctx.storage.sql
+      .exec<MinTsRow>('SELECT MIN(job_deadline_at) AS min_ts FROM jobs WHERE state = \'running\' AND job_deadline_at IS NOT NULL')
       .toArray()[0]
       ?.min_ts ?? null
     const nextCompletedJobUpdated = this.ctx.storage.sql
@@ -953,18 +1309,24 @@ export class BridgeRelay extends DurableObject<Env> {
     const candidates: number[] = []
     if (nextSnapshot !== null)
       candidates.push(nextSnapshot)
+    if (nextLazySnapshot !== null)
+      candidates.push(nextLazySnapshot)
     if (nextDisconnectGrace !== null)
       candidates.push(nextDisconnectGrace)
     if (nextClientDisconnectGrace !== null)
       candidates.push(nextClientDisconnectGrace)
+    if (nextClaimDeadline !== null)
+      candidates.push(nextClaimDeadline)
+    if (nextJobDeadline !== null)
+      candidates.push(nextJobDeadline)
     if (nextR2Snapshot !== null)
       candidates.push(nextR2Snapshot)
     if (nextCompletedJobUpdated !== null)
       candidates.push(nextCompletedJobUpdated + COMPLETED_JOB_TTL_MS)
 
-    if (this.hasQueuedJobs() && this.daemonBackoffUntil.size > 0) {
-      const earliestBackoff = Math.min(...this.daemonBackoffUntil.values())
-      if (Number.isFinite(earliestBackoff))
+    if (this.hasQueuedJobs()) {
+      const earliestBackoff = this.getEarliestDaemonBackoff(now)
+      if (earliestBackoff !== null && Number.isFinite(earliestBackoff))
         candidates.push(earliestBackoff)
     }
 
@@ -1004,10 +1366,11 @@ export class BridgeRelay extends DurableObject<Env> {
       await this.ctx.storage.setAlarm(targetMs)
   }
 
-  private buildOidcPolicyForOrigin(requestOrigin: string): OidcPolicy | null {
+  private buildOidcPolicyForOrigin(requestOrigin: string, allowAnyOwner = false): OidcPolicy | null {
     return buildOidcPolicy({
       ...(this.env.PULLD_OIDC_ALLOWED_OWNERS ? { allowedOwners: this.env.PULLD_OIDC_ALLOWED_OWNERS } : {}),
       ...(this.env.PULLD_OIDC_ALLOWED_REPOS ? { allowedRepos: this.env.PULLD_OIDC_ALLOWED_REPOS } : {}),
+      ...(allowAnyOwner ? { allowAnyOwner: true } : {}),
       ...(this.env.PULLD_OIDC_ALLOWED_WORKFLOW_REFS ? { allowedWorkflowRefs: this.env.PULLD_OIDC_ALLOWED_WORKFLOW_REFS } : {}),
       ...(this.env.PULLD_OIDC_ALLOWED_TRUSTED_ACTORS ? { allowedTrustedActors: this.env.PULLD_OIDC_ALLOWED_TRUSTED_ACTORS } : {}),
       ...(this.env.PULLD_OIDC_AUDIENCE ? { audience: this.env.PULLD_OIDC_AUDIENCE } : {}),
@@ -1015,6 +1378,36 @@ export class BridgeRelay extends DurableObject<Env> {
       ...(this.env.PULLD_OIDC_JWKS_URL ? { jwksUrl: this.env.PULLD_OIDC_JWKS_URL } : {}),
       requestOrigin,
     })
+  }
+
+  private checkTenantRateLimit(bucket: string): Response | null {
+    if (!isMultiTenantMode(this.env))
+      return null
+    const now = Date.now()
+    const limit = tenantRateLimitPerMin(this.env)
+    const existing = this.ctx.storage.sql
+      .exec<TenantRateLimitRow>('SELECT bucket, count, reset_at FROM tenant_rate_limits WHERE bucket = ? LIMIT 1', bucket)
+      .toArray()[0]
+    if (!existing || existing.reset_at <= now) {
+      const resetAt = now + TENANT_RATE_WINDOW_MS
+      this.ctx.storage.sql.exec(
+        'INSERT OR REPLACE INTO tenant_rate_limits (bucket, count, reset_at) VALUES (?, 1, ?)',
+        bucket,
+        resetAt,
+      )
+      return null
+    }
+    if (existing.count >= limit) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.reset_at - now) / 1000))
+      return errorResponse(429, 'rate_limited', 'Tenant rate limit exceeded.', {
+        'retry-after': String(retryAfterSec),
+      })
+    }
+    this.ctx.storage.sql.exec(
+      'UPDATE tenant_rate_limits SET count = count + 1 WHERE bucket = ?',
+      bucket,
+    )
+    return null
   }
 
   private async authenticateRequest(
@@ -1025,6 +1418,52 @@ export class BridgeRelay extends DurableObject<Env> {
 
     if (!token)
       return err(errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.'))
+
+    if (isMultiTenantMode(this.env)) {
+      const signingSecret = this.env.PULLD_TENANT_SIGNING_SECRET?.trim() ?? ''
+      if (!signingSecret)
+        return err(errorResponse(503, 'configuration_error', 'Multi-tenant signing secret is not configured.'))
+
+      const expectedOwnerId = request.headers.get(INTERNAL_TENANT_OWNER_HEADER)?.trim() || undefined
+      const expectedPool = request.headers.get(INTERNAL_TENANT_POOL_HEADER)?.trim() || undefined
+
+      if (looksLikeTenantDaemonToken(token)) {
+        const verified = await verifyTenantDaemonToken(token, signingSecret)
+        if (verified._tag === 'Err')
+          return err(errorResponse(401, 'authentication_error', verified.error.message))
+        if (expectedOwnerId && verified.value.ownerId !== expectedOwnerId)
+          return err(errorResponse(403, 'authorization_error', 'Tenant token does not match target tenant pool.'))
+        if (expectedPool && verified.value.pool !== expectedPool)
+          return err(errorResponse(403, 'authorization_error', 'Tenant token pool does not match target pool.'))
+        const limited = this.checkTenantRateLimit(`tenant:${verified.value.ownerId}`)
+        if (limited)
+          return err(limited)
+        return ok({ _tag: 'TenantToken', claims: verified.value })
+      }
+
+      const oidcPolicy = this.buildOidcPolicyForOrigin(url.origin, true)
+      if (oidcPolicy && looksLikeJwt(token)) {
+        const verified = await verifyGitHubOidcJwt({
+          token,
+          policy: oidcPolicy,
+        })
+        if (verified._tag === 'Err') {
+          if (verified.error._tag === 'Forbidden')
+            return err(errorResponse(403, 'authorization_error', verified.error.message))
+          if (verified.error._tag === 'JwksUnavailable')
+            return err(errorResponse(503, 'service_unavailable', verified.error.message))
+          return err(errorResponse(401, 'authentication_error', verified.error.message))
+        }
+        if (expectedOwnerId && verified.value.repositoryOwnerId !== expectedOwnerId)
+          return err(errorResponse(403, 'authorization_error', 'OIDC token owner does not match target tenant pool.'))
+        const limited = this.checkTenantRateLimit(`tenant:${verified.value.repositoryOwnerId ?? verified.value.owner.toLowerCase()}`)
+        if (limited)
+          return err(limited)
+        return ok({ _tag: 'Oidc', identity: verified.value, policy: oidcPolicy })
+      }
+
+      return err(errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.'))
+    }
 
     const secret = daemonSecret(this.env)
     if (secret && await timingSafeTokenEqual(token, secret))
@@ -1077,6 +1516,9 @@ export class BridgeRelay extends DurableObject<Env> {
       drivers: attachment.drivers,
       connectedAt: attachment.connectedAt,
       draining: attachment.draining,
+      ...(attachment.priority !== undefined ? { priority: attachment.priority } : {}),
+      ...(attachment.tags !== undefined ? { tags: attachment.tags } : {}),
+      ...(attachment.repos !== undefined ? { repos: attachment.repos } : {}),
     }))
 
     const jobRows = auth.value._tag === 'Oidc'
@@ -1128,13 +1570,21 @@ export class BridgeRelay extends DurableObject<Env> {
     const contentType = request.headers.get('content-type')?.trim() || 'application/octet-stream'
     const now = Date.now()
     const expiresAt = now + SNAPSHOT_TTL_MS
-    const ownerRepo = auth.value._tag === 'Oidc' ? auth.value.identity.repository.toLowerCase() : null
-    const ownerRun = auth.value._tag === 'Oidc' ? this.oidcOwnerRun(auth.value.identity) : null
+    const requestUrl = new URL(request.url)
+    const scopeParam = (request.headers.get('x-pulld-snapshot-scope') ?? requestUrl.searchParams.get('scope') ?? '').trim().toLowerCase()
+    const shared = scopeParam === 'run'
+      || request.headers.get('x-pulld-shared') === '1'
+      || requestUrl.searchParams.get('shared') === '1'
+    const explicitOwnerRun = request.headers.get('x-pulld-owner-run')?.trim() || null
+    const explicitRepo = request.headers.get('x-pulld-repo')?.trim().toLowerCase() || null
+    const ownerRepo = auth.value._tag === 'Oidc' ? auth.value.identity.repository.toLowerCase() : explicitRepo
+    const ownerRun = auth.value._tag === 'Oidc' ? this.oidcOwnerRun(auth.value.identity) : explicitOwnerRun
 
     this.ctx.storage.sql.exec('DELETE FROM snapshot_bindings WHERE snapshot_id = ? AND expires_at <= ?', snapshotId, now)
+    this.ctx.storage.sql.exec('DELETE FROM snapshot_job_grants WHERE snapshot_id = ? AND expires_at <= ?', snapshotId, now)
     const existingBinding = this.ctx.storage.sql
-      .exec<{ job_id: string | null, repo: string | null, owner_run: string | null, sealed: number, expires_at: number }>(
-        'SELECT job_id, repo, owner_run, sealed, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
+      .exec<{ job_id: string | null, repo: string | null, owner_run: string | null, sealed: number, shared: number, expires_at: number }>(
+        'SELECT job_id, repo, owner_run, sealed, shared, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
         snapshotId,
       )
       .toArray()[0]
@@ -1173,10 +1623,11 @@ export class BridgeRelay extends DurableObject<Env> {
     // Reserve snapshot ownership synchronously before any async R2 I/O so concurrent uploads cannot race.
     try {
       this.ctx.storage.sql.exec(
-        'INSERT INTO snapshot_bindings (snapshot_id, job_id, repo, owner_run, sealed, expires_at) VALUES (?, NULL, ?, ?, 0, ?)',
+        'INSERT INTO snapshot_bindings (snapshot_id, job_id, repo, owner_run, sealed, shared, expires_at) VALUES (?, NULL, ?, ?, 0, ?, ?)',
         snapshotId,
         ownerRepo,
         ownerRun,
+        shared ? 1 : 0,
         expiresAt,
       )
     }
@@ -1184,7 +1635,6 @@ export class BridgeRelay extends DurableObject<Env> {
       return errorResponse(409, 'conflict', 'Snapshot already exists and is immutable.')
     }
 
-    const requestUrl = new URL(request.url)
     const poolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? requestUrl.searchParams.get('pool'))
     if (poolResult._tag === 'Err')
       return errorResponse(400, 'invalid_request_error', poolResult.error)
@@ -1197,6 +1647,7 @@ export class BridgeRelay extends DurableObject<Env> {
           customMetadata: {
             expiresAt: String(expiresAt),
             pool: requestPool,
+            ...(shared ? { shared: '1' } : {}),
             ...(ownerRepo !== null ? { repo: ownerRepo } : {}),
             ...(ownerRun !== null ? { ownerRun } : {}),
           },
@@ -1265,15 +1716,58 @@ export class BridgeRelay extends DurableObject<Env> {
 
     const now = Date.now()
 
+    // Lazy codeload proxy snapshot for Plane 1 webhook-originated jobs (zero gunzip, streaming 25 MiB cap).
+    const lazySnap = this.ctx.storage.sql
+      .exec<LazySnapshotRow>(
+        'SELECT snapshot_id, job_id, repo, ref_sha, installation_id, expires_at FROM lazy_snapshots WHERE snapshot_id = ? LIMIT 1',
+        snapshotId,
+      )
+      .toArray()[0]
+    if (lazySnap) {
+      if (lazySnap.expires_at <= now) {
+        this.ctx.storage.sql.exec('DELETE FROM lazy_snapshots WHERE snapshot_id = ?', snapshotId)
+        return errorResponse(404, 'not_found', 'Snapshot has expired.')
+      }
+      if (requestedJobId !== undefined && lazySnap.job_id !== requestedJobId)
+        return errorResponse(403, 'authorization_error', 'Snapshot is not bound to the requested job.')
+      if (auth.value._tag === 'Oidc' && auth.value.identity.repository.toLowerCase() !== lazySnap.repo.toLowerCase())
+        return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to read this snapshot.')
+      const appAuth = resolveGitHubAppAuth(this.env)
+      return proxyCodeloadSnapshot({
+        repo: lazySnap.repo,
+        refSha: lazySnap.ref_sha,
+        ...(appAuth ? { appAuth } : {}),
+        ...(this.env.PULLD_CODELOAD_BASE_URL ? { codeloadBaseUrl: this.env.PULLD_CODELOAD_BASE_URL } : {}),
+        maxBytes: MAX_SNAPSHOT_BYTES,
+      })
+    }
+
     const binding = this.ctx.storage.sql
-      .exec<{ job_id: string | null, repo: string | null, owner_run: string | null, sealed: number, expires_at: number }>(
-        'SELECT job_id, repo, owner_run, sealed, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
+      .exec<{ job_id: string | null, repo: string | null, owner_run: string | null, sealed: number, shared: number, expires_at: number }>(
+        'SELECT job_id, repo, owner_run, sealed, shared, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
         snapshotId,
       )
       .toArray()[0]
 
-    if (requestedJobId !== undefined && (!binding || binding.sealed !== 1 || binding.job_id !== requestedJobId))
-      return errorResponse(403, 'authorization_error', 'Snapshot is not bound to the requested job.')
+    if (requestedJobId !== undefined) {
+      if (!binding || binding.sealed !== 1)
+        return errorResponse(403, 'authorization_error', 'Snapshot is not bound to the requested job.')
+      if (binding.shared === 1) {
+        const grant = this.ctx.storage.sql
+          .exec<{ job_id: string }>(
+            'SELECT job_id FROM snapshot_job_grants WHERE snapshot_id = ? AND job_id = ? AND expires_at > ? LIMIT 1',
+            snapshotId,
+            requestedJobId,
+            now,
+          )
+          .toArray()[0]
+        if (!grant && binding.job_id !== requestedJobId)
+          return errorResponse(403, 'authorization_error', 'Snapshot is not bound to the requested job.')
+      }
+      else if (binding.job_id !== requestedJobId) {
+        return errorResponse(403, 'authorization_error', 'Snapshot is not bound to the requested job.')
+      }
+    }
 
     if (this.env.SNAPSHOTS) {
       const obj = await this.env.SNAPSHOTS.get(snapshotId)
@@ -1290,6 +1784,7 @@ export class BridgeRelay extends DurableObject<Env> {
       if (!Number.isFinite(expiresAt) || expiresAt <= now) {
         await this.env.SNAPSHOTS.delete(snapshotId)
         this.ctx.storage.sql.exec('DELETE FROM snapshot_bindings WHERE snapshot_id = ?', snapshotId)
+        this.ctx.storage.sql.exec('DELETE FROM snapshot_job_grants WHERE snapshot_id = ?', snapshotId)
         return errorResponse(404, 'not_found', 'Snapshot has expired.')
       }
 
@@ -1298,12 +1793,14 @@ export class BridgeRelay extends DurableObject<Env> {
       if (auth.value._tag === 'Oidc' && !this.oidcCanAccessSnapshot(auth.value.identity, storedRepo, storedOwnerRun))
         return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to read this snapshot.')
 
-      const data = await obj.arrayBuffer()
-      return new Response(data, {
+      // Stream R2 body directly to avoid buffering up to 25 MiB inside Worker memory (128 MiB cap).
+      const streamBody: BodyInit = obj.body !== undefined ? obj.body : await obj.arrayBuffer()
+      return new Response(streamBody, {
         status: 200,
         headers: {
           'content-type': obj.httpMetadata?.contentType || 'application/octet-stream',
           'cache-control': 'no-store',
+          ...(typeof obj.size === 'number' ? { 'content-length': String(obj.size) } : {}),
         },
       })
     }
@@ -1354,7 +1851,7 @@ export class BridgeRelay extends DurableObject<Env> {
   private async readR2SnapshotMeta(
     bucket: R2Bucket,
     snapshotId: string,
-  ): Promise<{ repo: string | null, ownerRun: string | null, pool: string | null, expiresAt: number } | null> {
+  ): Promise<{ repo: string | null, ownerRun: string | null, pool: string | null, shared: boolean, expiresAt: number } | null> {
     const obj = typeof bucket.head === 'function'
       ? await bucket.head(snapshotId)
       : await bucket.get(snapshotId)
@@ -1364,6 +1861,7 @@ export class BridgeRelay extends DurableObject<Env> {
       repo: obj.customMetadata?.repo?.toLowerCase() ?? null,
       ownerRun: obj.customMetadata?.ownerRun ?? null,
       pool: obj.customMetadata?.pool ?? null,
+      shared: obj.customMetadata?.shared === '1',
       expiresAt: Number(obj.customMetadata?.expiresAt ?? '0'),
     }
   }
@@ -1469,12 +1967,17 @@ export class BridgeRelay extends DurableObject<Env> {
     let boundSnapshotId: string | undefined
     let boundSnapshotRepo: string | null = null
     let boundSnapshotOwnerRun: string | null = null
+    let boundSnapshotShared = false
     let boundSnapshotExpiresAt = Date.now() + SNAPSHOT_TTL_MS
     const requestUrl = new URL(request.url)
     const requestPoolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? requestUrl.searchParams.get('pool'))
     if (requestPoolResult._tag === 'Err')
       return errorResponse(400, 'invalid_request_error', requestPoolResult.error)
     const requestPool = requestPoolResult.value
+    const callerOwnerRun = auth.value._tag === 'Oidc'
+      ? this.oidcOwnerRun(auth.value.identity)
+      : (request.headers.get('x-pulld-owner-run')?.trim()
+        || (typeof spec.metadata?.ownerRun === 'string' && spec.metadata.ownerRun.trim() ? spec.metadata.ownerRun.trim() : null))
 
     if (spec.snapshotUrl !== undefined) {
       let parsedSnapUrl: URL
@@ -1498,13 +2001,14 @@ export class BridgeRelay extends DurableObject<Env> {
       const snapshotId = snapMatch[1]!
       const nowSnap = Date.now()
       const binding = this.ctx.storage.sql
-        .exec<{ job_id: string | null, repo: string | null, owner_run: string | null, sealed: number, expires_at: number }>(
-          'SELECT job_id, repo, owner_run, sealed, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
+        .exec<{ job_id: string | null, repo: string | null, owner_run: string | null, sealed: number, shared: number, expires_at: number }>(
+          'SELECT job_id, repo, owner_run, sealed, shared, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
           snapshotId,
         )
         .toArray()[0]
 
-      if (binding && binding.expires_at > nowSnap && binding.sealed === 1 && binding.job_id !== spec.id) {
+      let storedShared = binding?.shared === 1
+      if (binding && binding.expires_at > nowSnap && binding.sealed === 1 && !storedShared && binding.job_id !== spec.id) {
         return errorResponse(409, 'conflict', 'Referenced snapshot is already sealed to another job.')
       }
 
@@ -1519,6 +2023,7 @@ export class BridgeRelay extends DurableObject<Env> {
           return errorResponse(404, 'not_found', 'Referenced snapshot was not found.')
         storedRepo = head.repo ?? storedRepo
         storedOwnerRun = head.ownerRun ?? storedOwnerRun
+        storedShared = storedShared || head.shared
         storedExpiresAt = Number.isFinite(head.expiresAt) ? head.expiresAt : storedExpiresAt
       }
       else {
@@ -1536,9 +2041,16 @@ export class BridgeRelay extends DurableObject<Env> {
           return errorResponse(403, 'authorization_error', 'Referenced snapshot does not belong to this workflow run.')
         }
       }
+      else if (storedShared) {
+        if (storedRepo !== null && storedRepo.toLowerCase() !== repoFull.toLowerCase())
+          return errorResponse(403, 'authorization_error', 'Referenced shared snapshot belongs to another repository.')
+        if (storedOwnerRun !== null && callerOwnerRun !== storedOwnerRun)
+          return errorResponse(403, 'authorization_error', 'Referenced shared snapshot belongs to another ownerRun.')
+      }
       boundSnapshotId = snapshotId
-      boundSnapshotRepo = storedRepo?.toLowerCase() ?? (auth.value._tag === 'Oidc' ? repoFull.toLowerCase() : null)
-      boundSnapshotOwnerRun = storedOwnerRun ?? (auth.value._tag === 'Oidc' ? this.oidcOwnerRun(auth.value.identity) : null)
+      boundSnapshotRepo = storedRepo?.toLowerCase() ?? (auth.value._tag === 'Oidc' ? repoFull.toLowerCase() : repoFull.toLowerCase())
+      boundSnapshotOwnerRun = storedOwnerRun ?? callerOwnerRun
+      boundSnapshotShared = storedShared
       boundSnapshotExpiresAt = storedExpiresAt > nowSnap ? storedExpiresAt : nowSnap + SNAPSHOT_TTL_MS
 
       // Construct canonical download URL server-side from the authorized pool, snapshot ID, and job ID.
@@ -1561,43 +2073,73 @@ export class BridgeRelay extends DurableObject<Env> {
         return errorResponse(404, 'not_found', 'Referenced snapshot has expired.')
       // Re-verify and claim the snapshot seal synchronously after any async R2 lookup so concurrent requests cannot double-seal.
       const liveBinding = this.ctx.storage.sql
-        .exec<{ job_id: string | null, sealed: number, expires_at: number }>(
-          'SELECT job_id, sealed, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
+        .exec<{ job_id: string | null, sealed: number, shared: number, owner_run: string | null, repo: string | null, expires_at: number }>(
+          'SELECT job_id, sealed, shared, owner_run, repo, expires_at FROM snapshot_bindings WHERE snapshot_id = ? LIMIT 1',
           boundSnapshotId,
         )
         .toArray()[0]
       if (liveBinding && liveBinding.expires_at <= now)
         return errorResponse(404, 'not_found', 'Referenced snapshot has expired.')
-      if (liveBinding && liveBinding.sealed === 1 && liveBinding.job_id !== spec.id) {
+      const isShared = liveBinding ? liveBinding.shared === 1 : boundSnapshotShared
+      if (liveBinding && liveBinding.sealed === 1 && !isShared && liveBinding.job_id !== spec.id) {
         return errorResponse(409, 'conflict', 'Referenced snapshot is already sealed to another job.')
       }
       if (liveBinding) {
-        const claimed = this.ctx.storage.sql
-          .exec<{ job_id: string }>(
+        if (isShared) {
+          this.ctx.storage.sql.exec(
             `UPDATE snapshot_bindings
-             SET job_id = ?, sealed = 1, repo = COALESCE(repo, ?), owner_run = COALESCE(owner_run, ?)
-             WHERE snapshot_id = ? AND sealed = 0 AND expires_at > ?
-             RETURNING job_id`,
+             SET sealed = 1, job_id = COALESCE(job_id, ?), repo = COALESCE(repo, ?), owner_run = COALESCE(owner_run, ?)
+             WHERE snapshot_id = ? AND expires_at > ?`,
             spec.id,
             boundSnapshotRepo,
             boundSnapshotOwnerRun,
             boundSnapshotId,
             now,
           )
-          .toArray()
-        if (claimed.length !== 1 || claimed[0]?.job_id !== spec.id)
-          return errorResponse(409, 'conflict', 'Referenced snapshot is already sealed to another job.')
+          this.ctx.storage.sql.exec(
+            'INSERT OR REPLACE INTO snapshot_job_grants (snapshot_id, job_id, expires_at) VALUES (?, ?, ?)',
+            boundSnapshotId,
+            spec.id,
+            liveBinding.expires_at,
+          )
+        }
+        else {
+          const claimed = this.ctx.storage.sql
+            .exec<{ job_id: string }>(
+              `UPDATE snapshot_bindings
+               SET job_id = ?, sealed = 1, repo = COALESCE(repo, ?), owner_run = COALESCE(owner_run, ?)
+               WHERE snapshot_id = ? AND sealed = 0 AND expires_at > ?
+               RETURNING job_id`,
+              spec.id,
+              boundSnapshotRepo,
+              boundSnapshotOwnerRun,
+              boundSnapshotId,
+              now,
+            )
+            .toArray()
+          if (claimed.length !== 1 || claimed[0]?.job_id !== spec.id)
+            return errorResponse(409, 'conflict', 'Referenced snapshot is already sealed to another job.')
+        }
       }
       else {
         this.ctx.storage.sql.exec(
-          `INSERT INTO snapshot_bindings (snapshot_id, job_id, repo, owner_run, sealed, expires_at)
-           VALUES (?, ?, ?, ?, 1, ?)`,
+          `INSERT INTO snapshot_bindings (snapshot_id, job_id, repo, owner_run, sealed, shared, expires_at)
+           VALUES (?, ?, ?, ?, 1, ?, ?)`,
           boundSnapshotId,
           spec.id,
           boundSnapshotRepo,
           boundSnapshotOwnerRun,
+          isShared ? 1 : 0,
           boundSnapshotExpiresAt,
         )
+        if (isShared) {
+          this.ctx.storage.sql.exec(
+            'INSERT OR REPLACE INTO snapshot_job_grants (snapshot_id, job_id, expires_at) VALUES (?, ?, ?)',
+            boundSnapshotId,
+            spec.id,
+            boundSnapshotExpiresAt,
+          )
+        }
       }
     }
     const queuedEvent: JobEventPayload = {
@@ -1607,7 +2149,7 @@ export class BridgeRelay extends DurableObject<Env> {
       trustTier: spec.trustTier,
     }
 
-    const jobOwnerRun = auth.value._tag === 'Oidc' ? this.oidcOwnerRun(auth.value.identity) : null
+    const jobOwnerRun = callerOwnerRun
 
     this.ctx.storage.sql.exec(
       `INSERT INTO jobs (id, repo, trigger, trust_tier, backend, state, daemon_id, owner_run, spec_json, created_at, updated_at, last_seq)
@@ -1641,31 +2183,47 @@ export class BridgeRelay extends DurableObject<Env> {
       )
     }
 
-    this.dispatchQueuedJobs()
+    const dispatchDeadline = this.dispatchQueuedJobs()
+    if (dispatchDeadline !== null)
+      await this.scheduleCleanupAlarm(dispatchDeadline)
 
-    const current = this.getJob(spec.id)
-    const state = (current?.state ?? 'queued') as JobState
-    if (state === 'queued' && this.daemonBackoffUntil.size > 0) {
-      const earliestBackoff = Math.min(...this.daemonBackoffUntil.values())
-      if (Number.isFinite(earliestBackoff))
-        await this.scheduleCleanupAlarm(earliestBackoff)
-    }
+    let current = this.getJob(spec.id)
+    let state = (current?.state ?? 'queued') as JobState
 
     const dispatchableDaemons = this.listAuthenticatedDaemons().filter(daemon => !daemon.attachment.draining)
     const connectedWorkers = dispatchableDaemons.filter(daemon =>
-      daemonMatchesJob(daemon.attachment.drivers, spec),
+      daemonMatchesSpecRouting(daemon.attachment, spec),
     ).length
     const incompatibleWorkers = connectedWorkers === 0
       ? dispatchableDaemons.filter(daemon =>
         daemonHasAnyReadyDriver(daemon.attachment.drivers),
       ).length
       : 0
+
+    let fallbackUsed = false
+    if (state === 'queued' && connectedWorkers === 0) {
+      const fallbackConfig = resolveFallbackConfig(this.env)
+      if (fallbackConfig && isFallbackEligibleJob(spec)) {
+        this.startFallbackExecution(spec, fallbackConfig)
+        current = this.getJob(spec.id)
+        state = (current?.state ?? 'running') as JobState
+        fallbackUsed = true
+      }
+    }
+
+    if (state === 'queued') {
+      const earliestBackoff = this.getEarliestDaemonBackoff(Date.now())
+      if (earliestBackoff !== null && Number.isFinite(earliestBackoff))
+        await this.scheduleCleanupAlarm(earliestBackoff)
+    }
+
     return jsonResponse({
       ok: true,
       jobId: spec.id,
       state,
       connectedWorkers,
       ...(incompatibleWorkers > 0 ? { incompatibleWorkers } : {}),
+      ...(fallbackUsed ? { fallback: true } : {}),
       trustTier: spec.trustTier,
       allowedOutputs: spec.allowedOutputs,
       allowedTools: effectiveAllowedTools,
@@ -1725,9 +2283,11 @@ export class BridgeRelay extends DurableObject<Env> {
       return errorResponse(426, 'upgrade_required', 'Expected WebSocket upgrade.')
 
     const url = new URL(request.url)
-    const poolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? url.searchParams.get('pool'))
+    const internalPool = request.headers.get(INTERNAL_TENANT_POOL_HEADER)?.trim() || null
+    const poolResult = parsePoolName(internalPool ?? request.headers.get('x-pulld-pool') ?? url.searchParams.get('pool'))
     if (poolResult._tag === 'Err')
       return errorResponse(400, 'invalid_request_error', poolResult.error)
+    const tenantOwnerId = request.headers.get(INTERNAL_TENANT_OWNER_HEADER)?.trim() || undefined
 
     const pair = new WebSocketPair()
     const client = pair[0]
@@ -1738,6 +2298,7 @@ export class BridgeRelay extends DurableObject<Env> {
       role: 'daemon',
       authenticated: false,
       pool: poolResult.value,
+      ...(tenantOwnerId !== undefined ? { tenantOwnerId } : {}),
     } satisfies DaemonSocketAttachment)
 
     return new Response(null, { status: 101, webSocket: client })
@@ -1795,7 +2356,7 @@ export class BridgeRelay extends DurableObject<Env> {
     const attachment: ClientSocketAttachment = {
       role: 'client',
       authenticated: true,
-      authKind: auth.value._tag === 'Oidc' ? 'oidc' : 'secret',
+      authKind: auth.value._tag === 'Oidc' ? 'oidc' : auth.value._tag === 'TenantToken' ? 'tenant' : 'secret',
       socketId: crypto.randomUUID(),
       ...(oidcCaller !== undefined ? { repo: oidcCaller.repo, ownerRun: oidcCaller.ownerRun, maxTrustTier: oidcCaller.maxTrustTier } : {}),
       ...(jobId !== undefined ? { jobId } : {}),
@@ -1810,6 +2371,26 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     return new Response(null, { status: 101, webSocket: client })
+  }
+
+  private async verifyDaemonHelloToken(
+    token: string,
+    attachment: Pick<DaemonSocketAttachment, 'pool' | 'tenantOwnerId'>,
+  ): Promise<Result<{ tenantOwnerId?: string }, string>> {
+    if (isMultiTenantMode(this.env)) {
+      const signingSecret = this.env.PULLD_TENANT_SIGNING_SECRET?.trim() ?? ''
+      const verified = await verifyTenantDaemonToken(token, signingSecret)
+      if (verified._tag === 'Err')
+        return err(verified.error.message)
+      if (attachment.tenantOwnerId && verified.value.ownerId !== attachment.tenantOwnerId)
+        return err('Tenant token does not match target tenant owner.')
+      if (verified.value.pool !== attachment.pool)
+        return err('Tenant token does not match target pool.')
+      return ok({ tenantOwnerId: verified.value.ownerId })
+    }
+    const secret = daemonSecret(this.env)
+    const valid = await timingSafeTokenEqual(token, secret)
+    return valid ? ok({}) : err('Invalid bridge secret.')
   }
 
   private async handleDaemonMessage(
@@ -1828,11 +2409,10 @@ export class BridgeRelay extends DurableObject<Env> {
       }
 
       const hello = frameResult.value
-      const secret = daemonSecret(this.env)
-      const valid = await timingSafeTokenEqual(hello.token, secret)
-      if (!valid) {
-        sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Invalid bridge secret.' })
-        safeClose(ws, UNAUTHORIZED_CLOSE_CODE, 'Invalid bridge secret.')
+      const tokenCheck = await this.verifyDaemonHelloToken(hello.token, attachment)
+      if (tokenCheck._tag === 'Err') {
+        sendDaemonFrame(ws, { _tag: 'RelayError', message: tokenCheck.error })
+        safeClose(ws, UNAUTHORIZED_CLOSE_CODE, tokenCheck.error)
         return
       }
 
@@ -1842,10 +2422,12 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
 
+      const nextTenantOwnerId = tokenCheck.value.tenantOwnerId ?? attachment.tenantOwnerId
       const nextAttachment: AuthenticatedDaemonAttachment = {
         role: 'daemon',
         authenticated: true,
         pool: attachment.pool,
+        ...(nextTenantOwnerId !== undefined ? { tenantOwnerId: nextTenantOwnerId } : {}),
         daemonId: hello.daemonId,
         ...(hello.instanceId !== undefined ? { instanceId: hello.instanceId } : {}),
         ...(hello.hostname !== undefined ? { hostname: hello.hostname } : {}),
@@ -1853,6 +2435,9 @@ export class BridgeRelay extends DurableObject<Env> {
         drivers: hello.drivers,
         connectedAt: Date.now(),
         draining: hello.draining === true,
+        ...(hello.priority !== undefined ? { priority: hello.priority } : {}),
+        ...(hello.tags !== undefined ? { tags: hello.tags } : {}),
+        ...(hello.repos !== undefined ? { repos: hello.repos } : {}),
       }
       ws.serializeAttachment(nextAttachment)
 
@@ -1866,6 +2451,7 @@ export class BridgeRelay extends DurableObject<Env> {
           role: 'daemon',
           authenticated: false,
           pool: attachment.pool,
+          ...(nextTenantOwnerId !== undefined ? { tenantOwnerId: nextTenantOwnerId } : {}),
         } satisfies DaemonSocketAttachment)
         safeClose(ws, 1011, 'Failed to send RelayWelcome.')
         return
@@ -1875,7 +2461,9 @@ export class BridgeRelay extends DurableObject<Env> {
 
       const evictedDuplicate = this.evictDuplicateDaemonSockets(hello.daemonId, ws)
       await this.reconcileReconnectedDaemon(ws, hello.daemonId, hello.activeJobIds, evictedDuplicate)
-      this.dispatchQueuedJobs()
+      const deadline = this.dispatchQueuedJobs()
+      if (deadline !== null)
+        await this.scheduleCleanupAlarm(deadline)
       return
     }
 
@@ -1886,12 +2474,15 @@ export class BridgeRelay extends DurableObject<Env> {
 
     const frame: DaemonToRelayFrame = frameResult.value
     switch (frame._tag) {
+      case 'DaemonPing':
+        sendDaemonFrame(ws, { _tag: 'RelayPong', ts: frame.ts })
+        return
       case 'DaemonPong':
         return
       case 'DaemonHello': {
-        const secret = daemonSecret(this.env)
-        if (!(await timingSafeTokenEqual(frame.token, secret))) {
-          sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Invalid bridge secret.' })
+        const tokenCheck = await this.verifyDaemonHelloToken(frame.token, attachment)
+        if (tokenCheck._tag === 'Err') {
+          sendDaemonFrame(ws, { _tag: 'RelayError', message: tokenCheck.error })
           return
         }
         const nextDraining = frame.draining ?? attachment.draining
@@ -1903,10 +2494,12 @@ export class BridgeRelay extends DurableObject<Env> {
           safeClose(ws, DAEMON_SUPERSEDED_CLOSE_CODE, 'Superseded by newer daemon connection.')
           return
         }
+        const nextTenantOwnerId = tokenCheck.value.tenantOwnerId ?? attachment.tenantOwnerId
         ws.serializeAttachment({
           role: 'daemon',
           authenticated: true,
           pool: attachment.pool,
+          ...(nextTenantOwnerId !== undefined ? { tenantOwnerId: nextTenantOwnerId } : {}),
           daemonId: frame.daemonId,
           ...(nextInstanceId !== undefined ? { instanceId: nextInstanceId } : {}),
           ...(frame.hostname !== undefined ? { hostname: frame.hostname } : {}),
@@ -1914,11 +2507,16 @@ export class BridgeRelay extends DurableObject<Env> {
           drivers: frame.drivers,
           connectedAt: attachment.connectedAt,
           draining: nextDraining,
+          ...(frame.priority !== undefined ? { priority: frame.priority } : attachment.priority !== undefined ? { priority: attachment.priority } : {}),
+          ...(frame.tags !== undefined ? { tags: frame.tags } : attachment.tags !== undefined ? { tags: attachment.tags } : {}),
+          ...(frame.repos !== undefined ? { repos: frame.repos } : attachment.repos !== undefined ? { repos: attachment.repos } : {}),
         } satisfies AuthenticatedDaemonAttachment)
         this.upsertDaemonOwner(frame.daemonId, nextInstanceId, nextDraining)
         const evictedDuplicate = this.evictDuplicateDaemonSockets(frame.daemonId, ws)
         await this.reconcileReconnectedDaemon(ws, frame.daemonId, frame.activeJobIds, evictedDuplicate)
-        this.dispatchQueuedJobs()
+        const deadline = this.dispatchQueuedJobs()
+        if (deadline !== null)
+          await this.scheduleCleanupAlarm(deadline)
         return
       }
       case 'DaemonDrain': {
@@ -2038,7 +2636,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
   }
 
-  private requeueUnclaimedJobsForDaemon(daemonId: string): void {
+  private async requeueUnclaimedJobsForDaemon(daemonId: string): Promise<void> {
     const runningJobs = this.ctx.storage.sql
       .exec<JobRow>('SELECT * FROM jobs WHERE daemon_id = ? AND state = \'running\'', daemonId)
       .toArray()
@@ -2060,8 +2658,11 @@ export class BridgeRelay extends DurableObject<Env> {
       this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
       requeued = true
     }
-    if (requeued)
-      this.dispatchQueuedJobs()
+    if (requeued) {
+      const deadline = this.dispatchQueuedJobs()
+      if (deadline !== null)
+        await this.scheduleCleanupAlarm(deadline)
+    }
   }
 
   private upsertDaemonOwner(daemonId: string, instanceId: string | undefined, draining: boolean): void {
@@ -2130,6 +2731,7 @@ export class BridgeRelay extends DurableObject<Env> {
       return
     }
 
+    let retryAt: number | undefined
     if (reason === 'draining') {
       if (!attachment.draining) {
         ws.serializeAttachment({
@@ -2140,8 +2742,8 @@ export class BridgeRelay extends DurableObject<Env> {
       this.markDaemonOwnerDraining(attachment.daemonId, attachment.instanceId)
     }
     else {
-      const retryAt = Date.now() + CONCURRENCY_RETRY_DELAY_MS
-      this.daemonBackoffUntil.set(attachment.daemonId, retryAt)
+      retryAt = Date.now() + CONCURRENCY_RETRY_DELAY_MS
+      this.setDaemonBackoff(attachment.daemonId, retryAt)
     }
 
     const event = this.appendJobEvent(
@@ -2156,12 +2758,11 @@ export class BridgeRelay extends DurableObject<Env> {
       null,
     )
     this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
-    this.dispatchQueuedJobs()
-    if (reason === 'at_capacity' && this.hasQueuedJobs()) {
-      const retryAt = this.daemonBackoffUntil.get(attachment.daemonId)
-      if (retryAt !== undefined)
-        await this.scheduleCleanupAlarm(retryAt)
-    }
+    const dispatchDeadline = this.dispatchQueuedJobs()
+    if (dispatchDeadline !== null)
+      await this.scheduleCleanupAlarm(dispatchDeadline)
+    if (reason === 'at_capacity' && retryAt !== undefined && this.hasQueuedJobs())
+      await this.scheduleCleanupAlarm(retryAt)
   }
 
   private async handleDaemonEvent(
@@ -2183,8 +2784,10 @@ export class BridgeRelay extends DurableObject<Env> {
 
     if (isTerminalState(job.state)) {
       if (payload.type === 'job.completed' && !isConcurrencyRejectionMessage(payload.message)) {
-        this.daemonBackoffUntil.delete(attachment.daemonId)
-        this.dispatchQueuedJobs()
+        this.clearDaemonBackoff(attachment.daemonId)
+        const deadline = this.dispatchQueuedJobs()
+        if (deadline !== null)
+          await this.scheduleCleanupAlarm(deadline)
       }
       return
     }
@@ -2196,7 +2799,7 @@ export class BridgeRelay extends DurableObject<Env> {
       && isConcurrencyRejectionMessage(payload.message)
     ) {
       const retryAt = Date.now() + CONCURRENCY_RETRY_DELAY_MS
-      this.daemonBackoffUntil.set(attachment.daemonId, retryAt)
+      this.setDaemonBackoff(attachment.daemonId, retryAt)
       const event = this.appendJobEvent(
         job,
         {
@@ -2209,7 +2812,9 @@ export class BridgeRelay extends DurableObject<Env> {
         null,
       )
       this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
-      this.dispatchQueuedJobs()
+      const dispatchDeadline = this.dispatchQueuedJobs()
+      if (dispatchDeadline !== null)
+        await this.scheduleCleanupAlarm(dispatchDeadline)
       if (this.hasQueuedJobs())
         await this.scheduleCleanupAlarm(retryAt)
       return
@@ -2223,20 +2828,28 @@ export class BridgeRelay extends DurableObject<Env> {
     }
     else if (payload.type === 'job.completed') {
       nextState = payload.status
-      this.daemonBackoffUntil.delete(attachment.daemonId)
+      this.clearDaemonBackoff(attachment.daemonId)
     }
 
     const event = this.appendJobEvent(job, payload, nextState, nextDaemonId)
     this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
 
-    if (payload.type === 'job.completed') {
-      this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', jobId)
-      this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', jobId)
-      this.ctx.storage.sql.exec('DELETE FROM tool_completed_calls WHERE job_id = ?', jobId)
-      this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', jobId)
-      this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', jobId)
+    if (payload.type === 'job.claimed') {
+      const jobDeadlineAt = event.ts + this.parseJobTimeoutMs(job.spec_json) + JOB_DEADLINE_GRACE_MS
+      this.ctx.storage.sql.exec(
+        'UPDATE jobs SET claim_deadline_at = NULL, job_deadline_at = ? WHERE id = ?',
+        jobDeadlineAt,
+        jobId,
+      )
+      await this.scheduleCleanupAlarm(jobDeadlineAt)
+    }
+    else if (payload.type === 'job.completed') {
+      this.cleanupJobAuxTables(jobId)
+      this.maybePublishWebhookJobCompletion(jobId, payload.status, payload.message)
       await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
-      this.dispatchQueuedJobs()
+      const dispatchDeadline = this.dispatchQueuedJobs()
+      if (dispatchDeadline !== null)
+        await this.scheduleCleanupAlarm(dispatchDeadline)
     }
   }
 
@@ -2500,20 +3113,40 @@ export class BridgeRelay extends DurableObject<Env> {
       ts,
       JSON.stringify(payload),
     )
-    this.ctx.storage.sql.exec(
-      'UPDATE jobs SET state = ?, daemon_id = ?, last_seq = ?, updated_at = ? WHERE id = ?',
-      nextState,
-      nextDaemonId,
-      seq,
-      ts,
-      job.id,
-    )
+    if (nextState === 'queued' || isTerminalState(nextState)) {
+      this.ctx.storage.sql.exec(
+        'UPDATE jobs SET state = ?, daemon_id = ?, last_seq = ?, updated_at = ?, claim_deadline_at = NULL, job_deadline_at = NULL WHERE id = ?',
+        nextState,
+        nextDaemonId,
+        seq,
+        ts,
+        job.id,
+      )
+    }
+    else {
+      this.ctx.storage.sql.exec(
+        'UPDATE jobs SET state = ?, daemon_id = ?, last_seq = ?, updated_at = ? WHERE id = ?',
+        nextState,
+        nextDaemonId,
+        seq,
+        ts,
+        job.id,
+      )
+    }
     return {
       ...payload,
       seq,
       ts,
       jobId: job.id,
     }
+  }
+
+  private cleanupJobAuxTables(jobId: string): void {
+    this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', jobId)
+    this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', jobId)
+    this.ctx.storage.sql.exec('DELETE FROM tool_completed_calls WHERE job_id = ?', jobId)
+    this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', jobId)
+    this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', jobId)
   }
 
   private async cancelJob(jobId: string, reason: string): Promise<JobState | null> {
@@ -2537,13 +3170,12 @@ export class BridgeRelay extends DurableObject<Env> {
         sendDaemonFrame(daemon.socket, { _tag: 'JobCancel', jobId, reason })
     }
 
-    this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', jobId)
-    this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', jobId)
-    this.ctx.storage.sql.exec('DELETE FROM tool_completed_calls WHERE job_id = ?', jobId)
-    this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', jobId)
-    this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', jobId)
+    this.cleanupJobAuxTables(jobId)
+    this.maybePublishWebhookJobCompletion(jobId, 'cancelled', reason)
     await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
-    this.dispatchQueuedJobs()
+    const dispatchDeadline = this.dispatchQueuedJobs()
+    if (dispatchDeadline !== null)
+      await this.scheduleCleanupAlarm(dispatchDeadline)
     return 'cancelled'
   }
 
@@ -2627,11 +3259,8 @@ export class BridgeRelay extends DurableObject<Env> {
         )
         latestTs = event.ts
         this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
-        this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', job.id)
-        this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', job.id)
-        this.ctx.storage.sql.exec('DELETE FROM tool_completed_calls WHERE job_id = ?', job.id)
-        this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', job.id)
-        this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', job.id)
+        this.cleanupJobAuxTables(job.id)
+        this.maybePublishWebhookJobCompletion(job.id, 'failed', missingReason)
       }
       if (latestTs > 0)
         await this.scheduleCleanupAlarm(latestTs + COMPLETED_JOB_TTL_MS)
@@ -2695,33 +3324,514 @@ export class BridgeRelay extends DurableObject<Env> {
       )
       latestTs = event.ts
       this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
-      this.ctx.storage.sql.exec('DELETE FROM tool_channels WHERE job_id = ?', job.id)
-      this.ctx.storage.sql.exec('DELETE FROM tool_pending_calls WHERE job_id = ?', job.id)
-      this.ctx.storage.sql.exec('DELETE FROM tool_completed_calls WHERE job_id = ?', job.id)
-      this.ctx.storage.sql.exec('DELETE FROM daemon_pending_frames WHERE job_id = ?', job.id)
-      this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id = ?', job.id)
+      this.cleanupJobAuxTables(job.id)
+      this.maybePublishWebhookJobCompletion(job.id, 'failed', message)
     }
 
     await this.scheduleCleanupAlarm(latestTs + COMPLETED_JOB_TTL_MS)
   }
 
-  private dispatchQueuedJobs(): void {
+  private setDaemonBackoff(daemonId: string, untilAt: number): void {
+    this.ctx.storage.sql.exec(
+      'INSERT OR REPLACE INTO daemon_backoffs (daemon_id, until_at) VALUES (?, ?)',
+      daemonId,
+      untilAt,
+    )
+  }
+
+  private clearDaemonBackoff(daemonId: string): void {
+    this.ctx.storage.sql.exec('DELETE FROM daemon_backoffs WHERE daemon_id = ?', daemonId)
+  }
+
+  private getActiveDaemonBackoffs(now: number): Map<string, number> {
+    this.ctx.storage.sql.exec('DELETE FROM daemon_backoffs WHERE until_at <= ?', now)
+    const rows = this.ctx.storage.sql
+      .exec<DaemonBackoffRow>('SELECT daemon_id, until_at FROM daemon_backoffs WHERE until_at > ?', now)
+      .toArray()
+    const map = new Map<string, number>()
+    for (const row of rows)
+      map.set(row.daemon_id, row.until_at)
+    return map
+  }
+
+  private getEarliestDaemonBackoff(now: number): number | null {
+    this.ctx.storage.sql.exec('DELETE FROM daemon_backoffs WHERE until_at <= ?', now)
+    return this.ctx.storage.sql
+      .exec<MinTsRow>('SELECT MIN(until_at) AS min_ts FROM daemon_backoffs WHERE until_at > ?', now)
+      .toArray()[0]
+      ?.min_ts ?? null
+  }
+
+  private parseJobTimeoutMs(specJson: string): number {
+    try {
+      const parsed: unknown = JSON.parse(specJson)
+      if (isPlainObject(parsed) && isPlainObject(parsed.limits) && isPositiveInt(parsed.limits.timeoutSec))
+        return parsed.limits.timeoutSec * 1000
+    }
+    catch {
+      // Fallback to default 5m timeout when stored spec cannot be parsed.
+    }
+    return 300_000
+  }
+
+  private scheduleBackgroundWork(work: Promise<unknown>): void {
+    const safeWork = work.catch(() => {
+      // Background work handles domain failures internally; prevent unhandled rejections.
+    })
+    if (typeof this.ctx?.waitUntil === 'function')
+      this.ctx.waitUntil(safeWork)
+  }
+
+  private startFallbackExecution(spec: JobSpec, config: FallbackConfig): void {
+    const job = this.getJob(spec.id)
+    if (!job || isTerminalState(job.state))
+      return
+
+    const claimEvent = this.appendJobEvent(
+      job,
+      {
+        type: 'job.claimed',
+        daemonId: 'relay-fallback',
+        backend: config.provider === 'anthropic' ? 'claude' : 'codex',
+        model: config.model,
+      },
+      'running',
+      'relay-fallback',
+    )
+    this.broadcastToClients(spec.id, { _tag: 'RelayEvent', event: claimEvent })
+
+    const run = async (): Promise<void> => {
+      const result = await executeFallbackJob({ spec, config })
+      const liveJob = this.getJob(spec.id)
+      if (!liveJob || isTerminalState(liveJob.state))
+        return
+
+      if (result._tag === 'Err') {
+        const failEvent = this.appendJobEvent(
+          liveJob,
+          { type: 'job.completed', status: 'failed', message: result.error.message },
+          'failed',
+          'relay-fallback',
+        )
+        this.broadcastToClients(spec.id, { _tag: 'RelayEvent', event: failEvent })
+        this.cleanupJobAuxTables(spec.id)
+        this.maybePublishWebhookJobCompletion(spec.id, 'failed', result.error.message)
+        await this.scheduleCleanupAlarm(failEvent.ts + COMPLETED_JOB_TTL_MS)
+        return
+      }
+
+      let currentRow = liveJob
+      for (const proposal of result.value.proposals) {
+        const proposalEvent = this.appendJobEvent(
+          currentRow,
+          { type: 'job.proposal', round: 1, proposal },
+          'running',
+          'relay-fallback',
+        )
+        this.broadcastToClients(spec.id, { _tag: 'RelayEvent', event: proposalEvent })
+        currentRow = this.getJob(spec.id) ?? { ...currentRow, last_seq: proposalEvent.seq }
+      }
+
+      const completedPayload: JobEventPayload = {
+        type: 'job.completed',
+        status: 'succeeded',
+        message: `Completed via Worker sleep fallback (${result.value.provider}/${result.value.model}).`,
+        ...(result.value.usage !== undefined ? { usage: result.value.usage } : {}),
+      }
+      const doneEvent = this.appendJobEvent(currentRow, completedPayload, 'succeeded', 'relay-fallback')
+      this.broadcastToClients(spec.id, { _tag: 'RelayEvent', event: doneEvent })
+      this.cleanupJobAuxTables(spec.id)
+      this.maybePublishWebhookJobCompletion(spec.id, 'succeeded', completedPayload.message)
+      await this.scheduleCleanupAlarm(doneEvent.ts + COMPLETED_JOB_TTL_MS)
+    }
+
+    this.scheduleBackgroundWork(run())
+  }
+
+  private isAutoMergePausedForRepo(repo: string): boolean {
+    const row = this.ctx.storage.sql
+      .exec<CircuitBreakerRow>(
+        'SELECT repo, status_tag, recommended_action, reasons_json, updated_at FROM repo_circuit_breaker WHERE LOWER(repo) = ? LIMIT 1',
+        repo.trim().toLowerCase(),
+      )
+      .toArray()[0]
+    return row !== undefined && row.status_tag === 'Tripped' && row.recommended_action === 'pause_auto_merge'
+  }
+
+  private recordMergedPrWebhookOutcome(input: {
+    repo: string
+    prNumber: number
+    title: string
+    body: string
+    headSha: string
+    mergedAt: string
+    autoMerged: boolean
+  }): { statusTag: string, recommendedAction: string, isRevert: boolean, trippedOnRevert: boolean } {
+    const repoLower = input.repo.trim().toLowerCase()
+    const rows = this.ctx.storage.sql
+      .exec<{ record_json: string }>(
+        'SELECT record_json FROM repo_outcomes WHERE LOWER(repo) = ? ORDER BY merged_at ASC',
+        repoLower,
+      )
+      .toArray()
+    const existing: OutcomeRecord[] = []
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.record_json) as OutcomeRecord
+        if (parsed && typeof parsed.prNumber === 'number')
+          existing.push(parsed)
+      }
+      catch {
+        // Ignore malformed outcome row.
+      }
+    }
+
+    const applied = applyMergedPrOutcome(existing, input)
+    for (const record of applied.records) {
+      this.ctx.storage.sql.exec(
+        'INSERT OR REPLACE INTO repo_outcomes (repo, pr_number, record_json, merged_at) VALUES (?, ?, ?, ?)',
+        repoLower,
+        record.prNumber,
+        JSON.stringify(record),
+        record.mergedAt,
+      )
+    }
+    this.ctx.storage.sql.exec(
+      'INSERT OR REPLACE INTO repo_circuit_breaker (repo, status_tag, recommended_action, reasons_json, updated_at) VALUES (?, ?, ?, ?, ?)',
+      repoLower,
+      applied.status._tag,
+      applied.status.recommendedAction,
+      JSON.stringify(applied.status.reasons),
+      Date.now(),
+    )
+    return {
+      statusTag: applied.status._tag,
+      recommendedAction: applied.status.recommendedAction,
+      isRevert: applied.isRevert,
+      trippedOnRevert: applied.trippedOnRevert,
+    }
+  }
+
+  private maybePublishWebhookJobCompletion(
+    jobId: string,
+    status: 'succeeded' | 'failed' | 'cancelled',
+    message?: string,
+  ): void {
+    const row = this.ctx.storage.sql
+      .exec<WebhookJobRow>(
+        'SELECT * FROM webhook_jobs WHERE job_id = ? AND published = 0 LIMIT 1',
+        jobId,
+      )
+      .toArray()[0]
+    if (!row)
+      return
+
+    this.ctx.storage.sql.exec('UPDATE webhook_jobs SET published = 1 WHERE job_id = ?', jobId)
+
+    const appAuth = resolveGitHubAppAuth(this.env)
+    if (!appAuth)
+      return
+
+    const eventRows = this.ctx.storage.sql
+      .exec<EventRow>('SELECT job_id, seq, ts, payload_json FROM events WHERE job_id = ? ORDER BY seq ASC', jobId)
+      .toArray()
+    const proposalsByRound = new Map<number, SafeOutputProposal[]>()
+    let latestRound = 0
+    for (const eventRow of eventRows) {
+      let raw: unknown
+      try {
+        raw = JSON.parse(eventRow.payload_json)
+      }
+      catch {
+        continue
+      }
+      const parsed = parseJobEventPayload(raw)
+      if (parsed._tag === 'Ok' && parsed.value.type === 'job.proposal') {
+        const list = proposalsByRound.get(parsed.value.round) ?? []
+        list.push(parsed.value.proposal)
+        proposalsByRound.set(parsed.value.round, list)
+        if (parsed.value.round > latestRound)
+          latestRound = parsed.value.round
+      }
+    }
+    const proposals = latestRound > 0 ? (proposalsByRound.get(latestRound) ?? []) : []
+
+    let allowedOutputs: SafeOutputType[] = ['post_review', 'comment']
+    try {
+      const parsedOutputs: unknown = JSON.parse(row.allowed_outputs_json)
+      if (Array.isArray(parsedOutputs))
+        allowedOutputs = parsedOutputs.filter((item): item is SafeOutputType => typeof item === 'string')
+    }
+    catch {
+      // Fallback to read-only safe outputs.
+    }
+
+    const record: WebhookJobRecord = {
+      jobId: row.job_id,
+      repo: row.repo,
+      ...(row.pr_number !== null ? { prNumber: row.pr_number } : {}),
+      ...(row.issue_number !== null ? { issueNumber: row.issue_number } : {}),
+      ...(row.head_sha !== null ? { headSha: row.head_sha } : {}),
+      ...(row.base_ref !== null ? { baseRef: row.base_ref } : {}),
+      ...(row.check_run_id !== null ? { checkRunId: row.check_run_id } : {}),
+      isFork: row.is_fork === 1,
+      allowedOutputs,
+    }
+    const autoMergePaused = this.isAutoMergePausedForRepo(row.repo)
+
+    this.scheduleBackgroundWork(
+      publishWebhookJobOutputs({
+        record,
+        proposals,
+        status,
+        ...(message !== undefined ? { message } : {}),
+        appAuth,
+        autoMergePaused,
+        ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+      }),
+    )
+  }
+
+  private async handleWebhook(request: Request): Promise<Response> {
+    const webhookSecret = this.env.PULLD_WEBHOOK_SECRET?.trim()
+    if (!webhookSecret)
+      return errorResponse(503, 'configuration_error', 'GitHub webhook secret is not configured.')
+
+    const eventName = request.headers.get('x-github-event')?.trim()
+    const deliveryId = request.headers.get('x-github-delivery')?.trim()
+    const signatureHeader = request.headers.get('x-hub-signature-256')
+    if (!eventName || !deliveryId)
+      return errorResponse(400, 'invalid_request_error', 'Missing X-GitHub-Event or X-GitHub-Delivery header.')
+
+    const bodyResult = await readBoundedBytes(request, MAX_JSON_BODY_BYTES)
+    if (bodyResult._tag === 'Err') {
+      if (bodyResult.error._tag === 'PayloadTooLarge')
+        return errorResponse(413, 'payload_too_large', 'Webhook payload exceeds 2 MiB limit.')
+      return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
+    }
+
+    const sigValid = await verifyGitHubWebhookSignature({
+      payload: bodyResult.value,
+      signatureHeader,
+      secret: webhookSecret,
+    })
+    if (!sigValid)
+      return errorResponse(401, 'authentication_error', 'Invalid X-Hub-Signature-256 signature.')
+
+    const now = Date.now()
+    this.ctx.storage.sql.exec('DELETE FROM webhook_deliveries WHERE expires_at <= ?', now)
+    const existingDelivery = this.ctx.storage.sql
+      .exec<{ delivery_id: string }>('SELECT delivery_id FROM webhook_deliveries WHERE delivery_id = ? LIMIT 1', deliveryId)
+      .toArray()[0]
+    if (existingDelivery) {
+      return jsonResponse({ ok: true, duplicate: true, deliveryId }, 200)
+    }
+
+    let parsedPayload: unknown
+    try {
+      parsedPayload = JSON.parse(textDecoder.decode(bodyResult.value))
+    }
+    catch {
+      return errorResponse(400, 'invalid_request_error', 'Webhook body must be valid JSON.')
+    }
+
+    const classified = classifyWebhookEvent({
+      eventName,
+      payload: parsedPayload,
+      ...(this.env.PULLD_BOT_HANDLE ? { botHandle: this.env.PULLD_BOT_HANDLE } : {}),
+    })
+
+    const repoName = classified._tag !== 'Ignore' ? classified.repo : null
+    const deliveryExpiresAt = now + WEBHOOK_DELIVERY_TTL_MS
+    this.ctx.storage.sql.exec(
+      'INSERT OR IGNORE INTO webhook_deliveries (delivery_id, event_name, repo, received_at, expires_at) VALUES (?, ?, ?, ?, ?)',
+      deliveryId,
+      eventName,
+      repoName,
+      now,
+      deliveryExpiresAt,
+    )
+    await this.scheduleCleanupAlarm(deliveryExpiresAt)
+
+    if (classified._tag === 'Ignore') {
+      return jsonResponse({ ok: true, ignored: true, deliveryId, reason: classified.reason }, 200)
+    }
+
+    if (classified._tag === 'MergedPr') {
+      const breaker = this.recordMergedPrWebhookOutcome({
+        repo: classified.repo,
+        prNumber: classified.prNumber,
+        title: classified.title,
+        body: classified.body,
+        headSha: classified.headSha,
+        mergedAt: classified.mergedAt,
+        autoMerged: classified.autoMerged,
+      })
+      return jsonResponse({
+        ok: true,
+        accepted: true,
+        deliveryId,
+        action: 'merged_pr_recorded',
+        circuitBreaker: breaker.statusTag,
+        recommendedAction: breaker.recommendedAction,
+        isRevert: breaker.isRevert,
+      }, 202)
+    }
+
+    const appAuth = resolveGitHubAppAuth(this.env)
+    if (!appAuth)
+      return errorResponse(503, 'configuration_error', 'GitHub App credentials (PULLD_APP_ID / PULLD_APP_PRIVATE_KEY) are not configured.')
+
+    const url = new URL(request.url)
+    const poolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? url.searchParams.get('pool'))
+    const pool = poolResult._tag === 'Ok' ? poolResult.value : DEFAULT_POOL_NAME
+
+    if (classified._tag === 'CheckSuiteCompleted') {
+      this.scheduleBackgroundWork(
+        handleCheckSuiteCompletedWebhook({
+          event: classified,
+          appAuth,
+          ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+        }),
+      )
+      return jsonResponse({ ok: true, accepted: true, deliveryId, action: 'check_suite_status' }, 202)
+    }
+
+    if (
+      (classified._tag === 'CommentCommand' || classified._tag === 'InteractiveControl' || classified._tag === 'TriageIssue')
+      && classified.plane === 'plane2'
+    ) {
+      const payloadRepo = isPlainObject(parsedPayload) && isPlainObject(parsedPayload.repository)
+        ? parsedPayload.repository
+        : null
+      const defaultBranch = typeof payloadRepo?.default_branch === 'string' && payloadRepo.default_branch.trim()
+        ? payloadRepo.default_branch.trim()
+        : 'main'
+      this.scheduleBackgroundWork(
+        dispatchPlane2Workflow({
+          event: classified,
+          deliveryId,
+          appAuth,
+          defaultBranch,
+          ...(this.env.PULLD_EXEC_WORKFLOW_FILE ? { workflowFile: this.env.PULLD_EXEC_WORKFLOW_FILE } : {}),
+          ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+        }),
+      )
+      return jsonResponse({ ok: true, accepted: true, deliveryId, action: 'plane2_dispatch' }, 202)
+    }
+
+    if (classified._tag === 'InteractiveControl') {
+      return jsonResponse({ ok: true, accepted: true, deliveryId, action: 'interactive_control_noop' }, 202)
+    }
+
+    const autoMergePaused = this.isAutoMergePausedForRepo(classified.repo)
+    const work = async (): Promise<void> => {
+      const prepared = await preparePlane1WebhookJob({
+        event: classified,
+        deliveryId,
+        origin: url.origin,
+        pool,
+        appAuth,
+        autoMergePaused,
+        ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+      })
+      if (prepared._tag === 'Err')
+        return
+
+      const { spec, allowedOutputs, checkRunId, isFork, lazySnapshot } = prepared.value
+      const ts = Date.now()
+      if (this.getJob(spec.id))
+        return
+
+      if (lazySnapshot) {
+        this.ctx.storage.sql.exec(
+          `INSERT OR REPLACE INTO lazy_snapshots (snapshot_id, job_id, repo, ref_sha, installation_id, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          lazySnapshot.snapshotId,
+          lazySnapshot.jobId,
+          lazySnapshot.repo,
+          lazySnapshot.refSha,
+          lazySnapshot.installationId ?? null,
+          lazySnapshot.expiresAt,
+        )
+        await this.scheduleCleanupAlarm(lazySnapshot.expiresAt)
+      }
+
+      const repoFull = `${spec.repo.owner}/${spec.repo.name}`
+      const queuedEvent: JobEventPayload = {
+        type: 'job.queued',
+        repo: repoFull,
+        trigger: spec.trigger,
+        trustTier: spec.trustTier,
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO jobs (id, repo, trigger, trust_tier, backend, state, daemon_id, owner_run, spec_json, created_at, updated_at, last_seq)
+         VALUES (?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, 1)`,
+        spec.id,
+        repoFull,
+        spec.trigger,
+        spec.trustTier,
+        spec.backend,
+        `webhook:${deliveryId}`,
+        JSON.stringify(spec),
+        ts,
+        ts,
+      )
+      this.ctx.storage.sql.exec(
+        'INSERT INTO events (job_id, seq, ts, payload_json) VALUES (?, 1, ?, ?)',
+        spec.id,
+        ts,
+        JSON.stringify(queuedEvent),
+      )
+      this.ctx.storage.sql.exec(
+        `INSERT OR REPLACE INTO webhook_jobs (job_id, repo, pr_number, issue_number, head_sha, base_ref, check_run_id, is_fork, allowed_outputs_json, published, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+        spec.id,
+        repoFull,
+        spec.repo.prNumber ?? null,
+        spec.repo.issueNumber ?? null,
+        spec.repo.headSha,
+        spec.repo.baseRef ?? null,
+        checkRunId ?? null,
+        isFork ? 1 : 0,
+        JSON.stringify(allowedOutputs),
+        ts,
+      )
+
+      const dispatchDeadline = this.dispatchQueuedJobs()
+      if (dispatchDeadline !== null)
+        await this.scheduleCleanupAlarm(dispatchDeadline)
+
+      const live = this.getJob(spec.id)
+      if (live?.state === 'queued') {
+        const dispatchableDaemons = this.listAuthenticatedDaemons().filter(daemon => !daemon.attachment.draining)
+        const matchingWorkers = dispatchableDaemons.filter(daemon => daemonMatchesSpecRouting(daemon.attachment, spec)).length
+        if (matchingWorkers === 0) {
+          const fallbackConfig = resolveFallbackConfig(this.env)
+          if (fallbackConfig && isFallbackEligibleJob(spec))
+            this.startFallbackExecution(spec, fallbackConfig)
+        }
+      }
+    }
+
+    this.scheduleBackgroundWork(work())
+    return jsonResponse({ ok: true, accepted: true, deliveryId, action: 'plane1_enqueued' }, 202)
+  }
+
+  private dispatchQueuedJobs(): number | null {
     const queuedJobs = this.ctx.storage.sql
       .exec<JobRow>('SELECT * FROM jobs WHERE state = \'queued\' ORDER BY created_at ASC')
       .toArray()
     if (queuedJobs.length === 0)
-      return
+      return null
 
     const now = Date.now()
-    for (const [daemonId, until] of this.daemonBackoffUntil) {
-      if (until <= now)
-        this.daemonBackoffUntil.delete(daemonId)
-    }
+    const activeBackoffs = this.getActiveDaemonBackoffs(now)
 
     let candidates = this.listAuthenticatedDaemons()
-      .filter(c => !c.attachment.draining && (this.daemonBackoffUntil.get(c.attachment.daemonId) ?? 0) <= now)
+      .filter(c => !c.attachment.draining && (activeBackoffs.get(c.attachment.daemonId) ?? 0) <= now)
     if (candidates.length === 0)
-      return
+      return null
 
     const activeCounts = this.getActiveJobCountsByDaemon()
 
@@ -2741,6 +3851,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
     parsedQueue.sort((a, b) => (b.spec.priority ?? 0) - (a.spec.priority ?? 0) || a.row.created_at - b.row.created_at)
 
+    let earliestDeadline: number | null = null
     for (const { row, spec } of parsedQueue) {
       while (candidates.length > 0) {
         const chosen = selectBestDaemon(candidates, activeCounts, spec)
@@ -2752,13 +3863,20 @@ export class BridgeRelay extends DurableObject<Env> {
           ? { ...spec, backend: resolvedBackend }
           : spec
         if (sendDaemonFrame(chosen.socket, { _tag: 'JobAssign', job: assignedSpec })) {
-          const now = Date.now()
+          const assignNow = Date.now()
+          const claimDeadlineAt = assignNow + JOB_CLAIM_DEADLINE_MS
+          const jobDeadlineAt = assignNow + (spec.limits.timeoutSec * 1000) + JOB_DEADLINE_GRACE_MS
           this.ctx.storage.sql.exec(
-            'UPDATE jobs SET state = \'running\', daemon_id = ?, updated_at = ? WHERE id = ?',
+            'UPDATE jobs SET state = \'running\', daemon_id = ?, updated_at = ?, claim_deadline_at = ?, job_deadline_at = ? WHERE id = ?',
             chosen.attachment.daemonId,
-            now,
+            assignNow,
+            claimDeadlineAt,
+            jobDeadlineAt,
             row.id,
           )
+          const minForJob = Math.min(claimDeadlineAt, jobDeadlineAt)
+          if (earliestDeadline === null || minForJob < earliestDeadline)
+            earliestDeadline = minForJob
           activeCounts.set(chosen.attachment.daemonId, (activeCounts.get(chosen.attachment.daemonId) ?? 0) + 1)
           break
         }
@@ -2768,6 +3886,7 @@ export class BridgeRelay extends DurableObject<Env> {
         candidates = candidates.filter(c => c.socket !== chosen.socket)
       }
     }
+    return earliestDeadline
   }
 
   private hasQueuedJobs(): boolean {
@@ -2884,6 +4003,20 @@ export class BridgeRelay extends DurableObject<Env> {
   }
 }
 
+function withSanitizedInternalHeaders(
+  request: Request,
+  tenant?: { ownerId: string, pool: string },
+): Request {
+  const headers = new Headers(request.headers)
+  headers.delete(INTERNAL_TENANT_OWNER_HEADER)
+  headers.delete(INTERNAL_TENANT_POOL_HEADER)
+  if (tenant) {
+    headers.set(INTERNAL_TENANT_OWNER_HEADER, tenant.ownerId)
+    headers.set(INTERNAL_TENANT_POOL_HEADER, tenant.pool)
+  }
+  return new Request(request, { headers })
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
@@ -2895,7 +4028,98 @@ export default {
     if (pool._tag === 'Err')
       return errorResponse(400, 'invalid_request_error', pool.error)
 
-    const stub = env.BRIDGE_RELAY.getByName(pool.value)
-    return stub.fetch(request)
+    if (!isMultiTenantMode(env)) {
+      const stub = env.BRIDGE_RELAY.getByName(pool.value)
+      return stub.fetch(withSanitizedInternalHeaders(request))
+    }
+
+    const signingSecret = env.PULLD_TENANT_SIGNING_SECRET?.trim() ?? ''
+    if (!signingSecret)
+      return errorResponse(503, 'configuration_error', 'Multi-tenant signing secret is not configured.')
+
+    const bearer = parseBearerToken(request.headers.get('authorization'))
+
+    if (url.pathname === '/health' && !bearer)
+      return jsonResponse({ ok: true, mode: 'multi_tenant' }, 200)
+
+    if (url.pathname === '/webhooks/github') {
+      const stub = env.BRIDGE_RELAY.getByName(pool.value)
+      return stub.fetch(withSanitizedInternalHeaders(request))
+    }
+
+    if (url.pathname === '/ws/daemon') {
+      const daemonToken = bearer ?? url.searchParams.get('token')?.trim() ?? null
+      if (daemonToken) {
+        const verified = await verifyTenantDaemonToken(daemonToken, signingSecret)
+        if (verified._tag === 'Err')
+          return errorResponse(401, 'authentication_error', verified.error.message)
+        const doName = deriveTenantDoName(verified.value.ownerId, verified.value.pool)
+        const stub = env.BRIDGE_RELAY.getByName(doName)
+        return stub.fetch(withSanitizedInternalHeaders(request, {
+          ownerId: verified.value.ownerId,
+          pool: verified.value.pool,
+        }))
+      }
+      const queryOwnerId = url.searchParams.get('ownerId')?.trim()
+      if (queryOwnerId && /^\d{1,20}$/.test(queryOwnerId)) {
+        const doName = deriveTenantDoName(queryOwnerId, pool.value)
+        const stub = env.BRIDGE_RELAY.getByName(doName)
+        return stub.fetch(withSanitizedInternalHeaders(request, {
+          ownerId: queryOwnerId,
+          pool: pool.value,
+        }))
+      }
+      return errorResponse(401, 'authentication_error', 'Multi-tenant daemon connection requires a signed tenant token or ownerId.')
+    }
+
+    if (!bearer)
+      return errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.')
+
+    if (looksLikeTenantDaemonToken(bearer)) {
+      const verified = await verifyTenantDaemonToken(bearer, signingSecret)
+      if (verified._tag === 'Err')
+        return errorResponse(401, 'authentication_error', verified.error.message)
+      const doName = deriveTenantDoName(verified.value.ownerId, verified.value.pool)
+      const stub = env.BRIDGE_RELAY.getByName(doName)
+      return stub.fetch(withSanitizedInternalHeaders(request, {
+        ownerId: verified.value.ownerId,
+        pool: verified.value.pool,
+      }))
+    }
+
+    if (looksLikeJwt(bearer)) {
+      const oidcPolicy = buildOidcPolicy({
+        ...(env.PULLD_OIDC_ALLOWED_OWNERS ? { allowedOwners: env.PULLD_OIDC_ALLOWED_OWNERS } : {}),
+        ...(env.PULLD_OIDC_ALLOWED_REPOS ? { allowedRepos: env.PULLD_OIDC_ALLOWED_REPOS } : {}),
+        allowAnyOwner: true,
+        ...(env.PULLD_OIDC_ALLOWED_WORKFLOW_REFS ? { allowedWorkflowRefs: env.PULLD_OIDC_ALLOWED_WORKFLOW_REFS } : {}),
+        ...(env.PULLD_OIDC_ALLOWED_TRUSTED_ACTORS ? { allowedTrustedActors: env.PULLD_OIDC_ALLOWED_TRUSTED_ACTORS } : {}),
+        ...(env.PULLD_OIDC_AUDIENCE ? { audience: env.PULLD_OIDC_AUDIENCE } : {}),
+        ...(env.PULLD_OIDC_ISSUER ? { issuer: env.PULLD_OIDC_ISSUER } : {}),
+        ...(env.PULLD_OIDC_JWKS_URL ? { jwksUrl: env.PULLD_OIDC_JWKS_URL } : {}),
+        requestOrigin: url.origin,
+      })
+      if (!oidcPolicy)
+        return errorResponse(401, 'authentication_error', 'OIDC verification is not configured.')
+      const verified = await verifyGitHubOidcJwt({ token: bearer, policy: oidcPolicy })
+      if (verified._tag === 'Err') {
+        if (verified.error._tag === 'Forbidden')
+          return errorResponse(403, 'authorization_error', verified.error.message)
+        if (verified.error._tag === 'JwksUnavailable')
+          return errorResponse(503, 'service_unavailable', verified.error.message)
+        return errorResponse(401, 'authentication_error', verified.error.message)
+      }
+      const ownerId = verified.value.repositoryOwnerId
+      if (!ownerId)
+        return errorResponse(401, 'authentication_error', 'OIDC JWT is missing repository_owner_id.')
+      const doName = deriveTenantDoName(ownerId, pool.value)
+      const stub = env.BRIDGE_RELAY.getByName(doName)
+      return stub.fetch(withSanitizedInternalHeaders(request, {
+        ownerId,
+        pool: pool.value,
+      }))
+    }
+
+    return errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.')
   },
 } satisfies ExportedHandler<Env>

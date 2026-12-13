@@ -1,0 +1,347 @@
+import type { ConcreteAgentBackend, JobSpec, SafeOutputProposal, SafeOutputType } from '../../src/protocol.ts'
+import type { Result, Usage } from '../../src/types.ts'
+import { parseSafeOutputProposal } from '../../src/protocol.ts'
+import { err, isPlainObject, ok } from '../../src/types.ts'
+
+export type FallbackProvider = 'anthropic' | 'openai'
+
+export interface FallbackEnvLike {
+  PULLD_FALLBACK_API_KEY?: string
+  PULLD_FALLBACK_PROVIDER?: string
+  PULLD_FALLBACK_BASE_URL?: string
+  PULLD_FALLBACK_MODEL?: string
+}
+
+export interface FallbackConfig {
+  provider: FallbackProvider
+  apiKey: string
+  baseUrl: string
+  model: string
+}
+
+export interface FallbackExecutionResult {
+  provider: FallbackProvider
+  backend: ConcreteAgentBackend
+  model: string
+  proposals: SafeOutputProposal[]
+  usage?: Usage
+}
+
+export interface FallbackError {
+  _tag: 'FallbackError'
+  message: string
+}
+
+export const FALLBACK_ELIGIBLE_OUTPUTS: ReadonlySet<SafeOutputType> = new Set([
+  'post_review',
+  'comment',
+  'triage_issue',
+  'reply_review_comment',
+])
+
+const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com'
+const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1'
+const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-4-5'
+const DEFAULT_OPENAI_MODEL = 'gpt-4.1'
+
+const PROPOSALS_FENCE_PATTERN = /```(?:json[ \t]+)?pulld-proposals[ \t]*\r?\n([\s\S]*?)```/i
+const JSON_FENCE_PATTERN = /```json[ \t]*\r?\n([\s\S]*?)```/i
+
+function isAllowedBaseUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    const loopback = parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)
+    return (parsed.protocol === 'https:' || loopback) && !parsed.username && !parsed.password
+  }
+  catch {
+    return false
+  }
+}
+
+/**
+ * Parses operator BYO API-key sleep fallback configuration from Worker env vars.
+ * Returns `null` when fallback is disabled or misconfigured.
+ */
+export function resolveFallbackConfig(env: FallbackEnvLike): FallbackConfig | null {
+  const apiKey = env.PULLD_FALLBACK_API_KEY?.trim()
+  const rawProvider = env.PULLD_FALLBACK_PROVIDER?.trim().toLowerCase()
+  if (!apiKey || (rawProvider !== 'anthropic' && rawProvider !== 'openai'))
+    return null
+
+  const provider: FallbackProvider = rawProvider
+  const defaultBase = provider === 'anthropic' ? DEFAULT_ANTHROPIC_BASE_URL : DEFAULT_OPENAI_BASE_URL
+  const rawBase = env.PULLD_FALLBACK_BASE_URL?.trim() || defaultBase
+  if (!isAllowedBaseUrl(rawBase))
+    return null
+
+  const model = env.PULLD_FALLBACK_MODEL?.trim()
+    || (provider === 'anthropic' ? DEFAULT_ANTHROPIC_MODEL : DEFAULT_OPENAI_MODEL)
+
+  return {
+    provider,
+    apiKey,
+    baseUrl: rawBase.replace(/\/+$/, ''),
+    model,
+  }
+}
+
+/**
+ * Returns true only for read-only advisory jobs whose `allowedOutputs` are a non-empty
+ * subset of `['post_review', 'comment', 'triage_issue', 'reply_review_comment']`.
+ * Jobs requesting `propose_patch` or any write/mutation output are never executed on the Worker fallback.
+ */
+export function isFallbackEligibleJob(spec: Pick<JobSpec, 'allowedOutputs'>): boolean {
+  if (spec.allowedOutputs.length === 0)
+    return false
+  return spec.allowedOutputs.every(output => FALLBACK_ELIGIBLE_OUTPUTS.has(output))
+}
+
+function buildFallbackSystemPrompt(spec: JobSpec): string {
+  const allowed = spec.allowedOutputs.join(', ')
+  return [
+    'You are Pulld running in read-only Worker fallback mode while the operator daemon is asleep.',
+    `Repository: ${spec.repo.owner}/${spec.repo.name}`,
+    spec.repo.prNumber !== undefined ? `Pull Request: #${spec.repo.prNumber}` : '',
+    spec.repo.issueNumber !== undefined ? `Issue: #${spec.repo.issueNumber}` : '',
+    `Allowed outputs: ${allowed}. Never propose patches or file edits.`,
+    'Return your final structured output inside a single fenced block:',
+    '```json pulld-proposals',
+    '{ "proposals": [ ... ] }',
+    '```',
+  ].filter(Boolean).join('\n')
+}
+
+function extractRawProposalCandidates(text: string): unknown[] | null {
+  const candidates: string[] = []
+  const taggedMatch = PROPOSALS_FENCE_PATTERN.exec(text)
+  if (taggedMatch?.[1])
+    candidates.push(taggedMatch[1].trim())
+  const jsonFenceMatch = JSON_FENCE_PATTERN.exec(text)
+  if (jsonFenceMatch?.[1])
+    candidates.push(jsonFenceMatch[1].trim())
+  const trimmed = text.trim()
+  if (trimmed.startsWith('{') || trimmed.startsWith('['))
+    candidates.push(trimmed)
+
+  for (const snippet of candidates) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(snippet)
+    }
+    catch {
+      continue
+    }
+    if (Array.isArray(parsed))
+      return parsed
+    if (isPlainObject(parsed) && Array.isArray(parsed.proposals))
+      return parsed.proposals
+    if (isPlainObject(parsed) && typeof parsed.type === 'string')
+      return [parsed]
+  }
+  return null
+}
+
+function parseFallbackProposals(text: string, spec: JobSpec): SafeOutputProposal[] {
+  const allowedSet = new Set<SafeOutputType>(
+    spec.allowedOutputs.filter(output => FALLBACK_ELIGIBLE_OUTPUTS.has(output)),
+  )
+  const rawList = extractRawProposalCandidates(text)
+  const proposals: SafeOutputProposal[] = []
+
+  if (rawList) {
+    for (const item of rawList) {
+      const parsed = parseSafeOutputProposal(item)
+      if (parsed._tag === 'Ok' && allowedSet.has(parsed.value.type))
+        proposals.push(parsed.value)
+    }
+  }
+
+  if (proposals.length > 0)
+    return proposals
+
+  // Synthesize a clean fallback review/comment if the model replied in plain prose.
+  const body = text.trim()
+  if (!body)
+    return []
+  if (spec.repo.prNumber !== undefined && allowedSet.has('post_review')) {
+    return [{
+      type: 'post_review',
+      prNumber: spec.repo.prNumber,
+      event: 'COMMENT',
+      body: body.slice(0, 60_000),
+      comments: [],
+    }]
+  }
+  const targetNumber = spec.repo.prNumber ?? spec.repo.issueNumber
+  if (targetNumber !== undefined && allowedSet.has('comment')) {
+    return [{
+      type: 'comment',
+      target: spec.repo.prNumber !== undefined ? 'pr' : 'issue',
+      number: targetNumber,
+      body: body.slice(0, 60_000),
+    }]
+  }
+  return []
+}
+
+async function callAnthropic(
+  config: FallbackConfig,
+  system: string,
+  prompt: string,
+  fetchFn: typeof globalThis.fetch,
+  signal?: AbortSignal,
+): Promise<Result<{ text: string, usage?: Usage }, FallbackError>> {
+  let response: Response
+  try {
+    response = await fetchFn(`${config.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'x-api-key': config.apiKey,
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: config.model,
+        max_tokens: 4096,
+        system,
+        messages: [{ role: 'user', content: prompt }],
+      }),
+      ...(signal ? { signal } : {}),
+    })
+  }
+  catch (cause) {
+    const detail = cause instanceof Error && cause.message ? `: ${cause.message}` : ''
+    return err({ _tag: 'FallbackError', message: `Anthropic fallback request failed${detail}.` })
+  }
+
+  if (!response.ok)
+    return err({ _tag: 'FallbackError', message: `Anthropic fallback API returned HTTP ${response.status}.` })
+
+  let data: unknown
+  try {
+    data = await response.json()
+  }
+  catch {
+    return err({ _tag: 'FallbackError', message: 'Anthropic fallback API returned invalid JSON.' })
+  }
+
+  if (!isPlainObject(data) || !Array.isArray(data.content))
+    return err({ _tag: 'FallbackError', message: 'Anthropic fallback response missing content blocks.' })
+
+  const textParts: string[] = []
+  for (const block of data.content) {
+    if (isPlainObject(block) && block.type === 'text' && typeof block.text === 'string')
+      textParts.push(block.text)
+  }
+
+  let usage: Usage | undefined
+  if (isPlainObject(data.usage)) {
+    const inputTokens = typeof data.usage.input_tokens === 'number' && Number.isSafeInteger(data.usage.input_tokens) && data.usage.input_tokens >= 0
+      ? data.usage.input_tokens
+      : 0
+    const outputTokens = typeof data.usage.output_tokens === 'number' && Number.isSafeInteger(data.usage.output_tokens) && data.usage.output_tokens >= 0
+      ? data.usage.output_tokens
+      : 0
+    usage = { inputTokens, outputTokens, costUsd: null }
+  }
+
+  return ok({ text: textParts.join('\n').trim(), ...(usage ? { usage } : {}) })
+}
+
+async function callOpenAi(
+  config: FallbackConfig,
+  system: string,
+  prompt: string,
+  fetchFn: typeof globalThis.fetch,
+  signal?: AbortSignal,
+): Promise<Result<{ text: string, usage?: Usage }, FallbackError>> {
+  let response: Response
+  try {
+    response = await fetchFn(`${config.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${config.apiKey}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: config.model,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: prompt },
+        ],
+      }),
+      ...(signal ? { signal } : {}),
+    })
+  }
+  catch (cause) {
+    const detail = cause instanceof Error && cause.message ? `: ${cause.message}` : ''
+    return err({ _tag: 'FallbackError', message: `OpenAI fallback request failed${detail}.` })
+  }
+
+  if (!response.ok)
+    return err({ _tag: 'FallbackError', message: `OpenAI fallback API returned HTTP ${response.status}.` })
+
+  let data: unknown
+  try {
+    data = await response.json()
+  }
+  catch {
+    return err({ _tag: 'FallbackError', message: 'OpenAI fallback API returned invalid JSON.' })
+  }
+
+  if (!isPlainObject(data) || !Array.isArray(data.choices) || data.choices.length === 0)
+    return err({ _tag: 'FallbackError', message: 'OpenAI fallback response missing choices.' })
+
+  const firstChoice = isPlainObject(data.choices[0]) ? data.choices[0] : null
+  const message = firstChoice && isPlainObject(firstChoice.message) ? firstChoice.message : null
+  const text = typeof message?.content === 'string' ? message.content.trim() : ''
+
+  let usage: Usage | undefined
+  if (isPlainObject(data.usage)) {
+    const inputTokens = typeof data.usage.prompt_tokens === 'number' && Number.isSafeInteger(data.usage.prompt_tokens) && data.usage.prompt_tokens >= 0
+      ? data.usage.prompt_tokens
+      : 0
+    const outputTokens = typeof data.usage.completion_tokens === 'number' && Number.isSafeInteger(data.usage.completion_tokens) && data.usage.completion_tokens >= 0
+      ? data.usage.completion_tokens
+      : 0
+    usage = { inputTokens, outputTokens, costUsd: null }
+  }
+
+  return ok({ text, ...(usage ? { usage } : {}) })
+}
+
+/**
+ * Executes an eligible read-only advisory job directly against the operator's configured
+ * Anthropic or OpenAI API key when zero local daemons are connected.
+ */
+export async function executeFallbackJob(options: {
+  spec: JobSpec
+  config: FallbackConfig
+  fetch?: typeof globalThis.fetch
+  signal?: AbortSignal
+}): Promise<Result<FallbackExecutionResult, FallbackError>> {
+  if (!isFallbackEligibleJob(options.spec)) {
+    return err({
+      _tag: 'FallbackError',
+      message: 'Job is not eligible for read-only Worker sleep fallback.',
+    })
+  }
+
+  const fetchFn = options.fetch ?? globalThis.fetch
+  const system = buildFallbackSystemPrompt(options.spec)
+  const providerRes = options.config.provider === 'anthropic'
+    ? await callAnthropic(options.config, system, options.spec.prompt, fetchFn, options.signal)
+    : await callOpenAi(options.config, system, options.spec.prompt, fetchFn, options.signal)
+
+  if (providerRes._tag === 'Err')
+    return providerRes
+
+  const proposals = parseFallbackProposals(providerRes.value.text, options.spec)
+  return ok({
+    provider: options.config.provider,
+    backend: options.config.provider === 'anthropic' ? 'claude' : 'codex',
+    model: options.config.model,
+    proposals,
+    ...(providerRes.value.usage ? { usage: providerRes.value.usage } : {}),
+  })
+}

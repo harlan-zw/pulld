@@ -17,6 +17,8 @@ const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false })
 export interface OidcPolicy {
   allowedOwners: ReadonlySet<string>
   allowedRepos: ReadonlySet<string>
+  /** When true (multi-tenant universal relay mode), accepts any GitHub Actions OIDC JWT carrying a numeric repository_owner_id. */
+  allowAnyOwner?: boolean
   allowedWorkflowRefs?: ReadonlySet<string>
   allowedTrustedActors: readonly string[]
   audience: string
@@ -29,6 +31,7 @@ export interface VerifiedOidcIdentity {
   repository: string
   owner: string
   subject: string
+  repositoryOwnerId?: string
   repositoryId?: string
   headRepositoryId?: string
   headRepository?: string
@@ -40,6 +43,21 @@ export interface VerifiedOidcIdentity {
   baseRef?: string
   runId?: string
 }
+
+export interface TenantDaemonTokenClaims {
+  v: 1
+  ownerId: string
+  ownerLogin: string
+  pool: string
+  iat: number
+  exp?: number
+  jti?: string
+}
+
+export type TenantTokenError
+  = | { _tag: 'InvalidToken', message: string }
+    | { _tag: 'ExpiredToken', message: string }
+    | { _tag: 'Forbidden', message: string }
 
 export type OidcVerifyError
   = | { _tag: 'InvalidToken', message: string }
@@ -95,6 +113,7 @@ function optionalNonEmptyString(value: unknown): string | undefined {
 export function buildOidcPolicy(options: {
   allowedOwners?: string
   allowedRepos?: string
+  allowAnyOwner?: boolean
   allowedWorkflowRefs?: string
   allowedTrustedActors?: string
   audience?: string
@@ -104,7 +123,7 @@ export function buildOidcPolicy(options: {
 }): OidcPolicy | null {
   const allowedOwners = parseCsvSet(options.allowedOwners)
   const allowedRepos = parseCsvSet(options.allowedRepos)
-  if (allowedOwners.size === 0 && allowedRepos.size === 0)
+  if (!options.allowAnyOwner && allowedOwners.size === 0 && allowedRepos.size === 0)
     return null
   const allowedWorkflowRefs = parseCsvSet(options.allowedWorkflowRefs)
   const allowedTrustedActors = [...parseCsvSet(options.allowedTrustedActors)]
@@ -114,6 +133,7 @@ export function buildOidcPolicy(options: {
   return {
     allowedOwners,
     allowedRepos,
+    ...(options.allowAnyOwner ? { allowAnyOwner: true } : {}),
     ...(allowedWorkflowRefs.size > 0 ? { allowedWorkflowRefs } : {}),
     allowedTrustedActors,
     audience,
@@ -440,9 +460,26 @@ export async function verifyGitHubOidcJwt(options: VerifyOidcJwtOptions): Promis
 
   const repoLower = repository.toLowerCase()
   const ownerLower = claimedOwner.toLowerCase()
-  const allowed = options.policy.allowedRepos.has(repoLower) || options.policy.allowedOwners.has(ownerLower)
-  if (!allowed)
-    return err({ _tag: 'Forbidden', message: `Repository ${repository} is not authorized to use this relay.` })
+  const repositoryOwnerId = typeof payload.repository_owner_id === 'number' && Number.isSafeInteger(payload.repository_owner_id)
+    ? String(payload.repository_owner_id)
+    : optionalNonEmptyString(payload.repository_owner_id)
+
+  if (options.policy.allowAnyOwner) {
+    if (!repositoryOwnerId || !/^\d{1,20}$/.test(repositoryOwnerId))
+      return err({ _tag: 'InvalidToken', message: 'OIDC JWT is missing a valid numeric repository_owner_id claim for multi-tenant mode.' })
+    if (
+      (options.policy.allowedRepos.size > 0 || options.policy.allowedOwners.size > 0)
+      && !options.policy.allowedRepos.has(repoLower)
+      && !options.policy.allowedOwners.has(ownerLower)
+    ) {
+      return err({ _tag: 'Forbidden', message: `Repository ${repository} is not authorized to use this relay.` })
+    }
+  }
+  else {
+    const allowed = options.policy.allowedRepos.has(repoLower) || options.policy.allowedOwners.has(ownerLower)
+    if (!allowed)
+      return err({ _tag: 'Forbidden', message: `Repository ${repository} is not authorized to use this relay.` })
+  }
 
   const workflowRef = optionalNonEmptyString(payload.job_workflow_ref)
 
@@ -472,6 +509,7 @@ export async function verifyGitHubOidcJwt(options: VerifyOidcJwtOptions): Promis
     repository,
     owner: claimedOwner,
     subject,
+    ...(repositoryOwnerId !== undefined ? { repositoryOwnerId } : {}),
     ...(repositoryId !== undefined ? { repositoryId } : {}),
     ...(headRepositoryId !== undefined ? { headRepositoryId } : {}),
     ...(headRepository !== undefined ? { headRepository } : {}),
@@ -482,5 +520,143 @@ export async function verifyGitHubOidcJwt(options: VerifyOidcJwtOptions): Promis
     ...(headRef !== undefined ? { headRef } : {}),
     ...(baseRef !== undefined ? { baseRef } : {}),
     ...(runId !== undefined ? { runId } : {}),
+  })
+}
+
+const TENANT_TOKEN_PREFIX = 'pt1'
+const TENANT_OWNER_ID_PATTERN = /^\d{1,20}$/
+const TENANT_OWNER_LOGIN_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}$/i
+const TENANT_POOL_PATTERN = /^[\w.-]{1,64}$/
+
+function encodeBase64Url(bytes: Uint8Array): string {
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++)
+    binary += String.fromCharCode(bytes[i]!)
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function constantTimeBytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  let diff = a.length ^ b.length
+  const len = Math.min(a.length, b.length)
+  for (let i = 0; i < len; i++)
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0)
+  return diff === 0
+}
+
+export function looksLikeTenantDaemonToken(token: string): boolean {
+  return token.startsWith(`${TENANT_TOKEN_PREFIX}.`) && token.length <= 4096
+}
+
+export function deriveTenantDoName(ownerId: string, pool: string): string {
+  return `tenant:${ownerId.trim()}:${pool.trim()}`
+}
+
+async function computeTenantHmac(signingInput: string, secret: string): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+  const sig = await crypto.subtle.sign('HMAC', key, textEncoder.encode(signingInput))
+  return new Uint8Array(sig)
+}
+
+/**
+ * Signs a multi-tenant daemon token bound to a GitHub `ownerId`, `ownerLogin`, and `pool`.
+ */
+export async function signTenantDaemonToken(
+  claims: Omit<TenantDaemonTokenClaims, 'v'> & { v?: 1 },
+  secret: string,
+): Promise<string> {
+  if (!secret.trim())
+    throw new Error('Tenant signing secret is required.')
+  if (!TENANT_OWNER_ID_PATTERN.test(claims.ownerId))
+    throw new Error('Tenant ownerId must be a numeric GitHub owner ID.')
+  if (!TENANT_OWNER_LOGIN_PATTERN.test(claims.ownerLogin))
+    throw new Error('Tenant ownerLogin must be a valid GitHub login.')
+  if (!TENANT_POOL_PATTERN.test(claims.pool))
+    throw new Error('Tenant pool must be a valid pool name.')
+
+  const normalized: TenantDaemonTokenClaims = {
+    v: 1,
+    ownerId: claims.ownerId.trim(),
+    ownerLogin: claims.ownerLogin.trim().toLowerCase(),
+    pool: claims.pool.trim(),
+    iat: Math.floor(claims.iat),
+    ...(claims.exp !== undefined ? { exp: Math.floor(claims.exp) } : {}),
+    ...(claims.jti !== undefined ? { jti: claims.jti.trim() } : {}),
+  }
+  const payloadSeg = encodeBase64Url(textEncoder.encode(JSON.stringify(normalized)))
+  const signingInput = `${TENANT_TOKEN_PREFIX}.${payloadSeg}`
+  const mac = await computeTenantHmac(signingInput, secret)
+  return `${signingInput}.${encodeBase64Url(mac)}`
+}
+
+/**
+ * Verifies an HMAC-SHA256 signed multi-tenant daemon token (`pt1.<payload>.<sig>`).
+ */
+export async function verifyTenantDaemonToken(
+  token: string,
+  secret: string,
+  nowMs: () => number = Date.now,
+): Promise<Result<TenantDaemonTokenClaims, TenantTokenError>> {
+  if (!secret.trim())
+    return err({ _tag: 'InvalidToken', message: 'Multi-tenant signing secret is not configured.' })
+  if (!looksLikeTenantDaemonToken(token))
+    return err({ _tag: 'InvalidToken', message: 'Token is not a valid tenant daemon token.' })
+
+  const parts = token.split('.')
+  if (parts.length !== 3 || parts[0] !== TENANT_TOKEN_PREFIX || !parts[1] || !parts[2])
+    return err({ _tag: 'InvalidToken', message: 'Malformed tenant daemon token.' })
+
+  const sigBytes = decodeBase64Url(parts[2])
+  if (!sigBytes || sigBytes.byteLength !== 32)
+    return err({ _tag: 'InvalidToken', message: 'Invalid tenant daemon token signature encoding.' })
+
+  const expectedMac = await computeTenantHmac(`${parts[0]}.${parts[1]}`, secret)
+  if (!constantTimeBytesEqual(expectedMac, sigBytes))
+    return err({ _tag: 'InvalidToken', message: 'Tenant daemon token signature verification failed.' })
+
+  const payload = decodeJwtJson(parts[1])
+  if (!payload || payload.v !== 1)
+    return err({ _tag: 'InvalidToken', message: 'Tenant daemon token payload is invalid.' })
+
+  const ownerId = optionalNonEmptyString(payload.ownerId)
+  const ownerLogin = optionalNonEmptyString(payload.ownerLogin)?.toLowerCase()
+  const pool = optionalNonEmptyString(payload.pool)
+  if (!ownerId || !TENANT_OWNER_ID_PATTERN.test(ownerId))
+    return err({ _tag: 'InvalidToken', message: 'Tenant daemon token has invalid ownerId.' })
+  if (!ownerLogin || !TENANT_OWNER_LOGIN_PATTERN.test(ownerLogin))
+    return err({ _tag: 'InvalidToken', message: 'Tenant daemon token has invalid ownerLogin.' })
+  if (!pool || !TENANT_POOL_PATTERN.test(pool))
+    return err({ _tag: 'InvalidToken', message: 'Tenant daemon token has invalid pool.' })
+  if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat))
+    return err({ _tag: 'InvalidToken', message: 'Tenant daemon token has invalid iat.' })
+
+  const nowSec = Math.floor(nowMs() / 1000)
+  if (payload.iat > nowSec + CLOCK_SKEW_SECONDS)
+    return err({ _tag: 'InvalidToken', message: 'Tenant daemon token issued-at timestamp is in the future.' })
+
+  let exp: number | undefined
+  if (payload.exp !== undefined) {
+    if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp))
+      return err({ _tag: 'InvalidToken', message: 'Tenant daemon token has invalid exp.' })
+    if (nowSec >= payload.exp + CLOCK_SKEW_SECONDS)
+      return err({ _tag: 'ExpiredToken', message: 'Tenant daemon token has expired.' })
+    exp = payload.exp
+  }
+
+  const jti = optionalNonEmptyString(payload.jti)
+
+  return ok({
+    v: 1,
+    ownerId,
+    ownerLogin,
+    pool,
+    iat: payload.iat,
+    ...(exp !== undefined ? { exp } : {}),
+    ...(jti !== undefined ? { jti } : {}),
   })
 }
