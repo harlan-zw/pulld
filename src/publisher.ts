@@ -93,11 +93,28 @@ export function validateProposalPolicy(
         message: 'Patch proposal cannot contain binary patches (GIT binary patch).',
       })
     }
-    if (/^new (?:file )?mode 120000$/m.test(normalizedDiff)) {
-      return err({
-        _tag: 'Authorization',
-        message: 'Patch proposal cannot create or modify symlinks (mode 120000).',
-      })
+    const modeHeaderPattern = /^(?:(?:(?:new|deleted)(?: file)?|old) mode|index [0-9a-f]{4,64}\.\.[0-9a-f]{4,64})[ \t]+([0-7]+)[ \t]*$/gim
+    for (const match of normalizedDiff.matchAll(modeHeaderPattern)) {
+      const modeStr = match[1]!
+      const modeVal = Number.parseInt(modeStr, 8)
+      if ((modeVal & 0o170000) === 0o120000) {
+        return err({
+          _tag: 'Authorization',
+          message: `Patch proposal cannot create or modify symlinks (mode ${modeStr}).`,
+        })
+      }
+      if ((modeVal & 0o170000) === 0o160000) {
+        return err({
+          _tag: 'Authorization',
+          message: `Patch proposal cannot create or modify gitlinks (mode ${modeStr}).`,
+        })
+      }
+      if (modeVal !== 0o100644 && modeVal !== 0o100755) {
+        return err({
+          _tag: 'Authorization',
+          message: `Patch proposal cannot use non-regular file mode (${modeStr}).`,
+        })
+      }
     }
     const paths = extractPatchPaths(proposal.diff)
     if (paths.length === 0) {

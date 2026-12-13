@@ -588,6 +588,8 @@ export interface WorkflowLatestVerdictEntry {
   path: string
   latest: WorkflowVerdictRunEntry | null
   latestNonSkipped: WorkflowVerdictRunEntry | null
+  latestOnBranch?: WorkflowVerdictRunEntry
+  latestNonSkippedOnBranch?: WorkflowVerdictRunEntry
 }
 
 export type WorkflowVerdictsSnapshotSection
@@ -868,6 +870,7 @@ function compareSnapshotRunsDesc(
 function buildLatestByWorkflowSection(
   input: BuildWorkflowRunsSnapshotInput,
   serverUrl: string,
+  options?: { includeMainRunsPayload?: boolean },
 ): WorkflowVerdictsSnapshotSection | undefined {
   if (input.latestByWorkflowUnavailableReason !== undefined) {
     return {
@@ -903,26 +906,41 @@ function buildLatestByWorkflowSection(
     ? input.allRunsPayload.total_count > input.allRunsPayload.workflow_runs.length
     : input.allRunsPayload.workflow_runs.length >= WORKFLOW_VERDICTS_RUNS_PAGE_SIZE
 
-  for (const raw of input.allRunsPayload.workflow_runs) {
-    const parsed = parseVerdictRun(raw, expectedRepoLower, serverUrl, input.repository)
-    if (parsed.status === 'skip')
-      continue
-    if (parsed.status === 'malformed') {
-      truncated = true
-      continue
-    }
-    if (parsed.truncated)
-      truncated = true
-
-    let targetWorkflowId: number | null = null
-    if (parsed.workflowId !== null && workflowById.has(parsed.workflowId))
-      targetWorkflowId = parsed.workflowId
-    else if (parsed.workflowId === null && parsed.path !== null)
-      targetWorkflowId = workflowIdByPath.get(parsed.path) ?? null
-
-    if (targetWorkflowId !== null)
-      runsByWorkflowId.get(targetWorkflowId)?.set(parsed.run.id, parsed.run)
+  const upsertRun = (bucket: Map<number, WorkflowVerdictRunEntry> | undefined, run: WorkflowVerdictRunEntry): void => {
+    if (!bucket)
+      return
+    const existing = bucket.get(run.id)
+    if (existing && Date.parse(run.updated_at) < Date.parse(existing.updated_at))
+      return
+    bucket.set(run.id, run)
   }
+
+  const ingestRunsPayload = (runs: readonly unknown[]): void => {
+    for (const raw of runs) {
+      const parsed = parseVerdictRun(raw, expectedRepoLower, serverUrl, input.repository)
+      if (parsed.status === 'skip')
+        continue
+      if (parsed.status === 'malformed') {
+        truncated = true
+        continue
+      }
+      if (parsed.truncated)
+        truncated = true
+
+      let targetWorkflowId: number | null = null
+      if (parsed.workflowId !== null && workflowById.has(parsed.workflowId))
+        targetWorkflowId = parsed.workflowId
+      else if (parsed.workflowId === null && parsed.path !== null)
+        targetWorkflowId = workflowIdByPath.get(parsed.path) ?? null
+
+      if (targetWorkflowId !== null)
+        upsertRun(runsByWorkflowId.get(targetWorkflowId), parsed.run)
+    }
+  }
+
+  ingestRunsPayload(input.allRunsPayload.workflow_runs)
+  if (options?.includeMainRunsPayload !== false && isPlainObject(input.payload) && Array.isArray(input.payload.workflow_runs))
+    ingestRunsPayload(input.payload.workflow_runs)
 
   if (input.perWorkflowRunsPayloads) {
     for (const [workflowId, perWorkflowPayload] of input.perWorkflowRunsPayloads) {
@@ -949,7 +967,7 @@ function buildLatestByWorkflowSection(
           continue
         if (parsed.truncated)
           truncated = true
-        bucket.set(parsed.run.id, parsed.run)
+        upsertRun(bucket, parsed.run)
       }
     }
   }
@@ -958,7 +976,11 @@ function buildLatestByWorkflowSection(
     const sorted = [...(runsByWorkflowId.get(wf.id)?.values() ?? [])].sort(compareSnapshotRunsDesc)
     const latest = sorted[0] ?? null
     const matchedNonSkipped = sorted.find(isNonSkippedVerdict) ?? null
-    if (matchedNonSkipped === null) {
+    const branchRuns = sorted.filter(run => run.head_branch === input.branch)
+    const latestBranchRun = branchRuns[0] ?? null
+    const latestNonSkippedBranchRun = branchRuns.find(isNonSkippedVerdict) ?? null
+    const hasUnresolvedBranchVerdict = latestBranchRun !== null && latestNonSkippedBranchRun === null
+    if (matchedNonSkipped === null || hasUnresolvedBranchVerdict) {
       if (perWorkflowHasMore.has(wf.id)) {
         if (perWorkflowHasMore.get(wf.id))
           truncated = true
@@ -975,6 +997,12 @@ function buildLatestByWorkflowSection(
       latestNonSkipped: matchedNonSkipped
         ? (matchedNonSkipped === latest ? { ...matchedNonSkipped } : matchedNonSkipped)
         : null,
+      ...(latestBranchRun !== null && latestBranchRun.id !== latest?.id
+        ? { latestOnBranch: { ...latestBranchRun } }
+        : {}),
+      ...(latestNonSkippedBranchRun !== null && latestNonSkippedBranchRun.id !== matchedNonSkipped?.id
+        ? { latestNonSkippedOnBranch: { ...latestNonSkippedBranchRun } }
+        : {}),
     }
   })
 
@@ -1307,25 +1335,49 @@ export async function collectMainBranchWorkflowRunsSnapshot(
     workflowsPayload: workflowsRes.payload,
     allRunsPayload: allRunsRes.payload,
     maxWorkflows,
-  }, serverUrl)
+  }, serverUrl, { includeMainRunsPayload: false })
+
+  const initialVerdictsWithMain = buildLatestByWorkflowSection({
+    repository,
+    branch,
+    observedAt,
+    payload: mainRunsRes.payload,
+    workflowsPayload: workflowsRes.payload,
+    allRunsPayload: allRunsRes.payload,
+    maxWorkflows,
+  }, serverUrl, { includeMainRunsPayload: true })
 
   if (initialVerdicts?._tag === 'Available' && maxFallbackFetches > 0) {
-    const missingVerdictWorkflowIds = initialVerdicts.entries
-      .filter(entry => entry.latestNonSkipped === null)
-      .map(entry => entry.workflowId)
+    const withMainById = new Map(
+      (initialVerdictsWithMain?._tag === 'Available' ? initialVerdictsWithMain.entries : []).map(e => [e.workflowId, e]),
+    )
+    const fallbackTargets: Array<{ workflowId: number, branchScoped: boolean }> = []
+    for (const entry of initialVerdicts.entries) {
+      if (entry.latestNonSkipped === null) {
+        fallbackTargets.push({ workflowId: entry.workflowId, branchScoped: false })
+        continue
+      }
+      const combined = withMainById.get(entry.workflowId) ?? entry
+      const hasBranchRun = combined.latest?.head_branch === branch || combined.latestOnBranch !== undefined
+      const hasBranchVerdict = combined.latestNonSkipped?.head_branch === branch || combined.latestNonSkippedOnBranch !== undefined
+      if (hasBranchRun && !hasBranchVerdict)
+        fallbackTargets.push({ workflowId: entry.workflowId, branchScoped: true })
+    }
 
-    if (missingVerdictWorkflowIds.length > maxFallbackFetches)
+    if (fallbackTargets.length > maxFallbackFetches)
       fallbackTruncated = true
 
-    const toFetch = missingVerdictWorkflowIds.slice(0, maxFallbackFetches)
+    const toFetch = fallbackTargets.slice(0, maxFallbackFetches)
     for (let i = 0; i < toFetch.length; i += WORKFLOW_VERDICTS_FALLBACK_CONCURRENCY) {
       if (signal.aborted) {
         fallbackTruncated = true
         break
       }
       const batch = toFetch.slice(i, i + WORKFLOW_VERDICTS_FALLBACK_CONCURRENCY)
-      const batchResults = await Promise.all(batch.map(async (workflowId) => {
-        const wfRunsUrl = `${apiUrl}/repos/${repository}/actions/workflows/${workflowId}/runs?per_page=${WORKFLOW_VERDICTS_FALLBACK_PER_PAGE}`
+      const batchResults = await Promise.all(batch.map(async ({ workflowId, branchScoped }) => {
+        const wfRunsUrl = branchScoped
+          ? `${apiUrl}/repos/${repository}/actions/workflows/${workflowId}/runs?branch=${encodeURIComponent(branch)}&per_page=${WORKFLOW_VERDICTS_FALLBACK_PER_PAGE}`
+          : `${apiUrl}/repos/${repository}/actions/workflows/${workflowId}/runs?per_page=${WORKFLOW_VERDICTS_FALLBACK_PER_PAGE}`
         const res = await fetchGitHubSnapshotJson(wfRunsUrl, 'GitHub workflow runs', token, fetchFn, signal)
         return { workflowId, res }
       }))

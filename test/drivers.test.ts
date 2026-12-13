@@ -188,7 +188,8 @@ describe('proposals & prompts', () => {
     expect(prompt).toContain('```pulld-proposals')
     expect(prompt).toContain('comment')
     expect(prompt).toContain('propose_patch')
-    expect(prompt).toContain('git diff')
+    expect(prompt).toContain('diff --git')
+    expect(prompt).not.toContain('omit `diff` so the daemon can capture `git diff`')
     expect(prompt).toContain('no `.git` directory')
     expect(prompt).toContain('.pulld-diff.patch')
     expect(prompt).toContain('.pulld-incremental.patch')
@@ -544,9 +545,20 @@ describe('proposals & prompts', () => {
     const diff = '--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-x\n+y\n'
 
     expect(extractProposalsFromText(text, ['propose_patch'])).toEqual([])
+    const parsedWithoutWorkspaceDiff = parseProposalsFromText(text, ['propose_patch'])
+    expect(parsedWithoutWorkspaceDiff._tag).toBe('Empty')
+    if (parsedWithoutWorkspaceDiff._tag === 'Empty') {
+      expect(parsedWithoutWorkspaceDiff.hadProposalsBlock).toBe(true)
+      expect(parsedWithoutWorkspaceDiff.rejectedReasons?.some(r => r.includes('propose_patch'))).toBe(true)
+    }
     expect(extractProposalsFromText(text, ['propose_patch'], { workspaceDiff: diff })).toEqual([
       { type: 'propose_patch', title: 'Fix lint', body: 'Clean up', diff },
     ])
+
+    const patchPrompt = buildDriverSystemPrompt(makeJob({
+      allowedOutputs: ['propose_patch'],
+    }))
+    expect(patchPrompt).not.toContain('omit `diff` so the daemon can capture `git diff`')
   })
 
   it('formats verification feedback cleanly for resume', () => {

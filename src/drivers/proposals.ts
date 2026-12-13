@@ -181,7 +181,7 @@ export function buildDriverSystemPrompt(
   if (allowed.includes('propose_patch')) {
     sections.push(
       '',
-      'If you edited files inside the workspace for a `propose_patch` proposal, you may include an explicit unified `diff` or omit `diff` so the daemon can capture `git diff` from the workspace.',
+      'Every `propose_patch` proposal must include a non-empty unified `diff` string (`diff --git a/... b/...`). Do not omit `diff`: the sandbox has no `.git` directory and cannot capture a workspace diff automatically.',
       'To stack PR #2 on top of PR #1, set `baseBranch` on PR #2 to PR #1\'s `branchName` (or an existing open same-repo PR\'s `headRefName`) and emit PR #1 before PR #2 in `proposals`.',
       'The daemon sandbox starts without `node_modules` or `gh` credentials. Do not download Node or pnpm tarballs or run full project builds inside scratch directories; emit `propose_patch` directly so GitHub Actions installs dependencies and runs the authoritative `verify` loop (with warm retry rounds). Only run lightweight local checks when the required binary is already on `PATH`.',
     )
@@ -199,7 +199,7 @@ export const MALFORMED_PROPOSALS_DIAGNOSTIC = 'Malformed pulld-proposals JSON; r
 
 export type ProposalExtractionResult
   = | { _tag: 'Extracted', proposals: SafeOutputProposal[], recovered: boolean }
-    | { _tag: 'Empty', hadProposalsBlock: boolean }
+    | { _tag: 'Empty', hadProposalsBlock: boolean, rejectedReasons?: string[] }
     | { _tag: 'Malformed', reason: string }
 
 const MAX_RECOVERABLE_STRAY_CLOSERS = 2
@@ -467,6 +467,7 @@ export function parseProposalsFromText(
     ? options.workspaceDiff
     : undefined
   const validated: SafeOutputProposal[] = []
+  const rejectedReasons: string[] = []
 
   for (const item of extracted.proposals) {
     let candidate: unknown = item
@@ -480,12 +481,24 @@ export function parseProposalsFromText(
     }
 
     const parsed = parseSafeOutputProposal(candidate)
-    if (parsed._tag === 'Ok' && (allowedSet.has(parsed.value.type) || parsed.value.type === 'report_harness_issue'))
-      validated.push(parsed.value)
+    if (parsed._tag === 'Ok') {
+      if (allowedSet.has(parsed.value.type) || parsed.value.type === 'report_harness_issue')
+        validated.push(parsed.value)
+      else
+        rejectedReasons.push(`Output type "${parsed.value.type}" is not permitted by allowedOutputs.`)
+    }
+    else {
+      rejectedReasons.push(parsed.error.message)
+    }
   }
 
-  if (validated.length === 0)
-    return { _tag: 'Empty', hadProposalsBlock: true }
+  if (validated.length === 0) {
+    return {
+      _tag: 'Empty',
+      hadProposalsBlock: true,
+      ...(rejectedReasons.length > 0 ? { rejectedReasons } : {}),
+    }
+  }
 
   return {
     _tag: 'Extracted',
