@@ -142,6 +142,10 @@ describe('pulld action v1', () => {
     ['clean', 'superseded during label creation', null],
     ['clean', 'superseded during label write', 'blocked'],
     ['clean', 'merge self only', 'ready'],
+    ['clean', 'required merge job failed', 'blocked'],
+    ['clean', 'head changed during write', null],
+    ['clean', 'base changed during write', null],
+    ['clean', 'merge changed during write', null],
     ['untrusted comment', 'passed', null],
     ['repair', 'passed', null],
     ['publish failed', 'passed', null],
@@ -154,7 +158,7 @@ describe('pulld action v1', () => {
     const labels = new Set(['bug', 'pulld:review', 'harlan-agent-auto-merge', 'pulld:ready'])
     const writes: string[] = []
     const reused = scenario === 'already reviewed' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
-    const mergeSha = 'c'.repeat(40)
+    let mergeSha = 'c'.repeat(40)
     const runUrl = 'https://github.com/owner/repo/actions/runs/123'
     const base = { ref: 'main', sha: 'b'.repeat(40) }
     const workspaceDir = scenario !== 'no workspace' && scenario !== 'missing files' ? await mkdtemp(join(tmpdir(), 'pulld-review-policy-')) : undefined
@@ -216,10 +220,12 @@ describe('pulld action v1', () => {
           return Response.json({ protection: { required_status_checks: { checks: [] } } })
         return Response.json({ protection: { required_status_checks: { checks: [
           { context: 'test', app_id: 12 },
-          ...(ci.endsWith('namesake') ? [{ context: 'review / pulld', app_id: 42 }] : []),
+          ...(ci.endsWith('namesake') || ci === 'required merge job failed' ? [{ context: 'review / pulld', app_id: 42 }] : []),
         ] } } })
       }
       if (path === `/commits/${mergeSha}/check-runs`) {
+        if (ci === 'required merge job failed')
+          return Response.json({ check_runs: [{ name: 'review / pulld', status: 'completed', conclusion: 'failure', app: { id: 42, slug: 'github-actions' }, details_url: `${runUrl}/job/2` }] })
         if (ci === 'merge self only')
           return Response.json({ check_runs: [{ name: 'review / pulld', status: 'in_progress', app: { slug: 'github-actions' }, details_url: `${runUrl}/job/2` }] })
         if (ci === 'merge unreadable')
@@ -241,6 +247,7 @@ describe('pulld action v1', () => {
         const running = late && checks++ === 0
         return Response.json({ check_runs: [
           { name: 'pulld / pulld', status: 'in_progress', app: { slug: 'github-actions' }, details_url: `${runUrl}/job/1` },
+          ...(ci === 'required merge job failed' ? [{ name: 'review / pulld', app: { id: 42 }, status: 'completed', conclusion: 'success' }] : []),
           ...(ci === 'failed namesake' ? [{ name: 'review / pulld', app: { id: 42 }, status: 'completed', conclusion: 'failure' }] : []),
           ...(ci === 'missing'
             ? []
@@ -266,6 +273,14 @@ describe('pulld action v1', () => {
       if (method === 'POST' && path === '/labels')
         return Response.json(body, { status: 201 })
       if (method === 'POST' && path === '/issues/47/labels') {
+        if (body.labels.includes('pulld:ready')) {
+          if (ci === 'head changed during write')
+            liveHead = 'd'.repeat(40)
+          if (ci === 'base changed during write')
+            base.sha = 'e'.repeat(40)
+          if (ci === 'merge changed during write')
+            mergeSha = 'f'.repeat(40)
+        }
         if (ci === 'superseded during label write' && body.labels.includes('pulld:ready'))
           supersede()
         for (const name of body.labels) {

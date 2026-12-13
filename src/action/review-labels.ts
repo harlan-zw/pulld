@@ -123,9 +123,14 @@ export function createReviewLabels(target: ReviewTarget) {
     const added = await github.request('comment', issueLabels, { method: 'POST', body: { labels: [next] } })
     if (added._tag === 'Err')
       return warn(added.error.message)
-    // GitHub cannot condition a label write on a comment version. Withdraw a raced Ready label.
-    if (next === 'pulld:ready' && review && await readOverview(review.id) !== review.body)
-      await remove(next)
+    // GitHub cannot condition a label write on the revision or comment version.
+    if (next === 'pulld:ready' && review) {
+      const [after, body] = await Promise.all([current(), readOverview(review.id)])
+      if (!after?.eligible || after.base !== live.base || after.mergeSha !== checkedMerge
+        || after.names.some(name => name !== next) || body !== review.body) {
+        await remove(next)
+      }
+    }
   }
 
   const settle = async (overviewId: number, reviewCheckId?: number) => {
@@ -167,9 +172,10 @@ export function createReviewLabels(target: ReviewTarget) {
       const external = (run: Run) => !ownReview(run)
         && !(reviewJob(run) && run.detailsUrl && reviewUrls.has(run.detailsUrl.split('/job/')[0]!))
       // Select the test merge only when it has CI of its own. Preserve all required contexts.
-      const evidence = merge && (merge.checkRuns.some(external) || merge.commitStatuses.length) ? merge : head
-      const checkRuns = evidence.checkRuns.filter(run => external(run)
-        || (requiredContexts._tag === 'Known' && requiredContexts.contexts.includes(run.name)))
+      const counts = (run: Run) => external(run)
+        || (requiredContexts._tag === 'Known' && requiredContexts.contexts.includes(run.name.trim()))
+      const evidence = merge && (merge.checkRuns.some(counts) || merge.commitStatuses.length) ? merge : head
+      const checkRuns = evidence.checkRuns.filter(counts)
       const { commitStatuses } = evidence
       const { status: ci } = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts, excludePulld: false })
       if (ci === 'failed')
