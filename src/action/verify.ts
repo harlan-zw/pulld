@@ -4,7 +4,7 @@ import type { Result } from '../types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix as posixPath, relative, resolve } from 'node:path'
@@ -30,7 +30,7 @@ import { probeBwrapAvailable } from '../process-runner.ts'
 import { isProtectedPath } from '../profile.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
 import { resolvePatchBranchName } from '../publisher.ts'
-import { isPermittedHostPath } from '../sandbox.ts'
+import { FORBIDDEN_HOST_SUFFIXES } from '../sandbox.ts'
 import { err, ok } from '../types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -320,6 +320,40 @@ const SAFE_VERIFY_CACHE_SUBDIRS = [
   'turbo',
 ] as const
 
+const VERIFY_TOOLCHAIN_BIN_FILES = new Set<string>([
+  'node',
+  'npm',
+  'npx',
+  'pnpm',
+  'pnpx',
+  'pn',
+  'pnx',
+  'yarn',
+  'yarnpkg',
+  'bun',
+  'bunx',
+  'corepack',
+  'cargo',
+  'rustc',
+  'rustup',
+  'rustfmt',
+  'cargo-clippy',
+  'clippy-driver',
+  'go',
+  'gofmt',
+  'python',
+  'python3',
+  'pip',
+  'pip3',
+  'uv',
+  'uvx',
+  'tsc',
+  'tsx',
+  'vitest',
+  'eslint',
+  'oxlint',
+])
+
 const VERIFY_TOOLCHAIN_BINARIES = [
   'node',
   'npm',
@@ -335,6 +369,45 @@ const VERIFY_TOOLCHAIN_BINARIES = [
   'python3',
   'uv',
 ] as const
+
+const SAFE_TOOLCHAIN_ROOT_SUBDIRS = [
+  'lib',
+  'lib64',
+  'include',
+  'node_modules',
+  'nodejs',
+  'nodejs_current',
+  'store',
+  'global',
+  'package-manager-store',
+  'toolchains',
+  'pkg',
+  'releases',
+  'v1',
+  'cache',
+  'install/cache',
+] as const
+
+const SAFE_TOOLCHAIN_ROOT_FILES = [
+  'package.json',
+  'pyvenv.cfg',
+  'settings.toml',
+  'lastKnownGood.json',
+] as const
+
+const CREDENTIAL_ENTRY_NAMES = new Set<string>([
+  'credentials',
+  'credentials.toml',
+  'credentials.json',
+  '.credentials.json',
+  'auth.json',
+  'hosts.yml',
+  'plugin-secrets.json',
+  'id_rsa',
+  'id_ed25519',
+  'id_ecdsa',
+  'id_dsa',
+])
 
 const VERIFY_TOOLCHAIN_ENV_KEYS = [
   'RUSTUP_HOME',
@@ -355,6 +428,37 @@ function tryRealpath(targetPath: string): string {
 function isWithinOrEqual(candidate: string, root: string): boolean {
   const rel = relative(root, candidate)
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+function isCredentialEntryName(name: string): boolean {
+  const lower = name.toLowerCase()
+  if (FORBIDDEN_VERIFY_HOME_SEGMENTS.has(lower) || CREDENTIAL_ENTRY_NAMES.has(lower))
+    return true
+  if (/^\.env(?:\.|$)/i.test(name))
+    return true
+  if (/\.(?:pem|key|p12|pfx)$/i.test(name))
+    return true
+  return false
+}
+
+function isAllowedToolchainBinEntry(name: string): boolean {
+  if (isCredentialEntryName(name))
+    return false
+  return VERIFY_TOOLCHAIN_BIN_FILES.has(name) || name.startsWith('.pnpm-shim-')
+}
+
+function matchesForbiddenHostSuffix(normalizedPath: string): boolean {
+  for (const suffix of FORBIDDEN_HOST_SUFFIXES) {
+    const clean = suffix.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    if (
+      normalizedPath === clean
+      || normalizedPath.endsWith(`/${clean}`)
+      || normalizedPath.includes(`/${clean}/`)
+    ) {
+      return true
+    }
+  }
+  return false
 }
 
 function collectMaskedVerifyDirs(
@@ -395,12 +499,15 @@ function collectMaskedVerifyDirs(
   const rawRunnerTemp = sourceEnv.RUNNER_TEMP?.trim()
   if (rawRunnerTemp && !rawRunnerTemp.includes('\0') && isAbsolute(rawRunnerTemp)) {
     const resolvedTemp = resolve(rawRunnerTemp)
+    // Mask RUNNER_TEMP even when workspaceDir is nested inside it (because --bind workspaceDir runs
+    // after --tmpfs RUNNER_TEMP), stopping only if RUNNER_TEMP equals workspaceDir itself.
     if (
       existsSync(resolvedTemp)
       && !BROAD_FORBIDDEN_DIRS.has(resolvedTemp)
       && !isWithinOrEqual(resolvedTemp, '/tmp')
       && !maskedHomeDirs.some(homeDir => isWithinOrEqual(resolvedTemp, homeDir))
-      && !isWithinOrEqual(resolvedWorkspace, resolvedTemp)
+      && resolvedTemp !== resolvedWorkspace
+      && !isWithinOrEqual(resolvedTemp, resolvedWorkspace)
     ) {
       maskedTempDirs.push(resolvedTemp)
     }
@@ -412,7 +519,7 @@ function collectMaskedVerifyDirs(
 function hasForbiddenVerifySegment(targetPath: string): boolean {
   const segments = targetPath.split('/').filter(Boolean)
   for (const segment of segments) {
-    if (FORBIDDEN_VERIFY_HOME_SEGMENTS.has(segment) || segment.startsWith('.env.'))
+    if (isCredentialEntryName(segment))
       return true
   }
   return false
@@ -434,8 +541,12 @@ function isSafeVerifyHomeRoBind(
       return false
     if (hasForbiddenVerifySegment(checkPath))
       return false
-    if (!isPermittedHostPath(checkPath))
+    if (matchesForbiddenHostSuffix(checkPath.replace(/\\/g, '/')))
       return false
+    for (const sysPrefix of ['/proc', '/sys', '/etc', '/run']) {
+      if (checkPath === sysPrefix || checkPath.startsWith(`${sysPrefix}/`))
+        return false
+    }
     for (const homeDir of maskedHomeDirs) {
       if (
         checkPath === homeDir
@@ -450,22 +561,109 @@ function isSafeVerifyHomeRoBind(
   return true
 }
 
+type VerifyHomeMount
+  = | { kind: 'ro-bind', host: string, guest: string }
+    | { kind: 'symlink', target: string, guest: string }
+
 function collectSafeVerifyHomeRoBinds(
   sourceEnv: NodeJS.ProcessEnv,
   maskedHomeDirs: readonly string[],
   resolvedWorkspace: string,
-): Array<{ host: string, guest: string }> {
+): VerifyHomeMount[] {
   if (maskedHomeDirs.length === 0)
     return []
 
   const isInsideMaskedHome = (targetPath: string): boolean =>
     maskedHomeDirs.some(homeDir => isWithinOrEqual(targetPath, homeDir))
 
-  const rawBinds: Array<{ host: string, guest: string }> = []
-  const seenKeys = new Set<string>()
+  const roBinds: Array<{ host: string, guest: string }> = []
+  const symlinks: Array<{ target: string, guest: string }> = []
+  const seenRoKeys = new Set<string>()
+  const seenSymlinkGuests = new Set<string>()
+  const visitedRoots = new Set<string>()
+  const visitedBinDirs = new Set<string>()
 
-  const addCandidate = (rawPath: string | undefined): void => {
-    const trimmed = rawPath?.trim()
+  const pushRoBind = (host: string, guest: string): void => {
+    const key = `${host}\0${guest}`
+    if (!seenRoKeys.has(key)) {
+      seenRoKeys.add(key)
+      roBinds.push({ host, guest })
+    }
+  }
+
+  const pushSymlink = (target: string, guest: string): void => {
+    if (!seenSymlinkGuests.has(guest)) {
+      seenSymlinkGuests.add(guest)
+      symlinks.push({ target, guest })
+    }
+  }
+
+  const addSafeFileOrSymlink = (rawPath: string): void => {
+    const resolved = resolve(rawPath)
+    if (!isInsideMaskedHome(resolved))
+      return
+    if (!isSafeVerifyHomeRoBind(resolved, maskedHomeDirs, resolvedWorkspace))
+      return
+    let info
+    try {
+      info = lstatSync(resolved)
+    }
+    catch {
+      return
+    }
+    if (info.isSymbolicLink()) {
+      let linkTarget: string
+      try {
+        linkTarget = readlinkSync(resolved)
+      }
+      catch {
+        return
+      }
+      const real = tryRealpath(resolved)
+      if (!existsSync(real))
+        return
+      if (isInsideMaskedHome(real) && !isSafeVerifyHomeRoBind(real, maskedHomeDirs, resolvedWorkspace))
+        return
+      pushSymlink(linkTarget, resolved)
+      if (isInsideMaskedHome(real)) {
+        try {
+          const targetInfo = lstatSync(real)
+          if (targetInfo.isFile())
+            pushRoBind(real, real)
+        }
+        catch {
+          // Ignore unreadable target stat.
+        }
+      }
+      return
+    }
+    if (info.isFile())
+      pushRoBind(resolved, resolved)
+  }
+
+  const dirContainsCredentialEntries = (dirPath: string): boolean => {
+    try {
+      const entries = readdirSync(dirPath, { withFileTypes: true })
+      for (const entry of entries) {
+        if (isCredentialEntryName(entry.name))
+          return true
+      }
+      if (basename(dirPath) === 'node_modules' && existsSync(join(dirPath, '.bin'))) {
+        const binEntries = readdirSync(join(dirPath, '.bin'), { withFileTypes: true })
+        for (const binEntry of binEntries) {
+          if (isCredentialEntryName(binEntry.name))
+            return true
+        }
+      }
+      return false
+    }
+    catch {
+      return true
+    }
+  }
+
+  const addSafeSubdirBind = (rawPath: string, filterDepth = 2): void => {
+    const trimmed = rawPath.trim()
     if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed))
       return
     const resolved = resolve(trimmed)
@@ -473,22 +671,92 @@ function collectSafeVerifyHomeRoBinds(
       return
     if (!isSafeVerifyHomeRoBind(resolved, maskedHomeDirs, resolvedWorkspace))
       return
-    const real = tryRealpath(resolved)
-    const directKey = `${real}\0${resolved}`
-    if (!seenKeys.has(directKey)) {
-      seenKeys.add(directKey)
-      rawBinds.push({ host: real, guest: resolved })
+    let info
+    try {
+      info = lstatSync(resolved)
     }
-    if (real !== resolved && isInsideMaskedHome(real) && isSafeVerifyHomeRoBind(real, maskedHomeDirs, resolvedWorkspace)) {
-      const realKey = `${real}\0${real}`
-      if (!seenKeys.has(realKey)) {
-        seenKeys.add(realKey)
-        rawBinds.push({ host: real, guest: real })
+    catch {
+      return
+    }
+    if (info.isSymbolicLink()) {
+      let linkTarget: string
+      try {
+        linkTarget = readlinkSync(resolved)
       }
+      catch {
+        return
+      }
+      const real = tryRealpath(resolved)
+      if (!existsSync(real))
+        return
+      if (isInsideMaskedHome(real) && !isSafeVerifyHomeRoBind(real, maskedHomeDirs, resolvedWorkspace))
+        return
+      pushSymlink(linkTarget, resolved)
+      if (isInsideMaskedHome(real))
+        addSafeSubdirBind(real, filterDepth)
+      return
+    }
+    if (info.isFile()) {
+      pushRoBind(resolved, resolved)
+      return
+    }
+    if (!info.isDirectory())
+      return
+
+    if (!dirContainsCredentialEntries(resolved)) {
+      pushRoBind(resolved, resolved)
+      return
+    }
+    if (filterDepth <= 0)
+      return
+    try {
+      for (const entry of readdirSync(resolved, { withFileTypes: true })) {
+        if (isCredentialEntryName(entry.name))
+          continue
+        const childPath = join(resolved, entry.name)
+        if (entry.isDirectory())
+          addSafeSubdirBind(childPath, filterDepth - 1)
+        else
+          addSafeFileOrSymlink(childPath)
+      }
+    }
+    catch {
+      // Skip unreadable directories.
     }
   }
 
-  const addToolchainRoots = (binDir: string): void => {
+  const addSafeToolchainRoot = (rawRoot: string): void => {
+    const trimmed = rawRoot.trim()
+    if (!trimmed || trimmed.includes('\0') || !isAbsolute(trimmed))
+      return
+    const resolved = resolve(trimmed)
+    if (!isInsideMaskedHome(resolved) || visitedRoots.has(resolved))
+      return
+    if (!isSafeVerifyHomeRoBind(resolved, maskedHomeDirs, resolvedWorkspace))
+      return
+    visitedRoots.add(resolved)
+
+    // Mount ONLY allowlisted toolchain files and safe subdirectories; never mount the root
+    // directory itself so a `.npmrc` or credential file sitting in PNPM_HOME or a toolchain root
+    // remains completely hidden.
+    addToolchainBinDirFiles(resolved)
+    if (existsSync(join(resolved, 'bin')))
+      addToolchainBinDirFiles(join(resolved, 'bin'))
+    if (existsSync(join(resolved, 'node_modules', '.bin')))
+      addToolchainBinDirFiles(join(resolved, 'node_modules', '.bin'))
+    for (const subdir of SAFE_TOOLCHAIN_ROOT_SUBDIRS) {
+      const subPath = join(resolved, subdir)
+      if (existsSync(subPath))
+        addSafeSubdirBind(subPath)
+    }
+    for (const fileName of SAFE_TOOLCHAIN_ROOT_FILES) {
+      const filePath = join(resolved, fileName)
+      if (existsSync(filePath))
+        addSafeFileOrSymlink(filePath)
+    }
+  }
+
+  const addToolchainRootsForBinDir = (binDir: string): void => {
     const candidates = [resolve(binDir), tryRealpath(binDir)]
     for (const dir of candidates) {
       if (!existsSync(dir))
@@ -496,37 +764,64 @@ function collectSafeVerifyHomeRoBinds(
       const base = basename(dir)
       const parent = dirname(dir)
       if (base === '.bin' && basename(parent) === 'node_modules') {
-        addCandidate(dirname(parent))
+        addSafeToolchainRoot(dirname(parent))
       }
       else if (base === 'bin') {
         if (
           existsSync(join(parent, 'lib'))
           || existsSync(join(parent, 'node_modules'))
           || existsSync(join(parent, 'nodejs'))
+          || existsSync(join(parent, 'global'))
           || existsSync(join(parent, 'package.json'))
         ) {
-          addCandidate(parent)
+          addSafeToolchainRoot(parent)
         }
       }
+    }
+  }
+
+  const addToolchainBinDirFiles = (rawBinDir: string): void => {
+    const resolved = resolve(rawBinDir)
+    if (!isInsideMaskedHome(resolved) || visitedBinDirs.has(resolved))
+      return
+    if (!isSafeVerifyHomeRoBind(resolved, maskedHomeDirs, resolvedWorkspace))
+      return
+    let entries
+    try {
+      entries = readdirSync(resolved, { withFileTypes: true })
+    }
+    catch {
+      return
+    }
+    visitedBinDirs.add(resolved)
+    for (const entry of entries) {
+      if (!isAllowedToolchainBinEntry(entry.name))
+        continue
+      const entryPath = join(resolved, entry.name)
+      addSafeFileOrSymlink(entryPath)
+      const realPath = tryRealpath(entryPath)
+      const realDir = dirname(realPath)
+      if (realDir !== resolved && isInsideMaskedHome(realDir))
+        addToolchainRootsForBinDir(realDir)
     }
   }
 
   // 1. Current Node runtime when installed under $HOME (e.g. nvm, mise, volta, pnpm).
   const execDir = dirname(resolve(process.execPath))
   const realExecDir = dirname(tryRealpath(process.execPath))
-  addCandidate(execDir)
-  addToolchainRoots(execDir)
-  addCandidate(realExecDir)
-  addToolchainRoots(realExecDir)
+  addToolchainBinDirFiles(execDir)
+  addToolchainRootsForBinDir(execDir)
+  addToolchainBinDirFiles(realExecDir)
+  addToolchainRootsForBinDir(realExecDir)
 
   // 2. PNPM_HOME (e.g. /home/runner/setup-pnpm/node_modules/.bin or ~/.local/share/pnpm).
   const pnpmHome = sourceEnv.PNPM_HOME?.trim()
   if (pnpmHome && isAbsolute(pnpmHome)) {
-    addCandidate(pnpmHome)
-    addToolchainRoots(pnpmHome)
+    addSafeToolchainRoot(pnpmHome)
+    addToolchainRootsForBinDir(pnpmHome)
   }
 
-  // 3. PATH directories inside $HOME that actually provide build/test toolchain binaries.
+  // 3. PATH directories inside $HOME that provide build/test toolchain binaries (individual files only).
   if (sourceEnv.PATH) {
     for (const rawEntry of sourceEnv.PATH.split(':')) {
       const entry = rawEntry.trim()
@@ -544,61 +839,65 @@ function collectSafeVerifyHomeRoBinds(
           continue
         hasToolchainBinary = true
         const realBinDir = dirname(tryRealpath(binPath))
-        addCandidate(realBinDir)
-        addToolchainRoots(realBinDir)
+        addToolchainRootsForBinDir(realBinDir)
       }
       if (hasToolchainBinary) {
-        addCandidate(resolvedEntry)
-        addToolchainRoots(resolvedEntry)
+        addToolchainBinDirFiles(resolvedEntry)
+        addToolchainRootsForBinDir(resolvedEntry)
       }
     }
   }
 
-  // 4. Explicit language toolchain environment roots under $HOME.
-  // Never bind CARGO_HOME root (which may contain credentials / credentials.toml) or GOPATH root directly.
+  // 4. Explicit language toolchain environment roots under $HOME (allowlisted subdirs/files only).
   for (const key of VERIFY_TOOLCHAIN_ENV_KEYS) {
     const val = sourceEnv[key]?.trim()
     if (val && isAbsolute(val))
-      addCandidate(val)
+      addSafeToolchainRoot(val)
   }
   const cargoHome = sourceEnv.CARGO_HOME?.trim()
   if (cargoHome && isAbsolute(cargoHome)) {
-    addCandidate(join(cargoHome, 'bin'))
-    addCandidate(join(cargoHome, 'registry', 'cache'))
+    addToolchainBinDirFiles(join(cargoHome, 'bin'))
+    addSafeSubdirBind(join(cargoHome, 'registry', 'cache'))
   }
   const goPath = sourceEnv.GOPATH?.trim()
   if (goPath && isAbsolute(goPath)) {
-    addCandidate(join(goPath, 'bin'))
-    addCandidate(join(goPath, 'pkg'))
+    addToolchainBinDirFiles(join(goPath, 'bin'))
+    addSafeSubdirBind(join(goPath, 'pkg'))
   }
 
-  // 5. Explicit safe JS/build cache directories under masked $HOME roots.
+  // 5. Explicit safe JS/build cache subdirectories under masked $HOME roots.
   for (const homeDir of maskedHomeDirs) {
-    addCandidate(join(homeDir, '.local', 'share', 'pnpm', 'store'))
-    addCandidate(join(homeDir, '.local', 'share', 'corepack'))
-    addCandidate(join(homeDir, '.npm', '_cacache'))
+    addSafeSubdirBind(join(homeDir, '.local', 'share', 'pnpm', 'store'))
+    addSafeSubdirBind(join(homeDir, '.local', 'share', 'corepack'))
+    addSafeSubdirBind(join(homeDir, '.npm', '_cacache'))
     for (const cacheSubdir of SAFE_VERIFY_CACHE_SUBDIRS)
-      addCandidate(join(homeDir, '.cache', cacheSubdir))
+      addSafeSubdirBind(join(homeDir, '.cache', cacheSubdir))
   }
   const npmCache = sourceEnv.npm_config_cache?.trim()
   if (npmCache && isAbsolute(npmCache))
-    addCandidate(npmCache)
+    addSafeSubdirBind(npmCache)
   const xdgCache = sourceEnv.XDG_CACHE_HOME?.trim()
   if (xdgCache && isAbsolute(xdgCache)) {
     for (const cacheSubdir of SAFE_VERIFY_CACHE_SUBDIRS)
-      addCandidate(join(xdgCache, cacheSubdir))
+      addSafeSubdirBind(join(xdgCache, cacheSubdir))
   }
 
-  // Sort parents before children and skip identity binds already covered by a mounted parent.
-  rawBinds.sort((a, b) => a.guest.length - b.guest.length || a.guest.localeCompare(b.guest))
+  // Sort parents before children and skip identity binds or symlinks already covered by a mounted parent.
+  roBinds.sort((a, b) => a.guest.length - b.guest.length || a.guest.localeCompare(b.guest))
   const coveredIdentityPrefixes: string[] = []
-  const result: Array<{ host: string, guest: string }> = []
-  for (const bind of rawBinds) {
+  const result: VerifyHomeMount[] = []
+  for (const bind of roBinds) {
     if (bind.host === bind.guest && coveredIdentityPrefixes.some(prefix => isWithinOrEqual(bind.guest, prefix)))
       continue
-    result.push(bind)
+    result.push({ kind: 'ro-bind', host: bind.host, guest: bind.guest })
     if (bind.host === bind.guest)
       coveredIdentityPrefixes.push(bind.guest)
+  }
+  symlinks.sort((a, b) => a.guest.length - b.guest.length || a.guest.localeCompare(b.guest))
+  for (const link of symlinks) {
+    if (coveredIdentityPrefixes.some(prefix => isWithinOrEqual(link.guest, prefix)))
+      continue
+    result.push({ kind: 'symlink', target: link.target, guest: link.guest })
   }
   return result
 }
@@ -618,9 +917,13 @@ export function buildVerifyInvocation(
   const sourceEnv = options.env ?? process.env
   const resolvedWorkspace = resolve(workspaceDir)
   const { maskedHomeDirs, maskedTempDirs } = collectMaskedVerifyDirs(sourceEnv, resolvedWorkspace)
-  const safeHomeRoBinds = collectSafeVerifyHomeRoBinds(sourceEnv, maskedHomeDirs, resolvedWorkspace)
+  const safeHomeMounts = collectSafeVerifyHomeRoBinds(sourceEnv, maskedHomeDirs, resolvedWorkspace)
   const maskedTmpfsArgs = [...maskedHomeDirs, ...maskedTempDirs].flatMap(dir => ['--tmpfs', dir])
-  const safeHomeRoBindArgs = safeHomeRoBinds.flatMap(bind => ['--ro-bind', bind.host, bind.guest])
+  const safeHomeMountArgs = safeHomeMounts.flatMap(mount =>
+    mount.kind === 'ro-bind'
+      ? ['--ro-bind', mount.host, mount.guest]
+      : ['--symlink', mount.target, mount.guest],
+  )
   const gitMetadataPath = join(resolvedWorkspace, '.git')
   const gitRoBind = existsSync(gitMetadataPath)
     ? ['--ro-bind', gitMetadataPath, gitMetadataPath]
@@ -628,7 +931,7 @@ export function buildVerifyInvocation(
   // Mount --ro-bind / / before --proc /proc and --dev /dev so the new PID
   // namespace's /proc hides the parent node process's /proc/$PPID/environ.
   // Overlay clean writable tmpfs over /tmp, host $HOME (and /root, RUNNER_TEMP) BEFORE
-  // re-binding explicit safe toolchain/cache dirs and --bind workspaceDir so host
+  // re-binding explicit safe toolchain files/cache subdirs and --bind workspaceDir so host
   // credentials (~/.netrc, ~/.ssh, ~/.npmrc, ~/.aws, ~/.config, etc.) are hidden while
   // workspaces nested under $HOME (such as /home/runner/work/<repo>/<repo>) stay mounted.
   // Re-bind .git read-only after --bind workspaceDir so sandboxed install/test scripts
@@ -653,7 +956,7 @@ export function buildVerifyInvocation(
       '--dir',
       '/tmp/pulld-verify-runtime',
       ...maskedTmpfsArgs,
-      ...safeHomeRoBindArgs,
+      ...safeHomeMountArgs,
       '--bind',
       resolvedWorkspace,
       resolvedWorkspace,

@@ -139,6 +139,7 @@ import {
   extractPatchPaths,
   isAuthorizedExistingPatchPr,
   isTrustedBotAuthor,
+  MAX_STATE_ISSUE_PAGES,
   resolvePatchBranchName,
   validateProposalPolicy,
 } from './publisher.ts'
@@ -3435,41 +3436,45 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       // Whenever the branch-publishing path is used and baseBranch is omitted, resolve any existing open PR's base
       // before verification so verification and publishing use the exact same parent branch.
       else if (rawPatch.baseBranch === undefined && hasGitHubAuth) {
-        const existingRes = await githubRest(
+        const existingRes = await githubHelper.paginate(
           'read',
-          `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedRepo.value.owner}:${resolvedBranch}`)}`,
+          `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedRepo.value.owner}:${resolvedBranch}`)}&per_page=100`,
+          { maxPages: MAX_STATE_ISSUE_PAGES, requireArray: true },
         )
         if (existingRes._tag === 'Err') {
           failVerifyRound(`Failed to look up existing PR base for "${resolvedBranch}" before verify: ${existingRes.error.message}`)
           return
         }
-        if (Array.isArray(existingRes.value.data)) {
-          const openPrs = existingRes.value.data
-            .map(githubObject)
-            .filter((item): item is Record<string, unknown> => item !== null && githubId(item.number))
-          const unauthorizedPr = openPrs.find(pr => !isAuthorizedExistingPatchPr(pr, {
-            repository: options.repository,
-            ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
-          }, getTrustOptions()))
-          if (unauthorizedPr && githubId(unauthorizedPr.number)) {
-            failVerifyRound(`Refusing to overwrite existing open PR #${unauthorizedPr.number} on branch "${resolvedBranch}": pull request is not owned by Pulld or authorized in allowedTargetNumbers.`)
-            return
+        if (existingRes.value.truncated) {
+          failVerifyRound(`Open pull request lookup for "${resolvedBranch}" was truncated; refusing to reuse branch before verify.`)
+          return
+        }
+        const openPrs = existingRes.value.items
+          .map(githubObject)
+          .filter((item): item is Record<string, unknown> => item !== null && githubId(item.number))
+        const unauthorizedPr = openPrs.find(pr => !isAuthorizedExistingPatchPr(pr, {
+          repository: options.repository,
+          allowPushToPrBranch: batchPatchPolicy.allowPushToPrBranch,
+          ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
+        }, getTrustOptions()))
+        if (unauthorizedPr && githubId(unauthorizedPr.number)) {
+          failVerifyRound(`Refusing to overwrite existing open PR #${unauthorizedPr.number} on branch "${resolvedBranch}": pull request is not owned by Pulld or authorized for push.`)
+          return
+        }
+        const existingPr = openPrs[0]
+        const existingBaseObj = existingPr ? githubObject(existingPr.base) : null
+        const existingBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
+          ? existingBaseObj.ref.trim()
+          : undefined
+        if (existingBaseRef) {
+          batchExpectedBaseBranches.set(resolvedBranch, existingBaseRef)
+          if (existingBaseRef !== defaultBaseBranch) {
+            exactBaseRefIndices.add(i)
+            effectivePatch = { ...rawPatch, baseBranch: existingBaseRef }
           }
-          const existingPr = openPrs[0]
-          const existingBaseObj = existingPr ? githubObject(existingPr.base) : null
-          const existingBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
-            ? existingBaseObj.ref.trim()
-            : undefined
-          if (existingBaseRef) {
-            batchExpectedBaseBranches.set(resolvedBranch, existingBaseRef)
-            if (existingBaseRef !== defaultBaseBranch) {
-              exactBaseRefIndices.add(i)
-              effectivePatch = { ...rawPatch, baseBranch: existingBaseRef }
-            }
-          }
-          else {
-            batchExpectedBaseBranches.set(resolvedBranch, defaultBaseBranch)
-          }
+        }
+        else {
+          batchExpectedBaseBranches.set(resolvedBranch, defaultBaseBranch)
         }
       }
       const finalDestinationBranch = destinationBranchByIndex.get(i) ?? resolvedBranch

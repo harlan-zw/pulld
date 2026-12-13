@@ -4152,6 +4152,7 @@ describe('createSafeOutputsPublisher', () => {
     const runScenario = async (scenario: {
       openPrs: Array<Record<string, unknown>>
       allowedTargetNumbers?: readonly number[]
+      allowPushToPrBranch?: boolean
       identity?: { actorLogin?: string }
     }) => {
       const gitCalls: string[][] = []
@@ -4187,6 +4188,7 @@ describe('createSafeOutputsPublisher', () => {
         workspaceDir: '/tmp/fake-repo',
         baseRef: 'origin/main',
         ...(scenario.allowedTargetNumbers ? { allowedTargetNumbers: scenario.allowedTargetNumbers } : {}),
+        ...(scenario.allowPushToPrBranch !== undefined ? { allowPushToPrBranch: scenario.allowPushToPrBranch } : {}),
         ...(scenario.identity ? { identity: scenario.identity } : {}),
         fetch: mockFetch,
         runGit: async (args) => {
@@ -4228,7 +4230,27 @@ describe('createSafeOutputsPublisher', () => {
     expect(owned.gitCalls.some(args => args[0] === 'push')).toBe(true)
     expect(owned.httpCalls.some(c => c.method === 'PATCH' && c.path.endsWith('/pulls/910'))).toBe(true)
 
-    // 3. Existing unmarked PR explicitly authorized via allowedTargetNumbers succeeds.
+    // 3a. Existing unmarked human PR in allowedTargetNumbers WITHOUT allowPushToPrBranch is rejected.
+    const allowlistedWithoutPush = await runScenario({
+      openPrs: [{
+        number: 911,
+        html_url: 'https://github.com/harlan-zw/pulld/pull/911',
+        draft: false,
+        body: 'Human-authored PR body without Pulld marker.',
+        user: { login: 'alice' },
+        base: { ref: 'main' },
+        head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
+      }],
+      allowedTargetNumbers: [911],
+    })
+    expect(allowlistedWithoutPush.res._tag).toBe('Err')
+    if (allowlistedWithoutPush.res._tag === 'Err') {
+      expect(allowlistedWithoutPush.res.error._tag).toBe('Authorization')
+      expect(allowlistedWithoutPush.res.error.message).toContain('#911')
+    }
+    expect(allowlistedWithoutPush.gitCalls.some(args => args[0] === 'push')).toBe(false)
+
+    // 3b. Existing unmarked PR explicitly authorized via allowedTargetNumbers + allowPushToPrBranch succeeds.
     const allowlisted = await runScenario({
       openPrs: [{
         number: 911,
@@ -4240,6 +4262,7 @@ describe('createSafeOutputsPublisher', () => {
         head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
       }],
       allowedTargetNumbers: [911],
+      allowPushToPrBranch: true,
     })
     expect(allowlisted.res._tag).toBe('Ok')
     expect(allowlisted.gitCalls.some(args => args[0] === 'push')).toBe(true)

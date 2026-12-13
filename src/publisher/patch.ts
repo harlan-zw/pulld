@@ -33,6 +33,7 @@ import {
   decorateBody,
   isTrustedBotAuthor,
   isUnsafeRawDiffPath,
+  MAX_STATE_ISSUE_PAGES,
   normalizeBaseBranch,
   PULLD_PATCH_MARKER,
 } from './types.ts'
@@ -44,6 +45,7 @@ export function isAuthorizedExistingPatchPr(
   options: {
     repository: string
     allowedTargetNumbers?: readonly number[]
+    allowPushToPrBranch?: boolean
   },
   trustOptions: TrustedStateAuthorOptions,
 ): boolean {
@@ -55,8 +57,13 @@ export function isAuthorizedExistingPatchPr(
   const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
   if (headRepoFullName && headRepoFullName.toLowerCase() !== options.repository.toLowerCase())
     return false
-  if (options.allowedTargetNumbers !== undefined && options.allowedTargetNumbers.includes(prNumber))
+  if (
+    options.allowPushToPrBranch === true
+    && options.allowedTargetNumbers !== undefined
+    && options.allowedTargetNumbers.includes(prNumber)
+  ) {
     return true
+  }
   const rawBody = typeof pr.body === 'string' ? pr.body : ''
   if (!PULLD_PATCH_OWNERSHIP_MARKER_RE.test(rawBody))
     return false
@@ -1122,18 +1129,22 @@ export async function publishProposePatch(
   }
 
   const lookupExistingOpenPr = async (): Promise<Result<Record<string, unknown> | undefined, TaskFailure>> => {
-    const existingPrs = await github.request(
+    const existingPrs = await github.paginate(
       'contents_write',
-      `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branchName}`)}`,
-      { signal },
+      `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branchName}`)}&per_page=100`,
+      { maxPages: MAX_STATE_ISSUE_PAGES, requireArray: true, signal },
     )
     if (existingPrs._tag === 'Err')
       return existingPrs
-    const openPrs = Array.isArray(existingPrs.value.data)
-      ? existingPrs.value.data
-          .map(githubObject)
-          .filter((item): item is Record<string, unknown> => item !== null && githubId(item.number))
-      : []
+    if (existingPrs.value.truncated) {
+      return err({
+        _tag: 'Permanent',
+        message: `Open pull request lookup for branch "${branchName}" was truncated after ${MAX_STATE_ISSUE_PAGES} pages; refusing to overwrite branch.`,
+      })
+    }
+    const openPrs = existingPrs.value.items
+      .map(githubObject)
+      .filter((item): item is Record<string, unknown> => item !== null && githubId(item.number))
     if (openPrs.length === 0)
       return ok(undefined)
     const trustOptions = await ctx.resolveTrustOptions(signal)
@@ -1141,7 +1152,7 @@ export async function publishProposePatch(
     if (unauthorized && githubId(unauthorized.number)) {
       return err({
         _tag: 'Authorization',
-        message: `Refusing to overwrite existing open PR #${unauthorized.number} on branch "${branchName}": pull request is not owned by Pulld or authorized in allowedTargetNumbers.`,
+        message: `Refusing to overwrite existing open PR #${unauthorized.number} on branch "${branchName}": pull request is not owned by Pulld or authorized for push.`,
       })
     }
     return ok(openPrs[0])

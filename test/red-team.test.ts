@@ -340,6 +340,8 @@ describe('phase 1 red-team security suite', () => {
     await mkdir(join(fakeHomeParent, '.config', 'gh'), { recursive: true })
     await mkdir(join(fakeHomeParent, '.claude'), { recursive: true })
     await mkdir(join(fakeHomeParent, '.cargo', 'bin'), { recursive: true })
+    await mkdir(join(fakeHomeParent, 'fake-pnpm', 'bin'), { recursive: true })
+    await mkdir(join(fakeHomeParent, 'fake-pnpm', 'node_modules', '.bin'), { recursive: true })
     await mkdir(join(fakeHomeParent, '.cache', 'pnpm'), { recursive: true })
     await mkdir(join(fakeHomeParent, 'work', 'repo', '.git'), { recursive: true })
 
@@ -354,7 +356,14 @@ describe('phase 1 red-team security suite', () => {
     await writeFile(join(fakeHomeParent, '.config', 'gh', 'hosts.yml'), 'oauth_token: gho_secret\n', 'utf8')
     await writeFile(join(fakeHomeParent, '.claude', '.credentials.json'), '{"accessToken":"secret"}\n', 'utf8')
     await writeFile(join(fakeHomeParent, '.cargo', 'credentials.toml'), '[registry]\ntoken = "crates_secret"\n', 'utf8')
-    await writeFile(join(fakeHomeParent, '.cargo', 'bin', 'cargo-marker'), 'bin-ok\n', 'utf8')
+    await writeFile(join(fakeHomeParent, '.cargo', 'bin', 'cargo'), '#!/bin/sh\necho cargo-ok\n', 'utf8')
+    await chmod(join(fakeHomeParent, '.cargo', 'bin', 'cargo'), 0o755)
+    await writeFile(join(fakeHomeParent, '.cargo', 'bin', '.npmrc'), '//registry.npmjs.org/:_authToken=bin_secret\n', 'utf8')
+    await writeFile(join(fakeHomeParent, 'fake-pnpm', '.npmrc'), '//registry.npmjs.org/:_authToken=pnpm_home_secret\n', 'utf8')
+    await writeFile(join(fakeHomeParent, 'fake-pnpm', 'bin', '.npmrc'), '//registry.npmjs.org/:_authToken=pnpm_bin_secret\n', 'utf8')
+    await writeFile(join(fakeHomeParent, 'fake-pnpm', 'bin', 'pnpm'), '#!/bin/sh\necho fake-pnpm-ok\n', 'utf8')
+    await chmod(join(fakeHomeParent, 'fake-pnpm', 'bin', 'pnpm'), 0o755)
+    await writeFile(join(fakeHomeParent, 'fake-pnpm', 'node_modules', '.bin', '.npmrc'), '//registry.npmjs.org/:_authToken=nm_bin_secret\n', 'utf8')
     await writeFile(join(fakeHomeParent, '.cache', 'pnpm', 'store-marker'), 'cache-ok\n', 'utf8')
     await writeFile(join(fakeHomeParent, 'work', 'repo', 'hello.txt'), 'workspace-ok\n', 'utf8')
     await writeFile(join(fakeHomeParent, 'work', 'repo', '.git', 'config'), '[core]\n', 'utf8')
@@ -363,8 +372,10 @@ describe('phase 1 red-team security suite', () => {
     const fakeEnv: NodeJS.ProcessEnv = {
       ...process.env,
       HOME: fakeHomeParent,
+      PNPM_HOME: join(fakeHomeParent, 'fake-pnpm'),
       CARGO_HOME: join(fakeHomeParent, '.cargo'),
       RUNNER_TEMP: fakeRunnerTemp,
+      PATH: `${join(fakeHomeParent, 'fake-pnpm', 'bin')}:${join(fakeHomeParent, '.cargo', 'bin')}:${process.env.PATH ?? '/usr/bin:/bin'}`,
     }
     const isolated = buildVerifyInvocation('true', nestedWorkspace, true, { env: fakeEnv })
 
@@ -384,8 +395,13 @@ describe('phase 1 red-team security suite', () => {
         `test ! -e "${fakeHomeParent}/.config/gh/hosts.yml"`,
         `test ! -e "${fakeHomeParent}/.claude/.credentials.json"`,
         `test ! -e "${fakeHomeParent}/.cargo/credentials.toml"`,
+        `test ! -e "${fakeHomeParent}/.cargo/bin/.npmrc"`,
+        `test ! -e "${fakeHomeParent}/fake-pnpm/.npmrc"`,
+        `test ! -e "${fakeHomeParent}/fake-pnpm/bin/.npmrc"`,
+        `test ! -e "${fakeHomeParent}/fake-pnpm/node_modules/.bin/.npmrc"`,
         `test ! -e "${fakeRunnerTemp}/action-token.txt"`,
-        `test "$(cat "${fakeHomeParent}/.cargo/bin/cargo-marker")" = "bin-ok"`,
+        `test "$("${fakeHomeParent}/.cargo/bin/cargo")" = "cargo-ok"`,
+        `test "$("${fakeHomeParent}/fake-pnpm/bin/pnpm")" = "fake-pnpm-ok"`,
         `test "$(cat "${fakeHomeParent}/.cache/pnpm/store-marker")" = "cache-ok"`,
         `(! touch "${fakeHomeParent}/.cache/pnpm/pwned" 2>/dev/null)`,
         `test "$(cat hello.txt)" = "workspace-ok"`,

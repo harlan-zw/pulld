@@ -977,13 +977,24 @@ export async function publishUpdatePr(
   const currentBody = typeof prObj.body === 'string' ? prObj.body : ''
   const existingClosingRefs = extractClosingIssueRefs(currentBody, options.repository)
   const nextTitle = proposal.title !== undefined ? neutralizeGitHubTitle(proposal.title.trim()) : undefined
-  const nextBody = proposal.body !== undefined
+  let nextBody = proposal.body !== undefined
     ? neutralizeGitHubMarkdown(deduplicateAiDisclosureLines(proposal.body), {
         mode: 'pr-body',
         repository: options.repository,
         ...(existingClosingRefs.size > 0 ? { allowedClosingRefs: existingClosingRefs } : {}),
       })
     : undefined
+  if (nextBody !== undefined) {
+    const trustOptions = await ctx.resolveTrustOptions(signal)
+    if (isTrustedBotAuthor(prObj, trustOptions)) {
+      const preservedOwnershipMarkers = currentBody
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(line => /^<!--\s*pulld:(?:patch|idempotency:[^\s<>]+)\s*-->$/.test(line))
+      if (preservedOwnershipMarkers.length > 0)
+        nextBody = decorateBody(nextBody, preservedOwnershipMarkers)
+    }
+  }
 
   const patchPayload: { title?: string, body?: string } = {}
   if (nextTitle !== undefined && nextTitle.length > 0 && nextTitle !== currentTitle)
