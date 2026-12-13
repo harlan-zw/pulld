@@ -1,14 +1,15 @@
-<h1 align="center">pulld</h1>
-
 <p align="center">
-Self-hosted, zero-API-key, agent-agnostic pull request daemon for GitHub.
+  <a href="https://pulld.dev">
+    <img src="./website/public/brand/github-banner.jpg" alt="Pulldemon" width="100%">
+  </a>
 </p>
 
 <p align="center">
-<a href="https://www.npmjs.com/package/pulldemon"><img alt="npm version" src="https://img.shields.io/npm/v/pulldemon?style=flat&color=555b66&labelColor=1b2130"></a>
-<a href="https://github.com/harlan-zw/pulld/releases"><img alt="GitHub release" src="https://img.shields.io/github/v/release/harlan-zw/pulld?style=flat&color=555b66&labelColor=1b2130"></a>
-<a href="https://github.com/harlan-zw/pulld/blob/main/LICENSE.md"><img alt="license" src="https://img.shields.io/github/license/harlan-zw/pulld?style=flat&color=555b66&labelColor=1b2130"></a>
-<img alt="Node.js 24+" src="https://img.shields.io/badge/node-%3E%3D24-555b66?style=flat&labelColor=1b2130">
+  <a href="https://pulld.dev"><img alt="pulld.dev" src="https://img.shields.io/badge/site-pulld.dev-111316?style=flat&labelColor=1b2130&color=5BE4A8"></a>
+  <a href="https://www.npmjs.com/package/pulldemon"><img alt="npm version" src="https://img.shields.io/npm/v/pulldemon?style=flat&color=555b66&labelColor=1b2130"></a>
+  <a href="https://github.com/harlan-zw/pulld/releases"><img alt="GitHub release" src="https://img.shields.io/github/v/release/harlan-zw/pulld?style=flat&color=555b66&labelColor=1b2130"></a>
+  <a href="https://github.com/harlan-zw/pulld/blob/main/LICENSE.md"><img alt="license" src="https://img.shields.io/github/license/harlan-zw/pulld?style=flat&color=555b66&labelColor=1b2130"></a>
+  <img alt="Node.js 24+" src="https://img.shields.io/badge/node-%3E%3D24-555b66?style=flat&labelColor=1b2130">
 </p>
 
 <div align="center">
@@ -30,6 +31,14 @@ Pulld runs GitHub pull request reviews through your own local `claude`, `codex`,
 Your credentials stay on your machine.
 You upload no API keys to GitHub secrets or any remote relay.
 An outbound daemon handles reviews without locking you to one model or hosted SaaS.
+
+## How it works
+
+<p align="center">
+  <a href="https://pulld.dev/#how-it-works">
+    <img src="./website/public/brand/github-how-it-works.png" alt="How Pulldemon works: GitHub PR sends OIDC and diff to your Cloudflare Relay with zero CI API keys, your machine dials out over outbound WSS inside a bwrap sandbox running local claude, codex, or ollama, and findings return verified in CI." width="100%">
+  </a>
+</p>
 
 ## Local Review (No Cloud Setup)
 

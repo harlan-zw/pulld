@@ -3,6 +3,7 @@
   "type": "module",
   "version": "0.21.11",
   "description": "Self-hosted, zero-API-key, agent-agnostic pull request daemon for GitHub primitives.",
+  "homepage": "https://pulld.dev",
   "license": "MIT",
   "sideEffects": false,
   "exports": {
