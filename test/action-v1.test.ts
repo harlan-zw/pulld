@@ -2124,6 +2124,108 @@ describe('pulld action v1', () => {
     expect(existsSync(join(extractDir, '.pulld-incremental.patch'))).toBe(false)
   })
 
+  it('forces full PR diff and strips incremental metadata on dedicated security passes', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-sec-full-repo-'))
+    tempDirs.push(repoDir)
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 1\n', 'utf8')
+    await execFileAsync('git', ['add', 'app.ts'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+
+    await execFileAsync('git', ['checkout', '-b', 'feat/sec-pass'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 2\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'first pr commit'], { cwd: repoDir })
+    const reviewedSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 3\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'second pr commit'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+    const mainBaseSha = (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
+
+    let uploadedArchive: Uint8Array | null = null
+    let submittedMetadata: Record<string, unknown> | undefined
+    let submittedPrompt = ''
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.endsWith('/pulls/79')) {
+        return new Response(JSON.stringify({
+          number: 79,
+          state: 'open',
+          base: { ref: 'main', sha: mainBaseSha },
+          head: { ref: 'feat/sec-pass', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/79/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'app.ts', status: 'modified', additions: 1, deletions: 1 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/79/comments')) {
+        return new Response(JSON.stringify([
+          {
+            id: 7901,
+            user: { login: 'github-actions[bot]' },
+            body: [
+              '<!-- pulld:overview:pr-79 -->',
+              `<!-- pulld:reviewed-sha:${reviewedSha} -->`,
+              '🟢 **Ready** · no blocking issues',
+            ].join('\n'),
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'PUT' && url.includes('/v1/snapshots/')) {
+        uploadedArchive = init?.body instanceof Uint8Array ? init.body : null
+        return new Response(JSON.stringify({ url }), { status: 200 })
+      }
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        submittedMetadata = body?.metadata as Record<string, unknown> | undefined
+        submittedPrompt = String(body?.prompt ?? '')
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      prNumber: 79,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      isSecurityPass: true,
+      dedicatedSecurityPass: false,
+      dryRun: true,
+      postWorkingComment: false,
+      metadata: { incremental: true, passType: 'security' },
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(submittedMetadata?.incremental).toBeUndefined()
+    expect(submittedMetadata?.passType).toBe('security')
+    expect(submittedPrompt).not.toContain('Incremental review:')
+    expect(uploadedArchive).not.toBeNull()
+
+    const extractDir = await mkdtemp(join(tmpdir(), 'pulld-sec-full-extract-'))
+    tempDirs.push(extractDir)
+    const archivePath = join(extractDir, 'snap.tar.gz')
+    await writeFile(archivePath, Buffer.from(uploadedArchive!))
+    await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
+    expect(existsSync(join(extractDir, '.pulld-diff.patch'))).toBe(true)
+    expect(existsSync(join(extractDir, '.pulld-incremental.patch'))).toBe(false)
+  })
+
   it('mirrors pulld / review Check Run via appAuth, injects revert/review_comment context, and formats new summary outputs', async () => {
     const checkRunRequests: Array<{ method: string, path: string, body: Record<string, unknown> }> = []
     let submittedJob: Record<string, unknown> | null = null

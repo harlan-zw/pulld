@@ -995,8 +995,9 @@ describe('prepareJobSandbox', () => {
       expect(name1).not.toBe(name2)
       expect(dockerSandbox.value.dockerContainers).toEqual([name1, name2])
 
-      // First stopContainers fails on name2: name1 is cleared, name2 is retained for retry
-      await dockerSandbox.value.stopContainers()
+      // First stopContainers fails on name2: returns remaining failed IDs and retains name2 for retry
+      const remainingAfterFirst = await dockerSandbox.value.stopContainers()
+      expect(remainingAfterFirst).toEqual([name2])
       expect(removalAttempts).toEqual([name1, name2])
       expect(dockerSandbox.value.dockerContainers).toEqual([name2])
 
@@ -1004,6 +1005,27 @@ describe('prepareJobSandbox', () => {
       await dockerSandbox.value.cleanup()
       expect(removalAttempts).toEqual([name1, name2, name2])
       expect(dockerSandbox.value.dockerContainers).toEqual([])
+    }
+
+    // cleanup() throws and preserves failed container IDs when removal still fails
+    let alwaysFail = true
+    const failingDockerSandbox = await prepareJobSandbox({
+      job: makeJob({ id: 'job-docker-fail-cleanup', trustTier: 'trusted', allowedOutputs: ['comment'] }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend: 'docker',
+      dockerImage: 'custom/pulld:v1',
+      removeContainer: async () => !alwaysFail,
+    })
+    expect(failingDockerSandbox._tag).toBe('Ok')
+    if (failingDockerSandbox._tag === 'Ok') {
+      const wrapped = failingDockerSandbox.value.paths.wrapCommand!('claude', ['--print'], {})
+      const containerId = wrapped.args[wrapped.args.indexOf('--name') + 1]!
+      await expect(failingDockerSandbox.value.cleanup()).rejects.toThrow(containerId)
+      expect(failingDockerSandbox.value.dockerContainers).toEqual([containerId])
+
+      alwaysFail = false
+      expect(await failingDockerSandbox.value.stopContainers()).toEqual([])
+      expect(failingDockerSandbox.value.dockerContainers).toEqual([])
     }
   })
 

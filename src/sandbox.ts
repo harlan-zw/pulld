@@ -1496,7 +1496,7 @@ export interface PreparedSandbox {
   gitBaseline?: WorkspaceGitBaseline
   sandboxBackend: SandboxBackend
   dockerContainers: readonly string[]
-  stopContainers: () => Promise<void>
+  stopContainers: () => Promise<readonly string[]>
   cleanup: () => Promise<void>
 }
 
@@ -1665,11 +1665,11 @@ export async function prepareJobSandbox(
     }
   }
 
-  const stopContainers = async (): Promise<void> => {
+  const stopContainers = async (): Promise<readonly string[]> => {
     if (inFlightStop)
       await inFlightStop
     if (activeDockerContainers.length === 0)
-      return
+      return []
     const pass = runStopPass()
     inFlightStop = pass
     try {
@@ -1679,11 +1679,14 @@ export async function prepareJobSandbox(
       if (inFlightStop === pass)
         inFlightStop = null
     }
+    return [...activeDockerContainers]
   }
 
   const cleanup = async (): Promise<void> => {
-    await stopContainers()
+    const remainingContainers = await stopContainers()
     await rm(rootDir, { recursive: true, force: true })
+    if (remainingContainers.length > 0)
+      throw new Error(`Docker container cleanup failed for: ${remainingContainers.join(', ')}.`)
   }
 
   const setup = async (): Promise<Result<PreparedSandbox, TaskFailure>> => {
@@ -1855,8 +1858,11 @@ export async function prepareJobSandbox(
     })
   })
 
-  if (result._tag === 'Err')
-    await cleanup()
+  if (result._tag === 'Err') {
+    await cleanup().catch(() => {
+      // Best-effort cleanup of partially initialized sandbox root.
+    })
+  }
 
   return result
 }

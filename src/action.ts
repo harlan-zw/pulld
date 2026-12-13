@@ -2587,7 +2587,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const sameHead = lastReviewedSha?.toLowerCase() === options.headSha.toLowerCase()
     const reviewBaseChanged = sameHead && verifiedReviewInputs && existingOverview
       && extractReviewedBaseSha(existingOverview.body) !== verifiedPolicyBaseSha
-    const needsFreshEvidence = reviewBaseChanged || (pendingSecurityPass && options.dedicatedSecurityPass !== false) || repoConfig.classifierMode === 'enforce'
+    const isDedicatedSecurityPass = Boolean(
+      options.isSecurityPass
+      || options.metadata?.securityPass === true
+      || options.metadata?.passType === 'security',
+    )
+    const needsFreshEvidence = reviewBaseChanged
+      || isDedicatedSecurityPass
+      || (pendingSecurityPass && options.dedicatedSecurityPass !== false)
+      || repoConfig.classifierMode === 'enforce'
     if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason && !needsFreshEvidence) {
       if (isAutomaticPrEvent && sameHead) {
         if (existingOverview && verifiedReviewInputs && verifiedPolicyBaseSha && lastReviewedBaseRef === explicitPolicyBaseBranch)
@@ -2981,20 +2989,30 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     })
   }
 
+  const isDedicatedSecurityPass = Boolean(
+    options.isSecurityPass
+    || options.metadata?.securityPass === true
+    || options.metadata?.passType === 'security',
+  )
   const effectiveClassifierMode = trigger === 'pr_review'
-    && !options.isSecurityPass
+    && !isDedicatedSecurityPass
     && allowedOutputs.includes('post_review')
     && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
     ? (repoConfig.classifierMode ?? 'observe')
     : undefined
-  const allowIncrementalCoverage = Boolean(incrementalDiffText)
+  const baseMetadata: JsonObject | undefined = options.metadata
+    ? (isDedicatedSecurityPass && 'incremental' in options.metadata
+        ? Object.fromEntries(Object.entries(options.metadata).filter(([key]) => key !== 'incremental'))
+        : options.metadata)
+    : undefined
+  const allowIncrementalCoverage = Boolean(incrementalDiffText) && !isDedicatedSecurityPass
   const effectiveMetadata: JsonObject | undefined = (effectiveClassifierMode !== undefined || allowIncrementalCoverage)
     ? {
-        ...(options.metadata ?? {}),
+        ...(baseMetadata ?? {}),
         ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
         ...(allowIncrementalCoverage ? { incremental: true } : {}),
       }
-    : options.metadata
+    : baseMetadata
 
   const jobSpec: JobSpec = {
     id: jobId,

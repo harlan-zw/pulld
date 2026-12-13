@@ -69,6 +69,8 @@ export interface PulldDaemonOptions {
   sandboxBackend?: SandboxBackend
   dockerImage?: string
   requireSandbox?: boolean
+  removeContainer?: (containerName: string) => Promise<boolean | void>
+  containerCleanupRetryDelayMs?: number
   env?: NodeJS.ProcessEnv
   now?: () => number
   rateLimitCooldownMs?: number
@@ -110,7 +112,7 @@ interface ActiveJobEntry {
   abortController: AbortController
   pids: Set<number>
   workspaceDir?: string
-  stopContainers?: () => Promise<void>
+  stopContainers?: () => Promise<readonly string[]>
   toolBrokerToken?: string
   cancelled: boolean
   cancelReason?: string
@@ -518,6 +520,79 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     if (disconnectGraceTimer !== null) {
       clearTimeout(disconnectGraceTimer)
       disconnectGraceTimer = null
+    }
+  }
+
+  const MAX_CONTAINER_CLEANUP_RETRIES = 5
+  const containerCleanupRetryDelayMs = Math.max(10, options.containerCleanupRetryDelayMs ?? 2_000)
+  const pendingContainerCleanups = new Map<string, { stopContainers: () => Promise<readonly string[]>, attempts: number }>()
+  let containerCleanupRetryTimer: ReturnType<typeof setTimeout> | null = null
+
+  const clearContainerCleanupRetryTimer = (): void => {
+    if (containerCleanupRetryTimer !== null) {
+      clearTimeout(containerCleanupRetryTimer)
+      containerCleanupRetryTimer = null
+    }
+  }
+
+  const retryPendingContainerCleanups = async (): Promise<void> => {
+    if (pendingContainerCleanups.size === 0)
+      return
+    const stoppers = new Set<() => Promise<readonly string[]>>()
+    for (const item of pendingContainerCleanups.values())
+      stoppers.add(item.stopContainers)
+    const stillRemaining = new Set<string>()
+    for (const stopper of stoppers) {
+      const remaining = await stopper().catch(() => [...pendingContainerCleanups.keys()])
+      for (const id of remaining)
+        stillRemaining.add(id)
+    }
+    const exhausted: string[] = []
+    for (const [id, item] of [...pendingContainerCleanups.entries()]) {
+      if (!stillRemaining.has(id)) {
+        pendingContainerCleanups.delete(id)
+        continue
+      }
+      item.attempts += 1
+      if (item.attempts >= MAX_CONTAINER_CLEANUP_RETRIES) {
+        pendingContainerCleanups.delete(id)
+        exhausted.push(id)
+      }
+    }
+    if (exhausted.length > 0)
+      log(`Docker container removal failed after ${MAX_CONTAINER_CLEANUP_RETRIES} retries (${exhausted.join(', ')}). Run "docker rm -f ${exhausted.join(' ')}" manually.`)
+    if (pendingContainerCleanups.size > 0 && !stopped)
+      scheduleContainerCleanupRetry()
+  }
+
+  function scheduleContainerCleanupRetry(): void {
+    if (stopped || containerCleanupRetryTimer !== null || pendingContainerCleanups.size === 0)
+      return
+    containerCleanupRetryTimer = setTimeout(() => {
+      containerCleanupRetryTimer = null
+      void retryPendingContainerCleanups()
+    }, containerCleanupRetryDelayMs)
+    containerCleanupRetryTimer.unref()
+  }
+
+  const cleanupSandboxWithRetry = async (
+    targetSandbox: PreparedSandbox,
+    jobId: string,
+    contextLabel: string,
+  ): Promise<void> => {
+    await targetSandbox.cleanup().catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      log(`Sandbox cleanup failed ${contextLabel} for job ${jobId}: ${message}`)
+    })
+    if (targetSandbox.dockerContainers.length > 0) {
+      for (const id of targetSandbox.dockerContainers) {
+        pendingContainerCleanups.set(id, {
+          stopContainers: targetSandbox.stopContainers,
+          attempts: 0,
+        })
+      }
+      log(`Scheduling retry to remove Docker container(s) for job ${jobId}: ${targetSandbox.dockerContainers.join(', ')}.`)
+      scheduleContainerCleanupRetry()
     }
   }
 
@@ -1162,6 +1237,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ...(options.sandboxBackend !== undefined ? { sandboxBackend: options.sandboxBackend } : {}),
         ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
         ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
+        ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
       })
       if (entry.cancelled) {
         if (sandboxResult._tag === 'Ok')
@@ -1329,12 +1405,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                 const failedDriverId = activeDriver.id
                 const previousSandbox = sandbox
                 sandbox = null
-                if (previousSandbox) {
-                  await previousSandbox.cleanup().catch((error: unknown) => {
-                    const message = error instanceof Error ? error.message : String(error)
-                    log(`Sandbox cleanup failed before failover for job ${job.id}: ${message}`)
-                  })
-                }
+                if (previousSandbox)
+                  await cleanupSandboxWithRetry(previousSandbox, job.id, 'before failover')
                 if (entry.cancelled) {
                   finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.', totalUsage)
                   return
@@ -1351,6 +1423,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   ...(options.sandboxBackend !== undefined ? { sandboxBackend: options.sandboxBackend } : {}),
                   ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
                   ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
+                  ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
                 })
                 if (entry.cancelled) {
                   if (freshSandboxResult._tag === 'Ok')
@@ -1604,12 +1677,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           log(`Local tool broker close failed for job ${job.id}: ${message}`)
         })
       }
-      if (sandbox) {
-        await sandbox.cleanup().catch((error: unknown) => {
-          const message = error instanceof Error ? error.message : String(error)
-          log(`Sandbox cleanup failed for job ${job.id}: ${message}`)
-        })
-      }
+      if (sandbox)
+        await cleanupSandboxWithRetry(sandbox, job.id, 'after job')
       const finalJobScrubber = getJobScrubberOpts(job.id)
       // Release the concurrency slot before notifying the relay so an immediate follow-up
       // JobAssign never races with activeJobs cleanup.
@@ -1918,6 +1987,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
       forceAbortTrigger = null
       stopped = true
+      clearContainerCleanupRetryTimer()
+      await retryPendingContainerCleanups()
       clearDisconnectGraceTimer()
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer)

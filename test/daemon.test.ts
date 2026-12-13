@@ -2825,4 +2825,77 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
   })
+
+  it('tracks failed Docker container removals after job cleanup and retries until removal succeeds', async () => {
+    const sockets: MockWebSocket[] = []
+    const removalCalls: string[] = []
+    let failInitialRemoval = true
+
+    const driver: AgentDriver = {
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
+      run: async (ctx) => {
+        // Trigger wrapCommand so prepareJobSandbox registers a Docker container ID.
+        ctx.sandbox.wrapCommand?.('codex', ['exec', '-'], {})
+        return ok({ finalText: 'done', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const logs: string[] = []
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-docker-retry',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      sandboxBackend: 'docker',
+      dockerImage: 'custom/pulld:v1',
+      containerCleanupRetryDelayMs: 25,
+      removeContainer: async (name) => {
+        removalCalls.push(name)
+        if (failInitialRemoval) {
+          failInitialRemoval = false
+          return false
+        }
+        return true
+      },
+      onLog: line => logs.push(line),
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-docker-retry-01',
+          backend: 'codex',
+          trustTier: 'trusted',
+          allowedOutputs: ['comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-docker-retry-01' && f.event.type === 'job.completed'),
+      )
+
+      // Initial cleanup failed, so the daemon schedules a retry and succeeds on attempt 2.
+      await waitFor(() => removalCalls.length >= 2)
+      expect(removalCalls).toHaveLength(2)
+      expect(removalCalls[0]).toBe(removalCalls[1])
+      expect(logs.some(line => line.includes('Scheduling retry to remove Docker container'))).toBe(true)
+    }
+    finally {
+      await handle.stop()
+    }
+  })
 })
