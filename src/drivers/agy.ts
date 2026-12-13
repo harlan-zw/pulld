@@ -304,6 +304,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
 
     let sessionId: string | undefined = resumeSessionId
     let responseText: string | undefined
+    let failedResultText: string | undefined
     let usage: Usage | undefined
     let sawTerminalResult = false
     let isError = false
@@ -383,8 +384,11 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
           usage = parsedUsage
         if (typeof resultPayload.response === 'string')
           responseText = resultPayload.response
-        if (resultPayload.is_error === true || typeof resultPayload.status !== 'string' || resultPayload.status.trim().toUpperCase() !== 'SUCCESS')
+        if (resultPayload.is_error === true || typeof resultPayload.status !== 'string' || resultPayload.status.trim().toUpperCase() !== 'SUCCESS') {
           isError = true
+          if (typeof resultPayload.response === 'string' && resultPayload.response.trim().length > 0)
+            failedResultText = resultPayload.response.trim()
+        }
         if (typeof resultPayload.error === 'string' && resultPayload.error.trim().length > 0) {
           isError = true
           errorLines.push(resultPayload.error.trim())
@@ -528,7 +532,8 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     }
 
     if (outcome.exitCode !== 0 || isError) {
-      const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
+      const providerErrors = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
+      const diagnostic = providerErrors || failedResultText || ''
       return classifyAgyFailure(diagnostic, usage)
     }
 

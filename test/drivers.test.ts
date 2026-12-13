@@ -1373,6 +1373,15 @@ describe('agy driver', () => {
         ],
         stderr: '401 Unauthorized\n',
       },
+      {
+        exitCode: 1,
+        stdoutChunks: [
+          `${JSON.stringify({
+            event: 'result',
+            result: { status: 'FAILED', response: 'RESOURCE_EXHAUSTED: quota exceeded' },
+          })}\n`,
+        ],
+      },
     ])
 
     const driver = createAgyDriver({ spawn })
@@ -1386,6 +1395,11 @@ describe('agy driver', () => {
     expect(auth._tag).toBe('Err')
     if (auth._tag === 'Err')
       expect(auth.error._tag).toBe('Authorization')
+
+    const quota = await driver.run(ctx)
+    expect(quota._tag).toBe('Err')
+    if (quota._tag === 'Err')
+      expect(quota.error._tag).toBe('Capacity')
   })
 })
 
