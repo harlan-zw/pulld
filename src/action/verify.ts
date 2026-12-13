@@ -464,7 +464,7 @@ function matchesForbiddenHostSuffix(normalizedPath: string): boolean {
 function collectMaskedVerifyDirs(
   sourceEnv: NodeJS.ProcessEnv,
   resolvedWorkspace: string,
-): { maskedHomeDirs: string[], maskedTempDirs: string[] } {
+): { maskedHomeDirs: string[], maskedTempDirs: string[], excludedRunnerTempDirs: string[] } {
   const homeSeen = new Set<string>()
   const maskedHomeDirs: string[] = []
   const addHomeMask = (rawDir: string | undefined): void => {
@@ -496,8 +496,14 @@ function collectMaskedVerifyDirs(
   maskedHomeDirs.sort((a, b) => a.length - b.length)
 
   const maskedTempDirs: string[] = []
+  const excludedRunnerTempDirs: string[] = []
   const tempSeen = new Set<string>()
-  const addTempMask = (candidate: string): void => {
+  const excludedTempSeen = new Set<string>()
+  const recordRunnerTemp = (candidate: string): void => {
+    if (!BROAD_FORBIDDEN_DIRS.has(candidate) && !excludedTempSeen.has(candidate)) {
+      excludedTempSeen.add(candidate)
+      excludedRunnerTempDirs.push(candidate)
+    }
     if (
       existsSync(candidate)
       && !BROAD_FORBIDDEN_DIRS.has(candidate)
@@ -515,17 +521,17 @@ function collectMaskedVerifyDirs(
   if (rawRunnerTemp && !rawRunnerTemp.includes('\0') && isAbsolute(rawRunnerTemp)) {
     const resolvedTemp = resolve(rawRunnerTemp)
     // Mask RUNNER_TEMP (and its symlink realpath, if distinct) even when workspaceDir is nested inside it
-    // because --bind workspaceDir runs after --tmpfs RUNNER_TEMP.
-    addTempMask(resolvedTemp)
+    // because --bind workspaceDir runs after --tmpfs RUNNER_TEMP, and always exclude it from toolchain/cache binds.
+    recordRunnerTemp(resolvedTemp)
     if (existsSync(resolvedTemp)) {
       const realTemp = tryRealpath(resolvedTemp)
       if (realTemp !== resolvedTemp)
-        addTempMask(realTemp)
+        recordRunnerTemp(realTemp)
     }
   }
   maskedTempDirs.sort((a, b) => a.length - b.length)
 
-  return { maskedHomeDirs, maskedTempDirs }
+  return { maskedHomeDirs, maskedTempDirs, excludedRunnerTempDirs }
 }
 
 function hasForbiddenVerifySegment(targetPath: string): boolean {
@@ -540,6 +546,7 @@ function hasForbiddenVerifySegment(targetPath: string): boolean {
 function isSafeVerifyHomeRoBind(
   candidatePath: string,
   maskedHomeDirs: readonly string[],
+  excludedRunnerTempDirs: readonly string[],
   resolvedWorkspace: string,
 ): boolean {
   if (!existsSync(candidatePath))
@@ -550,6 +557,8 @@ function isSafeVerifyHomeRoBind(
     if (BROAD_FORBIDDEN_DIRS.has(checkPath))
       return false
     if (isWithinOrEqual(resolvedWorkspace, checkPath) || isWithinOrEqual(checkPath, resolvedWorkspace))
+      return false
+    if (excludedRunnerTempDirs.some(tempDir => isWithinOrEqual(checkPath, tempDir) || isWithinOrEqual(tempDir, checkPath)))
       return false
     if (hasForbiddenVerifySegment(checkPath))
       return false
@@ -580,6 +589,7 @@ type VerifyHomeMount
 function collectSafeVerifyHomeRoBinds(
   sourceEnv: NodeJS.ProcessEnv,
   maskedHomeDirs: readonly string[],
+  excludedRunnerTempDirs: readonly string[],
   resolvedWorkspace: string,
 ): VerifyHomeMount[] {
   if (maskedHomeDirs.length === 0)
@@ -615,7 +625,7 @@ function collectSafeVerifyHomeRoBinds(
     const resolved = resolve(rawPath)
     if (!isInsideMaskedHome(resolved))
       return
-    if (!isSafeVerifyHomeRoBind(resolved, maskedHomeDirs, resolvedWorkspace))
+    if (!isSafeVerifyHomeRoBind(resolved, maskedHomeDirs, excludedRunnerTempDirs, resolvedWorkspace))
       return
     let info
     try {
@@ -635,7 +645,7 @@ function collectSafeVerifyHomeRoBinds(
       const real = tryRealpath(resolved)
       if (!existsSync(real))
         return
-      if (isInsideMaskedHome(real) && !isSafeVerifyHomeRoBind(real, maskedHomeDirs, resolvedWorkspace))
+      if (isInsideMaskedHome(real) && !isSafeVerifyHomeRoBind(real, maskedHomeDirs, excludedRunnerTempDirs, resolvedWorkspace))
         return
       pushSymlink(linkTarget, resolved)
       if (isInsideMaskedHome(real)) {
@@ -660,7 +670,7 @@ function collectSafeVerifyHomeRoBinds(
       return true
     if (hasForbiddenVerifySegment(real) || matchesForbiddenHostSuffix(real.replace(/\\/g, '/')))
       return false
-    if (isInsideMaskedHome(real) && !isSafeVerifyHomeRoBind(real, maskedHomeDirs, resolvedWorkspace))
+    if (isInsideMaskedHome(real) && !isSafeVerifyHomeRoBind(real, maskedHomeDirs, excludedRunnerTempDirs, resolvedWorkspace))
       return false
     return true
   }
@@ -755,7 +765,7 @@ function collectSafeVerifyHomeRoBinds(
     const resolved = resolve(trimmed)
     if (!isInsideMaskedHome(resolved) || visitedSubdirs.has(resolved))
       return
-    if (!isSafeVerifyHomeRoBind(resolved, maskedHomeDirs, resolvedWorkspace))
+    if (!isSafeVerifyHomeRoBind(resolved, maskedHomeDirs, excludedRunnerTempDirs, resolvedWorkspace))
       return
     visitedSubdirs.add(resolved)
     let info
@@ -851,7 +861,7 @@ function collectSafeVerifyHomeRoBinds(
     const resolved = resolve(trimmed)
     if (!isInsideMaskedHome(resolved) || visitedRoots.has(resolved))
       return
-    if (!isSafeVerifyHomeRoBind(resolved, maskedHomeDirs, resolvedWorkspace))
+    if (!isSafeVerifyHomeRoBind(resolved, maskedHomeDirs, excludedRunnerTempDirs, resolvedWorkspace))
       return
     visitedRoots.add(resolved)
 
@@ -903,7 +913,7 @@ function collectSafeVerifyHomeRoBinds(
     const resolved = resolve(rawBinDir)
     if (!isInsideMaskedHome(resolved) || visitedBinDirs.has(resolved))
       return
-    if (!isSafeVerifyHomeRoBind(resolved, maskedHomeDirs, resolvedWorkspace))
+    if (!isSafeVerifyHomeRoBind(resolved, maskedHomeDirs, excludedRunnerTempDirs, resolvedWorkspace))
       return
     let entries
     try {
@@ -953,7 +963,7 @@ function collectSafeVerifyHomeRoBinds(
       const resolvedEntry = resolve(entry)
       if (!isInsideMaskedHome(resolvedEntry) || !existsSync(resolvedEntry))
         continue
-      if (!isSafeVerifyHomeRoBind(resolvedEntry, maskedHomeDirs, resolvedWorkspace))
+      if (!isSafeVerifyHomeRoBind(resolvedEntry, maskedHomeDirs, excludedRunnerTempDirs, resolvedWorkspace))
         continue
       let hasToolchainBinary = false
       for (const toolBin of VERIFY_TOOLCHAIN_BINARIES) {
@@ -1052,8 +1062,8 @@ export function buildVerifyInvocation(
   }
   const sourceEnv = options.env ?? process.env
   const resolvedWorkspace = resolve(workspaceDir)
-  const { maskedHomeDirs, maskedTempDirs } = collectMaskedVerifyDirs(sourceEnv, resolvedWorkspace)
-  const safeHomeMounts = collectSafeVerifyHomeRoBinds(sourceEnv, maskedHomeDirs, resolvedWorkspace)
+  const { maskedHomeDirs, maskedTempDirs, excludedRunnerTempDirs } = collectMaskedVerifyDirs(sourceEnv, resolvedWorkspace)
+  const safeHomeMounts = collectSafeVerifyHomeRoBinds(sourceEnv, maskedHomeDirs, excludedRunnerTempDirs, resolvedWorkspace)
   const maskedTmpfsArgs = [...maskedHomeDirs, ...maskedTempDirs].flatMap(dir => ['--tmpfs', dir])
   const safeHomeMountArgs = safeHomeMounts.flatMap(mount =>
     mount.kind === 'ro-bind'

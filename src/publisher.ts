@@ -34,13 +34,13 @@ import {
 } from './publisher/review.ts'
 import {
   formatIdempotencyMarker,
+  formatPatchMarker,
   formatStateMarker,
   isTrustedBotAuthor,
   isTrustedMaintainerAuthor,
   isTrustedStateAuthor,
   isUnsafeRawDiffPath,
   MAX_STATE_ISSUE_PAGES,
-  PULLD_PATCH_MARKER,
 } from './publisher/types.ts'
 import { scrubProposal } from './scrubber.ts'
 import { err, ok } from './types.ts'
@@ -50,12 +50,12 @@ export type { ManifestGuardOptions } from './manifest-guard.ts'
 export { extractPatchPaths, isAuthorizedExistingPatchPr, resolvePatchBranchName }
 export {
   formatIdempotencyMarker,
+  formatPatchMarker,
   formatStateMarker,
   isTrustedBotAuthor,
   isTrustedMaintainerAuthor,
   isTrustedStateAuthor,
   MAX_STATE_ISSUE_PAGES,
-  PULLD_PATCH_MARKER,
 }
 export type {
   PublishedOutput,

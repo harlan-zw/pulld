@@ -348,7 +348,9 @@ describe('phase 1 red-team security suite', () => {
 
     const fakeRunnerTemp = await mkdtemp('/var/tmp/pulld-rt-runner-temp-').catch(() => makeTempDir('pulld-rt-runner-temp-'))
     tempDirs.push(fakeRunnerTemp)
+    await mkdir(join(fakeRunnerTemp, 'npm-cache'), { recursive: true })
     await writeFile(join(fakeRunnerTemp, 'action-token.txt'), 'runner_temp_secret\n', 'utf8')
+    await writeFile(join(fakeRunnerTemp, 'npm-cache', 'leak.txt'), 'temp_cache_secret\n', 'utf8')
 
     await writeFile(join(fakeHomeParent, '.netrc'), 'machine github.com password secret\n', 'utf8')
     await writeFile(join(fakeHomeParent, '.ssh', 'id_ed25519'), 'PRIVATE_SSH_KEY\n', 'utf8')
@@ -379,6 +381,7 @@ describe('phase 1 red-team security suite', () => {
       PNPM_HOME: join(fakeHomeParent, 'fake-pnpm'),
       CARGO_HOME: join(fakeHomeParent, '.cargo'),
       RUNNER_TEMP: fakeRunnerTemp,
+      npm_config_cache: join(fakeRunnerTemp, 'npm-cache'),
       PATH: `${join(fakeHomeParent, 'fake-pnpm', 'bin')}:${join(fakeHomeParent, '.cargo', 'bin')}:${process.env.PATH ?? '/usr/bin:/bin'}`,
     }
     const isolated = buildVerifyInvocation('true', nestedWorkspace, true, { env: fakeEnv })
@@ -406,6 +409,7 @@ describe('phase 1 red-team security suite', () => {
         `test ! -e "${fakeHomeParent}/fake-pnpm/node_modules/pkg/deep/.npmrc"`,
         `test ! -e "${fakeHomeParent}/.cache/pnpm/a/b/c/.npmrc"`,
         `test ! -e "${fakeRunnerTemp}/action-token.txt"`,
+        `test ! -e "${fakeRunnerTemp}/npm-cache/leak.txt"`,
         `test "$("${fakeHomeParent}/.cargo/bin/cargo")" = "cargo-ok"`,
         `test "$("${fakeHomeParent}/fake-pnpm/bin/pnpm")" = "fake-pnpm-ok"`,
         `test "$(cat "${fakeHomeParent}/fake-pnpm/node_modules/pkg/ok.txt")" = "pkg-ok"`,

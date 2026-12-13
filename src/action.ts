@@ -3515,11 +3515,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           await ensureBotIdentityResolved()
         const unauthorizedPr = openPrs.find(pr => !isAuthorizedExistingPatchPr(pr, {
           repository: options.repository,
-          allowPushToPrBranch: batchPatchPolicy.allowPushToPrBranch,
-          ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
+          branchName: resolvedBranch,
         }, getTrustOptions()))
         if (unauthorizedPr && githubId(unauthorizedPr.number)) {
-          failVerifyRound(`Refusing to overwrite existing open PR #${unauthorizedPr.number} on branch "${resolvedBranch}": pull request is not owned by Pulld or authorized for push.`)
+          failVerifyRound(`Refusing to replace branch "${resolvedBranch}" on existing open PR #${unauthorizedPr.number}: pull request is not owned by Pulld.`)
           return
         }
         const existingPr = openPrs[0]

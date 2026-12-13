@@ -3609,13 +3609,14 @@ describe('createSafeOutputsPublisher', () => {
         if (method === 'GET' && url.pathname.endsWith('/pulls')) {
           const head = url.searchParams.get('head') ?? ''
           const existing = openPrsByHead.get(head)
+          const branch = head.includes(':') ? head.slice(head.indexOf(':') + 1) : head
           return new Response(
             JSON.stringify(existing
               ? [{
                   number: existing.number,
                   html_url: `https://github.com/harlan-zw/pulld/pull/${existing.number}`,
                   draft: true,
-                  body: 'Automated patch.\n\n<!-- pulld:patch -->',
+                  body: `Automated patch.\n\n<!-- pulld:patch:harlan-zw/pulld:${branch} -->`,
                   user: { login: 'github-actions[bot]' },
                   base: { ref: existing.base },
                 }]
@@ -3891,7 +3892,7 @@ describe('createSafeOutputsPublisher', () => {
             number: 808,
             html_url: 'https://github.com/harlan-zw/pulld/pull/808',
             draft: true,
-            body: 'Automated patch.\n\n<!-- pulld:patch -->',
+            body: 'Automated patch.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/fix-lease -->',
             user: { login: 'github-actions[bot]' },
             base: { ref: 'main' },
             head: { ref: 'pulld/fix-lease', sha: existingHeadSha },
@@ -4112,7 +4113,7 @@ describe('createSafeOutputsPublisher', () => {
             number: 809,
             html_url: 'https://github.com/harlan-zw/pulld/pull/809',
             draft: true,
-            body: 'Automated patch.\n\n<!-- pulld:patch -->',
+            body: 'Automated patch.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/fix-lease -->',
             user: { login: 'github-actions[bot]' },
             base: { ref: 'main' },
             head: { ref: 'pulld/fix-lease', sha: '2'.repeat(40) },
@@ -4149,10 +4150,12 @@ describe('createSafeOutputsPublisher', () => {
 
   it('authorizes existing open PR ownership before pushing or updating propose_patch branches', async () => {
     const existingSha = 'a'.repeat(40)
+    const boundMarker = '<!-- pulld:patch:harlan-zw/pulld:pulld/fix-auth -->'
     const runScenario = async (scenario: {
       openPrs: Array<Record<string, unknown>>
       allowedTargetNumbers?: readonly number[]
       allowPushToPrBranch?: boolean
+      targetPrNumber?: number
       identity?: { actorLogin?: string }
     }) => {
       const gitCalls: string[][] = []
@@ -4169,6 +4172,11 @@ describe('createSafeOutputsPublisher', () => {
               : '{}',
             { status: scenario.openPrs.length > 0 ? 200 : 404 },
           )
+        }
+        if (method === 'GET' && /\/pulls\/\d+$/.test(url.pathname)) {
+          const num = Number(url.pathname.split('/').pop())
+          const found = scenario.openPrs.find(pr => pr.number === num)
+          return new Response(JSON.stringify(found ?? {}), { status: found ? 200 : 404 })
         }
         if (method === 'GET' && url.pathname.endsWith('/pulls'))
           return new Response(JSON.stringify(scenario.openPrs), { status: 200 })
@@ -4200,6 +4208,7 @@ describe('createSafeOutputsPublisher', () => {
       const res = await publisher.publish({
         type: 'propose_patch',
         branchName: 'fix-auth',
+        ...(scenario.targetPrNumber !== undefined ? { targetPrNumber: scenario.targetPrNumber } : {}),
         title: 'fix: tighten auth check',
         body: 'Hardens PR ownership checks.',
         diff: CLEAN_DIFF,
@@ -4207,19 +4216,19 @@ describe('createSafeOutputsPublisher', () => {
       return { res, gitCalls, httpCalls }
     }
 
-    // 1. Newly created PR includes consistent Pulld patch marker even without jobId/idempotencyKey.
+    // 1. Newly created PR includes repo+branch-bound Pulld patch marker even without jobId/idempotencyKey.
     const created = await runScenario({ openPrs: [] })
     expect(created.res._tag).toBe('Ok')
     const createCall = created.httpCalls.find(c => c.method === 'POST' && c.path.endsWith('/pulls'))
-    expect(String(createCall?.body?.body ?? '')).toContain('<!-- pulld:patch -->')
+    expect(String(createCall?.body?.body ?? '')).toContain(boundMarker)
 
-    // 2. Existing Pulld-owned PR (trusted bot + Pulld patch marker) is authorized and updated.
+    // 2. Existing Pulld-owned PR (dedicated app login + repo+branch-bound marker) is authorized and updated.
     const owned = await runScenario({
       openPrs: [{
         number: 910,
         html_url: 'https://github.com/harlan-zw/pulld/pull/910',
         draft: true,
-        body: 'Automated patch.\n\n<!-- pulld:patch -->',
+        body: `Automated patch.\n\n${boundMarker}`,
         user: { login: 'harlan-github-agent[bot]' },
         base: { ref: 'main' },
         head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
@@ -4230,10 +4239,12 @@ describe('createSafeOutputsPublisher', () => {
     expect(owned.gitCalls.some(args => args[0] === 'push')).toBe(true)
     expect(owned.httpCalls.some(c => c.method === 'PATCH' && c.path.endsWith('/pulls/910'))).toBe(true)
 
-    // 3a. Existing unmarked human PR in allowedTargetNumbers WITHOUT allowPushToPrBranch is rejected.
-    const allowlistedWithoutPush = await runScenario({
+    // 3a. Branch replacement rejects an unmarked PR even when allowedTargetNumbers + allowPushToPrBranch are set
+    //     if targetPrNumber is omitted (prevents discarding existing PR commits via force-replace from base).
+    const allowlistedWithoutTarget = await runScenario({
       openPrs: [{
         number: 911,
+        state: 'open',
         html_url: 'https://github.com/harlan-zw/pulld/pull/911',
         draft: false,
         body: 'Human-authored PR body without Pulld marker.',
@@ -4242,34 +4253,35 @@ describe('createSafeOutputsPublisher', () => {
         head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
       }],
       allowedTargetNumbers: [911],
+      allowPushToPrBranch: true,
     })
-    expect(allowlistedWithoutPush.res._tag).toBe('Err')
-    if (allowlistedWithoutPush.res._tag === 'Err') {
-      expect(allowlistedWithoutPush.res.error._tag).toBe('Authorization')
-      expect(allowlistedWithoutPush.res.error.message).toContain('#911')
+    expect(allowlistedWithoutTarget.res._tag).toBe('Err')
+    if (allowlistedWithoutTarget.res._tag === 'Err') {
+      expect(allowlistedWithoutTarget.res.error._tag).toBe('Authorization')
+      expect(allowlistedWithoutTarget.res.error.message).toContain('#911')
     }
-    expect(allowlistedWithoutPush.gitCalls.some(args => args[0] === 'push')).toBe(false)
+    expect(allowlistedWithoutTarget.gitCalls.some(args => args[0] === 'push')).toBe(false)
 
-    // 3b. Existing unmarked PR explicitly authorized via allowedTargetNumbers + allowPushToPrBranch succeeds
-    //     WITHOUT injecting Pulld ownership/idempotency markers that would grant permanent ownership later.
-    const allowlisted = await runScenario({
+    // 3b. Explicit targetPrNumber in allowedTargetNumbers + allowPushToPrBranch appends on top of PR head cleanly.
+    const allowlistedDirect = await runScenario({
       openPrs: [{
         number: 911,
+        state: 'open',
         html_url: 'https://github.com/harlan-zw/pulld/pull/911',
         draft: false,
-        body: 'External workflow PR body without Pulld marker.',
-        user: { login: 'github-actions[bot]' },
+        body: 'Human-authored PR body without Pulld marker.',
+        user: { login: 'alice' },
         base: { ref: 'main' },
         head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
       }],
       allowedTargetNumbers: [911],
       allowPushToPrBranch: true,
+      targetPrNumber: 911,
     })
-    expect(allowlisted.res._tag).toBe('Ok')
-    expect(allowlisted.gitCalls.some(args => args[0] === 'push')).toBe(true)
-    const allowlistedPatch = allowlisted.httpCalls.find(c => c.method === 'PATCH' && c.path.endsWith('/pulls/911'))
-    expect(String(allowlistedPatch?.body?.body ?? '')).not.toContain('<!-- pulld:patch -->')
-    expect(String(allowlistedPatch?.body?.body ?? '')).not.toContain('<!-- pulld:idempotency:')
+    expect(allowlistedDirect.res._tag).toBe('Ok')
+    expect(allowlistedDirect.gitCalls.some(args => args[0] === 'fetch')).toBe(true)
+    expect(allowlistedDirect.gitCalls.some(args => args[0] === 'push')).toBe(true)
+    expect(allowlistedDirect.httpCalls.some(c => c.method === 'PATCH')).toBe(false)
 
     // 4. Unauthorized unmarked human PR on the same branch is rejected BEFORE any git push or PR PATCH.
     const unmarkedHuman = await runScenario({
@@ -4291,13 +4303,13 @@ describe('createSafeOutputsPublisher', () => {
     expect(unmarkedHuman.gitCalls.some(args => args[0] === 'push')).toBe(false)
     expect(unmarkedHuman.httpCalls.some(c => c.method === 'PATCH' || c.method === 'POST')).toBe(false)
 
-    // 5. Human PR spoofing the Pulld marker is still rejected because author is not a trusted bot.
+    // 5. Human PR spoofing the bound marker is rejected because author is not the Pulld bot.
     const spoofedHuman = await runScenario({
       openPrs: [{
         number: 913,
         html_url: 'https://github.com/harlan-zw/pulld/pull/913',
         draft: false,
-        body: 'Spoofed PR.\n\n<!-- pulld:patch -->',
+        body: `Spoofed PR.\n\n${boundMarker}`,
         user: { login: 'alice' },
         base: { ref: 'main' },
         head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
@@ -4308,37 +4320,40 @@ describe('createSafeOutputsPublisher', () => {
       expect(spoofedHuman.res.error._tag).toBe('Authorization')
     expect(spoofedHuman.gitCalls.some(args => args[0] === 'push')).toBe(false)
 
-    // 6. Trusted bot PR without any Pulld marker (e.g. non-Pulld workflow) is rejected.
-    const unmarkedBot = await runScenario({
+    // 6. Shared github-actions[bot] PR is rejected when a dedicated GitHub App actorLogin is configured.
+    const sharedBotWhenAppConfigured = await runScenario({
       openPrs: [{
         number: 914,
         html_url: 'https://github.com/harlan-zw/pulld/pull/914',
         draft: false,
-        body: 'Created by another workflow.',
+        body: `Created by another workflow.\n\n${boundMarker}`,
         user: { login: 'github-actions[bot]' },
         base: { ref: 'main' },
         head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
       }],
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
     })
-    expect(unmarkedBot.res._tag).toBe('Err')
-    if (unmarkedBot.res._tag === 'Err')
-      expect(unmarkedBot.res.error._tag).toBe('Authorization')
-    expect(unmarkedBot.gitCalls.some(args => args[0] === 'push')).toBe(false)
+    expect(sharedBotWhenAppConfigured.res._tag).toBe('Err')
+    if (sharedBotWhenAppConfigured.res._tag === 'Err')
+      expect(sharedBotWhenAppConfigured.res.error._tag).toBe('Authorization')
+    expect(sharedBotWhenAppConfigured.gitCalls.some(args => args[0] === 'push')).toBe(false)
 
-    // 7. Legacy Pulld PR carrying an idempotency marker from a trusted bot remains authorized.
-    const legacyOwned = await runScenario({
+    // 7. Marker bound to a different branch or repository is rejected even for a trusted bot.
+    const wrongBranchMarker = await runScenario({
       openPrs: [{
         number: 915,
         html_url: 'https://github.com/harlan-zw/pulld/pull/915',
         draft: true,
-        body: 'Earlier automated patch.\n\n<!-- pulld:idempotency:job-legacy-42 -->',
+        body: 'Copied marker.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/other-branch -->',
         user: { login: 'github-actions[bot]' },
         base: { ref: 'main' },
         head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
       }],
     })
-    expect(legacyOwned.res._tag).toBe('Ok')
-    expect(legacyOwned.gitCalls.some(args => args[0] === 'push')).toBe(true)
+    expect(wrongBranchMarker.res._tag).toBe('Err')
+    if (wrongBranchMarker.res._tag === 'Err')
+      expect(wrongBranchMarker.res.error._tag).toBe('Authorization')
+    expect(wrongBranchMarker.gitCalls.some(args => args[0] === 'push')).toBe(false)
 
     // 8. Multiple open PRs on the same branch where one is unauthorized fails closed before pushing.
     const mixedPrs = await runScenario({
@@ -4347,7 +4362,7 @@ describe('createSafeOutputsPublisher', () => {
           number: 916,
           html_url: 'https://github.com/harlan-zw/pulld/pull/916',
           draft: true,
-          body: 'Owned PR.\n\n<!-- pulld:patch -->',
+          body: `Owned PR.\n\n${boundMarker}`,
           user: { login: 'github-actions[bot]' },
           base: { ref: 'main' },
           head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },

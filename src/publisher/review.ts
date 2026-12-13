@@ -992,7 +992,7 @@ export async function publishUpdatePr(
       const preservedOwnershipMarkers = currentBody
         .split(/\r?\n/)
         .map(line => line.trim())
-        .filter(line => /^<!--\s*pulld:(?:patch|idempotency:[^\s<>]+)\s*-->$/.test(line))
+        .filter(line => /^<!--\s*pulld:(?:patch(?::[^\s<>]+)?|idempotency:[^\s<>]+)\s*-->$/.test(line))
       if (preservedOwnershipMarkers.length > 0)
         nextBody = decorateBody(nextBody, preservedOwnershipMarkers)
     }
