@@ -1,0 +1,10 @@
+.nuxt
+.output
+.nitro
+.cache
+.data
+dist
+node_modules
+.env
+.env.*
+!.env.example
