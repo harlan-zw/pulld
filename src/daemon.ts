@@ -27,6 +27,7 @@ import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
   clampToolDescriptorsForTrustTier,
+  DAEMON_SUPERSEDED_CLOSE_CODE,
   inferBackendFromModel,
   isValidToolName,
   MAX_SNAPSHOT_BYTES,
@@ -1587,20 +1588,35 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       log('Relay WebSocket error encountered.')
     })
 
-    ws.addEventListener('close', () => {
-      if (currentWs === ws) {
-        currentWs = null
-        helloSent = false
-        if (!stopped && activeJobs.size > 0 && disconnectGraceTimer === null) {
-          disconnectGraceTimer = setTimeout(() => {
-            disconnectGraceTimer = null
-            if (!helloSent) {
-              for (const jobId of [...activeJobs.keys()])
-                cancelJob(jobId, 'Relay connection closed.')
-            }
-          }, reconnectGraceMs)
-          disconnectGraceTimer.unref()
+    ws.addEventListener('close', (event) => {
+      const closeCode = typeof (event as { code?: unknown }).code === 'number'
+        ? (event as { code: number }).code
+        : undefined
+      if (currentWs !== ws)
+        return
+      currentWs = null
+      helloSent = false
+      if (closeCode === DAEMON_SUPERSEDED_CLOSE_CODE) {
+        stopped = true
+        clearDisconnectGraceTimer()
+        if (reconnectTimer !== null) {
+          clearTimeout(reconnectTimer)
+          reconnectTimer = null
         }
+        log(`Daemon "${daemonId}" was superseded by a newer connection (code ${DAEMON_SUPERSEDED_CLOSE_CODE}); stopping reconnect loop.`)
+        for (const jobId of [...activeJobs.keys()])
+          cancelJob(jobId, 'Daemon connection superseded by a newer instance.')
+        return
+      }
+      if (!stopped && activeJobs.size > 0 && disconnectGraceTimer === null) {
+        disconnectGraceTimer = setTimeout(() => {
+          disconnectGraceTimer = null
+          if (!helloSent) {
+            for (const jobId of [...activeJobs.keys()])
+              cancelJob(jobId, 'Relay connection closed.')
+          }
+        }, reconnectGraceMs)
+        disconnectGraceTimer.unref()
       }
       if (!stopped)
         scheduleReconnect()

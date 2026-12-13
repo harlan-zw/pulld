@@ -22,6 +22,7 @@ import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
   clampToolDescriptorsForTrustTier,
+  DAEMON_SUPERSEDED_CLOSE_CODE,
   inferBackendFromModel,
   MAX_SNAPSHOT_BYTES,
   parseClientFrame,
@@ -2611,7 +2612,7 @@ export class BridgeRelay extends DurableObject<Env> {
       catch {
         // Socket may already be closing; proceed with safeClose.
       }
-      safeClose(socket, 1000, 'Superseded by newer daemon connection.')
+      safeClose(socket, DAEMON_SUPERSEDED_CLOSE_CODE, 'Superseded by newer daemon connection.')
     }
     return evicted
   }

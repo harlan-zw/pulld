@@ -1931,6 +1931,7 @@ describe('cloudflare DO Relay v1', () => {
     })
 
     expect(ws1.client.readyState).toBe(WebSocket.CLOSED)
+    expect(ws1.client.closeCode).toBe(4009)
     expect(ws2.client.readyState).toBe(WebSocket.OPEN)
 
     const psRes = await h.fetch('/v1/ps', {

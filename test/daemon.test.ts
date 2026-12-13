@@ -2002,4 +2002,44 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
   })
+
+  it('stops reconnecting when closed with superseded daemon code 4009', async () => {
+    vi.useFakeTimers()
+    const sockets: MockWebSocket[] = []
+    const logs: string[] = []
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async () => ok({ finalText: '', proposals: [] }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-superseded-01',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      onLog: line => logs.push(line),
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      expect(sockets).toHaveLength(1)
+      sockets[0]!.open()
+      sockets[0]!.close(4009, 'Superseded by newer daemon connection.')
+
+      await vi.advanceTimersByTimeAsync(35_000)
+      expect(sockets).toHaveLength(1)
+      expect(logs.some(line => line.includes('4009') && line.includes('stopping reconnect'))).toBe(true)
+    }
+    finally {
+      vi.useRealTimers()
+      await handle.stop()
+    }
+  })
 })

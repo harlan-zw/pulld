@@ -1136,11 +1136,13 @@ export async function publishProposePatch(
     initialRemoteRefRes: Result<string, TaskFailure>,
     pr: Record<string, unknown> | undefined,
   ): Promise<Result<PatchPushPlan, TaskFailure>> => {
+    if (initialRemoteRefRes._tag === 'Err')
+      return initialRemoteRefRes
     if (pr) {
       const headObj = githubObject(pr.head)
       const sha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
       const existingPrHeadSha = /^[0-9a-f]{40}$/i.test(sha) ? sha : undefined
-      if (existingPrHeadSha !== undefined && initialRemoteRefRes._tag === 'Ok') {
+      if (existingPrHeadSha !== undefined) {
         if (initialRemoteRefRes.value === '') {
           return err({
             _tag: 'Permanent',
@@ -1156,8 +1158,6 @@ export async function publishProposePatch(
       }
       return ok({ _tag: 'Push', ...(existingPrHeadSha !== undefined ? { expectedRemoteSha: existingPrHeadSha } : {}) })
     }
-    if (initialRemoteRefRes._tag === 'Err')
-      return initialRemoteRefRes
     if (initialRemoteRefRes.value === '')
       return ok({ _tag: 'Push', expectedRemoteSha: '' })
 
@@ -1294,16 +1294,20 @@ export async function publishProposePatch(
     const createdHeadObj = githubObject(obj?.head)
     const createdHeadSha = typeof createdHeadObj?.sha === 'string' ? createdHeadObj.sha.trim().toLowerCase() : ''
     if (createdHeadSha !== reusedRemoteSha) {
+      let cleanupNote = 'no PR cleanup required'
       if (prNumber > 0) {
-        await github.request('contents_write', `${repoPath}/pulls/${prNumber}`, {
+        const closeRes = await github.request('contents_write', `${repoPath}/pulls/${prNumber}`, {
           method: 'PATCH',
           body: { state: 'closed' },
           signal,
         })
+        cleanupNote = closeRes._tag === 'Ok'
+          ? `closed PR #${prNumber}`
+          : `failed to close PR #${prNumber} (${closeRes.error.message})`
       }
       return err({
         _tag: 'Permanent',
-        message: `Created PR #${prNumber} head (${createdHeadSha ? createdHeadSha.slice(0, 7) : 'unknown'}) did not match verified commit ${reusedRemoteSha.slice(0, 7)}; aborted retry.`,
+        message: `Created PR #${prNumber} head (${createdHeadSha ? createdHeadSha.slice(0, 7) : 'unknown'}) did not match verified commit ${reusedRemoteSha.slice(0, 7)}; ${cleanupNote}.`,
       })
     }
   }
