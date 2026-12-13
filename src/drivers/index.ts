@@ -22,8 +22,11 @@ export {
   extractProposalsFromText,
   formatToolSignature,
   formatVerifyFeedbackPrompt,
+  isNonRetryableVerifyFailure,
   MALFORMED_PROPOSALS_DIAGNOSTIC,
+  normalizeVerifyFailureSignature,
   parseProposalsFromText,
+  summarizeVerifyFailure,
 } from './proposals.ts'
 export type { ProposalExtractionResult } from './proposals.ts'
 export type {
@@ -31,6 +34,7 @@ export type {
   DriverRunContext,
   DriverSandboxPaths,
   DriverTurnResult,
+  PriorVerifyFailure,
   VerifyFeedback,
 } from './types.ts'
 

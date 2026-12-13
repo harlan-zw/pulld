@@ -14,9 +14,12 @@ import {
   extractProposalsFromText,
   formatToolSignature,
   formatVerifyFeedbackPrompt,
+  isNonRetryableVerifyFailure,
+  normalizeVerifyFailureSignature,
   parseProposalsFromText,
   probeAllDrivers,
   selectReadyDriver,
+  summarizeVerifyFailure,
 } from '../src/drivers/index.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -566,6 +569,66 @@ describe('proposals & prompts', () => {
     expect(prompt).toContain('Verification round 1 failed.')
     expect(prompt).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
     expect(prompt).toContain('pulld-proposals')
+    expect(prompt).not.toContain('Prior failed attempts')
+  })
+
+  it('includes prior failed attempt summaries in verification feedback when provided', () => {
+    const prompt = formatVerifyFeedbackPrompt({
+      round: 2,
+      maxRounds: 3,
+      remainingSec: 120,
+      passed: false,
+      outputTail: 'FAIL test/bar.test.ts: TypeError: undefined is not a function',
+      priorFailures: [
+        { round: 1, summary: 'FAIL test/foo.test.ts: expected 2 to equal 3' },
+      ],
+    })
+    expect(prompt).toContain('Verification round 2 of 3 failed (~120s remaining).')
+    expect(prompt).toContain('Prior failed attempts (do not repeat):')
+    expect(prompt).toContain('- Round 1: FAIL test/foo.test.ts: expected 2 to equal 3')
+    expect(prompt).toContain('FAIL test/bar.test.ts: TypeError: undefined is not a function')
+  })
+
+  it('normalizes identical verify failures across volatile ANSI codes, timestamps, durations, and temp dirs', () => {
+    const first = '\u001B[31mFAIL\u001B[0m 2026-12-14T02:10:01.123Z test/auth.test.ts (142ms) in /tmp/pulld-verify-abc123/src/auth.ts\nAssertionError: expected 302 to equal 200'
+    const second = 'FAIL 2026-12-14T02:11:55.999Z test/auth.test.ts (89ms) in /tmp/pulld-verify-xyz987/src/auth.ts\nAssertionError: expected 302 to equal 200'
+    const different = 'FAIL test/auth.test.ts\nAssertionError: expected 401 to equal 200'
+
+    const sig1 = normalizeVerifyFailureSignature(first)
+    const sig2 = normalizeVerifyFailureSignature(second)
+    const sig3 = normalizeVerifyFailureSignature(different)
+
+    expect(sig1.length).toBeGreaterThan(0)
+    expect(sig1).toBe(sig2)
+    expect(sig1).not.toBe(sig3)
+    expect(normalizeVerifyFailureSignature('   \n  ')).toBe('')
+  })
+
+  it.each([
+    ['Target PR #42 head moved from reviewed commit abc1234; aborting automatic repair.', true],
+    ['Target PR #42 is not open.', true],
+    ['Target PR #42 is from a fork and cannot be pushed to directly.', true],
+    ['Blocked by unverified repository policy: cannot read baseRef.', true],
+    ['Blocked by policy: allowPushToPrBranch is disabled for one or more paths modified by this repair patch.', true],
+    ['Cannot run verify command without workspaceDir.', true],
+    ['Refusing to replace branch "pulld/fix" on existing open PR #7: pull request is not owned by Pulld.', true],
+    ['Blocked by protected path policy: .github/workflows/ci.yml is protected.', false],
+    ['Blocked by policy: propose_patch must set targetPrNumber to #42 for automatic repair.', false],
+    ['FAIL test/math.test.ts: expected 4, received 5', false],
+  ])('classifies non-retryable verify failure %j as %s', (outputTail, expected) => {
+    expect(isNonRetryableVerifyFailure(outputTail)).toBe(expected)
+  })
+
+  it('summarizes verify failure prioritizing error lines without ANSI codes', () => {
+    const raw = [
+      'Running vitest...',
+      '\u001B[31mFAIL\u001B[0m test/auth.test.ts > refresh cookie',
+      'AssertionError: expected /dashboard to equal /login',
+    ].join('\n')
+    const summary = summarizeVerifyFailure(raw)
+    expect(summary).toContain('FAIL test/auth.test.ts > refresh cookie')
+    expect(summary).toContain('AssertionError: expected /dashboard to equal /login')
+    expect(summary).not.toContain('\u001B[')
   })
 })
 

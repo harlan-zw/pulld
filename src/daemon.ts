@@ -1,5 +1,5 @@
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
-import type { AgentDriver, DriverRunContext, DriverToolBrokerConfig, DriverTurnResult, VerifyFeedback } from './drivers/types.ts'
+import type { AgentDriver, DriverRunContext, DriverToolBrokerConfig, DriverTurnResult, PriorVerifyFailure, VerifyFeedback } from './drivers/types.ts'
 import type { DaemonProfile, PulldPlugin } from './profile.ts'
 import type {
   ConcreteAgentBackend,
@@ -20,7 +20,14 @@ import { chmod, mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { hostname as osHostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { buildDriverSystemPrompt, containsRawProposalsPayload, parseProposalsFromText } from './drivers/proposals.ts'
+import {
+  buildDriverSystemPrompt,
+  containsRawProposalsPayload,
+  isNonRetryableVerifyFailure,
+  normalizeVerifyFailureSignature,
+  parseProposalsFromText,
+  summarizeVerifyFailure,
+} from './drivers/proposals.ts'
 import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { mergeDaemonProfile } from './profile.ts'
 import {
@@ -1268,6 +1275,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       let round = 1
       let activeSessionId: string | undefined
       const triedDrivers = new Set<ConcreteAgentBackend>([activeDriver.id])
+      const seenVerifyFailureSignatures = new Map<string, number>()
+      const priorVerifyFailures: PriorVerifyFailure[] = []
       let turnOutcome = await raceWithAbort(activeDriver.run(makeContext(round, activeModel)), entry)
 
       while (true) {
@@ -1430,13 +1439,44 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           return
         }
 
+        if (isNonRetryableVerifyFailure(feedback.outputTail)) {
+          emitJobEvent(job.id, {
+            type: 'agent.log',
+            stream: 'system',
+            summary: `Verify round ${round} hit a non-retryable policy or environment blocker; stopping verify retries.`,
+          })
+          finishWithStatus('succeeded', undefined, totalUsage)
+          return
+        }
+
+        const failureSignature = normalizeVerifyFailureSignature(feedback.outputTail)
+        if (failureSignature.length > 0) {
+          const firstSeenRound = seenVerifyFailureSignatures.get(failureSignature)
+          if (firstSeenRound !== undefined) {
+            emitJobEvent(job.id, {
+              type: 'agent.log',
+              stream: 'system',
+              summary: `Verify round ${round} repeated the same failure as round ${firstSeenRound}; stopping verify retries.`,
+            })
+            finishWithStatus('succeeded', undefined, totalUsage)
+            return
+          }
+          seenVerifyFailureSignatures.set(failureSignature, round)
+        }
+
         if (round < maxVerifyRounds) {
+          const priorFailuresSnapshot = priorVerifyFailures.length > 0 ? [...priorVerifyFailures] : undefined
+          priorVerifyFailures.push({
+            round,
+            summary: summarizeVerifyFailure(feedback.outputTail),
+          })
           round += 1
           const remainingSec = Math.max(0, Math.round((jobStartedAtMs + job.limits.timeoutSec * 1000 - Date.now()) / 1000))
           const enrichedFeedback: VerifyFeedback = {
             ...feedback,
             maxRounds: maxVerifyRounds,
             ...(job.limits.timeoutSec > 0 ? { remainingSec } : {}),
+            ...(priorFailuresSnapshot ? { priorFailures: priorFailuresSnapshot } : {}),
           }
           turnOutcome = await raceWithAbort(
             activeDriver.resume(makeContext(round, activeModel), activeSessionId, enrichedFeedback),
