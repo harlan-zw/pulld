@@ -329,6 +329,7 @@ export async function publishPostReview(
         ...(proposal.visionFit !== undefined ? { visionFit: proposal.visionFit } : {}),
         ...(proposal.scopeFit !== undefined ? { scopeFit: proposal.scopeFit } : {}),
         ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
+        ...(proposal.event === 'REQUEST_CHANGES' ? { changesRequested: true } : {}),
         ...(options.scoreBreakdown ? { scoreBreakdown: options.scoreBreakdown } : {}),
         ...(options.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
         ...(proposal.body.trim() ? { summaryNote: neutralizeGitHubMarkdown(proposal.body.trim(), { mode: 'pr-body' }) } : {}),

@@ -1846,7 +1846,12 @@ export async function publishWebhookJobOutputs(options: {
   // Read live external CI status BEFORE rendering the overview comment or Review Check Run so
   // neither Ready nor Check Run success is ever published while required checks are pending, missing, or failing.
   const hasReviewProposal = options.status === 'succeeded'
-    && options.proposals.some(p => p.type === 'post_review' && allowedSet.has('post_review') && isAuthorizedTargetPr(p.prNumber))
+    && options.proposals.some(p =>
+      p.type === 'post_review'
+      && allowedSet.has('post_review')
+      && isAuthorizedTargetPr(p.prNumber)
+      && Array.isArray(p.findings),
+    )
   if (hasReviewProposal && options.record.prNumber !== undefined && options.record.headSha && options.record.baseRef) {
     const [preRequiredContexts, preHeadEvidence] = await Promise.all([
       fetchRequiredContextsWorker(repoPath, options.record.baseRef, github),
@@ -1947,6 +1952,8 @@ export async function publishWebhookJobOutputs(options: {
         deferredAutoMerge.push(scrubbed)
         continue
       }
+      if (scrubbed.type === 'post_review' && !Array.isArray(scrubbed.findings))
+        continue
       const proposal = scrubbed.type === 'post_review' && (securityPassPending || !coverageAndRevisionVerified || (preCiChecked && preCiStatus !== 'passing')) && scrubbed.event === 'APPROVE'
         ? { ...scrubbed, event: 'COMMENT' as const }
         : scrubbed

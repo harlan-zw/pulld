@@ -2426,18 +2426,19 @@ export class BridgeRelay extends DurableObject<Env> {
           && spec.repo.headSha.trim().toLowerCase() !== auth.value.identity.sha.toLowerCase()
         ) {
           // Standalone single-tenant relay without App credentials: verify the signed merge commit's
-          // second parent via GitHub's public API; only allow pass-through if the repo is private (401/403/404).
+          // second parent via GitHub's public API. Never pass through an unverified differing headSha;
+          // private repos without App credentials must match `spec.repo.headSha === oidc.sha`.
           const publicCheck = await verifyMergeCommitSecondParentPublic({
             repo: repoFull,
             mergeCommitSha: auth.value.identity.sha,
             expectedHeadSha: spec.repo.headSha,
             ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
           })
-          if (publicCheck._tag === 'Verified' && !publicCheck.matches) {
+          if (publicCheck._tag !== 'Verified' || !publicCheck.matches) {
             return errorResponse(
               403,
               'authorization_error',
-              `Submitted head commit ${spec.repo.headSha} does not match pull request merge commit ${auth.value.identity.sha}.`,
+              `Could not verify pull request #${spec.repo.prNumber} head commit ${spec.repo.headSha} against merge commit ${auth.value.identity.sha}.`,
             )
           }
         }
@@ -4612,6 +4613,75 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
 
+      const repoFull = `${spec.repo.owner}/${spec.repo.name}`
+      if (spec.trigger === 'pr_review' && spec.repo.prNumber !== undefined) {
+        // Confirm the incoming review delivery still targets the live PR head before superseding
+        // any existing review job, so an older delayed delivery can never cancel a newer head's review.
+        const liveHeadCheck = await verifyLivePullRequestHead({
+          repo: repoFull,
+          prNumber: spec.repo.prNumber,
+          expectedHeadSha: spec.repo.headSha,
+          appAuth,
+          ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+        })
+        if (liveHeadCheck._tag === 'Ok' && liveHeadCheck.value.liveHeadSha !== undefined && !liveHeadCheck.value.matches) {
+          if (checkRunId !== undefined) {
+            await completeReviewCheckRun({
+              repo: repoFull,
+              checkRunId,
+              conclusion: 'cancelled',
+              title: '⚪ Review superseded',
+              summary: `Pull request #${spec.repo.prNumber} already moved to a newer commit. Stale delivery was skipped.`,
+              appAuth,
+              ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+            }).catch(() => {
+              // Best-effort check run cancellation for stale delivery.
+            })
+          }
+          markProcessed()
+          return
+        }
+
+        // Only supersede prior unpublished PR review jobs when live PR head verification confirmed
+        // that the incoming job targets the live PR head.
+        if (liveHeadCheck._tag === 'Ok' && liveHeadCheck.value.matches) {
+          const priorReviews = this.ctx.storage.sql
+            .exec<{ job_id: string, check_run_id: number | null }>(
+              `SELECT job_id, check_run_id FROM webhook_jobs
+               WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review' AND job_id != ? AND published = 0 AND publish_state IN ('pending', 'publishing')`,
+              repoFull.toLowerCase(),
+              spec.repo.prNumber,
+              spec.id,
+            )
+            .toArray()
+          if (priorReviews.length > 0) {
+            this.ctx.storage.sql.exec(
+              `UPDATE webhook_jobs
+               SET publish_state = 'superseded', next_publish_at = NULL
+               WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review' AND job_id != ? AND published = 0 AND publish_state IN ('pending', 'publishing')`,
+              repoFull.toLowerCase(),
+              spec.repo.prNumber,
+              spec.id,
+            )
+            for (const prior of priorReviews) {
+              if (prior.check_run_id !== null) {
+                await completeReviewCheckRun({
+                  repo: repoFull,
+                  checkRunId: prior.check_run_id,
+                  conclusion: 'cancelled',
+                  title: '⚪ Review superseded',
+                  summary: `Superseded by newer review job ${spec.id}.`,
+                  appAuth,
+                  ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+                }).catch(() => {
+                  // Best-effort check run cancellation for superseded review job.
+                })
+              }
+            }
+          }
+        }
+      }
+
       if (lazySnapshot) {
         this.ctx.storage.sql.exec(
           `INSERT OR REPLACE INTO lazy_snapshots (snapshot_id, job_id, repo, ref_sha, installation_id, expires_at)
@@ -4624,45 +4694,6 @@ export class BridgeRelay extends DurableObject<Env> {
           lazySnapshot.expiresAt,
         )
         await this.scheduleCleanupAlarm(lazySnapshot.expiresAt)
-      }
-
-      const repoFull = `${spec.repo.owner}/${spec.repo.name}`
-      if (spec.trigger === 'pr_review' && spec.repo.prNumber !== undefined) {
-        // Only PR review jobs supersede earlier unpublished PR review jobs on the same PR.
-        const priorReviews = this.ctx.storage.sql
-          .exec<{ job_id: string, check_run_id: number | null }>(
-            `SELECT job_id, check_run_id FROM webhook_jobs
-             WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review' AND job_id != ? AND published = 0 AND publish_state IN ('pending', 'publishing')`,
-            repoFull.toLowerCase(),
-            spec.repo.prNumber,
-            spec.id,
-          )
-          .toArray()
-        if (priorReviews.length > 0) {
-          this.ctx.storage.sql.exec(
-            `UPDATE webhook_jobs
-             SET publish_state = 'superseded', next_publish_at = NULL
-             WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review' AND job_id != ? AND published = 0 AND publish_state IN ('pending', 'publishing')`,
-            repoFull.toLowerCase(),
-            spec.repo.prNumber,
-            spec.id,
-          )
-          for (const prior of priorReviews) {
-            if (prior.check_run_id !== null) {
-              await completeReviewCheckRun({
-                repo: repoFull,
-                checkRunId: prior.check_run_id,
-                conclusion: 'cancelled',
-                title: '⚪ Review superseded',
-                summary: `Superseded by newer review job ${spec.id}.`,
-                appAuth,
-                ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
-              }).catch(() => {
-                // Best-effort check run cancellation for superseded review job.
-              })
-            }
-          }
-        }
       }
 
       const queuedEvent: JobEventPayload = {
