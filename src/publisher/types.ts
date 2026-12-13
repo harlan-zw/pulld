@@ -134,6 +134,8 @@ export interface PublisherContext {
   readonly publishedLocalBranches: Set<string>
 }
 
+export const PULLD_PATCH_MARKER = '<!-- pulld:patch -->'
+
 export function formatIdempotencyMarker(key: string): string {
   return `<!-- pulld:idempotency:${key} -->`
 }

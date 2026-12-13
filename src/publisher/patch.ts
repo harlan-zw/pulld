@@ -1,7 +1,7 @@
 import type { ManifestDependencySpecs, WorkspaceLockfileConfig } from '../manifest-guard.ts'
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
-import type { PublishedOutput, PublisherContext } from './types.ts'
+import type { PublishedOutput, PublisherContext, TrustedStateAuthorOptions } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -29,7 +29,39 @@ import { isProtectedPath } from '../profile.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
 import { neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
-import { decorateBody, isUnsafeRawDiffPath, normalizeBaseBranch } from './types.ts'
+import {
+  decorateBody,
+  isTrustedBotAuthor,
+  isUnsafeRawDiffPath,
+  normalizeBaseBranch,
+  PULLD_PATCH_MARKER,
+} from './types.ts'
+
+const PULLD_PATCH_OWNERSHIP_MARKER_RE = /^\s*<!--\s*pulld:(?:patch|idempotency:[^\s<>]+)\s*-->\s*$/m
+
+export function isAuthorizedExistingPatchPr(
+  pr: Record<string, unknown>,
+  options: {
+    repository: string
+    allowedTargetNumbers?: readonly number[]
+  },
+  trustOptions: TrustedStateAuthorOptions,
+): boolean {
+  const prNumber = githubId(pr.number) ? pr.number : undefined
+  if (!prNumber)
+    return false
+  const headObj = githubObject(pr.head)
+  const headRepoObj = githubObject(headObj?.repo)
+  const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
+  if (headRepoFullName && headRepoFullName.toLowerCase() !== options.repository.toLowerCase())
+    return false
+  if (options.allowedTargetNumbers !== undefined && options.allowedTargetNumbers.includes(prNumber))
+    return true
+  const rawBody = typeof pr.body === 'string' ? pr.body : ''
+  if (!PULLD_PATCH_OWNERSHIP_MARKER_RE.test(rawBody))
+    return false
+  return isTrustedBotAuthor(pr, trustOptions)
+}
 
 const execFileAsync = promisify(execFile)
 const UTF8_DECODER_KEEP_BOM = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
@@ -1097,12 +1129,22 @@ export async function publishProposePatch(
     )
     if (existingPrs._tag === 'Err')
       return existingPrs
-    const found = Array.isArray(existingPrs.value.data)
+    const openPrs = Array.isArray(existingPrs.value.data)
       ? existingPrs.value.data
           .map(githubObject)
-          .find(item => item !== null && githubId(item.number))
-      : undefined
-    return ok(found ?? undefined)
+          .filter((item): item is Record<string, unknown> => item !== null && githubId(item.number))
+      : []
+    if (openPrs.length === 0)
+      return ok(undefined)
+    const trustOptions = await ctx.resolveTrustOptions(signal)
+    const unauthorized = openPrs.find(pr => !isAuthorizedExistingPatchPr(pr, options, trustOptions))
+    if (unauthorized && githubId(unauthorized.number)) {
+      return err({
+        _tag: 'Authorization',
+        message: `Refusing to overwrite existing open PR #${unauthorized.number} on branch "${branchName}": pull request is not owned by Pulld or authorized in allowedTargetNumbers.`,
+      })
+    }
+    return ok(openPrs[0])
   }
 
   if (branchName.toLowerCase() === baseBranch.toLowerCase()) {
@@ -1199,14 +1241,14 @@ export async function publishProposePatch(
   let existingPr: Record<string, unknown> | undefined
   let reusedRemoteSha: string | undefined
   if (rawBaseBranch !== undefined) {
-    const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
-    if (checkedOut._tag === 'Err')
-      return checkedOut
     const initialRemoteRefRes = await lookupRemoteBranchRef()
     const lookupRes = await lookupExistingOpenPr()
     if (lookupRes._tag === 'Err')
       return lookupRes
     existingPr = lookupRes.value
+    const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
+    if (checkedOut._tag === 'Err')
+      return checkedOut
     const pushedResult = await applyCommitAndPush(branchName, () => resolvePinnedPushPlan(initialRemoteRefRes, existingPr))
     if (pushedResult._tag === 'Err')
       return pushedResult
@@ -1246,7 +1288,7 @@ export async function publishProposePatch(
   if (proposal.branchName?.trim() && proposal.branchName.trim() !== branchName)
     publishedBranchAliases.set(proposal.branchName.trim(), branchName)
 
-  const body = decorateBody(safeBody, [marker], options.identity?.disclosure)
+  const body = decorateBody(safeBody, [PULLD_PATCH_MARKER, marker], options.identity?.disclosure)
   const draft = proposal.draft ?? true
 
   if (existingPr && githubId(existingPr.number)) {

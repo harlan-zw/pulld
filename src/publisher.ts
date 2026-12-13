@@ -22,6 +22,7 @@ import {
 } from './publisher/issue.ts'
 import {
   extractPatchPaths,
+  isAuthorizedExistingPatchPr,
   publishProposePatch,
   resolvePatchBranchName,
 } from './publisher/patch.ts'
@@ -39,13 +40,14 @@ import {
   isTrustedStateAuthor,
   isUnsafeRawDiffPath,
   MAX_STATE_ISSUE_PAGES,
+  PULLD_PATCH_MARKER,
 } from './publisher/types.ts'
 import { scrubProposal } from './scrubber.ts'
 import { err, ok } from './types.ts'
 
 export { checkHazardousYaml, checkManifestChange, isGuardedManifestPath } from './manifest-guard.ts'
 export type { ManifestGuardOptions } from './manifest-guard.ts'
-export { extractPatchPaths, resolvePatchBranchName }
+export { extractPatchPaths, isAuthorizedExistingPatchPr, resolvePatchBranchName }
 export {
   formatIdempotencyMarker,
   formatStateMarker,
@@ -53,6 +55,7 @@ export {
   isTrustedMaintainerAuthor,
   isTrustedStateAuthor,
   MAX_STATE_ISSUE_PAGES,
+  PULLD_PATCH_MARKER,
 }
 export type {
   PublishedOutput,

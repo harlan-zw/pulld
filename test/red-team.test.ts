@@ -328,4 +328,79 @@ describe('phase 1 red-team security suite', () => {
       expect(stdout.trim()).toBe('HIDDEN')
     }
   })
+
+  it('attack 8: masks host HOME credential files in verify bwrap while keeping workspaces nested inside HOME functional', async () => {
+    const canRunBwrap = await execFileAsync('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']).then(() => true, () => false)
+    // Use /var/tmp when available so --tmpfs /tmp alone cannot mask the fake HOME directory.
+    const fakeHomeParent = await mkdtemp('/var/tmp/pulld-rt-home-').catch(() => makeTempDir('pulld-rt-home-'))
+    tempDirs.push(fakeHomeParent)
+
+    await mkdir(join(fakeHomeParent, '.ssh'), { recursive: true })
+    await mkdir(join(fakeHomeParent, '.aws'), { recursive: true })
+    await mkdir(join(fakeHomeParent, '.config', 'gh'), { recursive: true })
+    await mkdir(join(fakeHomeParent, '.claude'), { recursive: true })
+    await mkdir(join(fakeHomeParent, '.cargo', 'bin'), { recursive: true })
+    await mkdir(join(fakeHomeParent, '.cache', 'pnpm'), { recursive: true })
+    await mkdir(join(fakeHomeParent, 'work', 'repo', '.git'), { recursive: true })
+
+    const fakeRunnerTemp = await mkdtemp('/var/tmp/pulld-rt-runner-temp-').catch(() => makeTempDir('pulld-rt-runner-temp-'))
+    tempDirs.push(fakeRunnerTemp)
+    await writeFile(join(fakeRunnerTemp, 'action-token.txt'), 'runner_temp_secret\n', 'utf8')
+
+    await writeFile(join(fakeHomeParent, '.netrc'), 'machine github.com password secret\n', 'utf8')
+    await writeFile(join(fakeHomeParent, '.ssh', 'id_ed25519'), 'PRIVATE_SSH_KEY\n', 'utf8')
+    await writeFile(join(fakeHomeParent, '.npmrc'), '//registry.npmjs.org/:_authToken=npm_secret\n', 'utf8')
+    await writeFile(join(fakeHomeParent, '.aws', 'credentials'), 'aws_secret_access_key=secret\n', 'utf8')
+    await writeFile(join(fakeHomeParent, '.config', 'gh', 'hosts.yml'), 'oauth_token: gho_secret\n', 'utf8')
+    await writeFile(join(fakeHomeParent, '.claude', '.credentials.json'), '{"accessToken":"secret"}\n', 'utf8')
+    await writeFile(join(fakeHomeParent, '.cargo', 'credentials.toml'), '[registry]\ntoken = "crates_secret"\n', 'utf8')
+    await writeFile(join(fakeHomeParent, '.cargo', 'bin', 'cargo-marker'), 'bin-ok\n', 'utf8')
+    await writeFile(join(fakeHomeParent, '.cache', 'pnpm', 'store-marker'), 'cache-ok\n', 'utf8')
+    await writeFile(join(fakeHomeParent, 'work', 'repo', 'hello.txt'), 'workspace-ok\n', 'utf8')
+    await writeFile(join(fakeHomeParent, 'work', 'repo', '.git', 'config'), '[core]\n', 'utf8')
+
+    const nestedWorkspace = join(fakeHomeParent, 'work', 'repo')
+    const fakeEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: fakeHomeParent,
+      CARGO_HOME: join(fakeHomeParent, '.cargo'),
+      RUNNER_TEMP: fakeRunnerTemp,
+    }
+    const isolated = buildVerifyInvocation('true', nestedWorkspace, true, { env: fakeEnv })
+
+    // --tmpfs <fakeHomeParent> must appear before --bind <nestedWorkspace> so nested workspaces stay mounted.
+    const homeTmpfsIdx = isolated.args.findIndex((arg, idx) => arg === '--tmpfs' && isolated.args[idx + 1] === fakeHomeParent)
+    const wsBindIdx = isolated.args.findIndex((arg, idx) => arg === '--bind' && isolated.args[idx + 1] === nestedWorkspace)
+    expect(homeTmpfsIdx).toBeGreaterThan(-1)
+    expect(wsBindIdx).toBeGreaterThan(homeTmpfsIdx)
+    expect(isolated.args.some(arg => arg.includes('.netrc') || arg.includes('.ssh') || arg.includes('.npmrc') || arg.includes('.config'))).toBe(false)
+
+    if (canRunBwrap) {
+      const checkScript = [
+        `test ! -e "${fakeHomeParent}/.netrc"`,
+        `test ! -e "${fakeHomeParent}/.ssh/id_ed25519"`,
+        `test ! -e "${fakeHomeParent}/.npmrc"`,
+        `test ! -e "${fakeHomeParent}/.aws/credentials"`,
+        `test ! -e "${fakeHomeParent}/.config/gh/hosts.yml"`,
+        `test ! -e "${fakeHomeParent}/.claude/.credentials.json"`,
+        `test ! -e "${fakeHomeParent}/.cargo/credentials.toml"`,
+        `test ! -e "${fakeRunnerTemp}/action-token.txt"`,
+        `test "$(cat "${fakeHomeParent}/.cargo/bin/cargo-marker")" = "bin-ok"`,
+        `test "$(cat "${fakeHomeParent}/.cache/pnpm/store-marker")" = "cache-ok"`,
+        `(! touch "${fakeHomeParent}/.cache/pnpm/pwned" 2>/dev/null)`,
+        `test "$(cat hello.txt)" = "workspace-ok"`,
+        'echo ok > created.txt',
+        'test "$(cat created.txt)" = "ok"',
+        '(! touch .git/pwned 2>/dev/null)',
+        'node -e "console.log(process.versions.node)" >/dev/null',
+        'echo ISOLATED_AND_WORKSPACE_OK',
+      ].join(' && ')
+      const probe = buildVerifyInvocation(checkScript, nestedWorkspace, true, { env: fakeEnv })
+      const { stdout } = await execFileAsync(probe.command, probe.args, {
+        cwd: nestedWorkspace,
+        env: buildVerifyEnv(fakeEnv, { isolated: true }),
+      })
+      expect(stdout.trim()).toBe('ISOLATED_AND_WORKSPACE_OK')
+    }
+  })
 })

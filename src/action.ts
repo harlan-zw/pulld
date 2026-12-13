@@ -137,6 +137,7 @@ import {
 import {
   createSafeOutputsPublisher,
   extractPatchPaths,
+  isAuthorizedExistingPatchPr,
   isTrustedBotAuthor,
   resolvePatchBranchName,
   validateProposalPolicy,
@@ -3443,9 +3444,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           return
         }
         if (Array.isArray(existingRes.value.data)) {
-          const existingPr = existingRes.value.data
+          const openPrs = existingRes.value.data
             .map(githubObject)
-            .find(item => item !== null && githubId(item.number))
+            .filter((item): item is Record<string, unknown> => item !== null && githubId(item.number))
+          const unauthorizedPr = openPrs.find(pr => !isAuthorizedExistingPatchPr(pr, {
+            repository: options.repository,
+            ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
+          }, getTrustOptions()))
+          if (unauthorizedPr && githubId(unauthorizedPr.number)) {
+            failVerifyRound(`Refusing to overwrite existing open PR #${unauthorizedPr.number} on branch "${resolvedBranch}": pull request is not owned by Pulld or authorized in allowedTargetNumbers.`)
+            return
+          }
+          const existingPr = openPrs[0]
           const existingBaseObj = existingPr ? githubObject(existingPr.base) : null
           const existingBaseRef = typeof existingBaseObj?.ref === 'string' && isValidGitBranchRef(existingBaseObj.ref.trim())
             ? existingBaseObj.ref.trim()
