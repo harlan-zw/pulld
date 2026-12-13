@@ -18,8 +18,8 @@ import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync, realpathSync, statSync } from 'node:fs'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -279,14 +279,61 @@ function isSafeScopedAuthPath(
   }
 }
 
+const MAX_DISPOSABLE_AUTH_FILE_BYTES = 512 * 1024
+
+function isSafeScopedAuthFile(
+  candidatePath: string,
+  blockedExactRoots: ReadonlySet<string>,
+): string | null {
+  const trimmed = candidatePath.trim()
+  if (!trimmed || trimmed.includes('\0'))
+    return null
+  const resolved = resolve(trimmed)
+  const checkOne = (p: string): boolean => {
+    const norm = p.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
+    if (FORBIDDEN_AUTH_EXACT_DIRS.has(norm) || blockedExactRoots.has(norm))
+      return false
+    for (const forbidden of FORBIDDEN_AUTH_SUBPATHS) {
+      if (norm === forbidden || norm.endsWith(`/${forbidden}`) || norm.includes(`/${forbidden}/`))
+        return false
+    }
+    return true
+  }
+  if (!checkOne(resolved))
+    return null
+  try {
+    if (!existsSync(resolved))
+      return null
+    const real = realpathSync(resolved)
+    if (!checkOne(real))
+      return null
+    const st = statSync(real)
+    if (!st.isFile() || st.size > MAX_DISPOSABLE_AUTH_FILE_BYTES)
+      return null
+    return real
+  }
+  catch {
+    return null
+  }
+}
+
+export interface DisposableProviderHome {
+  homeDir: string
+  copiedFiles: string[]
+  extraRoBinds: Array<{ host: string, guest?: string }>
+  envOverrides: Record<string, string>
+  cleanup: () => Promise<void>
+}
+
 /**
- * Resolves existing, strictly scoped CLI auth directories/files for the selected driver so
- * file-backed CLI authentication works inside Bubblewrap without exposing `~/.ssh` or `~/.config/gh`.
+ * Creates a disposable per-review home directory containing read-only copies of ONLY the minimal
+ * auth credential file(s) required by the selected agent provider, then mounts it `--ro-bind` in
+ * Bubblewrap so the operator's real `~/.claude` / `~/.codex` / `$HOME` stay untouched and unwritable.
  */
-export function resolveScopedDriverAuthBinds(
+export async function prepareDisposableProviderHome(
   driverId: ConcreteAgentBackend,
   env: NodeJS.ProcessEnv,
-): { writableAuthDirs: string[], extraRoBinds: Array<{ host: string }> } {
+): Promise<DisposableProviderHome> {
   const home = resolve(env.HOME?.trim() || homedir())
   const xdgConfig = resolve(env.XDG_CONFIG_HOME?.trim() || join(home, '.config'))
   const xdgData = resolve(env.XDG_DATA_HOME?.trim() || join(home, '.local', 'share'))
@@ -298,70 +345,106 @@ export function resolveScopedDriverAuthBinds(
       .map(p => p.replace(/\\/g, '/').replace(/\/+$/, '') || '/'),
   )
 
-  const writableCandidates: string[] = []
-  const roCandidates: string[] = []
+  const fileCopySpecs: Array<{ source: string, relDest: string }> = []
+  const roDirCandidates: string[] = []
 
   if (driverId === 'claude') {
     const claudeConfigDir = env.CLAUDE_CONFIG_DIR?.trim()
-    writableCandidates.push(claudeConfigDir ? resolve(claudeConfigDir) : join(home, '.claude'))
-    writableCandidates.push(join(home, '.claude.json'))
-    writableCandidates.push(join(xdgConfig, 'claude'))
-    roCandidates.push(join(xdgData, 'claude'))
+      ? resolve(env.CLAUDE_CONFIG_DIR.trim())
+      : join(home, '.claude')
+    fileCopySpecs.push(
+      { source: join(claudeConfigDir, '.credentials.json'), relDest: '.claude/.credentials.json' },
+      { source: join(home, '.claude.json'), relDest: '.claude.json' },
+    )
+    // Native Claude Code binary symlinks point into ~/.local/share/claude (read-only binary dir only).
+    roDirCandidates.push(join(xdgData, 'claude'))
   }
   else if (driverId === 'codex') {
     const codexHome = env.CODEX_HOME?.trim()
-    writableCandidates.push(codexHome ? resolve(codexHome) : join(home, '.codex'))
-    writableCandidates.push(join(xdgConfig, 'codex'))
+      ? resolve(env.CODEX_HOME.trim())
+      : join(home, '.codex')
+    fileCopySpecs.push({ source: join(codexHome, 'auth.json'), relDest: '.codex/auth.json' })
   }
   else if (driverId === 'opencode') {
-    if (env.OPENCODE_CONFIG_DIR?.trim())
-      writableCandidates.push(resolve(env.OPENCODE_CONFIG_DIR.trim()))
-    if (env.OPENCODE_HOME?.trim())
-      writableCandidates.push(resolve(env.OPENCODE_HOME.trim()))
-    writableCandidates.push(
-      join(xdgConfig, 'opencode'),
-      join(xdgData, 'opencode'),
-      join(xdgState, 'opencode'),
-      join(xdgCache, 'opencode'),
-    )
+    const candidates = [
+      ...(env.OPENCODE_HOME?.trim() ? [join(resolve(env.OPENCODE_HOME.trim()), 'auth.json')] : []),
+      join(xdgData, 'opencode', 'auth.json'),
+    ]
+    for (const src of candidates)
+      fileCopySpecs.push({ source: src, relDest: '.local/share/opencode/auth.json' })
   }
   else if (driverId === 'agy') {
-    if (env.AGY_HOME?.trim())
-      writableCandidates.push(resolve(env.AGY_HOME.trim()))
-    if (env.ANTIGRAVITY_HOME?.trim())
-      writableCandidates.push(resolve(env.ANTIGRAVITY_HOME.trim()))
-    writableCandidates.push(
-      join(home, '.gemini', 'antigravity-cli'),
-      join(xdgConfig, 'antigravity'),
-      join(xdgData, 'antigravity'),
-      join(xdgState, 'antigravity'),
-    )
+    const agyBase = env.AGY_HOME?.trim()
+      ? resolve(env.AGY_HOME.trim())
+      : env.ANTIGRAVITY_HOME?.trim()
+        ? resolve(env.ANTIGRAVITY_HOME.trim())
+        : join(home, '.gemini', 'antigravity-cli')
+    fileCopySpecs.push({
+      source: join(agyBase, 'antigravity-oauth-token'),
+      relDest: '.gemini/antigravity-cli/antigravity-oauth-token',
+    })
   }
 
-  const dedupeSafe = (candidates: readonly string[]): string[] => {
-    const out: string[] = []
-    for (const raw of candidates) {
-      if (!isSafeScopedAuthPath(raw, blockedExactRoots))
-        continue
-      const resolved = resolve(raw)
-      const norm = resolved.replace(/\\/g, '/').replace(/\/+$/, '')
-      if (out.some((existing) => {
-        const exNorm = existing.replace(/\\/g, '/').replace(/\/+$/, '')
-        return norm === exNorm || norm.startsWith(`${exNorm}/`)
-      })) {
-        continue
-      }
-      out.push(resolved)
-    }
-    return out
+  const homeDir = await mkdtemp(join(tmpdir(), 'pulld-local-home-'))
+  await chmod(homeDir, 0o700).catch(() => {
+    // Best-effort POSIX mode.
+  })
+
+  const copiedFiles: string[] = []
+  const seenDest = new Set<string>()
+  for (const spec of fileCopySpecs) {
+    if (seenDest.has(spec.relDest))
+      continue
+    const safeSource = isSafeScopedAuthFile(spec.source, blockedExactRoots)
+    if (!safeSource)
+      continue
+    const destPath = join(homeDir, spec.relDest)
+    await mkdir(dirname(destPath), { recursive: true, mode: 0o700 })
+    const bytes = await readFile(safeSource)
+    await writeFile(destPath, bytes, { mode: 0o400 })
+    await chmod(destPath, 0o400).catch(() => {
+      // Best-effort POSIX mode.
+    })
+    seenDest.add(spec.relDest)
+    copiedFiles.push(spec.relDest)
   }
 
-  const writableAuthDirs = dedupeSafe(writableCandidates)
-  const extraRoBinds = dedupeSafe(roCandidates)
-    .filter(p => !writableAuthDirs.includes(p))
-    .map(host => ({ host }))
+  const extraRoBinds: Array<{ host: string, guest?: string }> = [
+    { host: homeDir, guest: homeDir },
+  ]
+  for (const roDir of roDirCandidates) {
+    if (isSafeScopedAuthPath(roDir, blockedExactRoots))
+      extraRoBinds.push({ host: resolve(roDir) })
+  }
 
-  return { writableAuthDirs, extraRoBinds }
+  const envOverrides: Record<string, string> = {
+    HOME: homeDir,
+    XDG_CONFIG_HOME: join(homeDir, '.config'),
+    XDG_DATA_HOME: join(homeDir, '.local', 'share'),
+    XDG_STATE_HOME: join(homeDir, '.local', 'state'),
+    XDG_CACHE_HOME: '/tmp',
+    ...(driverId === 'claude' ? { CLAUDE_CONFIG_DIR: join(homeDir, '.claude') } : {}),
+    ...(driverId === 'codex' ? { CODEX_HOME: join(homeDir, '.codex') } : {}),
+    ...(driverId === 'opencode'
+      ? {
+          OPENCODE_HOME: join(homeDir, '.local', 'share', 'opencode'),
+          OPENCODE_CONFIG_DIR: join(homeDir, '.config', 'opencode'),
+        }
+      : {}),
+    ...(driverId === 'agy' ? { AGY_HOME: join(homeDir, '.gemini', 'antigravity-cli') } : {}),
+  }
+
+  return {
+    homeDir,
+    copiedFiles,
+    extraRoBinds,
+    envOverrides,
+    cleanup: async () => {
+      await rm(homeDir, { recursive: true, force: true }).catch(() => {
+        // Best-effort temp provider home cleanup.
+      })
+    },
+  }
 }
 
 /** Derives whether a GitHub pull request originates from a fork / cross-repository head. */
@@ -1059,6 +1142,7 @@ async function fetchPrCiStatusViaGh(
     checkRuns: checkRunsRead.checkRuns,
     commitStatuses: statusesRead.commitStatuses,
     requiredContexts,
+    excludePulld: false,
   })
   if (assessment.status === 'failed')
     return 'failing'
@@ -1314,6 +1398,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let repository = parsedTarget._tag === 'PullRequest' ? parsedTarget.repository : undefined
   let baseRef = options.baseRef?.trim() || (parsedTarget._tag === 'GitRef' ? parsedTarget.ref : undefined)
   let baseSha: string | undefined
+  let policyBaseSha: string | undefined
   let headSha: string | undefined
   let prTitle: string | undefined
   let prBody: string | undefined
@@ -1401,11 +1486,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
     const rawFiles = Array.isArray(compareObj?.files) ? compareObj.files : []
     files = mapGitHubPullRequestFiles(rawFiles)
-    hasBinaryFiles = hasGitHubPullRequestBinaryFile(rawFiles)
     diffText = compareDiffRes.value.stdout
+    hasBinaryFiles = hasGitHubPullRequestBinaryFile(rawFiles)
+      || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
     targetLabel = `${repository}#${prNumber}`
     ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha)
     readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha)
+    policyBaseSha = baseSha
   }
   else {
     repository = await detectOriginRepository(execFn, cwd)
@@ -1427,7 +1514,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         message: `Cannot resolve base commit "${baseSpec}" in this git repository. Refusing to load policy from the working tree.`,
       })
     }
-    baseSha = resolvedBaseShaRes.value.stdout.trim()
+    policyBaseSha = resolvedBaseShaRes.value.stdout.trim()
+    baseSha = policyBaseSha
 
     const diffRange = resolvedBase
       ? (isExplicitRange ? resolvedBase : `${resolvedBase}...HEAD`)
@@ -1485,8 +1573,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
     if (!targetLabel)
       targetLabel = resolvedBase ? `${resolvedBase}..HEAD` : 'HEAD'
+    hasBinaryFiles = hasBinaryFiles || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
     ciStatus = 'missing'
-    readBaseFile = createGitCommitFileReader(execFn, cwd, baseSha)
+    // Always load `.pulld.yaml` and trusted rule files from the target base commit, even for working-tree diffs.
+    readBaseFile = createGitCommitFileReader(execFn, cwd, policyBaseSha)
   }
 
   // Load root + nested `.pulld.yaml` strictly from the pinned base commit SHA (never mutable working tree).
@@ -1641,7 +1731,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (isLocalBranchReview && options.exec === undefined) {
     const builtSnapshot = await buildStrippedSnapshot({
       workspaceDir: cwd,
-      baseRef: baseSha,
+      baseRef: policyBaseSha ?? baseSha,
       contextJson,
       extraFiles: { '.pulld-diff.patch': safeDiffText },
     })
@@ -1693,9 +1783,12 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
 
-  // Bind only the selected driver's scoped file-backed auth directories inside bwrap, keeping ~/.ssh and ~/.config/gh hidden.
-  const scopedAuth = resolveScopedDriverAuthBinds(selectedDriver.id, env)
-  const effectiveSandboxPaths: DriverSandboxPaths = sandboxRes.value.paths.wrapCommand
+  // Copy only the selected provider's minimal auth file(s) read-only into a disposable per-review home dir.
+  const disposableHome = sandboxRes.value.paths.wrapCommand
+    ? await prepareDisposableProviderHome(selectedDriver.id, env)
+    : undefined
+
+  const effectiveSandboxPaths: DriverSandboxPaths = sandboxRes.value.paths.wrapCommand && disposableHome
     ? {
         ...sandboxRes.value.paths,
         wrapCommand: (command, args, childEnv) =>
@@ -1703,9 +1796,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
             workspaceDir: sandboxRes.value.paths.workspaceDir,
             agentConfigDir: sandboxRes.value.paths.agentConfigDir,
             trustTier: 'untrusted',
-            ...(scopedAuth.writableAuthDirs.length > 0 ? { writableAuthDirs: scopedAuth.writableAuthDirs } : {}),
-            ...(scopedAuth.extraRoBinds.length > 0 ? { extraRoBinds: scopedAuth.extraRoBinds } : {}),
-          }, command, args, childEnv),
+            extraRoBinds: disposableHome.extraRoBinds,
+          }, command, args, { ...childEnv, ...disposableHome.envOverrides }),
       }
     : sandboxRes.value.paths
 
@@ -1810,6 +1902,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
   }
   finally {
+    await disposableHome?.cleanup()
     await sandboxRes.value.cleanup().catch(() => {
       // Best-effort temp sandbox cleanup.
     })
@@ -1915,10 +2008,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         reason: securityPassIncompleteReason,
       }
     }
+    else if (hasBinaryFiles) {
+      riskFlag = {
+        kind: 'review',
+        label: 'binary changes',
+        reason: 'Binary changes require manual review.',
+      }
+    }
     else if (floor.risk._tag === 'Reviewable') {
       riskFlag = {
         kind: 'review',
-        label: hasBinaryFiles ? 'binary changes' : 'needs human review',
+        label: 'needs human review',
         reason: floor.reasons[0] ?? floor.risk.reason,
       }
     }

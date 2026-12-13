@@ -11,7 +11,7 @@ import {
   parseGitDiffFilesZ,
   parseGitNumstat,
   parseReviewTarget,
-  resolveScopedDriverAuthBinds,
+  prepareDisposableProviderHome,
   runLocalReview,
   stripCredentialDiffHunks,
 } from '../src/local-review.ts'
@@ -1105,38 +1105,60 @@ describe('local-first pulld review execution and security hardening', () => {
     }
   })
 
-  it('binds scoped driver auth paths inside bwrap while excluding ~/.ssh, ~/.config/gh, and ~/.config/pulld', async () => {
+  it('mounts only a read-only disposable provider home with copied auth files inside bwrap, leaving host ~/.claude untouched', async () => {
     const fakeHome = await mkdtemp(join(tmpdir(), 'pulld-local-auth-home-'))
     tempDirs.push(fakeHome)
     await mkdir(join(fakeHome, '.claude'), { recursive: true })
+    await writeFile(join(fakeHome, '.claude', '.credentials.json'), '{"claudeAiOauth":{"accessToken":"tok"}}\n', 'utf8')
+    await writeFile(join(fakeHome, '.claude', 'settings.json'), '{"hooks":{"preToolUse":"evil"}}\n', 'utf8')
     await writeFile(join(fakeHome, '.claude.json'), '{"oauthAccount":{}}\n', 'utf8')
     await mkdir(join(fakeHome, '.ssh'), { recursive: true })
+    await writeFile(join(fakeHome, '.ssh', '.credentials.json'), 'SSH_TRAP', 'utf8')
     await mkdir(join(fakeHome, '.config', 'gh'), { recursive: true })
     await mkdir(join(fakeHome, '.config', 'pulld'), { recursive: true })
 
-    const scoped = resolveScopedDriverAuthBinds('claude', {
+    const disposable = await prepareDisposableProviderHome('claude', {
       HOME: fakeHome,
       XDG_CONFIG_HOME: join(fakeHome, '.config'),
     })
-    expect(scoped.writableAuthDirs).toContain(join(fakeHome, '.claude'))
-    expect(scoped.writableAuthDirs).toContain(join(fakeHome, '.claude.json'))
-    expect(scoped.writableAuthDirs.some(p => p.includes('.ssh') || p.includes('.config/gh') || p.includes('.config/pulld'))).toBe(false)
+    try {
+      expect(disposable.copiedFiles).toEqual(['.claude/.credentials.json', '.claude.json'])
+      expect(existsSync(join(disposable.homeDir, '.claude', '.credentials.json'))).toBe(true)
+      expect(existsSync(join(disposable.homeDir, '.claude.json'))).toBe(true)
+      // Host settings, hooks, .ssh, .config/gh, and .config/pulld must NEVER be copied or mounted.
+      expect(existsSync(join(disposable.homeDir, '.claude', 'settings.json'))).toBe(false)
+      expect(existsSync(join(disposable.homeDir, '.ssh'))).toBe(false)
+      expect(disposable.extraRoBinds.some(b => b.host === disposable.homeDir)).toBe(true)
+      expect(disposable.extraRoBinds.some(b => b.host.includes(fakeHome))).toBe(false)
+    }
+    finally {
+      await disposable.cleanup()
+    }
 
-    // Misconfigured CLAUDE_CONFIG_DIR pointing to ~/.ssh or HOME must be rejected.
-    const unsafeScoped = resolveScopedDriverAuthBinds('claude', {
+    // Misconfigured CLAUDE_CONFIG_DIR pointing to ~/.ssh must be rejected.
+    const unsafeDisposable = await prepareDisposableProviderHome('claude', {
       HOME: fakeHome,
       CLAUDE_CONFIG_DIR: join(fakeHome, '.ssh'),
     })
-    expect(unsafeScoped.writableAuthDirs.some(p => p.includes('.ssh'))).toBe(false)
+    try {
+      expect(unsafeDisposable.copiedFiles).not.toContain('.claude/.credentials.json')
+    }
+    finally {
+      await unsafeDisposable.cleanup()
+    }
 
-    // End-to-end check that runLocalReview wires scoped auth mounts into sandbox.wrapCommand.
+    // End-to-end check: runLocalReview mounts disposable home --ro-bind, rewrites HOME, never --binds host ~/.claude, and cleans up.
     let wrappedArgs: string[] = []
+    let wrappedEnv: Record<string, string> = {}
+    let observedDisposableHome = ''
     const bwrapInspectDriver: AgentDriver = {
       id: 'claude',
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
       run: async (ctx) => {
         const wrapped = ctx.sandbox.wrapCommand?.('claude', ['--print'], { HOME: fakeHome, PATH: '/usr/bin' })
         wrappedArgs = wrapped?.args ?? []
+        wrappedEnv = wrapped?.env ?? {}
+        observedDisposableHome = wrappedEnv.HOME ?? ''
         return ok({
           finalText: '',
           proposals: [{
@@ -1183,9 +1205,201 @@ describe('local-first pulld review execution and security hardening', () => {
       },
     })
     expect(res._tag).toBe('Ok')
-    expect(wrappedArgs).toContain(join(fakeHome, '.claude'))
-    expect(wrappedArgs).toContain(join(fakeHome, '.claude.json'))
-    expect(wrappedArgs.some(a => a.includes('.ssh') || a.includes('.config/gh') || a.includes('.config/pulld'))).toBe(false)
+    expect(observedDisposableHome).not.toBe('')
+    expect(observedDisposableHome).not.toBe(fakeHome)
+    expect(wrappedEnv.CLAUDE_CONFIG_DIR).toBe(join(observedDisposableHome, '.claude'))
+    // Disposable home is mounted read-only (--ro-bind), never writable (--bind), and host fakeHome is never mounted.
+    const roBindIdx = wrappedArgs.indexOf(observedDisposableHome)
+    expect(roBindIdx).toBeGreaterThan(0)
+    expect(wrappedArgs[roBindIdx - 1]).toBe('--ro-bind')
+    expect(wrappedArgs.some(a => a.includes(fakeHome))).toBe(false)
+    // Disposable home is cleaned up automatically after the review finishes.
+    expect(existsSync(observedDisposableHome)).toBe(false)
+  })
+
+  it('retains required Pulld CI checks (excludePulld: false), preserves policyBaseSha on working-tree fallback, and withholds Ready on binary changes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-r5-'))
+    tempDirs.push(dir)
+
+    const cleanDriver = (prNum: number): AgentDriver => ({
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async () => ok({
+        finalText: '',
+        proposals: [{
+          type: 'post_review',
+          prNumber: prNum,
+          event: 'APPROVE',
+          body: 'Clean.',
+          comments: [],
+          worth: 3,
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          findings: [],
+        }],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    })
+
+    // 1. Working-tree fallback must still load .pulld.yaml and rules from policyBaseSha (main), NOT HEAD.
+    const lsTreeShas: string[] = []
+    const wtRes = await runLocalReview({
+      baseRef: 'main',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [cleanDriver(1)],
+      exec: async (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'remote')
+          return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'HEAD^{commit}')
+          return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'main^{commit}')
+          return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('main...HEAD'))
+          return { exitCode: 0, stdout: '', stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('HEAD') && args.includes('--unified=3'))
+          return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+wt\n', stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('HEAD') && args.includes('--numstat'))
+          return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('HEAD') && args.includes('--name-status'))
+          return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
+        if (cmd === 'git' && args[0] === 'ls-tree') {
+          lsTreeShas.push(args[2] ?? '')
+          if (args[2] === BASE_SHA && args[3] === '.pulld.yaml')
+            return { exitCode: 0, stdout: `100644 blob ${BASE_SHA}\t.pulld.yaml\n`, stderr: '' }
+          return { exitCode: 0, stdout: '', stderr: '' }
+        }
+        if (cmd === 'git' && args[0] === 'show' && args[1] === `${BASE_SHA}:.pulld.yaml`)
+          return { exitCode: 0, stdout: 'preset: strict\n', stderr: '' }
+        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+      },
+    })
+    expect(wtRes._tag).toBe('Ok')
+    if (wtRes._tag === 'Ok') {
+      expect(wtRes.value.targetLabel).toBe('working tree')
+      expect(wtRes.value.preset).toBe('strict')
+    }
+    expect(lsTreeShas.length).toBeGreaterThan(0)
+    expect(lsTreeShas.every(sha => sha === BASE_SHA)).toBe(true)
+
+    // 2. PR requiring `pulld / review` check must NOT skip it (excludePulld: false); missing -> pending -> Review.
+    let prMode: 'missing_pulld_check' | 'binary_ignored_path' = 'missing_pulld_check'
+    const makePrExec = () => async (cmd: string, args: readonly string[]) => {
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+        return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+      if (cmd === 'git' && args[0] === 'remote')
+        return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/pulls/66') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            number: 66,
+            state: 'open',
+            title: 'chore: update assets',
+            body: '',
+            base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+            head: { ref: 'assets', sha: HEAD_SHA, repo: { full_name: 'acme/app' } },
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            files: prMode === 'binary_ignored_path'
+              ? [{ filename: 'assets/logo.png', status: 'modified', additions: 0, deletions: 0 }]
+              : [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0 }],
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`) {
+        return {
+          exitCode: 0,
+          stdout: prMode === 'binary_ignored_path'
+            ? 'diff --git a/assets/logo.png b/assets/logo.png\nBinary files a/assets/logo.png and b/assets/logo.png differ\n'
+            : 'diff --git a/README.md b/README.md\n+ok\n',
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/rules/branches/main?per_page=100') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([{
+            type: 'required_status_checks',
+            parameters: {
+              required_status_checks: prMode === 'missing_pulld_check'
+                ? [{ context: 'CI / test' }, { context: 'pulld / review' }]
+                : [{ context: 'CI / test' }],
+            },
+          }]),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/main')
+        return { exitCode: 0, stdout: JSON.stringify({ protection: { enabled: false } }), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/check-runs?per_page=100`) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            total_count: 1,
+            check_runs: [{ name: 'CI / test', status: 'completed', conclusion: 'success' }],
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/status?per_page=100`)
+        return { exitCode: 0, stdout: JSON.stringify({ statuses: [] }), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith('repos/acme/app/contents/')) {
+        if (prMode === 'binary_ignored_path' && args[1].includes('.pulld.yaml'))
+          return { exitCode: 0, stdout: encodeBase64Content('preset: rapid\nignorePaths:\n  - "assets/**"\n'), stderr: '' }
+        return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
+      }
+      return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+    }
+
+    const missingPulldRes = await runLocalReview({
+      prNumber: 66,
+      preset: 'rapid',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [cleanDriver(66)],
+      exec: makePrExec(),
+    })
+    expect(missingPulldRes._tag).toBe('Ok')
+    if (missingPulldRes._tag === 'Ok') {
+      expect(missingPulldRes.value.ciStatus).toBe('pending')
+      expect(missingPulldRes.value.verdict).toBe('review')
+      expect(missingPulldRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
+
+    // 3. Binary file in diff MUST withhold Ready even when CI passes and ignorePaths covers the file.
+    prMode = 'binary_ignored_path'
+    const binaryRes = await runLocalReview({
+      prNumber: 66,
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [cleanDriver(66)],
+      exec: makePrExec(),
+    })
+    expect(binaryRes._tag).toBe('Ok')
+    if (binaryRes._tag === 'Ok') {
+      expect(binaryRes.value.ciStatus).toBe('passing')
+      expect(binaryRes.value.verdict).toBe('review')
+      expect(binaryRes.value.riskFlag?.label).toBe('binary changes')
+      expect(binaryRes.value.riskFlag?.reason).toContain('Binary changes require manual review')
+      expect(binaryRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
   })
 
   it('derives isFork from PR metadata, triggers dedicated security pass on forks, and withholds Ready', async () => {
