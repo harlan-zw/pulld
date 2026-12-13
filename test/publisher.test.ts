@@ -3915,9 +3915,14 @@ describe('createSafeOutputsPublisher', () => {
       }
 
       // Retry after a previous run pushed the remote branch but failed before PR creation:
-      // open-PR lookup returns [] while GET /git/ref/heads/pulld/fix-lease returns the remote SHA.
+      // open-PR lookup returns [] while GET /git/ref/heads/pulld/fix-lease + GET /git/commits/<sha>
+      // prove the remote commit already matches the exact staged patch tree and base parent.
       const { stdout: latestRemoteShaRaw } = await execGit('git', ['rev-parse', 'refs/heads/pulld/fix-lease'], { cwd: bareDir })
       const latestRemoteSha = latestRemoteShaRaw.trim()
+      const { stdout: latestRemoteTreeRaw } = await execGit('git', ['rev-parse', `${latestRemoteSha}^{tree}`], { cwd: bareDir })
+      const latestRemoteTree = latestRemoteTreeRaw.trim()
+      const { stdout: latestRemoteParentRaw } = await execGit('git', ['rev-parse', `${latestRemoteSha}^`], { cwd: bareDir })
+      const latestRemoteParent = latestRemoteParentRaw.trim()
       const retryFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
         const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
         const method = init?.method ?? 'GET'
@@ -3927,6 +3932,13 @@ describe('createSafeOutputsPublisher', () => {
           return new Response(JSON.stringify({
             ref: 'refs/heads/pulld/fix-lease',
             object: { sha: latestRemoteSha, type: 'commit' },
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.pathname.endsWith(`/git/commits/${latestRemoteSha}`)) {
+          return new Response(JSON.stringify({
+            sha: latestRemoteSha,
+            tree: { sha: latestRemoteTree },
+            parents: [{ sha: latestRemoteParent }],
           }), { status: 200 })
         }
         if (method === 'POST' && url.pathname.endsWith('/pulls')) {
@@ -3965,6 +3977,48 @@ describe('createSafeOutputsPublisher', () => {
           created: true,
         })
       }
+
+      // Unrelated existing remote branch with no open PR (mismatched tree) must refuse to overwrite.
+      const unrelatedFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        if (method === 'GET' && url.pathname.endsWith('/pulls'))
+          return new Response('[]', { status: 200 })
+        if (method === 'GET' && url.pathname.endsWith('/git/ref/heads/pulld/fix-lease')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/pulld/fix-lease',
+            object: { sha: latestRemoteSha, type: 'commit' },
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.pathname.endsWith(`/git/commits/${latestRemoteSha}`)) {
+          return new Response(JSON.stringify({
+            sha: latestRemoteSha,
+            tree: { sha: '9'.repeat(40) },
+            parents: [{ sha: latestRemoteParent }],
+          }), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const unrelatedPublisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: freshDir,
+        baseRef: 'origin/main',
+        fetch: unrelatedFetch,
+      })
+      const unrelatedRes = await unrelatedPublisher.publish({
+        type: 'propose_patch',
+        branchName: 'fix-lease',
+        baseBranch: 'main',
+        title: 'fix: should not clobber unrelated branch',
+        body: 'Must refuse to overwrite.',
+        diff: updateDiff,
+      })
+      expect(unrelatedRes._tag).toBe('Err')
+      if (unrelatedRes._tag === 'Err')
+        expect(unrelatedRes.error.message).toContain('refusing to overwrite')
 
       // Concurrent head change between initial ref lookup and PR lookup must abort without pushing.
       const conflictFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {

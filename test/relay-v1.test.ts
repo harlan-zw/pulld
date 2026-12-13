@@ -1952,6 +1952,47 @@ describe('cloudflare DO Relay v1', () => {
     expect(createRes.status).toBe(201)
     expect(ws1.frames().some(f => f._tag === 'JobAssign')).toBe(false)
     expect(ws2.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_evict_half_open_01')).toBe(true)
+
+    // Legacy daemon (omits activeJobIds) reconnecting over a half-open socket with a running job at concurrency 1
+    // must fail the stranded job during eviction reconciliation and dispatch the next queued job.
+    const legacyWs1 = await h.connectDaemon({
+      daemonId: 'daemon-legacy-01',
+      maxConcurrency: 1,
+      drivers: [{ kind: 'codex', id: 'codex', ready: true }],
+    })
+    const firstJobRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_legacy_running_01', backend: 'codex' })),
+    })
+    expect(firstJobRes.status).toBe(201)
+    expect(legacyWs1.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_legacy_running_01')).toBe(true)
+
+    const queuedJobRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_legacy_queued_02', backend: 'codex' })),
+    })
+    expect(queuedJobRes.status).toBe(201)
+
+    const legacyWs2 = await h.connectDaemon({
+      daemonId: 'daemon-legacy-01',
+      maxConcurrency: 1,
+      drivers: [{ kind: 'codex', id: 'codex', ready: true }],
+    })
+    expect(legacyWs1.client.readyState).toBe(WebSocket.CLOSED)
+    expect(legacyWs2.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_legacy_queued_02')).toBe(true)
+    const legacyPs = await (await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })).json() as { jobs: JobSummary[] }
+    expect(legacyPs.jobs.find(j => j.id === 'job_legacy_running_01')?.state).toBe('failed')
+    expect(legacyPs.jobs.find(j => j.id === 'job_legacy_queued_02')?.state).toBe('running')
   })
 
   it('returns 403 authorization_error when allowedOutputs clamps to empty instead of persisting a wedged queued job', async () => {

@@ -1836,8 +1836,8 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
 
-      this.evictDuplicateDaemonSockets(hello.daemonId, ws)
-      await this.reconcileReconnectedDaemon(ws, hello.daemonId, hello.activeJobIds)
+      const evictedDuplicate = this.evictDuplicateDaemonSockets(hello.daemonId, ws)
+      await this.reconcileReconnectedDaemon(ws, hello.daemonId, hello.activeJobIds, evictedDuplicate)
       this.dispatchQueuedJobs()
       return
     }
@@ -1867,8 +1867,8 @@ export class BridgeRelay extends DurableObject<Env> {
           drivers: frame.drivers,
           connectedAt: attachment.connectedAt,
         } satisfies AuthenticatedDaemonAttachment)
-        this.evictDuplicateDaemonSockets(frame.daemonId, ws)
-        await this.reconcileReconnectedDaemon(ws, frame.daemonId, frame.activeJobIds)
+        const evictedDuplicate = this.evictDuplicateDaemonSockets(frame.daemonId, ws)
+        await this.reconcileReconnectedDaemon(ws, frame.daemonId, frame.activeJobIds, evictedDuplicate)
         this.dispatchQueuedJobs()
         return
       }
@@ -2393,6 +2393,7 @@ export class BridgeRelay extends DurableObject<Env> {
     ws: WebSocket,
     daemonId: string,
     activeJobIds?: readonly string[],
+    evictedDuplicate = false,
   ): Promise<void> {
     const hadDisconnectGrace = this.ctx.storage.sql
       .exec<DaemonDisconnectRow>('SELECT daemon_id, expires_at FROM daemon_disconnects WHERE daemon_id = ? LIMIT 1', daemonId)
@@ -2400,9 +2401,9 @@ export class BridgeRelay extends DurableObject<Env> {
       .length > 0
     this.ctx.storage.sql.exec('DELETE FROM daemon_disconnects WHERE daemon_id = ?', daemonId)
 
-    // When activeJobIds is provided (or a legacy daemon reconnects after a disconnect without
-    // reporting an inventory), fail any running jobs no longer active on this daemon.
-    if (activeJobIds !== undefined || hadDisconnectGrace) {
+    // When activeJobIds is provided (or a legacy daemon reconnects after a disconnect or duplicate
+    // socket eviction without reporting an inventory), fail any running jobs no longer active on this daemon.
+    if (activeJobIds !== undefined || hadDisconnectGrace || evictedDuplicate) {
       const liveSet = new Set(activeJobIds ?? [])
       const runningJobs = this.ctx.storage.sql
         .exec<JobRow>('SELECT * FROM jobs WHERE daemon_id = ? AND state = \'running\'', daemonId)
@@ -2589,7 +2590,8 @@ export class BridgeRelay extends DurableObject<Env> {
     return counts
   }
 
-  private evictDuplicateDaemonSockets(daemonId: string, activeWs: WebSocket): void {
+  private evictDuplicateDaemonSockets(daemonId: string, activeWs: WebSocket): boolean {
+    let evicted = false
     for (const socket of this.ctx.getWebSockets('daemon')) {
       if (socket === activeWs)
         continue
@@ -2598,6 +2600,7 @@ export class BridgeRelay extends DurableObject<Env> {
         continue
       if (otherAttachment.daemonId !== daemonId)
         continue
+      evicted = true
       try {
         socket.serializeAttachment({
           role: 'daemon',
@@ -2610,6 +2613,7 @@ export class BridgeRelay extends DurableObject<Env> {
       }
       safeClose(socket, 1000, 'Superseded by newer daemon connection.')
     }
+    return evicted
   }
 
   private listAuthenticatedDaemons(): DaemonCandidate[] {

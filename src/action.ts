@@ -71,6 +71,7 @@ import {
   formatStatePromptInstructions,
   inspectBotPrComments,
   loadStateIssue,
+  resolveLocalGitCommitSha,
   toStateIssueJson,
   verifyGitCommitRangeBinaryStatus,
   verifyPendingCiBlockedByGitHub,
@@ -2743,11 +2744,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const pinnedSnapshotBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
-  const pinnedDiffHeadSha = /^[0-9a-f]{40}$/i.test(options.headSha.trim()) ? options.headSha.trim() : undefined
-  const diffText = options.workspaceDir && (options.baseRef || pinnedSnapshotBaseSha) && (trigger === 'pr_review' || allowedOutputs.includes('post_review'))
+  const [resolvedReviewBaseSha, resolvedReviewHeadSha] = options.workspaceDir
+    ? await Promise.all([
+        resolveLocalGitCommitSha(options.workspaceDir, pinnedSnapshotBaseSha),
+        resolveLocalGitCommitSha(options.workspaceDir, options.headSha),
+      ])
+    : [undefined, undefined]
+  const diffText = options.workspaceDir && (options.baseRef || resolvedReviewBaseSha) && (trigger === 'pr_review' || allowedOutputs.includes('post_review'))
     ? await capturePullRequestDiffText(options.workspaceDir, options.baseRef, {
-        ...(pinnedSnapshotBaseSha ? { baseSha: pinnedSnapshotBaseSha } : {}),
-        ...(pinnedDiffHeadSha ? { headSha: pinnedDiffHeadSha } : {}),
+        ...(resolvedReviewBaseSha ? { baseSha: resolvedReviewBaseSha } : {}),
+        ...(resolvedReviewHeadSha ? { headSha: resolvedReviewHeadSha } : {}),
       })
     : undefined
 
@@ -2791,8 +2797,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const built = await buildStrippedSnapshot({
       workspaceDir: options.workspaceDir,
       ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
-      ...(pinnedSnapshotBaseSha ? { baseSha: pinnedSnapshotBaseSha } : {}),
-      ...(pinnedDiffHeadSha ? { headSha: pinnedDiffHeadSha } : {}),
+      ...(resolvedReviewBaseSha ? { baseSha: resolvedReviewBaseSha } : {}),
+      ...(resolvedReviewHeadSha ? { headSha: resolvedReviewHeadSha } : {}),
       ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
       ...(Object.keys(snapshotExtraFiles).length > 0 ? { extraFiles: snapshotExtraFiles } : {}),
     })
@@ -5632,8 +5638,20 @@ export async function runActionFromEnv(
 
   const smokeOutput = env.INPUT_SMOKE_OUTPUT?.trim()
 
+  const rawEnvPrBaseSha = typeof githubObject(githubObject(eventPayload?.pull_request)?.base)?.sha === 'string'
+    ? (githubObject(githubObject(eventPayload?.pull_request)?.base)!.sha as string).trim()
+    : undefined
+  const [resolvedEnvBaseSha, resolvedEnvHeadSha] = !skipSnapshot && prNumber !== undefined
+    ? await Promise.all([
+        resolveLocalGitCommitSha(workspaceDir, rawEnvPrBaseSha),
+        resolveLocalGitCommitSha(workspaceDir, headSha),
+      ])
+    : [undefined, undefined]
   const prDiffContext = !skipSnapshot && prNumber !== undefined
-    ? await buildPullRequestDiffContext(workspaceDir, baseRef)
+    ? await buildPullRequestDiffContext(workspaceDir, baseRef, {
+        ...(resolvedEnvBaseSha ? { baseSha: resolvedEnvBaseSha } : {}),
+        ...(resolvedEnvHeadSha ? { headSha: resolvedEnvHeadSha } : {}),
+      })
     : {}
   const eventContextJson: JsonObject = {
     ...(eventName ? { eventName } : {}),

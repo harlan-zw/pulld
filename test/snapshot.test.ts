@@ -317,7 +317,22 @@ describe('buildStrippedSnapshot', () => {
       expect(await readFile(join(outDir, 'AGENTS.md'), 'utf8')).toBe('TRUSTED_V1_RULES\n')
     }
 
-    // Also add an extra commit on top of prHead to prove both snapshot and diff pin to prHead.
+    // Also add an uncommitted edit AND an extra commit on top of prHead to prove headSha pins strictly.
+    await writeFile(join(repo, 'uncommitted.ts'), 'export const dirty = true\n', 'utf8')
+    const sameHeadPinnedSnap = await buildStrippedSnapshot({
+      workspaceDir: repo,
+      baseRef: 'main',
+      baseRefIsLiteralBranch: true,
+      baseSha: baseV1,
+      headSha: prHead,
+    })
+    expect(sameHeadPinnedSnap._tag).toBe('Ok')
+    if (sameHeadPinnedSnap._tag === 'Ok') {
+      const entries = await listTarEntries(sameHeadPinnedSnap.value.archive)
+      expect(entries).toContain('app.ts')
+      expect(entries).not.toContain('uncommitted.ts')
+    }
+
     await writeFile(join(repo, 'extra.ts'), 'export const extra = 999\n', 'utf8')
     await execFileAsync('git', ['add', 'extra.ts'], { cwd: repo })
     await execFileAsync('git', ['commit', '-m', 'extra head commit'], { cwd: repo })
@@ -335,14 +350,38 @@ describe('buildStrippedSnapshot', () => {
       expect(entries).toContain('app.ts')
       expect(entries).toContain('AGENTS.md')
       expect(entries).not.toContain('extra.ts')
+      expect(entries).not.toContain('uncommitted.ts')
       const outDir = await extractTarToDir(headPinnedSnap.value.archive)
       expect(await readFile(join(outDir, 'AGENTS.md'), 'utf8')).toBe('TRUSTED_V1_RULES\n')
       expect(await readFile(join(outDir, 'app.ts'), 'utf8')).toBe('export const v = 2\n')
     }
 
+    // Explicit unresolvable headSha or baseSha must fail closed instead of silently falling back.
+    const missingHeadSnap = await buildStrippedSnapshot({
+      workspaceDir: repo,
+      baseSha: baseV1,
+      headSha: 'f'.repeat(40),
+    })
+    expect(missingHeadSnap._tag).toBe('Err')
+    if (missingHeadSnap._tag === 'Err')
+      expect(missingHeadSnap.error._tag).toBe('Configuration')
+
+    const missingBaseSnap = await buildStrippedSnapshot({
+      workspaceDir: repo,
+      baseRef: 'main',
+      baseSha: 'e'.repeat(40),
+      headSha: prHead,
+    })
+    expect(missingBaseSnap._tag).toBe('Err')
+    if (missingBaseSnap._tag === 'Err')
+      expect(missingBaseSnap.error._tag).toBe('Configuration')
+
     const pinnedDiff = await capturePullRequestDiffText(repo, 'main', { baseSha: baseV1, headSha: prHead })
     expect(pinnedDiff).toBeDefined()
     expect(pinnedDiff).toContain('+export const v = 2')
     expect(pinnedDiff).not.toContain('extra.ts')
+
+    const missingHeadDiff = await capturePullRequestDiffText(repo, 'main', { baseSha: baseV1, headSha: 'f'.repeat(40) })
+    expect(missingHeadDiff).toBeUndefined()
   })
 })

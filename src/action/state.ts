@@ -308,44 +308,58 @@ export function buildIncrementalExcludePathspecs(ignorePaths?: readonly string[]
   return specs
 }
 
+export async function resolveLocalGitCommitSha(
+  workspaceDir: string,
+  sha: string | undefined,
+): Promise<string | undefined> {
+  const trimmed = sha?.trim()
+  if (!trimmed || !GIT_SHA_PATTERN.test(trimmed))
+    return undefined
+  return execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${trimmed}^{commit}`], {
+    cwd: workspaceDir,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024,
+  }).then(r => r.stdout.trim().toLowerCase() || undefined, () => undefined)
+}
+
 export async function capturePullRequestDiffText(
   workspaceDir: string,
   baseRef: string | undefined,
   options?: { baseSha?: string, headSha?: string },
 ): Promise<string | undefined> {
-  const validBaseSha = options?.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
-    ? options.baseSha.trim()
-    : undefined
-  const validHeadSha = options?.headSha && GIT_SHA_PATTERN.test(options.headSha.trim())
-    ? options.headSha.trim()
-    : undefined
+  const explicitBaseSha = options?.baseSha?.trim()
+  const explicitHeadSha = options?.headSha?.trim()
 
   const candidates: string[] = []
-  if (validBaseSha)
-    candidates.push(validBaseSha)
-  if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
+  if (explicitBaseSha !== undefined && explicitBaseSha.length > 0) {
+    if (!GIT_SHA_PATTERN.test(explicitBaseSha))
+      return undefined
+    candidates.push(explicitBaseSha)
+  }
+  else if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
     const refCandidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
       ? [baseRef]
       : [`origin/${baseRef}`, baseRef]
-    for (const ref of refCandidates) {
-      if (!candidates.includes(ref))
-        candidates.push(ref)
-    }
+    candidates.push(...refCandidates)
   }
   if (candidates.length === 0)
     return undefined
 
-  const headTargets = validHeadSha ? [validHeadSha, 'HEAD'] : ['HEAD']
-  for (const headTarget of headTargets) {
-    for (const candidate of candidates) {
-      const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...${headTarget}`, '--', '.', ':!dist/action.mjs'], {
-        cwd: workspaceDir,
-        encoding: 'utf8',
-        maxBuffer: 8 * 1024 * 1024,
-      }).then(r => r.stdout, () => null)
-      if (diff !== null)
-        return diff.length > 0 ? diff.slice(0, 200_000) : undefined
-    }
+  let headTarget = 'HEAD'
+  if (explicitHeadSha !== undefined && explicitHeadSha.length > 0) {
+    if (!GIT_SHA_PATTERN.test(explicitHeadSha))
+      return undefined
+    headTarget = explicitHeadSha
+  }
+
+  for (const candidate of candidates) {
+    const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...${headTarget}`, '--', '.', ':!dist/action.mjs'], {
+      cwd: workspaceDir,
+      encoding: 'utf8',
+      maxBuffer: 8 * 1024 * 1024,
+    }).then(r => r.stdout, () => null)
+    if (diff !== null)
+      return diff.length > 0 ? diff.slice(0, 200_000) : undefined
   }
   return undefined
 }
@@ -376,20 +390,44 @@ export async function computeIncrementalReviewDiff(
   )
 }
 
-export async function buildPullRequestDiffContext(workspaceDir: string, baseRef: string | undefined): Promise<{ diffStat?: string, diff?: string }> {
-  if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
+export async function buildPullRequestDiffContext(
+  workspaceDir: string,
+  baseRef: string | undefined,
+  options?: { baseSha?: string, headSha?: string },
+): Promise<{ diffStat?: string, diff?: string }> {
+  const explicitBaseSha = options?.baseSha?.trim()
+  const explicitHeadSha = options?.headSha?.trim()
+  const candidates: string[] = []
+  if (explicitBaseSha !== undefined && explicitBaseSha.length > 0) {
+    if (!GIT_SHA_PATTERN.test(explicitBaseSha))
+      return {}
+    candidates.push(explicitBaseSha)
+  }
+  else if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
+    candidates.push(
+      ...(baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+        ? [baseRef]
+        : [`origin/${baseRef}`, baseRef]),
+    )
+  }
+  if (candidates.length === 0)
     return {}
-  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
-    ? [baseRef]
-    : [`origin/${baseRef}`, baseRef]
+
+  let headTarget = 'HEAD'
+  if (explicitHeadSha !== undefined && explicitHeadSha.length > 0) {
+    if (!GIT_SHA_PATTERN.test(explicitHeadSha))
+      return {}
+    headTarget = explicitHeadSha
+  }
+
   for (const candidate of candidates) {
-    const stat = await execFileAsync('git', ['diff', '--stat', `${candidate}...HEAD`], {
+    const stat = await execFileAsync('git', ['diff', '--stat', `${candidate}...${headTarget}`], {
       cwd: workspaceDir,
       encoding: 'utf8',
       maxBuffer: 2 * 1024 * 1024,
     }).then(r => r.stdout, () => null)
     if (stat && stat.trim().length > 0) {
-      const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`, '--', '.', ':!dist/action.mjs'], {
+      const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...${headTarget}`, '--', '.', ':!dist/action.mjs'], {
         cwd: workspaceDir,
         encoding: 'utf8',
         maxBuffer: 8 * 1024 * 1024,

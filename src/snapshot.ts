@@ -342,21 +342,37 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
           maxBuffer: 64 * 1024,
         }).then(() => rawBaseSha, () => null)
       : null
-    if (verifiedSha !== null) {
-      baseRef = verifiedSha
-    }
-    else if (rawBaseRef === undefined || rawBaseRef.length === 0) {
+    if (verifiedSha === null) {
       return err({
         _tag: 'Configuration',
         message: `Cannot resolve baseSha "${rawBaseSha}" in workspace.`,
       })
     }
+    baseRef = verifiedSha
   }
   if (baseRef === undefined && rawBaseRef !== undefined && rawBaseRef.length > 0) {
     const verified = await resolveGitRef(workspaceRoot, rawBaseRef, options.baseRefIsLiteralBranch === true)
     if (verified._tag === 'Err')
       return verified
     baseRef = verified.value
+  }
+
+  let pinnedHeadCommit: string | undefined
+  const rawHeadSha = options.headSha?.trim()
+  if (rawHeadSha !== undefined && rawHeadSha.length > 0) {
+    const resolvedHeadSha = /^[0-9a-f]{40}$/i.test(rawHeadSha)
+      ? await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${rawHeadSha}^{commit}`], {
+          cwd: workspaceRoot,
+          maxBuffer: 64 * 1024,
+        }).then(r => r.stdout.trim().toLowerCase(), () => null)
+      : null
+    if (resolvedHeadSha === null) {
+      return err({
+        _tag: 'Configuration',
+        message: `Cannot resolve headSha "${rawHeadSha}" in workspace.`,
+      })
+    }
+    pinnedHeadCommit = resolvedHeadSha
   }
 
   const tempRoot = await mkdtemp(join(tmpdir(), 'pulld-snapshot-'))
@@ -434,23 +450,6 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
         await copyFile(fullPath, destPath)
         includedFiles++
       }
-    }
-
-    let pinnedHeadCommit: string | undefined
-    const rawHeadSha = options.headSha?.trim()
-    if (rawHeadSha !== undefined && /^[0-9a-f]{40}$/i.test(rawHeadSha)) {
-      const [currentHeadSha, resolvedHeadSha] = await Promise.all([
-        execFileAsync('git', ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], {
-          cwd: workspaceRoot,
-          maxBuffer: 64 * 1024,
-        }).then(r => r.stdout.trim().toLowerCase(), () => null),
-        execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${rawHeadSha}^{commit}`], {
-          cwd: workspaceRoot,
-          maxBuffer: 64 * 1024,
-        }).then(r => r.stdout.trim().toLowerCase(), () => null),
-      ])
-      if (resolvedHeadSha !== null && resolvedHeadSha !== currentHeadSha)
-        pinnedHeadCommit = resolvedHeadSha
     }
 
     if (pinnedHeadCommit !== undefined) {

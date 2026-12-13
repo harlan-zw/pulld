@@ -854,26 +854,36 @@ export async function publishProposePatch(
     return ok(undefined)
   }
 
+  type PatchPushPlan
+    = | { _tag: 'Push', expectedRemoteSha?: string }
+      | { _tag: 'ReuseExistingCommit', remoteSha: string }
+
   const applyCommitAndPush = async (
     targetBranch: string,
-    expectedRemoteShaOrLookup?: string | (() => Promise<Result<string | undefined, TaskFailure>>),
+    expectedRemoteShaOrPlan?: string | (() => Promise<Result<PatchPushPlan, TaskFailure>>),
   ): Promise<Result<void, TaskFailure>> => {
     const stagedResult = await applyAndStage()
     if (stagedResult._tag === 'Err')
       return stagedResult
-    let expectedRemoteSha: string | undefined
-    if (typeof expectedRemoteShaOrLookup === 'function') {
-      const resolved = await expectedRemoteShaOrLookup()
-      if (resolved._tag === 'Err') {
+    if (typeof expectedRemoteShaOrPlan === 'function') {
+      const planRes = await expectedRemoteShaOrPlan()
+      if (planRes._tag === 'Err') {
         await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
-        return resolved
+        return planRes
       }
-      expectedRemoteSha = resolved.value
+      if (planRes.value._tag === 'ReuseExistingCommit') {
+        await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+        const fetchedExisting = await runGit(
+          ['fetch', 'origin', `refs/heads/${targetBranch}:refs/remotes/origin/${targetBranch}`],
+          options.workspaceDir!,
+        )
+        if (fetchedExisting._tag === 'Ok')
+          await runGit(['checkout', '-B', targetBranch, planRes.value.remoteSha], options.workspaceDir!)
+        return ok(undefined)
+      }
+      return commitAndPush(targetBranch, planRes.value.expectedRemoteSha)
     }
-    else {
-      expectedRemoteSha = expectedRemoteShaOrLookup
-    }
-    return commitAndPush(targetBranch, expectedRemoteSha)
+    return commitAndPush(targetBranch, expectedRemoteShaOrPlan)
   }
 
   if (proposal.targetPrNumber !== undefined && options.allowPushToPrBranch === true) {
@@ -1099,10 +1109,10 @@ export async function publishProposePatch(
     return ok(/^[0-9a-f]{40}$/i.test(sha) ? sha : '')
   }
 
-  const resolvePinnedRemoteSha = (
+  const resolvePinnedPushPlan = async (
     initialRemoteRefRes: Result<string, TaskFailure>,
     pr: Record<string, unknown> | undefined,
-  ): Result<string | undefined, TaskFailure> => {
+  ): Promise<Result<PatchPushPlan, TaskFailure>> => {
     if (pr) {
       const headObj = githubObject(pr.head)
       const sha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
@@ -1121,11 +1131,46 @@ export async function publishProposePatch(
           })
         }
       }
-      return ok(existingPrHeadSha)
+      return ok({ _tag: 'Push', ...(existingPrHeadSha !== undefined ? { expectedRemoteSha: existingPrHeadSha } : {}) })
     }
     if (initialRemoteRefRes._tag === 'Err')
       return initialRemoteRefRes
-    return ok(initialRemoteRefRes.value)
+    if (initialRemoteRefRes.value === '')
+      return ok({ _tag: 'Push', expectedRemoteSha: '' })
+
+    // An existing remote branch has no open PR: only resume PR creation without force-pushing
+    // when the remote commit's tree and sole parent exactly match our verified staged patch.
+    const [stagedTreeRes, localHeadRes, remoteCommitRes] = await Promise.all([
+      runGit(['write-tree'], options.workspaceDir!),
+      runGit(['rev-parse', '--verify', 'HEAD^{commit}'], options.workspaceDir!),
+      github.request('contents_write', `${repoPath}/git/commits/${initialRemoteRefRes.value}`, { signal }),
+    ])
+    if (stagedTreeRes._tag === 'Ok' && localHeadRes._tag === 'Ok' && remoteCommitRes._tag === 'Ok') {
+      const stagedTree = stagedTreeRes.value.trim().toLowerCase()
+      const localBaseSha = localHeadRes.value.trim().toLowerCase()
+      const commitObj = githubObject(remoteCommitRes.value.data)
+      const treeObj = githubObject(commitObj?.tree)
+      const remoteTree = typeof treeObj?.sha === 'string' ? treeObj.sha.trim().toLowerCase() : ''
+      const remoteParents = Array.isArray(commitObj?.parents)
+        ? commitObj.parents
+            .map(p => githubObject(p))
+            .map(p => typeof p?.sha === 'string' ? p.sha.trim().toLowerCase() : '')
+            .filter(sha => /^[0-9a-f]{40}$/.test(sha))
+        : []
+      if (
+        /^[0-9a-f]{40}$/.test(stagedTree)
+        && /^[0-9a-f]{40}$/.test(localBaseSha)
+        && remoteTree === stagedTree
+        && remoteParents.length === 1
+        && remoteParents[0] === localBaseSha
+      ) {
+        return ok({ _tag: 'ReuseExistingCommit', remoteSha: initialRemoteRefRes.value })
+      }
+    }
+    return err({
+      _tag: 'Permanent',
+      message: `Remote branch "${branchName}" already exists with no open PR and does not match the verified patch; refusing to overwrite.`,
+    })
   }
 
   let existingPr: Record<string, unknown> | undefined
@@ -1138,7 +1183,7 @@ export async function publishProposePatch(
     if (lookupRes._tag === 'Err')
       return lookupRes
     existingPr = lookupRes.value
-    const pushedResult = await applyCommitAndPush(branchName, async () => resolvePinnedRemoteSha(initialRemoteRefRes, existingPr))
+    const pushedResult = await applyCommitAndPush(branchName, () => resolvePinnedPushPlan(initialRemoteRefRes, existingPr))
     if (pushedResult._tag === 'Err')
       return pushedResult
   }
@@ -1166,7 +1211,7 @@ export async function publishProposePatch(
     const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
     if (checkedOut._tag === 'Err')
       return checkedOut
-    const pushedResult = await applyCommitAndPush(branchName, async () => resolvePinnedRemoteSha(initialRemoteRefRes, existingPr))
+    const pushedResult = await applyCommitAndPush(branchName, () => resolvePinnedPushPlan(initialRemoteRefRes, existingPr))
     if (pushedResult._tag === 'Err')
       return pushedResult
   }
