@@ -538,17 +538,22 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const retryPendingContainerCleanups = async (): Promise<void> => {
     if (pendingContainerCleanups.size === 0)
       return
+    const snapshot = [...pendingContainerCleanups.entries()]
     const stoppers = new Set<() => Promise<readonly string[]>>()
-    for (const item of pendingContainerCleanups.values())
+    for (const [, item] of snapshot)
       stoppers.add(item.stopContainers)
     const stillRemaining = new Set<string>()
     for (const stopper of stoppers) {
-      const remaining = await stopper().catch(() => [...pendingContainerCleanups.keys()])
+      const remaining = await stopper().catch(() => snapshot
+        .filter(([, item]) => item.stopContainers === stopper)
+        .map(([id]) => id))
       for (const id of remaining)
         stillRemaining.add(id)
     }
     const exhausted: string[] = []
-    for (const [id, item] of [...pendingContainerCleanups.entries()]) {
+    for (const [id, item] of snapshot) {
+      if (pendingContainerCleanups.get(id) !== item)
+        continue
       if (!stillRemaining.has(id)) {
         pendingContainerCleanups.delete(id)
         continue

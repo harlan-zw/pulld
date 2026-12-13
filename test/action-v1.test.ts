@@ -2226,6 +2226,174 @@ describe('pulld action v1', () => {
     expect(existsSync(join(extractDir, '.pulld-incremental.patch'))).toBe(false)
   })
 
+  it('builds .pulld-diff.patch from verified baseSha...headSha on security passes even when checkout HEAD is stale', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-sec-sha-diff-'))
+    tempDirs.push(repoDir)
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'auth.ts'), 'export const safe = true\n', 'utf8')
+    await execFileAsync('git', ['add', 'auth.ts'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+    const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    await execFileAsync('git', ['checkout', '-b', 'feat/pr-head'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'auth.ts'), 'export const safe = false // VERIFIED_PR_CHANGE\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'pr change'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    // Check out a stale/different commit so HEAD no longer matches headSha.
+    await execFileAsync('git', ['checkout', '--detach', baseSha], { cwd: repoDir })
+    await writeFile(join(repoDir, 'auth.ts'), 'export const safe = true // STALE_CHECKOUT_CHANGE\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'stale head'], { cwd: repoDir })
+
+    let uploadedArchive: Uint8Array | null = null
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (method === 'GET' && url.endsWith('/pulls/80')) {
+        return new Response(JSON.stringify({
+          number: 80,
+          state: 'open',
+          base: { ref: 'main', sha: baseSha },
+          head: { ref: 'feat/pr-head', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/80/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'auth.ts', status: 'modified', additions: 1, deletions: 1 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/80/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'PUT' && url.includes('/v1/snapshots/')) {
+        uploadedArchive = init?.body instanceof Uint8Array ? init.body : null
+        return new Response(JSON.stringify({ url }), { status: 200 })
+      }
+      if (method === 'POST' && url.endsWith('/v1/jobs'))
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 80,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      isSecurityPass: true,
+      dedicatedSecurityPass: false,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(uploadedArchive).not.toBeNull()
+    const extractDir = await mkdtemp(join(tmpdir(), 'pulld-sec-sha-extract-'))
+    tempDirs.push(extractDir)
+    const archivePath = join(extractDir, 'snap.tar.gz')
+    await writeFile(archivePath, Buffer.from(uploadedArchive!))
+    await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
+    const diffPatch = await readFile(join(extractDir, '.pulld-diff.patch'), 'utf8')
+    expect(diffPatch).toContain('VERIFIED_PR_CHANGE')
+    expect(diffPatch).not.toContain('STALE_CHECKOUT_CHANGE')
+  })
+
+  it('delivers verified metadata.prDiff for skipSnapshot fork reviews and marks prDiffTruncated when over cap', async () => {
+    const baseSha = '1'.repeat(40)
+    const headSha = '2'.repeat(40)
+    const submittedMetadatas: Array<Record<string, unknown> | undefined> = []
+    let compareCalled = false
+    let diffPayload = 'diff --git a/src/fork.ts b/src/fork.ts\n--- a/src/fork.ts\n+++ b/src/fork.ts\n@@ -1 +1 @@\n-old\n+fork\n'
+
+    const makeFetch = () => vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.endsWith('/pulls/81')) {
+        return new Response(JSON.stringify({
+          number: 81,
+          state: 'open',
+          base: { ref: 'main', sha: baseSha },
+          head: { ref: 'fork-branch', sha: headSha, repo: { full_name: 'external/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/81/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/fork.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+fork' },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/81/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes(`/compare/${baseSha}...${headSha}`)) {
+        compareCalled = true
+        return new Response(diffPayload, { status: 200, headers: { 'content-type': 'text/plain' } })
+      }
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        submittedMetadatas.push(body?.metadata as Record<string, unknown> | undefined)
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    // 1. Complete diff delivered in metadata.prDiff without prDiffTruncated
+    const res1 = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 81,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      trustTier: 'untrusted',
+      skipSnapshot: true,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: makeFetch(),
+      onLog: () => {},
+    })
+    expect(res1._tag).toBe('Ok')
+    expect(compareCalled).toBe(true)
+    expect(submittedMetadatas[0]?.prDiff).toBe(diffPayload)
+    expect(submittedMetadatas[0]?.prDiffTruncated).toBeUndefined()
+
+    // 2. Oversized diff (> 64,000 chars) sets prDiffTruncated: true so HTTP driver fails closed
+    diffPayload = `diff --git a/big.ts b/big.ts\n+${'x'.repeat(70_000)}\n`
+    const res2 = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 81,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      trustTier: 'untrusted',
+      skipSnapshot: true,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: makeFetch(),
+      onLog: () => {},
+    })
+    expect(res2._tag).toBe('Ok')
+    expect(submittedMetadatas[1]?.prDiffTruncated).toBe(true)
+    expect(typeof submittedMetadatas[1]?.prDiff).toBe('string')
+  })
+
   it('mirrors pulld / review Check Run via appAuth, injects revert/review_comment context, and formats new summary outputs', async () => {
     const checkRunRequests: Array<{ method: string, path: string, body: Record<string, unknown> }> = []
     let submittedJob: Record<string, unknown> | null = null

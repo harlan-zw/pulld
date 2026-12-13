@@ -2898,4 +2898,99 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
   })
+
+  it('preserves containers added concurrently while an earlier container cleanup retry pass is in flight', async () => {
+    const sockets: MockWebSocket[] = []
+    const attemptsByContainer = new Map<string, number>()
+    let releaseRetryA: (() => void) | undefined
+    let retryAStarted = false
+
+    const driver: AgentDriver = {
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
+      run: async (ctx) => {
+        ctx.sandbox.wrapCommand?.('codex', ['exec', '-'], {})
+        return ok({ finalText: 'done', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-docker-concurrent-retry',
+      profile: { ...DEFAULT_DAEMON_PROFILE, concurrency: 2 },
+      drivers: [driver],
+      sandboxBackend: 'docker',
+      dockerImage: 'custom/pulld:v1',
+      containerCleanupRetryDelayMs: 25,
+      removeContainer: async (name) => {
+        const count = (attemptsByContainer.get(name) ?? 0) + 1
+        attemptsByContainer.set(name, count)
+        if (count === 1)
+          return false
+        if (name.includes('job-conc-a') && count === 2) {
+          retryAStarted = true
+          await new Promise<void>((resolve) => {
+            releaseRetryA = resolve
+          })
+          return true
+        }
+        return true
+      },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      // Job A finishes and enters pendingContainerCleanups; wait until its retry pass is mid-await.
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-conc-a',
+          backend: 'codex',
+          trustTier: 'trusted',
+          allowedOutputs: ['comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => retryAStarted)
+
+      // While Job A's retry is in flight, Job B finishes and fails its initial removal.
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-conc-b',
+          backend: 'codex',
+          trustTier: 'trusted',
+          allowedOutputs: ['comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-conc-b' && f.event.type === 'job.completed'),
+      )
+
+      // Release Job A's in-flight retry; Job B must remain tracked and get retried to completion.
+      releaseRetryA?.()
+      await waitFor(() => {
+        const bKey = [...attemptsByContainer.keys()].find(k => k.includes('job-conc-b'))
+        return Boolean(bKey && (attemptsByContainer.get(bKey) ?? 0) >= 2)
+      })
+      const aKey = [...attemptsByContainer.keys()].find(k => k.includes('job-conc-a'))!
+      const bKey = [...attemptsByContainer.keys()].find(k => k.includes('job-conc-b'))!
+      expect(attemptsByContainer.get(aKey)).toBe(2)
+      expect(attemptsByContainer.get(bKey)).toBe(2)
+    }
+    finally {
+      await handle.stop()
+    }
+  })
 })

@@ -66,6 +66,7 @@ import {
   fetchHeadCiStatus,
   fetchIssueTriageEase,
   fetchOpenBotPriorFindings,
+  fetchPullRequestDiffFromGitHub,
   fetchPullRequestFiles,
   fetchRequiredContexts,
   findOpenPullRequestByHeadSha,
@@ -888,6 +889,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let repoConfig = defaultRepoPulldConfig()
   let repoConfigPinnedToBaseRef = false
   let verifiedPolicyBaseSha: string | undefined
+  let verifiedPrBaseSha: string | undefined = verifiedPayloadBaseSha
   if (options.workspaceDir) {
     if (verifiedPayloadBaseSha !== undefined) {
       let pinnedCommitConfig = await loadRepoPulldConfig(options.workspaceDir, undefined, { commitSha: verifiedPayloadBaseSha })
@@ -1978,6 +1980,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         livePrBaseSha = fetchedBaseSha
         if (populateBaseSha && prBaseSha === undefined)
           prBaseSha = fetchedBaseSha
+        if (verifiedPrBaseSha === undefined)
+          verifiedPrBaseSha = fetchedBaseSha
       }
       const fetchedHeadSha = typeof githubObject(fetchedPrObj?.head)?.sha === 'string'
         ? (githubObject(fetchedPrObj?.head)!.sha as string).trim()
@@ -2812,9 +2816,28 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     await reviewLabels?.set(null)
   }
 
-  const diffText = options.workspaceDir && options.baseRef && (trigger === 'pr_review' || allowedOutputs.includes('post_review'))
-    ? await capturePullRequestDiffText(options.workspaceDir, options.baseRef)
+  const MAX_METADATA_PR_DIFF_CHARS = 64_000
+  const effectiveDiffBaseSha = verifiedPolicyBaseSha ?? verifiedPrBaseSha ?? verifiedPayloadBaseSha
+  const needsReviewDiff = trigger === 'pr_review' || allowedOutputs.includes('post_review')
+  let capturedDiff = options.workspaceDir && (effectiveDiffBaseSha || options.baseRef) && needsReviewDiff
+    ? await capturePullRequestDiffText(options.workspaceDir, options.baseRef, {
+        ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
+        headSha: options.headSha,
+      })
     : undefined
+  if (!capturedDiff && options.skipSnapshot && allowedOutputs.includes('post_review') && hasGitHubAuth) {
+    capturedDiff = await fetchPullRequestDiffFromGitHub({
+      repoPath,
+      ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
+      ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
+      headSha: options.headSha,
+      github: githubHelper,
+      ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
+      fetch: fetchFn,
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+  }
+  const diffText = capturedDiff?.diff
 
   const snapshotExtraFiles: Record<string, string> = {}
   if (diffText) {
@@ -3006,11 +3029,25 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         : options.metadata)
     : undefined
   const allowIncrementalCoverage = Boolean(incrementalDiffText) && !isDedicatedSecurityPass
-  const effectiveMetadata: JsonObject | undefined = (effectiveClassifierMode !== undefined || allowIncrementalCoverage)
+  const includeMetadataPrDiff = Boolean(options.skipSnapshot) && allowedOutputs.includes('post_review') && capturedDiff !== undefined
+  const metadataPrDiffTruncated = includeMetadataPrDiff
+    ? (capturedDiff!.truncated || capturedDiff!.diff.length > MAX_METADATA_PR_DIFF_CHARS)
+    : (allowedOutputs.includes('post_review') && capturedDiff?.truncated === true)
+  const metadataPrDiff = includeMetadataPrDiff
+    ? (metadataPrDiffTruncated ? capturedDiff!.diff.slice(0, MAX_METADATA_PR_DIFF_CHARS) : capturedDiff!.diff)
+    : undefined
+  const effectiveMetadata: JsonObject | undefined = (
+    effectiveClassifierMode !== undefined
+    || allowIncrementalCoverage
+    || metadataPrDiff !== undefined
+    || metadataPrDiffTruncated
+  )
     ? {
         ...(baseMetadata ?? {}),
         ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
         ...(allowIncrementalCoverage ? { incremental: true } : {}),
+        ...(metadataPrDiff !== undefined ? { prDiff: metadataPrDiff } : {}),
+        ...(metadataPrDiffTruncated ? { prDiffTruncated: true } : {}),
       }
     : baseMetadata
 

@@ -1908,6 +1908,73 @@ describe('http driver', () => {
     }
   })
 
+  it('uses verified metadata.prDiff for skip-snapshot HTTP reviews and fails closed when truncated or snapshot-backed', async () => {
+    const seenBodies: Array<{ messages: Array<{ role: string, content: string }> }> = []
+    const driver = createHttpDriver({
+      env: {
+        PULLD_HTTP_BASE_URL: 'https://llm.example.dev/v1',
+        PULLD_HTTP_MODEL: 'qwen2.5-coder:32b',
+      },
+      fetch: async (_input, init) => {
+        if (typeof init?.body === 'string')
+          seenBodies.push(JSON.parse(init.body) as { messages: Array<{ role: string, content: string }> })
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: VALID_COMMENT_BLOCK }, finish_reason: 'stop' }],
+        }), { status: 200 })
+      },
+    })
+
+    const emptyWsDir = await mkdtemp(join(tmpdir(), 'pulld-http-skip-snap-'))
+    try {
+      // 1. skip-snapshot (!snapshotUrl) with complete metadata.prDiff succeeds
+      const { ctx: forkCtx } = makeContext({
+        trustTier: 'untrusted',
+        job: makeJob({
+          allowedOutputs: ['post_review', 'comment'],
+          metadata: { prDiff: 'diff --git a/src/fork.ts b/src/fork.ts\n@@ -1 +1 @@\n-old\n+fork\n' },
+        }),
+        sandbox: { workspaceDir: emptyWsDir, agentConfigDir: '/tmp/cfg', mcps: {} },
+      })
+      const okRes = await driver.run(forkCtx)
+      expect(okRes._tag).toBe('Ok')
+      const forkUserMsg = seenBodies[0]?.messages.find(m => m.role === 'user')?.content ?? ''
+      expect(forkUserMsg).toContain('### .pulld-diff.patch')
+      expect(forkUserMsg).toContain('+fork')
+
+      // 2. Truncated metadata.prDiff fails closed
+      const { ctx: truncCtx } = makeContext({
+        trustTier: 'untrusted',
+        job: makeJob({
+          allowedOutputs: ['post_review'],
+          metadata: { prDiff: 'diff --git a/src/fork.ts b/src/fork.ts\n+partial\n', prDiffTruncated: true },
+        }),
+        sandbox: { workspaceDir: emptyWsDir, agentConfigDir: '/tmp/cfg', mcps: {} },
+      })
+      const truncRes = await driver.run(truncCtx)
+      expect(truncRes._tag).toBe('Err')
+      if (truncRes._tag === 'Err')
+        expect(truncRes.error._tag).toBe('Permanent')
+
+      // 3. Snapshot-backed job (snapshotUrl present) with missing workspace patch never falls back to metadata.prDiff
+      const { ctx: snapCtx } = makeContext({
+        trustTier: 'trusted',
+        job: makeJob({
+          allowedOutputs: ['post_review'],
+          snapshotUrl: 'https://relay.example.dev/v1/snapshots/snap-1',
+          metadata: { prDiff: 'diff --git a/src/fork.ts b/src/fork.ts\n+fallback\n' },
+        }),
+        sandbox: { workspaceDir: emptyWsDir, agentConfigDir: '/tmp/cfg', mcps: {} },
+      })
+      const snapRes = await driver.run(snapCtx)
+      expect(snapRes._tag).toBe('Err')
+      if (snapRes._tag === 'Err')
+        expect(snapRes.error._tag).toBe('Permanent')
+    }
+    finally {
+      await rm(emptyWsDir, { recursive: true, force: true })
+    }
+  })
+
   it('registers http in createDefaultDrivers only when configured via env or profile and probes CLI binaries inside dockerImage when set', async () => {
     expect(createDefaultDrivers({ env: {} }).map(d => d.id)).toEqual(['claude', 'codex', 'agy', 'opencode'])
     expect(createDefaultDrivers({ env: { OLLAMA_HOST: '127.0.0.1:11434' } }).map(d => d.id)).toContain('http')

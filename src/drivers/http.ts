@@ -99,7 +99,12 @@ function extractChangedPathsFromContextJson(rawJson: string): string[] {
 async function buildHttpWorkspaceContext(
   workspaceDir: string,
   allowedOutputs: readonly SafeOutputType[],
-  options: { incremental?: boolean } = {},
+  options: {
+    incremental?: boolean
+    hasSnapshot?: boolean
+    metadataPrDiff?: string
+    metadataPrDiffTruncated?: boolean
+  } = {},
 ): Promise<Result<string, TaskFailure>> {
   const sections: string[] = []
   let usedChars = 0
@@ -119,6 +124,12 @@ async function buildHttpWorkspaceContext(
 
   const isReview = allowedOutputs.includes('post_review')
   const isIncremental = options.incremental === true
+  if (isReview && options.metadataPrDiffTruncated === true) {
+    return err({
+      _tag: 'Permanent',
+      message: 'PR diff exceeds the HTTP agent provider limit. Use a CLI agent provider for full review coverage.',
+    })
+  }
   const contextJson = await readSafeWorkspaceTextFile(workspaceDir, '.pulld-context.json', MAX_HTTP_CONTEXT_JSON_CHARS)
 
   // Prefer .pulld-incremental.patch ONLY when trusted job metadata marks an incremental review,
@@ -129,7 +140,16 @@ async function buildHttpWorkspaceContext(
   const rawFullPatch = rawIncrementalPatch === null
     ? await readSafeWorkspaceTextFile(workspaceDir, '.pulld-diff.patch')
     : null
-  const activePatch = rawIncrementalPatch ?? rawFullPatch
+  const metadataPatch = (
+    rawIncrementalPatch === null
+    && rawFullPatch === null
+    && options.hasSnapshot !== true
+    && typeof options.metadataPrDiff === 'string'
+    && options.metadataPrDiff.trim().length > 0
+  )
+    ? options.metadataPrDiff
+    : null
+  const activePatch = rawIncrementalPatch ?? rawFullPatch ?? metadataPatch
   const activePatchName = rawIncrementalPatch !== null ? '.pulld-incremental.patch' : '.pulld-diff.patch'
 
   if (activePatch !== null) {
@@ -511,7 +531,12 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
       const workspaceContextRes = await buildHttpWorkspaceContext(
         ctx.sandbox.workspaceDir,
         ctx.job.allowedOutputs,
-        { incremental: ctx.job.metadata?.incremental === true },
+        {
+          incremental: ctx.job.metadata?.incremental === true,
+          hasSnapshot: Boolean(ctx.job.snapshotUrl?.trim()),
+          ...(typeof ctx.job.metadata?.prDiff === 'string' ? { metadataPrDiff: ctx.job.metadata.prDiff } : {}),
+          ...(ctx.job.metadata?.prDiffTruncated === true ? { metadataPrDiffTruncated: true } : {}),
+        },
       )
       if (workspaceContextRes._tag === 'Err')
         return workspaceContextRes

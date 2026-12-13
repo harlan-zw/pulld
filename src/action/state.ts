@@ -308,22 +308,116 @@ export function buildIncrementalExcludePathspecs(ignorePaths?: readonly string[]
   return specs
 }
 
-export async function capturePullRequestDiffText(workspaceDir: string, baseRef: string | undefined): Promise<string | undefined> {
-  if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
-    return undefined
-  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
-    ? [baseRef]
-    : [`origin/${baseRef}`, baseRef]
-  for (const candidate of candidates) {
-    const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`, '--', '.', ':!dist/action.mjs'], {
+export const MAX_CAPTURED_PR_DIFF_CHARS = 200_000
+
+export interface CapturedPullRequestDiff {
+  diff: string
+  truncated: boolean
+}
+
+export async function capturePullRequestDiffText(
+  workspaceDir: string,
+  baseRef: string | undefined,
+  options?: { baseSha?: string, headSha?: string },
+): Promise<CapturedPullRequestDiff | undefined> {
+  const verifiedBaseSha = options?.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
+    ? options.baseSha.trim()
+    : undefined
+  const verifiedHeadSha = options?.headSha && GIT_SHA_PATTERN.test(options.headSha.trim())
+    ? options.headSha.trim()
+    : undefined
+
+  const ranges: string[] = []
+  if (verifiedBaseSha && verifiedHeadSha)
+    ranges.push(`${verifiedBaseSha}...${verifiedHeadSha}`)
+  if (verifiedBaseSha)
+    ranges.push(`${verifiedBaseSha}...HEAD`)
+
+  if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
+    const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+      ? [baseRef]
+      : [`origin/${baseRef}`, baseRef]
+    for (const candidate of candidates) {
+      if (verifiedHeadSha)
+        ranges.push(`${candidate}...${verifiedHeadSha}`)
+      ranges.push(`${candidate}...HEAD`)
+    }
+  }
+
+  for (const range of ranges) {
+    const diff = await execFileAsync('git', ['diff', '--no-color', range, '--', '.', ':!dist/action.mjs'], {
       cwd: workspaceDir,
       encoding: 'utf8',
       maxBuffer: 8 * 1024 * 1024,
     }).then(r => r.stdout, () => null)
-    if (diff !== null)
-      return diff.length > 0 ? diff.slice(0, 200_000) : undefined
+    if (diff !== null) {
+      if (diff.length === 0)
+        return undefined
+      return {
+        diff: diff.slice(0, MAX_CAPTURED_PR_DIFF_CHARS),
+        truncated: diff.length > MAX_CAPTURED_PR_DIFF_CHARS,
+      }
+    }
   }
   return undefined
+}
+
+export async function fetchPullRequestDiffFromGitHub(options: {
+  repoPath: string
+  prNumber?: number
+  baseSha?: string
+  headSha?: string
+  github: GitHubRestHelper
+  apiUrl?: string
+  fetch?: typeof globalThis.fetch
+  signal?: AbortSignal
+}): Promise<CapturedPullRequestDiff | undefined> {
+  const tokenRes = await options.github.resolveToken('read', {
+    ...(options.signal ? { signal: options.signal } : {}),
+  })
+  if (tokenRes._tag === 'Err')
+    return undefined
+
+  const verifiedBaseSha = options.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
+    ? options.baseSha.trim()
+    : undefined
+  const verifiedHeadSha = options.headSha && GIT_SHA_PATTERN.test(options.headSha.trim())
+    ? options.headSha.trim()
+    : undefined
+  const path = verifiedBaseSha && verifiedHeadSha
+    ? `${options.repoPath}/compare/${verifiedBaseSha}...${verifiedHeadSha}`
+    : options.prNumber !== undefined
+      ? `${options.repoPath}/pulls/${options.prNumber}`
+      : null
+  if (!path)
+    return undefined
+
+  const apiBase = (options.apiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
+  const fetchImpl = options.fetch ?? globalThis.fetch
+  const timeoutSignal = AbortSignal.timeout(15_000)
+  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal
+
+  const response = await Promise.resolve().then(() => fetchImpl(`${apiBase}${path}`, {
+    method: 'GET',
+    headers: {
+      'accept': 'application/vnd.github.v3.diff',
+      'user-agent': 'pulld',
+      'x-github-api-version': '2022-11-28',
+      ...(tokenRes.value ? { authorization: `Bearer ${tokenRes.value}` } : {}),
+    },
+    signal,
+    redirect: 'error',
+  })).catch(() => null)
+  if (!response || !response.ok)
+    return undefined
+
+  const text = await response.text().catch(() => '')
+  if (text.trim().length === 0)
+    return undefined
+  return {
+    diff: text.slice(0, MAX_CAPTURED_PR_DIFF_CHARS),
+    truncated: text.length > MAX_CAPTURED_PR_DIFF_CHARS,
+  }
 }
 
 export async function computeIncrementalReviewDiff(
