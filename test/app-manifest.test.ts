@@ -173,27 +173,62 @@ describe('github app manifest builder and localhost flow', () => {
     expect(openedUrls.at(-1)).toBe('https://github.com/apps/acme-pulld/installations/new')
   })
 
-  it('writes 0600 secret files and prints copy-paste wrangler commands when --wrangler-dir is omitted', async () => {
+  it('fails closed before starting manifest server when relay lacks POST /webhooks/github unless --skip-relay-check is passed', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-app-files-'))
     tempDirs.push(dir)
 
+    let serverStarted = false
+    const unsupportedRelayFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/health'))
+        return new Response(JSON.stringify({ ok: true, connectedWorkers: 1 }), { status: 200 })
+      if (url.endsWith('/webhooks/github') && init?.method === 'POST')
+        return new Response('Not Found', { status: 404 })
+      return new Response('{}', { status: 404 })
+    }
+
+    const rejected = await runGitHubAppCreate({
+      relayUrl: 'https://old-relay.example.workers.dev',
+      noOpen: true,
+      secretsDir: dir,
+      fetch: unsupportedRelayFetch,
+      onReady: () => {
+        serverStarted = true
+      },
+    })
+    expect(rejected._tag).toBe('Err')
+    if (rejected._tag === 'Err')
+      expect(rejected.error.message).toContain('POST /webhooks/github')
+    expect(serverStarted).toBe(false)
+
+    // Probe detects webhook-capable relay when POST /webhooks/github returns 401 (signature check engaged).
+    const probeByStatus = await probeRelayWebhookReadiness(
+      'https://relay.example.workers.dev',
+      async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/health'))
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        if (url.endsWith('/webhooks/github') && init?.method === 'POST')
+          return new Response('Missing signature', { status: 401 })
+        return new Response('{}', { status: 404 })
+      },
+    )
+    expect(probeByStatus.status).toBe('supported')
+
+    // With --skip-relay-check, pre-deploy setup writes 0600 secret files and prints copy-paste commands.
     const result = await runGitHubAppCreate({
       relayUrl: 'https://relay.example.workers.dev',
       noOpen: true,
+      skipRelayCheck: true,
       secretsDir: dir,
-      fetch: async (input) => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-        if (url.endsWith('/health'))
-          return new Response(JSON.stringify({ ok: true, connectedWorkers: 1 }), { status: 200 })
-        return new Response(JSON.stringify({
-          id: 111222,
-          slug: 'my-pulld',
-          name: 'My Pulld',
-          pem: '-----BEGIN RSA PRIVATE KEY-----\nSECRET_PEM\n-----END RSA PRIVATE KEY-----',
-          webhook_secret: 'whsec_local_123',
-          html_url: 'https://github.com/apps/my-pulld',
-        }), { status: 201 })
-      },
+      fetch: async () => new Response(JSON.stringify({
+        id: 111222,
+        slug: 'my-pulld',
+        name: 'My Pulld',
+        pem: '-----BEGIN RSA PRIVATE KEY-----\nSECRET_PEM\n-----END RSA PRIVATE KEY-----',
+        webhook_secret: 'whsec_local_123',
+        html_url: 'https://github.com/apps/my-pulld',
+      }), { status: 201 }),
       onReady: (info) => {
         void globalThis.fetch(`http://127.0.0.1:${info.port}/callback?code=code_999&state=${info.state}`)
       },
@@ -214,7 +249,7 @@ describe('github app manifest builder and localhost flow', () => {
 
     const supported = await probeRelayWebhookReadiness(
       'https://relay.example.workers.dev',
-      async () => new Response(JSON.stringify({ ok: true, webhooks: true }), { status: 200 }),
+      async () => new Response(JSON.stringify({ ok: true, webhooksEnabled: true }), { status: 200 }),
     )
     expect(supported.status).toBe('supported')
     const unreachable = await probeRelayWebhookReadiness(
@@ -222,7 +257,7 @@ describe('github app manifest builder and localhost flow', () => {
       async () => new Response('down', { status: 503 }),
     )
     expect(unreachable.status).toBe('unreachable')
-    expect(unreachable.note).toContain('/webhooks/github')
+    expect(unreachable.note).toContain('--skip-relay-check')
   })
 })
 

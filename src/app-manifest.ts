@@ -67,6 +67,8 @@ export interface RunAppCreateOptions {
   allowPatches?: boolean
   port?: number
   noOpen?: boolean
+  /** Skip checking whether the target relay supports Plane 1 POST /webhooks/github (for pre-deploy setup). */
+  skipRelayCheck?: boolean
   wranglerDir?: string
   secretsDir?: string
   timeoutMs?: number
@@ -81,7 +83,7 @@ export interface RunAppCreateOptions {
   onLog?: (line: string) => void
 }
 
-export type RelayWebhookReadiness = 'supported' | 'unverified' | 'unreachable'
+export type RelayWebhookReadiness = 'supported' | 'unsupported' | 'unverified' | 'unreachable'
 
 export interface AppCreateResult {
   appId: number
@@ -442,41 +444,67 @@ function defaultOpenBrowser(url: string): void {
 }
 
 /**
- * Probes `<relay>/health` to check whether the target relay is reachable and advertises
- * Plane 1 `POST /webhooks/github` support. Never blocks app creation.
+ * Probes `<relay>/health` and `POST <relay>/webhooks/github` to verify whether the target relay
+ * supports Plane 1 webhook delivery before registering a GitHub App.
  */
 export async function probeRelayWebhookReadiness(
   relayUrl: string,
   fetchFn: typeof globalThis.fetch = globalThis.fetch,
 ): Promise<{ status: RelayWebhookReadiness, note?: string }> {
-  const healthUrl = `${relayUrl.replace(/\/+$/, '')}/health`
-  const res = await Promise.resolve().then(() => fetchFn(healthUrl, {
+  const base = relayUrl.replace(/\/+$/, '')
+  const healthUrl = `${base}/health`
+  const healthRes = await Promise.resolve().then(() => fetchFn(healthUrl, {
     method: 'GET',
     headers: { accept: 'application/json' },
     signal: AbortSignal.timeout(5_000),
   })).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'unreachable' }))
-  if (res._tag === 'Err' || !res.value.ok) {
+  if (healthRes._tag === 'Err' || !healthRes.value.ok) {
     return {
       status: 'unreachable',
-      note: `Could not verify ${healthUrl}; ensure the relay is deployed with Plane 1 POST /webhooks/github support.`,
+      note: `Target relay ${healthUrl} is unreachable. Deploy a Plane 1 webhook-capable relay first, or pass --skip-relay-check for pre-deploy setup.`,
     }
   }
-  const json = await res.value.json().catch(() => null)
+  const json = await healthRes.value.json().catch(() => null)
   if (!isPlainObject(json) || json.ok !== true) {
     return {
-      status: 'unverified',
-      note: `Relay ${healthUrl} did not return a Pulld health payload; ensure the deployed relay supports POST /webhooks/github.`,
+      status: 'unsupported',
+      note: `Relay ${healthUrl} did not return a valid Pulld health payload. Deploy a Plane 1 relay or pass --skip-relay-check.`,
     }
   }
   const features = isPlainObject(json.features) ? json.features : undefined
-  const explicitlySupported = json.webhooks === true
+  const explicitlySupported = json.webhooksEnabled === true
+    || json.webhooks === true
     || json.plane1 === true
     || features?.webhooks === true
   if (explicitlySupported)
     return { status: 'supported' }
+
+  // Probe POST /webhooks/github directly: a webhook-capable relay rejects unsigned probes with 400/401/403/503, never 404/405.
+  const webhookUrl = `${base}/webhooks/github`
+  const webhookRes = await Promise.resolve().then(() => fetchFn(webhookUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+    signal: AbortSignal.timeout(5_000),
+  })).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'unreachable' }))
+  if (webhookRes._tag === 'Err') {
+    return {
+      status: 'unreachable',
+      note: `Could not probe ${webhookUrl}. Deploy a Plane 1 webhook-capable relay first, or pass --skip-relay-check.`,
+    }
+  }
+  if (webhookRes.value.status === 404 || webhookRes.value.status === 405) {
+    return {
+      status: 'unsupported',
+      note: `Target relay returned HTTP ${webhookRes.value.status} for POST /webhooks/github (Plane 1 webhooks not deployed). Upgrade the relay or pass --skip-relay-check for pre-deploy setup.`,
+    }
+  }
+  if (webhookRes.value.status === 400 || webhookRes.value.status === 401 || webhookRes.value.status === 403 || webhookRes.value.status === 503)
+    return { status: 'supported' }
+
   return {
     status: 'unverified',
-    note: 'Relay /health is reachable, but did not advertise Plane 1 webhook capability; ensure your deployed relay includes POST /webhooks/github.',
+    note: `Relay returned unexpected HTTP ${webhookRes.value.status} for POST /webhooks/github. Verify Plane 1 webhook support or pass --skip-relay-check.`,
   }
 }
 
@@ -510,7 +538,19 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
   })
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_CALLBACK_TIMEOUT_MS
-  const webhookProbe = await probeRelayWebhookReadiness(relayRes.value, options.fetch ?? globalThis.fetch)
+  const webhookProbe: { status: RelayWebhookReadiness, note?: string } = options.skipRelayCheck === true
+    ? {
+        status: 'unverified',
+        note: 'Skipped relay webhook pre-flight check (--skip-relay-check); ensure the relay supports POST /webhooks/github before installing the app.',
+      }
+    : await probeRelayWebhookReadiness(relayRes.value, options.fetch ?? globalThis.fetch)
+
+  if (options.skipRelayCheck !== true && webhookProbe.status !== 'supported') {
+    return err({
+      _tag: 'Configuration',
+      message: webhookProbe.note ?? `Target relay ${relayRes.value} does not support POST /webhooks/github. Deploy a Plane 1 relay or pass --skip-relay-check.`,
+    })
+  }
   if (webhookProbe.note)
     options.onLog?.(`Note: ${webhookProbe.note}`)
 

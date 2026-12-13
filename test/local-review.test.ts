@@ -126,7 +126,7 @@ describe('local-first pulld review execution and security hardening', () => {
     }
 
     const stdout: string[] = []
-    const code = await runCli(['review', '--base', 'main'], {
+    const code = await runCli(['review', '--base', 'main', '--unsafe-no-sandbox'], {
       cwd: dir,
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
       drivers: [mockDriver],
@@ -202,6 +202,29 @@ describe('local-first pulld review execution and security hardening', () => {
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd}` }
     }
 
+    // 0. Without bwrap and without unsafeNoSandbox, runLocalReview must fail closed before running any driver.
+    let driverInvokedWithoutSandbox = false
+    const sandboxedRefusal = await runLocalReview({
+      baseRef: 'main',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+        run: async () => {
+          driverInvokedWithoutSandbox = true
+          return err({ _tag: 'Permanent', message: 'should not execute' })
+        },
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      exec: baseGitExec('1\t0\tREADME.md\0', 'M\0README.md\0'),
+    })
+    expect(sandboxedRefusal._tag).toBe('Err')
+    if (sandboxedRefusal._tag === 'Err')
+      expect(sandboxedRefusal.error.message).toContain('--unsafe-no-sandbox')
+    expect(driverInvokedWithoutSandbox).toBe(false)
+
     // 1. Driver emits prose only with no structured post_review -> fail closed (Err).
     const unstructuredDriver: AgentDriver = {
       id: 'claude',
@@ -214,6 +237,7 @@ describe('local-first pulld review execution and security hardening', () => {
       cwd: dir,
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
       bwrapAvailable: false,
+      unsafeNoSandbox: true,
       drivers: [unstructuredDriver],
       exec: baseGitExec('1\t0\tREADME.md\0', 'M\0README.md\0'),
     })
@@ -245,6 +269,7 @@ describe('local-first pulld review execution and security hardening', () => {
       cwd: dir,
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
       bwrapAvailable: false,
+      unsafeNoSandbox: true,
       drivers: [cleanDriver],
       exec: baseGitExec('1\t0\tREADME.md\0', 'M\0README.md\0'),
     })
@@ -256,12 +281,50 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(localUnverified.value.renderedMarkdown).not.toContain('🟢 **Ready**')
     }
 
-    // 3. Renaming a protected workflow file out to docs/ must preserve previousFilename and flag Delicate.
+    // 3. REQUEST_CHANGES with zero blocking-threshold findings must render Blocked on GitHub (never Ready).
+    const requestChangesDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async () => ok({
+        finalText: '',
+        proposals: [{
+          type: 'post_review',
+          prNumber: 1,
+          event: 'REQUEST_CHANGES',
+          body: 'Needs architectural adjustment before merge.',
+          comments: [],
+          worth: 3,
+          value: 70,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          findings: [],
+        }],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const reqChangesRes = await runLocalReview({
+      baseRef: 'main',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [requestChangesDriver],
+      exec: baseGitExec('1\t0\tREADME.md\0', 'M\0README.md\0'),
+    })
+    expect(reqChangesRes._tag).toBe('Ok')
+    if (reqChangesRes._tag === 'Ok') {
+      expect(reqChangesRes.value.verdict).toBe('blocked')
+      expect(reqChangesRes.value.renderedMarkdown).toContain('🟠 **Blocked**')
+      expect(reqChangesRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
+
+    // 4. Renaming a protected workflow file out to docs/ must preserve previousFilename and flag Delicate.
     const renamedProtected = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
       bwrapAvailable: false,
+      unsafeNoSandbox: true,
       drivers: [cleanDriver],
       exec: baseGitExec('0\t0\t\0.github/workflows/ci.yml\0docs/ci.md\0', 'R100\0.github/workflows/ci.yml\0docs/ci.md\0'),
     })
@@ -272,6 +335,71 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(renamedProtected.value.riskFlag?.kind).toBe('delicate')
       expect(renamedProtected.value.renderedMarkdown).toContain('⚪ **Delicate**')
     }
+
+    // 5. Security boundary path triggers dedicated security pass and merges discovered findings.
+    let driverRounds = 0
+    const twoPassSecurityDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async (ctx) => {
+        driverRounds++
+        if (ctx.round === 1) {
+          return ok({
+            finalText: '',
+            proposals: [{
+              type: 'post_review',
+              prNumber: 1,
+              event: 'APPROVE',
+              body: 'Primary review clean.',
+              comments: [],
+              worth: 4,
+              value: 85,
+              visionFit: 'Aligned',
+              scopeFit: 'Focused',
+              findings: [],
+            }],
+          })
+        }
+        return ok({
+          finalText: '',
+          proposals: [{
+            type: 'post_review',
+            prNumber: 1,
+            event: 'REQUEST_CHANGES',
+            body: '',
+            comments: [],
+            findings: [{
+              summary: 'JWT signature bypass on auth middleware',
+              proof: 'src/auth/verify.ts accepts alg: none.',
+              fix: 'Pin allowed algorithms to EdDSA.',
+              severity: 'critical',
+              confidence: 95,
+              path: 'src/auth/verify.ts',
+              line: 22,
+            }],
+          }],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const secPassRes = await runLocalReview({
+      baseRef: 'main',
+      preset: 'strict',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [twoPassSecurityDriver],
+      exec: baseGitExec('10\t2\tsrc/auth/verify.ts\0', 'M\0src/auth/verify.ts\0'),
+    })
+    expect(secPassRes._tag).toBe('Ok')
+    expect(driverRounds).toBe(2)
+    if (secPassRes._tag === 'Ok') {
+      expect(secPassRes.value.verdict).toBe('blocked')
+      expect(secPassRes.value.blockingCount).toBe(1)
+      expect(secPassRes.value.renderedMarkdown).toContain('🟠 **Blocked**')
+      expect(secPassRes.value.renderedMarkdown).toContain('JWT signature bypass on auth middleware')
+    }
   })
 
   it('pins PR compare diff to baseSha...headSha, scrubs secrets before --post, and fails closed if PR head moves', async () => {
@@ -281,6 +409,7 @@ describe('local-first pulld review execution and security hardening', () => {
     let postedBody = ''
     let prFetchCount = 0
     let moveHeadOnSecondFetch = false
+    let requiredContextMode: 'passing' | 'missing_required' | 'unreadable' = 'passing'
 
     const makeGhExec = () => async (cmd: string, args: readonly string[], opts?: { input?: string }) => {
       if (cmd === 'git' && args[0] === 'remote')
@@ -312,10 +441,29 @@ describe('local-first pulld review execution and security hardening', () => {
       }
       if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
         return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n-typo\n+fixed\n', stderr: '' }
-      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/check-runs`) {
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/rules/branches/main?per_page=100') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify(requiredContextMode === 'missing_required'
+            ? [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI / required' }] } }]
+            : [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI / test' }] } }]),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/main') {
+        if (requiredContextMode === 'unreadable')
+          return { exitCode: 1, stdout: '', stderr: 'HTTP 403 Forbidden' }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/check-runs?per_page=100`) {
         return {
           exitCode: 0,
           stdout: JSON.stringify({
+            total_count: 1,
             check_runs: [{ name: 'CI / test', status: 'completed', conclusion: 'success' }],
           }),
           stderr: '',
@@ -356,7 +504,7 @@ describe('local-first pulld review execution and security hardening', () => {
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
     }
 
-    // 1. Passing CI + unchanged head commit posts scrubbed Ready comment.
+    // 1. Passing required CI + unchanged head commit posts scrubbed Ready comment.
     const res = await runLocalReview({
       prNumber: 42,
       post: true,
@@ -365,6 +513,7 @@ describe('local-first pulld review execution and security hardening', () => {
       cwd: dir,
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
       bwrapAvailable: false,
+      unsafeNoSandbox: true,
       drivers: [leakyDriver],
       exec: makeGhExec(),
     })
@@ -381,6 +530,48 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(postedBody).not.toContain('deadbeef')
     expect(postedBody).toContain('<sub>Reviewed locally via <a href="https://pulld.dev">pulldemon</a></sub>')
 
+    // 1b. When required branch context is missing or unreadable, withhold Ready (ciStatus pending/missing -> Review).
+    requiredContextMode = 'missing_required'
+    const missingRequiredRes = await runLocalReview({
+      prNumber: 42,
+      post: false,
+      preset: 'rapid',
+      driver: 'codex',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [leakyDriver],
+      exec: makeGhExec(),
+    })
+    expect(missingRequiredRes._tag).toBe('Ok')
+    if (missingRequiredRes._tag === 'Ok') {
+      expect(missingRequiredRes.value.ciStatus).toBe('pending')
+      expect(missingRequiredRes.value.verdict).toBe('review')
+      expect(missingRequiredRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
+
+    requiredContextMode = 'unreadable'
+    const unreadableContextsRes = await runLocalReview({
+      prNumber: 42,
+      post: false,
+      preset: 'rapid',
+      driver: 'codex',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [leakyDriver],
+      exec: makeGhExec(),
+    })
+    expect(unreadableContextsRes._tag).toBe('Ok')
+    if (unreadableContextsRes._tag === 'Ok') {
+      expect(unreadableContextsRes.value.ciStatus).toBe('missing')
+      expect(unreadableContextsRes.value.verdict).toBe('review')
+      expect(unreadableContextsRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
+    requiredContextMode = 'passing'
+
     // 2. If PR head moves during review, --post must fail closed and NOT post a comment.
     prFetchCount = 0
     moveHeadOnSecondFetch = true
@@ -392,6 +583,7 @@ describe('local-first pulld review execution and security hardening', () => {
       cwd: dir,
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
       bwrapAvailable: false,
+      unsafeNoSandbox: true,
       drivers: [leakyDriver],
       exec: makeGhExec(),
     })

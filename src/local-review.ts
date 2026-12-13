@@ -1,3 +1,4 @@
+import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
 import type { AgentDriver } from './drivers/types.ts'
 import type { OnboardExecFn } from './onboard.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
@@ -21,6 +22,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { computeHeadCiAssessment } from './action/router.ts'
 import {
   buildDriverSystemPrompt,
   createDefaultDrivers,
@@ -41,6 +43,7 @@ import {
   sanitizeConfidence,
   sortReviewFindings,
 } from './presets/scoring.ts'
+import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
 import { DEFAULT_DAEMON_PROFILE, loadDaemonProfile } from './profile.ts'
 import { MAX_PROMPT_CHARS } from './protocol.ts'
@@ -67,8 +70,6 @@ const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
 const LOCAL_BRANCH_SYNTHETIC_PR_NUMBER = 1
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
 const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
-const FAILING_CHECK_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale'])
-const PASSING_CHECK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
 
 export type ParsedReviewTarget
   = | { _tag: 'LocalDiff' }
@@ -93,6 +94,10 @@ export interface LocalReviewOptions {
   exec?: OnboardExecFn
   /** Optional Bubblewrap availability override (probed automatically when omitted). */
   bwrapAvailable?: boolean
+  /** Explicitly opt out of required OS filesystem isolation (Bubblewrap / bwrap) when unavailable. */
+  unsafeNoSandbox?: boolean
+  /** Set false to skip running an isolated second security turn (withholds Ready when security pass is required). */
+  dedicatedSecurityPass?: boolean
   signal?: AbortSignal
   onLog?: (line: string) => void
 }
@@ -496,78 +501,169 @@ async function loadTrustedRuleContextFromReader(
   return ok(loaded)
 }
 
+function parseRequiredAppId(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : undefined
+}
+
+async function fetchRequiredContextsViaGh(
+  execFn: OnboardExecFn,
+  cwd: string,
+  repository: string,
+  baseRef: string | undefined,
+): Promise<RequiredContextsRead> {
+  const branch = baseRef?.trim()
+  if (!branch)
+    return { _tag: 'Unknown', reason: 'base branch is unknown' }
+  const encodedBranch = encodeURIComponent(branch)
+
+  const checks: RequiredCheckSpec[] = []
+  const seenChecks = new Set<string>()
+  const pushCheck = (context: string, appId?: number): void => {
+    const trimmed = context.trim()
+    if (!trimmed)
+      return
+    const key = `${trimmed}\0${appId ?? ''}`
+    if (seenChecks.has(key))
+      return
+    seenChecks.add(key)
+    checks.push(appId !== undefined ? { context: trimmed, appId } : { context: trimmed })
+  }
+
+  const rulesRes = await safeExec(execFn, 'gh', ['api', `repos/${repository}/rules/branches/${encodedBranch}?per_page=100`], { cwd })
+  if (rulesRes._tag === 'Err' || rulesRes.value.exitCode !== 0)
+    return { _tag: 'Unknown', reason: 'ruleset read failed' }
+  let parsedRules: unknown
+  try {
+    parsedRules = JSON.parse(rulesRes.value.stdout)
+  }
+  catch {
+    return { _tag: 'Unknown', reason: 'ruleset JSON parse failed' }
+  }
+  if (!Array.isArray(parsedRules) || parsedRules.length >= 100)
+    return { _tag: 'Unknown', reason: 'ruleset response invalid or truncated' }
+
+  for (const rawRule of parsedRules) {
+    const rule = githubObject(rawRule)
+    if (rule?.type !== 'required_status_checks')
+      continue
+    const ruleChecks = githubObject(rule.parameters)?.required_status_checks
+    for (const rawCheck of Array.isArray(ruleChecks) ? ruleChecks : []) {
+      const checkObj = githubObject(rawCheck)
+      if (typeof checkObj?.context === 'string')
+        pushCheck(checkObj.context, parseRequiredAppId(checkObj.integration_id))
+    }
+  }
+
+  const branchRes = await safeExec(execFn, 'gh', ['api', `repos/${repository}/branches/${encodedBranch}`], { cwd })
+  if (branchRes._tag === 'Err' || branchRes.value.exitCode !== 0)
+    return { _tag: 'Unknown', reason: 'branch protection read failed' }
+  let parsedBranch: unknown
+  try {
+    parsedBranch = JSON.parse(branchRes.value.stdout)
+  }
+  catch {
+    return { _tag: 'Unknown', reason: 'branch protection JSON parse failed' }
+  }
+  const classic = githubObject(githubObject(githubObject(parsedBranch)?.protection)?.required_status_checks)
+  const classicCheckContexts = new Set<string>()
+  for (const rawCheck of Array.isArray(classic?.checks) ? classic.checks : []) {
+    const checkObj = githubObject(rawCheck)
+    if (typeof checkObj?.context === 'string' && checkObj.context.trim().length > 0) {
+      classicCheckContexts.add(checkObj.context.trim())
+      pushCheck(checkObj.context, parseRequiredAppId(checkObj.app_id))
+    }
+  }
+  for (const context of Array.isArray(classic?.contexts) ? classic.contexts : []) {
+    if (typeof context === 'string' && !classicCheckContexts.has(context.trim()))
+      pushCheck(context)
+  }
+
+  const contexts = [...new Set(checks.map(check => check.context))]
+  return { _tag: 'Known', contexts, checks }
+}
+
 async function fetchPrCiStatusViaGh(
   execFn: OnboardExecFn,
   cwd: string,
   repository: string,
+  baseRef: string | undefined,
   headSha: string,
 ): Promise<CiEvidenceStatus> {
-  const [checksRes, statusRes] = await Promise.all([
-    safeExec(execFn, 'gh', ['api', `repos/${repository}/commits/${encodeURIComponent(headSha)}/check-runs`], { cwd }),
+  const [requiredContexts, checksRes, statusRes] = await Promise.all([
+    fetchRequiredContextsViaGh(execFn, cwd, repository, baseRef),
+    safeExec(execFn, 'gh', ['api', `repos/${repository}/commits/${encodeURIComponent(headSha)}/check-runs?per_page=100`], { cwd }),
     safeExec(execFn, 'gh', ['api', `repos/${repository}/commits/${encodeURIComponent(headSha)}/status`], { cwd }),
   ])
 
-  let sawAnyCheck = false
-  let hasPending = false
+  const checkRuns: HeadCheckRunInput[] = []
+  const commitStatuses: HeadCommitStatusInput[] = []
+  let readComplete = true
 
   if (checksRes._tag === 'Ok' && checksRes.value.exitCode === 0) {
     try {
       const parsed = githubObject(JSON.parse(checksRes.value.stdout))
-      const runs = Array.isArray(parsed?.check_runs) ? parsed.check_runs : []
-      for (const rawRun of runs) {
-        const run = githubObject(rawRun)
-        if (!run || typeof run.name !== 'string')
-          continue
-        if (/^pulld(?=$|[\s/:_-])/i.test(run.name.trim()))
-          continue
-        sawAnyCheck = true
-        const status = typeof run.status === 'string' ? run.status.trim().toLowerCase() : ''
-        const conclusion = typeof run.conclusion === 'string' ? run.conclusion.trim().toLowerCase() : ''
-        if (status === 'completed') {
-          if (FAILING_CHECK_CONCLUSIONS.has(conclusion))
-            return 'failing'
-          if (!PASSING_CHECK_CONCLUSIONS.has(conclusion))
-            hasPending = true
-        }
-        else {
-          hasPending = true
+      const runs = Array.isArray(parsed?.check_runs) ? parsed.check_runs : null
+      if (!runs) {
+        readComplete = false
+      }
+      else {
+        const totalCount = typeof parsed?.total_count === 'number' ? parsed.total_count : runs.length
+        if (totalCount > runs.length || runs.length >= 100)
+          readComplete = false
+        for (const rawRun of runs) {
+          const run = githubObject(rawRun)
+          if (!run || typeof run.name !== 'string')
+            continue
+          const appObj = githubObject(run.app)
+          checkRuns.push({
+            name: run.name,
+            status: typeof run.status === 'string' ? run.status : '',
+            conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
+            appId: parseRequiredAppId(appObj?.id) ?? null,
+          })
         }
       }
     }
     catch {
-      return 'missing'
+      readComplete = false
     }
   }
   else {
-    return 'missing'
+    readComplete = false
   }
 
   if (statusRes._tag === 'Ok' && statusRes.value.exitCode === 0) {
     try {
       const parsed = githubObject(JSON.parse(statusRes.value.stdout))
-      const statuses = Array.isArray(parsed?.statuses) ? parsed.statuses : []
-      for (const rawStatus of statuses) {
-        const st = githubObject(rawStatus)
-        if (!st || typeof st.context !== 'string')
-          continue
-        if (/^pulld(?=$|[\s/:_-])/i.test(st.context.trim()))
-          continue
-        sawAnyCheck = true
-        const state = typeof st.state === 'string' ? st.state.trim().toLowerCase() : ''
-        if (state === 'failure' || state === 'error')
-          return 'failing'
-        if (state !== 'success')
-          hasPending = true
+      const statuses = Array.isArray(parsed?.statuses) ? parsed.statuses : null
+      if (!statuses) {
+        readComplete = false
+      }
+      else {
+        for (const rawStatus of statuses) {
+          const st = githubObject(rawStatus)
+          if (!st || typeof st.context !== 'string' || typeof st.state !== 'string')
+            continue
+          commitStatuses.push({ context: st.context, state: st.state })
+        }
       }
     }
     catch {
-      return 'missing'
+      readComplete = false
     }
   }
+  else {
+    readComplete = false
+  }
 
-  if (!sawAnyCheck)
+  const assessment = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts })
+  if (assessment.status === 'failed')
+    return 'failing'
+  if (!readComplete || requiredContexts._tag === 'Unknown')
     return 'missing'
-  return hasPending ? 'pending' : 'passing'
+  if (assessment.status === 'passed')
+    return 'passing'
+  return 'pending'
 }
 
 async function packMinimalStrippedArchive(input: {
@@ -890,7 +986,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     hasBinaryFiles = hasGitHubPullRequestBinaryFile(rawFiles)
     diffText = compareDiffRes.value.stdout
     targetLabel = `${repository}#${prNumber}`
-    ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, headSha)
+    ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha)
     readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha)
   }
   else {
@@ -1136,12 +1232,47 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (sandboxRes._tag === 'Err')
     return sandboxRes
 
+  // Require verified OS filesystem isolation (bwrap) for untrusted local reviews unless explicitly bypassed.
+  if (!sandboxRes.value.paths.wrapCommand && options.unsafeNoSandbox !== true) {
+    await sandboxRes.value.cleanup().catch(() => {
+      // Best-effort temp sandbox cleanup.
+    })
+    return err({
+      _tag: 'Configuration',
+      message: 'OS filesystem isolation (Bubblewrap / bwrap) is required for untrusted local reviews. Install Bubblewrap or pass --unsafe-no-sandbox to run without OS isolation.',
+    })
+  }
+
   const abortController = new AbortController()
   const effectiveSignal = options.signal
     ? AbortSignal.any([options.signal, abortController.signal])
     : abortController.signal
 
+  const effectiveEnvLicenseKey = options.licenseKey ?? env.PULLD_LICENSE_KEY
+  const effectiveEnvLicensePublicKey = options.licensePublicKeyPem ?? env.PULLD_LICENSE_PUBLIC_KEY
+  const privateDetails = [
+    ...(profile?.privateDetails ?? []),
+    cwd,
+    homedir(),
+    ...(effectiveEnvLicenseKey ? [effectiveEnvLicenseKey] : []),
+    ...(repoConfig.licenseKey ? [repoConfig.licenseKey] : []),
+    ...(profile?.licenseKey ? [profile.licenseKey] : []),
+  ]
+
+  const sanitizeFindings = (rawFindings: readonly ReviewFindingProposal[]): ReviewFindingProposal[] =>
+    rawFindings.map(finding => ({
+      ...finding,
+      summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body' }),
+      proof: neutralizeGitHubMarkdown(finding.proof, { mode: finding.fix ? 'comment' : 'pr-body' }),
+      ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
+    }))
+
   let turnResult: Result<import('./drivers/types.ts').DriverTurnResult, TaskFailure>
+  let rawPostReview: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
+  let securityPassResult: Result<import('./drivers/types.ts').DriverTurnResult, TaskFailure> | undefined
+  let securityPassDecision: ReturnType<typeof shouldRunDedicatedSecurityPass> | undefined
+  let securityPassIncompleteReason: string | undefined
+
   try {
     turnResult = await selectedDriver.run({
       job: jobSpec,
@@ -1157,6 +1288,70 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
       },
     })
+
+    if (turnResult._tag === 'Ok') {
+      rawPostReview = extractStructuredPostReview(
+        turnResult.value.proposals,
+        turnResult.value.finalText,
+        driverPrNumber,
+        isLocalBranchReview,
+      )
+
+      if (rawPostReview) {
+        const primaryBlocked = rawPostReview.event === 'REQUEST_CHANGES'
+          || (rawPostReview.findings ?? []).some(isBlockingFinding)
+        const primaryHardReject = rawPostReview.worth === 0
+          || rawPostReview.value === 0
+          || rawPostReview.visionFit === 'Misaligned'
+          || rawPostReview.scopeFit === 'WrongPremise'
+
+        if (!primaryBlocked && !primaryHardReject) {
+          securityPassDecision = shouldRunDedicatedSecurityPass({
+            reviewers: repoConfig.policy.reviewers,
+            files,
+            floor,
+            isAutoMergeCandidate: false,
+            ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
+          })
+          if (securityPassDecision._tag === 'Run') {
+            if (options.dedicatedSecurityPass === false) {
+              securityPassIncompleteReason = `Dedicated security pass required (${securityPassDecision.reasons.join(', ')}) was skipped.`
+            }
+            else {
+              const secPrompt = [
+                securityPassDecision.prompt,
+                '',
+                `Emit exactly one structured \`post_review\` proposal inside a \`pulld-proposals\` JSON fence with "prNumber": ${driverPrNumber}, "event": "COMMENT" | "APPROVE" | "REQUEST_CHANGES", and "findings": [...] (empty array if no concrete security vulnerability exists).`,
+                '',
+                'Diff:',
+                '```diff',
+                diffText.slice(0, MAX_DIFF_CHARS),
+                '```',
+              ].join('\n')
+              const secJob: JobSpec = {
+                ...jobSpec,
+                id: `${jobSpec.id}-sec`,
+                prompt: secPrompt,
+              }
+              securityPassResult = await selectedDriver.run({
+                job: secJob,
+                trustTier: 'untrusted',
+                round: 2,
+                ...(effectiveModel ? { model: effectiveModel } : {}),
+                systemPrompt: buildDriverSystemPrompt(secJob),
+                userPrompt: secPrompt,
+                sandbox: sandboxRes.value.paths,
+                signal: effectiveSignal,
+                onEvent: (event) => {
+                  if (event.type === 'agent.log')
+                    options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
+                },
+              })
+            }
+          }
+        }
+      }
+    }
   }
   finally {
     await sandboxRes.value.cleanup().catch(() => {
@@ -1167,12 +1362,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (turnResult._tag === 'Err')
     return turnResult
 
-  const rawPostReview = extractStructuredPostReview(
-    turnResult.value.proposals,
-    turnResult.value.finalText,
-    driverPrNumber,
-    isLocalBranchReview,
-  )
   // Fail closed whenever the driver fails to produce a structured post_review verdict with explicit findings.
   if (!rawPostReview) {
     return err({
@@ -1181,24 +1370,34 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
 
-  const effectiveEnvLicenseKey = options.licenseKey ?? env.PULLD_LICENSE_KEY
-  const effectiveEnvLicensePublicKey = options.licensePublicKeyPem ?? env.PULLD_LICENSE_PUBLIC_KEY
-  const privateDetails = [
-    ...(profile?.privateDetails ?? []),
-    cwd,
-    homedir(),
-    ...(effectiveEnvLicenseKey ? [effectiveEnvLicenseKey] : []),
-    ...(repoConfig.licenseKey ? [repoConfig.licenseKey] : []),
-    ...(profile?.licenseKey ? [profile.licenseKey] : []),
-  ]
-
   const scrubbedProposal = scrubProposal(rawPostReview, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
-  const findings: ReviewFindingProposal[] = (scrubbedProposal.findings ?? []).map(finding => ({
-    ...finding,
-    summary: neutralizeGitHubMarkdown(finding.summary, { mode: 'pr-body' }),
-    proof: neutralizeGitHubMarkdown(finding.proof, { mode: finding.fix ? 'comment' : 'pr-body' }),
-    ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
-  }))
+  let findings: ReviewFindingProposal[] = sanitizeFindings(scrubbedProposal.findings ?? [])
+  let effectiveEvent: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES' = scrubbedProposal.event
+
+  if (securityPassDecision?._tag === 'Run' && !securityPassIncompleteReason) {
+    if (!securityPassResult || securityPassResult._tag === 'Err') {
+      securityPassIncompleteReason = `Dedicated security pass failed (${securityPassDecision.reasons.join(', ')}).`
+    }
+    else {
+      const rawSecReview = extractStructuredPostReview(
+        securityPassResult.value.proposals,
+        securityPassResult.value.finalText,
+        driverPrNumber,
+        isLocalBranchReview,
+      )
+      if (!rawSecReview) {
+        securityPassIncompleteReason = `Dedicated security pass produced no structured findings (${securityPassDecision.reasons.join(', ')}).`
+      }
+      else {
+        const scrubbedSec = scrubProposal(rawSecReview, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
+        const secFindings = sanitizeFindings(scrubbedSec.findings ?? [])
+        findings = mergeFindingsPreferringStricter(findings, secFindings).findings
+        if (scrubbedSec.event === 'REQUEST_CHANGES')
+          effectiveEvent = 'REQUEST_CHANGES'
+      }
+    }
+  }
+
   const blockingCount = findings.filter(isBlockingFinding).length
   const followUpCount = findings.filter(isListedFollowUpFinding).length
   const advisoryRisk = hasAdvisoryFindingRisk(findings)
@@ -1240,14 +1439,23 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     || scrubbedProposal.visionFit === 'Misaligned'
     || scrubbedProposal.scopeFit === 'WrongPremise'
 
+  const changesRequested = effectiveEvent === 'REQUEST_CHANGES'
+
   // Derive ONE single gated riskFlag and verdict shared by terminal stdout and --post GitHub comment.
   let riskFlag: ReviewRiskFlag | undefined
-  if (!isHardReject && blockingCount === 0 && scrubbedProposal.event !== 'REQUEST_CHANGES') {
+  if (!isHardReject && blockingCount === 0 && !changesRequested) {
     if (floor.risk._tag === 'Sensitive' || floor.hasProtectedPaths || floor.hasSensitivePaths) {
       riskFlag = {
         kind: 'delicate',
         label: floor.hasProtectedPaths ? 'protected paths' : 'sensitive changes',
         reason: floor.reasons[0] ?? (floor.risk._tag === 'Sensitive' ? floor.risk.reason : 'Sensitive or protected paths require human review.'),
+      }
+    }
+    else if (securityPassIncompleteReason) {
+      riskFlag = {
+        kind: 'review',
+        label: 'security review incomplete',
+        reason: securityPassIncompleteReason,
       }
     }
     else if (floor.risk._tag === 'Reviewable') {
@@ -1269,7 +1477,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         ? 'CI checks failed on the reviewed commit.'
         : ciStatus === 'pending'
           ? 'CI checks are still pending on the reviewed commit.'
-          : 'CI checks are not verified for this diff.'
+          : 'CI checks or required branch contexts are not verified for this diff.'
       riskFlag = {
         kind: 'review',
         label: ciStatus === 'failing' ? 'CI failing' : ciStatus === 'pending' ? 'CI pending' : 'CI unverified',
@@ -1280,7 +1488,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const verdict: LocalReviewResult['verdict'] = isHardReject
     ? 'dismiss'
-    : blockingCount > 0 || scrubbedProposal.event === 'REQUEST_CHANGES'
+    : blockingCount > 0 || changesRequested
       ? 'blocked'
       : riskFlag !== undefined
         ? 'review'
@@ -1305,6 +1513,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
     ...(scrubbedProposal.visionFit ? { visionFit: scrubbedProposal.visionFit } : {}),
     ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
+    ...(changesRequested ? { changesRequested: true } : {}),
     ...(riskFlag ? { riskFlag } : {}),
     ...(summaryNote ? { summaryNote } : {}),
     backend: selectedDriver.id,

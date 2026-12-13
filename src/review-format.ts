@@ -160,6 +160,8 @@ export interface CanonicalReviewInput {
   hideBranding?: boolean
   /** Replaces the default pulldemon attribution line when provided by a valid white-label license. */
   customFooter?: string
+  /** Forces the overview headline to `Blocked` even when no individual finding crosses the blocking severity threshold (e.g. `REQUEST_CHANGES`). */
+  changesRequested?: boolean
   previousFixedSummaries?: readonly string[]
   showControls?: boolean
   dismissedFingerprints?: ReadonlySet<string>
@@ -1112,27 +1114,29 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     ? statusLine('act', 'Dismissal recommended', valueBadge)
     : blocking.length > 0
       ? statusLine('act', 'Blocked', joinDetail(`${plural(blocking.length, 'issue')} to fix before merge`, valueBadge))
-      : input.riskFlag
-        ? statusLine(
-            'work',
-            input.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
-            joinDetail(
-              riskLabel || undefined,
-              listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined,
-              valueBadge,
-            ),
-          )
-        : advisoryRisk
-          ? statusLine('work', 'Review', joinDetail(listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined, valueBadge))
-          : statusLine(
-              'ready',
-              'Ready',
+      : input.changesRequested === true
+        ? statusLine('act', 'Blocked', joinDetail('changes requested before merge', valueBadge))
+        : input.riskFlag
+          ? statusLine(
+              'work',
+              input.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
               joinDetail(
-                input.autoMergeEnabled === true ? 'auto-merge' : undefined,
+                riskLabel || undefined,
                 listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined,
                 valueBadge,
               ),
             )
+          : advisoryRisk
+            ? statusLine('work', 'Review', joinDetail(listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined, valueBadge))
+            : statusLine(
+                'ready',
+                'Ready',
+                joinDetail(
+                  input.autoMergeEnabled === true ? 'auto-merge' : undefined,
+                  listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined,
+                  valueBadge,
+                ),
+              )
 
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
@@ -1148,7 +1152,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     .map(summary => `- ~~${summary}~~ fixed`)
 
   const commitRef = commitLink(input.repository, input.headSha)
-  const cleanReviewLine = !isHardReject && blocking.length === 0
+  const cleanReviewLine = !isHardReject && blocking.length === 0 && input.changesRequested !== true
     ? listedFollowUps.length === 0 && !input.riskFlag
       ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
       : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')

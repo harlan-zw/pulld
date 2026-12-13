@@ -137,6 +137,7 @@ export type CliCommand
     preset?: string
     driver?: AgentBackend
     model?: string
+    unsafeNoSandbox: boolean
     json: boolean
   }
   | {
@@ -147,6 +148,7 @@ export type CliCommand
     allowPatches: boolean
     port?: number
     noOpen: boolean
+    skipRelayCheck: boolean
     wranglerDir?: string
     json: boolean
   }
@@ -769,7 +771,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       const tokens = tokenizeArgs(
         rest,
         new Set(['--base', '--pr', '--preset', '--driver', '--model']),
-        new Set(['--post', '--json']),
+        new Set(['--post', '--unsafe-no-sandbox', '--json']),
       )
       if (tokens._tag === 'Err')
         return tokens
@@ -800,6 +802,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
         ...(preset ? { preset } : {}),
         ...(rawDriver ? { driver: rawDriver as AgentBackend } : {}),
         ...(model ? { model } : {}),
+        unsafeNoSandbox: tokens.value.booleans.has('--unsafe-no-sandbox'),
         json: tokens.value.booleans.has('--json'),
       })
     }
@@ -813,7 +816,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       const tokens = tokenizeArgs(
         rest.slice(1),
         new Set(['--relay', '--org', '--name', '--port', '--wrangler-dir']),
-        new Set(['--allow-patches', '--no-open', '--json']),
+        new Set(['--allow-patches', '--no-open', '--skip-relay-check', '--force', '--json']),
       )
       if (tokens._tag === 'Err')
         return tokens
@@ -838,6 +841,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
         allowPatches: tokens.value.booleans.has('--allow-patches'),
         ...(port.value !== undefined ? { port: port.value } : {}),
         noOpen: tokens.value.booleans.has('--no-open'),
+        skipRelayCheck: tokens.value.booleans.has('--skip-relay-check') || tokens.value.booleans.has('--force'),
         ...(wranglerDir ? { wranglerDir } : {}),
         json: tokens.value.booleans.has('--json'),
       })
@@ -1092,8 +1096,8 @@ Options:
 export const CLI_HELP_TEXT = `pulld: Self-hosted, zero-API-key pull request daemon for GitHub
 
 Usage:
-  pulld review [target] [--base REF] [--pr NUMBER] [--post] [--preset NAME] [--driver NAME] [--model ID] [--json]
-  pulld app create --relay URL [--org ORG] [--name NAME] [--allow-patches] [--port PORT] [--wrangler-dir DIR] [--no-open] [--json]
+  pulld review [target] [--base REF] [--pr NUMBER] [--post] [--preset NAME] [--driver NAME] [--model ID] [--unsafe-no-sandbox] [--json]
+  pulld app create --relay URL [--org ORG] [--name NAME] [--allow-patches] [--port PORT] [--wrangler-dir DIR] [--skip-relay-check] [--no-open] [--json]
   pulld doctor [--relay URL] [--json]
   pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--force]
   pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
