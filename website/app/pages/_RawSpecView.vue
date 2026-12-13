@@ -4,15 +4,19 @@ git clone https://github.com/harlan-zw/pulld.git
 cd pulld/relay && pnpm install && pnpm deploy
 pnpm exec wrangler secret put PULLD_DAEMON_TOKEN
 pnpm exec wrangler secret put PULLD_OIDC_ALLOWED_REPOS
+export PULLD_RELAY_URL="https://pulld-relay.<subdomain>.workers.dev"
 
-# 2. Install CLI, verify local logins, and start sandboxed daemon
+# 2. Install CLI, create daemon.env + bwrap unit (docs/guides/sandbox.md), and start
 pnpm add -g pulldemon
 pulld auth
-pulld init --relay https://pulld-relay.<subdomain>.workers.dev
-systemctl --user enable --now pulld-daemon.service
+pulld init --relay "$PULLD_RELAY_URL"
+mkdir -p ~/.config/systemd/user
+cp examples/sandbox/pulld-daemon-bwrap.service ~/.config/systemd/user/pulld-daemon.service
+systemctl --user daemon-reload && systemctl --user enable --now pulld-daemon.service
 
-# 3. Onboard a repository (dry-run first)
-pulld onboard owner/repo --relay-url https://pulld-relay.<subdomain>.workers.dev --dry-run`
+# 3. Onboard a repository (preview first, then apply and commit generated workflow)
+pulld onboard owner/repo --relay-url "$PULLD_RELAY_URL" --dry-run
+pulld onboard owner/repo --relay-url "$PULLD_RELAY_URL"`
 </script>
 
 <template>

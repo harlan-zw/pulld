@@ -19,7 +19,7 @@ const traceMode = ref<TraceMode>('failover')
 const failoverBeat = ref<1 | 2 | 3>(3)
 const failoverPaused = ref(false)
 const fleetState = ref<'tripped' | 'green'>('tripped')
-const onboardCmd = 'pulld onboard owner/repo --relay-url https://pulld-relay.<subdomain>.workers.dev --dry-run'
+const onboardCmd = 'pulld onboard owner/repo --relay-url "$PULLD_RELAY_URL" --dry-run'
 
 useIntervalFn(() => {
   if (traceMode.value !== 'failover' || failoverPaused.value)
@@ -49,7 +49,8 @@ const providerList: ProviderSpec[] = [
     label: 'Claude CLI inside bwrap systemd service',
     lang: 'bash',
     snippet: `claude auth login && pulld auth
-pulld init --relay https://pulld-relay.<subdomain>.workers.dev
+pulld init --relay "$PULLD_RELAY_URL"
+# Install pulld-daemon.service + daemon.env (docs/guides/sandbox.md)
 systemctl --user enable --now pulld-daemon.service`,
   },
   {
@@ -59,7 +60,8 @@ systemctl --user enable --now pulld-daemon.service`,
     label: 'Codex CLI inside bwrap systemd service',
     lang: 'bash',
     snippet: `codex login && pulld auth
-pulld init --relay https://pulld-relay.<subdomain>.workers.dev
+pulld init --relay "$PULLD_RELAY_URL"
+# Install pulld-daemon.service + daemon.env (docs/guides/sandbox.md)
 systemctl --user enable --now pulld-daemon.service`,
   },
   {
@@ -69,7 +71,8 @@ systemctl --user enable --now pulld-daemon.service`,
     label: 'agy CLI inside bwrap systemd service',
     lang: 'bash',
     snippet: `agy && pulld auth
-pulld init --relay https://pulld-relay.<subdomain>.workers.dev
+pulld init --relay "$PULLD_RELAY_URL"
+# Install pulld-daemon.service + daemon.env (docs/guides/sandbox.md)
 systemctl --user enable --now pulld-daemon.service`,
   },
   {
@@ -79,28 +82,30 @@ systemctl --user enable --now pulld-daemon.service`,
     label: 'opencode CLI inside bwrap systemd service',
     lang: 'bash',
     snippet: `opencode && pulld auth
-pulld init --relay https://pulld-relay.<subdomain>.workers.dev
+pulld init --relay "$PULLD_RELAY_URL"
+# Install pulld-daemon.service + daemon.env (docs/guides/sandbox.md)
 systemctl --user enable --now pulld-daemon.service`,
   },
   {
     id: 'ollama',
     icon: 'i-simple-icons-ollama',
     colorClass: '',
-    label: 'Local Ollama via opencode + bwrap service',
+    label: 'Local Ollama configured in opencode + bwrap',
     lang: 'bash',
-    snippet: `ollama pull qwen2.5-coder:32b && pulld auth
-pulld init --relay https://pulld-relay.<subdomain>.workers.dev
+    snippet: `ollama pull qwen2.5-coder:32b
+# Set Ollama provider in opencode.json, then run pulld auth
+# Install pulld-daemon.service + daemon.env (docs/guides/sandbox.md)
 systemctl --user enable --now pulld-daemon.service`,
   },
   {
     id: 'http',
     icon: 'i-lucide-globe',
     colorClass: '',
-    label: 'Custom AgentDriver via pulldemon/daemon',
+    label: 'Custom AgentDriver via startPulldDaemon',
     lang: 'ts',
-    snippet: `import { createDaemon } from 'pulldemon/daemon'
-// Pass your custom AgentDriver into createDaemon({ drivers })
-// Run inside the bwrap service or hardened Docker container`,
+    snippet: `import { startPulldDaemon } from 'pulldemon/daemon'
+// Pass your custom AgentDriver via startPulldDaemon({ drivers })
+// Wrap startup with bwrap or Docker (docs/guides/sandbox.md)`,
   },
 ]
 
@@ -421,6 +426,14 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
               >
                 {{ onboardCopied ? 'Copied' : 'Copy' }}
               </button>
+              <a
+                href="https://github.com/harlan-zw/pulld/blob/main/docs/guides/sandbox.md"
+                target="_blank"
+                rel="noopener"
+                class="font-mono text-xs font-bold text-ink underline underline-offset-4 hover:text-vermilion-aa"
+              >
+                Sandbox guide →
+              </a>
               <a
                 href="https://github.com/harlan-zw/pulld#setup"
                 target="_blank"
