@@ -343,6 +343,7 @@ describe('phase 1 red-team security suite', () => {
     await mkdir(join(fakeHomeParent, 'fake-pnpm', 'bin'), { recursive: true })
     await mkdir(join(fakeHomeParent, 'fake-pnpm', 'node_modules', '.bin'), { recursive: true })
     await mkdir(join(fakeHomeParent, 'fake-pnpm', 'node_modules', 'pkg', 'deep'), { recursive: true })
+    await mkdir(join(fakeHomeParent, '.venv', 'bin'), { recursive: true })
     await mkdir(join(fakeHomeParent, '.cache', 'pnpm', 'a', 'b', 'c'), { recursive: true })
     await mkdir(join(fakeHomeParent, 'work', 'repo', '.git'), { recursive: true })
 
@@ -369,6 +370,9 @@ describe('phase 1 red-team security suite', () => {
     await writeFile(join(fakeHomeParent, 'fake-pnpm', 'node_modules', '.bin', '.npmrc'), '//registry.npmjs.org/:_authToken=nm_bin_secret\n', 'utf8')
     await writeFile(join(fakeHomeParent, 'fake-pnpm', 'node_modules', 'pkg', 'ok.txt'), 'pkg-ok\n', 'utf8')
     await writeFile(join(fakeHomeParent, 'fake-pnpm', 'node_modules', 'pkg', 'deep', '.npmrc'), '//registry.npmjs.org/:_authToken=deep_nm_secret\n', 'utf8')
+    await writeFile(join(fakeHomeParent, '.venv', 'bin', 'pytest'), '#!/bin/sh\necho pytest-ok\n', 'utf8')
+    await chmod(join(fakeHomeParent, '.venv', 'bin', 'pytest'), 0o755)
+    await writeFile(join(fakeHomeParent, '.venv', 'bin', '.env'), 'SECRET=venv_secret\n', 'utf8')
     await writeFile(join(fakeHomeParent, '.cache', 'pnpm', 'store-marker'), 'cache-ok\n', 'utf8')
     await writeFile(join(fakeHomeParent, '.cache', 'pnpm', 'a', 'b', 'c', '.npmrc'), '//registry.npmjs.org/:_authToken=deep_cache_secret\n', 'utf8')
     await writeFile(join(fakeHomeParent, 'work', 'repo', 'hello.txt'), 'workspace-ok\n', 'utf8')
@@ -380,9 +384,10 @@ describe('phase 1 red-team security suite', () => {
       HOME: fakeHomeParent,
       PNPM_HOME: join(fakeHomeParent, 'fake-pnpm'),
       CARGO_HOME: join(fakeHomeParent, '.cargo'),
+      VIRTUAL_ENV: join(fakeHomeParent, '.venv'),
       RUNNER_TEMP: fakeRunnerTemp,
       npm_config_cache: join(fakeRunnerTemp, 'npm-cache'),
-      PATH: `${join(fakeHomeParent, 'fake-pnpm', 'bin')}:${join(fakeHomeParent, '.cargo', 'bin')}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      PATH: `${join(fakeHomeParent, '.venv', 'bin')}:${join(fakeHomeParent, 'fake-pnpm', 'bin')}:${join(fakeHomeParent, '.cargo', 'bin')}:${process.env.PATH ?? '/usr/bin:/bin'}`,
     }
     const isolated = buildVerifyInvocation('true', nestedWorkspace, true, { env: fakeEnv })
 
@@ -408,8 +413,10 @@ describe('phase 1 red-team security suite', () => {
         `test ! -e "${fakeHomeParent}/fake-pnpm/node_modules/.bin/.npmrc"`,
         `test ! -e "${fakeHomeParent}/fake-pnpm/node_modules/pkg/deep/.npmrc"`,
         `test ! -e "${fakeHomeParent}/.cache/pnpm/a/b/c/.npmrc"`,
+        `test ! -e "${fakeHomeParent}/.venv/bin/.env"`,
         `test ! -e "${fakeRunnerTemp}/action-token.txt"`,
         `test ! -e "${fakeRunnerTemp}/npm-cache/leak.txt"`,
+        `test "$("${fakeHomeParent}/.venv/bin/pytest")" = "pytest-ok"`,
         `test "$("${fakeHomeParent}/.cargo/bin/cargo")" = "cargo-ok"`,
         `test "$("${fakeHomeParent}/fake-pnpm/bin/pnpm")" = "fake-pnpm-ok"`,
         `test "$(cat "${fakeHomeParent}/fake-pnpm/node_modules/pkg/ok.txt")" = "pkg-ok"`,

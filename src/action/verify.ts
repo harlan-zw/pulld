@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, posix as posixPath, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix as posixPath, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { parseRepositoryName } from '../github-auth.ts'
 import {
@@ -412,7 +412,6 @@ const CREDENTIAL_ENTRY_NAMES = new Set<string>([
 const VERIFY_TOOLCHAIN_ENV_KEYS = [
   'RUSTUP_HOME',
   'GOROOT',
-  'VIRTUAL_ENV',
   'COREPACK_HOME',
 ] as const
 
@@ -427,7 +426,7 @@ function tryRealpath(targetPath: string): string {
 
 function isWithinOrEqual(candidate: string, root: string): boolean {
   const rel = relative(root, candidate)
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel))
 }
 
 function isCredentialEntryName(name: string): boolean {
@@ -1005,6 +1004,13 @@ function collectSafeVerifyHomeRoBinds(
   if (goPath && isAbsolute(goPath)) {
     addToolchainBinDirFiles(join(goPath, 'bin'))
     addSafeSubdirBind(join(goPath, 'pkg'))
+  }
+  const virtualEnv = sourceEnv.VIRTUAL_ENV?.trim()
+  if (virtualEnv && isAbsolute(virtualEnv)) {
+    addSafeSubdirBind(join(virtualEnv, 'bin'))
+    addSafeSubdirBind(join(virtualEnv, 'lib'))
+    addSafeSubdirBind(join(virtualEnv, 'lib64'))
+    addSafeFileOrSymlink(join(virtualEnv, 'pyvenv.cfg'))
   }
 
   // 5. Explicit safe JS/build cache subdirectories under masked $HOME roots.

@@ -3311,9 +3311,22 @@ describe('createSafeOutputsPublisher', () => {
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null
         prRequests.push({ method, path: url.pathname + url.search, body })
 
+        if (method === 'GET' && url.pathname.includes('/git/ref/heads/')) {
+          const refName = decodeURIComponent(url.pathname.split('/git/ref/heads/')[1] ?? '')
+          const shaRes = await execGit('git', ['rev-parse', '--verify', `refs/heads/${refName}`], { cwd: originDir })
+            .then(({ stdout }) => stdout.trim(), () => '')
+          if (shaRes)
+            return new Response(JSON.stringify({ ref: `refs/heads/${refName}`, object: { sha: shaRes, type: 'commit' } }), { status: 200 })
+          return new Response('{}', { status: 404 })
+        }
         if (method === 'GET' && url.pathname.endsWith('/pulls')) {
           const head = url.searchParams.get('head') ?? ''
           const existing = openPrsByHead.get(head)
+          const branch = head.includes(':') ? head.slice(head.indexOf(':') + 1) : head
+          const branchSha = existing
+            ? await execGit('git', ['rev-parse', '--verify', `refs/heads/${branch}`], { cwd: originDir })
+                .then(({ stdout }) => stdout.trim(), () => 'a'.repeat(40))
+            : ''
           return new Response(
             JSON.stringify(existing
               ? [{
@@ -3323,6 +3336,7 @@ describe('createSafeOutputsPublisher', () => {
                   body: existing.body,
                   user: { login: 'harlan-github-agent[bot]' },
                   base: { ref: existing.base },
+                  head: { ref: branch, sha: branchSha, repo: { full_name: 'harlan-zw/pulld' } },
                 }]
               : []),
             { status: 200 },
@@ -3596,6 +3610,10 @@ describe('createSafeOutputsPublisher', () => {
         '',
       ].join('\n')
 
+      // Create the existing PR branch on origin so --force-with-lease matches its real remote SHA.
+      await execGit('git', ['push', 'origin', `${standaloneBaseSha.trim()}:refs/heads/pulld/add-extra-pkg`], { cwd: repoDir })
+      const existingHeadSha = standaloneBaseSha.trim()
+
       const requests: Array<{ method: string, path: string, body: Record<string, unknown> | null }> = []
       const openPrsByHead = new Map<string, { number: number, base: string }>([
         ['harlan-zw:pulld/add-extra-pkg', { number: 701, base: 'feat/standalone-base' }],
@@ -3608,6 +3626,16 @@ describe('createSafeOutputsPublisher', () => {
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : null
         requests.push({ method, path: url.pathname + url.search, body })
 
+        if (method === 'GET' && url.pathname.includes('/git/ref/heads/')) {
+          const refName = decodeURIComponent(url.pathname.split('/git/ref/heads/')[1] ?? '')
+          if (openPrsByHead.has(`harlan-zw:${refName}`)) {
+            return new Response(
+              JSON.stringify({ ref: `refs/heads/${refName}`, object: { sha: existingHeadSha, type: 'commit' } }),
+              { status: 200 },
+            )
+          }
+          return new Response('{}', { status: 404 })
+        }
         if (method === 'GET' && url.pathname.endsWith('/pulls')) {
           const head = url.searchParams.get('head') ?? ''
           const existing = openPrsByHead.get(head)
@@ -3621,6 +3649,7 @@ describe('createSafeOutputsPublisher', () => {
                   body: `Automated patch.\n\n<!-- pulld:patch:harlan-zw/pulld:${branch} -->`,
                   user: { login: 'harlan-github-agent[bot]' },
                   base: { ref: existing.base },
+                  head: { ref: branch, sha: existingHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
                 }]
               : []),
             { status: 200 },
@@ -3899,7 +3928,7 @@ describe('createSafeOutputsPublisher', () => {
             body: 'Automated patch.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/fix-lease -->',
             user: { login: 'harlan-github-agent[bot]' },
             base: { ref: 'main' },
-            head: { ref: 'pulld/fix-lease', sha: existingHeadSha },
+            head: { ref: 'pulld/fix-lease', sha: existingHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
           }]), { status: 200 })
         }
         if (method === 'PATCH' && url.pathname.endsWith('/pulls/808')) {
@@ -4121,7 +4150,7 @@ describe('createSafeOutputsPublisher', () => {
             body: 'Automated patch.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/fix-lease -->',
             user: { login: 'harlan-github-agent[bot]' },
             base: { ref: 'main' },
-            head: { ref: 'pulld/fix-lease', sha: '2'.repeat(40) },
+            head: { ref: 'pulld/fix-lease', sha: '2'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
           }]), { status: 200 })
         }
         return new Response('{}', { status: 404 })
@@ -4409,5 +4438,23 @@ describe('createSafeOutputsPublisher', () => {
       expect(mixedPrs.res.error.message).toContain('#917')
     }
     expect(mixedPrs.gitCalls.some(args => args[0] === 'push')).toBe(false)
+
+    // 9. Incomplete head metadata (missing head.repo.full_name or invalid SHA) is rejected fail-closed.
+    const incompleteHead = await runScenario({
+      openPrs: [{
+        number: 918,
+        html_url: 'https://github.com/harlan-zw/pulld/pull/918',
+        draft: true,
+        body: `Owned PR.\n\n${boundMarker}`,
+        user: { login: 'harlan-github-agent[bot]' },
+        base: { ref: 'main' },
+        head: { ref: 'pulld/fix-auth', sha: existingSha },
+      }],
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+    })
+    expect(incompleteHead.res._tag).toBe('Err')
+    if (incompleteHead.res._tag === 'Err')
+      expect(incompleteHead.res.error._tag).toBe('Authorization')
+    expect(incompleteHead.gitCalls.some(args => args[0] === 'push')).toBe(false)
   })
 })

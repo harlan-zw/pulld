@@ -91,10 +91,13 @@ export function isAuthorizedExistingPatchPr(
   const headObj = githubObject(pr.head)
   const headRepoObj = githubObject(headObj?.repo)
   const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
-  if (headRepoFullName && headRepoFullName.toLowerCase() !== options.repository.toLowerCase())
+  if (!headRepoFullName || headRepoFullName.toLowerCase() !== options.repository.toLowerCase())
     return false
   const headRef = typeof headObj?.ref === 'string' ? headObj.ref.trim() : ''
-  if (headRef && headRef !== options.branchName)
+  if (!headRef || headRef !== options.branchName)
+    return false
+  const headSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
+  if (!/^[0-9a-f]{40}$/i.test(headSha))
     return false
   const rawBody = typeof pr.body === 'string' ? pr.body : ''
   if (!hasBoundPatchOwnershipMarker(rawBody, options.repository, options.branchName))
@@ -1243,6 +1246,18 @@ export async function publishProposePatch(
             message: `Remote branch "${branchName}" head moved concurrently (${initialRemoteRefRes.value.slice(0, 7)} -> ${existingPrHeadSha.slice(0, 7)}); aborting push.`,
           })
         }
+      }
+      // Re-verify open PR ownership immediately before pushing to minimize the post-staging race window.
+      const recheckRes = await lookupExistingOpenPr()
+      if (recheckRes._tag === 'Err')
+        return recheckRes
+      const recheckedHeadObj = recheckRes.value ? githubObject(recheckRes.value.head) : null
+      const recheckedSha = typeof recheckedHeadObj?.sha === 'string' ? recheckedHeadObj.sha.trim() : ''
+      if (existingPrHeadSha !== undefined && recheckedSha.toLowerCase() !== existingPrHeadSha.toLowerCase()) {
+        return err({
+          _tag: 'Permanent',
+          message: `Remote branch "${branchName}" head moved before push (${existingPrHeadSha.slice(0, 7)} -> ${recheckedSha.slice(0, 7) || 'unknown'}); aborting push.`,
+        })
       }
       return ok({ _tag: 'Push', ...(existingPrHeadSha !== undefined ? { expectedRemoteSha: existingPrHeadSha } : {}) })
     }
