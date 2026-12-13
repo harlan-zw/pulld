@@ -528,7 +528,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     }
 
     if (outcome.exitCode !== 0 || isError) {
-      const diagnostic = [responseText ?? '', ...errorLines, outcome.stderr].filter(Boolean).join('\n')
+      const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
       return classifyAgyFailure(diagnostic, usage)
     }
 

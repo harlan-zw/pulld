@@ -765,6 +765,17 @@ describe('claude driver', () => {
         exitCode: 1,
         stderr: 'connect ECONNREFUSED 127.0.0.1:443\n',
       },
+      {
+        exitCode: 1,
+        stdoutChunks: [
+          `${JSON.stringify({
+            type: 'result',
+            is_error: false,
+            result: 'Reviewed PR mentioning output blocked by content filtering policy.',
+          })}\n`,
+        ],
+        stderr: '401 Unauthorized\n',
+      },
     ])
 
     const driver = createClaudeDriver({ spawn })
@@ -781,6 +792,11 @@ describe('claude driver', () => {
     expect(network._tag).toBe('Err')
     if (network._tag === 'Err')
       expect(network.error._tag).toBe('Transient')
+
+    const auth = await driver.run(ctx)
+    expect(auth._tag).toBe('Err')
+    if (auth._tag === 'Err')
+      expect(auth.error._tag).toBe('Authorization')
   })
 })
 
@@ -1336,7 +1352,7 @@ describe('agy driver', () => {
     expect(logTexts[0]).not.toContain(fakeToken.slice(0, 16))
   })
 
-  it('classifies safety blocks as ContentPolicy', async () => {
+  it('classifies safety blocks as ContentPolicy without letting model response text override auth failures', async () => {
     const { spawn } = createMockSpawn([
       {
         exitCode: 1,
@@ -1347,6 +1363,16 @@ describe('agy driver', () => {
           })}\n`,
         ],
       },
+      {
+        exitCode: 1,
+        stdoutChunks: [
+          `${JSON.stringify({
+            event: 'result',
+            result: { status: 'SUCCESS', response: 'Diff discusses PROHIBITED_CONTENT handling.' },
+          })}\n`,
+        ],
+        stderr: '401 Unauthorized\n',
+      },
     ])
 
     const driver = createAgyDriver({ spawn })
@@ -1355,6 +1381,11 @@ describe('agy driver', () => {
     expect(res._tag).toBe('Err')
     if (res._tag === 'Err')
       expect(res.error._tag).toBe('ContentPolicy')
+
+    const auth = await driver.run(ctx)
+    expect(auth._tag).toBe('Err')
+    if (auth._tag === 'Err')
+      expect(auth.error._tag).toBe('Authorization')
   })
 })
 

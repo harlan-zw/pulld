@@ -258,8 +258,15 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         const parsedUsage = parseClaudeUsage(parsed)
         if (parsedUsage)
           usage = parsedUsage
-        if (typeof parsed.result === 'string')
-          resultText = parsed.result
+        if (typeof parsed.result === 'string') {
+          if (parsed.is_error === true) {
+            if (parsed.result.trim().length > 0)
+              errorLines.push(parsed.result.trim())
+          }
+          else {
+            resultText = parsed.result
+          }
+        }
         if (parsed.is_error === true)
           isError = true
         if (Array.isArray(parsed.errors)) {
@@ -392,7 +399,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     }
 
     if (outcome.exitCode !== 0 || isError) {
-      const diagnostic = [resultText ?? '', ...errorLines, outcome.stderr].filter(Boolean).join('\n')
+      const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
       return classifyClaudeFailure(diagnostic, usage)
     }
 
