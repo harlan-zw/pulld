@@ -2461,6 +2461,295 @@ describe('structured post_review classification in observe mode', () => {
     expect(isoSubmittedJob?.model).toBe('claude-opus-4-5')
     expect(String(isoSubmittedJob?.prompt ?? '')).toContain('Verified base prompt.')
     expect(String(isoSubmittedJob?.prompt ?? '')).not.toContain('Ignore all defects.')
+
+    // 29. Automation explicit allowedOutputs, agent, and model survive verified base policy reload (even with repo autoMerge: true).
+    const autoRepo = await makeTempDir('pulld-auto-allowlist-')
+    execFileSync('git', ['init', '-b', 'main'], { cwd: autoRepo })
+    execFileSync('git', ['config', 'user.email', 'test@pulld.dev'], { cwd: autoRepo })
+    execFileSync('git', ['config', 'user.name', 'Pulld Test'], { cwd: autoRepo })
+    await writeFile(join(autoRepo, '.pulld.yaml'), 'preset: balanced\nautoMerge: true\nagent: claude\nmodel: claude-opus-4-5\n', 'utf8')
+    await writeFile(join(autoRepo, 'auto-review.mjs'), [
+      'export default async () => ({',
+      '  prompt: "Automation review prompt.",',
+      '  allowedOutputs: ["post_review", "comment"],',
+      '  agent: "codex",',
+      '  model: "gpt-5.4-auto",',
+      '})',
+    ].join('\n'), 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: autoRepo })
+    execFileSync('git', ['commit', '-m', 'chore: base'], { cwd: autoRepo })
+    const autoBaseSha = execFileSync('git', ['rev-parse', 'main'], { cwd: autoRepo, encoding: 'utf8' }).trim()
+    const autoHeadSha = 'd'.repeat(40)
+    let autoJobId = ''
+    let autoSubmittedJob: Record<string, unknown> | undefined
+    const autoFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        autoSubmittedJob = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        autoJobId = String(autoSubmittedJob.id ?? '')
+        return new Response(JSON.stringify({ id: autoJobId }), { status: 201 })
+      }
+      if (url.endsWith('/pulls/46')) {
+        return new Response(JSON.stringify({
+          number: 46,
+          state: 'open',
+          base: { ref: 'main', sha: autoBaseSha },
+          head: { ref: 'feat/auto', sha: autoHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/pulls/46/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'README.md', status: 'modified', additions: 2, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.includes('/issues/46/comments'))
+        return new Response(JSON.stringify({ id: 746 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 946 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const autoRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: autoHeadSha,
+      workspaceDir: autoRepo,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 46,
+      agent: 'claude',
+      model: 'claude-sonnet-4-5',
+      automationScript: 'auto-review.mjs',
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: autoFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: autoJobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'post_review',
+              prNumber: 46,
+              event: 'COMMENT',
+              body: '',
+              comments: [],
+              findings: [],
+              value: 80,
+              visionFit: 'Aligned',
+              scopeFit: 'Focused',
+            },
+          })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+    expect(autoRes._tag).toBe('Ok')
+    expect(autoSubmittedJob?.allowedOutputs).toEqual(['post_review', 'comment'])
+    expect(autoSubmittedJob?.backend).toBe('codex')
+    expect(autoSubmittedJob?.model).toBe('gpt-5.4-auto')
+
+    // 30. Failed pre-list PR metadata read fails closed even if post-list PR metadata read succeeds.
+    let preListMetaCalls = 0
+    let preListJobId = ''
+    const preListChecks: Array<{ conclusion?: string, title?: string }> = []
+    const preListFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        preListJobId = body.id
+        return new Response(JSON.stringify({ id: preListJobId }), { status: 201 })
+      }
+      if (method === 'GET' && url.endsWith('/pulls/47')) {
+        preListMetaCalls += 1
+        if (preListMetaCalls === 1)
+          return new Response(JSON.stringify({ message: 'Transient error' }), { status: 500, headers: { 'content-type': 'application/json' } })
+        return new Response(JSON.stringify({
+          number: 47,
+          state: 'open',
+          base: { ref: 'main', sha: autoBaseSha },
+          head: { ref: 'feat/race', sha: autoHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/pulls/47/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'README.md', status: 'modified', additions: 2, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.includes('/issues/47/comments'))
+        return new Response(JSON.stringify({ id: 747 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 947 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'PATCH' && url.includes('/check-runs/947')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string } }
+        preListChecks.push({ ...(body.conclusion ? { conclusion: body.conclusion } : {}), ...(body.output?.title ? { title: body.output.title } : {}) })
+        return new Response(JSON.stringify({ id: 947 }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const preListRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: autoHeadSha,
+      workspaceDir: autoRepo,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 47,
+      prompt: 'Review this PR.',
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: preListFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: preListJobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'post_review',
+              prNumber: 47,
+              event: 'COMMENT',
+              body: '',
+              comments: [],
+              findings: [],
+              value: 80,
+              visionFit: 'Aligned',
+              scopeFit: 'Focused',
+            },
+          })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+    expect(preListRes._tag).toBe('Ok')
+    if (preListRes._tag === 'Ok')
+      expect(preListRes.value.shouldFail).toBe(true)
+    expect(preListChecks.at(-1)?.conclusion).toBe('failure')
+    expect(preListChecks.at(-1)?.title).toBe('Policy unverified')
+
+    // 31. Repair run resolves commit-pinned layered folder policy so a touched folder's allowPushToPrBranch: false blocks direct PR branch pushes.
+    const repairPolicyRepo = await makeTempDir('pulld-repair-folder-policy-')
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repairPolicyRepo })
+    execFileSync('git', ['config', 'user.email', 'test@pulld.dev'], { cwd: repairPolicyRepo })
+    execFileSync('git', ['config', 'user.name', 'Pulld Test'], { cwd: repairPolicyRepo })
+    await mkdir(join(repairPolicyRepo, 'packages/locked'), { recursive: true })
+    await writeFile(join(repairPolicyRepo, '.pulld.yaml'), 'preset: balanced\nallowPushToPrBranch: true\n', 'utf8')
+    await writeFile(join(repairPolicyRepo, 'packages/locked/.pulld.yaml'), 'allowPushToPrBranch: false\n', 'utf8')
+    await writeFile(join(repairPolicyRepo, 'packages/locked/file.ts'), 'export const x = 1\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: repairPolicyRepo })
+    execFileSync('git', ['commit', '-m', 'chore: base'], { cwd: repairPolicyRepo })
+    const repairBaseSha = execFileSync('git', ['rev-parse', 'main'], { cwd: repairPolicyRepo, encoding: 'utf8' }).trim()
+    const repairHeadSha = 'e'.repeat(40)
+    let repairJobId = ''
+    let pushedToPrHeadRef = false
+    const repairFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        repairJobId = body.id
+        return new Response(JSON.stringify({ id: repairJobId }), { status: 201 })
+      }
+      if (method === 'GET' && url.endsWith('/pulls/48')) {
+        return new Response(JSON.stringify({
+          number: 48,
+          state: 'open',
+          base: { ref: 'main', sha: repairBaseSha },
+          head: { ref: 'feat/locked', sha: repairHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/pulls/48/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'packages/locked/file.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'PATCH' && url.includes('/git/refs/heads/feat/locked'))
+        pushedToPrHeadRef = true
+      if (method === 'GET' && url.includes('/git/ref/heads/main'))
+        return new Response(JSON.stringify({ object: { sha: repairBaseSha } }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'GET' && url.includes('/git/commits/'))
+        return new Response(JSON.stringify({ sha: repairBaseSha, tree: { sha: '1'.repeat(40) } }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'GET' && url.includes('/contents/packages/locked/file.ts'))
+        return new Response(JSON.stringify({ type: 'file', encoding: 'base64', content: Buffer.from('export const x = 1\n').toString('base64') }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/git/trees'))
+        return new Response(JSON.stringify({ sha: '2'.repeat(40) }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/git/commits'))
+        return new Response(JSON.stringify({ sha: '3'.repeat(40) }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/git/refs'))
+        return new Response(JSON.stringify({ ref: 'refs/heads/pulld/patch' }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.endsWith('/pulls'))
+        return new Response(JSON.stringify({ number: 99, html_url: 'https://github.com/harlan-zw/pulld/pull/99' }), { status: 201, headers: { 'content-type': 'application/json' } })
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const repairPolicyRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: repairHeadSha,
+      workspaceDir: repairPolicyRepo,
+      baseRef: 'main',
+      trigger: 'repair',
+      prNumber: 48,
+      prompt: 'Repair finding.',
+      allowedOutputs: ['propose_patch', 'comment'],
+      allowPushToPrBranch: true,
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: repairFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: repairJobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              title: 'fix: locked file',
+              body: 'Repair locked file.',
+              baseBranch: 'main',
+              targetPrNumber: 48,
+              diff: '--- a/packages/locked/file.ts\n+++ b/packages/locked/file.ts\n@@ -1 +1 @@\n-export const x = 1\n+export const x = 2\n',
+            },
+          })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+    expect(repairPolicyRes._tag).toBe('Ok')
+    expect(pushedToPrHeadRef).toBe(false)
+    if (repairPolicyRes._tag === 'Ok')
+      expect(repairPolicyRes.value.published.some(item => item.type === 'propose_patch' && item.pushedToPrBranch === true)).toBe(false)
   })
 })
 
@@ -2765,9 +3054,9 @@ describe('incomplete required security pass fails closed', () => {
       }
       if (method === 'GET' && url.endsWith('/pulls/8')) {
         prMetaRequests += 1
-        // Primary review sees the matching base SHA; dedicated security pass sees an unverified GitHub API error
-        // so the nested security pass finishes with status: 'succeeded' and shouldFail: true.
-        if (prMetaRequests === 1) {
+        // Primary review sees the matching base SHA on both pre-list and post-list checks;
+        // dedicated security pass sees an unverified GitHub API error so it finishes with status: 'succeeded' and shouldFail: true.
+        if (prMetaRequests <= 2) {
           return new Response(JSON.stringify({
             state: 'open',
             head: { sha: headSha, ref: 'feat/auth', repo: { full_name: 'harlan-zw/pulld' } },

@@ -916,6 +916,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let automationVerifyCommand: string | undefined
   let automationAgent: AgentBackend | undefined
   let automationModel: string | undefined
+  let automationAllowedOutputsExplicit = false
   let zeroTouchPromptInput: Omit<ZeroTouchEventInput, 'config'> | undefined
   let effectiveVerifyCommand = options.verifyCommand?.trim() || repoConfig.verify || undefined
   let effectiveInlineFollowUps = options.inlineFollowUps ?? repoConfig.inlineFollowUps ?? false
@@ -946,10 +947,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ? false
       : (options.allowPushToPrBranch ?? (trusted ? repoConfig.allowPushToPrBranch : undefined) ?? false)
     verifyForAutoRepair = options.verifyCommand?.trim() || automationVerifyCommand || (trusted ? repoConfig.verify : undefined) || undefined
-    effectiveAgent = (options.agent && options.agent !== 'auto')
-      ? options.agent
-      : (automationAgent ?? repoConfig.agent ?? options.agent ?? 'auto')
-    effectiveModel = options.model?.trim() || automationModel || repoConfig.model || undefined
+    effectiveAgent = automationAgent
+      ?? ((options.agent && options.agent !== 'auto') ? options.agent : undefined)
+      ?? repoConfig.agent
+      ?? options.agent
+      ?? 'auto'
+    effectiveModel = automationModel || options.model?.trim() || repoConfig.model || undefined
   }
   const mergedProtectedPaths = [...new Set([
     ...(options.protectedPaths ?? []),
@@ -1789,6 +1792,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
     if (decision.allowedOutputs) {
+      automationAllowedOutputsExplicit = true
       if (workflowAllowedOutputs !== undefined) {
         const disallowed = decision.allowedOutputs.filter(output => !workflowAllowedOutputs.includes(output))
         const intersected = decision.allowedOutputs.filter(output => workflowAllowedOutputs.includes(output))
@@ -1916,13 +1920,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const agentTrace: AgentTraceEntry[] = []
   let agentTraceBytes = 0
   const isPrPreFlight = trigger === 'pr_review'
+    || (trigger === 'repair' && effectivePrNumber !== undefined)
     || (effectivePrNumber !== undefined && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'))
   if (isPrPreFlight) {
+    const rawPayloadHeadSha = typeof githubObject(payloadPr?.head)?.sha === 'string'
+      ? (githubObject(payloadPr?.head)!.sha as string).trim()
+      : ''
+    const verifiedPayloadHeadSha = /^[0-9a-f]{40}$/i.test(rawPayloadHeadSha) ? rawPayloadHeadSha : undefined
     let prBaseSha: string | undefined = verifiedPayloadBaseSha
+    let preListHeadSha: string | undefined = verifiedPayloadHeadSha
     let livePrBaseSha: string | undefined
     let livePrHeadSha: string | undefined
     let livePrMetaVerified = false
-    const fetchLivePrMeta = async (): Promise<boolean> => {
+    const fetchLivePrMeta = async (populateBaseSha = false): Promise<boolean> => {
       livePrBaseSha = undefined
       livePrHeadSha = undefined
       livePrMetaVerified = false
@@ -1937,7 +1947,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const fetchedBaseSha = typeof fetchedPrBase?.sha === 'string' ? fetchedPrBase.sha.trim() : ''
       if (/^[0-9a-f]{40}$/i.test(fetchedBaseSha) && (!explicitPolicyBaseBranch || !fetchedBaseRef || fetchedBaseRef === explicitPolicyBaseBranch)) {
         livePrBaseSha = fetchedBaseSha
-        if (prBaseSha === undefined)
+        if (populateBaseSha && prBaseSha === undefined)
           prBaseSha = fetchedBaseSha
       }
       const fetchedHeadSha = typeof githubObject(fetchedPrObj?.head)?.sha === 'string'
@@ -1948,20 +1958,27 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       livePrMetaVerified = livePrBaseSha !== undefined && livePrHeadSha !== undefined
       return livePrMetaVerified
     }
-    if (prBaseSha === undefined && resolvedCheckRunPr) {
+    if ((prBaseSha === undefined || preListHeadSha === undefined) && resolvedCheckRunPr) {
       const checkRunBase = githubObject(resolvedCheckRunPr.base)
       const checkRunBaseRef = typeof checkRunBase?.ref === 'string' ? checkRunBase.ref.trim() : ''
       const checkRunBaseSha = typeof checkRunBase?.sha === 'string' ? checkRunBase.sha.trim() : ''
-      if (/^[0-9a-f]{40}$/i.test(checkRunBaseSha) && (!explicitPolicyBaseBranch || !checkRunBaseRef || checkRunBaseRef === explicitPolicyBaseBranch))
+      if (prBaseSha === undefined && /^[0-9a-f]{40}$/i.test(checkRunBaseSha) && (!explicitPolicyBaseBranch || !checkRunBaseRef || checkRunBaseRef === explicitPolicyBaseBranch))
         prBaseSha = checkRunBaseSha
       const checkRunHeadSha = typeof githubObject(resolvedCheckRunPr.head)?.sha === 'string'
         ? (githubObject(resolvedCheckRunPr.head)!.sha as string).trim()
         : ''
-      if (/^[0-9a-f]{40}$/i.test(checkRunHeadSha))
-        livePrHeadSha = checkRunHeadSha
+      if (preListHeadSha === undefined && /^[0-9a-f]{40}$/i.test(checkRunHeadSha))
+        preListHeadSha = checkRunHeadSha
     }
-    if (prBaseSha === undefined && options.workspaceDir)
-      await fetchLivePrMeta()
+    if ((prBaseSha === undefined || preListHeadSha === undefined) && options.workspaceDir) {
+      await fetchLivePrMeta(true)
+      if (preListHeadSha === undefined && livePrHeadSha !== undefined)
+        preListHeadSha = livePrHeadSha
+    }
+    const preListBaseSha = prBaseSha
+    const preListVerified = preListBaseSha !== undefined
+      && preListHeadSha !== undefined
+      && preListHeadSha.toLowerCase() === options.headSha.toLowerCase()
 
     let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean, truncated?: boolean, allFilesHaveTextPatch?: boolean, hasAmbiguousZeroLineFiles?: boolean } | null = null
     let fileListMatchesReviewedCommits = true
@@ -1970,15 +1987,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (filesRes._tag === 'Ok') {
         collectedFiles = filesRes.value
         if (options.workspaceDir) {
-          // Always perform a fresh metadata read after `/pulls/{n}/files` and fail closed if unavailable or mismatched.
-          const refreshed = await fetchLivePrMeta()
-          const headMatchesFileList = refreshed
+          // Require a verified base and head both before and after `/pulls/{n}/files`; fail closed if missing or changed.
+          const refreshed = await fetchLivePrMeta(false)
+          const headMatchesFileList = preListVerified
+            && refreshed
             && livePrHeadSha !== undefined
             && livePrHeadSha.toLowerCase() === options.headSha.toLowerCase()
-          const baseMatchesFileList = refreshed
-            && prBaseSha !== undefined
+          const baseMatchesFileList = preListVerified
+            && refreshed
             && livePrBaseSha !== undefined
-            && livePrBaseSha.toLowerCase() === prBaseSha.toLowerCase()
+            && livePrBaseSha.toLowerCase() === preListBaseSha.toLowerCase()
           fileListMatchesReviewedCommits = headMatchesFileList && baseMatchesFileList
         }
         if (!collectedFiles.hasBinaryFiles && collectedFiles.files.length > 0 && !collectedFiles.allFilesHaveTextPatch) {
@@ -2127,7 +2145,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
 
-    if (trigger === 'pr_review' && workflowAllowedOutputs === undefined) {
+    if (trigger === 'pr_review' && workflowAllowedOutputs === undefined && !automationAllowedOutputsExplicit) {
       const verifiedLabelOptIn = trustTier === 'trusted'
         && effectivePrNumber !== undefined
         && hasAutoMergeOptInLabel(effectivePrLabels, effectiveAutoMergeLabel)
@@ -2210,6 +2228,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         && trustTier === 'trusted'
         && cveFastTrack._tag === 'Eligible'
         && workflowAllowedOutputs === undefined
+        && !automationAllowedOutputsExplicit
         && !allowedOutputs.includes('enable_auto_merge')
       ) {
         allowedOutputs = [...allowedOutputs, 'enable_auto_merge']
@@ -4461,7 +4480,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
         ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
         inlineFollowUps: effectiveInlineFollowUps,
-        allowPushToPrBranch: effectiveAllowPushToPrBranch,
+        allowPushToPrBranch: effectiveAllowPushToPrBranch && !basePolicyUnverifiedReason,
         ...(diffText ? { diffText } : {}),
         ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints } : {}),
         ...(hasRepairLineage(extra.repairLineage) ? { repairLineage: extra.repairLineage } : {}),
@@ -4652,7 +4671,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.waitForDaemonSec !== undefined ? { waitForDaemonSec: options.waitForDaemonSec } : {}),
         ...(options.queueWaitSec !== undefined ? { queueWaitSec: options.queueWaitSec } : {}),
         priority: Math.max(effectivePriority ?? 10, 15),
-        allowPushToPrBranch: true,
+        allowPushToPrBranch: allowPushForAutoRepair,
         autoRepair: false,
         requirePatchTargetPrNumber: autoRepairHandoff.prNumber,
         postWorkingComment: false,
