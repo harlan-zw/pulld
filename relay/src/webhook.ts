@@ -82,6 +82,7 @@ export interface PreparedWebhookJob {
   nestedPolicies?: Record<string, string>
   changedFiles?: PullRequestFile[]
   compareComplete?: boolean
+  policyCoverageComplete?: boolean
   lazySnapshot?: LazySnapshotRegistration
 }
 
@@ -97,6 +98,7 @@ export interface WebhookJobRecord {
   nestedPolicies?: Record<string, string>
   changedFiles?: PullRequestFile[]
   compareComplete?: boolean
+  policyCoverageComplete?: boolean
   securityPassCompleted?: boolean
   checkRunId?: number
   isFork: boolean
@@ -754,7 +756,7 @@ async function resolveVerifiedPullRequest(options: {
   })
 }
 
-function collectNestedPolicyPaths(files: readonly PullRequestFile[]): string[] {
+function collectNestedPolicyPaths(files: readonly PullRequestFile[]): { paths: string[], truncated: boolean } {
   const dirs = new Set<string>()
   const addAncestors = (filePath: string): void => {
     const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '')
@@ -774,9 +776,12 @@ function collectNestedPolicyPaths(files: readonly PullRequestFile[]): string[] {
       addAncestors(file.previousFilename)
   }
 
-  return [...dirs]
+  const sorted = [...dirs]
     .sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b))
-    .slice(0, MAX_NESTED_POLICY_PATHS)
+  return {
+    paths: sorted.slice(0, MAX_NESTED_POLICY_PATHS),
+    truncated: sorted.length > MAX_NESTED_POLICY_PATHS,
+  }
 }
 
 function parseRawPullRequestFiles(
@@ -994,16 +999,19 @@ export async function preparePlane1WebhookJob(options: {
     })
 
     // 3. Load root rules + nested `.pulld.yaml` policies strictly from verified baseSha.
-    const nestedPolicyPaths = collectNestedPolicyPaths(compare.files)
+    const nestedPolicyScan = collectNestedPolicyPaths(compare.files)
     const overlayRes = await fetchTrustedDefaultBranchRules({
       owner: options.event.owner,
       name: options.event.name,
       token: readTokenRes.value.token,
       ref: verifiedPr.baseSha,
-      files: [...TRUSTED_RULE_FILES, ...nestedPolicyPaths],
+      files: [...TRUSTED_RULE_FILES, ...nestedPolicyScan.paths],
       apiUrl,
       fetch: fetchFn,
     })
+    const policyCoverageComplete = compare.compareComplete
+      && !nestedPolicyScan.truncated
+      && overlayRes._tag === 'Ok'
     const allFetchedFiles: Record<string, string> = overlayRes._tag === 'Ok' ? overlayRes.value.files : {}
     const rootRuleSet = new Set<string>(TRUSTED_RULE_FILES)
     const overlayFiles: Record<string, string> = {}
@@ -1036,6 +1044,7 @@ export async function preparePlane1WebhookJob(options: {
       verifiedPr.isFork
       || options.autoMergePaused
       || !compare.compareComplete
+      || !policyCoverageComplete
       || !effectivePolicy.valid
       || !effectivePolicy.autoMergeEnabled
     )
@@ -1102,6 +1111,7 @@ export async function preparePlane1WebhookJob(options: {
       ...(Object.keys(nestedPolicies).length > 0 ? { nestedPolicies } : {}),
       ...(compare.files.length > 0 ? { changedFiles: compare.files } : {}),
       compareComplete: compare.compareComplete,
+      policyCoverageComplete,
       lazySnapshot: {
         snapshotId,
         jobId,
@@ -1240,6 +1250,7 @@ export async function preparePlane1WebhookJob(options: {
   const nestedPolicies: Record<string, string> = {}
   let changedFiles: PullRequestFile[] = []
   let compareComplete = true
+  let policyCoverageComplete = true
   let prDiff: string | undefined
 
   if (options.event.isPr) {
@@ -1271,17 +1282,20 @@ export async function preparePlane1WebhookJob(options: {
     changedFiles = compare.files
     compareComplete = compare.compareComplete
     prDiff = compare.diff
-    const nestedPolicyPaths = collectNestedPolicyPaths(compare.files)
+    const nestedPolicyScan = collectNestedPolicyPaths(compare.files)
 
     const overlayRes = await fetchTrustedDefaultBranchRules({
       owner: options.event.owner,
       name: options.event.name,
       token: readTokenRes.value.token,
       ref: verifiedPr.baseSha,
-      files: [...TRUSTED_RULE_FILES, ...nestedPolicyPaths],
+      files: [...TRUSTED_RULE_FILES, ...nestedPolicyScan.paths],
       apiUrl,
       fetch: fetchFn,
     })
+    policyCoverageComplete = compare.compareComplete
+      && !nestedPolicyScan.truncated
+      && overlayRes._tag === 'Ok'
     const allFetched = overlayRes._tag === 'Ok' ? overlayRes.value.files : {}
     const rootRuleSet = new Set<string>(TRUSTED_RULE_FILES)
     for (const [pathKey, content] of Object.entries(allFetched)) {
@@ -1374,6 +1388,7 @@ export async function preparePlane1WebhookJob(options: {
     ...(Object.keys(nestedPolicies).length > 0 ? { nestedPolicies } : {}),
     ...(changedFiles.length > 0 ? { changedFiles } : {}),
     compareComplete,
+    policyCoverageComplete,
     ...(lazySnapshot ? { lazySnapshot } : {}),
   })
 }
@@ -1430,6 +1445,8 @@ export async function publishWebhookJobOutputs(options: {
     changedFiles,
   )
   const compareComplete = options.record.compareComplete !== false
+  const policyCoverageComplete = options.record.policyCoverageComplete !== false
+  const fullCoverageComplete = compareComplete && policyCoverageComplete
   const floor = evaluateMergeRiskFloor(changedFiles, effectivePolicy.policy.mergeRisk, {
     extraProtectedPaths: effectivePolicy.protectedPaths,
   })
@@ -1437,15 +1454,16 @@ export async function publishWebhookJobOutputs(options: {
     reviewers: effectivePolicy.policy.reviewers,
     files: changedFiles,
     floor,
-    isAutoMergeCandidate: effectivePolicy.valid && effectivePolicy.autoMergeEnabled && compareComplete && !options.record.isFork && !options.autoMergePaused,
+    isAutoMergeCandidate: effectivePolicy.valid && effectivePolicy.autoMergeEnabled && fullCoverageComplete && !options.record.isFork && !options.autoMergePaused,
     isExternalFork: options.record.isFork,
   })
   const securityPassPending = securityDecision._tag === 'Run' && options.record.securityPassCompleted !== true
 
   const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
 
-  // Stale-head guard: verify the pull request still targets the reviewed commit before publishing.
+  // Stale-revision guard: verify the pull request still matches the reviewed head SHA, base ref, and base SHA.
   let existingPrStatusLabels: PulldStatusLabel[] | undefined
+  let liveRevisionVerified = true
   if (options.record.prNumber !== undefined && options.record.headSha) {
     const livePrRes = await github.request('read', `${repoPath}/pulls/${options.record.prNumber}`)
     if (livePrRes._tag === 'Ok') {
@@ -1454,14 +1472,43 @@ export async function publishWebhookJobOutputs(options: {
       const liveHeadSha = typeof rawLiveHead === 'string' && FULL_SHA_PATTERN.test(rawLiveHead.trim())
         ? rawLiveHead.trim()
         : undefined
+      const liveBaseObj = githubObject(livePr?.base)
+      const rawLiveBaseRef = liveBaseObj?.ref
+      const liveBaseRef = typeof rawLiveBaseRef === 'string' && rawLiveBaseRef.trim().length > 0
+        ? rawLiveBaseRef.trim()
+        : undefined
+      const rawLiveBaseSha = liveBaseObj?.sha
+      const liveBaseSha = typeof rawLiveBaseSha === 'string' && FULL_SHA_PATTERN.test(rawLiveBaseSha.trim())
+        ? rawLiveBaseSha.trim()
+        : undefined
+
+      let staleReason: string | undefined
       if (liveHeadSha && liveHeadSha.toLowerCase() !== options.record.headSha.toLowerCase()) {
+        staleReason = `Pull request #${options.record.prNumber} moved from ${options.record.headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)}. Stale review outputs were discarded.`
+      }
+      else if (
+        options.record.baseRef
+        && liveBaseRef
+        && normalizeBranchRefName(liveBaseRef) !== normalizeBranchRefName(options.record.baseRef)
+      ) {
+        staleReason = `Pull request #${options.record.prNumber} retargeted from ${options.record.baseRef} to ${liveBaseRef}. Stale review outputs were discarded.`
+      }
+      else if (
+        options.record.baseSha
+        && liveBaseSha
+        && liveBaseSha.toLowerCase() !== options.record.baseSha.toLowerCase()
+      ) {
+        staleReason = `Pull request #${options.record.prNumber} base commit changed from ${options.record.baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)}. Stale review outputs were discarded.`
+      }
+
+      if (staleReason !== undefined) {
         if (options.record.checkRunId !== undefined) {
           await completeReviewCheckRun({
             repo: options.record.repo,
             checkRunId: options.record.checkRunId,
             conclusion: 'cancelled',
             title: '⚪ Review superseded',
-            summary: `Pull request #${options.record.prNumber} moved from ${options.record.headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)}. Stale review outputs were discarded.`,
+            summary: staleReason,
             appAuth: options.appAuth,
             apiUrl,
             fetchFn,
@@ -1469,6 +1516,15 @@ export async function publishWebhookJobOutputs(options: {
         }
         return ok([])
       }
+
+      if (
+        !liveHeadSha
+        || (options.record.baseRef !== undefined && !liveBaseRef)
+        || (options.record.baseSha !== undefined && !liveBaseSha)
+      ) {
+        liveRevisionVerified = false
+      }
+
       if (Array.isArray(livePr?.labels)) {
         existingPrStatusLabels = livePr.labels
           .map(githubObject)
@@ -1476,13 +1532,18 @@ export async function publishWebhookJobOutputs(options: {
           .filter(isStatusLabel)
       }
     }
+    else {
+      liveRevisionVerified = false
+    }
   }
+
+  const coverageAndRevisionVerified = fullCoverageComplete && liveRevisionVerified
 
   const allowedSet = new Set<SafeOutputType>(options.record.allowedOutputs)
   if (
     options.record.isFork
     || options.autoMergePaused
-    || !compareComplete
+    || !coverageAndRevisionVerified
     || !effectivePolicy.valid
     || !effectivePolicy.autoMergeEnabled
     || securityPassPending
@@ -1628,10 +1689,10 @@ export async function publishWebhookJobOutputs(options: {
       ...(proposal.scopeFit !== undefined ? { scopeFit: proposal.scopeFit } : {}),
       floor,
       ciStatus,
-      coverage: compareComplete ? 'complete' : 'incomplete',
+      coverage: coverageAndRevisionVerified ? 'complete' : 'incomplete',
       isProseOnly: floor.isProseOnly,
       ...(proposal.findings !== undefined ? { findings: proposal.findings } : {}),
-      mergeProofEligible: !securityPassPending && compareComplete,
+      mergeProofEligible: !securityPassPending && coverageAndRevisionVerified,
       isFork: options.record.isFork,
       isUntrustedAuthor: options.record.isFork,
       policy: effectivePolicy.policy,
@@ -1647,7 +1708,7 @@ export async function publishWebhookJobOutputs(options: {
         deferredAutoMerge.push(scrubbed)
         continue
       }
-      const proposal = scrubbed.type === 'post_review' && (securityPassPending || !compareComplete || (preCiChecked && preCiStatus !== 'passing')) && scrubbed.event === 'APPROVE'
+      const proposal = scrubbed.type === 'post_review' && (securityPassPending || !coverageAndRevisionVerified || (preCiChecked && preCiStatus !== 'passing')) && scrubbed.event === 'APPROVE'
         ? { ...scrubbed, event: 'COMMENT' as const }
         : scrubbed
 
@@ -1676,6 +1737,20 @@ export async function publishWebhookJobOutputs(options: {
             kind: 'review',
             label: 'incomplete diff coverage',
             reason: 'Pull request diff was truncated or incomplete. Review remaining changes manually.',
+          }
+        }
+        else if (!policyCoverageComplete) {
+          reviewRiskFlag = {
+            kind: 'review',
+            label: 'incomplete policy coverage',
+            reason: 'Nested policy coverage was incomplete across touched directories. Review changes manually.',
+          }
+        }
+        else if (!liveRevisionVerified) {
+          reviewRiskFlag = {
+            kind: 'review',
+            label: 'unverified pull request revision',
+            reason: 'Could not verify the live pull request head and base revision. Re-run the review check.',
           }
         }
         else if (preCiChecked && preCiStatus === 'failing') {
@@ -1769,7 +1844,7 @@ export async function publishWebhookJobOutputs(options: {
     const ciFailing = preCiChecked && preCiStatus === 'failing'
     const ciNotPassing = preCiChecked && preCiStatus !== 'passing'
     const needsHumanReview = securityPassPending
-      || !compareComplete
+      || !coverageAndRevisionVerified
       || ciNotPassing
       || (prelimAssessment !== undefined && (prelimAssessment.verdict === 'Delicate' || prelimAssessment.verdict === 'Unproven' || prelimAssessment.verdict === 'Pending'))
 
@@ -1796,25 +1871,33 @@ export async function publishWebhookJobOutputs(options: {
                 ? '🟡 Human review required (security pass pending)'
                 : !compareComplete
                     ? '🟡 Human review required (incomplete diff)'
-                    : ciNotPassing
-                      ? '🟡 Waiting for required checks'
-                      : needsHumanReview
-                        ? '🟡 Human review required'
-                        : '🟢 Review complete'
+                    : !policyCoverageComplete
+                        ? '🟡 Human review required (incomplete policy coverage)'
+                        : !liveRevisionVerified
+                            ? '🟡 Human review required (unverified revision)'
+                            : ciNotPassing
+                              ? '🟡 Waiting for required checks'
+                              : needsHumanReview
+                                ? '🟡 Human review required'
+                                : '🟢 Review complete'
     const summary = missingRequiredReview
       ? 'Review task finished without publishing a review comment. Re-run the review check.'
       : securityPassPending && securityDecision._tag === 'Run'
         ? `Dedicated security review is required (${securityDecision.reasons.join('; ')}). Ready and auto-merge are withheld.`
         : !compareComplete
             ? 'Pull request diff was truncated or incomplete. Ready and auto-merge are withheld.'
-            : ciFailing
-              ? 'Required CI checks failed on this commit. Fix the failing checks before merging.'
-              : ciNotPassing
-                ? 'Required CI checks are pending or missing. Wait for checks to pass before merging.'
-                : options.message
-                  || (published.length > 0
-                    ? `Published ${published.length} GitHub output(s).`
-                    : `Task finished with status ${options.status}.`)
+            : !policyCoverageComplete
+                ? 'Nested policy coverage was incomplete across touched directories. Ready and auto-merge are withheld.'
+                : !liveRevisionVerified
+                    ? 'Could not verify the live pull request head and base revision. Ready and auto-merge are withheld.'
+                    : ciFailing
+                      ? 'Required CI checks failed on this commit. Fix the failing checks before merging.'
+                      : ciNotPassing
+                        ? 'Required CI checks are pending or missing. Wait for checks to pass before merging.'
+                        : options.message
+                          || (published.length > 0
+                            ? `Published ${published.length} GitHub output(s).`
+                            : `Task finished with status ${options.status}.`)
     const checkRes = await completeReviewCheckRun({
       repo: options.record.repo,
       checkRunId: options.record.checkRunId,
@@ -1866,7 +1949,7 @@ export async function publishWebhookJobOutputs(options: {
       }
       else if (
         securityPassPending
-        || !compareComplete
+        || !coverageAndRevisionVerified
         || !headEvidence.readComplete
         || requiredContexts._tag === 'Unknown'
         || finalAssessment.verdict === 'Delicate'
@@ -1906,7 +1989,7 @@ export async function publishWebhookJobOutputs(options: {
       deferredAutoMerge.length > 0
       && !hasBlockingFindings
       && !securityPassPending
-      && compareComplete
+      && coverageAndRevisionVerified
       && !options.autoMergePaused
       && effectivePolicy.valid
       && effectivePolicy.autoMergeEnabled

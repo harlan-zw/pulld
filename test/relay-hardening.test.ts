@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { executeFallbackJob } from '../relay/src/fallback.ts'
 import {
   DEFAULT_GITHUB_OIDC_ISSUER,
   deriveTenantDoName,
@@ -951,6 +952,22 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       }
       if (method === 'POST' && url.pathname.endsWith('/pulls/77/reviews')) {
         return new Response(JSON.stringify({ id: 88802, html_url: 'https://github.com/harlan-zw/pulld/pull/77#pullrequestreview-88802' }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/77')) {
+        return new Response(JSON.stringify({
+          number: 77,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: 'b'.repeat(40) },
+          head: { sha: 'c'.repeat(40), repo: { full_name: 'contributor/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes(`/compare/${'b'.repeat(40)}...${'c'.repeat(40)}`)) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+fork' }],
+        }), { status: 200 })
       }
       if (method === 'GET' && url.pathname.endsWith('/pulls/77/reviews')) {
         return new Response(JSON.stringify([]), { status: 200 })
@@ -2895,5 +2912,565 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       conclusion: 'neutral',
       output: expect.objectContaining({ title: '🟡 Human review required (incomplete diff)' }),
     })
+  })
+
+  it('round 5: scopes supersession to PR reviews, enforces nested policy coverage, revalidates live base ref/sha', async () => {
+    const { privateKey } = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', privateKey))
+    const b64 = Buffer.from(pkcs8).toString('base64').match(/.{1,64}/g)!.join('\n')
+    const pemKey = `-----BEGIN PRIVATE KEY-----\n${b64}\n-----END PRIVATE KEY-----`
+    const webhookSecret = 'whsec-round5-test'
+
+    const checkPatches: Array<{ id: string, body: unknown }> = []
+    const postedComments: Array<{ path: string, body: string }> = []
+    let nextCheckRunId = 101001
+    let pr104LiveBaseRef = 'main'
+    let pr105LiveBaseSha = 'b'.repeat(40)
+
+    const manyDirFiles = Array.from({ length: 17 }, (_, idx) => ({
+      filename: `pkg-${String(idx + 1).padStart(2, '0')}/index.ts`,
+      status: 'modified',
+      additions: 1,
+      deletions: 0,
+      patch: '@@ -1 +1,2 @@\n+export const x = 1',
+    }))
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      let parsedBody: unknown
+      if (typeof init?.body === 'string') {
+        try {
+          parsedBody = JSON.parse(init.body)
+        }
+        catch {
+          parsedBody = init.body
+        }
+      }
+
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_r5_token',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/collaborators/harlan-zw/permission'))
+        return new Response(JSON.stringify({ permission: 'admin' }), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/graphql')) {
+        return new Response(JSON.stringify({
+          data: {
+            repository: {
+              defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40) } },
+              f7: { text: 'preset: balanced\nautoMerge: true\n', byteSize: 33, isBinary: false },
+            },
+          },
+        }), { status: 200 })
+      }
+
+      // PR #101: pr_review + review_comment must NOT supersede each other
+      if (method === 'GET' && url.pathname.endsWith('/pulls/101')) {
+        return new Response(JSON.stringify({
+          number: 101,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: 'b'.repeat(40) },
+          head: { sha: '1'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      // PR #102: second pr_review MUST supersede first pr_review and cancel its Check Run
+      if (method === 'GET' && url.pathname.endsWith('/pulls/102')) {
+        return new Response(JSON.stringify({
+          number: 102,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: 'b'.repeat(40) },
+          head: { sha: '2'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      // PR #103: touches 17 distinct directories -> hits MAX_NESTED_POLICY_PATHS (16) -> incomplete policy coverage
+      if (method === 'GET' && url.pathname.endsWith('/pulls/103')) {
+        return new Response(JSON.stringify({
+          number: 103,
+          state: 'open',
+          draft: false,
+          changed_files: 17,
+          base: { ref: 'main', sha: 'b'.repeat(40) },
+          head: { sha: '3'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes(`/compare/${'b'.repeat(40)}...${'3'.repeat(40)}`)) {
+        return new Response(JSON.stringify({ files: manyDirFiles }), { status: 200 })
+      }
+      // PR #104: retargeted base.ref between enqueue and publish
+      if (method === 'GET' && url.pathname.endsWith('/pulls/104')) {
+        return new Response(JSON.stringify({
+          number: 104,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: pr104LiveBaseRef, sha: 'b'.repeat(40) },
+          head: { sha: '4'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      // PR #105: base.sha advanced between enqueue and publish
+      if (method === 'GET' && url.pathname.endsWith('/pulls/105')) {
+        return new Response(JSON.stringify({
+          number: 105,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: pr105LiveBaseSha },
+          head: { sha: '5'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+
+      if (method === 'GET' && url.pathname.includes('/compare/')) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+doc' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes('/rules/branches/'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.pathname.includes('/branches/'))
+        return new Response(JSON.stringify({ protection: { required_status_checks: { contexts: ['ci'] } } }), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ total_count: 1, check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }] }), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/status'))
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: nextCheckRunId++ }), { status: 201 })
+      if (method === 'PATCH' && url.pathname.includes('/check-runs/')) {
+        const id = url.pathname.split('/').pop() ?? ''
+        checkPatches.push({ id, body: parsedBody })
+        return new Response(JSON.stringify({ id: Number(id), status: 'completed' }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/comments')) {
+        postedComments.push({ path: url.pathname, body: String((parsedBody as { body?: string })?.body ?? '') })
+        return new Response(JSON.stringify({ id: 105001, html_url: 'https://github.com/harlan-zw/pulld/pull/101#issuecomment-105001' }), { status: 201 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/replies')) {
+        postedComments.push({ path: url.pathname, body: String((parsedBody as { body?: string })?.body ?? '') })
+        return new Response(JSON.stringify({ id: 105002, html_url: 'https://github.com/harlan-zw/pulld/pull/101#discussion_r105002' }), { status: 201 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/reviews'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/reviews'))
+        return new Response(JSON.stringify({ id: 105003 }), { status: 200 })
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-r5-1',
+      maxConcurrency: 8,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    const sendWh = async (event: string, delivery: string, payload: unknown) => {
+      const body = JSON.stringify(payload)
+      const res = await h.fetch('/webhooks/github', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': event,
+          'x-github-delivery': delivery,
+          'x-hub-signature-256': await signGitHubWebhookPayload(body, webhookSecret),
+        },
+        body,
+      })
+      expect(res.status).toBe(202)
+      await h.flushWaitUntil('default')
+    }
+
+    // 1a. PR #101: open review, then receive a review comment reply on PR #101 -> review job MUST NOT be superseded!
+    await sendWh('pull_request', 'deliv-r5-pr101', {
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 101,
+        draft: false,
+        head: { sha: '1'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    })
+    await sendWh('pull_request_review_comment', 'deliv-r5-rc101', {
+      action: 'created',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 101,
+        head: { sha: '1'.repeat(40) },
+      },
+      comment: {
+        id: 777101,
+        body: '@pulld why is this needed?',
+        author_association: 'OWNER',
+        path: 'README.md',
+        line: 1,
+      },
+    })
+
+    const pr101ReviewJob = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r5-pr101')!
+    expect(pr101ReviewJob).toBeDefined()
+    expect(checkPatches.filter(p => p.id === String(pr101ReviewJob.job.metadata?.checkRunId))).toHaveLength(0)
+
+    await daemon.send({ _tag: 'DaemonEvent', jobId: pr101ReviewJob.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r5-1', backend: 'claude' } })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: pr101ReviewJob.job.id,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 101, event: 'COMMENT', body: 'Clean docs update.', comments: [], findings: [] } },
+    })
+    await daemon.send({ _tag: 'DaemonEvent', jobId: pr101ReviewJob.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+    await h.flushWaitUntil('default')
+    expect(postedComments.some(c => c.path.endsWith('/issues/101/comments'))).toBe(true)
+
+    // 1b. PR #102: second pr_review supersedes the first pr_review and cancels its Check Run
+    await sendWh('pull_request', 'deliv-r5-pr102-a', {
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 102,
+        draft: false,
+        head: { sha: '2'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    })
+    const pr102First = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r5-pr102-a')!
+    const firstCheckId = String(pr102First.job.metadata?.checkRunId)
+
+    await sendWh('pull_request', 'deliv-r5-pr102-b', {
+      action: 'synchronize',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 102,
+        draft: false,
+        head: { sha: '2'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    })
+    expect(checkPatches.find(p => p.id === firstCheckId)?.body).toMatchObject({
+      conclusion: 'cancelled',
+      output: expect.objectContaining({ title: '⚪ Review superseded' }),
+    })
+
+    // 2. PR #103: 17 distinct touched directories -> incomplete policy coverage withholds Ready & auto-merge
+    await sendWh('pull_request', 'deliv-r5-pr103', {
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 103,
+        draft: false,
+        head: { sha: '3'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    })
+    const pr103Job = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r5-pr103')!
+    expect(pr103Job.job.allowedOutputs).not.toContain('enable_auto_merge')
+    const pr103CheckId = String(pr103Job.job.metadata?.checkRunId)
+    await daemon.send({ _tag: 'DaemonEvent', jobId: pr103Job.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r5-1', backend: 'claude' } })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: pr103Job.job.id,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 103, event: 'APPROVE', body: 'All good.', comments: [], findings: [] } },
+    })
+    await daemon.send({ _tag: 'DaemonEvent', jobId: pr103Job.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+    await h.flushWaitUntil('default')
+
+    const pr103Comment = postedComments.find(c => c.path.endsWith('/issues/103/comments'))?.body ?? ''
+    expect(pr103Comment).not.toContain('🟢 **Ready**')
+    expect(pr103Comment).toContain('incomplete policy coverage')
+    expect(checkPatches.find(p => p.id === pr103CheckId)?.body).toMatchObject({
+      conclusion: 'neutral',
+      output: expect.objectContaining({ title: '🟡 Human review required (incomplete policy coverage)' }),
+    })
+
+    // 3a. PR #104 retargets base.ref while head.sha stays unchanged -> stale outputs discarded & Check Run cancelled
+    await sendWh('pull_request', 'deliv-r5-pr104', {
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 104,
+        draft: false,
+        head: { sha: '4'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    })
+    const pr104Job = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r5-pr104')!
+    const pr104CheckId = String(pr104Job.job.metadata?.checkRunId)
+    pr104LiveBaseRef = 'release/v2'
+    await daemon.send({ _tag: 'DaemonEvent', jobId: pr104Job.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r5-1', backend: 'claude' } })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: pr104Job.job.id,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 104, event: 'APPROVE', body: 'ok', comments: [], findings: [] } },
+    })
+    await daemon.send({ _tag: 'DaemonEvent', jobId: pr104Job.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+    await h.flushWaitUntil('default')
+    expect(postedComments.some(c => c.path.endsWith('/issues/104/comments'))).toBe(false)
+    expect(checkPatches.find(p => p.id === pr104CheckId)?.body).toMatchObject({
+      conclusion: 'cancelled',
+      output: expect.objectContaining({ title: '⚪ Review superseded' }),
+    })
+
+    // 3b. PR #105 base.sha advances while head.sha and base.ref stay unchanged -> stale outputs discarded & Check Run cancelled
+    await sendWh('pull_request', 'deliv-r5-pr105', {
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 105,
+        draft: false,
+        head: { sha: '5'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    })
+    const pr105Job = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r5-pr105')!
+    const pr105CheckId = String(pr105Job.job.metadata?.checkRunId)
+    pr105LiveBaseSha = 'f'.repeat(40)
+    await daemon.send({ _tag: 'DaemonEvent', jobId: pr105Job.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r5-1', backend: 'claude' } })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: pr105Job.job.id,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 105, event: 'APPROVE', body: 'ok', comments: [], findings: [] } },
+    })
+    await daemon.send({ _tag: 'DaemonEvent', jobId: pr105Job.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+    await h.flushWaitUntil('default')
+    expect(postedComments.some(c => c.path.endsWith('/issues/105/comments'))).toBe(false)
+    expect(checkPatches.find(p => p.id === pr105CheckId)?.body).toMatchObject({
+      conclusion: 'cancelled',
+      output: expect.objectContaining({ title: '⚪ Review superseded' }),
+    })
+  })
+
+  it('round 5: fails closed on truncated fallback diffs and gates multi-tenant operator fallback by allowlist + hourly budget', async () => {
+    // 4a. Actions marks metadata.prDiffTruncated = true when diff exceeds 64 KiB cap
+    let submittedTruncJob: JobSpec | undefined
+    const truncActionFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+        submittedTruncJob = JSON.parse(String(init.body)) as JobSpec
+        return new Response(JSON.stringify({ id: submittedTruncJob.id, state: 'queued', connectedWorkers: 0 }), { status: 201 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    }
+    const truncActionRes = await runActionFromEnv(
+      {
+        INPUT_RELAY_URL: RELAY_ORIGIN,
+        PULLD_CLIENT_TOKEN: 'test-tok',
+        GITHUB_REPOSITORY: 'harlan-zw/pulld',
+        GITHUB_SHA: 'a'.repeat(40),
+        GITHUB_EVENT_NAME: 'workflow_dispatch',
+        INPUT_PROMPT: 'Review PR #106',
+        INPUT_ALLOWED_OUTPUTS: 'post_review,comment',
+        INPUT_PR_NUMBER: '106',
+        INPUT_BASE_REF: 'main',
+        INPUT_SKIP_SNAPSHOT: 'true',
+        INPUT_WAIT_FOR_DAEMON_SEC: '0',
+      },
+      {
+        fetch: truncActionFetch,
+        onLog: () => {},
+        contextJson: {
+          prTitle: 'feat: huge diff',
+          diff: `+${'x'.repeat(70 * 1024)}`,
+        },
+      },
+    )
+    expect(truncActionRes._tag).toBe('Ok')
+    expect(submittedTruncJob?.metadata?.prDiffTruncated).toBe(true)
+
+    // 4b. Truncated fallback diff fails closed without invoking LLM provider
+    let llmCalls = 0
+    const mockFetch = vi.fn(async () => {
+      llmCalls += 1
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ summary: 'ok', proposals: [{ type: 'comment', number: 1, body: 'hi' }] }) } }],
+      }), { status: 200 })
+    }) as unknown as typeof globalThis.fetch
+
+    const truncatedFlagResult = await executeFallbackJob({
+      spec: makeJobSpec({
+        id: 'job-r5-trunc-flag',
+        allowedOutputs: ['post_review', 'comment'],
+        metadata: {
+          prDiff: 'diff --git a/a.ts b/a.ts\n+const x = 1\n',
+          prDiffTruncated: true,
+        },
+      }),
+      config: { provider: 'openai', apiKey: 'sk-test-r5', model: 'gpt-4o-mini', baseUrl: 'https://llm-r5.example.test/v1' },
+      fetch: mockFetch,
+    })
+    expect(truncatedFlagResult._tag).toBe('Err')
+    expect(llmCalls).toBe(0)
+
+    const oversizeDiffResult = await executeFallbackJob({
+      spec: makeJobSpec({
+        id: 'job-r5-oversize-diff',
+        allowedOutputs: ['post_review', 'comment'],
+        metadata: {
+          prDiff: `+${'a'.repeat(70 * 1024)}`,
+        },
+      }),
+      config: { provider: 'openai', apiKey: 'sk-test-r5', model: 'gpt-4o-mini', baseUrl: 'https://llm-r5.example.test/v1' },
+      fetch: mockFetch,
+    })
+    expect(oversizeDiffResult._tag).toBe('Err')
+    expect(llmCalls).toBe(0)
+
+    // 5. Multi-tenant operator fallback requires PULLD_FALLBACK_ALLOWED_OWNERS and enforces PULLD_FALLBACK_BUDGET_PER_HOUR
+    const jwksUrl = 'https://jwks-r5-mt-fallback.example.test/jwks'
+    const { privateKey, publicKey } = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const publicJwk = await crypto.subtle.exportKey('jwk', publicKey)
+    const kid = 'kid-r5-mt-fallback'
+
+    const signOidc = async (claims: Record<string, unknown>): Promise<string> => {
+      const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url')
+      const payload = Buffer.from(JSON.stringify({
+        iss: 'https://token.actions.githubusercontent.com',
+        aud: RELAY_ORIGIN,
+        exp: Math.floor(Date.now() / 1000) + 300,
+        iat: Math.floor(Date.now() / 1000) - 5,
+        nbf: Math.floor(Date.now() / 1000) - 5,
+        ...claims,
+      })).toString('base64url')
+      const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privateKey, new TextEncoder().encode(`${header}.${payload}`))
+      return `${header}.${payload}.${Buffer.from(sig).toString('base64url')}`
+    }
+
+    let mtFallbackCalls = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === jwksUrl) {
+        return new Response(JSON.stringify({ keys: [{ ...publicJwk, kid, use: 'sig', alg: 'RS256' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.startsWith('https://llm-r5-mt.example.test/')) {
+        mtFallbackCalls += 1
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ summary: 'done', proposals: [{ type: 'comment', number: 1, body: 'reviewed' }] }) } }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('not found', { status: 404 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: 'mt-secret-r5',
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+      PULLD_FALLBACK_API_KEY: 'sk-operator-r5',
+      PULLD_FALLBACK_PROVIDER: 'openai',
+      PULLD_FALLBACK_BASE_URL: 'https://llm-r5-mt.example.test/v1',
+      PULLD_FALLBACK_ALLOWED_OWNERS: '55555',
+      PULLD_FALLBACK_BUDGET_PER_HOUR: '1',
+    })
+
+    const headSha = 'a'.repeat(40)
+    const unallowedJwt = await signOidc({
+      sub: 'repo:stranger/app:ref:refs/heads/main',
+      repository: 'stranger/app',
+      repository_owner: 'stranger',
+      repository_owner_id: '77777',
+      actor: 'stranger',
+      event_name: 'push',
+      run_id: '501',
+      sha: headSha,
+    })
+    const unallowedRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${unallowedJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r5-mt-unallowed',
+        repo: { owner: 'stranger', name: 'app', headSha },
+        allowedOutputs: ['comment'],
+      })),
+    })
+    expect(unallowedRes.status).toBe(201)
+    const unallowedJson = await unallowedRes.json() as { state: string, fallback?: boolean }
+    expect(unallowedJson.state).toBe('queued')
+    expect(unallowedJson.fallback).toBeUndefined()
+    expect(mtFallbackCalls).toBe(0)
+
+    const allowedJwt = await signOidc({
+      sub: 'repo:vip-org/app:ref:refs/heads/main',
+      repository: 'vip-org/app',
+      repository_owner: 'vip-org',
+      repository_owner_id: '55555',
+      actor: 'vip-user',
+      event_name: 'push',
+      run_id: '502',
+      sha: headSha,
+    })
+    const allowedFirst = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${allowedJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r5-mt-allowed-1',
+        repo: { owner: 'vip-org', name: 'app', headSha },
+        allowedOutputs: ['comment'],
+      })),
+    })
+    expect(allowedFirst.status).toBe(201)
+    const allowedFirstJson = await allowedFirst.json() as { fallback?: boolean }
+    expect(allowedFirstJson.fallback).toBe(true)
+    await h.flushWaitUntil('tenant:55555:default')
+    expect(mtFallbackCalls).toBe(1)
+
+    // Second job in the same hour exceeds PULLD_FALLBACK_BUDGET_PER_HOUR=1 -> stays queued
+    const allowedSecond = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${allowedJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r5-mt-allowed-2',
+        repo: { owner: 'vip-org', name: 'app', headSha },
+        allowedOutputs: ['comment'],
+      })),
+    })
+    expect(allowedSecond.status).toBe(201)
+    const allowedSecondJson = await allowedSecond.json() as { state: string, fallback?: boolean }
+    expect(allowedSecondJson.state).toBe('queued')
+    expect(allowedSecondJson.fallback).toBeUndefined()
+    expect(mtFallbackCalls).toBe(1)
   })
 })

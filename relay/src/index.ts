@@ -102,6 +102,8 @@ export interface Env {
   PULLD_FALLBACK_PROVIDER?: string
   PULLD_FALLBACK_BASE_URL?: string
   PULLD_FALLBACK_MODEL?: string
+  PULLD_FALLBACK_ALLOWED_OWNERS?: string
+  PULLD_FALLBACK_BUDGET_PER_HOUR?: string
   PULLD_WEBHOOK_SECRET?: string
   PULLD_APP_ID?: string
   PULLD_APP_PRIVATE_KEY?: string
@@ -280,6 +282,7 @@ interface WebhookDeliveryRow extends Record<string, SqlStorageValue> {
 interface WebhookJobRow extends Record<string, SqlStorageValue> {
   job_id: string
   repo: string
+  job_trigger: string
   pr_number: number | null
   issue_number: number | null
   head_sha: string | null
@@ -289,6 +292,7 @@ interface WebhookJobRow extends Record<string, SqlStorageValue> {
   nested_policies_json: string | null
   changed_files_json: string | null
   compare_complete: number
+  policy_coverage_complete: number
   check_run_id: number | null
   is_fork: number
   allowed_outputs_json: string
@@ -331,6 +335,8 @@ const WEBHOOK_DELIVERY_TTL_MS = 24 * 60 * 60 * 1000
 const CONCURRENCY_RETRY_DELAY_MS = 1_000
 const DEFAULT_TENANT_RATE_LIMIT_PER_MIN = 60
 const TENANT_RATE_WINDOW_MS = 60_000
+const DEFAULT_FALLBACK_BUDGET_PER_HOUR = 20
+const FALLBACK_BUDGET_WINDOW_MS = 60 * 60 * 1000
 const INTERNAL_TENANT_OWNER_HEADER = 'x-pulld-internal-tenant-owner-id'
 const INTERNAL_TENANT_POOL_HEADER = 'x-pulld-internal-tenant-pool'
 export const DAEMON_DISCONNECT_GRACE_MS = 30_000
@@ -1050,6 +1056,7 @@ export class BridgeRelay extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS webhook_jobs (
         job_id TEXT PRIMARY KEY,
         repo TEXT NOT NULL,
+        job_trigger TEXT NOT NULL DEFAULT 'pr_review',
         pr_number INTEGER,
         issue_number INTEGER,
         head_sha TEXT,
@@ -1059,6 +1066,7 @@ export class BridgeRelay extends DurableObject<Env> {
         nested_policies_json TEXT,
         changed_files_json TEXT,
         compare_complete INTEGER NOT NULL DEFAULT 1,
+        policy_coverage_complete INTEGER NOT NULL DEFAULT 1,
         check_run_id INTEGER,
         is_fork INTEGER NOT NULL DEFAULT 0,
         allowed_outputs_json TEXT NOT NULL,
@@ -1072,6 +1080,8 @@ export class BridgeRelay extends DurableObject<Env> {
       )
     `)
     const webhookJobCols = sql.exec<{ name: string }>('PRAGMA table_info(webhook_jobs)').toArray()
+    if (!webhookJobCols.some(col => col.name === 'job_trigger'))
+      sql.exec('ALTER TABLE webhook_jobs ADD COLUMN job_trigger TEXT NOT NULL DEFAULT \'pr_review\'')
     if (!webhookJobCols.some(col => col.name === 'base_sha'))
       sql.exec('ALTER TABLE webhook_jobs ADD COLUMN base_sha TEXT')
     if (!webhookJobCols.some(col => col.name === 'trusted_policy_yaml'))
@@ -1082,6 +1092,8 @@ export class BridgeRelay extends DurableObject<Env> {
       sql.exec('ALTER TABLE webhook_jobs ADD COLUMN changed_files_json TEXT')
     if (!webhookJobCols.some(col => col.name === 'compare_complete'))
       sql.exec('ALTER TABLE webhook_jobs ADD COLUMN compare_complete INTEGER NOT NULL DEFAULT 1')
+    if (!webhookJobCols.some(col => col.name === 'policy_coverage_complete'))
+      sql.exec('ALTER TABLE webhook_jobs ADD COLUMN policy_coverage_complete INTEGER NOT NULL DEFAULT 1')
     if (!webhookJobCols.some(col => col.name === 'publish_state'))
       sql.exec('ALTER TABLE webhook_jobs ADD COLUMN publish_state TEXT NOT NULL DEFAULT \'pending\'')
     if (!webhookJobCols.some(col => col.name === 'publish_attempts'))
@@ -1631,6 +1643,59 @@ export class BridgeRelay extends DurableObject<Env> {
       bucket,
     )
     return null
+  }
+
+  private canUseOperatorFallback(spec: JobSpec, tenantOwnerId: string | null): boolean {
+    if (!isMultiTenantMode(this.env))
+      return true
+
+    const rawAllowed = this.env.PULLD_FALLBACK_ALLOWED_OWNERS?.trim() ?? ''
+    if (!rawAllowed)
+      return false
+
+    const allowedOwners = new Set(
+      rawAllowed
+        .split(',')
+        .map(entry => entry.trim().toLowerCase())
+        .filter(Boolean),
+    )
+    const normalizedOwnerId = tenantOwnerId?.trim().toLowerCase() || null
+    const normalizedOwnerLogin = spec.repo.owner.trim().toLowerCase()
+    const isAllowed = (normalizedOwnerId !== null && allowedOwners.has(normalizedOwnerId))
+      || (normalizedOwnerLogin.length > 0 && allowedOwners.has(normalizedOwnerLogin))
+    if (!isAllowed)
+      return false
+
+    const rawBudget = this.env.PULLD_FALLBACK_BUDGET_PER_HOUR?.trim()
+    let limit = DEFAULT_FALLBACK_BUDGET_PER_HOUR
+    if (rawBudget !== undefined && rawBudget.length > 0) {
+      const parsed = Number.parseInt(rawBudget, 10)
+      if (!Number.isFinite(parsed) || parsed <= 0)
+        return false
+      limit = parsed
+    }
+
+    const now = Date.now()
+    const bucket = `fallback:${normalizedOwnerId ?? normalizedOwnerLogin}`
+    const existing = this.ctx.storage.sql
+      .exec<TenantRateLimitRow>('SELECT bucket, count, reset_at FROM tenant_rate_limits WHERE bucket = ? LIMIT 1', bucket)
+      .toArray()[0]
+    if (!existing || existing.reset_at <= now) {
+      this.ctx.storage.sql.exec(
+        'INSERT OR REPLACE INTO tenant_rate_limits (bucket, count, reset_at) VALUES (?, 1, ?)',
+        bucket,
+        now + FALLBACK_BUDGET_WINDOW_MS,
+      )
+      return true
+    }
+    if (existing.count >= limit)
+      return false
+
+    this.ctx.storage.sql.exec(
+      'UPDATE tenant_rate_limits SET count = count + 1 WHERE bucket = ?',
+      bucket,
+    )
+    return true
   }
 
   private async authenticateRequest(
@@ -2543,7 +2608,7 @@ export class BridgeRelay extends DurableObject<Env> {
     let fallbackUsed = false
     if (state === 'queued' && connectedWorkers === 0) {
       const fallbackConfig = resolveFallbackConfig(this.env)
-      if (fallbackConfig && isFallbackEligibleJob(spec)) {
+      if (fallbackConfig && isFallbackEligibleJob(spec) && this.canUseOperatorFallback(spec, tenantOwnerId)) {
         this.startFallbackExecution(spec, fallbackConfig)
         current = this.getJob(spec.id)
         state = (current?.state ?? 'running') as JobState
@@ -3904,12 +3969,12 @@ export class BridgeRelay extends DurableObject<Env> {
       return
     }
 
-    // Superseded-job guard: never allow an older slow webhook job to overwrite a newer review for the same PR.
-    if (row.pr_number !== null) {
+    // Superseded-job guard: only PR review jobs supersede earlier PR review jobs on the same PR.
+    if (row.pr_number !== null && row.job_trigger === 'pr_review') {
       const latestForPr = this.ctx.storage.sql
         .exec<{ job_id: string }>(
           `SELECT job_id FROM webhook_jobs
-           WHERE LOWER(repo) = ? AND pr_number = ?
+           WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review'
            ORDER BY created_at DESC, rowid DESC
            LIMIT 1`,
           row.repo.toLowerCase(),
@@ -4015,6 +4080,7 @@ export class BridgeRelay extends DurableObject<Env> {
       ...(nestedPolicies !== undefined ? { nestedPolicies } : {}),
       ...(changedFiles !== undefined ? { changedFiles } : {}),
       compareComplete: row.compare_complete !== 0,
+      policyCoverageComplete: row.policy_coverage_complete !== 0,
       ...(row.check_run_id !== null ? { checkRunId: row.check_run_id } : {}),
       isFork: row.is_fork === 1,
       allowedOutputs,
@@ -4203,8 +4269,11 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     const url = new URL(request.url)
-    const poolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? url.searchParams.get('pool'))
+    const internalPool = request.headers.get(INTERNAL_TENANT_POOL_HEADER)?.trim() || null
+    const poolResult = parsePoolName(internalPool ?? request.headers.get('x-pulld-pool') ?? url.searchParams.get('pool'))
     const pool = poolResult._tag === 'Ok' ? poolResult.value : DEFAULT_POOL_NAME
+    const internalOwnerId = request.headers.get(INTERNAL_TENANT_OWNER_HEADER)?.trim() || null
+    this.recordDoIdentity(internalOwnerId, pool)
     const payloadText = textDecoder.decode(bodyResult.value)
 
     // Persist accepted delivery work BEFORE returning 202 so DO alarm() can retry transient failures.
@@ -4350,7 +4419,19 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
 
-      const { spec, allowedOutputs, checkRunId, isFork, baseSha, trustedPolicyYaml, nestedPolicies, changedFiles, compareComplete, lazySnapshot } = prepared.value
+      const {
+        spec,
+        allowedOutputs,
+        checkRunId,
+        isFork,
+        baseSha,
+        trustedPolicyYaml,
+        nestedPolicies,
+        changedFiles,
+        compareComplete,
+        policyCoverageComplete,
+        lazySnapshot,
+      } = prepared.value
       const ts = Date.now()
       if (this.getJob(spec.id)) {
         markProcessed()
@@ -4372,16 +4453,42 @@ export class BridgeRelay extends DurableObject<Env> {
       }
 
       const repoFull = `${spec.repo.owner}/${spec.repo.name}`
-      if (spec.repo.prNumber !== undefined) {
-        // Supersede any earlier unpublished webhook review jobs for the same PR.
-        this.ctx.storage.sql.exec(
-          `UPDATE webhook_jobs
-           SET publish_state = 'superseded', next_publish_at = NULL
-           WHERE LOWER(repo) = ? AND pr_number = ? AND job_id != ? AND published = 0 AND publish_state IN ('pending', 'publishing')`,
-          repoFull.toLowerCase(),
-          spec.repo.prNumber,
-          spec.id,
-        )
+      if (spec.trigger === 'pr_review' && spec.repo.prNumber !== undefined) {
+        // Only PR review jobs supersede earlier unpublished PR review jobs on the same PR.
+        const priorReviews = this.ctx.storage.sql
+          .exec<{ job_id: string, check_run_id: number | null }>(
+            `SELECT job_id, check_run_id FROM webhook_jobs
+             WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review' AND job_id != ? AND published = 0 AND publish_state IN ('pending', 'publishing')`,
+            repoFull.toLowerCase(),
+            spec.repo.prNumber,
+            spec.id,
+          )
+          .toArray()
+        if (priorReviews.length > 0) {
+          this.ctx.storage.sql.exec(
+            `UPDATE webhook_jobs
+             SET publish_state = 'superseded', next_publish_at = NULL
+             WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review' AND job_id != ? AND published = 0 AND publish_state IN ('pending', 'publishing')`,
+            repoFull.toLowerCase(),
+            spec.repo.prNumber,
+            spec.id,
+          )
+          for (const prior of priorReviews) {
+            if (prior.check_run_id !== null) {
+              await completeReviewCheckRun({
+                repo: repoFull,
+                checkRunId: prior.check_run_id,
+                conclusion: 'cancelled',
+                title: '⚪ Review superseded',
+                summary: `Superseded by newer review job ${spec.id}.`,
+                appAuth,
+                ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+              }).catch(() => {
+                // Best-effort check run cancellation for superseded review job.
+              })
+            }
+          }
+        }
       }
 
       const queuedEvent: JobEventPayload = {
@@ -4411,14 +4518,15 @@ export class BridgeRelay extends DurableObject<Env> {
       )
       this.ctx.storage.sql.exec(
         `INSERT OR REPLACE INTO webhook_jobs (
-           job_id, repo, pr_number, issue_number, head_sha, base_ref, base_sha,
-           trusted_policy_yaml, nested_policies_json, changed_files_json, compare_complete,
+           job_id, repo, job_trigger, pr_number, issue_number, head_sha, base_ref, base_sha,
+           trusted_policy_yaml, nested_policies_json, changed_files_json, compare_complete, policy_coverage_complete,
            check_run_id, is_fork, allowed_outputs_json,
            published, publish_state, publish_attempts, next_publish_at, job_status, job_message, created_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', 0, NULL, NULL, NULL, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', 0, NULL, NULL, NULL, ?)`,
         spec.id,
         repoFull,
+        spec.trigger,
         spec.repo.prNumber ?? null,
         spec.repo.issueNumber ?? null,
         spec.repo.headSha,
@@ -4428,6 +4536,7 @@ export class BridgeRelay extends DurableObject<Env> {
         nestedPolicies ? JSON.stringify(nestedPolicies) : null,
         changedFiles ? JSON.stringify(changedFiles) : null,
         compareComplete === false ? 0 : 1,
+        policyCoverageComplete === false ? 0 : 1,
         checkRunId ?? null,
         isFork ? 1 : 0,
         JSON.stringify(allowedOutputs),
@@ -4446,7 +4555,8 @@ export class BridgeRelay extends DurableObject<Env> {
         const matchingWorkers = dispatchableDaemons.filter(daemon => daemonMatchesSpecRouting(daemon.attachment, spec)).length
         if (matchingWorkers === 0) {
           const fallbackConfig = resolveFallbackConfig(this.env)
-          if (fallbackConfig && isFallbackEligibleJob(spec))
+          const fallbackTenantOwnerId = this.getDoIdentity().tenantOwnerId
+          if (fallbackConfig && isFallbackEligibleJob(spec) && this.canUseOperatorFallback(spec, fallbackTenantOwnerId))
             this.startFallbackExecution(spec, fallbackConfig)
         }
       }

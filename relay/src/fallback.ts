@@ -327,12 +327,20 @@ export function buildFallbackUserPrompt(spec: JobSpec): Result<string, FallbackE
     : undefined
   const prDiff = rawDiffFromMetadata ?? rawDiffFromContext
 
-  // Fail closed when a PR review is requested without a pinned diff (prevents hallucinated reviews).
-  if (spec.allowedOutputs.includes('post_review') && !prDiff) {
-    return err({
-      _tag: 'FallbackError',
-      message: 'Fallback review requires a pinned PR diff. Attach prDiff metadata and retry.',
-    })
+  // Fail closed when a PR review is requested without a complete pinned diff.
+  if (spec.allowedOutputs.includes('post_review')) {
+    if (!prDiff) {
+      return err({
+        _tag: 'FallbackError',
+        message: 'Fallback review requires a pinned PR diff. Attach prDiff metadata and retry.',
+      })
+    }
+    if (metadata?.prDiffTruncated === true || prDiff.length > MAX_FALLBACK_DIFF_CHARS) {
+      return err({
+        _tag: 'FallbackError',
+        message: 'Fallback review requires an untruncated PR diff. Run this review on a connected daemon.',
+      })
+    }
   }
 
   const sections: string[] = [spec.prompt]

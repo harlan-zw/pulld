@@ -2987,8 +2987,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ? (repoConfig.classifierMode ?? 'observe')
     : undefined
   const fallbackDiffCap = 64 * 1024
-  const contextDiff = typeof effectiveContextJson?.diff === 'string' && effectiveContextJson.diff.trim().length > 0
-    ? effectiveContextJson.diff.slice(0, fallbackDiffCap)
+  const rawContextDiff = typeof effectiveContextJson?.diff === 'string' && effectiveContextJson.diff.trim().length > 0
+    ? effectiveContextJson.diff
+    : undefined
+  const contextDiffTruncated = rawContextDiff !== undefined && rawContextDiff.length > fallbackDiffCap
+  const contextDiff = rawContextDiff !== undefined
+    ? rawContextDiff.slice(0, fallbackDiffCap)
     : undefined
   const fallbackPrContext: JsonObject | undefined = allowedOutputs.includes('post_review') && effectivePrNumber !== undefined
     ? {
@@ -3004,6 +3008,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
     ...(allowedOutputs.includes('post_review') && contextDiff !== undefined && options.metadata?.prDiff === undefined
       ? { prDiff: contextDiff }
+      : {}),
+    ...(allowedOutputs.includes('post_review') && contextDiffTruncated && options.metadata?.prDiffTruncated === undefined
+      ? { prDiffTruncated: true }
       : {}),
     ...(fallbackPrContext !== undefined && options.metadata?.prContext === undefined
       ? { prContext: fallbackPrContext }
