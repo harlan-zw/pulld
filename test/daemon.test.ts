@@ -2,7 +2,7 @@ import type { AgentDriver, DriverRunContext, VerifyFeedback } from '../src/drive
 import type { DaemonProfile, PulldPlugin } from '../src/profile.ts'
 import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -3068,6 +3068,8 @@ describe('startPulldDaemon', () => {
       const fileStat = await stat(pendingFile)
       expect(fileStat.mode & 0o777).toBe(0o600)
       expect(JSON.parse(await readFile(pendingFile, 'utf8'))).toEqual([capturedContainerId])
+      // Atomic rename leaves zero stray .tmp files behind in stateDir.
+      expect(await readdir(stateDir)).toEqual(['pending-containers.json'])
 
       // Run 2: restarted daemon loads pending-containers.json, sweeps the container, and deletes the file.
       const swept: string[] = []

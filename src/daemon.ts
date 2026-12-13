@@ -16,8 +16,8 @@ import type { PreparedSandbox, SandboxBackend } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { homedir, hostname as osHostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -548,20 +548,32 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
   }
 
-  const persistPendingContainersSync = (): void => {
+  const persistPendingContainersAtomic = (): void => {
     if (!pendingContainersFilePath || !effectiveStateDir)
       return
     const ids = [...persistedPendingContainers]
+    let tmpPath: string | null = null
     try {
       if (ids.length === 0) {
         rmSync(pendingContainersFilePath, { force: true })
         return
       }
       mkdirSync(effectiveStateDir, { recursive: true, mode: 0o700 })
-      writeFileSync(pendingContainersFilePath, `${JSON.stringify(ids, null, 2)}\n`, { mode: 0o600 })
-      chmodSync(pendingContainersFilePath, 0o600)
+      tmpPath = `${pendingContainersFilePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+      writeFileSync(tmpPath, `${JSON.stringify(ids, null, 2)}\n`, { mode: 0o600 })
+      chmodSync(tmpPath, 0o600)
+      renameSync(tmpPath, pendingContainersFilePath)
+      tmpPath = null
     }
     catch (error: unknown) {
+      if (tmpPath) {
+        try {
+          rmSync(tmpPath, { force: true })
+        }
+        catch {
+          // Best-effort cleanup of temp file after failed atomic rename.
+        }
+      }
       if (!loggedStateDirReadOnly) {
         loggedStateDirReadOnly = true
         const message = error instanceof Error ? error.message : String(error)
@@ -572,29 +584,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
   const recordScheduledContainer = (containerId: string): void => {
     persistedPendingContainers.add(containerId)
-    persistPendingContainersSync()
-  }
-
-  const persistPendingContainers = async (): Promise<void> => {
-    if (!pendingContainersFilePath || !effectiveStateDir)
-      return
-    const ids = [...persistedPendingContainers]
-    try {
-      if (ids.length === 0) {
-        await rm(pendingContainersFilePath, { force: true })
-        return
-      }
-      await mkdir(effectiveStateDir, { recursive: true, mode: 0o700 })
-      await writeFile(pendingContainersFilePath, `${JSON.stringify(ids, null, 2)}\n`, { mode: 0o600 })
-      await chmod(pendingContainersFilePath, 0o600)
-    }
-    catch (error: unknown) {
-      if (!loggedStateDirReadOnly) {
-        loggedStateDirReadOnly = true
-        const message = error instanceof Error ? error.message : String(error)
-        log(`Unable to persist pending Docker container list in "${effectiveStateDir}" (${message}); continuing in memory.`)
-      }
-    }
+    persistPendingContainersAtomic()
   }
 
   const retryPendingContainerCleanups = async (): Promise<void> => {
@@ -638,7 +628,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       log(`Docker container removal failed after ${MAX_CONTAINER_CLEANUP_RETRIES} retries (${exhausted.join(', ')}). Persisted for next restart; run "docker rm -f ${exhausted.join(' ')}" to remove now.`)
     }
     if (persistedChanged)
-      await persistPendingContainers()
+      persistPendingContainersAtomic()
     if (pendingContainerCleanups.size > 0 && !stopped)
       scheduleContainerCleanupRetry()
   }
@@ -722,13 +712,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
       }
       if (persistedChanged)
-        await persistPendingContainers()
+        persistPendingContainersAtomic()
       log(`Scheduling retry to remove Docker container(s) for job ${jobId}: ${targetSandbox.dockerContainers.join(', ')}.`)
       scheduleContainerCleanupRetry()
       return
     }
     if (persistedChanged)
-      await persistPendingContainers()
+      persistPendingContainersAtomic()
   }
 
   const bufferOutboundFrame = (frame: DaemonToRelayFrame): void => {
@@ -2128,7 +2118,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       clearContainerCleanupRetryTimer()
       await startupContainerSweepPromise
       await retryPendingContainerCleanups()
-      await persistPendingContainers()
+      persistPendingContainersAtomic()
       clearDisconnectGraceTimer()
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer)

@@ -29,8 +29,6 @@ const PROBE_TIMEOUT_MS = 5_000
 const MAX_HTTP_WORKSPACE_CONTEXT_CHARS = 120_000
 const MAX_HTTP_CONTEXT_JSON_CHARS = 16_000
 const MAX_HTTP_PATCH_CHARS = 64_000
-const MAX_HTTP_CHANGED_FILE_CHARS = 12_000
-const MAX_HTTP_CHANGED_FILES = 16
 
 async function readSafeWorkspaceTextFile(
   workspaceDir: string,
@@ -54,55 +52,12 @@ async function readSafeWorkspaceTextFile(
   return `${text.slice(0, maxChars)}\n...[truncated]`
 }
 
-function extractChangedPathsFromPatch(patch: string): string[] {
-  const paths: string[] = []
-  for (const line of patch.split(/\r?\n/)) {
-    if (!line.startsWith('+++ b/'))
-      continue
-    const relPath = line.slice('+++ b/'.length).trim()
-    if (relPath && relPath !== '/dev/null' && !paths.includes(relPath))
-      paths.push(relPath)
-  }
-  return paths
-}
-
-function extractChangedPathsFromContextJson(rawJson: string): string[] {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(rawJson) as unknown
-  }
-  catch {
-    return []
-  }
-  if (!isPlainObject(parsed))
-    return []
-  const candidates = Array.isArray(parsed.changedFiles)
-    ? parsed.changedFiles
-    : Array.isArray(parsed.files)
-      ? parsed.files
-      : []
-  const paths: string[] = []
-  for (const item of candidates) {
-    const relPath = typeof item === 'string'
-      ? item.trim()
-      : isPlainObject(item) && typeof item.path === 'string'
-        ? item.path.trim()
-        : isPlainObject(item) && typeof item.filename === 'string'
-          ? item.filename.trim()
-          : ''
-    if (relPath && !paths.includes(relPath))
-      paths.push(relPath)
-  }
-  return paths
-}
-
 async function buildHttpWorkspaceContext(
   workspaceDir: string,
   allowedOutputs: readonly SafeOutputType[],
   options: {
     incremental?: boolean
     hasSnapshot?: boolean
-    snapshotHeadVerified?: boolean
     metadataPrDiff?: string
     metadataPrDiffTruncated?: boolean
   } = {},
@@ -176,33 +131,6 @@ async function buildHttpWorkspaceContext(
         ? 'HTTP review requires a complete .pulld-incremental.patch or .pulld-diff.patch file in the workspace.'
         : 'HTTP review requires a complete .pulld-diff.patch file in the workspace.',
     })
-  }
-
-  // Only include changed-file excerpts from workspaceDir when the snapshot checkout was
-  // verified at headSha; otherwise send only the verified diff + context to avoid stale files.
-  if (options.snapshotHeadVerified === true) {
-    const changedPaths = new Set<string>()
-    if (activePatch !== null) {
-      for (const relPath of extractChangedPathsFromPatch(activePatch))
-        changedPaths.add(relPath)
-    }
-    if (contextJson !== null) {
-      for (const relPath of extractChangedPathsFromContextJson(contextJson))
-        changedPaths.add(relPath)
-    }
-
-    let includedFiles = 0
-    for (const relPath of changedPaths) {
-      if (includedFiles >= MAX_HTTP_CHANGED_FILES || usedChars >= MAX_HTTP_WORKSPACE_CONTEXT_CHARS - 256)
-        break
-      if (relPath.startsWith('.pulld-') || relPath === '.git' || relPath.startsWith('.git/'))
-        continue
-      const fileContent = await readSafeWorkspaceTextFile(workspaceDir, relPath, MAX_HTTP_CHANGED_FILE_CHARS)
-      if (fileContent === null)
-        continue
-      appendSection(`Workspace File: ${relPath}`, fileContent)
-      includedFiles += 1
-    }
   }
 
   if (sections.length === 0)
@@ -539,7 +467,6 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
         {
           incremental: ctx.job.metadata?.incremental === true,
           hasSnapshot: Boolean(ctx.job.snapshotUrl?.trim()),
-          snapshotHeadVerified: ctx.job.metadata?.snapshotHeadVerified === true,
           ...(typeof ctx.job.metadata?.prDiff === 'string' ? { metadataPrDiff: ctx.job.metadata.prDiff } : {}),
           ...(ctx.job.metadata?.prDiffTruncated === true ? { metadataPrDiffTruncated: true } : {}),
         },

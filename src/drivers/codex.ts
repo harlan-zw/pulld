@@ -4,6 +4,8 @@ import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
+import { chmod, mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
@@ -178,49 +180,30 @@ function buildCombinedPrompt(systemPrompt: string, userPrompt: string): string {
 
 const TOML_BARE_KEY_RE = /^[\w-]+$/
 
-const CODEX_PROTECTED_ENV_KEYS = new Set([
-  'PATH',
-  'HOME',
-  'CODEX_HOME',
-  'PULLD_TOOL_SOCKET',
-  'PULLD_TOOL_TOKEN',
-  'PULLD_TOOL_BROKER_URL',
-  'OPENAI_API_KEY',
-  'CODEX_API_KEY',
-])
-
 function formatTomlKey(key: string): string {
   return TOML_BARE_KEY_RE.test(key) ? key : JSON.stringify(key)
 }
 
-function buildCodexMcpConfig(mcps: Record<string, McpServerConfig>): {
-  configArgs: string[]
-  mcpEnv: Record<string, string>
-} {
-  const configArgs: string[] = []
-  const mcpEnv: Record<string, string> = {}
+function renderCodexMcpConfigToml(mcps: Record<string, McpServerConfig>): string {
+  const blocks: string[] = []
   for (const [serverName, cfg] of Object.entries(mcps)) {
     const serverKey = formatTomlKey(serverName)
+    const lines: string[] = [`[mcp_servers.${serverKey}]`]
     if (cfg.command)
-      configArgs.push('-c', `mcp_servers.${serverKey}.command=${JSON.stringify(cfg.command)}`)
+      lines.push(`command = ${JSON.stringify(cfg.command)}`)
     if (cfg.args !== undefined)
-      configArgs.push('-c', `mcp_servers.${serverKey}.args=[${cfg.args.map(arg => JSON.stringify(arg)).join(', ')}]`)
+      lines.push(`args = [${cfg.args.map(arg => JSON.stringify(arg)).join(', ')}]`)
     if (cfg.url)
-      configArgs.push('-c', `mcp_servers.${serverKey}.url=${JSON.stringify(cfg.url)}`)
-    if (cfg.env) {
-      // Pass env variable names via `env_vars` and inject values through the child process env
-      // so MCP secrets never appear in CLI argv / process listings.
-      const envKeys = Object.keys(cfg.env)
-      if (envKeys.length > 0) {
-        configArgs.push('-c', `mcp_servers.${serverKey}.env_vars=[${envKeys.map(k => JSON.stringify(k)).join(', ')}]`)
-        for (const [envKey, envVal] of Object.entries(cfg.env)) {
-          if (!CODEX_PROTECTED_ENV_KEYS.has(envKey))
-            mcpEnv[envKey] = envVal
-        }
-      }
+      lines.push(`url = ${JSON.stringify(cfg.url)}`)
+    blocks.push(lines.join('\n'))
+    if (cfg.env && Object.keys(cfg.env).length > 0) {
+      const envLines: string[] = [`[mcp_servers.${serverKey}.env]`]
+      for (const [envKey, envVal] of Object.entries(cfg.env))
+        envLines.push(`${formatTomlKey(envKey)} = ${JSON.stringify(envVal)}`)
+      blocks.push(envLines.join('\n'))
     }
   }
-  return { configArgs, mcpEnv }
+  return `${blocks.join('\n\n')}\n`
 }
 
 function describeCodexItem(item: Record<string, unknown>): { stream: 'thought' | 'tool' | 'text', summary: string } | null {
@@ -313,20 +296,34 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     if (effort)
       args.push('-c', `model_reasoning_effort="${effort}"`)
 
-    let mcpEnv: Record<string, string> = {}
+    // Write per-job MCP servers to a 0600 config.toml under CODEX_HOME so no MCP URLs,
+    // args, or env secrets appear on CLI argv and each server's env stays strictly isolated.
+    let codexHomeDir: string | undefined = useSandboxedSessionDir ? ctx.sandbox.sessionDir : undefined
     if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0) {
-      const mcpConfig = buildCodexMcpConfig(ctx.sandbox.mcps)
-      args.push(...mcpConfig.configArgs)
-      mcpEnv = mcpConfig.mcpEnv
+      const targetCodexHome = ctx.sandbox.sessionDir ?? join(ctx.sandbox.agentConfigDir, 'codex-home')
+      const configPath = join(targetCodexHome, 'config.toml')
+      const configToml = renderCodexMcpConfigToml(ctx.sandbox.mcps)
+      const writeRes = await mkdir(targetCodexHome, { recursive: true, mode: 0o700 })
+        .then(() => writeFile(configPath, configToml, { mode: 0o600 }))
+        .then(() => chmod(configPath, 0o600))
+        .then(
+          () => ok(targetCodexHome),
+          (error: unknown) => err<TaskFailure>({
+            _tag: 'Transient',
+            message: `Failed to write Codex MCP config file: ${error instanceof Error ? error.message : String(error)}`,
+          }),
+        )
+      if (writeRes._tag === 'Err')
+        return writeRes
+      codexHomeDir = writeRes.value
     }
 
     args.push('-')
 
     const env: Record<string, string> = {
-      ...mcpEnv,
       ...sanitizedEnv,
       ...toolBrokerEnv(ctx),
-      ...(useSandboxedSessionDir ? { CODEX_HOME: ctx.sandbox.sessionDir! } : {}),
+      ...(codexHomeDir ? { CODEX_HOME: codexHomeDir } : {}),
     }
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)

@@ -470,20 +470,47 @@ export async function computeIncrementalReviewDiff(
   )
 }
 
-export async function buildPullRequestDiffContext(workspaceDir: string, baseRef: string | undefined): Promise<{ diffStat?: string, diff?: string }> {
-  if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
-    return {}
-  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
-    ? [baseRef]
-    : [`origin/${baseRef}`, baseRef]
-  for (const candidate of candidates) {
-    const stat = await execFileAsync('git', ['diff', '--stat', `${candidate}...HEAD`], {
+export async function buildPullRequestDiffContext(
+  workspaceDir: string,
+  baseRef: string | undefined,
+  options?: { baseSha?: string, headSha?: string },
+): Promise<{ diffStat?: string, diff?: string }> {
+  const verifiedBaseSha = options?.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
+    ? options.baseSha.trim()
+    : undefined
+  const verifiedHeadSha = options?.headSha && GIT_SHA_PATTERN.test(options.headSha.trim())
+    ? options.headSha.trim()
+    : undefined
+
+  const ranges: string[] = []
+  if (verifiedBaseSha && verifiedHeadSha) {
+    ranges.push(`${verifiedBaseSha}...${verifiedHeadSha}`)
+  }
+  else if (verifiedHeadSha) {
+    if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
+      const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+        ? [baseRef]
+        : [`origin/${baseRef}`, baseRef]
+      for (const candidate of candidates)
+        ranges.push(`${candidate}...${verifiedHeadSha}`)
+    }
+  }
+  else if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
+    const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+      ? [baseRef]
+      : [`origin/${baseRef}`, baseRef]
+    for (const candidate of candidates)
+      ranges.push(`${candidate}...HEAD`)
+  }
+
+  for (const range of ranges) {
+    const stat = await execFileAsync('git', ['diff', '--stat', range], {
       cwd: workspaceDir,
       encoding: 'utf8',
       maxBuffer: 2 * 1024 * 1024,
     }).then(r => r.stdout, () => null)
     if (stat && stat.trim().length > 0) {
-      const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`, '--', '.', ':!dist/action.mjs'], {
+      const diff = await execFileAsync('git', ['diff', '--no-color', range, '--', '.', ':!dist/action.mjs'], {
         cwd: workspaceDir,
         encoding: 'utf8',
         maxBuffer: 8 * 1024 * 1024,

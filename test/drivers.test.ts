@@ -914,33 +914,49 @@ describe('codex driver', () => {
     expect(resumeCall.args).toEqual(['exec', 'resume', 'thread-abc', '--json', '--skip-git-repo-check', '--ignore-user-config', '-'])
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
-    const { ctx: trustedCtx } = makeContext({
-      trustTier: 'trusted',
-      model: 'o3',
-      sandbox: {
-        workspaceDir: '/tmp/ws',
-        agentConfigDir: '/tmp/cfg',
-        mcps: {
-          'docs': { command: 'npx', args: ['docs-mcp'], env: { API_TOKEN: 'sec' } },
-          'my.site': { url: 'http://127.0.0.1:4000/mcp' },
+    const codexMcpDir = await mkdtemp(join(tmpdir(), 'pulld-codex-mcp-'))
+    try {
+      const { ctx: trustedCtx } = makeContext({
+        trustTier: 'trusted',
+        model: 'o3',
+        sandbox: {
+          workspaceDir: '/tmp/ws',
+          agentConfigDir: codexMcpDir,
+          sessionDir: join(codexMcpDir, 'session'),
+          mcps: {
+            'docs': { command: 'npx', args: ['docs-mcp'], env: { API_TOKEN: 'sec-docs' } },
+            'my.site': { url: 'http://127.0.0.1:4000/mcp', env: { API_TOKEN: 'sec-site' } },
+          },
         },
-      },
-    })
-    const trustedRes = await driver.run(trustedCtx)
-    expect(trustedRes._tag).toBe('Ok')
-    const trustedCall = calls[3]!
-    expect(trustedCall.args).toContain('workspace-write')
-    expect(trustedCall.args).toContain('--model')
-    expect(trustedCall.args).toContain('o3')
-    expect(trustedCall.args).not.toContain('--ignore-user-config')
-    expect(trustedCall.args.some(arg => arg.startsWith('mcp_servers={'))).toBe(false)
-    expect(trustedCall.args).toContain('mcp_servers.docs.command="npx"')
-    expect(trustedCall.args).toContain('mcp_servers.docs.args=["docs-mcp"]')
-    // MCP env secrets are passed by variable name via env_vars and injected into child env, never on argv
-    expect(trustedCall.args).toContain('mcp_servers.docs.env_vars=["API_TOKEN"]')
-    expect(trustedCall.args.join(' ')).not.toContain('sec')
-    expect(trustedCall.options.env?.API_TOKEN).toBe('sec')
-    expect(trustedCall.args).toContain('mcp_servers."my.site".url="http://127.0.0.1:4000/mcp"')
+      })
+      const trustedRes = await driver.run(trustedCtx)
+      expect(trustedRes._tag).toBe('Ok')
+      const trustedCall = calls[3]!
+      expect(trustedCall.args).toContain('workspace-write')
+      expect(trustedCall.args).toContain('--model')
+      expect(trustedCall.args).toContain('o3')
+      expect(trustedCall.args).not.toContain('--ignore-user-config')
+      // Zero MCP URLs, args, or secrets appear on CLI argv or shared process env
+      expect(trustedCall.args.some(arg => arg.includes('mcp_servers'))).toBe(false)
+      expect(trustedCall.args.join(' ')).not.toContain('sec-docs')
+      expect(trustedCall.args.join(' ')).not.toContain('http://127.0.0.1:4000/mcp')
+      expect(trustedCall.options.env?.API_TOKEN).toBeUndefined()
+      expect(trustedCall.options.env?.CODEX_HOME).toBe(join(codexMcpDir, 'session'))
+
+      const configPath = join(codexMcpDir, 'session', 'config.toml')
+      const configStat = await stat(configPath)
+      expect(configStat.mode & 0o777).toBe(0o600)
+      const configToml = await readFile(configPath, 'utf8')
+      expect(configToml).toContain('[mcp_servers.docs]')
+      expect(configToml).toContain('command = "npx"')
+      expect(configToml).toContain('args = ["docs-mcp"]')
+      expect(configToml).toContain('[mcp_servers.docs.env]\nAPI_TOKEN = "sec-docs"')
+      expect(configToml).toContain('[mcp_servers."my.site"]\nurl = "http://127.0.0.1:4000/mcp"')
+      expect(configToml).toContain('[mcp_servers."my.site".env]\nAPI_TOKEN = "sec-site"')
+    }
+    finally {
+      await rm(codexMcpDir, { recursive: true, force: true })
+    }
   })
 
   it('enables Codex multi-round verify resume inside sandboxes ONLY for trusted jobs with API-key auth and never copies operator auth.json', async () => {
@@ -1853,12 +1869,12 @@ describe('http driver', () => {
       expect(fullUserMsg).not.toContain('### .pulld-incremental.patch')
       expect(fullUserMsg).not.toContain('### Workspace File:')
 
-      // 2. Trusted incremental review with snapshotHeadVerified: true includes .pulld-incremental.patch + file excerpts
+      // 2. Trusted incremental review prefers .pulld-incremental.patch and sends ONLY verified diff + context
       const { ctx, events } = makeContext({
         trustTier: 'trusted',
         job: makeJob({
           allowedOutputs: ['comment', 'post_review'],
-          metadata: { incremental: true, snapshotHeadVerified: true },
+          metadata: { incremental: true },
         }),
         sandbox: { workspaceDir: wsDir, agentConfigDir: '/tmp/cfg', mcps: {} },
       })
@@ -1884,8 +1900,8 @@ describe('http driver', () => {
       expect(userMsg).toContain('### .pulld-context.json')
       expect(userMsg).toContain('### .pulld-incremental.patch')
       expect(userMsg).toContain('+incremental')
-      expect(userMsg).toContain('### Workspace File: src/app.ts')
-      expect(userMsg).toContain('export const state = "incremental"')
+      // HTTP driver never reads arbitrary workspace file excerpts (prevents stale-checkout leakage)
+      expect(userMsg).not.toContain('### Workspace File:')
 
       const resumeRes = await driver.resume(ctx, runRes.value.sessionId!, VERIFY_FEEDBACK)
       expect(resumeRes._tag).toBe('Ok')

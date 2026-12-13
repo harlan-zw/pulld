@@ -2845,6 +2845,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     snapshotExtraFiles['.pulld-diff.patch'] = diffText
     effectiveContextJson = {
       ...(effectiveContextJson ?? {}),
+      ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
+      ...(/^[a-f\d]{40}$/i.test(options.headSha.trim()) ? { headSha: options.headSha.trim() } : {}),
       diffFile: '.pulld-diff.patch',
     }
   }
@@ -5782,8 +5784,14 @@ export async function runActionFromEnv(
 
   const smokeOutput = env.INPUT_SMOKE_OUTPUT?.trim()
 
+  const payloadBaseShaForDiff = typeof githubObject(githubObject(eventPayload?.pull_request)?.base)?.sha === 'string'
+    ? (githubObject(githubObject(eventPayload?.pull_request)?.base)!.sha as string).trim()
+    : undefined
   const prDiffContext = !skipSnapshot && prNumber !== undefined
-    ? await buildPullRequestDiffContext(workspaceDir, baseRef)
+    ? await buildPullRequestDiffContext(workspaceDir, baseRef, {
+        ...(payloadBaseShaForDiff ? { baseSha: payloadBaseShaForDiff } : {}),
+        headSha,
+      })
     : {}
   const eventContextJson: JsonObject = {
     ...(eventName ? { eventName } : {}),
