@@ -29,7 +29,8 @@ export const IMPLEMENT_TRIGGER_LABEL = 'pulld:implement'
 export const REPAIR_TRIGGER_LABEL = 'pulld:repair'
 export const REVIEW_TRIGGER_LABEL = 'pulld:review'
 
-const MAX_CONFIG_FILE_BYTES = 1 * 1024 * 1024
+export const MAX_PULLD_CONFIG_FILE_BYTES = 1 * 1024 * 1024
+const MAX_CONFIG_FILE_BYTES = MAX_PULLD_CONFIG_FILE_BYTES
 const MAX_VERIFY_CHARS = 1024
 const MAX_REVIEW_PROMPT_CHARS = 32_768
 const MAX_MODEL_CHARS = 128
@@ -697,38 +698,35 @@ function ancestorDirectoriesForPaths(touchedPaths: readonly string[]): string[] 
   return [...dirs].sort((left, right) => left.split('/').length - right.split('/').length || left.localeCompare(right))
 }
 
+export type PolicyFileReader = (relativePath: string) => Promise<Result<string | null, TaskFailure>>
+
 /**
- * Loads root and nested subdirectory `.pulld.yaml` policies strictly from `baseRef`
- * for the given `touchedPaths`, merging ancestor chains with `nested: inherit` semantics
- * and combining across folders with strictest-wins rules.
+ * Loads root and nested subdirectory `.pulld.yaml` policies using a caller-supplied
+ * commit-pinned file reader (local git or GitHub Contents API), merging ancestor chains
+ * with `nested: inherit` semantics and combining across folders with strictest-wins rules.
  */
-export async function loadEffectiveRepoPulldConfig(
-  workspaceDir: string,
-  baseRef: string | undefined,
+export async function loadEffectiveRepoPulldConfigFromReader(
   touchedPaths: readonly string[],
-  options?: LoadRepoPulldConfigOptions,
+  readLayer: PolicyFileReader,
 ): Promise<Result<RepoPulldConfig, TaskFailure>> {
-  const workspaceRoot = resolve(workspaceDir)
-  let resolvedRef: string | undefined
-  if (options?.commitSha !== undefined || baseRef !== undefined) {
-    const trimmedBaseRef = baseRef?.trim()
-    if (options?.commitSha === undefined && (!trimmedBaseRef || trimmedBaseRef.length === 0))
-      return err(configError('baseRef must be a non-empty git ref when provided.'))
-    const refRes = await resolveGitBaseRef(workspaceRoot, trimmedBaseRef, options)
-    if (refRes._tag === 'Err')
-      return refRes
-    resolvedRef = refRes.value
+  const rootFile = await readLayer(PULLD_CONFIG_FILENAME)
+  if (rootFile._tag === 'Err')
+    return rootFile
+
+  let parsedRoot: RepoPulldConfig
+  if (rootFile.value === null) {
+    parsedRoot = defaultRepoPulldConfig()
+  }
+  else {
+    const parsed = parseRepoPulldConfigYaml(rootFile.value)
+    if (parsed._tag === 'Err')
+      return parsed
+    parsedRoot = parsed.value
   }
 
-  const rootRes = resolvedRef !== undefined
-    ? await loadRepoPulldConfig(workspaceDir, undefined, { commitSha: resolvedRef })
-    : await loadRepoPulldConfig(workspaceDir)
-  if (rootRes._tag === 'Err')
-    return rootRes
-
   const rootConfig: RepoPulldConfig = {
-    ...rootRes.value,
-    sourcePolicyFiles: rootRes.value.sourcePolicyFiles ?? [PULLD_CONFIG_FILENAME],
+    ...parsedRoot,
+    sourcePolicyFiles: parsedRoot.sourcePolicyFiles ?? [PULLD_CONFIG_FILENAME],
   }
   const ancestorDirs = ancestorDirectoriesForPaths(touchedPaths)
   if (ancestorDirs.length === 0)
@@ -737,36 +735,11 @@ export async function loadEffectiveRepoPulldConfig(
   const parsedByDir = new Map<string, RepoPulldConfig>()
   for (const dir of ancestorDirs) {
     const relPath = `${dir}/${PULLD_CONFIG_FILENAME}`
-    let yamlText: string | null = null
-    if (resolvedRef !== undefined) {
-      const gitFile = await readGitConfigFile(workspaceRoot, resolvedRef, relPath)
-      if (gitFile._tag === 'Err')
-        return gitFile
-      yamlText = gitFile.value
-    }
-    else {
-      const fullPath = join(workspaceRoot, relPath)
-      const statRes = await lstat(fullPath).then(ok, (error: unknown) => {
-        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT')
-          return ok(null)
-        return err(configError(`Cannot stat ${fullPath}.`))
-      })
-      if (statRes._tag === 'Err')
-        return statRes
-      if (statRes.value !== null) {
-        if (!statRes.value.isFile())
-          return err(configError(`${relPath} must be a regular file.`))
-        if (statRes.value.size > MAX_CONFIG_FILE_BYTES)
-          return err(configError(`${relPath} exceeds the ${MAX_CONFIG_FILE_BYTES} byte limit.`))
-        const readRes = await readFile(fullPath, 'utf8').then(ok, () => err(configError(`Cannot read ${fullPath}.`)))
-        if (readRes._tag === 'Err')
-          return readRes
-        yamlText = readRes.value
-      }
-    }
-
-    if (yamlText !== null) {
-      const parsed = parseRepoPulldConfigYaml(yamlText)
+    const layerFile = await readLayer(relPath)
+    if (layerFile._tag === 'Err')
+      return layerFile
+    if (layerFile.value !== null) {
+      const parsed = parseRepoPulldConfigYaml(layerFile.value)
       if (parsed._tag === 'Err')
         return parsed
       parsedByDir.set(dir, {
@@ -821,6 +794,56 @@ export async function loadEffectiveRepoPulldConfig(
       },
     },
   })
+}
+
+/**
+ * Loads root and nested subdirectory `.pulld.yaml` policies strictly from `baseRef`
+ * for the given `touchedPaths`, merging ancestor chains with `nested: inherit` semantics
+ * and combining across folders with strictest-wins rules.
+ */
+export async function loadEffectiveRepoPulldConfig(
+  workspaceDir: string,
+  baseRef: string | undefined,
+  touchedPaths: readonly string[],
+  options?: LoadRepoPulldConfigOptions,
+): Promise<Result<RepoPulldConfig, TaskFailure>> {
+  const workspaceRoot = resolve(workspaceDir)
+  let resolvedRef: string | undefined
+  if (options?.commitSha !== undefined || baseRef !== undefined) {
+    const trimmedBaseRef = baseRef?.trim()
+    if (options?.commitSha === undefined && (!trimmedBaseRef || trimmedBaseRef.length === 0))
+      return err(configError('baseRef must be a non-empty git ref when provided.'))
+    const refRes = await resolveGitBaseRef(workspaceRoot, trimmedBaseRef, options)
+    if (refRes._tag === 'Err')
+      return refRes
+    resolvedRef = refRes.value
+  }
+
+  const readLayer: PolicyFileReader = async (relPath) => {
+    if (resolvedRef !== undefined)
+      return readGitConfigFile(workspaceRoot, resolvedRef, relPath)
+    const fullPath = join(workspaceRoot, relPath)
+    const statRes = await lstat(fullPath).then(ok, (error: unknown) => {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT')
+        return ok(null)
+      return err(configError(`Cannot stat ${fullPath}.`))
+    })
+    if (statRes._tag === 'Err')
+      return statRes
+    if (statRes.value === null)
+      return ok(null)
+    if (!statRes.value.isFile())
+      return err(configError(`${relPath} must be a regular file.`))
+    if (statRes.value.size > MAX_CONFIG_FILE_BYTES)
+      return err(configError(`${relPath} exceeds the ${MAX_CONFIG_FILE_BYTES} byte limit.`))
+    return readFile(fullPath, 'utf8').then(ok, (error: unknown) => {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT')
+        return ok(null)
+      return err(configError(`Cannot read ${fullPath}.`))
+    })
+  }
+
+  return loadEffectiveRepoPulldConfigFromReader(touchedPaths, readLayer)
 }
 
 /**

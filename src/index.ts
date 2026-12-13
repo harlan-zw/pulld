@@ -111,10 +111,11 @@ export {
   autoMergeEligibilityInstruction,
   combineEffectiveRepoPulldConfigs,
   loadEffectiveRepoPulldConfig,
+  loadEffectiveRepoPulldConfigFromReader,
   loadRepoPulldConfig,
   mergeNestedRepoPulldConfig,
 } from './repo-policy.ts'
-export type { LoadRepoPulldConfigOptions, NestedPolicyMode, RepoPulldConfig } from './repo-policy.ts'
+export type { LoadRepoPulldConfigOptions, NestedPolicyMode, PolicyFileReader, RepoPulldConfig } from './repo-policy.ts'
 export { createBuiltinReadTools, createPulldToolRegistry, definePulldTool } from './tools.ts'
 export type {
   AnyPulldTool,
