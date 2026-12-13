@@ -1088,6 +1088,223 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it('fails over on ContentPolicy refusals in backend=auto without cooling down the refused driver, and respects explicit backends', async () => {
+    const sockets: MockWebSocket[] = []
+    let codexRefuse = true
+    let claudeRefuse = false
+    let codexWorkspaceDir: string | undefined
+    let claudeSawDirtyFile = false
+
+    const codexRun = vi.fn(async (ctx: DriverRunContext) => {
+      if (codexRefuse) {
+        codexWorkspaceDir = ctx.sandbox.workspaceDir
+        await writeFile(join(ctx.sandbox.workspaceDir, 'partial-codex-edit.txt'), 'dirty', 'utf8')
+        return err({
+          _tag: 'ContentPolicy' as const,
+          message: 'Codex refused the request under its content policy.',
+          usage: { inputTokens: 15, outputTokens: 0, costUsd: null },
+        })
+      }
+      return ok({
+        finalText: 'Codex succeeded',
+        usage: { inputTokens: 50, outputTokens: 25, costUsd: null },
+        proposals: [
+          {
+            type: 'comment' as const,
+            target: 'pr' as const,
+            number: 9,
+            body: 'Review from codex',
+          },
+        ],
+      })
+    })
+
+    const claudeRun = vi.fn(async (ctx: DriverRunContext) => {
+      if (existsSync(join(ctx.sandbox.workspaceDir, 'partial-codex-edit.txt')) || ctx.sandbox.workspaceDir === codexWorkspaceDir)
+        claudeSawDirtyFile = true
+      if (claudeRefuse) {
+        return err({
+          _tag: 'ContentPolicy' as const,
+          message: 'Claude refused the request under its content policy.',
+        })
+      }
+      return ok({
+        finalText: 'Claude succeeded after codex refusal',
+        usage: { inputTokens: 100, outputTokens: 40, costUsd: 0.02 },
+        proposals: [
+          {
+            type: 'comment' as const,
+            target: 'pr' as const,
+            number: 9,
+            body: 'Review from claude',
+          },
+        ],
+      })
+    })
+
+    const opencodeRun = vi.fn(async () => ok({
+      finalText: 'OpenCode succeeded after chained refusals',
+      usage: { inputTokens: 80, outputTokens: 30, costUsd: null },
+      proposals: [
+        {
+          type: 'comment' as const,
+          target: 'pr' as const,
+          number: 9,
+          body: 'Review from opencode',
+        },
+      ],
+    }))
+
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-policy-failover',
+      env: {},
+      profile: {
+        ...DEFAULT_DAEMON_PROFILE,
+        driverOrder: ['codex', 'claude', 'opencode'],
+      },
+      drivers: [
+        {
+          id: 'codex',
+          probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
+          run: codexRun,
+          resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+        },
+        {
+          id: 'claude',
+          probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+          run: claudeRun,
+          resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+        },
+        {
+          id: 'opencode',
+          probe: async () => ({ kind: 'opencode', id: 'opencode', ready: true }),
+          run: opencodeRun,
+          resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+        },
+      ],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      const eventsFor = (jobId: string) => ws.sentFrames
+        .filter((f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === jobId,
+        )
+        .map(f => f.event)
+
+      // 1. Auto job: codex refuses under ContentPolicy -> cleans workspace and fails over to claude.
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-policy-01',
+          backend: 'auto',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-policy-01').some(e => e.type === 'job.completed'))
+
+      expect(codexRun).toHaveBeenCalledTimes(1)
+      expect(claudeRun).toHaveBeenCalledTimes(1)
+      expect(claudeSawDirtyFile).toBe(false)
+
+      const job1Events = eventsFor('job-policy-01')
+      expect(job1Events).toContainEqual({
+        type: 'agent.log',
+        stream: 'system',
+        summary: 'Provider codex refused request (content policy); failing over to claude.',
+      })
+      expect(job1Events.filter(e => e.type === 'job.claimed')).toEqual([
+        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'codex' },
+        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'claude', model: 'claude-opus-5-5' },
+      ])
+      expect(job1Events).toContainEqual({
+        type: 'job.proposal',
+        round: 1,
+        proposal: { type: 'comment', target: 'pr', number: 9, body: 'Review from claude' },
+      })
+      expect(job1Events.at(-1)).toEqual({
+        type: 'job.completed',
+        status: 'succeeded',
+        usage: { inputTokens: 115, outputTokens: 40, costUsd: 0.02 },
+      })
+
+      // 2. Next unrelated auto job still selects codex first (no global cooldown on ContentPolicy).
+      codexRefuse = false
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-policy-02',
+          backend: 'auto',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-policy-02').some(e => e.type === 'job.completed'))
+
+      expect(codexRun).toHaveBeenCalledTimes(2)
+      expect(claudeRun).toHaveBeenCalledTimes(1)
+      expect(eventsFor('job-policy-02').filter(e => e.type === 'job.claimed')).toEqual([
+        { type: 'job.claimed', daemonId: 'daemon-policy-failover', backend: 'codex' },
+      ])
+      expect(eventsFor('job-policy-02').at(-1)).toMatchObject({
+        type: 'job.completed',
+        status: 'succeeded',
+      })
+
+      // 3. Explicit backend='codex' does NOT fail over on ContentPolicy.
+      codexRefuse = true
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-policy-explicit',
+          backend: 'codex',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-policy-explicit').some(e => e.type === 'job.completed'))
+
+      expect(codexRun).toHaveBeenCalledTimes(3)
+      expect(claudeRun).toHaveBeenCalledTimes(1)
+      expect(eventsFor('job-policy-explicit').at(-1)).toMatchObject({
+        type: 'job.completed',
+        status: 'failed',
+        message: 'Codex refused the request under its content policy.',
+      })
+
+      // 4. Chained refusals: codex -> claude -> opencode succeeds.
+      claudeRefuse = true
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-policy-chain',
+          backend: 'auto',
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => eventsFor('job-policy-chain').some(e => e.type === 'job.completed'))
+
+      expect(codexRun).toHaveBeenCalledTimes(4)
+      expect(claudeRun).toHaveBeenCalledTimes(2)
+      expect(opencodeRun).toHaveBeenCalledTimes(1)
+      expect(eventsFor('job-policy-chain').at(-1)).toMatchObject({
+        type: 'job.completed',
+        status: 'succeeded',
+      })
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it('releases concurrency slot before emitting job.completed so immediate follow-up assignments succeed', async () => {
     const sockets: MockWebSocket[] = []
     let releaseJob1!: () => void
