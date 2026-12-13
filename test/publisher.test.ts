@@ -1994,6 +1994,8 @@ describe('createSafeOutputsPublisher', () => {
       const method = init?.method ?? 'GET'
       if (method === 'GET' && url.includes('/pulls?state=open'))
         return new Response('[]', { status: 200 })
+      if (method === 'GET' && url.includes('/git/ref/heads/'))
+        return new Response('{}', { status: 404 })
       fetchMutations.push(`${method} ${url}`)
       return new Response('{}', { status: 500 })
     })
@@ -3860,6 +3862,12 @@ describe('createSafeOutputsPublisher', () => {
       const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
         const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
         const method = init?.method ?? 'GET'
+        if (method === 'GET' && url.pathname.endsWith('/git/ref/heads/pulld/fix-lease')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/pulld/fix-lease',
+            object: { sha: existingHeadSha, type: 'commit' },
+          }), { status: 200 })
+        }
         if (method === 'GET' && url.pathname.endsWith('/pulls')) {
           return new Response(JSON.stringify([{
             number: 808,
@@ -3957,6 +3965,49 @@ describe('createSafeOutputsPublisher', () => {
           created: true,
         })
       }
+
+      // Concurrent head change between initial ref lookup and PR lookup must abort without pushing.
+      const conflictFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        if (method === 'GET' && url.pathname.endsWith('/git/ref/heads/pulld/fix-lease')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/pulld/fix-lease',
+            object: { sha: '1'.repeat(40), type: 'commit' },
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.pathname.endsWith('/pulls')) {
+          return new Response(JSON.stringify([{
+            number: 809,
+            html_url: 'https://github.com/harlan-zw/pulld/pull/809',
+            draft: true,
+            base: { ref: 'main' },
+            head: { ref: 'pulld/fix-lease', sha: '2'.repeat(40) },
+          }]), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const conflictPublisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: freshDir,
+        baseRef: 'origin/main',
+        fetch: conflictFetch,
+      })
+
+      const conflictRes = await conflictPublisher.publish({
+        type: 'propose_patch',
+        branchName: 'fix-lease',
+        baseBranch: 'main',
+        title: 'fix: conflicting concurrent push',
+        body: 'Must abort without pushing.',
+        diff: updateDiff,
+      })
+      expect(conflictRes._tag).toBe('Err')
+      if (conflictRes._tag === 'Err')
+        expect(conflictRes.error.message).toContain('moved concurrently')
     }
     finally {
       await rm(rootDir, { recursive: true, force: true })

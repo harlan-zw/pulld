@@ -1146,6 +1146,8 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
       const method = init?.method ?? 'GET'
       if (method === 'GET' && url.includes('/pulls?state=open'))
         return new Response('[]', { status: 200 })
+      if (method === 'GET' && url.includes('/git/ref/heads/'))
+        return new Response('{}', { status: 404 })
       mutations.push(`${method} ${url}`)
       return new Response('{}', { status: 500 })
     })

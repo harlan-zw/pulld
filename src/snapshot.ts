@@ -1,7 +1,7 @@
 import type { JsonObject, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -465,7 +465,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
       if (treeRes._tag === 'Err')
         return treeRes
 
-      const filesToExport: Array<{ relPath: string, oid: string }> = []
+      const filesToExport: Array<{ relPath: string, oid: string, mode: string, size: number }> = []
       const seenStrippedDirs = new Set<string>()
       for (const record of treeRes.value.split('\0')) {
         const tabIdx = record.indexOf('\t')
@@ -504,25 +504,54 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
           seenUntrustedRules.add(relPath)
           continue
         }
-        filesToExport.push({ relPath, oid })
+        filesToExport.push({
+          relPath,
+          oid,
+          mode,
+          size: Number.isSafeInteger(size) && size >= 0 ? size : 0,
+        })
       }
 
-      const uniqueOids = [...new Set(filesToExport.map(f => f.oid))]
-      const blobsRes = await readGitBlobsBatch(workspaceRoot, uniqueOids)
-      if (blobsRes._tag === 'Err')
-        return blobsRes
-
-      for (const { relPath, oid } of filesToExport) {
-        const content = blobsRes.value.get(oid)
-        if (!content || content.byteLength > maxFileBytes) {
-          strippedFiles.push(relPath)
-          continue
+      const MAX_BLOB_BATCH_BYTES = 4 * 1024 * 1024
+      let batch: typeof filesToExport = []
+      let batchBytes = 0
+      const flushBatch = async (): Promise<Result<void, TaskFailure>> => {
+        if (batch.length === 0)
+          return ok(undefined)
+        const uniqueOids = [...new Set(batch.map(f => f.oid))]
+        const blobsRes = await readGitBlobsBatch(workspaceRoot, uniqueOids)
+        if (blobsRes._tag === 'Err')
+          return blobsRes
+        for (const { relPath, oid, mode } of batch) {
+          const content = blobsRes.value.get(oid)
+          if (!content || content.byteLength > maxFileBytes) {
+            strippedFiles.push(relPath)
+            continue
+          }
+          const destPath = join(stagingDir, relPath)
+          await mkdir(dirname(destPath), { recursive: true })
+          await writeFile(destPath, content)
+          if (mode === '100755')
+            await chmod(destPath, 0o755)
+          includedFiles++
         }
-        const destPath = join(stagingDir, relPath)
-        await mkdir(dirname(destPath), { recursive: true })
-        await writeFile(destPath, content)
-        includedFiles++
+        batch = []
+        batchBytes = 0
+        return ok(undefined)
       }
+
+      for (const item of filesToExport) {
+        if (batch.length > 0 && batchBytes + item.size > MAX_BLOB_BATCH_BYTES) {
+          const flushed = await flushBatch()
+          if (flushed._tag === 'Err')
+            return flushed
+        }
+        batch.push(item)
+        batchBytes += item.size
+      }
+      const finalFlushed = await flushBatch()
+      if (finalFlushed._tag === 'Err')
+        return finalFlushed
     }
     else {
       await walk(workspaceRoot)
