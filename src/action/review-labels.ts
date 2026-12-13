@@ -3,7 +3,7 @@ import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import { githubObject } from '../github-auth.ts'
 import { isTrustedBotAuthor } from '../publisher.ts'
 import { extractReviewedBaseRef, extractReviewedSha, extractStatusHeadline, formatOverviewMarker } from '../review-format.ts'
-import { computeHeadCiStatus, extractLabelNames, isPulldOwnedCiContext } from './router.ts'
+import { computeHeadCiAssessment, extractLabelNames } from './router.ts'
 import { fetchHeadCiEvidence, fetchRequiredContexts } from './state.ts'
 
 // pulld:review and pulld:repair are maintainer commands. Never add or remove them.
@@ -22,6 +22,7 @@ interface ReviewTarget {
   prNumber: number
   headSha: string
   baseRef: string | undefined
+  runUrl: string | undefined
   trust: TrustedStateAuthorOptions
   autoMergeLabel: string
   log: (message: string) => void
@@ -85,7 +86,7 @@ export function createReviewLabels(target: ReviewTarget) {
       warn(added.error.message)
   }
 
-  const settle = async (overviewId: number) => {
+  const settle = async (overviewId: number, reviewCheckId?: number) => {
     const live = await current()
     if (!live)
       return
@@ -114,11 +115,15 @@ export function createReviewLabels(target: ReviewTarget) {
         fetchRequiredContexts(repoPath, live.base, github),
         fetchHeadCiEvidence(repoPath, headSha, github),
       ])
-      // Exclude the reusable workflow that is currently doing this read.
-      const checkRuns = evidence.checkRuns.filter(run => !isPulldOwnedCiContext(run.name)
-        && !/^(?:pulld|review) \/ (?:pulld|retarget-stack)$/i.test(run.name))
-      const commitStatuses = evidence.commitStatuses.filter(s => !isPulldOwnedCiContext(s.context))
-      const ci = computeHeadCiStatus({ checkRuns, commitStatuses, requiredContexts })
+      // A different app or workflow may use the same names. Keep all branch requirements.
+      const checkRuns = evidence.checkRuns.filter((run) => {
+        if (reviewCheckId !== undefined && run.id === reviewCheckId)
+          return false
+        return !(target.runUrl && run.actionsUrl?.startsWith(`${target.runUrl}/job/`)
+          && /(?:^| \/ )(?:pulld|fork-review|retarget-stack)$/i.test(run.name))
+      })
+      const { commitStatuses } = evidence
+      const { status: ci } = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts, excludePulld: false })
       if (ci === 'failed')
         return set('pulld:blocked', live.base)
       if (evidence.readComplete && ci === 'passed')

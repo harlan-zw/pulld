@@ -2450,6 +2450,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         prNumber: effectivePrNumber,
         headSha: options.headSha,
         baseRef: explicitPolicyBaseBranch,
+        runUrl: safeRunUrl,
         trust: trustOptions,
         autoMergeLabel: effectiveAutoMergeLabel,
         log,
@@ -2555,7 +2556,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       (effectivePolicyBaseBranch && lastReviewedBaseRef && lastReviewedBaseRef !== effectivePolicyBaseBranch)
       || (options.eventPayload?.action === 'edited' && isPlainObject(options.eventPayload?.changes) && 'base' in options.eventPayload.changes),
     )
-    if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason) {
+    // An old overview cannot prove that today's required passes ran.
+    const needsFreshEvidence = (pendingSecurityPass && options.dedicatedSecurityPass !== false) || repoConfig.classifierMode === 'enforce'
+    if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason && !needsFreshEvidence) {
       if (isAutomaticPrEvent && lastReviewedSha.toLowerCase() === options.headSha.toLowerCase()) {
         if (existingOverview)
           await reviewLabels?.settle(existingOverview.id)
@@ -4981,7 +4984,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (reviewLabels && finalStatus === 'succeeded') {
     const overview = published.find(item => item.type === 'post_review')
     if (trigger === 'pr_review' && overview?.id && !result.shouldFail)
-      await reviewLabels.settle(overview.id)
+      await reviewLabels.settle(overview.id, checkRunId)
     else
       await reviewLabels.set(null)
   }

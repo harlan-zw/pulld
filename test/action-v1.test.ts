@@ -122,6 +122,10 @@ describe('pulld action v1', () => {
     ['clean', 'unreadable', 'working'],
     ['clean', 'status failed', 'blocked'],
     ['clean', 'wrong app', 'working'],
+    ['clean', 'failed namesake', 'blocked'],
+    ['clean', 'missing namesake', 'working'],
+    ['clean', 'status namesake', 'blocked'],
+    ['new policy', 'passed', null],
     ['untrusted comment', 'passed', null],
     ['repair', 'passed', null],
     ['publish failed', 'passed', null],
@@ -133,7 +137,19 @@ describe('pulld action v1', () => {
     const sha = 'a'.repeat(40)
     const labels = new Set(['bug', 'pulld:review', 'harlan-agent-auto-merge', 'pulld:ready'])
     const writes: string[] = []
-    let overview = scenario === 'already reviewed'
+    const reused = scenario === 'already reviewed' || scenario === 'new policy'
+    const runUrl = 'https://github.com/owner/repo/actions/runs/123'
+    const base = { ref: 'main', sha: 'b'.repeat(40) }
+    const workspaceDir = scenario === 'new policy' ? await mkdtemp(join(tmpdir(), 'pulld-review-policy-')) : undefined
+    if (workspaceDir) {
+      tempDirs.push(workspaceDir)
+      await execFileAsync('git', ['init', '-b', 'main'], { cwd: workspaceDir })
+      await writeFile(join(workspaceDir, '.pulld.yaml'), 'preset: strict\n')
+      await execFileAsync('git', ['add', '.pulld.yaml'], { cwd: workspaceDir })
+      await execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init'], { cwd: workspaceDir })
+      base.sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspaceDir })).stdout.trim()
+    }
+    let overview = reused
       ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: sha, baseRef: 'main', prNumber: 47, findings: [] })
       : ''
     let liveHead = sha
@@ -148,7 +164,9 @@ describe('pulld action v1', () => {
       if (url.hostname === 'relay.pulld.dev')
         return relay.fetchFn(input, init)
       if (path === '/pulls/47')
-        return Response.json({ state: 'open', head: { sha: liveHead }, base: { ref: 'main' }, labels: [...labels].map(name => ({ name })) })
+        return Response.json({ state: 'open', head: { sha: liveHead }, base, labels: [...labels].map(name => ({ name })) })
+      if (path === '/pulls/47/files' && scenario === 'new policy')
+        return Response.json([{ filename: 'src/math.ts', patch: '+export const n = 1', status: 'modified', additions: 1, deletions: 0 }])
       if (path === '/pulls/47/files')
         return Response.json([{ filename: scenario === 'delicate' ? 'package.json' : 'README.md', status: 'modified', additions: 2, deletions: 1 }])
       if (path === '/issues/47/comments' && method === 'POST') {
@@ -166,12 +184,17 @@ describe('pulld action v1', () => {
         return Response.json(overview ? [comment] : [])
       if (path === '/pulls/47/comments' || path === '/rules/branches/main')
         return Response.json([])
-      if (path === '/branches/main')
-        return Response.json({ protection: { required_status_checks: { checks: [{ context: 'test', app_id: 12 }] } } })
+      if (path === '/branches/main') {
+        return Response.json({ protection: { required_status_checks: { checks: [
+          { context: 'test', app_id: 12 },
+          ...(ci.endsWith('namesake') ? [{ context: 'review / pulld', app_id: 42 }] : []),
+        ] } } })
+      }
       if (path === `/commits/${sha}/check-runs`) {
         const running = late && checks++ === 0
         return Response.json({ check_runs: [
-          { name: 'pulld / pulld', status: 'in_progress' },
+          { name: 'pulld / pulld', status: 'in_progress', app: { slug: 'github-actions' }, details_url: `${runUrl}/job/1` },
+          ...(ci === 'failed namesake' ? [{ name: 'review / pulld', app: { id: 42 }, status: 'completed', conclusion: 'failure' }] : []),
           ...(ci === 'missing'
             ? []
             : [{
@@ -185,6 +208,8 @@ describe('pulld action v1', () => {
       if (path === `/commits/${sha}/status`) {
         if (ci === 'unreadable')
           return Response.json({}, { status: 403 })
+        if (ci === 'status namesake')
+          return Response.json({ statuses: [{ context: 'pulld / review', state: 'failure' }] })
         return Response.json({ statuses: ci === 'status failed' ? [{ context: 'build', state: 'failure' }] : [] })
       }
       if (method === 'POST' && path === '/labels')
@@ -212,7 +237,9 @@ describe('pulld action v1', () => {
         headSha: sha,
         prNumber: 47,
         trigger: scenario === 'repair' ? 'repair' : 'pr_review',
-        ...(scenario === 'already reviewed' ? { eventName: 'pull_request' } : {}),
+        runUrl,
+        ...(reused ? { eventName: 'pull_request' } : {}),
+        ...(workspaceDir ? { workspaceDir, eventPayload: { action: 'reopened', pull_request: { base, head: { sha }, labels: ['harlan-agent-auto-merge'] } } } : {}),
         ...(scenario === 'repair' ? { allowedOutputs: ['propose_patch', 'comment'] } : {}),
         relayUrl: 'https://relay.pulld.dev',
         relayToken: 'relay-token',
@@ -228,7 +255,7 @@ describe('pulld action v1', () => {
           queueMicrotask(() => {
             sock.open()
             const jobId = relay.getJobId()
-            if (scenario !== 'skipped' && scenario !== 'repair') {
+            if (scenario !== 'skipped' && scenario !== 'repair' && scenario !== 'new policy') {
               sock.receive({
                 _tag: 'RelayEvent',
                 event: {
