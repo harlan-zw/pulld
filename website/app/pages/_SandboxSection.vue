@@ -8,15 +8,18 @@ type ViewMode = 'cage' | 'host'
 const runtime = ref<RuntimeKind>('bwrap')
 const viewMode = ref<ViewMode>('cage')
 
-const bwrapCode = `bwrap --unshare-pid --tmpfs "$HOME" \\
-  --ro-bind /usr /usr --ro-bind /etc /etc \\
+const bwrapCode = `bwrap --unshare-pid --unshare-ipc --unshare-uts --die-with-parent --new-session \\
+  --ro-bind /usr /usr --ro-bind-try /bin /bin --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 \\
+  --ro-bind /etc /etc --proc /proc --dev /dev --tmpfs /tmp --tmpfs "$HOME" \\
   --bind-try "$HOME/.claude" "$HOME/.claude" \\
-  -- /bin/sh -c 'test ! -e "$HOME/.ssh" && echo "SANDBOX_OK"'`
+  -- /bin/sh -c 'test ! -e "$HOME/.ssh" && test ! -e "$HOME/.config/gh" && echo "SANDBOX_OK"'`
 
-const dockerCode = `docker run --rm --read-only --cap-drop=ALL \\
-  --security-opt=no-new-privileges \\
+const dockerCode = `docker run --rm -it --read-only --cap-drop=ALL --security-opt=no-new-privileges \\
+  --tmpfs /tmp:rw,noexec,nosuid \\
+  --env-file "$HOME/.config/pulld/daemon.env" \\
+  -v "$HOME/.config/pulld/profile.yaml:/home/pulld/.config/pulld/profile.yaml:ro" \\
   -v "$HOME/.claude:/home/pulld/.claude" \\
-  pulld-daemon:latest pulld start`
+  pulld-daemon:latest pulld start --profile /home/pulld/.config/pulld/profile.yaml`
 
 const displayedCode = computed(() => (runtime.value === 'docker' ? dockerCode : bwrapCode))
 const { copy, copied } = useClipboard()

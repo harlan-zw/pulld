@@ -19,7 +19,7 @@ const traceMode = ref<TraceMode>('failover')
 const failoverBeat = ref<1 | 2 | 3>(3)
 const failoverPaused = ref(false)
 const fleetState = ref<'tripped' | 'green'>('tripped')
-const onboardCmd = 'pulld onboard owner/repo --dry-run'
+const onboardCmd = 'pulld onboard owner/repo --relay-url https://pulld-relay.<subdomain>.workers.dev --dry-run'
 
 useIntervalFn(() => {
   if (traceMode.value !== 'failover' || failoverPaused.value)
@@ -37,6 +37,7 @@ interface ProviderSpec {
   icon: string
   colorClass: string
   label: string
+  lang: 'bash' | 'ts'
   snippet: string
 }
 
@@ -45,51 +46,61 @@ const providerList: ProviderSpec[] = [
     id: 'claude',
     icon: 'i-simple-icons-claude',
     colorClass: 'text-brand-claude',
-    label: 'Local Claude CLI (~/.claude scoped)',
-    snippet: `pnpm add -g pulldemon
-pulld auth
-pulld init --relay https://pulld-relay.<subdomain>.workers.dev`,
+    label: 'Claude CLI inside bwrap systemd service',
+    lang: 'bash',
+    snippet: `claude auth login && pulld auth
+pulld init --relay https://pulld-relay.<subdomain>.workers.dev
+systemctl --user enable --now pulld-daemon.service`,
   },
   {
     id: 'codex',
     icon: 'i-simple-icons-openai',
     colorClass: 'text-brand-codex',
-    label: 'Local Codex CLI (~/.codex scoped)',
-    snippet: `codex login
-pulld auth --provider codex
-pulld start --profile ~/.config/pulld/profile.yaml`,
+    label: 'Codex CLI inside bwrap systemd service',
+    lang: 'bash',
+    snippet: `codex login && pulld auth
+pulld init --relay https://pulld-relay.<subdomain>.workers.dev
+systemctl --user enable --now pulld-daemon.service`,
   },
   {
     id: 'agy',
     icon: 'i-simple-icons-googlegemini',
     colorClass: 'text-brand-agy',
-    label: 'Local agy CLI agent provider',
-    snippet: `pulld auth --provider agy
-pulld init --relay https://pulld-relay.<subdomain>.workers.dev`,
+    label: 'agy CLI inside bwrap systemd service',
+    lang: 'bash',
+    snippet: `agy && pulld auth
+pulld init --relay https://pulld-relay.<subdomain>.workers.dev
+systemctl --user enable --now pulld-daemon.service`,
   },
   {
     id: 'opencode',
     icon: 'i-simple-icons-opencode',
     colorClass: 'text-brand-opencode',
-    label: 'Local opencode CLI agent provider',
-    snippet: `pulld auth --provider opencode
-pulld start --profile ~/.config/pulld/profile.yaml`,
+    label: 'opencode CLI inside bwrap systemd service',
+    lang: 'bash',
+    snippet: `opencode && pulld auth
+pulld init --relay https://pulld-relay.<subdomain>.workers.dev
+systemctl --user enable --now pulld-daemon.service`,
   },
   {
     id: 'ollama',
     icon: 'i-simple-icons-ollama',
     colorClass: '',
-    label: 'Local Ollama models (0 cloud calls)',
-    snippet: `ollama pull qwen2.5-coder:32b
-pulld init --provider ollama --relay https://pulld-relay.<subdomain>.workers.dev`,
+    label: 'Local Ollama via opencode + bwrap service',
+    lang: 'bash',
+    snippet: `ollama pull qwen2.5-coder:32b && pulld auth
+pulld init --relay https://pulld-relay.<subdomain>.workers.dev
+systemctl --user enable --now pulld-daemon.service`,
   },
   {
     id: 'http',
     icon: 'i-lucide-globe',
     colorClass: '',
-    label: 'HTTP agent provider adapter',
-    snippet: `export PULLD_PROVIDER=http
-pulld start --profile ~/.config/pulld/profile.yaml`,
+    label: 'Custom AgentDriver via pulldemon/daemon',
+    lang: 'ts',
+    snippet: `import { createDaemon } from 'pulldemon/daemon'
+// Pass your custom AgentDriver into createDaemon({ drivers })
+// Run inside the bwrap service or hardened Docker container`,
   },
 ]
 
@@ -392,7 +403,7 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
                   {{ snippetCopied ? 'Copied' : 'Copy' }}
                 </button>
               </div>
-              <CodeBlock :code="activeSpec.snippet" lang="bash" class="!p-4 !text-[13px]" />
+              <CodeBlock :code="activeSpec.snippet" :lang="activeSpec.lang" class="!p-4 !text-[13px]" />
             </div>
           </div>
 

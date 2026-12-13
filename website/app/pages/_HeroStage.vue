@@ -5,10 +5,6 @@ export type ProviderId = 'claude' | 'codex' | 'agy' | 'opencode' | 'ollama'
 
 const activeProvider = defineModel<ProviderId>('provider', { default: 'claude' })
 
-const emit = defineEmits<{
-  openRaw: []
-}>()
-
 const providers: { id: ProviderId, icon: string, colorClass: string }[] = [
   { id: 'claude', icon: 'i-simple-icons-claude', colorClass: 'text-brand-claude' },
   { id: 'codex', icon: 'i-simple-icons-openai', colorClass: 'text-brand-codex' },
@@ -50,13 +46,12 @@ const { copy, copied } = useClipboard({ source: installCmd })
           <UIcon name="i-simple-icons-github" class="size-3.5" aria-hidden="true" />
           <span>GitHub</span>
         </a>
-        <button
-          type="button"
-          class="inline-flex items-center min-h-11 px-3.5 rounded-full border border-ink/18 bg-white/75 hover:bg-white hover:border-ink/40 font-mono text-[13px] font-semibold text-ink cursor-pointer transition-colors"
-          @click="emit('openRaw')"
+        <NuxtLink
+          to="/raw"
+          class="inline-flex items-center min-h-11 px-3.5 rounded-full border border-ink/18 bg-white/75 hover:bg-white hover:border-ink/40 font-mono text-[13px] font-semibold text-ink transition-colors"
         >
           /raw
-        </button>
+        </NuxtLink>
       </div>
     </header>
 

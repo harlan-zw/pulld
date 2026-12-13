@@ -1,16 +1,15 @@
 <script setup lang="ts">
-const emit = defineEmits<{
-  exit: []
-}>()
-
-const installSpec = `# 1. Deploy your Cloudflare Worker Job-Dispatch Relay
+const installSpec = `# 1. Deploy your Cloudflare Worker relay and configure auth
 git clone https://github.com/harlan-zw/pulld.git
-cd pulld/relay && pnpm install && pnpm exec wrangler deploy
+cd pulld/relay && pnpm install && pnpm deploy
+pnpm exec wrangler secret put PULLD_DAEMON_TOKEN
+pnpm exec wrangler secret put PULLD_OIDC_ALLOWED_REPOS
 
-# 2. Install CLI, authenticate, and cage local daemon
+# 2. Install CLI, verify local logins, and start sandboxed daemon
 pnpm add -g pulldemon
 pulld auth
 pulld init --relay https://pulld-relay.<subdomain>.workers.dev
+systemctl --user enable --now pulld-daemon.service
 
 # 3. Onboard a repository (dry-run first)
 pulld onboard owner/repo --relay-url https://pulld-relay.<subdomain>.workers.dev --dry-run`
@@ -24,13 +23,12 @@ pulld onboard owner/repo --relay-url https://pulld-relay.<subdomain>.workers.dev
           <PulldemonMark :size="22" />
           <strong class="text-sm">pulldemon / pulld (/raw)</strong>
         </div>
-        <button
-          type="button"
-          class="min-h-11 px-4 rounded-full bg-mint text-obsidian text-[13px] font-bold hover:bg-mint-hover cursor-pointer transition-colors"
-          @click="emit('exit')"
+        <NuxtLink
+          to="/"
+          class="inline-flex items-center min-h-11 px-4 rounded-full bg-mint text-obsidian text-[13px] font-bold hover:bg-mint-hover transition-colors"
         >
           Exit /raw
-        </button>
+        </NuxtLink>
       </div>
 
       <div class="pulld-instrument divide-y divide-white/10">
@@ -39,7 +37,7 @@ pulld onboard owner/repo --relay-url https://pulld-relay.<subdomain>.workers.dev
             What it is
           </h1>
           <p class="text-sm leading-relaxed text-chalk/85">
-            Self-hosted pull request daemon for GitHub Actions. Runs your signed-in local claude, codex, agy, opencode, or ollama CLIs inside Bubblewrap (bwrap) or hardened Docker on your own machine with zero CI API keys.
+            Self-hosted pull request daemon for GitHub Actions. Runs your signed-in local claude, codex, agy, or opencode CLIs inside Bubblewrap (bwrap) or hardened Docker on your own machine with zero CI API keys.
           </p>
         </section>
 

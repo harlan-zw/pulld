@@ -45,10 +45,12 @@ export default defineNuxtConfig({
           content: 'Self-hosted, zero-API-key pull request daemon for GitHub Actions. Bring your own agent providers, isolated in Bubblewrap.',
         },
         { property: 'og:type', content: 'website' },
-        { property: 'og:image', content: '/brand/hero-stage.webp' },
+        { property: 'og:url', content: 'https://pulld.dev/' },
+        { property: 'og:image', content: 'https://pulld.dev/brand/hero-stage.webp' },
       ],
       link: [
         { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' },
+        { rel: 'canonical', href: 'https://pulld.dev/' },
       ],
     },
   },
@@ -57,6 +59,7 @@ export default defineNuxtConfig({
     prerender: {
       crawlLinks: true,
       failOnError: true,
+      routes: ['/', '/raw'],
     },
   },
 })

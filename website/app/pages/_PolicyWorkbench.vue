@@ -82,7 +82,7 @@ const isVerified = computed(() => checkStage.value === 'verified')
             Pull requests cannot weaken their own rules.
           </h2>
           <p class="text-base sm:text-lg leading-relaxed text-ink/72">
-            Reads <code class="font-mono text-[15px] font-semibold">.pulld.yaml</code> from main only. Verifies patches inside bwrap before posting.
+            Reads <code class="font-mono text-[15px] font-semibold">.pulld.yaml</code> from the target base branch (for example, <code class="font-mono text-[15px]">main</code>). Verifies patches inside bwrap before posting.
           </p>
         </div>
 
@@ -108,7 +108,7 @@ const isVerified = computed(() => checkStage.value === 'verified')
             <div class="flex items-center gap-2 font-mono text-[13px]">
               <UIcon name="i-lucide-lock" class="size-3.5 text-mint shrink-0" aria-hidden="true" />
               <span class="text-chalk font-semibold">.pulld.yaml</span>
-              <span class="text-chalk/45">main</span>
+              <span class="text-chalk/45">base: main</span>
             </div>
 
             <div

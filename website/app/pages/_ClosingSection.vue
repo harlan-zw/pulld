@@ -2,10 +2,6 @@
 import { useClipboard } from '@vueuse/core'
 import { ref } from 'vue'
 
-const emit = defineEmits<{
-  openRaw: []
-}>()
-
 const installCmd = 'pnpm add -g pulldemon'
 const { copy, copied } = useClipboard({ source: installCmd })
 
@@ -140,13 +136,12 @@ const faqItems = [
           >
             GitHub
           </a>
-          <button
-            type="button"
-            class="inline-flex items-center min-h-11 sm:min-h-9 px-3 rounded-md border border-white/18 bg-white/5 font-mono text-[13px] font-bold text-chalk hover:border-hazard hover:text-hazard cursor-pointer transition-colors"
-            @click="emit('openRaw')"
+          <NuxtLink
+            to="/raw"
+            class="inline-flex items-center min-h-11 sm:min-h-9 px-3 rounded-md border border-white/18 bg-white/5 font-mono text-[13px] font-bold text-chalk hover:border-hazard hover:text-hazard transition-colors"
           >
             /raw
-          </button>
+          </NuxtLink>
           <span class="font-mono text-[13px] text-chalk/48">MIT License</span>
         </div>
       </div>
