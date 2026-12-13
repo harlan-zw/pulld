@@ -62,7 +62,7 @@ export interface Usage {
 }
 
 export interface TaskFailure {
-  _tag: 'Configuration' | 'Authorization' | 'Transient' | 'Capacity' | 'Permanent'
+  _tag: 'Configuration' | 'Authorization' | 'Transient' | 'Capacity' | 'ContentPolicy' | 'Permanent'
   message: string
   retryAt?: string
   usage?: Usage

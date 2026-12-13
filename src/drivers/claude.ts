@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process'
 import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { err, isPlainObject, ok } from '../types.ts'
+import { isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
 
 export interface ClaudeDriverOptions {
@@ -104,6 +105,8 @@ function parseClaudeUsage(payload: Record<string, unknown>): Usage | undefined {
 
 function classifyClaudeFailure(diagnostic: string, usage?: Usage): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (isContentPolicyRefusal(diagnostic))
+    return err({ _tag: 'ContentPolicy', message: 'Claude refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|\b401\b|\b403\b/i.test(diagnostic))
     return err({ _tag: 'Authorization', message: 'Claude authentication failed. Run claude auth login, then retry.', ...withUsage })
   if (/rate.?limit|usage.?limit|quota|too many requests|(?:hit|reached|exceeded).{0,60}(?:limit|budget)|credit balance|usage credits required|\b429\b/i.test(diagnostic))

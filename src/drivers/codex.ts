@@ -4,6 +4,7 @@ import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
 import { err, isPlainObject, ok } from '../types.ts'
+import { isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, modelTierToEffort, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
 
 export interface CodexDriverOptions {
@@ -130,6 +131,8 @@ function parseCodexUsage(payload: Record<string, unknown>): Usage | undefined {
 
 function classifyCodexFailure(diagnostic: string, usage?: Usage): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (isContentPolicyRefusal(diagnostic))
+    return err({ _tag: 'ContentPolicy', message: 'Codex refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic))
     return err({ _tag: 'Authorization', message: 'Codex authentication failed. Run codex login, then retry.', ...withUsage })
   if (/rate.?limit|usage.?limit|quota|too many requests|(?:hit|reached|exceeded).{0,60}(?:limit|budget)|credit balance|\b429\b/i.test(diagnostic))
@@ -298,6 +301,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           ctx.onEvent({ type: 'agent.log', stream: described.stream, summary: described.summary })
         if (parsed.type === 'item.completed' && item.type === 'agent_message' && typeof item.text === 'string')
           lastAgentMessage = item.text
+        else if (parsed.type === 'item.completed' && item.type === 'error' && typeof item.message === 'string' && item.message.trim().length > 0)
+          errorLines.push(item.message.trim())
         return
       }
 
@@ -319,12 +324,18 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
       if (parsed.type === 'turn.failed' || parsed.type === 'error') {
         isError = true
-        if (typeof parsed.message === 'string' && parsed.message.trim().length > 0)
+        if (typeof parsed.message === 'string' && parsed.message.trim().length > 0) {
           errorLines.push(parsed.message.trim())
-        else if (isPlainObject(parsed.error) && typeof parsed.error.message === 'string' && parsed.error.message.trim().length > 0)
-          errorLines.push(parsed.error.message.trim())
-        else if (typeof parsed.error === 'string' && parsed.error.trim().length > 0)
+        }
+        else if (isPlainObject(parsed.error)) {
+          if (typeof parsed.error.message === 'string' && parsed.error.message.trim().length > 0)
+            errorLines.push(parsed.error.message.trim())
+          if (typeof parsed.error.code === 'string' && parsed.error.code.trim().length > 0)
+            errorLines.push(parsed.error.code.trim())
+        }
+        else if (typeof parsed.error === 'string' && parsed.error.trim().length > 0) {
           errorLines.push(parsed.error.trim())
+        }
       }
     }
 

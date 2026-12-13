@@ -6,6 +6,7 @@ import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } 
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { err, isPlainObject, ok } from '../types.ts'
+import { isContentPolicyRefusal } from './errors.ts'
 import { formatVerifyFeedbackPrompt, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
 
 export interface OpenCodeDriverOptions {
@@ -198,6 +199,8 @@ function mergeUsage(prev: Usage | undefined, next: Usage): Usage {
 
 function classifyOpenCodeFailure(diagnostic: string, usage?: Usage): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
+  if (isContentPolicyRefusal(diagnostic))
+    return err({ _tag: 'ContentPolicy', message: 'OpenCode refused the request under its content policy.', ...withUsage })
   if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic))
     return err({ _tag: 'Authorization', message: 'OpenCode authentication failed. Run opencode auth login, then retry.', ...withUsage })
   if (/rate.?limit|usage.?limit|quota|too many requests|credit balance|\b429\b/i.test(diagnostic))

@@ -1281,8 +1281,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
         if (turnOutcome._tag === 'Err') {
           totalUsage = mergeUsage(totalUsage, turnOutcome.error.usage)
-          if (turnOutcome.error._tag === 'Capacity') {
+          const failureTag = turnOutcome.error._tag
+          if (failureTag === 'Capacity')
             driverCooldownUntil.set(activeDriver.id, now() + rateLimitCooldownMs)
+          if (failureTag === 'Capacity' || failureTag === 'ContentPolicy') {
             if (job.backend === 'auto' && !job.model?.trim() && round === 1 && !publishedProposals) {
               const nextDriver = await selectDriver(job, { excludeIds: triedDrivers, allowCooledFallback: false })
               if (nextDriver) {
@@ -1332,7 +1334,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                 activeDriver = nextDriver
                 activeModel = resolveDriverModel(activeDriver.id)
                 activeSessionId = undefined
-                const failoverMessage = `Provider ${failedDriverId} reached its usage limit; failing over to ${activeDriver.id}.`
+                const failoverMessage = failureTag === 'ContentPolicy'
+                  ? `Provider ${failedDriverId} refused request (content policy); failing over to ${activeDriver.id}.`
+                  : `Provider ${failedDriverId} reached its usage limit; failing over to ${activeDriver.id}.`
                 log(failoverMessage)
                 emitJobEvent(job.id, {
                   type: 'agent.log',

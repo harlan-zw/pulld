@@ -747,6 +747,41 @@ describe('claude driver', () => {
     if (aborted._tag === 'Err')
       expect(aborted.error.message).toContain('cancelled')
   })
+
+  it('classifies provider content-filter refusals as ContentPolicy without misclassifying network or flag errors', async () => {
+    const { spawn } = createMockSpawn([
+      {
+        exitCode: 0,
+        stdoutChunks: [
+          `${JSON.stringify({
+            type: 'result',
+            is_error: true,
+            result: 'API Error: 400 Output blocked by content filtering policy',
+            usage: { input_tokens: 50, output_tokens: 0 },
+          })}\n`,
+        ],
+      },
+      {
+        exitCode: 1,
+        stderr: 'connect ECONNREFUSED 127.0.0.1:443\n',
+      },
+    ])
+
+    const driver = createClaudeDriver({ spawn })
+    const { ctx } = makeContext({ trustTier: 'trusted' })
+
+    const refusal = await driver.run(ctx)
+    expect(refusal._tag).toBe('Err')
+    if (refusal._tag === 'Err') {
+      expect(refusal.error._tag).toBe('ContentPolicy')
+      expect(refusal.error.usage).toEqual({ inputTokens: 50, outputTokens: 0, costUsd: null })
+    }
+
+    const network = await driver.run(ctx)
+    expect(network._tag).toBe('Err')
+    if (network._tag === 'Err')
+      expect(network.error._tag).toBe('Transient')
+  })
 })
 
 describe('codex driver', () => {
@@ -875,6 +910,105 @@ describe('codex driver', () => {
     expect(calls[2]!.args.slice(0, 3)).toEqual(['exec', '-s', 'read-only'])
     expect(calls[3]!.args.slice(0, 3)).toEqual(['exec', '-s', 'workspace-write'])
     expect(calls[4]!.args.slice(0, 3)).toEqual(['exec', '-s', 'read-only'])
+  })
+
+  it('classifies Daybreak policy refusals from stderr and JSONL error events as ContentPolicy without misclassifying diffs or unrelated exits', async () => {
+    const cyberRefusal = [
+      'This content was flagged for possible',
+      'cybersecurity risk. If you need more cyber permissive safeguards,',
+      'apply for Daybreak access before retrying.',
+    ].join(' ')
+    const diffMentioningTerms = [
+      '```pulld-proposals',
+      JSON.stringify({
+        proposals: [
+          {
+            type: 'comment',
+            target: 'pr',
+            number: 42,
+            body: `Verified ${cyberRefusal} handling in diff.`,
+          },
+        ],
+      }),
+      '```',
+    ].join('\n')
+
+    const { spawn } = createMockSpawn([
+      // 1. stderr with non-zero exit (even with HTTP 403 prefix)
+      {
+        exitCode: 1,
+        stderr: `HTTP 403: ${cyberRefusal}\n`,
+      },
+      // 2. JSONL turn.failed event
+      {
+        exitCode: 0,
+        stdoutChunks: [
+          `${JSON.stringify({ type: 'turn.failed', error: { message: cyberRefusal } })}\n`,
+        ],
+      },
+      // 3. JSONL error event mentioning Daybreak access
+      {
+        exitCode: 1,
+        stdoutChunks: [
+          `${JSON.stringify({ type: 'error', message: 'Request blocked; apply for Daybreak access to proceed.' })}\n`,
+        ],
+      },
+      // 4. JSONL item.completed error item with non-zero exit
+      {
+        exitCode: 1,
+        stdoutChunks: [
+          `${JSON.stringify({ type: 'item.completed', item: { type: 'error', message: cyberRefusal } })}\n`,
+        ],
+      },
+      // 5. Successful turn whose diff / agent_message mentions the same words
+      {
+        exitCode: 0,
+        stdoutChunks: [
+          `${JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: diffMentioningTerms } })}\n`,
+          `${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 40 } })}\n`,
+        ],
+      },
+      // 6. Unrelated crash after agent_message mentioned Daybreak must stay Permanent
+      {
+        exitCode: 1,
+        stdoutChunks: [
+          `${JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: diffMentioningTerms } })}\n`,
+        ],
+        stderr: 'Process exited unexpectedly.\n',
+      },
+      // 7. Unknown CLI flag containing "content-filter" must stay Configuration
+      {
+        exitCode: 2,
+        stderr: 'error: unknown option --content-filter\n',
+      },
+    ])
+
+    const driver = createCodexDriver({ spawn })
+    const { ctx } = makeContext({ trustTier: 'trusted' })
+
+    for (let i = 0; i < 4; i++) {
+      const refused = await driver.run(ctx)
+      expect(refused._tag).toBe('Err')
+      if (refused._tag === 'Err') {
+        expect(refused.error._tag).toBe('ContentPolicy')
+        expect(refused.error.message).toBe('Codex refused the request under its content policy.')
+      }
+    }
+
+    const okTurn = await driver.run(ctx)
+    expect(okTurn._tag).toBe('Ok')
+    if (okTurn._tag === 'Ok')
+      expect(okTurn.value.proposals).toHaveLength(1)
+
+    const crashedTurn = await driver.run(ctx)
+    expect(crashedTurn._tag).toBe('Err')
+    if (crashedTurn._tag === 'Err')
+      expect(crashedTurn.error._tag).toBe('Permanent')
+
+    const badFlag = await driver.run(ctx)
+    expect(badFlag._tag).toBe('Err')
+    if (badFlag._tag === 'Err')
+      expect(badFlag.error._tag).toBe('Configuration')
   })
 })
 
@@ -1201,6 +1335,27 @@ describe('agy driver', () => {
     expect(logTexts[0]).toContain('ghp_***')
     expect(logTexts[0]).not.toContain(fakeToken.slice(0, 16))
   })
+
+  it('classifies safety blocks as ContentPolicy', async () => {
+    const { spawn } = createMockSpawn([
+      {
+        exitCode: 1,
+        stdoutChunks: [
+          `${JSON.stringify({
+            event: 'result',
+            result: { status: 'FAILED', error: 'Response blocked: PROHIBITED_CONTENT' },
+          })}\n`,
+        ],
+      },
+    ])
+
+    const driver = createAgyDriver({ spawn })
+    const { ctx } = makeContext({ trustTier: 'trusted' })
+    const res = await driver.run(ctx)
+    expect(res._tag).toBe('Err')
+    if (res._tag === 'Err')
+      expect(res.error._tag).toBe('ContentPolicy')
+  })
 })
 
 describe('opencode driver', () => {
@@ -1311,6 +1466,31 @@ describe('opencode driver', () => {
       enabled: true,
     })
     expect(trustedConfig.permission.bash).toBe('allow')
+  })
+
+  it('classifies upstream content-policy refusals as ContentPolicy', async () => {
+    const { spawn } = createMockSpawn([
+      {
+        exitCode: 1,
+        stdoutChunks: [
+          `${JSON.stringify({
+            type: 'error',
+            error: {
+              data: {
+                message: 'This content was flagged for possible cybersecurity risk.',
+              },
+            },
+          })}\n`,
+        ],
+      },
+    ])
+
+    const driver = createOpenCodeDriver({ spawn })
+    const { ctx } = makeContext({ trustTier: 'trusted' })
+    const res = await driver.run(ctx)
+    expect(res._tag).toBe('Err')
+    if (res._tag === 'Err')
+      expect(res.error._tag).toBe('ContentPolicy')
   })
 })
 
