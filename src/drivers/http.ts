@@ -101,6 +101,7 @@ async function buildHttpWorkspaceContext(
   workspaceDir: string,
   userPrompt: string,
   allowedOutputs: readonly SafeOutputType[],
+  options: { incremental?: boolean } = {},
 ): Promise<Result<string, TaskFailure>> {
   const sections: string[] = []
   let usedChars = 0
@@ -119,11 +120,14 @@ async function buildHttpWorkspaceContext(
   }
 
   const isReview = allowedOutputs.includes('post_review')
+  const isIncremental = options.incremental === true
   const contextJson = await readSafeWorkspaceTextFile(workspaceDir, '.pulld-context.json', MAX_HTTP_CONTEXT_JSON_CHARS)
 
-  // Read the primary patch untruncated first so post_review can fail closed when the diff
-  // exceeds budget instead of silently reviewing a truncated diff.
-  const rawIncrementalPatch = await readSafeWorkspaceTextFile(workspaceDir, '.pulld-incremental.patch')
+  // Prefer .pulld-incremental.patch ONLY when trusted job metadata marks an incremental review,
+  // preventing a PR-committed fake .pulld-incremental.patch from hiding the full .pulld-diff.patch.
+  const rawIncrementalPatch = isIncremental
+    ? await readSafeWorkspaceTextFile(workspaceDir, '.pulld-incremental.patch')
+    : null
   const rawFullPatch = rawIncrementalPatch === null
     ? await readSafeWorkspaceTextFile(workspaceDir, '.pulld-diff.patch')
     : null
@@ -509,6 +513,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
         ctx.sandbox.workspaceDir,
         ctx.userPrompt,
         ctx.job.allowedOutputs,
+        { incremental: ctx.job.metadata?.incremental === true },
       )
       if (workspaceContextRes._tag === 'Err')
         return workspaceContextRes

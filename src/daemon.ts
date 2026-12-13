@@ -110,6 +110,7 @@ interface ActiveJobEntry {
   abortController: AbortController
   pids: Set<number>
   workspaceDir?: string
+  stopContainers?: () => Promise<void>
   toolBrokerToken?: string
   cancelled: boolean
   cancelReason?: string
@@ -985,6 +986,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     entry.cancelReason = reason
     entry.abortController.abort(new Error(reason))
     killTrackedProcesses(entry.pids)
+    void entry.stopContainers?.()
     wakeVerifyWaiter(entry, null)
     resolveAllPendingToolCalls(entry, reason)
   }
@@ -1173,6 +1175,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       }
       sandbox = sandboxResult.value
       entry.workspaceDir = sandbox.paths.workspaceDir
+      entry.stopContainers = sandbox.stopContainers
 
       const jobStartedAtMs = Date.now()
       const resolveDriverModel = (driverId: ConcreteAgentBackend): string | undefined => {
@@ -1233,6 +1236,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         entry.timedOut = true
         entry.abortController.abort(new Error(`Job timed out after ${job.limits.timeoutSec}s`))
         killTrackedProcesses(entry.pids)
+        void entry.stopContainers?.()
         wakeVerifyWaiter(entry, null)
         resolveAllPendingToolCalls(entry, `Job timed out after ${job.limits.timeoutSec}s.`)
       }, job.limits.timeoutSec * 1000)
@@ -1366,6 +1370,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                 }
                 sandbox = freshSandboxResult.value
                 entry.workspaceDir = sandbox.paths.workspaceDir
+                entry.stopContainers = sandbox.stopContainers
 
                 if (localToolBroker) {
                   const previousBroker = localToolBroker

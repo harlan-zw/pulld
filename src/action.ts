@@ -2986,8 +2986,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
     ? (repoConfig.classifierMode ?? 'observe')
     : undefined
-  const effectiveMetadata: JsonObject | undefined = effectiveClassifierMode !== undefined
-    ? { ...(options.metadata ?? {}), classifierMode: effectiveClassifierMode }
+  const hasIncrementalDiff = Boolean(incrementalDiffText)
+  const effectiveMetadata: JsonObject | undefined = (effectiveClassifierMode !== undefined || hasIncrementalDiff)
+    ? {
+        ...(options.metadata ?? {}),
+        ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
+        ...(hasIncrementalDiff ? { incremental: true } : {}),
+      }
     : options.metadata
 
   const jobSpec: JobSpec = {

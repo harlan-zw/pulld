@@ -779,7 +779,12 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         return emitError(sandboxRes.error, command.json)
 
       const sandboxBackend = sandboxRes.value
-      const drivers = createDefaultDrivers({ env, profile, sandboxed: sandboxBackend !== 'none' })
+      const drivers = createDefaultDrivers({
+        env,
+        profile,
+        sandboxed: sandboxBackend !== 'none',
+        ...(sandboxBackend === 'docker' && dockerImage ? { dockerImage } : {}),
+      })
       const bwrapAvailable = sandboxBackend === 'bwrap'
       const sandboxLabel = sandboxBackend === 'none'
         ? (outerSandbox ? 'delegated (outer sandbox)' : 'DISABLED (--unsafe-no-sandbox)')

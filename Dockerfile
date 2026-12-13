@@ -13,7 +13,7 @@ COPY tsconfig.json tsconfig.build.json tsconfig.consumer.json build.config.ts ./
 COPY bin ./bin
 COPY src ./src
 COPY scripts ./scripts
-COPY test/fixtures/public-consumer.js ./test/fixtures/public-consumer.js
+COPY test/fixtures/public-consumer.ts ./test/fixtures/public-consumer.ts
 
 RUN pnpm build && pnpm prune --prod
 

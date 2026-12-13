@@ -1,11 +1,15 @@
 import type { DaemonProfile } from '../profile.ts'
 import type { AgentBackend, ConcreteAgentBackend, DaemonDriverStatus } from '../protocol.ts'
 import type { AgentDriver } from './types.ts'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { createAgyDriver } from './agy.ts'
 import { createClaudeDriver } from './claude.ts'
 import { createCodexDriver } from './codex.ts'
 import { createHttpDriver } from './http.ts'
 import { createOpenCodeDriver } from './opencode.ts'
+
+const execFileAsync = promisify(execFile)
 
 export { claudeEnvironment } from '../claude-environment.ts'
 export { checkClaudeAuthentication, withClaudeReadiness } from '../claude-readiness.ts'
@@ -39,11 +43,74 @@ export type {
   WorkspaceGitBaseline,
 } from './types.ts'
 
+export type DockerBinaryProbeFn = (
+  image: string,
+  binary: string,
+  signal?: AbortSignal,
+) => Promise<{ ready: boolean, detail: string }>
+
 export interface DefaultDriversOptions {
   env?: NodeJS.ProcessEnv
   profile?: Pick<DaemonProfile, 'defaultAgent' | 'driverOrder' | 'models'>
   /** True when the daemon runs jobs inside a per-job OS sandbox. */
   sandboxed?: boolean
+  /** When set (--sandbox docker), probe CLI drivers inside this Docker image instead of host PATH. */
+  dockerImage?: string
+  /** Optional probe override for testing Docker-backed driver probes. */
+  probeDockerBinary?: DockerBinaryProbeFn
+}
+
+export async function probeBinaryInDockerImage(
+  image: string,
+  binary: string,
+  signal?: AbortSignal,
+): Promise<{ ready: boolean, detail: string }> {
+  if (signal?.aborted)
+    return { ready: false, detail: 'Probe cancelled.' }
+  if (!/^[\w.-]+$/.test(binary))
+    return { ready: false, detail: `Invalid binary name "${binary}".` }
+  return execFileAsync(
+    'docker',
+    ['run', '--rm', '--entrypoint', '/bin/sh', image, '-c', `command -v ${binary}`],
+    {
+      encoding: 'utf8',
+      timeout: 10_000,
+      ...(signal ? { signal } : {}),
+    },
+  ).then(
+    () => ({ ready: true, detail: `Available in Docker image ${image}.` }),
+    () => ({ ready: false, detail: `CLI "${binary}" not found in Docker image "${image}".` }),
+  )
+}
+
+function withDockerImageProbe(
+  driver: AgentDriver,
+  dockerImage: string,
+  env: NodeJS.ProcessEnv,
+  probeFn: DockerBinaryProbeFn,
+): AgentDriver {
+  return {
+    ...driver,
+    async probe(signal?: AbortSignal): Promise<DaemonDriverStatus> {
+      if (signal?.aborted)
+        return { kind: driver.id, id: driver.id, ready: false, detail: 'Probe cancelled.' }
+      if (driver.id === 'codex' && !env.OPENAI_API_KEY?.trim() && !env.CODEX_API_KEY?.trim()) {
+        return {
+          kind: 'codex',
+          id: 'codex',
+          ready: false,
+          detail: 'Codex inside a per-job sandbox requires OPENAI_API_KEY or CODEX_API_KEY (operator auth.json is never copied into job sandboxes).',
+        }
+      }
+      const checked = await probeFn(dockerImage, driver.id, signal)
+      return {
+        kind: driver.id,
+        id: driver.id,
+        ready: checked.ready,
+        detail: checked.detail,
+      }
+    },
+  }
 }
 
 export function isHttpDriverEnabled(
@@ -64,15 +131,20 @@ export function isHttpDriverEnabled(
 export function createDefaultDrivers(options?: DefaultDriversOptions): AgentDriver[] {
   const effectiveEnv = options?.env ?? process.env
   const driverOptions = options?.env !== undefined ? { env: options.env } : {}
-  const drivers: AgentDriver[] = [
+  const dockerImage = options?.dockerImage?.trim()
+  const probeFn = options?.probeDockerBinary ?? probeBinaryInDockerImage
+  const cliDrivers: AgentDriver[] = [
     createClaudeDriver(driverOptions),
     createCodexDriver({
       ...driverOptions,
-      ...(options?.sandboxed ? { sandboxed: true } : {}),
+      ...(options?.sandboxed || dockerImage ? { sandboxed: true } : {}),
     }),
     createAgyDriver(driverOptions),
     createOpenCodeDriver(driverOptions),
   ]
+  const drivers = dockerImage
+    ? cliDrivers.map(driver => withDockerImageProbe(driver, dockerImage, effectiveEnv, probeFn))
+    : cliDrivers
   if (isHttpDriverEnabled(effectiveEnv, options?.profile))
     drivers.push(createHttpDriver(driverOptions))
   return drivers

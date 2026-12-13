@@ -1757,9 +1757,15 @@ describe('http driver', () => {
           usage: { prompt_tokens: 200, completion_tokens: 50 },
         }), { status: 200 })
       }
-      if (callIdx === 5)
+      if (callIdx === 5) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: VALID_COMMENT_BLOCK }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 220, completion_tokens: 55 },
+        }), { status: 200 })
+      }
+      if (callIdx === 6)
         return new Response(JSON.stringify({ error: { message: 'rate limit exceeded' } }), { status: 429 })
-      if (callIdx === 6) {
+      if (callIdx === 7) {
         return new Response(JSON.stringify({
           choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'content_filter' }],
         }), { status: 200 })
@@ -1818,8 +1824,24 @@ describe('http driver', () => {
         expect(oversizedRes.error.message).toContain('complete diff coverage')
       }
 
+      // 1. Non-incremental review ignores any PR-committed .pulld-incremental.patch and uses .pulld-diff.patch
+      const { ctx: fullCtx } = makeContext({
+        trustTier: 'trusted',
+        job: makeJob({ allowedOutputs: ['comment', 'post_review'] }),
+        sandbox: { workspaceDir: wsDir, agentConfigDir: '/tmp/cfg', mcps: {} },
+      })
+      const fullRes = await driver.run(fullCtx)
+      expect(fullRes._tag).toBe('Ok')
+      const fullBody = requests[2]?.body as { messages: Array<{ role: string, content: string }> }
+      const fullUserMsg = fullBody.messages.find(m => m.role === 'user')?.content ?? ''
+      expect(fullUserMsg).toContain('### .pulld-diff.patch')
+      expect(fullUserMsg).toContain('+full')
+      expect(fullUserMsg).not.toContain('### .pulld-incremental.patch')
+
+      // 2. Trusted incremental review (metadata.incremental === true) prefers .pulld-incremental.patch
       const { ctx, events } = makeContext({
         trustTier: 'trusted',
+        job: makeJob({ allowedOutputs: ['comment', 'post_review'], metadata: { incremental: true } }),
         sandbox: { workspaceDir: wsDir, agentConfigDir: '/tmp/cfg', mcps: {} },
       })
       const runRes = await driver.run(ctx)
@@ -1830,17 +1852,15 @@ describe('http driver', () => {
       expect(runRes.value.sessionId).toMatch(/^http-/)
       expect(runRes.value.proposals).toHaveLength(1)
       expect(runRes.value.usage).toEqual({
-        inputTokens: 120,
-        outputTokens: 45,
-        cachedInputTokens: 30,
+        inputTokens: 200,
+        outputTokens: 50,
         costUsd: null,
       })
       expect(events.some(e => e.type === 'agent.log' && e.stream === 'text')).toBe(true)
-      expect(requests[2]?.url).toBe('http://127.0.0.1:11434/v1/chat/completions')
-      expect(requests[2]?.auth).toBe('Bearer sk-local-test')
+      expect(requests[3]?.url).toBe('http://127.0.0.1:11434/v1/chat/completions')
+      expect(requests[3]?.auth).toBe('Bearer sk-local-test')
 
-      // Hydrated user message includes untrusted workspace_context with preferred incremental patch & changed file
-      const runBody = requests[2]?.body as { messages: Array<{ role: string, content: string }> }
+      const runBody = requests[3]?.body as { messages: Array<{ role: string, content: string }> }
       const userMsg = runBody.messages.find(m => m.role === 'user')?.content ?? ''
       expect(userMsg).toContain('<workspace_context untrusted="true">')
       expect(userMsg).toContain('### .pulld-context.json')
@@ -1851,7 +1871,7 @@ describe('http driver', () => {
 
       const resumeRes = await driver.resume(ctx, runRes.value.sessionId!, VERIFY_FEEDBACK)
       expect(resumeRes._tag).toBe('Ok')
-      const resumeBody = requests[3]?.body as { model: string, messages: Array<{ role: string, content: string }> }
+      const resumeBody = requests[4]?.body as { model: string, messages: Array<{ role: string, content: string }> }
       expect(resumeBody.model).toBe('qwen2.5-coder:32b')
       expect(resumeBody.messages.map(m => m.role)).toEqual(['system', 'user', 'assistant', 'user'])
       expect(resumeBody.messages[3]?.content).toContain('FAIL test/foo.test.ts')
@@ -1878,7 +1898,7 @@ describe('http driver', () => {
     }
   })
 
-  it('registers http in createDefaultDrivers only when configured via env or profile so v1 relays remain compatible', () => {
+  it('registers http in createDefaultDrivers only when configured via env or profile and probes CLI binaries inside dockerImage when set', async () => {
     expect(createDefaultDrivers({ env: {} }).map(d => d.id)).toEqual(['claude', 'codex', 'agy', 'opencode'])
     expect(createDefaultDrivers({ env: { OLLAMA_HOST: '127.0.0.1:11434' } }).map(d => d.id)).toContain('http')
     expect(createDefaultDrivers({ env: { PULLD_HTTP_BASE_URL: 'https://api.example.com/v1' } }).map(d => d.id)).toContain('http')
@@ -1886,6 +1906,27 @@ describe('http driver', () => {
       env: {},
       profile: { defaultAgent: 'http', driverOrder: ['claude'], models: {} },
     }).map(d => d.id)).toContain('http')
+
+    const probedPairs: Array<{ image: string, binary: string }> = []
+    const dockerDrivers = createDefaultDrivers({
+      env: {},
+      dockerImage: 'my/agent-image:2',
+      probeDockerBinary: async (image, binary) => {
+        probedPairs.push({ image, binary })
+        return binary === 'claude'
+          ? { ready: true, detail: `Available in Docker image ${image}.` }
+          : { ready: false, detail: `CLI "${binary}" not found in Docker image "${image}".` }
+      },
+    })
+    const statuses = await probeAllDrivers(dockerDrivers)
+    expect(statuses.find(s => s.kind === 'claude')?.ready).toBe(true)
+    expect(statuses.find(s => s.kind === 'opencode')?.ready).toBe(false)
+    // Codex without API key fails closed before even probing Docker binary
+    expect(statuses.find(s => s.kind === 'codex')?.ready).toBe(false)
+    expect(statuses.find(s => s.kind === 'codex')?.detail).toContain('OPENAI_API_KEY')
+    expect(probedPairs).toContainEqual({ image: 'my/agent-image:2', binary: 'claude' })
+    expect(probedPairs).toContainEqual({ image: 'my/agent-image:2', binary: 'opencode' })
+    expect(probedPairs.some(p => p.binary === 'codex')).toBe(false)
   })
 })
 

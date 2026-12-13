@@ -554,6 +554,7 @@ export interface DockerSandboxOptions {
   sessionDir?: string
   trustTier: TrustTier
   dockerImage: string
+  containerName?: string
   extraRoBinds?: ReadonlyArray<{ host: string, guest?: string }>
   writableAuthDirs?: ReadonlyArray<string>
   unshareNet?: boolean
@@ -887,6 +888,9 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   const lines: string[] = [
     '(version 1)',
     '(allow default)',
+    '(deny signal)',
+    '(allow signal (target same-sandbox))',
+    '(allow signal (target self))',
     '(deny file-read*)',
   ]
 
@@ -969,6 +973,7 @@ export function buildDockerCommand(
     'run',
     '--rm',
     '-i',
+    ...(options.containerName?.trim() ? ['--name', options.containerName.trim()] : []),
     '--read-only',
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
@@ -1274,6 +1279,18 @@ export async function captureWorkspaceDiff(
   }
 }
 
+export async function removeDockerContainer(
+  containerName: string,
+  execImpl: typeof execFileAsync = execFileAsync,
+): Promise<void> {
+  const trimmed = containerName.trim()
+  if (!trimmed || !/^[a-z0-9][\w.-]{0,127}$/i.test(trimmed))
+    return
+  await execImpl('docker', ['rm', '-f', trimmed], { timeout: 5_000 }).catch(() => {
+    // Container may already have exited and been removed by --rm.
+  })
+}
+
 export interface PrepareSandboxOptions {
   job: JobSpec
   profile: DaemonProfile
@@ -1283,6 +1300,7 @@ export interface PrepareSandboxOptions {
   dockerImage?: string
   requireSandbox?: boolean
   baseTempDir?: string
+  removeContainer?: (containerName: string) => Promise<void>
 }
 
 export interface PreparedSandbox {
@@ -1291,6 +1309,8 @@ export interface PreparedSandbox {
   workspaceDir: string
   gitBaseline?: WorkspaceGitBaseline
   sandboxBackend: SandboxBackend
+  dockerContainers: readonly string[]
+  stopContainers: () => Promise<void>
   cleanup: () => Promise<void>
 }
 
@@ -1431,7 +1451,21 @@ export async function prepareJobSandbox(
   const agentConfigDir = join(rootDir, 'agent-config')
   const sessionDir = join(rootDir, 'session')
 
+  const activeDockerContainers: string[] = []
+  const removeContainerFn = options.removeContainer ?? (name => removeDockerContainer(name))
+
+  const stopContainers = async (): Promise<void> => {
+    if (activeDockerContainers.length === 0)
+      return
+    const toRemove = [...activeDockerContainers]
+    activeDockerContainers.length = 0
+    await Promise.all(toRemove.map(name => removeContainerFn(name).catch(() => {
+      // Best-effort container cleanup on cancellation or sandbox teardown.
+    })))
+  }
+
   const cleanup = async (): Promise<void> => {
+    await stopContainers()
     await rm(rootDir, { recursive: true, force: true })
   }
 
@@ -1481,6 +1515,19 @@ export async function prepareJobSandbox(
         return symlinkCheck
 
       await stripUntrustedWorkspaceArtifacts(workspaceDir)
+
+      // Strip PR-committed review diff/context artifacts on untrusted jobs, and strip any
+      // PR-committed .pulld-incremental.patch whenever the job was not marked incremental.
+      if (options.job.trustTier === 'untrusted') {
+        await Promise.all([
+          rm(join(workspaceDir, '.pulld-diff.patch'), { force: true }),
+          rm(join(workspaceDir, '.pulld-incremental.patch'), { force: true }),
+          rm(join(workspaceDir, '.pulld-context.json'), { force: true }),
+        ])
+      }
+      else if (options.job.metadata?.incremental !== true) {
+        await rm(join(workspaceDir, '.pulld-incremental.patch'), { force: true })
+      }
     }
 
     let gitBaseline: WorkspaceGitBaseline | undefined
@@ -1546,14 +1593,19 @@ export async function prepareJobSandbox(
     }
     else if (effectiveBackend === 'docker') {
       const dockerImage = options.dockerImage!.trim()
-      wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
-        buildDockerCommand({
+      const safeJobSlug = options.job.id.replace(/[^\w.-]/g, '-').slice(0, 32) || 'job'
+      wrapCommand = (command: string, args: string[], env: Record<string, string>) => {
+        const containerName = `pulld-${safeJobSlug}-${randomUUID().slice(0, 8)}`
+        activeDockerContainers.push(containerName)
+        return buildDockerCommand({
           workspaceDir,
           agentConfigDir,
           sessionDir,
           trustTier: options.job.trustTier,
           dockerImage,
+          containerName,
         }, command, args, env)
+      }
     }
 
     const paths: DriverSandboxPaths = {
@@ -1573,6 +1625,10 @@ export async function prepareJobSandbox(
       workspaceDir,
       ...(gitBaseline ? { gitBaseline } : {}),
       sandboxBackend: effectiveBackend,
+      get dockerContainers() {
+        return [...activeDockerContainers]
+      },
+      stopContainers,
       cleanup,
     })
   }

@@ -661,6 +661,8 @@ describe('prepareJobSandbox', () => {
       await writeFile(join(dir, 'generated.txt'), 'initial-ignored\n', 'utf8')
       await writeFile(join(dir, 'src/app.ts'), 'export const value = 1\n', 'utf8')
       await writeFile(join(dir, '.pulld-context.json'), '{"pr":1}\n', 'utf8')
+      await writeFile(join(dir, '.pulld-diff.patch'), 'diff --git a/src/app.ts b/src/app.ts\n', 'utf8')
+      await writeFile(join(dir, '.pulld-incremental.patch'), 'fake pr-committed incremental patch\n', 'utf8')
     })
 
     const trustedRes = await prepareJobSandbox({
@@ -683,6 +685,9 @@ describe('prepareJobSandbox', () => {
         // workspaceDir MUST have zero .git directory so agents cannot tamper with git config
         expect(existsSync(join(workspaceDir, '.git'))).toBe(false)
         expect(existsSync(join(gitBaseline!.gitDir, 'hooks'))).toBe(false)
+        // Non-incremental trusted job strips any PR-committed .pulld-incremental.patch while keeping trusted .pulld-diff.patch
+        expect(existsSync(join(workspaceDir, '.pulld-diff.patch'))).toBe(true)
+        expect(existsSync(join(workspaceDir, '.pulld-incremental.patch'))).toBe(false)
 
         const mcpStat = await stat(paths.mcpConfigPath!)
         expect(mcpStat.mode & 0o777).toBe(0o600)
@@ -756,9 +761,29 @@ describe('prepareJobSandbox', () => {
       try {
         expect(untrustedRes.value.paths.gitBaseline).toBeUndefined()
         expect(existsSync(join(untrustedRes.value.workspaceDir, '.git'))).toBe(false)
+        // Untrusted archive strips PR-committed .pulld-* review artifacts
+        expect(existsSync(join(untrustedRes.value.workspaceDir, '.pulld-diff.patch'))).toBe(false)
+        expect(existsSync(join(untrustedRes.value.workspaceDir, '.pulld-incremental.patch'))).toBe(false)
+        expect(existsSync(join(untrustedRes.value.workspaceDir, '.pulld-context.json'))).toBe(false)
       }
       finally {
         await untrustedRes.value.cleanup()
+      }
+    }
+
+    // Trusted incremental review preserves .pulld-incremental.patch
+    const incrementalRes = await prepareJobSandbox({
+      job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review'], metadata: { incremental: true } }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      snapshotArchive: archive,
+    })
+    expect(incrementalRes._tag).toBe('Ok')
+    if (incrementalRes._tag === 'Ok') {
+      try {
+        expect(existsSync(join(incrementalRes.value.workspaceDir, '.pulld-incremental.patch'))).toBe(true)
+      }
+      finally {
+        await incrementalRes.value.cleanup()
       }
     }
   })
@@ -795,6 +820,10 @@ describe('prepareJobSandbox', () => {
       homeDir: hostHome,
     })
     expect(profile).toContain('(version 1)')
+    // Must restrict signals to same-sandbox/self so jobs cannot signal the daemon or sibling jobs
+    expect(profile).toContain('(deny signal)')
+    expect(profile).toContain('(allow signal (target same-sandbox))')
+    expect(profile).toContain('(allow signal (target self))')
     // Must deny ALL file reads globally first before selectively allowing only scoped paths
     const globalDenyReadIdx = profile.indexOf('(deny file-read*)')
     const allowReadIdx = profile.indexOf('(allow file-read*')
@@ -872,6 +901,35 @@ describe('prepareJobSandbox', () => {
     expect(dockerCmd.args).not.toContain('HOME')
     // Explicit --entrypoint overrides Dockerfile's ENTRYPOINT ["pulld"]
     expect(dockerCmd.args.slice(-5)).toEqual(['--entrypoint', 'codex', 'custom/pulld:v1', 'exec', '-'])
+
+    // Docker sandbox tracks unique container names per turn and removes them on cleanup/cancellation
+    const removedContainers: string[] = []
+    const dockerSandbox = await prepareJobSandbox({
+      job: makeJob({ id: 'job-docker-track', trustTier: 'trusted', allowedOutputs: ['comment'] }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend: 'docker',
+      dockerImage: 'custom/pulld:v1',
+      removeContainer: async (name) => {
+        removedContainers.push(name)
+      },
+    })
+    expect(dockerSandbox._tag).toBe('Ok')
+    if (dockerSandbox._tag === 'Ok') {
+      const wrapped1 = dockerSandbox.value.paths.wrapCommand!('claude', ['--print'], {})
+      const wrapped2 = dockerSandbox.value.paths.wrapCommand!('claude', ['--print'], {})
+      const nameIdx1 = wrapped1.args.indexOf('--name')
+      const nameIdx2 = wrapped2.args.indexOf('--name')
+      expect(nameIdx1).toBeGreaterThan(-1)
+      expect(nameIdx2).toBeGreaterThan(-1)
+      const name1 = wrapped1.args[nameIdx1 + 1]!
+      const name2 = wrapped2.args[nameIdx2 + 1]!
+      expect(name1).not.toBe(name2)
+      expect(dockerSandbox.value.dockerContainers).toEqual([name1, name2])
+
+      await dockerSandbox.value.cleanup()
+      expect(removedContainers).toEqual([name1, name2])
+      expect(dockerSandbox.value.dockerContainers).toEqual([])
+    }
   })
 
   it('detectSandboxBackend selects OS backend or fails closed unless unsafeNoSandbox or outerSandbox is set', () => {
