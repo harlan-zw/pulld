@@ -1914,4 +1914,207 @@ describe('cloudflare DO Relay v1', () => {
     expect(health.providers.find(p => p.kind === 'codex')?.trustTiers).toEqual(['trusted'])
     expect(health.providers.find(p => p.kind === 'claude')?.trustTiers).toBeUndefined()
   })
+
+  it('evicts stale half-open daemon sockets sharing daemonId on authenticated DaemonHello', async () => {
+    const h = await createRelayHarness()
+
+    const ws1 = await h.connectDaemon({
+      daemonId: 'daemon-reconnect-01',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    // Simulate a half-open socket (still OPEN on relay side when daemon reconnects with ws2).
+    const ws2 = await h.connectDaemon({
+      daemonId: 'daemon-reconnect-01',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    expect(ws1.client.readyState).toBe(WebSocket.CLOSED)
+    expect(ws1.client.closeCode).toBe(4009)
+    expect(ws2.client.readyState).toBe(WebSocket.OPEN)
+
+    const psRes = await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    expect(psRes.status).toBe(200)
+    const ps = await psRes.json() as { daemons: DaemonStatus[] }
+    expect(ps.daemons).toHaveLength(1)
+    expect(ps.daemons[0]?.daemonId).toBe('daemon-reconnect-01')
+
+    const createRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_evict_half_open_01' })),
+    })
+    expect(createRes.status).toBe(201)
+    expect(ws1.frames().some(f => f._tag === 'JobAssign')).toBe(false)
+    expect(ws2.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_evict_half_open_01')).toBe(true)
+
+    // Legacy daemon (omits activeJobIds) reconnecting over a half-open socket with a running job at concurrency 1
+    // must fail the stranded job during eviction reconciliation and dispatch the next queued job.
+    const legacyWs1 = await h.connectDaemon({
+      daemonId: 'daemon-legacy-01',
+      maxConcurrency: 1,
+      drivers: [{ kind: 'codex', id: 'codex', ready: true }],
+    })
+    const firstJobRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_legacy_running_01', backend: 'codex' })),
+    })
+    expect(firstJobRes.status).toBe(201)
+    expect(legacyWs1.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_legacy_running_01')).toBe(true)
+
+    const queuedJobRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_legacy_queued_02', backend: 'codex' })),
+    })
+    expect(queuedJobRes.status).toBe(201)
+
+    const legacyWs2 = await h.connectDaemon({
+      daemonId: 'daemon-legacy-01',
+      maxConcurrency: 1,
+      drivers: [{ kind: 'codex', id: 'codex', ready: true }],
+    })
+    expect(legacyWs1.client.readyState).toBe(WebSocket.CLOSED)
+    expect(legacyWs2.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_legacy_queued_02')).toBe(true)
+    const legacyPs = await (await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })).json() as { jobs: JobSummary[] }
+    expect(legacyPs.jobs.find(j => j.id === 'job_legacy_running_01')?.state).toBe('failed')
+    expect(legacyPs.jobs.find(j => j.id === 'job_legacy_queued_02')?.state).toBe('running')
+  })
+
+  it('returns 403 authorization_error when allowedOutputs clamps to empty instead of persisting a wedged queued job', async () => {
+    const h = await createRelayHarness()
+
+    const createRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_empty_clamped_01',
+        trustTier: 'untrusted',
+        allowedOutputs: ['propose_patch', 'enable_auto_merge'],
+      })),
+    })
+    expect(createRes.status).toBe(403)
+    const body = await createRes.json() as { ok: boolean, error: { code: string } }
+    expect(body.ok).toBe(false)
+    expect(body.error.code).toBe('authorization_error')
+
+    const psRes = await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    const ps = await psRes.json() as { jobs: JobSummary[] }
+    expect(ps.jobs.some(j => j.id === 'job_empty_clamped_01')).toBe(false)
+  })
+
+  it('returns safe optional prNumber, issueNumber, and runUrl deep-link fields on /v1/ps without leaking secrets or raw prompts', async () => {
+    const key = await createRsaTestKey('kid-ps-links-1')
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).includes('/ps-links-jwks')) {
+        return new Response(JSON.stringify({ keys: [key.jwk] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      throw new Error(`Unexpected fetch: ${String(url)}`)
+    })
+
+    const h = await createRelayHarness({
+      PULLD_OIDC_JWKS_URL: 'https://oidc.example.com/ps-links-jwks',
+    })
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    const oidcJwt = await signJwt(
+      key.privateKey,
+      { alg: 'RS256', kid: key.kid },
+      {
+        iss: DEFAULT_GITHUB_OIDC_ISSUER,
+        aud: RELAY_ORIGIN,
+        sub: 'repo:harlan-zw/pulld:ref:refs/heads/main',
+        repository: 'harlan-zw/pulld',
+        repository_owner: 'harlan-zw',
+        actor: 'harlan-zw',
+        event_name: 'pull_request',
+        run_id: '987654321',
+        iat: nowSec - 10,
+        nbf: nowSec - 10,
+        exp: nowSec + 300,
+      },
+    )
+
+    const oidcCreate = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${oidcJwt}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_ps_links_oidc',
+        repo: {
+          owner: 'harlan-zw',
+          name: 'pulld',
+          headSha: 'a'.repeat(40),
+          prNumber: 126,
+        },
+        prompt: 'TOP_SECRET_PROMPT_VALUE',
+      })),
+    })
+    expect(oidcCreate.status).toBe(201)
+
+    const issueCreate = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_ps_links_issue',
+        repo: {
+          owner: 'harlan-zw',
+          name: 'pulld',
+          headSha: 'b'.repeat(40),
+          issueNumber: 88,
+        },
+        metadata: {
+          runUrl: 'https://evil.example/harlan-zw/pulld/actions/runs/123?token=leak',
+        },
+      })),
+    })
+    expect(issueCreate.status).toBe(201)
+
+    const psRes = await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    expect(psRes.status).toBe(200)
+    const psRaw = await psRes.text()
+    expect(psRaw).not.toContain('TOP_SECRET_PROMPT_VALUE')
+    expect(psRaw).not.toContain('token=leak')
+
+    const ps = JSON.parse(psRaw) as { jobs: JobSummary[] }
+    const oidcJob = ps.jobs.find(j => j.id === 'job_ps_links_oidc')
+    expect(oidcJob?.prNumber).toBe(126)
+    expect(oidcJob?.issueNumber).toBeUndefined()
+    expect(oidcJob?.runUrl).toBe('https://github.com/harlan-zw/pulld/actions/runs/987654321')
+
+    const issueJob = ps.jobs.find(j => j.id === 'job_ps_links_issue')
+    expect(issueJob?.issueNumber).toBe(88)
+    expect(issueJob?.prNumber).toBeUndefined()
+    expect(issueJob?.runUrl).toBeUndefined()
+  })
 })

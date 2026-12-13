@@ -1146,6 +1146,8 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
       const method = init?.method ?? 'GET'
       if (method === 'GET' && url.includes('/pulls?state=open'))
         return new Response('[]', { status: 200 })
+      if (method === 'GET' && url.includes('/git/ref/heads/'))
+        return new Response('{}', { status: 404 })
       mutations.push(`${method} ${url}`)
       return new Response('{}', { status: 500 })
     })
@@ -1749,7 +1751,7 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
       bwrapAvailable: false,
     })
     expect(dirRetargetVerify.passed).toBe(false)
-    expect(dirRetargetVerify.output).toContain('Blocked by manifest guard')
+    expect(dirRetargetVerify.output).toContain('non-regular file mode')
     expect(dirRetargetVerify.output).not.toContain('SHOULD_NOT_RUN')
 
     const dirRetargetPublisher = createSafeOutputsPublisher({
@@ -2006,5 +2008,40 @@ describe('publisher propose_patch manifest-guard enforcement', () => {
     if (stageSyntaxPublishRes._tag === 'Err')
       expect(stageSyntaxPublishRes.error._tag).toBe('Authorization')
     expect(mutations).toHaveLength(0)
+  })
+
+  it('rejects non-regular file modes and escaped symlink aliases on non-manifest paths during verify', async () => {
+    // 1. Editing a tracked non-manifest symlink (120000) must fail verify even though it is not a guarded manifest.
+    const symlinkRepo = await makeTempGitRepo({ 'notes.txt': 'hello\n' })
+    await symlink('notes.txt', join(symlinkRepo, 'alias.txt'))
+    await execFileAsync('git', ['add', 'alias.txt'], { cwd: symlinkRepo })
+    await execFileAsync('git', ['commit', '-m', 'add non-manifest symlink'], { cwd: symlinkRepo })
+
+    const editSymlinkDiff = [
+      'diff --git a/alias.txt b/alias.txt',
+      '--- a/alias.txt',
+      '+++ b/alias.txt',
+      '@@ -1 +1 @@',
+      '-notes.txt',
+      '\\ No newline at end of file',
+      '+/etc/passwd',
+      '\\ No newline at end of file',
+      '',
+    ].join('\n')
+
+    const nonManifestSymlinkVerify = await defaultVerifyPatch({
+      round: 1,
+      proposal: { type: 'propose_patch', title: 'edit non-manifest symlink', body: 'Body', diff: editSymlinkDiff },
+      verifyCommand: 'echo SHOULD_NOT_RUN',
+      workspaceDir: symlinkRepo,
+      bwrapAvailable: false,
+    })
+    expect(nonManifestSymlinkVerify.passed).toBe(false)
+    expect(nonManifestSymlinkVerify.output).not.toContain('SHOULD_NOT_RUN')
+
+    // 2. Preserving literal a/ and b/ directory prefixes in isProtectedPath without double-stripping.
+    expect(isProtectedPath('a/b/secret.ts', ['a/b/**'])).toBe(true)
+    expect(isProtectedPath('a/a/secret.ts', ['a/a/**'])).toBe(true)
+    expect(isProtectedPath('a/safe.ts', ['safe.ts'])).toBe(false)
   })
 })

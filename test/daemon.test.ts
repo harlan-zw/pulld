@@ -1864,4 +1864,182 @@ describe('startPulldDaemon', () => {
       await overlapHandle.stop()
     }
   })
+
+  it('redacts toolBrokerToken and truncates oversized job.completed.message to 4096 chars', async () => {
+    const sockets: MockWebSocket[] = []
+    let capturedToken = ''
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx) => {
+        capturedToken = ctx.toolBroker?.token ?? ''
+        return err({
+          _tag: 'Permanent',
+          message: `Broker token ${capturedToken} leaked in error: ${'x'.repeat(6000)}`,
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-completed-scrub',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-scrub-completed-01',
+          trustTier: 'trusted',
+          allowedOutputs: ['comment'],
+          allowedTools: ['sentry_issues'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-scrub-completed-01' && f.event.type === 'job.completed'),
+      )
+
+      expect(capturedToken.length).toBeGreaterThan(16)
+      const completed = ws.sentFrames.find(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === 'job-scrub-completed-01' && f.event.type === 'job.completed',
+      )
+      expect(completed?.event.type).toBe('job.completed')
+      if (completed?.event.type === 'job.completed') {
+        expect(completed.event.status).toBe('failed')
+        expect(completed.event.message).toBeDefined()
+        expect(completed.event.message!).not.toContain(capturedToken)
+        expect(completed.event.message!).toContain('[REDACTED_PRIVATE]')
+        expect(completed.event.message!.length).toBeLessThanOrEqual(4096)
+      }
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it('fails closed when propose_patch omits diff while preserving legitimate empty proposals array as succeeded', async () => {
+    const sockets: MockWebSocket[] = []
+    let turnIndex = 0
+    const outputs = [
+      '```pulld-proposals\n{"proposals":[{"type":"propose_patch","title":"Fix bug","body":"Details"}]}\n```',
+      '```pulld-proposals\n{"proposals":[]}\n```',
+    ]
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async () => ok({ finalText: outputs[turnIndex++] ?? '', proposals: [] }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-omitted-diff',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      for (const jobId of ['job-omitted-diff-01', 'job-empty-noop-02']) {
+        ws.receiveFromRelay({
+          _tag: 'JobAssign',
+          job: makeJob({
+            id: jobId,
+            trustTier: 'trusted',
+            allowedOutputs: ['propose_patch', 'comment'],
+            limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+          }),
+        })
+        await waitFor(() =>
+          ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === jobId && f.event.type === 'job.completed'),
+        )
+      }
+
+      const omittedDiffCompleted = ws.sentFrames.find(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === 'job-omitted-diff-01' && f.event.type === 'job.completed',
+      )
+      expect(omittedDiffCompleted?.event.type).toBe('job.completed')
+      if (omittedDiffCompleted?.event.type === 'job.completed') {
+        expect(omittedDiffCompleted.event.status).toBe('failed')
+        expect(omittedDiffCompleted.event.message).toContain('propose_patch')
+      }
+
+      const emptyNoopCompleted = ws.sentFrames.find(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === 'job-empty-noop-02' && f.event.type === 'job.completed',
+      )
+      expect(emptyNoopCompleted?.event.type).toBe('job.completed')
+      if (emptyNoopCompleted?.event.type === 'job.completed')
+        expect(emptyNoopCompleted.event.status).toBe('succeeded')
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it('stops reconnecting when closed with superseded daemon code 4009', async () => {
+    vi.useFakeTimers()
+    const sockets: MockWebSocket[] = []
+    const logs: string[] = []
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async () => ok({ finalText: '', proposals: [] }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-superseded-01',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      onLog: line => logs.push(line),
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      expect(sockets).toHaveLength(1)
+      sockets[0]!.open()
+      sockets[0]!.close(4009, 'Superseded by newer daemon connection.')
+
+      await vi.advanceTimersByTimeAsync(35_000)
+      expect(sockets).toHaveLength(1)
+      expect(logs.some(line => line.includes('4009') && line.includes('stopping reconnect'))).toBe(true)
+    }
+    finally {
+      vi.useRealTimers()
+      await handle.stop()
+    }
+  })
 })

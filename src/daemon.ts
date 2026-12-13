@@ -27,6 +27,7 @@ import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
   clampToolDescriptorsForTrustTier,
+  DAEMON_SUPERSEDED_CLOSE_CODE,
   inferBackendFromModel,
   isValidToolName,
   MAX_SNAPSHOT_BYTES,
@@ -44,6 +45,7 @@ const RECONNECT_MIN_MS = 1000
 const RECONNECT_MAX_MS = 30_000
 const STOP_DRAIN_TIMEOUT_MS = 10_000
 const MAX_AGENT_LOG_CHARS = 8192
+const MAX_JOB_COMPLETED_MESSAGE_CHARS = 4096
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 35_000
 const DEFAULT_RECONNECT_GRACE_MS = 30_000
 const MAX_PENDING_OUTBOUND_FRAMES = 256
@@ -546,8 +548,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
   }
 
-  const emitJobEvent = (jobId: string, event: JobEventPayload): void => {
-    const jobScrubber = getJobScrubberOpts(jobId)
+  const emitJobEvent = (jobId: string, event: JobEventPayload, scrubberOverride?: ScrubberOptions): void => {
+    const jobScrubber = scrubberOverride ?? getJobScrubberOpts(jobId)
     let scrubbed: JobEventPayload = event
     if (event.type === 'agent.log') {
       const workspaceDir = activeJobs.get(jobId)?.workspaceDir
@@ -568,7 +570,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     else if (event.type === 'job.completed' && event.message !== undefined) {
       scrubbed = {
         ...event,
-        message: redactSecrets(event.message, jobScrubber),
+        message: truncateOutput(redactSecrets(event.message, jobScrubber), MAX_JOB_COMPLETED_MESSAGE_CHARS),
       }
     }
     sendFrame({ _tag: 'DaemonEvent', jobId, event: scrubbed })
@@ -1338,13 +1340,21 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         if (effectiveProposals.length === 0 && trimmedFinalText.length > 0) {
           if (containsRawProposalsPayload(trimmedFinalText)) {
             const extraction = parseProposalsFromText(trimmedFinalText, clampedOutputs)
+            const failureReason = extraction._tag === 'Malformed'
+              ? extraction.reason
+              : (extraction._tag === 'Empty' && extraction.rejectedReasons && extraction.rejectedReasons.length > 0
+                  ? `Structured pulld-proposals block had no valid proposals: ${extraction.rejectedReasons.join('; ')}`
+                  : undefined)
             emitJobEvent(job.id, {
               type: 'agent.log',
               stream: 'system',
-              summary: extraction._tag === 'Malformed'
-                ? extraction.reason
-                : 'Structured pulld-proposals block produced no publishable proposals; raw output suppressed from PR comments.',
+              summary: failureReason
+                ?? 'Structured pulld-proposals block produced no publishable proposals; raw output suppressed from PR comments.',
             })
+            if (failureReason) {
+              finishWithStatus('failed', failureReason, totalUsage)
+              return
+            }
           }
           else if (clampedOutputs.includes('comment')) {
             if (job.repo.prNumber !== undefined) {
@@ -1436,11 +1446,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           log(`Sandbox cleanup failed for job ${job.id}: ${message}`)
         })
       }
+      const finalJobScrubber = getJobScrubberOpts(job.id)
       // Release the concurrency slot before notifying the relay so an immediate follow-up
       // JobAssign never races with activeJobs cleanup.
       activeJobs.delete(job.id)
       if (completionEvent)
-        emitJobEvent(job.id, completionEvent)
+        emitJobEvent(job.id, completionEvent, finalJobScrubber)
       entry.doneResolve()
     }
   }
@@ -1577,20 +1588,35 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       log('Relay WebSocket error encountered.')
     })
 
-    ws.addEventListener('close', () => {
-      if (currentWs === ws) {
-        currentWs = null
-        helloSent = false
-        if (!stopped && activeJobs.size > 0 && disconnectGraceTimer === null) {
-          disconnectGraceTimer = setTimeout(() => {
-            disconnectGraceTimer = null
-            if (!helloSent) {
-              for (const jobId of [...activeJobs.keys()])
-                cancelJob(jobId, 'Relay connection closed.')
-            }
-          }, reconnectGraceMs)
-          disconnectGraceTimer.unref()
+    ws.addEventListener('close', (event) => {
+      const closeCode = typeof (event as { code?: unknown }).code === 'number'
+        ? (event as { code: number }).code
+        : undefined
+      if (currentWs !== ws)
+        return
+      currentWs = null
+      helloSent = false
+      if (closeCode === DAEMON_SUPERSEDED_CLOSE_CODE) {
+        stopped = true
+        clearDisconnectGraceTimer()
+        if (reconnectTimer !== null) {
+          clearTimeout(reconnectTimer)
+          reconnectTimer = null
         }
+        log(`Daemon "${daemonId}" was superseded by a newer connection (code ${DAEMON_SUPERSEDED_CLOSE_CODE}); stopping reconnect loop.`)
+        for (const jobId of [...activeJobs.keys()])
+          cancelJob(jobId, 'Daemon connection superseded by a newer instance.')
+        return
+      }
+      if (!stopped && activeJobs.size > 0 && disconnectGraceTimer === null) {
+        disconnectGraceTimer = setTimeout(() => {
+          disconnectGraceTimer = null
+          if (!helloSent) {
+            for (const jobId of [...activeJobs.keys()])
+              cancelJob(jobId, 'Relay connection closed.')
+          }
+        }, reconnectGraceMs)
+        disconnectGraceTimer.unref()
       }
       if (!stopped)
         scheduleReconnect()

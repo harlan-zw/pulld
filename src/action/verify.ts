@@ -654,6 +654,22 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
         appliedEntries.push({ oldMode, newMode, path: filePath })
     }
 
+    const REGULAR_FILE_MODES = new Set(['000000', '100644', '100755'])
+    const nonRegularEntries = appliedEntries.filter(entry =>
+      !REGULAR_FILE_MODES.has(entry.oldMode) || !REGULAR_FILE_MODES.has(entry.newMode),
+    )
+    if (nonRegularEntries.length > 0) {
+      const details = nonRegularEntries.map((entry) => {
+        const label = isGuardedManifestPath(entry.path) ? 'non-regular manifest file mode' : 'non-regular file mode'
+        return `${entry.path}: ${label} (${entry.oldMode} -> ${entry.newMode})`
+      })
+      return {
+        passed: false,
+        output: `Blocked by protected path policy in verify round ${input.round}: ${details.join('; ')}.`,
+        ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+      }
+    }
+
     const collectTreeSnapshot = async (
       listArgs: string[],
       kind: 'ls-tree' | 'ls-files',
@@ -750,6 +766,15 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       }
     }
 
+    const escapedSymlinkAliases = symlinkAliases.filter(alias => alias.escaped)
+    if (escapedSymlinkAliases.length > 0) {
+      return {
+        passed: false,
+        output: `Blocked by protected path policy in verify round ${input.round}: symlink chain escapes repository root (${[...new Set(escapedSymlinkAliases.map(a => a.effectivePath))].slice(0, 5).join(', ')}).`,
+        ...(resolvedBaseSha ? { resolvedBaseSha } : {}),
+      }
+    }
+
     const blockedVerifyPaths = [
       ...changedPaths.filter(filePath => isProtectedPath(filePath, input.protectedPaths)),
       ...symlinkAliases
@@ -764,7 +789,6 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       }
     }
 
-    const REGULAR_FILE_MODES = new Set(['000000', '100644', '100755'])
     interface GuardedManifestEntry {
       oldMode: string
       newMode: string

@@ -1,7 +1,7 @@
 import type { GitHubAppAuth } from '../src/github-auth.ts'
 import type { SafeOutputProposal } from '../src/protocol.ts'
 import { execFile } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -487,7 +487,7 @@ describe('createSafeOutputsPublisher', () => {
       '-m',
       'fix: handle null value',
     ])
-    expect(gitCalls[7]).toEqual(['push', '--force-with-lease', 'origin', 'HEAD:refs/heads/pulld/fix-null-check'])
+    expect(gitCalls[7]).toEqual(['push', '--force-with-lease=refs/heads/pulld/fix-null-check:', 'origin', 'HEAD:refs/heads/pulld/fix-null-check'])
 
     const createPrCall = httpCalls.find(c => c.method === 'POST' && c.url.endsWith('/pulls'))
     expect(createPrCall?.auth).toBe('Bearer ghs_harlan_app_minted_token_999')
@@ -1994,6 +1994,8 @@ describe('createSafeOutputsPublisher', () => {
       const method = init?.method ?? 'GET'
       if (method === 'GET' && url.includes('/pulls?state=open'))
         return new Response('[]', { status: 200 })
+      if (method === 'GET' && url.includes('/git/ref/heads/'))
+        return new Response('{}', { status: 404 })
       fetchMutations.push(`${method} ${url}`)
       return new Response('{}', { status: 500 })
     })
@@ -3697,6 +3699,426 @@ describe('createSafeOutputsPublisher', () => {
         expect(selfBaseRes.error.message).toContain('cannot equal baseBranch')
       }
       expect(rejectFetch).not.toHaveBeenCalled()
+    }
+    finally {
+      await rm(rootDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects existing symlink edits, non-canonical symlink modes, gitlinks, and escaped symlink aliases on non-manifest paths', async () => {
+    const modeVariants = [
+      {
+        label: 'existing symlink edit via index 120000',
+        diff: [
+          'diff --git a/docs/link b/docs/link',
+          'index 1111111..2222222 120000',
+          '--- a/docs/link',
+          '+++ b/docs/link',
+          '@@ -1 +1 @@',
+          '-README.md',
+          '+/etc/passwd',
+          '',
+        ].join('\n'),
+      },
+      {
+        label: 'non-canonical leading-zero symlink mode 0120000',
+        diff: [
+          'diff --git a/docs/link b/docs/link',
+          'new file mode 0120000',
+          '--- /dev/null',
+          '+++ b/docs/link',
+          '@@ -0,0 +1 @@',
+          '+/etc/passwd',
+          '',
+        ].join('\n'),
+      },
+      {
+        label: 'non-canonical symlink mode 120777',
+        diff: [
+          'diff --git a/docs/link b/docs/link',
+          'new file mode 120777',
+          '--- /dev/null',
+          '+++ b/docs/link',
+          '@@ -0,0 +1 @@',
+          '+/etc/passwd',
+          '',
+        ].join('\n'),
+      },
+      {
+        label: 'gitlink mode 160000',
+        diff: [
+          'diff --git a/submod b/submod',
+          'new file mode 160000',
+          'index 0000000..1111111',
+          '--- /dev/null',
+          '+++ b/submod',
+          '@@ -0,0 +1 @@',
+          '+Subproject commit 1111111111111111111111111111111111111111',
+          '',
+        ].join('\n'),
+      },
+    ]
+
+    for (const variant of modeVariants) {
+      const res = validateProposalPolicy(
+        { type: 'propose_patch', title: variant.label, body: 'Body', diff: variant.diff },
+        { allowedOutputs: ['propose_patch'] },
+      )
+      expect(res._tag, variant.label).toBe('Err')
+      if (res._tag === 'Err')
+        expect(res.error._tag, variant.label).toBe('Authorization')
+    }
+
+    // Staging an edit to a tracked non-manifest symlink (without an index mode line in the raw diff)
+    // must be blocked by applyAndStage's REGULAR_FILE_MODES check.
+    const execGit = promisify(execFile)
+    const rootDir = await mkdtemp(join(tmpdir(), 'pulld-symlink-nonmanifest-'))
+    try {
+      const repoDir = join(rootDir, 'repo')
+      await mkdir(repoDir, { recursive: true })
+      await execGit('git', ['init', '-b', 'main'], { cwd: repoDir })
+      await execGit('git', ['config', 'user.name', 'Test'], { cwd: repoDir })
+      await execGit('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+      await writeFile(join(repoDir, 'notes.txt'), 'safe\n', 'utf8')
+      await symlink('notes.txt', join(repoDir, 'alias.txt'))
+      await execGit('git', ['add', 'notes.txt', 'alias.txt'], { cwd: repoDir })
+      await execGit('git', ['commit', '-m', 'init'], { cwd: repoDir })
+
+      const editTrackedSymlinkDiff = [
+        'diff --git a/alias.txt b/alias.txt',
+        '--- a/alias.txt',
+        '+++ b/alias.txt',
+        '@@ -1 +1 @@',
+        '-notes.txt',
+        '\\ No newline at end of file',
+        '+../../etc/passwd',
+        '\\ No newline at end of file',
+        '',
+      ].join('\n')
+
+      const pub = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: repoDir,
+        baseRef: 'main',
+        fetch: vi.fn(async () => new Response('[]', { status: 200 })) as unknown as typeof globalThis.fetch,
+      })
+
+      const res = await pub.publish({
+        type: 'propose_patch',
+        title: 'chore: edit symlink',
+        body: 'Body',
+        diff: editTrackedSymlinkDiff,
+      })
+      expect(res._tag).toBe('Err')
+      if (res._tag === 'Err')
+        expect(res.error._tag).toBe('Authorization')
+    }
+    finally {
+      await rm(rootDir, { recursive: true, force: true })
+    }
+  })
+
+  it('pushes updates to an existing pulld/* PR with explicit expectedRemoteSha without local tracking ref (no stale info)', async () => {
+    const execGit = promisify(execFile)
+    const rootDir = await mkdtemp(join(tmpdir(), 'pulld-lease-existing-pr-'))
+    try {
+      const bareDir = join(rootDir, 'origin.git')
+      const seedDir = join(rootDir, 'seed')
+      const freshDir = join(rootDir, 'fresh')
+      await execGit('git', ['init', '--bare', '-b', 'main', bareDir])
+      await execGit('git', ['clone', bareDir, seedDir])
+      await execGit('git', ['config', 'user.name', 'Test'], { cwd: seedDir })
+      await execGit('git', ['config', 'user.email', 'test@example.com'], { cwd: seedDir })
+      await writeFile(join(seedDir, 'app.txt'), 'v1\n', 'utf8')
+      await execGit('git', ['add', 'app.txt'], { cwd: seedDir })
+      await execGit('git', ['commit', '-m', 'init'], { cwd: seedDir })
+      await execGit('git', ['push', '-u', 'origin', 'main'], { cwd: seedDir })
+
+      // Push an existing pulld/fix-lease branch directly from seed repo so fresh single-branch clone lacks refs/remotes/origin/pulld/fix-lease.
+      await execGit('git', ['checkout', '-b', 'pulld/fix-lease'], { cwd: seedDir })
+      await writeFile(join(seedDir, 'app.txt'), 'v2\n', 'utf8')
+      await execGit('git', ['commit', '-am', 'existing pr commit'], { cwd: seedDir })
+      await execGit('git', ['push', '-u', 'origin', 'pulld/fix-lease'], { cwd: seedDir })
+      const { stdout: existingHeadShaRaw } = await execGit('git', ['rev-parse', 'HEAD'], { cwd: seedDir })
+      const existingHeadSha = existingHeadShaRaw.trim()
+
+      // Single-branch clone of main: has NO refs/remotes/origin/pulld/fix-lease!
+      await execGit('git', ['clone', '--single-branch', '--branch', 'main', bareDir, freshDir])
+      await execGit('git', ['config', 'user.name', 'Test'], { cwd: freshDir })
+      await execGit('git', ['config', 'user.email', 'test@example.com'], { cwd: freshDir })
+
+      const updateDiff = [
+        'diff --git a/app.txt b/app.txt',
+        '--- a/app.txt',
+        '+++ b/app.txt',
+        '@@ -1 +1 @@',
+        '-v1',
+        '+v3',
+        '',
+      ].join('\n')
+
+      const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        if (method === 'GET' && url.pathname.endsWith('/git/ref/heads/pulld/fix-lease')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/pulld/fix-lease',
+            object: { sha: existingHeadSha, type: 'commit' },
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.pathname.endsWith('/pulls')) {
+          return new Response(JSON.stringify([{
+            number: 808,
+            html_url: 'https://github.com/harlan-zw/pulld/pull/808',
+            draft: true,
+            base: { ref: 'main' },
+            head: { ref: 'pulld/fix-lease', sha: existingHeadSha },
+          }]), { status: 200 })
+        }
+        if (method === 'PATCH' && url.pathname.endsWith('/pulls/808')) {
+          return new Response(JSON.stringify({
+            number: 808,
+            html_url: 'https://github.com/harlan-zw/pulld/pull/808',
+            draft: true,
+          }), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const publisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: freshDir,
+        baseRef: 'origin/main',
+        fetch: mockFetch,
+      })
+
+      const updateRes = await publisher.publish({
+        type: 'propose_patch',
+        branchName: 'fix-lease',
+        baseBranch: 'main',
+        title: 'fix: update existing pulld PR',
+        body: 'Should succeed even without local remote tracking ref.',
+        diff: updateDiff,
+      })
+      expect(updateRes._tag).toBe('Ok')
+      if (updateRes._tag === 'Ok') {
+        expect(updateRes.value).toMatchObject({
+          type: 'propose_patch',
+          branch: 'pulld/fix-lease',
+          prNumber: 808,
+          created: false,
+        })
+      }
+
+      // Retry after a previous run pushed the remote branch but failed before PR creation:
+      // open-PR lookup returns [] while GET /git/ref/heads/pulld/fix-lease + GET /git/commits/<sha>
+      // prove the remote commit already matches the exact staged patch tree and base parent.
+      const { stdout: latestRemoteShaRaw } = await execGit('git', ['rev-parse', 'refs/heads/pulld/fix-lease'], { cwd: bareDir })
+      const latestRemoteSha = latestRemoteShaRaw.trim()
+      const { stdout: latestRemoteTreeRaw } = await execGit('git', ['rev-parse', `${latestRemoteSha}^{tree}`], { cwd: bareDir })
+      const latestRemoteTree = latestRemoteTreeRaw.trim()
+      const { stdout: latestRemoteParentRaw } = await execGit('git', ['rev-parse', `${latestRemoteSha}^`], { cwd: bareDir })
+      const latestRemoteParent = latestRemoteParentRaw.trim()
+      const retryFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        if (method === 'GET' && url.pathname.endsWith('/pulls'))
+          return new Response('[]', { status: 200 })
+        if (method === 'GET' && url.pathname.endsWith('/git/ref/heads/pulld/fix-lease')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/pulld/fix-lease',
+            object: { sha: latestRemoteSha, type: 'commit' },
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.pathname.endsWith(`/git/commits/${latestRemoteSha}`)) {
+          return new Response(JSON.stringify({
+            sha: latestRemoteSha,
+            tree: { sha: latestRemoteTree },
+            parents: [{ sha: latestRemoteParent }],
+          }), { status: 200 })
+        }
+        if (method === 'POST' && url.pathname.endsWith('/pulls')) {
+          return new Response(JSON.stringify({
+            number: 809,
+            html_url: 'https://github.com/harlan-zw/pulld/pull/809',
+            draft: true,
+            head: { sha: latestRemoteSha },
+          }), { status: 201 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const retryPublisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: freshDir,
+        baseRef: 'origin/main',
+        fetch: retryFetch,
+      })
+
+      const retryRes = await retryPublisher.publish({
+        type: 'propose_patch',
+        branchName: 'fix-lease',
+        baseBranch: 'main',
+        title: 'fix: retry PR creation after prior push',
+        body: 'Should discover existing remote branch SHA and succeed.',
+        diff: updateDiff,
+      })
+      expect(retryRes._tag).toBe('Ok')
+      if (retryRes._tag === 'Ok') {
+        expect(retryRes.value).toMatchObject({
+          type: 'propose_patch',
+          branch: 'pulld/fix-lease',
+          prNumber: 809,
+          created: true,
+        })
+      }
+
+      // If POST /pulls during retry opens a PR at a different head SHA, close it and fail closed.
+      let closedMismatchedPr = false
+      const mismatchPrFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        if (method === 'GET' && url.pathname.endsWith('/pulls'))
+          return new Response('[]', { status: 200 })
+        if (method === 'GET' && url.pathname.endsWith('/git/ref/heads/pulld/fix-lease')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/pulld/fix-lease',
+            object: { sha: latestRemoteSha, type: 'commit' },
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.pathname.endsWith(`/git/commits/${latestRemoteSha}`)) {
+          return new Response(JSON.stringify({
+            sha: latestRemoteSha,
+            tree: { sha: latestRemoteTree },
+            parents: [{ sha: latestRemoteParent }],
+          }), { status: 200 })
+        }
+        if (method === 'POST' && url.pathname.endsWith('/pulls')) {
+          return new Response(JSON.stringify({
+            number: 810,
+            html_url: 'https://github.com/harlan-zw/pulld/pull/810',
+            draft: true,
+            head: { sha: '7'.repeat(40) },
+          }), { status: 201 })
+        }
+        if (method === 'PATCH' && url.pathname.endsWith('/pulls/810')) {
+          closedMismatchedPr = true
+          return new Response(JSON.stringify({ number: 810, state: 'closed' }), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const mismatchPrPublisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: freshDir,
+        baseRef: 'origin/main',
+        fetch: mismatchPrFetch,
+      })
+      const mismatchPrRes = await mismatchPrPublisher.publish({
+        type: 'propose_patch',
+        branchName: 'fix-lease',
+        baseBranch: 'main',
+        title: 'fix: retry with mismatched PR head',
+        body: 'Must close PR and fail.',
+        diff: updateDiff,
+      })
+      expect(mismatchPrRes._tag).toBe('Err')
+      if (mismatchPrRes._tag === 'Err')
+        expect(mismatchPrRes.error.message).toContain('did not match verified commit')
+      expect(closedMismatchedPr).toBe(true)
+
+      // Unrelated existing remote branch with no open PR (mismatched tree) must refuse to overwrite.
+      const unrelatedFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        if (method === 'GET' && url.pathname.endsWith('/pulls'))
+          return new Response('[]', { status: 200 })
+        if (method === 'GET' && url.pathname.endsWith('/git/ref/heads/pulld/fix-lease')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/pulld/fix-lease',
+            object: { sha: latestRemoteSha, type: 'commit' },
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.pathname.endsWith(`/git/commits/${latestRemoteSha}`)) {
+          return new Response(JSON.stringify({
+            sha: latestRemoteSha,
+            tree: { sha: '9'.repeat(40) },
+            parents: [{ sha: latestRemoteParent }],
+          }), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const unrelatedPublisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: freshDir,
+        baseRef: 'origin/main',
+        fetch: unrelatedFetch,
+      })
+      const unrelatedRes = await unrelatedPublisher.publish({
+        type: 'propose_patch',
+        branchName: 'fix-lease',
+        baseBranch: 'main',
+        title: 'fix: should not clobber unrelated branch',
+        body: 'Must refuse to overwrite.',
+        diff: updateDiff,
+      })
+      expect(unrelatedRes._tag).toBe('Err')
+      if (unrelatedRes._tag === 'Err')
+        expect(unrelatedRes.error.message).toContain('refusing to overwrite')
+
+      // Concurrent head change between initial ref lookup and PR lookup must abort without pushing.
+      const conflictFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        if (method === 'GET' && url.pathname.endsWith('/git/ref/heads/pulld/fix-lease')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/pulld/fix-lease',
+            object: { sha: '1'.repeat(40), type: 'commit' },
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.pathname.endsWith('/pulls')) {
+          return new Response(JSON.stringify([{
+            number: 809,
+            html_url: 'https://github.com/harlan-zw/pulld/pull/809',
+            draft: true,
+            base: { ref: 'main' },
+            head: { ref: 'pulld/fix-lease', sha: '2'.repeat(40) },
+          }]), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const conflictPublisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: freshDir,
+        baseRef: 'origin/main',
+        fetch: conflictFetch,
+      })
+
+      const conflictRes = await conflictPublisher.publish({
+        type: 'propose_patch',
+        branchName: 'fix-lease',
+        baseBranch: 'main',
+        title: 'fix: conflicting concurrent push',
+        body: 'Must abort without pushing.',
+        diff: updateDiff,
+      })
+      expect(conflictRes._tag).toBe('Err')
+      if (conflictRes._tag === 'Err')
+        expect(conflictRes.error.message).toContain('moved concurrently')
     }
     finally {
       await rm(rootDir, { recursive: true, force: true })

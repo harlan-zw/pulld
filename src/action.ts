@@ -760,6 +760,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
     ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
     fetch: fetchFn,
+    fallbackToTokenOnReadError: true,
     ...(options.signal ? { signal: options.signal } : {}),
   })
   const githubRest = githubHelper.request

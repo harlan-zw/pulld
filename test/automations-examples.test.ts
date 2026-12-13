@@ -3343,28 +3343,58 @@ describe('examples/automations/daily-checkin.ts', () => {
       }
     }
 
-    // 4. Non-empty report.prompts triggers InvokeAgent even when all nested checks Pass
-    const promptsDir = await createCheckinWorkspace({
+    // 4. Static report.prompts on a green report does not break zero-token Skip / CloseStateIssue,
+    //    while failing reports still pass report.prompts as LLM guidance context.
+    const promptsGreenDir = await createCheckinWorkspace({
       observedAt: '2026-12-10T00:00:00Z',
       severity: 'green',
       exitCode: 0,
       coverage: 'complete',
       results: [{ id: 'uptime', durationMs: 10, result: { _tag: 'Pass' } }],
-      prompts: [{ id: 'stripe-webhook', message: 'Inspect 2 failed deliveries' }],
+      prompts: [{ id: 'operator-rubric', message: 'Check deploy logs when red' }],
     })
-    const promptsRes = await runBuiltinAutomationModule({
+    const promptsGreenSkip = await runBuiltinAutomationModule({
       routine: 'daily-checkin',
-      workspaceDir: promptsDir,
+      workspaceDir: promptsGreenDir,
       repository: 'acme/site',
       headSha: 'abc1234',
     })
-    expect(promptsRes._tag).toBe('Ok')
-    if (promptsRes._tag === 'Ok') {
-      expect(promptsRes.value.decision._tag).toBe('InvokeAgent')
-      if (promptsRes.value.decision._tag === 'InvokeAgent') {
-        expect(promptsRes.value.decision.context?.promptsCount).toBe(1)
-        expect(promptsRes.value.decision.context?.actionItemsCount).toBe(1)
-        expect(promptsRes.value.decision.context?.prompts).toEqual([{ id: 'stripe-webhook', message: 'Inspect 2 failed deliveries' }])
+    expect(promptsGreenSkip._tag).toBe('Ok')
+    if (promptsGreenSkip._tag === 'Ok')
+      expect(promptsGreenSkip.value.decision).toEqual({ _tag: 'Skip' })
+
+    const promptsGreenClose = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
+      workspaceDir: promptsGreenDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+      stateIssue: makeStateIssue('daily-checkin'),
+    })
+    expect(promptsGreenClose._tag).toBe('Ok')
+    if (promptsGreenClose._tag === 'Ok')
+      expect(promptsGreenClose.value.decision._tag).toBe('CloseStateIssue')
+
+    const promptsFailDir = await createCheckinWorkspace({
+      observedAt: '2026-12-10T00:00:00Z',
+      severity: 'red',
+      exitCode: 1,
+      coverage: 'complete',
+      results: [{ id: 'sentry', durationMs: 10, result: { _tag: 'Fail', reason: '2 new errors' } }],
+      prompts: [{ id: 'operator-rubric', message: 'Check deploy logs when red' }],
+    })
+    const promptsFailRes = await runBuiltinAutomationModule({
+      routine: 'daily-checkin',
+      workspaceDir: promptsFailDir,
+      repository: 'acme/site',
+      headSha: 'abc1234',
+    })
+    expect(promptsFailRes._tag).toBe('Ok')
+    if (promptsFailRes._tag === 'Ok') {
+      expect(promptsFailRes.value.decision._tag).toBe('InvokeAgent')
+      if (promptsFailRes.value.decision._tag === 'InvokeAgent') {
+        expect(promptsFailRes.value.decision.context?.promptsCount).toBe(1)
+        expect(promptsFailRes.value.decision.context?.actionItemsCount).toBe(0)
+        expect(promptsFailRes.value.decision.context?.prompts).toEqual([{ id: 'operator-rubric', message: 'Check deploy logs when red' }])
       }
     }
   })

@@ -376,6 +376,8 @@ describe('pulld/presets merge-risk floor and W · C · E scoring', () => {
     expect(matchesGlob('src/auth/session.ts', '**/auth/**')).toBe(true)
     expect(matchesGlob('auth/session.ts', '**/auth/**')).toBe(true)
     expect(matchesGlob('a/b/c.ts', 'a/**')).toBe(true)
+    expect(matchesGlob('a/b/c.ts', 'b/**')).toBe(false)
+    expect(matchesGlob('a/b/c.ts', 'a/b/**')).toBe(true)
     expect(matchesGlob('file.ts', '**/*.ts')).toBe(true)
     expect(matchesGlob('src/a1.ts', 'src/a?.ts')).toBe(true)
     expect(matchesGlob('src/a12.ts', 'src/a?.ts')).toBe(false)
