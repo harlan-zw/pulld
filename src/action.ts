@@ -919,9 +919,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let zeroTouchPromptInput: Omit<ZeroTouchEventInput, 'config'> | undefined
   let effectiveVerifyCommand = options.verifyCommand?.trim() || repoConfig.verify || undefined
   let effectiveInlineFollowUps = options.inlineFollowUps ?? repoConfig.inlineFollowUps ?? false
-  let effectiveAllowPushToPrBranch = options.allowPushToPrBranch ?? repoConfig.allowPushToPrBranch ?? false
-  let effectiveAutoRepair = options.autoRepair ?? (repoPolicyTrusted ? repoConfig.autoRepair : undefined) ?? false
-  let allowPushForAutoRepair = options.allowPushToPrBranch ?? (repoPolicyTrusted ? repoConfig.allowPushToPrBranch : undefined) ?? false
+  let effectiveAllowPushToPrBranch = (repoPolicyTrusted && repoConfig.allowPushToPrBranch === false)
+    ? false
+    : (options.allowPushToPrBranch ?? (repoPolicyTrusted ? repoConfig.allowPushToPrBranch : undefined) ?? false)
+  let effectiveAutoRepair = (repoPolicyTrusted && repoConfig.autoRepair === false)
+    ? false
+    : (options.autoRepair ?? (repoPolicyTrusted ? repoConfig.autoRepair : undefined) ?? false)
+  let allowPushForAutoRepair = (repoPolicyTrusted && repoConfig.allowPushToPrBranch === false)
+    ? false
+    : (options.allowPushToPrBranch ?? (repoPolicyTrusted ? repoConfig.allowPushToPrBranch : undefined) ?? false)
   let verifyForAutoRepair = options.verifyCommand?.trim() || (repoPolicyTrusted ? repoConfig.verify : undefined) || undefined
   let effectiveAgent: AgentBackend = (options.agent && options.agent !== 'auto')
     ? options.agent
@@ -930,9 +936,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const refreshPolicyDerivedOptions = (trusted: boolean): void => {
     effectiveVerifyCommand = options.verifyCommand?.trim() || automationVerifyCommand || repoConfig.verify || undefined
     effectiveInlineFollowUps = options.inlineFollowUps ?? repoConfig.inlineFollowUps ?? false
-    effectiveAllowPushToPrBranch = options.allowPushToPrBranch ?? repoConfig.allowPushToPrBranch ?? false
-    effectiveAutoRepair = options.autoRepair ?? (trusted ? repoConfig.autoRepair : undefined) ?? false
-    allowPushForAutoRepair = options.allowPushToPrBranch ?? (trusted ? repoConfig.allowPushToPrBranch : undefined) ?? false
+    effectiveAllowPushToPrBranch = (trusted && repoConfig.allowPushToPrBranch === false)
+      ? false
+      : (options.allowPushToPrBranch ?? (trusted ? repoConfig.allowPushToPrBranch : undefined) ?? false)
+    effectiveAutoRepair = (trusted && repoConfig.autoRepair === false)
+      ? false
+      : (options.autoRepair ?? (trusted ? repoConfig.autoRepair : undefined) ?? false)
+    allowPushForAutoRepair = (trusted && repoConfig.allowPushToPrBranch === false)
+      ? false
+      : (options.allowPushToPrBranch ?? (trusted ? repoConfig.allowPushToPrBranch : undefined) ?? false)
     verifyForAutoRepair = options.verifyCommand?.trim() || automationVerifyCommand || (trusted ? repoConfig.verify : undefined) || undefined
     effectiveAgent = (options.agent && options.agent !== 'auto')
       ? options.agent
@@ -4123,8 +4135,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           securityPassIncompleteReason = `dedicated security pass failed: ${securityRes.error.message}`
           log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
         }
-        else if (securityRes.value.status !== 'succeeded') {
-          securityPassIncompleteReason = `dedicated security pass ended with status "${securityRes.value.status}"`
+        else if (securityRes.value.status !== 'succeeded' || securityRes.value.shouldFail) {
+          securityPassIncompleteReason = securityRes.value.status !== 'succeeded'
+            ? `dedicated security pass ended with status "${securityRes.value.status}"`
+            : `dedicated security pass failed verification${securityRes.value.message ? `: ${securityRes.value.message}` : ''}`
           log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
         }
         else {

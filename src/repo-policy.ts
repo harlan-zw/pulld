@@ -561,6 +561,12 @@ export function mergeNestedRepoPulldConfig(
 
   const mergedClassifierMode = child.classifierMode ?? parent.classifierMode
   const mergedReuseApproval = child.reuseApprovalOnSameIntent ?? parent.reuseApprovalOnSameIntent
+  const mergedAutoRepair = inherit && parent.autoRepair === false
+    ? false
+    : (child.autoRepair ?? parent.autoRepair)
+  const mergedAllowPushToPrBranch = inherit && parent.allowPushToPrBranch === false
+    ? false
+    : (child.allowPushToPrBranch ?? parent.allowPushToPrBranch)
   return {
     ...parent,
     ...child,
@@ -570,6 +576,8 @@ export function mergeNestedRepoPulldConfig(
     ...(mergedBreakGlass.length > 0 ? { breakGlassLabels: mergedBreakGlass } : {}),
     ...(mergedClassifierMode !== undefined ? { classifierMode: mergedClassifierMode } : {}),
     ...(mergedReuseApproval !== undefined ? { reuseApprovalOnSameIntent: mergedReuseApproval } : {}),
+    ...(mergedAutoRepair !== undefined ? { autoRepair: mergedAutoRepair } : {}),
+    ...(mergedAllowPushToPrBranch !== undefined ? { allowPushToPrBranch: mergedAllowPushToPrBranch } : {}),
     sourcePolicyFiles: sources,
   }
 }
@@ -611,6 +619,12 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
       : (acc.classifierMode ?? next.classifierMode)
 
     const mergedAutoMerge = acc.autoMerge === false || next.autoMerge === false ? false : (acc.autoMerge ?? next.autoMerge)
+    const mergedAutoRepair = acc.autoRepair === false || next.autoRepair === false
+      ? false
+      : (acc.autoRepair === true && next.autoRepair === true ? true : undefined)
+    const mergedAllowPushToPrBranch = acc.allowPushToPrBranch === false || next.allowPushToPrBranch === false
+      ? false
+      : (acc.allowPushToPrBranch === true && next.allowPushToPrBranch === true ? true : undefined)
     const mergedReuseApproval = acc.reuseApprovalOnSameIntent === false || next.reuseApprovalOnSameIntent === false
       ? false
       : (acc.reuseApprovalOnSameIntent ?? next.reuseApprovalOnSameIntent)
@@ -643,8 +657,13 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
           ? [...nextContained]
           : []
 
+    const {
+      autoRepair: _prevAutoRepair,
+      allowPushToPrBranch: _prevAllowPushToPrBranch,
+      ...accRest
+    } = acc
     acc = {
-      ...acc,
+      ...accRest,
       policy: {
         ...stricterPreset,
         reviewers,
@@ -673,6 +692,8 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
       ...(mergedProfile ? { systemProfile: mergedProfile } : {}),
       ...(classifierMode ? { classifierMode } : {}),
       ...(mergedAutoMerge !== undefined ? { autoMerge: mergedAutoMerge } : {}),
+      ...(mergedAutoRepair !== undefined ? { autoRepair: mergedAutoRepair } : {}),
+      ...(mergedAllowPushToPrBranch !== undefined ? { allowPushToPrBranch: mergedAllowPushToPrBranch } : {}),
       ...(mergedReuseApproval !== undefined ? { reuseApprovalOnSameIntent: mergedReuseApproval } : {}),
       sourcePolicyFiles: [...new Set([...(acc.sourcePolicyFiles ?? []), ...(next.sourcePolicyFiles ?? [])])],
     }

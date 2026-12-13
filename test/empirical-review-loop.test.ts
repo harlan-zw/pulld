@@ -328,6 +328,35 @@ describe('nested per-folder .pulld.yaml federation and protection', () => {
     const siblingFloor = evaluateMergeRiskFloor([makeFile('src/app.ts')], combined.policy.mergeRisk)
     expect(siblingFloor.risk._tag).toBe('Reviewable')
   })
+
+  it('preserves explicit autoRepair and allowPushToPrBranch denials across folders and nested inheritance', () => {
+    const enabled = parseRepoPulldConfigYaml('preset: balanced\nautoRepair: true\nallowPushToPrBranch: true\n')
+    const denied = parseRepoPulldConfigYaml('preset: balanced\nautoRepair: false\nallowPushToPrBranch: false\n')
+    const unset = parseRepoPulldConfigYaml('preset: balanced\n')
+    const deniedParent = parseRepoPulldConfigYaml('preset: balanced\nnested: inherit\nautoRepair: false\nallowPushToPrBranch: false\n')
+    if (enabled._tag !== 'Ok' || denied._tag !== 'Ok' || unset._tag !== 'Ok' || deniedParent._tag !== 'Ok')
+      throw new Error('Failed to parse test policies')
+
+    // A later touched folder's explicit false must override an earlier folder's true.
+    const combinedDenied = combineEffectiveRepoPulldConfigs([enabled.value, denied.value])
+    expect(combinedDenied.autoRepair).toBe(false)
+    expect(combinedDenied.allowPushToPrBranch).toBe(false)
+
+    // Touching an un-opted sibling folder must not inherit an earlier folder's opt-in true.
+    const combinedUnset = combineEffectiveRepoPulldConfigs([enabled.value, unset.value])
+    expect(combinedUnset.autoRepair).toBeUndefined()
+    expect(combinedUnset.allowPushToPrBranch).toBeUndefined()
+
+    // Under nested: inherit, parent explicit false cannot be re-enabled by a child folder.
+    const mergedChild = mergeNestedRepoPulldConfig(deniedParent.value, enabled.value, 'packages/app')
+    expect(mergedChild.autoRepair).toBe(false)
+    expect(mergedChild.allowPushToPrBranch).toBe(false)
+
+    // Both folders opting in keeps both enabled.
+    const combinedBothEnabled = combineEffectiveRepoPulldConfigs([enabled.value, enabled.value])
+    expect(combinedBothEnabled.autoRepair).toBe(true)
+    expect(combinedBothEnabled.allowPushToPrBranch).toBe(true)
+  })
 })
 
 describe('risk-gated dedicated security pass and CVE dependency fast-track', () => {
@@ -2715,6 +2744,124 @@ describe('incomplete required security pass fails closed', () => {
     expect(finalCheck?.title).toBe('Security pass incomplete')
   })
 
+  it('treats a dedicated security pass that returns status succeeded with shouldFail true as incomplete', async () => {
+    const repoDir = await makeStrictPulldRepo()
+    const baseSha = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
+    const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+    let lastJobId = ''
+    let jobCount = 0
+    let prMetaRequests = 0
+    const completedCheckRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
+    let autoMergeAttempted = false
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        lastJobId = body.id
+        jobCount += 1
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (method === 'GET' && url.endsWith('/pulls/8')) {
+        prMetaRequests += 1
+        // Primary review sees the matching base SHA; dedicated security pass sees an unverified GitHub API error
+        // so the nested security pass finishes with status: 'succeeded' and shouldFail: true.
+        if (prMetaRequests === 1) {
+          return new Response(JSON.stringify({
+            state: 'open',
+            head: { sha: headSha, ref: 'feat/auth', repo: { full_name: 'harlan-zw/pulld' } },
+            base: { ref: 'main', sha: baseSha },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        return new Response(JSON.stringify({ message: 'Internal Server Error' }), { status: 500, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/pulls/8/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/auth/token.ts', status: 'modified', additions: 15, deletions: 2 },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'GET' && url.includes('/issues/8/comments'))
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/issues/8/comments'))
+        return new Response(JSON.stringify({ id: 509, html_url: 'https://github.com/harlan-zw/pulld/pull/8#issuecomment-509' }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'PATCH' && url.includes('/issues/comments/509'))
+        return new Response(JSON.stringify({ id: 509, html_url: 'https://github.com/harlan-zw/pulld/pull/8#issuecomment-509' }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 909 }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (method === 'PATCH' && url.includes('/check-runs/909')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string, summary?: string } }
+        completedCheckRuns.push({
+          ...(body.conclusion ? { conclusion: body.conclusion } : {}),
+          ...(body.output?.title ? { title: body.output.title } : {}),
+          ...(body.output?.summary ? { summary: body.output.summary } : {}),
+        })
+        return new Response(JSON.stringify({ id: 909 }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/graphql')) {
+        if (String(init?.body ?? '').includes('enablePullRequestAutoMerge'))
+          autoMergeAttempted = true
+        return new Response(JSON.stringify({ data: {} }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      workspaceDir: repoDir,
+      baseRef: 'main',
+      trigger: 'pr_review',
+      prNumber: 8,
+      prompt: 'Review this PR.',
+      allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+      skipSnapshot: true,
+      postWorkingComment: true,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: mockFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = lastJobId
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'post_review',
+              prNumber: 8,
+              event: 'COMMENT',
+              body: '',
+              comments: [],
+              findings: [],
+            },
+          })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value.shouldFail).toBe(true)
+      expect(res.value.published.some(item => item.type === 'post_review')).toBe(false)
+    }
+    expect(jobCount).toBe(2)
+    expect(autoMergeAttempted).toBe(false)
+    const finalCheck = completedCheckRuns.at(-1)
+    expect(finalCheck?.conclusion).toBe('failure')
+    expect(finalCheck?.title).toBe('Security pass incomplete')
+  })
+
   it('publishes only one canonical post_review with merged security findings when primary review emits duplicate reviews', async () => {
     const repoDir = await makeStrictPulldRepo()
     let lastJobId = ''
@@ -3040,6 +3187,14 @@ describe('incomplete required security pass fails closed', () => {
         jobIdC = body.id
         jobCountC += 1
         return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.endsWith('/pulls/12')) {
+        return new Response(JSON.stringify({
+          number: 12,
+          state: 'open',
+          base: { ref: 'main', sha: repoDirBaseSha10 },
+          head: { ref: 'feat/signoff', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       if (url.includes('/pulls/12/files'))
         return new Response(JSON.stringify([{ filename: 'src/auth/signoff.ts', status: 'modified', additions: 10, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })

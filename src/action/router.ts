@@ -1031,11 +1031,15 @@ export function evaluatePostReviewGovernance(input: {
  * exhausted round budgets, or repeated blocking findings.
  */
 export function evaluateAutoRepairHandoff(input: AutoRepairHandoffInput): AutoRepairHandoffDecision {
-  const autoRepairEnabled = input.autoRepair ?? input.repoConfig.autoRepair ?? false
+  const autoRepairEnabled = input.repoConfig.autoRepair === false
+    ? false
+    : (input.autoRepair ?? input.repoConfig.autoRepair ?? false)
   if (!autoRepairEnabled)
     return { _tag: 'Skip', reason: 'autoRepair is disabled in repository policy.' }
 
-  const allowPush = input.allowPushToPrBranch ?? input.repoConfig.allowPushToPrBranch ?? false
+  const allowPush = input.repoConfig.allowPushToPrBranch === false
+    ? false
+    : (input.allowPushToPrBranch ?? input.repoConfig.allowPushToPrBranch ?? false)
   if (!allowPush)
     return { _tag: 'Skip', reason: 'allowPushToPrBranch must be enabled for automatic repair.' }
 
