@@ -3321,7 +3321,7 @@ describe('createSafeOutputsPublisher', () => {
                   html_url: `https://github.com/harlan-zw/pulld/pull/${existing.number}`,
                   draft: true,
                   body: existing.body,
-                  user: { login: 'github-actions[bot]' },
+                  user: { login: 'harlan-github-agent[bot]' },
                   base: { ref: existing.base },
                 }]
               : []),
@@ -3354,6 +3354,7 @@ describe('createSafeOutputsPublisher', () => {
         repository: 'harlan-zw/pulld',
         allowedOutputs: ['propose_patch'],
         token: 'ghs_test_token_1234567890123456',
+        identity: { actorLogin: 'harlan-github-agent[bot]' },
         workspaceDir: repoDir,
         baseRef: 'origin/main',
         fetch: mockFetch,
@@ -3512,6 +3513,7 @@ describe('createSafeOutputsPublisher', () => {
         repository: 'harlan-zw/pulld',
         allowedOutputs: ['propose_patch'],
         token: 'ghs_test_token_1234567890123456',
+        identity: { actorLogin: 'harlan-github-agent[bot]' },
         workspaceDir: repoDir,
         baseRef: 'origin/main',
         verifiedExpectedBaseBranches: new Map([['pulld/chore/deps-major', 'main']]),
@@ -3617,7 +3619,7 @@ describe('createSafeOutputsPublisher', () => {
                   html_url: `https://github.com/harlan-zw/pulld/pull/${existing.number}`,
                   draft: true,
                   body: `Automated patch.\n\n<!-- pulld:patch:harlan-zw/pulld:${branch} -->`,
-                  user: { login: 'github-actions[bot]' },
+                  user: { login: 'harlan-github-agent[bot]' },
                   base: { ref: existing.base },
                 }]
               : []),
@@ -3640,6 +3642,7 @@ describe('createSafeOutputsPublisher', () => {
         repository: 'harlan-zw/pulld',
         allowedOutputs: ['propose_patch'],
         token: 'ghs_test_token_1234567890123456',
+        identity: { actorLogin: 'harlan-github-agent[bot]' },
         workspaceDir: repoDir,
         baseRef: 'origin/main',
         fetch: mockFetch,
@@ -3674,6 +3677,7 @@ describe('createSafeOutputsPublisher', () => {
         repository: 'harlan-zw/pulld',
         allowedOutputs: ['propose_patch'],
         token: 'ghs_test_token_1234567890123456',
+        identity: { actorLogin: 'harlan-github-agent[bot]' },
         workspaceDir: repoDir,
         baseRef: 'origin/feat/standalone-base',
         fetch: mockFetch,
@@ -3893,7 +3897,7 @@ describe('createSafeOutputsPublisher', () => {
             html_url: 'https://github.com/harlan-zw/pulld/pull/808',
             draft: true,
             body: 'Automated patch.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/fix-lease -->',
-            user: { login: 'github-actions[bot]' },
+            user: { login: 'harlan-github-agent[bot]' },
             base: { ref: 'main' },
             head: { ref: 'pulld/fix-lease', sha: existingHeadSha },
           }]), { status: 200 })
@@ -3912,6 +3916,7 @@ describe('createSafeOutputsPublisher', () => {
         repository: 'harlan-zw/pulld',
         allowedOutputs: ['propose_patch'],
         token: 'ghs_test_token_1234567890123456',
+        identity: { actorLogin: 'harlan-github-agent[bot]' },
         workspaceDir: freshDir,
         baseRef: 'origin/main',
         fetch: mockFetch,
@@ -4114,7 +4119,7 @@ describe('createSafeOutputsPublisher', () => {
             html_url: 'https://github.com/harlan-zw/pulld/pull/809',
             draft: true,
             body: 'Automated patch.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/fix-lease -->',
-            user: { login: 'github-actions[bot]' },
+            user: { login: 'harlan-github-agent[bot]' },
             base: { ref: 'main' },
             head: { ref: 'pulld/fix-lease', sha: '2'.repeat(40) },
           }]), { status: 200 })
@@ -4126,6 +4131,7 @@ describe('createSafeOutputsPublisher', () => {
         repository: 'harlan-zw/pulld',
         allowedOutputs: ['propose_patch'],
         token: 'ghs_test_token_1234567890123456',
+        identity: { actorLogin: 'harlan-github-agent[bot]' },
         workspaceDir: freshDir,
         baseRef: 'origin/main',
         fetch: conflictFetch,
@@ -4320,7 +4326,24 @@ describe('createSafeOutputsPublisher', () => {
       expect(spoofedHuman.res.error._tag).toBe('Authorization')
     expect(spoofedHuman.gitCalls.some(args => args[0] === 'push')).toBe(false)
 
-    // 6. Shared github-actions[bot] PR is rejected when a dedicated GitHub App actorLogin is configured.
+    // 6a. Shared github-actions[bot] PR is rejected fail-closed even when no dedicated App identity is configured.
+    const sharedBotNoApp = await runScenario({
+      openPrs: [{
+        number: 914,
+        html_url: 'https://github.com/harlan-zw/pulld/pull/914',
+        draft: false,
+        body: `Created by shared GITHUB_TOKEN.\n\n${boundMarker}`,
+        user: { login: 'github-actions[bot]' },
+        base: { ref: 'main' },
+        head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
+      }],
+    })
+    expect(sharedBotNoApp.res._tag).toBe('Err')
+    if (sharedBotNoApp.res._tag === 'Err')
+      expect(sharedBotNoApp.res.error._tag).toBe('Authorization')
+    expect(sharedBotNoApp.gitCalls.some(args => args[0] === 'push')).toBe(false)
+
+    // 6b. Shared github-actions[bot] PR is rejected when a dedicated GitHub App actorLogin is configured.
     const sharedBotWhenAppConfigured = await runScenario({
       openPrs: [{
         number: 914,
@@ -4338,17 +4361,18 @@ describe('createSafeOutputsPublisher', () => {
       expect(sharedBotWhenAppConfigured.res.error._tag).toBe('Authorization')
     expect(sharedBotWhenAppConfigured.gitCalls.some(args => args[0] === 'push')).toBe(false)
 
-    // 7. Marker bound to a different branch or repository is rejected even for a trusted bot.
+    // 7. Marker bound to a different branch or repository is rejected even for the dedicated GitHub App.
     const wrongBranchMarker = await runScenario({
       openPrs: [{
         number: 915,
         html_url: 'https://github.com/harlan-zw/pulld/pull/915',
         draft: true,
         body: 'Copied marker.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/other-branch -->',
-        user: { login: 'github-actions[bot]' },
+        user: { login: 'harlan-github-agent[bot]' },
         base: { ref: 'main' },
         head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
       }],
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
     })
     expect(wrongBranchMarker.res._tag).toBe('Err')
     if (wrongBranchMarker.res._tag === 'Err')
@@ -4363,7 +4387,7 @@ describe('createSafeOutputsPublisher', () => {
           html_url: 'https://github.com/harlan-zw/pulld/pull/916',
           draft: true,
           body: `Owned PR.\n\n${boundMarker}`,
-          user: { login: 'github-actions[bot]' },
+          user: { login: 'harlan-github-agent[bot]' },
           base: { ref: 'main' },
           head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
         },
@@ -4377,6 +4401,7 @@ describe('createSafeOutputsPublisher', () => {
           head: { ref: 'pulld/fix-auth', sha: existingSha, repo: { full_name: 'harlan-zw/pulld' } },
         },
       ],
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
     })
     expect(mixedPrs.res._tag).toBe('Err')
     if (mixedPrs.res._tag === 'Err') {

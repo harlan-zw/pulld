@@ -25,7 +25,7 @@ import {
   renderLegacyReviewComment,
   renderResolvedThreadBody,
 } from '../review-format.ts'
-import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../scrubber.ts'
+import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
 import {
   decorateBody,
@@ -989,10 +989,14 @@ export async function publishUpdatePr(
   if (nextBody !== undefined) {
     const trustOptions = await ctx.resolveTrustOptions(signal)
     if (isTrustedBotAuthor(prObj, trustOptions)) {
+      const scrubOpts = options.privateDetails ? { privateDetails: options.privateDetails } : {}
       const preservedOwnershipMarkers = currentBody
         .split(/\r?\n/)
         .map(line => line.trim())
-        .filter(line => /^<!--\s*pulld:(?:patch(?::[^\s<>]+)?|idempotency:[^\s<>]+)\s*-->$/.test(line))
+        .filter(line =>
+          /^<!--\s*pulld:(?:patch(?::[^\s<>]+)?|idempotency:[^\s<>]+)\s*-->$/.test(line)
+          && redactSecrets(line, scrubOpts) === line,
+        )
       if (preservedOwnershipMarkers.length > 0)
         nextBody = decorateBody(nextBody, preservedOwnershipMarkers)
     }

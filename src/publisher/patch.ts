@@ -45,22 +45,23 @@ function isStrictPulldPatchAuthor(
   const configuredAppId = trustOptions.appId !== undefined && githubId(trustOptions.appId)
     ? trustOptions.appId
     : undefined
+  // Fail closed unless a dedicated GitHub App / non-shared actor identity is configured.
+  // Never accept the shared github-actions[bot] login for automatic branch replacement.
+  if (!configuredLogin && configuredAppId === undefined)
+    return false
+  if (configuredLogin === 'github-actions[bot]')
+    return false
+
   const user = githubObject(pr.user)
   const prLogin = typeof user?.login === 'string' ? user.login.trim().toLowerCase() : ''
-
-  // When a dedicated GitHub App or actorLogin is configured, require that exact identity
-  // rather than also accepting the shared github-actions[bot] login from unrelated workflows.
-  if (configuredLogin || configuredAppId !== undefined) {
-    if (configuredLogin && prLogin === configuredLogin)
+  if (configuredLogin && prLogin === configuredLogin)
+    return true
+  if (configuredAppId !== undefined) {
+    const performedVia = githubObject(pr.performed_via_github_app)
+    if (performedVia && githubId(performedVia.id) && performedVia.id === configuredAppId)
       return true
-    if (configuredAppId !== undefined) {
-      const performedVia = githubObject(pr.performed_via_github_app)
-      if (performedVia && githubId(performedVia.id) && performedVia.id === configuredAppId)
-        return true
-    }
-    return false
   }
-  return prLogin === 'github-actions[bot]'
+  return false
 }
 
 function hasBoundPatchOwnershipMarker(
