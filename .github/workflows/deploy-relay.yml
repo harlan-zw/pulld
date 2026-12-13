@@ -80,9 +80,13 @@ jobs:
         run: pnpm --dir relay deploy
       - name: Smoke relay health endpoint
         env:
-          RELAY_URL: ${{ vars.PULLD_RELAY_URL || 'https://pulld-relay.harlanzw.workers.dev' }}
+          RELAY_URL: ${{ vars.PULLD_RELAY_URL }}
         run: |
           set -euo pipefail
+          if [ -z "$RELAY_URL" ]; then
+            echo '::error::Set the PULLD_RELAY_URL repository variable before deploying pulld-relay.'
+            exit 1
+          fi
           health_url="${RELAY_URL%/}/health"
           response="$(curl --fail --silent --show-error --retry 3 --retry-delay 2 "$health_url")"
           node -e 'const body = JSON.parse(process.argv[1]); if (body.ok !== true) process.exit(1);' "$response"

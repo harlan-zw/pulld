@@ -155,7 +155,7 @@ describe('pulld action v1', () => {
     ['dry run', 'passed', 'ready'],
   ] as const)('labels a %s review with %s CI for the current head', async (scenario, ci, expected) => {
     const sha = 'a'.repeat(40)
-    const labels = new Set(['bug', 'pulld:review', 'harlan-agent-auto-merge', 'pulld:ready'])
+    const labels = new Set(['bug', 'pulld:review', 'pulld:auto-merge', 'pulld:ready'])
     const writes: string[] = []
     const reused = scenario === 'already reviewed' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
     let mergeSha = 'c'.repeat(40)
@@ -308,7 +308,7 @@ describe('pulld action v1', () => {
         ...(ci === 'previous App removed' ? {} : { identity: { appId: 88 } }),
         runUrl,
         ...(reused ? { eventName: 'pull_request' } : {}),
-        ...(workspaceDir ? { workspaceDir, eventPayload: { action: 'reopened', pull_request: { base, head: { sha }, labels: ['harlan-agent-auto-merge'] } } } : {}),
+        ...(workspaceDir ? { workspaceDir, eventPayload: { action: 'reopened', pull_request: { base, head: { sha }, labels: ['pulld:auto-merge'] } } } : {}),
         ...(scenario === 'repair' ? { allowedOutputs: ['propose_patch', 'comment'] } : {}),
         relayUrl: 'https://relay.pulld.dev',
         relayToken: 'relay-token',
@@ -361,7 +361,7 @@ describe('pulld action v1', () => {
         expect(writes).toEqual(['remove pulld:ready'])
       else
         expect(writes.slice(0, 2)).toEqual(scenario === 'dry run' ? [] : ['remove pulld:ready', 'pulld:working'])
-      expect([...labels]).toEqual(['bug', 'pulld:review', 'harlan-agent-auto-merge', ...(expected ? [`pulld:${expected}`] : [])])
+      expect([...labels]).toEqual(['bug', 'pulld:review', 'pulld:auto-merge', ...(expected ? [`pulld:${expected}`] : [])])
     }
     finally {
       if (late)

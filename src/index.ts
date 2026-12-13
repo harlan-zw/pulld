@@ -10,6 +10,29 @@ export type {
 } from './action.ts'
 export { evaluateMainHealthGate, fetchDefaultBranchHealth } from './action/baseline.ts'
 export type { DefaultBranchHealth, MainHealthGateDecision, MainHealthGateInput } from './action/baseline.ts'
+export {
+  buildGitHubAppManifest,
+  buildGitHubAppManifestActionUrl,
+  exchangeAppManifestCode,
+  filterVisibleDriverStatuses,
+  formatAppCreateTextOutput,
+  formatDoctorReport,
+  renderAppManifestFormHtml,
+  runDoctor,
+  runGitHubAppCreate,
+} from './app-manifest.ts'
+export type {
+  AppCreateReadyInfo,
+  AppCreateResult,
+  BuildGitHubAppManifestOptions,
+  DoctorCheck,
+  DoctorCheckStatus,
+  DoctorReport,
+  GitHubAppConversion,
+  GitHubAppManifest,
+  RunAppCreateOptions,
+  RunDoctorOptions,
+} from './app-manifest.ts'
 export { loadRepoToolModule, runAutomationModule, runAutomationScript, runBuiltinAutomationModule } from './automation.ts'
 export type {
   AutomationContext,
@@ -71,6 +94,34 @@ export type {
 export { classifyDeterministicIntentDelta } from './intent-delta.ts'
 export type { DeterministicIntentDeltaInput, DiffIntentClass, IntentDeltaDecision } from './intent-delta.ts'
 export {
+  DEFAULT_PULLD_LICENSE_PUBLIC_KEY_PEM,
+  generatePulldLicenseKeyPair,
+  PULLD_LICENSE_PREFIX,
+  resolvePulldLicense,
+  signPulldLicense,
+  verifyPulldLicense,
+} from './license.ts'
+export type {
+  PulldLicenseErrorReason,
+  PulldLicenseFailure,
+  PulldLicenseKeyPair,
+  PulldLicensePayload,
+  PulldLicenseTier,
+  PulldLicenseVerification,
+  ResolvedPulldLicense,
+} from './license.ts'
+export {
+  formatLocalReviewTerminalOutput,
+  parseGitNumstat,
+  parseReviewTarget,
+  runLocalReview,
+} from './local-review.ts'
+export type {
+  LocalReviewOptions,
+  LocalReviewResult,
+  ParsedReviewTarget,
+} from './local-review.ts'
+export {
   collectGitHubOutcomeRecords,
   computeDxFunnelMetrics,
   DEFAULT_CIRCUIT_BREAKER_POLICY,
@@ -94,6 +145,22 @@ export { resolveReviewPolicy } from './presets/index.ts'
 export type { PresetBucket, PresetSelectionConfig, ReviewPolicy } from './presets/index.ts'
 export { definePulldPlugin } from './profile.ts'
 export type { DaemonProfile, PublisherIdentity, PulldPlugin } from './profile.ts'
+export {
+  createProgressProjector,
+  DEFAULT_PROGRESS_MIN_INTERVAL_MS,
+  formatProgressLine,
+  formatWorkingProgressStatus,
+  reduceProgressEvent,
+  reduceProgressTransition,
+} from './progress.ts'
+export type {
+  ProgressEmitPayload,
+  ProgressPhase,
+  ProgressProjector,
+  ProgressProjectorOptions,
+  ProgressSnapshot,
+  ProgressTransitionDetail,
+} from './progress.ts'
 export type {
   AgentBackend,
   HarnessIssueCategory,

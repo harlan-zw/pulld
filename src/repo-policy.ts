@@ -66,6 +66,8 @@ export interface RepoPulldConfig {
   breakGlassLabels?: string[]
   /** When true, carries forward human approval / auto-merge across `same_intent` follow-up pushes. */
   reuseApprovalOnSameIntent?: boolean
+  /** Optional offline Ed25519 white-label license key (`pulld_lic_v1.<payload>.<sig>`). */
+  licenseKey?: string
   /** Ancestor `.pulld.yaml` paths merged to produce this effective configuration. */
   sourcePolicyFiles?: string[]
 }
@@ -191,6 +193,12 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     if (typeof raw.autoMergeLabel !== 'string' || raw.autoMergeLabel.trim().length === 0 || raw.autoMergeLabel.length > 64 || /[\u0000-\u001F\u007F]/.test(raw.autoMergeLabel))
       return err(configError('autoMergeLabel must be a non-empty string up to 64 chars.'))
     autoMergeLabel = raw.autoMergeLabel.trim()
+  }
+  else if (isPlainObject(raw.labels) && raw.labels.autoMerge !== undefined) {
+    // eslint-disable-next-line no-control-regex
+    if (typeof raw.labels.autoMerge !== 'string' || raw.labels.autoMerge.trim().length === 0 || raw.labels.autoMerge.length > 64 || /[\u0000-\u001F\u007F]/.test(raw.labels.autoMerge))
+      return err(configError('labels.autoMerge must be a non-empty string up to 64 chars.'))
+    autoMergeLabel = raw.labels.autoMerge.trim()
   }
 
   let prConformance: boolean | { authors?: string[] } | undefined
@@ -324,6 +332,14 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     reuseApprovalOnSameIntent = raw.reuseApprovalOnSameIntent
   }
 
+  let licenseKey: string | undefined
+  if (raw.licenseKey !== undefined) {
+    // eslint-disable-next-line no-control-regex
+    if (typeof raw.licenseKey !== 'string' || raw.licenseKey.trim().length === 0 || raw.licenseKey.length > 2048 || /[\u0000-\u001F\u007F]/.test(raw.licenseKey))
+      return err(configError('licenseKey must be a single-line non-empty string up to 2048 chars.'))
+    licenseKey = raw.licenseKey.trim()
+  }
+
   return ok({
     policy: policyResult.value,
     ...(verify !== undefined ? { verify } : {}),
@@ -343,6 +359,7 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     ...(nested !== undefined ? { nested } : {}),
     ...(breakGlassLabels !== undefined ? { breakGlassLabels } : {}),
     ...(reuseApprovalOnSameIntent !== undefined ? { reuseApprovalOnSameIntent } : {}),
+    ...(licenseKey !== undefined ? { licenseKey } : {}),
   })
 }
 

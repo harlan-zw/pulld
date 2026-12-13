@@ -47,7 +47,7 @@ jobs:
           node-version: 24
       - name: Dispatch fleet automation workflows
         env:
-          PULLD_FLEET_REPOS: ${{ vars.PULLD_FLEET_REPOS || 'harlan-zw/pulld,harlan-zw/brundlefly,harlan-zw/mdream' }}
+          PULLD_FLEET_REPOS: ${{ vars.PULLD_FLEET_REPOS }}
           PULLD_REPOS_OVERRIDE: ${{ inputs.repos }}
           PULLD_APP_ID: ${{ vars.PULLD_APP_ID }}
           PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
@@ -89,7 +89,7 @@ jobs:
           }
 
           if (repos.length === 0) {
-            console.error('::error::PULLD_FLEET_REPOS is empty.')
+            console.error('::error::Set PULLD_FLEET_REPOS repository variable or pass workflow_dispatch inputs.repos.')
             process.exit(1)
           }
 
