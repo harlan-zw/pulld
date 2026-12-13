@@ -691,6 +691,10 @@ export interface TrustedOverlayBundle {
   defaultBranch: string
   commitSha?: string
   files: Record<string, string>
+  /** True when GitHub GraphQL returned any error entries alongside partial data. */
+  hadPartialErrors?: boolean
+  /** Queried paths whose GraphQL object existed but could not be read as a bounded UTF-8 text blob. */
+  incompleteFiles?: string[]
 }
 
 /**
@@ -776,8 +780,10 @@ export async function fetchTrustedDefaultBranchRules(
   if (!root)
     return err({ _tag: 'Permanent', message: 'GitHub GraphQL response was not an object.' })
 
-  if (Array.isArray(root.errors) && root.errors.length > 0 && !asObj(asObj(root.data)?.repository)) {
-    const firstMsg = asNonEmptyString(asObj(root.errors[0])?.message) ?? 'unknown GraphQL error'
+  const graphqlErrors = Array.isArray(root.errors) ? root.errors : []
+  const hadPartialErrors = graphqlErrors.length > 0
+  if (hadPartialErrors && !asObj(asObj(root.data)?.repository)) {
+    const firstMsg = asNonEmptyString(asObj(graphqlErrors[0])?.message) ?? 'unknown GraphQL error'
     return err({ _tag: 'Permanent', message: `GitHub GraphQL error while loading trusted rules: ${firstMsg}.` })
   }
 
@@ -790,16 +796,24 @@ export async function fetchTrustedDefaultBranchRules(
   const commitSha = asNonEmptyString(asObj(defaultBranchRef?.target)?.oid)
 
   const files: Record<string, string> = {}
+  const incompleteFiles: string[] = []
   for (let i = 0; i < targetFiles.length; i++) {
     const fileName = targetFiles[i]!
-    const blob = asObj(repository[`f${i}`])
-    if (!blob || blob.isBinary === true || typeof blob.text !== 'string')
+    const rawEntry = repository[`f${i}`]
+    if (rawEntry === null || rawEntry === undefined)
       continue
+    const blob = asObj(rawEntry)
+    if (!blob || blob.isBinary === true || typeof blob.text !== 'string') {
+      incompleteFiles.push(fileName)
+      continue
+    }
     const byteSize = typeof blob.byteSize === 'number' && Number.isFinite(blob.byteSize)
       ? blob.byteSize
       : textEncoder.encode(blob.text).byteLength
-    if (byteSize > MAX_RULE_FILE_BYTES)
+    if (byteSize > MAX_RULE_FILE_BYTES) {
+      incompleteFiles.push(fileName)
       continue
+    }
     files[fileName] = blob.text
   }
 
@@ -807,6 +821,8 @@ export async function fetchTrustedDefaultBranchRules(
     defaultBranch,
     ...(commitSha !== undefined ? { commitSha } : {}),
     files,
+    ...(hadPartialErrors ? { hadPartialErrors: true } : {}),
+    ...(incompleteFiles.length > 0 ? { incompleteFiles } : {}),
   })
 }
 

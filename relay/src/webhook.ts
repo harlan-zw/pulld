@@ -564,6 +564,34 @@ async function fetchHeadCiEvidenceWorker(
   return { checkRuns, commitStatuses, readComplete }
 }
 
+async function fetchPrCiEvidenceWorker(
+  repoPath: string,
+  headSha: string,
+  mergeCommitSha: string | undefined,
+  github: GitHubRestHelper,
+): Promise<{
+  checkRuns: AdvisoryCheckRunInput[]
+  commitStatuses: AdvisoryCommitStatusInput[]
+  readComplete: boolean
+}> {
+  const hasDistinctMergeSha = mergeCommitSha !== undefined
+    && mergeCommitSha.toLowerCase() !== headSha.toLowerCase()
+  const [headEvidence, mergeEvidence] = await Promise.all([
+    fetchHeadCiEvidenceWorker(repoPath, headSha, github),
+    hasDistinctMergeSha
+      ? fetchHeadCiEvidenceWorker(repoPath, mergeCommitSha, github)
+      : Promise.resolve(undefined),
+  ])
+  if (!mergeEvidence)
+    return headEvidence
+  const mergeHasEvidence = mergeEvidence.checkRuns.length > 0 || mergeEvidence.commitStatuses.length > 0
+  return {
+    checkRuns: mergeHasEvidence ? [...headEvidence.checkRuns, ...mergeEvidence.checkRuns] : headEvidence.checkRuns,
+    commitStatuses: mergeHasEvidence ? [...headEvidence.commitStatuses, ...mergeEvidence.commitStatuses] : headEvidence.commitStatuses,
+    readComplete: headEvidence.readComplete && mergeEvidence.readComplete,
+  }
+}
+
 const FULL_SHA_PATTERN = /^[0-9a-f]{40}$/i
 const MAX_NESTED_POLICY_PATHS = 16
 const PULL_REQUEST_FILE_STATUSES = new Set<PullRequestFile['status']>([
@@ -756,16 +784,22 @@ async function resolveVerifiedPullRequest(options: {
   })
 }
 
-function collectNestedPolicyPaths(files: readonly PullRequestFile[]): { paths: string[], truncated: boolean } {
+function collectNestedPolicyPaths(files: readonly PullRequestFile[]): { paths: string[], truncated: boolean, hasUnresolvablePaths: boolean } {
   const dirs = new Set<string>()
+  let hasUnresolvablePaths = false
   const addAncestors = (filePath: string): void => {
-    const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '')
-    if (!normalized || normalized.includes('..'))
+    const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '')
+    if (!normalized)
       return
-    const parts = normalized.split('/')
+    const rawParts = normalized.split('/')
+    if (rawParts.some(part => part === '..' || part === '')) {
+      hasUnresolvablePaths = true
+      return
+    }
+    const parts = rawParts.filter(part => part !== '.')
     for (let i = 1; i < parts.length; i++) {
       const dir = parts.slice(0, i).join('/')
-      if (dir.length > 0 && !dir.startsWith('.git'))
+      if (dir.length > 0 && dir !== '.git' && !dir.startsWith('.git/'))
         dirs.add(`${dir}/.pulld.yaml`)
     }
   }
@@ -781,6 +815,7 @@ function collectNestedPolicyPaths(files: readonly PullRequestFile[]): { paths: s
   return {
     paths: sorted.slice(0, MAX_NESTED_POLICY_PATHS),
     truncated: sorted.length > MAX_NESTED_POLICY_PATHS,
+    hasUnresolvablePaths,
   }
 }
 
@@ -1011,7 +1046,10 @@ export async function preparePlane1WebhookJob(options: {
     })
     const policyCoverageComplete = compare.compareComplete
       && !nestedPolicyScan.truncated
+      && !nestedPolicyScan.hasUnresolvablePaths
       && overlayRes._tag === 'Ok'
+      && !overlayRes.value.hadPartialErrors
+      && (overlayRes.value.incompleteFiles?.length ?? 0) === 0
     const allFetchedFiles: Record<string, string> = overlayRes._tag === 'Ok' ? overlayRes.value.files : {}
     const rootRuleSet = new Set<string>(TRUSTED_RULE_FILES)
     const overlayFiles: Record<string, string> = {}
@@ -1295,7 +1333,10 @@ export async function preparePlane1WebhookJob(options: {
     })
     policyCoverageComplete = compare.compareComplete
       && !nestedPolicyScan.truncated
+      && !nestedPolicyScan.hasUnresolvablePaths
       && overlayRes._tag === 'Ok'
+      && !overlayRes.value.hadPartialErrors
+      && (overlayRes.value.incompleteFiles?.length ?? 0) === 0
     const allFetched = overlayRes._tag === 'Ok' ? overlayRes.value.files : {}
     const rootRuleSet = new Set<string>(TRUSTED_RULE_FILES)
     for (const [pathKey, content] of Object.entries(allFetched)) {
@@ -1463,6 +1504,7 @@ export async function publishWebhookJobOutputs(options: {
 
   // Stale-revision guard: verify the pull request still matches the reviewed head SHA, base ref, and base SHA.
   let existingPrStatusLabels: PulldStatusLabel[] | undefined
+  let liveMergeCommitSha: string | undefined
   let liveRevisionVerified = true
   if (options.record.prNumber !== undefined && options.record.headSha) {
     const livePrRes = await github.request('read', `${repoPath}/pulls/${options.record.prNumber}`)
@@ -1471,6 +1513,10 @@ export async function publishWebhookJobOutputs(options: {
       const rawLiveHead = githubObject(livePr?.head)?.sha
       const liveHeadSha = typeof rawLiveHead === 'string' && FULL_SHA_PATTERN.test(rawLiveHead.trim())
         ? rawLiveHead.trim()
+        : undefined
+      const rawLiveMerge = livePr?.merge_commit_sha
+      liveMergeCommitSha = typeof rawLiveMerge === 'string' && FULL_SHA_PATTERN.test(rawLiveMerge.trim())
+        ? rawLiveMerge.trim()
         : undefined
       const liveBaseObj = githubObject(livePr?.base)
       const rawLiveBaseRef = liveBaseObj?.ref
@@ -1626,14 +1672,19 @@ export async function publishWebhookJobOutputs(options: {
   let writeFailure: TaskFailure | undefined
   const deferredAutoMerge: Array<Extract<SafeOutputProposal, { type: 'enable_auto_merge' }>> = []
 
+  const isAuthorizedTargetPr = (prNumber: number): boolean =>
+    options.record.prNumber !== undefined
+      ? prNumber === options.record.prNumber
+      : (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(prNumber))
+
   // Read live external CI status BEFORE rendering the overview comment or Review Check Run so
   // neither Ready nor Check Run success is ever published while required checks are pending, missing, or failing.
   const hasReviewProposal = options.status === 'succeeded'
-    && options.proposals.some(p => p.type === 'post_review' && allowedSet.has('post_review'))
+    && options.proposals.some(p => p.type === 'post_review' && allowedSet.has('post_review') && isAuthorizedTargetPr(p.prNumber))
   if (hasReviewProposal && options.record.prNumber !== undefined && options.record.headSha && options.record.baseRef) {
     const [preRequiredContexts, preHeadEvidence] = await Promise.all([
       fetchRequiredContextsWorker(repoPath, options.record.baseRef, github),
-      fetchHeadCiEvidenceWorker(repoPath, options.record.headSha, github),
+      fetchPrCiEvidenceWorker(repoPath, options.record.headSha, liveMergeCommitSha, github),
     ])
     // Exclude Pulld's own still-running review check when evaluating pre-review external CI;
     // post-check-run CI re-evaluation enforces all explicitly required contexts including Pulld / Review.
@@ -1704,6 +1755,30 @@ export async function publishWebhookJobOutputs(options: {
       if (!allowedSet.has(rawProposal.type))
         continue
       const scrubbed = scrubProposal(rawProposal)
+      // Enforce target PR / issue ownership BEFORE scoring or deferring any proposal.
+      if (
+        (scrubbed.type === 'post_review'
+          || scrubbed.type === 'enable_auto_merge'
+          || scrubbed.type === 'reply_review_comment'
+          || scrubbed.type === 'update_pr')
+        && !isAuthorizedTargetPr(scrubbed.prNumber)
+      ) {
+        continue
+      }
+      if (
+        (scrubbed.type === 'comment' || scrubbed.type === 'set_labels')
+        && allowedTargetNumbers.length > 0
+        && !allowedTargetNumbers.includes(scrubbed.number)
+      ) {
+        continue
+      }
+      if (
+        scrubbed.type === 'triage_issue'
+        && allowedTargetNumbers.length > 0
+        && !allowedTargetNumbers.includes(scrubbed.issueNumber)
+      ) {
+        continue
+      }
       if (scrubbed.type === 'enable_auto_merge') {
         deferredAutoMerge.push(scrubbed)
         continue
@@ -1927,7 +2002,7 @@ export async function publishWebhookJobOutputs(options: {
   if (shouldEvaluatePostReviewCi) {
     const [requiredContexts, headEvidence] = await Promise.all([
       fetchRequiredContextsWorker(repoPath, options.record.baseRef, github),
-      fetchHeadCiEvidenceWorker(repoPath, options.record.headSha!, github),
+      fetchPrCiEvidenceWorker(repoPath, options.record.headSha!, liveMergeCommitSha, github),
     ])
     const ci = evaluateHeadCiStatus({
       checkRuns: headEvidence.checkRuns,
@@ -2059,8 +2134,14 @@ export async function handleCheckSuiteCompletedWebhook(options: {
     const pr = githubObject(prRes.value.data)
     if (!pr || pr.state !== 'open' || pr.draft === true)
       continue
-    const liveHeadSha = typeof githubObject(pr.head)?.sha === 'string' ? String(githubObject(pr.head)?.sha) : ''
-    if (liveHeadSha.toLowerCase() !== options.event.headSha.toLowerCase())
+    const liveHeadSha = typeof githubObject(pr.head)?.sha === 'string' ? String(githubObject(pr.head)?.sha).trim() : ''
+    const mergeSha = typeof pr.merge_commit_sha === 'string' && FULL_SHA_PATTERN.test(pr.merge_commit_sha.trim())
+      ? pr.merge_commit_sha.trim()
+      : undefined
+    const suiteShaLower = options.event.headSha.trim().toLowerCase()
+    const matchesHead = liveHeadSha.length > 0 && liveHeadSha.toLowerCase() === suiteShaLower
+    const matchesMerge = mergeSha !== undefined && mergeSha.toLowerCase() === suiteShaLower
+    if (!matchesHead && !matchesMerge)
       continue
     const headRepo = typeof githubObject(githubObject(pr.head)?.repo)?.full_name === 'string'
       ? String(githubObject(githubObject(pr.head)?.repo)?.full_name)
@@ -2072,18 +2153,12 @@ export async function handleCheckSuiteCompletedWebhook(options: {
     const liveBaseSha = typeof baseObj?.sha === 'string' && FULL_SHA_PATTERN.test(baseObj.sha.trim())
       ? baseObj.sha.trim()
       : undefined
-    if (!baseRef)
+    if (!baseRef || !liveHeadSha)
       continue
-    const mergeSha = typeof pr.merge_commit_sha === 'string' && /^[a-f\d]{40}$/i.test(pr.merge_commit_sha)
-      ? pr.merge_commit_sha
-      : undefined
 
-    const [requiredContexts, headEvidence, mergeEvidence, commentsRes] = await Promise.all([
+    const [requiredContexts, combinedEvidence, commentsRes] = await Promise.all([
       fetchRequiredContextsWorker(repoPath, baseRef, github),
-      fetchHeadCiEvidenceWorker(repoPath, options.event.headSha, github),
-      mergeSha && mergeSha.toLowerCase() !== options.event.headSha.toLowerCase()
-        ? fetchHeadCiEvidenceWorker(repoPath, mergeSha, github)
-        : Promise.resolve(undefined),
+      fetchPrCiEvidenceWorker(repoPath, liveHeadSha, mergeSha, github),
       github.request('read', `${repoPath}/issues/${prNumber}/comments?per_page=100`),
     ])
 
@@ -2103,7 +2178,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
         const reviewedSha = extractReviewedSha(overviewBody)
         const reviewedBaseRef = extractReviewedBaseRef(overviewBody)
         const reviewedBaseSha = extractReviewedBaseSha(overviewBody)
-        const headMatches = reviewedSha?.toLowerCase() === options.event.headSha.toLowerCase()
+        const headMatches = reviewedSha?.toLowerCase() === liveHeadSha.toLowerCase()
         const baseRefMatches = reviewedBaseRef !== undefined
           && normalizeBranchRefName(reviewedBaseRef) === normalizeBranchRefName(baseRef)
         const baseShaMatches = reviewedBaseSha !== undefined
@@ -2114,13 +2189,10 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       }
     }
 
-    const useMergeEvidence = mergeEvidence !== undefined
-      && (mergeEvidence.checkRuns.length > 0 || mergeEvidence.commitStatuses.length > 0)
-    const activeEvidence = useMergeEvidence ? mergeEvidence : headEvidence
-    const readComplete = activeEvidence.readComplete && (mergeEvidence === undefined || mergeEvidence.readComplete)
+    const readComplete = combinedEvidence.readComplete
     const ci = evaluateHeadCiStatus({
-      checkRuns: activeEvidence.checkRuns,
-      commitStatuses: activeEvidence.commitStatuses,
+      checkRuns: combinedEvidence.checkRuns,
+      commitStatuses: combinedEvidence.commitStatuses,
       requiredContexts,
       readComplete,
     })

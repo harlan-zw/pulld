@@ -1143,6 +1143,12 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ensureSchema()
     const url = new URL(request.url)
 
+    if (url.pathname === '/internal/quota') {
+      if (request.method !== 'POST')
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
+      return this.handleInternalQuota(request)
+    }
+
     if (url.pathname === '/webhooks/github') {
       if (request.method !== 'POST')
         return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
@@ -1615,37 +1621,120 @@ export class BridgeRelay extends DurableObject<Env> {
     })
   }
 
-  private checkTenantRateLimit(bucket: string): Response | null {
-    if (!isMultiTenantMode(this.env))
-      return null
+  private consumeLocalQuota(
+    bucket: string,
+    limit: number,
+    windowMs: number,
+  ): { allowed: boolean, retryAfterSec?: number } {
     const now = Date.now()
-    const limit = tenantRateLimitPerMin(this.env)
     const existing = this.ctx.storage.sql
       .exec<TenantRateLimitRow>('SELECT bucket, count, reset_at FROM tenant_rate_limits WHERE bucket = ? LIMIT 1', bucket)
       .toArray()[0]
     if (!existing || existing.reset_at <= now) {
-      const resetAt = now + TENANT_RATE_WINDOW_MS
+      const resetAt = now + windowMs
       this.ctx.storage.sql.exec(
         'INSERT OR REPLACE INTO tenant_rate_limits (bucket, count, reset_at) VALUES (?, 1, ?)',
         bucket,
         resetAt,
       )
-      return null
+      return { allowed: true }
     }
     if (existing.count >= limit) {
       const retryAfterSec = Math.max(1, Math.ceil((existing.reset_at - now) / 1000))
-      return errorResponse(429, 'rate_limited', 'Tenant rate limit exceeded.', {
-        'retry-after': String(retryAfterSec),
-      })
+      return { allowed: false, retryAfterSec }
     }
     this.ctx.storage.sql.exec(
       'UPDATE tenant_rate_limits SET count = count + 1 WHERE bucket = ?',
       bucket,
     )
+    return { allowed: true }
+  }
+
+  private async handleInternalQuota(request: Request): Promise<Response> {
+    const bodyRes = await readBoundedJsonObject(request, 8_192)
+    if (bodyRes._tag === 'Err') {
+      if (bodyRes.error._tag === 'PayloadTooLarge')
+        return errorResponse(413, 'payload_too_large', 'Quota request body too large.')
+      return errorResponse(400, 'invalid_request_error', bodyRes.error.message)
+    }
+    const { bucket, limit, windowMs } = bodyRes.value
+    if (
+      !isNonEmptyString(bucket)
+      || typeof limit !== 'number'
+      || !Number.isSafeInteger(limit)
+      || limit <= 0
+      || typeof windowMs !== 'number'
+      || !Number.isSafeInteger(windowMs)
+      || windowMs <= 0
+    ) {
+      return errorResponse(400, 'invalid_request_error', 'Invalid quota request parameters.')
+    }
+    const decision = this.consumeLocalQuota(bucket.trim(), limit, windowMs)
+    return jsonResponse(decision, 200)
+  }
+
+  private async consumeOwnerQuota(
+    ownerKey: string,
+    bucket: string,
+    limit: number,
+    windowMs: number,
+  ): Promise<{ allowed: boolean, retryAfterSec?: number }> {
+    const normalizedOwner = ownerKey.trim().toLowerCase()
+    if (!normalizedOwner)
+      return { allowed: false, retryAfterSec: 60 }
+
+    // Route all rate-limit and fallback-budget counters for an owner through a single
+    // owner-scoped DO (`quota:<ownerId>`) so rotating X-Pulld-Pool cannot bypass quotas.
+    const namespace = this.env.BRIDGE_RELAY
+    if (!namespace || typeof namespace.getByName !== 'function')
+      return this.consumeLocalQuota(bucket, limit, windowMs)
+
+    try {
+      const quotaStub = namespace.getByName(`quota:${normalizedOwner}`)
+      const res = await quotaStub.fetch(new Request('https://internal.pulld/internal/quota', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ bucket, limit, windowMs }),
+      }))
+      if (!res.ok)
+        return { allowed: false, retryAfterSec: 60 }
+      const data: unknown = await res.json()
+      if (isPlainObject(data) && typeof data.allowed === 'boolean') {
+        const retryAfterSec = typeof data.retryAfterSec === 'number' && Number.isFinite(data.retryAfterSec)
+          ? data.retryAfterSec
+          : undefined
+        return {
+          allowed: data.allowed,
+          ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+        }
+      }
+      return { allowed: false, retryAfterSec: 60 }
+    }
+    catch {
+      return { allowed: false, retryAfterSec: 60 }
+    }
+  }
+
+  private async checkTenantRateLimit(ownerKey: string): Promise<Response | null> {
+    if (!isMultiTenantMode(this.env))
+      return null
+    const limit = tenantRateLimitPerMin(this.env)
+    const normalizedOwner = ownerKey.trim().toLowerCase()
+    const decision = await this.consumeOwnerQuota(
+      normalizedOwner,
+      `tenant:${normalizedOwner}`,
+      limit,
+      TENANT_RATE_WINDOW_MS,
+    )
+    if (!decision.allowed) {
+      return errorResponse(429, 'rate_limited', 'Tenant rate limit exceeded.', {
+        'retry-after': String(decision.retryAfterSec ?? 60),
+      })
+    }
     return null
   }
 
-  private canUseOperatorFallback(spec: JobSpec, tenantOwnerId: string | null): boolean {
+  private async canUseOperatorFallback(spec: JobSpec, tenantOwnerId: string | null): Promise<boolean> {
     if (!isMultiTenantMode(this.env))
       return true
 
@@ -1675,27 +1764,14 @@ export class BridgeRelay extends DurableObject<Env> {
       limit = parsed
     }
 
-    const now = Date.now()
-    const bucket = `fallback:${normalizedOwnerId ?? normalizedOwnerLogin}`
-    const existing = this.ctx.storage.sql
-      .exec<TenantRateLimitRow>('SELECT bucket, count, reset_at FROM tenant_rate_limits WHERE bucket = ? LIMIT 1', bucket)
-      .toArray()[0]
-    if (!existing || existing.reset_at <= now) {
-      this.ctx.storage.sql.exec(
-        'INSERT OR REPLACE INTO tenant_rate_limits (bucket, count, reset_at) VALUES (?, 1, ?)',
-        bucket,
-        now + FALLBACK_BUDGET_WINDOW_MS,
-      )
-      return true
-    }
-    if (existing.count >= limit)
-      return false
-
-    this.ctx.storage.sql.exec(
-      'UPDATE tenant_rate_limits SET count = count + 1 WHERE bucket = ?',
-      bucket,
+    const ownerKey = normalizedOwnerId ?? normalizedOwnerLogin
+    const decision = await this.consumeOwnerQuota(
+      ownerKey,
+      `fallback:${ownerKey}`,
+      limit,
+      FALLBACK_BUDGET_WINDOW_MS,
     )
-    return true
+    return decision.allowed
   }
 
   private async authenticateRequest(
@@ -1723,7 +1799,7 @@ export class BridgeRelay extends DurableObject<Env> {
           return err(errorResponse(403, 'authorization_error', 'Tenant token does not match target tenant pool.'))
         if (expectedPool && verified.value.pool !== expectedPool)
           return err(errorResponse(403, 'authorization_error', 'Tenant token pool does not match target pool.'))
-        const limited = this.checkTenantRateLimit(`tenant:${verified.value.ownerId}`)
+        const limited = await this.checkTenantRateLimit(verified.value.ownerId)
         if (limited)
           return err(limited)
         return ok({ _tag: 'TenantToken', claims: verified.value })
@@ -1744,7 +1820,7 @@ export class BridgeRelay extends DurableObject<Env> {
         }
         if (expectedOwnerId && verified.value.repositoryOwnerId !== expectedOwnerId)
           return err(errorResponse(403, 'authorization_error', 'OIDC token owner does not match target tenant pool.'))
-        const limited = this.checkTenantRateLimit(`tenant:${verified.value.repositoryOwnerId ?? verified.value.owner.toLowerCase()}`)
+        const limited = await this.checkTenantRateLimit(verified.value.repositoryOwnerId ?? verified.value.owner.toLowerCase())
         if (limited)
           return err(limited)
         return ok({ _tag: 'Oidc', identity: verified.value, policy: oidcPolicy })
@@ -2270,6 +2346,7 @@ export class BridgeRelay extends DurableObject<Env> {
       }
 
       const eventName = auth.value.identity.eventName?.trim().toLowerCase()
+      const isPullRequestEvent = eventName === 'pull_request'
       const isPrWorkflowEvent = (
         eventName === 'issue_comment'
         || eventName === 'workflow_dispatch'
@@ -2277,39 +2354,69 @@ export class BridgeRelay extends DurableObject<Env> {
         || eventName === 'pull_request_review_comment'
       ) && spec.repo.prNumber !== undefined
 
-      if (isPrWorkflowEvent && (auth.value.identity.sha !== undefined || isMultiTenantMode(this.env))) {
-        // For PR-targeted workflow events, `oidc.sha` identifies the workflow branch, not the PR head.
-        // Always verify `spec.repo.headSha` against the live pull request head (never short-circuit on sha equality).
-        let prHeadVerified = false
+      const verifySubmittedPrHead = async (prNumber: number, requireOpen: boolean): Promise<boolean> => {
         const appAuth = resolveGitHubAppAuth(this.env)
         if (appAuth) {
           const prCheck = await verifyLivePullRequestHead({
             repo: repoFull,
-            prNumber: spec.repo.prNumber!,
+            prNumber,
             expectedHeadSha: spec.repo.headSha,
             appAuth,
-            requireOpen: eventName === 'workflow_dispatch' || eventName === 'pull_request_target',
+            requireOpen,
             ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
           })
-          if (prCheck._tag === 'Ok' && prCheck.value.matches)
-            prHeadVerified = true
+          return prCheck._tag === 'Ok' && prCheck.value.matches
         }
-        else {
-          const verifiedRow = this.ctx.storage.sql
-            .exec<{ job_id: string }>(
-              `SELECT job_id FROM webhook_jobs
-               WHERE LOWER(repo) = ? AND pr_number = ? AND LOWER(head_sha) = ? AND created_at >= ?
-               LIMIT 1`,
-              repoFull.toLowerCase(),
-              spec.repo.prNumber!,
-              spec.repo.headSha.trim().toLowerCase(),
-              Date.now() - 15 * 60 * 1000,
-            )
-            .toArray()[0]
-          if (verifiedRow)
-            prHeadVerified = true
-        }
+        const verifiedRow = this.ctx.storage.sql
+          .exec<{ job_id: string }>(
+            `SELECT job_id FROM webhook_jobs
+             WHERE LOWER(repo) = ? AND pr_number = ? AND LOWER(head_sha) = ? AND created_at >= ?
+             LIMIT 1`,
+            repoFull.toLowerCase(),
+            prNumber,
+            spec.repo.headSha.trim().toLowerCase(),
+            Date.now() - 15 * 60 * 1000,
+          )
+          .toArray()[0]
+        return Boolean(verifiedRow)
+      }
 
+      if (
+        isPullRequestEvent
+        && spec.repo.prNumber !== undefined
+        && (auth.value.identity.ref !== undefined || auth.value.identity.sha !== undefined || isMultiTenantMode(this.env))
+      ) {
+        // On GitHub Actions `pull_request` events, `oidc.ref` is `refs/pull/<N>/merge` and `oidc.sha`
+        // is the synthetic test merge commit rather than `pull_request.head.sha`.
+        const expectedMergeRef = `refs/pull/${spec.repo.prNumber}/merge`
+        const actualRef = auth.value.identity.ref?.trim().toLowerCase()
+        if (actualRef !== expectedMergeRef) {
+          return errorResponse(
+            403,
+            'authorization_error',
+            actualRef
+              ? `OIDC ref "${auth.value.identity.ref}" does not match pull request #${spec.repo.prNumber}.`
+              : `OIDC token for pull_request event must include ref "${expectedMergeRef}".`,
+          )
+        }
+        if (auth.value.identity.sha !== undefined || isMultiTenantMode(this.env)) {
+          const prHeadVerified = await verifySubmittedPrHead(spec.repo.prNumber, false)
+          if (!prHeadVerified) {
+            return errorResponse(
+              403,
+              'authorization_error',
+              `Could not verify pull request #${spec.repo.prNumber} head commit ${spec.repo.headSha}.`,
+            )
+          }
+        }
+      }
+      else if (isPrWorkflowEvent && (auth.value.identity.sha !== undefined || isMultiTenantMode(this.env))) {
+        // For PR-targeted workflow events, `oidc.sha` identifies the workflow branch, not the PR head.
+        // Always verify `spec.repo.headSha` against the live pull request head (never short-circuit on sha equality).
+        const prHeadVerified = await verifySubmittedPrHead(
+          spec.repo.prNumber!,
+          eventName === 'workflow_dispatch' || eventName === 'pull_request_target',
+        )
         if (!prHeadVerified) {
           return errorResponse(
             403,
@@ -2608,7 +2715,7 @@ export class BridgeRelay extends DurableObject<Env> {
     let fallbackUsed = false
     if (state === 'queued' && connectedWorkers === 0) {
       const fallbackConfig = resolveFallbackConfig(this.env)
-      if (fallbackConfig && isFallbackEligibleJob(spec) && this.canUseOperatorFallback(spec, tenantOwnerId)) {
+      if (fallbackConfig && isFallbackEligibleJob(spec) && await this.canUseOperatorFallback(spec, tenantOwnerId)) {
         this.startFallbackExecution(spec, fallbackConfig)
         current = this.getJob(spec.id)
         state = (current?.state ?? 'running') as JobState
@@ -4556,7 +4663,7 @@ export class BridgeRelay extends DurableObject<Env> {
         if (matchingWorkers === 0) {
           const fallbackConfig = resolveFallbackConfig(this.env)
           const fallbackTenantOwnerId = this.getDoIdentity().tenantOwnerId
-          if (fallbackConfig && isFallbackEligibleJob(spec) && this.canUseOperatorFallback(spec, fallbackTenantOwnerId))
+          if (fallbackConfig && isFallbackEligibleJob(spec) && await this.canUseOperatorFallback(spec, fallbackTenantOwnerId))
             this.startFallbackExecution(spec, fallbackConfig)
         }
       }
