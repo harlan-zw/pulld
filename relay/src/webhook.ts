@@ -571,6 +571,10 @@ async function fetchPrCiEvidenceWorker(
   headSha: string,
   mergeCommitSha: string | undefined,
   github: GitHubRestHelper,
+  options?: {
+    reviewCheckRunId?: number
+    reviewCheckAppId?: number
+  },
 ): Promise<{
   checkRuns: AdvisoryCheckRunInput[]
   commitStatuses: AdvisoryCommitStatusInput[]
@@ -586,12 +590,82 @@ async function fetchPrCiEvidenceWorker(
   ])
   if (!mergeEvidence)
     return headEvidence
+
   const mergeHasEvidence = mergeEvidence.checkRuns.length > 0 || mergeEvidence.commitStatuses.length > 0
+  if (!mergeHasEvidence) {
+    return {
+      checkRuns: headEvidence.checkRuns,
+      commitStatuses: headEvidence.commitStatuses,
+      readComplete: headEvidence.readComplete && mergeEvidence.readComplete,
+    }
+  }
+
+  // Evaluate ALL required CI contexts strictly on the single chosen revision (`merge_commit_sha`),
+  // supplementing ONLY the exact current review check run if it was posted on `head.sha`.
+  const selectedCheckRuns = [...mergeEvidence.checkRuns]
+  if (
+    options?.reviewCheckRunId !== undefined
+    && !selectedCheckRuns.some(run => run.id === options.reviewCheckRunId)
+  ) {
+    const ownHeadReviewRun = headEvidence.checkRuns.find(run =>
+      run.id === options.reviewCheckRunId
+      && (options.reviewCheckAppId === undefined || run.appId === undefined || run.appId === null || run.appId === options.reviewCheckAppId),
+    )
+    if (ownHeadReviewRun)
+      selectedCheckRuns.push(ownHeadReviewRun)
+  }
+
   return {
-    checkRuns: mergeHasEvidence ? [...headEvidence.checkRuns, ...mergeEvidence.checkRuns] : headEvidence.checkRuns,
-    commitStatuses: mergeHasEvidence ? [...headEvidence.commitStatuses, ...mergeEvidence.commitStatuses] : headEvidence.commitStatuses,
+    checkRuns: selectedCheckRuns,
+    commitStatuses: mergeEvidence.commitStatuses,
     readComplete: headEvidence.readComplete && mergeEvidence.readComplete,
   }
+}
+
+async function revalidatePrRevisionBeforeReady(options: {
+  repoPath: string
+  prNumber: number
+  expectedHeadSha: string
+  expectedBaseRef: string
+  expectedBaseSha?: string
+  expectedMergeCommitSha?: string
+  github: GitHubRestHelper
+}): Promise<boolean> {
+  const livePrRes = await options.github.request('read', `${options.repoPath}/pulls/${options.prNumber}`)
+  if (livePrRes._tag === 'Err')
+    return false
+  const livePr = githubObject(livePrRes.value.data)
+  if (!livePr || livePr.state !== 'open' || livePr.draft === true)
+    return false
+  const rawLiveHead = githubObject(livePr.head)?.sha
+  const liveHeadSha = typeof rawLiveHead === 'string' && FULL_SHA_PATTERN.test(rawLiveHead.trim())
+    ? rawLiveHead.trim().toLowerCase()
+    : undefined
+  const baseObj = githubObject(livePr.base)
+  const liveBaseRef = typeof baseObj?.ref === 'string' && baseObj.ref.trim().length > 0
+    ? baseObj.ref.trim()
+    : undefined
+  const rawLiveBaseSha = baseObj?.sha
+  const liveBaseSha = typeof rawLiveBaseSha === 'string' && FULL_SHA_PATTERN.test(rawLiveBaseSha.trim())
+    ? rawLiveBaseSha.trim().toLowerCase()
+    : undefined
+  const rawLiveMergeSha = livePr.merge_commit_sha
+  const liveMergeSha = typeof rawLiveMergeSha === 'string' && FULL_SHA_PATTERN.test(rawLiveMergeSha.trim())
+    ? rawLiveMergeSha.trim().toLowerCase()
+    : undefined
+
+  if (!liveHeadSha || liveHeadSha !== options.expectedHeadSha.trim().toLowerCase())
+    return false
+  if (!liveBaseRef || normalizeBranchRefName(liveBaseRef) !== normalizeBranchRefName(options.expectedBaseRef))
+    return false
+  if (options.expectedBaseSha !== undefined) {
+    if (!liveBaseSha || liveBaseSha !== options.expectedBaseSha.trim().toLowerCase())
+      return false
+  }
+  const expectedMergeLower = options.expectedMergeCommitSha?.trim().toLowerCase()
+  if (liveMergeSha !== expectedMergeLower)
+    return false
+  return true
 }
 
 const FULL_SHA_PATTERN = /^[0-9a-f]{40}$/i
@@ -678,6 +752,69 @@ interface VerifiedPullRequestMetadata {
  * Verifies a pull request's live `head.sha` against GitHub REST API (used by multi-tenant OIDC
  * PR-workflow revision verification and stale-job suppression).
  */
+export async function verifyMergeCommitSecondParentPublic(options: {
+  repo: string
+  mergeCommitSha: string
+  expectedHeadSha: string
+  apiUrl?: string
+  fetchFn?: typeof globalThis.fetch
+}): Promise<{ _tag: 'Verified', matches: boolean } | { _tag: 'Unaccessible' }> {
+  const parsed = parseRepositoryName(options.repo)
+  if (parsed._tag === 'Err')
+    return { _tag: 'Unaccessible' }
+  if (!FULL_SHA_PATTERN.test(options.mergeCommitSha.trim()) || !FULL_SHA_PATTERN.test(options.expectedHeadSha.trim()))
+    return { _tag: 'Verified', matches: false }
+
+  const fetchFn = options.fetchFn ?? globalThis.fetch
+  const apiUrl = (options.apiUrl?.trim() || DEFAULT_API_URL).replace(/\/+$/, '')
+  const url = `${apiUrl}/repos/${encodeURIComponent(parsed.value.owner)}/${encodeURIComponent(parsed.value.name)}/commits/${encodeURIComponent(options.mergeCommitSha.trim())}`
+
+  let res: Response
+  try {
+    res = await fetchFn(url, {
+      method: 'GET',
+      headers: {
+        'accept': 'application/vnd.github+json',
+        'user-agent': 'pulld-relay',
+        'x-github-api-version': '2022-11-28',
+      },
+    })
+  }
+  catch {
+    return { _tag: 'Unaccessible' }
+  }
+
+  if (res.status === 401 || res.status === 403 || res.status === 404)
+    return { _tag: 'Unaccessible' }
+  if (!res.ok)
+    return { _tag: 'Unaccessible' }
+
+  let body: unknown
+  try {
+    body = await res.json()
+  }
+  catch {
+    return { _tag: 'Unaccessible' }
+  }
+
+  const commitObj = githubObject(body)
+  const parents = Array.isArray(commitObj?.parents) ? commitObj.parents : []
+  if (parents.length < 2)
+    return { _tag: 'Unaccessible' }
+
+  const rawSecondParent = githubObject(parents[1])?.sha
+  const secondParentSha = typeof rawSecondParent === 'string' && FULL_SHA_PATTERN.test(rawSecondParent.trim())
+    ? rawSecondParent.trim().toLowerCase()
+    : undefined
+  if (!secondParentSha)
+    return { _tag: 'Verified', matches: false }
+
+  return {
+    _tag: 'Verified',
+    matches: secondParentSha === options.expectedHeadSha.trim().toLowerCase(),
+  }
+}
+
 export async function verifyLivePullRequestHead(options: {
   repo: string
   prNumber: number
@@ -1713,7 +1850,11 @@ export async function publishWebhookJobOutputs(options: {
   if (hasReviewProposal && options.record.prNumber !== undefined && options.record.headSha && options.record.baseRef) {
     const [preRequiredContexts, preHeadEvidence] = await Promise.all([
       fetchRequiredContextsWorker(repoPath, options.record.baseRef, github),
-      fetchPrCiEvidenceWorker(repoPath, options.record.headSha, liveMergeCommitSha, github),
+      fetchPrCiEvidenceWorker(repoPath, options.record.headSha, liveMergeCommitSha, github, {
+        ...(options.record.checkRunId !== undefined
+          ? { reviewCheckRunId: options.record.checkRunId, reviewCheckAppId: options.appAuth.appId }
+          : {}),
+      }),
     ])
     // Exempt ONLY the exact in-progress review check run by checkRunId (and appId) during preflight CI,
     // never by name string so another app's required check can never be silently exempted.
@@ -2025,7 +2166,11 @@ export async function publishWebhookJobOutputs(options: {
   if (shouldEvaluatePostReviewCi) {
     const [requiredContexts, headEvidence] = await Promise.all([
       fetchRequiredContextsWorker(repoPath, options.record.baseRef, github),
-      fetchPrCiEvidenceWorker(repoPath, options.record.headSha!, liveMergeCommitSha, github),
+      fetchPrCiEvidenceWorker(repoPath, options.record.headSha!, liveMergeCommitSha, github, {
+        ...(options.record.checkRunId !== undefined
+          ? { reviewCheckRunId: options.record.checkRunId, reviewCheckAppId: options.appAuth.appId }
+          : {}),
+      }),
     ])
     const ci = evaluateHeadCiStatus({
       checkRuns: headEvidence.checkRuns,
@@ -2040,8 +2185,9 @@ export async function publishWebhookJobOutputs(options: {
         : 'pending'
     const finalAssessment = evaluateProposalAssessment(primaryReviewProposal!, liveCiStatus)
 
+    let readyRevisionStillCurrent = true
     if (existingPrStatusLabels !== undefined) {
-      let nextLabel: PulldStatusLabel
+      let nextLabel: PulldStatusLabel | null
       if (hasBlockingFindings || finalAssessment.verdict === 'Blocked' || finalAssessment.verdict === 'Reject' || ci.status === 'failed') {
         nextLabel = 'pulld:blocked'
       }
@@ -2060,31 +2206,55 @@ export async function publishWebhookJobOutputs(options: {
         nextLabel = 'pulld:working'
       }
       else if (ci.status === 'passed' && finalAssessment.verdict === 'Fast' && finalAssessment.fastEligible) {
-        nextLabel = 'pulld:ready'
+        readyRevisionStillCurrent = await revalidatePrRevisionBeforeReady({
+          repoPath,
+          prNumber: options.record.prNumber!,
+          expectedHeadSha: options.record.headSha!,
+          expectedBaseRef: options.record.baseRef!,
+          ...(options.record.baseSha !== undefined ? { expectedBaseSha: options.record.baseSha } : {}),
+          ...(liveMergeCommitSha !== undefined ? { expectedMergeCommitSha: liveMergeCommitSha } : {}),
+          github,
+        })
+        if (!readyRevisionStillCurrent) {
+          if (existingPrStatusLabels.includes('pulld:ready')) {
+            await github.request(
+              'comment',
+              `${repoPath}/issues/${options.record.prNumber}/labels/${encodeURIComponent('pulld:ready')}`,
+              { method: 'DELETE' },
+            )
+          }
+          nextLabel = null
+        }
+        else {
+          nextLabel = 'pulld:ready'
+        }
       }
       else {
         nextLabel = 'pulld:needs-review'
       }
 
-      for (const oldLabel of existingPrStatusLabels) {
-        if (oldLabel !== nextLabel) {
-          await github.request(
-            'comment',
-            `${repoPath}/issues/${options.record.prNumber}/labels/${encodeURIComponent(oldLabel)}`,
-            { method: 'DELETE' },
-          )
+      if (nextLabel !== null) {
+        for (const oldLabel of existingPrStatusLabels) {
+          if (oldLabel !== nextLabel) {
+            await github.request(
+              'comment',
+              `${repoPath}/issues/${options.record.prNumber}/labels/${encodeURIComponent(oldLabel)}`,
+              { method: 'DELETE' },
+            )
+          }
         }
-      }
-      if (!existingPrStatusLabels.includes(nextLabel)) {
-        await github.request('comment', `${repoPath}/issues/${options.record.prNumber}/labels`, {
-          method: 'POST',
-          body: { labels: [nextLabel] },
-        })
+        if (!existingPrStatusLabels.includes(nextLabel)) {
+          await github.request('comment', `${repoPath}/issues/${options.record.prNumber}/labels`, {
+            method: 'POST',
+            body: { labels: [nextLabel] },
+          })
+        }
       }
     }
 
     if (
       deferredAutoMerge.length > 0
+      && readyRevisionStillCurrent
       && !hasBlockingFindings
       && !securityPassPending
       && coverageAndRevisionVerified
@@ -2250,6 +2420,28 @@ export async function handleCheckSuiteCompletedWebhook(options: {
           .map(l => (typeof l?.name === 'string' ? l.name.toLowerCase() : ''))
           .filter(isStatusLabel)
       : []
+
+    if (nextLabel === 'pulld:ready') {
+      const stillCurrent = await revalidatePrRevisionBeforeReady({
+        repoPath,
+        prNumber,
+        expectedHeadSha: liveHeadSha,
+        expectedBaseRef: baseRef,
+        ...(liveBaseSha !== undefined ? { expectedBaseSha: liveBaseSha } : {}),
+        ...(mergeSha !== undefined ? { expectedMergeCommitSha: mergeSha } : {}),
+        github,
+      })
+      if (!stillCurrent) {
+        if (existingStatusLabels.includes('pulld:ready')) {
+          await github.request(
+            'comment',
+            `${repoPath}/issues/${prNumber}/labels/${encodeURIComponent('pulld:ready')}`,
+            { method: 'DELETE' },
+          )
+        }
+        continue
+      }
+    }
 
     for (const old of existingStatusLabels) {
       if (old !== nextLabel)

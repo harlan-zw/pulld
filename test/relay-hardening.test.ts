@@ -759,7 +759,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         return new Response(JSON.stringify({
           content: [{
             type: 'text',
-            text: '```json pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":42,"event":"COMMENT","body":"Looks clean from fallback.","comments":[]}]}\n```',
+            text: '```json pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":42,"event":"COMMENT","body":"Looks clean from fallback.","comments":[],"findings":[]}]}\n```',
           }],
           usage: { input_tokens: 120, output_tokens: 45 },
         }), { status: 200, headers: { 'content-type': 'application/json' } })
@@ -4896,5 +4896,438 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     finally {
       vi.useRealTimers()
     }
+  })
+
+  it('round 8 (1): verifies pull_request OIDC merge commit second parent via public API in standalone mode', async () => {
+    const jwksUrl = 'https://jwks-r8-public-parent.example.test/jwks'
+    const { privateKey, publicKey } = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const publicJwk = await crypto.subtle.exportKey('jwk', publicKey)
+    const kid = 'kid-r8-public-parent'
+
+    const baseSha = '1'.repeat(40)
+    const realPrHeadSha = '2'.repeat(40)
+    const forgedHeadSha = '3'.repeat(40)
+    const publicMergeSha = '8'.repeat(40)
+    const privateMergeSha = '9'.repeat(40)
+
+    const signOidc = async (claims: Record<string, unknown>): Promise<string> => {
+      const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url')
+      const payload = Buffer.from(JSON.stringify({
+        iss: DEFAULT_GITHUB_OIDC_ISSUER,
+        aud: RELAY_ORIGIN,
+        exp: Math.floor(Date.now() / 1000) + 300,
+        iat: Math.floor(Date.now() / 1000) - 5,
+        nbf: Math.floor(Date.now() / 1000) - 5,
+        ...claims,
+      })).toString('base64url')
+      const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privateKey, new TextEncoder().encode(`${header}.${payload}`))
+      return `${header}.${payload}.${Buffer.from(sig).toString('base64url')}`
+    }
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      if (url.toString() === jwksUrl) {
+        return new Response(JSON.stringify({ keys: [{ ...publicJwk, kid, use: 'sig', alg: 'RS256' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.pathname.endsWith(`/commits/${publicMergeSha}`)) {
+        return new Response(JSON.stringify({
+          sha: publicMergeSha,
+          parents: [{ sha: baseSha }, { sha: realPrHeadSha }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.pathname.endsWith(`/commits/${privateMergeSha}`))
+        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+      return new Response('not found', { status: 404 })
+    })
+
+    // Standalone single-tenant relay with NO GitHub App credentials
+    const h = await createDoHarness({
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_ALLOWED_REPOS: 'harlan-zw/pulld',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+    })
+
+    const publicJwt = await signOidc({
+      sub: 'repo:harlan-zw/pulld:pull_request',
+      repository: 'harlan-zw/pulld',
+      repository_owner: 'harlan-zw',
+      actor: 'harlan-zw',
+      event_name: 'pull_request',
+      ref: 'refs/pull/128/merge',
+      sha: publicMergeSha,
+      run_id: '810',
+    })
+
+    // Forged headSha rejected (403) because public commit parents[1].sha !== forgedHeadSha!
+    const forgedRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${publicJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r8-forged-head',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 128, headSha: forgedHeadSha },
+      })),
+    })
+    expect(forgedRes.status).toBe(403)
+
+    // Matching parents[1].sha succeeds (201)
+    const matchedRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${publicJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r8-matched-head',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 128, headSha: realPrHeadSha },
+      })),
+    })
+    expect(matchedRes.status).toBe(201)
+
+    // Private repo (404 without App token) still passes through under standalone allowlist + ref binding
+    const privateJwt = await signOidc({
+      sub: 'repo:harlan-zw/pulld:pull_request',
+      repository: 'harlan-zw/pulld',
+      repository_owner: 'harlan-zw',
+      actor: 'harlan-zw',
+      event_name: 'pull_request',
+      ref: 'refs/pull/129/merge',
+      sha: privateMergeSha,
+      run_id: '811',
+    })
+    const privateRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${privateJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r8-private-pass',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 129, headSha: realPrHeadSha },
+      })),
+    })
+    expect(privateRes.status).toBe(201)
+  })
+
+  it('round 8 (2): evaluates all required CI contexts strictly on one chosen revision without mixing head.sha and merge_commit_sha', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const webhookSecret = 'whsec-round8-single-rev-ci'
+    const baseSha = 'b'.repeat(40)
+    const headSha = '1'.repeat(40)
+    const mergeSha = '2'.repeat(40)
+
+    const labelPosts: Array<{ path: string, body: unknown }> = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_r8_ci',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/130')) {
+        return new Response(JSON.stringify({
+          number: 130,
+          state: 'open',
+          draft: false,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          merge_commit_sha: mergeSha,
+          labels: [{ name: 'pulld:working' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/issues/130/comments')) {
+        return new Response(JSON.stringify([{
+          id: 13001,
+          user: { login: 'pulld-app[bot]' },
+          body: `<!-- pulld:overview:pr-130 -->\n<!-- pulld:reviewed-sha:${headSha} -->\n<!-- pulld:reviewed-base-sha:${baseSha} -->\n<!-- pulld:reviewed-base:main -->\n🟢 **Ready**`,
+        }]), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/rules/branches/main'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/branches/main')) {
+        return new Response(JSON.stringify({
+          protection: { required_status_checks: { contexts: ['ci', 'lint'] } },
+        }), { status: 200 })
+      }
+      // Split across two commits: `ci` only on head.sha, `lint` only on merge_commit_sha!
+      if (method === 'GET' && url.pathname.endsWith(`/commits/${headSha}/check-runs`)) {
+        return new Response(JSON.stringify({
+          total_count: 1,
+          check_runs: [{ id: 1301, name: 'ci', status: 'completed', conclusion: 'success' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith(`/commits/${mergeSha}/check-runs`)) {
+        return new Response(JSON.stringify({
+          total_count: 1,
+          check_runs: [{ id: 1302, name: 'lint', status: 'completed', conclusion: 'success' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/status'))
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/labels')) {
+        labelPosts.push({ path: url.pathname, body: parsedBody })
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+
+    const suiteBody = JSON.stringify({
+      action: 'completed',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login: 'github-actions[bot]', type: 'Bot' },
+      check_suite: { id: 1309, head_sha: mergeSha, conclusion: 'success', pull_requests: [{ number: 130 }] },
+    })
+    expect((await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'check_suite',
+        'x-github-delivery': 'deliv-r8-suite-130',
+        'x-hub-signature-256': await signGitHubWebhookPayload(suiteBody, webhookSecret),
+      },
+      body: suiteBody,
+    })).status).toBe(202)
+    await h.flushWaitUntil('default')
+
+    // Because `ci` is missing on merge_commit_sha (not merged from head.sha), PR #130 MUST NOT receive pulld:ready!
+    expect(labelPosts).toHaveLength(0)
+  })
+
+  it('round 8 (3): requires structured post_review with explicit findings array in Worker fallback', async () => {
+    const config = { provider: 'openai' as const, apiKey: 'sk-r8', model: 'gpt-4o-mini', baseUrl: 'https://llm-r8.example.test/v1' }
+    const reviewSpec = makeJobSpec({
+      id: 'job-r8-fb',
+      allowedOutputs: ['post_review', 'comment'],
+      metadata: { prDiff: 'diff --git a/a.ts b/a.ts\n+export const x = 1\n' },
+    })
+
+    const runWithContent = async (content: string) =>
+      executeFallbackJob({
+        spec: reviewSpec,
+        config,
+        fetch: (async () => new Response(JSON.stringify({
+          choices: [{ message: { content } }],
+        }), { status: 200 })) as unknown as typeof globalThis.fetch,
+      })
+
+    // 1. Plain prose reply -> fails closed
+    expect((await runWithContent('Looks good to me!'))._tag).toBe('Err')
+    // 2. Comment-only proposal when post_review requested -> fails closed
+    expect((await runWithContent('{"proposals":[{"type":"comment","target":"pr","number":42,"body":"hi"}]}'))._tag).toBe('Err')
+    // 3. post_review missing explicit `findings` array -> fails closed
+    expect((await runWithContent('{"proposals":[{"type":"post_review","prNumber":42,"event":"COMMENT","body":"ok","comments":[]}]}'))._tag).toBe('Err')
+    // 4. Structured post_review WITH explicit `findings: []` -> succeeds!
+    const okRes = await runWithContent('{"proposals":[{"type":"post_review","prNumber":42,"event":"COMMENT","body":"ok","comments":[],"findings":[]}]}')
+    expect(okRes._tag).toBe('Ok')
+    if (okRes._tag === 'Ok')
+      expect(okRes.value.proposals[0]?.type).toBe('post_review')
+  })
+
+  it('round 8 (4): revalidates live PR revision and merge_commit_sha immediately before both pulld:ready writes', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const webhookSecret = 'whsec-round8-ready-reval'
+    const baseSha = 'b'.repeat(40)
+    const pr131Head = '1'.repeat(40)
+    const pr131MergeInitial = '2'.repeat(40)
+    const pr131MergeMoved = '3'.repeat(40)
+    const pr132Head = '4'.repeat(40)
+    const pr132MergeInitial = '5'.repeat(40)
+    const pr132MergeMoved = '6'.repeat(40)
+
+    let pr131PullReads = 0
+    let pr132PullReads = 0
+    const labelPosts: Array<{ path: string, body: unknown }> = []
+    const labelDeletes: string[] = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_r8_reval',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (method === 'POST' && url.pathname === '/graphql') {
+        return new Response(JSON.stringify({
+          data: {
+            repository: {
+              defaultBranchRef: { name: 'main', target: { oid: baseSha } },
+              f7: { text: 'preset: balanced\nautoMerge: true\n', byteSize: 33, isBinary: false },
+            },
+          },
+        }), { status: 200 })
+      }
+      // PR #131 (check_suite.completed): 1st GET returns initial merge_commit_sha; 2nd GET right before pulld:ready returns moved merge_commit_sha!
+      if (method === 'GET' && url.pathname.endsWith('/pulls/131')) {
+        pr131PullReads += 1
+        return new Response(JSON.stringify({
+          number: 131,
+          state: 'open',
+          draft: false,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: pr131Head, repo: { full_name: 'harlan-zw/pulld' } },
+          merge_commit_sha: pr131PullReads >= 2 ? pr131MergeMoved : pr131MergeInitial,
+          labels: [{ name: 'pulld:ready' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/issues/131/comments')) {
+        return new Response(JSON.stringify([{
+          id: 13101,
+          user: { login: 'pulld-app[bot]' },
+          body: `<!-- pulld:overview:pr-131 -->\n<!-- pulld:reviewed-sha:${pr131Head} -->\n<!-- pulld:reviewed-base-sha:${baseSha} -->\n<!-- pulld:reviewed-base:main -->\n🟢 **Ready**`,
+        }]), { status: 200 })
+      }
+      // PR #132 (publishWebhookJobOutputs): 1st GET during prepare + 2nd GET at start of publish return initial merge_commit_sha;
+      // 3rd GET right before pulld:ready returns moved merge_commit_sha!
+      if (method === 'GET' && url.pathname.endsWith('/pulls/132')) {
+        pr132PullReads += 1
+        return new Response(JSON.stringify({
+          number: 132,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: pr132Head, repo: { full_name: 'harlan-zw/pulld' } },
+          merge_commit_sha: pr132PullReads >= 3 ? pr132MergeMoved : pr132MergeInitial,
+          labels: [{ name: 'pulld:ready' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes('/compare/')) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+doc' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/rules/branches/main'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/branches/main'))
+        return new Response(JSON.stringify({ protection: { required_status_checks: { contexts: ['ci'] } } }), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/check-runs')) {
+        return new Response(JSON.stringify({
+          total_count: 1,
+          check_runs: [{ id: 1319, name: 'ci', status: 'completed', conclusion: 'success' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/status'))
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: 132001 }), { status: 201 })
+      if (method === 'PATCH' && url.pathname.includes('/check-runs/'))
+        return new Response(JSON.stringify({ status: 'completed' }), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/comments'))
+        return new Response(JSON.stringify({ id: 132101 }), { status: 201 })
+      if (method === 'GET' && url.pathname.endsWith('/reviews'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/reviews'))
+        return new Response(JSON.stringify({ id: 132102 }), { status: 200 })
+      if (method === 'DELETE' && url.pathname.includes('/labels/')) {
+        labelDeletes.push(url.pathname)
+        return new Response(null, { status: 204 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/labels')) {
+        labelPosts.push({ path: url.pathname, body: parsedBody })
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-r8-reval',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    // 4a. check_suite.completed on PR #131 detects merge_commit_sha drift before write -> deletes stale pulld:ready, never adds it!
+    const suite131 = JSON.stringify({
+      action: 'completed',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login: 'github-actions[bot]', type: 'Bot' },
+      check_suite: { id: 1311, head_sha: pr131MergeInitial, conclusion: 'success', pull_requests: [{ number: 131 }] },
+    })
+    expect((await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'check_suite',
+        'x-github-delivery': 'deliv-r8-suite-131',
+        'x-hub-signature-256': await signGitHubWebhookPayload(suite131, webhookSecret),
+      },
+      body: suite131,
+    })).status).toBe(202)
+    await h.flushWaitUntil('default')
+    expect(labelPosts.filter(p => p.path.includes('/issues/131/'))).toHaveLength(0)
+    expect(labelDeletes).toContain('/repos/harlan-zw/pulld/issues/131/labels/pulld%3Aready')
+
+    // 4b. publishWebhookJobOutputs on PR #132 detects merge_commit_sha drift right before pulld:ready -> deletes stale pulld:ready, never adds it!
+    const pr132Body = JSON.stringify({
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 132,
+        draft: false,
+        head: { sha: pr132Head, repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'main', sha: baseSha, repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    })
+    expect((await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'deliv-r8-pr-132',
+        'x-hub-signature-256': await signGitHubWebhookPayload(pr132Body, webhookSecret),
+      },
+      body: pr132Body,
+    })).status).toBe(202)
+    await h.flushWaitUntil('default')
+
+    const job132 = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r8-pr-132')!
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job132.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r8-reval', backend: 'claude' } })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: job132.job.id,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 132, event: 'COMMENT', body: 'Clean docs.', comments: [], findings: [] } },
+    })
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job132.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+    await h.flushWaitUntil('default')
+
+    expect(labelPosts.filter(p => p.path.includes('/issues/132/'))).toHaveLength(0)
+    expect(labelDeletes).toContain('/repos/harlan-zw/pulld/issues/132/labels/pulld%3Aready')
   })
 })

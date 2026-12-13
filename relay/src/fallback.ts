@@ -110,6 +110,9 @@ function buildFallbackSystemPrompt(spec: JobSpec): string {
     spec.repo.prNumber !== undefined ? `Pull Request: #${spec.repo.prNumber}` : '',
     spec.repo.issueNumber !== undefined ? `Issue: #${spec.repo.issueNumber}` : '',
     `Allowed outputs: ${allowed}. Never propose patches or file edits.`,
+    spec.allowedOutputs.includes('post_review')
+      ? 'For post_review, you MUST include an explicit "findings" array (use [] when there are no findings).'
+      : '',
     'Return your final structured output inside a single fenced block:',
     '```json pulld-proposals',
     '{ "proposals": [ ... ] }',
@@ -147,47 +150,57 @@ function extractRawProposalCandidates(text: string): unknown[] | null {
   return null
 }
 
-function parseFallbackProposals(text: string, spec: JobSpec): SafeOutputProposal[] {
+function parseFallbackProposals(text: string, spec: JobSpec): Result<SafeOutputProposal[], FallbackError> {
   const allowedSet = new Set<SafeOutputType>(
     spec.allowedOutputs.filter(output => FALLBACK_ELIGIBLE_OUTPUTS.has(output)),
   )
+  const requiresPostReview = allowedSet.has('post_review')
   const rawList = extractRawProposalCandidates(text)
   const proposals: SafeOutputProposal[] = []
+  let hasStructuredReviewWithFindings = false
 
   if (rawList) {
     for (const item of rawList) {
       const parsed = parseSafeOutputProposal(item)
-      if (parsed._tag === 'Ok' && allowedSet.has(parsed.value.type))
-        proposals.push(parsed.value)
+      if (parsed._tag !== 'Ok' || !allowedSet.has(parsed.value.type))
+        continue
+      if (parsed.value.type === 'post_review') {
+        const rawHasExplicitFindings = isPlainObject(item) && Array.isArray(item.findings)
+        if (!rawHasExplicitFindings || !Array.isArray(parsed.value.findings))
+          continue
+        hasStructuredReviewWithFindings = true
+      }
+      proposals.push(parsed.value)
     }
   }
 
-  if (proposals.length > 0)
-    return proposals
+  if (requiresPostReview) {
+    if (!hasStructuredReviewWithFindings) {
+      return err({
+        _tag: 'FallbackError',
+        message: 'Fallback review response must include a structured post_review proposal with an explicit findings array.',
+      })
+    }
+    return ok(proposals)
+  }
 
-  // Synthesize a clean fallback review/comment if the model replied in plain prose.
+  if (proposals.length > 0)
+    return ok(proposals)
+
+  // Synthesize a clean fallback comment for non-review tasks if the model replied in plain prose.
   const body = text.trim()
   if (!body)
-    return []
-  if (spec.repo.prNumber !== undefined && allowedSet.has('post_review')) {
-    return [{
-      type: 'post_review',
-      prNumber: spec.repo.prNumber,
-      event: 'COMMENT',
-      body: body.slice(0, 60_000),
-      comments: [],
-    }]
-  }
+    return ok([])
   const targetNumber = spec.repo.prNumber ?? spec.repo.issueNumber
   if (targetNumber !== undefined && allowedSet.has('comment')) {
-    return [{
+    return ok([{
       type: 'comment',
       target: spec.repo.prNumber !== undefined ? 'pr' : 'issue',
       number: targetNumber,
       body: body.slice(0, 60_000),
-    }]
+    }])
   }
-  return []
+  return ok([])
 }
 
 async function callAnthropic(
@@ -420,12 +433,15 @@ export async function executeFallbackJob(options: {
   if (providerRes._tag === 'Err')
     return providerRes
 
-  const proposals = parseFallbackProposals(providerRes.value.text, options.spec)
+  const proposalsRes = parseFallbackProposals(providerRes.value.text, options.spec)
+  if (proposalsRes._tag === 'Err')
+    return proposalsRes
+
   return ok({
     provider: options.config.provider,
     backend: options.config.provider === 'anthropic' ? 'claude' : 'codex',
     model: options.config.model,
-    proposals,
+    proposals: proposalsRes.value,
     ...(providerRes.value.usage ? { usage: providerRes.value.usage } : {}),
   })
 }

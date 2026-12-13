@@ -64,6 +64,7 @@ import {
   publishWebhookJobOutputs,
   resolveGitHubAppAuth,
   verifyLivePullRequestHead,
+  verifyMergeCommitSecondParentPublic,
 } from './webhook.ts'
 
 export type {
@@ -2406,8 +2407,6 @@ export class BridgeRelay extends DurableObject<Env> {
               : `OIDC token for pull_request event must include ref "${expectedMergeRef}".`,
           )
         }
-        // Preserve standalone single-tenant OIDC (without GitHub App credentials) using OIDC allowlists + ref binding;
-        // enforce strict merge-commit parent / live PR head verification in multi-tenant mode or when App auth is configured.
         if (requiresExternalPrHeadVerification && (auth.value.identity.sha !== undefined || isMultiTenantMode(this.env))) {
           const prHeadVerified = await verifySubmittedPrHead(
             spec.repo.prNumber,
@@ -2419,6 +2418,26 @@ export class BridgeRelay extends DurableObject<Env> {
               403,
               'authorization_error',
               `Could not verify pull request #${spec.repo.prNumber} head commit ${spec.repo.headSha}.`,
+            )
+          }
+        }
+        else if (
+          auth.value.identity.sha !== undefined
+          && spec.repo.headSha.trim().toLowerCase() !== auth.value.identity.sha.toLowerCase()
+        ) {
+          // Standalone single-tenant relay without App credentials: verify the signed merge commit's
+          // second parent via GitHub's public API; only allow pass-through if the repo is private (401/403/404).
+          const publicCheck = await verifyMergeCommitSecondParentPublic({
+            repo: repoFull,
+            mergeCommitSha: auth.value.identity.sha,
+            expectedHeadSha: spec.repo.headSha,
+            ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+          })
+          if (publicCheck._tag === 'Verified' && !publicCheck.matches) {
+            return errorResponse(
+              403,
+              'authorization_error',
+              `Submitted head commit ${spec.repo.headSha} does not match pull request merge commit ${auth.value.identity.sha}.`,
             )
           }
         }
