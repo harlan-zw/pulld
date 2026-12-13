@@ -135,6 +135,13 @@ describe('pulld action v1', () => {
     ['no workspace', 'passed', null],
     ['new base', 'passed', null],
     ['already reviewed', 'passed', 'ready'],
+    ['already reviewed', 'only previous review', 'working'],
+    ['already reviewed', 'previous App removed', 'working'],
+    ['already reviewed', 'prior review with failing namesake', 'blocked'],
+    ['already reviewed', 'superseded', 'blocked'],
+    ['clean', 'superseded during label creation', null],
+    ['clean', 'superseded during label write', 'blocked'],
+    ['clean', 'merge self only', 'ready'],
     ['untrusted comment', 'passed', null],
     ['repair', 'passed', null],
     ['publish failed', 'passed', null],
@@ -163,6 +170,12 @@ describe('pulld action v1', () => {
       ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: sha, baseRef: 'main', reviewedBaseSha: scenario === 'new base' ? 'e'.repeat(40) : base.sha, prNumber: 47, findings: [] })
       : ''
     let liveHead = sha
+    const supersede = () => {
+      overview = overview.replace('**Ready**', '**Blocked**')
+      labels.delete('pulld:ready')
+      labels.delete('pulld:working')
+      labels.add('pulld:blocked')
+    }
     let checks = 0
     const late = ci === 'settling' || ci === 'late failure'
     const relay = makeRelayFetch()
@@ -199,12 +212,16 @@ describe('pulld action v1', () => {
       if (path === '/pulls/47/comments' || path === '/rules/branches/main')
         return Response.json([])
       if (path === '/branches/main') {
+        if (ci === 'only previous review' || ci === 'previous App removed')
+          return Response.json({ protection: { required_status_checks: { checks: [] } } })
         return Response.json({ protection: { required_status_checks: { checks: [
           { context: 'test', app_id: 12 },
           ...(ci.endsWith('namesake') ? [{ context: 'review / pulld', app_id: 42 }] : []),
         ] } } })
       }
       if (path === `/commits/${mergeSha}/check-runs`) {
+        if (ci === 'merge self only')
+          return Response.json({ check_runs: [{ name: 'review / pulld', status: 'in_progress', app: { slug: 'github-actions' }, details_url: `${runUrl}/job/2` }] })
         if (ci === 'merge unreadable')
           return Response.json({}, { status: 403 })
         return Response.json({ check_runs: ci === 'merge pending' ? [{ name: 'other', status: 'completed', conclusion: 'success' }] : [] })
@@ -212,6 +229,15 @@ describe('pulld action v1', () => {
       if (path === `/commits/${mergeSha}/status`)
         return Response.json({ statuses: ci === 'merge failed' ? [{ context: 'test', state: 'failure' }] : [] })
       if (path === `/commits/${sha}/check-runs`) {
+        if (ci === 'superseded')
+          supersede()
+        if (ci === 'only previous review' || ci === 'previous App removed' || ci === 'prior review with failing namesake') {
+          return Response.json({ check_runs: [
+            { name: 'pulld / review', app: { id: 88 }, id: 1234, status: 'completed', conclusion: 'neutral', details_url: 'https://github.com/owner/repo/actions/runs/99' },
+            { name: 'review / pulld', app: { slug: 'github-actions' }, status: 'completed', conclusion: 'success', details_url: 'https://github.com/owner/repo/actions/runs/99/job/2' },
+            ...(ci === 'prior review with failing namesake' ? [{ name: 'pulld / review', app: { id: 89 }, status: 'completed', conclusion: 'failure' }] : []),
+          ] })
+        }
         const running = late && checks++ === 0
         return Response.json({ check_runs: [
           { name: 'pulld / pulld', status: 'in_progress', app: { slug: 'github-actions' }, details_url: `${runUrl}/job/1` },
@@ -233,9 +259,15 @@ describe('pulld action v1', () => {
           return Response.json({ statuses: [{ context: 'pulld / review', state: 'failure' }] })
         return Response.json({ statuses: ci === 'status failed' ? [{ context: 'build', state: 'failure' }] : [] })
       }
+      if (method === 'POST' && path === '/labels' && ci === 'superseded during label creation' && body.name === 'pulld:ready') {
+        overview = overview.replace('**Ready**', '**Blocked**')
+        return Response.json(body, { status: 201 })
+      }
       if (method === 'POST' && path === '/labels')
         return Response.json(body, { status: 201 })
       if (method === 'POST' && path === '/issues/47/labels') {
+        if (ci === 'superseded during label write' && body.labels.includes('pulld:ready'))
+          supersede()
         for (const name of body.labels) {
           labels.add(name)
           writes.push(name)
@@ -258,6 +290,7 @@ describe('pulld action v1', () => {
         headSha: sha,
         prNumber: 47,
         trigger: scenario === 'repair' ? 'repair' : 'pr_review',
+        ...(ci === 'previous App removed' ? {} : { identity: { appId: 88 } }),
         runUrl,
         ...(reused ? { eventName: 'pull_request' } : {}),
         ...(workspaceDir ? { workspaceDir, eventPayload: { action: 'reopened', pull_request: { base, head: { sha }, labels: ['harlan-agent-auto-merge'] } } } : {}),

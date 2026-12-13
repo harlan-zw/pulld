@@ -989,7 +989,7 @@ export async function fetchHeadCiEvidence(
   const init = repository !== undefined ? { repository } : {}
   let readComplete = true
 
-  const checkRuns: (HeadCheckRunInput & { id?: number, actionsUrl?: string })[] = []
+  const checkRuns: (HeadCheckRunInput & { id?: number, detailsUrl?: string, isActions: boolean })[] = []
   let checkRunsComplete = false
   let seenCheckRuns = 0
   for (let page = 1; page <= MAX_CI_READ_PAGES; page++) {
@@ -1007,7 +1007,8 @@ export async function fetchHeadCiEvidence(
       checkRuns.push({
         name: run.name,
         ...(githubId(run.id) ? { id: run.id } : {}),
-        ...(githubObject(run.app)?.slug === 'github-actions' && typeof run.details_url === 'string' ? { actionsUrl: run.details_url } : {}),
+        isActions: githubObject(run.app)?.slug === 'github-actions',
+        ...(typeof run.details_url === 'string' ? { detailsUrl: run.details_url } : {}),
         status: run.status,
         conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
         ...(runAppId !== undefined ? { appId: runAppId } : {}),

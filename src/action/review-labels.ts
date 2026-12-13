@@ -62,8 +62,30 @@ export function createReviewLabels(target: ReviewTarget) {
     return { base, eligible, mergeSha, names: extractLabelNames(pr.labels).map(name => name.toLowerCase()).filter(isStatusLabel) }
   }
 
-  // Remove stale states before adding the new one. Never replace the entire label set.
-  const set = async (next: Label | null, expectedBase?: string, checkedMerge?: string) => {
+  const readOverview = async (id: number) => {
+    const res = await github.request('comment', `${repoPath}/issues/comments/${id}`)
+    if (res._tag === 'Err') {
+      warn(res.error.message)
+      return
+    }
+    const comment = githubObject(res.value.data)
+    if (comment && isTrustedBotAuthor(comment, target.trust) && typeof comment.body === 'string'
+      && comment.body.trimStart().startsWith(formatOverviewMarker(prNumber))) {
+      return comment.body
+    }
+    warn('Cannot verify the published review.')
+  }
+
+  const remove = async (label: Label) => {
+    const result = await github.request('comment', `${issueLabels}/${encodeURIComponent(label)}`, { method: 'DELETE' })
+    if (result._tag === 'Ok' || result.error.status === 404)
+      return true
+    warn(result.error.message)
+    return false
+  }
+
+  // A second review can replace the verdict on the same commit while we read CI or create a label.
+  const set = async (next: Label | null, expectedBase?: string, checkedMerge?: string, review?: { id: number, body: string }) => {
     if (isStatusLabel(target.autoMergeLabel.trim().toLowerCase()))
       return warn('A status label is configured for auto-merge. Skipping status updates.')
     const live = await current()
@@ -76,9 +98,10 @@ export function createReviewLabels(target: ReviewTarget) {
     for (const old of live.names) {
       if (old === next)
         continue
-      const removed = await github.request('comment', `${issueLabels}/${encodeURIComponent(old)}`, { method: 'DELETE' })
-      if (removed._tag === 'Err' && removed.error.status !== 404)
-        return warn(removed.error.message)
+      if (review && await readOverview(review.id) !== review.body)
+        return
+      if (!await remove(old))
+        return
     }
     if (!next || live.names.includes(next))
       return
@@ -95,9 +118,14 @@ export function createReviewLabels(target: ReviewTarget) {
     const fresh = await current()
     if (!fresh?.eligible || fresh.base !== live.base || fresh.names.length > 0 || (next === 'pulld:ready' && fresh.mergeSha !== checkedMerge))
       return
+    if (review && await readOverview(review.id) !== review.body)
+      return
     const added = await github.request('comment', issueLabels, { method: 'POST', body: { labels: [next] } })
     if (added._tag === 'Err')
-      warn(added.error.message)
+      return warn(added.error.message)
+    // GitHub cannot condition a label write on a comment version. Withdraw a raced Ready label.
+    if (next === 'pulld:ready' && review && await readOverview(review.id) !== review.body)
+      await remove(next)
   }
 
   const settle = async (overviewId: number, reviewCheckId?: number) => {
@@ -107,25 +135,17 @@ export function createReviewLabels(target: ReviewTarget) {
         return
       if (!live.eligible)
         return set(null)
-      const res = await github.request('comment', `${repoPath}/issues/comments/${overviewId}`)
-      if (res._tag === 'Err') {
-        warn(res.error.message)
-        return set(null)
-      }
-      const comment = githubObject(res.value.data)
-      const body = comment?.body
-      if (!comment || !isTrustedBotAuthor(comment, target.trust) || typeof body !== 'string'
-        || !body.trimStart().startsWith(formatOverviewMarker(prNumber))) {
-        warn('Cannot verify the published review.')
+      const body = await readOverview(overviewId)
+      if (!body)
         return set(null, live.base)
-      }
+      const publish = (label: Label | null) => set(label, live.base, live.mergeSha, { id: overviewId, body })
       if (extractReviewedSha(body) !== headSha || (extractReviewedBaseRef(body) ?? live.base) !== live.base)
         return
       if (!target.baseSha || extractReviewedBaseSha(body) !== target.baseSha)
-        return set(null, live.base)
+        return publish(null)
       const verdict = extractStatusHeadline(body)?.split(' · ')[0]
       if (verdict === 'Blocked' || verdict === 'Changes needed' || verdict === 'Dismissal recommended')
-        return set('pulld:blocked', live.base)
+        return publish('pulld:blocked')
       if (verdict !== 'Ready' && verdict !== 'Delicate' && verdict !== 'Review')
         return
 
@@ -134,27 +154,36 @@ export function createReviewLabels(target: ReviewTarget) {
         fetchHeadCiEvidence(repoPath, headSha, github),
         live.mergeSha && live.mergeSha !== headSha ? fetchHeadCiEvidence(repoPath, live.mergeSha, github) : undefined,
       ])
-      // GitHub uses the test merge commit when it reports CI. Never mix results across SHAs.
-      const evidence = merge && (merge.checkRuns.length || merge.commitStatuses.length) ? merge : head
-      // A different app or workflow may use the same names. Keep all branch requirements.
-      const checkRuns = evidence.checkRuns.filter((run) => {
-        if (reviewCheckId !== undefined && run.id === reviewCheckId && !(requiredContexts._tag === 'Known' && requiredContexts.contexts.includes(run.name)))
-          return false
-        return !(target.runUrl && run.actionsUrl?.startsWith(`${target.runUrl}/job/`)
-          && /(?:^| \/ )(?:pulld|fork-review|retarget-stack)$/i.test(run.name))
-      })
+      // Reused reviews have no current check ID. Pair earlier App checks with their Actions jobs.
+      type Run = typeof head.checkRuns[number]
+      const ownReview = (run: Run) => (reviewCheckId !== undefined && run.id === reviewCheckId)
+        || (target.trust.appId !== undefined && run.appId === target.trust.appId && run.name === 'pulld / review')
+      const reviewUrls = new Set(target.runUrl ? [target.runUrl] : [])
+      for (const run of [...head.checkRuns, ...(merge?.checkRuns ?? [])]) {
+        if (ownReview(run) && run.detailsUrl)
+          reviewUrls.add(run.detailsUrl)
+      }
+      const reviewJob = (run: Run) => run.isActions && /(?:^| \/ )(?:pulld|fork-review|retarget-stack)$/i.test(run.name)
+      const external = (run: Run) => !ownReview(run)
+        && !(reviewJob(run) && run.detailsUrl && reviewUrls.has(run.detailsUrl.split('/job/')[0]!))
+      // Select the test merge only when it has CI of its own. Preserve all required contexts.
+      const evidence = merge && (merge.checkRuns.some(external) || merge.commitStatuses.length) ? merge : head
+      const checkRuns = evidence.checkRuns.filter(run => external(run)
+        || (requiredContexts._tag === 'Known' && requiredContexts.contexts.includes(run.name)))
       const { commitStatuses } = evidence
       const { status: ci } = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts, excludePulld: false })
       if (ci === 'failed')
-        return set('pulld:blocked', live.base)
+        return publish('pulld:blocked')
       if (!evidence.readComplete || merge?.readComplete === false || requiredContexts._tag === 'Unknown') {
         warn('Could not verify CI. Check read access to checks, commit statuses and branch rules.')
-        return set('pulld:needs-review', live.base)
+        return publish('pulld:needs-review')
       }
-      if (live.mergeSha && ci === 'passed')
-        return set(verdict === 'Ready' ? 'pulld:ready' : 'pulld:needs-review', live.base, live.mergeSha)
+      // A previous installation can leave a review behind. An ambiguous name alone cannot prove CI ran.
+      const hasCI = commitStatuses.length > 0 || checkRuns.some(run => external(run) && !reviewJob(run) && run.name !== 'pulld / review')
+      if (live.mergeSha && ci === 'passed' && hasCI)
+        return publish(verdict === 'Ready' ? 'pulld:ready' : 'pulld:needs-review')
       if (attempt === 0)
-        await set(verdict === 'Ready' ? 'pulld:working' : 'pulld:needs-review', live.base)
+        await publish(verdict === 'Ready' ? 'pulld:working' : 'pulld:needs-review')
       const running = checkRuns.some(run => run.status !== 'completed') || commitStatuses.some(s => s.state === 'pending')
       // Only wait for observed activity. Missing CI cannot establish readiness.
       if (!running || attempt >= 8)
