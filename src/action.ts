@@ -861,6 +861,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     repoConfig = { ...repoConfig, classifierMode: 'observe' }
     log('[pulld] system: Clamping classifierMode from enforce to observe because .pulld.yaml was not loaded from the verified PR base commit.')
   }
+  let automationVerifyCommand: string | undefined
   let effectiveVerifyCommand = options.verifyCommand?.trim() || repoConfig.verify || undefined
   let effectiveInlineFollowUps = options.inlineFollowUps ?? repoConfig.inlineFollowUps ?? false
   let effectiveAllowPushToPrBranch = options.allowPushToPrBranch ?? repoConfig.allowPushToPrBranch ?? false
@@ -868,12 +869,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let allowPushForAutoRepair = options.allowPushToPrBranch ?? (repoPolicyTrusted ? repoConfig.allowPushToPrBranch : undefined) ?? false
   let verifyForAutoRepair = options.verifyCommand?.trim() || (repoPolicyTrusted ? repoConfig.verify : undefined) || undefined
   const refreshPolicyDerivedOptions = (trusted: boolean): void => {
-    effectiveVerifyCommand = options.verifyCommand?.trim() || repoConfig.verify || undefined
+    effectiveVerifyCommand = options.verifyCommand?.trim() || automationVerifyCommand || repoConfig.verify || undefined
     effectiveInlineFollowUps = options.inlineFollowUps ?? repoConfig.inlineFollowUps ?? false
     effectiveAllowPushToPrBranch = options.allowPushToPrBranch ?? repoConfig.allowPushToPrBranch ?? false
     effectiveAutoRepair = options.autoRepair ?? (trusted ? repoConfig.autoRepair : undefined) ?? false
     allowPushForAutoRepair = options.allowPushToPrBranch ?? (trusted ? repoConfig.allowPushToPrBranch : undefined) ?? false
-    verifyForAutoRepair = options.verifyCommand?.trim() || (trusted ? repoConfig.verify : undefined) || undefined
+    verifyForAutoRepair = options.verifyCommand?.trim() || automationVerifyCommand || (trusted ? repoConfig.verify : undefined) || undefined
   }
   let effectiveAgent: AgentBackend = (options.agent && options.agent !== 'auto')
     ? options.agent
@@ -1744,8 +1745,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       effectiveAgent = decision.agent
     if (decision.model)
       effectiveModel = decision.model
-    if (decision.verify && !options.verifyCommand?.trim())
-      effectiveVerifyCommand = decision.verify
+    if (decision.verify) {
+      automationVerifyCommand = decision.verify
+      if (!options.verifyCommand?.trim())
+        effectiveVerifyCommand = decision.verify
+    }
   }
   else if (routineName) {
     const failedRuns = Array.isArray(effectiveContextJson?.failedRuns)
@@ -1872,18 +1876,31 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       await readLivePrMeta()
 
     let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean, truncated?: boolean, allFilesHaveTextPatch?: boolean, hasAmbiguousZeroLineFiles?: boolean } | null = null
+    let fileListMatchesReviewedCommits = true
     if (hasGitHubAuth && effectivePrNumber !== undefined) {
       const filesRes = await fetchPullRequestFiles(repoPath, effectivePrNumber, githubHelper)
       if (filesRes._tag === 'Ok') {
         collectedFiles = filesRes.value
+        if (options.workspaceDir && effectivePolicyBaseRef) {
+          // Verify live PR head and base SHAs after fetching `/pulls/{n}/files` so a concurrent push
+          // cannot supply a mismatched file list for nested policy, security pass, or binary checks.
+          livePrFetched = false
+          await readLivePrMeta()
+          const headMatchesFileList = livePrHeadSha !== undefined
+            && livePrHeadSha.toLowerCase() === options.headSha.toLowerCase()
+          const baseMatchesFileList = prBaseSha !== undefined
+            && livePrBaseSha !== undefined
+            && livePrBaseSha.toLowerCase() === prBaseSha.toLowerCase()
+          fileListMatchesReviewedCommits = headMatchesFileList && baseMatchesFileList
+        }
         if (!collectedFiles.hasBinaryFiles && collectedFiles.files.length > 0 && !collectedFiles.allFilesHaveTextPatch) {
-          if (livePrHeadSha === undefined)
+          if (!livePrFetched)
             await readLivePrMeta()
           const headMatchesFileList = livePrHeadSha !== undefined
             && livePrHeadSha.toLowerCase() === options.headSha.toLowerCase()
           const baseMatchesFileList = prBaseSha !== undefined
             && (livePrBaseSha === undefined || livePrBaseSha.toLowerCase() === prBaseSha.toLowerCase())
-          const gitBinaryStatus = headMatchesFileList && baseMatchesFileList
+          const gitBinaryStatus = fileListMatchesReviewedCommits && headMatchesFileList && baseMatchesFileList
             ? await verifyGitCommitRangeBinaryStatus(
                 options.workspaceDir,
                 prBaseSha,
@@ -1909,7 +1926,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
 
     let allPolicyLayersVerifiedOnBaseCommit = false
-    const fileListComplete = collectedFiles !== null && collectedFiles.truncated !== true
+    const fileListComplete = collectedFiles !== null && collectedFiles.truncated !== true && fileListMatchesReviewedCommits
     const touchedPathsForPolicy = collectedFiles !== null
       ? collectedFiles.files.flatMap(file => (file.previousFilename ? [file.path, file.previousFilename] : [file.path]))
       : []
@@ -1961,6 +1978,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       else if (collectedFiles?.truncated === true && hasGitHubAuth && effectivePrNumber !== undefined) {
         basePolicyUnverifiedReason = basePolicyUnverifiedReason
           ?? 'Pull request file list was truncated; nested repository policy could not be fully verified.'
+        refreshPolicyDerivedOptions(false)
+      }
+      else if (!fileListMatchesReviewedCommits && hasGitHubAuth && effectivePrNumber !== undefined) {
+        basePolicyUnverifiedReason = basePolicyUnverifiedReason
+          ?? 'Pull request file list did not match the reviewed base and head commits; nested repository policy could not be verified.'
         refreshPolicyDerivedOptions(false)
       }
       if (!loadedFromBaseCommit && collectedFiles !== null && touchedPathsForPolicy.length > 0) {
@@ -2361,7 +2383,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       (effectivePolicyBaseBranch && lastReviewedBaseRef && lastReviewedBaseRef !== effectivePolicyBaseBranch)
       || (options.eventPayload?.action === 'edited' && isPlainObject(options.eventPayload?.changes) && 'base' in options.eventPayload.changes),
     )
-    if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged) {
+    if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason) {
       if (isAutomaticPrEvent && lastReviewedSha.toLowerCase() === options.headSha.toLowerCase()) {
         await postNoReviewableChangesCheckRun(lastReviewedSha)
         return returnNeutralNoOp(`Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)

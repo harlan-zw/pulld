@@ -987,6 +987,8 @@ describe('structured post_review classification in observe mode', () => {
       omitBaseRef?: boolean
       allowedOutputs?: Array<'post_review' | 'comment' | 'enable_auto_merge'>
       liveBaseShaOverride?: string
+      liveHeadShaOverride?: string
+      existingIssueComments?: Array<{ id: number, user: { login: string }, body: string }>
       omitPrMetaBaseSha?: boolean
       includeEventPayload?: boolean
       eventPayloadBaseSha?: string
@@ -1060,7 +1062,7 @@ describe('structured post_review classification in observe mode', () => {
             node_id: 'PR_kwDO_29',
             mergeable_state: 'clean',
             base: options.omitPrMetaBaseSha ? { ref: 'main' } : { ref: 'main', sha: liveBaseSha },
-            head: { ref: 'feat/enforce', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+            head: { ref: 'feat/enforce', sha: options.liveHeadShaOverride ?? headSha, repo: { full_name: 'harlan-zw/pulld' } },
           }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
         if (url.includes('/pulls/29/files')) {
@@ -1086,7 +1088,7 @@ describe('structured post_review classification in observe mode', () => {
         if (url.includes('/branches/main'))
           return new Response(JSON.stringify({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } }), { status: 200, headers: { 'content-type': 'application/json' } })
         if (method === 'GET' && url.includes('/issues/29/comments'))
-          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+          return new Response(JSON.stringify(options.existingIssueComments ?? []), { status: 200, headers: { 'content-type': 'application/json' } })
         if (method === 'POST' && url.includes('/issues/29/comments')) {
           const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
           postedComments.push(body.body ?? '')
@@ -1899,6 +1901,171 @@ describe('structured post_review classification in observe mode', () => {
     })
     expect(verifiedBaseDisablesRepair.res._tag).toBe('Ok')
     expect(verifiedBaseDisablesRepair.jobCount).toBe(1)
+
+    // 21. Live PR head SHA mismatch against `/pulls/29/files` marks policy unverified, fails check without reviewed-sha, and blocks auto-merge.
+    const headMismatchUnverified = await runEnforceCase({
+      liveHeadShaOverride: '7'.repeat(40),
+      files: [
+        { filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/util.test.ts', status: 'modified', additions: 4, deletions: 0, patch: '@@ -1 +1 @@\n+t' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          classification: {
+            risk: { level: 'low', reason: 'Clean.' },
+            architecture: { status: 'preserved', reason: 'Clean.' },
+            decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+          },
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(headMismatchUnverified.res._tag).toBe('Ok')
+    if (headMismatchUnverified.res._tag === 'Ok')
+      expect(headMismatchUnverified.res.value.shouldFail).toBe(true)
+    expect(headMismatchUnverified.autoMergeGraphqlCalls).toBe(0)
+    expect(headMismatchUnverified.postedComments[0]).toContain('⚪ **Review** · policy unverified')
+    expect(headMismatchUnverified.postedComments[0]).not.toContain('pulld:reviewed-sha:')
+    expect(headMismatchUnverified.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Policy unverified',
+    })
+
+    // 22. Same-head review reuse never returns neutral when base policy is unverified.
+    const unverifiedSkipsReuse = await runEnforceCase({
+      liveBaseShaOverride: '6'.repeat(40),
+      eventPayloadBaseSha: '6'.repeat(40),
+      existingIssueComments: [{
+        id: 701,
+        user: { login: 'github-actions[bot]' },
+        body: '<!-- pulld:overview:pr-29 -->\n<!-- pulld:reviewed-sha:abcdef1234567890abcdef1234567890abcdef12 -->\n<!-- pulld:reviewed-base:main -->\n🟢 **Ready**',
+      }],
+      files: [
+        { filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+      ],
+    })
+    expect(unverifiedSkipsReuse.res._tag).toBe('Ok')
+    if (unverifiedSkipsReuse.res._tag === 'Ok')
+      expect(unverifiedSkipsReuse.res.value.shouldFail).toBe(true)
+    expect(unverifiedSkipsReuse.jobCount).toBe(1)
+    expect(unverifiedSkipsReuse.completedCheckRuns.at(-1)).toMatchObject({
+      conclusion: 'failure',
+      title: 'Policy unverified',
+    })
+
+    // 23. Automation `decision.verify` precedence is preserved when preflight reloads verified base policy without `verify`.
+    const autoVerifyRepo = await makeTempDir('pulld-auto-verify-')
+    execFileSync('git', ['init', '-b', 'main'], { cwd: autoVerifyRepo, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: autoVerifyRepo, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: autoVerifyRepo, stdio: 'ignore' })
+    await writeFile(join(autoVerifyRepo, '.pulld.yaml'), 'preset: balanced\nclassifierMode: observe\n', 'utf8')
+    await writeFile(join(autoVerifyRepo, 'src.txt'), 'hello\n', 'utf8')
+    await writeFile(
+      join(autoVerifyRepo, 'custom-auto.mjs'),
+      'export default async () => ({ prompt: "Fix file.", verify: "pnpm custom-verify", allowedOutputs: ["propose_patch", "comment"] })\n',
+      'utf8',
+    )
+    execFileSync('git', ['add', '.'], { cwd: autoVerifyRepo, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'chore: init'], { cwd: autoVerifyRepo, stdio: 'ignore' })
+    const autoVerifyBaseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: autoVerifyRepo, encoding: 'utf8' }).trim()
+    const autoVerifyHeadSha = '5'.repeat(40)
+    const verifyCommandsSeen: string[] = []
+    let autoVerifyJobId = ''
+    const autoVerifyFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id?: string }
+        autoVerifyJobId = String(body.id ?? '')
+        return new Response(JSON.stringify({ id: autoVerifyJobId }), { status: 201 })
+      }
+      if (url.endsWith('/pulls/33')) {
+        return new Response(JSON.stringify({
+          number: 33,
+          state: 'open',
+          base: { ref: 'main', sha: autoVerifyBaseSha },
+          head: { ref: 'feat/auto', sha: autoVerifyHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/pulls/33/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src.txt', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-hello\n+world' },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const autoVerifyRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: autoVerifyHeadSha,
+      baseRef: 'main',
+      workspaceDir: autoVerifyRepo,
+      eventName: 'pull_request',
+      prNumber: 33,
+      trigger: 'repair',
+      automationScript: 'custom-auto.mjs',
+      skipSnapshot: true,
+      postWorkingComment: false,
+      dryRun: true,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: autoVerifyFetch,
+      onLog: () => {},
+      runVerify: async (input) => {
+        verifyCommandsSeen.push(input.verifyCommand)
+        return { passed: true, output: 'ok', resolvedBaseSha: autoVerifyBaseSha }
+      },
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = autoVerifyJobId
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' } })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 2,
+              ts: 2,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'propose_patch',
+                title: 'fix: sample',
+                body: 'Fix.',
+                diff: 'diff --git a/src.txt b/src.txt\n--- a/src.txt\n+++ b/src.txt\n@@ -1 +1 @@\n-hello\n+world\n',
+              },
+            },
+          })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 3, ts: 3, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(autoVerifyRes._tag).toBe('Ok')
+    expect(verifyCommandsSeen).toEqual(['pnpm custom-verify'])
   })
 })
 

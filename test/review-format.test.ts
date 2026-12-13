@@ -976,6 +976,25 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
     expect(blockedIgnoresRiskFlag).not.toContain('auto-merge')
     assertNoForbiddenDashes(blockedIgnoresRiskFlag)
 
+    const legacyRiskFlagOverride = renderLegacyReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      event: 'APPROVE',
+      body: '',
+      riskFlag: {
+        kind: 'review',
+        label: 'policy unverified',
+        reason: 'Base commit policy could not be verified.',
+      },
+      omitReviewedShaMarker: true,
+    })
+    expect(legacyRiskFlagOverride).toContain('⚪ **Review** · policy unverified')
+    expect(legacyRiskFlagOverride).not.toContain('🟢 **Ready**')
+    expect(legacyRiskFlagOverride).not.toContain('pulld:reviewed-sha:')
+    expect(legacyRiskFlagOverride).toContain('Base commit policy could not be verified.')
+    assertNoForbiddenDashes(legacyRiskFlagOverride)
+
     // Triage comment never renders Implement this plan checkbox unless outcome === 'ready'.
     for (const outcome of ['needs_spec', 'needs_info', 'duplicate'] as const) {
       const rendered = renderIssueTriageComment({

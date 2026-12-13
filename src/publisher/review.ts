@@ -337,6 +337,7 @@ export async function publishPostReview(
         })),
         ...(options.backend ? { backend: options.backend } : {}),
         ...(options.model ? { model: options.model } : {}),
+        ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
         ...(options.omitReviewedShaMarker === true ? { omitReviewedShaMarker: true } : {}),
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
         ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),

@@ -1172,6 +1172,14 @@ describe('runAction automatic repair handoff integration', () => {
           const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
           const method = init?.method ?? 'GET'
           const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+          if (method === 'GET' && url.endsWith('/pulls/66')) {
+            return new Response(JSON.stringify({
+              number: 66,
+              state: 'open',
+              base: { ref: 'main', sha: capBaseSha },
+              head: { ref: 'feat/token', sha: HEAD_SHA, repo: { full_name: 'harlan-zw/pulld' } },
+            }), { status: 200 })
+          }
           if (method === 'GET' && url.includes('/pulls/66/files'))
             return new Response(JSON.stringify([{ filename: 'src/token.ts', status: 'modified', additions: 4, deletions: 1 }]), { status: 200 })
           if (method === 'GET' && url.includes('/issues/66/comments')) {

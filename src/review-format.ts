@@ -176,6 +176,7 @@ export interface LegacyReviewInput {
   runUrl?: string
   policyUrl?: string
   disclosure?: string
+  riskFlag?: ReviewRiskFlag
   repairLineage?: RepairLineageState
   /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
   omitReviewedShaMarker?: boolean
@@ -1184,11 +1185,21 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
 /** Renders a clean canonical overview comment for legacy unstructured `post_review` payloads. */
 export function renderLegacyReviewComment(input: LegacyReviewInput): string {
   const commitRef = commitLink(input.repository, input.headSha)
+  const riskLabel = input.riskFlag ? cleanLine(input.riskFlag.label) : ''
+  const riskReason = input.event !== 'REQUEST_CHANGES' && input.riskFlag?.reason
+    ? cleanLine(input.riskFlag.reason)
+    : ''
   const status = input.event === 'REQUEST_CHANGES'
     ? statusLine('act', 'Changes needed', commitRef || undefined)
-    : input.event === 'APPROVE'
-      ? statusLine('ready', 'Ready', commitRef || undefined)
-      : statusLine('work', 'Review', commitRef || undefined)
+    : input.riskFlag
+      ? statusLine(
+          'work',
+          input.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
+          joinDetail(riskLabel || undefined, commitRef || undefined),
+        )
+      : input.event === 'APPROVE'
+        ? statusLine('ready', 'Ready', commitRef || undefined)
+        : statusLine('work', 'Review', commitRef || undefined)
 
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
@@ -1205,7 +1216,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     ...(input.disclosure ? { disclosure: input.disclosure } : {}),
   })
 
-  const cleanedBody = cleanText(input.body)
+  const cleanedBody = cleanText(input.body) || riskReason
   const commentNotes = (input.comments ?? []).map((item) => {
     const location = findingLocation(input.repository, input.headSha, item.path, item.line)
     const label = location || `\`${cleanLine(item.path)}:${item.line}\``

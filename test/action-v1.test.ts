@@ -1659,6 +1659,20 @@ describe('pulld action v1', () => {
       const method = init?.method ?? 'GET'
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
 
+      const mainBaseSha77 = (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
+      if (method === 'GET' && url.endsWith('/pulls/77')) {
+        return new Response(JSON.stringify({
+          number: 77,
+          state: 'open',
+          base: { ref: 'main', sha: mainBaseSha77 },
+          head: { ref: 'feat/pr', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/77/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'app.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-2\n+3' },
+        ]), { status: 200 })
+      }
       if (method === 'GET' && url.includes('/issues/77/comments')) {
         return new Response(JSON.stringify([
           {
@@ -4573,6 +4587,15 @@ describe('pulld action v1', () => {
       if (url.includes('/v1/jobs') || url.includes('/v1/snapshots/')) {
         relayCalled = true
         return new Response('{}', { status: 500 })
+      }
+      if (method === 'GET' && url.endsWith('/pulls/91')) {
+        const mainBaseSha91 = (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
+        return new Response(JSON.stringify({
+          number: 91,
+          state: 'open',
+          base: { ref: 'main', sha: mainBaseSha91 },
+          head: { ref: 'feat/pr', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
       }
       if (method === 'GET' && url.includes('/pulls/91/files'))
         return new Response(JSON.stringify([{ filename: 'dist/action.mjs', status: 'modified', additions: 1, deletions: 1 }]), { status: 200 })
