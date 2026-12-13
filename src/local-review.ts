@@ -1,5 +1,5 @@
 import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
-import type { AgentDriver } from './drivers/types.ts'
+import type { AgentDriver, DriverSandboxPaths } from './drivers/types.ts'
 import type { OnboardExecFn } from './onboard.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
 import type { PresetBucket } from './presets/policy.ts'
@@ -18,9 +18,10 @@ import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync, realpathSync } from 'node:fs'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { computeHeadCiAssessment } from './action/router.ts'
 import {
@@ -55,7 +56,7 @@ import {
   plural,
   renderCanonicalReviewComment,
 } from './review-format.ts'
-import { prepareJobSandbox } from './sandbox.ts'
+import { buildBwrapCommand, prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
 import { err, ok } from './types.ts'
@@ -68,8 +69,334 @@ const MAX_TOTAL_RULE_CHARS = 16_000
 const LOCAL_EXEC_TIMEOUT_MS = 30_000
 const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
 const LOCAL_BRANCH_SYNTHETIC_PR_NUMBER = 1
+const MAX_CI_API_PAGES = 10
+const CI_API_PAGE_SIZE = 100
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
 const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
+
+const CREDENTIAL_FILE_EXTENSIONS = new Set([
+  '.pem',
+  '.key',
+  '.p12',
+  '.pfx',
+  '.jks',
+  '.keystore',
+  '.kdbx',
+  '.ovpn',
+])
+
+const CREDENTIAL_EXACT_NAMES = new Set([
+  '.env',
+  '.npmrc',
+  '.netrc',
+  '.pypirc',
+  '.git-credentials',
+  '.htpasswd',
+  '.pgpass',
+  '.credentials.json',
+  'credentials.json',
+  'service-account.json',
+  'serviceaccount.json',
+  'secrets.json',
+  'secrets.yaml',
+  'secrets.yml',
+  'daemon.env',
+])
+
+const CREDENTIAL_DIR_SEGMENTS = new Set([
+  '.ssh',
+  '.gnupg',
+  '.aws',
+])
+
+const PRIVATE_SSH_KEY_PREFIXES = ['id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa'] as const
+
+/** Returns true when a repo-relative path points to an environment, private key, or credential file. */
+export function isSensitiveCredentialPath(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
+  if (!normalized)
+    return false
+  const segments = normalized.split('/').map(s => s.toLowerCase())
+  for (const segment of segments) {
+    if (CREDENTIAL_DIR_SEGMENTS.has(segment))
+      return true
+  }
+  const lowerName = segments.at(-1) ?? ''
+  if (CREDENTIAL_EXACT_NAMES.has(lowerName) || lowerName.startsWith('.env.'))
+    return true
+  if (lowerName === 'auth.json' && (segments.includes('.codex') || segments.includes('opencode')))
+    return true
+  for (const prefix of PRIVATE_SSH_KEY_PREFIXES) {
+    if ((lowerName === prefix || lowerName.startsWith(`${prefix}.`)) && !lowerName.endsWith('.pub'))
+      return true
+  }
+  const dotIdx = lowerName.lastIndexOf('.')
+  if (dotIdx > 0 && CREDENTIAL_FILE_EXTENSIONS.has(lowerName.slice(dotIdx)))
+    return true
+  return false
+}
+
+function unquoteGitDiffPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2)
+    return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+  return trimmed
+}
+
+function extractDiffSectionPaths(section: string): string[] {
+  const paths = new Set<string>()
+  const lines = section.split('\n')
+  const header = lines[0] ?? ''
+  const gitHeaderMatch = /^diff --git (?:"?a\/([^"]+)"?|a\/(\S+)) (?:"?b\/([^"]+)"?|b\/(\S+))/.exec(header)
+  if (gitHeaderMatch) {
+    const oldPath = gitHeaderMatch[1] ?? gitHeaderMatch[2]
+    const newPath = gitHeaderMatch[3] ?? gitHeaderMatch[4]
+    if (oldPath)
+      paths.add(oldPath)
+    if (newPath)
+      paths.add(newPath)
+  }
+  for (let i = 1; i < Math.min(lines.length, 16); i++) {
+    const line = lines[i] ?? ''
+    if (line.startsWith('@@ '))
+      break
+    if (line.startsWith('rename from '))
+      paths.add(unquoteGitDiffPath(line.slice('rename from '.length)))
+    else if (line.startsWith('rename to '))
+      paths.add(unquoteGitDiffPath(line.slice('rename to '.length)))
+    else if (line.startsWith('--- a/'))
+      paths.add(unquoteGitDiffPath(line.slice('--- a/'.length)))
+    else if (line.startsWith('+++ b/'))
+      paths.add(unquoteGitDiffPath(line.slice('+++ b/'.length)))
+    else if (line.startsWith('--- "a/'))
+      paths.add(unquoteGitDiffPath(`"${line.slice('--- "a/'.length)}`))
+    else if (line.startsWith('+++ "b/'))
+      paths.add(unquoteGitDiffPath(`"${line.slice('+++ "b/'.length)}`))
+  }
+  return [...paths]
+}
+
+/** Strips unified diff sections touching credential, private-key, or `.env*` files before building prompts/snapshots. */
+export function stripCredentialDiffHunks(diffText: string): { sanitizedDiff: string, omittedPaths: string[] } {
+  if (!diffText)
+    return { sanitizedDiff: '', omittedPaths: [] }
+  const normalized = diffText.replaceAll('\r\n', '\n')
+  const sections = normalized.split(/(?=^diff --git )/m)
+  const kept: string[] = []
+  const omitted = new Set<string>()
+
+  for (const section of sections) {
+    if (!section.startsWith('diff --git ')) {
+      kept.push(section)
+      continue
+    }
+    const sectionPaths = extractDiffSectionPaths(section)
+    const sensitivePaths = sectionPaths.filter(isSensitiveCredentialPath)
+    if (sensitivePaths.length > 0) {
+      for (const p of sensitivePaths)
+        omitted.add(p)
+      continue
+    }
+    kept.push(section)
+  }
+
+  return {
+    sanitizedDiff: kept.join(''),
+    omittedPaths: [...omitted],
+  }
+}
+
+async function stripSensitiveCredentialFilesFromDir(rootDir: string, currentDir: string = rootDir): Promise<void> {
+  const entries = await readdir(currentDir, { withFileTypes: true }).catch(() => null)
+  if (!entries)
+    return
+  for (const entry of entries) {
+    const absPath = join(currentDir, entry.name)
+    const relPath = absPath.slice(rootDir.length + 1).replace(/\\/g, '/')
+    if (isSensitiveCredentialPath(relPath)) {
+      await rm(absPath, { recursive: true, force: true }).catch(() => {
+        // Best-effort removal of credential artifact inside temp sandbox.
+      })
+      continue
+    }
+    if (entry.isDirectory())
+      await stripSensitiveCredentialFilesFromDir(rootDir, absPath)
+  }
+}
+
+const FORBIDDEN_AUTH_EXACT_DIRS = new Set([
+  '/',
+  '/home',
+  '/root',
+  '/etc',
+  '/tmp',
+  '/var',
+  '/usr',
+  '/proc',
+  '/sys',
+  '/run',
+])
+
+const FORBIDDEN_AUTH_SUBPATHS = [
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.config/gh',
+  '.config/pulld',
+  '.git-credentials',
+  '.gitconfig',
+  '.netrc',
+] as const
+
+function isSafeScopedAuthPath(
+  candidatePath: string,
+  blockedExactRoots: ReadonlySet<string>,
+): boolean {
+  const trimmed = candidatePath.trim()
+  if (!trimmed || trimmed.includes('\0'))
+    return false
+  const resolved = resolve(trimmed)
+  const checkOne = (p: string): boolean => {
+    const norm = p.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
+    if (FORBIDDEN_AUTH_EXACT_DIRS.has(norm) || blockedExactRoots.has(norm))
+      return false
+    for (const forbidden of FORBIDDEN_AUTH_SUBPATHS) {
+      if (norm === forbidden || norm.endsWith(`/${forbidden}`) || norm.includes(`/${forbidden}/`))
+        return false
+    }
+    return true
+  }
+  if (!checkOne(resolved))
+    return false
+  try {
+    if (!existsSync(resolved))
+      return false
+    const real = realpathSync(resolved)
+    return checkOne(real)
+  }
+  catch {
+    return false
+  }
+}
+
+/**
+ * Resolves existing, strictly scoped CLI auth directories/files for the selected driver so
+ * file-backed CLI authentication works inside Bubblewrap without exposing `~/.ssh` or `~/.config/gh`.
+ */
+export function resolveScopedDriverAuthBinds(
+  driverId: ConcreteAgentBackend,
+  env: NodeJS.ProcessEnv,
+): { writableAuthDirs: string[], extraRoBinds: Array<{ host: string }> } {
+  const home = resolve(env.HOME?.trim() || homedir())
+  const xdgConfig = resolve(env.XDG_CONFIG_HOME?.trim() || join(home, '.config'))
+  const xdgData = resolve(env.XDG_DATA_HOME?.trim() || join(home, '.local', 'share'))
+  const xdgState = resolve(env.XDG_STATE_HOME?.trim() || join(home, '.local', 'state'))
+  const xdgCache = resolve(env.XDG_CACHE_HOME?.trim() || join(home, '.cache'))
+
+  const blockedExactRoots = new Set(
+    [home, xdgConfig, xdgData, xdgState, xdgCache, join(home, '.local')]
+      .map(p => p.replace(/\\/g, '/').replace(/\/+$/, '') || '/'),
+  )
+
+  const writableCandidates: string[] = []
+  const roCandidates: string[] = []
+
+  if (driverId === 'claude') {
+    const claudeConfigDir = env.CLAUDE_CONFIG_DIR?.trim()
+    writableCandidates.push(claudeConfigDir ? resolve(claudeConfigDir) : join(home, '.claude'))
+    writableCandidates.push(join(home, '.claude.json'))
+    writableCandidates.push(join(xdgConfig, 'claude'))
+    roCandidates.push(join(xdgData, 'claude'))
+  }
+  else if (driverId === 'codex') {
+    const codexHome = env.CODEX_HOME?.trim()
+    writableCandidates.push(codexHome ? resolve(codexHome) : join(home, '.codex'))
+    writableCandidates.push(join(xdgConfig, 'codex'))
+  }
+  else if (driverId === 'opencode') {
+    if (env.OPENCODE_CONFIG_DIR?.trim())
+      writableCandidates.push(resolve(env.OPENCODE_CONFIG_DIR.trim()))
+    if (env.OPENCODE_HOME?.trim())
+      writableCandidates.push(resolve(env.OPENCODE_HOME.trim()))
+    writableCandidates.push(
+      join(xdgConfig, 'opencode'),
+      join(xdgData, 'opencode'),
+      join(xdgState, 'opencode'),
+      join(xdgCache, 'opencode'),
+    )
+  }
+  else if (driverId === 'agy') {
+    if (env.AGY_HOME?.trim())
+      writableCandidates.push(resolve(env.AGY_HOME.trim()))
+    if (env.ANTIGRAVITY_HOME?.trim())
+      writableCandidates.push(resolve(env.ANTIGRAVITY_HOME.trim()))
+    writableCandidates.push(
+      join(home, '.gemini', 'antigravity-cli'),
+      join(xdgConfig, 'antigravity'),
+      join(xdgData, 'antigravity'),
+      join(xdgState, 'antigravity'),
+    )
+  }
+
+  const dedupeSafe = (candidates: readonly string[]): string[] => {
+    const out: string[] = []
+    for (const raw of candidates) {
+      if (!isSafeScopedAuthPath(raw, blockedExactRoots))
+        continue
+      const resolved = resolve(raw)
+      const norm = resolved.replace(/\\/g, '/').replace(/\/+$/, '')
+      if (out.some((existing) => {
+        const exNorm = existing.replace(/\\/g, '/').replace(/\/+$/, '')
+        return norm === exNorm || norm.startsWith(`${exNorm}/`)
+      })) {
+        continue
+      }
+      out.push(resolved)
+    }
+    return out
+  }
+
+  const writableAuthDirs = dedupeSafe(writableCandidates)
+  const extraRoBinds = dedupeSafe(roCandidates)
+    .filter(p => !writableAuthDirs.includes(p))
+    .map(host => ({ host }))
+
+  return { writableAuthDirs, extraRoBinds }
+}
+
+/** Derives whether a GitHub pull request originates from a fork / cross-repository head. */
+export function derivePullRequestIsFork(
+  prObj: Record<string, unknown> | null,
+  repository: string,
+): boolean {
+  if (!prObj)
+    return false
+  if (typeof prObj.isCrossRepository === 'boolean')
+    return prObj.isCrossRepository
+  const baseObj = githubObject(prObj.base)
+  const headObj = githubObject(prObj.head)
+  if (headObj && 'repo' in headObj && headObj.repo === null)
+    return true
+  const baseRepoObj = githubObject(baseObj?.repo)
+  const headRepoObj = githubObject(headObj?.repo)
+  const baseFullName = typeof baseRepoObj?.full_name === 'string' && baseRepoObj.full_name.trim().length > 0
+    ? baseRepoObj.full_name.trim().toLowerCase()
+    : repository.trim().toLowerCase()
+  const headFullName = typeof headRepoObj?.full_name === 'string'
+    ? headRepoObj.full_name.trim().toLowerCase()
+    : ''
+  if (headFullName.length > 0)
+    return headFullName !== baseFullName
+  const headLabel = typeof headObj?.label === 'string' ? headObj.label.trim() : ''
+  const baseLabel = typeof baseObj?.label === 'string' ? baseObj.label.trim() : ''
+  const headOwner = headLabel.includes(':') ? headLabel.slice(0, headLabel.indexOf(':')).toLowerCase() : ''
+  const baseOwner = baseLabel.includes(':')
+    ? baseLabel.slice(0, baseLabel.indexOf(':')).toLowerCase()
+    : (baseFullName.split('/')[0] ?? '')
+  if (headOwner && baseOwner)
+    return headOwner !== baseOwner
+  return false
+}
 
 export type ParsedReviewTarget
   = | { _tag: 'LocalDiff' }
@@ -376,6 +703,16 @@ async function safeExec(
     }))
 }
 
+async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
+  const res = await safeExec(execFn, 'git', ['rev-parse', '--show-toplevel'], { cwd })
+  if (res._tag === 'Ok' && res.value.exitCode === 0) {
+    const top = res.value.stdout.trim()
+    if (top.length > 0 && isAbsolute(top))
+      return resolve(top)
+  }
+  return undefined
+}
+
 async function detectOriginRepository(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
   const res = await safeExec(execFn, 'git', ['remote', 'get-url', 'origin'], { cwd })
   if (res._tag === 'Ok' && res.value.exitCode === 0) {
@@ -529,29 +866,37 @@ async function fetchRequiredContextsViaGh(
     checks.push(appId !== undefined ? { context: trimmed, appId } : { context: trimmed })
   }
 
-  const rulesRes = await safeExec(execFn, 'gh', ['api', `repos/${repository}/rules/branches/${encodedBranch}?per_page=100`], { cwd })
-  if (rulesRes._tag === 'Err' || rulesRes.value.exitCode !== 0)
-    return { _tag: 'Unknown', reason: 'ruleset read failed' }
-  let parsedRules: unknown
-  try {
-    parsedRules = JSON.parse(rulesRes.value.stdout)
-  }
-  catch {
-    return { _tag: 'Unknown', reason: 'ruleset JSON parse failed' }
-  }
-  if (!Array.isArray(parsedRules) || parsedRules.length >= 100)
-    return { _tag: 'Unknown', reason: 'ruleset response invalid or truncated' }
-
-  for (const rawRule of parsedRules) {
-    const rule = githubObject(rawRule)
-    if (rule?.type !== 'required_status_checks')
-      continue
-    const ruleChecks = githubObject(rule.parameters)?.required_status_checks
-    for (const rawCheck of Array.isArray(ruleChecks) ? ruleChecks : []) {
-      const checkObj = githubObject(rawCheck)
-      if (typeof checkObj?.context === 'string')
-        pushCheck(checkObj.context, parseRequiredAppId(checkObj.integration_id))
+  for (let page = 1; page <= MAX_CI_API_PAGES; page++) {
+    const rulesUrl = `repos/${repository}/rules/branches/${encodedBranch}?per_page=${CI_API_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
+    const rulesRes = await safeExec(execFn, 'gh', ['api', rulesUrl], { cwd })
+    if (rulesRes._tag === 'Err' || rulesRes.value.exitCode !== 0)
+      return { _tag: 'Unknown', reason: 'ruleset read failed' }
+    let parsedRules: unknown
+    try {
+      parsedRules = JSON.parse(rulesRes.value.stdout)
     }
+    catch {
+      return { _tag: 'Unknown', reason: 'ruleset JSON parse failed' }
+    }
+    if (!Array.isArray(parsedRules))
+      return { _tag: 'Unknown', reason: 'ruleset response invalid' }
+
+    for (const rawRule of parsedRules) {
+      const rule = githubObject(rawRule)
+      if (rule?.type !== 'required_status_checks')
+        continue
+      const ruleChecks = githubObject(rule.parameters)?.required_status_checks
+      for (const rawCheck of Array.isArray(ruleChecks) ? ruleChecks : []) {
+        const checkObj = githubObject(rawCheck)
+        if (typeof checkObj?.context === 'string')
+          pushCheck(checkObj.context, parseRequiredAppId(checkObj.integration_id))
+      }
+    }
+
+    if (parsedRules.length < CI_API_PAGE_SIZE)
+      break
+    if (page === MAX_CI_API_PAGES)
+      return { _tag: 'Unknown', reason: 'ruleset response truncated after maximum page limit' }
   }
 
   const branchRes = await safeExec(execFn, 'gh', ['api', `repos/${repository}/branches/${encodedBranch}`], { cwd })
@@ -589,74 +934,132 @@ async function fetchPrCiStatusViaGh(
   baseRef: string | undefined,
   headSha: string,
 ): Promise<CiEvidenceStatus> {
-  const [requiredContexts, checksRes, statusRes] = await Promise.all([
-    fetchRequiredContextsViaGh(execFn, cwd, repository, baseRef),
-    safeExec(execFn, 'gh', ['api', `repos/${repository}/commits/${encodeURIComponent(headSha)}/check-runs?per_page=100`], { cwd }),
-    safeExec(execFn, 'gh', ['api', `repos/${repository}/commits/${encodeURIComponent(headSha)}/status`], { cwd }),
-  ])
+  const encodedHead = encodeURIComponent(headSha)
 
-  const checkRuns: HeadCheckRunInput[] = []
-  const commitStatuses: HeadCommitStatusInput[] = []
-  let readComplete = true
+  const readCheckRuns = async (): Promise<{ checkRuns: HeadCheckRunInput[], complete: boolean }> => {
+    const checkRuns: HeadCheckRunInput[] = []
+    let complete = true
+    let totalRawRuns = 0
+    let expectedTotal: number | undefined
+    let lastPageCount = 0
 
-  if (checksRes._tag === 'Ok' && checksRes.value.exitCode === 0) {
-    try {
-      const parsed = githubObject(JSON.parse(checksRes.value.stdout))
+    for (let page = 1; page <= MAX_CI_API_PAGES; page++) {
+      const url = `repos/${repository}/commits/${encodedHead}/check-runs?per_page=${CI_API_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
+      const res = await safeExec(execFn, 'gh', ['api', url], { cwd })
+      if (res._tag === 'Err' || res.value.exitCode !== 0) {
+        complete = false
+        break
+      }
+      let parsed: Record<string, unknown> | null
+      try {
+        parsed = githubObject(JSON.parse(res.value.stdout))
+      }
+      catch {
+        complete = false
+        break
+      }
       const runs = Array.isArray(parsed?.check_runs) ? parsed.check_runs : null
       if (!runs) {
-        readComplete = false
+        complete = false
+        break
       }
-      else {
-        const totalCount = typeof parsed?.total_count === 'number' ? parsed.total_count : runs.length
-        if (totalCount > runs.length || runs.length >= 100)
-          readComplete = false
-        for (const rawRun of runs) {
-          const run = githubObject(rawRun)
-          if (!run || typeof run.name !== 'string')
-            continue
-          const appObj = githubObject(run.app)
-          checkRuns.push({
-            name: run.name,
-            status: typeof run.status === 'string' ? run.status : '',
-            conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
-            appId: parseRequiredAppId(appObj?.id) ?? null,
-          })
-        }
+      if (typeof parsed?.total_count === 'number' && Number.isFinite(parsed.total_count))
+        expectedTotal = Math.max(expectedTotal ?? 0, parsed.total_count)
+
+      lastPageCount = runs.length
+      totalRawRuns += runs.length
+      for (const rawRun of runs) {
+        const run = githubObject(rawRun)
+        if (!run || typeof run.name !== 'string')
+          continue
+        const appObj = githubObject(run.app)
+        checkRuns.push({
+          name: run.name,
+          status: typeof run.status === 'string' ? run.status : '',
+          conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
+          appId: parseRequiredAppId(appObj?.id) ?? null,
+        })
       }
+
+      if (runs.length < CI_API_PAGE_SIZE || (expectedTotal !== undefined && totalRawRuns >= expectedTotal))
+        break
+      if (page === MAX_CI_API_PAGES)
+        complete = false
     }
-    catch {
-      readComplete = false
-    }
-  }
-  else {
-    readComplete = false
+
+    if (expectedTotal !== undefined && totalRawRuns < expectedTotal)
+      complete = false
+    if (lastPageCount >= CI_API_PAGE_SIZE && (expectedTotal === undefined || totalRawRuns < expectedTotal))
+      complete = false
+
+    return { checkRuns, complete }
   }
 
-  if (statusRes._tag === 'Ok' && statusRes.value.exitCode === 0) {
-    try {
-      const parsed = githubObject(JSON.parse(statusRes.value.stdout))
+  const readCommitStatuses = async (): Promise<{ commitStatuses: HeadCommitStatusInput[], complete: boolean }> => {
+    const commitStatuses: HeadCommitStatusInput[] = []
+    let complete = true
+    let totalRawStatuses = 0
+    let expectedTotal: number | undefined
+    let lastPageCount = 0
+
+    for (let page = 1; page <= MAX_CI_API_PAGES; page++) {
+      const url = `repos/${repository}/commits/${encodedHead}/status?per_page=${CI_API_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
+      const res = await safeExec(execFn, 'gh', ['api', url], { cwd })
+      if (res._tag === 'Err' || res.value.exitCode !== 0) {
+        complete = false
+        break
+      }
+      let parsed: Record<string, unknown> | null
+      try {
+        parsed = githubObject(JSON.parse(res.value.stdout))
+      }
+      catch {
+        complete = false
+        break
+      }
       const statuses = Array.isArray(parsed?.statuses) ? parsed.statuses : null
       if (!statuses) {
-        readComplete = false
+        complete = false
+        break
       }
-      else {
-        for (const rawStatus of statuses) {
-          const st = githubObject(rawStatus)
-          if (!st || typeof st.context !== 'string' || typeof st.state !== 'string')
-            continue
-          commitStatuses.push({ context: st.context, state: st.state })
-        }
+      if (typeof parsed?.total_count === 'number' && Number.isFinite(parsed.total_count))
+        expectedTotal = Math.max(expectedTotal ?? 0, parsed.total_count)
+
+      lastPageCount = statuses.length
+      totalRawStatuses += statuses.length
+      for (const rawStatus of statuses) {
+        const st = githubObject(rawStatus)
+        if (!st || typeof st.context !== 'string' || typeof st.state !== 'string')
+          continue
+        commitStatuses.push({ context: st.context, state: st.state })
       }
+
+      if (statuses.length < CI_API_PAGE_SIZE || (expectedTotal !== undefined && totalRawStatuses >= expectedTotal))
+        break
+      if (page === MAX_CI_API_PAGES)
+        complete = false
     }
-    catch {
-      readComplete = false
-    }
-  }
-  else {
-    readComplete = false
+
+    if (expectedTotal !== undefined && totalRawStatuses < expectedTotal)
+      complete = false
+    if (lastPageCount >= CI_API_PAGE_SIZE && (expectedTotal === undefined || totalRawStatuses < expectedTotal))
+      complete = false
+
+    return { commitStatuses, complete }
   }
 
-  const assessment = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts })
+  const [requiredContexts, checkRunsRead, statusesRead] = await Promise.all([
+    fetchRequiredContextsViaGh(execFn, cwd, repository, baseRef),
+    readCheckRuns(),
+    readCommitStatuses(),
+  ])
+
+  const readComplete = checkRunsRead.complete && statusesRead.complete
+  const assessment = computeHeadCiAssessment({
+    checkRuns: checkRunsRead.checkRuns,
+    commitStatuses: statusesRead.commitStatuses,
+    requiredContexts,
+  })
   if (assessment.status === 'failed')
     return 'failing'
   if (!readComplete || requiredContexts._tag === 'Unknown')
@@ -707,22 +1110,26 @@ function extractStructuredPostReview(
   expectedPrNumber: number,
   isLocalBranchReview: boolean,
 ): Extract<SafeOutputProposal, { type: 'post_review' }> | undefined {
-  const direct = proposals.find(
-    (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> =>
-      proposal.type === 'post_review' && proposal.findings !== undefined,
-  )
+  const isMatchingPostReview = (
+    proposal: SafeOutputProposal,
+  ): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> =>
+    proposal.type === 'post_review'
+    && proposal.findings !== undefined
+    && (proposal.prNumber === expectedPrNumber || (isLocalBranchReview && proposal.prNumber === 0))
+
+  const direct = proposals.find(isMatchingPostReview)
   if (direct)
-    return direct
+    return direct.prNumber === expectedPrNumber ? direct : { ...direct, prNumber: expectedPrNumber }
 
   // If a driver emitted `prNumber: 0` for a local branch review, normalize inside fenced JSON before strict parsing.
   const candidateText = isLocalBranchReview
     ? finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${expectedPrNumber}`)
     : finalText
   const extracted = extractProposalsFromText(candidateText, ['post_review'])
-  return extracted.find(
-    (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> =>
-      proposal.type === 'post_review' && proposal.findings !== undefined,
-  )
+  const matched = extracted.find(isMatchingPostReview)
+  if (!matched)
+    return undefined
+  return matched.prNumber === expectedPrNumber ? matched : { ...matched, prNumber: expectedPrNumber }
 }
 
 function buildLocalReviewPrompt(input: {
@@ -897,9 +1304,10 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
  * scrubs output before posting, and re-checks PR head commit binding before `--post`.
  */
 export async function runLocalReview(options: LocalReviewOptions = {}): Promise<Result<LocalReviewResult, TaskFailure>> {
-  const cwd = resolve(options.cwd ?? process.cwd())
+  const initialCwd = resolve(options.cwd ?? process.cwd())
   const env = options.env ?? process.env
   const execFn = options.exec ?? defaultLocalExec
+  const cwd = await resolveGitRepoRoot(execFn, initialCwd) ?? initialCwd
 
   const parsedTarget = parseReviewTarget(options.target)
   const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
@@ -909,6 +1317,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let headSha: string | undefined
   let prTitle: string | undefined
   let prBody: string | undefined
+  let isFork = false
   let diffText = ''
   let files: PullRequestFile[] = []
   let hasBinaryFiles = false
@@ -945,7 +1354,16 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const headObj = githubObject(prObj?.head)
     prTitle = typeof prObj?.title === 'string' ? prObj.title : undefined
     prBody = typeof prObj?.body === 'string' ? prObj.body : undefined
-    baseRef = baseRef ?? (typeof baseObj?.ref === 'string' ? baseObj.ref.trim() : undefined)
+    const prBaseRef = typeof baseObj?.ref === 'string' ? baseObj.ref.trim() : ''
+    if (!prBaseRef) {
+      return err({
+        _tag: 'Permanent',
+        message: `PR #${prNumber} did not return a valid base branch ref.`,
+      })
+    }
+    // Always use the PR's actual target branch ref from GitHub for CI requirements and metadata.
+    baseRef = prBaseRef
+    isFork = derivePullRequestIsFork(prObj, repository)
     baseSha = typeof baseObj?.sha === 'string' ? baseObj.sha.trim() : undefined
     headSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : undefined
     if (!baseSha || !COMMIT_SHA_40_PATTERN.test(baseSha) || !headSha || !COMMIT_SHA_40_PATTERN.test(headSha)) {
@@ -1126,20 +1544,46 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     return rulesRes
   const rules = rulesRes.value
 
+  const effectiveEnvLicenseKey = options.licenseKey ?? env.PULLD_LICENSE_KEY
+  const effectiveEnvLicensePublicKey = options.licensePublicKeyPem ?? env.PULLD_LICENSE_PUBLIC_KEY
+  const privateDetails = [
+    ...(profile?.privateDetails ?? []),
+    cwd,
+    ...(initialCwd !== cwd ? [initialCwd] : []),
+    homedir(),
+    ...(env.HOME?.trim() && env.HOME.trim() !== homedir() ? [env.HOME.trim()] : []),
+    ...(effectiveEnvLicenseKey ? [effectiveEnvLicenseKey] : []),
+    ...(repoConfig.licenseKey ? [repoConfig.licenseKey] : []),
+    ...(profile?.licenseKey ? [profile.licenseKey] : []),
+  ]
+
+  // Strip credential/private-key diff hunks and redact secrets BEFORE building prompts or snapshots.
+  const { sanitizedDiff, omittedPaths } = stripCredentialDiffHunks(diffText)
+  const safeDiffText = omittedPaths.length > 0 && sanitizedDiff.trim().length === 0
+    ? '# Credential file hunks omitted from review diff for security.\n'
+    : redactSecrets(sanitizedDiff, { privateDetails })
+  const safePrTitle = prTitle !== undefined ? redactSecrets(prTitle, { privateDetails }) : undefined
+  const safePrBody = prBody !== undefined ? redactSecrets(prBody, { privateDetails }) : undefined
+  const safeTargetLabel = redactSecrets(targetLabel, { privateDetails })
+  const safeRules = rules.map(rule => ({
+    name: rule.name,
+    content: redactSecrets(rule.content, { privateDetails }),
+  }))
+
   const isLocalBranchReview = prNumber === undefined
   const driverPrNumber = prNumber ?? LOCAL_BRANCH_SYNTHETIC_PR_NUMBER
   const reviewPrompt = buildLocalReviewPrompt({
-    targetLabel,
+    targetLabel: safeTargetLabel,
     prNumber: driverPrNumber,
-    ...(prTitle ? { prTitle } : {}),
-    ...(prBody ? { prBody } : {}),
+    ...(safePrTitle ? { prTitle: safePrTitle } : {}),
+    ...(safePrBody ? { prBody: safePrBody } : {}),
     preset: repoConfig.policy.name,
     reviewers: repoConfig.policy.reviewers,
     ...(repoConfig.reviewPrompt ? { customPrompt: repoConfig.reviewPrompt } : {}),
     floor,
-    rules,
+    rules: safeRules,
     files,
-    diffText,
+    diffText: safeDiffText,
   })
 
   // Select ready local agent driver.
@@ -1180,12 +1624,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }
 
   const contextJson: JsonObject = {
-    targetLabel,
+    targetLabel: safeTargetLabel,
     ...(repository ? { repository } : {}),
     ...(prNumber !== undefined ? { prNumber } : {}),
     ...(baseRef ? { baseRef } : {}),
     ...(baseSha ? { baseSha } : {}),
     ...(headSha ? { headSha } : {}),
+    ...(safePrTitle ? { prTitle: safePrTitle } : {}),
+    ...(isFork ? { isFork: true } : {}),
+    ...(omittedPaths.length > 0 ? { omittedCredentialFiles: omittedPaths } : {}),
     preset: repoConfig.policy.name,
     diffFile: '.pulld-diff.patch',
   }
@@ -1196,20 +1643,20 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       workspaceDir: cwd,
       baseRef: baseSha,
       contextJson,
-      extraFiles: { '.pulld-diff.patch': diffText },
+      extraFiles: { '.pulld-diff.patch': safeDiffText },
     })
     if (builtSnapshot._tag === 'Ok') {
       snapshotArchive = builtSnapshot.value.archive
     }
     else {
-      const minimal = await packMinimalStrippedArchive({ contextJson, diffText, rules })
+      const minimal = await packMinimalStrippedArchive({ contextJson, diffText: safeDiffText, rules: safeRules })
       if (minimal._tag === 'Err')
         return minimal
       snapshotArchive = minimal.value
     }
   }
   else {
-    const minimal = await packMinimalStrippedArchive({ contextJson, diffText, rules })
+    const minimal = await packMinimalStrippedArchive({ contextJson, diffText: safeDiffText, rules: safeRules })
     if (minimal._tag === 'Err')
       return minimal
     snapshotArchive = minimal.value
@@ -1232,6 +1679,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (sandboxRes._tag === 'Err')
     return sandboxRes
 
+  // Ensure zero credential files (such as *.pem, *.key, id_rsa, .env*, .npmrc) survive snapshot extraction.
+  await stripSensitiveCredentialFilesFromDir(sandboxRes.value.workspaceDir)
+
   // Require verified OS filesystem isolation (bwrap) for untrusted local reviews unless explicitly bypassed.
   if (!sandboxRes.value.paths.wrapCommand && options.unsafeNoSandbox !== true) {
     await sandboxRes.value.cleanup().catch(() => {
@@ -1243,21 +1693,26 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
 
+  // Bind only the selected driver's scoped file-backed auth directories inside bwrap, keeping ~/.ssh and ~/.config/gh hidden.
+  const scopedAuth = resolveScopedDriverAuthBinds(selectedDriver.id, env)
+  const effectiveSandboxPaths: DriverSandboxPaths = sandboxRes.value.paths.wrapCommand
+    ? {
+        ...sandboxRes.value.paths,
+        wrapCommand: (command, args, childEnv) =>
+          buildBwrapCommand({
+            workspaceDir: sandboxRes.value.paths.workspaceDir,
+            agentConfigDir: sandboxRes.value.paths.agentConfigDir,
+            trustTier: 'untrusted',
+            ...(scopedAuth.writableAuthDirs.length > 0 ? { writableAuthDirs: scopedAuth.writableAuthDirs } : {}),
+            ...(scopedAuth.extraRoBinds.length > 0 ? { extraRoBinds: scopedAuth.extraRoBinds } : {}),
+          }, command, args, childEnv),
+      }
+    : sandboxRes.value.paths
+
   const abortController = new AbortController()
   const effectiveSignal = options.signal
     ? AbortSignal.any([options.signal, abortController.signal])
     : abortController.signal
-
-  const effectiveEnvLicenseKey = options.licenseKey ?? env.PULLD_LICENSE_KEY
-  const effectiveEnvLicensePublicKey = options.licensePublicKeyPem ?? env.PULLD_LICENSE_PUBLIC_KEY
-  const privateDetails = [
-    ...(profile?.privateDetails ?? []),
-    cwd,
-    homedir(),
-    ...(effectiveEnvLicenseKey ? [effectiveEnvLicenseKey] : []),
-    ...(repoConfig.licenseKey ? [repoConfig.licenseKey] : []),
-    ...(profile?.licenseKey ? [profile.licenseKey] : []),
-  ]
 
   const sanitizeFindings = (rawFindings: readonly ReviewFindingProposal[]): ReviewFindingProposal[] =>
     rawFindings.map(finding => ({
@@ -1281,7 +1736,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(effectiveModel ? { model: effectiveModel } : {}),
       systemPrompt: buildDriverSystemPrompt(jobSpec),
       userPrompt: reviewPrompt,
-      sandbox: sandboxRes.value.paths,
+      sandbox: effectiveSandboxPaths,
       signal: effectiveSignal,
       onEvent: (event) => {
         if (event.type === 'agent.log')
@@ -1311,6 +1766,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
             files,
             floor,
             isAutoMergeCandidate: false,
+            ...(isFork ? { isExternalFork: true } : {}),
             ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
           })
           if (securityPassDecision._tag === 'Run') {
@@ -1325,7 +1781,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
                 '',
                 'Diff:',
                 '```diff',
-                diffText.slice(0, MAX_DIFF_CHARS),
+                safeDiffText.slice(0, MAX_DIFF_CHARS),
                 '```',
               ].join('\n')
               const secJob: JobSpec = {
@@ -1340,7 +1796,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
                 ...(effectiveModel ? { model: effectiveModel } : {}),
                 systemPrompt: buildDriverSystemPrompt(secJob),
                 userPrompt: secPrompt,
-                sandbox: sandboxRes.value.paths,
+                sandbox: effectiveSandboxPaths,
                 signal: effectiveSignal,
                 onEvent: (event) => {
                   if (event.type === 'agent.log')
@@ -1362,11 +1818,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   if (turnResult._tag === 'Err')
     return turnResult
 
-  // Fail closed whenever the driver fails to produce a structured post_review verdict with explicit findings.
+  // Fail closed whenever the driver fails to produce a structured post_review verdict targeting the expected PR.
   if (!rawPostReview) {
     return err({
       _tag: 'Permanent',
-      message: 'Local review driver did not emit a valid structured post_review proposal with a findings array; refusing to report Ready.',
+      message: `Local review driver did not emit a valid structured post_review proposal targeting PR #${driverPrNumber} with a findings array; refusing to report Ready.`,
     })
   }
 
@@ -1386,7 +1842,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         isLocalBranchReview,
       )
       if (!rawSecReview) {
-        securityPassIncompleteReason = `Dedicated security pass produced no structured findings (${securityPassDecision.reasons.join(', ')}).`
+        securityPassIncompleteReason = `Dedicated security pass produced no valid structured findings targeting PR #${driverPrNumber} (${securityPassDecision.reasons.join(', ')}).`
       }
       else {
         const scrubbedSec = scrubProposal(rawSecReview, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>
@@ -1427,6 +1883,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
     ...(scrubbedProposal.visionFit ? { visionFit: scrubbedProposal.visionFit } : {}),
     ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
+    ...(isFork ? { isFork: true } : {}),
     floor,
     findings,
     ciStatus,
@@ -1470,6 +1927,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         kind: 'review',
         label: 'advisory findings',
         reason: 'Advisory findings require human review before merge.',
+      }
+    }
+    else if (isFork) {
+      riskFlag = {
+        kind: 'review',
+        label: 'external fork',
+        reason: 'External fork pull requests require human review before merge.',
       }
     }
     else if (ciStatus !== 'passing') {

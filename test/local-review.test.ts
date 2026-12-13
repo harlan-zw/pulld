@@ -1,11 +1,20 @@
 import type { AgentDriver, DriverRunContext } from '../src/drivers/types.ts'
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli.ts'
-import { parseGitDiffFilesZ, parseGitNumstat, parseReviewTarget, runLocalReview } from '../src/local-review.ts'
+import {
+  derivePullRequestIsFork,
+  isSensitiveCredentialPath,
+  parseGitDiffFilesZ,
+  parseGitNumstat,
+  parseReviewTarget,
+  resolveScopedDriverAuthBinds,
+  runLocalReview,
+  stripCredentialDiffHunks,
+} from '../src/local-review.ts'
 import { err, ok } from '../src/types.ts'
 
 const tempDirs: string[] = []
@@ -469,7 +478,7 @@ describe('local-first pulld review execution and security hardening', () => {
           stderr: '',
         }
       }
-      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/status`)
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/status?per_page=100`)
         return { exitCode: 0, stdout: JSON.stringify({ statuses: [] }), stderr: '' }
       if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith('repos/acme/app/contents/')) {
         if (args[1].includes('.pulld.yaml'))
@@ -630,5 +639,660 @@ describe('local-first pulld review execution and security hardening', () => {
     if (res._tag === 'Ok')
       expect(res.value.status).toBe('no_changes')
     expect(driverCalled).toBe(false)
+  })
+
+  it('resolves repo root via git rev-parse --show-toplevel when invoked from a subdirectory', async () => {
+    const repoRoot = await mkdtemp(join(tmpdir(), 'pulld-local-sub-'))
+    tempDirs.push(repoRoot)
+    const nestedDir = join(repoRoot, 'packages', 'web')
+    await mkdir(nestedDir, { recursive: true })
+
+    const observedCwds: Array<{ cmd: string, arg0: string, cwd?: string }> = []
+    const cleanDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async () => ok({
+        finalText: '',
+        proposals: [{
+          type: 'post_review',
+          prNumber: 1,
+          event: 'APPROVE',
+          body: 'Clean.',
+          comments: [],
+          worth: 3,
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          findings: [],
+        }],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const res = await runLocalReview({
+      baseRef: 'main',
+      cwd: nestedDir,
+      env: { HOME: repoRoot, XDG_CONFIG_HOME: repoRoot },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [cleanDriver],
+      exec: async (cmd, args, opts) => {
+        observedCwds.push({ cmd, arg0: args[0] ?? '', ...(opts?.cwd ? { cwd: opts.cwd } : {}) })
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+          return { exitCode: 0, stdout: `${repoRoot}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'remote')
+          return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'HEAD^{commit}')
+          return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'main^{commit}')
+          return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'ls-tree') {
+          if (args[3] === '.pulld.yaml')
+            return { exitCode: 0, stdout: `100644 blob ${BASE_SHA}\t.pulld.yaml\n`, stderr: '' }
+          return { exitCode: 0, stdout: '', stderr: '' }
+        }
+        if (cmd === 'git' && args[0] === 'show' && args[1] === `${BASE_SHA}:.pulld.yaml`)
+          return { exitCode: 0, stdout: 'preset: strict\n', stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('--unified=3'))
+          return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('--numstat'))
+          return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('--name-status'))
+          return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
+        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok')
+      expect(res.value.preset).toBe('strict')
+    const diffCalls = observedCwds.filter(call => call.cmd === 'git' && (call.arg0 === 'diff' || call.arg0 === 'ls-tree' || call.arg0 === 'show'))
+    expect(diffCalls.length).toBeGreaterThan(0)
+    expect(diffCalls.every(call => call.cwd === repoRoot)).toBe(true)
+  })
+
+  it('paginates PR CI check runs and commit statuses, uses actual PR baseRefName, and fails closed when truncated', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-ci-pages-'))
+    tempDirs.push(dir)
+
+    const requestedRuleBranches: string[] = []
+    let truncateChecks = false
+
+    const makeExec = () => async (cmd: string, args: readonly string[]) => {
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+        return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+      if (cmd === 'git' && args[0] === 'remote')
+        return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/pulls/55') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            number: 55,
+            state: 'open',
+            title: 'docs: release note',
+            body: 'Updates release docs.',
+            base: { ref: 'release/v2', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+            head: { ref: 'docs-v2', sha: HEAD_SHA, repo: { full_name: 'acme/app' } },
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0 }] }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
+        return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+v2\n', stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith('repos/acme/app/rules/branches/')) {
+        requestedRuleBranches.push(args[1])
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              type: 'required_status_checks',
+              parameters: {
+                required_status_checks: [
+                  { context: 'CI / page-2-check' },
+                  { context: 'deploy/page-2-status' },
+                ],
+              },
+            },
+          ]),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/release%2Fv2') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ protection: { enabled: false, required_status_checks: { contexts: [], checks: [] } } }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith(`repos/acme/app/commits/${HEAD_SHA}/check-runs`)) {
+        if (truncateChecks) {
+          const fullPage = Array.from({ length: 100 }, (_, i) => ({
+            name: `CI / check-${i}`,
+            status: 'completed',
+            conclusion: 'success',
+          }))
+          return { exitCode: 0, stdout: JSON.stringify({ total_count: 1500, check_runs: fullPage }), stderr: '' }
+        }
+        if (args[1].includes('page=2')) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              total_count: 101,
+              check_runs: [{ name: 'CI / page-2-check', status: 'completed', conclusion: 'success' }],
+            }),
+            stderr: '',
+          }
+        }
+        const page1 = Array.from({ length: 100 }, (_, i) => ({
+          name: `CI / extra-${i}`,
+          status: 'completed',
+          conclusion: 'success',
+        }))
+        return { exitCode: 0, stdout: JSON.stringify({ total_count: 101, check_runs: page1 }), stderr: '' }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith(`repos/acme/app/commits/${HEAD_SHA}/status`)) {
+        if (args[1].includes('page=2')) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              total_count: 101,
+              statuses: [{ context: 'deploy/page-2-status', state: 'success' }],
+            }),
+            stderr: '',
+          }
+        }
+        const page1 = Array.from({ length: 100 }, (_, i) => ({
+          context: `status/extra-${i}`,
+          state: 'success',
+        }))
+        return { exitCode: 0, stdout: JSON.stringify({ total_count: 101, statuses: page1 }), stderr: '' }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith('repos/acme/app/contents/'))
+        return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
+      return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+    }
+
+    const cleanDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async () => ok({
+        finalText: '',
+        proposals: [{
+          type: 'post_review',
+          prNumber: 55,
+          event: 'APPROVE',
+          body: 'Clean.',
+          comments: [],
+          worth: 3,
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          findings: [],
+        }],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    // Even if caller passes --base main, PR mode MUST query the PR's actual baseRefName (`release/v2`).
+    const paginatedRes = await runLocalReview({
+      prNumber: 55,
+      baseRef: 'main',
+      preset: 'rapid',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [cleanDriver],
+      exec: makeExec(),
+    })
+    expect(paginatedRes._tag).toBe('Ok')
+    if (paginatedRes._tag === 'Ok') {
+      expect(paginatedRes.value.baseRef).toBe('release/v2')
+      expect(paginatedRes.value.ciStatus).toBe('passing')
+      expect(paginatedRes.value.verdict).toBe('ready')
+    }
+    expect(requestedRuleBranches).toContain('repos/acme/app/rules/branches/release%2Fv2?per_page=100')
+
+    // Truncated check runs (>1000 / exceeds max pages) must fail closed to missing -> Review.
+    truncateChecks = true
+    const truncatedRes = await runLocalReview({
+      prNumber: 55,
+      preset: 'rapid',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [cleanDriver],
+      exec: makeExec(),
+    })
+    expect(truncatedRes._tag).toBe('Ok')
+    if (truncatedRes._tag === 'Ok') {
+      expect(truncatedRes.value.ciStatus).toBe('missing')
+      expect(truncatedRes.value.verdict).toBe('review')
+      expect(truncatedRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
+  })
+
+  it('strips credential file hunks and redacts secrets before building prompts and snapshot files', async () => {
+    expect(isSensitiveCredentialPath('.env')).toBe(true)
+    expect(isSensitiveCredentialPath('apps/api/.env.production')).toBe(true)
+    expect(isSensitiveCredentialPath('certs/server.pem')).toBe(true)
+    expect(isSensitiveCredentialPath('keys/deploy.key')).toBe(true)
+    expect(isSensitiveCredentialPath('id_rsa')).toBe(true)
+    expect(isSensitiveCredentialPath('id_ed25519.pub')).toBe(false)
+    expect(isSensitiveCredentialPath('src/auth.ts')).toBe(false)
+
+    const rawDiff = [
+      'diff --git a/.env b/.env',
+      '--- /dev/null',
+      '+++ b/.env',
+      '@@ -0,0 +1 @@',
+      '+DATABASE_PASSWORD=super_secret_db_pass',
+      'diff --git a/certs/server.pem b/certs/server.pem',
+      '--- /dev/null',
+      '+++ b/certs/server.pem',
+      '@@ -0,0 +1 @@',
+      '+-----BEGIN PRIVATE KEY-----',
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1 +1,2 @@',
+      ' export const ok = true',
+      '+export const leaked = "ghp_1234567890abcdefghijklmnop"',
+      '',
+    ].join('\n')
+
+    const stripped = stripCredentialDiffHunks(rawDiff)
+    expect(stripped.omittedPaths).toEqual(['.env', 'certs/server.pem'])
+    expect(stripped.sanitizedDiff).not.toContain('DATABASE_PASSWORD')
+    expect(stripped.sanitizedDiff).not.toContain('BEGIN PRIVATE KEY')
+    expect(stripped.sanitizedDiff).toContain('diff --git a/src/app.ts b/src/app.ts')
+
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-cred-'))
+    tempDirs.push(dir)
+
+    let capturedPrompt = ''
+    let capturedPatchFile = ''
+    let capturedContextFile = ''
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async (ctx) => {
+        capturedPrompt = ctx.userPrompt
+        capturedPatchFile = await readFile(join(ctx.sandbox.workspaceDir, '.pulld-diff.patch'), 'utf8')
+        capturedContextFile = await readFile(join(ctx.sandbox.workspaceDir, '.pulld-context.json'), 'utf8')
+        return ok({
+          finalText: '',
+          proposals: [{
+            type: 'post_review',
+            prNumber: 1,
+            event: 'COMMENT',
+            body: 'Reviewed.',
+            comments: [],
+            worth: 3,
+            value: 70,
+            visionFit: 'Aligned',
+            scopeFit: 'Focused',
+            findings: [],
+          }],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const res = await runLocalReview({
+      baseRef: 'main',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [driver],
+      exec: async (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'remote')
+          return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'HEAD^{commit}')
+          return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'main^{commit}')
+          return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'ls-tree')
+          return { exitCode: 0, stdout: '', stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('--unified=3'))
+          return { exitCode: 0, stdout: rawDiff, stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('--numstat'))
+          return { exitCode: 0, stdout: ['1\t0\t.env', '1\t0\tcerts/server.pem', '1\t0\tsrc/app.ts', ''].join('\0'), stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('--name-status'))
+          return { exitCode: 0, stdout: ['A', '.env', 'A', 'certs/server.pem', 'M', 'src/app.ts', ''].join('\0'), stderr: '' }
+        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd}` }
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    for (const text of [capturedPrompt, capturedPatchFile, capturedContextFile]) {
+      expect(text).not.toContain('DATABASE_PASSWORD')
+      expect(text).not.toContain('BEGIN PRIVATE KEY')
+      expect(text).not.toContain('ghp_1234567890abcdefghijklmnop')
+    }
+    expect(capturedContextFile).toContain('omittedCredentialFiles')
+  })
+
+  it('enforces exact proposal.prNumber match on both primary and dedicated security passes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-prnum-'))
+    tempDirs.push(dir)
+
+    const basePrExec = async (cmd: string, args: readonly string[]) => {
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+        return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+      if (cmd === 'git' && args[0] === 'remote')
+        return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/pulls/42') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            number: 42,
+            state: 'open',
+            title: 'feat: auth helper',
+            body: '',
+            base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+            head: { ref: 'auth', sha: HEAD_SHA, repo: { full_name: 'acme/app' } },
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ files: [{ filename: 'src/routes/health.ts', status: 'modified', additions: 5, deletions: 1 }] }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
+        return { exitCode: 0, stdout: 'diff --git a/src/routes/health.ts b/src/routes/health.ts\n+export const ok = true\n', stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/rules/branches/main?per_page=100') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI' }] } }]),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/main')
+        return { exitCode: 0, stdout: JSON.stringify({ protection: { enabled: false } }), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/check-runs?per_page=100`)
+        return { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] }), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/status?per_page=100`)
+        return { exitCode: 0, stdout: JSON.stringify({ statuses: [] }), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith('repos/acme/app/contents/'))
+        return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
+      return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+    }
+
+    // 1. Primary pass emits wrong prNumber -> fail closed (Err).
+    const wrongPrimaryDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async () => ok({
+        finalText: '',
+        proposals: [{
+          type: 'post_review',
+          prNumber: 999,
+          event: 'APPROVE',
+          body: 'Wrong PR.',
+          comments: [],
+          findings: [],
+        }],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const primaryMismatch = await runLocalReview({
+      prNumber: 42,
+      preset: 'strict',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [wrongPrimaryDriver],
+      exec: basePrExec,
+    })
+    expect(primaryMismatch._tag).toBe('Err')
+    if (primaryMismatch._tag === 'Err')
+      expect(primaryMismatch.error.message).toContain('PR #42')
+
+    // 2. Primary pass matches PR #42, but dedicated security pass emits wrong prNumber -> withhold Ready.
+    const wrongSecurityDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async ctx => ok({
+        finalText: '',
+        proposals: [{
+          type: 'post_review',
+          prNumber: ctx.round === 1 ? 42 : 999,
+          event: 'APPROVE',
+          body: '',
+          comments: [],
+          worth: 4,
+          value: 85,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          findings: [],
+        }],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const secMismatch = await runLocalReview({
+      prNumber: 42,
+      preset: 'strict',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [wrongSecurityDriver],
+      exec: basePrExec,
+    })
+    expect(secMismatch._tag).toBe('Ok')
+    if (secMismatch._tag === 'Ok') {
+      expect(secMismatch.value.verdict).toBe('review')
+      expect(secMismatch.value.riskFlag?.label).toBe('security review incomplete')
+      expect(secMismatch.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
+  })
+
+  it('binds scoped driver auth paths inside bwrap while excluding ~/.ssh, ~/.config/gh, and ~/.config/pulld', async () => {
+    const fakeHome = await mkdtemp(join(tmpdir(), 'pulld-local-auth-home-'))
+    tempDirs.push(fakeHome)
+    await mkdir(join(fakeHome, '.claude'), { recursive: true })
+    await writeFile(join(fakeHome, '.claude.json'), '{"oauthAccount":{}}\n', 'utf8')
+    await mkdir(join(fakeHome, '.ssh'), { recursive: true })
+    await mkdir(join(fakeHome, '.config', 'gh'), { recursive: true })
+    await mkdir(join(fakeHome, '.config', 'pulld'), { recursive: true })
+
+    const scoped = resolveScopedDriverAuthBinds('claude', {
+      HOME: fakeHome,
+      XDG_CONFIG_HOME: join(fakeHome, '.config'),
+    })
+    expect(scoped.writableAuthDirs).toContain(join(fakeHome, '.claude'))
+    expect(scoped.writableAuthDirs).toContain(join(fakeHome, '.claude.json'))
+    expect(scoped.writableAuthDirs.some(p => p.includes('.ssh') || p.includes('.config/gh') || p.includes('.config/pulld'))).toBe(false)
+
+    // Misconfigured CLAUDE_CONFIG_DIR pointing to ~/.ssh or HOME must be rejected.
+    const unsafeScoped = resolveScopedDriverAuthBinds('claude', {
+      HOME: fakeHome,
+      CLAUDE_CONFIG_DIR: join(fakeHome, '.ssh'),
+    })
+    expect(unsafeScoped.writableAuthDirs.some(p => p.includes('.ssh'))).toBe(false)
+
+    // End-to-end check that runLocalReview wires scoped auth mounts into sandbox.wrapCommand.
+    let wrappedArgs: string[] = []
+    const bwrapInspectDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async (ctx) => {
+        const wrapped = ctx.sandbox.wrapCommand?.('claude', ['--print'], { HOME: fakeHome, PATH: '/usr/bin' })
+        wrappedArgs = wrapped?.args ?? []
+        return ok({
+          finalText: '',
+          proposals: [{
+            type: 'post_review',
+            prNumber: 1,
+            event: 'APPROVE',
+            body: 'Clean.',
+            comments: [],
+            worth: 3,
+            value: 80,
+            visionFit: 'Aligned',
+            scopeFit: 'Focused',
+            findings: [],
+          }],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const res = await runLocalReview({
+      baseRef: 'main',
+      cwd: fakeHome,
+      env: { HOME: fakeHome, XDG_CONFIG_HOME: join(fakeHome, '.config') },
+      bwrapAvailable: true,
+      drivers: [bwrapInspectDriver],
+      exec: async (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+          return { exitCode: 0, stdout: `${fakeHome}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'remote')
+          return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'HEAD^{commit}')
+          return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'main^{commit}')
+          return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'ls-tree')
+          return { exitCode: 0, stdout: '', stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('--unified=3'))
+          return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+ok\n', stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('--numstat'))
+          return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('--name-status'))
+          return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
+        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd}` }
+      },
+    })
+    expect(res._tag).toBe('Ok')
+    expect(wrappedArgs).toContain(join(fakeHome, '.claude'))
+    expect(wrappedArgs).toContain(join(fakeHome, '.claude.json'))
+    expect(wrappedArgs.some(a => a.includes('.ssh') || a.includes('.config/gh') || a.includes('.config/pulld'))).toBe(false)
+  })
+
+  it('derives isFork from PR metadata, triggers dedicated security pass on forks, and withholds Ready', async () => {
+    expect(derivePullRequestIsFork({
+      base: { repo: { full_name: 'acme/app' } },
+      head: { repo: { full_name: 'outsider/app' } },
+    }, 'acme/app')).toBe(true)
+    expect(derivePullRequestIsFork({
+      base: { repo: { full_name: 'acme/app' } },
+      head: { repo: null },
+    }, 'acme/app')).toBe(true)
+    expect(derivePullRequestIsFork({
+      base: { repo: { full_name: 'acme/app' } },
+      head: { repo: { full_name: 'acme/app' } },
+    }, 'acme/app')).toBe(false)
+
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-fork-'))
+    tempDirs.push(dir)
+
+    let roundsRun = 0
+    const forkDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async () => {
+        roundsRun++
+        return ok({
+          finalText: '',
+          proposals: [{
+            type: 'post_review',
+            prNumber: 77,
+            event: 'APPROVE',
+            body: 'Looks good.',
+            comments: [],
+            worth: 4,
+            value: 85,
+            visionFit: 'Aligned',
+            scopeFit: 'Focused',
+            findings: [],
+          }],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const res = await runLocalReview({
+      prNumber: 77,
+      preset: 'strict',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [forkDriver],
+      exec: async (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'remote')
+          return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/pulls/77') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              number: 77,
+              state: 'open',
+              title: 'feat: helper',
+              body: '',
+              base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+              head: { ref: 'patch-1', sha: HEAD_SHA, repo: { full_name: 'contributor/app' } },
+            }),
+            stderr: '',
+          }
+        }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              files: [
+                { filename: 'src/utils.ts', status: 'modified', additions: 3, deletions: 1 },
+                { filename: 'test/utils.test.ts', status: 'modified', additions: 4, deletions: 0 },
+              ],
+            }),
+            stderr: '',
+          }
+        }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
+          return { exitCode: 0, stdout: 'diff --git a/src/utils.ts b/src/utils.ts\n+export const n = 1\n', stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/rules/branches/main?per_page=100')
+          return { exitCode: 0, stdout: JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI' }] } }]), stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/main')
+          return { exitCode: 0, stdout: JSON.stringify({ protection: { enabled: false } }), stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/check-runs?per_page=100`)
+          return { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] }), stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/status?per_page=100`)
+          return { exitCode: 0, stdout: JSON.stringify({ statuses: [] }), stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith('repos/acme/app/contents/'))
+          return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
+        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    // Even for a plain src/utils.ts edit, external fork MUST trigger the round 2 dedicated security pass.
+    expect(roundsRun).toBe(2)
+    if (res._tag === 'Ok') {
+      expect(res.value.assessment?.verdict).toBe('Review')
+      expect(res.value.verdict).toBe('review')
+      expect(res.value.riskFlag?.label).toBe('external fork')
+      expect(res.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
   })
 })
