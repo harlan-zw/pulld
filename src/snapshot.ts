@@ -1,7 +1,7 @@
 import type { JsonObject, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
-import { execFile, spawn } from 'node:child_process'
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -110,8 +110,6 @@ export interface BuildSnapshotOptions {
   workspaceDir: string
   baseRef?: string
   baseRefIsLiteralBranch?: boolean
-  baseSha?: string
-  headSha?: string
   contextJson?: JsonObject
   extraFiles?: Readonly<Record<string, string>>
   maxBytes?: number
@@ -230,80 +228,6 @@ async function resolveGitRef(
   })
 }
 
-async function readGitBlobsBatch(
-  workspaceDir: string,
-  oids: readonly string[],
-): Promise<Result<Map<string, Buffer>, TaskFailure>> {
-  if (oids.length === 0)
-    return ok(new Map())
-  return new Promise((resolvePromise) => {
-    const child = spawn('git', ['cat-file', '--batch'], {
-      cwd: workspaceDir,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
-    const stdoutChunks: Buffer[] = []
-    const stderrChunks: Buffer[] = []
-    let settled = false
-    const finish = (result: Result<Map<string, Buffer>, TaskFailure>): void => {
-      if (settled)
-        return
-      settled = true
-      resolvePromise(result)
-    }
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdoutChunks.push(chunk)
-    })
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderrChunks.push(chunk)
-    })
-    child.on('error', (error: unknown) => {
-      finish(err({
-        _tag: 'Permanent',
-        message: `Failed to read git blobs for snapshot: ${error instanceof Error ? error.message : String(error)}.`,
-      }))
-    })
-    child.on('close', (code) => {
-      if (code !== 0) {
-        const stderr = Buffer.concat(stderrChunks).toString('utf8').trim()
-        finish(err({
-          _tag: 'Permanent',
-          message: `git cat-file --batch failed: ${stderr || `exit code ${String(code)}`}.`,
-        }))
-        return
-      }
-      const raw = Buffer.concat(stdoutChunks)
-      const blobs = new Map<string, Buffer>()
-      let offset = 0
-      while (offset < raw.length) {
-        const nlIdx = raw.indexOf(0x0A, offset)
-        if (nlIdx === -1)
-          break
-        const header = raw.subarray(offset, nlIdx).toString('utf8').trim()
-        offset = nlIdx + 1
-        const parts = header.split(' ')
-        const oid = parts[0] ?? ''
-        const kind = parts[1] ?? ''
-        if (!oid || kind === 'missing')
-          continue
-        const size = Number.parseInt(parts[2] ?? '', 10)
-        if (!Number.isSafeInteger(size) || size < 0 || offset + size > raw.length) {
-          finish(err({
-            _tag: 'Permanent',
-            message: `Invalid git cat-file --batch header for ${oid}.`,
-          }))
-          return
-        }
-        blobs.set(oid, raw.subarray(offset, offset + size))
-        offset += size + 1
-      }
-      finish(ok(blobs))
-    })
-
-    child.stdin.end(`${oids.join('\n')}\n`)
-  })
-}
-
 async function readTrustedGitFile(workspaceDir: string, baseRef: string, repoPath: string): Promise<Buffer | null> {
   return execFileAsync('git', ['show', `${baseRef}:${repoPath}`], {
     cwd: workspaceDir,
@@ -332,47 +256,13 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
   if (!rootStat.value.isDirectory())
     return err({ _tag: 'Configuration', message: `Workspace path is not a directory: ${workspaceRoot}.` })
 
-  const rawBaseSha = options.baseSha?.trim()
   const rawBaseRef = options.baseRef?.trim()
   let baseRef: string | undefined
-  if (rawBaseSha !== undefined && rawBaseSha.length > 0) {
-    const verifiedSha = /^[0-9a-f]{40}$/i.test(rawBaseSha)
-      ? await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${rawBaseSha}^{commit}`], {
-          cwd: workspaceRoot,
-          maxBuffer: 64 * 1024,
-        }).then(() => rawBaseSha, () => null)
-      : null
-    if (verifiedSha === null) {
-      return err({
-        _tag: 'Configuration',
-        message: `Cannot resolve baseSha "${rawBaseSha}" in workspace.`,
-      })
-    }
-    baseRef = verifiedSha
-  }
-  if (baseRef === undefined && rawBaseRef !== undefined && rawBaseRef.length > 0) {
+  if (rawBaseRef !== undefined && rawBaseRef.length > 0) {
     const verified = await resolveGitRef(workspaceRoot, rawBaseRef, options.baseRefIsLiteralBranch === true)
     if (verified._tag === 'Err')
       return verified
     baseRef = verified.value
-  }
-
-  let pinnedHeadCommit: string | undefined
-  const rawHeadSha = options.headSha?.trim()
-  if (rawHeadSha !== undefined && rawHeadSha.length > 0) {
-    const resolvedHeadSha = /^[0-9a-f]{40}$/i.test(rawHeadSha)
-      ? await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${rawHeadSha}^{commit}`], {
-          cwd: workspaceRoot,
-          maxBuffer: 64 * 1024,
-        }).then(r => r.stdout.trim().toLowerCase(), () => null)
-      : null
-    if (resolvedHeadSha === null) {
-      return err({
-        _tag: 'Configuration',
-        message: `Cannot resolve headSha "${rawHeadSha}" in workspace.`,
-      })
-    }
-    pinnedHeadCommit = resolvedHeadSha
   }
 
   const tempRoot = await mkdtemp(join(tmpdir(), 'pulld-snapshot-'))
@@ -452,109 +342,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
       }
     }
 
-    if (pinnedHeadCommit !== undefined) {
-      const treeRes = await execFileAsync('git', ['ls-tree', '-r', '-l', '-z', pinnedHeadCommit], {
-        cwd: workspaceRoot,
-        encoding: 'utf8',
-        maxBuffer: 16 * 1024 * 1024,
-      }).then(r => ok(r.stdout), (error: unknown) => err<TaskFailure>({
-        _tag: 'Permanent',
-        message: `Failed to list tracked files at headSha ${pinnedHeadCommit.slice(0, 7)}: ${error instanceof Error ? error.message : String(error)}.`,
-      }))
-      if (treeRes._tag === 'Err')
-        return treeRes
-
-      const filesToExport: Array<{ relPath: string, oid: string, mode: string, size: number }> = []
-      const seenStrippedDirs = new Set<string>()
-      for (const record of treeRes.value.split('\0')) {
-        const tabIdx = record.indexOf('\t')
-        if (tabIdx === -1)
-          continue
-        const relPath = toPosixPath(record.slice(tabIdx + 1)).replace(/^(?:\.\/)+/, '').replace(/^\/+/, '')
-        if (!relPath || relPath.split('/').includes('..'))
-          continue
-        const meta = record.slice(0, tabIdx).trim().split(/\s+/)
-        const mode = meta[0] ?? ''
-        const objType = meta[1] ?? ''
-        const oid = meta[2] ?? ''
-        const size = Number.parseInt(meta[3] ?? '', 10)
-
-        if (mode === '120000') {
-          strippedFiles.push(relPath)
-          continue
-        }
-        if (objType !== 'blob' || (mode !== '100644' && mode !== '100755') || !oid)
-          continue
-        if (isStrippedSnapshotPath(relPath) || (Number.isSafeInteger(size) && size > maxFileBytes)) {
-          const firstSeg = relPath.split('/')[0] ?? ''
-          if (BUILD_ARTIFACT_DIR_NAMES.has(firstSeg.toLowerCase())) {
-            const dirMarker = `${firstSeg}/`
-            if (!seenStrippedDirs.has(dirMarker)) {
-              seenStrippedDirs.add(dirMarker)
-              strippedFiles.push(dirMarker)
-            }
-          }
-          else {
-            strippedFiles.push(relPath)
-          }
-          continue
-        }
-        if (useTrustedBaseRules && TRUSTED_RULE_SET.has(relPath)) {
-          seenUntrustedRules.add(relPath)
-          continue
-        }
-        filesToExport.push({
-          relPath,
-          oid,
-          mode,
-          size: Number.isSafeInteger(size) && size >= 0 ? size : 0,
-        })
-      }
-
-      const MAX_BLOB_BATCH_BYTES = 4 * 1024 * 1024
-      let batch: typeof filesToExport = []
-      let batchBytes = 0
-      const flushBatch = async (): Promise<Result<void, TaskFailure>> => {
-        if (batch.length === 0)
-          return ok(undefined)
-        const uniqueOids = [...new Set(batch.map(f => f.oid))]
-        const blobsRes = await readGitBlobsBatch(workspaceRoot, uniqueOids)
-        if (blobsRes._tag === 'Err')
-          return blobsRes
-        for (const { relPath, oid, mode } of batch) {
-          const content = blobsRes.value.get(oid)
-          if (!content || content.byteLength > maxFileBytes) {
-            strippedFiles.push(relPath)
-            continue
-          }
-          const destPath = join(stagingDir, relPath)
-          await mkdir(dirname(destPath), { recursive: true })
-          await writeFile(destPath, content)
-          if (mode === '100755')
-            await chmod(destPath, 0o755)
-          includedFiles++
-        }
-        batch = []
-        batchBytes = 0
-        return ok(undefined)
-      }
-
-      for (const item of filesToExport) {
-        if (batch.length > 0 && batchBytes + item.size > MAX_BLOB_BATCH_BYTES) {
-          const flushed = await flushBatch()
-          if (flushed._tag === 'Err')
-            return flushed
-        }
-        batch.push(item)
-        batchBytes += item.size
-      }
-      const finalFlushed = await flushBatch()
-      if (finalFlushed._tag === 'Err')
-        return finalFlushed
-    }
-    else {
-      await walk(workspaceRoot)
-    }
+    await walk(workspaceRoot)
 
     if (baseRef) {
       for (const rulePath of TRUSTED_REPO_RULE_FILES) {

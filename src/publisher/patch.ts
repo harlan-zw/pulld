@@ -861,7 +861,7 @@ export async function publishProposePatch(
   const applyCommitAndPush = async (
     targetBranch: string,
     expectedRemoteShaOrPlan?: string | (() => Promise<Result<PatchPushPlan, TaskFailure>>),
-  ): Promise<Result<void, TaskFailure>> => {
+  ): Promise<Result<{ reusedRemoteSha?: string }, TaskFailure>> => {
     const stagedResult = await applyAndStage()
     if (stagedResult._tag === 'Err')
       return stagedResult
@@ -872,18 +872,41 @@ export async function publishProposePatch(
         return planRes
       }
       if (planRes.value._tag === 'ReuseExistingCommit') {
+        const expectedSha = planRes.value.remoteSha.toLowerCase()
         await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
         const fetchedExisting = await runGit(
           ['fetch', 'origin', `refs/heads/${targetBranch}:refs/remotes/origin/${targetBranch}`],
           options.workspaceDir!,
         )
-        if (fetchedExisting._tag === 'Ok')
-          await runGit(['checkout', '-B', targetBranch, planRes.value.remoteSha], options.workspaceDir!)
-        return ok(undefined)
+        if (fetchedExisting._tag === 'Err')
+          return fetchedExisting
+        const fetchedTip = await runGit(
+          ['rev-parse', '--verify', `refs/remotes/origin/${targetBranch}^{commit}`],
+          options.workspaceDir!,
+        )
+        if (fetchedTip._tag === 'Err' || fetchedTip.value.trim().toLowerCase() !== expectedSha) {
+          return err({
+            _tag: 'Permanent',
+            message: `Remote branch "${targetBranch}" moved concurrently before PR creation; aborting retry.`,
+          })
+        }
+        const checkedOut = await runGit(['checkout', '-B', targetBranch, expectedSha], options.workspaceDir!)
+        if (checkedOut._tag === 'Err')
+          return checkedOut
+        const checkedHead = await runGit(['rev-parse', '--verify', 'HEAD^{commit}'], options.workspaceDir!)
+        if (checkedHead._tag === 'Err' || checkedHead.value.trim().toLowerCase() !== expectedSha) {
+          return err({
+            _tag: 'Permanent',
+            message: `Failed to verify checked-out commit for "${targetBranch}".`,
+          })
+        }
+        return ok({ reusedRemoteSha: expectedSha })
       }
-      return commitAndPush(targetBranch, planRes.value.expectedRemoteSha)
+      const pushed = await commitAndPush(targetBranch, planRes.value.expectedRemoteSha)
+      return pushed._tag === 'Err' ? pushed : ok({})
     }
-    return commitAndPush(targetBranch, expectedRemoteShaOrPlan)
+    const pushed = await commitAndPush(targetBranch, expectedRemoteShaOrPlan)
+    return pushed._tag === 'Err' ? pushed : ok({})
   }
 
   if (proposal.targetPrNumber !== undefined && options.allowPushToPrBranch === true) {
@@ -1174,6 +1197,7 @@ export async function publishProposePatch(
   }
 
   let existingPr: Record<string, unknown> | undefined
+  let reusedRemoteSha: string | undefined
   if (rawBaseBranch !== undefined) {
     const checkedOut = await checkoutBranchFromBase(effectiveBaseBranch)
     if (checkedOut._tag === 'Err')
@@ -1186,6 +1210,7 @@ export async function publishProposePatch(
     const pushedResult = await applyCommitAndPush(branchName, () => resolvePinnedPushPlan(initialRemoteRefRes, existingPr))
     if (pushedResult._tag === 'Err')
       return pushedResult
+    reusedRemoteSha = pushedResult.value.reusedRemoteSha
   }
   else {
     const initialRemoteRefRes = await lookupRemoteBranchRef()
@@ -1214,6 +1239,7 @@ export async function publishProposePatch(
     const pushedResult = await applyCommitAndPush(branchName, () => resolvePinnedPushPlan(initialRemoteRefRes, existingPr))
     if (pushedResult._tag === 'Err')
       return pushedResult
+    reusedRemoteSha = pushedResult.value.reusedRemoteSha
   }
 
   publishedLocalBranches.add(branchName)
@@ -1264,6 +1290,23 @@ export async function publishProposePatch(
     return opened
   const obj = githubObject(opened.value.data)
   const prNumber = githubId(obj?.number) ? obj.number : 0
+  if (reusedRemoteSha !== undefined) {
+    const createdHeadObj = githubObject(obj?.head)
+    const createdHeadSha = typeof createdHeadObj?.sha === 'string' ? createdHeadObj.sha.trim().toLowerCase() : ''
+    if (createdHeadSha !== reusedRemoteSha) {
+      if (prNumber > 0) {
+        await github.request('contents_write', `${repoPath}/pulls/${prNumber}`, {
+          method: 'PATCH',
+          body: { state: 'closed' },
+          signal,
+        })
+      }
+      return err({
+        _tag: 'Permanent',
+        message: `Created PR #${prNumber} head (${createdHeadSha ? createdHeadSha.slice(0, 7) : 'unknown'}) did not match verified commit ${reusedRemoteSha.slice(0, 7)}; aborted retry.`,
+      })
+    }
+  }
   const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
   return ok({
     type: 'propose_patch',

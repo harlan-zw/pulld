@@ -3946,6 +3946,7 @@ describe('createSafeOutputsPublisher', () => {
             number: 809,
             html_url: 'https://github.com/harlan-zw/pulld/pull/809',
             draft: true,
+            head: { sha: latestRemoteSha },
           }), { status: 201 })
         }
         return new Response('{}', { status: 404 })
@@ -3977,6 +3978,62 @@ describe('createSafeOutputsPublisher', () => {
           created: true,
         })
       }
+
+      // If POST /pulls during retry opens a PR at a different head SHA, close it and fail closed.
+      let closedMismatchedPr = false
+      const mismatchPrFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        if (method === 'GET' && url.pathname.endsWith('/pulls'))
+          return new Response('[]', { status: 200 })
+        if (method === 'GET' && url.pathname.endsWith('/git/ref/heads/pulld/fix-lease')) {
+          return new Response(JSON.stringify({
+            ref: 'refs/heads/pulld/fix-lease',
+            object: { sha: latestRemoteSha, type: 'commit' },
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.pathname.endsWith(`/git/commits/${latestRemoteSha}`)) {
+          return new Response(JSON.stringify({
+            sha: latestRemoteSha,
+            tree: { sha: latestRemoteTree },
+            parents: [{ sha: latestRemoteParent }],
+          }), { status: 200 })
+        }
+        if (method === 'POST' && url.pathname.endsWith('/pulls')) {
+          return new Response(JSON.stringify({
+            number: 810,
+            html_url: 'https://github.com/harlan-zw/pulld/pull/810',
+            draft: true,
+            head: { sha: '7'.repeat(40) },
+          }), { status: 201 })
+        }
+        if (method === 'PATCH' && url.pathname.endsWith('/pulls/810')) {
+          closedMismatchedPr = true
+          return new Response(JSON.stringify({ number: 810, state: 'closed' }), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const mismatchPrPublisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: freshDir,
+        baseRef: 'origin/main',
+        fetch: mismatchPrFetch,
+      })
+      const mismatchPrRes = await mismatchPrPublisher.publish({
+        type: 'propose_patch',
+        branchName: 'fix-lease',
+        baseBranch: 'main',
+        title: 'fix: retry with mismatched PR head',
+        body: 'Must close PR and fail.',
+        diff: updateDiff,
+      })
+      expect(mismatchPrRes._tag).toBe('Err')
+      if (mismatchPrRes._tag === 'Err')
+        expect(mismatchPrRes.error.message).toContain('did not match verified commit')
+      expect(closedMismatchedPr).toBe(true)
 
       // Unrelated existing remote branch with no open PR (mismatched tree) must refuse to overwrite.
       const unrelatedFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
