@@ -2526,7 +2526,8 @@ describe('createSafeOutputsPublisher', () => {
     })
     expect((await softModestSizePub.publish({ type: 'enable_auto_merge', prNumber: 55 }))._tag).toBe('Ok')
 
-    // GitHub REST API binary file (additions: 0, deletions: 0, no patch) fails closed even without undocumented binary field.
+    // GitHub REST API patchless zero-line file (additions: 0, deletions: 0, no patch) fails closed when git verification is unavailable,
+    // passes when git diff --numstat verifies non-binary (e.g. empty file / mode-only change), and blocks when git confirms binary.
     const restBinary = makeHarness(basePr, [
       { filename: 'assets/logo.png', status: 'modified', additions: 0, deletions: 0, changes: 0 },
     ])
@@ -2542,6 +2543,46 @@ describe('createSafeOutputsPublisher', () => {
     })
     expect(await restBinaryPub.publish({ type: 'enable_auto_merge', prNumber: 55 })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
     expect(restBinary.gqlCalls).toHaveLength(0)
+
+    const zeroLineCleanPr = {
+      ...basePr,
+      base: { ref: 'main', sha: '3'.repeat(40) },
+      head: { ...basePr.head, sha: '4'.repeat(40) },
+    }
+    const zeroLineClean = makeHarness(zeroLineCleanPr, [
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2, patch: '@@ -1 +1 @@\n-a\n+b' },
+      { filename: 'test/util.test.ts', status: 'modified', additions: 6, deletions: 0, patch: '@@ -1 +1 @@\n+t' },
+      { filename: 'scripts/run.sh', status: 'modified', additions: 0, deletions: 0, changes: 0 },
+    ])
+    const zeroLineCleanPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      workspaceDir: '/tmp/repo',
+      runGit: async () => ok('5\t2\tsrc/util.ts\n6\t0\ttest/util.test.ts\n0\t0\tscripts/run.sh\n'),
+      fetch: zeroLineClean.fetch,
+      graphql: zeroLineClean.graphql,
+    })
+    expect((await zeroLineCleanPub.publish({ type: 'enable_auto_merge', prNumber: 55 }))._tag).toBe('Ok')
+
+    const zeroLineBinary = makeHarness(zeroLineCleanPr, [
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2, patch: '@@ -1 +1 @@\n-a\n+b' },
+      { filename: 'test/util.test.ts', status: 'modified', additions: 6, deletions: 0, patch: '@@ -1 +1 @@\n+t' },
+      { filename: 'assets/logo.png', status: 'modified', additions: 0, deletions: 0, changes: 0 },
+    ])
+    const zeroLineBinaryPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      workspaceDir: '/tmp/repo',
+      runGit: async () => ok('5\t2\tsrc/util.ts\n6\t0\ttest/util.test.ts\n-\t-\tassets/logo.png\n'),
+      fetch: zeroLineBinary.fetch,
+      graphql: zeroLineBinary.graphql,
+    })
+    expect(await zeroLineBinaryPub.publish({ type: 'enable_auto_merge', prNumber: 55 })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(zeroLineBinary.gqlCalls).toHaveLength(0)
 
     // Patchless file with unknown binary status fails closed for enforce soft-floor override when git verification is unavailable.
     const unknownBinary = makeHarness(basePr, [

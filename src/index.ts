@@ -108,12 +108,14 @@ export type {
 export { createSafeOutputsPublisher } from './publisher.ts'
 export type { PublishedOutput, SafeOutputsPublisher, SafePublisherOptions } from './publisher.ts'
 export {
+  autoMergeEligibilityInstruction,
   combineEffectiveRepoPulldConfigs,
   loadEffectiveRepoPulldConfig,
+  loadEffectiveRepoPulldConfigFromReader,
   loadRepoPulldConfig,
   mergeNestedRepoPulldConfig,
 } from './repo-policy.ts'
-export type { NestedPolicyMode, RepoPulldConfig } from './repo-policy.ts'
+export type { LoadRepoPulldConfigOptions, NestedPolicyMode, PolicyFileReader, RepoPulldConfig } from './repo-policy.ts'
 export { createBuiltinReadTools, createPulldToolRegistry, definePulldTool } from './tools.ts'
 export type {
   AnyPulldTool,

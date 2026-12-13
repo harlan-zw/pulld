@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -8,8 +8,10 @@ import { evaluateMergeRiskFloor } from '../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../src/presets/policy.ts'
 import { assessPullRequest } from '../src/presets/scoring.ts'
 import {
+  autoMergeEligibilityInstruction,
   defaultRepoPulldConfig,
   FLEET_NEEDS_YOU_MARKER,
+  loadEffectiveRepoPulldConfig,
   loadRepoPulldConfig,
   parseRepoPulldConfigYaml,
   renderFleetNeedsYouDigest,
@@ -283,6 +285,51 @@ describe('loadRepoPulldConfig', () => {
     expect(literalOriginBranch._tag).toBe('Ok')
     if (literalOriginBranch._tag === 'Ok')
       expect(literalOriginBranch.value.policy.name).toBe('rapid')
+  })
+
+  it('loads root and nested policy layers strictly from an explicit commitSha even when branch ref or working tree differs', async () => {
+    const dir = await createTempDir()
+    await git(dir, ['init', '-b', 'main'])
+    await mkdir(join(dir, 'packages/billing'), { recursive: true })
+    await writeFile(join(dir, '.pulld.yaml'), 'preset: balanced\nclassifierMode: enforce\n', 'utf8')
+    await writeFile(join(dir, 'packages/billing/.pulld.yaml'), 'classifierMode: observe\n', 'utf8')
+    await git(dir, ['add', '.'])
+    await git(dir, ['commit', '-m', 'chore: base commit with observe nested policy'])
+    const { stdout: observeCommitRaw } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' })
+    const observeCommit = observeCommitRaw.trim()
+
+    // Move local main forward to enforce everywhere, and also inject a working-tree nested override.
+    await writeFile(join(dir, 'packages/billing/.pulld.yaml'), 'classifierMode: enforce\n', 'utf8')
+    await git(dir, ['add', '.'])
+    await git(dir, ['commit', '-m', 'chore: newer local main with enforce nested policy'])
+    await mkdir(join(dir, 'packages/ui'), { recursive: true })
+    await writeFile(join(dir, 'packages/ui/.pulld.yaml'), 'preset: rapid\nclassifierMode: enforce\n', 'utf8')
+
+    // Loading from explicit commitSha reads both root and nested policy strictly from observeCommit.
+    const pinnedRoot = await loadRepoPulldConfig(dir, undefined, { commitSha: observeCommit })
+    expect(pinnedRoot._tag).toBe('Ok')
+    if (pinnedRoot._tag === 'Ok')
+      expect(pinnedRoot.value.classifierMode).toBe('enforce')
+
+    const pinnedLayered = await loadEffectiveRepoPulldConfig(
+      dir,
+      'main',
+      ['packages/billing/charge.ts', 'packages/ui/button.ts'],
+      { commitSha: observeCommit },
+    )
+    expect(pinnedLayered._tag).toBe('Ok')
+    if (pinnedLayered._tag === 'Ok') {
+      expect(pinnedLayered.value.classifierMode).toBe('observe')
+      expect(pinnedLayered.value.policy.name).toBe('balanced')
+    }
+
+    // Unknown or invalid commitSha fails closed.
+    expect((await loadRepoPulldConfig(dir, undefined, { commitSha: '0'.repeat(40) }))._tag).toBe('Err')
+    expect((await loadEffectiveRepoPulldConfig(dir, 'main', ['src/a.ts'], { commitSha: 'not-a-sha' }))._tag).toBe('Err')
+
+    // Mode-aware auto-merge instructions match repository and label opt-in paths.
+    expect(autoMergeEligibilityInstruction('enforce')).toContain('soft-floor Reviewable within 2x limits')
+    expect(autoMergeEligibilityInstruction('observe')).not.toContain('soft-floor Reviewable')
   })
 })
 

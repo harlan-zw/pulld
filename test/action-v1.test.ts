@@ -1659,6 +1659,20 @@ describe('pulld action v1', () => {
       const method = init?.method ?? 'GET'
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
 
+      const mainBaseSha77 = (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
+      if (method === 'GET' && url.endsWith('/pulls/77')) {
+        return new Response(JSON.stringify({
+          number: 77,
+          state: 'open',
+          base: { ref: 'main', sha: mainBaseSha77 },
+          head: { ref: 'feat/pr', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/77/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'app.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-2\n+3' },
+        ]), { status: 200 })
+      }
       if (method === 'GET' && url.includes('/issues/77/comments')) {
         return new Response(JSON.stringify([
           {
@@ -3664,7 +3678,11 @@ describe('pulld action v1', () => {
   it('enables owner-only prConformance + update_pr for non-conforming owner PRs and skips non-owners and conforming PRs', async () => {
     const wsDir = await mkdtemp(join(tmpdir(), 'pulld-conformance-ws-'))
     tempDirs.push(wsDir)
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: wsDir })
     await writeFile(join(wsDir, '.pulld.yaml'), 'preset: balanced\nprConformance: true\n', 'utf8')
+    await execFileAsync('git', ['add', '.pulld.yaml'], { cwd: wsDir })
+    await execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'chore: init policy'], { cwd: wsDir })
+    const conformanceBaseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: wsDir })).stdout.trim()
     const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
 
     const conformingBody = [
@@ -3709,7 +3727,8 @@ describe('pulld action v1', () => {
             title: scenario.title,
             body: scenario.body,
             user: { login: scenario.author },
-            head: { repo: { full_name: 'harlan-zw/pulld' } },
+            base: { ref: 'main', sha: conformanceBaseSha },
+            head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
             html_url: `https://github.com/harlan-zw/pulld/pull/${scenario.prNumber}`,
           }), { status: 200 })
         }
@@ -3752,7 +3771,8 @@ describe('pulld action v1', () => {
             title: scenario.title,
             body: scenario.body,
             user: { login: scenario.author },
-            head: { repo: { full_name: 'harlan-zw/pulld' } },
+            base: { ref: 'main', sha: conformanceBaseSha },
+            head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
           },
         },
         workspaceDir: wsDir,
@@ -4573,6 +4593,15 @@ describe('pulld action v1', () => {
       if (url.includes('/v1/jobs') || url.includes('/v1/snapshots/')) {
         relayCalled = true
         return new Response('{}', { status: 500 })
+      }
+      if (method === 'GET' && url.endsWith('/pulls/91')) {
+        const mainBaseSha91 = (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
+        return new Response(JSON.stringify({
+          number: 91,
+          state: 'open',
+          base: { ref: 'main', sha: mainBaseSha91 },
+          head: { ref: 'feat/pr', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
       }
       if (method === 'GET' && url.includes('/pulls/91/files'))
         return new Response(JSON.stringify([{ filename: 'dist/action.mjs', status: 'modified', additions: 1, deletions: 1 }]), { status: 200 })

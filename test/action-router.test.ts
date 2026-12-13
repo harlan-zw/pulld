@@ -1238,7 +1238,17 @@ describe('report_harness_issue handling in runAction', () => {
     expect(enforceReviewable.riskFlag).toMatchObject({ kind: 'review' })
     expect(enforceReviewable.assessment?.verdict).toBe('Review')
 
-    // 4. Enforce mode: soft-floor Reviewable (missing test) safely relaxes to Contained and allows auto-merge.
+    // 4. Enforce mode: soft-floor Reviewable (<= 2x size overshoot WITH targeted test) safely relaxes to Contained and allows auto-merge.
+    const softSizeWithTestFloor = evaluateMergeRiskFloor([
+      ...Array.from({ length: 14 }, (_, i) => ({
+        path: `src/ui/c-${i}.ts`,
+        status: 'modified' as const,
+        additions: 5,
+        deletions: 1,
+        previousFilename: null,
+      })),
+      { path: 'test/ui.test.ts', status: 'modified', additions: 10, deletions: 0, previousFilename: null },
+    ], balanced.mergeRisk)
     const enforceRelaxed = evaluatePostReviewGovernance({
       postReview: {
         type: 'post_review',
@@ -1251,7 +1261,36 @@ describe('report_harness_issue handling in runAction', () => {
         visionFit: 'Aligned',
         scopeFit: 'Focused',
         classification: {
-          risk: { level: 'low', reason: 'Minor CSS tweak with zero runtime logic.' },
+          risk: { level: 'low', reason: 'Mechanical UI token rename across 14 components.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+        },
+      },
+      floor: softSizeWithTestFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+    })
+    expect(enforceRelaxed.autoMergeAllowed).toBe(true)
+    expect(enforceRelaxed.classifierSoftFloorApproved).toBe(true)
+    expect(enforceRelaxed.riskFlag).toBeUndefined()
+    expect(enforceRelaxed.assessment?.confidence).toBe(95)
+
+    // 4b. Confidence stays independent of classifier relaxation: missing-test PR gets the same confidence (75) as deterministic Contained without tests.
+    const enforceMissingTestConfidence = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 3041,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 78,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        classification: {
+          risk: { level: 'low', reason: 'Minor UI tweak.' },
           architecture: { status: 'preserved', reason: 'Clean.' },
           decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
         },
@@ -1262,9 +1301,94 @@ describe('report_harness_issue handling in runAction', () => {
       repoConfig: enforceConfig,
       ciStatus: 'passed',
     })
-    expect(enforceRelaxed.autoMergeAllowed).toBe(true)
-    expect(enforceRelaxed.classifierSoftFloorApproved).toBe(true)
-    expect(enforceRelaxed.riskFlag).toBeUndefined()
+    const deterministicContainedNoTestFloor = evaluateMergeRiskFloor([
+      { path: 'src/ui.ts', status: 'modified', additions: 10, deletions: 2, previousFilename: null },
+    ], BUILTIN_REVIEW_POLICIES.frugal.mergeRisk)
+    const deterministicNoTest = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 3042,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 78,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+      },
+      floor: deterministicContainedNoTestFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: { ...defaultRepoPulldConfig(), policy: BUILTIN_REVIEW_POLICIES.frugal, autoMerge: true },
+      ciStatus: 'passed',
+    })
+    expect(enforceMissingTestConfidence.effectiveFloor?.risk._tag).toBe('Contained')
+    expect(enforceMissingTestConfidence.assessment?.confidence).toBe(75)
+    expect(enforceMissingTestConfidence.assessment?.confidence).toBe(deterministicNoTest.assessment?.confidence)
+    expect(enforceMissingTestConfidence.autoMergeAllowed).toBe(false)
+    expect(enforceMissingTestConfidence.autoMergeDenyReason).toContain('minConfidence')
+
+    // 4c. Enforce mode hard-floor Reviewable (removed file, lockfile, or deleted test) shows Review riskFlag even when classifier rates low risk.
+    const removedProdFileFloor = evaluateMergeRiskFloor([
+      { path: 'src/legacy.ts', status: 'removed', additions: 0, deletions: 12, previousFilename: null },
+      { path: 'test/legacy.test.ts', status: 'modified', additions: 4, deletions: 0, previousFilename: null },
+    ], balanced.mergeRisk)
+    const enforceHardFloorMoved = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 3043,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        classification: {
+          risk: { level: 'low', reason: 'Dead code removal.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+        },
+      },
+      floor: removedProdFileFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+    })
+    expect(enforceHardFloorMoved.autoMergeAllowed).toBe(false)
+    expect(enforceHardFloorMoved.riskFlag).toMatchObject({ kind: 'review' })
+    expect(enforceHardFloorMoved.riskFlag?.reason).toContain('src/legacy.ts')
+
+    const lockfileReviewableFloor = evaluateMergeRiskFloor([
+      { path: 'src/util.ts', status: 'modified', additions: 5, deletions: 1, previousFilename: null },
+      { path: 'pnpm-lock.yaml', status: 'modified', additions: 10, deletions: 4, previousFilename: null },
+    ], balanced.mergeRisk)
+    const enforceHardFloorLockfile = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 3044,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        classification: {
+          risk: { level: 'low', reason: 'Small helper update.' },
+          architecture: { status: 'preserved', reason: 'Clean.' },
+          decisions: { needsHuman: false, hasUnverifiedAssumptions: false },
+        },
+      },
+      floor: lockfileReviewableFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: enforceConfig,
+      ciStatus: 'passed',
+    })
+    expect(enforceHardFloorLockfile.autoMergeAllowed).toBe(false)
+    expect(enforceHardFloorLockfile.riskFlag).toMatchObject({ kind: 'review', label: 'lockfile change' })
 
     // 5. Enforce mode: Sensitive path rated medium stays Delicate and blocks auto-merge (monotonic).
     const enforceMonotonic = evaluatePostReviewGovernance({
@@ -1414,6 +1538,7 @@ describe('report_harness_issue handling in runAction', () => {
     expect(strictProdRelaxed.classifierSoftFloorApproved).toBe(false)
     expect(strictProdRelaxed.autoMergeDenyReason).toContain('docsAndDepsOnly')
     expect(strictProdRelaxed.assessment?.confidence).toBe(75)
+    expect(strictProdRelaxed.riskFlag).toMatchObject({ kind: 'review' })
 
     // 9. Enforce mode marks missing floor or missing postReview as incomplete evidence.
     const enforceMissingFloor = evaluatePostReviewGovernance({
@@ -1481,5 +1606,53 @@ describe('report_harness_issue handling in runAction', () => {
     expect(enforceUnknownBinary.classifierSoftFloorApproved).toBe(false)
     expect(enforceUnknownBinary.autoMergeDenyReason).toContain('binary file status')
     expect(enforceUnknownBinary.riskFlag).toMatchObject({ kind: 'review', label: 'binary status unverified' })
+
+    // 11. Unverified base policy and unverified ambiguous zero-line binary files withhold Ready and block auto-merge even in observe mode.
+    const observeUnverifiedPolicy = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 312,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+      },
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: observeConfig,
+      ciStatus: 'passed',
+      basePolicyUnverifiedReason: 'Repository policy could not be verified at PR base commit 9999999.',
+    })
+    expect(observeUnverifiedPolicy.autoMergeAllowed).toBe(false)
+    expect(observeUnverifiedPolicy.autoMergeDenyReason).toContain('9999999')
+    expect(observeUnverifiedPolicy.riskFlag).toMatchObject({ kind: 'review', label: 'policy unverified' })
+
+    const observeUnverifiedBinary = evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 313,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+      },
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: observeConfig,
+      ciStatus: 'passed',
+      binaryStatusUnknown: true,
+      ambiguousBinaryUnverified: true,
+    })
+    expect(observeUnverifiedBinary.autoMergeAllowed).toBe(false)
+    expect(observeUnverifiedBinary.autoMergeDenyReason).toContain('binary file status')
+    expect(observeUnverifiedBinary.riskFlag).toMatchObject({ kind: 'review', label: 'binary status unverified' })
   })
 })

@@ -16,7 +16,6 @@ import {
 } from './presets/classifier.ts'
 import { BUILTIN_REVIEW_POLICIES, BUILTIN_SENSITIVE_PATHS, parseReviewPolicyYaml } from './presets/policy.ts'
 import { rankNeedsYouPullRequests } from './presets/scoring.ts'
-import { normalizeRepoRelativePath } from './profile.ts'
 import { VALID_BACKENDS } from './protocol.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -29,7 +28,8 @@ export const IMPLEMENT_TRIGGER_LABEL = 'pulld:implement'
 export const REPAIR_TRIGGER_LABEL = 'pulld:repair'
 export const REVIEW_TRIGGER_LABEL = 'pulld:review'
 
-const MAX_CONFIG_FILE_BYTES = 1 * 1024 * 1024
+export const MAX_PULLD_CONFIG_FILE_BYTES = 1 * 1024 * 1024
+const MAX_CONFIG_FILE_BYTES = MAX_PULLD_CONFIG_FILE_BYTES
 const MAX_VERIFY_CHARS = 1024
 const MAX_REVIEW_PROMPT_CHARS = 32_768
 const MAX_MODEL_CHARS = 128
@@ -108,6 +108,11 @@ function configError(message: string): TaskFailure {
 
 function isValidGitRef(ref: string): boolean {
   return ref.length > 0 && ref.length <= 256 && !ref.startsWith('-') && !/[\s\0~^:?*[\\]/.test(ref) && !ref.includes('..')
+}
+
+/** Normalizes a decoded repo-relative path without stripping literal `a/` or `b/` directory names. */
+function normalizeLiteralRepoPath(rawPath: string): string {
+  return rawPath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
 }
 
 export function defaultRepoPulldConfig(): RepoPulldConfig {
@@ -341,13 +346,35 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
   })
 }
 
+export interface LoadRepoPulldConfigOptions {
+  literalBranchName?: boolean
+  /** Exact 40-char git commit SHA to read `.pulld.yaml` layers from instead of resolving a mutable branch ref. */
+  commitSha?: string
+}
+
+const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
+
 async function resolveGitBaseRef(
   workspaceRoot: string,
-  baseRef: string,
-  options?: { literalBranchName?: boolean },
+  baseRef: string | undefined,
+  options?: LoadRepoPulldConfigOptions,
 ): Promise<Result<string, TaskFailure>> {
-  if (!isValidGitRef(baseRef))
-    return err(configError(`Invalid baseRef for repository policy: ${baseRef}.`))
+  if (options?.commitSha !== undefined) {
+    const trimmedSha = options.commitSha.trim()
+    if (!COMMIT_SHA_40_PATTERN.test(trimmedSha))
+      return err(configError(`Invalid commitSha for repository policy: ${options.commitSha}.`))
+    const verifiedCommit = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${trimmedSha}^{commit}`], {
+      cwd: workspaceRoot,
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024,
+    }).then(res => res.stdout.trim(), () => null)
+    if (!verifiedCommit || verifiedCommit.toLowerCase() !== trimmedSha.toLowerCase())
+      return err(configError(`Cannot resolve base commit "${trimmedSha}" in workspace.`))
+    return ok(verifiedCommit)
+  }
+
+  if (!baseRef || !isValidGitRef(baseRef))
+    return err(configError(`Invalid baseRef for repository policy: ${baseRef ?? ''}.`))
 
   const literal = options?.literalBranchName === true
   if (!literal && baseRef.startsWith('refs/') && !baseRef.startsWith('refs/heads/') && !baseRef.startsWith('refs/remotes/'))
@@ -386,7 +413,7 @@ async function readGitConfigFile(
   resolvedBaseRef: string,
   relativeConfigPath = PULLD_CONFIG_FILENAME,
 ): Promise<Result<string | null, TaskFailure>> {
-  const normalizedPath = normalizeRepoRelativePath(relativeConfigPath)
+  const normalizedPath = normalizeLiteralRepoPath(relativeConfigPath)
   const treeResult = await execFileAsync('git', ['ls-tree', '--', resolvedBaseRef, normalizedPath], {
     cwd: workspaceRoot,
     encoding: 'utf8',
@@ -430,7 +457,7 @@ function scopeNestedPatterns(patterns: readonly string[] | undefined, folderPref
   if (!folderPrefix)
     return [...patterns]
   return patterns.map((pattern) => {
-    const clean = normalizeRepoRelativePath(pattern)
+    const clean = normalizeLiteralRepoPath(pattern)
     if (clean.startsWith('**/') || clean.startsWith(`${folderPrefix}/`))
       return clean
     return `${folderPrefix}/${clean}`
@@ -449,7 +476,7 @@ export function mergeNestedRepoPulldConfig(
   childDir: string,
 ): RepoPulldConfig {
   const inherit = parent.nested !== 'overwrite'
-  const folderPrefix = childDir === '.' ? '' : normalizeRepoRelativePath(childDir)
+  const folderPrefix = childDir === '.' ? '' : normalizeLiteralRepoPath(childDir)
 
   const childSensitive = scopeNestedPatterns(child.policy.mergeRisk.sensitivePaths, folderPrefix)
   const childContained = scopeNestedPatterns(child.policy.mergeRisk.containedPaths, folderPrefix)
@@ -538,6 +565,12 @@ export function mergeNestedRepoPulldConfig(
 
   const mergedClassifierMode = child.classifierMode ?? parent.classifierMode
   const mergedReuseApproval = child.reuseApprovalOnSameIntent ?? parent.reuseApprovalOnSameIntent
+  const mergedAutoRepair = inherit && parent.autoRepair === false
+    ? false
+    : (child.autoRepair ?? parent.autoRepair)
+  const mergedAllowPushToPrBranch = inherit && parent.allowPushToPrBranch === false
+    ? false
+    : (child.allowPushToPrBranch ?? parent.allowPushToPrBranch)
   return {
     ...parent,
     ...child,
@@ -547,6 +580,8 @@ export function mergeNestedRepoPulldConfig(
     ...(mergedBreakGlass.length > 0 ? { breakGlassLabels: mergedBreakGlass } : {}),
     ...(mergedClassifierMode !== undefined ? { classifierMode: mergedClassifierMode } : {}),
     ...(mergedReuseApproval !== undefined ? { reuseApprovalOnSameIntent: mergedReuseApproval } : {}),
+    ...(mergedAutoRepair !== undefined ? { autoRepair: mergedAutoRepair } : {}),
+    ...(mergedAllowPushToPrBranch !== undefined ? { allowPushToPrBranch: mergedAllowPushToPrBranch } : {}),
     sourcePolicyFiles: sources,
   }
 }
@@ -588,6 +623,12 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
       : (acc.classifierMode ?? next.classifierMode)
 
     const mergedAutoMerge = acc.autoMerge === false || next.autoMerge === false ? false : (acc.autoMerge ?? next.autoMerge)
+    const mergedAutoRepair = acc.autoRepair === false || next.autoRepair === false
+      ? false
+      : (acc.autoRepair === true && next.autoRepair === true ? true : undefined)
+    const mergedAllowPushToPrBranch = acc.allowPushToPrBranch === false || next.allowPushToPrBranch === false
+      ? false
+      : (acc.allowPushToPrBranch === true && next.allowPushToPrBranch === true ? true : undefined)
     const mergedReuseApproval = acc.reuseApprovalOnSameIntent === false || next.reuseApprovalOnSameIntent === false
       ? false
       : (acc.reuseApprovalOnSameIntent ?? next.reuseApprovalOnSameIntent)
@@ -620,8 +661,13 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
           ? [...nextContained]
           : []
 
+    const {
+      autoRepair: _prevAutoRepair,
+      allowPushToPrBranch: _prevAllowPushToPrBranch,
+      ...accRest
+    } = acc
     acc = {
-      ...acc,
+      ...accRest,
       policy: {
         ...stricterPreset,
         reviewers,
@@ -650,6 +696,8 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
       ...(mergedProfile ? { systemProfile: mergedProfile } : {}),
       ...(classifierMode ? { classifierMode } : {}),
       ...(mergedAutoMerge !== undefined ? { autoMerge: mergedAutoMerge } : {}),
+      ...(mergedAutoRepair !== undefined ? { autoRepair: mergedAutoRepair } : {}),
+      ...(mergedAllowPushToPrBranch !== undefined ? { allowPushToPrBranch: mergedAllowPushToPrBranch } : {}),
       ...(mergedReuseApproval !== undefined ? { reuseApprovalOnSameIntent: mergedReuseApproval } : {}),
       sourcePolicyFiles: [...new Set([...(acc.sourcePolicyFiles ?? []), ...(next.sourcePolicyFiles ?? [])])],
     }
@@ -660,7 +708,7 @@ export function combineEffectiveRepoPulldConfigs(configs: readonly RepoPulldConf
 function ancestorDirectoriesForPaths(touchedPaths: readonly string[]): string[] {
   const dirs = new Set<string>()
   for (const raw of touchedPaths) {
-    const normalized = normalizeRepoRelativePath(raw)
+    const normalized = normalizeLiteralRepoPath(raw)
     if (!normalized)
       continue
     let dir = dirname(normalized)
@@ -675,71 +723,48 @@ function ancestorDirectoriesForPaths(touchedPaths: readonly string[]): string[] 
   return [...dirs].sort((left, right) => left.split('/').length - right.split('/').length || left.localeCompare(right))
 }
 
+export type PolicyFileReader = (relativePath: string) => Promise<Result<string | null, TaskFailure>>
+
 /**
- * Loads root and nested subdirectory `.pulld.yaml` policies strictly from `baseRef`
- * for the given `touchedPaths`, merging ancestor chains with `nested: inherit` semantics
- * and combining across folders with strictest-wins rules.
+ * Loads root and nested subdirectory `.pulld.yaml` policies using a caller-supplied
+ * commit-pinned file reader (local git or GitHub Contents API), merging ancestor chains
+ * with `nested: inherit` semantics and combining across folders with strictest-wins rules.
  */
-export async function loadEffectiveRepoPulldConfig(
-  workspaceDir: string,
-  baseRef: string | undefined,
+export async function loadEffectiveRepoPulldConfigFromReader(
   touchedPaths: readonly string[],
-  options?: { literalBranchName?: boolean },
+  readLayer: PolicyFileReader,
 ): Promise<Result<RepoPulldConfig, TaskFailure>> {
-  const rootRes = await loadRepoPulldConfig(workspaceDir, baseRef, options)
-  if (rootRes._tag === 'Err')
-    return rootRes
+  const rootFile = await readLayer(PULLD_CONFIG_FILENAME)
+  if (rootFile._tag === 'Err')
+    return rootFile
+
+  let parsedRoot: RepoPulldConfig
+  if (rootFile.value === null) {
+    parsedRoot = defaultRepoPulldConfig()
+  }
+  else {
+    const parsed = parseRepoPulldConfigYaml(rootFile.value)
+    if (parsed._tag === 'Err')
+      return parsed
+    parsedRoot = parsed.value
+  }
 
   const rootConfig: RepoPulldConfig = {
-    ...rootRes.value,
-    sourcePolicyFiles: rootRes.value.sourcePolicyFiles ?? [PULLD_CONFIG_FILENAME],
+    ...parsedRoot,
+    sourcePolicyFiles: parsedRoot.sourcePolicyFiles ?? [PULLD_CONFIG_FILENAME],
   }
   const ancestorDirs = ancestorDirectoriesForPaths(touchedPaths)
   if (ancestorDirs.length === 0)
     return ok(rootConfig)
 
-  const workspaceRoot = resolve(workspaceDir)
-  let resolvedRef: string | undefined
-  if (baseRef !== undefined) {
-    const refRes = await resolveGitBaseRef(workspaceRoot, baseRef.trim(), options)
-    if (refRes._tag === 'Err')
-      return refRes
-    resolvedRef = refRes.value
-  }
-
   const parsedByDir = new Map<string, RepoPulldConfig>()
   for (const dir of ancestorDirs) {
     const relPath = `${dir}/${PULLD_CONFIG_FILENAME}`
-    let yamlText: string | null = null
-    if (resolvedRef !== undefined) {
-      const gitFile = await readGitConfigFile(workspaceRoot, resolvedRef, relPath)
-      if (gitFile._tag === 'Err')
-        return gitFile
-      yamlText = gitFile.value
-    }
-    else {
-      const fullPath = join(workspaceRoot, relPath)
-      const statRes = await lstat(fullPath).then(ok, (error: unknown) => {
-        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT')
-          return ok(null)
-        return err(configError(`Cannot stat ${fullPath}.`))
-      })
-      if (statRes._tag === 'Err')
-        return statRes
-      if (statRes.value !== null) {
-        if (!statRes.value.isFile())
-          return err(configError(`${relPath} must be a regular file.`))
-        if (statRes.value.size > MAX_CONFIG_FILE_BYTES)
-          return err(configError(`${relPath} exceeds the ${MAX_CONFIG_FILE_BYTES} byte limit.`))
-        const readRes = await readFile(fullPath, 'utf8').then(ok, () => err(configError(`Cannot read ${fullPath}.`)))
-        if (readRes._tag === 'Err')
-          return readRes
-        yamlText = readRes.value
-      }
-    }
-
-    if (yamlText !== null) {
-      const parsed = parseRepoPulldConfigYaml(yamlText)
+    const layerFile = await readLayer(relPath)
+    if (layerFile._tag === 'Err')
+      return layerFile
+    if (layerFile.value !== null) {
+      const parsed = parseRepoPulldConfigYaml(layerFile.value)
       if (parsed._tag === 'Err')
         return parsed
       parsedByDir.set(dir, {
@@ -758,7 +783,7 @@ export async function loadEffectiveRepoPulldConfig(
   const perFileContainedPaths: Record<string, ReadonlyArray<readonly string[]>> = {}
   const perFileIgnorePaths: Record<string, readonly string[]> = {}
   for (const raw of touchedPaths) {
-    const normalized = normalizeRepoRelativePath(raw)
+    const normalized = normalizeLiteralRepoPath(raw)
     const chain: string[] = []
     let dir = dirname(normalized)
     while (dir && dir !== '.' && dir !== '/') {
@@ -797,6 +822,56 @@ export async function loadEffectiveRepoPulldConfig(
 }
 
 /**
+ * Loads root and nested subdirectory `.pulld.yaml` policies strictly from `baseRef`
+ * for the given `touchedPaths`, merging ancestor chains with `nested: inherit` semantics
+ * and combining across folders with strictest-wins rules.
+ */
+export async function loadEffectiveRepoPulldConfig(
+  workspaceDir: string,
+  baseRef: string | undefined,
+  touchedPaths: readonly string[],
+  options?: LoadRepoPulldConfigOptions,
+): Promise<Result<RepoPulldConfig, TaskFailure>> {
+  const workspaceRoot = resolve(workspaceDir)
+  let resolvedRef: string | undefined
+  if (options?.commitSha !== undefined || baseRef !== undefined) {
+    const trimmedBaseRef = baseRef?.trim()
+    if (options?.commitSha === undefined && (!trimmedBaseRef || trimmedBaseRef.length === 0))
+      return err(configError('baseRef must be a non-empty git ref when provided.'))
+    const refRes = await resolveGitBaseRef(workspaceRoot, trimmedBaseRef, options)
+    if (refRes._tag === 'Err')
+      return refRes
+    resolvedRef = refRes.value
+  }
+
+  const readLayer: PolicyFileReader = async (relPath) => {
+    if (resolvedRef !== undefined)
+      return readGitConfigFile(workspaceRoot, resolvedRef, relPath)
+    const fullPath = join(workspaceRoot, relPath)
+    const statRes = await lstat(fullPath).then(ok, (error: unknown) => {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT')
+        return ok(null)
+      return err(configError(`Cannot stat ${fullPath}.`))
+    })
+    if (statRes._tag === 'Err')
+      return statRes
+    if (statRes.value === null)
+      return ok(null)
+    if (!statRes.value.isFile())
+      return err(configError(`${relPath} must be a regular file.`))
+    if (statRes.value.size > MAX_CONFIG_FILE_BYTES)
+      return err(configError(`${relPath} exceeds the ${MAX_CONFIG_FILE_BYTES} byte limit.`))
+    return readFile(fullPath, 'utf8').then(ok, (error: unknown) => {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT')
+        return ok(null)
+      return err(configError(`Cannot read ${fullPath}.`))
+    })
+  }
+
+  return loadEffectiveRepoPulldConfigFromReader(touchedPaths, readLayer)
+}
+
+/**
  * Loads `.pulld.yaml` from a workspace.
  * When `baseRef` is supplied, reads strictly from `git show <resolvedBaseRef>:.pulld.yaml`
  * so untrusted pull request branches cannot alter their own policy.
@@ -804,13 +879,13 @@ export async function loadEffectiveRepoPulldConfig(
 export async function loadRepoPulldConfig(
   workspaceDir: string,
   baseRef?: string,
-  options?: { literalBranchName?: boolean },
+  options?: LoadRepoPulldConfigOptions,
 ): Promise<Result<RepoPulldConfig, TaskFailure>> {
   const workspaceRoot = resolve(workspaceDir)
 
-  if (baseRef !== undefined) {
-    const trimmedBaseRef = baseRef.trim()
-    if (trimmedBaseRef.length === 0)
+  if (options?.commitSha !== undefined || baseRef !== undefined) {
+    const trimmedBaseRef = baseRef?.trim()
+    if (options?.commitSha === undefined && (!trimmedBaseRef || trimmedBaseRef.length === 0))
       return err(configError('baseRef must be a non-empty git ref when provided.'))
 
     const resolvedRef = await resolveGitBaseRef(workspaceRoot, trimmedBaseRef, options)
@@ -852,6 +927,13 @@ export async function loadRepoPulldConfig(
   return parseRepoPulldConfigYaml(rawText.value)
 }
 
+/** Mode-aware auto-merge prompt instruction shared by repository policy and label opt-in paths. */
+export function autoMergeEligibilityInstruction(classifierMode?: ClassifierMode): string {
+  return classifierMode === 'enforce'
+    ? 'Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained (or soft-floor Reviewable within 2x limits with low risk, preserved architecture, and no human decisions or unverified assumptions).'
+    : 'Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.'
+}
+
 function defaultPullRequestReviewPrompt(config: RepoPulldConfig, fullReview = false): string {
   const reviewers = config.policy.reviewers.length > 0
     ? config.policy.reviewers.join(', ')
@@ -872,13 +954,8 @@ function defaultPullRequestReviewPrompt(config: RepoPulldConfig, fullReview = fa
       mode: config.classifierMode ?? 'observe',
     }))
   }
-  if (config.autoMerge === true) {
-    parts.push(
-      config.classifierMode === 'enforce'
-        ? 'Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained (or soft-floor Reviewable within 2x limits with low risk, preserved architecture, and no human decisions or unverified assumptions).'
-        : 'Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.',
-    )
-  }
+  if (config.autoMerge === true)
+    parts.push(autoMergeEligibilityInstruction(config.classifierMode))
   return parts.join(' ')
 }
 

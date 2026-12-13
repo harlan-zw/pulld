@@ -628,6 +628,10 @@ export function evaluatePostReviewGovernance(input: {
   hasBinaryFiles?: boolean
   /** True when preflight could not verify binary diff status from GitHub patches or local git. */
   binaryStatusUnknown?: boolean
+  /** True when an ambiguous zero-line file lacked a textual patch and Git binary verification was unavailable. */
+  ambiguousBinaryUnverified?: boolean
+  /** Non-empty when repository policy layers could not be verified at the PR base commit. */
+  basePolicyUnverifiedReason?: string
   isRevert?: boolean
 }): {
   riskFlag: ReviewRiskFlag | undefined
@@ -769,6 +773,18 @@ export function evaluatePostReviewGovernance(input: {
       || structuredClassification.risk.level === 'medium'
     )
 
+  const enforceHardFloorReviewReason = (() => {
+    if (!classifierEnforced || effectiveFloor?.risk._tag !== 'Reviewable' || classifierRequiresReview)
+      return undefined
+    if (effectiveFloor.hardFloorReasons && effectiveFloor.hardFloorReasons.length > 0)
+      return effectiveFloor.hardFloorReasons[0]
+    if (effectiveFloor.hasLockfiles || effectiveFloor.lockFiles > 0)
+      return 'Lockfile changes require human review.'
+    if (advisoryRisk)
+      return 'Advisory finding risk requires human review.'
+    return effectiveFloor.reasons[0] ?? effectiveFloor.risk.reason
+  })()
+
   const isContinuousValue = postReview?.value !== undefined || postReview?.valueSignals !== undefined
   const worth = isContinuousValue
     ? postReview?.worth
@@ -800,7 +816,6 @@ export function evaluatePostReviewGovernance(input: {
         isFork: trustTier === 'untrusted',
         isProseOnly: effectiveFloor.isProseOnly,
         hasTargetedTest: effectiveFloor.testFiles > 0,
-        ...(classifierRelaxedToContained ? { classifierRelaxedToContained: true } : {}),
         repairRound: lineageStats.repairRound,
         repeatedBlockingFindings: lineageStats.repeatedBlockingFindings,
         policy: repoConfig.policy,
@@ -896,7 +911,14 @@ export function evaluatePostReviewGovernance(input: {
         reason: incompleteEnforceEvidenceReason,
       }
     }
-    else if (enforceModeActive && input.binaryStatusUnknown === true) {
+    else if (input.basePolicyUnverifiedReason) {
+      riskFlag = {
+        kind: 'review',
+        label: 'policy unverified',
+        reason: input.basePolicyUnverifiedReason,
+      }
+    }
+    else if (input.ambiguousBinaryUnverified === true || (enforceModeActive && input.binaryStatusUnknown === true)) {
       riskFlag = {
         kind: 'review',
         label: 'binary status unverified',
@@ -917,6 +939,24 @@ export function evaluatePostReviewGovernance(input: {
         reason: effectiveFloor.risk.reason,
       }
     }
+    else if (enforceHardFloorReviewReason !== undefined) {
+      riskFlag = {
+        kind: 'review',
+        label: effectiveFloor?.hasLockfiles || (effectiveFloor?.lockFiles ?? 0) > 0
+          ? 'lockfile change'
+          : advisoryRisk
+            ? 'advisory findings'
+            : 'review required',
+        reason: enforceHardFloorReviewReason,
+      }
+    }
+    else if (classifierEnforced && repoConfig.policy.fastMerge.docsAndDepsOnly && effectiveFloor && !effectiveFloor.isProseOnly && effectiveFloor.prodFiles > 0) {
+      riskFlag = {
+        kind: 'review',
+        label: 'production change',
+        reason: 'Repository fastMerge.docsAndDepsOnly policy requires human review for production code changes.',
+      }
+    }
   }
 
   let autoMergeDenyReason: string | undefined
@@ -928,7 +968,9 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason = 'classifierMode is enforce but structured post_review classification is missing'
   else if (enforceModeActive && activeFindings === undefined)
     autoMergeDenyReason = 'classifierMode is enforce but structured post_review findings are missing'
-  else if (enforceModeActive && input.binaryStatusUnknown === true)
+  else if (input.basePolicyUnverifiedReason)
+    autoMergeDenyReason = input.basePolicyUnverifiedReason
+  else if (input.ambiguousBinaryUnverified === true || (enforceModeActive && input.binaryStatusUnknown === true))
     autoMergeDenyReason = 'binary file status could not be verified for the reviewed commits'
   else if (effectiveFloor.risk._tag !== 'Contained')
     autoMergeDenyReason = `merge risk is ${effectiveFloor.risk._tag} (${effectiveFloor.reasons[0] ?? effectiveFloor.risk.reason})`
@@ -989,11 +1031,15 @@ export function evaluatePostReviewGovernance(input: {
  * exhausted round budgets, or repeated blocking findings.
  */
 export function evaluateAutoRepairHandoff(input: AutoRepairHandoffInput): AutoRepairHandoffDecision {
-  const autoRepairEnabled = input.autoRepair ?? input.repoConfig.autoRepair ?? false
+  const autoRepairEnabled = input.repoConfig.autoRepair === false
+    ? false
+    : (input.autoRepair ?? input.repoConfig.autoRepair ?? false)
   if (!autoRepairEnabled)
     return { _tag: 'Skip', reason: 'autoRepair is disabled in repository policy.' }
 
-  const allowPush = input.allowPushToPrBranch ?? input.repoConfig.allowPushToPrBranch ?? false
+  const allowPush = input.repoConfig.allowPushToPrBranch === false
+    ? false
+    : (input.allowPushToPrBranch ?? input.repoConfig.allowPushToPrBranch ?? false)
   if (!allowPush)
     return { _tag: 'Skip', reason: 'allowPushToPrBranch must be enabled for automatic repair.' }
 

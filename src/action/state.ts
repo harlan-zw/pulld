@@ -11,6 +11,7 @@ import { githubId, githubObject, parseRepositoryName } from '../github-auth.ts'
 import {
   createGitHubRestHelper,
   everyGitHubPullRequestFileHasTextPatch,
+  hasAmbiguousZeroLinePullRequestFile,
   hasBinaryNumstatEntry,
   hasGitHubPullRequestBinaryFile,
   mapGitHubPullRequestFiles,
@@ -485,7 +486,7 @@ export async function fetchPullRequestFiles(
   repoPath: string,
   prNumber: number,
   github: GitHubRestHelper,
-): Promise<Result<{ files: PullRequestFile[], hasBinaryFiles: boolean, allFilesHaveTextPatch?: boolean }, TaskFailure>> {
+): Promise<Result<{ files: PullRequestFile[], hasBinaryFiles: boolean, truncated?: boolean, allFilesHaveTextPatch?: boolean, hasAmbiguousZeroLineFiles?: boolean }, TaskFailure>> {
   const pageRes = await github.paginate(
     'read',
     `${repoPath}/pulls/${prNumber}/files?per_page=100`,
@@ -520,7 +521,9 @@ export async function fetchPullRequestFiles(
   return ok({
     files,
     hasBinaryFiles,
+    truncated: pageRes.value.truncated,
     allFilesHaveTextPatch: !pageRes.value.truncated && everyGitHubPullRequestFileHasTextPatch(pageRes.value.items),
+    hasAmbiguousZeroLineFiles: !pageRes.value.truncated && hasAmbiguousZeroLinePullRequestFile(pageRes.value.items),
   })
 }
 
