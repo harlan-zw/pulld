@@ -298,13 +298,18 @@ async function downloadSnapshot(
   snapshotUrl: string,
   token: string,
   signal: AbortSignal,
+  ownership?: { daemonId?: string, jobId?: string },
 ): Promise<Result<Buffer, TaskFailure>> {
   const validated = validateSameOriginSnapshotUrl(relayUrl, snapshotUrl)
   if (validated._tag === 'Err')
     return validated
 
   const responseResult = await fetchImpl(validated.value, {
-    headers: { Authorization: `Bearer ${token}` },
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(ownership?.daemonId ? { 'x-pulld-daemon-id': ownership.daemonId } : {}),
+      ...(ownership?.jobId ? { 'x-pulld-job-id': ownership.jobId } : {}),
+    },
     redirect: 'error',
     signal,
   }).then(ok, (error: unknown) => {
@@ -1139,6 +1144,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           job.snapshotUrl,
           options.token,
           entry.abortController.signal,
+          { daemonId, jobId: job.id },
         )
         if (entry.cancelled) {
           finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.')

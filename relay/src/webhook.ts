@@ -8,12 +8,12 @@ import type {
 import type { GitHubAccess, GitHubAppAuth } from '../../src/github-auth.ts'
 import type { GitHubRestHelper } from '../../src/github.ts'
 import type { PullRequestFile } from '../../src/presets/merge-risk.ts'
-import type { ReviewPolicy, SpecialistRole } from '../../src/presets/policy.ts'
+import type { ReviewPolicy } from '../../src/presets/policy.ts'
 import type { PullRequestAssessment } from '../../src/presets/scoring.ts'
 import type { JobSpec, SafeOutputProposal, SafeOutputType } from '../../src/protocol.ts'
 import type { PublishedOutput, PublisherContext, SafePublisherOptions, TrustedStateAuthorOptions } from '../../src/publisher/types.ts'
+import type { PolicyFileReader } from '../../src/repo-policy.ts'
 import type { JsonObject, Result, TaskFailure } from '../../src/types.ts'
-import { parse as parseYaml } from 'yaml'
 import {
   evaluateHeadCiStatus,
   evaluatePrForkTrust,
@@ -23,7 +23,7 @@ import {
 import { createGitHubAppAuth, githubId, githubObject, parseRepositoryName } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
-import { BUILTIN_REVIEW_POLICIES, parseReviewPolicyYaml } from '../../src/presets/policy.ts'
+import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
 import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
 import { shouldRunDedicatedSecurityPass } from '../../src/presets/security.ts'
 import { clampAllowedOutputsForTrustTier, MAX_SNAPSHOT_BYTES, SNAPSHOT_TTL_MS } from '../../src/protocol.ts'
@@ -41,7 +41,15 @@ import {
   publishUpdatePr,
 } from '../../src/publisher/review.ts'
 import { formatIdempotencyMarker, isTrustedBotAuthor } from '../../src/publisher/types.ts'
-import { extractReviewedSha, extractStatusHeadline, formatOverviewMarker } from '../../src/review-format.ts'
+import { loadEffectiveRepoPulldConfigFromReader, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
+import {
+  extractReviewedBaseRef,
+  extractReviewedBaseSha,
+  extractReviewedSha,
+  extractStatusHeadline,
+  formatOverviewMarker,
+  normalizeBranchRefName,
+} from '../../src/review-format.ts'
 import { scrubProposal } from '../../src/scrubber.ts'
 import { err, ok } from '../../src/types.ts'
 
@@ -573,98 +581,37 @@ interface EffectiveWebhookPolicy {
   protectedPaths: string[]
 }
 
-function parseSingleWebhookPolicyYaml(rawYaml: string): {
-  valid: boolean
-  autoMerge?: boolean
-  nestedMode: 'inherit' | 'overwrite'
-  policy: ReviewPolicy
-  protectedPaths: string[]
-} {
-  let parsed: unknown
-  try {
-    parsed = parseYaml(rawYaml)
+async function resolveEffectiveWebhookPolicy(
+  rootYaml: string | undefined,
+  nestedPolicies: Readonly<Record<string, string>> | undefined,
+  changedFiles: readonly PullRequestFile[],
+): Promise<EffectiveWebhookPolicy> {
+  const touchedPaths = changedFiles.flatMap(file =>
+    file.previousFilename ? [file.path, file.previousFilename] : [file.path],
+  )
+  const readLayer: PolicyFileReader = async (relativePath) => {
+    if (relativePath === PULLD_CONFIG_FILENAME)
+      return ok(rootYaml && rootYaml.trim().length > 0 ? rootYaml : null)
+    const nested = nestedPolicies?.[relativePath]
+    return ok(nested && nested.trim().length > 0 ? nested : null)
   }
-  catch {
-    return { valid: false, nestedMode: 'inherit', policy: BUILTIN_REVIEW_POLICIES.strict, protectedPaths: [] }
+
+  const resolved = await loadEffectiveRepoPulldConfigFromReader(touchedPaths, readLayer)
+  if (resolved._tag === 'Err') {
+    return {
+      valid: false,
+      autoMergeEnabled: false,
+      policy: BUILTIN_REVIEW_POLICIES.strict,
+      protectedPaths: [],
+    }
   }
-  const obj = githubObject(parsed)
-  if (!obj)
-    return { valid: false, nestedMode: 'inherit', policy: BUILTIN_REVIEW_POLICIES.strict, protectedPaths: [] }
-  const policyRes = parseReviewPolicyYaml(rawYaml)
-  if (policyRes._tag === 'Err')
-    return { valid: false, nestedMode: 'inherit', policy: BUILTIN_REVIEW_POLICIES.strict, protectedPaths: [] }
-  const protectedPaths = Array.isArray(obj.protectedPaths)
-    ? obj.protectedPaths.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-    : []
-  const nestedMode = obj.nested === 'overwrite' ? 'overwrite' : 'inherit'
+
   return {
     valid: true,
-    ...(typeof obj.autoMerge === 'boolean' ? { autoMerge: obj.autoMerge } : {}),
-    nestedMode,
-    policy: policyRes.value,
-    protectedPaths,
+    autoMergeEnabled: resolved.value.autoMerge === true,
+    policy: resolved.value.policy,
+    protectedPaths: [...(resolved.value.protectedPaths ?? [])],
   }
-}
-
-function parseEffectiveWebhookPolicy(
-  rootYaml: string | undefined,
-  nestedPolicies?: Readonly<Record<string, string>>,
-): EffectiveWebhookPolicy {
-  let valid = true
-  let autoMergeEnabled = false
-  let policy: ReviewPolicy = BUILTIN_REVIEW_POLICIES.balanced
-  let protectedPaths: string[] = []
-
-  if (rootYaml && rootYaml.trim().length > 0) {
-    const parsedRoot = parseSingleWebhookPolicyYaml(rootYaml)
-    if (!parsedRoot.valid) {
-      return { valid: false, autoMergeEnabled: false, policy: BUILTIN_REVIEW_POLICIES.strict, protectedPaths: [] }
-    }
-    autoMergeEnabled = parsedRoot.autoMerge === true
-    policy = parsedRoot.policy
-    protectedPaths = [...parsedRoot.protectedPaths]
-  }
-
-  if (nestedPolicies) {
-    const sortedEntries = Object.entries(nestedPolicies)
-      .filter(([, content]) => typeof content === 'string' && content.trim().length > 0)
-      .sort(([a], [b]) => a.split('/').length - b.split('/').length || a.localeCompare(b))
-
-    for (const [, childYaml] of sortedEntries) {
-      const child = parseSingleWebhookPolicyYaml(childYaml)
-      if (!child.valid) {
-        valid = false
-        autoMergeEnabled = false
-        policy = BUILTIN_REVIEW_POLICIES.strict
-        continue
-      }
-      if (child.nestedMode === 'overwrite') {
-        autoMergeEnabled = child.autoMerge === true
-        policy = child.policy
-        protectedPaths = [...child.protectedPaths]
-      }
-      else {
-        if (child.autoMerge === false)
-          autoMergeEnabled = false
-        const mergedReviewers: SpecialistRole[] = [...new Set([...policy.reviewers, ...child.policy.reviewers])]
-        const mergedSensitive = [...new Set([...policy.mergeRisk.sensitivePaths, ...child.policy.mergeRisk.sensitivePaths])]
-        policy = {
-          ...policy,
-          reviewers: mergedReviewers,
-          mergeRisk: {
-            ...policy.mergeRisk,
-            sensitivePaths: mergedSensitive,
-            maximumChangedFiles: Math.min(policy.mergeRisk.maximumChangedFiles, child.policy.mergeRisk.maximumChangedFiles),
-            maximumChangedLines: Math.min(policy.mergeRisk.maximumChangedLines, child.policy.mergeRisk.maximumChangedLines),
-            requireTestChange: policy.mergeRisk.requireTestChange || child.policy.mergeRisk.requireTestChange,
-          },
-        }
-        protectedPaths = [...new Set([...protectedPaths, ...child.protectedPaths])]
-      }
-    }
-  }
-
-  return { valid, autoMergeEnabled, policy, protectedPaths }
 }
 
 async function isMaintainerActor(
@@ -834,9 +781,10 @@ function collectNestedPolicyPaths(files: readonly PullRequestFile[]): string[] {
 
 function parseRawPullRequestFiles(
   rawFiles: readonly unknown[],
-): { files: PullRequestFile[], diff?: string, hasBinaryFiles: boolean } {
+): { files: PullRequestFile[], diff?: string, hasBinaryFiles: boolean, diffTruncated: boolean } {
   const files: PullRequestFile[] = []
   let hasBinaryFiles = false
+  let diffTruncated = false
   let diff = ''
   let diffBytes = 0
   const encoder = new TextEncoder()
@@ -864,11 +812,16 @@ function parseRawPullRequestFiles(
       previousFilename,
     })
 
-    const patch = typeof fileObj?.patch === 'string' ? fileObj.patch : undefined
-    if (patch === undefined && (additions > 0 || deletions > 0) && status !== 'renamed')
-      hasBinaryFiles = true
+    if (fileObj?.truncated === true)
+      diffTruncated = true
 
-    if (patch && diffBytes < MAX_WEBHOOK_PR_DIFF_BYTES) {
+    const patch = typeof fileObj?.patch === 'string' ? fileObj.patch : undefined
+    if (patch === undefined && (additions > 0 || deletions > 0) && status !== 'renamed') {
+      hasBinaryFiles = true
+      diffTruncated = true
+    }
+
+    if (patch) {
       const header = `diff --git a/${previousFilename ?? filename} b/${filename}\n`
       const chunk = `${header}${patch}\n`
       const chunkBytes = encoder.encode(chunk).byteLength
@@ -877,6 +830,7 @@ function parseRawPullRequestFiles(
         diffBytes += chunkBytes
       }
       else {
+        diffTruncated = true
         const remaining = MAX_WEBHOOK_PR_DIFF_BYTES - diffBytes
         if (remaining > 0)
           diff += chunk.slice(0, remaining)
@@ -889,6 +843,7 @@ function parseRawPullRequestFiles(
     files,
     ...(diff.length > 0 ? { diff } : {}),
     hasBinaryFiles,
+    diffTruncated,
   }
 }
 
@@ -915,14 +870,22 @@ async function fetchPinnedCompareFilesAndDiff(options: {
 
   if (!compareIncomplete) {
     return {
-      ...parsed,
-      compareComplete: true,
+      files: parsed.files,
+      ...(parsed.diff !== undefined ? { diff: parsed.diff } : {}),
+      hasBinaryFiles: parsed.hasBinaryFiles,
+      compareComplete: !parsed.diffTruncated,
     }
   }
 
   // Compare file list was truncated: paginate `/pulls/{n}/files` and verify head SHA did not move.
-  if (options.prNumber === undefined)
-    return { ...parsed, compareComplete: false }
+  if (options.prNumber === undefined) {
+    return {
+      files: parsed.files,
+      ...(parsed.diff !== undefined ? { diff: parsed.diff } : {}),
+      hasBinaryFiles: parsed.hasBinaryFiles,
+      compareComplete: false,
+    }
+  }
 
   const paginatedRaw: unknown[] = []
   const pageRes = await options.github.paginate(
@@ -936,21 +899,36 @@ async function fetchPinnedCompareFilesAndDiff(options: {
       },
     },
   )
-  if (pageRes._tag === 'Err' || pageRes.value.truncated)
-    return { ...parsed, compareComplete: false }
+  if (pageRes._tag === 'Err' || pageRes.value.truncated) {
+    return {
+      files: parsed.files,
+      ...(parsed.diff !== undefined ? { diff: parsed.diff } : {}),
+      hasBinaryFiles: parsed.hasBinaryFiles,
+      compareComplete: false,
+    }
+  }
 
   // Re-verify PR head SHA matches `options.headSha` after paginating mutable PR files endpoint.
   const recheckPrRes = await options.github.request('read', `${options.repoPath}/pulls/${options.prNumber}`)
   const recheckHead = recheckPrRes._tag === 'Ok'
     ? githubObject(githubObject(recheckPrRes.value.data)?.head)?.sha
     : undefined
-  if (typeof recheckHead !== 'string' || recheckHead.trim().toLowerCase() !== options.headSha.trim().toLowerCase())
-    return { ...parsed, compareComplete: false }
+  if (typeof recheckHead !== 'string' || recheckHead.trim().toLowerCase() !== options.headSha.trim().toLowerCase()) {
+    return {
+      files: parsed.files,
+      ...(parsed.diff !== undefined ? { diff: parsed.diff } : {}),
+      hasBinaryFiles: parsed.hasBinaryFiles,
+      compareComplete: false,
+    }
+  }
 
   parsed = parseRawPullRequestFiles(paginatedRaw)
-  const completeAfterPagination = options.expectedChangedFiles === undefined || parsed.files.length >= options.expectedChangedFiles
+  const completeAfterPagination = !parsed.diffTruncated
+    && (options.expectedChangedFiles === undefined || parsed.files.length >= options.expectedChangedFiles)
   return {
-    ...parsed,
+    files: parsed.files,
+    ...(parsed.diff !== undefined ? { diff: parsed.diff } : {}),
+    hasBinaryFiles: parsed.hasBinaryFiles,
     compareComplete: completeAfterPagination,
   }
 }
@@ -1053,7 +1031,7 @@ export async function preparePlane1WebhookJob(options: {
       snapParams.set('pool', options.pool)
     const snapshotUrl = `${options.origin}/v1/snapshots/${encodeURIComponent(snapshotId)}?${snapParams.toString()}`
 
-    const effectivePolicy = parseEffectiveWebhookPolicy(trustedPolicyYaml, nestedPolicies)
+    const effectivePolicy = await resolveEffectiveWebhookPolicy(trustedPolicyYaml, nestedPolicies, compare.files)
     const baseAllowed = (
       verifiedPr.isFork
       || options.autoMergePaused
@@ -1445,12 +1423,13 @@ export async function publishWebhookJobOutputs(options: {
     fetch: fetchFn,
   })
 
-  const effectivePolicy = parseEffectiveWebhookPolicy(
+  const changedFiles = options.record.changedFiles ?? []
+  const effectivePolicy = await resolveEffectiveWebhookPolicy(
     options.record.trustedPolicyYaml,
     options.record.nestedPolicies,
+    changedFiles,
   )
   const compareComplete = options.record.compareComplete !== false
-  const changedFiles = options.record.changedFiles ?? []
   const floor = evaluateMergeRiskFloor(changedFiles, effectivePolicy.policy.mergeRisk, {
     extraProtectedPaths: effectivePolicy.protectedPaths,
   })
@@ -1465,7 +1444,7 @@ export async function publishWebhookJobOutputs(options: {
 
   const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
 
-  // Stale-head guard: before publishing any PR output, verify the PR has not moved to a newer commit.
+  // Stale-head guard: verify the pull request still targets the reviewed commit before publishing.
   let existingPrStatusLabels: PulldStatusLabel[] | undefined
   if (options.record.prNumber !== undefined && options.record.headSha) {
     const livePrRes = await github.request('read', `${repoPath}/pulls/${options.record.prNumber}`)
@@ -1482,7 +1461,7 @@ export async function publishWebhookJobOutputs(options: {
             checkRunId: options.record.checkRunId,
             conclusion: 'cancelled',
             title: '⚪ Review superseded',
-            summary: `Pull request #${options.record.prNumber} moved from ${options.record.headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)}; stale review outputs discarded.`,
+            summary: `Pull request #${options.record.prNumber} moved from ${options.record.headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)}. Stale review outputs were discarded.`,
             appAuth: options.appAuth,
             apiUrl,
             fetchFn,
@@ -1523,8 +1502,8 @@ export async function publishWebhookJobOutputs(options: {
     allowedOutputs: [...allowedSet],
     appAuth: options.appAuth,
     ...(allowedTargetNumbers.length > 0 ? { allowedTargetNumbers } : {}),
-    ...(options.record.baseRef ? { baseRef: options.record.baseRef } : {}),
-    ...(options.record.baseSha ? { baseSha: options.record.baseSha } : {}),
+    ...(options.record.baseRef ? { baseRef: options.record.baseRef, baseRefIsLiteralBranch: true } : {}),
+    ...(options.record.baseSha ? { baseSha: options.record.baseSha, reviewedBaseSha: options.record.baseSha } : {}),
     ...(options.record.headSha ? { headSha: options.record.headSha } : {}),
     mergeRiskPolicy: effectivePolicy.policy.mergeRisk,
     ...(effectivePolicy.protectedPaths.length > 0 ? { protectedPaths: effectivePolicy.protectedPaths } : {}),
@@ -1581,8 +1560,51 @@ export async function publishWebhookJobOutputs(options: {
   let publishedPostReview = false
   let primaryReviewProposal: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
   let prelimAssessment: PullRequestAssessment | undefined
+  let preCiStatus: 'passing' | 'failing' | 'missing' | 'pending' = 'pending'
+  let preCiChecked = false
   let writeFailure: TaskFailure | undefined
   const deferredAutoMerge: Array<Extract<SafeOutputProposal, { type: 'enable_auto_merge' }>> = []
+
+  // Read live external CI status BEFORE rendering the overview comment or Review Check Run so
+  // neither Ready nor Check Run success is ever published while required checks are pending, missing, or failing.
+  const hasReviewProposal = options.status === 'succeeded'
+    && options.proposals.some(p => p.type === 'post_review' && allowedSet.has('post_review'))
+  if (hasReviewProposal && options.record.prNumber !== undefined && options.record.headSha && options.record.baseRef) {
+    const [preRequiredContexts, preHeadEvidence] = await Promise.all([
+      fetchRequiredContextsWorker(repoPath, options.record.baseRef, github),
+      fetchHeadCiEvidenceWorker(repoPath, options.record.headSha, github),
+    ])
+    // Exclude Pulld's own still-running review check when evaluating pre-review external CI;
+    // post-check-run CI re-evaluation enforces all explicitly required contexts including Pulld / Review.
+    const preRequiredWithoutSelf: AdvisoryRequiredContextsRead = preRequiredContexts._tag === 'Known'
+      ? {
+          _tag: 'Known',
+          contexts: preRequiredContexts.contexts.filter(c => c.trim().toLowerCase() !== 'pulld / review'),
+          ...(preRequiredContexts.checks
+            ? { checks: preRequiredContexts.checks.filter(c => c.context.trim().toLowerCase() !== 'pulld / review') }
+            : {}),
+        }
+      : preRequiredContexts
+    const preCi = evaluateHeadCiStatus({
+      checkRuns: preHeadEvidence.checkRuns,
+      commitStatuses: preHeadEvidence.commitStatuses,
+      requiredContexts: preRequiredWithoutSelf,
+      readComplete: preHeadEvidence.readComplete,
+    })
+    preCiChecked = true
+    if (preCi.status === 'failed') {
+      preCiStatus = 'failing'
+    }
+    else if (!preHeadEvidence.readComplete || preRequiredContexts._tag === 'Unknown' || preCi.status === 'pending') {
+      preCiStatus = 'pending'
+    }
+    else if (preCi.status === 'passed' && preCi.hasExternalCi) {
+      preCiStatus = 'passing'
+    }
+    else {
+      preCiStatus = 'missing'
+    }
+  }
 
   const evaluateProposalAssessment = (
     proposal: Extract<SafeOutputProposal, { type: 'post_review' }>,
@@ -1625,14 +1647,14 @@ export async function publishWebhookJobOutputs(options: {
         deferredAutoMerge.push(scrubbed)
         continue
       }
-      const proposal = scrubbed.type === 'post_review' && (securityPassPending || !compareComplete) && scrubbed.event === 'APPROVE'
+      const proposal = scrubbed.type === 'post_review' && (securityPassPending || !compareComplete || (preCiChecked && preCiStatus !== 'passing')) && scrubbed.event === 'APPROVE'
         ? { ...scrubbed, event: 'COMMENT' as const }
         : scrubbed
 
       let reviewRiskFlag: SafePublisherOptions['riskFlag']
       if (proposal.type === 'post_review') {
         primaryReviewProposal = proposal
-        prelimAssessment = evaluateProposalAssessment(proposal, 'passing')
+        prelimAssessment = evaluateProposalAssessment(proposal, preCiChecked ? preCiStatus : 'pending')
         const blocksByFinding = proposal.findings?.some(f => isBlockingFinding(f)) === true
         const blocksByDecision = proposal.event === 'REQUEST_CHANGES'
           || proposal.visionFit === 'Misaligned'
@@ -1646,14 +1668,30 @@ export async function publishWebhookJobOutputs(options: {
           reviewRiskFlag = {
             kind: floor.easeFloor <= effectivePolicy.policy.delicateMaxEase ? 'delicate' : 'review',
             label: 'security pass pending',
-            reason: `Dedicated security review required (${securityDecision.reasons.join('; ')})`,
+            reason: `Dedicated security review required (${securityDecision.reasons.join('; ')}).`,
           }
         }
         else if (!compareComplete) {
           reviewRiskFlag = {
             kind: 'review',
             label: 'incomplete diff coverage',
-            reason: 'Pull request file comparison was incomplete; human review required.',
+            reason: 'Pull request diff was truncated or incomplete. Review remaining changes manually.',
+          }
+        }
+        else if (preCiChecked && preCiStatus === 'failing') {
+          reviewRiskFlag = {
+            kind: 'review',
+            label: 'checks failing',
+            reason: 'Required CI checks failed on this commit. Fix failing checks before merge.',
+          }
+        }
+        else if (preCiChecked && (preCiStatus === 'pending' || preCiStatus === 'missing')) {
+          reviewRiskFlag = {
+            kind: 'review',
+            label: preCiStatus === 'pending' ? 'checks pending' : 'checks missing',
+            reason: preCiStatus === 'pending'
+              ? 'Required CI checks are still running. Wait for all required checks to pass.'
+              : 'No passing external CI evidence was found for this commit.',
           }
         }
         else if (prelimAssessment.verdict === 'Delicate') {
@@ -1723,24 +1761,27 @@ export async function publishWebhookJobOutputs(options: {
     }
   }
 
-  // Complete the review Check Run BEFORE re-checking required CI for auto-merge and PR labels so that
-  // explicitly required `Pulld / Review` check contexts are reflected in live head CI status.
+  // Complete the review check run BEFORE re-checking required CI for auto-merge and PR labels so that
+  // explicitly required `Pulld / Review` contexts reflect the completed check run.
   if (options.record.checkRunId !== undefined) {
     const expectsReview = options.record.prNumber !== undefined && options.record.allowedOutputs.includes('post_review')
     const missingRequiredReview = options.status === 'succeeded' && expectsReview && !publishedPostReview
+    const ciFailing = preCiChecked && preCiStatus === 'failing'
+    const ciNotPassing = preCiChecked && preCiStatus !== 'passing'
     const needsHumanReview = securityPassPending
       || !compareComplete
-      || (prelimAssessment !== undefined && (prelimAssessment.verdict === 'Delicate' || prelimAssessment.verdict === 'Unproven'))
+      || ciNotPassing
+      || (prelimAssessment !== undefined && (prelimAssessment.verdict === 'Delicate' || prelimAssessment.verdict === 'Unproven' || prelimAssessment.verdict === 'Pending'))
 
     const conclusion = options.status === 'cancelled'
       ? 'cancelled'
       : (options.status === 'failed' || missingRequiredReview)
           ? 'failure'
-          : hasBlockingFindings
-            ? 'action_required'
-            : needsHumanReview
-              ? 'neutral'
-              : 'success'
+          : (hasBlockingFindings || ciFailing)
+              ? 'action_required'
+              : needsHumanReview
+                ? 'neutral'
+                : 'success'
     const title = options.status === 'cancelled'
       ? '⚪ Review cancelled'
       : options.status === 'failed'
@@ -1748,24 +1789,32 @@ export async function publishWebhookJobOutputs(options: {
         : missingRequiredReview
           ? '🔴 Review incomplete'
           : hasBlockingFindings
-            ? '🟠 Findings require attention'
-            : securityPassPending
-              ? '🟡 Human review required (security pass pending)'
-              : !compareComplete
-                  ? '🟡 Human review required (incomplete diff)'
-                  : needsHumanReview
-                    ? '🟡 Human review required'
-                    : '🟢 Review complete'
+            ? '🟠 Blocking findings require fixes'
+            : ciFailing
+              ? '🟠 Required checks failed'
+              : securityPassPending
+                ? '🟡 Human review required (security pass pending)'
+                : !compareComplete
+                    ? '🟡 Human review required (incomplete diff)'
+                    : ciNotPassing
+                      ? '🟡 Waiting for required checks'
+                      : needsHumanReview
+                        ? '🟡 Human review required'
+                        : '🟢 Review complete'
     const summary = missingRequiredReview
-      ? 'Review job finished without publishing a valid post_review output.'
+      ? 'Review task finished without publishing a review comment. Re-run the review check.'
       : securityPassPending && securityDecision._tag === 'Run'
-        ? `Dedicated security pass is required (${securityDecision.reasons.join('; ')}) and has not completed in Plane 1; Ready and auto-merge withheld.`
+        ? `Dedicated security review is required (${securityDecision.reasons.join('; ')}). Ready and auto-merge are withheld.`
         : !compareComplete
-            ? 'Pull request file comparison was incomplete; Ready and auto-merge withheld.'
-            : options.message
-              || (published.length > 0
-                ? `Published ${published.length} safe output(s).`
-                : `Job finished with status ${options.status}.`)
+            ? 'Pull request diff was truncated or incomplete. Ready and auto-merge are withheld.'
+            : ciFailing
+              ? 'Required CI checks failed on this commit. Fix the failing checks before merging.'
+              : ciNotPassing
+                ? 'Required CI checks are pending or missing. Wait for checks to pass before merging.'
+                : options.message
+                  || (published.length > 0
+                    ? `Published ${published.length} GitHub output(s).`
+                    : `Task finished with status ${options.status}.`)
     const checkRes = await completeReviewCheckRun({
       repo: options.record.repo,
       checkRunId: options.record.checkRunId,
@@ -1935,7 +1984,11 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       : ''
     if (headRepo.toLowerCase() !== options.event.repo.toLowerCase())
       continue
-    const baseRef = typeof githubObject(pr.base)?.ref === 'string' ? String(githubObject(pr.base)?.ref).trim() : ''
+    const baseObj = githubObject(pr.base)
+    const baseRef = typeof baseObj?.ref === 'string' ? baseObj.ref.trim() : ''
+    const liveBaseSha = typeof baseObj?.sha === 'string' && FULL_SHA_PATTERN.test(baseObj.sha.trim())
+      ? baseObj.sha.trim()
+      : undefined
     if (!baseRef)
       continue
     const mergeSha = typeof pr.merge_commit_sha === 'string' && /^[a-f\d]{40}$/i.test(pr.merge_commit_sha)
@@ -1963,8 +2016,19 @@ export async function handleCheckSuiteCompletedWebhook(options: {
           && isTrustedBotAuthor(item, trustOptions),
         )
       const overviewBody = typeof overview?.body === 'string' ? overview.body : ''
-      if (overviewBody && extractReviewedSha(overviewBody)?.toLowerCase() === options.event.headSha.toLowerCase())
-        verdict = extractStatusHeadline(overviewBody)?.split(' · ')[0]
+      if (overviewBody) {
+        const reviewedSha = extractReviewedSha(overviewBody)
+        const reviewedBaseRef = extractReviewedBaseRef(overviewBody)
+        const reviewedBaseSha = extractReviewedBaseSha(overviewBody)
+        const headMatches = reviewedSha?.toLowerCase() === options.event.headSha.toLowerCase()
+        const baseRefMatches = reviewedBaseRef !== undefined
+          && normalizeBranchRefName(reviewedBaseRef) === normalizeBranchRefName(baseRef)
+        const baseShaMatches = reviewedBaseSha !== undefined
+          && liveBaseSha !== undefined
+          && reviewedBaseSha.toLowerCase() === liveBaseSha.toLowerCase()
+        if (headMatches && baseRefMatches && baseShaMatches)
+          verdict = extractStatusHeadline(overviewBody)?.split(' · ')[0]
+      }
     }
 
     const useMergeEvidence = mergeEvidence !== undefined

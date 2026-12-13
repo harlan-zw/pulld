@@ -331,7 +331,7 @@ export function buildFallbackUserPrompt(spec: JobSpec): Result<string, FallbackE
   if (spec.allowedOutputs.includes('post_review') && !prDiff) {
     return err({
       _tag: 'FallbackError',
-      message: 'Fallback PR review requires pinned prDiff metadata; withholding review.',
+      message: 'Fallback review requires a pinned PR diff. Attach prDiff metadata and retry.',
     })
   }
 

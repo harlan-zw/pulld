@@ -2986,9 +2986,32 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
     ? (repoConfig.classifierMode ?? 'observe')
     : undefined
-  const effectiveMetadata: JsonObject | undefined = effectiveClassifierMode !== undefined
-    ? { ...(options.metadata ?? {}), classifierMode: effectiveClassifierMode }
-    : options.metadata
+  const fallbackDiffCap = 64 * 1024
+  const contextDiff = typeof effectiveContextJson?.diff === 'string' && effectiveContextJson.diff.trim().length > 0
+    ? effectiveContextJson.diff.slice(0, fallbackDiffCap)
+    : undefined
+  const fallbackPrContext: JsonObject | undefined = allowedOutputs.includes('post_review') && effectivePrNumber !== undefined
+    ? {
+        prNumber: effectivePrNumber,
+        headSha: options.headSha,
+        ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+        ...(typeof effectiveContextJson?.prTitle === 'string' ? { prTitle: effectiveContextJson.prTitle } : {}),
+        ...(typeof effectiveContextJson?.diffStat === 'string' ? { diffStat: effectiveContextJson.diffStat } : {}),
+      }
+    : undefined
+  const mergedMetadata: JsonObject = {
+    ...(options.metadata ?? {}),
+    ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
+    ...(allowedOutputs.includes('post_review') && contextDiff !== undefined && options.metadata?.prDiff === undefined
+      ? { prDiff: contextDiff }
+      : {}),
+    ...(fallbackPrContext !== undefined && options.metadata?.prContext === undefined
+      ? { prContext: fallbackPrContext }
+      : {}),
+  }
+  const effectiveMetadata: JsonObject | undefined = Object.keys(mergedMetadata).length > 0
+    ? mergedMetadata
+    : undefined
 
   const jobSpec: JobSpec = {
     id: jobId,
