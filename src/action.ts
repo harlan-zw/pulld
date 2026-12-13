@@ -137,6 +137,7 @@ import {
 } from './protocol.ts'
 import {
   createSafeOutputsPublisher,
+  extractPatchPaths,
   isTrustedBotAuthor,
   resolvePatchBranchName,
   validateProposalPolicy,
@@ -3265,6 +3266,65 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
+  const resolvePatchPathsBasePolicy = async (
+    patchDiffs: readonly string[],
+  ): Promise<
+    | { ok: true, protectedPaths?: string[], allowPushToPrBranch: boolean }
+    | { ok: false, reason: string }
+  > => {
+    const patchPaths = [...new Set(patchDiffs.flatMap(diff => extractPatchPaths(diff)))]
+    if (!options.workspaceDir || patchPaths.length === 0) {
+      return {
+        ok: true,
+        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+        allowPushToPrBranch: effectiveAllowPushToPrBranch && !basePolicyUnverifiedReason,
+      }
+    }
+    const pinnedCommitSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
+    if (!pinnedCommitSha) {
+      if (isPrPreFlight && hasGitHubAuth && effectivePrNumber !== undefined)
+        return { ok: false, reason: basePolicyUnverifiedReason ?? 'PR base commit SHA could not be verified before checking patch paths.' }
+      return {
+        ok: true,
+        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+        allowPushToPrBranch: effectiveAllowPushToPrBranch && !basePolicyUnverifiedReason,
+      }
+    }
+    const combinedTouched = [...new Set([...(allPrChangedPaths ?? []), ...patchPaths])]
+    let layeredRes = await loadEffectiveRepoPulldConfig(
+      options.workspaceDir,
+      undefined,
+      combinedTouched,
+      { commitSha: pinnedCommitSha },
+    )
+    if (layeredRes._tag === 'Err' && hasGitHubAuth) {
+      layeredRes = await loadEffectiveRepoPulldConfigFromReader(
+        combinedTouched,
+        createGitHubPolicyFileReader(pinnedCommitSha),
+      )
+    }
+    if (layeredRes._tag !== 'Ok') {
+      return {
+        ok: false,
+        reason: `Repository policy for proposed patch paths could not be verified at base commit ${pinnedCommitSha.slice(0, 7)}.`,
+      }
+    }
+    const combinedConfig = combineEffectiveRepoPulldConfigs([repoConfig, layeredRes.value])
+    const combinedProtected = [...new Set([
+      ...(effectiveProtectedPaths ?? []),
+      ...(options.protectedPaths ?? []),
+      ...(combinedConfig.protectedPaths ?? []),
+    ])]
+    const allowPush = combinedConfig.allowPushToPrBranch === false
+      ? false
+      : (options.allowPushToPrBranch ?? combinedConfig.allowPushToPrBranch ?? false) && !basePolicyUnverifiedReason
+    return {
+      ok: true,
+      ...(combinedProtected.length > 0 ? { protectedPaths: combinedProtected } : {}),
+      allowPushToPrBranch: allowPush,
+    }
+  }
+
   const flushPendingVerify = async (): Promise<void> => {
     clearPendingVerifyTimer()
     if (!verifyCommand || pendingVerifyRound === null || roundPatchProposals.length === 0)
@@ -3291,6 +3351,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       verifyRounds.push({ round, passed: false, outputTail })
       sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail }, { queueIfDisconnected: true })
     }
+    if (basePolicyUnverifiedReason) {
+      failVerifyRound(`Blocked by unverified repository policy: ${basePolicyUnverifiedReason}`)
+      return
+    }
+    const batchPatchPolicy = await resolvePatchPathsBasePolicy(batch.map(patch => patch.diff))
+    if (!batchPatchPolicy.ok) {
+      failVerifyRound(`Blocked by policy: ${batchPatchPolicy.reason}`)
+      return
+    }
+    if (options.requirePatchTargetPrNumber !== undefined && !batchPatchPolicy.allowPushToPrBranch) {
+      failVerifyRound('Blocked by policy: allowPushToPrBranch is disabled for one or more paths modified by this repair patch.')
+      return
+    }
     for (let i = 0; i < batch.length; i++) {
       const rawPatch = batch[i]!
       let effectivePatch = rawPatch
@@ -3299,7 +3372,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         return
       }
       const resolvedBranch = resolvePatchBranchName(rawPatch.branchName, rawPatch.title, effectiveJobId)
-      const isDirectPush = rawPatch.targetPrNumber !== undefined && effectiveAllowPushToPrBranch
+      const isDirectPush = rawPatch.targetPrNumber !== undefined && batchPatchPolicy.allowPushToPrBranch
       // If pushing directly to a PR head branch, authorize targetPrNumber and resolve its exact head ref before verification.
       if (isDirectPush) {
         if (allowedTargetNumbers !== undefined && !allowedTargetNumbers.includes(rawPatch.targetPrNumber!)) {
@@ -3397,7 +3470,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const patch = resolvedBatch[i]!
       const policy = validateProposalPolicy(patch, {
         allowedOutputs,
-        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+        ...(batchPatchPolicy.protectedPaths ? { protectedPaths: batchPatchPolicy.protectedPaths } : {}),
         ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
       })
       if (policy._tag === 'Err') {
@@ -4398,7 +4471,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       : undefined
     postReviewScoreBreakdown = reviewScoreBreakdown
 
-    const mainProposals = finalProposals
+    const rawMainProposals = finalProposals
       .filter(
         proposal => proposal.type !== 'enable_auto_merge'
           && proposal.type !== 'update_pr'
@@ -4425,6 +4498,31 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(nextValue !== undefined ? { value: nextValue } : {}),
         }
       })
+    const proposedPatchesToPublish = rawMainProposals.filter(
+      (proposal): proposal is PatchProposal => proposal.type === 'propose_patch',
+    )
+    let dropDisallowedPatches = false
+    if (proposedPatchesToPublish.length > 0) {
+      const publishPatchPolicy = await resolvePatchPathsBasePolicy(proposedPatchesToPublish.map(patch => patch.diff))
+      if (!publishPatchPolicy.ok) {
+        basePolicyUnverifiedReason = basePolicyUnverifiedReason ?? publishPatchPolicy.reason
+        effectiveAllowPushToPrBranch = false
+        dropDisallowedPatches = true
+        log(`[pulld] system: Warning: ${publishPatchPolicy.reason} Dropping propose_patch output(s).`)
+      }
+      else {
+        if (publishPatchPolicy.protectedPaths)
+          effectiveProtectedPaths = publishPatchPolicy.protectedPaths
+        effectiveAllowPushToPrBranch = publishPatchPolicy.allowPushToPrBranch
+        if (options.requirePatchTargetPrNumber !== undefined && !publishPatchPolicy.allowPushToPrBranch) {
+          dropDisallowedPatches = true
+          log('[pulld] system: Warning: allowPushToPrBranch is disabled for one or more paths modified by this repair patch. Dropping propose_patch output(s).')
+        }
+      }
+    }
+    const mainProposals = dropDisallowedPatches
+      ? rawMainProposals.filter(proposal => proposal.type !== 'propose_patch')
+      : rawMainProposals
     const updatePrProposals = finalProposals.filter(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'update_pr' }> => proposal.type === 'update_pr',
     )
@@ -4671,7 +4769,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.waitForDaemonSec !== undefined ? { waitForDaemonSec: options.waitForDaemonSec } : {}),
         ...(options.queueWaitSec !== undefined ? { queueWaitSec: options.queueWaitSec } : {}),
         priority: Math.max(effectivePriority ?? 10, 15),
-        allowPushToPrBranch: allowPushForAutoRepair,
+        ...(options.allowPushToPrBranch !== undefined || !options.workspaceDir
+          ? { allowPushToPrBranch: allowPushForAutoRepair }
+          : {}),
         autoRepair: false,
         requirePatchTargetPrNumber: autoRepairHandoff.prNumber,
         postWorkingComment: false,

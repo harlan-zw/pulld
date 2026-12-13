@@ -2685,6 +2685,8 @@ describe('structured post_review classification in observe mode', () => {
           { filename: 'packages/locked/file.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
         ]), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      if (method === 'GET' && url.endsWith('/repos/harlan-zw/pulld'))
+        return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200, headers: { 'content-type': 'application/json' } })
       if (method === 'PATCH' && url.includes('/git/refs/heads/feat/locked'))
         pushedToPrHeadRef = true
       if (method === 'GET' && url.includes('/git/ref/heads/main'))
@@ -2693,6 +2695,8 @@ describe('structured post_review classification in observe mode', () => {
         return new Response(JSON.stringify({ sha: repairBaseSha, tree: { sha: '1'.repeat(40) } }), { status: 200, headers: { 'content-type': 'application/json' } })
       if (method === 'GET' && url.includes('/contents/packages/locked/file.ts'))
         return new Response(JSON.stringify({ type: 'file', encoding: 'base64', content: Buffer.from('export const x = 1\n').toString('base64') }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (method === 'POST' && url.includes('/git/blobs'))
+        return new Response(JSON.stringify({ sha: '4'.repeat(40) }), { status: 201, headers: { 'content-type': 'application/json' } })
       if (method === 'POST' && url.includes('/git/trees'))
         return new Response(JSON.stringify({ sha: '2'.repeat(40) }), { status: 201, headers: { 'content-type': 'application/json' } })
       if (method === 'POST' && url.includes('/git/commits'))
@@ -2711,6 +2715,7 @@ describe('structured post_review classification in observe mode', () => {
       baseRef: 'main',
       trigger: 'repair',
       prNumber: 48,
+      requirePatchTargetPrNumber: 48,
       prompt: 'Repair finding.',
       allowedOutputs: ['propose_patch', 'comment'],
       allowPushToPrBranch: true,
@@ -2736,7 +2741,6 @@ describe('structured post_review classification in observe mode', () => {
               type: 'propose_patch',
               title: 'fix: locked file',
               body: 'Repair locked file.',
-              baseBranch: 'main',
               targetPrNumber: 48,
               diff: '--- a/packages/locked/file.ts\n+++ b/packages/locked/file.ts\n@@ -1 +1 @@\n-export const x = 1\n+export const x = 2\n',
             },
@@ -2750,6 +2754,149 @@ describe('structured post_review classification in observe mode', () => {
     expect(pushedToPrHeadRef).toBe(false)
     if (repairPolicyRes._tag === 'Ok')
       expect(repairPolicyRes.value.published.some(item => item.type === 'propose_patch' && item.pushedToPrBranch === true)).toBe(false)
+
+    // 32. Repair patch touching a NEW folder not in the original PR diff still enforces that folder's base commit allowPushToPrBranch and protectedPaths during verify and publish.
+    const newlyTouchedRepo = await makeTempDir('pulld-repair-new-folder-')
+    execFileSync('git', ['init', '-b', 'main'], { cwd: newlyTouchedRepo })
+    execFileSync('git', ['config', 'user.email', 'test@pulld.dev'], { cwd: newlyTouchedRepo })
+    execFileSync('git', ['config', 'user.name', 'Pulld Test'], { cwd: newlyTouchedRepo })
+    await mkdir(join(newlyTouchedRepo, 'src'), { recursive: true })
+    await mkdir(join(newlyTouchedRepo, 'packages/vault'), { recursive: true })
+    await writeFile(join(newlyTouchedRepo, '.pulld.yaml'), 'preset: balanced\nallowPushToPrBranch: true\n', 'utf8')
+    await writeFile(join(newlyTouchedRepo, 'src/ok.ts'), 'export const ok = 1\n', 'utf8')
+    await writeFile(join(newlyTouchedRepo, 'packages/vault/.pulld.yaml'), 'allowPushToPrBranch: false\nprotectedPaths:\n  - secret.ts\n', 'utf8')
+    await writeFile(join(newlyTouchedRepo, 'packages/vault/other.ts'), 'export const other = 1\n', 'utf8')
+    await writeFile(join(newlyTouchedRepo, 'packages/vault/secret.ts'), 'export const secret = 1\n', 'utf8')
+    execFileSync('git', ['add', '.'], { cwd: newlyTouchedRepo })
+    execFileSync('git', ['commit', '-m', 'chore: base'], { cwd: newlyTouchedRepo })
+    const newFolderBaseSha = execFileSync('git', ['rev-parse', 'main'], { cwd: newlyTouchedRepo, encoding: 'utf8' }).trim()
+    const newFolderHeadSha = 'f'.repeat(40)
+    let verifyExecuted = false
+    let newFolderJobId = ''
+    const newFolderFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        newFolderJobId = body.id
+        return new Response(JSON.stringify({ id: newFolderJobId }), { status: 201 })
+      }
+      if (method === 'GET' && url.endsWith('/pulls/49')) {
+        return new Response(JSON.stringify({
+          number: 49,
+          state: 'open',
+          base: { ref: 'main', sha: newFolderBaseSha },
+          head: { ref: 'feat/ok', sha: newFolderHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      // Original PR only touches src/ok.ts (NOT packages/vault/**).
+      if (url.includes('/pulls/49/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/ok.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const verifyBlockedRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: newFolderHeadSha,
+      workspaceDir: newlyTouchedRepo,
+      baseRef: 'main',
+      trigger: 'repair',
+      prNumber: 49,
+      requirePatchTargetPrNumber: 49,
+      prompt: 'Repair finding.',
+      allowedOutputs: ['propose_patch', 'comment'],
+      verifyCommand: 'pnpm test',
+      runVerify: async () => {
+        verifyExecuted = true
+        return { passed: true, output: 'ok' }
+      },
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: newFolderFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: newFolderJobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              title: 'fix: touch vault',
+              body: 'Touches packages/vault/other.ts.',
+              targetPrNumber: 49,
+              diff: '--- a/packages/vault/other.ts\n+++ b/packages/vault/other.ts\n@@ -1 +1 @@\n-export const other = 1\n+export const other = 2\n',
+            },
+          })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+    expect(verifyBlockedRes._tag).toBe('Ok')
+    expect(verifyExecuted).toBe(false)
+    if (verifyBlockedRes._tag === 'Ok') {
+      expect(verifyBlockedRes.value.verifyRounds[0]?.passed).toBe(false)
+      expect(verifyBlockedRes.value.verifyRounds[0]?.outputTail).toContain('allowPushToPrBranch is disabled')
+      expect(verifyBlockedRes.value.published.some(item => item.type === 'propose_patch')).toBe(false)
+    }
+
+    // Without verify command, touching a newly discovered folder's protected path is also rejected at publish time.
+    const publishProtectedRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: newFolderHeadSha,
+      workspaceDir: newlyTouchedRepo,
+      baseRef: 'main',
+      trigger: 'repair',
+      prNumber: 49,
+      prompt: 'Repair finding.',
+      allowedOutputs: ['propose_patch', 'comment'],
+      skipSnapshot: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: makeMockAppAuth(),
+      fetch: newFolderFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockReviewSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: newFolderJobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              title: 'fix: touch vault secret',
+              body: 'Touches packages/vault/secret.ts.',
+              targetPrNumber: 49,
+              diff: '--- a/packages/vault/secret.ts\n+++ b/packages/vault/secret.ts\n@@ -1 +1 @@\n-export const secret = 1\n+export const secret = 2\n',
+            },
+          })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+    })
+    expect(publishProtectedRes._tag).toBe('Err')
+    if (publishProtectedRes._tag === 'Err')
+      expect(publishProtectedRes.error.message).toContain('packages/vault/secret.ts')
   })
 })
 
