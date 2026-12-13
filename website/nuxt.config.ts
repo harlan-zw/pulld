@@ -46,7 +46,7 @@ export default defineNuxtConfig({
         },
         { property: 'og:type', content: 'website' },
         { property: 'og:url', content: 'https://pulld.dev/' },
-        { property: 'og:image', content: 'https://pulld.dev/brand/hero-stage.webp' },
+        { property: 'og:image', content: 'https://pulld.dev/brand/github-social-preview.jpg' },
       ],
       link: [
         { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' },
