@@ -38,6 +38,13 @@ const execFileAsync = promisify(execFile)
 export interface PatchVerifyFreezeKeyInput {
   verifyCommand: string
   headSha: string
+  destinationBranch: string
+  targetPrNumber?: number
+  branchName?: string
+  baseBranch?: string
+  title: string
+  body: string
+  draft?: boolean
   remoteBaseRef?: string
   pinnedBaseSha?: string
   ancestorDiffs: readonly string[]
@@ -51,8 +58,9 @@ export interface PatchVerifyFreezeKeyInput {
  * Computes a deterministic cache key for a verified patch so an unchanged patch
  * that already passed verification in an earlier round can stay frozen across retries.
  *
- * Returns `null` for unpinned remote base branches because their remote tip could move
- * between rounds.
+ * Scopes the key to the full proposal identity and resolved destination so two patches
+ * targeting different destinations or fields never collide, and returns `null` for
+ * unpinned remote base branches because their remote tip could move between rounds.
  */
 export function computePatchVerifyFreezeKey(input: PatchVerifyFreezeKeyInput): string | null {
   if (input.remoteBaseRef !== undefined && !input.pinnedBaseSha)
@@ -64,6 +72,13 @@ export function computePatchVerifyFreezeKey(input: PatchVerifyFreezeKeyInput): s
   hash.update(JSON.stringify([
     input.verifyCommand,
     baseKey,
+    input.destinationBranch,
+    input.targetPrNumber ?? null,
+    input.branchName ?? null,
+    input.baseBranch ?? null,
+    input.title,
+    input.body,
+    input.draft ?? null,
     input.ancestorDiffs,
     input.patchDiff,
     [...(input.protectedPaths ?? [])].sort(),

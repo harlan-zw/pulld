@@ -589,10 +589,12 @@ describe('proposals & prompts', () => {
     expect(prompt).toContain('FAIL test/bar.test.ts: TypeError: undefined is not a function')
   })
 
-  it('normalizes identical verify failures across volatile ANSI codes, timestamps, durations, and temp dirs', () => {
+  it('normalizes identical verify failures across volatile runner metadata without collapsing assertion values', () => {
     const first = '\u001B[31mFAIL\u001B[0m 2026-12-14T02:10:01.123Z test/auth.test.ts (142ms) in /tmp/pulld-verify-abc123/src/auth.ts\nAssertionError: expected 302 to equal 200'
     const second = 'FAIL 2026-12-14T02:11:55.999Z test/auth.test.ts (89ms) in /tmp/pulld-verify-xyz987/src/auth.ts\nAssertionError: expected 302 to equal 200'
     const different = 'FAIL test/auth.test.ts\nAssertionError: expected 401 to equal 200'
+    const timeoutA = 'FAIL test/retry.test.ts (12ms)\nAssertionError: expected 500ms to equal 1000ms'
+    const timeoutB = 'FAIL test/retry.test.ts (18ms)\nAssertionError: expected 200ms to equal 1000ms'
 
     const sig1 = normalizeVerifyFailureSignature(first)
     const sig2 = normalizeVerifyFailureSignature(second)
@@ -601,17 +603,19 @@ describe('proposals & prompts', () => {
     expect(sig1.length).toBeGreaterThan(0)
     expect(sig1).toBe(sig2)
     expect(sig1).not.toBe(sig3)
+    expect(normalizeVerifyFailureSignature(timeoutA)).not.toBe(normalizeVerifyFailureSignature(timeoutB))
     expect(normalizeVerifyFailureSignature('   \n  ')).toBe('')
+    expect(normalizeVerifyFailureSignature('(no output captured)')).toBe('')
   })
 
   it.each([
     ['Target PR #42 head moved from reviewed commit abc1234; aborting automatic repair.', true],
-    ['Target PR #42 is not open.', true],
-    ['Target PR #42 is from a fork and cannot be pushed to directly.', true],
     ['Blocked by unverified repository policy: cannot read baseRef.', true],
-    ['Blocked by policy: allowPushToPrBranch is disabled for one or more paths modified by this repair patch.', true],
     ['Cannot run verify command without workspaceDir.', true],
-    ['Refusing to replace branch "pulld/fix" on existing open PR #7: pull request is not owned by Pulld.', true],
+    ['Target PR #42 is not open.', false],
+    ['Target PR #42 is from a fork and cannot be pushed to directly.', false],
+    ['Blocked by policy: allowPushToPrBranch is disabled for one or more paths modified by this repair patch.', false],
+    ['Refusing to replace branch "pulld/fix" on existing open PR #7: pull request is not owned by Pulld.', false],
     ['Blocked by protected path policy: .github/workflows/ci.yml is protected.', false],
     ['Blocked by policy: propose_patch must set targetPrNumber to #42 for automatic repair.', false],
     ['FAIL test/math.test.ts: expected 4, received 5', false],

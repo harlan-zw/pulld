@@ -3151,7 +3151,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let verifiedPatchProposals: PatchProposal[] = []
   const verifiedBaseCommits = new Map<string, string>()
   const verifiedExpectedBaseBranches = new Map<string, string>()
-  const frozenVerifiedPatches = new Map<string, { output: string, resolvedBaseSha?: string }>()
+  const frozenVerifiedPatches = new Map<string, { round: number, output: string, resolvedBaseSha?: string }>()
   const trustedGitHubServerOrigin = resolveTrustedGitHubServerOrigin(options.githubServerUrl, options.githubApiUrl)
   let patchVerified = false
   const verifyRounds: VerifyRoundSummary[] = []
@@ -3407,7 +3407,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     pendingVerifyRound = null
 
     const passedOutputs: string[] = []
-    const passedLabels: string[] = []
+    const frozenPassedLabels: string[] = []
     const batchPinnedBaseCommits = new Map<string, string>()
     const batchExpectedBaseBranches = new Map<string, string>()
     const exactBaseRefIndices = new Set<number>()
@@ -3601,9 +3601,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
       const chain = resolvePatchVerifyChain(resolvedBatch, i, defaultBaseBranch, effectiveJobId, exactBaseRefIndices, destinationBranchByIndex)
       const existingPinnedSha = chain.remoteBaseRef ? batchPinnedBaseCommits.get(chain.remoteBaseRef) : undefined
+      const destinationBranch = destinationBranchByIndex.get(i) ?? resolvePatchBranchName(patch.branchName, patch.title, effectiveJobId)
       const freezeKey = computePatchVerifyFreezeKey({
         verifyCommand,
         headSha: options.headSha,
+        destinationBranch,
+        ...(patch.targetPrNumber !== undefined ? { targetPrNumber: patch.targetPrNumber } : {}),
+        ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
+        ...(patch.baseBranch !== undefined ? { baseBranch: patch.baseBranch } : {}),
+        title: patch.title,
+        body: patch.body,
+        ...(patch.draft !== undefined ? { draft: patch.draft } : {}),
         ...(chain.remoteBaseRef ? { remoteBaseRef: chain.remoteBaseRef } : {}),
         ...(existingPinnedSha ? { pinnedBaseSha: existingPinnedSha } : {}),
         ancestorDiffs: chain.ancestorProposals.map(ancestor => ancestor.diff),
@@ -3612,7 +3620,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.requireBwrap === true ? { requireBwrap: true } : {}),
         allowPushToPrBranch: batchPatchPolicy.allowPushToPrBranch,
       })
-      const frozenOutcome = freezeKey ? frozenVerifiedPatches.get(freezeKey) : undefined
+      const cachedOutcome = freezeKey ? frozenVerifiedPatches.get(freezeKey) : undefined
+      const frozenOutcome = cachedOutcome && cachedOutcome.round < round ? cachedOutcome : undefined
       const label = resolvedBatch.length > 1 ? ` (patch ${i + 1}/${resolvedBatch.length}: ${patch.title})` : ''
       const safeLabel = label.replace(/\r?\n/g, ' ').replaceAll('::', ': :')
       let outcome: VerifyExecutionResult
@@ -3661,14 +3670,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         }))
         if (outcome.passed && freezeKey) {
           frozenVerifiedPatches.set(freezeKey, {
+            round,
             output: outcome.output,
             ...(outcome.resolvedBaseSha ? { resolvedBaseSha: outcome.resolvedBaseSha } : {}),
           })
         }
       }
       if (!outcome.passed) {
-        const frozenPrefix = resolvedBatch.length > 1 && passedLabels.length > 0
-          ? `Frozen verified patch(es) (keep unchanged to skip re-verification): ${passedLabels.join(', ')}\n`
+        const frozenPrefix = resolvedBatch.length > 1 && frozenPassedLabels.length > 0
+          ? `Frozen verified patch(es) (keep unchanged to skip re-verification): ${frozenPassedLabels.join(', ')}\n`
           : ''
         const detail = resolvedBatch.length === 1
           ? outcome.output
@@ -3699,7 +3709,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       if (chain.remoteBaseRef && !existingPinnedSha && outcome.resolvedBaseSha)
         batchPinnedBaseCommits.set(chain.remoteBaseRef, outcome.resolvedBaseSha)
-      passedLabels.push(`Patch ${i + 1} ("${patch.title}")`)
+      if (freezeKey !== null)
+        frozenPassedLabels.push(`Patch ${i + 1} ("${patch.title}")`)
       passedOutputs.push(resolvedBatch.length === 1 ? outcome.output : `Patch ${i + 1} ("${patch.title}"):\n${outcome.output}`)
     }
 

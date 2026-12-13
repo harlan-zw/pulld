@@ -523,12 +523,7 @@ const ANSI_ESCAPE_PATTERN = /\u001B\[[0-9;?]*[a-z]/gi
 const NON_RETRYABLE_VERIFY_PATTERNS: readonly RegExp[] = [
   /^Blocked by unverified repository policy:/i,
   /^Cannot run verify command without workspaceDir\./i,
-  /^Blocked by policy: allowPushToPrBranch is disabled/i,
-  /^Target PR #\d+ (?:is not open|is from a fork|head moved from reviewed commit|did not return a valid head branch ref)/i,
-  /^Failed to resolve target PR #\d+ before verify:/i,
-  /^Failed to look up existing PR base for /i,
-  /^Open pull request lookup for .* was truncated/i,
-  /^Refusing to replace branch .* pull request is not owned by Pulld\./i,
+  /^Target PR #\d+ head moved from reviewed commit/i,
 ]
 
 const FAILURE_SIGNAL_LINE_PATTERN = /\b(?:FAIL(?:ED)?|ERROR|AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|Blocked|TS\d{4,5})\b/i
@@ -539,20 +534,21 @@ function stripAnsi(text: string): string {
 
 /**
  * Produces a stable SHA-256 signature for a verification failure output, stripping
- * ANSI codes, timestamps, durations, ephemeral `/tmp/pulld-*` paths, and round labels
- * so identical failures across verify rounds stop burning retries.
+ * only known volatile runner metadata (ANSI codes, ISO timestamps, parenthesized or
+ * labeled runner durations, ephemeral `/tmp/pulld-*` paths, and round labels) so
+ * identical failures stop burning retries without collapsing distinct assertion values.
  */
 export function normalizeVerifyFailureSignature(outputTail: string): string {
   const normalized = stripAnsi(outputTail)
     .replace(/\r\n?/g, '\n')
-    .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, '<ts>')
-    .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, '<time>')
-    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s)\b/g, '<dur>')
+    .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/g, '<ts>')
+    .replace(/\(\s*\d+(?:\.\d+)?\s*(?:ms|s)\s*\)/g, '(<dur>)')
+    .replace(/\b(?:Duration|Time)\s+\d+(?:\.\d+)?\s*(?:ms|s)\b/gi, 'Duration <dur>')
     .replace(/\/tmp\/pulld-[\w.-]+/gi, '/tmp/pulld-<tmp>')
     .replace(/\bverify round \d+\b/gi, 'verify round <n>')
     .replace(/\s+/g, ' ')
     .trim()
-  if (normalized.length === 0)
+  if (normalized.length === 0 || normalized === '(no output captured)')
     return ''
   return createHash('sha256').update(normalized).digest('hex')
 }
