@@ -1414,7 +1414,7 @@ describe('startPulldDaemon', () => {
 
   it('hosts an ephemeral local tool broker for trusted jobs, forwards calls over WS, scrubs broker token, and withholds broker on untrusted jobs', async () => {
     const sockets: MockWebSocket[] = []
-    let observedTrustedBrokerUrl = ''
+    let observedTrustedBrokerUrl: string | undefined
     let observedTrustedBrokerSocketPath: string | undefined
     let observedSocketMode = 0
     let observedUnixCallOutput = ''
@@ -1424,14 +1424,14 @@ describe('startPulldDaemon', () => {
     let observedDisallowedStatus = 0
     let observedUntrustedBroker: unknown = 'unset'
 
-    const callUnixSocket = (socketPath: string, path: string, token: string, body?: string): Promise<{ status: number, body: string }> =>
+    const callUnixSocket = (socketPath: string, path: string, token?: string, body?: string): Promise<{ status: number, body: string }> =>
       new Promise((resolvePromise, rejectPromise) => {
         const req = httpRequest({
           socketPath,
           path,
           method: body !== undefined ? 'POST' : 'GET',
           headers: {
-            authorization: `Bearer ${token}`,
+            ...(token !== undefined ? { authorization: `Bearer ${token}` } : {}),
             ...(body !== undefined ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body, 'utf8')) } : {}),
           },
         }, (res) => {
@@ -1444,6 +1444,25 @@ describe('startPulldDaemon', () => {
           req.write(body)
         req.end()
       })
+
+    const callBroker = async (
+      broker: NonNullable<DriverRunContext['toolBroker']>,
+      path: string,
+      token?: string,
+      body?: string,
+    ): Promise<{ status: number, body: string }> => {
+      if (broker.socketPath)
+        return callUnixSocket(broker.socketPath, path, token, body)
+      const res = await fetch(`${broker.url}${path}`, {
+        method: body !== undefined ? 'POST' : 'GET',
+        headers: {
+          ...(token !== undefined ? { authorization: `Bearer ${token}` } : {}),
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body } : {}),
+      })
+      return { status: res.status, body: await res.text() }
+    }
 
     const driver: AgentDriver = {
       id: 'claude',
@@ -1467,50 +1486,35 @@ describe('startPulldDaemon', () => {
           summary: `leaked ${ctx.toolBroker!.token}`,
         })
 
-        const unauthRes = await fetch(`${ctx.toolBroker!.url}/tools`)
+        const unauthRes = await callBroker(ctx.toolBroker!, '/tools')
         observedUnauthorizedStatus = unauthRes.status
 
-        const listRes = await fetch(`${ctx.toolBroker!.url}/tools`, {
-          headers: { authorization: `Bearer ${ctx.toolBroker!.token}` },
-        })
-        const listJson = await listRes.json() as { ok: boolean, tools: string[], descriptors: unknown[] }
+        const listRes = await callBroker(ctx.toolBroker!, '/tools', ctx.toolBroker!.token)
+        const listJson = JSON.parse(listRes.body) as { ok: boolean, tools: string[], descriptors: unknown[] }
         expect(listJson).toEqual({ ok: true, tools: ['pr-list'], descriptors: [] })
 
-        const disallowedRes = await fetch(`${ctx.toolBroker!.url}/call`, {
-          method: 'POST',
-          headers: {
-            'authorization': `Bearer ${ctx.toolBroker!.token}`,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({ tool: 'ci-run-log', args: { runId: 1 } }),
-        })
+        const disallowedRes = await callBroker(
+          ctx.toolBroker!,
+          '/call',
+          ctx.toolBroker!.token,
+          JSON.stringify({ tool: 'ci-run-log', args: { runId: 1 } }),
+        )
         observedDisallowedStatus = disallowedRes.status
 
-        const callRes = await fetch(`${ctx.toolBroker!.url}/call`, {
-          method: 'POST',
-          headers: {
-            'authorization': `Bearer ${ctx.toolBroker!.token}`,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({ tool: 'pr-list', args: { state: 'open' } }),
-        })
-        const callJson = await callRes.json() as { ok: boolean, output?: string }
+        const callRes = await callBroker(
+          ctx.toolBroker!,
+          '/call',
+          ctx.toolBroker!.token,
+          JSON.stringify({ tool: 'pr-list', args: { state: 'open' } }),
+        )
+        const callJson = JSON.parse(callRes.body) as { ok: boolean, output?: string }
         expect(callJson.ok).toBe(true)
         observedToolOutput = callJson.output ?? ''
 
         if (process.platform !== 'win32' && ctx.toolBroker!.socketPath) {
           const sockStat = await stat(ctx.toolBroker!.socketPath)
           observedSocketMode = sockStat.mode & 0o777
-          const unixRes = await callUnixSocket(
-            ctx.toolBroker!.socketPath,
-            '/call',
-            ctx.toolBroker!.token,
-            JSON.stringify({ tool: 'pr-list', args: { state: 'open' } }),
-          )
-          expect(unixRes.status).toBe(200)
-          const unixJson = JSON.parse(unixRes.body) as { ok: boolean, output?: string }
-          expect(unixJson.ok).toBe(true)
-          observedUnixCallOutput = unixJson.output ?? ''
+          observedUnixCallOutput = callJson.output ?? ''
         }
 
         return ok({ finalText: 'trusted ok', proposals: [] })
@@ -1593,12 +1597,15 @@ describe('startPulldDaemon', () => {
       }
 
       // Broker server and Unix socket are closed and cleaned up after job finishes
-      await expect(fetch(`${observedTrustedBrokerUrl}/tools`)).rejects.toThrow()
       if (process.platform !== 'win32') {
+        expect(observedTrustedBrokerUrl).toBeUndefined()
         expect(observedTrustedBrokerSocketPath).toBeDefined()
         expect(observedSocketMode).toBe(0o600)
         expect(observedUnixCallOutput).toContain('Brokered PR')
         expect(existsSync(observedTrustedBrokerSocketPath!)).toBe(false)
+      }
+      else if (observedTrustedBrokerUrl) {
+        await expect(fetch(`${observedTrustedBrokerUrl}/tools`)).rejects.toThrow()
       }
     }
     finally {
@@ -1616,10 +1623,28 @@ describe('startPulldDaemon', () => {
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
       run: async (ctx: DriverRunContext) => {
         observedSystemPrompt = ctx.systemPrompt
-        const listRes = await fetch(`${ctx.toolBroker!.url}/tools`, {
-          headers: { authorization: `Bearer ${ctx.toolBroker!.token}` },
-        })
-        observedListJson = await listRes.json()
+        if (ctx.toolBroker!.socketPath) {
+          observedListJson = await new Promise<unknown>((resolvePromise, rejectPromise) => {
+            const req = httpRequest({
+              socketPath: ctx.toolBroker!.socketPath,
+              path: '/tools',
+              method: 'GET',
+              headers: { authorization: `Bearer ${ctx.toolBroker!.token}` },
+            }, (res) => {
+              const chunks: Buffer[] = []
+              res.on('data', (chunk: Buffer) => chunks.push(chunk))
+              res.on('end', () => resolvePromise(JSON.parse(Buffer.concat(chunks).toString('utf8'))))
+            })
+            req.on('error', rejectPromise)
+            req.end()
+          })
+        }
+        else {
+          const listRes = await fetch(`${ctx.toolBroker!.url}/tools`, {
+            headers: { authorization: `Bearer ${ctx.toolBroker!.token}` },
+          })
+          observedListJson = await listRes.json()
+        }
         return ok({ finalText: 'done', proposals: [] })
       },
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
@@ -2587,6 +2612,183 @@ describe('startPulldDaemon', () => {
       finally {
         vi.useRealTimers()
       }
+    }
+  })
+
+  it('auto-captures workspaceDiff from sealed baseline git edits, logs rejectedReasons on partial rejection, and emits job.round_ready', async () => {
+    const sockets: MockWebSocket[] = []
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx: DriverRunContext) => {
+        expect(ctx.sandbox.hasBaselineGit).toBe(true)
+        await writeFile(join(ctx.sandbox.workspaceDir, 'hello.ts'), 'export const greeting = "hello"\n', 'utf8')
+        await writeFile(join(ctx.sandbox.workspaceDir, '.pulld-ignore.txt'), 'metadata\n', 'utf8')
+        return ok({
+          sessionId: 'sess-autodiff',
+          proposals: [],
+          finalText: [
+            '```pulld-proposals',
+            JSON.stringify({
+              proposals: [
+                { type: 'propose_patch', title: 'Add greeting', body: 'Adds hello.ts' },
+                { type: 'set_labels', number: 1, add: ['not-allowed'] },
+              ],
+            }),
+            '```',
+          ].join('\n'),
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-autodiff',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-autodiff-01',
+          trustTier: 'trusted',
+          allowedOutputs: ['propose_patch'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-autodiff-01' && f.event.type === 'job.completed'),
+      )
+
+      const jobEvents = ws.sentFrames
+        .filter((f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> => f._tag === 'DaemonEvent' && f.jobId === 'job-autodiff-01')
+        .map(f => f.event)
+
+      const patchEvent = jobEvents.find(e => e.type === 'job.proposal')
+      expect(patchEvent?.type).toBe('job.proposal')
+      if (patchEvent?.type === 'job.proposal' && patchEvent.proposal.type === 'propose_patch') {
+        expect(patchEvent.proposal.diff).toContain('diff --git a/hello.ts b/hello.ts')
+        expect(patchEvent.proposal.diff).toContain('+export const greeting = "hello"')
+        expect(patchEvent.proposal.diff).not.toContain('.pulld-ignore.txt')
+      }
+
+      const roundReady = jobEvents.find(e => e.type === 'job.round_ready')
+      expect(roundReady).toEqual({
+        type: 'job.round_ready',
+        round: 1,
+        proposalCount: 1,
+      })
+
+      const warningLog = jobEvents.find(e => e.type === 'agent.log' && e.stream === 'system' && e.summary.includes('Dropped 1 invalid proposal'))
+      expect(warningLog).toBeDefined()
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it('honors per-tool ToolDescriptor.timeoutMs in local tool broker instead of hardcoded default timeout', async () => {
+    const sockets: MockWebSocket[] = []
+    let observedStatus = 0
+    let observedBody = ''
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx: DriverRunContext) => {
+        const broker = ctx.toolBroker!
+        const body = JSON.stringify({ tool: 'fast-timeout-tool', args: {} })
+        if (broker.socketPath) {
+          const res = await new Promise<{ status: number, body: string }>((resolvePromise, rejectPromise) => {
+            const req = httpRequest({
+              socketPath: broker.socketPath,
+              path: '/call',
+              method: 'POST',
+              headers: {
+                'authorization': `Bearer ${broker.token}`,
+                'content-type': 'application/json',
+                'content-length': String(Buffer.byteLength(body, 'utf8')),
+              },
+            }, (r) => {
+              const chunks: Buffer[] = []
+              r.on('data', (chunk: Buffer) => chunks.push(chunk))
+              r.on('end', () => resolvePromise({ status: r.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }))
+            })
+            req.on('error', rejectPromise)
+            req.write(body)
+            req.end()
+          })
+          observedStatus = res.status
+          observedBody = res.body
+        }
+        else {
+          const res = await fetch(`${broker.url}/call`, {
+            method: 'POST',
+            headers: { 'authorization': `Bearer ${broker.token}`, 'content-type': 'application/json' },
+            body,
+          })
+          observedStatus = res.status
+          observedBody = await res.text()
+        }
+        return ok({ finalText: 'done', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-tool-timeout',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      toolCallTimeoutMs: 10_000,
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-tool-timeout-01',
+          trustTier: 'trusted',
+          allowedTools: ['fast-timeout-tool'],
+          toolDescriptors: [{ name: 'fast-timeout-tool', description: 'Fast tool.', timeoutMs: 80 }],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-tool-timeout-01' && f.event.type === 'job.completed'),
+      )
+
+      expect(observedStatus).toBe(504)
+      expect(observedBody).toContain('timed out after 80ms')
+    }
+    finally {
+      await handle.stop()
     }
   })
 })

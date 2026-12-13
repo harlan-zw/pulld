@@ -3,7 +3,7 @@ import type { Result, TaskFailure } from './types.ts'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
-import { VALID_BACKENDS } from './protocol.ts'
+import { VALID_BACKENDS, VALID_CONCRETE_BACKENDS } from './protocol.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 export interface McpServerConfig {
@@ -78,7 +78,7 @@ export const DEFAULT_DAEMON_PROFILE: DaemonProfile = {
   repoMcps: {},
   protectedPaths: [],
   defaultAgent: 'auto',
-  driverOrder: ['claude', 'codex', 'agy', 'opencode'],
+  driverOrder: ['claude', 'codex', 'agy', 'opencode', 'http'],
   concurrency: 2,
   models: {},
   privateDetails: [],
@@ -260,16 +260,15 @@ export function parseDaemonProfile(raw: unknown): Result<DaemonProfile, TaskFail
 
   const defaultAgent = (raw.defaultAgent ?? 'auto') as AgentBackend
   if (typeof defaultAgent !== 'string' || !VALID_BACKENDS.has(defaultAgent))
-    return err({ _tag: 'Configuration', message: 'defaultAgent must be auto, claude, codex, agy, or opencode.' })
+    return err({ _tag: 'Configuration', message: 'defaultAgent must be auto, claude, codex, agy, opencode, or http.' })
 
   let driverOrder = DEFAULT_DAEMON_PROFILE.driverOrder
   if (raw.driverOrder !== undefined) {
     const parsedOrder = readStringArray(raw.driverOrder, 'driverOrder')
     if (parsedOrder._tag === 'Err')
       return parsedOrder
-    const validConcrete = new Set<string>(['claude', 'codex', 'agy', 'opencode'])
-    if (parsedOrder.value.some(d => !validConcrete.has(d)))
-      return err({ _tag: 'Configuration', message: 'driverOrder entries must be claude, codex, agy, or opencode.' })
+    if (parsedOrder.value.some(d => !VALID_CONCRETE_BACKENDS.has(d as ConcreteAgentBackend)))
+      return err({ _tag: 'Configuration', message: 'driverOrder entries must be claude, codex, agy, opencode, or http.' })
     driverOrder = parsedOrder.value as ConcreteAgentBackend[]
   }
 
@@ -281,7 +280,7 @@ export function parseDaemonProfile(raw: unknown): Result<DaemonProfile, TaskFail
   if (raw.models !== undefined) {
     if (!isPlainObject(raw.models))
       return err({ _tag: 'Configuration', message: 'models must be a map of driver name to model id.' })
-    for (const key of ['claude', 'codex', 'agy', 'opencode'] as const) {
+    for (const key of VALID_CONCRETE_BACKENDS) {
       const val = raw.models[key]
       if (val !== undefined) {
         if (typeof val !== 'string' || val.trim().length === 0)

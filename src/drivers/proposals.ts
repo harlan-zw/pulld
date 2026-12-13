@@ -2,6 +2,7 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal } from '../protocol.ts'
+import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
 import { isPlainObject } from '../types.ts'
 
@@ -24,7 +25,7 @@ export function toolBrokerEnv(ctx: DriverRunContext): Record<string, string> {
   if (allowedTools.length === 0)
     return {}
   return {
-    PULLD_TOOL_BROKER_URL: ctx.toolBroker.url,
+    ...(ctx.toolBroker.url ? { PULLD_TOOL_BROKER_URL: ctx.toolBroker.url } : {}),
     ...(ctx.toolBroker.socketPath ? { PULLD_TOOL_SOCKET: ctx.toolBroker.socketPath } : {}),
     PULLD_TOOL_TOKEN: ctx.toolBroker.token,
     PULLD_ALLOWED_TOOLS: allowedTools.join(','),
@@ -36,7 +37,7 @@ const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","value":<0-100>,"valueSignals":{"impact":<0-100>,"craft":<0-100>,"proof":<0-100>},"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
   reply_review_comment: '{"type":"reply_review_comment","prNumber":<int>,"commentId":<int>,"body":"<markdown>"}',
   set_labels: '{"type":"set_labels","number":<int>,"add":["<label>"],"remove":["<label>"]}',
-  propose_patch: '{"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<unified diff>","branchName":"<optional>","baseBranch":"<parent-branch>","draft":false,"targetPrNumber":<optional int>}',
+  propose_patch: '{"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<optional unified diff; auto-captured from workspace edits if omitted>","branchName":"<optional>","baseBranch":"<parent-branch>","draft":false,"targetPrNumber":<optional int>}',
   create_issue: '{"type":"create_issue","title":"<title>","body":"<markdown>","labels":["<label>"]}',
   upsert_issue: '{"type":"upsert_issue","stateKey":"<key>","title":"<title>","body":"<markdown>","state":"open"|"closed","labels":["<label>"]}',
   enable_auto_merge: '{"type":"enable_auto_merge","prNumber":<int>,"mergeMethod":"SQUASH"|"MERGE"|"REBASE"}',
@@ -107,6 +108,7 @@ export function buildDriverSystemPrompt(
     : [...allowed, 'report_harness_issue']
   const schemaLines = schemaTypes.map(type => `- ${type}: ${type === 'post_review' && classifierActive ? POST_REVIEW_SCHEMA_WITH_CLASSIFICATION : OUTPUT_SCHEMAS[type]}`)
 
+  const hasBaselineGit = job.trustTier === 'trusted' && allowed.includes('propose_patch')
   const sections: string[] = [
     'You are running inside an isolated Pulld job sandbox.',
     '',
@@ -117,7 +119,9 @@ export function buildDriverSystemPrompt(
     '',
     '## Job Context',
     ...contextLines,
-    '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
+    hasBaselineGit
+      ? '- Workspace: stripped snapshot initialized with a single baseline git commit (no upstream history). Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.'
+      : '- Workspace: stripped snapshot with no `.git` directory. Read `.pulld-diff.patch` (or `.pulld-incremental.patch` for incremental reviews) and `.pulld-context.json` first instead of running `git log` or searching parent directories.',
   ]
 
   if (job.trustTier === 'trusted' && allowedTools.length > 0 && toolDescriptors.length > 0) {
@@ -181,7 +185,7 @@ export function buildDriverSystemPrompt(
   if (allowed.includes('propose_patch')) {
     sections.push(
       '',
-      'Every `propose_patch` proposal must include a non-empty unified `diff` string (`diff --git a/... b/...`). Do not omit `diff`: the sandbox has no `.git` directory and cannot capture a workspace diff automatically.',
+      'For `propose_patch`, you may edit files natively in the workspace and omit `diff` (Pulld auto-captures the unified diff from the sealed workspace baseline), OR provide an explicit unified `diff` string (`diff --git a/... b/...`) for stacked patches.',
       'To stack PR #2 on top of PR #1, set `baseBranch` on PR #2 to PR #1\'s `branchName` (or an existing open same-repo PR\'s `headRefName`) and emit PR #1 before PR #2 in `proposals`.',
       'The daemon sandbox starts without `node_modules` or `gh` credentials. Do not download Node or pnpm tarballs or run full project builds inside scratch directories; emit `propose_patch` directly so GitHub Actions installs dependencies and runs the authoritative `verify` loop (with warm retry rounds). Only run lightweight local checks when the required binary is already on `PATH`.',
     )
@@ -198,7 +202,7 @@ export function buildDriverSystemPrompt(
 export const MALFORMED_PROPOSALS_DIAGNOSTIC = 'Malformed pulld-proposals JSON; raw output suppressed from PR comments.'
 
 export type ProposalExtractionResult
-  = | { _tag: 'Extracted', proposals: SafeOutputProposal[], recovered: boolean }
+  = | { _tag: 'Extracted', proposals: SafeOutputProposal[], recovered: boolean, rejectedReasons?: string[] }
     | { _tag: 'Empty', hadProposalsBlock: boolean, rejectedReasons?: string[] }
     | { _tag: 'Malformed', reason: string }
 
@@ -504,7 +508,58 @@ export function parseProposalsFromText(
     _tag: 'Extracted',
     proposals: validated,
     recovered: extracted.recovered,
+    ...(rejectedReasons.length > 0 ? { rejectedReasons } : {}),
   }
+}
+
+export async function extractDriverTurnProposals(
+  ctx: DriverRunContext,
+  finalText: string,
+): Promise<SafeOutputProposal[]> {
+  let workspaceDiff: string | undefined
+  if (
+    ctx.sandbox.hasBaselineGit === true
+    && ctx.trustTier === 'trusted'
+    && ctx.job.allowedOutputs.includes('propose_patch')
+  ) {
+    const diffRes = await captureWorkspaceDiff(ctx.sandbox.workspaceDir)
+    if (diffRes._tag === 'Ok' && diffRes.value.trim().length > 0) {
+      workspaceDiff = diffRes.value
+    }
+    else if (diffRes._tag === 'Err') {
+      ctx.onEvent({
+        type: 'agent.log',
+        stream: 'system',
+        summary: `Failed to capture workspace diff: ${diffRes.error.message}`,
+      })
+    }
+  }
+
+  const extracted = parseProposalsFromText(
+    finalText,
+    ctx.job.allowedOutputs,
+    workspaceDiff !== undefined ? { workspaceDiff } : undefined,
+  )
+
+  if (extracted._tag === 'Extracted') {
+    if (extracted.recovered) {
+      ctx.onEvent({
+        type: 'agent.log',
+        stream: 'system',
+        summary: 'Recovered minor JSON syntax error in pulld-proposals block.',
+      })
+    }
+    if (extracted.rejectedReasons && extracted.rejectedReasons.length > 0) {
+      ctx.onEvent({
+        type: 'agent.log',
+        stream: 'system',
+        summary: `Dropped ${extracted.rejectedReasons.length} invalid proposal(s): ${extracted.rejectedReasons.join('; ')}`,
+      })
+    }
+    return extracted.proposals
+  }
+
+  return []
 }
 
 export function extractProposalsFromText(

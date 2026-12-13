@@ -12,6 +12,7 @@ import type {
   OnboardRepoResult,
 } from './onboard.ts'
 import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, ToolDescriptor } from './protocol.ts'
+import type { SandboxBackend } from './sandbox.ts'
 import type { AnyPulldTool, PulldToolProcessRunner, PulldToolRegistry } from './tools.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
@@ -52,6 +53,7 @@ import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDescriptors } from './protocol.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
+import { detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import {
   camelToKebab,
   createBuiltinReadTools,
@@ -85,6 +87,8 @@ export interface CliDeps {
   exec?: OnboardExecFn
   toolExec?: PulldToolProcessRunner
   readFile?: OnboardReadFileFn
+  probeSandbox?: (command: string, args: string[]) => boolean
+  platform?: NodeJS.Platform
 }
 
 const DEFAULT_PROFILE_RELATIVE = join('.config', 'pulld', 'profile.yaml')
@@ -323,6 +327,8 @@ function formatEventLine(event: JobEvent): string {
       return `[seq ${event.seq}] ${event.stream}: ${event.summary}`
     case 'job.proposal':
       return `[seq ${event.seq}] proposal round=${event.round} type=${event.proposal.type}`
+    case 'job.round_ready':
+      return `[seq ${event.seq}] round ${event.round} ready${event.proposalCount !== undefined ? ` (${event.proposalCount} proposals)` : ''}`
     case 'job.verify_result':
       return `[seq ${event.seq}] verify round=${event.round} passed=${event.passed}`
     case 'job.completed':
@@ -742,16 +748,36 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         drainTimeoutMs = parsedEnvDrain * 1000
       }
 
-      let bwrapAvailable = false
-      try {
-        execFileSync('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true'], { stdio: 'ignore', timeout: 2000 })
-        bwrapAvailable = true
+      const rawEnvSandbox = env.PULLD_SANDBOX?.trim().toLowerCase()
+      if (rawEnvSandbox && rawEnvSandbox !== 'auto' && !VALID_SANDBOX_BACKENDS.has(rawEnvSandbox as SandboxBackend)) {
+        return emitError({
+          _tag: 'Configuration',
+          message: `Unsupported PULLD_SANDBOX value "${rawEnvSandbox}". Expected one of: auto, bwrap, seatbelt, docker, none.`,
+        }, command.json)
       }
-      catch {
-        // Already inside an outer bwrap sandbox or bubblewrap is unavailable.
-      }
+      const requestedSandbox: SandboxBackend | 'auto' = command.sandbox ?? (rawEnvSandbox as SandboxBackend | 'auto' | undefined) ?? 'auto'
+      const rawUnsafeNoSandbox = env.PULLD_UNSAFE_NO_SANDBOX?.trim().toLowerCase()
+      const unsafeNoSandbox = command.unsafeNoSandbox || rawUnsafeNoSandbox === '1' || rawUnsafeNoSandbox === 'true'
+      const rawOuterSandbox = env.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
+      const outerSandbox = rawOuterSandbox === '1' || rawOuterSandbox === 'true'
+      const dockerImage = command.sandboxImage ?? env.PULLD_SANDBOX_DOCKER_IMAGE?.trim()
 
-      stdout(`[pulld] Per-job bwrap isolation: ${bwrapAvailable ? 'enabled' : 'delegated (outer sandbox or unavailable)'}\n`)
+      const sandboxRes = detectSandboxBackend({
+        requested: requestedSandbox,
+        ...(deps.platform ? { platform: deps.platform } : {}),
+        ...(deps.probeSandbox ? { probeExec: deps.probeSandbox } : {}),
+        unsafeNoSandbox,
+        outerSandbox,
+      })
+      if (sandboxRes._tag === 'Err')
+        return emitError(sandboxRes.error, command.json)
+
+      const sandboxBackend = sandboxRes.value
+      const bwrapAvailable = sandboxBackend === 'bwrap'
+      const sandboxLabel = sandboxBackend === 'none'
+        ? (outerSandbox ? 'delegated (outer sandbox)' : 'DISABLED (--unsafe-no-sandbox)')
+        : sandboxBackend
+      stdout(`[pulld] Per-job sandbox isolation: ${sandboxLabel}\n`)
 
       const daemon = startPulldDaemon({
         relayUrl: relayRes.value,
@@ -762,6 +788,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         profile,
         drivers,
         bwrapAvailable,
+        sandboxBackend,
+        ...(dockerImage ? { dockerImage } : {}),
+        requireSandbox: sandboxBackend !== 'none',
+        env,
         fetch: fetchFn,
         onLog: (line) => {
           stdout(`${line}\n`)

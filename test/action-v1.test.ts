@@ -6737,4 +6737,97 @@ export default async function () {
       await rm(wsDir, { recursive: true, force: true })
     }
   })
+
+  it('triggers verify immediately on job.round_ready without waiting for the 200ms debounce timer', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-round-ready-'))
+    try {
+      const diff = 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+b\n'
+      let registeredJobId = ''
+      let proposalSentAt = 0
+      let verifyStartedAt = 0
+      let verifyCount = 0
+
+      const res = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha: 'a'.repeat(40),
+        baseRef: 'main',
+        trigger: 'manual',
+        trustTier: 'trusted',
+        prompt: 'Fix bug.',
+        allowedOutputs: ['propose_patch'],
+        verifyCommand: 'true',
+        maxVerifyRounds: 2,
+        workspaceDir: wsDir,
+        skipSnapshot: true,
+        dryRun: true,
+        relayToken: 'static-client-token',
+        onLog: () => {},
+        runVerify: async () => {
+          verifyStartedAt = Date.now()
+          verifyCount += 1
+          return { passed: true, output: 'ok' }
+        },
+        fetch: async (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+          if (url.endsWith('/v1/jobs')) {
+            const parsed = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+            registeredJobId = parsed.id
+            return new Response(JSON.stringify({
+              jobId: parsed.id,
+              state: 'queued',
+              daemonOnline: true,
+              connectedWorkers: 1,
+            }), { status: 201, headers: { 'content-type': 'application/json' } })
+          }
+          return new Response('not found', { status: 404 })
+        },
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          const origSend = sock.send.bind(sock)
+          sock.send = (data: string) => {
+            origSend(data)
+            const frame = JSON.parse(data) as Record<string, unknown>
+            if (frame._tag === 'ClientVerifyResult') {
+              queueMicrotask(() => {
+                sock.receive({ _tag: 'RelayAck', jobId: registeredJobId, kind: 'verify_result', round: 1 })
+                sock.receive({
+                  _tag: 'RelayEvent',
+                  event: { seq: 4, ts: Date.now(), jobId: registeredJobId, type: 'job.completed', status: 'succeeded' },
+                })
+              })
+            }
+          }
+          queueMicrotask(() => {
+            sock.open()
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId: registeredJobId, type: 'job.claimed', daemonId: 'd1', backend: 'claude' } })
+            proposalSentAt = Date.now()
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 2,
+                ts: Date.now(),
+                jobId: registeredJobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: { type: 'propose_patch', branchName: 'pulld/round-ready', title: 'Fix', body: 'Body', diff },
+              },
+            })
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: { seq: 3, ts: Date.now(), jobId: registeredJobId, type: 'job.round_ready', round: 1, proposalCount: 1 },
+            })
+          })
+          return sock
+        },
+      })
+
+      expect(res._tag).toBe('Ok')
+      expect(verifyCount).toBe(1)
+      expect(verifyStartedAt - proposalSentAt).toBeLessThan(150)
+    }
+    finally {
+      await rm(wsDir, { recursive: true, force: true })
+    }
+  })
 })

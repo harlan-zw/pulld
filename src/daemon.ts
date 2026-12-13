@@ -12,7 +12,7 @@ import type {
   SafeOutputType,
   ToolDescriptor,
 } from './protocol.ts'
-import type { PreparedSandbox } from './sandbox.ts'
+import type { PreparedSandbox, SandboxBackend } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -32,12 +32,13 @@ import {
   isValidToolName,
   MAX_SNAPSHOT_BYTES,
   MAX_TOOL_ARGS_BYTES,
+  MAX_TOOL_TIMEOUT_MS,
   MAX_VERIFY_OUTPUT_CHARS,
   parseJobSpec,
   parseToolResultFrame,
   PROTOCOL_VERSION,
 } from './protocol.ts'
-import { prepareJobSandbox } from './sandbox.ts'
+import { captureWorkspaceDiff, prepareJobSandbox } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
@@ -64,6 +65,9 @@ export interface PulldDaemonOptions {
   drivers: AgentDriver[]
   plugin?: PulldPlugin
   bwrapAvailable?: boolean
+  sandboxBackend?: SandboxBackend
+  dockerImage?: string
+  requireSandbox?: boolean
   env?: NodeJS.ProcessEnv
   now?: () => number
   rateLimitCooldownMs?: number
@@ -612,6 +616,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     const token = randomBytes(32).toString('hex')
     entry.toolBrokerToken = token
     const allowedSet = new Set(allowedTools)
+    const descriptorByName = new Map<string, ToolDescriptor>(
+      toolDescriptors.map(descriptor => [descriptor.name, descriptor]),
+    )
 
     const handleRequest = (req: IncomingMessage, res: ServerResponse): void => {
       const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : ''
@@ -677,15 +684,19 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
 
         const callId = randomUUID()
+        const descriptorTimeoutMs = descriptorByName.get(toolName)?.timeoutMs
+        const effectiveToolTimeoutMs = descriptorTimeoutMs !== undefined
+          ? Math.min(MAX_TOOL_TIMEOUT_MS, Math.max(1, descriptorTimeoutMs))
+          : Math.min(MAX_TOOL_TIMEOUT_MS, Math.max(1, toolCallTimeoutMs))
         const responsePromise = new Promise<ToolBrokerCallResponse>((resolveCall) => {
           const timer = setTimeout(() => {
             entry.pendingToolCalls.delete(callId)
             resolveCall({
               ok: false,
-              error: `Tool "${toolName}" timed out after ${toolCallTimeoutMs}ms.`,
+              error: `Tool "${toolName}" timed out after ${effectiveToolTimeoutMs}ms.`,
               timedOut: true,
             })
-          }, toolCallTimeoutMs)
+          }, effectiveToolTimeoutMs)
           entry.pendingToolCalls.set(callId, { resolve: resolveCall, timer })
         })
 
@@ -710,24 +721,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       })
     }
 
-    const server: Server = createServer(handleRequest)
-
-    await new Promise<void>((resolveListen, rejectListen) => {
-      server.once('error', rejectListen)
-      server.listen(0, '127.0.0.1', () => {
-        server.off('error', rejectListen)
-        resolveListen()
-      })
-    })
-
-    const addr = server.address()
-    if (!addr || typeof addr === 'string') {
-      await new Promise<void>(resolveClose => server.close(() => resolveClose()))
-      throw new Error('Failed to bind local tool broker on loopback port.')
-    }
-
     let unixServer: Server | null = null
+    let tcpServer: Server | null = null
     let socketPath: string | undefined
+    let url: string | undefined
     let fallbackSocketDir: string | undefined
 
     if (process.platform !== 'win32') {
@@ -769,6 +766,24 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       }
     }
 
+    if (!unixServer) {
+      const candidateTcpServer = createServer(handleRequest)
+      await new Promise<void>((resolveListen, rejectListen) => {
+        candidateTcpServer.once('error', rejectListen)
+        candidateTcpServer.listen(0, '127.0.0.1', () => {
+          candidateTcpServer.off('error', rejectListen)
+          resolveListen()
+        })
+      })
+      const addr = candidateTcpServer.address()
+      if (!addr || typeof addr === 'string') {
+        await new Promise<void>(resolveClose => candidateTcpServer.close(() => resolveClose()))
+        throw new Error('Failed to bind local tool broker on loopback port.')
+      }
+      tcpServer = candidateTcpServer
+      url = `http://127.0.0.1:${addr.port}`
+    }
+
     const closeServer = (srv: Server): Promise<void> =>
       new Promise<void>((resolveClose) => {
         srv.closeAllConnections?.()
@@ -777,13 +792,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
     return {
       config: {
-        url: `http://127.0.0.1:${addr.port}`,
+        ...(url !== undefined ? { url } : {}),
         ...(socketPath !== undefined ? { socketPath } : {}),
         token,
         allowedTools: [...allowedTools],
       },
       close: async () => {
-        const closing: Array<Promise<void>> = [closeServer(server)]
+        const closing: Array<Promise<void>> = []
+        if (tcpServer)
+          closing.push(closeServer(tcpServer))
         if (unixServer)
           closing.push(closeServer(unixServer))
         await Promise.all(closing)
@@ -1126,6 +1143,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         profile: effectiveProfile,
         ...(snapshotArchive ? { snapshotArchive } : {}),
         ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
+        ...(options.sandboxBackend !== undefined ? { sandboxBackend: options.sandboxBackend } : {}),
+        ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
+        ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
       })
       if (entry.cancelled) {
         if (sandboxResult._tag === 'Ok')
@@ -1193,7 +1213,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const maxVerifyRounds = job.limits.maxVerifyRounds ?? 0
 
       if (job.trustTier === 'trusted' && clampedTools.length > 0)
-        localToolBroker = await startLocalToolBroker(entry, clampedTools, clampedDescriptors)
+        localToolBroker = await startLocalToolBroker(entry, clampedTools, clampedDescriptors, sandbox.rootDir)
 
       timeoutTimer = setTimeout(() => {
         entry.timedOut = true
@@ -1310,6 +1330,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   profile: effectiveProfile,
                   ...(snapshotArchive ? { snapshotArchive } : {}),
                   ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
+                  ...(options.sandboxBackend !== undefined ? { sandboxBackend: options.sandboxBackend } : {}),
+                  ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
+                  ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
                 })
                 if (entry.cancelled) {
                   if (freshSandboxResult._tag === 'Ok')
@@ -1329,6 +1352,17 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                 }
                 sandbox = freshSandboxResult.value
                 entry.workspaceDir = sandbox.paths.workspaceDir
+
+                if (localToolBroker) {
+                  const previousBroker = localToolBroker
+                  localToolBroker = null
+                  await previousBroker.close().catch((error: unknown) => {
+                    const message = error instanceof Error ? error.message : String(error)
+                    log(`Local tool broker close failed before failover for job ${job.id}: ${message}`)
+                  })
+                  if (job.trustTier === 'trusted' && clampedTools.length > 0)
+                    localToolBroker = await startLocalToolBroker(entry, clampedTools, clampedDescriptors, sandbox.rootDir)
+                }
 
                 triedDrivers.add(nextDriver.id)
                 activeDriver = nextDriver
@@ -1365,23 +1399,96 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
         let effectiveProposals = turnValue.proposals
         const trimmedFinalText = turnValue.finalText.trim()
-        if (effectiveProposals.length === 0 && trimmedFinalText.length > 0) {
-          if (containsRawProposalsPayload(trimmedFinalText)) {
-            const extraction = parseProposalsFromText(trimmedFinalText, clampedOutputs)
-            const failureReason = extraction._tag === 'Malformed'
-              ? extraction.reason
-              : (extraction._tag === 'Empty' && extraction.rejectedReasons && extraction.rejectedReasons.length > 0
-                  ? `Structured pulld-proposals block had no valid proposals: ${extraction.rejectedReasons.join('; ')}`
-                  : undefined)
+
+        let capturedWorkspaceDiff: string | undefined
+        const ensureWorkspaceDiff = async (): Promise<string | undefined> => {
+          if (capturedWorkspaceDiff !== undefined)
+            return capturedWorkspaceDiff || undefined
+          if (sandbox?.paths.hasBaselineGit !== true || job.trustTier !== 'trusted' || !clampedOutputs.includes('propose_patch')) {
+            capturedWorkspaceDiff = ''
+            return undefined
+          }
+          const diffRes = await captureWorkspaceDiff(sandbox.workspaceDir)
+          if (diffRes._tag === 'Err') {
+            log(`Failed to capture workspace diff for job ${job.id}: ${diffRes.error.message}`)
             emitJobEvent(job.id, {
               type: 'agent.log',
               stream: 'system',
-              summary: failureReason
-                ?? 'Structured pulld-proposals block produced no publishable proposals; raw output suppressed from PR comments.',
+              summary: `Failed to capture workspace diff: ${diffRes.error.message}`,
             })
-            if (failureReason) {
-              finishWithStatus('failed', failureReason, totalUsage)
-              return
+            capturedWorkspaceDiff = ''
+            return undefined
+          }
+          capturedWorkspaceDiff = diffRes.value
+          return capturedWorkspaceDiff.trim().length > 0 ? capturedWorkspaceDiff : undefined
+        }
+
+        if (
+          effectiveProposals.length > 0
+          && !effectiveProposals.some(p => p.type === 'propose_patch')
+          && trimmedFinalText.length > 0
+          && containsRawProposalsPayload(trimmedFinalText)
+          && sandbox?.paths.hasBaselineGit === true
+          && job.trustTier === 'trusted'
+          && clampedOutputs.includes('propose_patch')
+        ) {
+          const workspaceDiff = await ensureWorkspaceDiff()
+          if (workspaceDiff) {
+            const reparsed = parseProposalsFromText(trimmedFinalText, clampedOutputs, { workspaceDiff })
+            if (reparsed._tag === 'Extracted' && reparsed.proposals.length > effectiveProposals.length) {
+              effectiveProposals = reparsed.proposals
+              if (reparsed.rejectedReasons && reparsed.rejectedReasons.length > 0) {
+                const warning = `Dropped ${reparsed.rejectedReasons.length} invalid proposal(s): ${reparsed.rejectedReasons.join('; ')}`
+                log(warning)
+                emitJobEvent(job.id, { type: 'agent.log', stream: 'system', summary: warning })
+              }
+            }
+          }
+        }
+
+        if (effectiveProposals.length === 0 && trimmedFinalText.length > 0) {
+          if (containsRawProposalsPayload(trimmedFinalText)) {
+            const workspaceDiff = await ensureWorkspaceDiff()
+            const extraction = parseProposalsFromText(
+              trimmedFinalText,
+              clampedOutputs,
+              workspaceDiff ? { workspaceDiff } : undefined,
+            )
+            if (extraction._tag === 'Extracted') {
+              effectiveProposals = extraction.proposals
+              if (extraction.recovered) {
+                emitJobEvent(job.id, {
+                  type: 'agent.log',
+                  stream: 'system',
+                  summary: 'Recovered minor JSON syntax error in pulld-proposals block.',
+                })
+              }
+              if (extraction.rejectedReasons && extraction.rejectedReasons.length > 0) {
+                const warning = `Dropped ${extraction.rejectedReasons.length} invalid proposal(s): ${extraction.rejectedReasons.join('; ')}`
+                log(warning)
+                emitJobEvent(job.id, {
+                  type: 'agent.log',
+                  stream: 'system',
+                  summary: warning,
+                })
+              }
+            }
+            else {
+              const failureReason = extraction._tag === 'Malformed'
+                ? extraction.reason
+                : (extraction._tag === 'Empty' && extraction.rejectedReasons && extraction.rejectedReasons.length > 0
+                    ? `Structured pulld-proposals block had no valid proposals: ${extraction.rejectedReasons.join('; ')}`
+                    : undefined)
+              emitJobEvent(job.id, {
+                type: 'agent.log',
+                stream: 'system',
+                summary: failureReason
+                  ?? 'Structured pulld-proposals block produced no publishable proposals; raw output suppressed from PR comments.',
+              })
+              if (failureReason) {
+                finishWithStatus('failed', failureReason, totalUsage)
+                return
+              }
             }
           }
           else if (clampedOutputs.includes('comment')) {
@@ -1408,6 +1515,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         if (proposalResult._tag === 'Err') {
           finishWithStatus('failed', proposalResult.error.message, totalUsage)
           return
+        }
+
+        if (proposalResult.value.hasPatchProposal) {
+          emitJobEvent(job.id, {
+            type: 'job.round_ready',
+            round,
+            proposalCount: effectiveProposals.length,
+          })
         }
 
         if (!proposalResult.value.hasPatchProposal || maxVerifyRounds <= 0 || !activeSessionId) {

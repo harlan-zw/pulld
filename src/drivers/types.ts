@@ -14,13 +14,17 @@ export interface DriverSandboxPaths {
   workspaceDir: string
   /** Read-only directory containing projected global rules and skills. */
   agentConfigDir: string
+  /** Per-job writable ephemeral session directory mounted into sandboxes for multi-round verify resume. */
+  sessionDir?: string
+  /** True when workspaceDir was initialized with a sealed baseline git commit for auto diff capture. */
+  hasBaselineGit?: boolean
   /** Optional path to a generated PreToolUse / path-guard hook or settings JSON. */
   guardScriptPath?: string
   /** Optional path to strict MCP JSON config (populated only for trusted jobs with allowlisted MCPs). */
   mcpConfigPath?: string
   /** Effective allowlisted MCP servers for this job (empty for untrusted jobs). */
   mcps: Record<string, McpServerConfig>
-  /** Optional wrapper function that wraps [binary, ...args] inside bwrap for OS-level isolation. */
+  /** Optional wrapper function that wraps [binary, ...args] inside an OS sandbox (bwrap, seatbelt, or docker). */
   wrapCommand?: (command: string, args: string[], env: Record<string, string>) => {
     command: string
     args: string[]
@@ -29,7 +33,7 @@ export interface DriverSandboxPaths {
 }
 
 export interface DriverToolBrokerConfig {
-  url: string
+  url?: string
   socketPath?: string
   token: string
   allowedTools: readonly string[]

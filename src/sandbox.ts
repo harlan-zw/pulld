@@ -2,7 +2,7 @@ import type { DriverSandboxPaths } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
 import {
   chmod,
@@ -401,10 +401,130 @@ process.exit(0)
 `
 }
 
+export type SandboxBackend = 'bwrap' | 'seatbelt' | 'docker' | 'none'
+
+export const VALID_SANDBOX_BACKENDS = new Set<SandboxBackend>(['bwrap', 'seatbelt', 'docker', 'none'])
+
+export const DEFAULT_SANDBOX_DOCKER_IMAGE = 'pulld-daemon:latest'
+
+export interface DetectSandboxBackendOptions {
+  requested?: SandboxBackend | 'auto'
+  platform?: NodeJS.Platform
+  probeExec?: (command: string, args: string[]) => boolean
+  unsafeNoSandbox?: boolean
+  outerSandbox?: boolean
+}
+
+function defaultSandboxProbe(command: string, args: string[]): boolean {
+  try {
+    execFileSync(command, args, { stdio: 'ignore', timeout: 2000 })
+    return true
+  }
+  catch {
+    return false
+  }
+}
+
+export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}): Result<SandboxBackend, TaskFailure> {
+  const requested = options.requested ?? 'auto'
+  const platform = options.platform ?? process.platform
+  const probe = options.probeExec ?? defaultSandboxProbe
+  const unsafeNoSandbox = options.unsafeNoSandbox === true
+  const outerSandbox = options.outerSandbox === true
+
+  if (requested === 'none') {
+    if (unsafeNoSandbox || outerSandbox)
+      return ok('none')
+    return err({
+      _tag: 'Configuration',
+      message: 'Sandbox backend "none" requires --unsafe-no-sandbox (or PULLD_UNSAFE_NO_SANDBOX=1) or PULLD_OUTER_SANDBOX=1.',
+    })
+  }
+
+  if (requested === 'bwrap') {
+    if (platform !== 'linux') {
+      return err({
+        _tag: 'Configuration',
+        message: 'Bubblewrap (bwrap) sandbox is only supported on Linux. Use --sandbox seatbelt on macOS or --sandbox docker.',
+      })
+    }
+    if (probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+      return ok('bwrap')
+    return err({
+      _tag: 'Configuration',
+      message: 'Requested sandbox backend "bwrap" is unavailable. Install bubblewrap or run inside an outer sandbox with PULLD_OUTER_SANDBOX=1.',
+    })
+  }
+
+  if (requested === 'seatbelt') {
+    if (platform !== 'darwin') {
+      return err({
+        _tag: 'Configuration',
+        message: 'Seatbelt (sandbox-exec) sandbox is only supported on macOS. Use --sandbox bwrap on Linux or --sandbox docker.',
+      })
+    }
+    if (probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
+      return ok('seatbelt')
+    return err({
+      _tag: 'Configuration',
+      message: 'Requested sandbox backend "seatbelt" (sandbox-exec) is unavailable on this host.',
+    })
+  }
+
+  if (requested === 'docker') {
+    if (probe('docker', ['info', '--format', '{{.ServerVersion}}']))
+      return ok('docker')
+    return err({
+      _tag: 'Configuration',
+      message: 'Requested sandbox backend "docker" is unavailable. Start the Docker daemon or choose another sandbox backend.',
+    })
+  }
+
+  // requested === 'auto'
+  if (outerSandbox)
+    return ok('none')
+
+  if (platform === 'linux' && probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+    return ok('bwrap')
+
+  if (platform === 'darwin' && probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
+    return ok('seatbelt')
+
+  if (unsafeNoSandbox)
+    return ok('none')
+
+  return err({
+    _tag: 'Configuration',
+    message: 'No OS sandbox is available. Install bubblewrap (Linux), run on macOS with sandbox-exec, use --sandbox docker, or set PULLD_OUTER_SANDBOX=1 inside a hardened container. Pass --unsafe-no-sandbox (or PULLD_UNSAFE_NO_SANDBOX=1) only for local development.',
+  })
+}
+
 export interface BwrapOptions {
   workspaceDir: string
   agentConfigDir: string
+  sessionDir?: string
   trustTier: TrustTier
+  extraRoBinds?: ReadonlyArray<{ host: string, guest?: string }>
+  writableAuthDirs?: ReadonlyArray<string>
+  unshareNet?: boolean
+}
+
+export interface SeatbeltOptions {
+  workspaceDir: string
+  agentConfigDir: string
+  sessionDir?: string
+  trustTier: TrustTier
+  writableAuthDirs?: ReadonlyArray<string>
+  unshareNet?: boolean
+  homeDir?: string
+}
+
+export interface DockerSandboxOptions {
+  workspaceDir: string
+  agentConfigDir: string
+  sessionDir?: string
+  trustTier: TrustTier
+  dockerImage?: string
   extraRoBinds?: ReadonlyArray<{ host: string, guest?: string }>
   writableAuthDirs?: ReadonlyArray<string>
   unshareNet?: boolean
@@ -526,6 +646,15 @@ export function buildBwrapCommand(
   const coveredPrefixes = [...boundRoPrefixes, resolvedWorkspace, resolvedAgentConfig]
   const protectedRoots = [resolvedWorkspace, resolvedAgentConfig]
 
+  if (options.sessionDir && options.sessionDir.trim().length > 0) {
+    const resolvedSession = resolve(options.sessionDir)
+    if (resolvedSession !== '/' && resolvedSession !== resolvedHome) {
+      bwrapArgs.push('--bind', resolvedSession, resolvedSession)
+      coveredPrefixes.push(resolvedSession)
+      protectedRoots.push(resolvedSession)
+    }
+  }
+
   if (options.extraRoBinds) {
     for (const bind of options.extraRoBinds) {
       const hostPath = resolve(bind.host)
@@ -583,17 +712,342 @@ export function buildBwrapCommand(
   }
 }
 
+const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.config/gh',
+  '.config/pulld/daemon.env',
+  '.git-credentials',
+  '.gitconfig',
+  '.netrc',
+]
+
+function escapeSeatbeltString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+}
+
+export function buildSeatbeltProfile(options: SeatbeltOptions): string {
+  const resolvedHome = resolve(options.homeDir ?? getEffectiveHome())
+  const resolvedWorkspace = resolve(options.workspaceDir)
+  const resolvedTemp = resolve(tmpdir())
+
+  const writableSubpaths = new Set<string>([
+    resolvedWorkspace,
+    '/tmp',
+    '/private/tmp',
+    '/dev',
+    resolvedTemp,
+  ])
+
+  const tryAddRealpath = (candidate: string): void => {
+    try {
+      const real = realpathSync(candidate)
+      if (real !== '/' && real !== resolvedHome)
+        writableSubpaths.add(real)
+    }
+    catch {
+      // Path may not exist yet (e.g. unit test fixtures); lexical path is still included.
+    }
+  }
+  tryAddRealpath(resolvedWorkspace)
+  tryAddRealpath(resolvedTemp)
+
+  if (options.sessionDir && options.sessionDir.trim().length > 0) {
+    const resolvedSession = resolve(options.sessionDir)
+    if (resolvedSession !== '/' && resolvedSession !== resolvedHome) {
+      writableSubpaths.add(resolvedSession)
+      tryAddRealpath(resolvedSession)
+    }
+  }
+
+  if (options.writableAuthDirs) {
+    for (const authDir of options.writableAuthDirs) {
+      const resolvedAuth = resolve(authDir)
+      if (resolvedAuth === '/' || resolvedAuth === resolvedHome)
+        continue
+      writableSubpaths.add(resolvedAuth)
+      tryAddRealpath(resolvedAuth)
+    }
+  }
+
+  const lines: string[] = [
+    '(version 1)',
+    '(allow default)',
+    '(deny file-read*',
+  ]
+
+  for (const relPath of SEATBELT_DENIED_HOME_SUBPATHS) {
+    const fullPath = join(resolvedHome, relPath)
+    lines.push(`  (subpath "${escapeSeatbeltString(fullPath)}")`)
+  }
+  lines.push(')')
+
+  if (options.unshareNet === true)
+    lines.push('(deny network*)')
+
+  lines.push('(deny file-write*)')
+  lines.push('(allow file-write*')
+  for (const subpath of writableSubpaths)
+    lines.push(`  (subpath "${escapeSeatbeltString(subpath)}")`)
+  lines.push(')')
+
+  return `${lines.join('\n')}\n`
+}
+
+export function buildSeatbeltCommand(
+  profilePath: string,
+  command: string,
+  args: string[],
+  env: Record<string, string>,
+): { command: string, args: string[], env: Record<string, string> } {
+  return {
+    command: 'sandbox-exec',
+    args: ['-f', resolve(profilePath), command, ...args],
+    env: { ...env },
+  }
+}
+
+const DOCKER_EXCLUDED_HOST_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'PWD',
+  'OLDPWD',
+])
+
+export function buildDockerCommand(
+  options: DockerSandboxOptions,
+  command: string,
+  args: string[],
+  env: Record<string, string>,
+): { command: string, args: string[], env: Record<string, string> } {
+  const resolvedWorkspace = resolve(options.workspaceDir)
+  const resolvedAgentConfig = resolve(options.agentConfigDir)
+  const resolvedHome = resolve(getEffectiveHome())
+  const image = options.dockerImage?.trim() || DEFAULT_SANDBOX_DOCKER_IMAGE
+
+  const dockerArgs: string[] = [
+    'run',
+    '--rm',
+    '-i',
+    '--read-only',
+    '--cap-drop=ALL',
+    '--security-opt=no-new-privileges',
+    '--tmpfs',
+    '/tmp:rw,noexec,nosuid',
+  ]
+
+  if (options.unshareNet === true)
+    dockerArgs.push('--network=none')
+
+  dockerArgs.push('-v', `${resolvedWorkspace}:${resolvedWorkspace}:rw`)
+  dockerArgs.push('-v', `${resolvedAgentConfig}:${resolvedAgentConfig}:ro`)
+
+  if (options.sessionDir && options.sessionDir.trim().length > 0) {
+    const resolvedSession = resolve(options.sessionDir)
+    if (resolvedSession !== '/' && resolvedSession !== resolvedHome)
+      dockerArgs.push('-v', `${resolvedSession}:${resolvedSession}:rw`)
+  }
+
+  if (options.extraRoBinds) {
+    for (const bind of options.extraRoBinds) {
+      const hostPath = resolve(bind.host)
+      if (hostPath === '/' || hostPath === resolvedHome)
+        continue
+      const guestPath = bind.guest ? resolve(bind.guest) : hostPath
+      dockerArgs.push('-v', `${hostPath}:${guestPath}:ro`)
+    }
+  }
+
+  if (options.writableAuthDirs) {
+    for (const authDir of options.writableAuthDirs) {
+      const resolvedAuth = resolve(authDir)
+      if (resolvedAuth === '/' || resolvedAuth === resolvedHome)
+        continue
+      dockerArgs.push('-v', `${resolvedAuth}:${resolvedAuth}:rw`)
+    }
+  }
+
+  const toolSocketPath = env.PULLD_TOOL_SOCKET?.trim()
+  if (
+    toolSocketPath
+    && !toolSocketPath.includes('\0')
+    && isAbsolute(toolSocketPath)
+    && isPermittedHostPath(toolSocketPath)
+    && existsSync(toolSocketPath)
+  ) {
+    const resolvedSocket = resolve(toolSocketPath)
+    dockerArgs.push('-v', `${resolvedSocket}:${resolvedSocket}:rw`)
+  }
+
+  for (const [key, value] of Object.entries(env)) {
+    if (DOCKER_EXCLUDED_HOST_ENV_KEYS.has(key))
+      continue
+    dockerArgs.push('-e', `${key}=${value}`)
+  }
+
+  dockerArgs.push('-w', resolvedWorkspace, image, command, ...args)
+
+  return {
+    command: 'docker',
+    args: dockerArgs,
+    env: { ...env },
+  }
+}
+
+function buildIsolatedGitEnv(): Record<string, string> {
+  const clean: Record<string, string> = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined)
+      continue
+    if (
+      key === 'GIT_DIR'
+      || key === 'GIT_WORK_TREE'
+      || key === 'GIT_INDEX_FILE'
+      || key === 'GIT_OBJECT_DIRECTORY'
+      || key === 'GIT_ALTERNATE_OBJECT_DIRECTORIES'
+      || key === 'GIT_COMMON_DIR'
+      || key === 'GIT_CONFIG_PARAMETERS'
+      || key === 'GIT_CONFIG_COUNT'
+    ) {
+      continue
+    }
+    clean[key] = value
+  }
+  clean.GIT_CONFIG_NOSYSTEM = '1'
+  clean.GIT_CONFIG_GLOBAL = '/dev/null'
+  clean.GIT_TERMINAL_PROMPT = '0'
+  return clean
+}
+
+async function initSealedBaselineGit(workspaceDir: string): Promise<Result<void, TaskFailure>> {
+  const gitEnv = buildIsolatedGitEnv()
+  const runGit = (gitArgs: string[]): Promise<Result<string, TaskFailure>> =>
+    execFileAsync('git', gitArgs, {
+      cwd: workspaceDir,
+      env: gitEnv,
+      encoding: 'utf8',
+      maxBuffer: 4 * 1024 * 1024,
+    }).then(
+      res => ok(res.stdout),
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        return err<TaskFailure>({
+          _tag: 'Transient',
+          message: `Failed to initialize sealed baseline git repository: ${message}`,
+        })
+      },
+    )
+
+  await rm(join(workspaceDir, '.git'), { recursive: true, force: true })
+
+  const initRes = await runGit(['init', '-q'])
+  if (initRes._tag === 'Err')
+    return initRes
+
+  await rm(join(workspaceDir, '.git', 'hooks'), { recursive: true, force: true })
+
+  const excludeDir = join(workspaceDir, '.git', 'info')
+  await mkdir(excludeDir, { recursive: true })
+  await writeFile(join(excludeDir, 'exclude'), '.pulld-*\n', 'utf8')
+
+  for (const configArgs of [
+    ['config', 'core.hooksPath', '/dev/null'],
+    ['config', 'commit.gpgsign', 'false'],
+    ['config', 'user.name', 'pulld'],
+    ['config', 'user.email', 'pulld@localhost'],
+  ]) {
+    const cfgRes = await runGit(configArgs)
+    if (cfgRes._tag === 'Err')
+      return cfgRes
+  }
+
+  const addRes = await runGit(['-c', 'core.hooksPath=/dev/null', 'add', '-A'])
+  if (addRes._tag === 'Err')
+    return addRes
+
+  const commitRes = await runGit([
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'commit.gpgsign=false',
+    'commit',
+    '-qm',
+    'pulld-baseline',
+    '--no-verify',
+    '--no-gpg-sign',
+    '--allow-empty',
+  ])
+  if (commitRes._tag === 'Err')
+    return commitRes
+
+  return ok(undefined)
+}
+
+export async function captureWorkspaceDiff(workspaceDir: string): Promise<Result<string, TaskFailure>> {
+  const resolvedWorkspace = resolve(workspaceDir)
+  if (!existsSync(join(resolvedWorkspace, '.git')))
+    return ok('')
+
+  const gitEnv = buildIsolatedGitEnv()
+  const addIntent = await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'add', '-N', '.'], {
+    cwd: resolvedWorkspace,
+    env: gitEnv,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+  }).then(
+    () => ok(undefined),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      return err<TaskFailure>({
+        _tag: 'Transient',
+        message: `Failed to stage untracked workspace files for diff capture: ${message}`,
+      })
+    },
+  )
+  if (addIntent._tag === 'Err')
+    return addIntent
+
+  return execFileAsync(
+    'git',
+    ['-c', 'core.hooksPath=/dev/null', 'diff', 'HEAD', '--', '.', ':(exclude).pulld-*'],
+    {
+      cwd: resolvedWorkspace,
+      env: gitEnv,
+      encoding: 'utf8',
+      maxBuffer: 4 * 1024 * 1024,
+    },
+  ).then(
+    res => ok(res.stdout),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      return err<TaskFailure>({
+        _tag: 'Transient',
+        message: `Failed to capture workspace diff: ${message}`,
+      })
+    },
+  )
+}
+
 export interface PrepareSandboxOptions {
   job: JobSpec
   profile: DaemonProfile
   snapshotArchive?: Buffer
   bwrapAvailable?: boolean
+  sandboxBackend?: SandboxBackend
+  dockerImage?: string
+  requireSandbox?: boolean
   baseTempDir?: string
 }
 
 export interface PreparedSandbox {
+  rootDir: string
   paths: DriverSandboxPaths
   workspaceDir: string
+  sandboxBackend: SandboxBackend
   cleanup: () => Promise<void>
 }
 
@@ -711,11 +1165,22 @@ async function projectHostPaths(
 export async function prepareJobSandbox(
   options: PrepareSandboxOptions,
 ): Promise<Result<PreparedSandbox, TaskFailure>> {
+  const effectiveBackend: SandboxBackend = options.sandboxBackend
+    ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')
+
+  if (options.requireSandbox === true && effectiveBackend === 'none') {
+    return err({
+      _tag: 'Configuration',
+      message: 'OS sandbox is required to run jobs, but sandboxBackend is "none".',
+    })
+  }
+
   const baseTemp = options.baseTempDir ? resolve(options.baseTempDir) : tmpdir()
   await mkdir(baseTemp, { recursive: true })
   const rootDir = await mkdtemp(join(baseTemp, 'pulld-job-'))
   const workspaceDir = join(rootDir, 'workspace')
   const agentConfigDir = join(rootDir, 'agent-config')
+  const sessionDir = join(rootDir, 'session')
 
   const cleanup = async (): Promise<void> => {
     await rm(rootDir, { recursive: true, force: true })
@@ -724,6 +1189,7 @@ export async function prepareJobSandbox(
   const setup = async (): Promise<Result<PreparedSandbox, TaskFailure>> => {
     await mkdir(workspaceDir, { recursive: true, mode: 0o700 })
     await mkdir(agentConfigDir, { recursive: true, mode: 0o700 })
+    await mkdir(sessionDir, { recursive: true, mode: 0o700 })
 
     if (options.snapshotArchive && options.snapshotArchive.length > 0) {
       if (options.snapshotArchive.length > MAX_SNAPSHOT_BYTES) {
@@ -768,6 +1234,14 @@ export async function prepareJobSandbox(
       await stripUntrustedWorkspaceArtifacts(workspaceDir)
     }
 
+    let hasBaselineGit = false
+    if (options.job.trustTier === 'trusted' && options.job.allowedOutputs.includes('propose_patch')) {
+      const gitInitRes = await initSealedBaselineGit(workspaceDir)
+      if (gitInitRes._tag === 'Err')
+        return gitInitRes
+      hasBaselineGit = true
+    }
+
     await projectHostPaths(options.profile.globalRules, join(agentConfigDir, 'rules'))
     await projectHostPaths(options.profile.skills, join(agentConfigDir, 'skills'))
 
@@ -778,20 +1252,48 @@ export async function prepareJobSandbox(
     const repoFullName = `${options.job.repo.owner}/${options.job.repo.name}`
     const mcps = resolveRepoMcps(options.profile, repoFullName, options.job.trustTier)
     const mcpConfigPath = join(agentConfigDir, 'mcp.json')
-    await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcps }, null, 2), { mode: 0o644 })
+    await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcps }, null, 2), { mode: 0o600 })
+    await chmod(mcpConfigPath, 0o600)
 
-    const wrapCommand = options.bwrapAvailable === true
-      ? (command: string, args: string[], env: Record<string, string>) =>
-          buildBwrapCommand({
-            workspaceDir,
-            agentConfigDir,
-            trustTier: options.job.trustTier,
-          }, command, args, env)
-      : undefined
+    let wrapCommand: DriverSandboxPaths['wrapCommand']
+    if (effectiveBackend === 'bwrap') {
+      wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
+        buildBwrapCommand({
+          workspaceDir,
+          agentConfigDir,
+          sessionDir,
+          trustTier: options.job.trustTier,
+        }, command, args, env)
+    }
+    else if (effectiveBackend === 'seatbelt') {
+      const seatbeltProfilePath = join(agentConfigDir, 'seatbelt.sb')
+      const profileContent = buildSeatbeltProfile({
+        workspaceDir,
+        agentConfigDir,
+        sessionDir,
+        trustTier: options.job.trustTier,
+      })
+      await writeFile(seatbeltProfilePath, profileContent, { mode: 0o600 })
+      await chmod(seatbeltProfilePath, 0o600)
+      wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
+        buildSeatbeltCommand(seatbeltProfilePath, command, args, env)
+    }
+    else if (effectiveBackend === 'docker') {
+      wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
+        buildDockerCommand({
+          workspaceDir,
+          agentConfigDir,
+          sessionDir,
+          trustTier: options.job.trustTier,
+          ...(options.dockerImage ? { dockerImage: options.dockerImage } : {}),
+        }, command, args, env)
+    }
 
     const paths: DriverSandboxPaths = {
       workspaceDir,
       agentConfigDir,
+      sessionDir,
+      hasBaselineGit,
       guardScriptPath,
       mcpConfigPath,
       mcps,
@@ -799,8 +1301,10 @@ export async function prepareJobSandbox(
     }
 
     return ok({
+      rootDir,
       paths,
       workspaceDir,
+      sandboxBackend: effectiveBackend,
       cleanup,
     })
   }

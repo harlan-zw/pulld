@@ -1,0 +1,372 @@
+import type { DaemonDriverStatus } from '../protocol.ts'
+import type { Result, TaskFailure, Usage } from '../types.ts'
+import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
+import { randomUUID } from 'node:crypto'
+import { redactSecrets } from '../scrubber.ts'
+import { err, isPlainObject, ok } from '../types.ts'
+import { isContentPolicyRefusal } from './errors.ts'
+import { extractDriverTurnProposals, formatVerifyFeedbackPrompt } from './proposals.ts'
+
+export interface HttpDriverOptions {
+  baseUrl?: string
+  apiKey?: string
+  model?: string
+  env?: NodeJS.ProcessEnv
+  fetch?: typeof globalThis.fetch
+}
+
+interface ChatMessage {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+}
+
+const MAX_LOG_SUMMARY_CHARS = 2000
+const MAX_SESSIONS = 64
+const PROBE_TIMEOUT_MS = 5_000
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function truncateSummary(text: string): string {
+  const redacted = redactSecrets(text).replace(/[\r\n]+/g, ' ').trim()
+  if (redacted.length <= MAX_LOG_SUMMARY_CHARS)
+    return redacted
+  return `${redacted.slice(0, MAX_LOG_SUMMARY_CHARS - 3)}...`
+}
+
+function normalizeHttpBaseUrl(raw: string | undefined): Result<string, TaskFailure> {
+  const trimmed = raw?.trim() ?? ''
+  if (!trimmed)
+    return err({ _tag: 'Configuration', message: 'Set PULLD_HTTP_BASE_URL or OLLAMA_HOST to enable the HTTP driver.' })
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`
+  let parsed: URL
+  try {
+    parsed = new URL(withScheme)
+  }
+  catch {
+    return err({ _tag: 'Configuration', message: `Invalid HTTP driver base URL: "${trimmed}".` })
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    return err({ _tag: 'Configuration', message: `Unsupported HTTP driver protocol "${parsed.protocol}". Use http:// or https://.` })
+  return ok(parsed.toString().replace(/\/+$/, ''))
+}
+
+function resolveCompletionsUrl(baseUrl: string): string {
+  if (/\/chat\/completions$/i.test(baseUrl))
+    return baseUrl
+  if (/\/v1$/i.test(baseUrl))
+    return `${baseUrl}/chat/completions`
+  return `${baseUrl}/v1/chat/completions`
+}
+
+function resolveModelsProbeUrl(baseUrl: string): string {
+  if (/\/chat\/completions$/i.test(baseUrl))
+    return baseUrl.replace(/\/chat\/completions$/i, '/models')
+  if (/\/v1$/i.test(baseUrl))
+    return `${baseUrl}/models`
+  return `${baseUrl}/v1/models`
+}
+
+function formatEndpointLabel(baseUrl: string): string {
+  try {
+    const parsed = new URL(baseUrl)
+    return `${parsed.origin}${parsed.pathname === '/' ? '' : parsed.pathname}`
+  }
+  catch {
+    return 'configured endpoint'
+  }
+}
+
+function parseHttpUsage(payload: Record<string, unknown>): Usage | undefined {
+  const raw = isPlainObject(payload.usage) ? payload.usage : null
+  if (!raw)
+    return undefined
+  const input = isNonNegativeInt(raw.prompt_tokens)
+    ? raw.prompt_tokens
+    : isNonNegativeInt(raw.input_tokens)
+      ? raw.input_tokens
+      : null
+  const output = isNonNegativeInt(raw.completion_tokens)
+    ? raw.completion_tokens
+    : isNonNegativeInt(raw.output_tokens)
+      ? raw.output_tokens
+      : null
+  if (input === null || output === null)
+    return undefined
+  const promptDetails = isPlainObject(raw.prompt_tokens_details) ? raw.prompt_tokens_details : null
+  const cached = promptDetails && isNonNegativeInt(promptDetails.cached_tokens)
+    ? promptDetails.cached_tokens
+    : isNonNegativeInt(raw.cached_tokens)
+      ? raw.cached_tokens
+      : 0
+  return {
+    inputTokens: input,
+    outputTokens: output,
+    ...(cached > 0 ? { cachedInputTokens: cached } : {}),
+    costUsd: null,
+  }
+}
+
+function extractMessageContent(message: Record<string, unknown>): string {
+  if (typeof message.content === 'string')
+    return message.content
+  if (Array.isArray(message.content)) {
+    const parts: string[] = []
+    for (const part of message.content) {
+      if (typeof part === 'string')
+        parts.push(part)
+      else if (isPlainObject(part) && typeof part.text === 'string')
+        parts.push(part.text)
+    }
+    return parts.join('')
+  }
+  return ''
+}
+
+function extractErrorMessage(bodyText: string): string {
+  const trimmed = bodyText.trim()
+  if (!trimmed)
+    return ''
+  try {
+    const parsed = JSON.parse(trimmed) as unknown
+    if (isPlainObject(parsed)) {
+      if (isPlainObject(parsed.error) && typeof parsed.error.message === 'string')
+        return parsed.error.message.trim()
+      if (typeof parsed.error === 'string')
+        return parsed.error.trim()
+      if (typeof parsed.message === 'string')
+        return parsed.message.trim()
+    }
+  }
+  catch {
+    // Non-JSON error body; fall back to raw text.
+  }
+  return trimmed.slice(0, 500)
+}
+
+function classifyHttpErrorStatus(status: number, diagnostic: string): Result<never, TaskFailure> {
+  const clean = redactSecrets(diagnostic).trim()
+  if (isContentPolicyRefusal(clean))
+    return err({ _tag: 'ContentPolicy', message: 'HTTP provider refused the request under its content policy.' })
+  if (status === 401 || status === 403)
+    return err({ _tag: 'Authorization', message: `HTTP provider authentication failed (HTTP ${status}). Check PULLD_HTTP_API_KEY.` })
+  if (status === 429)
+    return err({ _tag: 'Capacity', message: 'HTTP provider reached its rate or usage limit (HTTP 429). Retry later.' })
+  if (status >= 500 || status === 408)
+    return err({ _tag: 'Transient', message: `HTTP provider returned HTTP ${status}${clean ? `: ${clean}` : '.'}` })
+  if (status === 400 || status === 404 || status === 422)
+    return err({ _tag: 'Configuration', message: `HTTP provider rejected the request (HTTP ${status})${clean ? `: ${clean}` : '.'}` })
+  return err({ _tag: 'Permanent', message: clean || `HTTP provider failed with HTTP ${status}.` })
+}
+
+/**
+ * OpenAI-compatible / Ollama HTTP agent driver.
+ *
+ * Speaks standard `/v1/chat/completions` against an operator-configured local open-weight
+ * server (such as Ollama) or paid API endpoint. Never reads host CLI OAuth tokens or
+ * proxies consumer subscriptions (see COMPLIANCE.md).
+ */
+export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
+  const baseEnv = options.env ?? process.env
+  const fetchImpl = options.fetch ?? globalThis.fetch
+  const sessions = new Map<string, ChatMessage[]>()
+
+  const rememberSession = (sessionId: string, messages: ChatMessage[]): void => {
+    if (sessions.size >= MAX_SESSIONS && !sessions.has(sessionId)) {
+      const oldestKey = sessions.keys().next().value
+      if (oldestKey !== undefined)
+        sessions.delete(oldestKey)
+    }
+    sessions.set(sessionId, messages)
+  }
+
+  const resolveBaseUrl = (): Result<string, TaskFailure> =>
+    normalizeHttpBaseUrl(options.baseUrl ?? baseEnv.PULLD_HTTP_BASE_URL ?? baseEnv.OLLAMA_HOST)
+
+  const resolveApiKey = (): string | undefined => {
+    const raw = (options.apiKey ?? baseEnv.PULLD_HTTP_API_KEY ?? baseEnv.PULLD_API_KEY)?.trim()
+    return raw && raw.length > 0 ? raw : undefined
+  }
+
+  const resolveModel = (ctx: DriverRunContext): string | undefined => {
+    const raw = (ctx.model ?? ctx.job.model ?? options.model ?? baseEnv.PULLD_HTTP_MODEL ?? baseEnv.OLLAMA_MODEL)?.trim()
+    return raw && raw.length > 0 ? raw : undefined
+  }
+
+  const executeTurn = async (
+    ctx: DriverRunContext,
+    messages: ChatMessage[],
+    sessionId: string,
+  ): Promise<Result<DriverTurnResult, TaskFailure>> => {
+    if (ctx.signal.aborted)
+      return err({ _tag: 'Permanent', message: 'HTTP turn was cancelled before starting.' })
+
+    const baseUrlRes = resolveBaseUrl()
+    if (baseUrlRes._tag === 'Err')
+      return baseUrlRes
+
+    const model = resolveModel(ctx)
+    if (!model) {
+      return err({
+        _tag: 'Configuration',
+        message: 'HTTP driver requires a model (set job model, PULLD_HTTP_MODEL, or OLLAMA_MODEL).',
+      })
+    }
+
+    const endpointUrl = resolveCompletionsUrl(baseUrlRes.value)
+    const apiKey = resolveApiKey()
+    const timeoutMs = Math.max(1, ctx.job.limits.timeoutSec) * 1000
+    const timeoutSignal = AbortSignal.timeout(timeoutMs)
+    const combinedSignal = AbortSignal.any([ctx.signal, timeoutSignal])
+
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      'accept': 'application/json',
+      ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+    }
+
+    const responseRes = await Promise.resolve()
+      .then(() => fetchImpl(endpointUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ model, messages }),
+        signal: combinedSignal,
+      }))
+      .then(ok, (error: unknown) => {
+        if (ctx.signal.aborted)
+          return err<TaskFailure>({ _tag: 'Permanent', message: 'HTTP turn was cancelled.' })
+        if (timeoutSignal.aborted)
+          return err<TaskFailure>({ _tag: 'Transient', message: 'HTTP turn timed out.' })
+        const message = error instanceof Error ? error.message : String(error)
+        return err<TaskFailure>({ _tag: 'Transient', message: `HTTP provider request failed: ${redactSecrets(message)}` })
+      })
+    if (responseRes._tag === 'Err')
+      return responseRes
+
+    const response = responseRes.value
+    const bodyText = await response.text().catch(() => '')
+    if (!response.ok)
+      return classifyHttpErrorStatus(response.status, extractErrorMessage(bodyText))
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(bodyText) as unknown
+    }
+    catch {
+      return err({ _tag: 'Transient', message: 'HTTP provider returned invalid JSON.' })
+    }
+
+    if (!isPlainObject(parsed))
+      return err({ _tag: 'Transient', message: 'HTTP provider returned a non-object JSON payload.' })
+
+    const usage = parseHttpUsage(parsed)
+    const choices = Array.isArray(parsed.choices) ? parsed.choices : []
+    const firstChoice = choices.length > 0 && isPlainObject(choices[0]) ? choices[0] : null
+    if (!firstChoice)
+      return err({ _tag: 'Transient', message: 'HTTP provider response contained no completion choices.', ...(usage ? { usage } : {}) })
+
+    const finishReason = typeof firstChoice.finish_reason === 'string' ? firstChoice.finish_reason.trim().toLowerCase() : ''
+    if (finishReason === 'content_filter')
+      return err({ _tag: 'ContentPolicy', message: 'HTTP provider refused the request under its content policy.', ...(usage ? { usage } : {}) })
+
+    const messageObj = isPlainObject(firstChoice.message) ? firstChoice.message : null
+    const finalText = (messageObj ? extractMessageContent(messageObj) : '').trim()
+
+    if (finalText.length > 0) {
+      ctx.onEvent({
+        type: 'agent.log',
+        stream: 'text',
+        summary: truncateSummary(finalText),
+      })
+    }
+
+    rememberSession(sessionId, [...messages, { role: 'assistant', content: finalText }])
+
+    const proposals = await extractDriverTurnProposals(ctx, finalText)
+
+    return ok({
+      sessionId,
+      proposals,
+      finalText,
+      ...(usage !== undefined ? { usage } : {}),
+    })
+  }
+
+  return {
+    id: 'http',
+    async probe(signal?: AbortSignal): Promise<DaemonDriverStatus> {
+      if (signal?.aborted)
+        return { kind: 'http', id: 'http', ready: false, detail: 'Probe cancelled.' }
+
+      const baseUrlRes = resolveBaseUrl()
+      if (baseUrlRes._tag === 'Err')
+        return { kind: 'http', id: 'http', ready: false, detail: baseUrlRes.error.message }
+
+      const probeUrl = resolveModelsProbeUrl(baseUrlRes.value)
+      const apiKey = resolveApiKey()
+      const timeoutSignal = AbortSignal.timeout(PROBE_TIMEOUT_MS)
+      const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+      const headers: Record<string, string> = {
+        accept: 'application/json',
+        ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+      }
+
+      const checkEndpoint = async (url: string): Promise<Result<Response, string>> =>
+        Promise.resolve()
+          .then(() => fetchImpl(url, { method: 'GET', headers, signal: combinedSignal }))
+          .then(ok, (error: unknown) => {
+            if (signal?.aborted)
+              return err('Probe cancelled.')
+            if (timeoutSignal.aborted)
+              return err('HTTP endpoint probe timed out.')
+            const message = error instanceof Error ? error.message : String(error)
+            return err(`Cannot reach HTTP endpoint: ${redactSecrets(message)}`)
+          })
+
+      let res = await checkEndpoint(probeUrl)
+      if (res._tag === 'Ok' && res.value.status === 404 && !/\/v1(?:\/chat\/completions)?$/i.test(baseUrlRes.value)) {
+        // Ollama older servers expose /api/tags even when /v1/models is absent.
+        res = await checkEndpoint(`${baseUrlRes.value}/api/tags`)
+      }
+
+      if (res._tag === 'Err')
+        return { kind: 'http', id: 'http', ready: false, detail: res.error.slice(0, 256) }
+
+      if (res.value.ok) {
+        return {
+          kind: 'http',
+          id: 'http',
+          ready: true,
+          detail: `Reachable (${formatEndpointLabel(baseUrlRes.value)}).`,
+        }
+      }
+      if (res.value.status === 401 || res.value.status === 403)
+        return { kind: 'http', id: 'http', ready: false, detail: `HTTP endpoint rejected credentials (HTTP ${res.value.status}).` }
+      return { kind: 'http', id: 'http', ready: false, detail: `HTTP endpoint probe returned HTTP ${res.value.status}.` }
+    },
+    run(ctx: DriverRunContext): Promise<Result<DriverTurnResult, TaskFailure>> {
+      const messages: ChatMessage[] = []
+      if (ctx.systemPrompt.trim().length > 0)
+        messages.push({ role: 'system', content: ctx.systemPrompt })
+      messages.push({ role: 'user', content: ctx.userPrompt })
+      const sessionId = `http-${randomUUID()}`
+      return executeTurn(ctx, messages, sessionId)
+    },
+    resume(
+      ctx: DriverRunContext,
+      sessionId: string,
+      feedback: VerifyFeedback,
+    ): Promise<Result<DriverTurnResult, TaskFailure>> {
+      const prior = sessions.get(sessionId)
+      const messages: ChatMessage[] = prior
+        ? [...prior, { role: 'user', content: formatVerifyFeedbackPrompt(feedback) }]
+        : [
+            ...(ctx.systemPrompt.trim().length > 0 ? [{ role: 'system' as const, content: ctx.systemPrompt }] : []),
+            { role: 'user', content: ctx.userPrompt },
+            { role: 'user', content: formatVerifyFeedbackPrompt(feedback) },
+          ]
+      return executeTurn(ctx, messages, sessionId)
+    },
+  }
+}

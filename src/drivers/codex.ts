@@ -1,11 +1,12 @@
 import type { ChildProcess } from 'node:child_process'
+import type { McpServerConfig } from '../profile.ts'
 import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
-import { formatVerifyFeedbackPrompt, modelTierToEffort, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
+import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 
 export interface CodexDriverOptions {
   binary?: string
@@ -172,6 +173,30 @@ function buildCombinedPrompt(systemPrompt: string, userPrompt: string): string {
   return `SYSTEM:\n${sys}\n\nUSER:\n${userPrompt}`
 }
 
+const TOML_BARE_KEY_RE = /^[\w-]+$/
+
+function formatTomlKey(key: string): string {
+  return TOML_BARE_KEY_RE.test(key) ? key : JSON.stringify(key)
+}
+
+function buildCodexMcpConfigArgs(mcps: Record<string, McpServerConfig>): string[] {
+  const configArgs: string[] = []
+  for (const [serverName, cfg] of Object.entries(mcps)) {
+    const serverKey = formatTomlKey(serverName)
+    if (cfg.command)
+      configArgs.push('-c', `mcp_servers.${serverKey}.command=${JSON.stringify(cfg.command)}`)
+    if (cfg.args !== undefined)
+      configArgs.push('-c', `mcp_servers.${serverKey}.args=[${cfg.args.map(arg => JSON.stringify(arg)).join(', ')}]`)
+    if (cfg.url)
+      configArgs.push('-c', `mcp_servers.${serverKey}.url=${JSON.stringify(cfg.url)}`)
+    if (cfg.env) {
+      for (const [envKey, envVal] of Object.entries(cfg.env))
+        configArgs.push('-c', `mcp_servers.${serverKey}.env.${formatTomlKey(envKey)}=${JSON.stringify(envVal)}`)
+    }
+  }
+  return configArgs
+}
+
 function describeCodexItem(item: Record<string, unknown>): { stream: 'thought' | 'tool' | 'text', summary: string } | null {
   const itemType = typeof item.type === 'string' ? item.type : ''
   if (itemType === 'reasoning') {
@@ -225,7 +250,8 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       : 'read-only'
 
     const sanitizedEnv = sanitizeCodexEnv(baseEnv)
-    const canResumeVerify = !ctx.sandbox.wrapCommand
+    const canPersistSession = !ctx.sandbox.wrapCommand || Boolean(ctx.sandbox.sessionDir)
+    const canResumeVerify = canPersistSession
       && (ctx.job.limits.maxVerifyRounds ?? 0) > 0
       && ctx.job.allowedOutputs.includes('propose_patch')
     const args: string[] = resumeSessionId !== undefined && resumeSessionId.trim().length > 0
@@ -241,6 +267,9 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           ctx.sandbox.workspaceDir,
         ]
 
+    if (ctx.trustTier !== 'trusted')
+      args.push('--ignore-user-config')
+
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
 
@@ -249,13 +278,14 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       args.push('-c', `model_reasoning_effort="${effort}"`)
 
     if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0)
-      args.push('-c', `mcp_servers=${JSON.stringify(ctx.sandbox.mcps)}`)
+      args.push(...buildCodexMcpConfigArgs(ctx.sandbox.mcps))
 
     args.push('-')
 
     const env: Record<string, string> = {
       ...sanitizedEnv,
       ...toolBrokerEnv(ctx),
+      ...(ctx.sandbox.wrapCommand && ctx.sandbox.sessionDir ? { CODEX_HOME: ctx.sandbox.sessionDir } : {}),
     }
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
@@ -465,18 +495,10 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     }
 
     const finalText = (turnMessage ?? lastAgentMessage ?? '').trim()
-    const extracted = parseProposalsFromText(finalText, ctx.job.allowedOutputs)
-    if (extracted._tag === 'Extracted' && extracted.recovered) {
-      ctx.onEvent({
-        type: 'agent.log',
-        stream: 'system',
-        summary: 'Recovered minor JSON syntax error in pulld-proposals block.',
-      })
-    }
-    const proposals = extracted._tag === 'Extracted' ? extracted.proposals : []
+    const proposals = await extractDriverTurnProposals(ctx, finalText)
 
     return ok({
-      ...(!ctx.sandbox.wrapCommand && sessionId !== undefined ? { sessionId } : {}),
+      ...(canPersistSession && sessionId !== undefined ? { sessionId } : {}),
       proposals,
       finalText,
       ...(usage !== undefined ? { usage } : {}),

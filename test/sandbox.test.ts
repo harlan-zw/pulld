@@ -3,7 +3,7 @@ import type { JobSpec } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -12,7 +12,12 @@ import { describe, expect, it } from 'vitest'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import {
   buildBwrapCommand,
+  buildDockerCommand,
+  buildSeatbeltCommand,
+  buildSeatbeltProfile,
+  captureWorkspaceDiff,
   createPathGuardHookScript,
+  detectSandboxBackend,
   FORBIDDEN_HOST_SUFFIXES,
   inspectTarArchiveSafety,
   isPermittedHostPath,
@@ -647,5 +652,186 @@ describe('prepareJobSandbox', () => {
       expect(result.error._tag).toBe('Authorization')
       expect(result.error.message).toContain('symlink')
     }
+  })
+
+  it('initializes a sealed baseline git repo for trusted propose_patch jobs, captures workspace diffs excluding .pulld-*, and leaves untrusted jobs without baseline git', async () => {
+    const archive = await createTarGzBuffer(async (dir) => {
+      await mkdir(join(dir, 'src'), { recursive: true })
+      await writeFile(join(dir, 'src/app.ts'), 'export const value = 1\n', 'utf8')
+      await writeFile(join(dir, '.pulld-context.json'), '{"pr":1}\n', 'utf8')
+    })
+
+    const trustedRes = await prepareJobSandbox({
+      job: makeJob({ trustTier: 'trusted', allowedOutputs: ['propose_patch'] }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      snapshotArchive: archive,
+    })
+    expect(trustedRes._tag).toBe('Ok')
+    if (trustedRes._tag === 'Ok') {
+      try {
+        const { workspaceDir, paths } = trustedRes.value
+        expect(paths.hasBaselineGit).toBe(true)
+        expect(paths.sessionDir).toBeDefined()
+        expect(existsSync(paths.sessionDir!)).toBe(true)
+        expect(existsSync(join(workspaceDir, '.git'))).toBe(true)
+        expect(existsSync(join(workspaceDir, '.git/hooks'))).toBe(false)
+
+        const mcpStat = await stat(paths.mcpConfigPath!)
+        expect(mcpStat.mode & 0o777).toBe(0o600)
+
+        // Unmodified workspace yields empty diff
+        const cleanDiff = await captureWorkspaceDiff(workspaceDir)
+        expect(cleanDiff).toEqual({ _tag: 'Ok', value: '' })
+
+        // Edit existing file, add a new file, and mutate .pulld-* metadata
+        await writeFile(join(workspaceDir, 'src/app.ts'), 'export const value = 2\n', 'utf8')
+        await writeFile(join(workspaceDir, 'src/new.ts'), 'export const added = true\n', 'utf8')
+        await writeFile(join(workspaceDir, '.pulld-scratch.tmp'), 'ignore me\n', 'utf8')
+
+        const diffRes = await captureWorkspaceDiff(workspaceDir)
+        expect(diffRes._tag).toBe('Ok')
+        if (diffRes._tag === 'Ok') {
+          expect(diffRes.value).toContain('diff --git a/src/app.ts b/src/app.ts')
+          expect(diffRes.value).toContain('-export const value = 1')
+          expect(diffRes.value).toContain('+export const value = 2')
+          expect(diffRes.value).toContain('diff --git a/src/new.ts b/src/new.ts')
+          expect(diffRes.value).toContain('+export const added = true')
+          expect(diffRes.value).not.toContain('.pulld-scratch.tmp')
+          expect(diffRes.value).not.toContain('.pulld-context.json')
+        }
+      }
+      finally {
+        await trustedRes.value.cleanup()
+      }
+    }
+
+    const untrustedRes = await prepareJobSandbox({
+      job: makeJob({ trustTier: 'untrusted', allowedOutputs: ['post_review'] }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      snapshotArchive: archive,
+    })
+    expect(untrustedRes._tag).toBe('Ok')
+    if (untrustedRes._tag === 'Ok') {
+      try {
+        expect(untrustedRes.value.paths.hasBaselineGit).toBe(false)
+        expect(existsSync(join(untrustedRes.value.workspaceDir, '.git'))).toBe(false)
+      }
+      finally {
+        await untrustedRes.value.cleanup()
+      }
+    }
+  })
+
+  it('fails closed when requireSandbox is true and sandboxBackend is none', async () => {
+    const res = await prepareJobSandbox({
+      job: makeJob({ trustTier: 'untrusted' }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend: 'none',
+      requireSandbox: true,
+    })
+    expect(res._tag).toBe('Err')
+    if (res._tag === 'Err')
+      expect(res.error._tag).toBe('Configuration')
+  })
+
+  it('generates macOS Seatbelt profile and hardened Docker wrapper and binds sessionDir', async () => {
+    const workspaceDir = '/tmp/pulld-sb-ws/workspace'
+    const agentConfigDir = '/tmp/pulld-sb-ws/agent-config'
+    const sessionDir = '/tmp/pulld-sb-ws/session'
+    const hostHome = '/Users/tester'
+
+    const profile = buildSeatbeltProfile({
+      workspaceDir,
+      agentConfigDir,
+      sessionDir,
+      trustTier: 'trusted',
+      writableAuthDirs: [hostHome, '/Users/tester/.claude'],
+      unshareNet: true,
+      homeDir: hostHome,
+    })
+    expect(profile).toContain('(version 1)')
+    expect(profile).toContain('(deny file-read*')
+    expect(profile).toContain('/Users/tester/.ssh')
+    expect(profile).toContain('/Users/tester/.aws')
+    expect(profile).toContain('/Users/tester/.config/gh')
+    expect(profile).toContain('/Users/tester/.config/pulld/daemon.env')
+    expect(profile).toContain('(deny network*)')
+    expect(profile).toContain('(deny file-write*)')
+    expect(profile).toContain(`(subpath "${workspaceDir}")`)
+    expect(profile).toContain(`(subpath "${sessionDir}")`)
+    expect(profile).toContain('(subpath "/Users/tester/.claude")')
+    expect(profile).not.toContain(`(subpath "${hostHome}")`)
+
+    const seatbeltCmd = buildSeatbeltCommand('/tmp/pulld-sb-ws/seatbelt.sb', 'claude', ['--print'], { FOO: 'bar' })
+    expect(seatbeltCmd.command).toBe('sandbox-exec')
+    expect(seatbeltCmd.args).toEqual(['-f', '/tmp/pulld-sb-ws/seatbelt.sb', 'claude', '--print'])
+
+    const dockerCmd = buildDockerCommand(
+      {
+        workspaceDir,
+        agentConfigDir,
+        sessionDir,
+        trustTier: 'trusted',
+        dockerImage: 'custom/pulld:v1',
+        unshareNet: true,
+      },
+      'codex',
+      ['exec', '-'],
+      { PATH: '/usr/bin', HOME: '/home/host', PULLD_TOOL_TOKEN: 'tok' },
+    )
+    expect(dockerCmd.command).toBe('docker')
+    expect(dockerCmd.args).toContain('--read-only')
+    expect(dockerCmd.args).toContain('--cap-drop=ALL')
+    expect(dockerCmd.args).toContain('--security-opt=no-new-privileges')
+    expect(dockerCmd.args).toContain('--network=none')
+    expect(dockerCmd.args).toContain(`${workspaceDir}:${workspaceDir}:rw`)
+    expect(dockerCmd.args).toContain(`${agentConfigDir}:${agentConfigDir}:ro`)
+    expect(dockerCmd.args).toContain(`${sessionDir}:${sessionDir}:rw`)
+    expect(dockerCmd.args).toContain('PULLD_TOOL_TOKEN=tok')
+    expect(dockerCmd.args).not.toContain('PATH=/usr/bin')
+    expect(dockerCmd.args).not.toContain('HOME=/home/host')
+    expect(dockerCmd.args.slice(-3)).toEqual(['custom/pulld:v1', 'codex', 'exec', '-'].slice(-3))
+  })
+
+  it('detectSandboxBackend selects OS backend or fails closed unless unsafeNoSandbox or outerSandbox is set', () => {
+    expect(detectSandboxBackend({
+      platform: 'linux',
+      probeExec: cmd => cmd === 'bwrap',
+    })).toEqual({ _tag: 'Ok', value: 'bwrap' })
+
+    expect(detectSandboxBackend({
+      platform: 'darwin',
+      probeExec: cmd => cmd === 'sandbox-exec',
+    })).toEqual({ _tag: 'Ok', value: 'seatbelt' })
+
+    const failedClosed = detectSandboxBackend({
+      platform: 'linux',
+      probeExec: () => false,
+    })
+    expect(failedClosed._tag).toBe('Err')
+
+    expect(detectSandboxBackend({
+      platform: 'linux',
+      probeExec: () => false,
+      unsafeNoSandbox: true,
+    })).toEqual({ _tag: 'Ok', value: 'none' })
+
+    expect(detectSandboxBackend({
+      platform: 'linux',
+      probeExec: () => false,
+      outerSandbox: true,
+    })).toEqual({ _tag: 'Ok', value: 'none' })
+
+    expect(detectSandboxBackend({
+      requested: 'docker',
+      platform: 'darwin',
+      probeExec: cmd => cmd === 'docker',
+    })).toEqual({ _tag: 'Ok', value: 'docker' })
+
+    expect(detectSandboxBackend({
+      requested: 'none',
+      platform: 'linux',
+      probeExec: () => true,
+    })._tag).toBe('Err')
   })
 })

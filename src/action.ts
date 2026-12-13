@@ -3776,6 +3776,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         break
       }
 
+      case 'job.round_ready':
+        claimed = true
+        if (event.round >= currentProposalRound && pendingVerifyRound === event.round)
+          await flushPendingVerify()
+        break
+
       case 'job.verify_result':
         claimed = true
         log(`[pulld] system: Verify round ${event.round} result recorded (${event.passed ? 'passed' : 'failed'}).`)

@@ -3,6 +3,7 @@ import type { AgentDriver } from './types.ts'
 import { createAgyDriver } from './agy.ts'
 import { createClaudeDriver } from './claude.ts'
 import { createCodexDriver } from './codex.ts'
+import { createHttpDriver } from './http.ts'
 import { createOpenCodeDriver } from './opencode.ts'
 
 export { claudeEnvironment } from '../claude-environment.ts'
@@ -14,6 +15,8 @@ export { createClaudeDriver } from './claude.ts'
 export type { ClaudeDriverOptions } from './claude.ts'
 export { createCodexDriver } from './codex.ts'
 export type { CodexDriverOptions } from './codex.ts'
+export { createHttpDriver } from './http.ts'
+export type { HttpDriverOptions } from './http.ts'
 export { createOpenCodeDriver } from './opencode.ts'
 export type { OpenCodeDriverOptions } from './opencode.ts'
 export {
@@ -41,6 +44,7 @@ export function createDefaultDrivers(options?: { env?: NodeJS.ProcessEnv }): Age
     createCodexDriver(driverOptions),
     createAgyDriver(driverOptions),
     createOpenCodeDriver(driverOptions),
+    createHttpDriver(driverOptions),
   ]
 }
 

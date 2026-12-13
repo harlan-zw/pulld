@@ -2,6 +2,9 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { DriverRunContext, VerifyFeedback } from '../src/drivers/index.ts'
 import type { DaemonDriverStatus, JobEventPayload, JobSpec } from '../src/protocol.ts'
 import { EventEmitter } from 'node:events'
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import {
@@ -10,6 +13,7 @@ import {
   createAgyDriver,
   createClaudeDriver,
   createCodexDriver,
+  createHttpDriver,
   createOpenCodeDriver,
   extractProposalsFromText,
   formatToolSignature,
@@ -189,8 +193,8 @@ describe('proposals & prompts', () => {
     expect(prompt).toContain('comment')
     expect(prompt).toContain('propose_patch')
     expect(prompt).toContain('diff --git')
-    expect(prompt).not.toContain('omit `diff` so the daemon can capture `git diff`')
-    expect(prompt).toContain('no `.git` directory')
+    expect(prompt).toContain('omit `diff`')
+    expect(prompt).toContain('single baseline git commit')
     expect(prompt).toContain('.pulld-diff.patch')
     expect(prompt).toContain('.pulld-incremental.patch')
     expect(prompt).toContain('.pulld-context.json')
@@ -201,6 +205,7 @@ describe('proposals & prompts', () => {
     expect(prompt).not.toContain('create_issue:')
 
     const reviewPrompt = buildDriverSystemPrompt(makeJob({ allowedOutputs: ['post_review'] }))
+    expect(reviewPrompt).toContain('no `.git` directory')
     expect(reviewPrompt).toContain('"findings"')
     expect(reviewPrompt).toContain('"value":<0-100>')
     expect(reviewPrompt).toContain('"valueSignals"')
@@ -555,10 +560,33 @@ describe('proposals & prompts', () => {
       { type: 'propose_patch', title: 'Fix lint', body: 'Clean up', diff },
     ])
 
+    // Partial rejection surfaces rejectedReasons on Extracted result instead of silently dropping
+    const mixedText = [
+      '```pulld-proposals',
+      JSON.stringify({
+        proposals: [
+          { type: 'comment', target: 'pr', number: 42, body: 'Valid comment.' },
+          { type: 'propose_patch', title: 'Missing diff', body: 'Broken' },
+          { type: 'set_labels', number: 42, add: ['blocked-output'] },
+        ],
+      }),
+      '```',
+    ].join('\n')
+    const mixed = parseProposalsFromText(mixedText, ['comment', 'propose_patch'])
+    expect(mixed._tag).toBe('Extracted')
+    if (mixed._tag === 'Extracted') {
+      expect(mixed.proposals).toEqual([{ type: 'comment', target: 'pr', number: 42, body: 'Valid comment.' }])
+      expect(mixed.rejectedReasons).toHaveLength(2)
+      expect(mixed.rejectedReasons?.some(r => r.includes('propose_patch'))).toBe(true)
+      expect(mixed.rejectedReasons?.some(r => r.includes('set_labels'))).toBe(true)
+    }
+
     const patchPrompt = buildDriverSystemPrompt(makeJob({
+      trustTier: 'trusted',
       allowedOutputs: ['propose_patch'],
     }))
-    expect(patchPrompt).not.toContain('omit `diff` so the daemon can capture `git diff`')
+    expect(patchPrompt).toContain('omit `diff`')
+    expect(patchPrompt).toContain('sealed workspace baseline')
   })
 
   it('formats verification feedback cleanly for resume', () => {
@@ -677,6 +705,7 @@ describe('claude driver', () => {
     expect(runCall.args).toContain('--setting-sources')
     expect(runCall.args).toContain('Read,Grep,Glob')
     expect(runCall.args).toContain('Bash,Edit,Write,WebFetch,WebSearch')
+    expect(runCall.args).not.toContain('--allowedTools')
     expect(runCall.args).toContain('--model')
     expect(runCall.args).toContain('claude-sonnet-4-6')
     expect(runCall.args).toContain('--max-turns')
@@ -737,6 +766,9 @@ describe('claude driver', () => {
     expect(call.args).toContain('Read,Grep,Glob,Edit,Write,Bash')
     expect(call.args).toContain('WebFetch,WebSearch')
     expect(call.args).toContain('/tmp/strict-mcp.json')
+    const allowedToolsIdx = call.args.indexOf('--allowedTools')
+    expect(allowedToolsIdx).toBeGreaterThan(-1)
+    expect(call.args[allowedToolsIdx + 1]).toBe('mcp__dev__*')
     expect(call.options.env?.WRAPPED).toBe('1')
 
     const { ctx: abortCtx, controller } = makeContext({ job, trustTier: 'trusted' })
@@ -869,6 +901,7 @@ describe('codex driver', () => {
       '--skip-git-repo-check',
       '-C',
       '/tmp/ws',
+      '--ignore-user-config',
       '-',
     ])
     expect(untrustedCall.args).not.toContain('-c')
@@ -876,7 +909,7 @@ describe('codex driver', () => {
     const resumeResult = await driver.resume(ctx, 'thread-abc', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
     const resumeCall = calls[2]!
-    expect(resumeCall.args).toEqual(['exec', 'resume', 'thread-abc', '--json', '--skip-git-repo-check', '-'])
+    expect(resumeCall.args).toEqual(['exec', 'resume', 'thread-abc', '--json', '--skip-git-repo-check', '--ignore-user-config', '-'])
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
     const { ctx: trustedCtx } = makeContext({
@@ -885,7 +918,10 @@ describe('codex driver', () => {
       sandbox: {
         workspaceDir: '/tmp/ws',
         agentConfigDir: '/tmp/cfg',
-        mcps: { docs: { command: 'npx', args: ['docs-mcp'] } },
+        mcps: {
+          'docs': { command: 'npx', args: ['docs-mcp'], env: { API_TOKEN: 'sec' } },
+          'my.site': { url: 'http://127.0.0.1:4000/mcp' },
+        },
       },
     })
     const trustedRes = await driver.run(trustedCtx)
@@ -894,9 +930,48 @@ describe('codex driver', () => {
     expect(trustedCall.args).toContain('workspace-write')
     expect(trustedCall.args).toContain('--model')
     expect(trustedCall.args).toContain('o3')
-    const configFlagIndex = trustedCall.args.indexOf('-c')
-    expect(configFlagIndex).toBeGreaterThan(-1)
-    expect(trustedCall.args[configFlagIndex + 1]).toContain('mcp_servers=')
+    expect(trustedCall.args).not.toContain('--ignore-user-config')
+    expect(trustedCall.args.some(arg => arg.startsWith('mcp_servers={'))).toBe(false)
+    expect(trustedCall.args).toContain('mcp_servers.docs.command="npx"')
+    expect(trustedCall.args).toContain('mcp_servers.docs.args=["docs-mcp"]')
+    expect(trustedCall.args).toContain('mcp_servers.docs.env.API_TOKEN="sec"')
+    expect(trustedCall.args).toContain('mcp_servers."my.site".url="http://127.0.0.1:4000/mcp"')
+  })
+
+  it('enables Codex multi-round verify resume inside sandboxes when sessionDir is mounted', async () => {
+    const { spawn, calls } = createMockSpawn([
+      {
+        pid: 22100,
+        stdoutChunks: [
+          `${JSON.stringify({ type: 'thread.started', thread_id: 'thr-sandbox-resume' })}\n`,
+          `${JSON.stringify({ type: 'turn.completed', message: VALID_COMMENT_BLOCK })}\n`,
+        ],
+      },
+    ])
+    const driver = createCodexDriver({ spawn })
+    const job = makeJob({
+      trustTier: 'trusted',
+      allowedOutputs: ['propose_patch', 'comment'],
+      limits: { timeoutSec: 120, maxVerifyRounds: 2 },
+    })
+    const { ctx } = makeContext({
+      job,
+      trustTier: 'trusted',
+      sandbox: {
+        workspaceDir: '/tmp/ws',
+        agentConfigDir: '/tmp/cfg',
+        sessionDir: '/tmp/job-1/session',
+        mcps: {},
+        wrapCommand: (command, args, env) => ({ command, args, env }),
+      },
+    })
+
+    const res = await driver.run(ctx)
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok')
+      expect(res.value.sessionId).toBe('thr-sandbox-resume')
+    expect(calls[0]!.args).not.toContain('--ephemeral')
+    expect(calls[0]!.options.env?.CODEX_HOME).toBe('/tmp/job-1/session')
   })
 
   it('uses danger-full-access for trusted jobs when PULLD_OUTER_SANDBOX is enabled and keeps read-only for untrusted jobs', async () => {
@@ -1120,81 +1195,101 @@ describe('agy driver', () => {
       detail: 'agy 1.5.23',
     })
 
-    const { ctx, events, pids } = makeContext({
-      trustTier: 'untrusted',
-      sandbox: {
-        workspaceDir: '/tmp/ws',
-        agentConfigDir: '/tmp/cfg',
-        mcps: { site: { url: 'http://127.0.0.1:4000/mcp' } },
-      },
-    })
+    const untrustedCfgDir = await mkdtemp(join(tmpdir(), 'pulld-agy-untrusted-'))
+    const trustedCfgDir = await mkdtemp(join(tmpdir(), 'pulld-agy-trusted-'))
+    try {
+      const { ctx, events, pids } = makeContext({
+        trustTier: 'untrusted',
+        sandbox: {
+          workspaceDir: '/tmp/ws',
+          agentConfigDir: untrustedCfgDir,
+          mcps: { site: { url: 'http://127.0.0.1:4000/mcp', env: { SECRET: 'top-secret' } } },
+        },
+      })
 
-    const runResult = await driver.run(ctx)
-    expect(runResult._tag).toBe('Ok')
-    if (runResult._tag !== 'Ok')
-      return
+      const runResult = await driver.run(ctx)
+      expect(runResult._tag).toBe('Ok')
+      if (runResult._tag !== 'Ok')
+        return
 
-    expect(runResult.value.sessionId).toBe('conv-agy-99')
-    expect(runResult.value.usage).toEqual({
-      inputTokens: 300,
-      outputTokens: 75,
-      cachedInputTokens: 120,
-      costUsd: 0.005,
-    })
-    expect(runResult.value.proposals).toHaveLength(1)
-    expect(pids).toEqual([33001])
-    expect(events).toEqual([
-      { type: 'agent.log', stream: 'tool', summary: 'view_file: src/app.ts' },
-      { type: 'agent.log', stream: 'text', summary: 'Checking diff.' },
-    ])
+      expect(runResult.value.sessionId).toBe('conv-agy-99')
+      expect(runResult.value.usage).toEqual({
+        inputTokens: 300,
+        outputTokens: 75,
+        cachedInputTokens: 120,
+        costUsd: 0.005,
+      })
+      expect(runResult.value.proposals).toHaveLength(1)
+      expect(pids).toEqual([33001])
+      expect(events).toEqual([
+        { type: 'agent.log', stream: 'tool', summary: 'view_file: src/app.ts' },
+        { type: 'agent.log', stream: 'text', summary: 'Checking diff.' },
+      ])
 
-    const untrustedCall = calls[1]!
-    expect(untrustedCall.options.detached).toBe(true)
-    expect(untrustedCall.args).not.toContain('--print')
-    expect(untrustedCall.args).not.toContain('-p')
-    expect(untrustedCall.args.slice(0, 4)).toEqual(['--input-format', 'stream-json', '--output-format', 'stream-json'])
-    expect(untrustedCall.args).toContain('--mode')
-    expect(untrustedCall.args).toContain('plan')
-    expect(untrustedCall.args).toContain('--disable-slash-commands')
-    expect(untrustedCall.args).toContain('--dangerously-skip-permissions')
-    expect(untrustedCall.args).not.toContain('--settings')
-    const untrustedStdin = JSON.parse(untrustedCall.stdinText.trim()) as { event: string, message: { content: string } }
-    expect(untrustedStdin.event).toBe('user')
-    expect(untrustedStdin.message.content).toContain('Review PR #42 for regressions.')
+      const untrustedCall = calls[1]!
+      expect(untrustedCall.options.detached).toBe(true)
+      expect(untrustedCall.args).not.toContain('--print')
+      expect(untrustedCall.args).not.toContain('-p')
+      expect(untrustedCall.args.slice(0, 4)).toEqual(['--input-format', 'stream-json', '--output-format', 'stream-json'])
+      expect(untrustedCall.args).toContain('--mode')
+      expect(untrustedCall.args).toContain('plan')
+      expect(untrustedCall.args).toContain('--disable-slash-commands')
+      expect(untrustedCall.args).toContain('--dangerously-skip-permissions')
+      const untrustedSettingsIdx = untrustedCall.args.indexOf('--settings')
+      expect(untrustedSettingsIdx).toBeGreaterThan(-1)
+      const untrustedSettingsPath = untrustedCall.args[untrustedSettingsIdx + 1]!
+      expect(untrustedSettingsPath).toBe(join(untrustedCfgDir, 'agy-settings.json'))
+      expect(untrustedCall.args.join(' ')).not.toContain('top-secret')
+      const untrustedStat = await stat(untrustedSettingsPath)
+      expect(untrustedStat.mode & 0o777).toBe(0o600)
+      expect(JSON.parse(await readFile(untrustedSettingsPath, 'utf8'))).toEqual({ mcpServers: {} })
+      const untrustedStdin = JSON.parse(untrustedCall.stdinText.trim()) as { event: string, message: { content: string } }
+      expect(untrustedStdin.event).toBe('user')
+      expect(untrustedStdin.message.content).toContain('Review PR #42 for regressions.')
 
-    const resumeResult = await driver.resume(ctx, 'conv-agy-99', VERIFY_FEEDBACK)
-    expect(resumeResult._tag).toBe('Ok')
-    const resumeCall = calls[2]!
-    expect(resumeCall.args).toContain('--conversation')
-    expect(resumeCall.args).toContain('conv-agy-99')
-    const resumeStdin = JSON.parse(resumeCall.stdinText.trim()) as { event: string, message: { content: string } }
-    expect(resumeStdin.event).toBe('user')
-    expect(resumeStdin.message.content).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
+      const resumeResult = await driver.resume(ctx, 'conv-agy-99', VERIFY_FEEDBACK)
+      expect(resumeResult._tag).toBe('Ok')
+      const resumeCall = calls[2]!
+      expect(resumeCall.args).toContain('--conversation')
+      expect(resumeCall.args).toContain('conv-agy-99')
+      const resumeStdin = JSON.parse(resumeCall.stdinText.trim()) as { event: string, message: { content: string } }
+      expect(resumeStdin.event).toBe('user')
+      expect(resumeStdin.message.content).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
-    const { ctx: trustedCtx } = makeContext({
-      trustTier: 'trusted',
-      model: 'gemini-2.5-pro',
-      sandbox: {
-        workspaceDir: '/tmp/ws',
-        agentConfigDir: '/tmp/cfg',
-        mcps: { site: { url: 'http://127.0.0.1:4000/mcp' } },
-      },
-    })
-    const trustedResult = await driver.run(trustedCtx)
-    expect(trustedResult._tag).toBe('Ok')
-    const trustedCall = calls[3]!
-    expect(trustedCall.args).not.toContain('--mode')
-    expect(trustedCall.args).toContain('--model')
-    expect(trustedCall.args).toContain('gemini-2.5-pro')
-    const settingsIdx = trustedCall.args.indexOf('--settings')
-    expect(settingsIdx).toBeGreaterThan(-1)
-    const parsedSettings = JSON.parse(trustedCall.args[settingsIdx + 1]!) as { mcpServers: Record<string, unknown> }
-    expect(parsedSettings.mcpServers).toEqual({ site: { url: 'http://127.0.0.1:4000/mcp' } })
+      const { ctx: trustedCtx } = makeContext({
+        trustTier: 'trusted',
+        model: 'gemini-2.5-pro',
+        sandbox: {
+          workspaceDir: '/tmp/ws',
+          agentConfigDir: trustedCfgDir,
+          mcps: { site: { url: 'http://127.0.0.1:4000/mcp', env: { SECRET: 'top-secret' } } },
+        },
+      })
+      const trustedResult = await driver.run(trustedCtx)
+      expect(trustedResult._tag).toBe('Ok')
+      const trustedCall = calls[3]!
+      expect(trustedCall.args).not.toContain('--mode')
+      expect(trustedCall.args).toContain('--model')
+      expect(trustedCall.args).toContain('gemini-2.5-pro')
+      const settingsIdx = trustedCall.args.indexOf('--settings')
+      expect(settingsIdx).toBeGreaterThan(-1)
+      const trustedSettingsPath = trustedCall.args[settingsIdx + 1]!
+      expect(trustedSettingsPath).toBe(join(trustedCfgDir, 'agy-settings.json'))
+      expect(trustedCall.args.join(' ')).not.toContain('top-secret')
+      const trustedStat = await stat(trustedSettingsPath)
+      expect(trustedStat.mode & 0o777).toBe(0o600)
+      const parsedSettings = JSON.parse(await readFile(trustedSettingsPath, 'utf8')) as { mcpServers: Record<string, unknown> }
+      expect(parsedSettings.mcpServers).toEqual({ site: { url: 'http://127.0.0.1:4000/mcp', env: { SECRET: 'top-secret' } } })
 
-    const errResult = await driver.run(trustedCtx)
-    expect(errResult._tag).toBe('Err')
-    if (errResult._tag === 'Err')
-      expect(errResult.error._tag).toBe('Capacity')
+      const errResult = await driver.run(trustedCtx)
+      expect(errResult._tag).toBe('Err')
+      if (errResult._tag === 'Err')
+        expect(errResult.error._tag).toBe('Capacity')
+    }
+    finally {
+      await rm(untrustedCfgDir, { recursive: true, force: true })
+      await rm(trustedCfgDir, { recursive: true, force: true })
+    }
   })
 
   it('rejects streams missing a terminal result event, preserves whitespace text_delta fallback, and omits raw command arguments in tool logs', async () => {
@@ -1469,7 +1564,7 @@ describe('opencode driver', () => {
 
     const untrustedCall = calls[1]!
     expect(untrustedCall.options.detached).toBe(true)
-    expect(untrustedCall.args).toEqual(['run', '--format', 'json'])
+    expect(untrustedCall.args).toEqual(['run', '--standalone', '--format', 'json'])
     expect(untrustedCall.options.env?.OPENCODE_FILEWATCHER_DISABLE).toBe('true')
     const untrustedConfig = JSON.parse(untrustedCall.options.env!.OPENCODE_CONFIG_CONTENT!) as {
       instructions: string[]
@@ -1478,14 +1573,14 @@ describe('opencode driver', () => {
       permission: Record<string, string>
     }
     expect(untrustedConfig.mcp).toEqual({})
-    expect(untrustedConfig.instructions[0]).toContain('/tmp/cfg')
+    expect(untrustedConfig.instructions[0]).toBe('/tmp/cfg/rules/*.md')
     expect(untrustedConfig.skills[0]).toContain('/tmp/cfg/skills')
     expect(untrustedConfig.permission.bash).toBe('deny')
 
     const resumeResult = await driver.resume(ctx, 'oc-sess-7', VERIFY_FEEDBACK)
     expect(resumeResult._tag).toBe('Ok')
     const resumeCall = calls[2]!
-    expect(resumeCall.args).toEqual(['run', '--format', 'json', '--session', 'oc-sess-7'])
+    expect(resumeCall.args).toEqual(['run', '--standalone', '--format', 'json', '--session', 'oc-sess-7'])
     expect(resumeCall.stdinText).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
     const { ctx: trustedCtx } = makeContext({
@@ -1500,7 +1595,7 @@ describe('opencode driver', () => {
     const trustedResult = await driver.run(trustedCtx)
     expect(trustedResult._tag).toBe('Ok')
     const trustedCall = calls[3]!
-    expect(trustedCall.args).toEqual(['run', '--format', 'json', '--model', 'anthropic/claude-sonnet-4-6'])
+    expect(trustedCall.args).toEqual(['run', '--standalone', '--format', 'json', '--model', 'anthropic/claude-sonnet-4-6'])
     const trustedConfig = JSON.parse(trustedCall.options.env!.OPENCODE_CONFIG_CONTENT!) as {
       mcp: Record<string, { type: string, command?: string[] }>
       permission: Record<string, string>
@@ -1536,6 +1631,107 @@ describe('opencode driver', () => {
     expect(res._tag).toBe('Err')
     if (res._tag === 'Err')
       expect(res.error._tag).toBe('ContentPolicy')
+  })
+})
+
+describe('http driver', () => {
+  it('probes unconfigured and Ollama/OpenAI endpoints, runs multi-round chat completions, and classifies errors', async () => {
+    const unconfigured = createHttpDriver({ env: {} })
+    const unconfiguredProbe = await unconfigured.probe()
+    expect(unconfiguredProbe.ready).toBe(false)
+    expect(unconfiguredProbe.kind).toBe('http')
+
+    const requests: Array<{ url: string, method: string, auth?: string, body?: unknown }> = []
+    let callIdx = 0
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const headers = new Headers(init?.headers)
+      requests.push({
+        url,
+        method: init?.method ?? 'GET',
+        ...(headers.get('authorization') ? { auth: headers.get('authorization')! } : {}),
+        ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) } : {}),
+      })
+      callIdx += 1
+      if (callIdx === 1)
+        return new Response('not found', { status: 404 })
+      if (callIdx === 2)
+        return new Response(JSON.stringify({ models: [{ name: 'qwen2.5-coder:32b' }] }), { status: 200 })
+      if (callIdx === 3) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: VALID_COMMENT_BLOCK }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 120, completion_tokens: 45, prompt_tokens_details: { cached_tokens: 30 } },
+        }), { status: 200 })
+      }
+      if (callIdx === 4) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: VALID_COMMENT_BLOCK }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 200, completion_tokens: 50 },
+        }), { status: 200 })
+      }
+      if (callIdx === 5)
+        return new Response(JSON.stringify({ error: { message: 'rate limit exceeded' } }), { status: 429 })
+      if (callIdx === 6) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'content_filter' }],
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ error: { message: 'bad api key' } }), { status: 401 })
+    }
+
+    const driver = createHttpDriver({
+      env: {
+        OLLAMA_HOST: '127.0.0.1:11434',
+        PULLD_HTTP_MODEL: 'qwen2.5-coder:32b',
+        PULLD_HTTP_API_KEY: 'sk-local-test',
+      },
+      fetch: mockFetch,
+    })
+
+    const probe = await driver.probe()
+    expect(probe.ready).toBe(true)
+    expect(requests[0]?.url).toBe('http://127.0.0.1:11434/v1/models')
+    expect(requests[1]?.url).toBe('http://127.0.0.1:11434/api/tags')
+
+    const { ctx, events } = makeContext({ trustTier: 'trusted' })
+    const runRes = await driver.run(ctx)
+    expect(runRes._tag).toBe('Ok')
+    if (runRes._tag !== 'Ok')
+      return
+
+    expect(runRes.value.sessionId).toMatch(/^http-/)
+    expect(runRes.value.proposals).toHaveLength(1)
+    expect(runRes.value.usage).toEqual({
+      inputTokens: 120,
+      outputTokens: 45,
+      cachedInputTokens: 30,
+      costUsd: null,
+    })
+    expect(events.some(e => e.type === 'agent.log' && e.stream === 'text')).toBe(true)
+    expect(requests[2]?.url).toBe('http://127.0.0.1:11434/v1/chat/completions')
+    expect(requests[2]?.auth).toBe('Bearer sk-local-test')
+
+    const resumeRes = await driver.resume(ctx, runRes.value.sessionId!, VERIFY_FEEDBACK)
+    expect(resumeRes._tag).toBe('Ok')
+    const resumeBody = requests[3]?.body as { model: string, messages: Array<{ role: string, content: string }> }
+    expect(resumeBody.model).toBe('qwen2.5-coder:32b')
+    expect(resumeBody.messages.map(m => m.role)).toEqual(['system', 'user', 'assistant', 'user'])
+    expect(resumeBody.messages[3]?.content).toContain('FAIL test/foo.test.ts')
+
+    const rateLimited = await driver.run(ctx)
+    expect(rateLimited._tag).toBe('Err')
+    if (rateLimited._tag === 'Err')
+      expect(rateLimited.error._tag).toBe('Capacity')
+
+    const contentFiltered = await driver.run(ctx)
+    expect(contentFiltered._tag).toBe('Err')
+    if (contentFiltered._tag === 'Err')
+      expect(contentFiltered.error._tag).toBe('ContentPolicy')
+
+    const authErr = await driver.run(ctx)
+    expect(authErr._tag).toBe('Err')
+    if (authErr._tag === 'Err')
+      expect(authErr.error._tag).toBe('Authorization')
   })
 })
 
