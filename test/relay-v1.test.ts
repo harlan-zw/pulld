@@ -2354,15 +2354,32 @@ describe('cloudflare DO Relay v1', () => {
     }))
     expect(reconnectClient.frames<RelayToDaemonFrame>().some(f => f._tag === 'JobAssign')).toBe(false)
 
-    // 4. A healthy replacement with the SAME daemonId takes over and claims the re-queued job.
-    const healthyReplacement = await h.connectDaemon({
+    // 4. A healthy replacement with the SAME daemonId and a new instanceId takes over and claims the re-queued job.
+    const replacementRes = await h.fetch('/ws/daemon', {
+      method: 'GET',
+      headers: { upgrade: 'websocket' },
+    })
+    expect(replacementRes.status).toBe(101)
+    const replacementClient = replacementRes.webSocket!
+    const replacementServer = replacementClient.peer!
+    await h.relay.webSocketMessage(replacementServer, JSON.stringify({
+      _tag: 'DaemonHello',
+      version: 1,
+      token: BRIDGE_SECRET,
       daemonId: 'daemon-race-1',
+      instanceId: 'inst-healthy-new',
       maxConcurrency: 2,
       drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
-    })
-    expect(healthyReplacement.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_drain_race_01')).toBe(true)
+      activeJobIds: [],
+    }))
+    expect(replacementClient.frames<RelayToDaemonFrame>().some(f => f._tag === 'JobAssign' && f.job.id === 'job_drain_race_01')).toBe(true)
+    await h.relay.webSocketMessage(replacementServer, JSON.stringify({
+      _tag: 'DaemonEvent',
+      jobId: 'job_drain_race_01',
+      event: { type: 'job.claimed', daemonId: 'daemon-race-1', backend: 'claude' },
+    }))
 
-    // 5. A stale draining daemon attempting to reconnect with the same daemonId must be rejected with 4009 without evicting the healthy replacement or failing its active job.
+    // 5. A stale draining daemon attempting to reconnect while the replacement is connected must be rejected with 4009.
     const staleDrainRes = await h.fetch('/ws/daemon', {
       method: 'GET',
       headers: { upgrade: 'websocket' },
@@ -2375,6 +2392,7 @@ describe('cloudflare DO Relay v1', () => {
       version: 1,
       token: BRIDGE_SECRET,
       daemonId: 'daemon-race-1',
+      instanceId: 'inst-stale-old',
       maxConcurrency: 2,
       drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
       activeJobIds: [],
@@ -2382,13 +2400,86 @@ describe('cloudflare DO Relay v1', () => {
     }))
     expect(staleClient.readyState).toBe(WebSocket.CLOSED)
     expect(staleClient.closeCode).toBe(4009)
-    expect(healthyReplacement.client.readyState).toBe(WebSocket.OPEN)
+    expect(replacementClient.readyState).toBe(WebSocket.OPEN)
 
-    const psAfterStale = await (await h.fetch('/v1/ps', {
+    // 6. Even if the healthy replacement briefly disconnects (entering reconnect grace), a stale draining reconnect
+    // must STILL be rejected with 4009 without failing the replacement's claimed job.
+    await h.relay.webSocketClose(replacementServer, 1006, 'transient drop')
+
+    const staleDuringGraceRes = await h.fetch('/ws/daemon', {
+      method: 'GET',
+      headers: { upgrade: 'websocket' },
+    })
+    expect(staleDuringGraceRes.status).toBe(101)
+    const staleGraceClient = staleDuringGraceRes.webSocket!
+    const staleGraceServer = staleGraceClient.peer!
+    await h.relay.webSocketMessage(staleGraceServer, JSON.stringify({
+      _tag: 'DaemonHello',
+      version: 1,
+      token: BRIDGE_SECRET,
+      daemonId: 'daemon-race-1',
+      instanceId: 'inst-stale-old',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+      activeJobIds: [],
+      draining: true,
+    }))
+    expect(staleGraceClient.readyState).toBe(WebSocket.CLOSED)
+    expect(staleGraceClient.closeCode).toBe(4009)
+
+    // When the healthy replacement reconnects (even if it entered drain while offline!), its same instanceId is accepted
+    // and its claimed job remains running with no JobCancel sent.
+    const replacementReturnRes = await h.fetch('/ws/daemon', {
+      method: 'GET',
+      headers: { upgrade: 'websocket' },
+    })
+    expect(replacementReturnRes.status).toBe(101)
+    const replacementReturnClient = replacementReturnRes.webSocket!
+    const replacementReturnServer = replacementReturnClient.peer!
+    await h.relay.webSocketMessage(replacementReturnServer, JSON.stringify({
+      _tag: 'DaemonHello',
+      version: 1,
+      token: BRIDGE_SECRET,
+      daemonId: 'daemon-race-1',
+      instanceId: 'inst-healthy-new',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+      activeJobIds: ['job_drain_race_01'],
+      draining: true,
+    }))
+    expect(replacementReturnClient.readyState).toBe(WebSocket.OPEN)
+    expect(replacementReturnClient.frames<RelayToDaemonFrame>().some(f => f._tag === 'JobCancel')).toBe(false)
+
+    const psAfterReturn = await (await h.fetch('/v1/ps', {
       headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
     })).json() as { daemons: DaemonStatus[], jobs: JobSummary[] }
-    expect(psAfterStale.daemons).toHaveLength(1)
-    expect(psAfterStale.daemons[0]?.draining).toBe(false)
-    expect(psAfterStale.jobs.find(j => j.id === 'job_drain_race_01')?.state).toBe('running')
+    expect(psAfterReturn.daemons).toHaveLength(1)
+    expect(psAfterReturn.daemons[0]?.draining).toBe(true)
+    expect(psAfterReturn.jobs.find(j => j.id === 'job_drain_race_01')?.state).toBe('running')
+
+    // 7. Disconnecting a draining daemon immediately requeues any unclaimed in-flight JobAssign rather than stranding it.
+    const idleDrainDaemon = await h.connectDaemon({
+      daemonId: 'daemon-idle-close',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+    const inFlightRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_in_flight_close_01' })),
+    })
+    expect(inFlightRes.status).toBe(201)
+    expect(idleDrainDaemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job_in_flight_close_01')).toBe(true)
+
+    await idleDrainDaemon.send({ _tag: 'DaemonDrain', reason: 'Received SIGTERM' })
+    await idleDrainDaemon.close(1000, 'Received SIGTERM')
+
+    const psAfterIdleClose = await (await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })).json() as { jobs: JobSummary[] }
+    expect(psAfterIdleClose.jobs.find(j => j.id === 'job_in_flight_close_01')?.state).toBe('queued')
   })
 })

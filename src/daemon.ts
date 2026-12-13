@@ -461,6 +461,7 @@ function readHttpJsonBody(req: IncomingMessage, maxBytes: number): Promise<Resul
 export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle {
   const effectiveProfile = mergeDaemonProfile(options.profile, options.plugin?.profileOverride)
   const daemonId = options.daemonId ?? `pulld-${osHostname()}-${randomUUID().slice(0, 8)}`
+  const instanceId = randomUUID()
   const host = options.hostname ?? osHostname()
   const fetchImpl = options.fetch ?? globalThis.fetch
   const env = options.env ?? process.env
@@ -1578,6 +1579,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           version: PROTOCOL_VERSION,
           token: options.token,
           daemonId,
+          instanceId,
           hostname: host,
           maxConcurrency: effectiveProfile.concurrency,
           drivers: statuses,

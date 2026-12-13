@@ -179,6 +179,7 @@ describe('startPulldDaemon', () => {
         version: 1,
         token: 'daemon-secret-token',
         daemonId: 'daemon-test-1',
+        instanceId: expect.any(String),
         hostname: 'devbox',
         maxConcurrency: 3,
         drivers: [{ kind: 'claude', id: 'claude', ready: true, detail: 'v1' }],
@@ -2348,9 +2349,13 @@ describe('startPulldDaemon', () => {
         ws2.open()
         await vi.waitFor(() => expect(ws2.sentFrames.some(f => f._tag === 'DaemonHello')).toBe(true))
 
+        const hello1 = ws1.sentFrames.find(f => f._tag === 'DaemonHello')
         const hello2 = ws2.sentFrames.find(f => f._tag === 'DaemonHello')
         expect(hello2?._tag === 'DaemonHello' ? hello2.draining : undefined).toBe(true)
         expect(hello2?._tag === 'DaemonHello' ? hello2.activeJobIds : undefined).toEqual(['job-drain-reconnect'])
+        expect(hello2?._tag === 'DaemonHello' ? hello2.instanceId : undefined).toBe(
+          hello1?._tag === 'DaemonHello' ? hello1.instanceId : 'mismatch',
+        )
 
         finishResolve()
         await stopPromise

@@ -391,6 +391,7 @@ export type DaemonToRelayFrame
     version: 1
     token: string
     daemonId: string
+    instanceId?: string
     hostname?: string
     maxConcurrency: number
     drivers: DaemonDriverStatus[]
@@ -1570,6 +1571,8 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
       const maxConcurrency = raw.maxConcurrency === undefined ? 1 : raw.maxConcurrency
       if (!isPositiveInt(maxConcurrency, 64))
         return err({ _tag: 'Configuration', message: 'Invalid DaemonHello frame.' })
+      if (raw.instanceId !== undefined && !isNonEmptyString(raw.instanceId, 128))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonHello instanceId.' })
       if (raw.hostname !== undefined && !isNonEmptyString(raw.hostname, 256))
         return err({ _tag: 'Configuration', message: 'Invalid DaemonHello hostname.' })
       const drivers = parseDriverStatuses(raw.drivers)
@@ -1599,6 +1602,7 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         version: 1,
         token: raw.token,
         daemonId: raw.daemonId.trim(),
+        ...(raw.instanceId !== undefined ? { instanceId: raw.instanceId.trim() } : {}),
         ...(raw.hostname !== undefined ? { hostname: raw.hostname.trim() } : {}),
         maxConcurrency,
         drivers: drivers.value,

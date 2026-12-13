@@ -856,14 +856,27 @@ describe('parseJobSpec', () => {
       version: 1,
       token: 'secret-token',
       daemonId: 'hogwild',
+      instanceId: 'inst-1',
       maxConcurrency: 4,
       drivers: [{ kind: 'codex', id: 'codex', ready: true }],
       activeJobIds: ['job-1'],
       draining: true,
     })
     expect(drainingHello._tag).toBe('Ok')
-    if (drainingHello._tag === 'Ok' && drainingHello.value._tag === 'DaemonHello')
+    if (drainingHello._tag === 'Ok' && drainingHello.value._tag === 'DaemonHello') {
       expect(drainingHello.value.draining).toBe(true)
+      expect(drainingHello.value.instanceId).toBe('inst-1')
+    }
+
+    expect(parseDaemonFrame({
+      _tag: 'DaemonHello',
+      version: 1,
+      token: 'secret-token',
+      daemonId: 'hogwild',
+      instanceId: '   ',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'codex', id: 'codex', ready: true }],
+    })._tag).toBe('Err')
 
     const badHello = parseDaemonFrame({
       _tag: 'DaemonHello',
