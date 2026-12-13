@@ -111,6 +111,164 @@ function makeRelayFetch() {
 }
 
 describe('pulld action v1', () => {
+  it.each([
+    ['clean', 'passed', 'ready'],
+    ['delicate', 'passed', 'needs-review'],
+    ['rejected', 'passed', 'blocked'],
+    ['clean', 'failed', 'blocked'],
+    ['clean', 'missing', 'working'],
+    ['clean', 'settling', 'ready'],
+    ['delicate', 'late failure', 'blocked'],
+    ['clean', 'unreadable', 'working'],
+    ['clean', 'status failed', 'blocked'],
+    ['clean', 'wrong app', 'working'],
+    ['untrusted comment', 'passed', null],
+    ['repair', 'passed', null],
+    ['publish failed', 'passed', null],
+    ['already reviewed', 'failed', 'blocked'],
+    ['skipped', 'passed', null],
+    ['new head', 'passed', 'working'],
+    ['dry run', 'passed', 'ready'],
+  ] as const)('labels a %s review with %s CI for the current head', async (scenario, ci, expected) => {
+    const sha = 'a'.repeat(40)
+    const labels = new Set(['bug', 'pulld:review', 'harlan-agent-auto-merge', 'pulld:ready'])
+    const writes: string[] = []
+    let overview = scenario === 'already reviewed'
+      ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: sha, baseRef: 'main', prNumber: 47, findings: [] })
+      : ''
+    let liveHead = sha
+    let checks = 0
+    const late = ci === 'settling' || ci === 'late failure'
+    const relay = makeRelayFetch()
+    const fetchFn: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input))
+      const path = url.pathname.replace('/repos/owner/repo', '')
+      const method = init?.method ?? 'GET'
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (url.hostname === 'relay.pulld.dev')
+        return relay.fetchFn(input, init)
+      if (path === '/pulls/47')
+        return Response.json({ state: 'open', head: { sha: liveHead }, base: { ref: 'main' }, labels: [...labels].map(name => ({ name })) })
+      if (path === '/pulls/47/files')
+        return Response.json([{ filename: scenario === 'delicate' ? 'package.json' : 'README.md', status: 'modified', additions: 2, deletions: 1 }])
+      if (path === '/issues/47/comments' && method === 'POST') {
+        if (scenario === 'publish failed')
+          return Response.json({}, { status: 403 })
+        overview = body.body
+        if (scenario === 'new head')
+          liveHead = 'b'.repeat(40)
+        return Response.json({ id: 91 })
+      }
+      const comment = { id: 91, body: overview, user: { login: scenario === 'untrusted comment' ? 'other' : 'github-actions[bot]' } }
+      if (path === '/issues/comments/91')
+        return Response.json(comment)
+      if (path === '/issues/47/comments')
+        return Response.json(overview ? [comment] : [])
+      if (path === '/pulls/47/comments' || path === '/rules/branches/main')
+        return Response.json([])
+      if (path === '/branches/main')
+        return Response.json({ protection: { required_status_checks: { checks: [{ context: 'test', app_id: 12 }] } } })
+      if (path === `/commits/${sha}/check-runs`) {
+        const running = late && checks++ === 0
+        return Response.json({ check_runs: [
+          { name: 'pulld / pulld', status: 'in_progress' },
+          ...(ci === 'missing'
+            ? []
+            : [{
+                name: 'test',
+                app: { id: ci === 'wrong app' ? 25 : 12 },
+                status: running ? 'in_progress' : 'completed',
+                conclusion: ci === 'failed' || ci === 'late failure' ? 'failure' : 'success',
+              }]),
+        ] })
+      }
+      if (path === `/commits/${sha}/status`) {
+        if (ci === 'unreadable')
+          return Response.json({}, { status: 403 })
+        return Response.json({ statuses: ci === 'status failed' ? [{ context: 'build', state: 'failure' }] : [] })
+      }
+      if (method === 'POST' && path === '/labels')
+        return Response.json(body, { status: 201 })
+      if (method === 'POST' && path === '/issues/47/labels') {
+        for (const name of body.labels) {
+          labels.add(name)
+          writes.push(name)
+        }
+        return Response.json([...labels].map(name => ({ name })))
+      }
+      if (method === 'DELETE' && path.startsWith('/issues/47/labels/')) {
+        const name = decodeURIComponent(path.split('/').pop()!)
+        writes.push(`remove ${name}`)
+        labels.delete(name)
+        return Response.json([])
+      }
+      return Response.json({}, { status: 404 })
+    }
+    if (late)
+      vi.useFakeTimers({ toFake: ['setTimeout'] })
+    try {
+      const action = runAction({
+        repository: 'owner/repo',
+        headSha: sha,
+        prNumber: 47,
+        trigger: scenario === 'repair' ? 'repair' : 'pr_review',
+        ...(scenario === 'already reviewed' ? { eventName: 'pull_request' } : {}),
+        ...(scenario === 'repair' ? { allowedOutputs: ['propose_patch', 'comment'] } : {}),
+        relayUrl: 'https://relay.pulld.dev',
+        relayToken: 'relay-token',
+        githubToken: 'gh-token',
+        prompt: 'Review PR.',
+        skipSnapshot: true,
+        postWorkingComment: false,
+        fetch: fetchFn,
+        dryRun: scenario === 'dry run',
+        onLog: () => {},
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = relay.getJobId()
+            if (scenario !== 'skipped' && scenario !== 'repair') {
+              sock.receive({
+                _tag: 'RelayEvent',
+                event: {
+                  seq: 1,
+                  ts: 1,
+                  jobId,
+                  type: 'job.proposal',
+                  round: 1,
+                  proposal: {
+                    type: 'post_review',
+                    prNumber: 47,
+                    event: 'COMMENT',
+                    body: '',
+                    comments: [],
+                    findings: [],
+                    worth: scenario === 'rejected' ? 0 : scenario === 'delicate' ? 5 : 3,
+                  },
+                },
+              })
+            }
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+          })
+          return sock
+        },
+      })
+      if (late)
+        await vi.advanceTimersByTimeAsync(60_000)
+      expect((await action)._tag).toBe(scenario === 'publish failed' ? 'Err' : 'Ok')
+      if (scenario === 'already reviewed')
+        expect(relay.getJobId()).toBe('')
+      else
+        expect(writes.slice(0, 2)).toEqual(scenario === 'dry run' ? [] : ['remove pulld:ready', 'pulld:working'])
+      expect([...labels]).toEqual(['bug', 'pulld:review', 'harlan-agent-auto-merge', ...(expected ? [`pulld:${expected}`] : [])])
+    }
+    finally {
+      if (late)
+        vi.useRealTimers()
+    }
+  })
+
   it('mints GitHub Actions OIDC token for relay origin audience', async () => {
     const capturedUrls: string[] = []
     const fetchFn = vi.fn(async (input: string | URL | Request) => {

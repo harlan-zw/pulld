@@ -127,7 +127,7 @@ const PULLD_OWNED_CI_CONTEXTS = new Set([
   'review / pulld',
 ])
 
-function isPulldOwnedCiContext(name: string): boolean {
+export function isPulldOwnedCiContext(name: string): boolean {
   return PULLD_OWNED_CI_CONTEXTS.has(name.trim().toLowerCase())
 }
 

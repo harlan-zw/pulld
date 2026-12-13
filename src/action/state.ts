@@ -968,6 +968,23 @@ export async function fetchHeadCiAssessment(
   requiredContexts: RequiredContextsRead,
   repository?: string,
 ): Promise<HeadCiAssessment> {
+  const { checkRuns, commitStatuses, readComplete } = await fetchHeadCiEvidence(repoPath, headSha, github, repository)
+  const assessment = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts })
+  if (!readComplete) {
+    return {
+      status: assessment.status === 'failed' ? 'failed' : 'pending',
+      pendingBlockedByGitHub: false,
+    }
+  }
+  return assessment
+}
+
+export async function fetchHeadCiEvidence(
+  repoPath: string,
+  headSha: string,
+  github: GitHubRestHelper,
+  repository?: string,
+) {
   const encodedSha = encodeURIComponent(headSha)
   const init = repository !== undefined ? { repository } : {}
   let readComplete = true
@@ -1049,14 +1066,7 @@ export async function fetchHeadCiAssessment(
   if (!statusesComplete)
     readComplete = false
 
-  const assessment = computeHeadCiAssessment({ checkRuns, commitStatuses, requiredContexts })
-  if (!readComplete) {
-    return {
-      status: assessment.status === 'failed' ? 'failed' : 'pending',
-      pendingBlockedByGitHub: false,
-    }
-  }
-  return assessment
+  return { checkRuns, commitStatuses, readComplete }
 }
 
 /**
