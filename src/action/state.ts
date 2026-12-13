@@ -447,18 +447,21 @@ export async function fetchPullRequestDiffFromGitHub(options: {
 export async function computeIncrementalReviewDiff(
   workspaceDir: string,
   sinceHeadSha: string,
-  options?: { ignorePaths?: readonly string[] },
+  options?: { headSha?: string, ignorePaths?: readonly string[] },
 ): Promise<IncrementalReviewDiffResult> {
   if (!GIT_SHA_PATTERN.test(sinceHeadSha))
     return { _tag: 'Unavailable' }
-  const isAncestor = await execFileAsync('git', ['merge-base', '--is-ancestor', sinceHeadSha, 'HEAD'], {
+  const targetRef = options?.headSha !== undefined ? options.headSha.trim() : 'HEAD'
+  if (options?.headSha !== undefined && !GIT_SHA_PATTERN.test(targetRef))
+    return { _tag: 'Unavailable' }
+  const isAncestor = await execFileAsync('git', ['merge-base', '--is-ancestor', sinceHeadSha, targetRef], {
     cwd: workspaceDir,
     maxBuffer: 64 * 1024,
   }).then(() => true, () => false)
   if (!isAncestor)
     return { _tag: 'Unavailable' }
   const excludeSpecs = buildIncrementalExcludePathspecs(options?.ignorePaths)
-  return execFileAsync('git', ['diff', '--no-color', `${sinceHeadSha}..HEAD`, '--', '.', ...excludeSpecs], {
+  return execFileAsync('git', ['diff', '--no-color', `${sinceHeadSha}..${targetRef}`, '--', '.', ...excludeSpecs], {
     cwd: workspaceDir,
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,

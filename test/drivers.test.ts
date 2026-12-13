@@ -943,7 +943,7 @@ describe('codex driver', () => {
       expect(trustedCall.options.env?.API_TOKEN).toBeUndefined()
       expect(trustedCall.options.env?.CODEX_HOME).toBe(join(codexMcpDir, 'session'))
 
-      const configPath = join(codexMcpDir, 'session', 'config.toml')
+      const configPath = join(codexMcpDir, 'codex-config.toml')
       const configStat = await stat(configPath)
       expect(configStat.mode & 0o777).toBe(0o600)
       const configToml = await readFile(configPath, 'utf8')

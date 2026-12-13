@@ -4,7 +4,7 @@ import type { JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, realpathSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, realpathSync } from 'node:fs'
 import {
   chmod,
   copyFile,
@@ -687,6 +687,9 @@ export function buildBwrapCommand(
       bwrapArgs.push('--bind', resolvedSession, resolvedSession)
       coveredPrefixes.push(resolvedSession)
       protectedRoots.push(resolvedSession)
+      const codexConfigHost = join(resolvedAgentConfig, 'codex-config.toml')
+      if (existsSync(codexConfigHost))
+        bwrapArgs.push('--ro-bind', codexConfigHost, join(resolvedSession, 'config.toml'))
     }
   }
 
@@ -797,6 +800,7 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   const allowedReadLiterals = new Set<string>()
   const allowedWriteSubpaths = new Set<string>(['/dev'])
   const allowedWriteLiterals = new Set<string>()
+  const deniedWriteLiterals = new Set<string>()
   const metadataLiterals = new Set<string>([
     '/',
     resolvedHome,
@@ -842,8 +846,21 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   addWithRealpath(resolvedAgentConfig, allowedReadSubpaths)
 
   if (options.sessionDir && options.sessionDir.trim().length > 0) {
-    addWithRealpath(options.sessionDir, allowedReadSubpaths)
-    addWithRealpath(options.sessionDir, allowedWriteSubpaths)
+    const resolvedSession = resolve(options.sessionDir)
+    addWithRealpath(resolvedSession, allowedReadSubpaths)
+    addWithRealpath(resolvedSession, allowedWriteSubpaths)
+    if (resolvedSession !== '/' && resolvedSession !== resolvedHome) {
+      // Keep Codex config.toml read-only inside writable sessionDir.
+      deniedWriteLiterals.add(join(resolvedSession, 'config.toml'))
+      try {
+        const realSession = realpathSync(resolvedSession)
+        if (realSession !== resolvedSession)
+          deniedWriteLiterals.add(join(realSession, 'config.toml'))
+      }
+      catch {
+        // Ignore realpath failures for synthetic test paths.
+      }
+    }
   }
 
   if (options.tmpDir && options.tmpDir.trim().length > 0) {
@@ -929,6 +946,13 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   for (const literal of allowedWriteLiterals)
     lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
   lines.push(')')
+
+  if (deniedWriteLiterals.size > 0) {
+    lines.push('(deny file-write*')
+    for (const literal of deniedWriteLiterals)
+      lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
+    lines.push(')')
+  }
 
   return `${lines.join('\n')}\n`
 }
@@ -1129,6 +1153,9 @@ export function buildDockerCommand(
     if (resolvedSession !== '/' && resolvedSession !== resolvedHome) {
       dockerArgs.push('-v', `${resolvedSession}:${DOCKER_GUEST_SESSION_DIR}:rw`)
       addHostGuestMapping(pathMappings, resolvedSession, DOCKER_GUEST_SESSION_DIR)
+      const codexConfigHost = join(resolvedAgentConfig, 'codex-config.toml')
+      if (existsSync(codexConfigHost))
+        dockerArgs.push('-v', `${codexConfigHost}:${DOCKER_GUEST_SESSION_DIR}/config.toml:ro`)
     }
   }
 
@@ -1800,8 +1827,15 @@ export async function prepareJobSandbox(
       })
       await writeFile(seatbeltProfilePath, profileContent, { mode: 0o600 })
       await chmod(seatbeltProfilePath, 0o600)
-      wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
-        buildSeatbeltCommand(seatbeltProfilePath, command, args, env, jobTmpDir)
+      wrapCommand = (command: string, args: string[], env: Record<string, string>) => {
+        const codexConfigHost = join(agentConfigDir, 'codex-config.toml')
+        if (existsSync(codexConfigHost)) {
+          const targetSessionConfig = join(sessionDir, 'config.toml')
+          copyFileSync(codexConfigHost, targetSessionConfig)
+          chmodSync(targetSessionConfig, 0o400)
+        }
+        return buildSeatbeltCommand(seatbeltProfilePath, command, args, env, jobTmpDir)
+      }
     }
     else if (effectiveBackend === 'docker') {
       const dockerImage = options.dockerImage!.trim()

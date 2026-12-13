@@ -296,26 +296,47 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     if (effort)
       args.push('-c', `model_reasoning_effort="${effort}"`)
 
-    // Write per-job MCP servers to a 0600 config.toml under CODEX_HOME so no MCP URLs,
-    // args, or env secrets appear on CLI argv and each server's env stays strictly isolated.
+    // Write per-job MCP servers to a 0600 file inside daemon-owned read-only agentConfigDir
+    // so no MCP URLs, args, or env secrets appear on CLI argv and each server's env stays isolated.
+    // Inside sandboxes (bwrap/docker/seatbelt), wrapCommand overlays this file read-only at
+    // <sessionDir>/config.toml so Codex cannot overwrite its own MCP config while writing session state.
     let codexHomeDir: string | undefined = useSandboxedSessionDir ? ctx.sandbox.sessionDir : undefined
     if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0) {
-      const targetCodexHome = ctx.sandbox.sessionDir ?? join(ctx.sandbox.agentConfigDir, 'codex-home')
-      const configPath = join(targetCodexHome, 'config.toml')
+      const codexConfigPath = join(ctx.sandbox.agentConfigDir, 'codex-config.toml')
       const configToml = renderCodexMcpConfigToml(ctx.sandbox.mcps)
-      const writeRes = await mkdir(targetCodexHome, { recursive: true, mode: 0o700 })
-        .then(() => writeFile(configPath, configToml, { mode: 0o600 }))
-        .then(() => chmod(configPath, 0o600))
+      const writeAgentConfigRes = await mkdir(ctx.sandbox.agentConfigDir, { recursive: true, mode: 0o700 })
+        .then(() => writeFile(codexConfigPath, configToml, { mode: 0o600 }))
+        .then(() => chmod(codexConfigPath, 0o600))
         .then(
-          () => ok(targetCodexHome),
+          () => ok(codexConfigPath),
           (error: unknown) => err<TaskFailure>({
             _tag: 'Transient',
             message: `Failed to write Codex MCP config file: ${error instanceof Error ? error.message : String(error)}`,
           }),
         )
-      if (writeRes._tag === 'Err')
-        return writeRes
-      codexHomeDir = writeRes.value
+      if (writeAgentConfigRes._tag === 'Err')
+        return writeAgentConfigRes
+
+      if (ctx.sandbox.wrapCommand && ctx.sandbox.sessionDir) {
+        codexHomeDir = ctx.sandbox.sessionDir
+      }
+      else {
+        const targetCodexHome = ctx.sandbox.sessionDir ?? join(ctx.sandbox.agentConfigDir, 'codex-home')
+        const directConfigPath = join(targetCodexHome, 'config.toml')
+        const writeDirectRes = await mkdir(targetCodexHome, { recursive: true, mode: 0o700 })
+          .then(() => writeFile(directConfigPath, configToml, { mode: 0o600 }))
+          .then(() => chmod(directConfigPath, 0o600))
+          .then(
+            () => ok(targetCodexHome),
+            (error: unknown) => err<TaskFailure>({
+              _tag: 'Transient',
+              message: `Failed to write Codex MCP config file: ${error instanceof Error ? error.message : String(error)}`,
+            }),
+          )
+        if (writeDirectRes._tag === 'Err')
+          return writeDirectRes
+        codexHomeDir = writeDirectRes.value
+      }
     }
 
     args.push('-')

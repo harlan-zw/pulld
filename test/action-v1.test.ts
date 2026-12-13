@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { formatActionSummaryMarkdown, loadStateIssue, mintGitHubOidcToken, parseToolSecretsInput, runAction, runActionFromEnv } from '../src/action.ts'
-import { buildPullRequestDiffContext, capturePullRequestDiffText } from '../src/action/state.ts'
+import { buildPullRequestDiffContext, capturePullRequestDiffText, computeIncrementalReviewDiff } from '../src/action/state.ts'
 import { runCli } from '../src/cli.ts'
 import { formatStateMarker } from '../src/publisher.ts'
 import {
@@ -2321,6 +2321,16 @@ describe('pulld action v1', () => {
     const pinnedContext = await buildPullRequestDiffContext(repoDir, 'main', { baseSha, headSha })
     expect(pinnedContext.diff).toContain('VERIFIED_PR_CHANGE')
     expect(pinnedContext.diff).not.toContain('STALE_CHECKOUT_CHANGE')
+
+    // computeIncrementalReviewDiff pins headSha (ignoring stale checkout HEAD) and fails closed if headSha is absent
+    const pinnedInc = await computeIncrementalReviewDiff(repoDir, baseSha, { headSha })
+    expect(pinnedInc._tag).toBe('Diff')
+    if (pinnedInc._tag === 'Diff') {
+      expect(pinnedInc.diff).toContain('VERIFIED_PR_CHANGE')
+      expect(pinnedInc.diff).not.toContain('STALE_CHECKOUT_CHANGE')
+    }
+    const missingInc = await computeIncrementalReviewDiff(repoDir, baseSha, { headSha: 'f'.repeat(40) })
+    expect(missingInc).toEqual({ _tag: 'Unavailable' })
 
     // Missing verified headSha must fail closed rather than falling back to mutable HEAD.
     const missingHeadDiff = await capturePullRequestDiffText(repoDir, 'main', {

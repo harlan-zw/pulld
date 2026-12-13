@@ -869,6 +869,55 @@ describe('prepareJobSandbox', () => {
     // Must NOT allow blanket writes to /tmp or $HOME
     expect(allowWriteSection).not.toContain('(subpath "/tmp")')
     expect(allowWriteSection).not.toContain(`(subpath "${hostHome}")`)
+    // Must deny writes to sessionDir/config.toml AFTER allowing sessionDir writes
+    const denyConfigIdx = profile.indexOf(`(literal "${join(sessionDir, 'config.toml')}")`)
+    expect(denyConfigIdx).toBeGreaterThan(allowWriteIdx)
+
+    // Verify bwrap and docker overlay daemon-owned agentConfigDir/codex-config.toml read-only into sessionDir/config.toml
+    const codexOverlayDir = await mkdtemp(join(tmpdir(), 'pulld-codex-ro-overlay-'))
+    try {
+      const realAgentCfg = join(codexOverlayDir, 'agent-config')
+      const realSession = join(codexOverlayDir, 'session')
+      const realWs = join(codexOverlayDir, 'workspace')
+      await mkdir(realAgentCfg, { recursive: true })
+      await mkdir(realSession, { recursive: true })
+      await mkdir(realWs, { recursive: true })
+      const codexConfigFile = join(realAgentCfg, 'codex-config.toml')
+      await writeFile(codexConfigFile, '[mcp_servers.docs]\ncommand = "npx"\n', { mode: 0o600 })
+
+      const bwrapOverlay = buildBwrapCommand(
+        { workspaceDir: realWs, agentConfigDir: realAgentCfg, sessionDir: realSession, trustTier: 'trusted' },
+        'codex',
+        ['exec', '-'],
+        {},
+      )
+      const sessionBindIdx = bwrapOverlay.args.indexOf(realSession)
+      const roConfigIdx = bwrapOverlay.args.indexOf(codexConfigFile)
+      expect(sessionBindIdx).toBeGreaterThan(-1)
+      expect(roConfigIdx).toBeGreaterThan(sessionBindIdx)
+      expect(bwrapOverlay.args[roConfigIdx - 1]).toBe('--ro-bind')
+      expect(bwrapOverlay.args[roConfigIdx + 1]).toBe(join(realSession, 'config.toml'))
+
+      const dockerOverlay = buildDockerCommand(
+        {
+          workspaceDir: realWs,
+          agentConfigDir: realAgentCfg,
+          sessionDir: realSession,
+          trustTier: 'trusted',
+          dockerImage: 'custom/pulld:v1',
+        },
+        'codex',
+        ['exec', '-'],
+        {},
+      )
+      const dockerSessionIdx = dockerOverlay.args.indexOf(`${realSession}:${DOCKER_GUEST_SESSION_DIR}:rw`)
+      const dockerRoConfigIdx = dockerOverlay.args.indexOf(`${codexConfigFile}:${DOCKER_GUEST_SESSION_DIR}/config.toml:ro`)
+      expect(dockerSessionIdx).toBeGreaterThan(-1)
+      expect(dockerRoConfigIdx).toBeGreaterThan(dockerSessionIdx)
+    }
+    finally {
+      await rm(codexOverlayDir, { recursive: true, force: true })
+    }
 
     const seatbeltCmd = buildSeatbeltCommand('/tmp/pulld-sb-ws/seatbelt.sb', 'claude', ['--print'], { FOO: 'bar' }, jobTmpDir)
     expect(seatbeltCmd.command).toBe('sandbox-exec')

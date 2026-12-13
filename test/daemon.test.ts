@@ -3009,7 +3009,7 @@ describe('startPulldDaemon', () => {
       // and remains persisted across failed cleanup/shutdown.
       const sockets1: MockWebSocket[] = []
       let capturedContainerId = ''
-      let persistedBeforeLaunch: string[] = []
+      let persistedBeforeLaunch: Array<{ containerId: string, ownerPid: number, daemonId: string }> = []
       const driver: AgentDriver = {
         id: 'codex',
         probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
@@ -3019,7 +3019,7 @@ describe('startPulldDaemon', () => {
             capturedContainerId = wrapped.args[wrapped.args.indexOf('--name') + 1] ?? ''
             // Must already be persisted on disk synchronously before spawn launches docker run.
             if (existsSync(pendingFile))
-              persistedBeforeLaunch = JSON.parse(await readFile(pendingFile, 'utf8')) as string[]
+              persistedBeforeLaunch = JSON.parse(await readFile(pendingFile, 'utf8')) as Array<{ containerId: string, ownerPid: number, daemonId: string }>
           }
           return ok({ finalText: 'done', proposals: [] })
         },
@@ -3063,15 +3063,22 @@ describe('startPulldDaemon', () => {
       await handle1.stop()
 
       expect(capturedContainerId).toMatch(/^pulld-job-persist-01-/)
-      expect(persistedBeforeLaunch).toEqual([capturedContainerId])
+      const expectedRecord = { containerId: capturedContainerId, ownerPid: process.pid, daemonId: 'daemon-persist-1' }
+      expect(persistedBeforeLaunch).toEqual([expectedRecord])
       expect(existsSync(pendingFile)).toBe(true)
       const fileStat = await stat(pendingFile)
       expect(fileStat.mode & 0o777).toBe(0o600)
-      expect(JSON.parse(await readFile(pendingFile, 'utf8'))).toEqual([capturedContainerId])
+      expect(JSON.parse(await readFile(pendingFile, 'utf8'))).toEqual([expectedRecord])
       // Atomic rename leaves zero stray .tmp files behind in stateDir.
       expect(await readdir(stateDir)).toEqual(['pending-containers.json'])
 
-      // Run 2: restarted daemon loads pending-containers.json, sweeps the container, and deletes the file.
+      // Add an active sibling daemon container alongside the dead daemon's container:
+      // startup sweep must ONLY remove the dead PID's container and keep the live sibling's untouched.
+      const liveSiblingRecord = { containerId: 'pulld-live-sibling-1234', ownerPid: 11111, daemonId: 'daemon-sibling-live' }
+      const deadOwnerRecord = { containerId: capturedContainerId, ownerPid: 22222, daemonId: 'daemon-persist-1' }
+      await writeFile(pendingFile, `${JSON.stringify([liveSiblingRecord, deadOwnerRecord], null, 2)}\n`, { mode: 0o600 })
+
+      // Run 2: restarted daemon sweeps ONLY dead ownerPid (22222) and preserves live sibling (11111).
       const swept: string[] = []
       const handle2 = startPulldDaemon({
         relayUrl: 'https://relay.example.com/',
@@ -3082,6 +3089,7 @@ describe('startPulldDaemon', () => {
         sandboxBackend: 'docker',
         dockerImage: 'custom/pulld:v1',
         stateDir,
+        isPidAlive: pid => pid === 11111,
         removeContainer: async (name) => {
           swept.push(name)
           return true
@@ -3090,9 +3098,11 @@ describe('startPulldDaemon', () => {
       })
 
       try {
-        await waitFor(() => swept.includes(capturedContainerId) && !existsSync(pendingFile))
+        await waitFor(() => swept.includes(capturedContainerId))
         expect(swept).toEqual([capturedContainerId])
-        expect(existsSync(pendingFile)).toBe(false)
+        expect(swept).not.toContain('pulld-live-sibling-1234')
+        expect(existsSync(pendingFile)).toBe(true)
+        expect(JSON.parse(await readFile(pendingFile, 'utf8'))).toEqual([liveSiblingRecord])
       }
       finally {
         await handle2.stop()

@@ -2612,6 +2612,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       if (options.workspaceDir) {
         const incrementalResult = await computeIncrementalReviewDiff(options.workspaceDir, lastReviewedSha, {
+          headSha: options.headSha,
           ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
         })
         if (

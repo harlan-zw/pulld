@@ -16,7 +16,7 @@ import type { PreparedSandbox, SandboxBackend } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { homedir, hostname as osHostname, tmpdir } from 'node:os'
@@ -73,6 +73,7 @@ export interface PulldDaemonOptions {
   removeContainer?: (containerName: string) => Promise<boolean | void>
   containerCleanupRetryDelayMs?: number
   stateDir?: string
+  isPidAlive?: (pid: number) => boolean
   env?: NodeJS.ProcessEnv
   now?: () => number
   rateLimitCooldownMs?: number
@@ -528,8 +529,56 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const MAX_CONTAINER_CLEANUP_RETRIES = 5
   const DOCKER_CONTAINER_ID_RE = /^[a-z0-9][\w.-]{0,127}$/i
   const containerCleanupRetryDelayMs = Math.max(10, options.containerCleanupRetryDelayMs ?? 2_000)
+  interface PersistedPendingContainer {
+    containerId: string
+    ownerPid: number
+    daemonId: string
+  }
+  const checkPidAlive = options.isPidAlive ?? ((pid: number): boolean => {
+    if (!Number.isSafeInteger(pid) || pid <= 0)
+      return false
+    try {
+      process.kill(pid, 0)
+      return true
+    }
+    catch (error: unknown) {
+      return (error as { code?: unknown } | null)?.code === 'EPERM'
+    }
+  })
+  const parsePersistedPendingContainers = (raw: string): PersistedPendingContainer[] => {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw) as unknown
+    }
+    catch {
+      return []
+    }
+    if (!Array.isArray(parsed))
+      return []
+    const entries: PersistedPendingContainer[] = []
+    for (const item of parsed) {
+      if (typeof item === 'string' && DOCKER_CONTAINER_ID_RE.test(item.trim())) {
+        entries.push({ containerId: item.trim(), ownerPid: 0, daemonId: '' })
+      }
+      else if (
+        isPlainObject(item)
+        && typeof item.containerId === 'string'
+        && DOCKER_CONTAINER_ID_RE.test(item.containerId.trim())
+        && typeof item.ownerPid === 'number'
+        && Number.isSafeInteger(item.ownerPid)
+        && item.ownerPid >= 0
+      ) {
+        entries.push({
+          containerId: item.containerId.trim(),
+          ownerPid: item.ownerPid,
+          daemonId: typeof item.daemonId === 'string' ? item.daemonId : '',
+        })
+      }
+    }
+    return entries
+  }
   const pendingContainerCleanups = new Map<string, { stopContainers: () => Promise<readonly string[]>, attempts: number }>()
-  const persistedPendingContainers = new Set<string>()
+  const persistedPendingContainers = new Map<string, PersistedPendingContainer>()
   const removeContainerFn = options.removeContainer ?? (name => removeDockerContainer(name))
   const effectiveStateDir = options.stateDir?.trim()
     || (options.sandboxBackend === 'docker'
@@ -551,16 +600,29 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const persistPendingContainersAtomic = (): void => {
     if (!pendingContainersFilePath || !effectiveStateDir)
       return
-    const ids = [...persistedPendingContainers]
+    const merged = new Map<string, PersistedPendingContainer>()
+    try {
+      const existingRaw = readFileSync(pendingContainersFilePath, 'utf8')
+      for (const entry of parsePersistedPendingContainers(existingRaw)) {
+        if (entry.ownerPid !== process.pid && entry.ownerPid > 0 && checkPidAlive(entry.ownerPid))
+          merged.set(entry.containerId, entry)
+      }
+    }
+    catch {
+      // File does not exist yet or cannot be read; start from in-memory map.
+    }
+    for (const [id, entry] of persistedPendingContainers.entries())
+      merged.set(id, entry)
+    const records = [...merged.values()]
     let tmpPath: string | null = null
     try {
-      if (ids.length === 0) {
+      if (records.length === 0) {
         rmSync(pendingContainersFilePath, { force: true })
         return
       }
       mkdirSync(effectiveStateDir, { recursive: true, mode: 0o700 })
       tmpPath = `${pendingContainersFilePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
-      writeFileSync(tmpPath, `${JSON.stringify(ids, null, 2)}\n`, { mode: 0o600 })
+      writeFileSync(tmpPath, `${JSON.stringify(records, null, 2)}\n`, { mode: 0o600 })
       chmodSync(tmpPath, 0o600)
       renameSync(tmpPath, pendingContainersFilePath)
       tmpPath = null
@@ -583,7 +645,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   }
 
   const recordScheduledContainer = (containerId: string): void => {
-    persistedPendingContainers.add(containerId)
+    persistedPendingContainers.set(containerId, {
+      containerId,
+      ownerPid: process.pid,
+      daemonId,
+    })
     persistPendingContainersAtomic()
   }
 
@@ -618,7 +684,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         pendingContainerCleanups.delete(id)
         exhausted.push(id)
         if (!persistedPendingContainers.has(id)) {
-          persistedPendingContainers.add(id)
+          persistedPendingContainers.set(id, { containerId: id, ownerPid: process.pid, daemonId })
           persistedChanged = true
         }
       }
@@ -649,22 +715,17 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     const raw = await readFile(pendingContainersFilePath, 'utf8').catch(() => null)
     if (!raw)
       return
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(raw) as unknown
-    }
-    catch {
+    const entries = parsePersistedPendingContainers(raw)
+    if (entries.length === 0)
       return
-    }
-    if (!Array.isArray(parsed))
-      return
-    const loadedIds = parsed
-      .filter((entry): entry is string => typeof entry === 'string' && DOCKER_CONTAINER_ID_RE.test(entry.trim()))
-      .map(entry => entry.trim())
-    if (loadedIds.length === 0)
-      return
-    for (const id of loadedIds) {
-      persistedPendingContainers.add(id)
+    const orphanedIds: string[] = []
+    for (const entry of entries) {
+      // Never sweep containers owned by a still-running sibling daemon process.
+      if (entry.ownerPid > 0 && checkPidAlive(entry.ownerPid))
+        continue
+      const id = entry.containerId
+      orphanedIds.push(id)
+      persistedPendingContainers.set(id, entry)
       if (!pendingContainerCleanups.has(id)) {
         pendingContainerCleanups.set(id, {
           stopContainers: async () => {
@@ -680,7 +741,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         })
       }
     }
-    log(`Sweeping ${loadedIds.length} persisted Docker container(s) from prior run: ${loadedIds.join(', ')}.`)
+    if (orphanedIds.length === 0)
+      return
+    log(`Sweeping ${orphanedIds.length} orphaned Docker container(s) from dead daemon run: ${orphanedIds.join(', ')}.`)
     await retryPendingContainerCleanups()
   }
 
@@ -707,7 +770,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           attempts: 0,
         })
         if (!persistedPendingContainers.has(id)) {
-          persistedPendingContainers.add(id)
+          persistedPendingContainers.set(id, { containerId: id, ownerPid: process.pid, daemonId })
           persistedChanged = true
         }
       }
