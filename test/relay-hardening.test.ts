@@ -710,6 +710,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         repository_owner_id: '1001',
         actor: 'tenant-a',
         event_name: 'pull_request',
+        sha: 'a'.repeat(40),
         run_id: '42',
         iat: nowSec - 5,
         exp: nowSec + 300,
@@ -1627,6 +1628,34 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     expect(mismatchShaRes.status).toBe(403)
 
+    // Finding 5 (Round 2): OIDC JWT missing `sha` claim MUST be rejected in multi-tenant mode
+    const oidcNoSha = await signJwt(key.privateKey, { alg: 'RS256', kid: key.kid }, {
+      iss: DEFAULT_GITHUB_OIDC_ISSUER,
+      aud: RELAY_ORIGIN,
+      sub: 'repo:tenant-a/repo:pull_request',
+      repository: 'tenant-a/repo',
+      repository_owner: 'tenant-a',
+      repository_owner_id: '111',
+      actor: 'tenant-a',
+      event_name: 'pull_request',
+      run_id: 'run-mt-nosha',
+      iat: nowSec - 10,
+      nbf: nowSec - 10,
+      exp: nowSec + 300,
+    })
+    const missingShaRes = await h.fetch('/v1/jobs?pool=team-a', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${oidcNoSha}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_mt_sha_missing',
+        repo: { owner: 'tenant-a', name: 'repo', headSha: 'a'.repeat(40) },
+      })),
+    })
+    expect(missingShaRes.status).toBe(403)
+
     const matchShaRes = await h.fetch('/v1/jobs?pool=team-a', {
       method: 'POST',
       headers: {
@@ -1746,5 +1775,494 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(submittedJob!.allowedOutputs).toEqual(['propose_patch', 'comment'])
     expect(submittedJob!.prompt).toContain('Repair pull request #42')
     expect(submittedJob!.metadata).toMatchObject({ plane: 2, plane2Action: 'repair', finding: 'fp_1' })
+  })
+
+  it('verifies commenter write permission before granting trusted execution on PR comments and review comment replies', async () => {
+    const webhookSecret = 'whsec_commenter_perm_001'
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+
+    vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/app/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_perm_tok',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (url.pathname.endsWith('/collaborators/outsider/permission'))
+        return new Response(JSON.stringify({ permission: 'read' }), { status: 200 })
+      if (url.pathname.endsWith('/collaborators/harlan-zw/permission'))
+        return new Response(JSON.stringify({ permission: 'write' }), { status: 200 })
+      if (url.pathname.endsWith('/pulls/33')) {
+        return new Response(JSON.stringify({
+          number: 33,
+          state: 'open',
+          base: { ref: 'main', sha: 'b'.repeat(40) },
+          head: { sha: 'a'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (url.pathname.includes('/compare/'))
+        return new Response(JSON.stringify({ files: [] }), { status: 200 })
+      if (url.pathname === '/graphql')
+        return new Response(JSON.stringify({ data: { repository: { defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40) } } } } }), { status: 200 })
+      if (url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: 61001 }), { status: 201 })
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-perm-1',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    const deliver = async (event: string, delivery: string, payload: unknown) => {
+      const body = JSON.stringify(payload)
+      const res = await h.fetch('/webhooks/github', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': event,
+          'x-github-delivery': delivery,
+          'x-hub-signature-256': await signGitHubWebhookPayload(body, webhookSecret),
+        },
+        body,
+      })
+      expect(res.status).toBe(202)
+      await h.flushWaitUntil('default')
+    }
+
+    // Read-only collaborator `@pulld review` on a same-repo PR MUST stay untrusted despite COLLABORATOR association
+    await deliver('issue_comment', 'deliv-perm-cmd-outsider', {
+      action: 'created',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login: 'outsider', type: 'User' },
+      issue: { number: 33, pull_request: {} },
+      comment: { id: 101, body: '@pulld review', author_association: 'COLLABORATOR' },
+    })
+
+    // Maintainer `@pulld review` on the same-repo PR gets trusted
+    await deliver('issue_comment', 'deliv-perm-cmd-maint', {
+      action: 'created',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      issue: { number: 33, pull_request: {} },
+      comment: { id: 102, body: '@pulld review', author_association: 'OWNER' },
+    })
+
+    // Read-only collaborator review comment reply MUST stay untrusted despite COLLABORATOR association
+    await deliver('pull_request_review_comment', 'deliv-perm-reply-outsider', {
+      action: 'created',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login: 'outsider', type: 'User' },
+      pull_request: { number: 33, head: { sha: 'a'.repeat(40) } },
+      comment: { id: 201, in_reply_to_id: 200, body: 'Question?', author_association: 'COLLABORATOR' },
+    })
+
+    // Maintainer review comment reply on same-repo PR gets trusted
+    await deliver('pull_request_review_comment', 'deliv-perm-reply-maint', {
+      action: 'created',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: { number: 33, head: { sha: 'a'.repeat(40) } },
+      comment: { id: 202, in_reply_to_id: 200, body: 'Explain?', author_association: 'OWNER' },
+    })
+
+    const assigns = daemon.frames().filter((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')
+    const byId = new Map(assigns.map(a => [a.job.id, a.job]))
+    expect(byId.get('wh_deliv-perm-cmd-outsider')?.trustTier).toBe('untrusted')
+    expect(byId.get('wh_deliv-perm-cmd-maint')?.trustTier).toBe('trusted')
+    expect(byId.get('wh_deliv-perm-reply-outsider')?.trustTier).toBe('untrusted')
+    expect(byId.get('wh_deliv-perm-reply-maint')?.trustTier).toBe('trusted')
+  })
+
+  it('persists webhook publish_state, retries failed GitHub writes via alarm(), and finalizes check run on terminal failure', async () => {
+    const webhookSecret = 'whsec_retry_publish_001'
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+
+    let commentPostFailuresRemaining = 1
+    let checkRunPatchCount = 0
+    const lastCheckRunBodies: unknown[] = []
+
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/app/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_retry_tok',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (url.pathname.endsWith('/pulls/44')) {
+        return new Response(JSON.stringify({
+          number: 44,
+          state: 'open',
+          base: { ref: 'main', sha: 'b'.repeat(40) },
+          head: { sha: 'a'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (url.pathname.includes('/compare/')) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+hi' }],
+        }), { status: 200 })
+      }
+      if (url.pathname === '/graphql')
+        return new Response(JSON.stringify({ data: { repository: { defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40) } } } } }), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: 62001 }), { status: 201 })
+      if (method === 'PATCH' && url.pathname.endsWith('/check-runs/62001')) {
+        checkRunPatchCount++
+        if (typeof init?.body === 'string')
+          lastCheckRunBodies.push(JSON.parse(init.body))
+        return new Response(JSON.stringify({ id: 62001, status: 'completed' }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/issues/44/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/44/comments')) {
+        if (commentPostFailuresRemaining > 0) {
+          commentPostFailuresRemaining--
+          return new Response(JSON.stringify({ message: 'Bad Gateway' }), { status: 502 })
+        }
+        return new Response(JSON.stringify({ id: 9901, html_url: 'https://github.com/harlan-zw/pulld/pull/44#issuecomment-9901' }), { status: 201 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-retry-1',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    const body = JSON.stringify({
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 44,
+        draft: false,
+        head: { sha: 'a'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    })
+    const whRes = await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'deliv-retry-44',
+        'x-hub-signature-256': await signGitHubWebhookPayload(body, webhookSecret),
+      },
+      body,
+    })
+    expect(whRes.status).toBe(202)
+    await h.flushWaitUntil('default')
+
+    const assigned = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')!
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned.job.id,
+      event: { type: 'job.claimed', daemonId: 'daemon-retry-1', backend: 'claude' },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned.job.id,
+      event: {
+        type: 'job.proposal',
+        round: 1,
+        proposal: { type: 'post_review', prNumber: 44, event: 'COMMENT', body: 'Looks good!', comments: [], findings: [] },
+      },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned.job.id,
+      event: { type: 'job.completed', status: 'succeeded' },
+    })
+    await h.flushWaitUntil('default')
+
+    // First attempt failed with 502: MUST NOT be marked published; scheduled for retry via alarm()
+    const doEntry = h.getDo('default')
+    const afterFail = doEntry.db
+      .prepare('SELECT published, publish_state, publish_attempts, next_publish_at FROM webhook_jobs WHERE job_id = ?')
+      .get(assigned.job.id) as { published: number, publish_state: string, publish_attempts: number, next_publish_at: number | null }
+    expect(afterFail.published).toBe(0)
+    expect(afterFail.publish_state).toBe('pending')
+    expect(afterFail.publish_attempts).toBe(1)
+    expect(afterFail.next_publish_at).not.toBeNull()
+
+    // Make retry due and trigger alarm() -> second attempt succeeds and marks published = 1
+    doEntry.db.prepare('UPDATE webhook_jobs SET next_publish_at = ? WHERE job_id = ?').run(Date.now() - 1000, assigned.job.id)
+    await doEntry.relay.alarm()
+
+    const afterRetry = doEntry.db
+      .prepare('SELECT published, publish_state, publish_attempts, next_publish_at FROM webhook_jobs WHERE job_id = ?')
+      .get(assigned.job.id) as { published: number, publish_state: string, publish_attempts: number, next_publish_at: number | null }
+    expect(afterRetry.published).toBe(1)
+    expect(afterRetry.publish_state).toBe('published')
+    expect(afterRetry.publish_attempts).toBe(2)
+    expect(afterRetry.next_publish_at).toBeNull()
+    expect(checkRunPatchCount).toBeGreaterThanOrEqual(1)
+    expect(lastCheckRunBodies.at(-1)).toMatchObject({ conclusion: 'success' })
+  })
+
+  it('resolves live PR revisions first, loads pinned compare diff + root/nested policies from baseSha, withholds Ready/auto-merge when security pass is required, and rechecks required CI after Check Run completion', async () => {
+    const webhookSecret = 'whsec_security_nested_001'
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+
+    const verifiedBaseSha = '2'.repeat(40)
+    const verifiedHeadSha = '3'.repeat(40)
+    const callOrder: string[] = []
+    let graphqlVariables: Record<string, string> | undefined
+    let autoMergeGraphqlCalled = false
+    let reviewEventPosted: string | undefined
+    let checkRunPatchBody: unknown
+
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const rawBody = typeof init?.body === 'string' ? init.body : undefined
+      let parsedBody: unknown
+      if (rawBody) {
+        try {
+          parsedBody = JSON.parse(rawBody)
+        }
+        catch {
+          parsedBody = rawBody
+        }
+      }
+      callOrder.push(`${method} ${url.pathname}`)
+
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/app/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_sec_tok',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/66')) {
+        return new Response(JSON.stringify({
+          number: 66,
+          node_id: 'PR_66',
+          state: 'open',
+          draft: false,
+          base: { ref: 'release/v3', sha: verifiedBaseSha },
+          head: { sha: verifiedHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [{ name: 'pulld:working' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith(`/compare/${verifiedBaseSha}...${verifiedHeadSha}`)) {
+        return new Response(JSON.stringify({
+          files: [{
+            filename: 'packages/auth/token.ts',
+            status: 'modified',
+            additions: 10,
+            deletions: 2,
+            patch: '@@ -1,2 +1,10 @@\n+export function verifyToken() {}',
+          }],
+        }), { status: 200 })
+      }
+      if (url.pathname === '/graphql') {
+        const bodyObj = parsedBody as { query?: string, variables?: Record<string, string> }
+        if (bodyObj.query?.includes('enablePullRequestAutoMerge')) {
+          autoMergeGraphqlCalled = true
+          return new Response(JSON.stringify({ data: { enablePullRequestAutoMerge: { pullRequest: { id: 'PR_66' } } } }), { status: 200 })
+        }
+        graphqlVariables = bodyObj.variables
+        return new Response(JSON.stringify({
+          data: {
+            repository: {
+              defaultBranchRef: { name: 'main', target: { oid: verifiedBaseSha } },
+              f7: { text: 'preset: balanced\nautoMerge: true\n', byteSize: 33, isBinary: false },
+              // Nested packages/auth/.pulld.yaml (index 9: 8 root rules + packages/.pulld.yaml + packages/auth/.pulld.yaml)
+              f9: { text: 'preset: strict\nautoMerge: false\n', byteSize: 32, isBinary: false },
+            },
+          },
+        }), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: 66001 }), { status: 201 })
+      if (method === 'PATCH' && url.pathname.endsWith('/check-runs/66001')) {
+        checkRunPatchBody = parsedBody
+        return new Response(JSON.stringify({ id: 66001, status: 'completed' }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/issues/66/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/66/comments'))
+        return new Response(JSON.stringify({ id: 66101, html_url: 'https://github.com/harlan-zw/pulld/pull/66#issuecomment-66101' }), { status: 201 })
+      if (method === 'POST' && url.pathname.endsWith('/pulls/66/reviews')) {
+        reviewEventPosted = String((parsedBody as { event?: string })?.event ?? '')
+        return new Response(JSON.stringify({ id: 66102, html_url: 'https://github.com/harlan-zw/pulld/pull/66#pullrequestreview-66102' }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/rules/branches/release%2Fv3'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/branches/release%2Fv3')) {
+        return new Response(JSON.stringify({
+          protection: { required_status_checks: { contexts: ['ci', 'Pulld / Review'] } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith(`/commits/${verifiedHeadSha}/check-runs`)) {
+        return new Response(JSON.stringify({
+          total_count: 2,
+          check_runs: [
+            { name: 'ci', status: 'completed', conclusion: 'success' },
+            { name: 'Pulld / Review', status: 'in_progress', conclusion: null },
+          ],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith(`/commits/${verifiedHeadSha}/status`))
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-sec-1',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    // Webhook payload carries stale SHAs (`000...` / `111...`); relay MUST resolve live GET /pulls/66 first!
+    const body = JSON.stringify({
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 66,
+        draft: false,
+        head: { sha: '1'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'release/v3', sha: '0'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    })
+    const whRes = await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'deliv-sec-66',
+        'x-hub-signature-256': await signGitHubWebhookPayload(body, webhookSecret),
+      },
+      body,
+    })
+    expect(whRes.status).toBe(202)
+    await h.flushWaitUntil('default')
+
+    // Finding 6: GET /pulls/66 MUST precede GET /compare/<verifiedBase>...<verifiedHead> AND /graphql
+    const pullIdx = callOrder.indexOf('GET /repos/harlan-zw/pulld/pulls/66')
+    const compareIdx = callOrder.indexOf(`GET /repos/harlan-zw/pulld/compare/${verifiedBaseSha}...${verifiedHeadSha}`)
+    const gqlIdx = callOrder.indexOf('POST /graphql')
+    expect(pullIdx).toBeGreaterThanOrEqual(0)
+    expect(compareIdx).toBeGreaterThan(pullIdx)
+    expect(gqlIdx).toBeGreaterThan(compareIdx)
+    // Root & nested `.pulld.yaml` loaded strictly from verifiedBaseSha
+    expect(graphqlVariables?.e7).toBe(`${verifiedBaseSha}:.pulld.yaml`)
+    expect(Object.values(graphqlVariables ?? {})).toContain(`${verifiedBaseSha}:packages/auth/.pulld.yaml`)
+
+    const assigned = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')!
+    expect(assigned.job.repo.headSha).toBe(verifiedHeadSha)
+    // Nested packages/auth/.pulld.yaml set autoMerge: false -> enable_auto_merge stripped even though root had autoMerge: true
+    expect(assigned.job.allowedOutputs).not.toContain('enable_auto_merge')
+
+    // Finding 3: Even when agent emits APPROVE + enable_auto_merge on a security boundary file,
+    // Plane 1 withholds Ready/auto-merge because dedicated security pass has not run!
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned.job.id,
+      event: { type: 'job.claimed', daemonId: 'daemon-sec-1', backend: 'claude' },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned.job.id,
+      event: {
+        type: 'job.proposal',
+        round: 1,
+        proposal: {
+          type: 'post_review',
+          prNumber: 66,
+          event: 'APPROVE',
+          body: 'Looks good!',
+          comments: [],
+          findings: [],
+        },
+      },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned.job.id,
+      event: {
+        type: 'job.proposal',
+        round: 1,
+        proposal: { type: 'enable_auto_merge', prNumber: 66, mergeMethod: 'SQUASH' },
+      },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned.job.id,
+      event: { type: 'job.completed', status: 'succeeded' },
+    })
+    await h.flushWaitUntil('default')
+
+    expect(reviewEventPosted).not.toBe('APPROVE')
+    expect(autoMergeGraphqlCalled).toBe(false)
+    expect(checkRunPatchBody).toMatchObject({
+      conclusion: 'neutral',
+      output: expect.objectContaining({ title: '🟡 Human review required (security pass pending)' }),
+    })
+
+    // Finding 4: check_suite.completed MUST NOT apply pulld:ready when explicitly required `Pulld / Review` is still in_progress
+    const suiteBody = JSON.stringify({
+      action: 'completed',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login: 'github-actions[bot]', type: 'Bot' },
+      check_suite: { id: 966, head_sha: verifiedHeadSha, conclusion: 'success', pull_requests: [{ number: 66 }] },
+    })
+    const suiteRes = await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'check_suite',
+        'x-github-delivery': 'deliv-suite-req-pulld-66',
+        'x-hub-signature-256': await signGitHubWebhookPayload(suiteBody, webhookSecret),
+      },
+      body: suiteBody,
+    })
+    expect(suiteRes.status).toBe(202)
+    await h.flushWaitUntil('default')
+    expect(callOrder.includes('POST /repos/harlan-zw/pulld/issues/66/labels')).toBe(false)
   })
 })

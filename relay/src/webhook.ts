@@ -7,7 +7,9 @@ import type {
 } from '../../src/advisory/index.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../../src/github-auth.ts'
 import type { GitHubRestHelper } from '../../src/github.ts'
-import type { MergeRiskPolicy } from '../../src/presets/merge-risk.ts'
+import type { PullRequestFile } from '../../src/presets/merge-risk.ts'
+import type { ReviewPolicy, SpecialistRole } from '../../src/presets/policy.ts'
+import type { PullRequestAssessment } from '../../src/presets/scoring.ts'
 import type { JobSpec, SafeOutputProposal, SafeOutputType } from '../../src/protocol.ts'
 import type { PublishedOutput, PublisherContext, SafePublisherOptions, TrustedStateAuthorOptions } from '../../src/publisher/types.ts'
 import type { JsonObject, Result, TaskFailure } from '../../src/types.ts'
@@ -16,11 +18,14 @@ import {
   evaluateHeadCiStatus,
   evaluatePrForkTrust,
   fetchTrustedDefaultBranchRules,
+  TRUSTED_RULE_FILES,
 } from '../../src/advisory/index.ts'
 import { createGitHubAppAuth, githubId, githubObject, parseRepositoryName } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
-import { parseReviewPolicyYaml } from '../../src/presets/policy.ts'
-import { isBlockingFinding } from '../../src/presets/scoring.ts'
+import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
+import { BUILTIN_REVIEW_POLICIES, parseReviewPolicyYaml } from '../../src/presets/policy.ts'
+import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
+import { shouldRunDedicatedSecurityPass } from '../../src/presets/security.ts'
 import { clampAllowedOutputsForTrustTier, MAX_SNAPSHOT_BYTES, SNAPSHOT_TTL_MS } from '../../src/protocol.ts'
 import {
   publishComment,
@@ -66,6 +71,8 @@ export interface PreparedWebhookJob {
   isFork: boolean
   baseSha?: string
   trustedPolicyYaml?: string
+  nestedPolicies?: Record<string, string>
+  changedFiles?: PullRequestFile[]
   lazySnapshot?: LazySnapshotRegistration
 }
 
@@ -78,6 +85,9 @@ export interface WebhookJobRecord {
   baseRef?: string
   baseSha?: string
   trustedPolicyYaml?: string
+  nestedPolicies?: Record<string, string>
+  changedFiles?: PullRequestFile[]
+  securityPassCompleted?: boolean
   checkRunId?: number
   isFork: boolean
   allowedOutputs: SafeOutputType[]
@@ -290,26 +300,26 @@ async function createReviewCheckRun(options: {
   return githubId(data?.id) ? data.id : undefined
 }
 
-async function completeReviewCheckRun(options: {
+export async function completeReviewCheckRun(options: {
   repo: string
   checkRunId: number
   conclusion: 'success' | 'failure' | 'neutral' | 'cancelled' | 'action_required'
   title: string
   summary: string
   appAuth: GitHubAppAuth
-  apiUrl: string
-  fetchFn: typeof globalThis.fetch
-}): Promise<void> {
+  apiUrl?: string
+  fetchFn?: typeof globalThis.fetch
+}): Promise<Result<void, TaskFailure>> {
   const parsed = parseRepositoryName(options.repo)
   if (parsed._tag === 'Err')
-    return
+    return parsed
   const github = createGitHubRestHelper({
     repository: options.repo,
     appAuth: options.appAuth,
-    apiUrl: options.apiUrl,
-    fetch: options.fetchFn,
+    apiUrl: (options.apiUrl?.trim() || DEFAULT_API_URL).replace(/\/+$/, ''),
+    fetch: options.fetchFn ?? globalThis.fetch,
   })
-  await github.request(
+  const res = await github.request(
     'check',
     `/repos/${encodeURIComponent(parsed.value.owner)}/${encodeURIComponent(parsed.value.name)}/check-runs/${options.checkRunId}`,
     {
@@ -324,6 +334,9 @@ async function completeReviewCheckRun(options: {
       },
     },
   )
+  if (res._tag === 'Err')
+    return res
+  return ok(undefined)
 }
 
 function sanitizeIdFragment(raw: string): string {
@@ -539,98 +552,311 @@ async function fetchHeadCiEvidenceWorker(
   return { checkRuns, commitStatuses, readComplete }
 }
 
-function parseTrustedWebhookPolicy(rawYaml: string | undefined): {
+const FULL_SHA_PATTERN = /^[0-9a-f]{40}$/i
+const MAX_NESTED_POLICY_PATHS = 16
+const PULL_REQUEST_FILE_STATUSES = new Set<PullRequestFile['status']>([
+  'added',
+  'removed',
+  'modified',
+  'renamed',
+  'copied',
+  'changed',
+  'unchanged',
+])
+
+interface EffectiveWebhookPolicy {
+  valid: boolean
   autoMergeEnabled: boolean
-  mergeRiskPolicy?: MergeRiskPolicy
-  protectedPaths?: string[]
+  policy: ReviewPolicy
+  protectedPaths: string[]
+}
+
+function parseSingleWebhookPolicyYaml(rawYaml: string): {
+  valid: boolean
+  autoMerge?: boolean
+  nestedMode: 'inherit' | 'overwrite'
+  policy: ReviewPolicy
+  protectedPaths: string[]
 } {
-  if (!rawYaml || !rawYaml.trim())
-    return { autoMergeEnabled: false }
   let parsed: unknown
   try {
     parsed = parseYaml(rawYaml)
   }
   catch {
-    return { autoMergeEnabled: false }
+    return { valid: false, nestedMode: 'inherit', policy: BUILTIN_REVIEW_POLICIES.strict, protectedPaths: [] }
   }
   const obj = githubObject(parsed)
   if (!obj)
-    return { autoMergeEnabled: false }
+    return { valid: false, nestedMode: 'inherit', policy: BUILTIN_REVIEW_POLICIES.strict, protectedPaths: [] }
   const policyRes = parseReviewPolicyYaml(rawYaml)
-  const mergeRiskPolicy = policyRes._tag === 'Ok' ? policyRes.value.mergeRisk : undefined
+  if (policyRes._tag === 'Err')
+    return { valid: false, nestedMode: 'inherit', policy: BUILTIN_REVIEW_POLICIES.strict, protectedPaths: [] }
   const protectedPaths = Array.isArray(obj.protectedPaths)
     ? obj.protectedPaths.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-    : undefined
+    : []
+  const nestedMode = obj.nested === 'overwrite' ? 'overwrite' : 'inherit'
   return {
-    autoMergeEnabled: obj.autoMerge === true,
-    ...(mergeRiskPolicy !== undefined ? { mergeRiskPolicy } : {}),
-    ...(protectedPaths && protectedPaths.length > 0 ? { protectedPaths } : {}),
+    valid: true,
+    ...(typeof obj.autoMerge === 'boolean' ? { autoMerge: obj.autoMerge } : {}),
+    nestedMode,
+    policy: policyRes.value,
+    protectedPaths,
   }
 }
 
-async function fetchBoundedPullRequestDiff(options: {
-  owner: string
-  name: string
-  prNumber: number
-  token: string
-  apiUrl: string
-  fetchFn: typeof globalThis.fetch
-}): Promise<string | undefined> {
-  let response: Response
-  try {
-    response = await options.fetchFn(
-      `${options.apiUrl}/repos/${encodeURIComponent(options.owner)}/${encodeURIComponent(options.name)}/pulls/${options.prNumber}`,
-      {
-        method: 'GET',
-        headers: {
-          'authorization': `Bearer ${options.token}`,
-          'accept': 'application/vnd.github.v3.diff',
-          'user-agent': 'pulld-relay',
-          'x-github-api-version': '2022-11-28',
-        },
-      },
-    )
-  }
-  catch {
-    return undefined
-  }
-  if (!response.ok || !response.body)
-    return undefined
+function parseEffectiveWebhookPolicy(
+  rootYaml: string | undefined,
+  nestedPolicies?: Readonly<Record<string, string>>,
+): EffectiveWebhookPolicy {
+  let valid = true
+  let autoMergeEnabled = false
+  let policy: ReviewPolicy = BUILTIN_REVIEW_POLICIES.balanced
+  let protectedPaths: string[] = []
 
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let out = ''
-  let bytesRead = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done)
-        break
-      if (bytesRead + value.byteLength > MAX_WEBHOOK_PR_DIFF_BYTES) {
-        const remaining = MAX_WEBHOOK_PR_DIFF_BYTES - bytesRead
-        if (remaining > 0)
-          out += decoder.decode(value.subarray(0, remaining), { stream: false })
-        await reader.cancel().catch(() => {
-          // Diff byte budget reached; ignore cancel errors.
-        })
-        break
+  if (rootYaml && rootYaml.trim().length > 0) {
+    const parsedRoot = parseSingleWebhookPolicyYaml(rootYaml)
+    if (!parsedRoot.valid) {
+      return { valid: false, autoMergeEnabled: false, policy: BUILTIN_REVIEW_POLICIES.strict, protectedPaths: [] }
+    }
+    autoMergeEnabled = parsedRoot.autoMerge === true
+    policy = parsedRoot.policy
+    protectedPaths = [...parsedRoot.protectedPaths]
+  }
+
+  if (nestedPolicies) {
+    const sortedEntries = Object.entries(nestedPolicies)
+      .filter(([, content]) => typeof content === 'string' && content.trim().length > 0)
+      .sort(([a], [b]) => a.split('/').length - b.split('/').length || a.localeCompare(b))
+
+    for (const [, childYaml] of sortedEntries) {
+      const child = parseSingleWebhookPolicyYaml(childYaml)
+      if (!child.valid) {
+        valid = false
+        autoMergeEnabled = false
+        policy = BUILTIN_REVIEW_POLICIES.strict
+        continue
       }
-      bytesRead += value.byteLength
-      out += decoder.decode(value, { stream: true })
+      if (child.nestedMode === 'overwrite') {
+        autoMergeEnabled = child.autoMerge === true
+        policy = child.policy
+        protectedPaths = [...child.protectedPaths]
+      }
+      else {
+        if (child.autoMerge === false)
+          autoMergeEnabled = false
+        const mergedReviewers: SpecialistRole[] = [...new Set([...policy.reviewers, ...child.policy.reviewers])]
+        const mergedSensitive = [...new Set([...policy.mergeRisk.sensitivePaths, ...child.policy.mergeRisk.sensitivePaths])]
+        policy = {
+          ...policy,
+          reviewers: mergedReviewers,
+          mergeRisk: {
+            ...policy.mergeRisk,
+            sensitivePaths: mergedSensitive,
+            maximumChangedFiles: Math.min(policy.mergeRisk.maximumChangedFiles, child.policy.mergeRisk.maximumChangedFiles),
+            maximumChangedLines: Math.min(policy.mergeRisk.maximumChangedLines, child.policy.mergeRisk.maximumChangedLines),
+            requireTestChange: policy.mergeRisk.requireTestChange || child.policy.mergeRisk.requireTestChange,
+          },
+        }
+        protectedPaths = [...new Set([...protectedPaths, ...child.protectedPaths])]
+      }
     }
   }
-  catch {
-    return undefined
+
+  return { valid, autoMergeEnabled, policy, protectedPaths }
+}
+
+async function isMaintainerActor(
+  repoPath: string,
+  actor: string | undefined,
+  github: GitHubRestHelper,
+): Promise<boolean> {
+  const login = actor?.trim()
+  if (!login)
+    return false
+  const permRes = await github.request('read', `${repoPath}/collaborators/${encodeURIComponent(login)}/permission`)
+  if (permRes._tag === 'Err')
+    return false
+  const permission = typeof githubObject(permRes.value.data)?.permission === 'string'
+    ? String(githubObject(permRes.value.data)?.permission).toLowerCase()
+    : 'none'
+  return MAINTAINER_PERMISSIONS.has(permission)
+}
+
+interface VerifiedPullRequestMetadata {
+  baseSha: string
+  baseRef: string
+  headSha: string
+  headRepoFullName?: string
+  isFork: boolean
+  trustTier: 'trusted' | 'untrusted'
+  allowedOutputs: SafeOutputType[]
+}
+
+async function resolveVerifiedPullRequest(options: {
+  repoPath: string
+  repoFullName: string
+  prNumber: number
+  fallbackHeadSha?: string
+  fallbackBaseSha?: string
+  fallbackBaseRef?: string
+  fallbackHeadRepoFullName?: string
+  requestedOutputs: readonly SafeOutputType[]
+  github: GitHubRestHelper
+}): Promise<Result<VerifiedPullRequestMetadata, TaskFailure>> {
+  const prRes = await options.github.request('read', `${options.repoPath}/pulls/${options.prNumber}`)
+  if (prRes._tag === 'Err')
+    return prRes
+
+  const prObj = githubObject(prRes.value.data)
+  const headObj = githubObject(prObj?.head)
+  const baseObj = githubObject(prObj?.base)
+
+  const liveHeadSha = typeof headObj?.sha === 'string' && FULL_SHA_PATTERN.test(headObj.sha.trim())
+    ? headObj.sha.trim()
+    : undefined
+  const liveBaseSha = typeof baseObj?.sha === 'string' && FULL_SHA_PATTERN.test(baseObj.sha.trim())
+    ? baseObj.sha.trim()
+    : undefined
+  const liveBaseRef = typeof baseObj?.ref === 'string' && baseObj.ref.trim().length > 0
+    ? baseObj.ref.trim()
+    : undefined
+  const liveHeadRepo = typeof githubObject(headObj?.repo)?.full_name === 'string'
+    ? String(githubObject(headObj?.repo)?.full_name)
+    : undefined
+
+  const headSha = liveHeadSha ?? (options.fallbackHeadSha && FULL_SHA_PATTERN.test(options.fallbackHeadSha) ? options.fallbackHeadSha : undefined)
+  const baseSha = liveBaseSha ?? (options.fallbackBaseSha && FULL_SHA_PATTERN.test(options.fallbackBaseSha) ? options.fallbackBaseSha : undefined)
+  const baseRef = liveBaseRef ?? options.fallbackBaseRef ?? 'main'
+  const headRepoFullName = headObj !== null
+    ? liveHeadRepo
+    : options.fallbackHeadRepoFullName
+
+  if (!headSha || !baseSha) {
+    return err({
+      _tag: 'Permanent',
+      message: `Pull request #${options.prNumber} did not resolve verified base and head commit SHAs.`,
+    })
   }
-  finally {
-    reader.releaseLock()
+
+  const forkDecision = evaluatePrForkTrust({
+    baseRepoFullName: options.repoFullName,
+    headRepoFullName,
+    requestedOutputs: options.requestedOutputs,
+  })
+
+  return ok({
+    baseSha,
+    baseRef,
+    headSha,
+    ...(headRepoFullName !== undefined ? { headRepoFullName } : {}),
+    isFork: forkDecision.isFork,
+    trustTier: forkDecision.trustTier,
+    allowedOutputs: forkDecision.allowedOutputs,
+  })
+}
+
+function collectNestedPolicyPaths(files: readonly PullRequestFile[]): string[] {
+  const dirs = new Set<string>()
+  const addAncestors = (filePath: string): void => {
+    const normalized = filePath.replace(/\\/g, '/').replace(/^\/+/, '')
+    if (!normalized || normalized.includes('..'))
+      return
+    const parts = normalized.split('/')
+    for (let i = 1; i < parts.length; i++) {
+      const dir = parts.slice(0, i).join('/')
+      if (dir.length > 0 && !dir.startsWith('.git'))
+        dirs.add(`${dir}/.pulld.yaml`)
+    }
   }
-  return out.length > 0 ? out : undefined
+
+  for (const file of files) {
+    addAncestors(file.path)
+    if (file.previousFilename)
+      addAncestors(file.previousFilename)
+  }
+
+  return [...dirs]
+    .sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b))
+    .slice(0, MAX_NESTED_POLICY_PATHS)
+}
+
+async function fetchPinnedCompareFilesAndDiff(options: {
+  repoPath: string
+  baseSha: string
+  headSha: string
+  github: GitHubRestHelper
+}): Promise<{ files: PullRequestFile[], diff?: string, hasBinaryFiles: boolean, compareComplete: boolean }> {
+  const compareRes = await options.github.request(
+    'read',
+    `${options.repoPath}/compare/${encodeURIComponent(options.baseSha)}...${encodeURIComponent(options.headSha)}`,
+  )
+  if (compareRes._tag === 'Err')
+    return { files: [], hasBinaryFiles: false, compareComplete: false }
+
+  const body = githubObject(compareRes.value.data)
+  const rawFiles = Array.isArray(body?.files) ? body.files : []
+  const files: PullRequestFile[] = []
+  let hasBinaryFiles = false
+  let diff = ''
+  let diffBytes = 0
+  const encoder = new TextEncoder()
+
+  for (const rawFile of rawFiles) {
+    const fileObj = githubObject(rawFile)
+    const filename = typeof fileObj?.filename === 'string' ? fileObj.filename.trim() : ''
+    if (!filename)
+      continue
+    const rawStatus = typeof fileObj?.status === 'string' ? fileObj.status.trim() : 'modified'
+    const status: PullRequestFile['status'] = PULL_REQUEST_FILE_STATUSES.has(rawStatus as PullRequestFile['status'])
+      ? (rawStatus as PullRequestFile['status'])
+      : 'modified'
+    const additions = typeof fileObj?.additions === 'number' && Number.isFinite(fileObj.additions) ? fileObj.additions : 0
+    const deletions = typeof fileObj?.deletions === 'number' && Number.isFinite(fileObj.deletions) ? fileObj.deletions : 0
+    const previousFilename = typeof fileObj?.previous_filename === 'string' && fileObj.previous_filename.trim().length > 0
+      ? fileObj.previous_filename.trim()
+      : null
+
+    files.push({
+      path: filename,
+      status,
+      additions,
+      deletions,
+      previousFilename,
+    })
+
+    const patch = typeof fileObj?.patch === 'string' ? fileObj.patch : undefined
+    if (patch === undefined && (additions > 0 || deletions > 0) && status !== 'renamed')
+      hasBinaryFiles = true
+
+    if (patch && diffBytes < MAX_WEBHOOK_PR_DIFF_BYTES) {
+      const header = `diff --git a/${previousFilename ?? filename} b/${filename}\n`
+      const chunk = `${header}${patch}\n`
+      const chunkBytes = encoder.encode(chunk).byteLength
+      if (diffBytes + chunkBytes <= MAX_WEBHOOK_PR_DIFF_BYTES) {
+        diff += chunk
+        diffBytes += chunkBytes
+      }
+      else {
+        const remaining = MAX_WEBHOOK_PR_DIFF_BYTES - diffBytes
+        if (remaining > 0)
+          diff += chunk.slice(0, remaining)
+        diffBytes = MAX_WEBHOOK_PR_DIFF_BYTES
+      }
+    }
+  }
+
+  return {
+    files,
+    ...(diff.length > 0 ? { diff } : {}),
+    hasBinaryFiles,
+    compareComplete: true,
+  }
 }
 
 /**
- * Prepares a Plane 1 advisory JobSpec (Check Run + GraphQL base-pinned trusted overlay +
- * lazy codeload snapshot metadata + PR diff context) for enqueueing in `BridgeRelay`.
+ * Prepares a Plane 1 advisory JobSpec (verified PR revision resolution -> pinned compare diff/files ->
+ * base-pinned GraphQL root + nested trusted policy overlay -> Check Run + lazy codeload snapshot)
+ * for enqueueing in `BridgeRelay`.
  */
 export async function preparePlane1WebhookJob(options: {
   event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' | 'CommentCommand' | 'ReviewCommentReply' | 'TriageIssue' }>
@@ -648,47 +874,74 @@ export async function preparePlane1WebhookJob(options: {
   const now = options.nowMs ?? Date.now()
   const fragment = sanitizeIdFragment(options.deliveryId)
   const jobId = `wh_${fragment}`
+  const repoPath = `/repos/${encodeURIComponent(options.event.owner)}/${encodeURIComponent(options.event.name)}`
+  const github = createGitHubRestHelper({
+    repository: options.event.repo,
+    appAuth: options.appAuth,
+    apiUrl,
+    fetch: fetchFn,
+  })
 
   const readTokenRes = await options.appAuth.token(options.event.repo, 'read', undefined)
   if (readTokenRes._tag === 'Err')
     return readTokenRes
 
-  // Pin trusted rule loading to the PR's target base commit/branch when reviewing a pull request.
-  const pinnedRuleRef = options.event._tag === 'ReviewPr'
-    ? (options.event.baseSha ?? options.event.baseRef)
-    : undefined
-
-  const overlayRes = await fetchTrustedDefaultBranchRules({
-    owner: options.event.owner,
-    name: options.event.name,
-    token: readTokenRes.value.token,
-    ...(pinnedRuleRef ? { ref: pinnedRuleRef } : {}),
-    apiUrl,
-    fetch: fetchFn,
-  })
-  const overlayFiles: Record<string, string> = overlayRes._tag === 'Ok' ? overlayRes.value.files : {}
-  const defaultBranch = overlayRes._tag === 'Ok' ? overlayRes.value.defaultBranch : 'main'
-  const overlayJson: JsonObject = { ...overlayFiles }
-  const trustedPolicyYaml = overlayFiles['.pulld.yaml']
-
   if (options.event._tag === 'ReviewPr') {
-    const [checkRunId, prDiff] = await Promise.all([
-      createReviewCheckRun({
-        repo: options.event.repo,
-        headSha: options.event.headSha,
-        appAuth: options.appAuth,
-        apiUrl,
-        fetchFn,
-      }),
-      fetchBoundedPullRequestDiff({
-        owner: options.event.owner,
-        name: options.event.name,
-        prNumber: options.event.prNumber,
-        token: readTokenRes.value.token,
-        apiUrl,
-        fetchFn,
-      }),
-    ])
+    // 1. Resolve verified PR base/head revisions and live fork status FIRST.
+    const verifiedPrRes = await resolveVerifiedPullRequest({
+      repoPath,
+      repoFullName: options.event.repo,
+      prNumber: options.event.prNumber,
+      fallbackHeadSha: options.event.headSha,
+      ...(options.event.baseSha !== undefined ? { fallbackBaseSha: options.event.baseSha } : {}),
+      fallbackBaseRef: options.event.baseRef,
+      ...(!options.event.isFork ? { fallbackHeadRepoFullName: options.event.repo } : {}),
+      requestedOutputs: options.event.allowedOutputs,
+      github,
+    })
+    if (verifiedPrRes._tag === 'Err')
+      return verifiedPrRes
+    const verifiedPr = verifiedPrRes.value
+
+    // 2. Fetch pinned compare files + bounded diff strictly between verified baseSha...headSha.
+    const compare = await fetchPinnedCompareFilesAndDiff({
+      repoPath,
+      baseSha: verifiedPr.baseSha,
+      headSha: verifiedPr.headSha,
+      github,
+    })
+
+    // 3. Load root rules + nested `.pulld.yaml` policies strictly from verified baseSha.
+    const nestedPolicyPaths = collectNestedPolicyPaths(compare.files)
+    const overlayRes = await fetchTrustedDefaultBranchRules({
+      owner: options.event.owner,
+      name: options.event.name,
+      token: readTokenRes.value.token,
+      ref: verifiedPr.baseSha,
+      files: [...TRUSTED_RULE_FILES, ...nestedPolicyPaths],
+      apiUrl,
+      fetch: fetchFn,
+    })
+    const allFetchedFiles: Record<string, string> = overlayRes._tag === 'Ok' ? overlayRes.value.files : {}
+    const rootRuleSet = new Set<string>(TRUSTED_RULE_FILES)
+    const overlayFiles: Record<string, string> = {}
+    const nestedPolicies: Record<string, string> = {}
+    for (const [pathKey, content] of Object.entries(allFetchedFiles)) {
+      if (rootRuleSet.has(pathKey))
+        overlayFiles[pathKey] = content
+      else
+        nestedPolicies[pathKey] = content
+    }
+    const overlayJson: JsonObject = { ...overlayFiles }
+    const trustedPolicyYaml = overlayFiles['.pulld.yaml']
+
+    const checkRunId = await createReviewCheckRun({
+      repo: options.event.repo,
+      headSha: verifiedPr.headSha,
+      appAuth: options.appAuth,
+      apiUrl,
+      fetchFn,
+    })
 
     const snapshotId = `snap_wh_${fragment}`
     const snapParams = new URLSearchParams({ jobId })
@@ -696,20 +949,26 @@ export async function preparePlane1WebhookJob(options: {
       snapParams.set('pool', options.pool)
     const snapshotUrl = `${options.origin}/v1/snapshots/${encodeURIComponent(snapshotId)}?${snapParams.toString()}`
 
-    const parsedPolicy = parseTrustedWebhookPolicy(trustedPolicyYaml)
-    const baseAllowed = (options.event.isFork || options.autoMergePaused || !parsedPolicy.autoMergeEnabled)
+    const effectivePolicy = parseEffectiveWebhookPolicy(trustedPolicyYaml, nestedPolicies)
+    const baseAllowed = (
+      verifiedPr.isFork
+      || options.autoMergePaused
+      || !effectivePolicy.valid
+      || !effectivePolicy.autoMergeEnabled
+    )
       ? (['post_review', 'comment'] as SafeOutputType[])
-      : options.event.allowedOutputs
-    const allowedOutputs = clampAllowedOutputsForTrustTier(baseAllowed, options.event.trustTier)
+      : verifiedPr.allowedOutputs
+    const allowedOutputs = clampAllowedOutputsForTrustTier(baseAllowed, verifiedPr.trustTier)
 
     const prContext: JsonObject = {
       eventName: 'pull_request',
       prNumber: options.event.prNumber,
-      baseRef: options.event.baseRef,
-      headSha: options.event.headSha,
-      isFork: options.event.isFork,
-      ...(options.event.baseSha !== undefined ? { baseSha: options.event.baseSha } : {}),
-      ...(prDiff !== undefined ? { diff: prDiff } : {}),
+      baseRef: verifiedPr.baseRef,
+      baseSha: verifiedPr.baseSha,
+      headSha: verifiedPr.headSha,
+      isFork: verifiedPr.isFork,
+      ...(compare.diff !== undefined ? { diff: compare.diff } : {}),
+      ...(Object.keys(nestedPolicies).length > 0 ? { nestedPolicies } : {}),
     }
 
     const spec: JobSpec = {
@@ -717,18 +976,18 @@ export async function preparePlane1WebhookJob(options: {
       repo: {
         owner: options.event.owner,
         name: options.event.name,
-        headSha: options.event.headSha,
-        baseRef: options.event.baseRef,
+        headSha: verifiedPr.headSha,
+        baseRef: verifiedPr.baseRef,
         prNumber: options.event.prNumber,
       },
       trigger: 'pr_review',
-      trustTier: options.event.trustTier,
+      trustTier: verifiedPr.trustTier,
       prompt: buildReviewPrompt({
         repo: options.event.repo,
         prNumber: options.event.prNumber,
-        headSha: options.event.headSha,
-        baseRef: options.event.baseRef,
-        isFork: options.event.isFork,
+        headSha: verifiedPr.headSha,
+        baseRef: verifiedPr.baseRef,
+        isFork: verifiedPr.isFork,
         fullReview: options.event.fullReview,
         overlayFiles,
       }),
@@ -743,10 +1002,10 @@ export async function preparePlane1WebhookJob(options: {
         stripTopLevelDir: true,
         trustedOverlay: overlayJson,
         prContext,
-        ...(prDiff !== undefined ? { prDiff } : {}),
+        baseSha: verifiedPr.baseSha,
+        ...(compare.diff !== undefined ? { prDiff: compare.diff } : {}),
         ...(checkRunId !== undefined ? { checkRunId } : {}),
-        ...(options.event.isFork ? { isFork: true } : {}),
-        ...(options.event.baseSha !== undefined ? { baseSha: options.event.baseSha } : {}),
+        ...(verifiedPr.isFork ? { isFork: true } : {}),
       },
     }
 
@@ -754,14 +1013,16 @@ export async function preparePlane1WebhookJob(options: {
       spec,
       allowedOutputs,
       ...(checkRunId !== undefined ? { checkRunId } : {}),
-      isFork: options.event.isFork,
-      ...(options.event.baseSha !== undefined ? { baseSha: options.event.baseSha } : {}),
+      isFork: verifiedPr.isFork,
+      baseSha: verifiedPr.baseSha,
       ...(trustedPolicyYaml !== undefined ? { trustedPolicyYaml } : {}),
+      ...(Object.keys(nestedPolicies).length > 0 ? { nestedPolicies } : {}),
+      ...(compare.files.length > 0 ? { changedFiles: compare.files } : {}),
       lazySnapshot: {
         snapshotId,
         jobId,
         repo: options.event.repo,
-        refSha: options.event.headSha,
+        refSha: verifiedPr.headSha,
         ...(options.event.installationId !== undefined ? { installationId: options.event.installationId } : {}),
         expiresAt: now + SNAPSHOT_TTL_MS,
       },
@@ -769,6 +1030,16 @@ export async function preparePlane1WebhookJob(options: {
   }
 
   if (options.event._tag === 'TriageIssue') {
+    const overlayRes = await fetchTrustedDefaultBranchRules({
+      owner: options.event.owner,
+      name: options.event.name,
+      token: readTokenRes.value.token,
+      apiUrl,
+      fetch: fetchFn,
+    })
+    const overlayFiles: Record<string, string> = overlayRes._tag === 'Ok' ? overlayRes.value.files : {}
+    const defaultBranch = overlayRes._tag === 'Ok' ? overlayRes.value.defaultBranch : 'main'
+    const overlayJson: JsonObject = { ...overlayFiles }
     const allowedOutputs: SafeOutputType[] = ['triage_issue', 'comment']
     const headSha = overlayRes._tag === 'Ok' && overlayRes.value.commitSha
       ? overlayRes.value.commitSha
@@ -805,19 +1076,49 @@ export async function preparePlane1WebhookJob(options: {
   }
 
   if (options.event._tag === 'ReviewCommentReply') {
+    // Verify commenter write/maintain/admin permission AND PR fork status before granting trusted execution.
+    const [maintainer, prRes] = await Promise.all([
+      isMaintainerActor(repoPath, options.event.actor, github),
+      resolveVerifiedPullRequest({
+        repoPath,
+        repoFullName: options.event.repo,
+        prNumber: options.event.prNumber,
+        ...(options.event.headSha !== undefined ? { fallbackHeadSha: options.event.headSha } : {}),
+        requestedOutputs: ['reply_review_comment', 'comment'],
+        github,
+      }),
+    ])
+    const isFork = prRes._tag === 'Ok' ? prRes.value.isFork : true
+    const trustTier: 'trusted' | 'untrusted' = maintainer && !isFork ? 'trusted' : 'untrusted'
+    const pinnedRef = prRes._tag === 'Ok' ? prRes.value.baseSha : undefined
+    const overlayRes = await fetchTrustedDefaultBranchRules({
+      owner: options.event.owner,
+      name: options.event.name,
+      token: readTokenRes.value.token,
+      ...(pinnedRef ? { ref: pinnedRef } : {}),
+      apiUrl,
+      fetch: fetchFn,
+    })
+    const overlayFiles: Record<string, string> = overlayRes._tag === 'Ok' ? overlayRes.value.files : {}
+    const defaultBranch = overlayRes._tag === 'Ok' ? overlayRes.value.defaultBranch : 'main'
+    const overlayJson: JsonObject = { ...overlayFiles }
     const allowedOutputs: SafeOutputType[] = ['reply_review_comment', 'comment']
-    const headSha = options.event.headSha || (overlayRes._tag === 'Ok' && overlayRes.value.commitSha ? overlayRes.value.commitSha : '0'.repeat(40))
+    const headSha = prRes._tag === 'Ok'
+      ? prRes.value.headSha
+      : (options.event.headSha || (overlayRes._tag === 'Ok' && overlayRes.value.commitSha ? overlayRes.value.commitSha : '0'.repeat(40)))
+    const baseRef = prRes._tag === 'Ok' ? prRes.value.baseRef : defaultBranch
+
     const spec: JobSpec = {
       id: jobId,
       repo: {
         owner: options.event.owner,
         name: options.event.name,
         headSha,
-        baseRef: defaultBranch,
+        baseRef,
         prNumber: options.event.prNumber,
       },
       trigger: 'review_comment',
-      trustTier: 'trusted',
+      trustTier,
       prompt: buildReviewReplyPrompt({
         repo: options.event.repo,
         prNumber: options.event.prNumber,
@@ -836,69 +1137,109 @@ export async function preparePlane1WebhookJob(options: {
         stripTopLevelDir: true,
         trustedOverlay: overlayJson,
         commentId: options.event.commentId,
+        ...(isFork ? { isFork: true } : {}),
       },
     }
-    return ok({ spec, allowedOutputs, isFork: false })
+    return ok({ spec, allowedOutputs, isFork })
   }
 
   // CommentCommand (plane1)
-  const github = createGitHubRestHelper({
-    repository: options.event.repo,
-    appAuth: options.appAuth,
-    apiUrl,
-    fetch: fetchFn,
-  })
-  let headSha = overlayRes._tag === 'Ok' && overlayRes.value.commitSha ? overlayRes.value.commitSha : '0'.repeat(40)
-  let baseRef = defaultBranch
+  const maintainer = await isMaintainerActor(repoPath, options.event.actor, github)
+  let headSha = '0'.repeat(40)
+  let baseRef = 'main'
+  let baseSha: string | undefined
   let isFork = false
   let trustTier: 'trusted' | 'untrusted' = 'untrusted'
   let lazySnapshot: LazySnapshotRegistration | undefined
   let checkRunId: number | undefined
+  let overlayFiles: Record<string, string> = {}
+  const nestedPolicies: Record<string, string> = {}
+  let changedFiles: PullRequestFile[] = []
+  let prDiff: string | undefined
 
   if (options.event.isPr) {
-    const prRes = await github.request(
-      'read',
-      `/repos/${encodeURIComponent(options.event.owner)}/${encodeURIComponent(options.event.name)}/pulls/${options.event.number}`,
-    )
-    if (prRes._tag === 'Ok') {
-      const prObj = githubObject(prRes.value.data)
-      const headObj = githubObject(prObj?.head)
-      const baseObj = githubObject(prObj?.base)
-      if (typeof headObj?.sha === 'string' && /^[0-9a-f]{7,40}$/i.test(headObj.sha))
-        headSha = headObj.sha
-      if (typeof baseObj?.ref === 'string' && baseObj.ref.trim())
-        baseRef = baseObj.ref.trim()
-      const headRepo = typeof githubObject(headObj?.repo)?.full_name === 'string'
-        ? String(githubObject(headObj?.repo)?.full_name)
-        : undefined
-      const forkDecision = evaluatePrForkTrust({
-        baseRepoFullName: options.event.repo,
-        headRepoFullName: headRepo,
-        requestedOutputs: ['post_review', 'comment'],
-      })
-      isFork = forkDecision.isFork
-      trustTier = forkDecision.trustTier
-      if (options.event.command._tag === 'Review') {
-        checkRunId = await createReviewCheckRun({
-          repo: options.event.repo,
-          headSha,
-          appAuth: options.appAuth,
-          apiUrl,
-          fetchFn,
-        })
-      }
-      const snapshotId = `snap_wh_${fragment}`
-      lazySnapshot = {
-        snapshotId,
-        jobId,
+    const verifiedPrRes = await resolveVerifiedPullRequest({
+      repoPath,
+      repoFullName: options.event.repo,
+      prNumber: options.event.number,
+      requestedOutputs: ['post_review', 'comment'],
+      github,
+    })
+    if (verifiedPrRes._tag === 'Err')
+      return verifiedPrRes
+    const verifiedPr = verifiedPrRes.value
+    headSha = verifiedPr.headSha
+    baseRef = verifiedPr.baseRef
+    baseSha = verifiedPr.baseSha
+    isFork = verifiedPr.isFork
+    // Only maintainers on same-repo PRs receive trusted execution.
+    trustTier = maintainer && !isFork ? 'trusted' : 'untrusted'
+
+    const compare = await fetchPinnedCompareFilesAndDiff({
+      repoPath,
+      baseSha: verifiedPr.baseSha,
+      headSha: verifiedPr.headSha,
+      github,
+    })
+    changedFiles = compare.files
+    prDiff = compare.diff
+    const nestedPolicyPaths = collectNestedPolicyPaths(compare.files)
+
+    const overlayRes = await fetchTrustedDefaultBranchRules({
+      owner: options.event.owner,
+      name: options.event.name,
+      token: readTokenRes.value.token,
+      ref: verifiedPr.baseSha,
+      files: [...TRUSTED_RULE_FILES, ...nestedPolicyPaths],
+      apiUrl,
+      fetch: fetchFn,
+    })
+    const allFetched = overlayRes._tag === 'Ok' ? overlayRes.value.files : {}
+    const rootRuleSet = new Set<string>(TRUSTED_RULE_FILES)
+    for (const [pathKey, content] of Object.entries(allFetched)) {
+      if (rootRuleSet.has(pathKey))
+        overlayFiles[pathKey] = content
+      else
+        nestedPolicies[pathKey] = content
+    }
+
+    if (options.event.command._tag === 'Review') {
+      checkRunId = await createReviewCheckRun({
         repo: options.event.repo,
-        refSha: headSha,
-        ...(options.event.installationId !== undefined ? { installationId: options.event.installationId } : {}),
-        expiresAt: now + SNAPSHOT_TTL_MS,
-      }
+        headSha,
+        appAuth: options.appAuth,
+        apiUrl,
+        fetchFn,
+      })
+    }
+    const snapshotId = `snap_wh_${fragment}`
+    lazySnapshot = {
+      snapshotId,
+      jobId,
+      repo: options.event.repo,
+      refSha: headSha,
+      ...(options.event.installationId !== undefined ? { installationId: options.event.installationId } : {}),
+      expiresAt: now + SNAPSHOT_TTL_MS,
+    }
+  }
+  else {
+    const overlayRes = await fetchTrustedDefaultBranchRules({
+      owner: options.event.owner,
+      name: options.event.name,
+      token: readTokenRes.value.token,
+      apiUrl,
+      fetch: fetchFn,
+    })
+    overlayFiles = overlayRes._tag === 'Ok' ? overlayRes.value.files : {}
+    if (overlayRes._tag === 'Ok') {
+      baseRef = overlayRes.value.defaultBranch
+      if (overlayRes.value.commitSha)
+        headSha = overlayRes.value.commitSha
     }
   }
 
+  const overlayJson: JsonObject = { ...overlayFiles }
+  const trustedPolicyYaml = overlayFiles['.pulld.yaml']
   const allowedOutputs: SafeOutputType[] = options.event.isPr && options.event.command._tag === 'Review'
     ? ['post_review', 'comment']
     : ['comment']
@@ -928,6 +1269,8 @@ export async function preparePlane1WebhookJob(options: {
       deliveryId: options.deliveryId,
       stripTopLevelDir: true,
       trustedOverlay: overlayJson,
+      ...(baseSha !== undefined ? { baseSha } : {}),
+      ...(prDiff !== undefined ? { prDiff } : {}),
       ...(checkRunId !== undefined ? { checkRunId } : {}),
       ...(isFork ? { isFork: true } : {}),
     },
@@ -938,6 +1281,10 @@ export async function preparePlane1WebhookJob(options: {
     allowedOutputs,
     ...(checkRunId !== undefined ? { checkRunId } : {}),
     isFork,
+    ...(baseSha !== undefined ? { baseSha } : {}),
+    ...(trustedPolicyYaml !== undefined ? { trustedPolicyYaml } : {}),
+    ...(Object.keys(nestedPolicies).length > 0 ? { nestedPolicies } : {}),
+    ...(changedFiles.length > 0 ? { changedFiles } : {}),
     ...(lazySnapshot ? { lazySnapshot } : {}),
   })
 }
@@ -987,11 +1334,33 @@ export async function publishWebhookJobOutputs(options: {
     fetch: fetchFn,
   })
 
-  const parsedPolicy = parseTrustedWebhookPolicy(options.record.trustedPolicyYaml)
+  const effectivePolicy = parseEffectiveWebhookPolicy(
+    options.record.trustedPolicyYaml,
+    options.record.nestedPolicies,
+  )
+  const changedFiles = options.record.changedFiles ?? []
+  const floor = evaluateMergeRiskFloor(changedFiles, effectivePolicy.policy.mergeRisk, {
+    extraProtectedPaths: effectivePolicy.protectedPaths,
+  })
+  const securityDecision = shouldRunDedicatedSecurityPass({
+    reviewers: effectivePolicy.policy.reviewers,
+    files: changedFiles,
+    floor,
+    isAutoMergeCandidate: effectivePolicy.valid && effectivePolicy.autoMergeEnabled && !options.record.isFork && !options.autoMergePaused,
+    isExternalFork: options.record.isFork,
+  })
+  const securityPassPending = securityDecision._tag === 'Run' && options.record.securityPassCompleted !== true
 
   const allowedSet = new Set<SafeOutputType>(options.record.allowedOutputs)
-  if (options.record.isFork || options.autoMergePaused || !parsedPolicy.autoMergeEnabled)
+  if (
+    options.record.isFork
+    || options.autoMergePaused
+    || !effectivePolicy.valid
+    || !effectivePolicy.autoMergeEnabled
+    || securityPassPending
+  ) {
     allowedSet.delete('enable_auto_merge')
+  }
   // Plane 1 Worker never executes local git patch publication.
   allowedSet.delete('propose_patch')
 
@@ -1008,8 +1377,8 @@ export async function publishWebhookJobOutputs(options: {
     ...(options.record.baseRef ? { baseRef: options.record.baseRef } : {}),
     ...(options.record.baseSha ? { baseSha: options.record.baseSha } : {}),
     ...(options.record.headSha ? { headSha: options.record.headSha } : {}),
-    ...(parsedPolicy.mergeRiskPolicy ? { mergeRiskPolicy: parsedPolicy.mergeRiskPolicy } : {}),
-    ...(parsedPolicy.protectedPaths ? { protectedPaths: parsedPolicy.protectedPaths } : {}),
+    mergeRiskPolicy: effectivePolicy.policy.mergeRisk,
+    ...(effectivePolicy.protectedPaths.length > 0 ? { protectedPaths: effectivePolicy.protectedPaths } : {}),
     jobId: options.record.jobId,
     apiUrl,
     fetch: fetchFn,
@@ -1062,22 +1431,64 @@ export async function publishWebhookJobOutputs(options: {
   const published: PublishedOutput[] = []
   let hasBlockingFindings = false
   let publishedPostReview = false
+  let primaryReviewProposal: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
+  let prelimAssessment: PullRequestAssessment | undefined
+  let writeFailure: TaskFailure | undefined
   const deferredAutoMerge: Array<Extract<SafeOutputProposal, { type: 'enable_auto_merge' }>> = []
+
+  const evaluateProposalAssessment = (
+    proposal: Extract<SafeOutputProposal, { type: 'post_review' }>,
+    ciStatus: 'passing' | 'failing' | 'missing' | 'pending',
+  ): PullRequestAssessment => {
+    const blockingCount = proposal.findings?.filter(f => isBlockingFinding(f)).length ?? 0
+    const resolvedVal = resolvePullRequestValue({
+      ...(proposal.value !== undefined ? { value: proposal.value } : {}),
+      ...(proposal.valueSignals !== undefined ? { valueSignals: proposal.valueSignals } : {}),
+      ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
+      ...(proposal.visionFit !== undefined ? { visionFit: proposal.visionFit } : {}),
+      ...(proposal.scopeFit !== undefined ? { scopeFit: proposal.scopeFit } : {}),
+      blockingFindings: blockingCount,
+      isProseOnly: floor.isProseOnly,
+    })
+    return assessPullRequest({
+      value: resolvedVal.value,
+      ...(proposal.valueSignals !== undefined ? { valueSignals: proposal.valueSignals } : {}),
+      ...(proposal.worth !== undefined ? { worth: proposal.worth } : {}),
+      ...(proposal.visionFit !== undefined ? { visionFit: proposal.visionFit } : {}),
+      ...(proposal.scopeFit !== undefined ? { scopeFit: proposal.scopeFit } : {}),
+      floor,
+      ciStatus,
+      isProseOnly: floor.isProseOnly,
+      ...(proposal.findings !== undefined ? { findings: proposal.findings } : {}),
+      mergeProofEligible: !securityPassPending,
+      isFork: options.record.isFork,
+      isUntrustedAuthor: options.record.isFork,
+      policy: effectivePolicy.policy,
+    })
+  }
 
   if (options.status === 'succeeded') {
     for (const rawProposal of options.proposals) {
       if (!allowedSet.has(rawProposal.type))
         continue
-      const proposal = scrubProposal(rawProposal)
-      if (proposal.type === 'enable_auto_merge') {
-        deferredAutoMerge.push(proposal)
+      const scrubbed = scrubProposal(rawProposal)
+      if (scrubbed.type === 'enable_auto_merge') {
+        deferredAutoMerge.push(scrubbed)
         continue
       }
+      const proposal = scrubbed.type === 'post_review' && securityPassPending && scrubbed.event === 'APPROVE'
+        ? { ...scrubbed, event: 'COMMENT' as const }
+        : scrubbed
+
       if (proposal.type === 'post_review') {
+        primaryReviewProposal = proposal
+        prelimAssessment = evaluateProposalAssessment(proposal, 'passing')
         const blocksByFinding = proposal.findings?.some(f => isBlockingFinding(f)) === true
         const blocksByDecision = proposal.event === 'REQUEST_CHANGES'
           || proposal.visionFit === 'Misaligned'
           || proposal.scopeFit === 'WrongPremise'
+          || prelimAssessment.verdict === 'Blocked'
+          || prelimAssessment.verdict === 'Reject'
         if (blocksByFinding || blocksByDecision)
           hasBlockingFindings = true
       }
@@ -1123,58 +1534,29 @@ export async function publishWebhookJobOutputs(options: {
         if (res.value.type === 'post_review')
           publishedPostReview = true
       }
-    }
-
-    // Gate enable_auto_merge strictly behind: clean published review, trusted policy opt-in,
-    // circuit breaker open, and full passing required CI on headSha.
-    if (
-      deferredAutoMerge.length > 0
-      && publishedPostReview
-      && !hasBlockingFindings
-      && !options.record.isFork
-      && !options.autoMergePaused
-      && parsedPolicy.autoMergeEnabled
-      && parsedPolicy.mergeRiskPolicy !== undefined
-      && options.record.headSha
-      && options.record.baseRef
-    ) {
-      const [requiredContexts, headEvidence] = await Promise.all([
-        fetchRequiredContextsWorker(repoPath, options.record.baseRef, github),
-        fetchHeadCiEvidenceWorker(repoPath, options.record.headSha, github),
-      ])
-      const ci = evaluateHeadCiStatus({
-        checkRuns: headEvidence.checkRuns,
-        commitStatuses: headEvidence.commitStatuses,
-        requiredContexts,
-        readComplete: headEvidence.readComplete,
-      })
-      if (
-        ci.status === 'passed'
-        && ci.hasExternalCi
-        && headEvidence.readComplete
-        && requiredContexts._tag === 'Known'
-      ) {
-        for (const autoMergeProposal of deferredAutoMerge) {
-          if (allowedTargetNumbers.length > 0 && !allowedTargetNumbers.includes(autoMergeProposal.prNumber))
-            continue
-          const amRes = await publishEnableAutoMerge(ctx, autoMergeProposal)
-          if (amRes._tag === 'Ok')
-            published.push(amRes.value)
-        }
+      else if (res && res._tag === 'Err') {
+        writeFailure ??= res.error
       }
     }
   }
 
+  // Complete the review Check Run BEFORE re-checking required CI for auto-merge so that
+  // explicitly required `Pulld / Review` check contexts are reflected in live head CI status.
   if (options.record.checkRunId !== undefined) {
     const expectsReview = options.record.prNumber !== undefined && options.record.allowedOutputs.includes('post_review')
     const missingRequiredReview = options.status === 'succeeded' && expectsReview && !publishedPostReview
+    const needsHumanReview = securityPassPending
+      || (prelimAssessment !== undefined && (prelimAssessment.verdict === 'Delicate' || prelimAssessment.verdict === 'Unproven'))
+
     const conclusion = options.status === 'cancelled'
       ? 'cancelled'
       : (options.status === 'failed' || missingRequiredReview)
           ? 'failure'
           : hasBlockingFindings
             ? 'action_required'
-            : 'success'
+            : needsHumanReview
+              ? 'neutral'
+              : 'success'
     const title = options.status === 'cancelled'
       ? '⚪ Review cancelled'
       : options.status === 'failed'
@@ -1183,14 +1565,20 @@ export async function publishWebhookJobOutputs(options: {
           ? '🔴 Review incomplete'
           : hasBlockingFindings
             ? '🟠 Findings require attention'
-            : '🟢 Review complete'
+            : securityPassPending
+              ? '🟡 Human review required (security pass pending)'
+              : needsHumanReview
+                ? '🟡 Human review required'
+                : '🟢 Review complete'
     const summary = missingRequiredReview
       ? 'Review job finished without publishing a valid post_review output.'
-      : options.message
-        || (published.length > 0
-          ? `Published ${published.length} safe output(s).`
-          : `Job finished with status ${options.status}.`)
-    await completeReviewCheckRun({
+      : securityPassPending && securityDecision._tag === 'Run'
+        ? `Dedicated security pass is required (${securityDecision.reasons.join('; ')}) and has not completed in Plane 1; Ready and auto-merge withheld.`
+        : options.message
+          || (published.length > 0
+            ? `Published ${published.length} safe output(s).`
+            : `Job finished with status ${options.status}.`)
+    const checkRes = await completeReviewCheckRun({
       repo: options.record.repo,
       checkRunId: options.record.checkRunId,
       conclusion,
@@ -1200,7 +1588,70 @@ export async function publishWebhookJobOutputs(options: {
       apiUrl,
       fetchFn,
     })
+    if (checkRes._tag === 'Err')
+      writeFailure ??= checkRes.error
   }
+
+  // Gate enable_auto_merge strictly behind: completed Check Run, clean published review,
+  // Fast assessment verdict, no pending security pass, valid trusted root+nested policy opt-in,
+  // open circuit breaker, and full passing required CI on headSha (rechecked after Check Run completion).
+  if (
+    options.status === 'succeeded'
+    && writeFailure === undefined
+    && deferredAutoMerge.length > 0
+    && publishedPostReview
+    && primaryReviewProposal !== undefined
+    && prelimAssessment !== undefined
+    && prelimAssessment.verdict === 'Fast'
+    && prelimAssessment.fastEligible
+    && !hasBlockingFindings
+    && !securityPassPending
+    && !options.record.isFork
+    && !options.autoMergePaused
+    && effectivePolicy.valid
+    && effectivePolicy.autoMergeEnabled
+    && options.record.headSha
+    && options.record.baseRef
+  ) {
+    const [requiredContexts, headEvidence] = await Promise.all([
+      fetchRequiredContextsWorker(repoPath, options.record.baseRef, github),
+      fetchHeadCiEvidenceWorker(repoPath, options.record.headSha, github),
+    ])
+    const ci = evaluateHeadCiStatus({
+      checkRuns: headEvidence.checkRuns,
+      commitStatuses: headEvidence.commitStatuses,
+      requiredContexts,
+      readComplete: headEvidence.readComplete,
+    })
+    const liveCiStatus: 'passing' | 'failing' | 'missing' | 'pending' = ci.status === 'passed'
+      ? (ci.hasExternalCi ? 'passing' : 'missing')
+      : ci.status === 'failed'
+        ? 'failing'
+        : 'pending'
+    const finalAssessment = evaluateProposalAssessment(primaryReviewProposal, liveCiStatus)
+
+    if (
+      ci.status === 'passed'
+      && ci.hasExternalCi
+      && headEvidence.readComplete
+      && requiredContexts._tag === 'Known'
+      && finalAssessment.verdict === 'Fast'
+      && finalAssessment.fastEligible
+    ) {
+      for (const autoMergeProposal of deferredAutoMerge) {
+        if (allowedTargetNumbers.length > 0 && !allowedTargetNumbers.includes(autoMergeProposal.prNumber))
+          continue
+        const amRes = await publishEnableAutoMerge(ctx, autoMergeProposal)
+        if (amRes._tag === 'Ok')
+          published.push(amRes.value)
+        else
+          writeFailure ??= amRes.error
+      }
+    }
+  }
+
+  if (writeFailure !== undefined)
+    return err(writeFailure)
 
   return ok(published)
 }

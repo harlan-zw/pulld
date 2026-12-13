@@ -1,4 +1,5 @@
 import type { OutcomeRecord } from '../../src/advisory/index.ts'
+import type { PullRequestFile } from '../../src/presets/merge-risk.ts'
 import type {
   AgentBackend,
   ClientToRelayFrame,
@@ -55,6 +56,7 @@ import {
   verifyTenantDaemonToken,
 } from './oidc.ts'
 import {
+  completeReviewCheckRun,
   dispatchPlane2Workflow,
   handleCheckSuiteCompletedWebhook,
   preparePlane1WebhookJob,
@@ -269,10 +271,17 @@ interface WebhookJobRow extends Record<string, SqlStorageValue> {
   base_ref: string | null
   base_sha: string | null
   trusted_policy_yaml: string | null
+  nested_policies_json: string | null
+  changed_files_json: string | null
   check_run_id: number | null
   is_fork: number
   allowed_outputs_json: string
   published: number
+  publish_state: string
+  publish_attempts: number
+  next_publish_at: number | null
+  job_status: string | null
+  job_message: string | null
   created_at: number
 }
 
@@ -1012,10 +1021,17 @@ export class BridgeRelay extends DurableObject<Env> {
         base_ref TEXT,
         base_sha TEXT,
         trusted_policy_yaml TEXT,
+        nested_policies_json TEXT,
+        changed_files_json TEXT,
         check_run_id INTEGER,
         is_fork INTEGER NOT NULL DEFAULT 0,
         allowed_outputs_json TEXT NOT NULL,
         published INTEGER NOT NULL DEFAULT 0,
+        publish_state TEXT NOT NULL DEFAULT 'pending',
+        publish_attempts INTEGER NOT NULL DEFAULT 0,
+        next_publish_at INTEGER,
+        job_status TEXT,
+        job_message TEXT,
         created_at INTEGER NOT NULL
       )
     `)
@@ -1024,6 +1040,20 @@ export class BridgeRelay extends DurableObject<Env> {
       sql.exec('ALTER TABLE webhook_jobs ADD COLUMN base_sha TEXT')
     if (!webhookJobCols.some(col => col.name === 'trusted_policy_yaml'))
       sql.exec('ALTER TABLE webhook_jobs ADD COLUMN trusted_policy_yaml TEXT')
+    if (!webhookJobCols.some(col => col.name === 'nested_policies_json'))
+      sql.exec('ALTER TABLE webhook_jobs ADD COLUMN nested_policies_json TEXT')
+    if (!webhookJobCols.some(col => col.name === 'changed_files_json'))
+      sql.exec('ALTER TABLE webhook_jobs ADD COLUMN changed_files_json TEXT')
+    if (!webhookJobCols.some(col => col.name === 'publish_state'))
+      sql.exec('ALTER TABLE webhook_jobs ADD COLUMN publish_state TEXT NOT NULL DEFAULT \'pending\'')
+    if (!webhookJobCols.some(col => col.name === 'publish_attempts'))
+      sql.exec('ALTER TABLE webhook_jobs ADD COLUMN publish_attempts INTEGER NOT NULL DEFAULT 0')
+    if (!webhookJobCols.some(col => col.name === 'next_publish_at'))
+      sql.exec('ALTER TABLE webhook_jobs ADD COLUMN next_publish_at INTEGER')
+    if (!webhookJobCols.some(col => col.name === 'job_status'))
+      sql.exec('ALTER TABLE webhook_jobs ADD COLUMN job_status TEXT')
+    if (!webhookJobCols.some(col => col.name === 'job_message'))
+      sql.exec('ALTER TABLE webhook_jobs ADD COLUMN job_message TEXT')
     sql.exec(`
       CREATE TABLE IF NOT EXISTS do_identity (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1292,10 +1322,42 @@ export class BridgeRelay extends DurableObject<Env> {
     this.ctx.storage.sql.exec('DELETE FROM client_disconnects WHERE job_id NOT IN (SELECT id FROM jobs)')
     this.ctx.storage.sql.exec('DELETE FROM webhook_jobs WHERE job_id NOT IN (SELECT id FROM jobs)')
 
-    // 4. Retry any queued jobs waiting on concurrency backoff or cleanup.
+    // 4. Retry due webhook publications (failed transient GitHub writes or evicted publishing leases).
+    const duePublications = this.ctx.storage.sql
+      .exec<WebhookJobRow>(
+        `SELECT * FROM webhook_jobs
+         WHERE publish_state IN ('pending', 'publishing')
+           AND published = 0
+           AND next_publish_at IS NOT NULL
+           AND next_publish_at <= ?
+           AND job_status IS NOT NULL`,
+        now,
+      )
+      .toArray()
+    for (const pubRow of duePublications) {
+      const status = (pubRow.job_status === 'succeeded' || pubRow.job_status === 'failed' || pubRow.job_status === 'cancelled')
+        ? pubRow.job_status
+        : 'failed'
+      const nextAttempt = pubRow.publish_attempts + 1
+      this.ctx.storage.sql.exec(
+        'UPDATE webhook_jobs SET publish_state = \'publishing\', publish_attempts = ?, next_publish_at = ? WHERE job_id = ?',
+        nextAttempt,
+        now + 60_000,
+        pubRow.job_id,
+      )
+      await this.executeWebhookPublication(pubRow, status, pubRow.job_message ?? undefined, nextAttempt)
+    }
+
+    // 5. Retry any queued jobs waiting on concurrency backoff or cleanup.
     this.dispatchQueuedJobs()
 
-    // 5. Reschedule next cleanup/deadline alarm if snapshots, deadlines, disconnect graces, backoffs, or completed jobs remain.
+    // 6. Reschedule next cleanup/deadline alarm if snapshots, deadlines, disconnect graces, backoffs, webhook retries, or completed jobs remain.
+    const nextWebhookPublish = this.ctx.storage.sql
+      .exec<MinTsRow>(
+        'SELECT MIN(next_publish_at) AS min_ts FROM webhook_jobs WHERE publish_state IN (\'pending\', \'publishing\') AND published = 0 AND next_publish_at IS NOT NULL',
+      )
+      .toArray()[0]
+      ?.min_ts ?? null
     const nextSnapshot = this.ctx.storage.sql
       .exec<MinTsRow>('SELECT MIN(expires_at) AS min_ts FROM snapshots')
       .toArray()[0]
@@ -1344,6 +1406,8 @@ export class BridgeRelay extends DurableObject<Env> {
       candidates.push(nextR2Snapshot)
     if (nextCompletedJobUpdated !== null)
       candidates.push(nextCompletedJobUpdated + COMPLETED_JOB_TTL_MS)
+    if (nextWebhookPublish !== null)
+      candidates.push(nextWebhookPublish)
 
     if (this.hasQueuedJobs()) {
       const earliestBackoff = this.getEarliestDaemonBackoff(now)
@@ -2024,6 +2088,14 @@ export class BridgeRelay extends DurableObject<Env> {
           403,
           'authorization_error',
           `OIDC token repository ${auth.value.identity.repository} does not match job repository ${repoFull}.`,
+        )
+      }
+
+      if (isMultiTenantMode(this.env) && auth.value.identity.sha === undefined) {
+        return errorResponse(
+          403,
+          'authorization_error',
+          'OIDC token is missing a valid 40-character sha claim required in multi-tenant mode.',
         )
       }
 
@@ -3633,21 +3705,53 @@ export class BridgeRelay extends DurableObject<Env> {
   ): void {
     const row = this.ctx.storage.sql
       .exec<WebhookJobRow>(
-        'SELECT * FROM webhook_jobs WHERE job_id = ? AND published = 0 LIMIT 1',
+        'SELECT * FROM webhook_jobs WHERE job_id = ? AND published = 0 AND publish_state = \'pending\' LIMIT 1',
         jobId,
       )
       .toArray()[0]
     if (!row)
       return
 
-    this.ctx.storage.sql.exec('UPDATE webhook_jobs SET published = 1 WHERE job_id = ?', jobId)
+    const now = Date.now()
+    const attempt = row.publish_attempts + 1
+    this.ctx.storage.sql.exec(
+      `UPDATE webhook_jobs
+       SET publish_state = 'publishing',
+           publish_attempts = ?,
+           next_publish_at = ?,
+           job_status = ?,
+           job_message = ?
+       WHERE job_id = ?`,
+      attempt,
+      now + 60_000,
+      status,
+      message ?? null,
+      jobId,
+    )
 
+    this.scheduleBackgroundWork(
+      this.executeWebhookPublication(row, status, message, attempt),
+    )
+  }
+
+  private async executeWebhookPublication(
+    row: WebhookJobRow,
+    status: 'succeeded' | 'failed' | 'cancelled',
+    message: string | undefined,
+    attempt: number,
+  ): Promise<void> {
+    const maxAttempts = 3
     const appAuth = resolveGitHubAppAuth(this.env)
-    if (!appAuth)
+    if (!appAuth) {
+      this.ctx.storage.sql.exec(
+        'UPDATE webhook_jobs SET published = 0, publish_state = \'failed\', next_publish_at = NULL WHERE job_id = ?',
+        row.job_id,
+      )
       return
+    }
 
     const eventRows = this.ctx.storage.sql
-      .exec<EventRow>('SELECT job_id, seq, ts, payload_json FROM events WHERE job_id = ? ORDER BY seq ASC', jobId)
+      .exec<EventRow>('SELECT job_id, seq, ts, payload_json FROM events WHERE job_id = ? ORDER BY seq ASC', row.job_id)
       .toArray()
     const proposalsByRound = new Map<number, SafeOutputProposal[]>()
     let latestRound = 0
@@ -3680,6 +3784,37 @@ export class BridgeRelay extends DurableObject<Env> {
       // Fallback to read-only safe outputs.
     }
 
+    let nestedPolicies: Record<string, string> | undefined
+    if (row.nested_policies_json) {
+      try {
+        const parsedNested: unknown = JSON.parse(row.nested_policies_json)
+        if (isPlainObject(parsedNested)) {
+          const valid: Record<string, string> = {}
+          for (const [k, v] of Object.entries(parsedNested)) {
+            if (typeof v === 'string')
+              valid[k] = v
+          }
+          if (Object.keys(valid).length > 0)
+            nestedPolicies = valid
+        }
+      }
+      catch {
+        // Ignore malformed nested_policies_json.
+      }
+    }
+
+    let changedFiles: PullRequestFile[] | undefined
+    if (row.changed_files_json) {
+      try {
+        const parsedFiles: unknown = JSON.parse(row.changed_files_json)
+        if (Array.isArray(parsedFiles))
+          changedFiles = parsedFiles as PullRequestFile[]
+      }
+      catch {
+        // Ignore malformed changed_files_json.
+      }
+    }
+
     const record: WebhookJobRecord = {
       jobId: row.job_id,
       repo: row.repo,
@@ -3689,14 +3824,18 @@ export class BridgeRelay extends DurableObject<Env> {
       ...(row.base_ref !== null ? { baseRef: row.base_ref } : {}),
       ...(row.base_sha !== null ? { baseSha: row.base_sha } : {}),
       ...(row.trusted_policy_yaml !== null ? { trustedPolicyYaml: row.trusted_policy_yaml } : {}),
+      ...(nestedPolicies !== undefined ? { nestedPolicies } : {}),
+      ...(changedFiles !== undefined ? { changedFiles } : {}),
       ...(row.check_run_id !== null ? { checkRunId: row.check_run_id } : {}),
       isFork: row.is_fork === 1,
       allowedOutputs,
     }
     const autoMergePaused = this.isAutoMergePausedForRepo(row.repo)
 
-    this.scheduleBackgroundWork(
-      publishWebhookJobOutputs({
+    let failedReason: string | undefined
+    let retryable = false
+    try {
+      const pubRes = await publishWebhookJobOutputs({
         record,
         proposals,
         status,
@@ -3704,8 +3843,51 @@ export class BridgeRelay extends DurableObject<Env> {
         appAuth,
         autoMergePaused,
         ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
-      }),
+      })
+      if (pubRes._tag === 'Ok') {
+        this.ctx.storage.sql.exec(
+          'UPDATE webhook_jobs SET published = 1, publish_state = \'published\', next_publish_at = NULL WHERE job_id = ?',
+          row.job_id,
+        )
+        return
+      }
+      failedReason = pubRes.error.message
+      retryable = pubRes.error._tag !== 'Configuration' && pubRes.error._tag !== 'Authorization'
+    }
+    catch (error: unknown) {
+      failedReason = error instanceof Error ? error.message : String(error)
+      retryable = true
+    }
+
+    if (retryable && attempt < maxAttempts) {
+      const backoffMs = 5_000 * (3 ** Math.max(0, attempt - 1))
+      const retryAt = Date.now() + backoffMs
+      this.ctx.storage.sql.exec(
+        'UPDATE webhook_jobs SET published = 0, publish_state = \'pending\', next_publish_at = ? WHERE job_id = ?',
+        retryAt,
+        row.job_id,
+      )
+      await this.scheduleCleanupAlarm(retryAt)
+      return
+    }
+
+    this.ctx.storage.sql.exec(
+      'UPDATE webhook_jobs SET published = 0, publish_state = \'failed\', next_publish_at = NULL WHERE job_id = ?',
+      row.job_id,
     )
+    if (row.check_run_id !== null) {
+      await completeReviewCheckRun({
+        repo: row.repo,
+        checkRunId: row.check_run_id,
+        conclusion: 'failure',
+        title: '🔴 Review publish failed',
+        summary: `Failed to publish webhook review outputs after ${attempt} attempt(s): ${failedReason ?? 'unknown error'}.`,
+        appAuth,
+        ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+      }).catch(() => {
+        // Best-effort check run finalization on terminal publish failure.
+      })
+    }
   }
 
   private async handleWebhook(request: Request): Promise<Response> {
@@ -3854,7 +4036,7 @@ export class BridgeRelay extends DurableObject<Env> {
       if (prepared._tag === 'Err')
         return
 
-      const { spec, allowedOutputs, checkRunId, isFork, baseSha, trustedPolicyYaml, lazySnapshot } = prepared.value
+      const { spec, allowedOutputs, checkRunId, isFork, baseSha, trustedPolicyYaml, nestedPolicies, changedFiles, lazySnapshot } = prepared.value
       const ts = Date.now()
       if (this.getJob(spec.id))
         return
@@ -3900,8 +4082,13 @@ export class BridgeRelay extends DurableObject<Env> {
         JSON.stringify(queuedEvent),
       )
       this.ctx.storage.sql.exec(
-        `INSERT OR REPLACE INTO webhook_jobs (job_id, repo, pr_number, issue_number, head_sha, base_ref, base_sha, trusted_policy_yaml, check_run_id, is_fork, allowed_outputs_json, published, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+        `INSERT OR REPLACE INTO webhook_jobs (
+           job_id, repo, pr_number, issue_number, head_sha, base_ref, base_sha,
+           trusted_policy_yaml, nested_policies_json, changed_files_json,
+           check_run_id, is_fork, allowed_outputs_json,
+           published, publish_state, publish_attempts, next_publish_at, job_status, job_message, created_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', 0, NULL, NULL, NULL, ?)`,
         spec.id,
         repoFull,
         spec.repo.prNumber ?? null,
@@ -3910,6 +4097,8 @@ export class BridgeRelay extends DurableObject<Env> {
         spec.repo.baseRef ?? null,
         baseSha ?? null,
         trustedPolicyYaml ?? null,
+        nestedPolicies ? JSON.stringify(nestedPolicies) : null,
+        changedFiles ? JSON.stringify(changedFiles) : null,
         checkRunId ?? null,
         isFork ? 1 : 0,
         JSON.stringify(allowedOutputs),

@@ -886,9 +886,7 @@ export function evaluateHeadCiStatus(input: {
   const rawRequired: readonly AdvisoryRequiredCheckSpec[] = input.requiredContexts._tag === 'Known'
     ? (input.requiredContexts.checks ?? input.requiredContexts.contexts.map(context => ({ context })))
     : []
-  const enforcedRequired = rawRequired.filter(spec =>
-    spec.context.trim().length > 0 && !(excludePulld && isPulldOwnedContext(spec.context)),
-  )
+  const enforcedRequired = rawRequired.filter(spec => spec.context.trim().length > 0)
   const requiredNames = new Set(enforcedRequired.map(spec => spec.context.trim()))
 
   const include = (name: string): boolean => {

@@ -438,7 +438,7 @@ describe('advisory core', () => {
     })
     expect(unknownRequired.status).toBe('pending')
 
-    // All required checks passing (with Pulld self-check ignored unless required) returns passed
+    // All required checks passing (with non-required Pulld self-check ignored) returns passed
     const passed = evaluateHeadCiStatus({
       requiredContexts: { _tag: 'Known', contexts: ['ci'] },
       checkRuns: [
@@ -449,5 +449,39 @@ describe('advisory core', () => {
       readComplete: true,
     })
     expect(passed.status).toBe('passed')
+
+    // Explicitly required Pulld context MUST NOT be filtered out by excludePulld
+    const requiredPulldPending = evaluateHeadCiStatus({
+      requiredContexts: { _tag: 'Known', contexts: ['ci', 'Pulld / Review'] },
+      checkRuns: [
+        { name: 'ci', status: 'completed', conclusion: 'success' },
+        { name: 'Pulld / Review', status: 'in_progress', conclusion: null },
+      ],
+      commitStatuses: [],
+      readComplete: true,
+    })
+    expect(requiredPulldPending.status).toBe('pending')
+
+    const requiredPulldFailed = evaluateHeadCiStatus({
+      requiredContexts: { _tag: 'Known', contexts: ['ci', 'Pulld / Review'] },
+      checkRuns: [
+        { name: 'ci', status: 'completed', conclusion: 'success' },
+        { name: 'Pulld / Review', status: 'completed', conclusion: 'failure' },
+      ],
+      commitStatuses: [],
+      readComplete: true,
+    })
+    expect(requiredPulldFailed.status).toBe('failed')
+
+    const requiredPulldPassed = evaluateHeadCiStatus({
+      requiredContexts: { _tag: 'Known', contexts: ['ci', 'Pulld / Review'] },
+      checkRuns: [
+        { name: 'ci', status: 'completed', conclusion: 'success' },
+        { name: 'Pulld / Review', status: 'completed', conclusion: 'success' },
+      ],
+      commitStatuses: [],
+      readComplete: true,
+    })
+    expect(requiredPulldPassed.status).toBe('passed')
   })
 })
