@@ -178,12 +178,27 @@ function buildCombinedPrompt(systemPrompt: string, userPrompt: string): string {
 
 const TOML_BARE_KEY_RE = /^[\w-]+$/
 
+const CODEX_PROTECTED_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'CODEX_HOME',
+  'PULLD_TOOL_SOCKET',
+  'PULLD_TOOL_TOKEN',
+  'PULLD_TOOL_BROKER_URL',
+  'OPENAI_API_KEY',
+  'CODEX_API_KEY',
+])
+
 function formatTomlKey(key: string): string {
   return TOML_BARE_KEY_RE.test(key) ? key : JSON.stringify(key)
 }
 
-function buildCodexMcpConfigArgs(mcps: Record<string, McpServerConfig>): string[] {
+function buildCodexMcpConfig(mcps: Record<string, McpServerConfig>): {
+  configArgs: string[]
+  mcpEnv: Record<string, string>
+} {
   const configArgs: string[] = []
+  const mcpEnv: Record<string, string> = {}
   for (const [serverName, cfg] of Object.entries(mcps)) {
     const serverKey = formatTomlKey(serverName)
     if (cfg.command)
@@ -193,11 +208,19 @@ function buildCodexMcpConfigArgs(mcps: Record<string, McpServerConfig>): string[
     if (cfg.url)
       configArgs.push('-c', `mcp_servers.${serverKey}.url=${JSON.stringify(cfg.url)}`)
     if (cfg.env) {
-      for (const [envKey, envVal] of Object.entries(cfg.env))
-        configArgs.push('-c', `mcp_servers.${serverKey}.env.${formatTomlKey(envKey)}=${JSON.stringify(envVal)}`)
+      // Pass env variable names via `env_vars` and inject values through the child process env
+      // so MCP secrets never appear in CLI argv / process listings.
+      const envKeys = Object.keys(cfg.env)
+      if (envKeys.length > 0) {
+        configArgs.push('-c', `mcp_servers.${serverKey}.env_vars=[${envKeys.map(k => JSON.stringify(k)).join(', ')}]`)
+        for (const [envKey, envVal] of Object.entries(cfg.env)) {
+          if (!CODEX_PROTECTED_ENV_KEYS.has(envKey))
+            mcpEnv[envKey] = envVal
+        }
+      }
     }
   }
-  return configArgs
+  return { configArgs, mcpEnv }
 }
 
 function describeCodexItem(item: Record<string, unknown>): { stream: 'thought' | 'tool' | 'text', summary: string } | null {
@@ -290,12 +313,17 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     if (effort)
       args.push('-c', `model_reasoning_effort="${effort}"`)
 
-    if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0)
-      args.push(...buildCodexMcpConfigArgs(ctx.sandbox.mcps))
+    let mcpEnv: Record<string, string> = {}
+    if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0) {
+      const mcpConfig = buildCodexMcpConfig(ctx.sandbox.mcps)
+      args.push(...mcpConfig.configArgs)
+      mcpEnv = mcpConfig.mcpEnv
+    }
 
     args.push('-')
 
     const env: Record<string, string> = {
+      ...mcpEnv,
       ...sanitizedEnv,
       ...toolBrokerEnv(ctx),
       ...(useSandboxedSessionDir ? { CODEX_HOME: ctx.sandbox.sessionDir! } : {}),

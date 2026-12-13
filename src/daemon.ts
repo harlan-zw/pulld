@@ -16,9 +16,9 @@ import type { PreparedSandbox, SandboxBackend } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chmod, mkdtemp, rm } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { hostname as osHostname, tmpdir } from 'node:os'
+import { homedir, hostname as osHostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { buildDriverSystemPrompt, containsRawProposalsPayload, parseProposalsFromText } from './drivers/proposals.ts'
 import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
@@ -39,7 +39,7 @@ import {
   PROTOCOL_VERSION,
   RELAY_CAPABILITY_ROUND_READY,
 } from './protocol.ts'
-import { captureWorkspaceDiff, prepareJobSandbox } from './sandbox.ts'
+import { captureWorkspaceDiff, prepareJobSandbox, removeDockerContainer } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
@@ -71,6 +71,7 @@ export interface PulldDaemonOptions {
   requireSandbox?: boolean
   removeContainer?: (containerName: string) => Promise<boolean | void>
   containerCleanupRetryDelayMs?: number
+  stateDir?: string
   env?: NodeJS.ProcessEnv
   now?: () => number
   rateLimitCooldownMs?: number
@@ -524,14 +525,47 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   }
 
   const MAX_CONTAINER_CLEANUP_RETRIES = 5
+  const DOCKER_CONTAINER_ID_RE = /^[a-z0-9][\w.-]{0,127}$/i
   const containerCleanupRetryDelayMs = Math.max(10, options.containerCleanupRetryDelayMs ?? 2_000)
   const pendingContainerCleanups = new Map<string, { stopContainers: () => Promise<readonly string[]>, attempts: number }>()
+  const persistedPendingContainers = new Set<string>()
+  const removeContainerFn = options.removeContainer ?? (name => removeDockerContainer(name))
+  const effectiveStateDir = options.stateDir?.trim()
+    || (options.sandboxBackend === 'docker'
+      ? join(options.env?.XDG_STATE_HOME?.trim() || join(options.env?.HOME?.trim() || homedir(), '.local', 'state'), 'pulld')
+      : undefined)
+  const pendingContainersFilePath = effectiveStateDir
+    ? join(effectiveStateDir, 'pending-containers.json')
+    : undefined
   let containerCleanupRetryTimer: ReturnType<typeof setTimeout> | null = null
+  let loggedStateDirReadOnly = false
 
   const clearContainerCleanupRetryTimer = (): void => {
     if (containerCleanupRetryTimer !== null) {
       clearTimeout(containerCleanupRetryTimer)
       containerCleanupRetryTimer = null
+    }
+  }
+
+  const persistPendingContainers = async (): Promise<void> => {
+    if (!pendingContainersFilePath || !effectiveStateDir)
+      return
+    const ids = [...persistedPendingContainers]
+    try {
+      if (ids.length === 0) {
+        await rm(pendingContainersFilePath, { force: true })
+        return
+      }
+      await mkdir(effectiveStateDir, { recursive: true, mode: 0o700 })
+      await writeFile(pendingContainersFilePath, `${JSON.stringify(ids, null, 2)}\n`, { mode: 0o600 })
+      await chmod(pendingContainersFilePath, 0o600)
+    }
+    catch (error: unknown) {
+      if (!loggedStateDirReadOnly) {
+        loggedStateDirReadOnly = true
+        const message = error instanceof Error ? error.message : String(error)
+        log(`Unable to persist pending Docker container list in "${effectiveStateDir}" (${message}); continuing in memory.`)
+      }
     }
   }
 
@@ -551,21 +585,32 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         stillRemaining.add(id)
     }
     const exhausted: string[] = []
+    let persistedChanged = false
     for (const [id, item] of snapshot) {
       if (pendingContainerCleanups.get(id) !== item)
         continue
       if (!stillRemaining.has(id)) {
         pendingContainerCleanups.delete(id)
+        if (persistedPendingContainers.delete(id))
+          persistedChanged = true
         continue
       }
       item.attempts += 1
       if (item.attempts >= MAX_CONTAINER_CLEANUP_RETRIES) {
         pendingContainerCleanups.delete(id)
         exhausted.push(id)
+        if (!persistedPendingContainers.has(id)) {
+          persistedPendingContainers.add(id)
+          persistedChanged = true
+        }
       }
     }
-    if (exhausted.length > 0)
-      log(`Docker container removal failed after ${MAX_CONTAINER_CLEANUP_RETRIES} retries (${exhausted.join(', ')}). Run "docker rm -f ${exhausted.join(' ')}" manually.`)
+    if (exhausted.length > 0) {
+      persistedChanged = true
+      log(`Docker container removal failed after ${MAX_CONTAINER_CLEANUP_RETRIES} retries (${exhausted.join(', ')}). Persisted for next restart; run "docker rm -f ${exhausted.join(' ')}" to remove now.`)
+    }
+    if (persistedChanged)
+      await persistPendingContainers()
     if (pendingContainerCleanups.size > 0 && !stopped)
       scheduleContainerCleanupRetry()
   }
@@ -578,6 +623,47 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       void retryPendingContainerCleanups()
     }, containerCleanupRetryDelayMs)
     containerCleanupRetryTimer.unref()
+  }
+
+  const loadAndSweepPersistedContainers = async (): Promise<void> => {
+    if (!pendingContainersFilePath)
+      return
+    const raw = await readFile(pendingContainersFilePath, 'utf8').catch(() => null)
+    if (!raw)
+      return
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw) as unknown
+    }
+    catch {
+      return
+    }
+    if (!Array.isArray(parsed))
+      return
+    const loadedIds = parsed
+      .filter((entry): entry is string => typeof entry === 'string' && DOCKER_CONTAINER_ID_RE.test(entry.trim()))
+      .map(entry => entry.trim())
+    if (loadedIds.length === 0)
+      return
+    for (const id of loadedIds) {
+      persistedPendingContainers.add(id)
+      if (!pendingContainerCleanups.has(id)) {
+        pendingContainerCleanups.set(id, {
+          stopContainers: async () => {
+            try {
+              const removed = await removeContainerFn(id)
+              return removed === false ? [id] : []
+            }
+            catch {
+              return [id]
+            }
+          },
+          attempts: 0,
+        })
+      }
+    }
+    log(`Sweeping ${loadedIds.length} persisted Docker container(s) from prior run: ${loadedIds.join(', ')}.`)
+    await retryPendingContainerCleanups()
   }
 
   const cleanupSandboxWithRetry = async (
@@ -595,7 +681,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           stopContainers: targetSandbox.stopContainers,
           attempts: 0,
         })
+        persistedPendingContainers.add(id)
       }
+      await persistPendingContainers()
       log(`Scheduling retry to remove Docker container(s) for job ${jobId}: ${targetSandbox.dockerContainers.join(', ')}.`)
       scheduleContainerCleanupRetry()
     }
@@ -1879,6 +1967,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     })
   }
 
+  const startupContainerSweepPromise = loadAndSweepPersistedContainers()
   connect()
 
   const stop = (reason?: string, stopOpts?: PulldDaemonStopOptions): Promise<void> => {
@@ -1993,7 +2082,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       forceAbortTrigger = null
       stopped = true
       clearContainerCleanupRetryTimer()
+      await startupContainerSweepPromise
       await retryPendingContainerCleanups()
+      await persistPendingContainers()
       clearDisconnectGraceTimer()
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer)

@@ -505,17 +505,14 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
     return ok('docker')
   }
 
-  // requested === 'auto'
-  if (outerSandbox)
-    return ok('none')
-
+  // requested === 'auto': prefer a working per-job OS sandbox before outer-sandbox fallback.
   if (platform === 'linux' && probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
     return ok('bwrap')
 
   if (platform === 'darwin' && probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
     return ok('seatbelt')
 
-  if (unsafeNoSandbox)
+  if (outerSandbox || unsafeNoSandbox)
     return ok('none')
 
   return err({

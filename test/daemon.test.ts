@@ -2,8 +2,9 @@ import type { AgentDriver, DriverRunContext, VerifyFeedback } from '../src/drive
 import type { DaemonProfile, PulldPlugin } from '../src/profile.ts'
 import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
 import { existsSync } from 'node:fs'
-import { stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
@@ -2843,6 +2844,7 @@ describe('startPulldDaemon', () => {
     }
 
     const logs: string[] = []
+    const retryStateDir = await mkdtemp(join(tmpdir(), 'pulld-daemon-retry-state-'))
     const handle = startPulldDaemon({
       relayUrl: 'https://relay.example.com/',
       token: 'daemon-secret',
@@ -2851,6 +2853,7 @@ describe('startPulldDaemon', () => {
       drivers: [driver],
       sandboxBackend: 'docker',
       dockerImage: 'custom/pulld:v1',
+      stateDir: retryStateDir,
       containerCleanupRetryDelayMs: 25,
       removeContainer: async (name) => {
         removalCalls.push(name)
@@ -2896,6 +2899,7 @@ describe('startPulldDaemon', () => {
     }
     finally {
       await handle.stop()
+      await rm(retryStateDir, { recursive: true, force: true })
     }
   })
 
@@ -2904,6 +2908,7 @@ describe('startPulldDaemon', () => {
     const attemptsByContainer = new Map<string, number>()
     let releaseRetryA: (() => void) | undefined
     let retryAStarted = false
+    const concurrentStateDir = await mkdtemp(join(tmpdir(), 'pulld-daemon-conc-state-'))
 
     const driver: AgentDriver = {
       id: 'codex',
@@ -2923,6 +2928,7 @@ describe('startPulldDaemon', () => {
       drivers: [driver],
       sandboxBackend: 'docker',
       dockerImage: 'custom/pulld:v1',
+      stateDir: concurrentStateDir,
       containerCleanupRetryDelayMs: 25,
       removeContainer: async (name) => {
         const count = (attemptsByContainer.get(name) ?? 0) + 1
@@ -2991,6 +2997,100 @@ describe('startPulldDaemon', () => {
     }
     finally {
       await handle.stop()
+      await rm(concurrentStateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists unremoved Docker container IDs across daemon restarts and sweeps them on startup', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'pulld-daemon-persist-state-'))
+    const pendingFile = join(stateDir, 'pending-containers.json')
+    try {
+      // Run 1: container removal fails across initial cleanup and shutdown, so ID is persisted to 0600 JSON.
+      const sockets1: MockWebSocket[] = []
+      let capturedContainerId = ''
+      const driver: AgentDriver = {
+        id: 'codex',
+        probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
+        run: async (ctx) => {
+          const wrapped = ctx.sandbox.wrapCommand?.('codex', ['exec', '-'], {})
+          if (wrapped)
+            capturedContainerId = wrapped.args[wrapped.args.indexOf('--name') + 1] ?? ''
+          return ok({ finalText: 'done', proposals: [] })
+        },
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }
+
+      const handle1 = startPulldDaemon({
+        relayUrl: 'https://relay.example.com/',
+        token: 'daemon-secret',
+        daemonId: 'daemon-persist-1',
+        profile: DEFAULT_DAEMON_PROFILE,
+        drivers: [driver],
+        sandboxBackend: 'docker',
+        dockerImage: 'custom/pulld:v1',
+        stateDir,
+        containerCleanupRetryDelayMs: 60_000,
+        removeContainer: async () => false,
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets1.push(ws)
+          return ws as unknown as WebSocket
+        },
+      })
+
+      const ws1 = sockets1[0]!
+      ws1.open()
+      await waitFor(() => ws1.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws1.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-persist-01',
+          backend: 'codex',
+          trustTier: 'trusted',
+          allowedOutputs: ['comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() =>
+        ws1.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-persist-01' && f.event.type === 'job.completed'),
+      )
+      await handle1.stop()
+
+      expect(capturedContainerId).toMatch(/^pulld-job-persist-01-/)
+      expect(existsSync(pendingFile)).toBe(true)
+      const fileStat = await stat(pendingFile)
+      expect(fileStat.mode & 0o777).toBe(0o600)
+      expect(JSON.parse(await readFile(pendingFile, 'utf8'))).toEqual([capturedContainerId])
+
+      // Run 2: restarted daemon loads pending-containers.json, sweeps the container, and deletes the file.
+      const swept: string[] = []
+      const handle2 = startPulldDaemon({
+        relayUrl: 'https://relay.example.com/',
+        token: 'daemon-secret',
+        daemonId: 'daemon-persist-2',
+        profile: DEFAULT_DAEMON_PROFILE,
+        drivers: [driver],
+        sandboxBackend: 'docker',
+        dockerImage: 'custom/pulld:v1',
+        stateDir,
+        removeContainer: async (name) => {
+          swept.push(name)
+          return true
+        },
+        createWebSocket: url => new MockWebSocket(url) as unknown as WebSocket,
+      })
+
+      try {
+        await waitFor(() => swept.includes(capturedContainerId) && !existsSync(pendingFile))
+        expect(swept).toEqual([capturedContainerId])
+        expect(existsSync(pendingFile)).toBe(false)
+      }
+      finally {
+        await handle2.stop()
+      }
+    }
+    finally {
+      await rm(stateDir, { recursive: true, force: true })
     }
   })
 })

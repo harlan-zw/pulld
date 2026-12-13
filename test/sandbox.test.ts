@@ -1058,6 +1058,19 @@ describe('prepareJobSandbox', () => {
       outerSandbox: true,
     })).toEqual({ _tag: 'Ok', value: 'none' })
 
+    // Prefer a working per-job OS sandbox even when PULLD_OUTER_SANDBOX=1 is set
+    expect(detectSandboxBackend({
+      platform: 'linux',
+      probeExec: cmd => cmd === 'bwrap',
+      outerSandbox: true,
+    })).toEqual({ _tag: 'Ok', value: 'bwrap' })
+
+    expect(detectSandboxBackend({
+      platform: 'darwin',
+      probeExec: cmd => cmd === 'sandbox-exec',
+      outerSandbox: true,
+    })).toEqual({ _tag: 'Ok', value: 'seatbelt' })
+
     // Docker sandbox requires explicit --docker-image with image + CLI verification
     expect(detectSandboxBackend({
       requested: 'docker',

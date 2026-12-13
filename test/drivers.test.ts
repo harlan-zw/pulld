@@ -936,7 +936,10 @@ describe('codex driver', () => {
     expect(trustedCall.args.some(arg => arg.startsWith('mcp_servers={'))).toBe(false)
     expect(trustedCall.args).toContain('mcp_servers.docs.command="npx"')
     expect(trustedCall.args).toContain('mcp_servers.docs.args=["docs-mcp"]')
-    expect(trustedCall.args).toContain('mcp_servers.docs.env.API_TOKEN="sec"')
+    // MCP env secrets are passed by variable name via env_vars and injected into child env, never on argv
+    expect(trustedCall.args).toContain('mcp_servers.docs.env_vars=["API_TOKEN"]')
+    expect(trustedCall.args.join(' ')).not.toContain('sec')
+    expect(trustedCall.options.env?.API_TOKEN).toBe('sec')
     expect(trustedCall.args).toContain('mcp_servers."my.site".url="http://127.0.0.1:4000/mcp"')
   })
 

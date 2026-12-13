@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { formatActionSummaryMarkdown, loadStateIssue, mintGitHubOidcToken, parseToolSecretsInput, runAction, runActionFromEnv } from '../src/action.ts'
+import { capturePullRequestDiffText } from '../src/action/state.ts'
 import { runCli } from '../src/cli.ts'
 import { formatStateMarker } from '../src/publisher.ts'
 import {
@@ -2306,6 +2307,13 @@ describe('pulld action v1', () => {
     const diffPatch = await readFile(join(extractDir, '.pulld-diff.patch'), 'utf8')
     expect(diffPatch).toContain('VERIFIED_PR_CHANGE')
     expect(diffPatch).not.toContain('STALE_CHECKOUT_CHANGE')
+
+    // Missing verified headSha must fail closed rather than falling back to mutable HEAD.
+    const missingHeadDiff = await capturePullRequestDiffText(repoDir, 'main', {
+      baseSha,
+      headSha: 'f'.repeat(40),
+    })
+    expect(missingHeadDiff).toBeUndefined()
   })
 
   it('delivers verified metadata.prDiff for skipSnapshot fork reviews and marks prDiffTruncated when over cap', async () => {

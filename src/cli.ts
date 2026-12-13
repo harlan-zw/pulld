@@ -791,6 +791,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         : sandboxBackend
       stdout(`[pulld] Per-job sandbox isolation: ${sandboxLabel}\n`)
 
+      const daemonStateDir = join(env.XDG_STATE_HOME?.trim() || join(env.HOME?.trim() || homedir(), '.local', 'state'), 'pulld')
       const daemon = startPulldDaemon({
         relayUrl: relayRes.value,
         token,
@@ -803,6 +804,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         sandboxBackend,
         ...(dockerImage ? { dockerImage } : {}),
         requireSandbox: sandboxBackend !== 'none',
+        stateDir: daemonStateDir,
         env,
         fetch: fetchFn,
         onLog: (line) => {

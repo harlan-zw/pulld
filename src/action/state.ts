@@ -328,19 +328,29 @@ export async function capturePullRequestDiffText(
     : undefined
 
   const ranges: string[] = []
-  if (verifiedBaseSha && verifiedHeadSha)
+  if (verifiedBaseSha && verifiedHeadSha) {
+    // Strictly pin both verified commits; never fall back to mutable HEAD.
     ranges.push(`${verifiedBaseSha}...${verifiedHeadSha}`)
-  if (verifiedBaseSha)
-    ranges.push(`${verifiedBaseSha}...HEAD`)
-
-  if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
-    const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
-      ? [baseRef]
-      : [`origin/${baseRef}`, baseRef]
-    for (const candidate of candidates) {
-      if (verifiedHeadSha)
+  }
+  else if (verifiedHeadSha) {
+    // Verified headSha without baseSha: only diff baseRef against the pinned headSha.
+    if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
+      const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+        ? [baseRef]
+        : [`origin/${baseRef}`, baseRef]
+      for (const candidate of candidates)
         ranges.push(`${candidate}...${verifiedHeadSha}`)
-      ranges.push(`${candidate}...HEAD`)
+    }
+  }
+  else {
+    if (verifiedBaseSha)
+      ranges.push(`${verifiedBaseSha}...HEAD`)
+    if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
+      const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+        ? [baseRef]
+        : [`origin/${baseRef}`, baseRef]
+      for (const candidate of candidates)
+        ranges.push(`${candidate}...HEAD`)
     }
   }
 
@@ -386,9 +396,9 @@ export async function fetchPullRequestDiffFromGitHub(options: {
     : undefined
   const path = verifiedBaseSha && verifiedHeadSha
     ? `${options.repoPath}/compare/${verifiedBaseSha}...${verifiedHeadSha}`
-    : options.prNumber !== undefined
-      ? `${options.repoPath}/pulls/${options.prNumber}`
-      : null
+    : (!verifiedHeadSha && options.prNumber !== undefined)
+        ? `${options.repoPath}/pulls/${options.prNumber}`
+        : null
   if (!path)
     return undefined
 
