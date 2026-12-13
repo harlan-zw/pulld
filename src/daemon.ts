@@ -43,7 +43,8 @@ import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
 const RECONNECT_MIN_MS = 1000
 const RECONNECT_MAX_MS = 30_000
-const STOP_DRAIN_TIMEOUT_MS = 10_000
+export const DEFAULT_DRAIN_TIMEOUT_MS = 600_000
+const FORCE_CLEANUP_GRACE_MS = 5_000
 const MAX_AGENT_LOG_CHARS = 8192
 const MAX_JOB_COMPLETED_MESSAGE_CHARS = 4096
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 35_000
@@ -68,14 +69,21 @@ export interface PulldDaemonOptions {
   rateLimitCooldownMs?: number
   toolCallTimeoutMs?: number
   reconnectGraceMs?: number
+  drainTimeoutMs?: number
   fetch?: typeof globalThis.fetch
   createWebSocket?: (url: string) => WebSocket
   onLog?: (line: string) => void
 }
 
+export interface PulldDaemonStopOptions {
+  force?: boolean
+  timeoutMs?: number
+}
+
 export interface PulldDaemonHandle {
-  stop: (reason?: string) => Promise<void>
+  stop: (reason?: string, options?: PulldDaemonStopOptions) => Promise<void>
   activeJobIds: () => string[]
+  isDraining: () => boolean
 }
 
 type ToolBrokerCallResponse
@@ -453,6 +461,7 @@ function readHttpJsonBody(req: IncomingMessage, maxBytes: number): Promise<Resul
 export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle {
   const effectiveProfile = mergeDaemonProfile(options.profile, options.plugin?.profileOverride)
   const daemonId = options.daemonId ?? `pulld-${osHostname()}-${randomUUID().slice(0, 8)}`
+  const instanceId = randomUUID()
   const host = options.hostname ?? osHostname()
   const fetchImpl = options.fetch ?? globalThis.fetch
   const env = options.env ?? process.env
@@ -472,9 +481,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null
   let reconnectAttempt = 0
+  let draining = false
   let stopped = false
   let stopPromise: Promise<void> | null = null
+  let forceAbortReason: string | undefined
+  let forceAbortTrigger: ((reason: string) => void) | null = null
+  let pendingFlushWaiter: (() => void) | null = null
   const reconnectGraceMs = Math.max(0, options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS)
+  const drainTimeoutMs = Math.max(0, options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS)
   const pendingOutboundFrames: DaemonToRelayFrame[] = []
 
   const log = (message: string): void => {
@@ -520,6 +534,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         log(`Failed to flush buffered frame ${next._tag}: ${msg}`)
         break
       }
+    }
+    if (pendingOutboundFrames.length === 0 && pendingFlushWaiter) {
+      const wake = pendingFlushWaiter
+      pendingFlushWaiter = null
+      wake()
     }
   }
 
@@ -969,6 +988,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   }
 
   const runAssignedJob = async (job: JobSpec): Promise<void> => {
+    if (draining || stopped) {
+      log(`Refusing job ${job.id} while daemon is draining.`)
+      sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'draining' })
+      return
+    }
     if (activeJobs.has(job.id)) {
       log(`Ignoring duplicate assignment for active job ${job.id}`)
       return
@@ -1474,6 +1498,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       }
       case 'JobAssign': {
+        if (draining || stopped) {
+          log(`Refusing job ${frame.job.id} while daemon is draining.`)
+          sendFrame({ _tag: 'DaemonJobRejected', jobId: frame.job.id, reason: 'draining' })
+          return
+        }
         void runAssignedJob(frame.job)
         return
       }
@@ -1550,10 +1579,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           version: PROTOCOL_VERSION,
           token: options.token,
           daemonId,
+          instanceId,
           hostname: host,
           maxConcurrency: effectiveProfile.concurrency,
           drivers: statuses,
           activeJobIds: reportedActiveJobIds,
+          ...(draining ? { draining: true } : {}),
         })
         helloSent = true
         flushPendingOutboundFrames()
@@ -1608,6 +1639,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           cancelJob(jobId, 'Daemon connection superseded by a newer instance.')
         return
       }
+      if (draining && activeJobs.size === 0 && pendingOutboundFrames.length === 0) {
+        if (pendingFlushWaiter) {
+          const wake = pendingFlushWaiter
+          pendingFlushWaiter = null
+          wake()
+        }
+        return
+      }
       if (!stopped && activeJobs.size > 0 && disconnectGraceTimer === null) {
         disconnectGraceTimer = setTimeout(() => {
           disconnectGraceTimer = null
@@ -1625,43 +1664,127 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
   connect()
 
-  const stop = (reason?: string): Promise<void> => {
-    if (stopPromise)
+  const stop = (reason?: string, stopOpts?: PulldDaemonStopOptions): Promise<void> => {
+    const trimmedReason = reason?.trim() || undefined
+    if (stopPromise) {
+      if (stopOpts?.force)
+        forceAbortTrigger?.(trimmedReason ?? 'Force shutdown requested.')
       return stopPromise
-    stopped = true
-    clearDisconnectGraceTimer()
-    if (reconnectTimer !== null) {
-      clearTimeout(reconnectTimer)
-      reconnectTimer = null
+    }
+
+    draining = true
+    const effectiveDrainTimeoutMs = stopOpts?.force
+      ? 0
+      : Math.max(0, stopOpts?.timeoutMs ?? drainTimeoutMs)
+
+    if (currentWs && currentWs.readyState === 1 && helloSent) {
+      sendFrame({
+        _tag: 'DaemonDrain',
+        ...(trimmedReason !== undefined ? { reason: trimmedReason.slice(0, 512) } : {}),
+      })
     }
 
     stopPromise = (async () => {
-      if (activeJobs.size > 0) {
+      const drainStartedAt = Date.now()
+      const forcePromise = new Promise<'force'>((resolveForce) => {
+        forceAbortTrigger = (nextReason: string) => {
+          forceAbortReason = nextReason
+          forceAbortTrigger = null
+          resolveForce('force')
+        }
+      })
+
+      let forcedOrTimedOut = false
+
+      const waitForForcedCleanup = async (): Promise<void> => {
+        const pending = [...activeJobs.values()].map(entry => entry.donePromise)
+        if (pending.length === 0)
+          return
+        let cleanupTimer: ReturnType<typeof setTimeout> | null = null
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<void>((resolveCleanup) => {
+            cleanupTimer = setTimeout(resolveCleanup, FORCE_CLEANUP_GRACE_MS)
+          }),
+        ])
+        if (cleanupTimer !== null)
+          clearTimeout(cleanupTimer)
+      }
+
+      if (activeJobs.size === 0) {
+        log('Draining: no active jobs; closing relay connection.')
+      }
+      else if (effectiveDrainTimeoutMs === 0) {
+        forcedOrTimedOut = true
+        const cancelReason = trimmedReason ?? 'Daemon shutting down.'
+        log(`Force-aborting ${activeJobs.size} active job(s): ${cancelReason}`)
+        for (const jobId of [...activeJobs.keys()])
+          cancelJob(jobId, cancelReason)
+        await waitForForcedCleanup()
+      }
+      else {
+        const timeoutSec = Math.ceil(effectiveDrainTimeoutMs / 1000)
+        log(`Draining: waiting for ${activeJobs.size} active job(s) to finish (timeout ${timeoutSec}s)...`)
         const drainAll = Promise.all([...activeJobs.values()].map(entry => entry.donePromise))
         let drainTimer: ReturnType<typeof setTimeout> | null = null
         const timeoutPromise = new Promise<'timeout'>((resolve) => {
-          drainTimer = setTimeout(resolve, STOP_DRAIN_TIMEOUT_MS, 'timeout')
+          drainTimer = setTimeout(resolve, effectiveDrainTimeoutMs, 'timeout')
         })
         const outcome = await Promise.race([
           drainAll.then(() => 'drained' as const),
           timeoutPromise,
+          forcePromise,
         ])
         if (drainTimer !== null)
           clearTimeout(drainTimer)
 
-        if (outcome === 'timeout' && activeJobs.size > 0) {
-          const cancelReason = reason ?? 'Daemon shutting down.'
+        if (outcome !== 'drained' && activeJobs.size > 0) {
+          forcedOrTimedOut = true
+          const cancelReason = outcome === 'force'
+            ? (forceAbortReason ?? trimmedReason ?? 'Daemon force shutdown.')
+            : (trimmedReason ?? `Daemon drain timed out after ${timeoutSec}s.`)
+          log(`Drain ${outcome === 'force' ? 'interrupted' : 'timed out'}; force-aborting ${activeJobs.size} remaining active job(s)...`)
           for (const jobId of [...activeJobs.keys()])
             cancelJob(jobId, cancelReason)
-          await Promise.allSettled([...activeJobs.values()].map(entry => entry.donePromise))
+          await waitForForcedCleanup()
         }
       }
 
+      // If jobs drained cleanly while the WebSocket was momentarily reconnecting, wait briefly to flush final events.
+      if (!forcedOrTimedOut && pendingOutboundFrames.length > 0 && !stopped) {
+        const remainingMs = Math.max(0, effectiveDrainTimeoutMs - (Date.now() - drainStartedAt))
+        const flushWaitMs = Math.min(remainingMs, reconnectGraceMs)
+        if (flushWaitMs > 0) {
+          let flushTimer: ReturnType<typeof setTimeout> | null = null
+          const flushDone = new Promise<'flushed'>((resolveFlushed) => {
+            if (pendingOutboundFrames.length === 0) {
+              resolveFlushed('flushed')
+              return
+            }
+            pendingFlushWaiter = () => resolveFlushed('flushed')
+          })
+          const flushTimeout = new Promise<'timeout'>((resolve) => {
+            flushTimer = setTimeout(resolve, flushWaitMs, 'timeout')
+          })
+          await Promise.race([flushDone, flushTimeout, forcePromise])
+          if (flushTimer !== null)
+            clearTimeout(flushTimer)
+          pendingFlushWaiter = null
+        }
+      }
+
+      forceAbortTrigger = null
+      stopped = true
+      clearDisconnectGraceTimer()
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
       helloSent = false
       pendingOutboundFrames.length = 0
       if (currentWs && (currentWs.readyState === 0 || currentWs.readyState === 1)) {
         try {
-          currentWs.close(1000, reason ?? 'Daemon stopped')
+          currentWs.close(1000, (trimmedReason ?? 'Daemon stopped').slice(0, 120))
         }
         catch {
           // Socket may already be closing or closed.
@@ -1676,5 +1799,6 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   return {
     stop,
     activeJobIds: () => [...activeJobs.keys()],
+    isDraining: () => draining,
   }
 }

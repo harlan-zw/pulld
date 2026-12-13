@@ -1,7 +1,7 @@
 preset: balanced
 verify: pnpm check
 prConformance: true
-classifierMode: observe
+classifierMode: enforce
 reviewers:
   - correctness
   - security

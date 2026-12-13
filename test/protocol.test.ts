@@ -828,4 +828,65 @@ describe('parseJobSpec', () => {
       expect(prompt).toContain('do not put classifier prose in `body`')
     }
   })
+
+  it('parses DaemonDrain frames and optional draining flag on DaemonHello', () => {
+    const bareDrain = parseDaemonFrame({ _tag: 'DaemonDrain' })
+    expect(bareDrain).toEqual({ _tag: 'Ok', value: { _tag: 'DaemonDrain' } })
+
+    const withReason = parseDaemonFrame({ _tag: 'DaemonDrain', reason: '  Received SIGTERM  ' })
+    expect(withReason).toEqual({ _tag: 'Ok', value: { _tag: 'DaemonDrain', reason: 'Received SIGTERM' } })
+
+    expect(parseDaemonFrame({ _tag: 'DaemonDrain', reason: '   ' })._tag).toBe('Err')
+    expect(parseDaemonFrame({ _tag: 'DaemonDrain', reason: 'x'.repeat(513) })._tag).toBe('Err')
+    expect(parseDaemonFrame({ _tag: 'DaemonDrain', reason: 42 })._tag).toBe('Err')
+
+    expect(parseDaemonFrame({ _tag: 'DaemonJobRejected', jobId: 'job_1234', reason: 'draining' })).toEqual({
+      _tag: 'Ok',
+      value: { _tag: 'DaemonJobRejected', jobId: 'job_1234', reason: 'draining' },
+    })
+    expect(parseDaemonFrame({ _tag: 'DaemonJobRejected', jobId: 'job_1234', reason: 'at_capacity' })).toEqual({
+      _tag: 'Ok',
+      value: { _tag: 'DaemonJobRejected', jobId: 'job_1234', reason: 'at_capacity' },
+    })
+    expect(parseDaemonFrame({ _tag: 'DaemonJobRejected', jobId: 'job_1234', reason: 'unknown' })._tag).toBe('Err')
+    expect(parseDaemonFrame({ _tag: 'DaemonJobRejected', jobId: 'bad', reason: 'draining' })._tag).toBe('Err')
+
+    const drainingHello = parseDaemonFrame({
+      _tag: 'DaemonHello',
+      version: 1,
+      token: 'secret-token',
+      daemonId: 'hogwild',
+      instanceId: 'inst-1',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'codex', id: 'codex', ready: true }],
+      activeJobIds: ['job-1'],
+      draining: true,
+    })
+    expect(drainingHello._tag).toBe('Ok')
+    if (drainingHello._tag === 'Ok' && drainingHello.value._tag === 'DaemonHello') {
+      expect(drainingHello.value.draining).toBe(true)
+      expect(drainingHello.value.instanceId).toBe('inst-1')
+    }
+
+    expect(parseDaemonFrame({
+      _tag: 'DaemonHello',
+      version: 1,
+      token: 'secret-token',
+      daemonId: 'hogwild',
+      instanceId: '   ',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'codex', id: 'codex', ready: true }],
+    })._tag).toBe('Err')
+
+    const badHello = parseDaemonFrame({
+      _tag: 'DaemonHello',
+      version: 1,
+      token: 'secret-token',
+      daemonId: 'hogwild',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'codex', id: 'codex', ready: true }],
+      draining: 'yes',
+    })
+    expect(badHello._tag).toBe('Err')
+  })
 })

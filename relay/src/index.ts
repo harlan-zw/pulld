@@ -78,10 +78,12 @@ type DaemonSocketAttachment
     authenticated: true
     pool: string
     daemonId: string
+    instanceId?: string
     hostname?: string
     maxConcurrency: number
     drivers: DaemonDriverStatus[]
     connectedAt: number
+    draining: boolean
   }
 
 type AuthenticatedDaemonAttachment = Extract<DaemonSocketAttachment, { authenticated: true }>
@@ -173,6 +175,13 @@ interface ToolPendingCallRow extends Record<string, SqlStorageValue> {
 interface DaemonDisconnectRow extends Record<string, SqlStorageValue> {
   daemon_id: string
   expires_at: number
+}
+
+interface DaemonOwnerRow extends Record<string, SqlStorageValue> {
+  daemon_id: string
+  instance_id: string | null
+  draining: number
+  updated_at: number
 }
 
 interface ClientDisconnectRow extends Record<string, SqlStorageValue> {
@@ -433,10 +442,12 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
       authenticated: true,
       pool,
       daemonId: raw.daemonId,
+      ...(isNonEmptyString(raw.instanceId) ? { instanceId: raw.instanceId } : {}),
       ...(isNonEmptyString(raw.hostname) ? { hostname: raw.hostname } : {}),
       maxConcurrency: raw.maxConcurrency,
       drivers,
       connectedAt: raw.connectedAt,
+      draining: raw.draining === true,
     }
   }
   if (raw.role === 'client' && raw.authenticated === true) {
@@ -613,7 +624,9 @@ function selectBestDaemon(
   let selectedConnectedAt = Number.POSITIVE_INFINITY
 
   for (const candidate of candidates) {
-    const { daemonId, maxConcurrency, drivers, connectedAt } = candidate.attachment
+    const { daemonId, maxConcurrency, drivers, connectedAt, draining } = candidate.attachment
+    if (draining)
+      continue
     if (!daemonMatchesJob(drivers, spec))
       continue
     const active = activeCounts.get(daemonId) ?? 0
@@ -721,6 +734,14 @@ export class BridgeRelay extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS daemon_disconnects (
         daemon_id TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS daemon_owners (
+        daemon_id TEXT PRIMARY KEY,
+        instance_id TEXT,
+        draining INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
       )
     `)
     sql.exec(`
@@ -835,6 +856,8 @@ export class BridgeRelay extends DurableObject<Env> {
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
       this.daemonBackoffUntil.delete(attachment.daemonId)
+      if (attachment.draining && !this.findDaemonSocket(attachment.daemonId, ws))
+        this.requeueUnclaimedJobsForDaemon(attachment.daemonId)
       await this.scheduleDaemonDisconnectGrace(attachment.daemonId, ws)
     }
     else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
@@ -848,6 +871,8 @@ export class BridgeRelay extends DurableObject<Env> {
     const attachment = parseSocketAttachment(ws.deserializeAttachment())
     if (attachment?.role === 'daemon' && attachment.authenticated) {
       this.daemonBackoffUntil.delete(attachment.daemonId)
+      if (attachment.draining && !this.findDaemonSocket(attachment.daemonId, ws))
+        this.requeueUnclaimedJobsForDaemon(attachment.daemonId)
       await this.scheduleDaemonDisconnectGrace(attachment.daemonId, ws)
     }
     else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
@@ -1051,6 +1076,7 @@ export class BridgeRelay extends DurableObject<Env> {
       activeJobs: activeCounts.get(attachment.daemonId) ?? 0,
       drivers: attachment.drivers,
       connectedAt: attachment.connectedAt,
+      draining: attachment.draining,
     }))
 
     const jobRows = auth.value._tag === 'Oidc'
@@ -1625,12 +1651,12 @@ export class BridgeRelay extends DurableObject<Env> {
         await this.scheduleCleanupAlarm(earliestBackoff)
     }
 
-    const authenticatedDaemons = this.listAuthenticatedDaemons()
-    const connectedWorkers = authenticatedDaemons.filter(daemon =>
+    const dispatchableDaemons = this.listAuthenticatedDaemons().filter(daemon => !daemon.attachment.draining)
+    const connectedWorkers = dispatchableDaemons.filter(daemon =>
       daemonMatchesJob(daemon.attachment.drivers, spec),
     ).length
     const incompatibleWorkers = connectedWorkers === 0
-      ? authenticatedDaemons.filter(daemon =>
+      ? dispatchableDaemons.filter(daemon =>
         daemonHasAnyReadyDriver(daemon.attachment.drivers),
       ).length
       : 0
@@ -1810,15 +1836,23 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
 
+      if (hello.draining === true && this.isDrainingReconnectSuperseded(hello.daemonId, ws, hello.instanceId)) {
+        sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Daemon connection superseded by a newer instance.' })
+        safeClose(ws, DAEMON_SUPERSEDED_CLOSE_CODE, 'Superseded by newer daemon connection.')
+        return
+      }
+
       const nextAttachment: AuthenticatedDaemonAttachment = {
         role: 'daemon',
         authenticated: true,
         pool: attachment.pool,
         daemonId: hello.daemonId,
+        ...(hello.instanceId !== undefined ? { instanceId: hello.instanceId } : {}),
         ...(hello.hostname !== undefined ? { hostname: hello.hostname } : {}),
         maxConcurrency: hello.maxConcurrency,
         drivers: hello.drivers,
         connectedAt: Date.now(),
+        draining: hello.draining === true,
       }
       ws.serializeAttachment(nextAttachment)
 
@@ -1836,6 +1870,8 @@ export class BridgeRelay extends DurableObject<Env> {
         safeClose(ws, 1011, 'Failed to send RelayWelcome.')
         return
       }
+
+      this.upsertDaemonOwner(hello.daemonId, hello.instanceId, nextAttachment.draining)
 
       const evictedDuplicate = this.evictDuplicateDaemonSockets(hello.daemonId, ws)
       await this.reconcileReconnectedDaemon(ws, hello.daemonId, hello.activeJobIds, evictedDuplicate)
@@ -1858,19 +1894,45 @@ export class BridgeRelay extends DurableObject<Env> {
           sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Invalid bridge secret.' })
           return
         }
+        const nextDraining = frame.draining ?? attachment.draining
+        const nextInstanceId = frame.instanceId ?? attachment.instanceId
+        const isSameConnectionOwner = attachment.daemonId === frame.daemonId
+          && (attachment.instanceId === undefined || nextInstanceId === undefined || attachment.instanceId === nextInstanceId)
+        if (nextDraining && !isSameConnectionOwner && this.isDrainingReconnectSuperseded(frame.daemonId, ws, nextInstanceId)) {
+          sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Daemon connection superseded by a newer instance.' })
+          safeClose(ws, DAEMON_SUPERSEDED_CLOSE_CODE, 'Superseded by newer daemon connection.')
+          return
+        }
         ws.serializeAttachment({
           role: 'daemon',
           authenticated: true,
           pool: attachment.pool,
           daemonId: frame.daemonId,
+          ...(nextInstanceId !== undefined ? { instanceId: nextInstanceId } : {}),
           ...(frame.hostname !== undefined ? { hostname: frame.hostname } : {}),
           maxConcurrency: frame.maxConcurrency,
           drivers: frame.drivers,
           connectedAt: attachment.connectedAt,
+          draining: nextDraining,
         } satisfies AuthenticatedDaemonAttachment)
+        this.upsertDaemonOwner(frame.daemonId, nextInstanceId, nextDraining)
         const evictedDuplicate = this.evictDuplicateDaemonSockets(frame.daemonId, ws)
         await this.reconcileReconnectedDaemon(ws, frame.daemonId, frame.activeJobIds, evictedDuplicate)
         this.dispatchQueuedJobs()
+        return
+      }
+      case 'DaemonDrain': {
+        if (!attachment.draining) {
+          ws.serializeAttachment({
+            ...attachment,
+            draining: true,
+          } satisfies AuthenticatedDaemonAttachment)
+        }
+        this.markDaemonOwnerDraining(attachment.daemonId, attachment.instanceId)
+        return
+      }
+      case 'DaemonJobRejected': {
+        await this.handleDaemonJobRejected(ws, attachment, frame.jobId, frame.reason)
         return
       }
       case 'DaemonEvent': {
@@ -1958,6 +2020,147 @@ export class BridgeRelay extends DurableObject<Env> {
         frame.callId,
       )
       rejectTool('Failed to forward tool request to action client.')
+    }
+  }
+
+  private isJobAssignmentUnclaimed(jobId: string): boolean {
+    const latestEventRow = this.ctx.storage.sql
+      .exec<EventRow>('SELECT job_id, seq, ts, payload_json FROM events WHERE job_id = ? ORDER BY seq DESC LIMIT 1', jobId)
+      .toArray()[0]
+    if (!latestEventRow)
+      return false
+    try {
+      const parsed = JSON.parse(latestEventRow.payload_json) as unknown
+      return isPlainObject(parsed) && parsed.type === 'job.queued'
+    }
+    catch {
+      return false
+    }
+  }
+
+  private requeueUnclaimedJobsForDaemon(daemonId: string): void {
+    const runningJobs = this.ctx.storage.sql
+      .exec<JobRow>('SELECT * FROM jobs WHERE daemon_id = ? AND state = \'running\'', daemonId)
+      .toArray()
+    let requeued = false
+    for (const job of runningJobs) {
+      if (!this.isJobAssignmentUnclaimed(job.id))
+        continue
+      const event = this.appendJobEvent(
+        job,
+        {
+          type: 'job.queued',
+          repo: job.repo,
+          trigger: job.trigger as JobTrigger,
+          trustTier: job.trust_tier as TrustTier,
+        },
+        'queued',
+        null,
+      )
+      this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
+      requeued = true
+    }
+    if (requeued)
+      this.dispatchQueuedJobs()
+  }
+
+  private upsertDaemonOwner(daemonId: string, instanceId: string | undefined, draining: boolean): void {
+    this.ctx.storage.sql.exec(
+      'INSERT OR REPLACE INTO daemon_owners (daemon_id, instance_id, draining, updated_at) VALUES (?, ?, ?, ?)',
+      daemonId,
+      instanceId ?? null,
+      draining ? 1 : 0,
+      Date.now(),
+    )
+  }
+
+  private markDaemonOwnerDraining(daemonId: string, instanceId: string | undefined): void {
+    const owner = this.ctx.storage.sql
+      .exec<DaemonOwnerRow>('SELECT daemon_id, instance_id, draining, updated_at FROM daemon_owners WHERE daemon_id = ? LIMIT 1', daemonId)
+      .toArray()[0]
+    if (owner && owner.instance_id !== null && instanceId !== undefined && owner.instance_id !== instanceId)
+      return
+    this.ctx.storage.sql.exec(
+      'INSERT OR REPLACE INTO daemon_owners (daemon_id, instance_id, draining, updated_at) VALUES (?, ?, 1, ?)',
+      daemonId,
+      instanceId ?? owner?.instance_id ?? null,
+      Date.now(),
+    )
+  }
+
+  private isDrainingReconnectSuperseded(daemonId: string, ws: WebSocket, instanceId: string | undefined): boolean {
+    const activeOther = this.findDaemonSocket(daemonId, ws)
+    if (activeOther) {
+      if (!activeOther.attachment.draining)
+        return true
+      if (activeOther.attachment.instanceId !== undefined && instanceId !== undefined && activeOther.attachment.instanceId !== instanceId)
+        return true
+    }
+    const owner = this.ctx.storage.sql
+      .exec<DaemonOwnerRow>('SELECT daemon_id, instance_id, draining, updated_at FROM daemon_owners WHERE daemon_id = ? LIMIT 1', daemonId)
+      .toArray()[0]
+    if (!owner)
+      return false
+    if (owner.instance_id !== null && instanceId !== undefined)
+      return owner.instance_id !== instanceId
+    return owner.draining === 0
+  }
+
+  private async handleDaemonJobRejected(
+    ws: WebSocket,
+    attachment: AuthenticatedDaemonAttachment,
+    jobId: string,
+    reason: 'draining' | 'at_capacity',
+  ): Promise<void> {
+    const job = this.getJob(jobId)
+    if (!job) {
+      sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Unknown job.', jobId })
+      return
+    }
+    if (job.daemon_id === null || job.daemon_id !== attachment.daemonId) {
+      sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Job is not assigned to this daemon.', jobId })
+      return
+    }
+    if (isTerminalState(job.state) || job.state !== 'running')
+      return
+
+    // Only accept typed assignment rejections before the daemon has claimed the current assignment.
+    if (!this.isJobAssignmentUnclaimed(jobId)) {
+      sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Cannot reject a job after it has been claimed.', jobId })
+      return
+    }
+
+    if (reason === 'draining') {
+      if (!attachment.draining) {
+        ws.serializeAttachment({
+          ...attachment,
+          draining: true,
+        } satisfies AuthenticatedDaemonAttachment)
+      }
+      this.markDaemonOwnerDraining(attachment.daemonId, attachment.instanceId)
+    }
+    else {
+      const retryAt = Date.now() + CONCURRENCY_RETRY_DELAY_MS
+      this.daemonBackoffUntil.set(attachment.daemonId, retryAt)
+    }
+
+    const event = this.appendJobEvent(
+      job,
+      {
+        type: 'job.queued',
+        repo: job.repo,
+        trigger: job.trigger as JobTrigger,
+        trustTier: job.trust_tier as TrustTier,
+      },
+      'queued',
+      null,
+    )
+    this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
+    this.dispatchQueuedJobs()
+    if (reason === 'at_capacity' && this.hasQueuedJobs()) {
+      const retryAt = this.daemonBackoffUntil.get(attachment.daemonId)
+      if (retryAt !== undefined)
+        await this.scheduleCleanupAlarm(retryAt)
     }
   }
 
@@ -2516,7 +2719,7 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     let candidates = this.listAuthenticatedDaemons()
-      .filter(c => (this.daemonBackoffUntil.get(c.attachment.daemonId) ?? 0) <= now)
+      .filter(c => !c.attachment.draining && (this.daemonBackoffUntil.get(c.attachment.daemonId) ?? 0) <= now)
     if (candidates.length === 0)
       return
 

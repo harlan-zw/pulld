@@ -22,6 +22,7 @@ export type CliCommand
     concurrency?: number
     daemonId?: string
     pool?: string
+    drainTimeoutSec?: number
     json: boolean
   }
   | {
@@ -382,7 +383,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
     case 'start': {
       const tokens = tokenizeArgs(
         rest,
-        new Set(['--relay', '--token', '--profile', '--concurrency', '--daemon-id', '--pool']),
+        new Set(['--relay', '--token', '--profile', '--concurrency', '--daemon-id', '--pool', '--drain-timeout']),
         new Set(['--json']),
       )
       if (tokens._tag === 'Err')
@@ -392,6 +393,9 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       const concurrency = parseIntFlag(tokens.value.values.get('--concurrency'), '--concurrency', 1, 32)
       if (concurrency._tag === 'Err')
         return concurrency
+      const drainTimeoutSec = parseIntFlag(tokens.value.values.get('--drain-timeout'), '--drain-timeout', 0, 86_400)
+      if (drainTimeoutSec._tag === 'Err')
+        return drainTimeoutSec
       const relayUrl = tokens.value.values.get('--relay')
       const token = tokens.value.values.get('--token')
       const profilePath = tokens.value.values.get('--profile')
@@ -405,6 +409,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
         ...(concurrency.value !== undefined ? { concurrency: concurrency.value } : {}),
         ...(daemonId ? { daemonId } : {}),
         ...(pool ? { pool } : {}),
+        ...(drainTimeoutSec.value !== undefined ? { drainTimeoutSec: drainTimeoutSec.value } : {}),
         json: tokens.value.booleans.has('--json'),
       })
     }
@@ -969,7 +974,7 @@ Usage:
   pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--force]
   pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
-  pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--concurrency N] [--daemon-id ID]
+  pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--concurrency N] [--daemon-id ID] [--drain-timeout SEC]
   pulld ps [--relay URL] [--token TOKEN] [--json]
   pulld action [--relay URL] [--prompt TEXT] [--agent auto] [--outputs LIST] [--verify CMD]
   pulld submit --repo owner/name --prompt TEXT [--trigger manual] [--trust-tier trusted] [--agent auto] [--outputs LIST] [--watch]

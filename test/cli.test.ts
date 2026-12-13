@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
+import { parseCliArguments } from '../src/cli-arguments.ts'
 import { runCli, runFleetDigest, runOnboardRepo } from '../src/cli.ts'
 import { FLEET_NEEDS_YOU_MARKER, parseRepoPulldConfigYaml } from '../src/repo-policy.ts'
 import { err, ok } from '../src/types.ts'
@@ -1020,5 +1021,44 @@ describe('cli onboard command', () => {
     expect(seenUrls[0]).not.toContain('token=')
     expect(seenUrls[0]).not.toContain('bridge-secret-xyz')
     expect(seenHeaders[0]).toEqual({ authorization: 'Bearer bridge-secret-xyz' })
+  })
+
+  it('parses --drain-timeout on pulld start and renders draining status in pulld ps', async () => {
+    const valid = parseCliArguments(['start', '--drain-timeout', '120'])
+    expect(valid._tag).toBe('Ok')
+    if (valid._tag === 'Ok' && valid.value._tag === 'Start')
+      expect(valid.value.drainTimeoutSec).toBe(120)
+
+    const immediate = parseCliArguments(['start', '--drain-timeout', '0'])
+    expect(immediate._tag).toBe('Ok')
+    if (immediate._tag === 'Ok' && immediate.value._tag === 'Start')
+      expect(immediate.value.drainTimeoutSec).toBe(0)
+
+    expect(parseCliArguments(['start', '--drain-timeout', '-1'])._tag).toBe('Err')
+    expect(parseCliArguments(['start', '--drain-timeout', 'abc'])._tag).toBe('Err')
+
+    let psOut = ''
+    const psCode = await runCli(['ps', '--relay', 'https://relay.example.dev', '--token', 'tok'], {
+      stdout: (chunk) => {
+        psOut += chunk
+      },
+      stderr: () => {},
+      fetch: async () => new Response(JSON.stringify({
+        ok: true,
+        daemons: [{
+          daemonId: 'hogwild',
+          hostname: 'hogwild',
+          maxConcurrency: 4,
+          activeJobs: 1,
+          connectedAt: 1700000000000,
+          draining: true,
+          drivers: [{ kind: 'codex', id: 'codex', ready: true }],
+        }],
+        jobs: [],
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    })
+    expect(psCode).toBe(0)
+    expect(psOut).toContain('hogwild')
+    expect(psOut).toContain('draining')
   })
 })
