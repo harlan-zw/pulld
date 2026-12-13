@@ -119,7 +119,13 @@ describe('pulld action v1', () => {
     ['clean', 'missing', 'working'],
     ['clean', 'settling', 'ready'],
     ['delicate', 'late failure', 'blocked'],
-    ['clean', 'unreadable', 'working'],
+    ['clean', 'unreadable', 'needs-review'],
+    ['clean', 'merge failed', 'blocked'],
+    ['clean', 'merge pending', 'working'],
+    ['clean', 'merge empty', 'ready'],
+    ['clean', 'merge unreadable', 'needs-review'],
+    ['fork', 'passed', null],
+    ['missing files', 'passed', null],
     ['clean', 'status failed', 'blocked'],
     ['clean', 'wrong app', 'working'],
     ['clean', 'failed namesake', 'blocked'],
@@ -137,10 +143,11 @@ describe('pulld action v1', () => {
     const sha = 'a'.repeat(40)
     const labels = new Set(['bug', 'pulld:review', 'harlan-agent-auto-merge', 'pulld:ready'])
     const writes: string[] = []
-    const reused = scenario === 'already reviewed' || scenario === 'new policy'
+    const reused = scenario === 'already reviewed' || scenario === 'new policy' || scenario === 'missing files'
+    const mergeSha = 'c'.repeat(40)
     const runUrl = 'https://github.com/owner/repo/actions/runs/123'
     const base = { ref: 'main', sha: 'b'.repeat(40) }
-    const workspaceDir = scenario === 'new policy' ? await mkdtemp(join(tmpdir(), 'pulld-review-policy-')) : undefined
+    const workspaceDir = reused && scenario !== 'missing files' ? await mkdtemp(join(tmpdir(), 'pulld-review-policy-')) : undefined
     if (workspaceDir) {
       tempDirs.push(workspaceDir)
       await execFileAsync('git', ['init', '-b', 'main'], { cwd: workspaceDir })
@@ -163,8 +170,12 @@ describe('pulld action v1', () => {
       const body = JSON.parse(String(init?.body ?? '{}'))
       if (url.hostname === 'relay.pulld.dev')
         return relay.fetchFn(input, init)
-      if (path === '/pulls/47')
-        return Response.json({ state: 'open', head: { sha: liveHead }, base, labels: [...labels].map(name => ({ name })) })
+      if (path === '/pulls/47') {
+        const head = { sha: liveHead, repo: { full_name: scenario === 'fork' ? 'other/repo' : 'owner/repo' } }
+        return Response.json({ state: 'open', head, base, merge_commit_sha: mergeSha, labels: [...labels].map(name => ({ name })) })
+      }
+      if (path === '/pulls/47/files' && scenario === 'missing files')
+        return Response.json({}, { status: 503 })
       if (path === '/pulls/47/files' && scenario === 'new policy')
         return Response.json([{ filename: 'src/math.ts', patch: '+export const n = 1', status: 'modified', additions: 1, deletions: 0 }])
       if (path === '/pulls/47/files')
@@ -190,6 +201,13 @@ describe('pulld action v1', () => {
           ...(ci.endsWith('namesake') ? [{ context: 'review / pulld', app_id: 42 }] : []),
         ] } } })
       }
+      if (path === `/commits/${mergeSha}/check-runs`) {
+        if (ci === 'merge unreadable')
+          return Response.json({}, { status: 403 })
+        return Response.json({ check_runs: ci === 'merge pending' ? [{ name: 'other', status: 'completed', conclusion: 'success' }] : [] })
+      }
+      if (path === `/commits/${mergeSha}/status`)
+        return Response.json({ statuses: ci === 'merge failed' ? [{ context: 'test', state: 'failure' }] : [] })
       if (path === `/commits/${sha}/check-runs`) {
         const running = late && checks++ === 0
         return Response.json({ check_runs: [
@@ -284,8 +302,10 @@ describe('pulld action v1', () => {
       if (late)
         await vi.advanceTimersByTimeAsync(60_000)
       expect((await action)._tag).toBe(scenario === 'publish failed' ? 'Err' : 'Ok')
-      if (scenario === 'already reviewed')
+      if (scenario === 'already reviewed' || scenario === 'missing files')
         expect(relay.getJobId()).toBe('')
+      else if (scenario === 'fork')
+        expect(writes).toEqual(['remove pulld:ready'])
       else
         expect(writes.slice(0, 2)).toEqual(scenario === 'dry run' ? [] : ['remove pulld:ready', 'pulld:working'])
       expect([...labels]).toEqual(['bug', 'pulld:review', 'harlan-agent-auto-merge', ...(expected ? [`pulld:${expected}`] : [])])

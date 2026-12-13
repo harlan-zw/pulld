@@ -1921,6 +1921,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let basePolicyUnverifiedReason: string | undefined
   let breakGlassRelaxNonEssential = false
   let pendingSecurityPass: Extract<ReturnType<typeof shouldRunDedicatedSecurityPass>, { _tag: 'Run' }> | undefined
+  let verifiedReviewInputs = false
   let effectiveModelTier: ModelTier | undefined
   let allowedPrConformanceAuthors: readonly string[] | undefined
   const agentTrace: AgentTraceEntry[] = []
@@ -2147,6 +2148,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         applyLoadedRepoConfig(defaultRepoPulldConfig(), false, false)
       }
     }
+    verifiedReviewInputs = fileListComplete && collectedFiles !== null && collectedFiles.files.length > 0
+      && (!options.workspaceDir || allPolicyLayersVerifiedOnBaseCommit)
     if (options.workspaceDir && repoConfig.classifierMode === 'enforce' && !allPolicyLayersVerifiedOnBaseCommit) {
       // Allow enforce mode to fail closed on missing floor when root was verified on prBaseSha and only file list failed.
       if (!(collectedFiles === null && verifiedPolicyBaseSha !== undefined && verifiedPolicyBaseSha === prBaseSha)) {
@@ -2450,6 +2453,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         prNumber: effectivePrNumber,
         headSha: options.headSha,
         baseRef: explicitPolicyBaseBranch,
+        baseSha: verifiedPolicyBaseSha,
+        repository: options.repository,
         runUrl: safeRunUrl,
         trust: trustOptions,
         autoMergeLabel: effectiveAutoMergeLabel,
@@ -2560,8 +2565,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const needsFreshEvidence = (pendingSecurityPass && options.dedicatedSecurityPass !== false) || repoConfig.classifierMode === 'enforce'
     if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason && !needsFreshEvidence) {
       if (isAutomaticPrEvent && lastReviewedSha.toLowerCase() === options.headSha.toLowerCase()) {
-        if (existingOverview)
+        if (existingOverview && verifiedReviewInputs && verifiedPolicyBaseSha && lastReviewedBaseRef === explicitPolicyBaseBranch)
           await reviewLabels?.settle(existingOverview.id)
+        else
+          await reviewLabels?.set(null)
         await postNoReviewableChangesCheckRun(lastReviewedSha)
         return returnNeutralNoOp(`Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
       }
@@ -4983,7 +4990,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   if (reviewLabels && finalStatus === 'succeeded') {
     const overview = published.find(item => item.type === 'post_review')
-    if (trigger === 'pr_review' && overview?.id && !result.shouldFail)
+    if (trigger === 'pr_review' && overview?.id && !result.shouldFail && verifiedReviewInputs)
       await reviewLabels.settle(overview.id, checkRunId)
     else
       await reviewLabels.set(null)
