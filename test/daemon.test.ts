@@ -2650,6 +2650,7 @@ describe('startPulldDaemon', () => {
       daemonId: 'daemon-autodiff',
       profile: DEFAULT_DAEMON_PROFILE,
       drivers: [driver],
+      sandboxBackend: 'bwrap',
       createWebSocket: (url) => {
         const ws = new MockWebSocket(url)
         sockets.push(ws)

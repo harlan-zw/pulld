@@ -1062,12 +1062,12 @@ describe('cli onboard command', () => {
     expect(psOut).toContain('draining')
   })
 
-  it('parses sandbox flags on pulld start and fails closed when no OS sandbox is available', async () => {
-    const parsedDocker = parseCliArguments(['start', '--sandbox', 'docker', '--sandbox-image', 'my/pulld:1'])
+  it('parses sandbox flags on pulld start, requires explicit --docker-image for docker sandbox, and fails closed when no OS sandbox is available', async () => {
+    const parsedDocker = parseCliArguments(['start', '--sandbox', 'docker', '--docker-image', 'my/pulld:1'])
     expect(parsedDocker._tag).toBe('Ok')
     if (parsedDocker._tag === 'Ok' && parsedDocker.value._tag === 'Start') {
       expect(parsedDocker.value.sandbox).toBe('docker')
-      expect(parsedDocker.value.sandboxImage).toBe('my/pulld:1')
+      expect(parsedDocker.value.dockerImage).toBe('my/pulld:1')
       expect(parsedDocker.value.unsafeNoSandbox).toBe(false)
     }
 
@@ -1094,5 +1094,21 @@ describe('cli onboard command', () => {
     expect(failCode).toBe(1)
     expect(errOut).toContain('No OS sandbox is available')
     expect(errOut).toContain('--unsafe-no-sandbox')
+
+    let dockerErr = ''
+    const dockerNoImageCode = await runCli(
+      ['start', '--relay', 'https://relay.example.dev', '--token', 'secret', '--sandbox', 'docker'],
+      {
+        env: {},
+        platform: 'darwin',
+        probeSandbox: () => true,
+        stdout: () => {},
+        stderr: (chunk) => {
+          dockerErr += chunk
+        },
+      },
+    )
+    expect(dockerNoImageCode).toBe(1)
+    expect(dockerErr).toContain('--docker-image')
   })
 })

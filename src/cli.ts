@@ -733,7 +733,6 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ? { ...profileRes.value, concurrency: command.concurrency }
         : profileRes.value
 
-      const drivers = createDefaultDrivers({ env, profile })
       const daemonId = command.daemonId ?? env.PULLD_DAEMON_ID
       const pool = command.pool ?? env.PULLD_POOL
 
@@ -760,7 +759,12 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const unsafeNoSandbox = command.unsafeNoSandbox || rawUnsafeNoSandbox === '1' || rawUnsafeNoSandbox === 'true'
       const rawOuterSandbox = env.PULLD_OUTER_SANDBOX?.trim().toLowerCase()
       const outerSandbox = rawOuterSandbox === '1' || rawOuterSandbox === 'true'
-      const dockerImage = command.sandboxImage ?? env.PULLD_SANDBOX_DOCKER_IMAGE?.trim()
+      const dockerImage = command.dockerImage ?? env.PULLD_SANDBOX_DOCKER_IMAGE?.trim()
+      const requiredBinaries = (
+        profile.defaultAgent !== 'auto'
+          ? [profile.defaultAgent]
+          : profile.driverOrder
+      ).filter(kind => kind !== 'http')
 
       const sandboxRes = detectSandboxBackend({
         requested: requestedSandbox,
@@ -768,11 +772,14 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(deps.probeSandbox ? { probeExec: deps.probeSandbox } : {}),
         unsafeNoSandbox,
         outerSandbox,
+        ...(dockerImage ? { dockerImage } : {}),
+        ...(requiredBinaries.length > 0 ? { requiredBinaries } : {}),
       })
       if (sandboxRes._tag === 'Err')
         return emitError(sandboxRes.error, command.json)
 
       const sandboxBackend = sandboxRes.value
+      const drivers = createDefaultDrivers({ env, profile, sandboxed: sandboxBackend !== 'none' })
       const bwrapAvailable = sandboxBackend === 'bwrap'
       const sandboxLabel = sandboxBackend === 'none'
         ? (outerSandbox ? 'delegated (outer sandbox)' : 'DISABLED (--unsafe-no-sandbox)')

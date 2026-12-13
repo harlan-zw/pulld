@@ -406,14 +406,14 @@ export type SandboxBackend = 'bwrap' | 'seatbelt' | 'docker' | 'none'
 
 export const VALID_SANDBOX_BACKENDS = new Set<SandboxBackend>(['bwrap', 'seatbelt', 'docker', 'none'])
 
-export const DEFAULT_SANDBOX_DOCKER_IMAGE = 'pulld-daemon:latest'
-
 export interface DetectSandboxBackendOptions {
   requested?: SandboxBackend | 'auto'
   platform?: NodeJS.Platform
   probeExec?: (command: string, args: string[]) => boolean
   unsafeNoSandbox?: boolean
   outerSandbox?: boolean
+  dockerImage?: string
+  requiredBinaries?: readonly string[]
 }
 
 function defaultSandboxProbe(command: string, args: string[]): boolean {
@@ -473,12 +473,36 @@ export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}):
   }
 
   if (requested === 'docker') {
-    if (probe('docker', ['info', '--format', '{{.ServerVersion}}']))
-      return ok('docker')
-    return err({
-      _tag: 'Configuration',
-      message: 'Requested sandbox backend "docker" is unavailable. Start the Docker daemon or choose another sandbox backend.',
-    })
+    const dockerImage = options.dockerImage?.trim()
+    if (!dockerImage) {
+      return err({
+        _tag: 'Configuration',
+        message: 'Sandbox backend "docker" requires an explicit --docker-image <image> (or PULLD_SANDBOX_DOCKER_IMAGE) containing your agent CLI.',
+      })
+    }
+    if (!probe('docker', ['info', '--format', '{{.ServerVersion}}'])) {
+      return err({
+        _tag: 'Configuration',
+        message: 'Requested sandbox backend "docker" is unavailable. Start the Docker daemon or choose another sandbox backend.',
+      })
+    }
+    if (!probe('docker', ['image', 'inspect', dockerImage])) {
+      return err({
+        _tag: 'Configuration',
+        message: `Docker sandbox image "${dockerImage}" is not available locally. Build or pull an image containing your agent CLI, then retry.`,
+      })
+    }
+    const binaries = (options.requiredBinaries ?? []).filter(b => /^[\w.-]+$/.test(b))
+    if (binaries.length > 0) {
+      const checkCmd = binaries.map(b => `command -v ${b} >/dev/null 2>&1`).join(' || ')
+      if (!probe('docker', ['run', '--rm', '--entrypoint', '/bin/sh', dockerImage, '-c', checkCmd])) {
+        return err({
+          _tag: 'Configuration',
+          message: `Docker sandbox image "${dockerImage}" does not contain any configured agent CLI (${binaries.join(', ')}). Build an image with your agent CLI installed or use another sandbox backend.`,
+        })
+      }
+    }
+    return ok('docker')
   }
 
   // requested === 'auto'
@@ -529,7 +553,7 @@ export interface DockerSandboxOptions {
   agentConfigDir: string
   sessionDir?: string
   trustTier: TrustTier
-  dockerImage?: string
+  dockerImage: string
   extraRoBinds?: ReadonlyArray<{ host: string, guest?: string }>
   writableAuthDirs?: ReadonlyArray<string>
   unshareNet?: boolean
@@ -762,16 +786,6 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   const resolvedHome = resolve(options.homeDir ?? getEffectiveHome())
   const resolvedWorkspace = resolve(options.workspaceDir)
   const resolvedAgentConfig = resolve(options.agentConfigDir)
-  const resolvedSystemTemp = resolve(tmpdir())
-
-  const deniedReadSubpaths = new Set<string>([
-    resolvedHome,
-    '/tmp',
-    '/private/tmp',
-    '/var/folders',
-    '/private/var/folders',
-    resolvedSystemTemp,
-  ])
 
   const allowedReadSubpaths = new Set<string>(SEATBELT_SYSTEM_READ_SUBPATHS)
   const allowedReadLiterals = new Set<string>()
@@ -809,21 +823,11 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
 
   try {
     const realHome = realpathSync(resolvedHome)
-    if (realHome !== '/') {
-      deniedReadSubpaths.add(realHome)
+    if (realHome !== '/')
       metadataLiterals.add(realHome)
-    }
   }
   catch {
     // Home dir may be a synthetic path in unit tests.
-  }
-  try {
-    const realSysTemp = realpathSync(resolvedSystemTemp)
-    if (realSysTemp !== '/')
-      deniedReadSubpaths.add(realSysTemp)
-  }
-  catch {
-    // System tmpdir realpath fallback is optional.
   }
 
   // Job-scoped read/write paths
@@ -883,12 +887,8 @@ export function buildSeatbeltProfile(options: SeatbeltOptions): string {
   const lines: string[] = [
     '(version 1)',
     '(allow default)',
-    '(deny file-read*',
+    '(deny file-read*)',
   ]
-
-  for (const subpath of deniedReadSubpaths)
-    lines.push(`  (subpath "${escapeSeatbeltString(subpath)}")`)
-  lines.push(')')
 
   lines.push('(allow file-read-metadata')
   for (const literal of metadataLiterals)
@@ -961,7 +961,9 @@ export function buildDockerCommand(
   const resolvedWorkspace = resolve(options.workspaceDir)
   const resolvedAgentConfig = resolve(options.agentConfigDir)
   const resolvedHome = resolve(getEffectiveHome())
-  const image = options.dockerImage?.trim() || DEFAULT_SANDBOX_DOCKER_IMAGE
+  const image = options.dockerImage.trim()
+  if (!image)
+    throw new Error('Docker sandbox requires a non-empty dockerImage containing the agent CLI.')
 
   const dockerArgs: string[] = [
     'run',
@@ -1415,6 +1417,12 @@ export async function prepareJobSandbox(
       message: 'OS sandbox is required to run jobs, but sandboxBackend is "none".',
     })
   }
+  if (effectiveBackend === 'docker' && !options.dockerImage?.trim()) {
+    return err({
+      _tag: 'Configuration',
+      message: 'Docker sandbox requires an explicit --docker-image <image> (or PULLD_SANDBOX_DOCKER_IMAGE) containing your agent CLI.',
+    })
+  }
 
   const baseTemp = options.baseTempDir ? resolve(options.baseTempDir) : tmpdir()
   await mkdir(baseTemp, { recursive: true })
@@ -1476,7 +1484,13 @@ export async function prepareJobSandbox(
     }
 
     let gitBaseline: WorkspaceGitBaseline | undefined
-    if (options.job.trustTier === 'trusted' && options.job.allowedOutputs.includes('propose_patch')) {
+    // Only initialize external baseline.git and automatic workspaceDiff capture when a per-job OS
+    // sandbox isolates the agent process from <rootDir>/baseline.git.
+    if (
+      effectiveBackend !== 'none'
+      && options.job.trustTier === 'trusted'
+      && options.job.allowedOutputs.includes('propose_patch')
+    ) {
       const baselineGitDir = join(rootDir, 'baseline.git')
       const gitInitRes = await initSealedBaselineGit(workspaceDir, baselineGitDir)
       if (gitInitRes._tag === 'Err')
@@ -1531,13 +1545,14 @@ export async function prepareJobSandbox(
         buildSeatbeltCommand(seatbeltProfilePath, command, args, env, jobTmpDir)
     }
     else if (effectiveBackend === 'docker') {
+      const dockerImage = options.dockerImage!.trim()
       wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
         buildDockerCommand({
           workspaceDir,
           agentConfigDir,
           sessionDir,
           trustTier: options.job.trustTier,
-          ...(options.dockerImage ? { dockerImage: options.dockerImage } : {}),
+          dockerImage,
         }, command, args, env)
     }
 

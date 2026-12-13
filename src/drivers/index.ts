@@ -42,6 +42,8 @@ export type {
 export interface DefaultDriversOptions {
   env?: NodeJS.ProcessEnv
   profile?: Pick<DaemonProfile, 'defaultAgent' | 'driverOrder' | 'models'>
+  /** True when the daemon runs jobs inside a per-job OS sandbox. */
+  sandboxed?: boolean
 }
 
 export function isHttpDriverEnabled(
@@ -64,7 +66,10 @@ export function createDefaultDrivers(options?: DefaultDriversOptions): AgentDriv
   const driverOptions = options?.env !== undefined ? { env: options.env } : {}
   const drivers: AgentDriver[] = [
     createClaudeDriver(driverOptions),
-    createCodexDriver(driverOptions),
+    createCodexDriver({
+      ...driverOptions,
+      ...(options?.sandboxed ? { sandboxed: true } : {}),
+    }),
     createAgyDriver(driverOptions),
     createOpenCodeDriver(driverOptions),
   ]

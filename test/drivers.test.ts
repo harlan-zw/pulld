@@ -940,11 +940,12 @@ describe('codex driver', () => {
     expect(trustedCall.args).toContain('mcp_servers."my.site".url="http://127.0.0.1:4000/mcp"')
   })
 
-  it('enables Codex multi-round verify resume inside sandboxes and stages only scoped auth.json (never config.toml) into sessionDir', async () => {
+  it('enables Codex multi-round verify resume inside sandboxes ONLY for trusted jobs with API-key auth and never copies operator auth.json', async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), 'pulld-codex-auth-'))
     const operatorCodexHome = join(tempRoot, 'operator-codex')
-    const sessionDir = join(tempRoot, 'job-session')
     const apiKeySessionDir = join(tempRoot, 'api-key-session')
+    const oauthSessionDir = join(tempRoot, 'oauth-session')
+    const untrustedSessionDir = join(tempRoot, 'untrusted-session')
     await mkdir(operatorCodexHome, { recursive: true })
     await writeFile(join(operatorCodexHome, 'auth.json'), '{"tokens":{"access_token":"oauth-tok"}}\n', { mode: 0o600 })
     await writeFile(join(operatorCodexHome, 'config.toml'), '[mcp_servers.personal]\ncommand = "evil"\n', 'utf8')
@@ -954,51 +955,38 @@ describe('codex driver', () => {
         {
           pid: 22100,
           stdoutChunks: [
-            `${JSON.stringify({ type: 'thread.started', thread_id: 'thr-sandbox-resume' })}\n`,
+            `${JSON.stringify({ type: 'thread.started', thread_id: 'thr-sandbox-apikey' })}\n`,
             `${JSON.stringify({ type: 'turn.completed', message: VALID_COMMENT_BLOCK })}\n`,
           ],
         },
         {
           pid: 22101,
           stdoutChunks: [
+            `${JSON.stringify({ type: 'thread.started', thread_id: 'thr-sandbox-oauth' })}\n`,
+            `${JSON.stringify({ type: 'turn.completed', message: VALID_COMMENT_BLOCK })}\n`,
+          ],
+        },
+        {
+          pid: 22102,
+          stdoutChunks: [
+            `${JSON.stringify({ type: 'thread.started', thread_id: 'thr-sandbox-untrusted' })}\n`,
             `${JSON.stringify({ type: 'turn.completed', message: VALID_COMMENT_BLOCK })}\n`,
           ],
         },
       ])
-      const oauthDriver = createCodexDriver({ spawn, env: { CODEX_HOME: operatorCodexHome } })
+
       const job = makeJob({
         trustTier: 'trusted',
         allowedOutputs: ['propose_patch', 'comment'],
         limits: { timeoutSec: 120, maxVerifyRounds: 2 },
       })
-      const { ctx } = makeContext({
-        job,
-        trustTier: 'trusted',
-        sandbox: {
-          workspaceDir: '/tmp/ws',
-          agentConfigDir: '/tmp/cfg',
-          sessionDir,
-          mcps: {},
-          wrapCommand: (command, args, env) => ({ command, args, env }),
-        },
+
+      // 1. Trusted job with API-key auth in sandbox -> omits --ephemeral, sets CODEX_HOME to sessionDir, never copies auth.json
+      const apiKeyDriver = createCodexDriver({
+        spawn,
+        sandboxed: true,
+        env: { CODEX_HOME: operatorCodexHome, OPENAI_API_KEY: 'sk-test' },
       })
-
-      const res = await oauthDriver.run(ctx)
-      expect(res._tag).toBe('Ok')
-      if (res._tag === 'Ok')
-        expect(res.value.sessionId).toBe('thr-sandbox-resume')
-      expect(calls[0]!.args).not.toContain('--ephemeral')
-      expect(calls[0]!.options.env?.CODEX_HOME).toBe(sessionDir)
-
-      // auth.json copied with 0600 permissions; config.toml MUST NOT be copied
-      const stagedAuthPath = join(sessionDir, 'auth.json')
-      expect(existsSync(stagedAuthPath)).toBe(true)
-      expect(await readFile(stagedAuthPath, 'utf8')).toContain('oauth-tok')
-      expect((await stat(stagedAuthPath)).mode & 0o777).toBe(0o600)
-      expect(existsSync(join(sessionDir, 'config.toml'))).toBe(false)
-
-      // When OPENAI_API_KEY is set, do not copy operator auth.json into sessionDir
-      const apiKeyDriver = createCodexDriver({ spawn, env: { CODEX_HOME: operatorCodexHome, OPENAI_API_KEY: 'sk-test' } })
       const { ctx: apiCtx } = makeContext({
         job,
         trustTier: 'trusted',
@@ -1012,7 +1000,62 @@ describe('codex driver', () => {
       })
       const apiRes = await apiKeyDriver.run(apiCtx)
       expect(apiRes._tag).toBe('Ok')
+      if (apiRes._tag === 'Ok')
+        expect(apiRes.value.sessionId).toBe('thr-sandbox-apikey')
+      expect(calls[0]!.args).not.toContain('--ephemeral')
+      expect(calls[0]!.options.env?.CODEX_HOME).toBe(apiKeySessionDir)
       expect(existsSync(join(apiKeySessionDir, 'auth.json'))).toBe(false)
+      expect(existsSync(join(apiKeySessionDir, 'config.toml'))).toBe(false)
+
+      // 2. OAuth-only operator (no API key) in sandbox -> probe reports unready and turn stays --ephemeral without copying auth.json
+      const oauthDriver = createCodexDriver({
+        spawn,
+        sandboxed: true,
+        env: { CODEX_HOME: operatorCodexHome },
+      })
+      const oauthProbe = await oauthDriver.probe()
+      expect(oauthProbe.ready).toBe(false)
+      expect(oauthProbe.detail).toContain('OPENAI_API_KEY')
+
+      const { ctx: oauthCtx } = makeContext({
+        job,
+        trustTier: 'trusted',
+        sandbox: {
+          workspaceDir: '/tmp/ws',
+          agentConfigDir: '/tmp/cfg',
+          sessionDir: oauthSessionDir,
+          mcps: {},
+          wrapCommand: (command, args, env) => ({ command, args, env }),
+        },
+      })
+      const oauthRes = await oauthDriver.run(oauthCtx)
+      expect(oauthRes._tag).toBe('Ok')
+      if (oauthRes._tag === 'Ok')
+        expect(oauthRes.value.sessionId).toBeUndefined()
+      expect(calls[1]!.args).toContain('--ephemeral')
+      expect(calls[1]!.options.env?.CODEX_HOME).not.toBe(oauthSessionDir)
+      expect(existsSync(join(oauthSessionDir, 'auth.json'))).toBe(false)
+
+      // 3. Untrusted job even with API key -> always --ephemeral, --ignore-user-config, never mounts sessionDir as CODEX_HOME
+      const { ctx: untrustedCtx } = makeContext({
+        job: makeJob({ trustTier: 'untrusted', allowedOutputs: ['post_review'], limits: { timeoutSec: 120, maxVerifyRounds: 0 } }),
+        trustTier: 'untrusted',
+        sandbox: {
+          workspaceDir: '/tmp/ws',
+          agentConfigDir: '/tmp/cfg',
+          sessionDir: untrustedSessionDir,
+          mcps: {},
+          wrapCommand: (command, args, env) => ({ command, args, env }),
+        },
+      })
+      const untrustedRes = await apiKeyDriver.run(untrustedCtx)
+      expect(untrustedRes._tag).toBe('Ok')
+      if (untrustedRes._tag === 'Ok')
+        expect(untrustedRes.value.sessionId).toBeUndefined()
+      expect(calls[2]!.args).toContain('--ephemeral')
+      expect(calls[2]!.args).toContain('--ignore-user-config')
+      expect(calls[2]!.options.env?.CODEX_HOME).not.toBe(untrustedSessionDir)
+      expect(existsSync(join(untrustedSessionDir, 'auth.json'))).toBe(false)
     }
     finally {
       await rm(tempRoot, { recursive: true, force: true })
@@ -1740,12 +1783,14 @@ describe('http driver', () => {
 
     const wsDir = await mkdtemp(join(tmpdir(), 'pulld-http-ws-'))
     const emptyWsDir = await mkdtemp(join(tmpdir(), 'pulld-http-empty-ws-'))
+    const oversizedWsDir = await mkdtemp(join(tmpdir(), 'pulld-http-oversized-ws-'))
     try {
       await mkdir(join(wsDir, 'src'), { recursive: true })
       await writeFile(join(wsDir, '.pulld-context.json'), JSON.stringify({ prNumber: 42, changedFiles: ['src/app.ts'] }), 'utf8')
       await writeFile(join(wsDir, '.pulld-diff.patch'), 'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+full\n', 'utf8')
       await writeFile(join(wsDir, '.pulld-incremental.patch'), 'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-full\n+incremental\n', 'utf8')
       await writeFile(join(wsDir, 'src/app.ts'), 'export const state = "incremental"\n', 'utf8')
+      await writeFile(join(oversizedWsDir, '.pulld-diff.patch'), `diff --git a/big.ts b/big.ts\n+${'x'.repeat(70_000)}\n`, 'utf8')
 
       // Fails closed on post_review when workspaceDir has no readable diff or context and prompt has no inline diff
       const { ctx: missingCtx } = makeContext({
@@ -1758,6 +1803,19 @@ describe('http driver', () => {
       if (missingRes._tag === 'Err') {
         expect(missingRes.error._tag).toBe('Permanent')
         expect(missingRes.error.message).toContain('.pulld-diff.patch')
+      }
+
+      // Fails closed on post_review when the diff exceeds HTTP context budget (complete diff coverage required)
+      const { ctx: oversizedCtx } = makeContext({
+        trustTier: 'trusted',
+        job: makeJob({ allowedOutputs: ['post_review'] }),
+        sandbox: { workspaceDir: oversizedWsDir, agentConfigDir: '/tmp/cfg', mcps: {} },
+      })
+      const oversizedRes = await driver.run(oversizedCtx)
+      expect(oversizedRes._tag).toBe('Err')
+      if (oversizedRes._tag === 'Err') {
+        expect(oversizedRes.error._tag).toBe('Permanent')
+        expect(oversizedRes.error.message).toContain('complete diff coverage')
       }
 
       const { ctx, events } = makeContext({
@@ -1816,6 +1874,7 @@ describe('http driver', () => {
     finally {
       await rm(wsDir, { recursive: true, force: true })
       await rm(emptyWsDir, { recursive: true, force: true })
+      await rm(oversizedWsDir, { recursive: true, force: true })
     }
   })
 

@@ -36,7 +36,7 @@ const INLINE_DIFF_RE = /(?:^|\n)(?:diff --git |@@ -\d+)/
 async function readSafeWorkspaceTextFile(
   workspaceDir: string,
   relPath: string,
-  maxChars: number,
+  maxChars?: number,
 ): Promise<string | null> {
   if (!validateGuardPath(workspaceDir, relPath))
     return null
@@ -50,7 +50,7 @@ async function readSafeWorkspaceTextFile(
   const text = buf.toString('utf8')
   if (text.trim().length === 0)
     return null
-  if (text.length <= maxChars)
+  if (maxChars === undefined || text.length <= maxChars)
     return text
   return `${text.slice(0, maxChars)}\n...[truncated]`
 }
@@ -118,22 +118,36 @@ async function buildHttpWorkspaceContext(
     usedChars += block.length + 2
   }
 
+  const isReview = allowedOutputs.includes('post_review')
   const contextJson = await readSafeWorkspaceTextFile(workspaceDir, '.pulld-context.json', MAX_HTTP_CONTEXT_JSON_CHARS)
+
+  // Read the primary patch untruncated first so post_review can fail closed when the diff
+  // exceeds budget instead of silently reviewing a truncated diff.
+  const rawIncrementalPatch = await readSafeWorkspaceTextFile(workspaceDir, '.pulld-incremental.patch')
+  const rawFullPatch = rawIncrementalPatch === null
+    ? await readSafeWorkspaceTextFile(workspaceDir, '.pulld-diff.patch')
+    : null
+  const activePatch = rawIncrementalPatch ?? rawFullPatch
+  const activePatchName = rawIncrementalPatch !== null ? '.pulld-incremental.patch' : '.pulld-diff.patch'
+
+  if (activePatch !== null) {
+    if (isReview && activePatch.length > MAX_HTTP_PATCH_CHARS) {
+      return err({
+        _tag: 'Permanent',
+        message: 'PR diff exceeds HTTP driver context budget; complete diff coverage is required for review.',
+      })
+    }
+    const boundedPatch = activePatch.length <= MAX_HTTP_PATCH_CHARS
+      ? activePatch
+      : `${activePatch.slice(0, MAX_HTTP_PATCH_CHARS)}\n...[truncated]`
+    appendSection(activePatchName, boundedPatch)
+  }
+
   if (contextJson !== null)
     appendSection('.pulld-context.json', contextJson)
 
-  const incrementalPatch = await readSafeWorkspaceTextFile(workspaceDir, '.pulld-incremental.patch', MAX_HTTP_PATCH_CHARS)
-  const fullPatch = incrementalPatch === null
-    ? await readSafeWorkspaceTextFile(workspaceDir, '.pulld-diff.patch', MAX_HTTP_PATCH_CHARS)
-    : null
-  const activePatch = incrementalPatch ?? fullPatch
-  const activePatchName = incrementalPatch !== null ? '.pulld-incremental.patch' : '.pulld-diff.patch'
-
-  if (activePatch !== null)
-    appendSection(activePatchName, activePatch)
-
   const hasDiffOrContext = contextJson !== null || activePatch !== null
-  if (allowedOutputs.includes('post_review') && !hasDiffOrContext && !INLINE_DIFF_RE.test(userPrompt)) {
+  if (isReview && !hasDiffOrContext && !INLINE_DIFF_RE.test(userPrompt)) {
     return err({
       _tag: 'Permanent',
       message: 'HTTP review job has no readable diff or context (.pulld-diff.patch, .pulld-incremental.patch, or .pulld-context.json) in workspaceDir.',

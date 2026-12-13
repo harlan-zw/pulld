@@ -667,6 +667,7 @@ describe('prepareJobSandbox', () => {
       job: makeJob({ trustTier: 'trusted', allowedOutputs: ['propose_patch'] }),
       profile: DEFAULT_DAEMON_PROFILE,
       snapshotArchive: archive,
+      sandboxBackend: 'bwrap',
     })
     expect(trustedRes._tag).toBe('Ok')
     if (trustedRes._tag === 'Ok') {
@@ -726,6 +727,25 @@ describe('prepareJobSandbox', () => {
       }
     }
 
+    // Without a per-job OS sandbox (sandboxBackend: 'none'), baseline.git MUST NOT be created
+    const unsandboxedTrustedRes = await prepareJobSandbox({
+      job: makeJob({ trustTier: 'trusted', allowedOutputs: ['propose_patch'] }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      snapshotArchive: archive,
+      sandboxBackend: 'none',
+    })
+    expect(unsandboxedTrustedRes._tag).toBe('Ok')
+    if (unsandboxedTrustedRes._tag === 'Ok') {
+      try {
+        expect(unsandboxedTrustedRes.value.gitBaseline).toBeUndefined()
+        expect(unsandboxedTrustedRes.value.paths.gitBaseline).toBeUndefined()
+        expect(existsSync(join(unsandboxedTrustedRes.value.rootDir, 'baseline.git'))).toBe(false)
+      }
+      finally {
+        await unsandboxedTrustedRes.value.cleanup()
+      }
+    }
+
     const untrustedRes = await prepareJobSandbox({
       job: makeJob({ trustTier: 'untrusted', allowedOutputs: ['post_review'] }),
       profile: DEFAULT_DAEMON_PROFILE,
@@ -775,15 +795,12 @@ describe('prepareJobSandbox', () => {
       homeDir: hostHome,
     })
     expect(profile).toContain('(version 1)')
-    // Must deny reads across $HOME and /tmp before selectively allowing only scoped paths
-    const denyHomeIdx = profile.indexOf(`(subpath "${hostHome}")`)
-    const denyTmpIdx = profile.indexOf('(subpath "/tmp")')
+    // Must deny ALL file reads globally first before selectively allowing only scoped paths
+    const globalDenyReadIdx = profile.indexOf('(deny file-read*)')
     const allowReadIdx = profile.indexOf('(allow file-read*')
     const allowWriteIdx = profile.indexOf('(allow file-write*')
-    expect(denyHomeIdx).toBeGreaterThan(-1)
-    expect(denyTmpIdx).toBeGreaterThan(-1)
-    expect(allowReadIdx).toBeGreaterThan(denyHomeIdx)
-    expect(allowReadIdx).toBeGreaterThan(denyTmpIdx)
+    expect(globalDenyReadIdx).toBeGreaterThan(-1)
+    expect(allowReadIdx).toBeGreaterThan(globalDenyReadIdx)
 
     const allowReadSection = profile.slice(allowReadIdx, allowWriteIdx)
     expect(allowReadSection).toContain(`(subpath "${workspaceDir}")`)
@@ -795,9 +812,11 @@ describe('prepareJobSandbox', () => {
     expect(allowReadSection).toContain('(subpath "/usr")')
     expect(allowReadSection).toContain('(subpath "/System")')
     expect(allowReadSection).toContain('(subpath "/opt/homebrew")')
-    // Must never allow blanket $HOME or /tmp reads
+    // Must never allow blanket $HOME, /tmp, /var, or /opt reads
     expect(allowReadSection).not.toContain(`(subpath "${hostHome}")`)
     expect(allowReadSection).not.toContain('(subpath "/tmp")')
+    expect(allowReadSection).not.toContain('(subpath "/var")')
+    expect(allowReadSection).not.toContain('(subpath "/opt")')
     // Defense-in-depth credential denies come after allow file-read*
     expect(allowReadSection).toContain('/Users/tester/.ssh')
     expect(allowReadSection).toContain('/Users/tester/.aws')
@@ -884,11 +903,31 @@ describe('prepareJobSandbox', () => {
       outerSandbox: true,
     })).toEqual({ _tag: 'Ok', value: 'none' })
 
+    // Docker sandbox requires explicit --docker-image with image + CLI verification
     expect(detectSandboxBackend({
       requested: 'docker',
       platform: 'darwin',
       probeExec: cmd => cmd === 'docker',
+    })._tag).toBe('Err')
+
+    expect(detectSandboxBackend({
+      requested: 'docker',
+      platform: 'darwin',
+      dockerImage: 'my/agent-image:1',
+      requiredBinaries: ['claude'],
+      probeExec: (cmd, args) => cmd === 'docker' && (args[0] === 'info' || args[0] === 'image' || args[0] === 'run'),
     })).toEqual({ _tag: 'Ok', value: 'docker' })
+
+    const missingCliInImage = detectSandboxBackend({
+      requested: 'docker',
+      platform: 'darwin',
+      dockerImage: 'pulld-daemon:latest',
+      requiredBinaries: ['claude', 'codex'],
+      probeExec: (cmd, args) => cmd === 'docker' && (args[0] === 'info' || args[0] === 'image'),
+    })
+    expect(missingCliInImage._tag).toBe('Err')
+    if (missingCliInImage._tag === 'Err')
+      expect(missingCliInImage.error.message).toContain('does not contain any configured agent CLI')
 
     expect(detectSandboxBackend({
       requested: 'none',

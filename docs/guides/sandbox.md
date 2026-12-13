@@ -132,11 +132,12 @@ docker run --rm -it \
   -v "$HOME/.claude:/home/pulld/.claude" \
   -v "$HOME/.codex:/home/pulld/.codex" \
   pulld-daemon:latest \
-  pulld start --profile /home/pulld/.config/pulld/profile.yaml
+  start --profile /home/pulld/.config/pulld/profile.yaml
 ```
 
 `pulld start` fails closed if nested `bwrap` cannot create user namespaces inside your container runtime.
 Only pass `-e PULLD_OUTER_SANDBOX=1` when you intentionally rely on the container itself as the outer isolation boundary.
+To run per-job Docker isolation from a host daemon (`--sandbox docker`), pass `--docker-image <image>` (or `PULLD_SANDBOX_DOCKER_IMAGE`) pointing to an image that includes your chosen agent CLI.
 
 Create `~/.claude` and `~/.codex` on the host before starting the container so Docker does not create root-owned directories.
 Never mount host `~/.ssh`, `~/.config/gh`, repositories, or `daemon.env` into the container.
