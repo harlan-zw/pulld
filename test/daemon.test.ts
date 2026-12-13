@@ -2145,14 +2145,12 @@ describe('startPulldDaemon', () => {
       expect(ws.closedWith).toBeNull()
       expect(stopFinished).toBe(false)
 
-      // Late JobAssign arriving during drain is refused cleanly without running the driver.
+      // Late JobAssign arriving during drain is refused cleanly via typed DaemonJobRejected without running the driver.
       ws.receiveFromRelay({ _tag: 'JobAssign', job: makeJob({ id: 'job-late-assign' }) })
       await waitFor(() => ws.sentFrames.some(
-        f => f._tag === 'DaemonEvent'
+        f => f._tag === 'DaemonJobRejected'
           && f.jobId === 'job-late-assign'
-          && f.event.type === 'job.completed'
-          && f.event.status === 'failed'
-          && f.event.message === 'Daemon is draining.',
+          && f.reason === 'draining',
       ))
       expect(lateJobRan).toBe(false)
 

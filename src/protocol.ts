@@ -402,6 +402,11 @@ export type DaemonToRelayFrame
     reason?: string
   }
   | {
+    _tag: 'DaemonJobRejected'
+    jobId: string
+    reason: 'draining' | 'at_capacity'
+  }
+  | {
     _tag: 'DaemonEvent'
     jobId: string
     event: JobEventPayload
@@ -1607,6 +1612,17 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
       return ok({
         _tag: 'DaemonDrain',
         ...(raw.reason !== undefined ? { reason: raw.reason.trim() } : {}),
+      })
+    }
+    case 'DaemonJobRejected': {
+      if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonJobRejected jobId.' })
+      if (raw.reason !== 'draining' && raw.reason !== 'at_capacity')
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonJobRejected reason.' })
+      return ok({
+        _tag: 'DaemonJobRejected',
+        jobId: raw.jobId,
+        reason: raw.reason,
       })
     }
     case 'DaemonEvent': {

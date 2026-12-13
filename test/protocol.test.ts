@@ -840,6 +840,17 @@ describe('parseJobSpec', () => {
     expect(parseDaemonFrame({ _tag: 'DaemonDrain', reason: 'x'.repeat(513) })._tag).toBe('Err')
     expect(parseDaemonFrame({ _tag: 'DaemonDrain', reason: 42 })._tag).toBe('Err')
 
+    expect(parseDaemonFrame({ _tag: 'DaemonJobRejected', jobId: 'job_1234', reason: 'draining' })).toEqual({
+      _tag: 'Ok',
+      value: { _tag: 'DaemonJobRejected', jobId: 'job_1234', reason: 'draining' },
+    })
+    expect(parseDaemonFrame({ _tag: 'DaemonJobRejected', jobId: 'job_1234', reason: 'at_capacity' })).toEqual({
+      _tag: 'Ok',
+      value: { _tag: 'DaemonJobRejected', jobId: 'job_1234', reason: 'at_capacity' },
+    })
+    expect(parseDaemonFrame({ _tag: 'DaemonJobRejected', jobId: 'job_1234', reason: 'unknown' })._tag).toBe('Err')
+    expect(parseDaemonFrame({ _tag: 'DaemonJobRejected', jobId: 'bad', reason: 'draining' })._tag).toBe('Err')
+
     const drainingHello = parseDaemonFrame({
       _tag: 'DaemonHello',
       version: 1,

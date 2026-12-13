@@ -44,6 +44,7 @@ import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 const RECONNECT_MIN_MS = 1000
 const RECONNECT_MAX_MS = 30_000
 export const DEFAULT_DRAIN_TIMEOUT_MS = 600_000
+const FORCE_CLEANUP_GRACE_MS = 5_000
 const MAX_AGENT_LOG_CHARS = 8192
 const MAX_JOB_COMPLETED_MESSAGE_CHARS = 4096
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 35_000
@@ -988,11 +989,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const runAssignedJob = async (job: JobSpec): Promise<void> => {
     if (draining || stopped) {
       log(`Refusing job ${job.id} while daemon is draining.`)
-      emitJobEvent(job.id, {
-        type: 'job.completed',
-        status: 'failed',
-        message: 'Daemon is draining.',
-      })
+      sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'draining' })
       return
     }
     if (activeJobs.has(job.id)) {
@@ -1502,11 +1499,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       case 'JobAssign': {
         if (draining || stopped) {
           log(`Refusing job ${frame.job.id} while daemon is draining.`)
-          emitJobEvent(frame.job.id, {
-            type: 'job.completed',
-            status: 'failed',
-            message: 'Daemon is draining.',
-          })
+          sendFrame({ _tag: 'DaemonJobRejected', jobId: frame.job.id, reason: 'draining' })
           return
         }
         void runAssignedJob(frame.job)
@@ -1701,6 +1694,21 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
       let forcedOrTimedOut = false
 
+      const waitForForcedCleanup = async (): Promise<void> => {
+        const pending = [...activeJobs.values()].map(entry => entry.donePromise)
+        if (pending.length === 0)
+          return
+        let cleanupTimer: ReturnType<typeof setTimeout> | null = null
+        await Promise.race([
+          Promise.allSettled(pending),
+          new Promise<void>((resolveCleanup) => {
+            cleanupTimer = setTimeout(resolveCleanup, FORCE_CLEANUP_GRACE_MS)
+          }),
+        ])
+        if (cleanupTimer !== null)
+          clearTimeout(cleanupTimer)
+      }
+
       if (activeJobs.size === 0) {
         log('Draining: no active jobs; closing relay connection.')
       }
@@ -1710,7 +1718,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         log(`Force-aborting ${activeJobs.size} active job(s): ${cancelReason}`)
         for (const jobId of [...activeJobs.keys()])
           cancelJob(jobId, cancelReason)
-        await Promise.allSettled([...activeJobs.values()].map(entry => entry.donePromise))
+        await waitForForcedCleanup()
       }
       else {
         const timeoutSec = Math.ceil(effectiveDrainTimeoutMs / 1000)
@@ -1736,7 +1744,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           log(`Drain ${outcome === 'force' ? 'interrupted' : 'timed out'}; force-aborting ${activeJobs.size} remaining active job(s)...`)
           for (const jobId of [...activeJobs.keys()])
             cancelJob(jobId, cancelReason)
-          await Promise.allSettled([...activeJobs.values()].map(entry => entry.donePromise))
+          await waitForForcedCleanup()
         }
       }
 
