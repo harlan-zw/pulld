@@ -14,7 +14,6 @@ import {
   extractProposalsFromText,
   formatToolSignature,
   formatVerifyFeedbackPrompt,
-  isNonRetryableVerifyFailure,
   normalizeVerifyFailureSignature,
   parseProposalsFromText,
   probeAllDrivers,
@@ -606,21 +605,7 @@ describe('proposals & prompts', () => {
     expect(normalizeVerifyFailureSignature(timeoutA)).not.toBe(normalizeVerifyFailureSignature(timeoutB))
     expect(normalizeVerifyFailureSignature('   \n  ')).toBe('')
     expect(normalizeVerifyFailureSignature('(no output captured)')).toBe('')
-  })
-
-  it.each([
-    ['Target PR #42 head moved from reviewed commit abc1234; aborting automatic repair.', true],
-    ['Blocked by unverified repository policy: cannot read baseRef.', true],
-    ['Cannot run verify command without workspaceDir.', true],
-    ['Target PR #42 is not open.', false],
-    ['Target PR #42 is from a fork and cannot be pushed to directly.', false],
-    ['Blocked by policy: allowPushToPrBranch is disabled for one or more paths modified by this repair patch.', false],
-    ['Refusing to replace branch "pulld/fix" on existing open PR #7: pull request is not owned by Pulld.', false],
-    ['Blocked by protected path policy: .github/workflows/ci.yml is protected.', false],
-    ['Blocked by policy: propose_patch must set targetPrNumber to #42 for automatic repair.', false],
-    ['FAIL test/math.test.ts: expected 4, received 5', false],
-  ])('classifies non-retryable verify failure %j as %s', (outputTail, expected) => {
-    expect(isNonRetryableVerifyFailure(outputTail)).toBe(expected)
+    expect(normalizeVerifyFailureSignature('FAIL test/a.test.ts\n...[truncated]')).toBe('')
   })
 
   it('summarizes verify failure prioritizing error lines without ANSI codes', () => {

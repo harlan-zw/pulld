@@ -520,12 +520,6 @@ export function extractProposalsFromText(
 // eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE_PATTERN = /\u001B\[[0-9;?]*[a-z]/gi
 
-const NON_RETRYABLE_VERIFY_PATTERNS: readonly RegExp[] = [
-  /^Blocked by unverified repository policy:/i,
-  /^Cannot run verify command without workspaceDir\./i,
-  /^Target PR #\d+ head moved from reviewed commit/i,
-]
-
 const FAILURE_SIGNAL_LINE_PATTERN = /\b(?:FAIL(?:ED)?|ERROR|AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|Blocked|TS\d{4,5})\b/i
 
 function stripAnsi(text: string): string {
@@ -536,11 +530,14 @@ function stripAnsi(text: string): string {
  * Produces a stable SHA-256 signature for a verification failure output, stripping
  * only known volatile runner metadata (ANSI codes, ISO timestamps, parenthesized or
  * labeled runner durations, ephemeral `/tmp/pulld-*` paths, and round labels) so
- * identical failures stop burning retries without collapsing distinct assertion values.
+ * identical failures stop burning retries without collapsing distinct assertion values
+ * or truncated outputs.
  */
 export function normalizeVerifyFailureSignature(outputTail: string): string {
-  const normalized = stripAnsi(outputTail)
-    .replace(/\r\n?/g, '\n')
+  const cleaned = stripAnsi(outputTail).replace(/\r\n?/g, '\n').trim()
+  if (cleaned.length === 0 || cleaned === '(no output captured)' || cleaned.endsWith('...[truncated]'))
+    return ''
+  const normalized = cleaned
     .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/g, '<ts>')
     .replace(/\(\s*\d+(?:\.\d+)?\s*(?:ms|s)\s*\)/g, '(<dur>)')
     .replace(/\b(?:Duration|Time)\s+\d+(?:\.\d+)?\s*(?:ms|s)\b/gi, 'Duration <dur>')
@@ -548,20 +545,9 @@ export function normalizeVerifyFailureSignature(outputTail: string): string {
     .replace(/\bverify round \d+\b/gi, 'verify round <n>')
     .replace(/\s+/g, ' ')
     .trim()
-  if (normalized.length === 0 || normalized === '(no output captured)')
+  if (normalized.length === 0)
     return ''
   return createHash('sha256').update(normalized).digest('hex')
-}
-
-/**
- * Identifies pre-flight policy or environment verify failures that no code change
- * by the agent can fix, allowing the verify loop to exit immediately.
- */
-export function isNonRetryableVerifyFailure(outputTail: string): boolean {
-  const trimmed = stripAnsi(outputTail).trim()
-  if (trimmed.length === 0)
-    return false
-  return NON_RETRYABLE_VERIFY_PATTERNS.some(pattern => pattern.test(trimmed))
 }
 
 /**

@@ -3152,6 +3152,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const verifiedBaseCommits = new Map<string, string>()
   const verifiedExpectedBaseBranches = new Map<string, string>()
   const frozenVerifiedPatches = new Map<string, { round: number, output: string, resolvedBaseSha?: string }>()
+  const workspaceExecutedDiffs: string[] = []
+  let workspaceContaminated = false
   const trustedGitHubServerOrigin = resolveTrustedGitHubServerOrigin(options.githubServerUrl, options.githubApiUrl)
   let patchVerified = false
   const verifyRounds: VerifyRoundSummary[] = []
@@ -3602,6 +3604,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const chain = resolvePatchVerifyChain(resolvedBatch, i, defaultBaseBranch, effectiveJobId, exactBaseRefIndices, destinationBranchByIndex)
       const existingPinnedSha = chain.remoteBaseRef ? batchPinnedBaseCommits.get(chain.remoteBaseRef) : undefined
       const destinationBranch = destinationBranchByIndex.get(i) ?? resolvePatchBranchName(patch.branchName, patch.title, effectiveJobId)
+      const ancestorDiffs = chain.ancestorProposals.map(ancestor => ancestor.diff)
       const freezeKey = computePatchVerifyFreezeKey({
         verifyCommand,
         headSha: options.headSha,
@@ -3614,7 +3617,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(patch.draft !== undefined ? { draft: patch.draft } : {}),
         ...(chain.remoteBaseRef ? { remoteBaseRef: chain.remoteBaseRef } : {}),
         ...(existingPinnedSha ? { pinnedBaseSha: existingPinnedSha } : {}),
-        ancestorDiffs: chain.ancestorProposals.map(ancestor => ancestor.diff),
+        ancestorDiffs,
         patchDiff: patch.diff,
         ...(batchPatchPolicy.protectedPaths ? { protectedPaths: batchPatchPolicy.protectedPaths } : {}),
         ...(options.requireBwrap === true ? { requireBwrap: true } : {}),
@@ -3625,6 +3628,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const label = resolvedBatch.length > 1 ? ` (patch ${i + 1}/${resolvedBatch.length}: ${patch.title})` : ''
       const safeLabel = label.replace(/\r?\n/g, ' ').replaceAll('::', ': :')
       let outcome: VerifyExecutionResult
+      let storedOrReusedFrozen = false
       if (frozenOutcome) {
         log(`[pulld] system: Verify round ${round}${safeLabel} reused frozen verified result.`)
         outcome = {
@@ -3632,8 +3636,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           output: frozenOutcome.output,
           ...(frozenOutcome.resolvedBaseSha ? { resolvedBaseSha: frozenOutcome.resolvedBaseSha } : {}),
         }
+        storedOrReusedFrozen = true
       }
       else {
+        const workspaceMatchesAncestors = !workspaceContaminated
+          && workspaceExecutedDiffs.length === ancestorDiffs.length
+          && workspaceExecutedDiffs.every((diff, idx) => diff === ancestorDiffs[idx])
         let verifyGitAuthToken: string | undefined
         if (chain.remoteBaseRef && !existingPinnedSha && trustedGitHubServerOrigin) {
           if (derivedAppAuth) {
@@ -3668,12 +3676,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(verifyExecutor === defaultVerifyPatch ? { onLog: log } : {}),
           ...(options.signal ? { signal: options.signal } : {}),
         }))
-        if (outcome.passed && freezeKey) {
+        if (outcome.passed && freezeKey && workspaceMatchesAncestors) {
+          workspaceExecutedDiffs.push(patch.diff)
           frozenVerifiedPatches.set(freezeKey, {
             round,
             output: outcome.output,
             ...(outcome.resolvedBaseSha ? { resolvedBaseSha: outcome.resolvedBaseSha } : {}),
           })
+          storedOrReusedFrozen = true
+        }
+        else {
+          workspaceContaminated = true
         }
       }
       if (!outcome.passed) {
@@ -3709,7 +3722,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       if (chain.remoteBaseRef && !existingPinnedSha && outcome.resolvedBaseSha)
         batchPinnedBaseCommits.set(chain.remoteBaseRef, outcome.resolvedBaseSha)
-      if (freezeKey !== null)
+      if (storedOrReusedFrozen)
         frozenPassedLabels.push(`Patch ${i + 1} ("${patch.title}")`)
       passedOutputs.push(resolvedBatch.length === 1 ? outcome.output : `Patch ${i + 1} ("${patch.title}"):\n${outcome.output}`)
     }

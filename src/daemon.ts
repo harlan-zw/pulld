@@ -23,7 +23,6 @@ import { dirname, join } from 'node:path'
 import {
   buildDriverSystemPrompt,
   containsRawProposalsPayload,
-  isNonRetryableVerifyFailure,
   normalizeVerifyFailureSignature,
   parseProposalsFromText,
   summarizeVerifyFailure,
@@ -1435,16 +1434,6 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
 
         if (feedback.passed) {
-          finishWithStatus('succeeded', undefined, totalUsage)
-          return
-        }
-
-        if (isNonRetryableVerifyFailure(feedback.outputTail)) {
-          emitJobEvent(job.id, {
-            type: 'agent.log',
-            stream: 'system',
-            summary: `Verify round ${round} hit a non-retryable policy or environment blocker; stopping verify retries.`,
-          })
           finishWithStatus('succeeded', undefined, totalUsage)
           return
         }

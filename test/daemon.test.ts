@@ -2688,7 +2688,7 @@ describe('startPulldDaemon', () => {
     }
   })
 
-  it('stops verify retries immediately on non-retryable verify failures and forwards prior failures when errors differ', async () => {
+  it('keeps retrying truncated verify outputs and forwards prior failure summaries when errors differ', async () => {
     const sockets: MockWebSocket[] = []
     const resumeCalls: Array<{ jobId: string, round: number, feedback: VerifyFeedback }> = []
 
@@ -2723,7 +2723,7 @@ describe('startPulldDaemon', () => {
     const handle = startPulldDaemon({
       relayUrl: 'https://relay.example.com/',
       token: 'daemon-secret-token',
-      daemonId: 'daemon-non-retryable',
+      daemonId: 'daemon-converge-retries',
       profile: DEFAULT_DAEMON_PROFILE,
       drivers: [driver],
       createWebSocket: (url) => {
@@ -2738,29 +2738,49 @@ describe('startPulldDaemon', () => {
       ws.open()
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
 
-      // Case 1: non-retryable verify failure exits immediately on round 1 without calling resume
-      const jobNonRetryable = makeJob({
-        id: 'job-non-retryable',
+      // Case 1: truncated outputs never false-match as duplicate failures and allow round 3
+      const jobTruncated = makeJob({
+        id: 'job-truncated-verify',
         limits: { timeoutSec: 60, maxVerifyRounds: 3 },
       })
-      ws.receiveFromRelay({ _tag: 'JobAssign', job: jobNonRetryable })
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: jobTruncated })
 
       await waitFor(() => ws.sentFrames.some(
-        f => f._tag === 'DaemonEvent' && f.jobId === jobNonRetryable.id && f.event.type === 'job.proposal' && f.event.round === 1,
+        f => f._tag === 'DaemonEvent' && f.jobId === jobTruncated.id && f.event.type === 'job.proposal' && f.event.round === 1,
       ))
-
       ws.receiveFromRelay({
         _tag: 'JobVerifyFeedback',
-        jobId: jobNonRetryable.id,
+        jobId: jobTruncated.id,
         round: 1,
         passed: false,
-        outputTail: 'Target PR #42 head moved from reviewed commit abc1234; aborting automatic repair.',
+        outputTail: 'FAIL long output prefix\n...[truncated]',
       })
 
       await waitFor(() => ws.sentFrames.some(
-        f => f._tag === 'DaemonEvent' && f.jobId === jobNonRetryable.id && f.event.type === 'job.completed',
+        f => f._tag === 'DaemonEvent' && f.jobId === jobTruncated.id && f.event.type === 'job.proposal' && f.event.round === 2,
       ))
-      expect(resumeCalls.filter(c => c.jobId === jobNonRetryable.id)).toHaveLength(0)
+      ws.receiveFromRelay({
+        _tag: 'JobVerifyFeedback',
+        jobId: jobTruncated.id,
+        round: 2,
+        passed: false,
+        outputTail: 'FAIL long output prefix\n...[truncated]',
+      })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === jobTruncated.id && f.event.type === 'job.proposal' && f.event.round === 3,
+      ))
+      ws.receiveFromRelay({
+        _tag: 'JobVerifyFeedback',
+        jobId: jobTruncated.id,
+        round: 3,
+        passed: true,
+        outputTail: 'PASS',
+      })
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === jobTruncated.id && f.event.type === 'job.completed',
+      ))
+      expect(resumeCalls.filter(c => c.jobId === jobTruncated.id)).toHaveLength(2)
 
       // Case 2: distinct failures on round 1 and round 2 proceed to round 3 with priorFailures attached
       const jobConverge = makeJob({

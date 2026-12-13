@@ -22,7 +22,6 @@ export {
   extractProposalsFromText,
   formatToolSignature,
   formatVerifyFeedbackPrompt,
-  isNonRetryableVerifyFailure,
   MALFORMED_PROPOSALS_DIAGNOSTIC,
   normalizeVerifyFailureSignature,
   parseProposalsFromText,
