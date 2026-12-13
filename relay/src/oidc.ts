@@ -41,6 +41,7 @@ export interface VerifiedOidcIdentity {
   ref?: string
   headRef?: string
   baseRef?: string
+  sha?: string
   runId?: string
 }
 
@@ -500,6 +501,8 @@ export async function verifyGitHubOidcJwt(options: VerifyOidcJwtOptions): Promis
   const ref = optionalNonEmptyString(payload.ref)
   const headRef = optionalNonEmptyString(payload.head_ref)
   const baseRef = optionalNonEmptyString(payload.base_ref)
+  const rawSha = optionalNonEmptyString(payload.sha)
+  const sha = rawSha && /^[0-9a-f]{40}$/i.test(rawSha) ? rawSha.toLowerCase() : undefined
   const runId = typeof payload.run_id === 'number' && Number.isSafeInteger(payload.run_id)
     ? String(payload.run_id)
     : optionalNonEmptyString(payload.run_id)
@@ -519,6 +522,7 @@ export async function verifyGitHubOidcJwt(options: VerifyOidcJwtOptions): Promis
     ...(ref !== undefined ? { ref } : {}),
     ...(headRef !== undefined ? { headRef } : {}),
     ...(baseRef !== undefined ? { baseRef } : {}),
+    ...(sha !== undefined ? { sha } : {}),
     ...(runId !== undefined ? { runId } : {}),
   })
 }

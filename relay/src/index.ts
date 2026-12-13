@@ -267,11 +267,18 @@ interface WebhookJobRow extends Record<string, SqlStorageValue> {
   issue_number: number | null
   head_sha: string | null
   base_ref: string | null
+  base_sha: string | null
+  trusted_policy_yaml: string | null
   check_run_id: number | null
   is_fork: number
   allowed_outputs_json: string
   published: number
   created_at: number
+}
+
+interface DoIdentityRow extends Record<string, SqlStorageValue> {
+  tenant_owner_id: string | null
+  pool: string
 }
 
 interface CircuitBreakerRow extends Record<string, SqlStorageValue> {
@@ -1003,11 +1010,25 @@ export class BridgeRelay extends DurableObject<Env> {
         issue_number INTEGER,
         head_sha TEXT,
         base_ref TEXT,
+        base_sha TEXT,
+        trusted_policy_yaml TEXT,
         check_run_id INTEGER,
         is_fork INTEGER NOT NULL DEFAULT 0,
         allowed_outputs_json TEXT NOT NULL,
         published INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
+      )
+    `)
+    const webhookJobCols = sql.exec<{ name: string }>('PRAGMA table_info(webhook_jobs)').toArray()
+    if (!webhookJobCols.some(col => col.name === 'base_sha'))
+      sql.exec('ALTER TABLE webhook_jobs ADD COLUMN base_sha TEXT')
+    if (!webhookJobCols.some(col => col.name === 'trusted_policy_yaml'))
+      sql.exec('ALTER TABLE webhook_jobs ADD COLUMN trusted_policy_yaml TEXT')
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS do_identity (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        tenant_owner_id TEXT,
+        pool TEXT NOT NULL
       )
     `)
     sql.exec(`
@@ -1336,13 +1357,65 @@ export class BridgeRelay extends DurableObject<Env> {
     }
   }
 
+  private recordDoIdentity(tenantOwnerId: string | null, pool: string): void {
+    this.ctx.storage.sql.exec(
+      'INSERT OR REPLACE INTO do_identity (id, tenant_owner_id, pool) VALUES (1, ?, ?)',
+      tenantOwnerId,
+      pool,
+    )
+  }
+
+  private getDoIdentity(): { tenantOwnerId: string | null, pool: string } {
+    const row = this.ctx.storage.sql
+      .exec<DoIdentityRow>('SELECT tenant_owner_id, pool FROM do_identity WHERE id = 1 LIMIT 1')
+      .toArray()[0]
+    return {
+      tenantOwnerId: row?.tenant_owner_id ?? null,
+      pool: row?.pool ?? DEFAULT_POOL_NAME,
+    }
+  }
+
+  private r2SnapshotKey(tenantOwnerId: string | null, pool: string, snapshotId: string): string {
+    if (isMultiTenantMode(this.env)) {
+      const owner = tenantOwnerId?.trim() || 'unknown'
+      return `tenant/${owner}/${pool}/${snapshotId}`
+    }
+    if (pool !== DEFAULT_POOL_NAME)
+      return `pool/${pool}/${snapshotId}`
+    return snapshotId
+  }
+
+  private resolveCallerTenantOwnerId(request: Request, auth: CallerIdentity): string | null {
+    const internalOwner = request.headers.get(INTERNAL_TENANT_OWNER_HEADER)?.trim() || null
+    if (auth._tag === 'TenantToken')
+      return auth.claims.ownerId
+    if (auth._tag === 'Oidc' && auth.identity.repositoryOwnerId)
+      return auth.identity.repositoryOwnerId
+    return internalOwner
+  }
+
   private async purgeExpiredR2Snapshots(bucket: R2Bucket, now: number): Promise<number | null> {
+    const identity = this.getDoIdentity()
+    const prefix = isMultiTenantMode(this.env)
+      ? (identity.tenantOwnerId ? `tenant/${identity.tenantOwnerId}/${identity.pool}/` : undefined)
+      : (identity.pool !== DEFAULT_POOL_NAME ? `pool/${identity.pool}/` : undefined)
+    if (isMultiTenantMode(this.env) && !prefix)
+      return null
+
     let cursor: string | undefined
     let earliestLiveExpiry: number | null = null
     while (true) {
-      const listed = await bucket.list(cursor !== undefined ? { cursor } : undefined)
+      const listOpts: R2ListOptions = {
+        ...(prefix !== undefined ? { prefix } : {}),
+        ...(cursor !== undefined ? { cursor } : {}),
+      }
+      const listed = await bucket.list(Object.keys(listOpts).length > 0 ? listOpts : undefined)
       const expiredKeys: string[] = []
       for (const obj of listed.objects) {
+        if (prefix === undefined && (obj.key.startsWith('tenant/') || obj.key.startsWith('pool/')))
+          continue
+        if (prefix === undefined && obj.customMetadata?.pool !== undefined && obj.customMetadata.pool !== DEFAULT_POOL_NAME)
+          continue
         const rawExp = obj.customMetadata?.expiresAt
         const parsedExp = rawExp ? Number(rawExp) : Number.NaN
         const expiresAt = Number.isFinite(parsedExp) ? parsedExp : obj.uploaded.getTime() + SNAPSHOT_TTL_MS
@@ -1571,6 +1644,17 @@ export class BridgeRelay extends DurableObject<Env> {
     const now = Date.now()
     const expiresAt = now + SNAPSHOT_TTL_MS
     const requestUrl = new URL(request.url)
+    const internalPool = request.headers.get(INTERNAL_TENANT_POOL_HEADER)?.trim() || null
+    const poolResult = parsePoolName(internalPool ?? request.headers.get('x-pulld-pool') ?? requestUrl.searchParams.get('pool'))
+    if (poolResult._tag === 'Err')
+      return errorResponse(400, 'invalid_request_error', poolResult.error)
+    const requestPool = poolResult.value
+    const tenantOwnerId = this.resolveCallerTenantOwnerId(request, auth.value)
+    if (isMultiTenantMode(this.env) && !tenantOwnerId)
+      return errorResponse(403, 'authorization_error', 'Tenant identity is required to upload snapshots.')
+    this.recordDoIdentity(tenantOwnerId, requestPool)
+    const r2Key = this.r2SnapshotKey(tenantOwnerId, requestPool, snapshotId)
+
     const scopeParam = (request.headers.get('x-pulld-snapshot-scope') ?? requestUrl.searchParams.get('scope') ?? '').trim().toLowerCase()
     const shared = scopeParam === 'run'
       || request.headers.get('x-pulld-shared') === '1'
@@ -1594,7 +1678,7 @@ export class BridgeRelay extends DurableObject<Env> {
     let existingExpiresAt = existingBinding?.expires_at ?? 0
     if (existingExpiresAt <= now) {
       if (this.env.SNAPSHOTS) {
-        const existingHead = await this.readR2SnapshotMeta(this.env.SNAPSHOTS, snapshotId)
+        const existingHead = await this.readR2SnapshotMeta(this.env.SNAPSHOTS, r2Key)
         if (existingHead) {
           existingRepo = existingHead.repo
           existingOwnerRun = existingHead.ownerRun
@@ -1635,18 +1719,14 @@ export class BridgeRelay extends DurableObject<Env> {
       return errorResponse(409, 'conflict', 'Snapshot already exists and is immutable.')
     }
 
-    const poolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? requestUrl.searchParams.get('pool'))
-    if (poolResult._tag === 'Err')
-      return errorResponse(400, 'invalid_request_error', poolResult.error)
-    const requestPool = poolResult.value
-
     if (this.env.SNAPSHOTS) {
       try {
-        await this.env.SNAPSHOTS.put(snapshotId, bytes, {
+        await this.env.SNAPSHOTS.put(r2Key, bytes, {
           httpMetadata: { contentType },
           customMetadata: {
             expiresAt: String(expiresAt),
             pool: requestPool,
+            ...(tenantOwnerId !== null ? { tenantOwnerId } : {}),
             ...(shared ? { shared: '1' } : {}),
             ...(ownerRepo !== null ? { repo: ownerRepo } : {}),
             ...(ownerRun !== null ? { ownerRun } : {}),
@@ -1708,10 +1788,14 @@ export class BridgeRelay extends DurableObject<Env> {
       return errorResponse(400, 'invalid_request_error', 'Invalid snapshot id.')
 
     const requestUrl = new URL(request.url)
-    const poolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? requestUrl.searchParams.get('pool'))
+    const internalPool = request.headers.get(INTERNAL_TENANT_POOL_HEADER)?.trim() || null
+    const poolResult = parsePoolName(internalPool ?? request.headers.get('x-pulld-pool') ?? requestUrl.searchParams.get('pool'))
     if (poolResult._tag === 'Err')
       return errorResponse(400, 'invalid_request_error', poolResult.error)
     const requestPool = poolResult.value
+    const tenantOwnerId = this.resolveCallerTenantOwnerId(request, auth.value)
+    if (isMultiTenantMode(this.env) && !tenantOwnerId)
+      return errorResponse(403, 'authorization_error', 'Tenant identity is required to read snapshots.')
     const requestedJobId = requestUrl.searchParams.get('jobId')?.trim() || undefined
 
     const now = Date.now()
@@ -1770,7 +1854,8 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     if (this.env.SNAPSHOTS) {
-      const obj = await this.env.SNAPSHOTS.get(snapshotId)
+      const r2Key = this.r2SnapshotKey(tenantOwnerId, requestPool, snapshotId)
+      const obj = await this.env.SNAPSHOTS.get(r2Key)
       if (!obj)
         return errorResponse(404, 'not_found', 'Snapshot not found.')
 
@@ -1779,10 +1864,13 @@ export class BridgeRelay extends DurableObject<Env> {
         return errorResponse(404, 'not_found', 'Snapshot not found.')
       if (!binding && requestPool !== DEFAULT_POOL_NAME && storedPool === undefined)
         return errorResponse(404, 'not_found', 'Snapshot not found.')
+      const storedTenantOwnerId = obj.customMetadata?.tenantOwnerId ?? null
+      if (isMultiTenantMode(this.env) && storedTenantOwnerId !== tenantOwnerId)
+        return errorResponse(404, 'not_found', 'Snapshot not found.')
 
       const expiresAt = Number(obj.customMetadata?.expiresAt ?? '0')
       if (!Number.isFinite(expiresAt) || expiresAt <= now) {
-        await this.env.SNAPSHOTS.delete(snapshotId)
+        await this.env.SNAPSHOTS.delete(r2Key)
         this.ctx.storage.sql.exec('DELETE FROM snapshot_bindings WHERE snapshot_id = ?', snapshotId)
         this.ctx.storage.sql.exec('DELETE FROM snapshot_job_grants WHERE snapshot_id = ?', snapshotId)
         return errorResponse(404, 'not_found', 'Snapshot has expired.')
@@ -1850,17 +1938,18 @@ export class BridgeRelay extends DurableObject<Env> {
 
   private async readR2SnapshotMeta(
     bucket: R2Bucket,
-    snapshotId: string,
-  ): Promise<{ repo: string | null, ownerRun: string | null, pool: string | null, shared: boolean, expiresAt: number } | null> {
+    r2Key: string,
+  ): Promise<{ repo: string | null, ownerRun: string | null, pool: string | null, tenantOwnerId: string | null, shared: boolean, expiresAt: number } | null> {
     const obj = typeof bucket.head === 'function'
-      ? await bucket.head(snapshotId)
-      : await bucket.get(snapshotId)
+      ? await bucket.head(r2Key)
+      : await bucket.get(r2Key)
     if (!obj)
       return null
     return {
       repo: obj.customMetadata?.repo?.toLowerCase() ?? null,
       ownerRun: obj.customMetadata?.ownerRun ?? null,
       pool: obj.customMetadata?.pool ?? null,
+      tenantOwnerId: obj.customMetadata?.tenantOwnerId ?? null,
       shared: obj.customMetadata?.shared === '1',
       expiresAt: Number(obj.customMetadata?.expiresAt ?? '0'),
     }
@@ -1907,6 +1996,14 @@ export class BridgeRelay extends DurableObject<Env> {
     if (auth._tag === 'Err')
       return auth.error
 
+    if (isMultiTenantMode(this.env) && auth.value._tag !== 'Oidc') {
+      return errorResponse(
+        403,
+        'authorization_error',
+        'Multi-tenant job submissions require a verified GitHub Actions OIDC token.',
+      )
+    }
+
     const bodyResult = await readBoundedJsonObject(request, MAX_JSON_BODY_BYTES)
     if (bodyResult._tag === 'Err') {
       if (bodyResult.error._tag === 'PayloadTooLarge')
@@ -1927,6 +2024,17 @@ export class BridgeRelay extends DurableObject<Env> {
           403,
           'authorization_error',
           `OIDC token repository ${auth.value.identity.repository} does not match job repository ${repoFull}.`,
+        )
+      }
+
+      if (
+        auth.value.identity.sha !== undefined
+        && spec.repo.headSha.trim().toLowerCase() !== auth.value.identity.sha.toLowerCase()
+      ) {
+        return errorResponse(
+          403,
+          'authorization_error',
+          `OIDC token revision ${auth.value.identity.sha} does not match job headSha ${spec.repo.headSha}.`,
         )
       }
 
@@ -1970,10 +2078,13 @@ export class BridgeRelay extends DurableObject<Env> {
     let boundSnapshotShared = false
     let boundSnapshotExpiresAt = Date.now() + SNAPSHOT_TTL_MS
     const requestUrl = new URL(request.url)
-    const requestPoolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? requestUrl.searchParams.get('pool'))
+    const internalPool = request.headers.get(INTERNAL_TENANT_POOL_HEADER)?.trim() || null
+    const requestPoolResult = parsePoolName(internalPool ?? request.headers.get('x-pulld-pool') ?? requestUrl.searchParams.get('pool'))
     if (requestPoolResult._tag === 'Err')
       return errorResponse(400, 'invalid_request_error', requestPoolResult.error)
     const requestPool = requestPoolResult.value
+    const tenantOwnerId = this.resolveCallerTenantOwnerId(request, auth.value)
+    this.recordDoIdentity(tenantOwnerId, requestPool)
     const callerOwnerRun = auth.value._tag === 'Oidc'
       ? this.oidcOwnerRun(auth.value.identity)
       : (request.headers.get('x-pulld-owner-run')?.trim()
@@ -2016,10 +2127,13 @@ export class BridgeRelay extends DurableObject<Env> {
       let storedOwnerRun: string | null = binding?.owner_run ?? null
       let storedExpiresAt = binding?.expires_at ?? 0
       if (this.env.SNAPSHOTS) {
-        const head = await this.readR2SnapshotMeta(this.env.SNAPSHOTS, snapshotId)
+        const r2Key = this.r2SnapshotKey(tenantOwnerId, requestPool, snapshotId)
+        const head = await this.readR2SnapshotMeta(this.env.SNAPSHOTS, r2Key)
         if (!head)
           return errorResponse(404, 'not_found', 'Referenced snapshot was not found.')
         if (head.pool !== null && head.pool !== requestPool)
+          return errorResponse(404, 'not_found', 'Referenced snapshot was not found.')
+        if (isMultiTenantMode(this.env) && head.tenantOwnerId !== tenantOwnerId)
           return errorResponse(404, 'not_found', 'Referenced snapshot was not found.')
         storedRepo = head.repo ?? storedRepo
         storedOwnerRun = head.ownerRun ?? storedOwnerRun
@@ -3573,6 +3687,8 @@ export class BridgeRelay extends DurableObject<Env> {
       ...(row.issue_number !== null ? { issueNumber: row.issue_number } : {}),
       ...(row.head_sha !== null ? { headSha: row.head_sha } : {}),
       ...(row.base_ref !== null ? { baseRef: row.base_ref } : {}),
+      ...(row.base_sha !== null ? { baseSha: row.base_sha } : {}),
+      ...(row.trusted_policy_yaml !== null ? { trustedPolicyYaml: row.trusted_policy_yaml } : {}),
       ...(row.check_run_id !== null ? { checkRunId: row.check_run_id } : {}),
       isFork: row.is_fork === 1,
       allowedOutputs,
@@ -3738,7 +3854,7 @@ export class BridgeRelay extends DurableObject<Env> {
       if (prepared._tag === 'Err')
         return
 
-      const { spec, allowedOutputs, checkRunId, isFork, lazySnapshot } = prepared.value
+      const { spec, allowedOutputs, checkRunId, isFork, baseSha, trustedPolicyYaml, lazySnapshot } = prepared.value
       const ts = Date.now()
       if (this.getJob(spec.id))
         return
@@ -3784,14 +3900,16 @@ export class BridgeRelay extends DurableObject<Env> {
         JSON.stringify(queuedEvent),
       )
       this.ctx.storage.sql.exec(
-        `INSERT OR REPLACE INTO webhook_jobs (job_id, repo, pr_number, issue_number, head_sha, base_ref, check_run_id, is_fork, allowed_outputs_json, published, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+        `INSERT OR REPLACE INTO webhook_jobs (job_id, repo, pr_number, issue_number, head_sha, base_ref, base_sha, trusted_policy_yaml, check_run_id, is_fork, allowed_outputs_json, published, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
         spec.id,
         repoFull,
         spec.repo.prNumber ?? null,
         spec.repo.issueNumber ?? null,
         spec.repo.headSha,
         spec.repo.baseRef ?? null,
+        baseSha ?? null,
+        trustedPolicyYaml ?? null,
         checkRunId ?? null,
         isFork ? 1 : 0,
         JSON.stringify(allowedOutputs),
@@ -4043,8 +4161,55 @@ export default {
       return jsonResponse({ ok: true, mode: 'multi_tenant' }, 200)
 
     if (url.pathname === '/webhooks/github') {
-      const stub = env.BRIDGE_RELAY.getByName(pool.value)
-      return stub.fetch(withSanitizedInternalHeaders(request))
+      if (request.method !== 'POST')
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
+      const webhookSecret = env.PULLD_WEBHOOK_SECRET?.trim()
+      if (!webhookSecret)
+        return errorResponse(503, 'configuration_error', 'GitHub webhook secret is not configured.')
+      const bodyResult = await readBoundedBytes(request, MAX_JSON_BODY_BYTES)
+      if (bodyResult._tag === 'Err') {
+        if (bodyResult.error._tag === 'PayloadTooLarge')
+          return errorResponse(413, 'payload_too_large', 'Webhook payload exceeds 2 MiB limit.')
+        return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
+      }
+      const sigValid = await verifyGitHubWebhookSignature({
+        payload: bodyResult.value,
+        signatureHeader: request.headers.get('x-hub-signature-256'),
+        secret: webhookSecret,
+      })
+      if (!sigValid)
+        return errorResponse(401, 'authentication_error', 'Invalid X-Hub-Signature-256 signature.')
+
+      let parsedPayload: unknown
+      try {
+        parsedPayload = JSON.parse(textDecoder.decode(bodyResult.value))
+      }
+      catch {
+        return errorResponse(400, 'invalid_request_error', 'Webhook body must be valid JSON.')
+      }
+      const repoObj = isPlainObject(parsedPayload) && isPlainObject(parsedPayload.repository)
+        ? parsedPayload.repository
+        : null
+      const ownerObj = repoObj && isPlainObject(repoObj.owner) ? repoObj.owner : null
+      const rawOwnerId = ownerObj?.id
+      const ownerId = typeof rawOwnerId === 'number' && Number.isSafeInteger(rawOwnerId) && rawOwnerId > 0
+        ? String(rawOwnerId)
+        : (typeof rawOwnerId === 'string' && /^\d{1,20}$/.test(rawOwnerId.trim()) ? rawOwnerId.trim() : null)
+      if (!ownerId)
+        return errorResponse(400, 'invalid_request_error', 'Webhook payload is missing numeric repository.owner.id for multi-tenant routing.')
+
+      const doName = deriveTenantDoName(ownerId, pool.value)
+      const stub = env.BRIDGE_RELAY.getByName(doName)
+      const headers = new Headers(request.headers)
+      headers.delete(INTERNAL_TENANT_OWNER_HEADER)
+      headers.delete(INTERNAL_TENANT_POOL_HEADER)
+      headers.set(INTERNAL_TENANT_OWNER_HEADER, ownerId)
+      headers.set(INTERNAL_TENANT_POOL_HEADER, pool.value)
+      return stub.fetch(new Request(request.url, {
+        method: request.method,
+        headers,
+        body: bodyResult.value,
+      }))
     }
 
     if (url.pathname === '/ws/daemon') {

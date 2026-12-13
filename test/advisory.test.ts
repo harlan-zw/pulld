@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   applyMergedPrOutcome,
   classifyWebhookEvent,
+  evaluateHeadCiStatus,
   evaluatePrForkTrust,
   fetchTrustedDefaultBranchRules,
   signGitHubWebhookPayload,
@@ -395,5 +396,58 @@ describe('advisory core', () => {
     expect(reverted.status._tag).toBe('Tripped')
     expect(reverted.status.recommendedAction).toBe('pause_auto_merge')
     expect(reverted.records.find(r => r.prNumber === 101)?.outcome).toBe('reverted')
+  })
+
+  it('evaluates full head required CI contexts fail-closed across check runs and commit statuses', () => {
+    // Missing or pending required check blocks passed even when another check succeeded
+    const pendingRequired = evaluateHeadCiStatus({
+      requiredContexts: { _tag: 'Known', contexts: ['ci', 'lint'] },
+      checkRuns: [
+        { name: 'ci', status: 'completed', conclusion: 'success' },
+        { name: 'lint', status: 'in_progress', conclusion: null },
+      ],
+      commitStatuses: [],
+      readComplete: true,
+    })
+    expect(pendingRequired.status).toBe('pending')
+
+    // Failing required commit status returns failed
+    const failedRequired = evaluateHeadCiStatus({
+      requiredContexts: { _tag: 'Known', contexts: ['ci', 'security/scan'] },
+      checkRuns: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+      commitStatuses: [{ context: 'security/scan', state: 'failure' }],
+      readComplete: true,
+    })
+    expect(failedRequired.status).toBe('failed')
+
+    // Incomplete API read fails closed (pending, never passed)
+    const incomplete = evaluateHeadCiStatus({
+      requiredContexts: { _tag: 'Known', contexts: ['ci'] },
+      checkRuns: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+      commitStatuses: [],
+      readComplete: false,
+    })
+    expect(incomplete.status).toBe('pending')
+
+    // Unknown required contexts fails closed (pending, never passed)
+    const unknownRequired = evaluateHeadCiStatus({
+      requiredContexts: { _tag: 'Unknown', reason: '403' },
+      checkRuns: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+      commitStatuses: [],
+      readComplete: true,
+    })
+    expect(unknownRequired.status).toBe('pending')
+
+    // All required checks passing (with Pulld self-check ignored unless required) returns passed
+    const passed = evaluateHeadCiStatus({
+      requiredContexts: { _tag: 'Known', contexts: ['ci'] },
+      checkRuns: [
+        { name: 'ci', status: 'completed', conclusion: 'success' },
+        { name: 'Pulld / Review', status: 'in_progress', conclusion: null },
+      ],
+      commitStatuses: [],
+      readComplete: true,
+    })
+    expect(passed.status).toBe('passed')
   })
 })

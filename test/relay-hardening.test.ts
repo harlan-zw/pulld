@@ -1,5 +1,7 @@
 import type { JobSpec, RelayToClientFrame, RelayToDaemonFrame } from '../src/protocol.ts'
 import { generateKeyPairSync } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -9,7 +11,9 @@ import {
   verifyTenantDaemonToken,
 } from '../relay/src/oidc.ts'
 import { createByteCapTransformStream, proxyCodeloadSnapshot } from '../relay/src/webhook.ts'
+import { runActionFromEnv } from '../src/action.ts'
 import { signGitHubWebhookPayload } from '../src/advisory/index.ts'
+import { buildDaemonWsUrl } from '../src/daemon.ts'
 
 vi.mock('cloudflare:workers', () => {
   return {
@@ -883,7 +887,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         return new Response(JSON.stringify({
           token: 'ghs_installation_token_123',
           expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', actions: 'write' },
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read', actions: 'write' },
           repositories: [{ full_name: 'harlan-zw/pulld' }],
         }), { status: 201 })
       }
@@ -920,9 +924,27 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
           number: 88,
           state: 'open',
           draft: false,
+          base: { ref: 'main' },
           head: { sha: 'd'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
           labels: [{ name: 'pulld:working' }],
         }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/rules/branches/main')) {
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/branches/main')) {
+        return new Response(JSON.stringify({
+          protection: { required_status_checks: { contexts: ['ci'] } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith(`/commits/${'d'.repeat(40)}/check-runs`)) {
+        return new Response(JSON.stringify({
+          total_count: 1,
+          check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith(`/commits/${'d'.repeat(40)}/status`)) {
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
       }
       if (method === 'GET' && url.pathname.endsWith('/issues/88/comments')) {
         return new Response(JSON.stringify([{
@@ -1035,10 +1057,12 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         type: 'job.proposal',
         round: 1,
         proposal: {
-          type: 'comment',
-          target: 'pr',
-          number: 77,
+          type: 'post_review',
+          prNumber: 77,
+          event: 'COMMENT',
           body: 'Fork PR looks clean!',
+          comments: [],
+          findings: [],
         },
       },
     })
@@ -1050,7 +1074,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await h.flushWaitUntil('default')
 
     expect(githubCalls.some(c => c.method === 'POST' && c.path.endsWith('/issues/77/comments'))).toBe(true)
-    expect(githubCalls.some(c => c.method === 'PATCH' && c.path.endsWith('/check-runs/55501'))).toBe(true)
+    const checkPatch = githubCalls.find(c => c.method === 'PATCH' && c.path.endsWith('/check-runs/55501'))
+    expect(checkPatch).toBeDefined()
+    expect(checkPatch!.body).toMatchObject({ conclusion: 'success' })
 
     // 5. check_suite.completed reactively transitions pulld:working -> pulld:ready
     const suiteRes = await sendWebhook('check_suite', 'deliv-suite-88', {
@@ -1118,5 +1144,607 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     )
     expect(assigned100).toBeDefined()
     expect(assigned100!.job.allowedOutputs).not.toContain('enable_auto_merge')
+  })
+
+  it('fails review check and refuses auto-merge when webhook PR review omits post_review or fails policy/CI gates', async () => {
+    const webhookSecret = 'whsec_review_gates_001'
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+
+    const githubCalls: Array<{ method: string, path: string, body?: unknown }> = []
+    let graphqlMutationCalled = false
+    let ciLintState: 'failure' | 'in_progress' | 'completed' = 'failure'
+
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const rawBody = typeof init?.body === 'string' ? init.body : undefined
+      let parsedBody: unknown
+      if (rawBody) {
+        try {
+          parsedBody = JSON.parse(rawBody)
+        }
+        catch {
+          parsedBody = rawBody
+        }
+      }
+      githubCalls.push({ method, path: url.pathname, body: parsedBody })
+
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/app/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_gates_tok',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read', actions: 'write' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (url.pathname === '/graphql') {
+        const query = typeof (parsedBody as { query?: string } | undefined)?.query === 'string'
+          ? (parsedBody as { query: string }).query
+          : ''
+        if (query.includes('enablePullRequestAutoMerge')) {
+          graphqlMutationCalled = true
+          return new Response(JSON.stringify({ data: { enablePullRequestAutoMerge: { pullRequest: { id: 'PR_1' } } } }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          data: {
+            repository: {
+              defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40) } },
+              f7: { text: 'autoMerge: true\n', byteSize: 16, isBinary: false },
+            },
+          },
+        }), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: 60001 }), { status: 201 })
+      if (method === 'PATCH' && url.pathname.endsWith('/check-runs/60001'))
+        return new Response(JSON.stringify({ id: 60001, status: 'completed' }), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/pulls/55')) {
+        return new Response(JSON.stringify({
+          number: 55,
+          node_id: 'PR_55',
+          state: 'open',
+          draft: false,
+          base: { ref: 'release/v2' },
+          head: { sha: 'c'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [{ name: 'pulld:blocked' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/issues/55/comments')) {
+        return new Response(JSON.stringify([{
+          id: 9501,
+          user: { login: 'pulld-app[bot]' },
+          body: `<!-- pulld:overview:pr-55 -->\n<!-- pulld:reviewed-sha:${'c'.repeat(40)} -->\n🟢 **Ready**`,
+        }]), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues/55/comments'))
+        return new Response(JSON.stringify({ id: 9502, html_url: 'https://github.com/harlan-zw/pulld/pull/55#issuecomment-9502' }), { status: 201 })
+      if (method === 'GET' && url.pathname.endsWith('/rules/branches/release%2Fv2'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/branches/release%2Fv2')) {
+        return new Response(JSON.stringify({
+          protection: { required_status_checks: { contexts: ['ci', 'lint'] } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith(`/commits/${'c'.repeat(40)}/check-runs`)) {
+        return new Response(JSON.stringify({
+          total_count: 2,
+          check_runs: [
+            { name: 'ci', status: 'completed', conclusion: 'success' },
+            {
+              name: 'lint',
+              status: ciLintState === 'in_progress' ? 'in_progress' : 'completed',
+              conclusion: ciLintState === 'in_progress' ? null : (ciLintState === 'failure' ? 'failure' : 'success'),
+            },
+          ],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith(`/commits/${'c'.repeat(40)}/status`))
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+      if (method === 'DELETE' && url.pathname.includes('/issues/55/labels/'))
+        return new Response(null, { status: 204 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/55/labels'))
+        return new Response(JSON.stringify([{ name: 'pulld:ready' }]), { status: 200 })
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-gates-1',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    const prPayload = {
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 55,
+        draft: false,
+        head: { sha: 'c'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'release/v2', sha: '1'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    }
+    const prBody = JSON.stringify(prPayload)
+    const prRes = await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'deliv-gates-55',
+        'x-hub-signature-256': await signGitHubWebhookPayload(prBody, webhookSecret),
+      },
+      body: prBody,
+    })
+    expect(prRes.status).toBe(202)
+    await h.flushWaitUntil('default')
+
+    // Finding 5a: GraphQL rule loader must pin to PR base SHA, not HEAD
+    const graphqlCall = githubCalls.find(c => c.path === '/graphql')
+    expect(graphqlCall).toBeDefined()
+    expect((graphqlCall!.body as { variables?: Record<string, string> }).variables?.e0).toBe(`${'1'.repeat(40)}:AGENTS.md`)
+
+    const assigned = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')
+    expect(assigned).toBeDefined()
+    expect(assigned!.job.metadata).toMatchObject({
+      prContext: { prNumber: 55, baseRef: 'release/v2', baseSha: '1'.repeat(40) },
+    })
+
+    // Finding 1: Succeeding without publishing a post_review must FAIL the review check and refuse enable_auto_merge
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned!.job.id,
+      event: { type: 'job.claimed', daemonId: 'daemon-gates-1', backend: 'claude' },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned!.job.id,
+      event: {
+        type: 'job.proposal',
+        round: 1,
+        proposal: { type: 'comment', target: 'pr', number: 55, body: 'Only a comment, no review.' },
+      },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned!.job.id,
+      event: {
+        type: 'job.proposal',
+        round: 1,
+        proposal: { type: 'enable_auto_merge', prNumber: 55, mergeMethod: 'SQUASH' },
+      },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned!.job.id,
+      event: { type: 'job.completed', status: 'succeeded' },
+    })
+    await h.flushWaitUntil('default')
+
+    const checkPatch = githubCalls.find(c => c.method === 'PATCH' && c.path.endsWith('/check-runs/60001'))
+    expect(checkPatch).toBeDefined()
+    expect(checkPatch!.body).toMatchObject({
+      conclusion: 'failure',
+      output: expect.objectContaining({ title: '🔴 Review incomplete' }),
+    })
+    expect(graphqlMutationCalled).toBe(false)
+
+    // Finding 2a: One successful check_suite must NOT remove pulld:blocked or apply pulld:ready while another required check (`lint`) is failing
+    const suiteBody = JSON.stringify({
+      action: 'completed',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login: 'github-actions[bot]', type: 'Bot' },
+      check_suite: { id: 902, head_sha: 'c'.repeat(40), conclusion: 'success', pull_requests: [{ number: 55 }] },
+    })
+    const suiteFailRes = await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'check_suite',
+        'x-github-delivery': 'deliv-suite-failing-55',
+        'x-hub-signature-256': await signGitHubWebhookPayload(suiteBody, webhookSecret),
+      },
+      body: suiteBody,
+    })
+    expect(suiteFailRes.status).toBe(202)
+    await h.flushWaitUntil('default')
+
+    expect(githubCalls.some(c => c.method === 'DELETE' && c.path.endsWith('/issues/55/labels/pulld%3Ablocked'))).toBe(false)
+    expect(githubCalls.some(c => c.method === 'POST' && c.path.endsWith('/issues/55/labels') && JSON.stringify(c.body).includes('pulld:ready'))).toBe(false)
+
+    // Finding 2b: While required `lint` is still in_progress, transition to pulld:working (never pulld:ready)
+    ciLintState = 'in_progress'
+    const suitePendingRes = await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'check_suite',
+        'x-github-delivery': 'deliv-suite-pending-55',
+        'x-hub-signature-256': await signGitHubWebhookPayload(suiteBody, webhookSecret),
+      },
+      body: suiteBody,
+    })
+    expect(suitePendingRes.status).toBe(202)
+    await h.flushWaitUntil('default')
+
+    const labelPostsAfterPending = githubCalls
+      .filter(c => c.method === 'POST' && c.path.endsWith('/issues/55/labels'))
+      .map(c => c.body)
+    expect(labelPostsAfterPending).toEqual([{ labels: ['pulld:working'] }])
+
+    // Finding 2c: Once all required checks pass, a subsequent check_suite.completed transitions to pulld:ready
+    ciLintState = 'completed'
+    const suiteRes2 = await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'check_suite',
+        'x-github-delivery': 'deliv-suite-passed-55',
+        'x-hub-signature-256': await signGitHubWebhookPayload(suiteBody, webhookSecret),
+      },
+      body: suiteBody,
+    })
+    expect(suiteRes2.status).toBe(202)
+    await h.flushWaitUntil('default')
+    expect(githubCalls.some(c => c.method === 'POST' && c.path.endsWith('/issues/55/labels') && JSON.stringify(c.body).includes('pulld:ready'))).toBe(true)
+  })
+
+  it('isolates R2 snapshots by tenant and pool, routes multi-tenant webhooks and shipped daemons into the same DO, and enforces OIDC-only + sha binding on POST /v1/jobs', async () => {
+    const tenantSecret = 'super-secret-tenant-signing-key-32bytes!'
+    const webhookSecret = 'whsec_multi_tenant_route_001'
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const key = await createRsaTestKey('mt-kid-1')
+
+    const r2Store = new Map<string, { bytes: Uint8Array, customMetadata?: Record<string, string>, httpMetadata?: Record<string, string> }>()
+    const mockR2 = {
+      async put(keyName: string, value: ArrayBuffer | Uint8Array | ReadableStream, opts?: { customMetadata?: Record<string, string>, httpMetadata?: Record<string, string> }) {
+        let bytes: Uint8Array
+        if (value instanceof Uint8Array)
+          bytes = new Uint8Array(value)
+        else if (value instanceof ArrayBuffer)
+          bytes = new Uint8Array(value)
+        else
+          bytes = new Uint8Array(await new Response(value).arrayBuffer())
+        r2Store.set(keyName, {
+          bytes,
+          ...(opts?.customMetadata !== undefined ? { customMetadata: opts.customMetadata } : {}),
+          ...(opts?.httpMetadata !== undefined ? { httpMetadata: opts.httpMetadata } : {}),
+        })
+      },
+      async head(keyName: string) {
+        const entry = r2Store.get(keyName)
+        return entry ? { customMetadata: entry.customMetadata, httpMetadata: entry.httpMetadata } : null
+      },
+      async get(keyName: string) {
+        const entry = r2Store.get(keyName)
+        if (!entry)
+          return null
+        return {
+          customMetadata: entry.customMetadata,
+          httpMetadata: entry.httpMetadata,
+          body: new ReadableStream({
+            start(controller) {
+              controller.enqueue(entry.bytes)
+              controller.close()
+            },
+          }),
+        }
+      },
+      async delete(keys: string | string[]) {
+        for (const k of Array.isArray(keys) ? keys : [keys])
+          r2Store.delete(k)
+      },
+      async list(opts?: { prefix?: string }) {
+        const prefix = opts?.prefix ?? ''
+        const objects = [...r2Store.entries()]
+          .filter(([k]) => k.startsWith(prefix))
+          .map(([k, v]) => ({ key: k, customMetadata: v.customMetadata }))
+        return { objects, truncated: false }
+      },
+    }
+
+    vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      if (url.toString() === 'https://jwks.example.test/.well-known/jwks')
+        return new Response(JSON.stringify({ keys: [key.jwk] }), { status: 200 })
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 700 }), { status: 200 })
+      if (url.pathname.endsWith('/app/installations/700/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_mt_tok',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read', actions: 'write' },
+          repositories: [{ full_name: 'tenant-a/repo' }],
+        }), { status: 201 })
+      }
+      if (url.pathname === '/graphql')
+        return new Response(JSON.stringify({ data: { repository: { defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40) } } } } }), { status: 200 })
+      if (url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: 70001 }), { status: 201 })
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_TENANT_SIGNING_SECRET: tenantSecret,
+      PULLD_OIDC_JWKS_URL: 'https://jwks.example.test/.well-known/jwks',
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+      SNAPSHOTS: mockR2,
+    })
+
+    const nowSecInit = Math.floor(Date.now() / 1000)
+    const tokenA = await signTenantDaemonToken({
+      ownerId: '111',
+      ownerLogin: 'tenant-a',
+      pool: 'team-a',
+      iat: nowSecInit,
+    }, tenantSecret)
+    const tokenB = await signTenantDaemonToken({
+      ownerId: '222',
+      ownerLogin: 'tenant-b',
+      pool: 'team-a',
+      iat: nowSecInit,
+    }, tenantSecret)
+
+    // Finding 4a: Shipped daemon WS URL helper extracts non-secret ownerId & pool without leaking token in URL
+    const builtWsUrl = buildDaemonWsUrl(RELAY_ORIGIN, 'ignored', tokenA)
+    expect(builtWsUrl).toBe('wss://relay.example.com/ws/daemon?pool=team-a&ownerId=111')
+    expect(builtWsUrl).not.toContain('pt1.')
+
+    // Finding 4b: Shipped daemon connects WITHOUT Authorization header on upgrade, then authenticates in DaemonHello
+    const parsedWs = new URL(builtWsUrl)
+    const upgradeRes = await h.fetch(`${parsedWs.pathname}${parsedWs.search}`, {
+      method: 'GET',
+      headers: { upgrade: 'websocket' },
+    })
+    expect(upgradeRes.status).toBe(101)
+    const clientWs = upgradeRes.webSocket!
+    const serverWs = clientWs.peer!
+    const doNameA = deriveTenantDoName('111', 'team-a')
+    const doA = h.getDo(doNameA)
+    await doA.relay.webSocketMessage(serverWs, JSON.stringify({
+      _tag: 'DaemonHello',
+      version: 1,
+      token: tokenA,
+      daemonId: 'daemon-mt-shipped',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    }))
+    expect(clientWs.frames<RelayToDaemonFrame>().some(f => f._tag === 'RelayWelcome')).toBe(true)
+
+    // Finding 4c: Multi-tenant webhook verifies HMAC at edge and routes into the SAME tenant DO pool (tenant:111:team-a)
+    const mtPrBody = JSON.stringify({
+      action: 'opened',
+      installation: { id: 700 },
+      repository: { full_name: 'tenant-a/repo', default_branch: 'main', owner: { id: 111, login: 'tenant-a' } },
+      sender: { login: 'tenant-a', type: 'User' },
+      pull_request: {
+        number: 12,
+        draft: false,
+        head: { sha: 'a'.repeat(40), repo: { full_name: 'tenant-a/repo' } },
+        base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'tenant-a/repo' } },
+      },
+    })
+    const badMtWh = await h.fetch('/webhooks/github?pool=team-a', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'deliv-mt-bad',
+        'x-hub-signature-256': `sha256=${'0'.repeat(64)}`,
+      },
+      body: mtPrBody,
+    })
+    expect(badMtWh.status).toBe(401)
+
+    const okMtWh = await h.fetch('/webhooks/github?pool=team-a', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'deliv-mt-12',
+        'x-hub-signature-256': await signGitHubWebhookPayload(mtPrBody, webhookSecret),
+      },
+      body: mtPrBody,
+    })
+    expect(okMtWh.status).toBe(202)
+    await h.flushWaitUntil(doNameA)
+    expect(clientWs.frames<RelayToDaemonFrame>().some(f => f._tag === 'JobAssign' && f.job.repo.prNumber === 12)).toBe(true)
+
+    // Finding 6a: Tenant daemon token MUST be rejected on POST /v1/jobs in multi-tenant mode
+    const daemonSubmit = await h.fetch('/v1/jobs?pool=team-a', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${tokenA}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_mt_daemon_rejected',
+        repo: { owner: 'tenant-a', name: 'repo', headSha: 'a'.repeat(40) },
+      })),
+    })
+    expect(daemonSubmit.status).toBe(403)
+
+    // Finding 6b: OIDC POST /v1/jobs rejects mismatched headSha when OIDC JWT carries sha claim, accepts matching sha
+    const nowSec = Math.floor(Date.now() / 1000)
+    const oidcA = await signJwt(key.privateKey, { alg: 'RS256', kid: key.kid }, {
+      iss: DEFAULT_GITHUB_OIDC_ISSUER,
+      aud: RELAY_ORIGIN,
+      sub: 'repo:tenant-a/repo:pull_request',
+      repository: 'tenant-a/repo',
+      repository_owner: 'tenant-a',
+      repository_owner_id: '111',
+      actor: 'tenant-a',
+      event_name: 'pull_request',
+      sha: 'a'.repeat(40),
+      run_id: 'run-mt-1',
+      iat: nowSec - 10,
+      nbf: nowSec - 10,
+      exp: nowSec + 300,
+    })
+    const oidcB = await signJwt(key.privateKey, { alg: 'RS256', kid: key.kid }, {
+      iss: DEFAULT_GITHUB_OIDC_ISSUER,
+      aud: RELAY_ORIGIN,
+      sub: 'repo:tenant-b/repo:pull_request',
+      repository: 'tenant-b/repo',
+      repository_owner: 'tenant-b',
+      repository_owner_id: '222',
+      actor: 'tenant-b',
+      event_name: 'pull_request',
+      sha: 'e'.repeat(40),
+      run_id: 'run-mt-2',
+      iat: nowSec - 10,
+      nbf: nowSec - 10,
+      exp: nowSec + 300,
+    })
+
+    const mismatchShaRes = await h.fetch('/v1/jobs?pool=team-a', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${oidcA}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_mt_sha_mismatch',
+        repo: { owner: 'tenant-a', name: 'repo', headSha: 'f'.repeat(40) },
+      })),
+    })
+    expect(mismatchShaRes.status).toBe(403)
+
+    const matchShaRes = await h.fetch('/v1/jobs?pool=team-a', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${oidcA}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_mt_sha_match',
+        repo: { owner: 'tenant-a', name: 'repo', headSha: 'a'.repeat(40) },
+      })),
+    })
+    expect(matchShaRes.status).toBe(201)
+
+    // Finding 3: R2 snapshots are namespaced per tenant & pool; colliding snapshotIds do not overwrite or cross-purge
+    const upA = await h.fetch('/v1/snapshots/snap_shared_id_01?pool=team-a', {
+      method: 'PUT',
+      headers: {
+        'authorization': `Bearer ${oidcA}`,
+        'content-type': 'application/gzip',
+      },
+      body: new Uint8Array([1, 1, 1]),
+    })
+    expect(upA.status).toBe(201)
+
+    const upB = await h.fetch('/v1/snapshots/snap_shared_id_01?pool=team-a', {
+      method: 'PUT',
+      headers: {
+        'authorization': `Bearer ${oidcB}`,
+        'content-type': 'application/gzip',
+      },
+      body: new Uint8Array([2, 2, 2]),
+    })
+    expect(upB.status).toBe(201)
+
+    expect(r2Store.has('tenant/111/team-a/snap_shared_id_01')).toBe(true)
+    expect(r2Store.has('tenant/222/team-a/snap_shared_id_01')).toBe(true)
+
+    const readA = await h.fetch('/v1/snapshots/snap_shared_id_01?pool=team-a', {
+      headers: { authorization: `Bearer ${tokenA}` },
+    })
+    expect(readA.status).toBe(200)
+    expect([...new Uint8Array(await readA.arrayBuffer())]).toEqual([1, 1, 1])
+
+    const readB = await h.fetch('/v1/snapshots/snap_shared_id_01?pool=team-a', {
+      headers: { authorization: `Bearer ${tokenB}` },
+    })
+    expect(readB.status).toBe(200)
+    expect([...new Uint8Array(await readB.arrayBuffer())]).toEqual([2, 2, 2])
+
+    // Expiring Tenant A's R2 snapshot and running Tenant A's alarm() must NEVER delete Tenant B's R2 object
+    const entryA = r2Store.get('tenant/111/team-a/snap_shared_id_01')!
+    entryA.customMetadata = { ...entryA.customMetadata, expiresAt: String(Date.now() - 10_000) }
+    await doA.relay.alarm()
+    expect(r2Store.has('tenant/111/team-a/snap_shared_id_01')).toBe(false)
+    expect(r2Store.has('tenant/222/team-a/snap_shared_id_01')).toBe(true)
+  })
+
+  it('wires Plane 2 workflow_dispatch inputs through pulld-exec.yml into runActionFromEnv without prompt validation failures', async () => {
+    const workflowText = await readFile(resolve(process.cwd(), '.github/workflows/pulld-exec.yml'), 'utf8')
+    expect(workflowText).toMatch(/INPUT_PROMPT:\s*\$\{\{\s*steps\.plane2\.outputs\.prompt\s*\}\}/)
+    expect(workflowText).toMatch(/INPUT_ALLOWED_OUTPUTS:\s*\$\{\{\s*steps\.plane2\.outputs\.allowed_outputs\s*\}\}/)
+    expect(workflowText).toMatch(/INPUT_PR_NUMBER:\s*\$\{\{\s*steps\.plane2\.outputs\.pr_number\s*\}\}/)
+    expect(workflowText).toMatch(/INPUT_ISSUE_NUMBER:\s*\$\{\{\s*steps\.plane2\.outputs\.issue_number\s*\}\}/)
+    expect(workflowText).not.toContain('PULLD_PLANE2_')
+
+    // Invalid INPUT_PR_NUMBER fails cleanly with Configuration error
+    const badPrRes = await runActionFromEnv({
+      INPUT_RELAY_URL: RELAY_ORIGIN,
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'a'.repeat(40),
+      GITHUB_EVENT_NAME: 'workflow_dispatch',
+      INPUT_PROMPT: 'Repair PR',
+      INPUT_PR_NUMBER: 'not-a-number',
+    })
+    expect(badPrRes._tag).toBe('Err')
+    if (badPrRes._tag === 'Err')
+      expect(badPrRes.error._tag).toBe('Configuration')
+
+    // Valid Plane 2 workflow_dispatch inputs pass prompt validation and submit a scoped JobSpec with prNumber
+    let submittedJob: JobSpec | undefined
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+        submittedJob = JSON.parse(String(init.body)) as JobSpec
+        return new Response(JSON.stringify({ id: submittedJob.id, state: 'queued', connectedWorkers: 0 }), { status: 201 })
+      }
+      if (url.includes('/v1/jobs/') && url.endsWith('/cancel'))
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      return new Response(JSON.stringify({}), { status: 200 })
+    }
+
+    const res = await runActionFromEnv(
+      {
+        INPUT_RELAY_URL: RELAY_ORIGIN,
+        PULLD_CLIENT_TOKEN: 'test-tok',
+        GITHUB_REPOSITORY: 'harlan-zw/pulld',
+        GITHUB_SHA: 'a'.repeat(40),
+        GITHUB_EVENT_NAME: 'workflow_dispatch',
+        INPUT_PROMPT: 'Repair pull request #42 to resolve finding `fp_1` with minimal, verified changes.',
+        INPUT_ALLOWED_OUTPUTS: 'propose_patch,comment',
+        INPUT_TRIGGER: 'repair',
+        INPUT_PR_NUMBER: '42',
+        INPUT_SKIP_SNAPSHOT: 'true',
+        INPUT_WAIT_FOR_DAEMON_SEC: '0',
+        INPUT_METADATA_JSON: JSON.stringify({ plane: 2, plane2Action: 'repair', finding: 'fp_1' }),
+      },
+      {
+        fetch: mockFetch,
+        onLog: () => {},
+      },
+    )
+
+    expect(res._tag).toBe('Ok')
+    expect(submittedJob).toBeDefined()
+    expect(submittedJob!.repo.prNumber).toBe(42)
+    expect(submittedJob!.trigger).toBe('repair')
+    expect(submittedJob!.allowedOutputs).toEqual(['propose_patch', 'comment'])
+    expect(submittedJob!.prompt).toContain('Repair pull request #42')
+    expect(submittedJob!.metadata).toMatchObject({ plane: 2, plane2Action: 'repair', finding: 'fp_1' })
   })
 })

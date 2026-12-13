@@ -116,16 +116,46 @@ interface ActiveJobEntry {
   doneResolve: () => void
 }
 
-function buildDaemonWsUrl(relayUrl: string, pool?: string): string {
+function extractTenantRoutingFromToken(token: string): { ownerId: string, pool?: string } | null {
+  if (!token.startsWith('pt1.'))
+    return null
+  const parts = token.split('.')
+  if (parts.length !== 3 || !parts[1])
+    return null
+  try {
+    const padded = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const padLen = (4 - (padded.length % 4)) % 4
+    const decoded = JSON.parse(Buffer.from(`${padded}${'='.repeat(padLen)}`, 'base64').toString('utf8')) as unknown
+    if (!isPlainObject(decoded) || typeof decoded.ownerId !== 'string' || !/^\d{1,20}$/.test(decoded.ownerId.trim()))
+      return null
+    const pool = typeof decoded.pool === 'string' && /^[\w.-]{1,64}$/.test(decoded.pool.trim())
+      ? decoded.pool.trim()
+      : undefined
+    return { ownerId: decoded.ownerId.trim(), ...(pool !== undefined ? { pool } : {}) }
+  }
+  catch {
+    return null
+  }
+}
+
+export function buildDaemonWsUrl(relayUrl: string, pool?: string, token?: string): string {
   const trimmed = relayUrl.trim().replace(/\/+$/, '')
   const wsBase = trimmed
     .replace(/^https:\/\//i, 'wss://')
     .replace(/^http:\/\//i, 'ws://')
   const basePath = wsBase.endsWith('/ws/daemon') ? wsBase : `${wsBase}/ws/daemon`
-  if (!pool)
+  const tenantRouting = token ? extractTenantRoutingFromToken(token) : null
+  const params = new URLSearchParams()
+  const effectivePool = tenantRouting?.pool || pool
+  if (effectivePool)
+    params.set('pool', effectivePool)
+  if (tenantRouting)
+    params.set('ownerId', tenantRouting.ownerId)
+  const qs = params.toString()
+  if (!qs)
     return basePath
   const sep = basePath.includes('?') ? '&' : '?'
-  return `${basePath}${sep}pool=${encodeURIComponent(pool)}`
+  return `${basePath}${sep}${qs}`
 }
 
 function decodeMessageData(data: unknown): string | null {
@@ -469,7 +499,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const rateLimitCooldownMs = options.rateLimitCooldownMs ?? RATE_LIMIT_COOLDOWN_MS
   const toolCallTimeoutMs = options.toolCallTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS
   const wsFactory = options.createWebSocket ?? ((url: string) => new WebSocket(url))
-  const wsUrl = buildDaemonWsUrl(options.relayUrl, options.pool)
+  const wsUrl = buildDaemonWsUrl(options.relayUrl, options.pool, options.token)
   const scrubberOpts: ScrubberOptions = { privateDetails: effectiveProfile.privateDetails }
 
   const activeJobs = new Map<string, ActiveJobEntry>()

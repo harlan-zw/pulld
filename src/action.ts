@@ -5635,8 +5635,27 @@ export async function runActionFromEnv(
   const oidcAudience = overrides.oidcAudience ?? (env.INPUT_OIDC_AUDIENCE?.trim() || undefined)
   const relayToken = overrides.relayToken ?? (env.PULLD_CLIENT_TOKEN?.trim() || undefined)
   const githubToken = overrides.githubToken ?? (env.INPUT_GITHUB_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || undefined)
-  const prNumber = overrides.prNumber ?? eventMeta.prNumber
-  const issueNumber = overrides.issueNumber ?? eventMeta.issueNumber
+  const parseOptionalPositiveInt = (raw: string | undefined, label: string): Result<number | undefined, TaskFailure> => {
+    if (!raw || raw.trim().length === 0)
+      return ok(undefined)
+    const trimmed = raw.trim()
+    if (!/^\d+$/.test(trimmed))
+      return err({ _tag: 'Configuration', message: `${label} must be a positive integer.` })
+    const n = Number(trimmed)
+    if (!Number.isSafeInteger(n) || n <= 0)
+      return err({ _tag: 'Configuration', message: `${label} must be a positive integer.` })
+    return ok(n)
+  }
+
+  const inputPrNumberRes = parseOptionalPositiveInt(env.INPUT_PR_NUMBER, 'pr-number')
+  if (inputPrNumberRes._tag === 'Err')
+    return inputPrNumberRes
+  const inputIssueNumberRes = parseOptionalPositiveInt(env.INPUT_ISSUE_NUMBER, 'issue-number')
+  if (inputIssueNumberRes._tag === 'Err')
+    return inputIssueNumberRes
+
+  const prNumber = overrides.prNumber ?? inputPrNumberRes.value ?? eventMeta.prNumber
+  const issueNumber = overrides.issueNumber ?? inputIssueNumberRes.value ?? eventMeta.issueNumber
   const serverUrl = env.GITHUB_SERVER_URL?.trim().replace(/\/+$/, '')
   const runId = env.GITHUB_RUN_ID?.trim()
   const runUrl = overrides.runUrl ?? (serverUrl && repository.trim() && runId ? `${serverUrl}/${repository.trim()}/actions/runs/${runId}` : undefined)

@@ -1,11 +1,26 @@
-import type { ClassifiedWebhookEvent } from '../../src/advisory/index.ts'
+import type {
+  AdvisoryCheckRunInput,
+  AdvisoryCommitStatusInput,
+  AdvisoryRequiredCheckSpec,
+  AdvisoryRequiredContextsRead,
+  ClassifiedWebhookEvent,
+} from '../../src/advisory/index.ts'
 import type { GitHubAccess, GitHubAppAuth } from '../../src/github-auth.ts'
+import type { GitHubRestHelper } from '../../src/github.ts'
+import type { MergeRiskPolicy } from '../../src/presets/merge-risk.ts'
 import type { JobSpec, SafeOutputProposal, SafeOutputType } from '../../src/protocol.ts'
 import type { PublishedOutput, PublisherContext, SafePublisherOptions, TrustedStateAuthorOptions } from '../../src/publisher/types.ts'
 import type { JsonObject, Result, TaskFailure } from '../../src/types.ts'
-import { evaluatePrForkTrust, fetchTrustedDefaultBranchRules } from '../../src/advisory/index.ts'
+import { parse as parseYaml } from 'yaml'
+import {
+  evaluateHeadCiStatus,
+  evaluatePrForkTrust,
+  fetchTrustedDefaultBranchRules,
+} from '../../src/advisory/index.ts'
 import { createGitHubAppAuth, githubId, githubObject, parseRepositoryName } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
+import { parseReviewPolicyYaml } from '../../src/presets/policy.ts'
+import { isBlockingFinding } from '../../src/presets/scoring.ts'
 import { clampAllowedOutputsForTrustTier, MAX_SNAPSHOT_BYTES, SNAPSHOT_TTL_MS } from '../../src/protocol.ts'
 import {
   publishComment,
@@ -49,6 +64,8 @@ export interface PreparedWebhookJob {
   allowedOutputs: SafeOutputType[]
   checkRunId?: number
   isFork: boolean
+  baseSha?: string
+  trustedPolicyYaml?: string
   lazySnapshot?: LazySnapshotRegistration
 }
 
@@ -59,6 +76,8 @@ export interface WebhookJobRecord {
   issueNumber?: number
   headSha?: string
   baseRef?: string
+  baseSha?: string
+  trustedPolicyYaml?: string
   checkRunId?: number
   isFork: boolean
   allowedOutputs: SafeOutputType[]
@@ -67,6 +86,8 @@ export interface WebhookJobRecord {
 const DEFAULT_API_URL = 'https://api.github.com'
 const DEFAULT_CODELOAD_BASE_URL = 'https://codeload.github.com'
 const DEFAULT_EXEC_WORKFLOW_FILE = 'pulld-exec.yml'
+const MAX_CI_READ_PAGES = 5
+const MAX_WEBHOOK_PR_DIFF_BYTES = 256 * 1024
 const MAINTAINER_PERMISSIONS = new Set(['write', 'maintain', 'admin'])
 
 const PULLD_STATUS_LABELS = {
@@ -77,13 +98,6 @@ const PULLD_STATUS_LABELS = {
 } as const
 
 type PulldStatusLabel = keyof typeof PULLD_STATUS_LABELS
-
-const FAILED_CHECK_SUITE_CONCLUSIONS = new Set([
-  'failure',
-  'timed_out',
-  'startup_failure',
-  'action_required',
-])
 
 function isStatusLabel(name: string): name is PulldStatusLabel {
   return Object.hasOwn(PULLD_STATUS_LABELS, name)
@@ -363,9 +377,260 @@ function buildReviewReplyPrompt(options: {
   ].filter(Boolean).join('\n')
 }
 
+function parseRequiredAppId(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined
+}
+
+async function fetchRequiredContextsWorker(
+  repoPath: string,
+  baseBranch: string | undefined,
+  github: GitHubRestHelper,
+): Promise<AdvisoryRequiredContextsRead> {
+  const branch = baseBranch?.trim()
+  if (!branch)
+    return { _tag: 'Unknown', reason: 'base branch is unknown' }
+  const encodedBranch = encodeURIComponent(branch)
+
+  const checks: AdvisoryRequiredCheckSpec[] = []
+  const seenChecks = new Set<string>()
+  const pushCheck = (context: string, appId?: number): void => {
+    const trimmed = context.trim()
+    if (!trimmed)
+      return
+    const key = `${trimmed}\0${appId ?? ''}`
+    if (seenChecks.has(key))
+      return
+    seenChecks.add(key)
+    checks.push(appId !== undefined ? { context: trimmed, appId } : { context: trimmed })
+  }
+
+  const rulesRes = await github.paginate('read', `${repoPath}/rules/branches/${encodedBranch}?per_page=100`, {
+    maxPages: MAX_CI_READ_PAGES,
+    requireArray: true,
+    onPage: (items) => {
+      for (const rawRule of items) {
+        const rule = githubObject(rawRule)
+        if (rule?.type !== 'required_status_checks')
+          continue
+        const ruleChecks = githubObject(rule.parameters)?.required_status_checks
+        for (const rawCheck of Array.isArray(ruleChecks) ? ruleChecks : []) {
+          const checkObj = githubObject(rawCheck)
+          if (typeof checkObj?.context === 'string')
+            pushCheck(checkObj.context, parseRequiredAppId(checkObj.integration_id))
+        }
+      }
+    },
+  })
+  if (rulesRes._tag === 'Err')
+    return { _tag: 'Unknown', reason: `ruleset read failed (${rulesRes.error.message})` }
+  if (rulesRes.value.truncated)
+    return { _tag: 'Unknown', reason: 'ruleset read exceeded page limit' }
+
+  const branchRes = await github.request('read', `${repoPath}/branches/${encodedBranch}`)
+  if (branchRes._tag === 'Err')
+    return { _tag: 'Unknown', reason: `branch protection read failed (${branchRes.error.message})` }
+  const classic = githubObject(githubObject(githubObject(branchRes.value.data)?.protection)?.required_status_checks)
+  const classicCheckContexts = new Set<string>()
+  for (const rawCheck of Array.isArray(classic?.checks) ? classic.checks : []) {
+    const checkObj = githubObject(rawCheck)
+    if (typeof checkObj?.context === 'string' && checkObj.context.trim().length > 0) {
+      classicCheckContexts.add(checkObj.context.trim())
+      pushCheck(checkObj.context, parseRequiredAppId(checkObj.app_id))
+    }
+  }
+  for (const context of Array.isArray(classic?.contexts) ? classic.contexts : []) {
+    if (typeof context === 'string' && !classicCheckContexts.has(context.trim()))
+      pushCheck(context)
+  }
+
+  return {
+    _tag: 'Known',
+    contexts: [...new Set(checks.map(c => c.context))],
+    checks,
+  }
+}
+
+async function fetchHeadCiEvidenceWorker(
+  repoPath: string,
+  headSha: string,
+  github: GitHubRestHelper,
+): Promise<{
+  checkRuns: AdvisoryCheckRunInput[]
+  commitStatuses: AdvisoryCommitStatusInput[]
+  readComplete: boolean
+}> {
+  const encodedSha = encodeURIComponent(headSha)
+  let readComplete = true
+
+  const checkRuns: AdvisoryCheckRunInput[] = []
+  let checkRunsComplete = false
+  let seenCheckRuns = 0
+  for (let page = 1; page <= MAX_CI_READ_PAGES; page++) {
+    const pageRes = await github.request('read', `${repoPath}/commits/${encodedSha}/check-runs?per_page=100&page=${page}`)
+    if (pageRes._tag === 'Err')
+      break
+    const body = githubObject(pageRes.value.data)
+    if (!body || !Array.isArray(body.check_runs))
+      break
+    for (const rawRun of body.check_runs) {
+      const run = githubObject(rawRun)
+      if (!run || typeof run.name !== 'string' || typeof run.status !== 'string')
+        continue
+      const runAppId = parseRequiredAppId(githubObject(run.app)?.id)
+      checkRuns.push({
+        name: run.name,
+        status: run.status,
+        conclusion: typeof run.conclusion === 'string' ? run.conclusion : null,
+        ...(runAppId !== undefined ? { appId: runAppId } : {}),
+      })
+    }
+    seenCheckRuns += body.check_runs.length
+    const totalCount = typeof body.total_count === 'number' ? body.total_count : undefined
+    if (totalCount !== undefined) {
+      if (seenCheckRuns >= totalCount) {
+        checkRunsComplete = true
+        break
+      }
+      if (body.check_runs.length === 0)
+        break
+    }
+    else if (body.check_runs.length < 100) {
+      checkRunsComplete = true
+      break
+    }
+  }
+  if (!checkRunsComplete)
+    readComplete = false
+
+  const commitStatuses: AdvisoryCommitStatusInput[] = []
+  let statusesComplete = false
+  let seenStatuses = 0
+  for (let page = 1; page <= MAX_CI_READ_PAGES; page++) {
+    const statusRes = await github.request('statuses_read', `${repoPath}/commits/${encodedSha}/status?per_page=100&page=${page}`)
+    if (statusRes._tag === 'Err')
+      break
+    const statusBody = githubObject(statusRes.value.data)
+    if (!statusBody || !Array.isArray(statusBody.statuses))
+      break
+    for (const rawStatus of statusBody.statuses) {
+      const status = githubObject(rawStatus)
+      if (!status || typeof status.context !== 'string' || typeof status.state !== 'string')
+        continue
+      commitStatuses.push({ context: status.context, state: status.state })
+    }
+    seenStatuses += statusBody.statuses.length
+    const totalCount = typeof statusBody.total_count === 'number' ? statusBody.total_count : undefined
+    if (totalCount !== undefined) {
+      if (seenStatuses >= totalCount) {
+        statusesComplete = true
+        break
+      }
+      if (statusBody.statuses.length === 0)
+        break
+    }
+    else if (statusBody.statuses.length < 100) {
+      statusesComplete = true
+      break
+    }
+  }
+  if (!statusesComplete)
+    readComplete = false
+
+  return { checkRuns, commitStatuses, readComplete }
+}
+
+function parseTrustedWebhookPolicy(rawYaml: string | undefined): {
+  autoMergeEnabled: boolean
+  mergeRiskPolicy?: MergeRiskPolicy
+  protectedPaths?: string[]
+} {
+  if (!rawYaml || !rawYaml.trim())
+    return { autoMergeEnabled: false }
+  let parsed: unknown
+  try {
+    parsed = parseYaml(rawYaml)
+  }
+  catch {
+    return { autoMergeEnabled: false }
+  }
+  const obj = githubObject(parsed)
+  if (!obj)
+    return { autoMergeEnabled: false }
+  const policyRes = parseReviewPolicyYaml(rawYaml)
+  const mergeRiskPolicy = policyRes._tag === 'Ok' ? policyRes.value.mergeRisk : undefined
+  const protectedPaths = Array.isArray(obj.protectedPaths)
+    ? obj.protectedPaths.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : undefined
+  return {
+    autoMergeEnabled: obj.autoMerge === true,
+    ...(mergeRiskPolicy !== undefined ? { mergeRiskPolicy } : {}),
+    ...(protectedPaths && protectedPaths.length > 0 ? { protectedPaths } : {}),
+  }
+}
+
+async function fetchBoundedPullRequestDiff(options: {
+  owner: string
+  name: string
+  prNumber: number
+  token: string
+  apiUrl: string
+  fetchFn: typeof globalThis.fetch
+}): Promise<string | undefined> {
+  let response: Response
+  try {
+    response = await options.fetchFn(
+      `${options.apiUrl}/repos/${encodeURIComponent(options.owner)}/${encodeURIComponent(options.name)}/pulls/${options.prNumber}`,
+      {
+        method: 'GET',
+        headers: {
+          'authorization': `Bearer ${options.token}`,
+          'accept': 'application/vnd.github.v3.diff',
+          'user-agent': 'pulld-relay',
+          'x-github-api-version': '2022-11-28',
+        },
+      },
+    )
+  }
+  catch {
+    return undefined
+  }
+  if (!response.ok || !response.body)
+    return undefined
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let out = ''
+  let bytesRead = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done)
+        break
+      if (bytesRead + value.byteLength > MAX_WEBHOOK_PR_DIFF_BYTES) {
+        const remaining = MAX_WEBHOOK_PR_DIFF_BYTES - bytesRead
+        if (remaining > 0)
+          out += decoder.decode(value.subarray(0, remaining), { stream: false })
+        await reader.cancel().catch(() => {
+          // Diff byte budget reached; ignore cancel errors.
+        })
+        break
+      }
+      bytesRead += value.byteLength
+      out += decoder.decode(value, { stream: true })
+    }
+  }
+  catch {
+    return undefined
+  }
+  finally {
+    reader.releaseLock()
+  }
+  return out.length > 0 ? out : undefined
+}
+
 /**
- * Prepares a Plane 1 advisory JobSpec (Check Run + GraphQL default-branch trusted overlay +
- * lazy codeload snapshot metadata) for enqueueing in `BridgeRelay`.
+ * Prepares a Plane 1 advisory JobSpec (Check Run + GraphQL base-pinned trusted overlay +
+ * lazy codeload snapshot metadata + PR diff context) for enqueueing in `BridgeRelay`.
  */
 export async function preparePlane1WebhookJob(options: {
   event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' | 'CommentCommand' | 'ReviewCommentReply' | 'TriageIssue' }>
@@ -388,25 +653,42 @@ export async function preparePlane1WebhookJob(options: {
   if (readTokenRes._tag === 'Err')
     return readTokenRes
 
+  // Pin trusted rule loading to the PR's target base commit/branch when reviewing a pull request.
+  const pinnedRuleRef = options.event._tag === 'ReviewPr'
+    ? (options.event.baseSha ?? options.event.baseRef)
+    : undefined
+
   const overlayRes = await fetchTrustedDefaultBranchRules({
     owner: options.event.owner,
     name: options.event.name,
     token: readTokenRes.value.token,
+    ...(pinnedRuleRef ? { ref: pinnedRuleRef } : {}),
     apiUrl,
     fetch: fetchFn,
   })
   const overlayFiles: Record<string, string> = overlayRes._tag === 'Ok' ? overlayRes.value.files : {}
   const defaultBranch = overlayRes._tag === 'Ok' ? overlayRes.value.defaultBranch : 'main'
   const overlayJson: JsonObject = { ...overlayFiles }
+  const trustedPolicyYaml = overlayFiles['.pulld.yaml']
 
   if (options.event._tag === 'ReviewPr') {
-    const checkRunId = await createReviewCheckRun({
-      repo: options.event.repo,
-      headSha: options.event.headSha,
-      appAuth: options.appAuth,
-      apiUrl,
-      fetchFn,
-    })
+    const [checkRunId, prDiff] = await Promise.all([
+      createReviewCheckRun({
+        repo: options.event.repo,
+        headSha: options.event.headSha,
+        appAuth: options.appAuth,
+        apiUrl,
+        fetchFn,
+      }),
+      fetchBoundedPullRequestDiff({
+        owner: options.event.owner,
+        name: options.event.name,
+        prNumber: options.event.prNumber,
+        token: readTokenRes.value.token,
+        apiUrl,
+        fetchFn,
+      }),
+    ])
 
     const snapshotId = `snap_wh_${fragment}`
     const snapParams = new URLSearchParams({ jobId })
@@ -414,12 +696,21 @@ export async function preparePlane1WebhookJob(options: {
       snapParams.set('pool', options.pool)
     const snapshotUrl = `${options.origin}/v1/snapshots/${encodeURIComponent(snapshotId)}?${snapParams.toString()}`
 
-    const baseAllowed = options.event.isFork
+    const parsedPolicy = parseTrustedWebhookPolicy(trustedPolicyYaml)
+    const baseAllowed = (options.event.isFork || options.autoMergePaused || !parsedPolicy.autoMergeEnabled)
       ? (['post_review', 'comment'] as SafeOutputType[])
-      : options.autoMergePaused
-        ? (['post_review', 'comment'] as SafeOutputType[])
-        : options.event.allowedOutputs
+      : options.event.allowedOutputs
     const allowedOutputs = clampAllowedOutputsForTrustTier(baseAllowed, options.event.trustTier)
+
+    const prContext: JsonObject = {
+      eventName: 'pull_request',
+      prNumber: options.event.prNumber,
+      baseRef: options.event.baseRef,
+      headSha: options.event.headSha,
+      isFork: options.event.isFork,
+      ...(options.event.baseSha !== undefined ? { baseSha: options.event.baseSha } : {}),
+      ...(prDiff !== undefined ? { diff: prDiff } : {}),
+    }
 
     const spec: JobSpec = {
       id: jobId,
@@ -451,6 +742,8 @@ export async function preparePlane1WebhookJob(options: {
         deliveryId: options.deliveryId,
         stripTopLevelDir: true,
         trustedOverlay: overlayJson,
+        prContext,
+        ...(prDiff !== undefined ? { prDiff } : {}),
         ...(checkRunId !== undefined ? { checkRunId } : {}),
         ...(options.event.isFork ? { isFork: true } : {}),
         ...(options.event.baseSha !== undefined ? { baseSha: options.event.baseSha } : {}),
@@ -462,6 +755,8 @@ export async function preparePlane1WebhookJob(options: {
       allowedOutputs,
       ...(checkRunId !== undefined ? { checkRunId } : {}),
       isFork: options.event.isFork,
+      ...(options.event.baseSha !== undefined ? { baseSha: options.event.baseSha } : {}),
+      ...(trustedPolicyYaml !== undefined ? { trustedPolicyYaml } : {}),
       lazySnapshot: {
         snapshotId,
         jobId,
@@ -692,8 +987,10 @@ export async function publishWebhookJobOutputs(options: {
     fetch: fetchFn,
   })
 
+  const parsedPolicy = parseTrustedWebhookPolicy(options.record.trustedPolicyYaml)
+
   const allowedSet = new Set<SafeOutputType>(options.record.allowedOutputs)
-  if (options.record.isFork || options.autoMergePaused)
+  if (options.record.isFork || options.autoMergePaused || !parsedPolicy.autoMergeEnabled)
     allowedSet.delete('enable_auto_merge')
   // Plane 1 Worker never executes local git patch publication.
   allowedSet.delete('propose_patch')
@@ -709,7 +1006,10 @@ export async function publishWebhookJobOutputs(options: {
     appAuth: options.appAuth,
     ...(allowedTargetNumbers.length > 0 ? { allowedTargetNumbers } : {}),
     ...(options.record.baseRef ? { baseRef: options.record.baseRef } : {}),
+    ...(options.record.baseSha ? { baseSha: options.record.baseSha } : {}),
     ...(options.record.headSha ? { headSha: options.record.headSha } : {}),
+    ...(parsedPolicy.mergeRiskPolicy ? { mergeRiskPolicy: parsedPolicy.mergeRiskPolicy } : {}),
+    ...(parsedPolicy.protectedPaths ? { protectedPaths: parsedPolicy.protectedPaths } : {}),
     jobId: options.record.jobId,
     apiUrl,
     fetch: fetchFn,
@@ -745,11 +1045,12 @@ export async function publishWebhookJobOutputs(options: {
     return unwrapGraphqlResponse(res.value.data)
   }
 
+  const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
   const ctx: PublisherContext = {
     options: publisherOptions,
     owner: parsedRepo.value.owner,
     name: parsedRepo.value.name,
-    repoPath: `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`,
+    repoPath,
     marker: formatIdempotencyMarker(`job-${options.record.jobId}`),
     github,
     githubGraphql,
@@ -760,14 +1061,26 @@ export async function publishWebhookJobOutputs(options: {
 
   const published: PublishedOutput[] = []
   let hasBlockingFindings = false
+  let publishedPostReview = false
+  const deferredAutoMerge: Array<Extract<SafeOutputProposal, { type: 'enable_auto_merge' }>> = []
 
   if (options.status === 'succeeded') {
     for (const rawProposal of options.proposals) {
       if (!allowedSet.has(rawProposal.type))
         continue
       const proposal = scrubProposal(rawProposal)
-      if (proposal.type === 'post_review' && proposal.findings?.some(f => f.severity === 'critical' || f.severity === 'high'))
-        hasBlockingFindings = true
+      if (proposal.type === 'enable_auto_merge') {
+        deferredAutoMerge.push(proposal)
+        continue
+      }
+      if (proposal.type === 'post_review') {
+        const blocksByFinding = proposal.findings?.some(f => isBlockingFinding(f)) === true
+        const blocksByDecision = proposal.event === 'REQUEST_CHANGES'
+          || proposal.visionFit === 'Misaligned'
+          || proposal.scopeFit === 'WrongPremise'
+        if (blocksByFinding || blocksByDecision)
+          hasBlockingFindings = true
+      }
 
       let res: Result<PublishedOutput, TaskFailure> | null = null
       switch (proposal.type) {
@@ -797,10 +1110,6 @@ export async function publishWebhookJobOutputs(options: {
         case 'upsert_issue':
           res = await publishUpsertIssue(ctx, proposal)
           break
-        case 'enable_auto_merge':
-          if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.prNumber))
-            res = await publishEnableAutoMerge(ctx, proposal)
-          break
         case 'update_pr':
           if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.prNumber))
             res = await publishUpdatePr(ctx, proposal)
@@ -809,28 +1118,78 @@ export async function publishWebhookJobOutputs(options: {
           break
       }
 
-      if (res && res._tag === 'Ok')
+      if (res && res._tag === 'Ok') {
         published.push(res.value)
+        if (res.value.type === 'post_review')
+          publishedPostReview = true
+      }
+    }
+
+    // Gate enable_auto_merge strictly behind: clean published review, trusted policy opt-in,
+    // circuit breaker open, and full passing required CI on headSha.
+    if (
+      deferredAutoMerge.length > 0
+      && publishedPostReview
+      && !hasBlockingFindings
+      && !options.record.isFork
+      && !options.autoMergePaused
+      && parsedPolicy.autoMergeEnabled
+      && parsedPolicy.mergeRiskPolicy !== undefined
+      && options.record.headSha
+      && options.record.baseRef
+    ) {
+      const [requiredContexts, headEvidence] = await Promise.all([
+        fetchRequiredContextsWorker(repoPath, options.record.baseRef, github),
+        fetchHeadCiEvidenceWorker(repoPath, options.record.headSha, github),
+      ])
+      const ci = evaluateHeadCiStatus({
+        checkRuns: headEvidence.checkRuns,
+        commitStatuses: headEvidence.commitStatuses,
+        requiredContexts,
+        readComplete: headEvidence.readComplete,
+      })
+      if (
+        ci.status === 'passed'
+        && ci.hasExternalCi
+        && headEvidence.readComplete
+        && requiredContexts._tag === 'Known'
+      ) {
+        for (const autoMergeProposal of deferredAutoMerge) {
+          if (allowedTargetNumbers.length > 0 && !allowedTargetNumbers.includes(autoMergeProposal.prNumber))
+            continue
+          const amRes = await publishEnableAutoMerge(ctx, autoMergeProposal)
+          if (amRes._tag === 'Ok')
+            published.push(amRes.value)
+        }
+      }
     }
   }
 
   if (options.record.checkRunId !== undefined) {
+    const expectsReview = options.record.prNumber !== undefined && options.record.allowedOutputs.includes('post_review')
+    const missingRequiredReview = options.status === 'succeeded' && expectsReview && !publishedPostReview
     const conclusion = options.status === 'cancelled'
       ? 'cancelled'
+      : (options.status === 'failed' || missingRequiredReview)
+          ? 'failure'
+          : hasBlockingFindings
+            ? 'action_required'
+            : 'success'
+    const title = options.status === 'cancelled'
+      ? '⚪ Review cancelled'
       : options.status === 'failed'
-        ? 'failure'
-        : hasBlockingFindings
-          ? 'action_required'
-          : 'success'
-    const title = options.status === 'succeeded'
-      ? (hasBlockingFindings ? '🟠 Findings require attention' : '🟢 Review complete')
-      : options.status === 'cancelled'
-        ? '⚪ Review cancelled'
-        : '🔴 Review failed'
-    const summary = options.message
-      || (published.length > 0
-        ? `Published ${published.length} safe output(s).`
-        : `Job finished with status ${options.status}.`)
+        ? '🔴 Review failed'
+        : missingRequiredReview
+          ? '🔴 Review incomplete'
+          : hasBlockingFindings
+            ? '🟠 Findings require attention'
+            : '🟢 Review complete'
+    const summary = missingRequiredReview
+      ? 'Review job finished without publishing a valid post_review output.'
+      : options.message
+        || (published.length > 0
+          ? `Published ${published.length} safe output(s).`
+          : `Job finished with status ${options.status}.`)
     await completeReviewCheckRun({
       repo: options.record.repo,
       checkRunId: options.record.checkRunId,
@@ -848,7 +1207,8 @@ export async function publishWebhookJobOutputs(options: {
 
 /**
  * Reactively updates `pulld:*` PR status labels when a `check_suite.completed` webhook arrives,
- * replacing 4-minute Actions polling loops.
+ * recomputing full required CI contexts, check runs, and commit statuses across the PR head
+ * before ever marking a PR `pulld:ready` or clearing `pulld:blocked`.
  */
 export async function handleCheckSuiteCompletedWebhook(options: {
   event: Extract<ClassifiedWebhookEvent, { _tag: 'CheckSuiteCompleted' }>
@@ -894,34 +1254,68 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       : ''
     if (headRepo.toLowerCase() !== options.event.repo.toLowerCase())
       continue
+    const baseRef = typeof githubObject(pr.base)?.ref === 'string' ? String(githubObject(pr.base)?.ref).trim() : ''
+    if (!baseRef)
+      continue
+    const mergeSha = typeof pr.merge_commit_sha === 'string' && /^[a-f\d]{40}$/i.test(pr.merge_commit_sha)
+      ? pr.merge_commit_sha
+      : undefined
+
+    const [requiredContexts, headEvidence, mergeEvidence, commentsRes] = await Promise.all([
+      fetchRequiredContextsWorker(repoPath, baseRef, github),
+      fetchHeadCiEvidenceWorker(repoPath, options.event.headSha, github),
+      mergeSha && mergeSha.toLowerCase() !== options.event.headSha.toLowerCase()
+        ? fetchHeadCiEvidenceWorker(repoPath, mergeSha, github)
+        : Promise.resolve(undefined),
+      github.request('read', `${repoPath}/issues/${prNumber}/comments?per_page=100`),
+    ])
+
+    let verdict: string | undefined
+    if (commentsRes._tag === 'Ok' && Array.isArray(commentsRes.value.data)) {
+      const marker = formatOverviewMarker(prNumber)
+      const overview = commentsRes.value.data
+        .map(githubObject)
+        .find(item =>
+          item !== null
+          && typeof item.body === 'string'
+          && item.body.includes(marker)
+          && isTrustedBotAuthor(item, trustOptions),
+        )
+      const overviewBody = typeof overview?.body === 'string' ? overview.body : ''
+      if (overviewBody && extractReviewedSha(overviewBody)?.toLowerCase() === options.event.headSha.toLowerCase())
+        verdict = extractStatusHeadline(overviewBody)?.split(' · ')[0]
+    }
+
+    const useMergeEvidence = mergeEvidence !== undefined
+      && (mergeEvidence.checkRuns.length > 0 || mergeEvidence.commitStatuses.length > 0)
+    const activeEvidence = useMergeEvidence ? mergeEvidence : headEvidence
+    const readComplete = activeEvidence.readComplete && (mergeEvidence === undefined || mergeEvidence.readComplete)
+    const ci = evaluateHeadCiStatus({
+      checkRuns: activeEvidence.checkRuns,
+      commitStatuses: activeEvidence.commitStatuses,
+      requiredContexts,
+      readComplete,
+    })
 
     let nextLabel: PulldStatusLabel | null = null
-    if (options.event.conclusion && FAILED_CHECK_SUITE_CONCLUSIONS.has(options.event.conclusion)) {
+    if (verdict === 'Blocked' || verdict === 'Changes needed' || verdict === 'Dismissal recommended' || ci.status === 'failed') {
       nextLabel = 'pulld:blocked'
     }
-    else if (options.event.conclusion === 'success') {
-      const commentsRes = await github.request('read', `${repoPath}/issues/${prNumber}/comments?per_page=100`)
-      if (commentsRes._tag === 'Ok' && Array.isArray(commentsRes.value.data)) {
-        const marker = formatOverviewMarker(prNumber)
-        const overview = commentsRes.value.data
-          .map(githubObject)
-          .find(item =>
-            item !== null
-            && typeof item.body === 'string'
-            && item.body.includes(marker)
-            && isTrustedBotAuthor(item, trustOptions),
-          )
-        const overviewBody = typeof overview?.body === 'string' ? overview.body : ''
-        if (overviewBody && extractReviewedSha(overviewBody)?.toLowerCase() === options.event.headSha.toLowerCase()) {
-          const verdict = extractStatusHeadline(overviewBody)?.split(' · ')[0]
-          if (verdict === 'Blocked' || verdict === 'Changes needed' || verdict === 'Dismissal recommended')
-            nextLabel = 'pulld:blocked'
-          else if (verdict === 'Ready')
-            nextLabel = 'pulld:ready'
-          else if (verdict === 'Review' || verdict === 'Delicate')
-            nextLabel = 'pulld:needs-review'
-        }
-      }
+    else if (verdict === undefined) {
+      // Never mark Ready or remove labels without a matching same-head Pulld review verdict.
+      continue
+    }
+    else if (!readComplete || requiredContexts._tag === 'Unknown') {
+      nextLabel = 'pulld:needs-review'
+    }
+    else if (ci.status === 'pending' || !ci.hasExternalCi) {
+      nextLabel = verdict === 'Ready' ? 'pulld:working' : 'pulld:needs-review'
+    }
+    else if (ci.status === 'passed') {
+      if (verdict === 'Ready')
+        nextLabel = 'pulld:ready'
+      else if (verdict === 'Review' || verdict === 'Delicate')
+        nextLabel = 'pulld:needs-review'
     }
 
     if (!nextLabel)

@@ -4,13 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: Plane 2 execution action (repair, implement, or run).
+        description: Plane 2 execution action (repair, fix_finding, implement, verify_patch, or run).
         required: true
         default: repair
         type: choice
         options:
           - repair
+          - fix_finding
           - implement
+          - verify_patch
           - run
       pr_number:
         description: Optional target pull request number for verified repair patches.
@@ -164,6 +166,125 @@ jobs:
           echo "bundle_sha256=${BUNDLE_SHA256}" >> "$GITHUB_OUTPUT"
           chmod -R a-w "$PULLD_ACTION_DIR"
 
+      - name: Resolve Plane 2 action inputs
+        id: plane2
+        shell: bash
+        env:
+          PLANE2_ACTION: ${{ inputs.action }}
+          PLANE2_PR_NUMBER: ${{ inputs.pr_number }}
+          PLANE2_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          PLANE2_FINDING: ${{ inputs.finding }}
+          PLANE2_ACTOR: ${{ inputs.actor }}
+          PLANE2_DELIVERY_ID: ${{ inputs.delivery_id }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const action = (process.env.PLANE2_ACTION || "").trim();
+            const prNumber = (process.env.PLANE2_PR_NUMBER || "").trim();
+            const issueNumber = (process.env.PLANE2_ISSUE_NUMBER || "").trim();
+            const finding = (process.env.PLANE2_FINDING || "").trim();
+            const actor = (process.env.PLANE2_ACTOR || "").trim();
+            const deliveryId = (process.env.PLANE2_DELIVERY_ID || "").trim();
+
+            const validActions = new Set(["repair", "fix_finding", "implement", "verify_patch", "run"]);
+            if (!validActions.has(action)) {
+              console.error(`::error::Unsupported Plane 2 action: "${action}".`);
+              process.exit(1);
+            }
+            if (prNumber && !/^[1-9][0-9]*$/.test(prNumber)) {
+              console.error(`::error::Invalid pr_number: "${prNumber}".`);
+              process.exit(1);
+            }
+            if (issueNumber && !/^[1-9][0-9]*$/.test(issueNumber)) {
+              console.error(`::error::Invalid issue_number: "${issueNumber}".`);
+              process.exit(1);
+            }
+            if (finding && !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(finding)) {
+              console.error(`::error::Invalid finding identifier: "${finding}".`);
+              process.exit(1);
+            }
+            if (actor && !/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/.test(actor)) {
+              console.error(`::error::Invalid actor login: "${actor}".`);
+              process.exit(1);
+            }
+            if (deliveryId && !/^[a-zA-Z0-9._:-]{1,128}$/.test(deliveryId)) {
+              console.error(`::error::Invalid delivery_id: "${deliveryId}".`);
+              process.exit(1);
+            }
+
+            if ((action === "repair" || action === "fix_finding" || action === "verify_patch") && !prNumber) {
+              console.error(`::error::Plane 2 action "${action}" requires a target pr_number.`);
+              process.exit(1);
+            }
+            if (action === "implement" && !issueNumber && !prNumber) {
+              console.error("::error::Plane 2 action \"implement\" requires issue_number or pr_number.");
+              process.exit(1);
+            }
+
+            let prompt = "";
+            let allowedOutputs = "propose_patch,comment";
+            let trigger = "manual";
+            let allowPush = "false";
+
+            if (action === "repair") {
+              trigger = "repair";
+              allowedOutputs = "propose_patch,comment";
+              allowPush = "true";
+              prompt = finding
+                ? `Repair pull request #${prNumber} to resolve finding \`${finding}\` with minimal, verified changes and explain the fix.`
+                : `Repair pull request #${prNumber} to resolve blocking review findings or failing checks with minimal, verified changes.`;
+            } else if (action === "fix_finding") {
+              trigger = "repair";
+              allowedOutputs = "propose_patch,comment";
+              allowPush = "true";
+              prompt = finding
+                ? `Fix review finding \`${finding}\` on pull request #${prNumber} with minimal, verified changes.`
+                : `Fix the reported review findings on pull request #${prNumber} with minimal, verified changes.`;
+            } else if (action === "verify_patch") {
+              trigger = "repair";
+              allowedOutputs = "propose_patch,comment";
+              allowPush = "false";
+              prompt = `Verify the patch on pull request #${prNumber}, resolve any failing checks or regressions, and report the verification outcome.`;
+            } else if (action === "implement") {
+              trigger = "manual";
+              allowedOutputs = "propose_patch,comment";
+              allowPush = "false";
+              prompt = issueNumber
+                ? `Implement issue #${issueNumber} with minimal, verified changes and tests.`
+                : `Implement the requested changes for pull request #${prNumber} with minimal, verified changes and tests.`;
+            } else {
+              trigger = "manual";
+              allowedOutputs = "comment,post_review,propose_patch";
+              allowPush = "false";
+              const target = prNumber ? ` for pull request #${prNumber}` : (issueNumber ? ` for issue #${issueNumber}` : "");
+              prompt = finding
+                ? `Run Plane 2 workflow \`${finding}\`${target} and report the verified result.`
+                : `Run the requested Plane 2 execution task${target} and report the verified result.`;
+            }
+
+            const metadata = {
+              plane: 2,
+              plane2Action: action,
+              ...(finding ? { finding } : {}),
+              ...(actor ? { actor } : {}),
+              ...(deliveryId ? { deliveryId } : {}),
+            };
+
+            const outPath = process.env.GITHUB_OUTPUT;
+            const writeOut = (key, value) => {
+              const delim = `PULLD_EOF_${key}_${process.pid}`;
+              fs.appendFileSync(outPath, `${key}<<${delim}\n${value}\n${delim}\n`);
+            };
+            writeOut("prompt", prompt);
+            writeOut("allowed_outputs", allowedOutputs);
+            writeOut("trigger", trigger);
+            writeOut("allow_push", allowPush);
+            writeOut("pr_number", prNumber);
+            writeOut("issue_number", issueNumber);
+            writeOut("metadata_json", JSON.stringify(metadata));
+          '
+
       - name: Run Pulld Plane 2 Execution
         shell: bash
         env:
@@ -171,20 +292,20 @@ jobs:
           EXPECTED_BUNDLE_SHA256: ${{ steps.pulld-runtime.outputs.bundle_sha256 }}
           PULLD_HEAD_SHA: ${{ steps.pr_meta.outputs.head_sha }}
           PULLD_BASE_REF: ${{ steps.pr_meta.outputs.base_ref }}
-          PULLD_PLANE2_ACTION: ${{ inputs.action }}
-          PULLD_PLANE2_PR_NUMBER: ${{ inputs.pr_number }}
-          PULLD_PLANE2_ISSUE_NUMBER: ${{ inputs.issue_number }}
-          PULLD_PLANE2_FINDING: ${{ inputs.finding }}
-          PULLD_PLANE2_ACTOR: ${{ inputs.actor }}
-          PULLD_PLANE2_DELIVERY_ID: ${{ inputs.delivery_id }}
           GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN || github.token }}
           INPUT_RELAY_URL: ${{ vars.PULLD_RELAY_URL }}
+          INPUT_PROMPT: ${{ steps.plane2.outputs.prompt }}
+          INPUT_ALLOWED_OUTPUTS: ${{ steps.plane2.outputs.allowed_outputs }}
+          INPUT_TRIGGER: ${{ steps.plane2.outputs.trigger }}
+          INPUT_PR_NUMBER: ${{ steps.plane2.outputs.pr_number }}
+          INPUT_ISSUE_NUMBER: ${{ steps.plane2.outputs.issue_number }}
+          INPUT_METADATA_JSON: ${{ steps.plane2.outputs.metadata_json }}
           INPUT_AGENT: ${{ inputs.agent }}
           INPUT_MODEL: ${{ inputs.model }}
           INPUT_TRUST_TIER: trusted
           INPUT_VERIFY: ${{ inputs.verify }}
           INPUT_REQUIRE_BWRAP: 'true'
-          INPUT_ALLOW_PUSH_TO_PR_BRANCH: ${{ inputs.action == 'repair' && 'true' || 'false' }}
+          INPUT_ALLOW_PUSH_TO_PR_BRANCH: ${{ steps.plane2.outputs.allow_push }}
           INPUT_APP_ID: ${{ vars.PULLD_APP_ID }}
           INPUT_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
           INPUT_AI_POLICY_URL: ${{ vars.PULLD_AI_POLICY_URL }}

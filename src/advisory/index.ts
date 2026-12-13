@@ -809,3 +809,156 @@ export async function fetchTrustedDefaultBranchRules(
     files,
   })
 }
+
+export type AdvisoryCiStatus = 'passed' | 'failed' | 'pending'
+
+export interface AdvisoryCheckRunInput {
+  name: string
+  status: string
+  conclusion: string | null
+  appId?: number | null
+}
+
+export interface AdvisoryCommitStatusInput {
+  context: string
+  state: string
+}
+
+export interface AdvisoryRequiredCheckSpec {
+  context: string
+  appId?: number
+}
+
+export type AdvisoryRequiredContextsRead
+  = | { _tag: 'Known', contexts: readonly string[], checks?: readonly AdvisoryRequiredCheckSpec[] }
+    | { _tag: 'Unknown', reason: string }
+
+export interface AdvisoryCiAssessment {
+  status: AdvisoryCiStatus
+  hasExternalCi: boolean
+}
+
+const ADVISORY_FAILING_CONCLUSIONS = new Set([
+  'failure',
+  'timed_out',
+  'cancelled',
+  'action_required',
+  'startup_failure',
+  'stale',
+])
+const ADVISORY_PASSING_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
+const ADVISORY_PULLD_OWNED_CONTEXTS = new Set([
+  'pulld',
+  'pulld / review',
+  'pulld / repair',
+  'pulld / verify',
+  'review / pulld',
+])
+
+function isPulldOwnedContext(name: string): boolean {
+  return ADVISORY_PULLD_OWNED_CONTEXTS.has(name.trim().toLowerCase())
+}
+
+function checkRunMatchesRequired(
+  run: { name: string, appId?: number | null },
+  spec: AdvisoryRequiredCheckSpec,
+): boolean {
+  if (run.name.trim() !== spec.context)
+    return false
+  if (spec.appId === undefined)
+    return true
+  return typeof run.appId === 'number' && run.appId === spec.appId
+}
+
+/**
+ * Pure, runtime-agnostic full head CI evaluator across all check runs, commit statuses,
+ * and required branch protection / ruleset contexts. Fails closed whenever required contexts
+ * are unknown, reads are incomplete, or any required/external check is pending or failed.
+ */
+export function evaluateHeadCiStatus(input: {
+  checkRuns: readonly AdvisoryCheckRunInput[]
+  commitStatuses?: readonly AdvisoryCommitStatusInput[]
+  requiredContexts: AdvisoryRequiredContextsRead
+  readComplete?: boolean
+  excludePulld?: boolean
+}): AdvisoryCiAssessment {
+  const excludePulld = input.excludePulld ?? true
+  const rawRequired: readonly AdvisoryRequiredCheckSpec[] = input.requiredContexts._tag === 'Known'
+    ? (input.requiredContexts.checks ?? input.requiredContexts.contexts.map(context => ({ context })))
+    : []
+  const enforcedRequired = rawRequired.filter(spec =>
+    spec.context.trim().length > 0 && !(excludePulld && isPulldOwnedContext(spec.context)),
+  )
+  const requiredNames = new Set(enforcedRequired.map(spec => spec.context.trim()))
+
+  const include = (name: string): boolean => {
+    const trimmed = name.trim()
+    if (!trimmed)
+      return false
+    if (requiredNames.has(trimmed))
+      return true
+    return !(excludePulld && isPulldOwnedContext(trimmed))
+  }
+
+  const relevantRuns = input.checkRuns.filter(run => include(run.name))
+  const relevantStatuses = (input.commitStatuses ?? []).filter(status => include(status.context))
+  const hasExternalCi = relevantRuns.some(run => !isPulldOwnedContext(run.name)) || relevantStatuses.length > 0
+
+  const passingRuns: Array<{ name: string, appId?: number | null }> = []
+  const unresolvedRuns: Array<{ name: string, appId?: number | null }> = []
+  const passingStatuses: Array<{ context: string }> = []
+  const unresolvedStatuses: Array<{ context: string }> = []
+
+  let hasPending = input.requiredContexts._tag === 'Unknown' || input.readComplete === false
+  if (relevantRuns.length === 0 && relevantStatuses.length === 0)
+    hasPending = true
+
+  for (const run of relevantRuns) {
+    const status = run.status.trim().toLowerCase()
+    const conclusion = run.conclusion?.trim().toLowerCase() ?? ''
+    if (status === 'completed') {
+      if (ADVISORY_FAILING_CONCLUSIONS.has(conclusion))
+        return { status: 'failed', hasExternalCi }
+      if (ADVISORY_PASSING_CONCLUSIONS.has(conclusion)) {
+        passingRuns.push(run)
+      }
+      else {
+        hasPending = true
+        unresolvedRuns.push(run)
+      }
+    }
+    else {
+      hasPending = true
+      unresolvedRuns.push(run)
+    }
+  }
+
+  for (const status of relevantStatuses) {
+    const state = status.state.trim().toLowerCase()
+    if (state === 'failure' || state === 'error')
+      return { status: 'failed', hasExternalCi }
+    if (state === 'success') {
+      passingStatuses.push(status)
+    }
+    else {
+      hasPending = true
+      unresolvedStatuses.push(status)
+    }
+  }
+
+  for (const spec of enforcedRequired) {
+    const hasPassing = passingRuns.some(run => checkRunMatchesRequired(run, spec))
+      || (spec.appId === undefined && passingStatuses.some(s => s.context.trim() === spec.context))
+    const hasUnresolved = unresolvedRuns.some(run => checkRunMatchesRequired(run, spec))
+      || (spec.appId === undefined && unresolvedStatuses.some(s => s.context.trim() === spec.context))
+    if (!hasPassing || hasUnresolved) {
+      hasPending = true
+      break
+    }
+  }
+
+  return {
+    status: hasPending ? 'pending' : 'passed',
+    hasExternalCi,
+  }
+}
