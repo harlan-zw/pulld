@@ -987,8 +987,11 @@ describe('structured post_review classification in observe mode', () => {
       omitBaseRef?: boolean
       allowedOutputs?: Array<'post_review' | 'comment' | 'enable_auto_merge'>
       liveBaseShaOverride?: string
+      omitPrMetaBaseSha?: boolean
+      includeEventPayload?: boolean
       eventPayloadBaseSha?: string
       rootYamlOnSecondBaseCommit?: string
+      nestedSecondBaseYaml?: { dir: string, content: string }
       nestedBaseYaml?: { dir: string, content: string }
       nestedWorkingTreeYaml?: { dir: string, content: string }
       prLabels?: string[]
@@ -1011,7 +1014,11 @@ describe('structured post_review classification in observe mode', () => {
       if (options.rootYamlOnSecondBaseCommit !== undefined) {
         execFileSync('git', ['checkout', '-b', 'live-base'], { cwd: repoDir, stdio: 'ignore' })
         await writeFile(join(repoDir, '.pulld.yaml'), options.rootYamlOnSecondBaseCommit, 'utf8')
-        execFileSync('git', ['add', '.pulld.yaml'], { cwd: repoDir, stdio: 'ignore' })
+        if (options.nestedSecondBaseYaml) {
+          await mkdir(join(repoDir, options.nestedSecondBaseYaml.dir), { recursive: true })
+          await writeFile(join(repoDir, options.nestedSecondBaseYaml.dir, '.pulld.yaml'), options.nestedSecondBaseYaml.content, 'utf8')
+        }
+        execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
         execFileSync('git', ['commit', '-m', 'chore: update policy on live base'], { cwd: repoDir, stdio: 'ignore' })
         liveBaseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
         // Leave local `main` pointing at the stale firstCommitSha (where enforce was enabled).
@@ -1049,7 +1056,7 @@ describe('structured post_review classification in observe mode', () => {
             state: 'open',
             node_id: 'PR_kwDO_29',
             mergeable_state: 'clean',
-            base: { ref: 'main', sha: liveBaseSha },
+            base: options.omitPrMetaBaseSha ? { ref: 'main' } : { ref: 'main', sha: liveBaseSha },
             head: { ref: 'feat/enforce', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
           }), { status: 200, headers: { 'content-type': 'application/json' } })
         }
@@ -1115,7 +1122,7 @@ describe('structured post_review classification in observe mode', () => {
         return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
       }
 
-      const eventPayload = (options.eventPayloadBaseSha !== undefined || options.prLabels !== undefined)
+      const eventPayload = (options.includeEventPayload === true || options.eventPayloadBaseSha !== undefined || options.prLabels !== undefined)
         ? {
             pull_request: {
               number: 29,
@@ -1740,6 +1747,62 @@ describe('structured post_review classification in observe mode', () => {
     expect(labelOptInNestedObserve.res._tag).toBe('Ok')
     expect(labelOptInNestedObserve.lastSubmittedPrompt).toContain('Emit enable_auto_merge only when zero blocking or advisory findings exist and mergeRiskFloor is Contained.')
     expect(labelOptInNestedObserve.lastSubmittedPrompt).not.toContain('soft-floor Reviewable within 2x limits')
+
+    // 17. Missing PR base SHA withholds Ready and blocks auto-merge even when local branch policy is readable.
+    const missingBaseShaBlocked = await runEnforceCase({
+      omitPrMetaBaseSha: true,
+      files: [
+        { filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/util.test.ts', status: 'modified', additions: 4, deletions: 0, patch: '@@ -1 +1 @@\n+t' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(missingBaseShaBlocked.res._tag).toBe('Ok')
+    expect(missingBaseShaBlocked.autoMergeGraphqlCalls).toBe(0)
+    expect(missingBaseShaBlocked.postedComments[0]).toContain('⚪ **Review** · policy unverified')
+    expect(missingBaseShaBlocked.postedComments[0]).not.toContain('🟢 **Ready**')
+
+    // 18. Nested policy error on verified base commit merges fallback strictest-wins without discarding verified root protectedPaths.
+    const invalidNestedKeepsVerifiedRootProtections = await runEnforceCase({
+      rootYamlOnSecondBaseCommit: 'preset: balanced\nautoMerge: true\nclassifierMode: observe\nprotectedPaths:\n  - "packages/vault/**"\n',
+      nestedSecondBaseYaml: { dir: 'packages/vault', content: 'preset: [broken\n' },
+      includeEventPayload: true,
+      files: [
+        { filename: 'packages/vault/secret.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'test/vault.test.ts', status: 'modified', additions: 4, deletions: 0, patch: '@@ -1 +1 @@\n+t' },
+      ],
+      proposals: [
+        {
+          type: 'post_review',
+          prNumber: 29,
+          event: 'COMMENT',
+          body: '',
+          comments: [],
+          findings: [],
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+        },
+        { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+      ],
+    })
+    expect(invalidNestedKeepsVerifiedRootProtections.res._tag).toBe('Ok')
+    expect(invalidNestedKeepsVerifiedRootProtections.autoMergeGraphqlCalls).toBe(0)
+    expect(invalidNestedKeepsVerifiedRootProtections.postedComments[0]).toContain('⚪ **Delicate**')
+    expect(invalidNestedKeepsVerifiedRootProtections.postedComments[0]).not.toContain('🟢 **Ready**')
   })
 })
 

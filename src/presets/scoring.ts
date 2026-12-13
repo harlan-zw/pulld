@@ -62,6 +62,10 @@ export interface PullRequestAssessmentInput {
   requiredCheckHung?: boolean
   /** True when the pull request includes or ran a targeted test for the changed behavior. */
   hasTargetedTest?: boolean
+  /**
+   * @deprecated No longer alters confidence calculation; kept optional for typed caller compatibility.
+   */
+  classifierRelaxedToContained?: boolean
   /** True when the diff is pure documentation/prose. */
   isProseOnly?: boolean
   /** Diff coverage completeness. */

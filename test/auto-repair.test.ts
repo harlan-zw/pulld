@@ -532,6 +532,7 @@ describe('runAction automatic repair handoff integration', () => {
       await writeFile(join(workspaceDir, 'src.txt'), 'hello\n', 'utf8')
       await execFileAsync('git', ['add', '.'], { cwd: workspaceDir })
       await execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'chore: init'], { cwd: workspaceDir })
+      const prBaseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspaceDir })).stdout.trim()
       await execFileAsync('git', ['remote', 'add', 'origin', bareRemoteDir], { cwd: workspaceDir })
       await execFileAsync('git', ['push', '-u', 'origin', 'main'], { cwd: workspaceDir })
       await execFileAsync('git', ['checkout', '-b', 'feat/token-fix'], { cwd: workspaceDir })
@@ -578,7 +579,7 @@ describe('runAction automatic repair handoff integration', () => {
             draft: false,
             html_url: 'https://github.com/harlan-zw/pulld/pull/55',
             head: { ref: 'feat/token-fix', sha: prHeadSha, repo: { full_name: 'harlan-zw/pulld' } },
-            base: { ref: 'main' },
+            base: { ref: 'main', sha: prBaseSha },
           }), { status: 200 })
         }
         if (method === 'POST' && url.endsWith('/graphql'))
@@ -613,7 +614,7 @@ describe('runAction automatic repair handoff integration', () => {
             number: 55,
             title: 'feat: token parser',
             head: { sha: prHeadSha, ref: 'feat/token-fix', repo: { full_name: 'harlan-zw/pulld' } },
-            base: { ref: 'main' },
+            base: { ref: 'main', sha: prBaseSha },
             labels: [],
           },
         },
@@ -1163,6 +1164,7 @@ describe('runAction automatic repair handoff integration', () => {
         )
         await execFileAsync('git', ['add', '.'], { cwd: workspaceDir })
         await execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'chore: init'], { cwd: workspaceDir })
+        const capBaseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspaceDir })).stdout.trim()
 
         const submittedJobs: Array<Record<string, unknown>> = []
         const logs: string[] = []
@@ -1205,7 +1207,7 @@ describe('runAction automatic repair handoff integration', () => {
               number: 66,
               title: 'feat: token fix',
               head: { sha: HEAD_SHA, ref: 'feat/token', repo: { full_name: 'harlan-zw/pulld' } },
-              base: { ref: 'main' },
+              base: { ref: 'main', sha: capBaseSha },
               labels: [],
             },
           },
