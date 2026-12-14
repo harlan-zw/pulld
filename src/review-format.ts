@@ -157,6 +157,11 @@ export interface CanonicalReviewInput {
   runUrl?: string
   policyUrl?: string
   disclosure?: string
+  commands?: readonly string[]
+  /** Suppresses the default pulldemon attribution line when a valid white-label license is active. */
+  hideBranding?: boolean
+  /** Replaces the default pulldemon attribution line when provided by a valid white-label license. */
+  customFooter?: string
   previousFixedSummaries?: readonly string[]
   showControls?: boolean
   dismissedFingerprints?: ReadonlySet<string>
@@ -180,6 +185,11 @@ export interface LegacyReviewInput {
   runUrl?: string
   policyUrl?: string
   disclosure?: string
+  commands?: readonly string[]
+  /** Suppresses the default pulldemon attribution line when a valid white-label license is active. */
+  hideBranding?: boolean
+  /** Replaces the default pulldemon attribution line when provided by a valid white-label license. */
+  customFooter?: string
   riskFlag?: ReviewRiskFlag
   repairLineage?: RepairLineageState
   /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
@@ -672,6 +682,27 @@ function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
   return trimmed
 }
 
+export const DEFAULT_ATTRIBUTION_FOOTER = '<sub>Reviewed locally via <a href="https://pulld.dev">pulldemon</a></sub>'
+
+export interface AttributionFooterOptions {
+  hideBranding?: boolean
+  customFooter?: string
+  disclosure?: string
+}
+
+/** Formats the single-line attribution footer for PR review summaries, respecting offline white-label licenses. */
+export function formatAttributionFooter(options: AttributionFooterOptions = {}): string {
+  const custom = cleanDisclosureText(options.customFooter)
+  if (custom.length > 0)
+    return `<sub>${custom}</sub>`
+  if (options.hideBranding === true)
+    return ''
+  const existingDisclosure = options.disclosure?.toLowerCase() ?? ''
+  if (existingDisclosure.includes('pulld.dev') || existingDisclosure.includes('pulldemon'))
+    return ''
+  return DEFAULT_ATTRIBUTION_FOOTER
+}
+
 /** Single subtle `<sub>` footer line at the bottom of a review comment or card. */
 export function formatReviewFooter(options: ReviewFooterOptions = {}): string {
   const base = cleanDisclosureText(options.disclosure) || 'pulld automated review'
@@ -1136,6 +1167,12 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     ...(input.runUrl ? { runUrl: input.runUrl } : {}),
     ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
     ...(input.disclosure ? { disclosure: input.disclosure } : {}),
+    ...(input.commands ? { commands: input.commands } : {}),
+  })
+  const attributionFooter = formatAttributionFooter({
+    ...(input.hideBranding === true ? { hideBranding: true } : {}),
+    ...(input.customFooter ? { customFooter: input.customFooter } : {}),
+    ...(input.disclosure ? { disclosure: input.disclosure } : {}),
   })
 
   const headerAndSummary: string[] = [
@@ -1148,6 +1185,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
   const below: string[] = [
     ...scoreBreakdownLines,
     footer,
+    ...(attributionFooter ? [attributionFooter] : []),
   ]
 
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
@@ -1234,6 +1272,12 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     ...(input.runUrl ? { runUrl: input.runUrl } : {}),
     ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
     ...(input.disclosure ? { disclosure: input.disclosure } : {}),
+    ...(input.commands ? { commands: input.commands } : {}),
+  })
+  const attributionFooter = formatAttributionFooter({
+    ...(input.hideBranding === true ? { hideBranding: true } : {}),
+    ...(input.customFooter ? { customFooter: input.customFooter } : {}),
+    ...(input.disclosure ? { disclosure: input.disclosure } : {}),
   })
 
   const cleanedBody = cleanText(input.body) || riskReason
@@ -1244,7 +1288,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
   })
 
   const headerLines = [...markers, status, '']
-  const footerLines = [footer]
+  const footerLines = [footer, ...(attributionFooter ? [attributionFooter] : [])]
   const notesBlock = commentNotes.length > 0
     ? [
         `<details><summary><b>${plural(commentNotes.length, 'inline note')}</b></summary>`,

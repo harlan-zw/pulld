@@ -62,15 +62,23 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 24
-      - name: Check Cloudflare deploy secrets
+      - name: Check Cloudflare deploy secrets and relay URL
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RELAY_URL: ${{ vars.PULLD_RELAY_URL }}
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo '::error::Set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets before deploying pulld-relay.'
             exit 1
           fi
+          case "$RELAY_URL" in
+            https://*) ;;
+            *)
+              echo '::error::Set the PULLD_RELAY_URL repository variable to an https:// URL before deploying pulld-relay.'
+              exit 1
+              ;;
+          esac
       - name: Install relay dependencies
         run: pnpm --dir relay install --ignore-workspace --frozen-lockfile --ignore-scripts
       - name: Deploy relay Worker
@@ -80,7 +88,7 @@ jobs:
         run: pnpm --dir relay deploy
       - name: Smoke relay health endpoint
         env:
-          RELAY_URL: ${{ vars.PULLD_RELAY_URL || 'https://pulld-relay.harlanzw.workers.dev' }}
+          RELAY_URL: ${{ vars.PULLD_RELAY_URL }}
         run: |
           set -euo pipefail
           health_url="${RELAY_URL%/}/health"

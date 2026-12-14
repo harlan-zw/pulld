@@ -137,6 +137,31 @@ describe('parseRepoPulldConfigYaml', () => {
     expect(disabled._tag).toBe('Ok')
     if (disabled._tag === 'Ok')
       expect(disabled.value.prConformance).toBe(false)
+
+    const customized = parseRepoPulldConfigYaml([
+      'prConformance:',
+      '  authors: [harlan-zw]',
+      '  template: .github/CUSTOM_PR.md',
+      '  disclosure: "> 🤖 AI disclosure: Custom bot."',
+      '  forbidVerificationSection: false',
+      '  conventionalTitle: false',
+    ].join('\n'))
+    expect(customized._tag).toBe('Ok')
+    if (customized._tag === 'Ok') {
+      expect(customized.value.prConformance).toEqual({
+        authors: ['harlan-zw'],
+        template: '.github/CUSTOM_PR.md',
+        disclosure: '> 🤖 AI disclosure: Custom bot.',
+        forbidVerificationSection: false,
+        conventionalTitle: false,
+      })
+    }
+
+    expect(parseRepoPulldConfigYaml('prConformance:\n  template: ../escape.md')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('prConformance:\n  template: /etc/passwd')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('prConformance:\n  forbidVerificationSection: "no"')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('prConformance:\n  conventionalTitle: "yes"')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('prConformance:\n  disclosure: "line1\\nline2"')._tag).toBe('Err')
   })
 })
 

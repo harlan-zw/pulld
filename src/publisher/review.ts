@@ -15,7 +15,6 @@ import {
   findingFingerprint,
   formatFindingMarker,
   formatOverviewMarker,
-  formatReviewFooter,
   hasRepairLineage,
   isListedFollowUpFinding,
   normalizeBranchRefName,
@@ -26,6 +25,7 @@ import {
 } from '../review-format.ts'
 import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
+import { isAuthorizedExistingPatchPr } from './patch.ts'
 import {
   decorateBody,
   isTrustedBotAuthor,
@@ -163,39 +163,6 @@ function deduplicateAiDisclosureLines(body: string): string {
   return kept.join('\n')
 }
 
-function applyFooterCommands(
-  renderedBody: string,
-  options: {
-    backend?: string
-    model?: string
-    runUrl?: string
-    policyUrl?: string
-    disclosure?: string
-    commands?: readonly string[]
-  },
-): string {
-  if (!options.commands || options.commands.length === 0)
-    return renderedBody
-  const baseFooter = formatReviewFooter({
-    ...(options.backend ? { backend: options.backend } : {}),
-    ...(options.model ? { model: options.model } : {}),
-    ...(options.runUrl ? { runUrl: options.runUrl } : {}),
-    ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
-    ...(options.disclosure ? { disclosure: options.disclosure } : {}),
-  })
-  const footerWithCommands = formatReviewFooter({
-    ...(options.backend ? { backend: options.backend } : {}),
-    ...(options.model ? { model: options.model } : {}),
-    ...(options.runUrl ? { runUrl: options.runUrl } : {}),
-    ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
-    ...(options.disclosure ? { disclosure: options.disclosure } : {}),
-    commands: options.commands,
-  })
-  if (footerWithCommands === baseFooter || !renderedBody.endsWith(baseFooter))
-    return renderedBody
-  return `${renderedBody.slice(0, renderedBody.length - baseFooter.length)}${footerWithCommands}`
-}
-
 function normalizeGraphqlAuthorLogin(author: Record<string, unknown> | null): string | undefined {
   if (!author || typeof author.login !== 'string')
     return undefined
@@ -315,7 +282,7 @@ export async function publishPostReview(
     ? options.baseRef.trim()
     : baseBranch
 
-  const renderedOverviewBody = scopedFindings !== undefined
+  const overviewBody = scopedFindings !== undefined
     ? renderCanonicalReviewComment({
         repository: options.repository,
         ...(options.reviewedBaseSha ? { reviewedBaseSha: options.reviewedBaseSha } : {}),
@@ -338,6 +305,9 @@ export async function publishPostReview(
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
         ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+        ...(options.commands ? { commands: options.commands } : {}),
+        ...(options.hideBranding === true ? { hideBranding: true } : {}),
+        ...(options.customFooter ? { customFooter: options.customFooter } : {}),
         ...(previousFixedSummaries ? { previousFixedSummaries } : {}),
         showControls: options.showControls ?? true,
         ...(dismissed ? { dismissedFingerprints: dismissed } : {}),
@@ -364,16 +334,11 @@ export async function publishPostReview(
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
         ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+        ...(options.commands ? { commands: options.commands } : {}),
+        ...(options.hideBranding === true ? { hideBranding: true } : {}),
+        ...(options.customFooter ? { customFooter: options.customFooter } : {}),
         ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
       })
-  const overviewBody = applyFooterCommands(renderedOverviewBody, {
-    ...(options.backend ? { backend: options.backend } : {}),
-    ...(options.model ? { model: options.model } : {}),
-    ...(options.runUrl ? { runUrl: options.runUrl } : {}),
-    ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
-    ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
-    ...(options.commands ? { commands: options.commands } : {}),
-  })
 
   let overviewId = 0
   let overviewUrl: string | undefined
@@ -952,7 +917,8 @@ export async function publishUpdatePr(
   const allowedAuthors = (options.allowedPrConformanceAuthors ?? [])
     .map(author => author.trim().replace(/^@+/, '').toLowerCase())
     .filter(author => author.length > 0)
-  if (allowedAuthors.length === 0) {
+  const allowImplicitOwnedPatchPr = options.allowImplicitOwnedPatchPrConformance === true
+  if (allowedAuthors.length === 0 && !allowImplicitOwnedPatchPr) {
     return err({
       _tag: 'Authorization',
       message: 'update_pr requires allowedPrConformanceAuthors to be configured for this job.',
@@ -987,10 +953,22 @@ export async function publishUpdatePr(
   const userObj = githubObject(prObj.user)
   const rawAuthor = typeof userObj?.login === 'string' ? userObj.login.trim() : ''
   const prAuthorLogin = rawAuthor.replace(/^@+/, '').toLowerCase()
-  if (!prAuthorLogin || !allowedAuthors.includes(prAuthorLogin)) {
+  const authorAllowedByList = prAuthorLogin.length > 0 && allowedAuthors.includes(prAuthorLogin)
+  let authorAllowed = authorAllowedByList
+  if (!authorAllowed && allowImplicitOwnedPatchPr && prAuthorLogin.endsWith('[bot]')) {
+    const headRef = typeof headObj?.ref === 'string' ? headObj.ref.trim() : ''
+    if (headRef.length > 0) {
+      const trustOptions = await ctx.resolveTrustOptions(signal)
+      authorAllowed = isAuthorizedExistingPatchPr(prObj, {
+        repository: options.repository,
+        branchName: headRef,
+      }, trustOptions)
+    }
+  }
+  if (!authorAllowed) {
     return err({
       _tag: 'Authorization',
-      message: `Cannot update PR #${proposal.prNumber}: author "${rawAuthor || 'unknown'}" is not in allowedPrConformanceAuthors.`,
+      message: `Cannot update PR #${proposal.prNumber}: author "${rawAuthor || 'unknown'}" is not authorized for PR conformance updates.`,
     })
   }
 

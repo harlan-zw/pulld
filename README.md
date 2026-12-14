@@ -26,9 +26,11 @@
 
 ## Why Pulld
 
-AI pull request review in GitHub Actions usually means paying for a hosted SaaS, storing provider API keys in GitHub secrets, or locking into one model.
+Pulld runs GitHub pull request reviews through your own local `claude`, `codex`, or `opencode` logins.
 
-Pulld keeps your local `claude`, `codex`, `agy`, and `opencode` logins on your own machine behind an outbound daemon. GitHub Actions authenticates to your Cloudflare relay with short-lived OIDC tokens, uploads a stripped snapshot, verifies proposed patches in-runner (inside Bubblewrap when available), and publishes policy-checked outputs so repository secrets never reach the daemon.
+Your credentials stay on your machine.
+You upload no API keys to GitHub secrets or any remote relay.
+An outbound daemon handles reviews without locking you to one model or hosted SaaS.
 
 ## How it works
 
@@ -38,51 +40,87 @@ Pulld keeps your local `claude`, `codex`, `agy`, and `opencode` logins on your o
   </a>
 </p>
 
-## Features
+## Local Review (No Cloud Setup)
 
-- 🔐 **Zero API keys:** GitHub Actions authenticates over OIDC (`id-token: write`), keeping provider logins off runners.
-- 🔁 **Multi-provider failover:** rotates `claude`, `codex`, `agy`, and `opencode` automatically on rate limits.
-- 🛡️ **Local sandboxing:** isolates agent runs on your machine and verifies proposed patches inside Bubblewrap before publishing.
-- ⚡ **One reusable workflow:** handles pull request reviews, `@pulld` commands, thread replies, and issue triage.
-- 📜 **Base-branch policy:** reads presets, reviewers, and protected paths from `.pulld.yaml` on the base branch.
-- ⏱️ **Scheduled automations & isolated tools:** runs zero-token pre-flight gates and brokered read tools (CI logs, deps, Sentry) with secrets kept off the daemon.
-- 🧭 **Fleet management:** onboard repositories with `pulld onboard` and track blockers via zero-LLM `pulld digest`.
-
-## Setup
-
-Requires Node.js 24+, one signed-in local CLI (`claude`, `codex`, `agy`, or `opencode`), a Cloudflare account, and `gh` for onboarding.
-
-Reusable GitHub Actions workflows run directly from GitHub (`@v0`). Install the `pulld` CLI from npm via `pulldemon`:
+Install `pulldemon` and review a local branch or pull request with no Cloudflare Relay and no GitHub Actions:
 
 ```bash
 pnpm add -g pulldemon
-pulld --help
+pulld doctor
+pulld review --base main
 ```
 
-### 1. Deploy the relay
-
-Clone the repository to deploy the Cloudflare relay Worker:
+Review a GitHub pull request, or add `--post` to publish the summary comment:
 
 ```bash
-git clone https://github.com/harlan-zw/pulld.git
-cd pulld/relay
-pnpm install && pnpm exec wrangler deploy
+pulld review --pr 42
+pulld review --pr 42 --post
 ```
 
-Set `PULLD_DAEMON_TOKEN` and `PULLD_OIDC_ALLOWED_REPOS` (or `PULLD_OIDC_ALLOWED_OWNERS`). See [relay/README.md](./relay/README.md).
+`pulld review` loads `.pulld.yaml` and trusted rule files (`REVIEW.md`, `AGENTS.md`, `CLAUDE.md`, `VISION.md`, `GLOSSARY.md`) from the base commit.
+It runs your signed-in local agent provider inside Bubblewrap and prints the verdict and findings to stdout.
+If Bubblewrap is unavailable on your host, install it or pass `--unsafe-no-sandbox`.
 
-### 2. Sandbox and start the daemon
+## Two-Plane Architecture
+
+Pulld separates fast reviews from sandboxed patch verification across two planes.
+
+| Plane | Setup | What it runs |
+| --- | --- | --- |
+| **Plane 1: Zero-YAML reviews** | Private GitHub App + Plane 1 Cloudflare Relay | Pull request reviews, `@pulld` commands, thread replies, and live status updates. Needs no workflow files in target repos. |
+| **Plane 2: Verified patches and tools** | Reusable GitHub Actions workflow (`@v0`) | In-runner `verify` inside Bubblewrap, scheduled automations, and `tool-secrets` kept off your daemon. |
+
+Choose how to host your relay:
+
+- **Self-hosted Cloudflare Worker (recommended):** Deploy your own private relay with one click:
+
+  [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/harlan-zw/pulld/tree/main/relay)
+
+- **Optional hosted relay:** Point `pulld start` and your GitHub App at `https://relay.pulld.dev` if you skip self-hosting. Your agent provider logins still stay on your machine.
+
+## Set Up a Private GitHub App (Plane 1)
+
+First deploy a Plane 1 relay with `POST /webhooks/github` enabled.
+Then run the App Manifest wizard to register a private, least-privilege GitHub App:
 
 ```bash
-pulld auth
+pulld app create --relay https://pulld-relay.<your-subdomain>.workers.dev
+```
+
+Optional flags:
+
+- To register under a GitHub organization, pass `--org <org>`.
+- To enable verified patches (`contents: write`), pass `--allow-patches`.
+- To write `PULLD_APP_ID`, `PULLD_APP_PRIVATE_KEY`, and `PULLD_WEBHOOK_SECRET` via Wrangler, pass `--wrangler-dir ./relay`.
+- To create the app before deploying the relay, pass `--skip-relay-check`.
+
+Next, start your daemon and check health:
+
+```bash
 pulld init --relay https://pulld-relay.<your-subdomain>.workers.dev
+pulld start
+pulld doctor --relay https://pulld-relay.<your-subdomain>.workers.dev
 ```
 
-Wrap `pulld start` in Bubblewrap or Docker so agent CLIs cannot see host files (see [Sandbox guide](./docs/guides/sandbox.md) and [pulld-daemon-bwrap.service](./examples/sandbox/pulld-daemon-bwrap.service)).
+Run `pulld start` inside Bubblewrap or Docker so agent providers cannot read host files.
+See [Sandbox guide](./docs/guides/sandbox.md) and [pulld-daemon-bwrap.service](./examples/sandbox/pulld-daemon-bwrap.service).
 
-### 3. Add Pulld to a repository
+## Features
 
-Preview setup with `pulld onboard owner/repo --relay-url <url> --dry-run` (rerun without `--dry-run` to apply), or add `.github/workflows/pulld.yml` with repo variable `PULLD_RELAY_URL`:
+- 🔐 **Zero credential upload:** Local CLI logins stay on your machine. GitHub Actions signs in to your relay with short-lived OIDC tokens (`id-token: write`).
+- ⚡ **Local-first review:** Run `pulld review` on any branch or pull request with no cloud setup.
+- 🛠️ **GitHub App Manifest CLI:** Run `pulld app create` to register a private, least-privilege GitHub App and wire Wrangler secrets.
+- 🩺 **Setup checks:** Run `pulld doctor` to check Node.js 24+, signed-in agent providers, OS sandbox support, and relay `/health`.
+- 🔁 **Multi-provider failover:** Rotates `claude`, `codex`, and `opencode` automatically on rate limits.
+- 🛡️ **Local sandboxing:** Isolates agent provider runs on your machine and verifies patches inside Bubblewrap before publishing.
+- 📡 **Live throttled progress:** Updates the PR comment and Check Run (`Claimed by claude · 14 tool calls · 28s`) without spamming GitHub.
+- 📜 **Base-branch policy:** Reads presets, reviewers, and protected paths from `.pulld.yaml` on the base branch.
+- ⏱️ **Scheduled automations and isolated tools:** Runs zero-token pre-flight checks and brokered read tools (CI logs, deps, Sentry) with `tool-secrets` kept off your daemon.
+
+## Add Plane 2 GitHub Actions to a Repository
+
+Preview setup with `pulld onboard owner/repo --relay-url <url> --dry-run`, then rerun without `--dry-run` to apply.
+Or add `.github/workflows/pulld.yml` and set the `PULLD_RELAY_URL` repository variable:
 
 ```yaml
 name: Pulld
@@ -122,6 +160,14 @@ verify: pnpm check
 prConformance: true
 reviewers: [correctness, security]
 ```
+
+## White-Labeling and Offline License Keys
+
+Pull request review summaries include one attribution line by default (`Reviewed locally via pulldemon`).
+
+If you have a Pro or Team license key, set `PULLD_LICENSE_KEY` (or `licenseKey` in `.pulld.yaml` or `profile.yaml`).
+Pulld verifies `pulld_lic_v1.<payload>.<sig>` tokens offline with Ed25519 and makes zero network calls.
+A valid key hides the default line or shows your signed `customFooter`.
 
 ## Automations
 
@@ -189,7 +235,7 @@ Fleet companions ([fleet automations](./examples/workflows/pulld-fleet-automatio
 
 ## CLI & API
 
-Core commands: `pulld init`, `pulld start`, `pulld auth`, `pulld onboard <owner/repo>`, `pulld digest`, `pulld ps`, `pulld submit`, `pulld watch`, `pulld cancel`, `pulld collect`, and `pulld tool`. Run `pulld --help` for flags.
+Core commands: `pulld review`, `pulld app create`, `pulld doctor`, `pulld init`, `pulld start`, `pulld auth`, `pulld onboard <owner/repo>`, `pulld digest`, `pulld ps`, `pulld submit`, `pulld watch`, `pulld cancel`, `pulld collect`, and `pulld tool`. Run `pulld --help` for flags.
 
 Entry points: `pulldemon`, `pulldemon/presets`, `pulldemon/protocol`, `pulldemon/profile`, `pulldemon/daemon`, `pulldemon/drivers`, `pulldemon/publisher`, `pulldemon/github`, `pulldemon/tools`, and `pulldemon/automation`.
 

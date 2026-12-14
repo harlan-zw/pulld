@@ -1,4 +1,6 @@
 import type { ActionWebSocket, ActionWebSocketOptions } from './action.ts'
+import type { AppCreateReadyInfo, DoctorCheckStatus } from './app-manifest.ts'
+import type { AgentDriver } from './drivers/types.ts'
 import type { FleetDigestOptions, FleetDigestResult, FleetTrackingIssue } from './fleet.ts'
 import type {
   OnboardExecFn,
@@ -25,6 +27,14 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseToolSecretsInput, runActionFromEnv } from './action.ts'
+import {
+  filterVisibleDriverStatuses,
+  formatAppCreateTextOutput,
+  formatDoctorReport,
+  isAgyExplicitlyConfiguredInProfile,
+  runDoctor,
+  runGitHubAppCreate,
+} from './app-manifest.ts'
 import { loadRepoToolModule } from './automation.ts'
 import {
   CLI_HELP_TEXT,
@@ -48,6 +58,7 @@ import {
 } from './eval.ts'
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
+import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile } from './profile.ts'
@@ -87,8 +98,13 @@ export interface CliDeps {
   exec?: OnboardExecFn
   toolExec?: PulldToolProcessRunner
   readFile?: OnboardReadFileFn
-  probeSandbox?: (command: string, args: string[]) => boolean
+  drivers?: readonly AgentDriver[]
+  nodeVersion?: string
   platform?: NodeJS.Platform
+  checkSandbox?: () => { status: DoctorCheckStatus, detail: string, remedy?: string }
+  probeSandbox?: (command: string, args: string[]) => boolean
+  openUrl?: (url: string) => void
+  onAppCreateReady?: (info: AppCreateReadyInfo) => void
 }
 
 const DEFAULT_PROFILE_RELATIVE = join('.config', 'pulld', 'profile.yaml')
@@ -285,7 +301,7 @@ function formatDriversTable(statuses: readonly DaemonDriverStatus[]): string {
 
 function buildProfileTemplate(statuses: readonly DaemonDriverStatus[]): string {
   const readyOrder = statuses.filter(d => d.ready).map(d => d.kind)
-  const driverOrder = readyOrder.length > 0 ? readyOrder : ['claude', 'codex', 'agy', 'opencode']
+  const driverOrder = readyOrder.length > 0 ? readyOrder : ['claude', 'codex', 'opencode']
   const orderYaml = driverOrder.map(d => `  - ${d}`).join('\n')
   return `# Pulld Daemon Profile (~/.config/pulld/profile.yaml)
 # Host-curated rules, skills, and trusted repo MCP allowlists.
@@ -626,6 +642,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       ...(parsedDigest.value.collectOutcomes ? { collectOutcomes: true } : {}),
       ...(parsedDigest.value.outcomeWindowDays !== undefined ? { outcomeWindowDays: parsedDigest.value.outcomeWindowDays } : {}),
       ...(parsedDigest.value.outcomeMaxPages !== undefined ? { outcomeMaxPages: parsedDigest.value.outcomeMaxPages } : {}),
+      ...(parsedDigest.value.inheritOrgPolicy ? { inheritOrgPolicy: true } : {}),
+      ...(parsedDigest.value.includeCodeowners ? { includeCodeowners: true } : {}),
+      ...(parsedDigest.value.ownerFilter !== undefined ? { ownerFilter: parsedDigest.value.ownerFilter } : {}),
       ...(token ? { token } : {}),
       ...(appId !== undefined ? { appId } : {}),
       ...(appPrivateKey ? { appPrivateKey } : {}),
@@ -666,8 +685,11 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Auth': {
-      const drivers = createDefaultDrivers({ env })
-      const statuses = await probeAllDrivers(drivers)
+      const profilePath = env.PULLD_PROFILE ?? resolveDefaultProfilePath(env)
+      const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
+      const drivers = deps.drivers ?? createDefaultDrivers({ env })
+      const rawStatuses = await probeAllDrivers(drivers)
+      const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
       if (command.json)
         stdout(`${JSON.stringify({ drivers: statuses })}\n`)
       else
@@ -675,10 +697,94 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       return statuses.some(d => d.ready) ? 0 : 1
     }
 
+    case 'Doctor': {
+      const report = await runDoctor({
+        ...(command.relayUrl ? { relayUrl: command.relayUrl } : {}),
+        env,
+        ...(deps.nodeVersion ? { nodeVersion: deps.nodeVersion } : {}),
+        ...(deps.platform ? { platform: deps.platform } : {}),
+        ...(deps.drivers ? { drivers: deps.drivers } : {}),
+        ...(deps.checkSandbox ? { checkSandbox: deps.checkSandbox } : {}),
+        fetch: fetchFn,
+      })
+      if (command.json)
+        stdout(`${JSON.stringify(report)}\n`)
+      else
+        stdout(formatDoctorReport(report))
+      return report.ok ? 0 : 1
+    }
+
+    case 'Review': {
+      const reviewRes = await runLocalReview({
+        ...(command.target ? { target: command.target } : {}),
+        ...(command.baseRef ? { baseRef: command.baseRef } : {}),
+        ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
+        post: command.post,
+        ...(command.preset ? { preset: command.preset } : {}),
+        ...(command.driver ? { driver: command.driver } : {}),
+        ...(command.model ? { model: command.model } : {}),
+        ...(command.unsafeNoSandbox ? { unsafeNoSandbox: true } : {}),
+        cwd,
+        env,
+        ...(deps.drivers ? { drivers: deps.drivers } : {}),
+        ...(deps.exec ? { exec: deps.exec } : {}),
+      })
+      if (reviewRes._tag === 'Err')
+        return emitError(reviewRes.error, command.json)
+
+      if (command.json) {
+        stdout(`${JSON.stringify(reviewRes.value)}\n`)
+      }
+      else {
+        stdout(formatLocalReviewTerminalOutput(reviewRes.value, {
+          ...(reviewRes.value.hideBranding ? { hideBranding: true } : {}),
+          ...(reviewRes.value.customFooter ? { customFooter: reviewRes.value.customFooter } : {}),
+        }))
+      }
+      return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' ? 1 : 0
+    }
+
+    case 'AppCreate': {
+      const relayUrl = command.relayUrl ?? env.PULLD_RELAY_URL
+      if (!relayUrl)
+        return emitError({ _tag: 'Configuration', message: 'Missing relay URL for "pulld app create". Pass --relay <url> or set PULLD_RELAY_URL.' }, command.json)
+
+      const appRes = await runGitHubAppCreate({
+        relayUrl,
+        ...(command.org ? { org: command.org } : {}),
+        ...(command.name ? { name: command.name } : {}),
+        allowPatches: command.allowPatches,
+        ...(command.port !== undefined ? { port: command.port } : {}),
+        noOpen: command.noOpen,
+        skipRelayCheck: command.skipRelayCheck,
+        ...(command.wranglerDir ? { wranglerDir: command.wranglerDir } : {}),
+        env,
+        cwd,
+        fetch: fetchFn,
+        ...(deps.exec ? { exec: deps.exec } : {}),
+        ...(deps.openUrl ? { openUrl: deps.openUrl } : {}),
+        ...(deps.onAppCreateReady ? { onReady: deps.onAppCreateReady } : {}),
+        onLog: (line) => {
+          if (!command.json)
+            stdout(`${line}\n`)
+        },
+      })
+      if (appRes._tag === 'Err')
+        return emitError(appRes.error, command.json)
+
+      if (command.json)
+        stdout(`${JSON.stringify(appRes.value)}\n`)
+      else
+        stdout(formatAppCreateTextOutput(appRes.value))
+      return 0
+    }
+
     case 'Init': {
-      const drivers = createDefaultDrivers({ env })
-      const statuses = await probeAllDrivers(drivers)
       const profilePath = resolve(cwd, command.profilePath ?? resolveDefaultProfilePath(env))
+      const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
+      const drivers = deps.drivers ?? createDefaultDrivers({ env })
+      const rawStatuses = await probeAllDrivers(drivers)
+      const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
       const workflowPath = resolve(cwd, command.workflowPath ?? join('.github', 'workflows', 'pulld.yml'))
 
       const written: string[] = []

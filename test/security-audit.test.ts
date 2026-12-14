@@ -92,9 +92,9 @@ describe('security-audit built-in automation', () => {
       title: 'Security audit: clean',
     })
 
-    // Partial permission denial must NOT close the tracking issue.
+    // Partial permission denial must NOT close the tracking issue and must surface incomplete coverage.
     const partialDenied = await securityAudit(makeCtx({
-      stateIssue: makeStateIssue('Previous alerts.'),
+      stateIssue: makeStateIssue('<!-- pulld:state-data:security-fingerprint:1111222233334444 -->\nPrevious alerts.'),
       ghJson: async (args) => {
         const endpoint = args[1] ?? ''
         if (endpoint === 'repos/acme/app')
@@ -104,7 +104,15 @@ describe('security-audit built-in automation', () => {
         throw new Error('HTTP 403: Resource not accessible by integration')
       },
     }))
-    expect(partialDenied).toBeNull()
+    expect(partialDenied).toMatchObject({
+      upsertStateIssue: true,
+      title: 'Security audit: incomplete coverage',
+    })
+    if (!partialDenied || typeof partialDenied !== 'object' || !('body' in partialDenied) || typeof partialDenied.body !== 'string')
+      throw new Error('Expected upsertStateIssue surfacing denied sources')
+    expect(partialDenied.body).toContain('<!-- pulld:state-data:security-fingerprint:1111222233334444 -->')
+    expect(partialDenied.body).toContain('Previous alerts.')
+    expect(partialDenied.body).toContain('`code-scanning` (denied)')
   })
 
   it('wakes on high/critical alerts on private repos, strips leaked secrets, fingerprints past 20 alerts, and respects cooldown', async () => {
@@ -158,13 +166,32 @@ describe('security-audit built-in automation', () => {
     const truncatedFp = computeSecurityAlertsFingerprint(fullActionable.slice(0, 20))
     expect(expectedFp).not.toBe(truncatedFp)
     expect(first.prompt).toContain(`<!-- pulld:state-data:security-fingerprint:${expectedFp} -->`)
+    expect(first.prompt).toContain('NEVER write restricted CodeQL rule IDs')
 
-    // Repeat run with matching full fingerprint inside cooldown skips at 0 tokens.
+    // Repeat run with matching full fingerprint inside cooldown skips at 0 tokens when coverage is clean.
     const second = await securityAudit(makeCtx({
       stateIssue: makeStateIssue(`<!-- pulld:state-data:security-fingerprint:${expectedFp} -->\nTracking alerts.`),
       ghJson,
     }))
     expect(second).toBeNull()
+
+    // A newly failing source breaks cooldown even when the alert fingerprint matches.
+    const degraded = await securityAudit(makeCtx({
+      stateIssue: makeStateIssue(`<!-- pulld:state-data:security-fingerprint:${expectedFp} -->\nTracking alerts.`),
+      ghJson: async (args) => {
+        const endpoint = args[1] ?? ''
+        if (endpoint === 'repos/acme/app')
+          return { private: true }
+        if (endpoint.includes('/dependabot/alerts'))
+          return rawDependabot
+        if (endpoint.includes('/code-scanning/alerts'))
+          throw new Error('HTTP 503: Service Unavailable')
+        return rawSecrets
+      },
+    }))
+    expect(degraded).not.toBeNull()
+    if (!degraded || typeof degraded !== 'object' || !('prompt' in degraded))
+      throw new Error('Expected wake when source coverage degrades during cooldown')
   })
 
   it('never writes restricted CodeQL or secret-scanning alerts to public issues on public repositories', async () => {
@@ -390,9 +417,11 @@ describe('security-audit built-in automation', () => {
       ].join('\r\n')
     }
 
-    // Run 1 hits MAX_ALERT_PAGES (5) with only low alerts -> persists page-6 cursor via upsertStateIssue instead of skipping.
+    // Run 1 hits MAX_ALERT_PAGES (5) with only low alerts -> persists page-6 cursor while preserving existing body & fingerprint.
+    const existingBody = '<!-- pulld:state-data:security-fingerprint:abcdef0123456789 -->\nExisting Dependabot summary.'
     const run1 = await securityAudit(makeCtx({
       env: { SECURITY_SOURCES: 'dependabot' },
+      stateIssue: makeStateIssue(existingBody),
       ghJson,
       ghText,
     }))
@@ -405,6 +434,8 @@ describe('security-audit built-in automation', () => {
     if (!run1 || typeof run1 !== 'object' || !('body' in run1) || typeof run1.body !== 'string')
       throw new Error('Expected upsertStateIssue with saved cursor')
     expect(run1.body).toContain('<!-- pulld:state-data:security-cursor-dependabot:state=open&per_page=5&after=p6 -->')
+    expect(run1.body).toContain('<!-- pulld:state-data:security-fingerprint:abcdef0123456789 -->')
+    expect(run1.body).toContain('Existing Dependabot summary.')
 
     // Run 2 resumes from the saved cursor and catches the critical alert on page 6.
     const run2 = await securityAudit(makeCtx({

@@ -202,6 +202,68 @@ describe('createPathGuardHookScript', () => {
       await rm(tempDir, { recursive: true, force: true })
     }
   })
+
+  it('allows Read/Grep/Glob inside projected read-only skills/rules dirs while still blocking Edit/Write and mcp.json', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'pulld-guard-ro-test-'))
+    const workspaceDir = join(tempDir, 'workspace')
+    const agentConfigDir = join(tempDir, 'agent-config')
+    const skillsDir = join(agentConfigDir, 'skills')
+    const rulesDir = join(agentConfigDir, 'rules')
+    const scriptPath = join(tempDir, 'path-guard.mjs')
+    await mkdir(workspaceDir, { recursive: true })
+    await mkdir(skillsDir, { recursive: true })
+    await mkdir(rulesDir, { recursive: true })
+    await writeFile(scriptPath, createPathGuardHookScript(workspaceDir, [skillsDir, rulesDir]), { mode: 0o755 })
+
+    try {
+      const readSkill = await runGuardScript(scriptPath, {
+        tool_name: 'Read',
+        tool_input: { file_path: join(skillsDir, 'pull-request-summary/SKILL.md') },
+      })
+      expect(readSkill.code).toBe(0)
+
+      const grepRules = await runGuardScript(scriptPath, {
+        tool_name: 'Grep',
+        tool_input: { path: rulesDir, pattern: 'style' },
+      })
+      expect(grepRules.code).toBe(0)
+
+      const editSkill = await runGuardScript(scriptPath, {
+        tool_name: 'Edit',
+        tool_input: { file_path: join(skillsDir, 'pull-request-summary/SKILL.md') },
+      })
+      expect(editSkill.code).toBe(2)
+
+      const writeRule = await runGuardScript(scriptPath, {
+        tool_name: 'Write',
+        tool_input: { file_path: join(rulesDir, 'pwn.md') },
+      })
+      expect(writeRule.code).toBe(2)
+
+      const readMcpJson = await runGuardScript(scriptPath, {
+        tool_name: 'Read',
+        tool_input: { file_path: join(agentConfigDir, 'mcp.json') },
+      })
+      expect(readMcpJson.code).toBe(2)
+
+      // Relative path "../skills/x" resolves against workspaceDir (outside agentConfigDir/skills) and must be blocked
+      const relativeSiblingBypass = await runGuardScript(scriptPath, {
+        tool_name: 'Read',
+        tool_input: { file_path: '../skills/escape.md' },
+      })
+      expect(relativeSiblingBypass.code).toBe(2)
+
+      // Relative path resolving directly into agentConfigDir/skills is allowed read-only
+      const relativeAllowedSkill = await runGuardScript(scriptPath, {
+        tool_name: 'Read',
+        tool_input: { file_path: '../agent-config/skills/pull-request-summary/SKILL.md' },
+      })
+      expect(relativeAllowedSkill.code).toBe(0)
+    }
+    finally {
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('buildBwrapCommand', () => {
@@ -592,11 +654,11 @@ describe('prepareJobSandbox', () => {
       expect(existsSync(join(workspaceDir, '.mcp.json'))).toBe(false)
       expect(existsSync(join(workspaceDir, '.git/hooks'))).toBe(false)
 
-      // Permitted rules & skills projected, forbidden ones skipped
-      expect(existsSync(join(paths.agentConfigDir, 'rules/GLOBAL_RULE.md'))).toBe(true)
+      // Untrusted tier NEVER receives projected operator rules or skills
+      expect(existsSync(join(paths.agentConfigDir, 'rules/GLOBAL_RULE.md'))).toBe(false)
       expect(existsSync(join(paths.agentConfigDir, 'rules/id_rsa'))).toBe(false)
       expect(existsSync(join(paths.agentConfigDir, 'rules/.credentials.json'))).toBe(false)
-      expect(existsSync(join(paths.agentConfigDir, 'skills/my-skill/SKILL.md'))).toBe(true)
+      expect(existsSync(join(paths.agentConfigDir, 'skills/my-skill/SKILL.md'))).toBe(false)
       expect(existsSync(join(paths.agentConfigDir, 'skills/passwd'))).toBe(false)
 
       // Guard script generated
@@ -616,28 +678,33 @@ describe('prepareJobSandbox', () => {
 
       await cleanup()
       expect(existsSync(workspaceDir)).toBe(false)
+
+      // Trusted job receives permitted rules & skills (skipping forbidden ones) and allowlisted MCPs
+      const trustedResult = await prepareJobSandbox({
+        job: makeJob({ trustTier: 'trusted' }),
+        profile,
+        bwrapAvailable: false,
+      })
+      expect(trustedResult._tag).toBe('Ok')
+      if (trustedResult._tag === 'Ok') {
+        try {
+          expect(existsSync(join(trustedResult.value.paths.agentConfigDir, 'rules/GLOBAL_RULE.md'))).toBe(true)
+          expect(existsSync(join(trustedResult.value.paths.agentConfigDir, 'rules/id_rsa'))).toBe(false)
+          expect(existsSync(join(trustedResult.value.paths.agentConfigDir, 'rules/.credentials.json'))).toBe(false)
+          expect(existsSync(join(trustedResult.value.paths.agentConfigDir, 'skills/my-skill/SKILL.md'))).toBe(true)
+          expect(existsSync(join(trustedResult.value.paths.agentConfigDir, 'skills/passwd'))).toBe(false)
+          expect(trustedResult.value.paths.mcps).toEqual({
+            docs: { command: 'node', args: ['mcp.js'] },
+          })
+          expect(trustedResult.value.paths.wrapCommand).toBeUndefined()
+        }
+        finally {
+          await trustedResult.value.cleanup()
+        }
+      }
     }
     finally {
       await rm(hostAssets, { recursive: true, force: true })
-    }
-
-    // Trusted job receives allowlisted MCPs
-    const trustedResult = await prepareJobSandbox({
-      job: makeJob({ trustTier: 'trusted' }),
-      profile,
-      bwrapAvailable: false,
-    })
-    expect(trustedResult._tag).toBe('Ok')
-    if (trustedResult._tag === 'Ok') {
-      try {
-        expect(trustedResult.value.paths.mcps).toEqual({
-          docs: { command: 'node', args: ['mcp.js'] },
-        })
-        expect(trustedResult.value.paths.wrapCommand).toBeUndefined()
-      }
-      finally {
-        await trustedResult.value.cleanup()
-      }
     }
   })
 
@@ -1339,6 +1406,49 @@ describe('prepareJobSandbox', () => {
     }
     finally {
       await result.value.cleanup()
+    }
+  })
+
+  it('projects permitted symlinked skill directories while rejecting symlinks to forbidden or outside-root host paths', async () => {
+    const hostRoot = await mkdtemp(join(tmpdir(), 'pulld-symlink-skills-'))
+    const storeSkill = join(hostRoot, 'store', 'pull-request-summary')
+    const outsideFile = join(hostRoot, 'outside-private.md')
+    const skillsLinkDir = join(hostRoot, 'linked-skills')
+    const allowedLink = join(skillsLinkDir, 'pull-request-summary')
+    const forbiddenLink = join(skillsLinkDir, 'etc-escape')
+
+    await mkdir(join(storeSkill, 'references'), { recursive: true })
+    await mkdir(skillsLinkDir, { recursive: true })
+    await writeFile(outsideFile, 'private host note\n', 'utf8')
+    await writeFile(join(storeSkill, 'SKILL.md'), '---\nname: pull-request-summary\ndescription: PR body skill.\n---\n', 'utf8')
+    await writeFile(join(storeSkill, 'references', 'real.md'), 'in-root reference\n', 'utf8')
+    await symlink(join(storeSkill, 'references', 'real.md'), join(storeSkill, 'in-root-link.md'))
+    await symlink(outsideFile, join(storeSkill, 'outside-link.md'))
+    await symlink(storeSkill, allowedLink)
+    await symlink('/etc', forbiddenLink)
+
+    const result = await prepareJobSandbox({
+      job: makeJob({ trustTier: 'trusted' }),
+      profile: {
+        ...DEFAULT_DAEMON_PROFILE,
+        skills: [allowedLink, forbiddenLink],
+      },
+      bwrapAvailable: false,
+    })
+
+    expect(result._tag).toBe('Ok')
+    if (result._tag !== 'Ok')
+      return
+
+    try {
+      expect(existsSync(join(result.value.paths.agentConfigDir, 'skills/pull-request-summary/SKILL.md'))).toBe(true)
+      expect(existsSync(join(result.value.paths.agentConfigDir, 'skills/pull-request-summary/in-root-link.md'))).toBe(true)
+      expect(existsSync(join(result.value.paths.agentConfigDir, 'skills/pull-request-summary/outside-link.md'))).toBe(false)
+      expect(existsSync(join(result.value.paths.agentConfigDir, 'skills/etc-escape'))).toBe(false)
+    }
+    finally {
+      await result.value.cleanup()
+      await rm(hostRoot, { recursive: true, force: true })
     }
   })
 

@@ -2,7 +2,7 @@ import type { AgentDriver, DriverRunContext, VerifyFeedback } from '../src/drive
 import type { DaemonProfile, PulldPlugin } from '../src/profile.ts'
 import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1702,6 +1702,91 @@ describe('startPulldDaemon', () => {
     }
     finally {
       await handle.stop()
+    }
+  })
+
+  it('injects projected operator globalRules and skills into systemPrompt for trusted jobs only', async () => {
+    const sockets: MockWebSocket[] = []
+    const observedPrompts = new Map<string, string>()
+    const hostAssets = await mkdtemp(join(tmpdir(), 'pulld-daemon-skills-'))
+    const ruleFile = join(hostAssets, 'WRITING.md')
+    const skillDir = join(hostAssets, 'pull-request-summary')
+    await mkdir(skillDir, { recursive: true })
+    await writeFile(ruleFile, 'Use plain words and short sentences.\n', 'utf8')
+    await writeFile(join(skillDir, 'SKILL.md'), [
+      '---',
+      'name: pull-request-summary',
+      'description: Drafts concise PR descriptions against the repo template.',
+      '---',
+      '',
+      '# Pull request summary',
+    ].join('\n'), 'utf8')
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx: DriverRunContext) => {
+        observedPrompts.set(ctx.job.id, ctx.systemPrompt)
+        return ok({ finalText: 'done', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-operator-skills',
+      profile: {
+        ...DEFAULT_DAEMON_PROFILE,
+        concurrency: 1,
+        globalRules: [ruleFile],
+        skills: [skillDir],
+      },
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+      fetch: async () => new Response('not needed', { status: 404 }),
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-skills-trusted', trustTier: 'trusted', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-skills-trusted' && f.event.type === 'job.completed'),
+      )
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-skills-untrusted', trustTier: 'untrusted', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-skills-untrusted' && f.event.type === 'job.completed'),
+      )
+
+      const trustedPrompt = observedPrompts.get('job-skills-trusted') ?? ''
+      expect(trustedPrompt).toContain('## Operator Rules')
+      expect(trustedPrompt).toContain('Use plain words and short sentences.')
+      expect(trustedPrompt).toContain('## Operator Skills')
+      expect(trustedPrompt).toContain('pull-request-summary')
+      expect(trustedPrompt).toContain('SKILL.md')
+
+      const untrustedPrompt = observedPrompts.get('job-skills-untrusted') ?? ''
+      expect(untrustedPrompt).not.toContain('## Operator Rules')
+      expect(untrustedPrompt).not.toContain('## Operator Skills')
+      expect(untrustedPrompt).not.toContain('Use plain words and short sentences.')
+    }
+    finally {
+      await handle.stop()
+      await rm(hostAssets, { recursive: true, force: true })
     }
   })
 

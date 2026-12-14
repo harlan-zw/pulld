@@ -44,7 +44,10 @@ const MAX_ALERTS_IN_CONTEXT = 20
 const MAX_ALERT_PAGES = 5
 const ALERT_PAGE_SIZE_FALLBACKS = [10, 5, 2, 1] as const
 const FINGERPRINT_MARKER_KEY = 'security-fingerprint'
+const COVERAGE_MARKER_KEY = 'security-coverage'
 const CURSOR_MARKER_PREFIX = 'security-cursor-'
+const STATUS_BLOCK_START = '<!-- pulld:security-status:start -->'
+const STATUS_BLOCK_END = '<!-- pulld:security-status:end -->'
 
 const SEVERITY_RANK: Readonly<Record<SecuritySeverity, number>> = {
   critical: 4,
@@ -487,6 +490,50 @@ function extractCursorQuery(endpoint: string): string | undefined {
   }
 }
 
+function computeCoverageSignature(coverage: readonly SecuritySourceCoverage[]): string {
+  const lines = coverage.map(item =>
+    `${item.source}:${item.status}:${item.truncated ? 't' : 'f'}:${item.nextCursor ?? ''}`,
+  )
+  return createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 12)
+}
+
+function stripStatusBlockAndTransientMarkers(body: string): string {
+  let cleaned = body
+  const startIdx = cleaned.indexOf(STATUS_BLOCK_START)
+  const endIdx = cleaned.indexOf(STATUS_BLOCK_END)
+  if (startIdx !== -1 && endIdx !== -1 && endIdx >= startIdx) {
+    cleaned = `${cleaned.slice(0, startIdx)}${cleaned.slice(endIdx + STATUS_BLOCK_END.length)}`
+  }
+  const lines = cleaned.split('\n').filter((line) => {
+    const trimmed = line.trim()
+    if (trimmed.startsWith(`<!-- pulld:state-data:${CURSOR_MARKER_PREFIX}`))
+      return false
+    if (trimmed.startsWith(`<!-- pulld:state-data:${COVERAGE_MARKER_KEY}:`))
+      return false
+    return true
+  })
+  return lines.join('\n').trim()
+}
+
+function buildPreservedStatusIssueBody(input: {
+  priorBody?: string
+  coverageSignature: string
+  cursorMarkers: readonly string[]
+  statusLines: readonly string[]
+}): string {
+  const preservedBody = input.priorBody ? stripStatusBlockAndTransientMarkers(input.priorBody) : ''
+  const headerLines = [
+    STATUS_BLOCK_START,
+    `<!-- pulld:state-data:${COVERAGE_MARKER_KEY}:${input.coverageSignature} -->`,
+    ...input.cursorMarkers,
+    ...input.statusLines,
+    STATUS_BLOCK_END,
+  ]
+  return preservedBody.length > 0
+    ? `${headerLines.join('\n')}\n\n${preservedBody}`
+    : headerLines.join('\n')
+}
+
 export default async function securityAudit(ctx: AutomationContext): Promise<AutomationScriptReturn> {
   const repo = parseRepoSlug(ctx.repository)
   if (!repo)
@@ -509,11 +556,18 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
     repoPrivate = false
   }
 
+  // On non-private repositories, scan Dependabot only so restricted CodeQL and secret-scanning data never enters the run.
+  const scanSources = repoPrivate
+    ? sources
+    : sources.filter(source => source === 'dependabot')
+  if (scanSources.length === 0)
+    return null
+
   const allAlerts: SecurityAlertSummary[] = []
   const coverage: SecuritySourceCoverage[] = []
   let resumedFromCursor = false
 
-  for (const source of sources) {
+  for (const source of scanSources) {
     const sourceAlerts: SecurityAlertSummary[] = []
     let status: SecuritySourceCoverage['status'] = 'ok'
     let reason: string | undefined
@@ -609,6 +663,8 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
   }
 
   const coverageComplete = coverage.every(item => (item.status === 'ok' || item.status === 'disabled') && !item.truncated)
+  const failedSources = coverage.filter(item => item.status === 'denied' || item.status === 'error')
+  const coverageSignature = computeCoverageSignature(coverage)
   const unfinishedCursors = coverage
     .filter(item => item.nextCursor !== undefined && (repoPrivate || item.source === 'dependabot'))
     .map(item => ({ source: item.source, cursor: item.nextCursor! }))
@@ -616,13 +672,11 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
     item => `<!-- pulld:state-data:${CURSOR_MARKER_PREFIX}${item.source}:${item.cursor} -->`,
   )
 
-  // On non-private repositories, never disclose restricted CodeQL or secret-scanning alerts in public issues or PRs.
-  const eligibleAlerts = repoPrivate
-    ? allAlerts
-    : allAlerts.filter(alert => alert.source === 'dependabot')
-
   const priorBody = ctx.stateIssue?.body ?? ''
-  const actionable = eligibleAlerts
+  const previousCoverage = ctx.stateIssue
+    ? extractStateMarkerValue(ctx.stateIssue.body, COVERAGE_MARKER_KEY)
+    : null
+  const actionable = allAlerts
     .filter(alert => SEVERITY_RANK[alert.severity] >= minRank)
     .sort((left, right) => {
       const leftSeen = isPreviouslyReported(priorBody, left) ? 1 : 0
@@ -639,18 +693,46 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
     })
 
   if (actionable.length === 0) {
-    if (unfinishedCursors.length > 0) {
+    if (unfinishedCursors.length > 0 || failedSources.length > 0) {
+      const updatedMs = ctx.stateIssue?.updatedAt ? Date.parse(ctx.stateIssue.updatedAt) : Number.NaN
+      if (
+        unfinishedCursors.length === 0
+        && ctx.stateIssue
+        && cooldownDays > 0
+        && previousCoverage === coverageSignature
+        && Number.isFinite(updatedMs)
+        && (Date.now() - updatedMs) < cooldownDays * DAY_MS
+      ) {
+        return null
+      }
+
+      const statusLines: string[] = []
+      if (unfinishedCursors.length > 0) {
+        statusLines.push(
+          `Security audit reached the ${MAX_ALERT_PAGES}-page cap per run; the next scheduled run will resume from the saved cursor marker above.`,
+        )
+      }
+      if (failedSources.length > 0) {
+        statusLines.push(
+          `Incomplete security audit coverage: ${failedSources.map(item => `\`${item.source}\` (${item.status})`).join(', ')}.`,
+        )
+      }
+      statusLines.push('', `Coverage: ${formatCoverageLine(coverage)}.`)
+
       return {
         upsertStateIssue: true,
-        reason: `Security audit paused at page limit; saved cursor for ${unfinishedCursors.map(item => item.source).join(', ')}`,
-        title: 'Security audit: scan in progress',
-        body: [
-          ...cursorMarkers,
-          `Security audit reached the ${MAX_ALERT_PAGES}-page cap per run without finding actionable alerts yet.`,
-          'The next scheduled run will resume from the saved cursor marker above.',
-          '',
-          `Coverage: ${formatCoverageLine(coverage)}.`,
-        ].join('\n'),
+        reason: unfinishedCursors.length > 0
+          ? `Security audit paused at page limit; saved cursor for ${unfinishedCursors.map(item => item.source).join(', ')}`
+          : `Incomplete security audit coverage (${failedSources.map(item => `${item.source}:${item.status}`).join(', ')})`,
+        title: unfinishedCursors.length > 0
+          ? 'Security audit: scan in progress'
+          : 'Security audit: incomplete coverage',
+        body: buildPreservedStatusIssueBody({
+          ...(ctx.stateIssue ? { priorBody: ctx.stateIssue.body } : {}),
+          coverageSignature,
+          cursorMarkers,
+          statusLines,
+        }),
       }
     }
     if (!coverageComplete || !repoPrivate)
@@ -660,12 +742,17 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
         upsertStateIssue: true,
         reason: 'Completed resumed security audit cursor pass; cleared saved cursor for next full scan',
         title: 'Security audit: cursor pass complete',
-        body: [
-          'Completed scanning remaining pages from the previous pagination cursor with no new actionable alerts.',
-          'The next scheduled run will scan from page 1.',
-          '',
-          `Coverage: ${formatCoverageLine(coverage)}.`,
-        ].join('\n'),
+        body: buildPreservedStatusIssueBody({
+          ...(ctx.stateIssue ? { priorBody: ctx.stateIssue.body } : {}),
+          coverageSignature,
+          cursorMarkers: [],
+          statusLines: [
+            'Completed scanning remaining pages from the previous pagination cursor with no new actionable alerts.',
+            'The next scheduled run will scan from page 1.',
+            '',
+            `Coverage: ${formatCoverageLine(coverage)}.`,
+          ],
+        }),
       }
     }
     return ctx.stateIssue
@@ -684,8 +771,15 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
   if (ctx.stateIssue && cooldownDays > 0 && unfinishedCursors.length === 0) {
     const previousFingerprint = extractStateMarkerValue(ctx.stateIssue.body, FINGERPRINT_MARKER_KEY)
     const updatedMs = ctx.stateIssue.updatedAt ? Date.parse(ctx.stateIssue.updatedAt) : Number.NaN
-    if (previousFingerprint === fingerprint && Number.isFinite(updatedMs) && (Date.now() - updatedMs) < cooldownDays * DAY_MS)
+    const coverageUnchanged = failedSources.length === 0 || previousCoverage === coverageSignature
+    if (
+      previousFingerprint === fingerprint
+      && coverageUnchanged
+      && Number.isFinite(updatedMs)
+      && (Date.now() - updatedMs) < cooldownDays * DAY_MS
+    ) {
       return null
+    }
   }
 
   const desiredTools = ['gh-security-alert', 'pr-list']
@@ -694,9 +788,15 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
     : desiredTools.filter(name => ctx.allowedTools!.includes(name))
   const canUseAlertTool = allowedTools.includes('gh-security-alert')
 
-  const allowedOutputs: Array<'propose_patch' | 'upsert_issue'> = repoPrivate
+  const allowedOutputs: Array<'propose_patch' | 'upsert_issue'> = repoPrivate || unfinishedCursors.length > 0
     ? ['propose_patch', 'upsert_issue']
     : ['propose_patch']
+
+  const requiredMarkers = [
+    `<!-- pulld:state-data:${FINGERPRINT_MARKER_KEY}:${fingerprint} -->`,
+    `<!-- pulld:state-data:${COVERAGE_MARKER_KEY}:${coverageSignature} -->`,
+    ...cursorMarkers,
+  ]
 
   const promptParts = [
     'Triage the open repository security alerts in `.pulld-context.json`.',
@@ -708,10 +808,14 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
       ? [
           'For CodeQL findings, fix the root-cause vulnerability with a regression test.',
           'For secret-scanning alerts, never print or commit secret material; document credential rotation steps and propose config/code hardening if applicable.',
-          `Update the single tracking issue with \`upsert_issue\` including source coverage, each active alert identifier, and the exact marker \`<!-- pulld:state-data:${FINGERPRINT_MARKER_KEY}:${fingerprint} -->\` at the top of the body${cursorMarkers.length > 0 ? ` along with the saved cursor markers ${cursorMarkers.map(m => `\`${m}\``).join(' ')}` : ''}.`,
+          `Update the single tracking issue with \`upsert_issue\` placing these exact markers at the top: ${requiredMarkers.map(m => `\`${m}\``).join(' ')}.`,
+          'Include source coverage, aggregate open alert counts, and public Dependabot CVE/GHSA advisory IDs in the issue body, and NEVER write restricted CodeQL rule IDs, CodeQL alert numbers/locations, or Secret Scanning alert identifiers/types into any GitHub issue body; direct security maintainers to GitHub Security alerts for restricted findings.',
         ]
       : [
           'This repository is public: only propose verified Dependabot advisory patches via `propose_patch` and never publish restricted alert details to public issues.',
+          ...(unfinishedCursors.length > 0
+            ? [`Persist Dependabot pagination progress in the tracking issue with \`upsert_issue\` using only these exact markers and aggregate Dependabot status (no restricted alert details): ${requiredMarkers.map(m => `\`${m}\``).join(' ')}.`]
+            : []),
         ]),
   ]
 
@@ -720,6 +824,7 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
     context: {
       repoPrivate,
       coverageComplete,
+      coverageSignature,
       minSeverity,
       totalActionable: actionable.length,
       fingerprint,

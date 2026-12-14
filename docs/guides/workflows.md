@@ -171,7 +171,7 @@ jobs:
 | `routine: daily-checkin` | None | Optional `CHECKIN_REPORT_PATH`, `CHECKIN_WHEN=changed` | None | Reads pre-collected `.checkin.json`; skips on explicit GREEN complete coverage or unchanged `headSha`. |
 | [ci-watch.ts](../../examples/automations/ci-watch.ts) | None (`GH_TOKEN`) | None | None | Skips or closes state issue when recent workflow runs are green. |
 
-> **Security audit credentials:** `automations.yml@v0`'s default `GITHUB_TOKEN` only requests `contents: read`, `issues: write`, and `pull-requests: write`. Pass `secrets.github-token` with a fine-grained PAT or GitHub App token carrying the minimum read scopes for your enabled `SECURITY_SOURCES`: `dependabot` requires `dependabot-alerts: read`, `code-scanning` requires `security-events: read`, and `secret-scanning` requires `secret-scanning-alerts: read` (GitHub App or PAT required; cannot use default `GITHUB_TOKEN`).
+> **Security audit credentials:** `automations.yml@v0`'s default `GITHUB_TOKEN` only requests `contents: read`, `issues: write`, and `pull-requests: write`. Pass `secrets.github-token` with a fine-grained PAT or GitHub App token carrying the minimum read scopes for your enabled `SECURITY_SOURCES` (`Dependabot alerts: Read`, `Code scanning alerts: Read`, and `Secret scanning alerts: Read`, where Secret Scanning requires a GitHub App or PAT), plus `Contents: Write`, `Issues: Write`, and `Pull requests: Write` when the same override token also publishes patches or tracking issues.
 
 ## Extend the daemon with a plugin
 
