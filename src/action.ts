@@ -66,11 +66,13 @@ import {
   fetchHeadCiStatus,
   fetchIssueTriageEase,
   fetchOpenBotPriorFindings,
+  fetchPullRequestDiffFromGitHub,
   fetchPullRequestFiles,
   fetchRequiredContexts,
   findOpenPullRequestByHeadSha,
   formatStatePromptInstructions,
   inspectBotPrComments,
+  isWorkspaceCheckedOutAtSha,
   loadStateIssue,
   toStateIssueJson,
   verifyGitCommitRangeBinaryStatus,
@@ -322,6 +324,8 @@ export interface ActionRunResult {
   verifyRounds: VerifyRoundSummary[]
   proposals: SafeOutputProposal[]
   published: PublishedOutput[]
+  diffTruncated?: boolean
+  diffComplete?: boolean
   autoRepair?: AutoRepairRunSummary
   shouldFail: boolean
 }
@@ -897,6 +901,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let repoConfig = defaultRepoPulldConfig()
   let repoConfigPinnedToBaseRef = false
   let verifiedPolicyBaseSha: string | undefined
+  let verifiedPrBaseSha: string | undefined = verifiedPayloadBaseSha
   if (options.workspaceDir) {
     if (verifiedPayloadBaseSha !== undefined) {
       let pinnedCommitConfig = await loadRepoPulldConfig(options.workspaceDir, undefined, { commitSha: verifiedPayloadBaseSha })
@@ -1987,6 +1992,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         livePrBaseSha = fetchedBaseSha
         if (populateBaseSha && prBaseSha === undefined)
           prBaseSha = fetchedBaseSha
+        if (verifiedPrBaseSha === undefined)
+          verifiedPrBaseSha = fetchedBaseSha
       }
       const fetchedHeadSha = typeof githubObject(fetchedPrObj?.head)?.sha === 'string'
         ? (githubObject(fetchedPrObj?.head)!.sha as string).trim()
@@ -2677,7 +2684,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const sameHead = lastReviewedSha?.toLowerCase() === options.headSha.toLowerCase()
     const reviewBaseChanged = sameHead && verifiedReviewInputs && existingOverview
       && extractReviewedBaseSha(existingOverview.body) !== verifiedPolicyBaseSha
-    const needsFreshEvidence = reviewBaseChanged || (pendingSecurityPass && options.dedicatedSecurityPass !== false) || repoConfig.classifierMode === 'enforce'
+    const isDedicatedSecurityPass = Boolean(
+      options.isSecurityPass
+      || options.metadata?.securityPass === true
+      || options.metadata?.passType === 'security',
+    )
+    const needsFreshEvidence = reviewBaseChanged
+      || isDedicatedSecurityPass
+      || (pendingSecurityPass && options.dedicatedSecurityPass !== false)
+      || repoConfig.classifierMode === 'enforce'
     if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason && !needsFreshEvidence) {
       if (isAutomaticPrEvent && sameHead) {
         if (existingOverview && verifiedReviewInputs && verifiedPolicyBaseSha && lastReviewedBaseRef === explicitPolicyBaseBranch)
@@ -2689,6 +2704,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       if (options.workspaceDir) {
         const incrementalResult = await computeIncrementalReviewDiff(options.workspaceDir, lastReviewedSha, {
+          headSha: options.headSha,
           ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
         })
         if (
@@ -2701,10 +2717,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           return returnNeutralNoOp(`Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
         }
         if (incrementalResult._tag === 'Diff') {
-          incrementalDiffText = incrementalResult.diff
+          const candidateIncrementalDiff = incrementalResult.diff
           const priorVerdictReady = Boolean(previousHeadline && /^(?:ready|fast)\b/i.test(previousHeadline))
           const intentDecision = classifyDeterministicIntentDelta({
-            incrementalDiff: incrementalDiffText,
+            incrementalDiff: candidateIncrementalDiff,
             diffTruncated: incrementalResult.truncated,
             hasProtectedOrSensitivePaths: Boolean(mergeRiskFloor?.hasProtectedPaths || mergeRiskFloor?.hasSensitivePaths),
             priorVerdictReady,
@@ -2717,7 +2733,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             await postNoReviewableChangesCheckRun(lastReviewedSha)
             return returnNeutralNoOp(`${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
           }
-          if (intentDecision._tag === 'FullReviewRequired') {
+          if (intentDecision._tag === 'FullReviewRequired' || incrementalResult.truncated) {
             effectiveContextJson = {
               ...(effectiveContextJson ?? {}),
               intentDelta: {
@@ -2728,6 +2744,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             }
           }
           else {
+            incrementalDiffText = candidateIncrementalDiff
             const contextDiffPreview = incrementalDiffText.length <= 4_000
               ? incrementalDiffText
               : `${incrementalDiffText.slice(0, 4_000)}\n... (truncated; read .pulld-incremental.patch for full diff)`
@@ -2893,15 +2910,91 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     await reviewLabels?.set(null)
   }
 
-  const diffText = options.workspaceDir && options.baseRef && (trigger === 'pr_review' || allowedOutputs.includes('post_review'))
-    ? await capturePullRequestDiffText(options.workspaceDir, options.baseRef)
+  const MAX_METADATA_PR_DIFF_CHARS = 64_000
+  const effectiveDiffBaseSha = verifiedPolicyBaseSha ?? verifiedPrBaseSha ?? verifiedPayloadBaseSha
+  const needsReviewDiff = trigger === 'pr_review' || allowedOutputs.includes('post_review')
+  let capturedDiff = options.workspaceDir && (effectiveDiffBaseSha || options.baseRef) && needsReviewDiff
+    ? await capturePullRequestDiffText(options.workspaceDir, options.baseRef, {
+        ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
+        headSha: options.headSha,
+      })
     : undefined
+  const willUploadSnapshot = !options.skipSnapshot && Boolean(options.workspaceDir)
+  if (!capturedDiff && !willUploadSnapshot && allowedOutputs.includes('post_review') && hasGitHubAuth) {
+    capturedDiff = await fetchPullRequestDiffFromGitHub({
+      repoPath,
+      ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
+      ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
+      headSha: options.headSha,
+      github: githubHelper,
+      ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
+      fetch: fetchFn,
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+  }
+  const diffText = capturedDiff?.diff
+  const isDedicatedSecurityPass = Boolean(
+    options.isSecurityPass
+    || options.metadata?.securityPass === true
+    || options.metadata?.passType === 'security',
+  )
+  const baseMetadata: JsonObject | undefined = options.metadata
+    ? (isDedicatedSecurityPass && 'incremental' in options.metadata
+        ? Object.fromEntries(Object.entries(options.metadata).filter(([key]) => key !== 'incremental'))
+        : options.metadata)
+    : undefined
+  const includeMetadataPrDiff = !willUploadSnapshot && allowedOutputs.includes('post_review') && capturedDiff !== undefined
+  const metadataPrDiffTruncated = includeMetadataPrDiff
+    ? (capturedDiff!.truncated || capturedDiff!.diff.length > MAX_METADATA_PR_DIFF_CHARS)
+    : (allowedOutputs.includes('post_review') && capturedDiff?.truncated === true)
+  const metadataPrDiff = includeMetadataPrDiff
+    ? (metadataPrDiffTruncated ? capturedDiff!.diff.slice(0, MAX_METADATA_PR_DIFF_CHARS) : capturedDiff!.diff)
+    : undefined
+  const fallbackDiffCap = 64 * 1024
+  const rawContextDiff = typeof effectiveContextJson?.diff === 'string' && effectiveContextJson.diff.trim().length > 0
+    ? effectiveContextJson.diff
+    : undefined
+  const contextDiffTruncated = rawContextDiff !== undefined && rawContextDiff.length > fallbackDiffCap
+  const contextDiff = rawContextDiff !== undefined
+    ? rawContextDiff.slice(0, fallbackDiffCap)
+    : undefined
+  const snapshotHasPinnedDiff = willUploadSnapshot && capturedDiff !== undefined
+  const usesContextFallbackDiff = !snapshotHasPinnedDiff
+    && metadataPrDiff === undefined
+    && allowedOutputs.includes('post_review')
+    && contextDiff !== undefined
+    && baseMetadata?.prDiff === undefined
+  const effectivePrDiff = metadataPrDiff ?? (usesContextFallbackDiff ? contextDiff : undefined)
+  const effectivePrDiffTruncated = metadataPrDiffTruncated
+    || baseMetadata?.prDiffTruncated === true
+    || (usesContextFallbackDiff && contextDiffTruncated)
+  const hasExplicitMetadataPrDiff = typeof baseMetadata?.prDiff === 'string' && baseMetadata.prDiff.trim().length > 0
+  const securityDiffTruncated = capturedDiff?.truncated === true || effectivePrDiffTruncated
+  const securityDiffDelivered = willUploadSnapshot
+    ? snapshotHasPinnedDiff
+    : (metadataPrDiff !== undefined || hasExplicitMetadataPrDiff)
+  const securityDiffIncompleteReason = securityDiffTruncated
+    ? 'PR diff was truncated; complete diff coverage is required for security review.'
+    : !securityDiffDelivered
+        ? 'Complete pinned PR diff could not be captured; complete diff coverage is required for security review.'
+        : undefined
+  if (isDedicatedSecurityPass && securityDiffIncompleteReason) {
+    const failure: TaskFailure = {
+      _tag: 'Permanent',
+      message: securityDiffIncompleteReason,
+    }
+    const statusLabel = securityDiffTruncated ? 'PR diff truncated' : 'PR diff unavailable'
+    await cleanupPreFlightFailure(`🔴 **Security pass incomplete** · ${statusLabel}`, 'Security pass incomplete', failure.message, 'failure')
+    return err(failure)
+  }
 
   const snapshotExtraFiles: Record<string, string> = {}
   if (diffText) {
     snapshotExtraFiles['.pulld-diff.patch'] = diffText
     effectiveContextJson = {
       ...(effectiveContextJson ?? {}),
+      ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
+      ...(/^[a-f\d]{40}$/i.test(options.headSha.trim()) ? { headSha: options.headSha.trim() } : {}),
       diffFile: '.pulld-diff.patch',
     }
   }
@@ -2933,7 +3026,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // 2. Build and upload stripped snapshot unless skipped.
   let snapshotUrl: string | undefined
+  let snapshotHeadVerified: boolean | undefined
   if (!options.skipSnapshot && options.workspaceDir) {
+    snapshotHeadVerified = await isWorkspaceCheckedOutAtSha(options.workspaceDir, options.headSha)
     const built = await buildStrippedSnapshot({
       workspaceDir: options.workspaceDir,
       ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
@@ -3071,19 +3166,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const effectiveClassifierMode = trigger === 'pr_review'
-    && !options.isSecurityPass
+    && !isDedicatedSecurityPass
     && allowedOutputs.includes('post_review')
     && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
     ? (repoConfig.classifierMode ?? 'observe')
     : undefined
-  const fallbackDiffCap = 64 * 1024
-  const rawContextDiff = typeof effectiveContextJson?.diff === 'string' && effectiveContextJson.diff.trim().length > 0
-    ? effectiveContextJson.diff
-    : undefined
-  const contextDiffTruncated = rawContextDiff !== undefined && rawContextDiff.length > fallbackDiffCap
-  const contextDiff = rawContextDiff !== undefined
-    ? rawContextDiff.slice(0, fallbackDiffCap)
-    : undefined
+  const allowIncrementalCoverage = Boolean(incrementalDiffText) && !isDedicatedSecurityPass
   const fallbackPrContext: JsonObject | undefined = allowedOutputs.includes('post_review') && effectivePrNumber !== undefined
     ? {
         prNumber: effectivePrNumber,
@@ -3094,15 +3182,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     : undefined
   const mergedMetadata: JsonObject = {
-    ...(options.metadata ?? {}),
+    ...(baseMetadata ?? {}),
     ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
-    ...(allowedOutputs.includes('post_review') && contextDiff !== undefined && options.metadata?.prDiff === undefined
-      ? { prDiff: contextDiff }
-      : {}),
-    ...(allowedOutputs.includes('post_review') && contextDiffTruncated && options.metadata?.prDiffTruncated === undefined
-      ? { prDiffTruncated: true }
-      : {}),
-    ...(fallbackPrContext !== undefined && options.metadata?.prContext === undefined
+    ...(allowIncrementalCoverage ? { incremental: true } : {}),
+    ...(effectivePrDiff !== undefined ? { prDiff: effectivePrDiff } : {}),
+    ...(effectivePrDiffTruncated ? { prDiffTruncated: true } : {}),
+    ...(snapshotHeadVerified !== undefined ? { snapshotHeadVerified } : {}),
+    ...(fallbackPrContext !== undefined && baseMetadata?.prContext === undefined
       ? { prContext: fallbackPrContext }
       : {}),
   }
@@ -3980,6 +4066,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         break
       }
 
+      case 'job.round_ready':
+        claimed = true
+        if (event.round >= currentProposalRound && pendingVerifyRound === event.round)
+          await flushPendingVerify()
+        break
+
       case 'job.verify_result':
         claimed = true
         log(`[pulld] system: Verify round ${event.round} result recorded (${event.passed ? 'passed' : 'failed'}).`)
@@ -4459,7 +4551,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const primaryAlreadyBlocked = postReviewProposal !== undefined
       && hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
     if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked && !enforceIncompleteReason) {
-      if (postReviewProposal === undefined || postReviewProposal.findings === undefined || primaryHasUnstructuredReview) {
+      if (securityDiffIncompleteReason) {
+        securityPassIncompleteReason = securityDiffIncompleteReason
+        log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
+      }
+      else if (postReviewProposal === undefined || postReviewProposal.findings === undefined || primaryHasUnstructuredReview) {
         securityPassIncompleteReason = 'primary review emitted no complete structured post_review verdict before required security pass'
         log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
       }
@@ -4482,6 +4578,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
           ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
           ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
+          ...(hasExplicitMetadataPrDiff
+            ? {
+                metadata: {
+                  prDiff: baseMetadata!.prDiff!,
+                  ...(baseMetadata?.prDiffTruncated === true ? { prDiffTruncated: true } : {}),
+                },
+              }
+            : {}),
           dryRun: true,
           isSecurityPass: true,
           dedicatedSecurityPass: false,
@@ -4530,7 +4634,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           const matchingSecReview = secReviews.length === 1 && secReviews[0]!.prNumber === postReviewProposal.prNumber
             ? secReviews[0]!
             : undefined
-          if (!matchingSecReview || matchingSecReview.findings === undefined) {
+          if (securityRes.value.diffTruncated === true || securityRes.value.diffComplete !== true || securityDiffIncompleteReason !== undefined) {
+            securityPassIncompleteReason = securityDiffIncompleteReason
+              ?? 'dedicated security pass did not verify complete pinned PR diff coverage'
+            log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
+          }
+          else if (!matchingSecReview || matchingSecReview.findings === undefined) {
             securityPassIncompleteReason = secReviews.length > 1
               ? `dedicated security pass emitted ${secReviews.length} post_review proposals instead of one structured verdict`
               : 'dedicated security pass returned no structured post_review verdict for this PR'
@@ -5224,6 +5333,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     verifyRounds,
     proposals: finalProposals,
     published,
+    ...(securityDiffTruncated ? { diffTruncated: true } : {}),
+    ...(securityDiffIncompleteReason === undefined ? { diffComplete: true } : {}),
     ...(autoRepairSummary ? { autoRepair: autoRepairSummary } : {}),
     shouldFail: finalStatus === 'failed'
       || securityPassIncompleteReason !== undefined
@@ -5941,8 +6052,14 @@ export async function runActionFromEnv(
 
   const smokeOutput = env.INPUT_SMOKE_OUTPUT?.trim()
 
+  const payloadBaseShaForDiff = typeof githubObject(githubObject(eventPayload?.pull_request)?.base)?.sha === 'string'
+    ? (githubObject(githubObject(eventPayload?.pull_request)?.base)!.sha as string).trim()
+    : undefined
   const prDiffContext = !skipSnapshot && prNumber !== undefined
-    ? await buildPullRequestDiffContext(workspaceDir, baseRef)
+    ? await buildPullRequestDiffContext(workspaceDir, baseRef, {
+        ...(payloadBaseShaForDiff ? { baseSha: payloadBaseShaForDiff } : {}),
+        headSha,
+      })
     : {}
   const eventContextJson: JsonObject = {
     ...(eventName ? { eventName } : {}),

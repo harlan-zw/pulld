@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
-import { formatVerifyFeedbackPrompt, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
+import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
 
 export interface OpenCodeDriverOptions {
   binary?: string
@@ -278,7 +278,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
       return err({ _tag: 'Permanent', message: 'OpenCode turn was cancelled before starting.' })
 
     const model = ctx.model ?? ctx.job.model
-    const args: string[] = ['run', '--format', 'json']
+    const args: string[] = ['run', '--standalone', '--format', 'json']
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)
       args.push('--session', resumeSessionId.trim())
     if (model && model.trim().length > 0)
@@ -506,15 +506,7 @@ export function createOpenCodeDriver(options: OpenCodeDriverOptions = {}): Agent
     }
 
     const finalText = textChunks.join('\n').trim()
-    const extracted = parseProposalsFromText(finalText, ctx.job.allowedOutputs)
-    if (extracted._tag === 'Extracted' && extracted.recovered) {
-      ctx.onEvent({
-        type: 'agent.log',
-        stream: 'system',
-        summary: 'Recovered minor JSON syntax error in pulld-proposals block.',
-      })
-    }
-    const proposals = extracted._tag === 'Extracted' ? extracted.proposals : []
+    const proposals = await extractDriverTurnProposals(ctx, finalText)
 
     return ok({
       ...(sessionId !== undefined ? { sessionId } : {}),

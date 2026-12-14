@@ -2126,19 +2126,26 @@ export class BridgeRelay extends DurableObject<Env> {
     const callerDaemonId = request.headers.get('x-pulld-daemon-id')?.trim() || undefined
     const callerSnapshotToken = request.headers.get('x-pulld-snapshot-token')?.trim() || undefined
 
-    const verifyAssignedDaemonAccess = async (boundJob: JobRow | null): Promise<Response | null> => {
+    const verifyAssignedDaemonAccess = async (
+      boundJob: JobRow | null,
+      allowLegacyBridgeWithoutToken = false,
+    ): Promise<Response | null> => {
       if (!boundJob || boundJob.state !== 'running' || boundJob.daemon_id === null)
         return errorResponse(403, 'authorization_error', 'Snapshot is only readable while the bound job is running on an assigned daemon.')
-      if (!boundJob.assignment_token || !callerSnapshotToken)
+      if (callerSnapshotToken !== undefined) {
+        if (!boundJob.assignment_token || !await timingSafeTokenEqual(callerSnapshotToken, boundJob.assignment_token))
+          return errorResponse(403, 'authorization_error', 'Invalid job assignment snapshot token.')
+      }
+      else if (!allowLegacyBridgeWithoutToken) {
         return errorResponse(403, 'authorization_error', 'Valid job assignment snapshot token is required.')
-      if (!await timingSafeTokenEqual(callerSnapshotToken, boundJob.assignment_token))
-        return errorResponse(403, 'authorization_error', 'Invalid job assignment snapshot token.')
+      }
       if (callerDaemonId !== undefined && callerDaemonId !== boundJob.daemon_id)
         return errorResponse(403, 'authorization_error', 'Caller daemon does not own this job.')
       if (!this.findDaemonSocket(boundJob.daemon_id))
         return errorResponse(403, 'authorization_error', 'Assigned daemon is not connected.')
       return null
     }
+    const allowLegacySingleTenantBridge = auth.value._tag === 'BridgeSecret' && !isMultiTenantMode(this.env)
 
     const now = Date.now()
 
@@ -2196,7 +2203,7 @@ export class BridgeRelay extends DurableObject<Env> {
     if (auth.value._tag === 'BridgeSecret' && requestedJobId === undefined && binding?.sealed === 1 && binding.job_id) {
       const boundJob = this.getJob(binding.job_id)
       if (boundJob && boundJob.state === 'running' && boundJob.assignment_token !== null) {
-        const accessErr = await verifyAssignedDaemonAccess(boundJob)
+        const accessErr = await verifyAssignedDaemonAccess(boundJob, allowLegacySingleTenantBridge)
         if (accessErr)
           return accessErr
       }
@@ -2228,8 +2235,8 @@ export class BridgeRelay extends DurableObject<Env> {
       }
       else if (auth.value._tag === 'BridgeSecret') {
         const boundJob = this.getJob(requestedJobId)
-        if (boundJob && boundJob.state === 'running' && boundJob.assignment_token !== null) {
-          const accessErr = await verifyAssignedDaemonAccess(boundJob)
+        if (boundJob && (callerSnapshotToken !== undefined || (boundJob.state === 'running' && boundJob.assignment_token !== null))) {
+          const accessErr = await verifyAssignedDaemonAccess(boundJob, allowLegacySingleTenantBridge)
           if (accessErr)
             return accessErr
         }
@@ -2451,7 +2458,7 @@ export class BridgeRelay extends DurableObject<Env> {
       const verifyPullRequestMergeCommitSecondParent = async (
         prNumber: number,
         mergeCommitSha: string,
-      ): Promise<boolean> => {
+      ): Promise<'Verified' | 'Mismatch' | 'Unaccessible'> => {
         if (appAuth) {
           const mergeCheck = await verifyLivePullRequestHead({
             repo: repoFull,
@@ -2462,7 +2469,9 @@ export class BridgeRelay extends DurableObject<Env> {
             requireMergeCommitParent: true,
             ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
           })
-          return mergeCheck._tag === 'Ok' && mergeCheck.value.matches
+          if (mergeCheck._tag === 'Err')
+            return 'Unaccessible'
+          return mergeCheck.value.matches ? 'Verified' : 'Mismatch'
         }
 
         const publicParent = await verifyMergeCommitSecondParentPublic({
@@ -2471,13 +2480,15 @@ export class BridgeRelay extends DurableObject<Env> {
           expectedHeadSha: spec.repo.headSha,
           ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
         })
-        return publicParent._tag === 'Verified' && publicParent.matches
+        if (publicParent._tag === 'Unaccessible')
+          return 'Unaccessible'
+        return publicParent.matches ? 'Verified' : 'Mismatch'
       }
 
       const verifySubmittedPrHead = async (
         prNumber: number,
         requireOpen: boolean,
-      ): Promise<boolean> => {
+      ): Promise<'Verified' | 'Mismatch' | 'Unaccessible'> => {
         if (appAuth) {
           const prCheck = await verifyLivePullRequestHead({
             repo: repoFull,
@@ -2487,7 +2498,9 @@ export class BridgeRelay extends DurableObject<Env> {
             requireOpen,
             ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
           })
-          return prCheck._tag === 'Ok' && prCheck.value.matches
+          if (prCheck._tag === 'Err')
+            return 'Unaccessible'
+          return prCheck.value.matches ? 'Verified' : 'Mismatch'
         }
         const verifiedRow = this.ctx.storage.sql
           .exec<{ job_id: string }>(
@@ -2501,7 +2514,7 @@ export class BridgeRelay extends DurableObject<Env> {
           )
           .toArray()[0]
         if (verifiedRow)
-          return true
+          return 'Verified'
 
         const publicPr = await verifyLivePullRequestHeadPublic({
           repo: repoFull,
@@ -2510,8 +2523,11 @@ export class BridgeRelay extends DurableObject<Env> {
           requireOpen,
           ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
         })
-        return publicPr._tag === 'Verified' && publicPr.matches
+        if (publicPr._tag === 'Unaccessible')
+          return 'Unaccessible'
+        return publicPr.matches ? 'Verified' : 'Mismatch'
       }
+      const allowUnaccessibleStandaloneOidc = !appAuth && !isMultiTenantMode(this.env)
 
       if (isPullRequestEvent && spec.repo.prNumber !== undefined) {
         // On GitHub Actions `pull_request` events, `oidc.ref` is `refs/pull/<N>/merge` and `oidc.sha`
@@ -2534,11 +2550,14 @@ export class BridgeRelay extends DurableObject<Env> {
             'OIDC token for pull_request event must include a 40-character sha claim.',
           )
         }
-        const mergeParentVerified = await verifyPullRequestMergeCommitSecondParent(
+        const mergeParentCheck = await verifyPullRequestMergeCommitSecondParent(
           spec.repo.prNumber,
           auth.value.identity.sha,
         )
-        if (!mergeParentVerified) {
+        if (
+          mergeParentCheck === 'Mismatch'
+          || (mergeParentCheck === 'Unaccessible' && !allowUnaccessibleStandaloneOidc)
+        ) {
           return errorResponse(
             403,
             'authorization_error',
@@ -2563,11 +2582,14 @@ export class BridgeRelay extends DurableObject<Env> {
             )
           }
         }
-        const prHeadVerified = await verifySubmittedPrHead(
+        const prHeadCheck = await verifySubmittedPrHead(
           spec.repo.prNumber!,
           eventName === 'workflow_dispatch' || eventName === 'pull_request_target',
         )
-        if (!prHeadVerified) {
+        if (
+          prHeadCheck === 'Mismatch'
+          || (prHeadCheck === 'Unaccessible' && !allowUnaccessibleStandaloneOidc)
+        ) {
           return errorResponse(
             403,
             'authorization_error',
@@ -4017,7 +4039,11 @@ export class BridgeRelay extends DurableObject<Env> {
           const provedResume = job.assignment_token !== null
             && typeof providedToken === 'string'
             && await timingSafeTokenEqual(providedToken, job.assignment_token)
-          if (provedResume) {
+          const allowLegacySingleTenantResume = !isMultiTenantMode(this.env)
+            && attachment.tenantOwnerId === undefined
+            && !evictedDuplicate
+            && activeJobTokens === undefined
+          if (provedResume || allowLegacySingleTenantResume) {
             this.ctx.storage.sql.exec(
               'UPDATE jobs SET assigned_connection_id = ? WHERE id = ?',
               attachment.connectionId,
