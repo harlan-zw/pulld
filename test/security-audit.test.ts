@@ -449,10 +449,10 @@ describe('security-audit built-in automation', () => {
       throw new Error('Expected wake from resumed page 6 cursor')
     expect((run2.context as { totalActionable?: number }).totalActionable).toBe(1)
 
-    // Public repo clears saved Dependabot cursor when resumed pass finishes clean with reordered cursor params.
+    // Public repo clears saved Dependabot cursor (including base64 = and / chars) when resumed pass finishes clean.
     const publicResumed = await securityAudit(makeCtx({
       env: { SECURITY_SOURCES: 'dependabot' },
-      stateIssue: makeStateIssue('<!-- pulld:state-data:security-cursor-dependabot:after=p6&state=open&per_page=5 --> inline text'),
+      stateIssue: makeStateIssue('<!-- pulld:state-data:security-cursor-dependabot:after=Y3Vyc29yL3A2==&state=open&per_page=5 --> inline text'),
       ghJson: async (args) => {
         if (args[1] === 'repos/acme/app')
           return { private: false }
@@ -468,6 +468,33 @@ describe('security-audit built-in automation', () => {
       expect(publicResumed.body).not.toContain('security-cursor-dependabot')
       expect(publicResumed.body).toContain('<!-- pulld:state-data:security-status:start -->')
       expect(publicResumed.body).toContain('inline text')
+    }
+
+    // Resumed pass matching existing fingerprint during cooldown clears the saved cursor instead of returning null.
+    const page6Alert = normalizeDependabotAlerts([{
+      number: 60,
+      state: 'open',
+      security_advisory: { severity: 'critical', ghsa_id: 'GHSA-9999-9999-9999', summary: 'Page 6 critical' },
+    }])
+    const page6Fp = computeSecurityAlertsFingerprint(page6Alert)
+    const resumedCooldown = await securityAudit(makeCtx({
+      env: { SECURITY_SOURCES: 'dependabot' },
+      stateIssue: makeStateIssue([
+        `<!-- pulld:state-data:security-fingerprint:${page6Fp} -->`,
+        '<!-- pulld:state-data:security-cursor-dependabot:state=open&per_page=5&after=p6 -->',
+        'Tracked page 6 alert.',
+      ].join('\n')),
+      ghJson,
+      ghText,
+    }))
+    expect(resumedCooldown).toMatchObject({
+      upsertStateIssue: true,
+      title: 'Security audit: cursor pass complete',
+    })
+    if (resumedCooldown && typeof resumedCooldown === 'object' && 'body' in resumedCooldown && typeof resumedCooldown.body === 'string') {
+      expect(resumedCooldown.body).not.toContain('security-cursor-dependabot')
+      expect(resumedCooldown.body).toContain(`<!-- pulld:state-data:security-fingerprint:${page6Fp} -->`)
+      expect(resumedCooldown.body).toContain('Tracked page 6 alert.')
     }
   })
 })

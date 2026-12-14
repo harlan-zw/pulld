@@ -46,7 +46,7 @@ const ALERT_PAGE_SIZE_FALLBACKS = [10, 5, 2, 1] as const
 const FINGERPRINT_MARKER_KEY = 'security-fingerprint'
 const COVERAGE_MARKER_KEY = 'security-coverage'
 const CURSOR_MARKER_PREFIX = 'security-cursor-'
-const MAX_CURSOR_QUERY_LENGTH = 256
+const MAX_CURSOR_QUERY_LENGTH = 250
 const STATUS_BLOCK_START = '<!-- pulld:state-data:security-status:start -->'
 const STATUS_BLOCK_END = '<!-- pulld:state-data:security-status:end -->'
 const TRANSIENT_MARKER_PATTERN = /<!--\s*pulld:state-data:(?:security-cursor-[\w.-]+|security-coverage):[^\n<>]{0,256}-->/gi
@@ -455,6 +455,8 @@ export function parseGhIncludeResponse(
 }
 
 function isOversizedAlertResponseError(error: unknown): boolean {
+  if (error instanceof SyntaxError)
+    return true
   const message = (error instanceof Error ? error.message : String(error)).toLowerCase()
   return message.includes('maxbuffer')
     || message.includes('output limit')
@@ -482,7 +484,7 @@ function isSafeCursorQuery(value: string | undefined): value is string {
   for (const [key, paramVal] of params.entries()) {
     if (!ALLOWED_CURSOR_PARAM_KEYS.has(key))
       return false
-    if (!/^[\w.%+-]{1,200}$/.test(paramVal))
+    if (!/^[\w.%+/=-]{1,200}$/.test(paramVal))
       return false
     if (key === 'after' || key === 'before' || key === 'page')
       hasPaginationKey = true
@@ -801,6 +803,24 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
       && Number.isFinite(updatedMs)
       && (Date.now() - updatedMs) < cooldownDays * DAY_MS
     ) {
+      if (resumedFromCursor) {
+        return {
+          upsertStateIssue: true,
+          reason: 'Cleared completed pagination cursor after resumed pass matched tracked alerts',
+          title: 'Security audit: cursor pass complete',
+          body: buildPreservedStatusIssueBody({
+            priorBody: ctx.stateIssue.body,
+            coverageSignature,
+            cursorMarkers: [],
+            statusLines: [
+              'Completed scanning remaining pages from the previous pagination cursor; tracked alerts are unchanged.',
+              'The next scheduled run will scan from page 1.',
+              '',
+              `Coverage: ${formatCoverageLine(coverage)}.`,
+            ],
+          }),
+        }
+      }
       return null
     }
   }
@@ -811,7 +831,7 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
     : desiredTools.filter(name => ctx.allowedTools!.includes(name))
   const canUseAlertTool = allowedTools.includes('gh-security-alert')
 
-  const allowedOutputs: Array<'propose_patch' | 'upsert_issue'> = repoPrivate || unfinishedCursors.length > 0
+  const allowedOutputs: Array<'propose_patch' | 'upsert_issue'> = repoPrivate || unfinishedCursors.length > 0 || resumedFromCursor
     ? ['propose_patch', 'upsert_issue']
     : ['propose_patch']
 
@@ -836,8 +856,8 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
         ]
       : [
           'This repository is public: only propose verified Dependabot advisory patches via `propose_patch` and never publish restricted alert details to public issues.',
-          ...(unfinishedCursors.length > 0
-            ? [`Persist Dependabot pagination progress in the tracking issue with \`upsert_issue\` using only these exact markers and aggregate Dependabot status (no restricted alert details): ${requiredMarkers.map(m => `\`${m}\``).join(' ')}.`]
+          ...(unfinishedCursors.length > 0 || resumedFromCursor
+            ? [`Update the tracking issue with \`upsert_issue\` using only these exact markers (clearing any completed pagination cursor markers) and aggregate Dependabot status (no restricted alert details): ${requiredMarkers.map(m => `\`${m}\``).join(' ')}.`]
             : []),
         ]),
   ]

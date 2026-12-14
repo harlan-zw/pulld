@@ -2,6 +2,7 @@ import type { AutomationHandler } from '../automation.ts'
 import type { ToolArgSpec } from '../protocol.ts'
 import * as d1QueryReviewMod from './d1-query-review.ts'
 import * as dailyCheckinMod from './daily-checkin.ts'
+import * as evalReviewMod from './eval-review.ts'
 import * as perfReviewMod from './perf-review.ts'
 import * as securityAuditMod from './security-audit.ts'
 import * as sentryMod from './sentry.ts'
@@ -15,6 +16,7 @@ export const BUILTIN_AUTOMATION_ROUTINES = [
   'd1-query-review',
   'sentry',
   'security-audit',
+  'eval-review',
   'daily-checkin',
 ] as const
 
@@ -84,6 +86,12 @@ export const dailyCheckinAutomation: BuiltinAutomationModule = {
   default: dailyCheckinMod.default,
 }
 
+export const evalReviewAutomation: BuiltinAutomationModule = {
+  name: 'eval-review',
+  secrets: evalReviewMod.secrets,
+  default: evalReviewMod.default,
+}
+
 export const BUILTIN_AUTOMATIONS: Readonly<Record<BuiltinAutomationRoutineName, BuiltinAutomationModule>> = {
   'perf-review': perfReviewAutomation,
   'seo-review': seoReviewAutomation,
@@ -91,6 +99,7 @@ export const BUILTIN_AUTOMATIONS: Readonly<Record<BuiltinAutomationRoutineName, 
   'd1-query-review': d1QueryReviewAutomation,
   'sentry': sentryAutomation,
   'security-audit': securityAuditAutomation,
+  'eval-review': evalReviewAutomation,
   'daily-checkin': dailyCheckinAutomation,
 }
 
@@ -109,6 +118,7 @@ export function resolveBuiltinAutomation(routine: string): BuiltinAutomationModu
 export {
   d1QueryReviewMod as d1QueryReview,
   dailyCheckinMod as dailyCheckin,
+  evalReviewMod as evalReview,
   perfReviewMod as perfReview,
   securityAuditMod as securityAudit,
   sentryMod as sentry,
