@@ -16,20 +16,8 @@ const DEFAULT_EVENT_TICKET_TTL_MS = 30_000
 const MAX_PENDING_EVENT_TICKETS = 64
 
 export type LocalUiLane = 'all' | 'review' | 'patch'
-
-export interface LocalUiLaneBudget {
-  readonly budget: number
-  readonly active: number
-  readonly paused: boolean
-}
-
-export interface LocalUiProviderStatus {
-  readonly kind: string
-  readonly ready: boolean
-  readonly detail?: string
-  readonly cooldownUntil?: number
-}
-
+export interface LocalUiLaneBudget { readonly budget: number, readonly active: number, readonly paused: boolean }
+export interface LocalUiProviderStatus { readonly kind: string, readonly ready: boolean, readonly detail?: string, readonly cooldownUntil?: number }
 export interface LocalUiRecentJob {
   readonly jobId: string
   readonly repo: string
@@ -40,7 +28,6 @@ export interface LocalUiRecentJob {
   readonly finishedAt?: number
   readonly message?: string
 }
-
 export interface LocalUiStatusSnapshot {
   readonly online: boolean
   readonly message?: string
@@ -51,22 +38,14 @@ export interface LocalUiStatusSnapshot {
   readonly draining?: boolean
   readonly sandbox?: string
   readonly concurrency?: number
-  readonly paused?: {
-    readonly review: boolean
-    readonly patch: boolean
-    readonly all: boolean
-  }
-  readonly lanes?: {
-    readonly review: LocalUiLaneBudget
-    readonly patch: LocalUiLaneBudget
-  }
+  readonly paused?: { readonly review: boolean, readonly patch: boolean, readonly all: boolean }
+  readonly lanes?: { readonly review: LocalUiLaneBudget, readonly patch: LocalUiLaneBudget }
   readonly providers?: readonly LocalUiProviderStatus[]
   readonly activeJobs?: number
   readonly activeJobIds?: readonly string[]
   readonly recentJobs?: readonly LocalUiRecentJob[]
   readonly publicKey?: string
 }
-
 export interface StartLocalUiServerOptions {
   host?: string
   port?: number
@@ -76,7 +55,6 @@ export interface StartLocalUiServerOptions {
   pollIntervalMs?: number
   eventTicketTtlMs?: number
 }
-
 export interface LocalUiServerHandle {
   readonly host: '127.0.0.1'
   readonly port: number
@@ -86,37 +64,27 @@ export interface LocalUiServerHandle {
   readonly emitEvent: (event: string, payload: JsonValue) => void
   readonly close: () => Promise<void>
 }
+export interface ControlSocketUiBackendOptions { socketPath?: string, env?: NodeJS.ProcessEnv, e2eeKeyPath?: string, timeoutMs?: number }
 
-export interface ControlSocketUiBackendOptions {
-  socketPath?: string
-  env?: NodeJS.ProcessEnv
-  e2eeKeyPath?: string
-  timeoutMs?: number
+function constantTimeStrEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a, 'utf8')
+  const bb = Buffer.from(b, 'utf8')
+  return ba.byteLength === bb.byteLength && timingSafeEqual(ba, bb)
 }
 
-function constantTimeStringEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8')
-  const bufB = Buffer.from(b, 'utf8')
-  if (bufA.byteLength !== bufB.byteLength)
-    return false
-  return timingSafeEqual(bufA, bufB)
+function isAllowedHost(host: string | undefined, port: number): boolean {
+  const norm = host?.trim().toLowerCase() ?? ''
+  return norm === `127.0.0.1:${port}` || norm === `localhost:${port}`
 }
 
-function isAllowedLoopbackHost(hostHeader: string | undefined, port: number): boolean {
-  if (!hostHeader)
-    return false
-  const normalized = hostHeader.trim().toLowerCase()
-  return normalized === `127.0.0.1:${port}` || normalized === `localhost:${port}`
-}
-
-function isAllowedLoopbackOrigin(originHeader: string | undefined, port: number): boolean {
-  if (originHeader === undefined)
+function isAllowedOrigin(origin: string | undefined, port: number): boolean {
+  if (origin === undefined)
     return true
-  const normalized = originHeader.trim().toLowerCase()
-  return normalized === `http://127.0.0.1:${port}` || normalized === `http://localhost:${port}`
+  const norm = origin.trim().toLowerCase()
+  return norm === `http://127.0.0.1:${port}` || norm === `http://localhost:${port}`
 }
 
-function parseLoopbackRequestUrl(rawUrl: string | undefined, port: number): URL | null {
+function parseLoopbackUrl(rawUrl: string | undefined, port: number): URL | null {
   try {
     return new URL(rawUrl ?? '/', `http://127.0.0.1:${port}`)
   }
@@ -125,30 +93,19 @@ function parseLoopbackRequestUrl(rawUrl: string | undefined, port: number): URL 
   }
 }
 
-function extractBearerToken(authHeader: string | undefined): string | null {
-  if (!authHeader)
-    return null
-  const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim())
-  return match?.[1] ?? null
-}
-
-function isJsonContentType(header: string | undefined): boolean {
-  if (!header)
-    return false
-  const mediaType = header.split(';')[0]?.trim().toLowerCase()
-  return mediaType === 'application/json'
-}
+const extractBearer = (header: string | undefined): string | null => /^Bearer\s+(\S+)$/i.exec(header?.trim() ?? '')?.[1] ?? null
+const isJsonCt = (header: string | undefined): boolean => (header?.split(';')[0]?.trim().toLowerCase() ?? '') === 'application/json'
 
 function readBoundedJsonBody(req: IncomingMessage, maxBytes: number): Promise<Result<Record<string, unknown>, { status: number, message: string }>> {
   return new Promise((resolvePromise) => {
     const chunks: Buffer[] = []
     let total = 0
     let settled = false
-    const finish = (result: Result<Record<string, unknown>, { status: number, message: string }>): void => {
+    const finish = (r: Result<Record<string, unknown>, { status: number, message: string }>): void => {
       if (settled)
         return
       settled = true
-      resolvePromise(result)
+      resolvePromise(r)
     }
     req.on('data', (chunk: Buffer) => {
       if (settled)
@@ -164,81 +121,46 @@ function readBoundedJsonBody(req: IncomingMessage, maxBytes: number): Promise<Re
     req.on('error', () => finish(err({ status: 400, message: 'Failed to read request body.' })))
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8').trim()
-      if (!raw) {
-        finish(ok({}))
-        return
-      }
-      let parsed: unknown
+      if (!raw)
+        return finish(ok({}))
       try {
-        parsed = JSON.parse(raw) as unknown
+        const parsed = JSON.parse(raw) as unknown
+        return isPlainObject(parsed) ? finish(ok(parsed)) : finish(err({ status: 400, message: 'Request body must be a JSON object.' }))
       }
       catch {
-        finish(err({ status: 400, message: 'Request body must be valid JSON.' }))
-        return
+        return finish(err({ status: 400, message: 'Request body must be valid JSON.' }))
       }
-      if (!isPlainObject(parsed)) {
-        finish(err({ status: 400, message: 'Request body must be a JSON object.' }))
-        return
-      }
-      finish(ok(parsed))
     })
   })
 }
 
 function parseLaneField(body: Record<string, unknown>): Result<LocalUiLane, TaskFailure> {
-  const raw = body.lane
-  if (raw === undefined)
+  if (body.lane === undefined)
     return ok('all')
-  if (typeof raw !== 'string')
-    return err({ _tag: 'Configuration', message: 'Field "lane" must be "all", "review", or "patch".' })
-  const normalized = raw.trim().toLowerCase()
-  if (normalized === 'all' || normalized === 'review' || normalized === 'patch')
-    return ok(normalized)
+  const norm = typeof body.lane === 'string' ? body.lane.trim().toLowerCase() : ''
+  if (norm === 'all' || norm === 'review' || norm === 'patch')
+    return ok(norm)
   return err({ _tag: 'Configuration', message: 'Field "lane" must be "all", "review", or "patch".' })
 }
 
 function sanitizeLaneBudget(raw: unknown): LocalUiLaneBudget | undefined {
   if (!isPlainObject(raw))
     return undefined
-  const budget = typeof raw.budget === 'number'
-    ? raw.budget
-    : (typeof raw.maxConcurrency === 'number' ? raw.maxConcurrency : undefined)
-  if (budget === undefined || typeof raw.active !== 'number' || typeof raw.paused !== 'boolean')
-    return undefined
-  return {
-    budget,
-    active: raw.active,
-    paused: raw.paused,
-  }
+  const budget = typeof raw.budget === 'number' ? raw.budget : (typeof raw.maxConcurrency === 'number' ? raw.maxConcurrency : undefined)
+  return budget !== undefined && typeof raw.active === 'number' && typeof raw.paused === 'boolean'
+    ? { budget, active: raw.active, paused: raw.paused }
+    : undefined
 }
 
-/**
- * Strips any unknown or secret-bearing fields before serializing status to the local Web UI.
- * Accepts both normalized `LocalUiStatusSnapshot` and raw daemon `control.sock` status payloads.
- */
 export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
-  if (!isPlainObject(raw)) {
-    return {
-      online: false,
-      message: 'Daemon status is unavailable.',
-    }
-  }
+  if (!isPlainObject(raw))
+    return { online: false, message: 'Daemon status is unavailable.' }
   const online = raw.online === true || (raw.online === undefined && typeof raw.daemonId === 'string')
-  const message = typeof raw.message === 'string' ? raw.message : undefined
-  const daemonId = typeof raw.daemonId === 'string' ? raw.daemonId : undefined
-  const pool = typeof raw.pool === 'string' ? raw.pool : undefined
-  const relayUrl = typeof raw.relayUrl === 'string' ? raw.relayUrl : undefined
-  const connected = typeof raw.connected === 'boolean' ? raw.connected : undefined
-  const draining = typeof raw.draining === 'boolean' ? raw.draining : undefined
-  const sandbox = typeof raw.sandbox === 'string'
-    ? raw.sandbox
-    : (typeof raw.sandboxBackend === 'string' ? raw.sandboxBackend : undefined)
-  const concurrency = typeof raw.concurrency === 'number' && Number.isFinite(raw.concurrency)
-    ? raw.concurrency
-    : (typeof raw.maxConcurrency === 'number' && Number.isFinite(raw.maxConcurrency) ? raw.maxConcurrency : undefined)
-  const publicKey = typeof raw.publicKey === 'string' && raw.publicKey.startsWith('pulld_pk_v1.')
-    ? raw.publicKey
-    : undefined
+  const str = (v: unknown): string | undefined => typeof v === 'string' ? v : undefined
+  const num = (v: unknown): number | undefined => typeof v === 'number' && Number.isFinite(v) ? v : undefined
+  const sandbox = str(raw.sandbox) ?? str(raw.sandboxBackend)
+  const concurrency = num(raw.concurrency) ?? num(raw.maxConcurrency)
+  const publicKey = typeof raw.publicKey === 'string' && raw.publicKey.startsWith('pulld_pk_v1.') ? raw.publicKey : undefined
 
   let lanes: LocalUiStatusSnapshot['lanes']
   if (isPlainObject(raw.lanes)) {
@@ -247,91 +169,53 @@ export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
     if (review && patch)
       lanes = { review, patch }
   }
+  const paused: LocalUiStatusSnapshot['paused'] = isPlainObject(raw.paused) && typeof raw.paused.review === 'boolean' && typeof raw.paused.patch === 'boolean'
+    ? { review: raw.paused.review, patch: raw.paused.patch, all: typeof raw.paused.all === 'boolean' ? raw.paused.all : (raw.paused.review && raw.paused.patch) }
+    : (lanes ? { review: lanes.review.paused, patch: lanes.patch.paused, all: lanes.review.paused && lanes.patch.paused } : undefined)
 
-  let paused: LocalUiStatusSnapshot['paused']
-  if (isPlainObject(raw.paused) && typeof raw.paused.review === 'boolean' && typeof raw.paused.patch === 'boolean') {
-    paused = {
-      review: raw.paused.review,
-      patch: raw.paused.patch,
-      all: typeof raw.paused.all === 'boolean' ? raw.paused.all : (raw.paused.review && raw.paused.patch),
-    }
-  }
-  else if (lanes) {
-    paused = {
-      review: lanes.review.paused,
-      patch: lanes.patch.paused,
-      all: lanes.review.paused && lanes.patch.paused,
-    }
-  }
-
-  let providers: LocalUiProviderStatus[] | undefined
   const rawProviders = Array.isArray(raw.providers) ? raw.providers : (Array.isArray(raw.drivers) ? raw.drivers : null)
-  if (rawProviders) {
-    const nowMs = Date.now()
-    providers = rawProviders
-      .filter((item): item is Record<string, unknown> =>
-        isPlainObject(item)
-        && (typeof item.kind === 'string' || typeof item.id === 'string')
-        && typeof item.ready === 'boolean',
-      )
-      .map((item) => {
-        const kind = (typeof item.kind === 'string' ? item.kind : item.id) as string
-        const cooldownUntil = typeof item.cooldownUntil === 'number' && Number.isFinite(item.cooldownUntil)
-          ? item.cooldownUntil
-          : (typeof item.cooldownRemainingSec === 'number' && Number.isFinite(item.cooldownRemainingSec) && item.cooldownRemainingSec > 0
-              ? nowMs + Math.round(item.cooldownRemainingSec * 1000)
-              : undefined)
-        return {
-          kind,
-          ready: item.ready as boolean,
-          ...(typeof item.detail === 'string' ? { detail: item.detail } : {}),
-          ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
-        }
-      })
-  }
+  const providers: LocalUiProviderStatus[] | undefined = rawProviders
+    ? rawProviders
+        .filter((i): i is Record<string, unknown> => isPlainObject(i) && (typeof i.kind === 'string' || typeof i.id === 'string') && typeof i.ready === 'boolean')
+        .map((i) => {
+          const cooldownUntil = num(i.cooldownUntil) ?? (num(i.cooldownRemainingSec) && (i.cooldownRemainingSec as number) > 0 ? Date.now() + Math.round((i.cooldownRemainingSec as number) * 1000) : undefined)
+          return {
+            kind: (str(i.kind) ?? str(i.id))!,
+            ready: i.ready as boolean,
+            ...(str(i.detail) !== undefined ? { detail: i.detail as string } : {}),
+            ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
+          }
+        })
+    : undefined
 
-  let activeJobIds: string[] | undefined
-  if (Array.isArray(raw.activeJobIds))
-    activeJobIds = raw.activeJobIds.filter((id): id is string => typeof id === 'string')
+  const activeJobIds = Array.isArray(raw.activeJobIds) ? raw.activeJobIds.filter((id): id is string => typeof id === 'string') : undefined
+  const activeJobs = num(raw.activeJobs) !== undefined && (raw.activeJobs as number) >= 0
+    ? (raw.activeJobs as number)
+    : (activeJobIds !== undefined ? activeJobIds.length : (lanes ? lanes.review.active + lanes.patch.active : undefined))
 
-  const activeJobs = typeof raw.activeJobs === 'number' && Number.isFinite(raw.activeJobs) && raw.activeJobs >= 0
-    ? raw.activeJobs
-    : (activeJobIds !== undefined
-        ? activeJobIds.length
-        : (lanes !== undefined ? lanes.review.active + lanes.patch.active : undefined))
-
-  let recentJobs: LocalUiRecentJob[] | undefined
-  if (Array.isArray(raw.recentJobs)) {
-    recentJobs = raw.recentJobs
-      .filter((item): item is Record<string, unknown> =>
-        isPlainObject(item)
-        && (typeof item.jobId === 'string' || typeof item.id === 'string')
-        && typeof item.repo === 'string'
-        && typeof item.lane === 'string'
-        && typeof item.trigger === 'string'
-        && typeof item.status === 'string'
-        && (typeof item.startedAt === 'number' || typeof item.finishedAt === 'number'),
-      )
-      .map(item => ({
-        jobId: (typeof item.jobId === 'string' ? item.jobId : item.id) as string,
-        repo: item.repo as string,
-        lane: item.lane as string,
-        trigger: item.trigger as string,
-        status: item.status as string,
-        startedAt: (typeof item.startedAt === 'number' ? item.startedAt : item.finishedAt) as number,
-        ...(typeof item.finishedAt === 'number' ? { finishedAt: item.finishedAt } : {}),
-        ...(typeof item.message === 'string' ? { message: item.message } : {}),
-      }))
-  }
+  const recentJobs: LocalUiRecentJob[] | undefined = Array.isArray(raw.recentJobs)
+    ? raw.recentJobs
+        .filter((i): i is Record<string, unknown> => isPlainObject(i) && (typeof i.jobId === 'string' || typeof i.id === 'string') && typeof i.repo === 'string' && typeof i.lane === 'string' && typeof i.trigger === 'string' && typeof i.status === 'string' && (typeof i.startedAt === 'number' || typeof i.finishedAt === 'number'))
+        .map(i => ({
+          jobId: (str(i.jobId) ?? str(i.id))!,
+          repo: i.repo as string,
+          lane: i.lane as string,
+          trigger: i.trigger as string,
+          status: i.status as string,
+          startedAt: (typeof i.startedAt === 'number' ? i.startedAt : i.finishedAt) as number,
+          ...(typeof i.finishedAt === 'number' ? { finishedAt: i.finishedAt } : {}),
+          ...(str(i.message) !== undefined ? { message: i.message as string } : {}),
+        }))
+    : undefined
 
   return {
     online,
-    ...(message !== undefined ? { message } : {}),
-    ...(daemonId !== undefined ? { daemonId } : {}),
-    ...(pool !== undefined ? { pool } : {}),
-    ...(relayUrl !== undefined ? { relayUrl } : {}),
-    ...(connected !== undefined ? { connected } : {}),
-    ...(draining !== undefined ? { draining } : {}),
+    ...(str(raw.message) !== undefined ? { message: raw.message as string } : {}),
+    ...(str(raw.daemonId) !== undefined ? { daemonId: raw.daemonId as string } : {}),
+    ...(str(raw.pool) !== undefined ? { pool: raw.pool as string } : {}),
+    ...(str(raw.relayUrl) !== undefined ? { relayUrl: raw.relayUrl as string } : {}),
+    ...(typeof raw.connected === 'boolean' ? { connected: raw.connected } : {}),
+    ...(typeof raw.draining === 'boolean' ? { draining: raw.draining } : {}),
     ...(sandbox !== undefined ? { sandbox } : {}),
     ...(concurrency !== undefined ? { concurrency } : {}),
     ...(paused !== undefined ? { paused } : {}),
@@ -344,300 +228,21 @@ export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
   }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'cache-control': 'no-store',
-    'x-frame-options': 'DENY',
-    'x-content-type-options': 'nosniff',
-    ...(extraHeaders ?? {}),
-  })
+function sendJson(res: ServerResponse, status: number, body: unknown, extra?: Record<string, string>): void {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'x-content-type-options': 'nosniff', ...(extra ?? {}) })
   res.end(JSON.stringify(body))
 }
 
 function renderLocalUiHtml(nonce: string): string {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pulld Local Console</title>
-<style>
-  :root { color-scheme: dark; --bg: #0b0f14; --panel: #131a22; --border: #26303d; --text: #e6edf3; --muted: #8b949e; --ok: #3fb950; --warn: #d29922; --err: #f85149; --accent: #58a6ff; }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; line-height: 1.5; }
-  header { display: flex; align-items: center; justify-content: space-between; padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--panel); }
-  h1 { margin: 0; font-size: 18px; letter-spacing: 0.01em; }
-  main { max-width: 1020px; margin: 0 auto; padding: 20px 24px 48px; display: grid; gap: 16px; }
-  .banner { padding: 12px 16px; border-radius: 8px; border: 1px solid var(--warn); background: rgba(210, 153, 34, 0.12); color: #f2cc60; display: none; }
-  .banner.visible { display: block; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-  .card h2 { margin: 0 0 10px; font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
-  .kv { display: grid; grid-template-columns: 110px 1fr; gap: 6px 10px; font-size: 13px; }
-  .kv dt { color: var(--muted); }
-  .kv dd { margin: 0; word-break: break-all; }
-  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
-  .pill.ok { background: rgba(63, 185, 80, 0.18); color: var(--ok); }
-  .pill.warn { background: rgba(210, 153, 34, 0.18); color: var(--warn); }
-  .pill.err { background: rgba(248, 81, 73, 0.18); color: var(--err); }
-  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-  button { background: #21262d; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
-  button:hover { border-color: var(--accent); }
-  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-weight: 600; }
-  .empty { color: var(--muted); font-size: 13px; margin: 0; }
-</style>
-</head>
-<body>
-<header>
-  <h1>Pulld Local Console</h1>
-  <span id="conn-pill" class="pill warn">Connecting</span>
-</header>
-<main>
-  <div id="offline-banner" class="banner"></div>
-  <section class="grid">
-    <div class="card">
-      <h2>Daemon</h2>
-      <dl class="kv" id="daemon-kv"></dl>
-    </div>
-    <div class="card">
-      <h2>Lanes</h2>
-      <dl class="kv" id="lanes-kv"></dl>
-      <div class="controls">
-        <button type="button" data-action="pause" data-lane="all">Pause all</button>
-        <button type="button" data-action="resume" data-lane="all">Resume all</button>
-        <button type="button" data-action="pause" data-lane="review">Pause review</button>
-        <button type="button" data-action="resume" data-lane="review">Resume review</button>
-        <button type="button" data-action="pause" data-lane="patch">Pause patch</button>
-        <button type="button" data-action="resume" data-lane="patch">Resume patch</button>
-      </div>
-    </div>
-    <div class="card">
-      <h2>E2EE Public Key</h2>
-      <p id="pubkey-box" class="empty">Not configured</p>
-    </div>
-  </section>
-  <section class="card">
-    <h2>Agent Providers</h2>
-    <div id="providers-box"><p class="empty">No provider data yet.</p></div>
-  </section>
-  <section class="card">
-    <h2>Recent Jobs</h2>
-    <div id="jobs-box"><p class="empty">No recent jobs.</p></div>
-  </section>
-</main>
-<script nonce="${nonce}">
-(function () {
-  var hash = window.location.hash || '';
-  var match = /(?:^#|&)token=([^&]+)/.exec(hash);
-  var token = match ? decodeURIComponent(match[1]) : '';
-  if (hash) {
-    window.history.replaceState(null, '', '/');
-  }
-  var banner = document.getElementById('offline-banner');
-  var connPill = document.getElementById('conn-pill');
-  var daemonKv = document.getElementById('daemon-kv');
-  var lanesKv = document.getElementById('lanes-kv');
-  var pubkeyBox = document.getElementById('pubkey-box');
-  var providersBox = document.getElementById('providers-box');
-  var jobsBox = document.getElementById('jobs-box');
-
-  function setBanner(text) {
-    if (!text) {
-      banner.textContent = '';
-      banner.classList.remove('visible');
-      return;
-    }
-    banner.textContent = text;
-    banner.classList.add('visible');
-  }
-
-  function appendKv(container, label, value) {
-    var dt = document.createElement('dt');
-    dt.textContent = label;
-    var dd = document.createElement('dd');
-    dd.textContent = value;
-    container.appendChild(dt);
-    container.appendChild(dd);
-  }
-
-  function renderStatus(status) {
-    if (!status || !status.online) {
-      connPill.textContent = 'Offline';
-      connPill.className = 'pill err';
-      setBanner((status && status.message) || 'Daemon not running. Run pulld start or pulld service install.');
-    } else {
-      connPill.textContent = status.connected ? 'Online' : 'Reconnecting';
-      connPill.className = status.connected ? 'pill ok' : 'pill warn';
-      setBanner('');
-    }
-
-    daemonKv.textContent = '';
-    appendKv(daemonKv, 'Daemon ID', (status && status.daemonId) || 'n/a');
-    appendKv(daemonKv, 'Relay', (status && status.relayUrl) || 'n/a');
-    appendKv(daemonKv, 'Pool', (status && status.pool) || 'default');
-    appendKv(daemonKv, 'Sandbox', (status && status.sandbox) || 'n/a');
-    var activeCount = status && typeof status.activeJobs === 'number'
-      ? status.activeJobs
-      : ((status && status.activeJobIds && status.activeJobIds.length) || 0);
-    appendKv(daemonKv, 'Active jobs', String(activeCount));
-
-    lanesKv.textContent = '';
-    var review = status && status.lanes && status.lanes.review;
-    var patch = status && status.lanes && status.lanes.patch;
-    appendKv(lanesKv, 'Review lane', review ? (review.active + '/' + review.budget + (review.paused ? ' (paused)' : '')) : 'n/a');
-    appendKv(lanesKv, 'Patch lane', patch ? (patch.active + '/' + patch.budget + (patch.paused ? ' (paused)' : '')) : 'n/a');
-
-    pubkeyBox.textContent = '';
-    if (status && status.publicKey) {
-      var code = document.createElement('code');
-      code.textContent = status.publicKey;
-      pubkeyBox.appendChild(code);
-    } else {
-      pubkeyBox.textContent = 'No E2EE key found. Run pulld login to generate one.';
-    }
-
-    providersBox.textContent = '';
-    var providers = (status && status.providers) || [];
-    if (providers.length === 0) {
-      var ep = document.createElement('p');
-      ep.className = 'empty';
-      ep.textContent = 'No agent providers reported.';
-      providersBox.appendChild(ep);
-    } else {
-      var pt = document.createElement('table');
-      var ph = document.createElement('tr');
-      ['Provider', 'State', 'Detail'].forEach(function (h) {
-        var th = document.createElement('th');
-        th.textContent = h;
-        ph.appendChild(th);
-      });
-      pt.appendChild(ph);
-      providers.forEach(function (p) {
-        var tr = document.createElement('tr');
-        var td1 = document.createElement('td');
-        td1.textContent = p.kind;
-        var td2 = document.createElement('td');
-        td2.textContent = p.cooldownUntil ? 'Cooldown' : (p.ready ? 'Ready' : 'Unavailable');
-        var td3 = document.createElement('td');
-        td3.textContent = p.detail || '';
-        tr.appendChild(td1);
-        tr.appendChild(td2);
-        tr.appendChild(td3);
-        pt.appendChild(tr);
-      });
-      providersBox.appendChild(pt);
-    }
-
-    jobsBox.textContent = '';
-    var jobs = (status && status.recentJobs) || [];
-    if (jobs.length === 0) {
-      var ej = document.createElement('p');
-      ej.className = 'empty';
-      ej.textContent = 'No recent jobs recorded.';
-      jobsBox.appendChild(ej);
-    } else {
-      var jt = document.createElement('table');
-      var jh = document.createElement('tr');
-      ['Job', 'Repository', 'Lane', 'Status'].forEach(function (h) {
-        var th = document.createElement('th');
-        th.textContent = h;
-        jh.appendChild(th);
-      });
-      jt.appendChild(jh);
-      jobs.forEach(function (j) {
-        var tr = document.createElement('tr');
-        [j.jobId, j.repo, j.lane, j.status].forEach(function (v) {
-          var td = document.createElement('td');
-          td.textContent = String(v);
-          tr.appendChild(td);
-        });
-        jt.appendChild(tr);
-      });
-      jobsBox.appendChild(jt);
-    }
-  }
-
-  function apiFetch(path, init) {
-    var headers = Object.assign({ authorization: 'Bearer ' + token }, (init && init.headers) || {});
-    return fetch(path, Object.assign({}, init || {}, { headers: headers }));
-  }
-
-  function refreshStatus() {
-    if (!token) {
-      setBanner('Missing session token in URL fragment. Re-open the URL printed by pulld ui.');
-      connPill.textContent = 'Locked';
-      connPill.className = 'pill err';
-      return;
-    }
-    apiFetch('/api/status').then(function (r) {
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.json();
-    }).then(renderStatus).catch(function (err) {
-      setBanner('Status request failed: ' + err.message);
-    });
-  }
-
-  function connectEvents() {
-    if (!token) return;
-    apiFetch('/api/events-ticket', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
-      .then(function (r) {
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        return r.json();
-      })
-      .then(function (data) {
-        var es = new EventSource('/api/events?ticket=' + encodeURIComponent(data.ticket));
-        es.addEventListener('status', function (ev) {
-          try { renderStatus(JSON.parse(ev.data)); } catch (_) {}
-        });
-        es.onerror = function () {
-          es.close();
-          window.setTimeout(connectEvents, 3000);
-        };
-      })
-      .catch(function () {
-        window.setTimeout(connectEvents, 5000);
-      });
-  }
-
-  document.querySelectorAll('button[data-action]').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var action = btn.getAttribute('data-action');
-      var lane = btn.getAttribute('data-lane') || 'all';
-      apiFetch('/api/' + action, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ lane: lane }),
-      }).then(function (r) { return r.json(); }).then(function (body) {
-        if (body && body.status) renderStatus(body.status);
-        else if (body && body.error) setBanner(body.error);
-      }).catch(function (err) {
-        setBanner('Control action failed: ' + err.message);
-      });
-    });
-  });
-
-  refreshStatus();
-  connectEvents();
-})();
-</script>
-</body>
-</html>`
+  const css = ':root{color-scheme:dark;--bg:#0b0f14;--panel:#131a22;--border:#26303d;--text:#e6edf3;--muted:#8b949e;--ok:#3fb950;--warn:#d29922;--err:#f85149;--accent:#58a6ff}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;line-height:1.5}header{display:flex;align-items:center;justify-content:space-between;padding:16px 24px;border-bottom:1px solid var(--border);background:var(--panel)}h1{margin:0;font-size:18px}main{max-width:1020px;margin:0 auto;padding:20px 24px 48px;display:grid;gap:16px}.banner{padding:12px 16px;border-radius:8px;border:1px solid var(--warn);background:rgba(210,153,34,.12);color:#f2cc60;display:none}.banner.visible{display:block}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:16px}.card h2{margin:0 0 10px;font-size:14px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}.kv{display:grid;grid-template-columns:110px 1fr;gap:6px 10px;font-size:13px}.kv dt{color:var(--muted)}.kv dd{margin:0;word-break:break-all}.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}.pill.ok{background:rgba(63,185,80,.18);color:var(--ok)}.pill.warn{background:rgba(210,153,34,.18);color:var(--warn)}.pill.err{background:rgba(248,81,73,.18);color:var(--err)}.controls{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}button{background:#21262d;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 12px;font-size:13px;cursor:pointer}button:hover{border-color:var(--accent)}code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border)}th{color:var(--muted);font-weight:600}.empty{color:var(--muted);font-size:13px;margin:0}'
+  const js = `(function(){var h=location.hash||'',m=/(?:^#|&)token=([^&]+)/.exec(h),tok=m?decodeURIComponent(m[1]):'';if(h)history.replaceState(null,'','/');var $=function(id){return document.getElementById(id)},banner=$('offline-banner'),pill=$('conn-pill'),dkv=$('daemon-kv'),lkv=$('lanes-kv'),pkb=$('pubkey-box'),pbox=$('providers-box'),jbox=$('jobs-box');function setBanner(t){banner.textContent=t||'';banner.classList.toggle('visible',!!t)}function kv(el,k,v){var dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=k;dd.textContent=v;el.appendChild(dt);el.appendChild(dd)}function tbl(el,cols,rows,empty){el.textContent='';if(!rows.length){var p=document.createElement('p');p.className='empty';p.textContent=empty;el.appendChild(p);return}var t=document.createElement('table'),hr=document.createElement('tr');cols.forEach(function(c){var th=document.createElement('th');th.textContent=c;hr.appendChild(th)});t.appendChild(hr);rows.forEach(function(r){var tr=document.createElement('tr');r.forEach(function(v){var td=document.createElement('td');td.textContent=String(v);tr.appendChild(td)});t.appendChild(tr)});el.appendChild(t)}function render(s){if(!s||!s.online){pill.textContent='Offline';pill.className='pill err';setBanner((s&&s.message)||'Daemon not running. Run pulld start or pulld service install.')}else{pill.textContent=s.connected?'Online':'Reconnecting';pill.className=s.connected?'pill ok':'pill warn';setBanner('')}dkv.textContent='';kv(dkv,'Daemon ID',(s&&s.daemonId)||'n/a');kv(dkv,'Relay',(s&&s.relayUrl)||'n/a');kv(dkv,'Pool',(s&&s.pool)||'default');kv(dkv,'Sandbox',(s&&s.sandbox)||'n/a');var ac=s&&typeof s.activeJobs==='number'?s.activeJobs:((s&&s.activeJobIds&&s.activeJobIds.length)||0);kv(dkv,'Active jobs',String(ac));lkv.textContent='';var rv=s&&s.lanes&&s.lanes.review,pt=s&&s.lanes&&s.lanes.patch;kv(lkv,'Review lane',rv?(rv.active+'/'+rv.budget+(rv.paused?' (paused)':'')):'n/a');kv(lkv,'Patch lane',pt?(pt.active+'/'+pt.budget+(pt.paused?' (paused)':'')):'n/a');pkb.textContent='';if(s&&s.publicKey){var c=document.createElement('code');c.textContent=s.publicKey;pkb.appendChild(c)}else{pkb.textContent='No E2EE key found. Run pulld login to generate one.'}tbl(pbox,['Provider','State','Detail'],((s&&s.providers)||[]).map(function(p){return[p.kind,p.cooldownUntil?'Cooldown':(p.ready?'Ready':'Unavailable'),p.detail||'']}),'No agent providers reported.');tbl(jbox,['Job','Repository','Lane','Status'],((s&&s.recentJobs)||[]).map(function(j){return[j.jobId,j.repo,j.lane,j.status]}),'No recent jobs recorded.')}function api(path,init){var hdr=Object.assign({authorization:'Bearer '+tok},(init&&init.headers)||{});return fetch(path,Object.assign({},init||{},{headers:hdr}))}function refresh(){if(!tok){setBanner('Missing session token in URL fragment. Re-open the URL printed by pulld ui.');pill.textContent='Locked';pill.className='pill err';return}api('/api/status').then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(render).catch(function(e){setBanner('Status request failed: '+e.message)})}function connect(){if(!tok)return;api('/api/events-ticket',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(d){var es=new EventSource('/api/events?ticket='+encodeURIComponent(d.ticket));es.addEventListener('status',function(ev){try{render(JSON.parse(ev.data))}catch(_){}});es.onerror=function(){es.close();setTimeout(connect,3000)}}).catch(function(){setTimeout(connect,5000)})}document.querySelectorAll('button[data-action]').forEach(function(b){b.addEventListener('click',function(){api('/api/'+b.getAttribute('data-action'),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({lane:b.getAttribute('data-lane')||'all'})}).then(function(r){return r.json()}).then(function(x){if(x&&x.status)render(x.status);else if(x&&x.error)setBanner(x.error)}).catch(function(e){setBanner('Control action failed: '+e.message)})})});refresh();connect()})();`
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pulld Local Console</title><style>${css}</style></head><body><header><h1>Pulld Local Console</h1><span id="conn-pill" class="pill warn">Connecting</span></header><main><div id="offline-banner" class="banner"></div><section class="grid"><div class="card"><h2>Daemon</h2><dl class="kv" id="daemon-kv"></dl></div><div class="card"><h2>Lanes</h2><dl class="kv" id="lanes-kv"></dl><div class="controls"><button type="button" data-action="pause" data-lane="all">Pause all</button><button type="button" data-action="resume" data-lane="all">Resume all</button><button type="button" data-action="pause" data-lane="review">Pause review</button><button type="button" data-action="resume" data-lane="review">Resume review</button><button type="button" data-action="pause" data-lane="patch">Pause patch</button><button type="button" data-action="resume" data-lane="patch">Resume patch</button></div></div><div class="card"><h2>E2EE Public Key</h2><p id="pubkey-box" class="empty">Not configured</p></div></section><section class="card"><h2>Agent Providers</h2><div id="providers-box"><p class="empty">No provider data yet.</p></div></section><section class="card"><h2>Recent Jobs</h2><div id="jobs-box"><p class="empty">No recent jobs.</p></div></section></main><script nonce="${nonce}">${js}</script></body></html>`
 }
 
 export function resolveDefaultControlSocketPath(env: NodeJS.ProcessEnv = process.env): string {
-  const xdgState = env.XDG_STATE_HOME?.trim()
-  const base = xdgState || join(env.HOME?.trim() || homedir(), '.local', 'state')
-  return join(base, 'pulld', 'control.sock')
+  return join(env.XDG_STATE_HOME?.trim() || join(env.HOME?.trim() || homedir(), '.local', 'state'), 'pulld', 'control.sock')
 }
 
-/**
- * Connects the local Web UI server to a running Pulld daemon's Unix control socket,
- * falling back cleanly to an offline status banner when no daemon is running.
- */
 export function createControlSocketUiBackend(options: ControlSocketUiBackendOptions = {}): {
   getStatus: () => Promise<LocalUiStatusSnapshot>
   pause: (lane: LocalUiLane) => Promise<Result<LocalUiStatusSnapshot, TaskFailure>>
@@ -647,87 +252,44 @@ export function createControlSocketUiBackend(options: ControlSocketUiBackendOpti
   const socketPath = options.socketPath?.trim() || resolveDefaultControlSocketPath(env)
   const e2eeKeyPath = options.e2eeKeyPath?.trim() || resolveDefaultE2eeKeyPath(env)
   const timeoutMs = options.timeoutMs ?? 5000
-
-  const readPublicKey = async (): Promise<string | undefined> => {
+  const readPubKey = async (): Promise<string | undefined> => {
     const loaded = await loadE2eeKeyPair(e2eeKeyPath)
     return loaded._tag === 'Ok' && loaded.value ? loaded.value.publicKey : undefined
   }
 
   const getStatus = async (): Promise<LocalUiStatusSnapshot> => {
-    const response = await requestControl({
-      path: socketPath,
-      command: 'status',
-      args: {},
-      timeoutMs,
-    })
-    if (response === null) {
-      const publicKey = await readPublicKey()
+    const res = await requestControl({ path: socketPath, command: 'status', args: {}, timeoutMs })
+    if (res === null || res._tag === 'Err') {
+      const publicKey = await readPubKey()
       return {
         online: false,
-        message: 'Daemon not running. Run `pulld start` or `pulld service install`.',
+        message: res === null ? 'Daemon not running. Run `pulld start` or `pulld service install`.' : res.error.message,
         ...(publicKey !== undefined ? { publicKey } : {}),
       }
     }
-    if (response._tag === 'Err') {
-      const publicKey = await readPublicKey()
-      return {
-        online: false,
-        message: response.error.message,
-        ...(publicKey !== undefined ? { publicKey } : {}),
-      }
-    }
-    const sanitized = sanitizeLocalUiStatus(response.value)
+    const sanitized = sanitizeLocalUiStatus(res.value)
     if (sanitized.publicKey === undefined) {
-      const publicKey = await readPublicKey()
+      const publicKey = await readPubKey()
       if (publicKey !== undefined)
         return { ...sanitized, publicKey }
     }
     return sanitized
   }
 
-  const runControlAction = async (
-    command: 'pause' | 'resume',
-    lane: LocalUiLane,
-  ): Promise<Result<LocalUiStatusSnapshot, TaskFailure>> => {
-    const response = await requestControl({
-      path: socketPath,
-      command,
-      args: { lane },
-      timeoutMs,
-    })
-    if (response === null) {
-      return err({
-        _tag: 'Transient',
-        message: 'Daemon not running. Run `pulld start` or `pulld service install`.',
-      })
-    }
-    if (response._tag === 'Err')
-      return response
-    // Daemon pause/resume returns a compact ack; fetch fresh full status snapshot for the UI.
-    return ok(await getStatus())
+  const runAction = async (command: 'pause' | 'resume', lane: LocalUiLane): Promise<Result<LocalUiStatusSnapshot, TaskFailure>> => {
+    const res = await requestControl({ path: socketPath, command, args: { lane }, timeoutMs })
+    if (res === null)
+      return err({ _tag: 'Transient', message: 'Daemon not running. Run `pulld start` or `pulld service install`.' })
+    return res._tag === 'Err' ? res : ok(await getStatus())
   }
 
-  return {
-    getStatus,
-    pause: lane => runControlAction('pause', lane),
-    resume: lane => runControlAction('resume', lane),
-  }
+  return { getStatus, pause: l => runAction('pause', l), resume: l => runAction('resume', l) }
 }
 
-/**
- * Starts a hardened loopback-only (`127.0.0.1`) HTTP UI server protected against DNS rebinding,
- * cross-site CSRF, framing, and token leakage into URLs.
- */
-export async function startLocalUiServer(
-  options: StartLocalUiServerOptions,
-): Promise<Result<LocalUiServerHandle, TaskFailure>> {
+export async function startLocalUiServer(options: StartLocalUiServerOptions): Promise<Result<LocalUiServerHandle, TaskFailure>> {
   const host = options.host ?? '127.0.0.1'
-  if (host !== '127.0.0.1') {
-    return err({
-      _tag: 'Authorization',
-      message: `Refusing to bind local UI to non-loopback host "${host}". Only 127.0.0.1 is permitted.`,
-    })
-  }
+  if (host !== '127.0.0.1')
+    return err({ _tag: 'Authorization', message: `Refusing to bind local UI to non-loopback host "${host}". Only 127.0.0.1 is permitted.` })
 
   const requestedPort = options.port ?? DEFAULT_LOCAL_UI_PORT
   if (!Number.isSafeInteger(requestedPort) || requestedPort < 0 || requestedPort > 65_535)
@@ -738,88 +300,69 @@ export async function startLocalUiServer(
   const sessionToken = randomBytes(32).toString('base64url')
   const sseClients = new Set<ServerResponse>()
   const eventTickets = new Map<string, number>()
-
   let boundPort = 0
   let closed = false
 
-  const pruneExpiredTickets = (nowMs: number): void => {
-    for (const [ticket, exp] of eventTickets.entries()) {
+  const pruneTickets = (nowMs: number): void => {
+    for (const [k, exp] of eventTickets.entries()) {
       if (exp <= nowMs)
-        eventTickets.delete(ticket)
+        eventTickets.delete(k)
     }
   }
-
-  const issueEventTicket = (): string => {
+  const issueTicket = (): string => {
     const nowMs = Date.now()
-    pruneExpiredTickets(nowMs)
+    pruneTickets(nowMs)
     if (eventTickets.size >= MAX_PENDING_EVENT_TICKETS) {
-      const oldestKey = eventTickets.keys().next().value
-      if (oldestKey !== undefined)
-        eventTickets.delete(oldestKey)
+      const oldest = eventTickets.keys().next().value
+      if (oldest !== undefined)
+        eventTickets.delete(oldest)
     }
     const ticket = randomBytes(24).toString('base64url')
     eventTickets.set(ticket, nowMs + eventTicketTtlMs)
     return ticket
   }
-
-  const consumeEventTicket = (candidate: string): boolean => {
+  const consumeTicket = (candidate: string): boolean => {
     const nowMs = Date.now()
-    pruneExpiredTickets(nowMs)
+    pruneTickets(nowMs)
     for (const [ticket, exp] of eventTickets.entries()) {
-      if (constantTimeStringEqual(ticket, candidate)) {
+      if (constantTimeStrEqual(ticket, candidate)) {
         eventTickets.delete(ticket)
         return exp > nowMs
       }
     }
     return false
   }
-
-  const writeSseEvent = (res: ServerResponse, event: string, payload: unknown): void => {
-    if (res.writableEnded || res.destroyed)
-      return
-    const safeEvent = event.replace(/[\r\n]/g, '')
-    res.write(`event: ${safeEvent}\ndata: ${JSON.stringify(payload)}\n\n`)
+  const writeSse = (res: ServerResponse, event: string, payload: unknown): void => {
+    if (!res.writableEnded && !res.destroyed)
+      res.write(`event: ${event.replace(/[\r\n]/g, '')}\ndata: ${JSON.stringify(payload)}\n\n`)
   }
-
-  const broadcastEvent = (event: string, payload: unknown): void => {
+  const broadcast = (event: string, payload: unknown): void => {
     for (const client of sseClients)
-      writeSseEvent(client, event, payload)
+      writeSse(client, event, payload)
   }
-
-  const getSanitizedStatus = async (): Promise<LocalUiStatusSnapshot> => {
-    const raw = await Promise.resolve().then(() => options.getStatus()).catch((error: unknown): LocalUiStatusSnapshot => ({
-      online: false,
-      message: error instanceof Error ? error.message : String(error),
-    }))
-    return sanitizeLocalUiStatus(raw)
-  }
+  const getSanitizedStatus = async (): Promise<LocalUiStatusSnapshot> => sanitizeLocalUiStatus(
+    await Promise.resolve().then(() => options.getStatus()).catch((e: unknown): LocalUiStatusSnapshot => ({ online: false, message: e instanceof Error ? e.message : String(e) })),
+  )
 
   const ssePollTimer = setInterval(() => {
-    if (closed || sseClients.size === 0)
-      return
-    void getSanitizedStatus().then((status) => {
-      if (!closed)
-        broadcastEvent('status', status)
-    })
+    if (!closed && sseClients.size > 0) {
+      void getSanitizedStatus().then((s) => {
+        if (!closed)
+          broadcast('status', s)
+      })
+    }
   }, pollIntervalMs)
   ssePollTimer.unref()
 
   const server = createServer((req, res) => {
-    if (!isAllowedLoopbackHost(req.headers.host, boundPort)) {
-      sendJson(res, 403, { error: 'Forbidden host header.' })
-      return
-    }
-
-    const parsedUrl = parseLoopbackRequestUrl(req.url, boundPort)
-    if (!parsedUrl) {
-      sendJson(res, 400, { error: 'Malformed request URL.' })
-      return
-    }
+    if (!isAllowedHost(req.headers.host, boundPort))
+      return sendJson(res, 403, { error: 'Forbidden host header.' })
+    const parsedUrl = parseLoopbackUrl(req.url, boundPort)
+    if (!parsedUrl)
+      return sendJson(res, 400, { error: 'Malformed request URL.' })
     const isApi = parsedUrl.pathname.startsWith('/api/')
-    if ((isApi || req.method === 'POST') && !isAllowedLoopbackOrigin(req.headers.origin, boundPort)) {
-      sendJson(res, 403, { error: 'Forbidden cross-origin request.' })
-      return
-    }
+    if ((isApi || req.method === 'POST') && !isAllowedOrigin(req.headers.origin, boundPort))
+      return sendJson(res, 403, { error: 'Forbidden cross-origin request.' })
 
     if (parsedUrl.pathname === '/' && req.method === 'GET') {
       const nonce = randomBytes(16).toString('base64url')
@@ -836,103 +379,56 @@ export async function startLocalUiServer(
     }
 
     if (parsedUrl.pathname === '/api/events') {
-      if (req.method !== 'GET') {
-        sendJson(res, 405, { error: 'Method not allowed.' }, { allow: 'GET' })
-        return
-      }
-      if (parsedUrl.searchParams.has('token')) {
-        sendJson(res, 401, { error: 'Bearer token must not be passed in URL query string. Use Authorization header or /api/events-ticket.' })
-        return
-      }
-      const bearer = extractBearerToken(req.headers.authorization)
-      const queryTicket = parsedUrl.searchParams.get('ticket')
-      const authorized = (bearer !== null && constantTimeStringEqual(bearer, sessionToken))
-        || (queryTicket !== null && consumeEventTicket(queryTicket))
-      if (!authorized) {
-        sendJson(res, 401, { error: 'Unauthorized.' })
-        return
-      }
+      if (req.method !== 'GET')
+        return sendJson(res, 405, { error: 'Method not allowed.' }, { allow: 'GET' })
+      if (parsedUrl.searchParams.has('token'))
+        return sendJson(res, 401, { error: 'Bearer token must not be passed in URL query string. Use Authorization header or /api/events-ticket.' })
+      const bearer = extractBearer(req.headers.authorization)
+      const ticket = parsedUrl.searchParams.get('ticket')
+      if (!((bearer !== null && constantTimeStrEqual(bearer, sessionToken)) || (ticket !== null && consumeTicket(ticket))))
+        return sendJson(res, 401, { error: 'Unauthorized.' })
 
-      res.writeHead(200, {
-        'content-type': 'text/event-stream; charset=utf-8',
-        'cache-control': 'no-store',
-        'connection': 'keep-alive',
-        'x-frame-options': 'DENY',
-        'x-content-type-options': 'nosniff',
-      })
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', 'connection': 'keep-alive', 'x-frame-options': 'DENY', 'x-content-type-options': 'nosniff' })
       sseClients.add(res)
-      req.on('close', () => {
-        sseClients.delete(res)
-      })
-      void getSanitizedStatus().then((status) => {
-        writeSseEvent(res, 'status', status)
-      })
+      req.on('close', () => sseClients.delete(res))
+      void getSanitizedStatus().then(s => writeSse(res, 'status', s))
       return
     }
 
     if (isApi) {
-      const bearer = extractBearerToken(req.headers.authorization)
-      if (!bearer || !constantTimeStringEqual(bearer, sessionToken)) {
-        sendJson(res, 401, { error: 'Unauthorized.' })
-        return
-      }
-
+      const bearer = extractBearer(req.headers.authorization)
+      if (!bearer || !constantTimeStrEqual(bearer, sessionToken))
+        return sendJson(res, 401, { error: 'Unauthorized.' })
       if (parsedUrl.pathname === '/api/status') {
-        if (req.method !== 'GET') {
-          sendJson(res, 405, { error: 'Method not allowed.' }, { allow: 'GET' })
-          return
-        }
-        void getSanitizedStatus().then(status => sendJson(res, 200, status))
+        if (req.method !== 'GET')
+          return sendJson(res, 405, { error: 'Method not allowed.' }, { allow: 'GET' })
+        void getSanitizedStatus().then(s => sendJson(res, 200, s))
         return
       }
-
       if (parsedUrl.pathname === '/api/events-ticket') {
-        if (req.method !== 'POST') {
-          sendJson(res, 405, { error: 'Method not allowed.' }, { allow: 'POST' })
-          return
-        }
-        const ticket = issueEventTicket()
-        sendJson(res, 200, { ticket, expiresInMs: eventTicketTtlMs })
-        return
+        if (req.method !== 'POST')
+          return sendJson(res, 405, { error: 'Method not allowed.' }, { allow: 'POST' })
+        return sendJson(res, 200, { ticket: issueTicket(), expiresInMs: eventTicketTtlMs })
       }
-
       if (parsedUrl.pathname === '/api/pause' || parsedUrl.pathname === '/api/resume') {
-        if (req.method !== 'POST') {
-          sendJson(res, 405, { error: 'Method not allowed.' }, { allow: 'POST' })
-          return
-        }
-        if (!isJsonContentType(req.headers['content-type'])) {
-          sendJson(res, 415, { error: 'Content-Type must be application/json.' })
-          return
-        }
+        if (req.method !== 'POST')
+          return sendJson(res, 405, { error: 'Method not allowed.' }, { allow: 'POST' })
+        if (!isJsonCt(req.headers['content-type']))
+          return sendJson(res, 415, { error: 'Content-Type must be application/json.' })
         const isPause = parsedUrl.pathname === '/api/pause'
         void readBoundedJsonBody(req, MAX_API_BODY_BYTES).then(async (bodyRes) => {
-          if (bodyRes._tag === 'Err') {
-            sendJson(res, bodyRes.error.status, { error: bodyRes.error.message })
-            return
-          }
+          if (bodyRes._tag === 'Err')
+            return sendJson(res, bodyRes.error.status, { error: bodyRes.error.message })
           const laneRes = parseLaneField(bodyRes.value)
-          if (laneRes._tag === 'Err') {
-            sendJson(res, 400, { error: laneRes.error.message })
-            return
-          }
+          if (laneRes._tag === 'Err')
+            return sendJson(res, 400, { error: laneRes.error.message })
           const outcome = await Promise.resolve()
             .then(() => isPause ? options.pause(laneRes.value) : options.resume(laneRes.value))
-            .catch((error: unknown) => err<TaskFailure>({
-              _tag: 'Transient',
-              message: error instanceof Error ? error.message : String(error),
-            }))
-          if (outcome._tag === 'Err') {
-            const statusCode = outcome.error._tag === 'Configuration'
-              ? 400
-              : outcome.error._tag === 'Authorization'
-                ? 403
-                : 503
-            sendJson(res, statusCode, { error: outcome.error.message })
-            return
-          }
+            .catch((e: unknown) => err<TaskFailure>({ _tag: 'Transient', message: e instanceof Error ? e.message : String(e) }))
+          if (outcome._tag === 'Err')
+            return sendJson(res, outcome.error._tag === 'Configuration' ? 400 : outcome.error._tag === 'Authorization' ? 403 : 503, { error: outcome.error.message })
           const sanitized = sanitizeLocalUiStatus(outcome.value)
-          broadcastEvent('status', sanitized)
+          broadcast('status', sanitized)
           sendJson(res, 200, { ok: true, status: sanitized })
         })
         return
@@ -943,19 +439,12 @@ export async function startLocalUiServer(
   })
 
   const bindRes = await new Promise<Result<number, TaskFailure>>((resolveBind) => {
-    server.once('error', (error: Error) => {
-      resolveBind(err({ _tag: 'Configuration', message: `Failed to bind local UI server on 127.0.0.1:${requestedPort}: ${error.message}` }))
-    })
+    server.once('error', (e: Error) => resolveBind(err({ _tag: 'Configuration', message: `Failed to bind local UI server on 127.0.0.1:${requestedPort}: ${e.message}` })))
     server.listen(requestedPort, '127.0.0.1', () => {
       const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        resolveBind(err({ _tag: 'Configuration', message: 'Failed to determine local UI server port.' }))
-        return
-      }
-      resolveBind(ok(addr.port))
+      resolveBind(addr && typeof addr !== 'string' ? ok(addr.port) : err({ _tag: 'Configuration', message: 'Failed to determine local UI server port.' }))
     })
   })
-
   if (bindRes._tag === 'Err') {
     clearInterval(ssePollTimer)
     server.close()
@@ -964,17 +453,15 @@ export async function startLocalUiServer(
 
   boundPort = bindRes.value
   const origin = `http://127.0.0.1:${boundPort}`
-  const url = `${origin}/#token=${sessionToken}`
-
   return ok({
     host: '127.0.0.1',
     port: boundPort,
     origin,
     token: sessionToken,
-    url,
+    url: `${origin}/#token=${sessionToken}`,
     emitEvent: (event: string, payload: JsonValue) => {
       if (!closed)
-        broadcastEvent(event, payload)
+        broadcast(event, payload)
     },
     close: async () => {
       if (closed)

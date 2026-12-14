@@ -376,6 +376,23 @@ describe('public relay GitHub OAuth endpoints and pulld login flow', () => {
       { fetch: makeGitHubMockFetch({ id: 999888, login: 'renamed-account' }) },
     )
     expect(allowedById.status).toBe(200)
+
+    // When PULLD_OIDC_ALLOWED_OWNERS is unset, PULLD_OIDC_ALLOWED_REPOS still restricts OAuth callback minting.
+    const envWithRepoAllowlist = { ...BASE_ENV, PULLD_OIDC_ALLOWED_REPOS: 'Acme-Org/app, harlan-zw/pulld' }
+    const repoDenied = await handleGitHubOAuthCallback(
+      new Request(cbUrl, { headers: { cookie: cookieHeader } }),
+      envWithRepoAllowlist,
+      { fetch: makeGitHubMockFetch({ id: 77777, login: 'unlisted-user' }) },
+    )
+    expect(repoDenied.status).toBe(403)
+    expect(repoDenied.headers.get('set-cookie')).toContain('Max-Age=0')
+
+    const repoAllowed = await handleGitHubOAuthCallback(
+      new Request(cbUrl, { headers: { cookie: cookieHeader } }),
+      envWithRepoAllowlist,
+      { fetch: makeGitHubMockFetch({ id: 88888, login: 'acme-org' }) },
+    )
+    expect(repoAllowed.status).toBe(200)
   })
 
   it('rejects forged, tampered, and expired relay OAuth state tokens and invalid start params', async () => {
