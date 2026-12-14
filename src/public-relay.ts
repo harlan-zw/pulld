@@ -484,7 +484,7 @@ export async function runPulldLogin(options: RunPulldLoginOptions = {}): Promise
   const envEntries: Record<string, string> = {
     PULLD_RELAY_URL: relayRes.value,
     PULLD_DAEMON_TOKEN: callbackResult.value.token,
-    ...(effectivePool !== 'default' ? { PULLD_POOL: effectivePool } : {}),
+    PULLD_POOL: effectivePool,
   }
   const writeEnvRes = await upsertDaemonEnvFile(daemonEnvPath, envEntries)
   if (writeEnvRes._tag === 'Err')

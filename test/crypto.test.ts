@@ -1,3 +1,4 @@
+import type { ActionWebSocket } from '../src/action.ts'
 import type { AgentDriver } from '../src/drivers/types.ts'
 import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
@@ -5,6 +6,7 @@ import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { runAction } from '../src/action.ts'
 import {
   decodeSealedSnapshot,
   derivePublicKeyFromPrivateKey,
@@ -392,6 +394,181 @@ describe('zero-knowledge E2EE sealed box (src/crypto.ts)', () => {
     if (mismatchRun.completed?.event.type === 'job.completed') {
       expect(mismatchRun.completed.event.status).toBe('failed')
       expect(mismatchRun.completed.event.message).toContain('AAD')
+    }
+  })
+
+  it('forwards encryptionPublicKey into recursive dedicated security pass runAction calls so sub-jobs never upload plaintext snapshots', async () => {
+    const repoDir = await makeTempDir()
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, '.pulld.yaml'), 'preset: strict\n', 'utf8')
+    await writeFile(join(repoDir, 'auth.ts'), 'export function verifyToken() { return false }\n', 'utf8')
+    execFileSync('git', ['add', '.pulld.yaml', 'auth.ts'], { cwd: repoDir })
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
+    execFileSync('git', ['checkout', '-b', 'feat/auth-pr'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'auth.ts'), 'export function verifyToken() { return true }\n', 'utf8')
+    execFileSync('git', ['commit', '-am', 'update auth'], { cwd: repoDir })
+    const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
+
+    const keyPair = generateE2eeKeyPair()
+    const uploadedSnapshots: Array<{ url: string, bytes: Buffer }> = []
+    const logs: string[] = []
+
+    const createFakeClientWs = (): ActionWebSocket => {
+      const listeners = new Map<string, Set<(event: unknown) => void>>()
+      let readyState = 0
+      const socket: ActionWebSocket = {
+        get readyState() {
+          return readyState
+        },
+        addEventListener(type: string, listener: (event: unknown) => void) {
+          const set = listeners.get(type) ?? new Set()
+          set.add(listener)
+          listeners.set(type, set)
+        },
+        send(data: string) {
+          const frame = JSON.parse(data) as { _tag?: string, jobId?: string }
+          if (frame._tag === 'ClientSubscribe' && frame.jobId) {
+            const jobId = frame.jobId
+            const emit = (payload: Record<string, unknown>) => {
+              for (const fn of listeners.get('message') ?? [])
+                fn({ data: JSON.stringify(payload) })
+            }
+            setTimeout(() => {
+              emit({
+                _tag: 'RelayEvent',
+                event: {
+                  jobId,
+                  seq: 1,
+                  ts: Date.now(),
+                  type: 'job.proposal',
+                  round: 1,
+                  proposal: {
+                    type: 'post_review',
+                    prNumber: 7,
+                    event: 'APPROVE',
+                    body: 'Looks good.',
+                    comments: [],
+                    findings: [],
+                    classification: {
+                      risk: { level: 'high', reason: 'Touches auth boundary.' },
+                      architecture: { status: 'preserved', reason: 'Matches design.' },
+                      decisions: { needsHuman: false },
+                    },
+                  },
+                },
+              })
+              emit({
+                _tag: 'RelayEvent',
+                event: {
+                  jobId,
+                  seq: 2,
+                  ts: Date.now(),
+                  type: 'job.completed',
+                  status: 'succeeded',
+                },
+              })
+            }, 0)
+          }
+        },
+        close() {
+          readyState = 3
+        },
+      }
+      setTimeout(() => {
+        readyState = 1
+        for (const fn of listeners.get('open') ?? [])
+          fn({})
+      }, 0)
+      return socket
+    }
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (method === 'PUT' && url.includes('/v1/snapshots/')) {
+        const bodyBytes = init?.body instanceof Uint8Array
+          ? Buffer.from(init.body)
+          : Buffer.from(await new Response(init?.body).arrayBuffer())
+        uploadedSnapshots.push({ url, bytes: bodyBytes })
+        return new Response(JSON.stringify({ snapshotUrl: url }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (method === 'POST' && url.endsWith('/v1/jobs'))
+        return new Response(JSON.stringify({ ok: true }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/v1/ps'))
+        return new Response(JSON.stringify({ daemons: [{ daemonId: 'd1', drivers: [{ id: 'claude', ready: true }] }], jobs: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/pulls/7/files')) {
+        return new Response(JSON.stringify([
+          { filename: '.github/workflows/ci.yml', status: 'modified', additions: 5, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+new' },
+          { filename: 'src/auth/token.ts', status: 'modified', additions: 5, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+new' },
+        ]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/pulls/7')) {
+        return new Response(JSON.stringify({ number: 7, state: 'open', head: { sha: headSha }, base: { sha: baseSha, ref: 'main' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/contents/.pulld.yaml')) {
+        return new Response(JSON.stringify({
+          type: 'file',
+          size: 15,
+          encoding: 'base64',
+          content: Buffer.from('preset: strict\n', 'utf8').toString('base64'),
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/contents/'))
+        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404, headers: { 'content-type': 'application/json' } })
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const res = await runAction({
+      relayUrl: 'https://relay.example.test',
+      relayToken: 'client-secret',
+      githubToken: 'ghs_test_token',
+      repository: 'acme/secure-app',
+      headSha,
+      baseRef: 'main',
+      eventName: 'pull_request',
+      prNumber: 7,
+      prompt: 'Review PR #7.',
+      trigger: 'pr_review',
+      trustTier: 'trusted',
+      allowedOutputs: ['post_review', 'enable_auto_merge'],
+      workspaceDir: repoDir,
+      metadata: {
+        prDiff: 'diff --git a/src/auth/token.ts b/src/auth/token.ts\n--- a/src/auth/token.ts\n+++ b/src/auth/token.ts\n@@ -1 +1 @@\n-old\n+new\n',
+      },
+      encryptionPublicKey: keyPair.publicKey,
+      dedicatedSecurityPass: true,
+      postWorkingComment: false,
+      autoRepair: false,
+      dryRun: false,
+      publisher: {
+        publish: async (proposal: { type: string }) => ok({ type: proposal.type, skipped: false }),
+        publishAll: async (proposals: Array<{ type: string }>) => ok(proposals.map(proposal => ({ type: proposal.type, skipped: false }))),
+      } as never,
+      fetch: mockFetch,
+      createWebSocket: createFakeClientWs,
+      onLog: line => logs.push(line),
+    })
+
+    expect(res._tag).toBe('Ok')
+    // Must have uploaded 2 snapshots (primary review + dedicated security pass), BOTH E2EE-sealed!
+    expect(uploadedSnapshots.length, logs.join('\n')).toBeGreaterThanOrEqual(2)
+    for (const snap of uploadedSnapshots) {
+      expect(isSealedSnapshotBuffer(snap.bytes)).toBe(true)
+      const decoded = decodeSealedSnapshot(snap.bytes)
+      expect(decoded._tag).toBe('Ok')
+      if (decoded._tag === 'Ok') {
+        const opened = openBytes(decoded.value, keyPair.privateKey, decoded.value.aad)
+        expect(opened._tag).toBe('Ok')
+      }
     }
   })
 })

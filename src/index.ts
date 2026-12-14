@@ -1,9 +1,10 @@
-export { runAction, runActionFromEnv } from './action.ts'
+export { parseDeferredCompletionMessage, runAction, runActionFromEnv } from './action.ts'
 export type {
   ActionRunResult,
   ActionWebSocket,
   ActionWebSocketOptions,
   AutoRepairRunSummary,
+  DeferredCompletionInfo,
   RunActionOptions,
   StateIssueComment,
   StateIssueContext,
@@ -87,7 +88,15 @@ export {
 } from './crypto.ts'
 export type { E2eeKeyPair, SealedEnvelope } from './crypto.ts'
 export { DEFAULT_DRAIN_TIMEOUT_MS, startPulldDaemon } from './daemon.ts'
-export type { PulldDaemonHandle, PulldDaemonOptions, PulldDaemonStopOptions } from './daemon.ts'
+export type {
+  DaemonControlDriverStatus,
+  DaemonControlLaneStatus,
+  DaemonControlRecentJob,
+  DaemonControlStatus,
+  PulldDaemonHandle,
+  PulldDaemonOptions,
+  PulldDaemonStopOptions,
+} from './daemon.ts'
 export {
   collectEvalFixturesFromGitHub,
   defaultEvalFixturePath,
@@ -191,8 +200,16 @@ export type {
 } from './outcomes.ts'
 export { resolveReviewPolicy } from './presets/index.ts'
 export type { PresetBucket, PresetSelectionConfig, ReviewPolicy } from './presets/index.ts'
-export { definePulldPlugin } from './profile.ts'
-export type { DaemonProfile, PublisherIdentity, PulldPlugin } from './profile.ts'
+export { definePulldPlugin, resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
+export type {
+  DaemonMachineMode,
+  DaemonProfile,
+  ExecutionLane,
+  LaneProfileConfig,
+  PublisherIdentity,
+  PulldPlugin,
+  ResolvedLaneProfile,
+} from './profile.ts'
 export {
   createProgressProjector,
   DEFAULT_PROGRESS_MIN_INTERVAL_MS,

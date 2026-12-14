@@ -331,21 +331,42 @@ describe('loopback local Web UI server (src/local-ui.ts)', () => {
     expect(offline.publicKey).toBe(keyRes.value.keyPair.publicKey)
     expect((await backend.pause('all'))._tag).toBe('Err')
 
-    // Start a mock daemon control socket.
-    let paused = false
+    // Start a mock daemon control socket matching PR #152's unified control.sock schema.
+    let pausedReview = false
+    let pausedPatch = false
     const ctrl = await startControlServer({
       path: socketPath,
-      handle: async (command) => {
-        if (command === 'pause')
-          paused = true
-        if (command === 'resume')
-          paused = false
+      handle: async (command, args) => {
+        if (command === 'pause' || command === 'resume') {
+          const next = command === 'pause'
+          const lane = typeof args.lane === 'string' ? args.lane : 'all'
+          if (lane === 'all' || lane === 'review')
+            pausedReview = next
+          if (lane === 'all' || lane === 'patch')
+            pausedPatch = next
+          return ok({
+            lane,
+            paused: [
+              ...(pausedReview ? ['review'] : []),
+              ...(pausedPatch ? ['patch'] : []),
+            ],
+            lanes: { review: pausedReview, patch: pausedPatch },
+          })
+        }
         return ok({
-          online: true,
           daemonId: 'pulld-live-9',
+          pool: 'default',
           relayUrl: 'https://relay.pulld.dev',
           connected: true,
-          paused: { review: paused, patch: paused, all: paused },
+          draining: false,
+          sandboxBackend: 'bwrap',
+          maxConcurrency: 2,
+          lanes: {
+            review: { active: 0, maxConcurrency: 2, todayCount: 1, maxJobsPerDay: 20, paused: pausedReview },
+            patch: { active: 0, maxConcurrency: 1, todayCount: 0, maxJobsPerDay: 5, paused: pausedPatch },
+          },
+          drivers: [{ id: 'claude', ready: true, detail: 'v1', cooldownRemainingSec: 0 }],
+          recentJobs: [{ id: 'job-99', repo: 'harlan-zw/pulld', lane: 'review', trigger: 'pr_review', status: 'succeeded', finishedAt: 1700000000000 }],
           privateKey: 'pulld_sk_v1.must_never_leak',
         })
       },
@@ -355,12 +376,21 @@ describe('loopback local Web UI server (src/local-ui.ts)', () => {
     const online = await backend.getStatus()
     expect(online.online).toBe(true)
     expect(online.daemonId).toBe('pulld-live-9')
+    expect(online.sandbox).toBe('bwrap')
+    expect(online.lanes?.review.budget).toBe(2)
+    expect(online.lanes?.patch.budget).toBe(1)
+    expect(online.providers?.[0]?.kind).toBe('claude')
+    expect(online.recentJobs?.[0]?.jobId).toBe('job-99')
     expect(online.publicKey).toBe(keyRes.value.keyPair.publicKey)
     expect('privateKey' in online).toBe(false)
 
     const pausedRes = await backend.pause('all')
     expect(pausedRes._tag).toBe('Ok')
-    if (pausedRes._tag === 'Ok')
+    if (pausedRes._tag === 'Ok') {
+      expect(pausedRes.value.online).toBe(true)
       expect(pausedRes.value.paused?.all).toBe(true)
+      expect(pausedRes.value.lanes?.review.paused).toBe(true)
+      expect(pausedRes.value.lanes?.patch.paused).toBe(true)
+    }
   })
 })

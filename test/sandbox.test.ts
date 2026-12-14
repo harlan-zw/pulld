@@ -1553,4 +1553,105 @@ describe('prepareJobSandbox', () => {
       await result.value.cleanup()
     }
   })
+
+  it('projects lane-specific rules, skills, and MCP allowlists only on trusted jobs and never on untrusted jobs', async () => {
+    const hostRoot = await mkdtemp(join(tmpdir(), 'pulld-lane-sandbox-'))
+    const reviewRule = join(hostRoot, 'review-rule.md')
+    const patchRule = join(hostRoot, 'patch-rule.md')
+    const reviewSkillDir = join(hostRoot, 'review-skill')
+    const patchSkillDir = join(hostRoot, 'patch-skill')
+    await mkdir(reviewSkillDir, { recursive: true })
+    await mkdir(patchSkillDir, { recursive: true })
+    await writeFile(reviewRule, '# Review rule\n', 'utf8')
+    await writeFile(patchRule, '# Patch rule\n', 'utf8')
+    await writeFile(join(reviewSkillDir, 'SKILL.md'), '---\nname: review-skill\ndescription: Review only.\n---\n', 'utf8')
+    await writeFile(join(patchSkillDir, 'SKILL.md'), '---\nname: patch-skill\ndescription: Patch only.\n---\n', 'utf8')
+
+    const profile = {
+      ...DEFAULT_DAEMON_PROFILE,
+      mcps: { site: { url: 'https://mcp.example.com' } },
+      repoMcps: { 'acme/*': ['site'] },
+      lanes: {
+        review: {
+          globalRules: [reviewRule],
+          skills: [reviewSkillDir],
+        },
+        patch: {
+          globalRules: [patchRule],
+          skills: [patchSkillDir],
+        },
+      },
+    }
+
+    try {
+      const trustedReview = await prepareJobSandbox({
+        job: makeJob({
+          trustTier: 'trusted',
+          trigger: 'pr_review',
+          allowedOutputs: ['post_review', 'comment'],
+        }),
+        profile,
+        bwrapAvailable: false,
+      })
+      expect(trustedReview._tag).toBe('Ok')
+      if (trustedReview._tag === 'Ok') {
+        try {
+          expect(existsSync(join(trustedReview.value.paths.agentConfigDir, 'rules', 'review-rule.md'))).toBe(true)
+          expect(existsSync(join(trustedReview.value.paths.agentConfigDir, 'rules', 'patch-rule.md'))).toBe(false)
+          expect(existsSync(join(trustedReview.value.paths.agentConfigDir, 'skills', 'review-skill', 'SKILL.md'))).toBe(true)
+          expect(existsSync(join(trustedReview.value.paths.agentConfigDir, 'skills', 'patch-skill', 'SKILL.md'))).toBe(false)
+          expect(trustedReview.value.paths.mcps).toEqual({})
+        }
+        finally {
+          await trustedReview.value.cleanup()
+        }
+      }
+
+      const trustedPatch = await prepareJobSandbox({
+        job: makeJob({
+          trustTier: 'trusted',
+          trigger: 'repair',
+          allowedOutputs: ['comment', 'propose_patch'],
+        }),
+        profile,
+        bwrapAvailable: false,
+      })
+      expect(trustedPatch._tag).toBe('Ok')
+      if (trustedPatch._tag === 'Ok') {
+        try {
+          expect(existsSync(join(trustedPatch.value.paths.agentConfigDir, 'rules', 'patch-rule.md'))).toBe(true)
+          expect(existsSync(join(trustedPatch.value.paths.agentConfigDir, 'rules', 'review-rule.md'))).toBe(false)
+          expect(existsSync(join(trustedPatch.value.paths.agentConfigDir, 'skills', 'patch-skill', 'SKILL.md'))).toBe(true)
+          expect(Object.keys(trustedPatch.value.paths.mcps)).toEqual(['site'])
+        }
+        finally {
+          await trustedPatch.value.cleanup()
+        }
+      }
+
+      const untrustedAttempt = await prepareJobSandbox({
+        job: makeJob({
+          trustTier: 'untrusted',
+          trigger: 'repair',
+          allowedOutputs: ['propose_patch'],
+        }),
+        profile,
+        bwrapAvailable: false,
+      })
+      expect(untrustedAttempt._tag).toBe('Ok')
+      if (untrustedAttempt._tag === 'Ok') {
+        try {
+          expect(existsSync(join(untrustedAttempt.value.paths.agentConfigDir, 'rules'))).toBe(false)
+          expect(existsSync(join(untrustedAttempt.value.paths.agentConfigDir, 'skills'))).toBe(false)
+          expect(untrustedAttempt.value.paths.mcps).toEqual({})
+        }
+        finally {
+          await untrustedAttempt.value.cleanup()
+        }
+      }
+    }
+    finally {
+      await rm(hostRoot, { recursive: true, force: true })
+    }
+  })
 })

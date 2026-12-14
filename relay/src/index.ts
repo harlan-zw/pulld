@@ -4,8 +4,10 @@ import type {
   AgentBackend,
   ClientToRelayFrame,
   DaemonDriverStatus,
+  DaemonLaneLimits,
   DaemonStatus,
   DaemonToRelayFrame,
+  ExecutionLane,
   JobEvent,
   JobEventPayload,
   JobSpec,
@@ -45,6 +47,7 @@ import {
   parseJobSpec,
   PROTOCOL_VERSION,
   RELAY_CAPABILITY_ROUND_READY,
+  resolveJobLane,
   SNAPSHOT_TTL_MS,
 } from '../../src/protocol.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
@@ -110,6 +113,7 @@ export interface Env {
   PULLD_GITHUB_OAUTH_AUTHORIZE_URL?: string
   PULLD_GITHUB_OAUTH_TOKEN_URL?: string
   PULLD_TENANT_RATE_LIMIT_PER_MIN?: string
+  PULLD_TRUSTED_ONLY_POOLS?: string
   PULLD_FALLBACK_API_KEY?: string
   PULLD_FALLBACK_PROVIDER?: string
   PULLD_FALLBACK_BASE_URL?: string
@@ -154,6 +158,7 @@ type DaemonSocketAttachment
     priority?: number
     tags?: string[]
     repos?: string[]
+    laneLimits?: DaemonLaneLimits
   }
 
 type AuthenticatedDaemonAttachment = Extract<DaemonSocketAttachment, { authenticated: true }>
@@ -275,6 +280,17 @@ interface DaemonPendingFrameRow extends Record<string, SqlStorageValue> {
 interface DaemonBackoffRow extends Record<string, SqlStorageValue> {
   daemon_id: string
   until_at: number
+}
+
+interface DaemonLaneBackoffRow extends Record<string, SqlStorageValue> {
+  daemon_id: string
+  lane: string
+  until_at: number
+}
+
+interface DaemonRunningJobRow extends Record<string, SqlStorageValue> {
+  daemon_id: string
+  spec_json: string
 }
 
 interface LazySnapshotRow extends Record<string, SqlStorageValue> {
@@ -431,6 +447,18 @@ function parsePoolName(raw: string | null): Result<string, string> {
   if (!POOL_NAME_PATTERN.test(trimmed))
     return err('Invalid pool name. Use 1 to 64 letters, digits, dots, underscores, or hyphens.')
   return ok(trimmed)
+}
+
+function parseTrustedOnlyPools(raw: string | undefined): Set<string> {
+  const pools = new Set<string>()
+  if (!raw)
+    return pools
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim()
+    if (trimmed.length > 0 && POOL_NAME_PATTERN.test(trimmed))
+      pools.add(trimmed.toLowerCase())
+  }
+  return pools
 }
 
 function parseBearerToken(header: string | null): string | null {
@@ -626,6 +654,16 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
     const repos = Array.isArray(raw.repos)
       ? raw.repos.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
       : undefined
+    let laneLimits: DaemonLaneLimits | undefined
+    if (isPlainObject(raw.laneLimits)) {
+      const parsedLimits: DaemonLaneLimits = {}
+      if (isPositiveInt(raw.laneLimits.review) && raw.laneLimits.review <= 64)
+        parsedLimits.review = raw.laneLimits.review
+      if (isPositiveInt(raw.laneLimits.patch) && raw.laneLimits.patch <= 64)
+        parsedLimits.patch = raw.laneLimits.patch
+      if (parsedLimits.review !== undefined || parsedLimits.patch !== undefined)
+        laneLimits = parsedLimits
+    }
     return {
       role: 'daemon',
       authenticated: true,
@@ -642,6 +680,7 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
       ...(priority !== undefined ? { priority } : {}),
       ...(tags !== undefined && tags.length > 0 ? { tags } : {}),
       ...(repos !== undefined && repos.length > 0 ? { repos } : {}),
+      ...(laneLimits !== undefined ? { laneLimits } : {}),
     }
   }
   if (raw.role === 'client' && raw.authenticated === true) {
@@ -858,18 +897,26 @@ function daemonMatchesSpecRouting(
   return true
 }
 
+interface SelectBestDaemonLaneContext {
+  activeLaneCounts: ReadonlyMap<string, Record<ExecutionLane, number>>
+  activeLaneBackoffs: ReadonlyMap<string, number>
+  now: number
+}
+
 function selectBestDaemon(
   candidates: readonly DaemonCandidate[],
   activeCounts: ReadonlyMap<string, number>,
-  spec: Pick<JobSpec, 'backend' | 'trustTier' | 'model' | 'metadata'> & { repo?: Pick<JobSpec['repo'], 'owner' | 'name'> },
+  spec: Pick<JobSpec, 'backend' | 'trustTier' | 'trigger' | 'allowedOutputs' | 'model' | 'metadata'> & { repo?: Pick<JobSpec['repo'], 'owner' | 'name'> },
+  laneContext?: SelectBestDaemonLaneContext,
 ): DaemonCandidate | null {
   let selected: DaemonCandidate | null = null
   let selectedPriority = Number.NEGATIVE_INFINITY
   let selectedLoad = Number.POSITIVE_INFINITY
   let selectedConnectedAt = Number.POSITIVE_INFINITY
+  const jobLane = resolveJobLane(spec)
 
   for (const candidate of candidates) {
-    const { daemonId, maxConcurrency, connectedAt, draining } = candidate.attachment
+    const { daemonId, maxConcurrency, connectedAt, draining, laneLimits } = candidate.attachment
     if (draining)
       continue
     if (!daemonMatchesSpecRouting(candidate.attachment, spec))
@@ -877,6 +924,17 @@ function selectBestDaemon(
     const active = activeCounts.get(daemonId) ?? 0
     if (active >= maxConcurrency)
       continue
+    if (laneContext) {
+      const laneBackoffUntil = laneContext.activeLaneBackoffs.get(`${daemonId}\0${jobLane}`) ?? 0
+      if (laneBackoffUntil > laneContext.now)
+        continue
+      const laneLimit = laneLimits?.[jobLane]
+      if (laneLimit !== undefined) {
+        const activeInLane = laneContext.activeLaneCounts.get(daemonId)?.[jobLane] ?? 0
+        if (activeInLane >= laneLimit)
+          continue
+      }
+    }
     const priority = candidate.attachment.priority ?? 0
     const load = active / maxConcurrency
     if (
@@ -1035,6 +1093,14 @@ export class BridgeRelay extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS daemon_backoffs (
         daemon_id TEXT PRIMARY KEY,
         until_at INTEGER NOT NULL
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS daemon_lane_backoffs (
+        daemon_id TEXT NOT NULL,
+        lane TEXT NOT NULL,
+        until_at INTEGER NOT NULL,
+        PRIMARY KEY (daemon_id, lane)
       )
     `)
     sql.exec(`
@@ -1345,6 +1411,7 @@ export class BridgeRelay extends DurableObject<Env> {
 
     // 0. Purge expired persisted daemon backoffs.
     this.ctx.storage.sql.exec('DELETE FROM daemon_backoffs WHERE until_at <= ?', now)
+    this.ctx.storage.sql.exec('DELETE FROM daemon_lane_backoffs WHERE until_at <= ?', now)
 
     // 0a. Fail jobs for daemons whose reconnect grace window expired without reconnecting.
     const expiredDisconnects = this.ctx.storage.sql
@@ -2815,6 +2882,14 @@ export class BridgeRelay extends DurableObject<Env> {
     if (requestPoolResult._tag === 'Err')
       return errorResponse(400, 'invalid_request_error', requestPoolResult.error)
     const requestPool = requestPoolResult.value
+    const trustedOnlyPools = parseTrustedOnlyPools(this.env.PULLD_TRUSTED_ONLY_POOLS)
+    if (trustedOnlyPools.has(requestPool.toLowerCase()) && spec.trustTier !== 'trusted') {
+      return errorResponse(
+        403,
+        'authorization_error',
+        `Pool "${requestPool}" only accepts trusted jobs.`,
+      )
+    }
     const tenantOwnerId = this.resolveCallerTenantOwnerId(request, auth.value)
     this.recordDoIdentity(tenantOwnerId, requestPool)
     const callerOwnerRun = auth.value._tag === 'Oidc'
@@ -3315,6 +3390,7 @@ export class BridgeRelay extends DurableObject<Env> {
         ...(hello.priority !== undefined ? { priority: hello.priority } : {}),
         ...(hello.tags !== undefined ? { tags: hello.tags } : {}),
         ...(hello.repos !== undefined ? { repos: hello.repos } : {}),
+        ...(hello.laneLimits !== undefined ? { laneLimits: hello.laneLimits } : {}),
       }
       ws.serializeAttachment(nextAttachment)
 
@@ -3410,6 +3486,7 @@ export class BridgeRelay extends DurableObject<Env> {
           ...(frame.priority !== undefined ? { priority: frame.priority } : attachment.priority !== undefined ? { priority: attachment.priority } : {}),
           ...(frame.tags !== undefined ? { tags: frame.tags } : attachment.tags !== undefined ? { tags: attachment.tags } : {}),
           ...(frame.repos !== undefined ? { repos: frame.repos } : attachment.repos !== undefined ? { repos: attachment.repos } : {}),
+          ...(frame.laneLimits !== undefined ? { laneLimits: frame.laneLimits } : attachment.laneLimits !== undefined ? { laneLimits: attachment.laneLimits } : {}),
         }
         ws.serializeAttachment(updatedAttachment)
         this.upsertDaemonOwner(frame.daemonId, nextInstanceId, nextDraining)
@@ -3431,7 +3508,7 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
       case 'DaemonJobRejected': {
-        await this.handleDaemonJobRejected(ws, attachment, frame.jobId, frame.reason)
+        await this.handleDaemonJobRejected(ws, attachment, frame.jobId, frame.reason, frame.lane)
         return
       }
       case 'DaemonEvent': {
@@ -3613,6 +3690,7 @@ export class BridgeRelay extends DurableObject<Env> {
     attachment: AuthenticatedDaemonAttachment,
     jobId: string,
     reason: 'draining' | 'at_capacity',
+    lane?: ExecutionLane,
   ): Promise<void> {
     const job = this.getJob(jobId)
     if (!job) {
@@ -3644,7 +3722,10 @@ export class BridgeRelay extends DurableObject<Env> {
     }
     else {
       retryAt = Date.now() + CONCURRENCY_RETRY_DELAY_MS
-      this.setDaemonBackoff(attachment.daemonId, retryAt)
+      if (lane !== undefined)
+        this.setDaemonLaneBackoff(attachment.daemonId, lane, retryAt)
+      else
+        this.setDaemonBackoff(attachment.daemonId, retryAt)
     }
 
     const event = this.appendJobEvent(
@@ -3756,7 +3837,11 @@ export class BridgeRelay extends DurableObject<Env> {
     }
     else if (payload.type === 'job.completed') {
       nextState = payload.status
-      this.clearDaemonBackoff(attachment.daemonId)
+      const completedLane = this.resolveJobRowLane(job.spec_json)
+      if (completedLane !== null)
+        this.clearDaemonBackoffForLane(attachment.daemonId, completedLane)
+      else
+        this.clearDaemonBackoff(attachment.daemonId)
     }
 
     const event = this.appendJobEvent(job, payload, nextState, nextDaemonId)
@@ -4312,8 +4397,23 @@ export class BridgeRelay extends DurableObject<Env> {
     )
   }
 
+  private setDaemonLaneBackoff(daemonId: string, lane: ExecutionLane, untilAt: number): void {
+    this.ctx.storage.sql.exec(
+      'INSERT OR REPLACE INTO daemon_lane_backoffs (daemon_id, lane, until_at) VALUES (?, ?, ?)',
+      daemonId,
+      lane,
+      untilAt,
+    )
+  }
+
   private clearDaemonBackoff(daemonId: string): void {
     this.ctx.storage.sql.exec('DELETE FROM daemon_backoffs WHERE daemon_id = ?', daemonId)
+    this.ctx.storage.sql.exec('DELETE FROM daemon_lane_backoffs WHERE daemon_id = ?', daemonId)
+  }
+
+  private clearDaemonBackoffForLane(daemonId: string, lane: ExecutionLane): void {
+    this.ctx.storage.sql.exec('DELETE FROM daemon_backoffs WHERE daemon_id = ?', daemonId)
+    this.ctx.storage.sql.exec('DELETE FROM daemon_lane_backoffs WHERE daemon_id = ? AND lane = ?', daemonId, lane)
   }
 
   private getActiveDaemonBackoffs(now: number): Map<string, number> {
@@ -4327,12 +4427,44 @@ export class BridgeRelay extends DurableObject<Env> {
     return map
   }
 
+  private getActiveDaemonLaneBackoffs(now: number): Map<string, number> {
+    this.ctx.storage.sql.exec('DELETE FROM daemon_lane_backoffs WHERE until_at <= ?', now)
+    const rows = this.ctx.storage.sql
+      .exec<DaemonLaneBackoffRow>('SELECT daemon_id, lane, until_at FROM daemon_lane_backoffs WHERE until_at > ?', now)
+      .toArray()
+    const map = new Map<string, number>()
+    for (const row of rows)
+      map.set(`${row.daemon_id}\0${row.lane}`, row.until_at)
+    return map
+  }
+
   private getEarliestDaemonBackoff(now: number): number | null {
     this.ctx.storage.sql.exec('DELETE FROM daemon_backoffs WHERE until_at <= ?', now)
-    return this.ctx.storage.sql
+    this.ctx.storage.sql.exec('DELETE FROM daemon_lane_backoffs WHERE until_at <= ?', now)
+    const daemonMin = this.ctx.storage.sql
       .exec<MinTsRow>('SELECT MIN(until_at) AS min_ts FROM daemon_backoffs WHERE until_at > ?', now)
       .toArray()[0]
       ?.min_ts ?? null
+    const laneMin = this.ctx.storage.sql
+      .exec<MinTsRow>('SELECT MIN(until_at) AS min_ts FROM daemon_lane_backoffs WHERE until_at > ?', now)
+      .toArray()[0]
+      ?.min_ts ?? null
+    if (daemonMin !== null && laneMin !== null)
+      return Math.min(daemonMin, laneMin)
+    return daemonMin ?? laneMin
+  }
+
+  private resolveJobRowLane(specJson: string): ExecutionLane | null {
+    try {
+      const parsed: unknown = JSON.parse(specJson)
+      const specResult = parseJobSpec(parsed)
+      if (specResult._tag === 'Ok')
+        return resolveJobLane(specResult.value)
+    }
+    catch {
+      // Unparseable spec falls back to null.
+    }
+    return null
   }
 
   private parseJobTimeoutMs(specJson: string): number {
@@ -5178,6 +5310,24 @@ export class BridgeRelay extends DurableObject<Env> {
       }
 
       const repoFull = `${spec.repo.owner}/${spec.repo.name}`
+      const trustedOnlyPools = parseTrustedOnlyPools(this.env.PULLD_TRUSTED_ONLY_POOLS)
+      if (trustedOnlyPools.has(options.pool.toLowerCase()) && spec.trustTier !== 'trusted') {
+        if (checkRunId !== undefined) {
+          await completeReviewCheckRun({
+            repo: repoFull,
+            checkRunId,
+            conclusion: 'neutral',
+            title: '⚪ Review skipped',
+            summary: `Pool "${options.pool}" only accepts trusted jobs.`,
+            appAuth,
+            ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+          }).catch(() => {
+            // Best-effort check run completion for rejected untrusted webhook job.
+          })
+        }
+        markProcessed()
+        return
+      }
       let liveHeadMatches = false
       if (spec.trigger === 'pr_review' && spec.repo.prNumber !== undefined) {
         // Confirm the incoming review delivery still targets the live PR head before superseding
@@ -5394,6 +5544,7 @@ export class BridgeRelay extends DurableObject<Env> {
 
     const now = Date.now()
     const activeBackoffs = this.getActiveDaemonBackoffs(now)
+    const activeLaneBackoffs = this.getActiveDaemonLaneBackoffs(now)
 
     let candidates = this.listAuthenticatedDaemons()
       .filter(c => !c.attachment.draining && (activeBackoffs.get(c.attachment.daemonId) ?? 0) <= now)
@@ -5401,6 +5552,7 @@ export class BridgeRelay extends DurableObject<Env> {
       return null
 
     const activeCounts = this.getActiveJobCountsByDaemon()
+    const activeLaneCounts = this.getActiveJobCountsByDaemonAndLane()
 
     const parsedQueue: Array<{ row: JobRow, spec: JobSpec }> = []
     for (const row of queuedJobs) {
@@ -5420,8 +5572,13 @@ export class BridgeRelay extends DurableObject<Env> {
 
     let earliestDeadline: number | null = null
     for (const { row, spec } of parsedQueue) {
+      const jobLane = resolveJobLane(spec)
       while (candidates.length > 0) {
-        const chosen = selectBestDaemon(candidates, activeCounts, spec)
+        const chosen = selectBestDaemon(candidates, activeCounts, spec, {
+          activeLaneCounts,
+          activeLaneBackoffs,
+          now,
+        })
         if (!chosen)
           break
 
@@ -5451,6 +5608,9 @@ export class BridgeRelay extends DurableObject<Env> {
           if (earliestDeadline === null || minForJob < earliestDeadline)
             earliestDeadline = minForJob
           activeCounts.set(chosen.attachment.daemonId, (activeCounts.get(chosen.attachment.daemonId) ?? 0) + 1)
+          const currentLaneCounts = activeLaneCounts.get(chosen.attachment.daemonId) ?? { review: 0, patch: 0 }
+          currentLaneCounts[jobLane] += 1
+          activeLaneCounts.set(chosen.attachment.daemonId, currentLaneCounts)
           break
         }
 
@@ -5483,6 +5643,22 @@ export class BridgeRelay extends DurableObject<Env> {
       .toArray()
     for (const row of rows)
       counts.set(row.daemon_id, row.count)
+    return counts
+  }
+
+  private getActiveJobCountsByDaemonAndLane(): Map<string, Record<ExecutionLane, number>> {
+    const counts = new Map<string, Record<ExecutionLane, number>>()
+    const rows = this.ctx.storage.sql
+      .exec<DaemonRunningJobRow>('SELECT daemon_id, spec_json FROM jobs WHERE state = \'running\' AND daemon_id IS NOT NULL')
+      .toArray()
+    for (const row of rows) {
+      const lane = this.resolveJobRowLane(row.spec_json)
+      if (!lane)
+        continue
+      const entry = counts.get(row.daemon_id) ?? { review: 0, patch: 0 }
+      entry[lane] += 1
+      counts.set(row.daemon_id, entry)
+    }
     return counts
   }
 

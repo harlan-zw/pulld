@@ -228,6 +228,26 @@ describe('public relay GitHub OAuth endpoints and pulld login flow', () => {
     expect(envContent).toContain(`PULLD_DAEMON_TOKEN=${capturedDaemonToken}`)
     expect(envContent).toContain('PULLD_POOL=reviewers')
 
+    // Re-running login with default pool must overwrite stale PULLD_POOL=reviewers with PULLD_POOL=default.
+    const defaultPoolRes = await runPulldLogin({
+      noOpen: true,
+      timeoutSec: 15,
+      daemonEnvPath,
+      e2eeKeyPath,
+      onReady: async ({ callbackUrl, state }) => {
+        const res = await fetch(callbackUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ token: capturedDaemonToken, state, login: 'harlan-zw', ownerId: '532636', pool: 'default' }),
+        })
+        expect(res.status).toBe(200)
+      },
+    })
+    expect(defaultPoolRes._tag).toBe('Ok')
+    const updatedEnvContent = await readFile(daemonEnvPath, 'utf8')
+    expect(updatedEnvContent).toContain('PULLD_POOL=default')
+    expect(updatedEnvContent).not.toContain('PULLD_POOL=reviewers')
+
     const keyJson = JSON.parse(await readFile(e2eeKeyPath, 'utf8')) as { publicKey: string, privateKey: string }
     expect(keyJson.publicKey).toBe(loginRes.value.publicKey)
 

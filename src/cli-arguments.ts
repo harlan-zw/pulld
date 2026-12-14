@@ -24,10 +24,31 @@ export type CliCommand
     concurrency?: number
     daemonId?: string
     pool?: string
+    socketPath?: string
+    noControlSocket: boolean
     drainTimeoutSec?: number
     sandbox?: SandboxBackend | 'auto'
     dockerImage?: string
     unsafeNoSandbox: boolean
+    json: boolean
+  }
+  | {
+    _tag: 'Status'
+    socketPath?: string
+    relayUrl?: string
+    token?: string
+    json: boolean
+  }
+  | {
+    _tag: 'Pause'
+    lane: 'review' | 'patch' | 'all'
+    socketPath?: string
+    json: boolean
+  }
+  | {
+    _tag: 'Resume'
+    lane: 'review' | 'patch' | 'all'
+    socketPath?: string
     json: boolean
   }
   | {
@@ -432,8 +453,8 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
     case 'start': {
       const tokens = tokenizeArgs(
         rest,
-        new Set(['--relay', '--token', '--profile', '--concurrency', '--daemon-id', '--pool', '--drain-timeout', '--sandbox', '--docker-image', '--sandbox-image']),
-        new Set(['--unsafe-no-sandbox', '--json']),
+        new Set(['--relay', '--token', '--profile', '--concurrency', '--daemon-id', '--pool', '--socket', '--drain-timeout', '--sandbox', '--docker-image', '--sandbox-image']),
+        new Set(['--no-control-socket', '--unsafe-no-sandbox', '--json']),
       )
       if (tokens._tag === 'Err')
         return tokens
@@ -457,6 +478,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       const profilePath = tokens.value.values.get('--profile')
       const daemonId = tokens.value.values.get('--daemon-id')
       const pool = tokens.value.values.get('--pool')
+      const socketPath = tokens.value.values.get('--socket')
       const dockerImage = (tokens.value.values.get('--docker-image') ?? tokens.value.values.get('--sandbox-image'))?.trim()
       return ok({
         _tag: 'Start',
@@ -466,10 +488,72 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
         ...(concurrency.value !== undefined ? { concurrency: concurrency.value } : {}),
         ...(daemonId ? { daemonId } : {}),
         ...(pool ? { pool } : {}),
+        ...(socketPath ? { socketPath } : {}),
+        noControlSocket: tokens.value.booleans.has('--no-control-socket'),
         ...(drainTimeoutSec.value !== undefined ? { drainTimeoutSec: drainTimeoutSec.value } : {}),
         ...(rawSandbox ? { sandbox: rawSandbox as SandboxBackend | 'auto' } : {}),
         ...(dockerImage ? { dockerImage } : {}),
         unsafeNoSandbox: tokens.value.booleans.has('--unsafe-no-sandbox'),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
+    case 'status': {
+      const tokens = tokenizeArgs(rest, new Set(['--socket', '--relay', '--token']), new Set(['--json']))
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      if (tokens.value.positionals.length > 0)
+        return err({ _tag: 'Configuration', message: `Unexpected argument for status: ${tokens.value.positionals[0]}.` })
+      const socketPath = tokens.value.values.get('--socket')
+      const relayUrl = tokens.value.values.get('--relay')
+      const token = tokens.value.values.get('--token')
+      return ok({
+        _tag: 'Status',
+        ...(socketPath ? { socketPath } : {}),
+        ...(relayUrl ? { relayUrl } : {}),
+        ...(token ? { token } : {}),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
+    case 'pause': {
+      const tokens = tokenizeArgs(rest, new Set(['--socket']), new Set(['--json']))
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      if (tokens.value.positionals.length > 1)
+        return err({ _tag: 'Configuration', message: `Unexpected argument for pause: ${tokens.value.positionals[1]}.` })
+      const rawLane = (tokens.value.positionals[0] ?? 'patch').trim().toLowerCase()
+      if (rawLane !== 'review' && rawLane !== 'patch' && rawLane !== 'all')
+        return err({ _tag: 'Configuration', message: `Unsupported lane "${rawLane}". Expected patch, review, or all.` })
+      const socketPath = tokens.value.values.get('--socket')
+      return ok({
+        _tag: 'Pause',
+        lane: rawLane,
+        ...(socketPath ? { socketPath } : {}),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
+    case 'resume': {
+      const tokens = tokenizeArgs(rest, new Set(['--socket']), new Set(['--json']))
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      if (tokens.value.positionals.length > 1)
+        return err({ _tag: 'Configuration', message: `Unexpected argument for resume: ${tokens.value.positionals[1]}.` })
+      const rawLane = (tokens.value.positionals[0] ?? 'all').trim().toLowerCase()
+      if (rawLane !== 'review' && rawLane !== 'patch' && rawLane !== 'all')
+        return err({ _tag: 'Configuration', message: `Unsupported lane "${rawLane}". Expected patch, review, or all.` })
+      const socketPath = tokens.value.values.get('--socket')
+      return ok({
+        _tag: 'Resume',
+        lane: rawLane,
+        ...(socketPath ? { socketPath } : {}),
         json: tokens.value.booleans.has('--json'),
       })
     }
@@ -1200,7 +1284,10 @@ Usage:
   pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--force]
   pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
-  pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--concurrency N] [--daemon-id ID] [--drain-timeout SEC] [--sandbox auto|bwrap|seatbelt|docker|none] [--docker-image IMAGE] [--unsafe-no-sandbox]
+  pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--pool NAME] [--concurrency N] [--daemon-id ID] [--socket PATH] [--no-control-socket] [--drain-timeout SEC] [--sandbox auto|bwrap|seatbelt|docker|none] [--docker-image IMAGE] [--unsafe-no-sandbox]
+  pulld status [--socket PATH] [--relay URL] [--token TOKEN] [--json]
+  pulld pause [patch|review|all] [--socket PATH] [--json]
+  pulld resume [patch|review|all] [--socket PATH] [--json]
   pulld ps [--relay URL] [--token TOKEN] [--json]
   pulld action [--relay URL] [--prompt TEXT] [--agent auto] [--outputs LIST] [--verify CMD]
   pulld submit --repo owner/name --prompt TEXT [--trigger manual] [--trust-tier trusted] [--agent auto] [--outputs LIST] [--watch]

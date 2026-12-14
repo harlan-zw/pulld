@@ -199,10 +199,13 @@ function parseLaneField(body: Record<string, unknown>): Result<LocalUiLane, Task
 function sanitizeLaneBudget(raw: unknown): LocalUiLaneBudget | undefined {
   if (!isPlainObject(raw))
     return undefined
-  if (typeof raw.budget !== 'number' || typeof raw.active !== 'number' || typeof raw.paused !== 'boolean')
+  const budget = typeof raw.budget === 'number'
+    ? raw.budget
+    : (typeof raw.maxConcurrency === 'number' ? raw.maxConcurrency : undefined)
+  if (budget === undefined || typeof raw.active !== 'number' || typeof raw.paused !== 'boolean')
     return undefined
   return {
-    budget: raw.budget,
+    budget,
     active: raw.active,
     paused: raw.paused,
   }
@@ -210,6 +213,7 @@ function sanitizeLaneBudget(raw: unknown): LocalUiLaneBudget | undefined {
 
 /**
  * Strips any unknown or secret-bearing fields before serializing status to the local Web UI.
+ * Accepts both normalized `LocalUiStatusSnapshot` and raw daemon `control.sock` status payloads.
  */
 export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
   if (!isPlainObject(raw)) {
@@ -218,27 +222,22 @@ export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
       message: 'Daemon status is unavailable.',
     }
   }
-  const online = raw.online === true
+  const online = raw.online === true || (raw.online === undefined && typeof raw.daemonId === 'string')
   const message = typeof raw.message === 'string' ? raw.message : undefined
   const daemonId = typeof raw.daemonId === 'string' ? raw.daemonId : undefined
   const pool = typeof raw.pool === 'string' ? raw.pool : undefined
   const relayUrl = typeof raw.relayUrl === 'string' ? raw.relayUrl : undefined
   const connected = typeof raw.connected === 'boolean' ? raw.connected : undefined
   const draining = typeof raw.draining === 'boolean' ? raw.draining : undefined
-  const sandbox = typeof raw.sandbox === 'string' ? raw.sandbox : undefined
-  const concurrency = typeof raw.concurrency === 'number' && Number.isFinite(raw.concurrency) ? raw.concurrency : undefined
+  const sandbox = typeof raw.sandbox === 'string'
+    ? raw.sandbox
+    : (typeof raw.sandboxBackend === 'string' ? raw.sandboxBackend : undefined)
+  const concurrency = typeof raw.concurrency === 'number' && Number.isFinite(raw.concurrency)
+    ? raw.concurrency
+    : (typeof raw.maxConcurrency === 'number' && Number.isFinite(raw.maxConcurrency) ? raw.maxConcurrency : undefined)
   const publicKey = typeof raw.publicKey === 'string' && raw.publicKey.startsWith('pulld_pk_v1.')
     ? raw.publicKey
     : undefined
-
-  let paused: LocalUiStatusSnapshot['paused']
-  if (isPlainObject(raw.paused) && typeof raw.paused.review === 'boolean' && typeof raw.paused.patch === 'boolean') {
-    paused = {
-      review: raw.paused.review,
-      patch: raw.paused.patch,
-      all: typeof raw.paused.all === 'boolean' ? raw.paused.all : (raw.paused.review && raw.paused.patch),
-    }
-  }
 
   let lanes: LocalUiStatusSnapshot['lanes']
   if (isPlainObject(raw.lanes)) {
@@ -248,16 +247,46 @@ export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
       lanes = { review, patch }
   }
 
+  let paused: LocalUiStatusSnapshot['paused']
+  if (isPlainObject(raw.paused) && typeof raw.paused.review === 'boolean' && typeof raw.paused.patch === 'boolean') {
+    paused = {
+      review: raw.paused.review,
+      patch: raw.paused.patch,
+      all: typeof raw.paused.all === 'boolean' ? raw.paused.all : (raw.paused.review && raw.paused.patch),
+    }
+  }
+  else if (lanes) {
+    paused = {
+      review: lanes.review.paused,
+      patch: lanes.patch.paused,
+      all: lanes.review.paused && lanes.patch.paused,
+    }
+  }
+
   let providers: LocalUiProviderStatus[] | undefined
-  if (Array.isArray(raw.providers)) {
-    providers = raw.providers
-      .filter((item): item is Record<string, unknown> => isPlainObject(item) && typeof item.kind === 'string' && typeof item.ready === 'boolean')
-      .map(item => ({
-        kind: item.kind as string,
-        ready: item.ready as boolean,
-        ...(typeof item.detail === 'string' ? { detail: item.detail } : {}),
-        ...(typeof item.cooldownUntil === 'number' && Number.isFinite(item.cooldownUntil) ? { cooldownUntil: item.cooldownUntil } : {}),
-      }))
+  const rawProviders = Array.isArray(raw.providers) ? raw.providers : (Array.isArray(raw.drivers) ? raw.drivers : null)
+  if (rawProviders) {
+    const nowMs = Date.now()
+    providers = rawProviders
+      .filter((item): item is Record<string, unknown> =>
+        isPlainObject(item)
+        && (typeof item.kind === 'string' || typeof item.id === 'string')
+        && typeof item.ready === 'boolean',
+      )
+      .map((item) => {
+        const kind = (typeof item.kind === 'string' ? item.kind : item.id) as string
+        const cooldownUntil = typeof item.cooldownUntil === 'number' && Number.isFinite(item.cooldownUntil)
+          ? item.cooldownUntil
+          : (typeof item.cooldownRemainingSec === 'number' && Number.isFinite(item.cooldownRemainingSec) && item.cooldownRemainingSec > 0
+              ? nowMs + Math.round(item.cooldownRemainingSec * 1000)
+              : undefined)
+        return {
+          kind,
+          ready: item.ready as boolean,
+          ...(typeof item.detail === 'string' ? { detail: item.detail } : {}),
+          ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
+        }
+      })
   }
 
   let activeJobIds: string[] | undefined
@@ -269,20 +298,20 @@ export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
     recentJobs = raw.recentJobs
       .filter((item): item is Record<string, unknown> =>
         isPlainObject(item)
-        && typeof item.jobId === 'string'
+        && (typeof item.jobId === 'string' || typeof item.id === 'string')
         && typeof item.repo === 'string'
         && typeof item.lane === 'string'
         && typeof item.trigger === 'string'
         && typeof item.status === 'string'
-        && typeof item.startedAt === 'number',
+        && (typeof item.startedAt === 'number' || typeof item.finishedAt === 'number'),
       )
       .map(item => ({
-        jobId: item.jobId as string,
+        jobId: (typeof item.jobId === 'string' ? item.jobId : item.id) as string,
         repo: item.repo as string,
         lane: item.lane as string,
         trigger: item.trigger as string,
         status: item.status as string,
-        startedAt: item.startedAt as number,
+        startedAt: (typeof item.startedAt === 'number' ? item.startedAt : item.finishedAt) as number,
         ...(typeof item.finishedAt === 'number' ? { finishedAt: item.finishedAt } : {}),
         ...(typeof item.message === 'string' ? { message: item.message } : {}),
       }))
@@ -663,7 +692,8 @@ export function createControlSocketUiBackend(options: ControlSocketUiBackendOpti
     }
     if (response._tag === 'Err')
       return response
-    return ok(sanitizeLocalUiStatus(response.value))
+    // Daemon pause/resume returns a compact ack; fetch fresh full status snapshot for the UI.
+    return ok(await getStatus())
   }
 
   return {
