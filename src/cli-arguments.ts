@@ -1,6 +1,8 @@
 import type { CollectorRoutine } from './collectors.ts'
+import type { ProfileMode } from './init-wizard.ts'
 import type { AgentBackend, JobTrigger, SafeOutputType, TrustTier } from './protocol.ts'
 import type { SandboxBackend } from './sandbox.ts'
+import type { ServiceAction, ServiceMode } from './service.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure } from './types.ts'
 import { VALID_COLLECTOR_ROUTINES } from './collectors.ts'
 import { BUILTIN_ONBOARD_MONITORS, normalizeOnboardMonitors } from './onboard.ts'
@@ -14,6 +16,9 @@ export type CliCommand
     profilePath?: string
     workflowPath?: string
     relayUrl?: string
+    mode: ProfileMode
+    includeSkills: boolean
+    withWorkflow: boolean
     force: boolean
     json: boolean
   }
@@ -416,21 +421,32 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
     case 'init': {
       const tokens = tokenizeArgs(
         rest,
-        new Set(['--profile', '--workflow', '--relay']),
-        new Set(['--force', '--json']),
+        new Set(['--profile', '--workflow', '--relay', '--mode']),
+        new Set(['--include-skills', '--with-workflow', '--profile-only', '--no-workflow', '--force', '--json']),
       )
       if (tokens._tag === 'Err')
         return tokens
       if (tokens.value.booleans.has('--help'))
         return ok({ _tag: 'Help' })
+      if (tokens.value.positionals.length > 0)
+        return err({ _tag: 'Configuration', message: `Unexpected argument for init: ${tokens.value.positionals[0]}.` })
+      const rawMode = tokens.value.values.get('--mode')?.trim().toLowerCase() ?? 'laptop'
+      if (rawMode !== 'review-only' && rawMode !== 'laptop' && rawMode !== 'server')
+        return err({ _tag: 'Configuration', message: `Unsupported --mode "${rawMode}". Use review-only, laptop, or server.` })
       const profilePath = tokens.value.values.get('--profile')
       const workflowPath = tokens.value.values.get('--workflow')
       const relayUrl = tokens.value.values.get('--relay')
+      const skipWorkflow = tokens.value.booleans.has('--profile-only') || tokens.value.booleans.has('--no-workflow')
+      const explicitWorkflow = Boolean(workflowPath) || tokens.value.booleans.has('--with-workflow')
+      const withWorkflow = explicitWorkflow || !skipWorkflow
       return ok({
         _tag: 'Init',
         ...(profilePath ? { profilePath } : {}),
         ...(workflowPath ? { workflowPath } : {}),
         ...(relayUrl ? { relayUrl } : {}),
+        mode: rawMode,
+        includeSkills: tokens.value.booleans.has('--include-skills'),
+        withWorkflow,
         force: tokens.value.booleans.has('--force'),
         json: tokens.value.booleans.has('--json'),
       })
@@ -1186,6 +1202,251 @@ export function parseEvalCliArgs(args: readonly string[]): Result<ParsedEvalArgs
   })
 }
 
+export interface ParsedServiceArgs {
+  action?: ServiceAction
+  relayUrl?: string
+  tokenFile?: string
+  mode: ServiceMode
+  withCatchup: boolean
+  lines?: number
+  dryRun: boolean
+  force: boolean
+  json: boolean
+  help: boolean
+}
+
+const VALID_SERVICE_ACTIONS = new Set<ServiceAction>(['install', 'status', 'restart', 'logs', 'uninstall'])
+
+export function parseServiceCliArgs(args: readonly string[]): Result<ParsedServiceArgs, TaskFailure> {
+  if (args.length === 0 || args[0] === '--help' || args[0] === '-h')
+    return ok({ mode: 'laptop', withCatchup: false, dryRun: false, force: false, json: false, help: true })
+
+  const action = args[0] as ServiceAction
+  if (!VALID_SERVICE_ACTIONS.has(action)) {
+    return err({
+      _tag: 'Configuration',
+      message: `Unknown service action "${args[0]}". Expected install, status, restart, logs, or uninstall.`,
+    })
+  }
+
+  const tokens = tokenizeArgs(
+    args.slice(1),
+    new Set(['--relay', '--token-file', '--mode', '--lines']),
+    new Set(['--with-catchup', '--dry-run', '--force', '--json']),
+  )
+  if (tokens._tag === 'Err')
+    return tokens
+  if (tokens.value.positionals.length > 0)
+    return err({ _tag: 'Configuration', message: `Unexpected argument for service ${action}: ${tokens.value.positionals[0]}.` })
+
+  const rawMode = tokens.value.values.get('--mode')?.trim().toLowerCase() ?? 'laptop'
+  if (rawMode !== 'laptop' && rawMode !== 'server')
+    return err({ _tag: 'Configuration', message: `Unsupported --mode "${rawMode}". Use laptop or server.` })
+
+  const linesRes = parseIntFlag(tokens.value.values.get('--lines'), '--lines', 1, 5000)
+  if (linesRes._tag === 'Err')
+    return linesRes
+
+  const relayUrl = tokens.value.values.get('--relay')
+  const tokenFile = tokens.value.values.get('--token-file')
+
+  return ok({
+    action,
+    ...(relayUrl !== undefined ? { relayUrl } : {}),
+    ...(tokenFile !== undefined ? { tokenFile } : {}),
+    mode: rawMode,
+    withCatchup: tokens.value.booleans.has('--with-catchup'),
+    ...(linesRes.value !== undefined ? { lines: linesRes.value } : {}),
+    dryRun: tokens.value.booleans.has('--dry-run'),
+    force: tokens.value.booleans.has('--force'),
+    json: tokens.value.booleans.has('--json'),
+    help: tokens.value.booleans.has('--help'),
+  })
+}
+
+export interface ParsedRelayArgs {
+  subcommand?: 'deploy'
+  name?: string
+  owners?: string
+  repos?: string
+  dir?: string
+  dryRun: boolean
+  json: boolean
+  help: boolean
+}
+
+export function parseRelayCliArgs(args: readonly string[]): Result<ParsedRelayArgs, TaskFailure> {
+  if (args.length === 0 || args[0] === '--help' || args[0] === '-h')
+    return ok({ dryRun: false, json: false, help: true })
+
+  const sub = args[0]
+  if (sub !== 'deploy')
+    return err({ _tag: 'Configuration', message: `Unknown relay subcommand "${sub}". Expected "deploy".` })
+
+  const tokens = tokenizeArgs(
+    args.slice(1),
+    new Set(['--name', '--owners', '--repos', '--dir']),
+    new Set(['--dry-run', '--json']),
+  )
+  if (tokens._tag === 'Err')
+    return tokens
+  if (tokens.value.positionals.length > 0)
+    return err({ _tag: 'Configuration', message: `Unexpected argument for relay deploy: ${tokens.value.positionals[0]}.` })
+
+  const name = tokens.value.values.get('--name')
+  const owners = tokens.value.values.get('--owners')
+  const repos = tokens.value.values.get('--repos')
+  const dir = tokens.value.values.get('--dir')
+
+  return ok({
+    subcommand: 'deploy',
+    ...(name !== undefined ? { name } : {}),
+    ...(owners !== undefined ? { owners } : {}),
+    ...(repos !== undefined ? { repos } : {}),
+    ...(dir !== undefined ? { dir } : {}),
+    dryRun: tokens.value.booleans.has('--dry-run'),
+    json: tokens.value.booleans.has('--json'),
+    help: tokens.value.booleans.has('--help'),
+  })
+}
+
+export interface ParsedMonitorsArgs {
+  subcommand?: 'run'
+  repos: string[]
+  workflow?: string
+  intervalHours?: number
+  force: boolean
+  dryRun: boolean
+  json: boolean
+  help: boolean
+}
+
+export function parseMonitorsCliArgs(args: readonly string[]): Result<ParsedMonitorsArgs, TaskFailure> {
+  if (args.length === 0 || args[0] === '--help' || args[0] === '-h')
+    return ok({ repos: [], force: false, dryRun: false, json: false, help: true })
+
+  const sub = args[0]
+  if (sub !== 'run')
+    return err({ _tag: 'Configuration', message: `Unknown monitors subcommand "${sub}". Expected "run".` })
+
+  const repos: string[] = []
+  let workflow: string | undefined
+  let rawIntervalHours: string | undefined
+  let force = false
+  let dryRun = false
+  let json = false
+  let help = false
+
+  const appendRepos = (raw: string): void => {
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim()
+      if (trimmed.length > 0 && !repos.includes(trimmed))
+        repos.push(trimmed)
+    }
+  }
+
+  const rest = args.slice(1)
+  for (let i = 0; i < rest.length; i++) {
+    const token = rest[i]!
+    if (token === '-h' || token === '--help') {
+      help = true
+      continue
+    }
+    if (token === '--force') {
+      force = true
+      continue
+    }
+    if (token === '--dry-run') {
+      dryRun = true
+      continue
+    }
+    if (token === '--json') {
+      json = true
+      continue
+    }
+    if (token === '--repo') {
+      const next = rest[i + 1]
+      if (next === undefined)
+        return err({ _tag: 'Configuration', message: 'Option --repo requires a value.' })
+      appendRepos(next)
+      i++
+      continue
+    }
+    if (token.startsWith('--repo=')) {
+      appendRepos(token.slice('--repo='.length))
+      continue
+    }
+    if (token === '--workflow') {
+      const next = rest[i + 1]
+      if (next === undefined)
+        return err({ _tag: 'Configuration', message: 'Option --workflow requires a value.' })
+      workflow = next
+      i++
+      continue
+    }
+    if (token.startsWith('--workflow=')) {
+      workflow = token.slice('--workflow='.length)
+      continue
+    }
+    if (token === '--interval-hours') {
+      const next = rest[i + 1]
+      if (next === undefined)
+        return err({ _tag: 'Configuration', message: 'Option --interval-hours requires a value.' })
+      rawIntervalHours = next
+      i++
+      continue
+    }
+    if (token.startsWith('--interval-hours=')) {
+      rawIntervalHours = token.slice('--interval-hours='.length)
+      continue
+    }
+    if (token.startsWith('-'))
+      return err({ _tag: 'Configuration', message: `Unknown option: ${token}.` })
+    return err({ _tag: 'Configuration', message: `Unexpected argument for monitors run: ${token}.` })
+  }
+
+  let intervalHours: number | undefined
+  if (rawIntervalHours !== undefined) {
+    const parsed = Number(rawIntervalHours)
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 8760)
+      return err({ _tag: 'Configuration', message: '--interval-hours must be a number between 1 and 8760.' })
+    intervalHours = parsed
+  }
+
+  return ok({
+    subcommand: 'run',
+    repos,
+    ...(workflow !== undefined ? { workflow } : {}),
+    ...(intervalHours !== undefined ? { intervalHours } : {}),
+    force,
+    dryRun,
+    json,
+    help,
+  })
+}
+
+export const SERVICE_HELP_TEXT = `pulld service: Manage the local Pulld daemon OS service (launchd on macOS, systemd --user on Linux)
+
+Usage:
+  pulld service install [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--dry-run] [--force] [--json]
+  pulld service status [--json]
+  pulld service restart [--dry-run] [--json]
+  pulld service logs [--lines N] [--json]
+  pulld service uninstall [--dry-run] [--json]
+`
+
+export const RELAY_HELP_TEXT = `pulld relay: Deploy a self-hosted Pulld relay Worker to your own Cloudflare account
+
+Usage:
+  pulld relay deploy [--name NAME] [--owners LOGIN,...] [--repos OWNER/REPO,...] [--dir PATH] [--dry-run] [--json]
+`
+
+export const MONITORS_HELP_TEXT = `pulld monitors: Trigger due scheduled GitHub Actions workflows after laptop wake
+
+Usage:
+  pulld monitors run [--repo owner/repo]... [--workflow FILE] [--interval-hours N] [--force] [--dry-run] [--json]
+`
+
 export const EVAL_HELP_TEXT = `pulld eval: Collect historic PR outcome fixtures and replay policies against them
 
 Usage:
@@ -1227,8 +1488,11 @@ export const CLI_HELP_TEXT = `pulld: Self-hosted, zero-API-key pull request daem
 Usage:
   pulld review [target] [--base REF] [--pr NUMBER] [--post] [--preset NAME] [--driver NAME] [--model ID] [--unsafe-no-sandbox] [--json]
   pulld app create --relay URL [--org ORG] [--name NAME] [--allow-patches] [--port PORT] [--wrangler-dir DIR] [--skip-relay-check] [--no-open] [--json]
+  pulld relay deploy [--name NAME] [--owners LOGIN,...] [--repos OWNER/REPO,...] [--dir PATH] [--dry-run] [--json]
+  pulld service <install|status|restart|logs|uninstall> [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--dry-run] [--force] [--json]
+  pulld monitors run [--repo owner/repo]... [--workflow FILE] [--interval-hours N] [--force] [--dry-run] [--json]
   pulld doctor [--relay URL] [--json]
-  pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--force]
+  pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--mode review-only|laptop|server] [--include-skills] [--with-workflow] [--profile-only] [--force] [--json]
   pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--monitors CSV] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
   pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--pool NAME] [--concurrency N] [--daemon-id ID] [--socket PATH] [--no-control-socket] [--drain-timeout SEC] [--sandbox auto|bwrap|seatbelt|docker|none] [--docker-image IMAGE] [--unsafe-no-sandbox]
