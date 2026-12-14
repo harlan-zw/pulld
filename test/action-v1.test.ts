@@ -2347,8 +2347,9 @@ describe('pulld action v1', () => {
     await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
     await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
     await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, '.pulld.yaml'), 'preset: strict\n', 'utf8')
     await writeFile(join(repoDir, 'big.ts'), 'export const v = 0\n', 'utf8')
-    await execFileAsync('git', ['add', 'big.ts'], { cwd: repoDir })
+    await execFileAsync('git', ['add', '.pulld.yaml', 'big.ts'], { cwd: repoDir })
     await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
     const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
 
@@ -2410,6 +2411,137 @@ describe('pulld action v1', () => {
       expect(res.error.message).toMatch(/truncated/i)
     }
     expect(jobsPosted).toBe(0)
+
+    // Also fail closed when pinned diff capture fails (headSha missing in checkout) and fallback contextJson.diff is truncated (> 64 KiB)
+    const fallbackTruncRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'f'.repeat(40),
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 82,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      contextJson: { diff: `diff --git a/big.ts b/big.ts\n+${'z'.repeat(70_000)}\n` },
+      isSecurityPass: true,
+      dedicatedSecurityPass: false,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(fallbackTruncRes._tag).toBe('Err')
+    if (fallbackTruncRes._tag === 'Err') {
+      expect(fallbackTruncRes.error._tag).toBe('Permanent')
+      expect(fallbackTruncRes.error.message).toMatch(/truncated/i)
+    }
+    expect(jobsPosted).toBe(0)
+
+    // Parent review requiring a dedicated security pass must also withhold approval/review when fallback diff is truncated
+    const checkRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
+    let parentJobsPosted = 0
+    let parentLastJobId = ''
+    const parentFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET' && url.endsWith('/pulls/82')) {
+        return new Response(JSON.stringify({
+          number: 82,
+          state: 'open',
+          base: { ref: 'main', sha: baseSha },
+          head: { ref: 'feat/big-auth', sha: 'f'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/82/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/auth/login.ts', status: 'modified', additions: 40, deletions: 5 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/compare/'))
+        return new Response('{}', { status: 404 })
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        parentLastJobId = body.id
+        parentJobsPosted += 1
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 912 }), { status: 201 })
+      if (method === 'PATCH' && url.includes('/check-runs/912')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string, summary?: string } }
+        checkRuns.push({
+          ...(body.conclusion ? { conclusion: body.conclusion } : {}),
+          ...(body.output?.title ? { title: body.output.title } : {}),
+          ...(body.output?.summary ? { summary: body.output.summary } : {}),
+        })
+        return new Response(JSON.stringify({ id: 912 }), { status: 200 })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
+
+    const parentRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'f'.repeat(40),
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 82,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      skipSnapshot: true,
+      contextJson: { diff: `diff --git a/src/auth/login.ts b/src/auth/login.ts\n+${'z'.repeat(70_000)}\n` },
+      allowedOutputs: ['post_review', 'comment'],
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: {
+        appId: 42,
+        token: async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 }),
+        identity: async () => ok({ id: 42, slug: 'pulld-bot' }),
+        invalidate: () => {},
+      },
+      fetch: parentFetch,
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = parentLastJobId
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'post_review',
+              prNumber: 82,
+              event: 'APPROVE',
+              body: 'Looks clean.',
+              comments: [],
+              findings: [],
+            },
+          })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+      onLog: () => {},
+    })
+
+    expect(parentRes._tag).toBe('Ok')
+    if (parentRes._tag === 'Ok') {
+      expect(parentRes.value.shouldFail).toBe(true)
+      expect(parentRes.value.diffTruncated).toBe(true)
+      expect(parentRes.value.published.some(item => item.type === 'post_review')).toBe(false)
+    }
+    expect(parentJobsPosted).toBe(1)
+    expect(checkRuns.at(-1)?.conclusion).toBe('failure')
+    expect(checkRuns.at(-1)?.title).toBe('Security pass incomplete')
   })
 
   it('delivers verified metadata.prDiff for skipSnapshot fork reviews and marks prDiffTruncated when over cap', async () => {

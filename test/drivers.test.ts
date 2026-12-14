@@ -2082,6 +2082,8 @@ describe('http driver', () => {
           throw new Error(`connect failed with token ${customKey} and ${encodedKey}`)
         if (call === 2)
           return new Response(JSON.stringify({ error: { message: `upstream rejected ${customKey} (${encodedKey})` } }), { status: 502 })
+        if (call === 3)
+          return new Response(`${'x'.repeat(488)}${customKey} tail`, { status: 502 })
         return new Response(JSON.stringify({
           choices: [{
             message: {
@@ -2112,6 +2114,14 @@ describe('http driver', () => {
       if (errRes._tag === 'Err') {
         expect(errRes.error.message).not.toContain(customKey)
         expect(errRes.error.message).not.toContain(encodedKey)
+      }
+
+      // Key straddling the 500-char raw error clip boundary must be redacted BEFORE slicing
+      const boundaryErrRes = await driver.run(ctx)
+      expect(boundaryErrRes._tag).toBe('Err')
+      if (boundaryErrRes._tag === 'Err') {
+        expect(boundaryErrRes.error.message).not.toContain('my-custom')
+        expect(boundaryErrRes.error.message).not.toContain(customKey)
       }
 
       const okRes = await driver.run(ctx)

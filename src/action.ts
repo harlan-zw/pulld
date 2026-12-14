@@ -318,6 +318,7 @@ export interface ActionRunResult {
   verifyRounds: VerifyRoundSummary[]
   proposals: SafeOutputProposal[]
   published: PublishedOutput[]
+  diffTruncated?: boolean
   autoRepair?: AutoRepairRunSummary
   shouldFail: boolean
 }
@@ -2848,11 +2849,35 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     || options.metadata?.securityPass === true
     || options.metadata?.passType === 'security',
   )
+  const baseMetadata: JsonObject | undefined = options.metadata
+    ? (isDedicatedSecurityPass && 'incremental' in options.metadata
+        ? Object.fromEntries(Object.entries(options.metadata).filter(([key]) => key !== 'incremental'))
+        : options.metadata)
+    : undefined
   const includeMetadataPrDiff = Boolean(options.skipSnapshot) && allowedOutputs.includes('post_review') && capturedDiff !== undefined
   const metadataPrDiffTruncated = includeMetadataPrDiff
     ? (capturedDiff!.truncated || capturedDiff!.diff.length > MAX_METADATA_PR_DIFF_CHARS)
     : (allowedOutputs.includes('post_review') && capturedDiff?.truncated === true)
-  const securityDiffTruncated = capturedDiff?.truncated === true || metadataPrDiffTruncated
+  const metadataPrDiff = includeMetadataPrDiff
+    ? (metadataPrDiffTruncated ? capturedDiff!.diff.slice(0, MAX_METADATA_PR_DIFF_CHARS) : capturedDiff!.diff)
+    : undefined
+  const fallbackDiffCap = 64 * 1024
+  const rawContextDiff = typeof effectiveContextJson?.diff === 'string' && effectiveContextJson.diff.trim().length > 0
+    ? effectiveContextJson.diff
+    : undefined
+  const contextDiffTruncated = rawContextDiff !== undefined && rawContextDiff.length > fallbackDiffCap
+  const contextDiff = rawContextDiff !== undefined
+    ? rawContextDiff.slice(0, fallbackDiffCap)
+    : undefined
+  const usesContextFallbackDiff = metadataPrDiff === undefined
+    && allowedOutputs.includes('post_review')
+    && contextDiff !== undefined
+    && baseMetadata?.prDiff === undefined
+  const effectivePrDiff = metadataPrDiff ?? (usesContextFallbackDiff ? contextDiff : undefined)
+  const effectivePrDiffTruncated = metadataPrDiffTruncated
+    || baseMetadata?.prDiffTruncated === true
+    || (usesContextFallbackDiff && contextDiffTruncated)
+  const securityDiffTruncated = capturedDiff?.truncated === true || effectivePrDiffTruncated
   if (isDedicatedSecurityPass && securityDiffTruncated) {
     const failure: TaskFailure = {
       _tag: 'Permanent',
@@ -3045,29 +3070,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
     ? (repoConfig.classifierMode ?? 'observe')
     : undefined
-  const baseMetadata: JsonObject | undefined = options.metadata
-    ? (isDedicatedSecurityPass && 'incremental' in options.metadata
-        ? Object.fromEntries(Object.entries(options.metadata).filter(([key]) => key !== 'incremental'))
-        : options.metadata)
-    : undefined
   const allowIncrementalCoverage = Boolean(incrementalDiffText) && !isDedicatedSecurityPass
-  const metadataPrDiff = includeMetadataPrDiff
-    ? (metadataPrDiffTruncated ? capturedDiff!.diff.slice(0, MAX_METADATA_PR_DIFF_CHARS) : capturedDiff!.diff)
-    : undefined
-  const fallbackDiffCap = 64 * 1024
-  const rawContextDiff = typeof effectiveContextJson?.diff === 'string' && effectiveContextJson.diff.trim().length > 0
-    ? effectiveContextJson.diff
-    : undefined
-  const contextDiffTruncated = rawContextDiff !== undefined && rawContextDiff.length > fallbackDiffCap
-  const contextDiff = rawContextDiff !== undefined
-    ? rawContextDiff.slice(0, fallbackDiffCap)
-    : undefined
-  const effectivePrDiff = metadataPrDiff
-    ?? (allowedOutputs.includes('post_review') && contextDiff !== undefined && baseMetadata?.prDiff === undefined
-      ? contextDiff
-      : undefined)
-  const effectivePrDiffTruncated = metadataPrDiffTruncated
-    || (allowedOutputs.includes('post_review') && contextDiffTruncated && baseMetadata?.prDiffTruncated === undefined)
   const fallbackPrContext: JsonObject | undefined = allowedOutputs.includes('post_review') && effectivePrNumber !== undefined
     ? {
         prNumber: effectivePrNumber,
@@ -4500,7 +4503,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           const matchingSecReview = secReviews.length === 1 && secReviews[0]!.prNumber === postReviewProposal.prNumber
             ? secReviews[0]!
             : undefined
-          if (!matchingSecReview || matchingSecReview.findings === undefined) {
+          if (securityRes.value.diffTruncated === true || securityDiffTruncated) {
+            securityPassIncompleteReason = 'dedicated security pass ran with a truncated PR diff; complete diff coverage is required'
+            log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
+          }
+          else if (!matchingSecReview || matchingSecReview.findings === undefined) {
             securityPassIncompleteReason = secReviews.length > 1
               ? `dedicated security pass emitted ${secReviews.length} post_review proposals instead of one structured verdict`
               : 'dedicated security pass returned no structured post_review verdict for this PR'
@@ -5194,6 +5201,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     verifyRounds,
     proposals: finalProposals,
     published,
+    ...(securityDiffTruncated ? { diffTruncated: true } : {}),
     ...(autoRepairSummary ? { autoRepair: autoRepairSummary } : {}),
     shouldFail: finalStatus === 'failed'
       || securityPassIncompleteReason !== undefined

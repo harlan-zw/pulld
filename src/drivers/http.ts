@@ -280,25 +280,26 @@ function extractMessageContent(message: Record<string, unknown>): string {
   return ''
 }
 
-function extractErrorMessage(bodyText: string): string {
+function extractErrorMessage(bodyText: string, secretVariants: readonly string[] = []): string {
   const trimmed = bodyText.trim()
   if (!trimmed)
     return ''
+  let rawDiagnostic = trimmed
   try {
     const parsed = JSON.parse(trimmed) as unknown
     if (isPlainObject(parsed)) {
       if (isPlainObject(parsed.error) && typeof parsed.error.message === 'string')
-        return parsed.error.message.trim()
-      if (typeof parsed.error === 'string')
-        return parsed.error.trim()
-      if (typeof parsed.message === 'string')
-        return parsed.message.trim()
+        rawDiagnostic = parsed.error.message.trim()
+      else if (typeof parsed.error === 'string')
+        rawDiagnostic = parsed.error.trim()
+      else if (typeof parsed.message === 'string')
+        rawDiagnostic = parsed.message.trim()
     }
   }
   catch {
     // Non-JSON error body; fall back to raw text.
   }
-  return trimmed.slice(0, 500)
+  return redactHttpText(rawDiagnostic, secretVariants).trim().slice(0, 500)
 }
 
 function classifyHttpErrorStatus(
@@ -408,7 +409,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
     const response = responseRes.value
     const bodyText = await response.text().catch(() => '')
     if (!response.ok)
-      return classifyHttpErrorStatus(response.status, extractErrorMessage(bodyText), secretVariants)
+      return classifyHttpErrorStatus(response.status, extractErrorMessage(bodyText, secretVariants), secretVariants)
 
     let parsed: unknown
     try {
