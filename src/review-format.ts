@@ -147,6 +147,8 @@ export interface CanonicalReviewInput {
   visionFit?: ReviewVisionFit
   scopeFit?: ReviewScopeFit
   riskFlag?: ReviewRiskFlag
+  /** True when the reviewer explicitly emitted `REQUEST_CHANGES`, even with an empty findings list. */
+  changesRequested?: boolean
   scoreBreakdown?: ReviewScoreBreakdown
   autoMergeEnabled?: boolean
   summaryNote?: string
@@ -160,8 +162,6 @@ export interface CanonicalReviewInput {
   hideBranding?: boolean
   /** Replaces the default pulldemon attribution line when provided by a valid white-label license. */
   customFooter?: string
-  /** Forces the overview headline to `Blocked` even when no individual finding crosses the blocking severity threshold (e.g. `REQUEST_CHANGES`). */
-  changesRequested?: boolean
   previousFixedSummaries?: readonly string[]
   showControls?: boolean
   dismissedFingerprints?: ReadonlySet<string>
@@ -1115,7 +1115,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     : blocking.length > 0
       ? statusLine('act', 'Blocked', joinDetail(`${plural(blocking.length, 'issue')} to fix before merge`, valueBadge))
       : input.changesRequested === true
-        ? statusLine('act', 'Blocked', joinDetail('changes requested before merge', valueBadge))
+        ? statusLine('act', 'Blocked', joinDetail('changes requested', valueBadge))
         : input.riskFlag
           ? statusLine(
               'work',

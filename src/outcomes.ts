@@ -963,3 +963,115 @@ export function formatOutcomeSummaryMarker(
   const safeJson = JSON.stringify(payload).replaceAll('-->', '--\\u003e')
   return `<!-- pulld:outcomes-summary:${safeJson} -->`
 }
+
+export interface MergedPrWebhookOutcomeInput {
+  repo: string
+  prNumber: number
+  title: string
+  body?: string
+  headSha: string
+  mergedAt: string
+  autoMerged?: boolean
+  reviewVerdict?: OutcomeRecord['reviewVerdict']
+  mergeRisk?: OutcomeRecord['mergeRisk']
+}
+
+export interface ApplyMergedPrOutcomeOptions {
+  policy?: Partial<CircuitBreakerPolicy>
+  /** Immediately trip `pause_auto_merge` when a revert PR merges (default true). */
+  tripOnRevertWebhook?: boolean
+  /** Maximum rolling records retained per repository (default 200). */
+  maxRecords?: number
+}
+
+export interface ApplyMergedPrOutcomeResult {
+  records: OutcomeRecord[]
+  status: CircuitBreakerStatus
+  isRevert: boolean
+  revertedPrNumber?: number
+  trippedOnRevert: boolean
+}
+
+/**
+ * Pure helper for webhook-driven outer-loop outcome tracking.
+ * Records a newly merged PR, links revert PRs back to the target PR when present,
+ * and auto-trips `pause_auto_merge` on revert merges so auto-merge pauses immediately.
+ */
+export function applyMergedPrOutcome(
+  existing: readonly OutcomeRecord[],
+  merged: MergedPrWebhookOutcomeInput,
+  options: ApplyMergedPrOutcomeOptions = {},
+): ApplyMergedPrOutcomeResult {
+  const maxRecords = Math.max(1, Math.min(1000, Math.round(options.maxRecords ?? 200)))
+  const tripOnRevertWebhook = options.tripOnRevertWebhook ?? true
+  const repoLower = merged.repo.trim().toLowerCase()
+  const revertTarget = detectRevertTarget(merged.title, merged.body ?? '')
+  const isSameRepoRevert = revertTarget !== null
+    && (revertTarget.targetRepo === undefined || revertTarget.targetRepo.trim().toLowerCase() === repoLower)
+
+  let matchedExistingTarget = false
+  const updated: OutcomeRecord[] = existing.map((record) => {
+    if (!isSameRepoRevert || record.repo.trim().toLowerCase() !== repoLower)
+      return record
+    const matchesNumber = revertTarget.targetPrNumber !== undefined && record.prNumber === revertTarget.targetPrNumber
+    const matchesSha = revertTarget.targetSha !== undefined
+      && record.headSha.trim().toLowerCase().startsWith(revertTarget.targetSha.trim().toLowerCase())
+    if (matchesNumber || matchesSha) {
+      matchedExistingTarget = true
+      return {
+        ...record,
+        outcome: 'reverted' as const,
+        linkedIncidentRef: `#${merged.prNumber}`,
+      }
+    }
+    return record
+  })
+
+  const alreadyRecorded = updated.some(
+    record => record.repo.trim().toLowerCase() === repoLower && record.prNumber === merged.prNumber,
+  )
+  if (!alreadyRecorded) {
+    updated.push({
+      repo: merged.repo,
+      prNumber: merged.prNumber,
+      headSha: merged.headSha,
+      mergedAt: merged.mergedAt,
+      reviewVerdict: merged.reviewVerdict ?? (merged.autoMerged ? 'Fast' : 'Unknown'),
+      mergeRisk: merged.mergeRisk ?? 'Unknown',
+      autoMerged: merged.autoMerged === true,
+      outcome: isSameRepoRevert && !matchedExistingTarget ? 'reverted' : 'clean',
+      ...(isSameRepoRevert && revertTarget.targetPrNumber !== undefined
+        ? { linkedIncidentRef: `#${revertTarget.targetPrNumber}` }
+        : {}),
+    })
+  }
+
+  const trimmed = updated.length > maxRecords ? updated.slice(updated.length - maxRecords) : updated
+  let status = evaluateOutcomeCircuitBreaker(trimmed, options.policy)
+  let trippedOnRevert = false
+
+  if (isSameRepoRevert && tripOnRevertWebhook) {
+    trippedOnRevert = true
+    const targetRef = revertTarget.targetPrNumber !== undefined
+      ? `#${revertTarget.targetPrNumber}`
+      : (revertTarget.targetSha ? revertTarget.targetSha.slice(0, 7) : 'an earlier change')
+    const revertReason = `Revert PR #${merged.prNumber} merged (reverts ${targetRef}); pausing auto-merge.`
+    const reasons = status.reasons.includes(revertReason)
+      ? status.reasons
+      : [revertReason, ...status.reasons]
+    status = {
+      ...status,
+      _tag: 'Tripped',
+      recommendedAction: 'pause_auto_merge',
+      reasons,
+    }
+  }
+
+  return {
+    records: trimmed,
+    status,
+    isRevert: isSameRepoRevert,
+    ...(isSameRepoRevert && revertTarget.targetPrNumber !== undefined ? { revertedPrNumber: revertTarget.targetPrNumber } : {}),
+    trippedOnRevert,
+  }
+}

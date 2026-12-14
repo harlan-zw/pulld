@@ -1,8 +1,10 @@
 import type { CollectorRoutine } from './collectors.ts'
 import type { AgentBackend, JobTrigger, SafeOutputType, TrustTier } from './protocol.ts'
+import type { SandboxBackend } from './sandbox.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure } from './types.ts'
 import { VALID_COLLECTOR_ROUTINES } from './collectors.ts'
 import { isValidToolName, VALID_BACKENDS, VALID_SAFE_OUTPUTS, VALID_TRIGGERS, VALID_TRUST_TIERS } from './protocol.ts'
+import { VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import { err, ok } from './types.ts'
 
 export type CliCommand
@@ -23,6 +25,9 @@ export type CliCommand
     daemonId?: string
     pool?: string
     drainTimeoutSec?: number
+    sandbox?: SandboxBackend | 'auto'
+    dockerImage?: string
+    unsafeNoSandbox: boolean
     json: boolean
   }
   | {
@@ -412,8 +417,8 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
     case 'start': {
       const tokens = tokenizeArgs(
         rest,
-        new Set(['--relay', '--token', '--profile', '--concurrency', '--daemon-id', '--pool', '--drain-timeout']),
-        new Set(['--json']),
+        new Set(['--relay', '--token', '--profile', '--concurrency', '--daemon-id', '--pool', '--drain-timeout', '--sandbox', '--docker-image', '--sandbox-image']),
+        new Set(['--unsafe-no-sandbox', '--json']),
       )
       if (tokens._tag === 'Err')
         return tokens
@@ -425,11 +430,19 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       const drainTimeoutSec = parseIntFlag(tokens.value.values.get('--drain-timeout'), '--drain-timeout', 0, 86_400)
       if (drainTimeoutSec._tag === 'Err')
         return drainTimeoutSec
+      const rawSandbox = tokens.value.values.get('--sandbox')?.trim().toLowerCase()
+      if (rawSandbox !== undefined && rawSandbox !== 'auto' && !VALID_SANDBOX_BACKENDS.has(rawSandbox as SandboxBackend)) {
+        return err({
+          _tag: 'Configuration',
+          message: `Unknown --sandbox value "${rawSandbox}". Use auto, bwrap, seatbelt, docker, or none.`,
+        })
+      }
       const relayUrl = tokens.value.values.get('--relay')
       const token = tokens.value.values.get('--token')
       const profilePath = tokens.value.values.get('--profile')
       const daemonId = tokens.value.values.get('--daemon-id')
       const pool = tokens.value.values.get('--pool')
+      const dockerImage = (tokens.value.values.get('--docker-image') ?? tokens.value.values.get('--sandbox-image'))?.trim()
       return ok({
         _tag: 'Start',
         ...(relayUrl ? { relayUrl } : {}),
@@ -439,6 +452,9 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
         ...(daemonId ? { daemonId } : {}),
         ...(pool ? { pool } : {}),
         ...(drainTimeoutSec.value !== undefined ? { drainTimeoutSec: drainTimeoutSec.value } : {}),
+        ...(rawSandbox ? { sandbox: rawSandbox as SandboxBackend | 'auto' } : {}),
+        ...(dockerImage ? { dockerImage } : {}),
+        unsafeNoSandbox: tokens.value.booleans.has('--unsafe-no-sandbox'),
         json: tokens.value.booleans.has('--json'),
       })
     }
@@ -1102,7 +1118,7 @@ Usage:
   pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--force]
   pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
-  pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--concurrency N] [--daemon-id ID] [--drain-timeout SEC]
+  pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--concurrency N] [--daemon-id ID] [--drain-timeout SEC] [--sandbox auto|bwrap|seatbelt|docker|none] [--docker-image IMAGE] [--unsafe-no-sandbox]
   pulld ps [--relay URL] [--token TOKEN] [--json]
   pulld action [--relay URL] [--prompt TEXT] [--agent auto] [--outputs LIST] [--verify CMD]
   pulld submit --repo owner/name --prompt TEXT [--trigger manual] [--trust-tier trusted] [--agent auto] [--outputs LIST] [--watch]

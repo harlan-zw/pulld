@@ -3069,6 +3069,7 @@ describe('incomplete required security pass fails closed', () => {
 
   it('fails check run and preserves prior findings without resolving threads when the dedicated security pass fails', async () => {
     const repoDir = await makeStrictPulldRepo()
+    const baseSha = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
     let lastJobId = ''
     let jobCount = 0
     const patchedComments: string[] = []
@@ -3092,6 +3093,14 @@ describe('incomplete required security pass fails closed', () => {
         lastJobId = body.id
         jobCount += 1
         return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (method === 'GET' && url.endsWith('/pulls/8')) {
+        return new Response(JSON.stringify({
+          number: 8,
+          state: 'open',
+          base: { ref: 'main', sha: baseSha },
+          head: { ref: 'feat/token', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       if (url.includes('/pulls/8/files')) {
         return new Response(JSON.stringify([
@@ -3643,6 +3652,14 @@ describe('incomplete required security pass fails closed', () => {
         jobCountB += 1
         return new Response(JSON.stringify({ id: body.id }), { status: 201 })
       }
+      if (url.endsWith('/pulls/11')) {
+        return new Response(JSON.stringify({
+          number: 11,
+          state: 'open',
+          base: { ref: 'main', sha: repoDirBaseSha10 },
+          head: { ref: 'feat/multi', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
       if (url.includes('/pulls/11/files'))
         return new Response(JSON.stringify([{ filename: 'src/auth/multi.ts', status: 'modified', additions: 10, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })
       if (method === 'GET' && url.includes('/issues/11/comments'))
@@ -3810,6 +3827,14 @@ describe('incomplete required security pass fails closed', () => {
         jobIdD = body.id
         jobCountD += 1
         return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (url.endsWith('/pulls/13')) {
+        return new Response(JSON.stringify({
+          number: 13,
+          state: 'open',
+          base: { ref: 'main', sha: repoDirBaseSha10 },
+          head: { ref: 'feat/format', sha: 'abcdef1234567890abcdef1234567890abcdef12', repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       if (url.includes('/pulls/13/files'))
         return new Response(JSON.stringify([{ filename: 'src/utils/format.ts', status: 'modified', additions: 5, deletions: 1 }]), { status: 200, headers: { 'content-type': 'application/json' } })

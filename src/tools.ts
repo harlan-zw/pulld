@@ -15,13 +15,14 @@ import {
   isValidToolName,
   MAX_TOOL_ERROR_CHARS,
   MAX_TOOL_OUTPUT_CHARS,
+  MAX_TOOL_TIMEOUT_MS,
   parseToolDescriptor,
 } from './protocol.ts'
 import { redactSecrets, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
 export const DEFAULT_TOOL_TIMEOUT_MS = 30_000
-export const MAX_TOOL_TIMEOUT_MS = 120_000
+export { MAX_TOOL_TIMEOUT_MS }
 export const DEFAULT_TOOL_MAX_PROCESS_OUTPUT_BYTES = DEFAULT_MAX_PROCESS_OUTPUT_BYTES
 
 const REPO_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100}$/i
@@ -117,6 +118,7 @@ export interface PulldToolSummary {
   description: string
   access: PulldToolAccess
   args?: Readonly<Record<string, ToolArgSpec>>
+  timeoutMs?: number
 }
 
 export type PulldToolExecutionResult
@@ -491,6 +493,7 @@ export function createPulldToolRegistry(
       description: tool.description,
       access: tool.access,
       ...(tool.args !== undefined ? { args: tool.args } : {}),
+      ...(tool.timeoutMs !== undefined ? { timeoutMs: tool.timeoutMs } : {}),
     })),
 
     get: (name: string): AnyPulldTool | undefined => byName.get(name),
@@ -677,6 +680,7 @@ export function toToolDescriptor(summary: PulldToolSummary): ToolDescriptor {
     name: summary.name,
     description: summary.description,
     ...(summary.args !== undefined ? { args: summary.args } : {}),
+    ...(summary.timeoutMs !== undefined ? { timeoutMs: summary.timeoutMs } : {}),
   }
 }
 

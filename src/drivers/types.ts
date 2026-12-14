@@ -9,18 +9,29 @@ import type {
 } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 
+export interface WorkspaceGitBaseline {
+  /** Path to the sealed bare git directory stored outside workspaceDir (never mounted into sandboxes). */
+  readonly gitDir: string
+  /** Pinned baseline commit SHA created before the agent turn ran. */
+  readonly baseSha: string
+}
+
 export interface DriverSandboxPaths {
   /** Writable workspace directory containing the unpacked stripped snapshot. */
   workspaceDir: string
   /** Read-only directory containing projected global rules and skills. */
   agentConfigDir: string
+  /** Per-job writable ephemeral session directory mounted into sandboxes for multi-round verify resume. */
+  sessionDir?: string
+  /** Sealed external baseline git metadata when workspace diff auto-capture is enabled. */
+  gitBaseline?: WorkspaceGitBaseline
   /** Optional path to a generated PreToolUse / path-guard hook or settings JSON. */
   guardScriptPath?: string
   /** Optional path to strict MCP JSON config (populated only for trusted jobs with allowlisted MCPs). */
   mcpConfigPath?: string
   /** Effective allowlisted MCP servers for this job (empty for untrusted jobs). */
   mcps: Record<string, McpServerConfig>
-  /** Optional wrapper function that wraps [binary, ...args] inside bwrap for OS-level isolation. */
+  /** Optional wrapper function that wraps [binary, ...args] inside an OS sandbox (bwrap, seatbelt, or docker). */
   wrapCommand?: (command: string, args: string[], env: Record<string, string>) => {
     command: string
     args: string[]
@@ -29,7 +40,7 @@ export interface DriverSandboxPaths {
 }
 
 export interface DriverToolBrokerConfig {
-  url: string
+  url?: string
   socketPath?: string
   token: string
   allowedTools: readonly string[]
@@ -56,12 +67,19 @@ export interface DriverTurnResult {
   usage?: Usage
 }
 
+export interface PriorVerifyFailure {
+  round: number
+  summary: string
+}
+
 export interface VerifyFeedback {
   round: number
   maxRounds?: number
   remainingSec?: number
   passed: boolean
   outputTail: string
+  retryable?: boolean
+  priorFailures?: readonly PriorVerifyFailure[]
 }
 
 export interface AgentDriver {

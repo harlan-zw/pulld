@@ -97,6 +97,13 @@ export interface SafePublisherOptions {
   graphql?: (query: string, variables?: Record<string, unknown>, signal?: AbortSignal) => Promise<Result<unknown, TaskFailure>>
   apiUrl?: string
   runGit?: (args: string[], cwd: string) => Promise<Result<string, TaskFailure>>
+  /** Optional binary status verifier injected by Node callers; omits `node:child_process` in Worker runtimes. */
+  verifyBinaryStatus?: (
+    workspaceDir: string | undefined,
+    baseSha: string | undefined,
+    headSha: string | undefined,
+    runGit?: (args: string[], cwd: string) => Promise<Result<string, TaskFailure>>,
+  ) => Promise<'binary' | 'clean' | 'unknown'>
 }
 
 export type PublishedOutput

@@ -157,6 +157,11 @@ export function reduceProgressEvent(
         ...(event.proposal.type === 'propose_patch' ? { verifyRound: event.round } : {}),
         elapsedSec,
       }
+    case 'job.round_ready':
+      return {
+        ...state,
+        elapsedSec,
+      }
     case 'job.verify_result':
       return {
         ...state,

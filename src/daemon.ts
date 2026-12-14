@@ -1,5 +1,5 @@
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
-import type { AgentDriver, DriverRunContext, DriverToolBrokerConfig, DriverTurnResult, VerifyFeedback } from './drivers/types.ts'
+import type { AgentDriver, DriverRunContext, DriverToolBrokerConfig, DriverTurnResult, PriorVerifyFailure, VerifyFeedback } from './drivers/types.ts'
 import type { DaemonProfile, PulldPlugin } from './profile.ts'
 import type {
   ConcreteAgentBackend,
@@ -12,15 +12,22 @@ import type {
   SafeOutputType,
   ToolDescriptor,
 } from './protocol.ts'
-import type { PreparedSandbox } from './sandbox.ts'
+import type { PreparedSandbox, SandboxBackend } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chmod, mkdtemp, rm } from 'node:fs/promises'
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { hostname as osHostname, tmpdir } from 'node:os'
+import { homedir, hostname as osHostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { buildDriverSystemPrompt, containsRawProposalsPayload, parseProposalsFromText } from './drivers/proposals.ts'
+import {
+  buildDriverSystemPrompt,
+  containsRawProposalsPayload,
+  normalizeVerifyFailureSignature,
+  parseProposalsFromText,
+  summarizeVerifyFailure,
+} from './drivers/proposals.ts'
 import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { mergeDaemonProfile } from './profile.ts'
 import {
@@ -32,12 +39,14 @@ import {
   isValidToolName,
   MAX_SNAPSHOT_BYTES,
   MAX_TOOL_ARGS_BYTES,
+  MAX_TOOL_TIMEOUT_MS,
   MAX_VERIFY_OUTPUT_CHARS,
   parseJobSpec,
   parseToolResultFrame,
   PROTOCOL_VERSION,
+  RELAY_CAPABILITY_ROUND_READY,
 } from './protocol.ts'
-import { prepareJobSandbox } from './sandbox.ts'
+import { captureWorkspaceDiff, prepareJobSandbox, removeDockerContainer } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
@@ -64,6 +73,13 @@ export interface PulldDaemonOptions {
   drivers: AgentDriver[]
   plugin?: PulldPlugin
   bwrapAvailable?: boolean
+  sandboxBackend?: SandboxBackend
+  dockerImage?: string
+  requireSandbox?: boolean
+  removeContainer?: (containerName: string) => Promise<boolean | void>
+  containerCleanupRetryDelayMs?: number
+  stateDir?: string
+  isPidAlive?: (pid: number) => boolean
   env?: NodeJS.ProcessEnv
   now?: () => number
   rateLimitCooldownMs?: number
@@ -102,9 +118,11 @@ interface LocalToolBrokerHandle {
 
 interface ActiveJobEntry {
   jobId: string
+  assignmentToken?: string
   abortController: AbortController
   pids: Set<number>
   workspaceDir?: string
+  stopContainers?: () => Promise<readonly string[]>
   toolBrokerToken?: string
   cancelled: boolean
   cancelReason?: string
@@ -116,16 +134,46 @@ interface ActiveJobEntry {
   doneResolve: () => void
 }
 
-function buildDaemonWsUrl(relayUrl: string, pool?: string): string {
+function extractTenantRoutingFromToken(token: string): { ownerId: string, pool?: string } | null {
+  if (!token.startsWith('pt1.'))
+    return null
+  const parts = token.split('.')
+  if (parts.length !== 3 || !parts[1])
+    return null
+  try {
+    const padded = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const padLen = (4 - (padded.length % 4)) % 4
+    const decoded = JSON.parse(Buffer.from(`${padded}${'='.repeat(padLen)}`, 'base64').toString('utf8')) as unknown
+    if (!isPlainObject(decoded) || typeof decoded.ownerId !== 'string' || !/^\d{1,20}$/.test(decoded.ownerId.trim()))
+      return null
+    const pool = typeof decoded.pool === 'string' && /^[\w.-]{1,64}$/.test(decoded.pool.trim())
+      ? decoded.pool.trim()
+      : undefined
+    return { ownerId: decoded.ownerId.trim(), ...(pool !== undefined ? { pool } : {}) }
+  }
+  catch {
+    return null
+  }
+}
+
+export function buildDaemonWsUrl(relayUrl: string, pool?: string, token?: string): string {
   const trimmed = relayUrl.trim().replace(/\/+$/, '')
   const wsBase = trimmed
     .replace(/^https:\/\//i, 'wss://')
     .replace(/^http:\/\//i, 'ws://')
   const basePath = wsBase.endsWith('/ws/daemon') ? wsBase : `${wsBase}/ws/daemon`
-  if (!pool)
+  const tenantRouting = token ? extractTenantRoutingFromToken(token) : null
+  const params = new URLSearchParams()
+  const effectivePool = tenantRouting?.pool || pool
+  if (effectivePool)
+    params.set('pool', effectivePool)
+  if (tenantRouting)
+    params.set('ownerId', tenantRouting.ownerId)
+  const qs = params.toString()
+  if (!qs)
     return basePath
   const sep = basePath.includes('?') ? '&' : '?'
-  return `${basePath}${sep}pool=${encodeURIComponent(pool)}`
+  return `${basePath}${sep}${qs}`
 }
 
 function decodeMessageData(data: unknown): string | null {
@@ -152,13 +200,32 @@ function parseRelayToDaemonFrame(raw: unknown): Result<RelayToDaemonFrame, TaskF
     case 'RelayWelcome': {
       if (raw.version !== 1 || typeof raw.daemonId !== 'string' || typeof raw.pool !== 'string')
         return err({ _tag: 'Configuration', message: 'Invalid RelayWelcome frame.' })
-      return ok({ _tag: 'RelayWelcome', version: 1, daemonId: raw.daemonId, pool: raw.pool })
+      let capabilities: string[] | undefined
+      if (raw.capabilities !== undefined) {
+        if (!Array.isArray(raw.capabilities) || raw.capabilities.some(cap => typeof cap !== 'string' || cap.trim().length === 0))
+          return err({ _tag: 'Configuration', message: 'Invalid RelayWelcome capabilities.' })
+        capabilities = raw.capabilities.map(cap => cap.trim())
+      }
+      return ok({
+        _tag: 'RelayWelcome',
+        version: 1,
+        daemonId: raw.daemonId,
+        pool: raw.pool,
+        ...(capabilities !== undefined ? { capabilities } : {}),
+      })
     }
     case 'JobAssign': {
       const parsedJob = parseJobSpec(raw.job)
       if (parsedJob._tag === 'Err')
         return parsedJob
-      return ok({ _tag: 'JobAssign', job: parsedJob.value })
+      const snapshotToken = typeof raw.snapshotToken === 'string' && raw.snapshotToken.trim().length > 0
+        ? raw.snapshotToken.trim()
+        : undefined
+      return ok({
+        _tag: 'JobAssign',
+        job: parsedJob.value,
+        ...(snapshotToken !== undefined ? { snapshotToken } : {}),
+      })
     }
     case 'JobVerifyFeedback': {
       if (
@@ -169,6 +236,8 @@ function parseRelayToDaemonFrame(raw: unknown): Result<RelayToDaemonFrame, TaskF
         || raw.round < 1
         || typeof raw.passed !== 'boolean'
         || typeof raw.outputTail !== 'string'
+        || (raw.retryable !== undefined && typeof raw.retryable !== 'boolean')
+        || (raw.passed && raw.retryable === false)
       ) {
         return err({ _tag: 'Configuration', message: 'Invalid JobVerifyFeedback frame.' })
       }
@@ -178,6 +247,7 @@ function parseRelayToDaemonFrame(raw: unknown): Result<RelayToDaemonFrame, TaskF
         round: raw.round,
         passed: raw.passed,
         outputTail: truncateOutput(raw.outputTail, MAX_VERIFY_OUTPUT_CHARS),
+        ...(raw.retryable !== undefined ? { retryable: raw.retryable } : {}),
       })
     }
     case 'JobCancel': {
@@ -268,13 +338,19 @@ async function downloadSnapshot(
   snapshotUrl: string,
   token: string,
   signal: AbortSignal,
+  ownership?: { daemonId?: string, jobId?: string, snapshotToken?: string },
 ): Promise<Result<Buffer, TaskFailure>> {
   const validated = validateSameOriginSnapshotUrl(relayUrl, snapshotUrl)
   if (validated._tag === 'Err')
     return validated
 
   const responseResult = await fetchImpl(validated.value, {
-    headers: { Authorization: `Bearer ${token}` },
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(ownership?.daemonId ? { 'x-pulld-daemon-id': ownership.daemonId } : {}),
+      ...(ownership?.jobId ? { 'x-pulld-job-id': ownership.jobId } : {}),
+      ...(ownership?.snapshotToken ? { 'x-pulld-snapshot-token': ownership.snapshotToken } : {}),
+    },
     redirect: 'error',
     signal,
   }).then(ok, (error: unknown) => {
@@ -469,7 +545,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const rateLimitCooldownMs = options.rateLimitCooldownMs ?? RATE_LIMIT_COOLDOWN_MS
   const toolCallTimeoutMs = options.toolCallTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS
   const wsFactory = options.createWebSocket ?? ((url: string) => new WebSocket(url))
-  const wsUrl = buildDaemonWsUrl(options.relayUrl, options.pool)
+  const wsUrl = buildDaemonWsUrl(options.relayUrl, options.pool, options.token)
   const scrubberOpts: ScrubberOptions = { privateDetails: effectiveProfile.privateDetails }
 
   const activeJobs = new Map<string, ActiveJobEntry>()
@@ -478,6 +554,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
   let currentWs: WebSocket | null = null
   let helloSent = false
+  let relaySupportsRoundReady = false
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null
   let reconnectAttempt = 0
@@ -500,6 +577,264 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       clearTimeout(disconnectGraceTimer)
       disconnectGraceTimer = null
     }
+  }
+
+  const MAX_CONTAINER_CLEANUP_RETRIES = 5
+  const DOCKER_CONTAINER_ID_RE = /^[a-z0-9][\w.-]{0,127}$/i
+  const containerCleanupRetryDelayMs = Math.max(10, options.containerCleanupRetryDelayMs ?? 2_000)
+  interface PersistedPendingContainer {
+    containerId: string
+    ownerPid: number
+    daemonId: string
+  }
+  const checkPidAlive = options.isPidAlive ?? ((pid: number): boolean => {
+    if (!Number.isSafeInteger(pid) || pid <= 0)
+      return false
+    try {
+      process.kill(pid, 0)
+      return true
+    }
+    catch (error: unknown) {
+      return (error as { code?: unknown } | null)?.code === 'EPERM'
+    }
+  })
+  const parsePersistedPendingContainers = (raw: string): PersistedPendingContainer[] => {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw) as unknown
+    }
+    catch {
+      return []
+    }
+    if (!Array.isArray(parsed))
+      return []
+    const entries: PersistedPendingContainer[] = []
+    for (const item of parsed) {
+      if (typeof item === 'string' && DOCKER_CONTAINER_ID_RE.test(item.trim())) {
+        entries.push({ containerId: item.trim(), ownerPid: 0, daemonId: '' })
+      }
+      else if (
+        isPlainObject(item)
+        && typeof item.containerId === 'string'
+        && DOCKER_CONTAINER_ID_RE.test(item.containerId.trim())
+        && typeof item.ownerPid === 'number'
+        && Number.isSafeInteger(item.ownerPid)
+        && item.ownerPid >= 0
+      ) {
+        entries.push({
+          containerId: item.containerId.trim(),
+          ownerPid: item.ownerPid,
+          daemonId: typeof item.daemonId === 'string' ? item.daemonId : '',
+        })
+      }
+    }
+    return entries
+  }
+  const pendingContainerCleanups = new Map<string, { stopContainers: () => Promise<readonly string[]>, attempts: number }>()
+  const persistedPendingContainers = new Map<string, PersistedPendingContainer>()
+  const removeContainerFn = options.removeContainer ?? (name => removeDockerContainer(name, undefined, options.env))
+  const effectiveStateDir = options.stateDir?.trim()
+    || (options.sandboxBackend === 'docker'
+      ? join(options.env?.XDG_STATE_HOME?.trim() || join(options.env?.HOME?.trim() || homedir(), '.local', 'state'), 'pulld')
+      : undefined)
+  const pendingContainersFilePath = effectiveStateDir
+    ? join(effectiveStateDir, 'pending-containers.json')
+    : undefined
+  let containerCleanupRetryTimer: ReturnType<typeof setTimeout> | null = null
+  let loggedStateDirReadOnly = false
+
+  const clearContainerCleanupRetryTimer = (): void => {
+    if (containerCleanupRetryTimer !== null) {
+      clearTimeout(containerCleanupRetryTimer)
+      containerCleanupRetryTimer = null
+    }
+  }
+
+  const persistPendingContainersAtomic = (): void => {
+    if (!pendingContainersFilePath || !effectiveStateDir)
+      return
+    const merged = new Map<string, PersistedPendingContainer>()
+    try {
+      const existingRaw = readFileSync(pendingContainersFilePath, 'utf8')
+      for (const entry of parsePersistedPendingContainers(existingRaw)) {
+        if (entry.ownerPid !== process.pid && entry.ownerPid > 0 && checkPidAlive(entry.ownerPid))
+          merged.set(entry.containerId, entry)
+      }
+    }
+    catch {
+      // File does not exist yet or cannot be read; start from in-memory map.
+    }
+    for (const [id, entry] of persistedPendingContainers.entries())
+      merged.set(id, entry)
+    const records = [...merged.values()]
+    let tmpPath: string | null = null
+    try {
+      if (records.length === 0) {
+        rmSync(pendingContainersFilePath, { force: true })
+        return
+      }
+      mkdirSync(effectiveStateDir, { recursive: true, mode: 0o700 })
+      tmpPath = `${pendingContainersFilePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+      writeFileSync(tmpPath, `${JSON.stringify(records, null, 2)}\n`, { mode: 0o600 })
+      chmodSync(tmpPath, 0o600)
+      renameSync(tmpPath, pendingContainersFilePath)
+      tmpPath = null
+    }
+    catch (error: unknown) {
+      if (tmpPath) {
+        try {
+          rmSync(tmpPath, { force: true })
+        }
+        catch {
+          // Best-effort cleanup of temp file after failed atomic rename.
+        }
+      }
+      if (!loggedStateDirReadOnly) {
+        loggedStateDirReadOnly = true
+        const message = error instanceof Error ? error.message : String(error)
+        log(`Unable to persist pending Docker container list in "${effectiveStateDir}" (${message}); continuing in memory.`)
+      }
+    }
+  }
+
+  const recordScheduledContainer = (containerId: string): void => {
+    persistedPendingContainers.set(containerId, {
+      containerId,
+      ownerPid: process.pid,
+      daemonId,
+    })
+    persistPendingContainersAtomic()
+  }
+
+  const retryPendingContainerCleanups = async (): Promise<void> => {
+    if (pendingContainerCleanups.size === 0)
+      return
+    const snapshot = [...pendingContainerCleanups.entries()]
+    const stoppers = new Set<() => Promise<readonly string[]>>()
+    for (const [, item] of snapshot)
+      stoppers.add(item.stopContainers)
+    const stillRemaining = new Set<string>()
+    for (const stopper of stoppers) {
+      const remaining = await stopper().catch(() => snapshot
+        .filter(([, item]) => item.stopContainers === stopper)
+        .map(([id]) => id))
+      for (const id of remaining)
+        stillRemaining.add(id)
+    }
+    const exhausted: string[] = []
+    let persistedChanged = false
+    for (const [id, item] of snapshot) {
+      if (pendingContainerCleanups.get(id) !== item)
+        continue
+      if (!stillRemaining.has(id)) {
+        pendingContainerCleanups.delete(id)
+        if (persistedPendingContainers.delete(id))
+          persistedChanged = true
+        continue
+      }
+      item.attempts += 1
+      if (item.attempts >= MAX_CONTAINER_CLEANUP_RETRIES) {
+        pendingContainerCleanups.delete(id)
+        exhausted.push(id)
+        if (!persistedPendingContainers.has(id)) {
+          persistedPendingContainers.set(id, { containerId: id, ownerPid: process.pid, daemonId })
+          persistedChanged = true
+        }
+      }
+    }
+    if (exhausted.length > 0) {
+      persistedChanged = true
+      log(`Docker container removal failed after ${MAX_CONTAINER_CLEANUP_RETRIES} retries (${exhausted.join(', ')}). Persisted for next restart; run "docker rm -f ${exhausted.join(' ')}" to remove now.`)
+    }
+    if (persistedChanged)
+      persistPendingContainersAtomic()
+    if (pendingContainerCleanups.size > 0 && !stopped)
+      scheduleContainerCleanupRetry()
+  }
+
+  function scheduleContainerCleanupRetry(): void {
+    if (stopped || containerCleanupRetryTimer !== null || pendingContainerCleanups.size === 0)
+      return
+    containerCleanupRetryTimer = setTimeout(() => {
+      containerCleanupRetryTimer = null
+      void retryPendingContainerCleanups()
+    }, containerCleanupRetryDelayMs)
+    containerCleanupRetryTimer.unref()
+  }
+
+  const loadAndSweepPersistedContainers = async (): Promise<void> => {
+    if (!pendingContainersFilePath)
+      return
+    const raw = await readFile(pendingContainersFilePath, 'utf8').catch(() => null)
+    if (!raw)
+      return
+    const entries = parsePersistedPendingContainers(raw)
+    if (entries.length === 0)
+      return
+    const orphanedIds: string[] = []
+    for (const entry of entries) {
+      // Never sweep containers owned by a still-running sibling daemon process.
+      if (entry.ownerPid > 0 && checkPidAlive(entry.ownerPid))
+        continue
+      const id = entry.containerId
+      orphanedIds.push(id)
+      persistedPendingContainers.set(id, entry)
+      if (!pendingContainerCleanups.has(id)) {
+        pendingContainerCleanups.set(id, {
+          stopContainers: async () => {
+            try {
+              const removed = await removeContainerFn(id)
+              return removed === false ? [id] : []
+            }
+            catch {
+              return [id]
+            }
+          },
+          attempts: 0,
+        })
+      }
+    }
+    if (orphanedIds.length === 0)
+      return
+    log(`Sweeping ${orphanedIds.length} orphaned Docker container(s) from dead daemon run: ${orphanedIds.join(', ')}.`)
+    await retryPendingContainerCleanups()
+  }
+
+  const cleanupSandboxWithRetry = async (
+    targetSandbox: PreparedSandbox,
+    jobId: string,
+    contextLabel: string,
+  ): Promise<void> => {
+    const trackedBeforeCleanup = [...targetSandbox.dockerContainers]
+    await targetSandbox.cleanup().catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      log(`Sandbox cleanup failed ${contextLabel} for job ${jobId}: ${message}`)
+    })
+    const remainingSet = new Set(targetSandbox.dockerContainers)
+    let persistedChanged = false
+    for (const id of trackedBeforeCleanup) {
+      if (!remainingSet.has(id) && persistedPendingContainers.delete(id))
+        persistedChanged = true
+    }
+    if (targetSandbox.dockerContainers.length > 0) {
+      for (const id of targetSandbox.dockerContainers) {
+        pendingContainerCleanups.set(id, {
+          stopContainers: targetSandbox.stopContainers,
+          attempts: 0,
+        })
+        if (!persistedPendingContainers.has(id)) {
+          persistedPendingContainers.set(id, { containerId: id, ownerPid: process.pid, daemonId })
+          persistedChanged = true
+        }
+      }
+      if (persistedChanged)
+        persistPendingContainersAtomic()
+      log(`Scheduling retry to remove Docker container(s) for job ${jobId}: ${targetSandbox.dockerContainers.join(', ')}.`)
+      scheduleContainerCleanupRetry()
+      return
+    }
+    if (persistedChanged)
+      persistPendingContainersAtomic()
   }
 
   const bufferOutboundFrame = (frame: DaemonToRelayFrame): void => {
@@ -567,8 +902,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
   }
 
-  const emitJobEvent = (jobId: string, event: JobEventPayload, scrubberOverride?: ScrubberOptions): void => {
+  const emitJobEvent = (
+    jobId: string,
+    event: JobEventPayload,
+    scrubberOverride?: ScrubberOptions,
+    assignmentTokenOverride?: string,
+  ): void => {
     const jobScrubber = scrubberOverride ?? getJobScrubberOpts(jobId)
+    const effectiveAssignmentToken = assignmentTokenOverride ?? activeJobs.get(jobId)?.assignmentToken
     let scrubbed: JobEventPayload = event
     if (event.type === 'agent.log') {
       const workspaceDir = activeJobs.get(jobId)?.workspaceDir
@@ -592,7 +933,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         message: truncateOutput(redactSecrets(event.message, jobScrubber), MAX_JOB_COMPLETED_MESSAGE_CHARS),
       }
     }
-    sendFrame({ _tag: 'DaemonEvent', jobId, event: scrubbed })
+    sendFrame({
+      _tag: 'DaemonEvent',
+      jobId,
+      ...(effectiveAssignmentToken !== undefined ? { assignmentToken: effectiveAssignmentToken } : {}),
+      event: scrubbed,
+    })
   }
 
   const resolveAllPendingToolCalls = (entry: ActiveJobEntry, error: string): void => {
@@ -612,6 +958,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     const token = randomBytes(32).toString('hex')
     entry.toolBrokerToken = token
     const allowedSet = new Set(allowedTools)
+    const descriptorByName = new Map<string, ToolDescriptor>(
+      toolDescriptors.map(descriptor => [descriptor.name, descriptor]),
+    )
 
     const handleRequest = (req: IncomingMessage, res: ServerResponse): void => {
       const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : ''
@@ -677,15 +1026,19 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
 
         const callId = randomUUID()
+        const descriptorTimeoutMs = descriptorByName.get(toolName)?.timeoutMs
+        const effectiveToolTimeoutMs = descriptorTimeoutMs !== undefined
+          ? Math.min(MAX_TOOL_TIMEOUT_MS, Math.max(1, descriptorTimeoutMs))
+          : Math.min(MAX_TOOL_TIMEOUT_MS, Math.max(1, toolCallTimeoutMs))
         const responsePromise = new Promise<ToolBrokerCallResponse>((resolveCall) => {
           const timer = setTimeout(() => {
             entry.pendingToolCalls.delete(callId)
             resolveCall({
               ok: false,
-              error: `Tool "${toolName}" timed out after ${toolCallTimeoutMs}ms.`,
+              error: `Tool "${toolName}" timed out after ${effectiveToolTimeoutMs}ms.`,
               timedOut: true,
             })
-          }, toolCallTimeoutMs)
+          }, effectiveToolTimeoutMs)
           entry.pendingToolCalls.set(callId, { resolve: resolveCall, timer })
         })
 
@@ -710,24 +1063,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       })
     }
 
-    const server: Server = createServer(handleRequest)
-
-    await new Promise<void>((resolveListen, rejectListen) => {
-      server.once('error', rejectListen)
-      server.listen(0, '127.0.0.1', () => {
-        server.off('error', rejectListen)
-        resolveListen()
-      })
-    })
-
-    const addr = server.address()
-    if (!addr || typeof addr === 'string') {
-      await new Promise<void>(resolveClose => server.close(() => resolveClose()))
-      throw new Error('Failed to bind local tool broker on loopback port.')
-    }
-
     let unixServer: Server | null = null
+    let tcpServer: Server | null = null
     let socketPath: string | undefined
+    let url: string | undefined
     let fallbackSocketDir: string | undefined
 
     if (process.platform !== 'win32') {
@@ -769,6 +1108,24 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       }
     }
 
+    if (!unixServer) {
+      const candidateTcpServer = createServer(handleRequest)
+      await new Promise<void>((resolveListen, rejectListen) => {
+        candidateTcpServer.once('error', rejectListen)
+        candidateTcpServer.listen(0, '127.0.0.1', () => {
+          candidateTcpServer.off('error', rejectListen)
+          resolveListen()
+        })
+      })
+      const addr = candidateTcpServer.address()
+      if (!addr || typeof addr === 'string') {
+        await new Promise<void>(resolveClose => candidateTcpServer.close(() => resolveClose()))
+        throw new Error('Failed to bind local tool broker on loopback port.')
+      }
+      tcpServer = candidateTcpServer
+      url = `http://127.0.0.1:${addr.port}`
+    }
+
     const closeServer = (srv: Server): Promise<void> =>
       new Promise<void>((resolveClose) => {
         srv.closeAllConnections?.()
@@ -777,13 +1134,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
     return {
       config: {
-        url: `http://127.0.0.1:${addr.port}`,
+        ...(url !== undefined ? { url } : {}),
         ...(socketPath !== undefined ? { socketPath } : {}),
         token,
         allowedTools: [...allowedTools],
       },
       close: async () => {
-        const closing: Array<Promise<void>> = [closeServer(server)]
+        const closing: Array<Promise<void>> = []
+        if (tcpServer)
+          closing.push(closeServer(tcpServer))
         if (unixServer)
           closing.push(closeServer(unixServer))
         await Promise.all(closing)
@@ -954,6 +1313,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     entry.cancelReason = reason
     entry.abortController.abort(new Error(reason))
     killTrackedProcesses(entry.pids)
+    void entry.stopContainers?.()
     wakeVerifyWaiter(entry, null)
     resolveAllPendingToolCalls(entry, reason)
   }
@@ -987,7 +1347,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     })
   }
 
-  const runAssignedJob = async (job: JobSpec): Promise<void> => {
+  const runAssignedJob = async (job: JobSpec, snapshotToken?: string): Promise<void> => {
     if (draining || stopped) {
       log(`Refusing job ${job.id} while daemon is draining.`)
       sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'draining' })
@@ -1013,6 +1373,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
     const entry: ActiveJobEntry = {
       jobId: job.id,
+      ...(snapshotToken !== undefined ? { assignmentToken: snapshotToken } : {}),
       abortController: new AbortController(),
       pids: new Set<number>(),
       cancelled: false,
@@ -1101,45 +1462,6 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       }
 
-      let snapshotArchive: Buffer | undefined
-      if (job.snapshotUrl) {
-        const downloadResult = await downloadSnapshot(
-          fetchImpl,
-          options.relayUrl,
-          job.snapshotUrl,
-          options.token,
-          entry.abortController.signal,
-        )
-        if (entry.cancelled) {
-          finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.')
-          return
-        }
-        if (downloadResult._tag === 'Err') {
-          finishWithStatus('failed', downloadResult.error.message)
-          return
-        }
-        snapshotArchive = downloadResult.value
-      }
-
-      const sandboxResult = await prepareJobSandbox({
-        job,
-        profile: effectiveProfile,
-        ...(snapshotArchive ? { snapshotArchive } : {}),
-        ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
-      })
-      if (entry.cancelled) {
-        if (sandboxResult._tag === 'Ok')
-          sandbox = sandboxResult.value
-        finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.')
-        return
-      }
-      if (sandboxResult._tag === 'Err') {
-        finishWithStatus('failed', sandboxResult.error.message)
-        return
-      }
-      sandbox = sandboxResult.value
-      entry.workspaceDir = sandbox.paths.workspaceDir
-
       const jobStartedAtMs = Date.now()
       const resolveDriverModel = (driverId: ConcreteAgentBackend): string | undefined => {
         const explicitModel = job.model?.trim()
@@ -1178,6 +1500,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return undefined
       }
 
+      // Acknowledge the assignment immediately BEFORE slow snapshot download and sandbox
+      // preparation so the relay clears its short claim timer and never requeues a live job.
       let activeModel = resolveDriverModel(activeDriver.id)
       emitJobEvent(job.id, {
         type: 'job.claimed',
@@ -1186,6 +1510,57 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ...(activeModel ? { model: activeModel } : {}),
       })
 
+      let snapshotArchive: Buffer | undefined
+      if (job.snapshotUrl) {
+        const downloadResult = await downloadSnapshot(
+          fetchImpl,
+          options.relayUrl,
+          job.snapshotUrl,
+          options.token,
+          entry.abortController.signal,
+          {
+            daemonId,
+            jobId: job.id,
+            ...(snapshotToken !== undefined ? { snapshotToken } : {}),
+          },
+        )
+        if (entry.cancelled) {
+          finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.')
+          return
+        }
+        if (downloadResult._tag === 'Err') {
+          finishWithStatus('failed', downloadResult.error.message)
+          return
+        }
+        snapshotArchive = downloadResult.value
+      }
+
+      const sandboxResult = await prepareJobSandbox({
+        job,
+        profile: effectiveProfile,
+        ...(snapshotArchive ? { snapshotArchive } : {}),
+        ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
+        ...(options.sandboxBackend !== undefined ? { sandboxBackend: options.sandboxBackend } : {}),
+        ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
+        ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
+        ...(options.env !== undefined ? { hostEnv: options.env } : {}),
+        ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
+        onContainerScheduled: recordScheduledContainer,
+      })
+      if (entry.cancelled) {
+        if (sandboxResult._tag === 'Ok')
+          sandbox = sandboxResult.value
+        finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.')
+        return
+      }
+      if (sandboxResult._tag === 'Err') {
+        finishWithStatus('failed', sandboxResult.error.message)
+        return
+      }
+      sandbox = sandboxResult.value
+      entry.workspaceDir = sandbox.paths.workspaceDir
+      entry.stopContainers = sandbox.stopContainers
+
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
       const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
       const clampedDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, clampedTools, job.trustTier)
@@ -1193,12 +1568,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const maxVerifyRounds = job.limits.maxVerifyRounds ?? 0
 
       if (job.trustTier === 'trusted' && clampedTools.length > 0)
-        localToolBroker = await startLocalToolBroker(entry, clampedTools, clampedDescriptors)
+        localToolBroker = await startLocalToolBroker(entry, clampedTools, clampedDescriptors, sandbox.rootDir)
 
       timeoutTimer = setTimeout(() => {
         entry.timedOut = true
         entry.abortController.abort(new Error(`Job timed out after ${job.limits.timeoutSec}s`))
         killTrackedProcesses(entry.pids)
+        void entry.stopContainers?.()
         wakeVerifyWaiter(entry, null)
         resolveAllPendingToolCalls(entry, `Job timed out after ${job.limits.timeoutSec}s.`)
       }, job.limits.timeoutSec * 1000)
@@ -1268,6 +1644,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       let round = 1
       let activeSessionId: string | undefined
       const triedDrivers = new Set<ConcreteAgentBackend>([activeDriver.id])
+      const seenVerifyFailureSignatures = new Map<string, number>()
+      const priorVerifyFailures: PriorVerifyFailure[] = []
       let turnOutcome = await raceWithAbort(activeDriver.run(makeContext(round, activeModel)), entry)
 
       while (true) {
@@ -1291,12 +1669,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                 const failedDriverId = activeDriver.id
                 const previousSandbox = sandbox
                 sandbox = null
-                if (previousSandbox) {
-                  await previousSandbox.cleanup().catch((error: unknown) => {
-                    const message = error instanceof Error ? error.message : String(error)
-                    log(`Sandbox cleanup failed before failover for job ${job.id}: ${message}`)
-                  })
-                }
+                if (previousSandbox)
+                  await cleanupSandboxWithRetry(previousSandbox, job.id, 'before failover')
                 if (entry.cancelled) {
                   finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.', totalUsage)
                   return
@@ -1310,6 +1684,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   profile: effectiveProfile,
                   ...(snapshotArchive ? { snapshotArchive } : {}),
                   ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
+                  ...(options.sandboxBackend !== undefined ? { sandboxBackend: options.sandboxBackend } : {}),
+                  ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
+                  ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
+                  ...(options.env !== undefined ? { hostEnv: options.env } : {}),
+                  ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
+                  onContainerScheduled: recordScheduledContainer,
                 })
                 if (entry.cancelled) {
                   if (freshSandboxResult._tag === 'Ok')
@@ -1329,6 +1709,18 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                 }
                 sandbox = freshSandboxResult.value
                 entry.workspaceDir = sandbox.paths.workspaceDir
+                entry.stopContainers = sandbox.stopContainers
+
+                if (localToolBroker) {
+                  const previousBroker = localToolBroker
+                  localToolBroker = null
+                  await previousBroker.close().catch((error: unknown) => {
+                    const message = error instanceof Error ? error.message : String(error)
+                    log(`Local tool broker close failed before failover for job ${job.id}: ${message}`)
+                  })
+                  if (job.trustTier === 'trusted' && clampedTools.length > 0)
+                    localToolBroker = await startLocalToolBroker(entry, clampedTools, clampedDescriptors, sandbox.rootDir)
+                }
 
                 triedDrivers.add(nextDriver.id)
                 activeDriver = nextDriver
@@ -1365,23 +1757,98 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
         let effectiveProposals = turnValue.proposals
         const trimmedFinalText = turnValue.finalText.trim()
-        if (effectiveProposals.length === 0 && trimmedFinalText.length > 0) {
-          if (containsRawProposalsPayload(trimmedFinalText)) {
-            const extraction = parseProposalsFromText(trimmedFinalText, clampedOutputs)
-            const failureReason = extraction._tag === 'Malformed'
-              ? extraction.reason
-              : (extraction._tag === 'Empty' && extraction.rejectedReasons && extraction.rejectedReasons.length > 0
-                  ? `Structured pulld-proposals block had no valid proposals: ${extraction.rejectedReasons.join('; ')}`
-                  : undefined)
+
+        let capturedWorkspaceDiff: string | undefined
+        const ensureWorkspaceDiff = async (): Promise<string | undefined> => {
+          if (capturedWorkspaceDiff !== undefined)
+            return capturedWorkspaceDiff || undefined
+          const activeSandbox = sandbox
+          const baseline = activeSandbox?.gitBaseline ?? activeSandbox?.paths.gitBaseline
+          if (!activeSandbox || !baseline || job.trustTier !== 'trusted' || !clampedOutputs.includes('propose_patch')) {
+            capturedWorkspaceDiff = ''
+            return undefined
+          }
+          const diffRes = await captureWorkspaceDiff(activeSandbox.workspaceDir, baseline)
+          if (diffRes._tag === 'Err') {
+            log(`Failed to capture workspace diff for job ${job.id}: ${diffRes.error.message}`)
             emitJobEvent(job.id, {
               type: 'agent.log',
               stream: 'system',
-              summary: failureReason
-                ?? 'Structured pulld-proposals block produced no publishable proposals; raw output suppressed from PR comments.',
+              summary: `Failed to capture workspace diff: ${diffRes.error.message}`,
             })
-            if (failureReason) {
-              finishWithStatus('failed', failureReason, totalUsage)
-              return
+            capturedWorkspaceDiff = ''
+            return undefined
+          }
+          capturedWorkspaceDiff = diffRes.value
+          return capturedWorkspaceDiff.trim().length > 0 ? capturedWorkspaceDiff : undefined
+        }
+
+        if (
+          effectiveProposals.length > 0
+          && !effectiveProposals.some(p => p.type === 'propose_patch')
+          && trimmedFinalText.length > 0
+          && containsRawProposalsPayload(trimmedFinalText)
+          && (sandbox?.gitBaseline ?? sandbox?.paths.gitBaseline) !== undefined
+          && job.trustTier === 'trusted'
+          && clampedOutputs.includes('propose_patch')
+        ) {
+          const workspaceDiff = await ensureWorkspaceDiff()
+          if (workspaceDiff) {
+            const reparsed = parseProposalsFromText(trimmedFinalText, clampedOutputs, { workspaceDiff })
+            if (reparsed._tag === 'Extracted' && reparsed.proposals.length > effectiveProposals.length) {
+              effectiveProposals = reparsed.proposals
+              if (reparsed.rejectedReasons && reparsed.rejectedReasons.length > 0) {
+                const warning = `Dropped ${reparsed.rejectedReasons.length} invalid proposal(s): ${reparsed.rejectedReasons.join('; ')}`
+                log(warning)
+                emitJobEvent(job.id, { type: 'agent.log', stream: 'system', summary: warning })
+              }
+            }
+          }
+        }
+
+        if (effectiveProposals.length === 0 && trimmedFinalText.length > 0) {
+          if (containsRawProposalsPayload(trimmedFinalText)) {
+            const workspaceDiff = await ensureWorkspaceDiff()
+            const extraction = parseProposalsFromText(
+              trimmedFinalText,
+              clampedOutputs,
+              workspaceDiff ? { workspaceDiff } : undefined,
+            )
+            if (extraction._tag === 'Extracted') {
+              effectiveProposals = extraction.proposals
+              if (extraction.recovered) {
+                emitJobEvent(job.id, {
+                  type: 'agent.log',
+                  stream: 'system',
+                  summary: 'Recovered minor JSON syntax error in pulld-proposals block.',
+                })
+              }
+              if (extraction.rejectedReasons && extraction.rejectedReasons.length > 0) {
+                const warning = `Dropped ${extraction.rejectedReasons.length} invalid proposal(s): ${extraction.rejectedReasons.join('; ')}`
+                log(warning)
+                emitJobEvent(job.id, {
+                  type: 'agent.log',
+                  stream: 'system',
+                  summary: warning,
+                })
+              }
+            }
+            else {
+              const failureReason = extraction._tag === 'Malformed'
+                ? extraction.reason
+                : (extraction._tag === 'Empty' && extraction.rejectedReasons && extraction.rejectedReasons.length > 0
+                    ? `Structured pulld-proposals block had no valid proposals: ${extraction.rejectedReasons.join('; ')}`
+                    : undefined)
+              emitJobEvent(job.id, {
+                type: 'agent.log',
+                stream: 'system',
+                summary: failureReason
+                  ?? 'Structured pulld-proposals block produced no publishable proposals; raw output suppressed from PR comments.',
+              })
+              if (failureReason) {
+                finishWithStatus('failed', failureReason, totalUsage)
+                return
+              }
             }
           }
           else if (clampedOutputs.includes('comment')) {
@@ -1410,6 +1877,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           return
         }
 
+        if (proposalResult.value.hasPatchProposal && relaySupportsRoundReady) {
+          emitJobEvent(job.id, {
+            type: 'job.round_ready',
+            round,
+            proposalCount: effectiveProposals.length,
+          })
+        }
+
         if (!proposalResult.value.hasPatchProposal || maxVerifyRounds <= 0 || !activeSessionId) {
           finishWithStatus('succeeded', undefined, totalUsage)
           return
@@ -1430,13 +1905,44 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           return
         }
 
+        if (feedback.retryable === false) {
+          emitJobEvent(job.id, {
+            type: 'agent.log',
+            stream: 'system',
+            summary: `Verify round ${round} reported a non-retryable preflight blocker; stopping verify retries.`,
+          })
+          finishWithStatus('succeeded', undefined, totalUsage)
+          return
+        }
+
+        const failureSignature = normalizeVerifyFailureSignature(feedback.outputTail)
+        if (failureSignature.length > 0) {
+          const firstSeenRound = seenVerifyFailureSignatures.get(failureSignature)
+          if (firstSeenRound !== undefined) {
+            emitJobEvent(job.id, {
+              type: 'agent.log',
+              stream: 'system',
+              summary: `Verify round ${round} repeated the same failure as round ${firstSeenRound}; stopping verify retries.`,
+            })
+            finishWithStatus('succeeded', undefined, totalUsage)
+            return
+          }
+          seenVerifyFailureSignatures.set(failureSignature, round)
+        }
+
         if (round < maxVerifyRounds) {
+          const priorFailuresSnapshot = priorVerifyFailures.length > 0 ? [...priorVerifyFailures] : undefined
+          priorVerifyFailures.push({
+            round,
+            summary: summarizeVerifyFailure(feedback.outputTail),
+          })
           round += 1
           const remainingSec = Math.max(0, Math.round((jobStartedAtMs + job.limits.timeoutSec * 1000 - Date.now()) / 1000))
           const enrichedFeedback: VerifyFeedback = {
             ...feedback,
             maxRounds: maxVerifyRounds,
             ...(job.limits.timeoutSec > 0 ? { remainingSec } : {}),
+            ...(priorFailuresSnapshot ? { priorFailures: priorFailuresSnapshot } : {}),
           }
           turnOutcome = await raceWithAbort(
             activeDriver.resume(makeContext(round, activeModel), activeSessionId, enrichedFeedback),
@@ -1468,18 +1974,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           log(`Local tool broker close failed for job ${job.id}: ${message}`)
         })
       }
-      if (sandbox) {
-        await sandbox.cleanup().catch((error: unknown) => {
-          const message = error instanceof Error ? error.message : String(error)
-          log(`Sandbox cleanup failed for job ${job.id}: ${message}`)
-        })
-      }
+      if (sandbox)
+        await cleanupSandboxWithRetry(sandbox, job.id, 'after job')
       const finalJobScrubber = getJobScrubberOpts(job.id)
       // Release the concurrency slot before notifying the relay so an immediate follow-up
       // JobAssign never races with activeJobs cleanup.
       activeJobs.delete(job.id)
       if (completionEvent)
-        emitJobEvent(job.id, completionEvent, finalJobScrubber)
+        emitJobEvent(job.id, completionEvent, finalJobScrubber, entry.assignmentToken)
       entry.doneResolve()
     }
   }
@@ -1489,6 +1991,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       clearDisconnectGraceTimer()
     switch (frame._tag) {
       case 'RelayWelcome': {
+        relaySupportsRoundReady = frame.capabilities?.includes(RELAY_CAPABILITY_ROUND_READY) === true
         log(`Connected to relay pool "${frame.pool}" as daemon "${frame.daemonId}".`)
         flushPendingOutboundFrames()
         return
@@ -1507,7 +2010,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           sendFrame({ _tag: 'DaemonJobRejected', jobId: frame.job.id, reason: 'draining' })
           return
         }
-        void runAssignedJob(frame.job)
+        void runAssignedJob(frame.job, frame.snapshotToken)
         return
       }
       case 'JobVerifyFeedback': {
@@ -1518,6 +2021,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           round: frame.round,
           passed: frame.passed,
           outputTail: frame.outputTail,
+          ...(frame.retryable !== undefined ? { retryable: frame.retryable } : {}),
         }
         if (entry.feedbackWaiter)
           wakeVerifyWaiter(entry, feedback)
@@ -1568,6 +2072,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       if (stopped || currentWs !== ws)
         return
       helloSent = false
+      relaySupportsRoundReady = false
       reconnectAttempt = 0
       void probeAllDrivers().then((statuses) => {
         if (stopped || currentWs !== ws)
@@ -1578,6 +2083,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             .filter((frame): frame is Extract<DaemonToRelayFrame, { jobId: string }> => 'jobId' in frame)
             .map(frame => frame.jobId),
         ])]
+        const reportedActiveJobTokens: Record<string, string> = {}
+        for (const [activeId, activeEntry] of activeJobs) {
+          if (activeEntry.assignmentToken)
+            reportedActiveJobTokens[activeId] = activeEntry.assignmentToken
+        }
+        for (const pendingFrame of pendingOutboundFrames) {
+          if (pendingFrame._tag === 'DaemonEvent' && pendingFrame.assignmentToken && !reportedActiveJobTokens[pendingFrame.jobId])
+            reportedActiveJobTokens[pendingFrame.jobId] = pendingFrame.assignmentToken
+        }
         sendFrame({
           _tag: 'DaemonHello',
           version: PROTOCOL_VERSION,
@@ -1588,6 +2102,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           maxConcurrency: effectiveProfile.concurrency,
           drivers: statuses,
           activeJobIds: reportedActiveJobIds,
+          ...(Object.keys(reportedActiveJobTokens).length > 0 ? { activeJobTokens: reportedActiveJobTokens } : {}),
           ...(draining ? { draining: true } : {}),
         })
         helloSent = true
@@ -1631,6 +2146,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       currentWs = null
       helloSent = false
+      relaySupportsRoundReady = false
       if (closeCode === DAEMON_SUPERSEDED_CLOSE_CODE) {
         stopped = true
         clearDisconnectGraceTimer()
@@ -1666,6 +2182,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     })
   }
 
+  const startupContainerSweepPromise = loadAndSweepPersistedContainers()
   connect()
 
   const stop = (reason?: string, stopOpts?: PulldDaemonStopOptions): Promise<void> => {
@@ -1779,6 +2296,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
       forceAbortTrigger = null
       stopped = true
+      clearContainerCleanupRetryTimer()
+      await startupContainerSweepPromise
+      await retryPendingContainerCleanups()
+      persistPendingContainersAtomic()
       clearDisconnectGraceTimer()
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer)

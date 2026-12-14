@@ -2,12 +2,14 @@ import type { ActionWebSocket } from '../src/action.ts'
 import type { ClientToRelayFrame, JobEvent, JobEventPayload, RelayToClientFrame, SafeOutputProposal } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { formatActionSummaryMarkdown, loadStateIssue, mintGitHubOidcToken, parseToolSecretsInput, runAction, runActionFromEnv } from '../src/action.ts'
+import { buildPullRequestDiffContext, capturePullRequestDiffText, computeIncrementalReviewDiff } from '../src/action/state.ts'
 import { runCli } from '../src/cli.ts'
 import { formatStateMarker } from '../src/publisher.ts'
 import {
@@ -1911,6 +1913,7 @@ describe('pulld action v1', () => {
     const patchedBodies: string[] = []
     let uploadedArchive: Uint8Array | null = null
     let submittedPrompt = ''
+    let submittedMetadata: Record<string, unknown> | undefined
 
     const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -1956,6 +1959,7 @@ describe('pulld action v1', () => {
       }
       if (method === 'POST' && url.endsWith('/v1/jobs')) {
         submittedPrompt = String(body?.prompt ?? '')
+        submittedMetadata = body?.metadata as Record<string, unknown> | undefined
         return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
       }
       return new Response('{}', { status: 404 })
@@ -1995,6 +1999,7 @@ describe('pulld action v1', () => {
     expect(patchedBodies[1]).toContain('<sub>Previous: Blocked · 1 issue to fix before merge</sub>')
 
     // 2. Prompt and .pulld-context.json received incremental review diff since reviewedSha
+    expect(submittedMetadata?.incremental).toBe(true)
     expect(submittedPrompt).toContain(`Incremental review: focus on changes since \`${reviewedSha.slice(0, 7)}\``)
     expect(uploadedArchive).not.toBeNull()
 
@@ -2019,6 +2024,714 @@ describe('pulld action v1', () => {
     const rawIncrementalPatch = await readFile(join(extractDir, '.pulld-incremental.patch'), 'utf8')
     expect(rawIncrementalPatch).toContain('-export const version = 2')
     expect(rawIncrementalPatch).toContain('+export const version = 3')
+  })
+
+  it('omits metadata.incremental and .pulld-incremental.patch when FullReviewRequired triggers', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-full-req-repo-'))
+    tempDirs.push(repoDir)
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 1\n', 'utf8')
+    await execFileAsync('git', ['add', 'app.ts'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+
+    await execFileAsync('git', ['checkout', '-b', 'feat/full-req'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 2\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'first pr commit'], { cwd: repoDir })
+    const reviewedSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    // Touching a workflow file forces FullReviewRequired even when a prior reviewedSha exists.
+    await mkdir(join(repoDir, '.github', 'workflows'), { recursive: true })
+    await writeFile(join(repoDir, '.github', 'workflows', 'ci.yml'), 'name: CI\n', 'utf8')
+    await execFileAsync('git', ['add', '.github/workflows/ci.yml'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'add workflow'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+    const mainBaseSha = (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
+
+    let uploadedArchive: Uint8Array | null = null
+    let submittedMetadata: Record<string, unknown> | undefined
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.endsWith('/pulls/78')) {
+        return new Response(JSON.stringify({
+          number: 78,
+          state: 'open',
+          base: { ref: 'main', sha: mainBaseSha },
+          head: { ref: 'feat/full-req', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/78/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'app.ts', status: 'modified', additions: 1, deletions: 1 },
+          { filename: '.github/workflows/ci.yml', status: 'added', additions: 1, deletions: 0 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/78/comments')) {
+        return new Response(JSON.stringify([
+          {
+            id: 7801,
+            user: { login: 'github-actions[bot]' },
+            body: [
+              '<!-- pulld:overview:pr-78 -->',
+              `<!-- pulld:reviewed-sha:${reviewedSha} -->`,
+              '🟢 **Ready** · no blocking issues',
+            ].join('\n'),
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'PATCH' && url.includes('/issues/comments/7801'))
+        return new Response(JSON.stringify({ id: 7801 }), { status: 200 })
+      if (method === 'PUT' && url.includes('/v1/snapshots/')) {
+        uploadedArchive = init?.body instanceof Uint8Array ? init.body : null
+        return new Response(JSON.stringify({ url }), { status: 200 })
+      }
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        submittedMetadata = body?.metadata as Record<string, unknown> | undefined
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      prNumber: 78,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(submittedMetadata?.incremental).toBeUndefined()
+    expect(uploadedArchive).not.toBeNull()
+
+    const extractDir = await mkdtemp(join(tmpdir(), 'pulld-full-req-extract-'))
+    tempDirs.push(extractDir)
+    const archivePath = join(extractDir, 'snap.tar.gz')
+    await writeFile(archivePath, Buffer.from(uploadedArchive!))
+    await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
+    expect(existsSync(join(extractDir, '.pulld-diff.patch'))).toBe(true)
+    expect(existsSync(join(extractDir, '.pulld-incremental.patch'))).toBe(false)
+  })
+
+  it('forces full PR diff and strips incremental metadata on dedicated security passes', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-sec-full-repo-'))
+    tempDirs.push(repoDir)
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 1\n', 'utf8')
+    await execFileAsync('git', ['add', 'app.ts'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+
+    await execFileAsync('git', ['checkout', '-b', 'feat/sec-pass'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 2\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'first pr commit'], { cwd: repoDir })
+    const reviewedSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 3\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'second pr commit'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+    const mainBaseSha = (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
+
+    let uploadedArchive: Uint8Array | null = null
+    let submittedMetadata: Record<string, unknown> | undefined
+    let submittedPrompt = ''
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.endsWith('/pulls/79')) {
+        return new Response(JSON.stringify({
+          number: 79,
+          state: 'open',
+          base: { ref: 'main', sha: mainBaseSha },
+          head: { ref: 'feat/sec-pass', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/79/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'app.ts', status: 'modified', additions: 1, deletions: 1 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/79/comments')) {
+        return new Response(JSON.stringify([
+          {
+            id: 7901,
+            user: { login: 'github-actions[bot]' },
+            body: [
+              '<!-- pulld:overview:pr-79 -->',
+              `<!-- pulld:reviewed-sha:${reviewedSha} -->`,
+              '🟢 **Ready** · no blocking issues',
+            ].join('\n'),
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'PUT' && url.includes('/v1/snapshots/')) {
+        uploadedArchive = init?.body instanceof Uint8Array ? init.body : null
+        return new Response(JSON.stringify({ url }), { status: 200 })
+      }
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        submittedMetadata = body?.metadata as Record<string, unknown> | undefined
+        submittedPrompt = String(body?.prompt ?? '')
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      prNumber: 79,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      isSecurityPass: true,
+      dedicatedSecurityPass: false,
+      dryRun: true,
+      postWorkingComment: false,
+      metadata: { incremental: true, passType: 'security' },
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(submittedMetadata?.incremental).toBeUndefined()
+    expect(submittedMetadata?.passType).toBe('security')
+    expect(submittedMetadata?.snapshotHeadVerified).toBe(true)
+    expect(submittedPrompt).not.toContain('Incremental review:')
+    expect(uploadedArchive).not.toBeNull()
+
+    const extractDir = await mkdtemp(join(tmpdir(), 'pulld-sec-full-extract-'))
+    tempDirs.push(extractDir)
+    const archivePath = join(extractDir, 'snap.tar.gz')
+    await writeFile(archivePath, Buffer.from(uploadedArchive!))
+    await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
+    expect(existsSync(join(extractDir, '.pulld-diff.patch'))).toBe(true)
+    expect(existsSync(join(extractDir, '.pulld-incremental.patch'))).toBe(false)
+  })
+
+  it('builds .pulld-diff.patch from verified baseSha...headSha on security passes even when checkout HEAD is stale', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-sec-sha-diff-'))
+    tempDirs.push(repoDir)
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'auth.ts'), 'export const safe = true\n', 'utf8')
+    await execFileAsync('git', ['add', 'auth.ts'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+    const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    await execFileAsync('git', ['checkout', '-b', 'feat/pr-head'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'auth.ts'), 'export const safe = false // VERIFIED_PR_CHANGE\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'pr change'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    // Check out a stale/different commit so HEAD no longer matches headSha.
+    await execFileAsync('git', ['checkout', '--detach', baseSha], { cwd: repoDir })
+    await writeFile(join(repoDir, 'auth.ts'), 'export const safe = true // STALE_CHECKOUT_CHANGE\n', 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'stale head'], { cwd: repoDir })
+
+    let uploadedArchive: Uint8Array | null = null
+    let submittedMetadata: Record<string, unknown> | undefined
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.endsWith('/pulls/80')) {
+        return new Response(JSON.stringify({
+          number: 80,
+          state: 'open',
+          base: { ref: 'main', sha: baseSha },
+          head: { ref: 'feat/pr-head', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/80/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'auth.ts', status: 'modified', additions: 1, deletions: 1 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/80/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'PUT' && url.includes('/v1/snapshots/')) {
+        uploadedArchive = init?.body instanceof Uint8Array ? init.body : null
+        return new Response(JSON.stringify({ url }), { status: 200 })
+      }
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        submittedMetadata = body?.metadata as Record<string, unknown> | undefined
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 80,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      isSecurityPass: true,
+      dedicatedSecurityPass: false,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(submittedMetadata?.snapshotHeadVerified).toBe(false)
+    expect(uploadedArchive).not.toBeNull()
+    const extractDir = await mkdtemp(join(tmpdir(), 'pulld-sec-sha-extract-'))
+    tempDirs.push(extractDir)
+    const archivePath = join(extractDir, 'snap.tar.gz')
+    await writeFile(archivePath, Buffer.from(uploadedArchive!))
+    await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
+    const diffPatch = await readFile(join(extractDir, '.pulld-diff.patch'), 'utf8')
+    expect(diffPatch).toContain('VERIFIED_PR_CHANGE')
+    expect(diffPatch).not.toContain('STALE_CHECKOUT_CHANGE')
+    const contextJson = JSON.parse(await readFile(join(extractDir, '.pulld-context.json'), 'utf8')) as Record<string, unknown>
+    expect(contextJson.baseSha).toBe(baseSha)
+    expect(contextJson.headSha).toBe(headSha)
+
+    // buildPullRequestDiffContext also pins baseSha...headSha when supplied.
+    const pinnedContext = await buildPullRequestDiffContext(repoDir, 'main', { baseSha, headSha })
+    expect(pinnedContext.diff).toContain('VERIFIED_PR_CHANGE')
+    expect(pinnedContext.diff).not.toContain('STALE_CHECKOUT_CHANGE')
+
+    // computeIncrementalReviewDiff pins headSha (ignoring stale checkout HEAD) and fails closed if headSha is absent
+    const pinnedInc = await computeIncrementalReviewDiff(repoDir, baseSha, { headSha })
+    expect(pinnedInc._tag).toBe('Diff')
+    if (pinnedInc._tag === 'Diff') {
+      expect(pinnedInc.diff).toContain('VERIFIED_PR_CHANGE')
+      expect(pinnedInc.diff).not.toContain('STALE_CHECKOUT_CHANGE')
+    }
+    const missingInc = await computeIncrementalReviewDiff(repoDir, baseSha, { headSha: 'f'.repeat(40) })
+    expect(missingInc).toEqual({ _tag: 'Unavailable' })
+
+    // Missing verified headSha must fail closed rather than falling back to mutable HEAD.
+    const missingHeadDiff = await capturePullRequestDiffText(repoDir, 'main', {
+      baseSha,
+      headSha: 'f'.repeat(40),
+    })
+    expect(missingHeadDiff).toBeUndefined()
+  })
+
+  it('rejects a dedicated security pass when the PR diff is truncated so no backend can approve clipped hunks', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-sec-trunc-diff-'))
+    tempDirs.push(repoDir)
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, '.pulld.yaml'), 'preset: strict\n', 'utf8')
+    await writeFile(join(repoDir, 'big.ts'), 'export const v = 0\n', 'utf8')
+    await execFileAsync('git', ['add', '.pulld.yaml', 'big.ts'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+    const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    await execFileAsync('git', ['checkout', '-b', 'feat/huge-sec'], { cwd: repoDir })
+    // Exceed MAX_CAPTURED_PR_DIFF_CHARS (200_000) so capturedDiff.truncated === true
+    await writeFile(join(repoDir, 'big.ts'), `export const data = "${'x'.repeat(210_000)}"\n`, 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'huge diff'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    let jobsPosted = 0
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (method === 'GET' && url.endsWith('/pulls/82')) {
+        return new Response(JSON.stringify({
+          number: 82,
+          state: 'open',
+          base: { ref: 'main', sha: baseSha },
+          head: { ref: 'feat/huge-sec', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/82/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'big.ts', status: 'modified', additions: 1, deletions: 1 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/82/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        jobsPosted += 1
+        return new Response(JSON.stringify({ id: 'job-should-not-run' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 82,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      isSecurityPass: true,
+      dedicatedSecurityPass: false,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+
+    expect(res._tag).toBe('Err')
+    if (res._tag === 'Err') {
+      expect(res.error._tag).toBe('Permanent')
+      expect(res.error.message).toMatch(/truncated/i)
+    }
+    expect(jobsPosted).toBe(0)
+
+    // Also fail closed when pinned diff capture fails (headSha missing in checkout) and fallback contextJson.diff is truncated (> 64 KiB)
+    const fallbackTruncRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'f'.repeat(40),
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 82,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      contextJson: { diff: `diff --git a/big.ts b/big.ts\n+${'z'.repeat(70_000)}\n` },
+      isSecurityPass: true,
+      dedicatedSecurityPass: false,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(fallbackTruncRes._tag).toBe('Err')
+    if (fallbackTruncRes._tag === 'Err') {
+      expect(fallbackTruncRes.error._tag).toBe('Permanent')
+      expect(fallbackTruncRes.error.message).toMatch(/truncated/i)
+    }
+    expect(jobsPosted).toBe(0)
+
+    // Parent review requiring a dedicated security pass must also withhold approval/review when fallback diff is truncated
+    const checkRuns: Array<{ conclusion?: string, title?: string, summary?: string }> = []
+    let parentJobsPosted = 0
+    let parentLastJobId = ''
+    const parentFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET' && url.endsWith('/pulls/82')) {
+        return new Response(JSON.stringify({
+          number: 82,
+          state: 'open',
+          base: { ref: 'main', sha: baseSha },
+          head: { ref: 'feat/big-auth', sha: 'f'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/82/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/auth/login.ts', status: 'modified', additions: 40, deletions: 5 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/compare/'))
+        return new Response('{}', { status: 404 })
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        parentLastJobId = body.id
+        parentJobsPosted += 1
+        return new Response(JSON.stringify({ id: body.id }), { status: 201 })
+      }
+      if (method === 'POST' && url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 912 }), { status: 201 })
+      if (method === 'PATCH' && url.includes('/check-runs/912')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { conclusion?: string, output?: { title?: string, summary?: string } }
+        checkRuns.push({
+          ...(body.conclusion ? { conclusion: body.conclusion } : {}),
+          ...(body.output?.title ? { title: body.output.title } : {}),
+          ...(body.output?.summary ? { summary: body.output.summary } : {}),
+        })
+        return new Response(JSON.stringify({ id: 912 }), { status: 200 })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    })
+
+    const parentRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'f'.repeat(40),
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 82,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      skipSnapshot: true,
+      contextJson: { diff: `diff --git a/src/auth/login.ts b/src/auth/login.ts\n+${'z'.repeat(70_000)}\n` },
+      allowedOutputs: ['post_review', 'comment'],
+      postWorkingComment: false,
+      autoRepair: false,
+      relayToken: 'static-client-token',
+      appAuth: {
+        appId: 42,
+        token: async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 }),
+        identity: async () => ok({ id: 42, slug: 'pulld-bot' }),
+        invalidate: () => {},
+      },
+      fetch: parentFetch,
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = parentLastJobId
+          const emit = (seq: number, payload: JobEventPayload) => {
+            sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId } as JobEvent })
+          }
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'post_review',
+              prNumber: 82,
+              event: 'APPROVE',
+              body: 'Looks clean.',
+              comments: [],
+              findings: [],
+            },
+          })
+          emit(3, { type: 'job.completed', status: 'succeeded' })
+        })
+        return sock
+      },
+      onLog: () => {},
+    })
+
+    expect(parentRes._tag).toBe('Ok')
+    if (parentRes._tag === 'Ok') {
+      expect(parentRes.value.shouldFail).toBe(true)
+      expect(parentRes.value.diffTruncated).toBe(true)
+      expect(parentRes.value.published.some(item => item.type === 'post_review')).toBe(false)
+    }
+    expect(parentJobsPosted).toBe(1)
+    expect(checkRuns.at(-1)?.conclusion).toBe('failure')
+    expect(checkRuns.at(-1)?.title).toBe('Security pass incomplete')
+  })
+
+  it('requires a complete pinned diff for dedicated security passes without falsely blocking complete >64KiB snapshot diffs', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-sec-complete-diff-'))
+    tempDirs.push(repoDir)
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, '.pulld.yaml'), 'preset: strict\n', 'utf8')
+    await writeFile(join(repoDir, 'medium.ts'), 'export const data = ""\n', 'utf8')
+    await execFileAsync('git', ['add', '.pulld.yaml', 'medium.ts'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+    const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    await execFileAsync('git', ['checkout', '-b', 'feat/medium-sec'], { cwd: repoDir })
+    // 80,000 chars: exceeds the 64 KiB metadata fallback cap, but well within MAX_CAPTURED_PR_DIFF_CHARS (200,000)
+    await writeFile(join(repoDir, 'medium.ts'), `export const data = "${'m'.repeat(80_000)}"\n`, 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'medium diff'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    let jobsPosted = 0
+    let lastSubmittedMetadata: Record<string, unknown> | undefined
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET' && url.endsWith('/pulls/83')) {
+        return new Response(JSON.stringify({
+          number: 83,
+          state: 'open',
+          base: { ref: 'main', sha: baseSha },
+          head: { ref: 'feat/medium-sec', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/83/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'medium.ts', status: 'modified', additions: 1, deletions: 1 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/83/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'PUT' && url.includes('/v1/snapshots/'))
+        return new Response(JSON.stringify({ url }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        jobsPosted += 1
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+        lastSubmittedMetadata = body?.metadata as Record<string, unknown> | undefined
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    // (a) Missing pinned diff (headSha absent in git and GitHub compare fails) fails closed BEFORE dispatch
+    const missingDiffRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'e'.repeat(40),
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 83,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      isSecurityPass: true,
+      dedicatedSecurityPass: false,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(missingDiffRes._tag).toBe('Err')
+    if (missingDiffRes._tag === 'Err') {
+      expect(missingDiffRes.error._tag).toBe('Permanent')
+      expect(missingDiffRes.error.message).toMatch(/pinned PR diff/i)
+    }
+    expect(jobsPosted).toBe(0)
+
+    // (b) Complete snapshot diff (80 KiB > 64 KiB fallback cap, < 200 KiB snapshot cap) must NOT be falsely blocked
+    //     even if contextJson.diff also carries a >64 KiB diff string.
+    const completeSnapshotRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 83,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      contextJson: { diff: `diff --git a/medium.ts b/medium.ts\n+${'m'.repeat(80_000)}\n` },
+      isSecurityPass: true,
+      dedicatedSecurityPass: false,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(completeSnapshotRes._tag).toBe('Ok')
+    expect(jobsPosted).toBe(1)
+    expect(lastSubmittedMetadata?.prDiffTruncated).toBeUndefined()
+  })
+
+  it('delivers verified metadata.prDiff for skipSnapshot fork reviews and marks prDiffTruncated when over cap', async () => {
+    const baseSha = '1'.repeat(40)
+    const headSha = '2'.repeat(40)
+    const submittedMetadatas: Array<Record<string, unknown> | undefined> = []
+    let compareCalled = false
+    let diffPayload = 'diff --git a/src/fork.ts b/src/fork.ts\n--- a/src/fork.ts\n+++ b/src/fork.ts\n@@ -1 +1 @@\n-old\n+fork\n'
+
+    const makeFetch = () => vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.endsWith('/pulls/81')) {
+        return new Response(JSON.stringify({
+          number: 81,
+          state: 'open',
+          base: { ref: 'main', sha: baseSha },
+          head: { ref: 'fork-branch', sha: headSha, repo: { full_name: 'external/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/81/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/fork.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-old\n+fork' },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/81/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes(`/compare/${baseSha}...${headSha}`)) {
+        compareCalled = true
+        return new Response(diffPayload, { status: 200, headers: { 'content-type': 'text/plain' } })
+      }
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        submittedMetadatas.push(body?.metadata as Record<string, unknown> | undefined)
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    // 1. Complete diff delivered in metadata.prDiff without prDiffTruncated
+    const res1 = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 81,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      trustTier: 'untrusted',
+      skipSnapshot: true,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: makeFetch(),
+      onLog: () => {},
+    })
+    expect(res1._tag).toBe('Ok')
+    expect(compareCalled).toBe(true)
+    expect(submittedMetadatas[0]?.prDiff).toBe(diffPayload)
+    expect(submittedMetadatas[0]?.prDiffTruncated).toBeUndefined()
+
+    // 2. Oversized diff (> 64,000 chars) sets prDiffTruncated: true so HTTP driver fails closed
+    diffPayload = `diff --git a/big.ts b/big.ts\n+${'x'.repeat(70_000)}\n`
+    const res2 = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 81,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      trustTier: 'untrusted',
+      skipSnapshot: true,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: makeFetch(),
+      onLog: () => {},
+    })
+    expect(res2._tag).toBe('Ok')
+    expect(submittedMetadatas[1]?.prDiffTruncated).toBe(true)
+    expect(typeof submittedMetadatas[1]?.prDiff).toBe('string')
   })
 
   it('mirrors pulld / review Check Run via appAuth, injects revert/review_comment context, and formats new summary outputs', async () => {
@@ -6736,6 +7449,742 @@ export default async function () {
     finally {
       await rm(wsDir, { recursive: true, force: true })
     }
+  })
+
+  it('triggers verify immediately on job.round_ready without waiting for the 200ms debounce timer', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-round-ready-'))
+    try {
+      const diff = 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+b\n'
+      let registeredJobId = ''
+      let proposalSentAt = 0
+      let verifyStartedAt = 0
+      let verifyCount = 0
+
+      const res = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha: 'a'.repeat(40),
+        baseRef: 'main',
+        trigger: 'manual',
+        trustTier: 'trusted',
+        prompt: 'Fix bug.',
+        allowedOutputs: ['propose_patch'],
+        verifyCommand: 'true',
+        maxVerifyRounds: 2,
+        workspaceDir: wsDir,
+        skipSnapshot: true,
+        dryRun: true,
+        relayToken: 'static-client-token',
+        onLog: () => {},
+        runVerify: async () => {
+          verifyStartedAt = Date.now()
+          verifyCount += 1
+          return { passed: true, output: 'ok' }
+        },
+        fetch: async (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+          if (url.endsWith('/v1/jobs')) {
+            const parsed = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+            registeredJobId = parsed.id
+            return new Response(JSON.stringify({
+              jobId: parsed.id,
+              state: 'queued',
+              daemonOnline: true,
+              connectedWorkers: 1,
+            }), { status: 201, headers: { 'content-type': 'application/json' } })
+          }
+          return new Response('not found', { status: 404 })
+        },
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          const origSend = sock.send.bind(sock)
+          sock.send = (data: string) => {
+            origSend(data)
+            const frame = JSON.parse(data) as Record<string, unknown>
+            if (frame._tag === 'ClientVerifyResult') {
+              queueMicrotask(() => {
+                sock.receive({ _tag: 'RelayAck', jobId: registeredJobId, kind: 'verify_result', round: 1 })
+                sock.receive({
+                  _tag: 'RelayEvent',
+                  event: { seq: 4, ts: Date.now(), jobId: registeredJobId, type: 'job.completed', status: 'succeeded' },
+                })
+              })
+            }
+          }
+          queueMicrotask(() => {
+            sock.open()
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId: registeredJobId, type: 'job.claimed', daemonId: 'd1', backend: 'claude' } })
+            proposalSentAt = Date.now()
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 2,
+                ts: Date.now(),
+                jobId: registeredJobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: { type: 'propose_patch', branchName: 'pulld/round-ready', title: 'Fix', body: 'Body', diff },
+              },
+            })
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: { seq: 3, ts: Date.now(), jobId: registeredJobId, type: 'job.round_ready', round: 1, proposalCount: 1 },
+            })
+          })
+          return sock
+        },
+      })
+
+      expect(res._tag).toBe('Ok')
+      expect(verifyCount).toBe(1)
+      expect(verifyStartedAt - proposalSentAt).toBeLessThan(150)
+    }
+    finally {
+      await rm(wsDir, { recursive: true, force: true })
+    }
+  })
+
+  it('freezes passing patches in a multi-patch batch so unchanged passing patches skip re-verification on retry', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-freeze-batch-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'src-file.ts'), 'export const x = 1\n', 'utf8')
+
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const publishedProposals: SafeOutputProposal[] = []
+    const verifiedCalls: Array<{ round: number, branch: string | undefined }> = []
+
+    const patch1Diff = ROUND_1_DIFF
+    const patch2BadDiff = ROUND_2_DIFF
+    const patch2FixedDiff = [
+      'diff --git a/src-file.ts b/src-file.ts',
+      '--- a/src-file.ts',
+      '+++ b/src-file.ts',
+      '@@ -1 +1 @@',
+      '-export const x = 2',
+      '+export const x = 3',
+      '',
+    ].join('\n')
+
+    const runVerify = vi.fn(async ({ round, proposal }) => {
+      verifiedCalls.push({ round, branch: proposal.branchName })
+      if (proposal.branchName === 'chore/deps-minor-patch')
+        return { passed: true, output: 'PR 1 ok' }
+      if (proposal.diff === patch2BadDiff)
+        return { passed: false, output: 'Major update broke build' }
+      return { passed: true, output: 'PR 2 fixed ok' }
+    })
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Update dependencies.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      runVerify,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async (proposals) => {
+          publishedProposals.push(...proposals)
+          return ok([])
+        },
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const emit = (seq: number, payload: JobEventPayload) => {
+          sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: getJobId() } as JobEvent })
+        }
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as ClientToRelayFrame
+          if (frame._tag === 'ClientVerifyResult' && frame.round === 1 && !frame.passed) {
+            // Round 2: re-emit Patch 1 unchanged + fixed Patch 2
+            queueMicrotask(() => {
+              emit(4, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/deps-minor-patch',
+                  title: 'chore(deps): minor updates',
+                  body: 'PR 1',
+                  diff: patch1Diff,
+                },
+              })
+              emit(5, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/deps-major',
+                  baseBranch: 'chore/deps-minor-patch',
+                  title: 'chore(deps): major updates',
+                  body: 'PR 2 fixed',
+                  diff: patch2FixedDiff,
+                },
+              })
+            })
+          }
+          else if (frame._tag === 'ClientVerifyResult' && frame.round === 2 && frame.passed) {
+            queueMicrotask(() => {
+              emit(6, { type: 'job.completed', status: 'succeeded' })
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-minor-patch',
+              title: 'chore(deps): minor updates',
+              body: 'PR 1',
+              diff: patch1Diff,
+            },
+          })
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-major',
+              baseBranch: 'chore/deps-minor-patch',
+              title: 'chore(deps): major updates',
+              body: 'PR 2',
+              diff: patch2BadDiff,
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag !== 'Ok')
+      return
+
+    // Patch 1 verified once in round 1 and reused frozen in round 2; Patch 2 verified in round 1 (fail) and round 2 (pass)
+    expect(verifiedCalls).toEqual([
+      { round: 1, branch: 'chore/deps-minor-patch' },
+      { round: 1, branch: 'chore/deps-major' },
+      { round: 2, branch: 'chore/deps-major' },
+    ])
+    expect(res.value.verifyRounds).toHaveLength(2)
+    expect(res.value.verifyRounds[0]?.passed).toBe(false)
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('Frozen verified patch(es) (keep unchanged to skip re-verification): Patch 1 ("chore(deps): minor updates")')
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('Patch 2 ("chore(deps): major updates") failed verify:')
+    expect(res.value.verifyRounds[1]?.passed).toBe(true)
+    expect(publishedProposals).toHaveLength(2)
+  })
+
+  it('re-verifies a previously passing patch when its diff changes on retry', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-freeze-mutated-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'src-file.ts'), 'export const x = 1\n', 'utf8')
+
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const verifiedCalls: Array<{ round: number, branch: string | undefined }> = []
+
+    const patch1ModifiedDiff = [
+      'diff --git a/src-file.ts b/src-file.ts',
+      '--- a/src-file.ts',
+      '+++ b/src-file.ts',
+      '@@ -1 +1 @@',
+      '-export const x = 1',
+      '+export const x = 99',
+      '',
+    ].join('\n')
+
+    const runVerify = vi.fn(async ({ round, proposal }) => {
+      verifiedCalls.push({ round, branch: proposal.branchName })
+      if (round === 1 && proposal.branchName === 'chore/deps-major')
+        return { passed: false, output: 'Major failed' }
+      return { passed: true, output: 'ok' }
+    })
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Update dependencies.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      runVerify,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async () => ok([]),
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const emit = (seq: number, payload: JobEventPayload) => {
+          sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: getJobId() } as JobEvent })
+        }
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as ClientToRelayFrame
+          if (frame._tag === 'ClientVerifyResult' && frame.round === 1 && !frame.passed) {
+            queueMicrotask(() => {
+              emit(4, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/deps-minor-patch',
+                  title: 'chore(deps): minor updates',
+                  body: 'PR 1 modified',
+                  diff: patch1ModifiedDiff,
+                },
+              })
+              emit(5, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/deps-major',
+                  baseBranch: 'chore/deps-minor-patch',
+                  title: 'chore(deps): major updates',
+                  body: 'PR 2',
+                  diff: ROUND_2_DIFF,
+                },
+              })
+            })
+          }
+          else if (frame._tag === 'ClientVerifyResult' && frame.round === 2 && frame.passed) {
+            queueMicrotask(() => {
+              emit(6, { type: 'job.completed', status: 'succeeded' })
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-minor-patch',
+              title: 'chore(deps): minor updates',
+              body: 'PR 1',
+              diff: ROUND_1_DIFF,
+            },
+          })
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-major',
+              baseBranch: 'chore/deps-minor-patch',
+              title: 'chore(deps): major updates',
+              body: 'PR 2',
+              diff: ROUND_2_DIFF,
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(verifiedCalls).toEqual([
+      { round: 1, branch: 'chore/deps-minor-patch' },
+      { round: 1, branch: 'chore/deps-major' },
+      { round: 2, branch: 'chore/deps-minor-patch' },
+      { round: 2, branch: 'chore/deps-major' },
+    ])
+  })
+
+  it('never shares frozen verification passes across different destination branches and omits unpinned remote-base patches from frozen labels', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-freeze-dest-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'src-file.ts'), 'export const x = 1\n', 'utf8')
+
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const verifiedCalls: Array<{ round: number, branch: string | undefined }> = []
+
+    const runVerify = vi.fn(async ({ round, proposal }) => {
+      verifiedCalls.push({ round, branch: proposal.branchName })
+      if (proposal.branchName === 'chore/branch-b')
+        return { passed: round >= 2, output: round >= 2 ? 'branch b ok' : 'branch b failed' }
+      return { passed: true, output: 'ok' }
+    })
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Update branches.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      runVerify,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async () => ok([]),
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const emit = (seq: number, payload: JobEventPayload) => {
+          sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: getJobId() } as JobEvent })
+        }
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as ClientToRelayFrame
+          if (frame._tag === 'ClientVerifyResult' && frame.round === 1 && !frame.passed) {
+            queueMicrotask(() => {
+              // Round 2: same diff as cached branch-a, but on a NEW destination branch-c -> must still call runVerify
+              emit(5, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/branch-c',
+                  title: 'chore: same diff',
+                  body: 'PR',
+                  diff: ROUND_1_DIFF,
+                },
+              })
+              emit(6, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/branch-b',
+                  title: 'chore: branch b',
+                  body: 'PR B',
+                  diff: ROUND_1_DIFF,
+                },
+              })
+            })
+          }
+          else if (frame._tag === 'ClientVerifyResult' && frame.round === 2 && frame.passed) {
+            queueMicrotask(() => {
+              emit(7, { type: 'job.completed', status: 'succeeded' })
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          // Patch 1: local base (cached & frozen)
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/branch-a',
+              title: 'chore: same diff',
+              body: 'PR',
+              diff: ROUND_1_DIFF,
+            },
+          })
+          // Patch 2: unpinned remote baseBranch (passes, NOT cached, NOT labeled frozen)
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/branch-remote',
+              baseBranch: 'release/v1',
+              title: 'chore: remote base',
+              body: 'PR remote',
+              diff: ROUND_1_DIFF,
+            },
+          })
+          // Patch 3: fails on round 1
+          emit(4, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/branch-b',
+              title: 'chore: branch b',
+              body: 'PR B',
+              diff: ROUND_1_DIFF,
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag !== 'Ok')
+      return
+    expect(verifiedCalls).toEqual([
+      { round: 1, branch: 'chore/branch-a' },
+      { round: 1, branch: 'chore/branch-remote' },
+      { round: 1, branch: 'chore/branch-b' },
+      { round: 2, branch: 'chore/branch-c' },
+      { round: 2, branch: 'chore/branch-b' },
+    ])
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('Frozen verified patch(es) (keep unchanged to skip re-verification): Patch 1 ("chore: same diff")')
+    expect(res.value.verifyRounds[0]?.outputTail).not.toContain('Patch 2 ("chore: remote base")')
+  })
+
+  it('does not freeze an independent patch that ran after another proposal in the shared workspace', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-freeze-clean-ws-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'src-file.ts'), 'export const x = 1\n', 'utf8')
+
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const verifiedCalls: Array<{ round: number, branch: string | undefined }> = []
+
+    const runVerify = vi.fn(async ({ round, proposal }) => {
+      verifiedCalls.push({ round, branch: proposal.branchName })
+      if (proposal.branchName === 'chore/fail-c')
+        return { passed: false, output: 'patch c failed' }
+      return { passed: true, output: 'ok' }
+    })
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Independent patches.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      runVerify,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async () => ok([]),
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const emit = (seq: number, payload: JobEventPayload) => {
+          sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: getJobId() } as JobEvent })
+        }
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as ClientToRelayFrame
+          if (frame._tag === 'ClientVerifyResult' && frame.round === 1 && !frame.passed) {
+            queueMicrotask(() => {
+              // Round 2 drops Patch 1 and keeps only independent Patch 2 -> must re-verify Patch 2!
+              emit(5, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/independent-b',
+                  title: 'chore: independent b',
+                  body: 'PR B',
+                  diff: ROUND_2_DIFF,
+                },
+              })
+            })
+          }
+          else if (frame._tag === 'ClientVerifyResult' && frame.round === 2 && frame.passed) {
+            queueMicrotask(() => {
+              emit(6, { type: 'job.completed', status: 'succeeded' })
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/first-a',
+              title: 'chore: first a',
+              body: 'PR A',
+              diff: ROUND_1_DIFF,
+            },
+          })
+          // Independent (not stacked on first-a): ran after first-a dirtied the workspace, so must NOT be frozen
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/independent-b',
+              title: 'chore: independent b',
+              body: 'PR B',
+              diff: ROUND_2_DIFF,
+            },
+          })
+          emit(4, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/fail-c',
+              title: 'chore: fail c',
+              body: 'PR C',
+              diff: ROUND_2_DIFF,
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag !== 'Ok')
+      return
+    expect(verifiedCalls).toEqual([
+      { round: 1, branch: 'chore/first-a' },
+      { round: 1, branch: 'chore/independent-b' },
+      { round: 1, branch: 'chore/fail-c' },
+      { round: 2, branch: 'chore/independent-b' },
+    ])
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('Frozen verified patch(es) (keep unchanged to skip re-verification): Patch 1 ("chore: first a")')
+    expect(res.value.verifyRounds[0]?.outputTail).not.toContain('Patch 2 ("chore: independent b")')
+  })
+
+  it('marks ClientVerifyResult retryable: false for trusted job-wide preflight blockers and omits it for command failures', async () => {
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const sockets: MockActionSocket[] = []
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Fix bug.',
+      allowedOutputs: ['propose_patch'],
+      skipSnapshot: true,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async () => ok([]),
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        sockets.push(sock)
+        const emit = (seq: number, payload: JobEventPayload) => {
+          sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: getJobId() } as JobEvent })
+        }
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as ClientToRelayFrame
+          if (frame._tag === 'ClientVerifyResult') {
+            queueMicrotask(() => {
+              emit(3, { type: 'job.completed', status: 'succeeded' })
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'pulld/no-workspace',
+              title: 'Fix bug',
+              body: 'PR',
+              diff: ROUND_1_DIFF,
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    const verifyFrame = sockets[0]!.sent.find(f => f._tag === 'ClientVerifyResult')
+    expect(verifyFrame).toMatchObject({
+      _tag: 'ClientVerifyResult',
+      round: 1,
+      passed: false,
+      retryable: false,
+    })
+
+    // Normal verify command failure (even printing preflight-looking stdout) must remain retryable
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-cmd-retryable-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'src-file.ts'), 'export const x = 1\n', 'utf8')
+    const cmdRelay = makeRelayFetch()
+    const cmdSockets: MockActionSocket[] = []
+    const cmdRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Fix bug.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: cmdRelay.fetchFn,
+      runVerify: async () => ({ passed: false, output: 'Cannot run verify command without workspaceDir.' }),
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async () => ok([]),
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        cmdSockets.push(sock)
+        const emit = (seq: number, payload: JobEventPayload) => {
+          sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: cmdRelay.getJobId() } as JobEvent })
+        }
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as ClientToRelayFrame
+          if (frame._tag === 'ClientVerifyResult') {
+            queueMicrotask(() => {
+              emit(3, { type: 'job.completed', status: 'succeeded' })
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'pulld/cmd-fail',
+              title: 'Fix bug',
+              body: 'PR',
+              diff: ROUND_1_DIFF,
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(cmdRes._tag).toBe('Ok')
+    const cmdVerifyFrame = cmdSockets[0]!.sent.find(f => f._tag === 'ClientVerifyResult')
+    expect(cmdVerifyFrame).toMatchObject({
+      _tag: 'ClientVerifyResult',
+      round: 1,
+      passed: false,
+    })
+    expect(cmdVerifyFrame && cmdVerifyFrame._tag === 'ClientVerifyResult' ? cmdVerifyFrame.retryable : 'missing').toBeUndefined()
   })
 
   it('scopes live progress comment updates to the active working run and never overwrites a completed review', async () => {

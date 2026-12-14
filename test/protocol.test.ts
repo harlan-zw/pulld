@@ -8,6 +8,7 @@ import {
   MAX_TOOL_OUTPUT_CHARS,
   parseClientFrame,
   parseDaemonFrame,
+  parseJobEventPayload,
   parseJobSpec,
   parseRelayToClientFrame,
   parseReviewClassification,
@@ -888,5 +889,129 @@ describe('parseJobSpec', () => {
       draining: 'yes',
     })
     expect(badHello._tag).toBe('Err')
+  })
+
+  it('validates job.round_ready event payloads, ToolDescriptor.timeoutMs, and http backend', () => {
+    const validRoundReady = parseJobEventPayload({ type: 'job.round_ready', round: 1, proposalCount: 2 })
+    expect(validRoundReady).toEqual({
+      _tag: 'Ok',
+      value: { type: 'job.round_ready', round: 1, proposalCount: 2 },
+    })
+
+    const minimalRoundReady = parseJobEventPayload({ type: 'job.round_ready', round: 2 })
+    expect(minimalRoundReady).toEqual({
+      _tag: 'Ok',
+      value: { type: 'job.round_ready', round: 2 },
+    })
+
+    expect(parseJobEventPayload({ type: 'job.round_ready', round: 0 })._tag).toBe('Err')
+    expect(parseJobEventPayload({ type: 'job.round_ready', round: 1, proposalCount: -1 })._tag).toBe('Err')
+
+    const validDescriptor = parseToolDescriptor({
+      name: 'deps-outdated',
+      description: 'List outdated packages.',
+      timeoutMs: 90_000,
+    })
+    expect(validDescriptor).toEqual({
+      _tag: 'Ok',
+      value: {
+        name: 'deps-outdated',
+        description: 'List outdated packages.',
+        timeoutMs: 90_000,
+      },
+    })
+
+    expect(parseToolDescriptor({ name: 'deps-outdated', description: 'List.', timeoutMs: 0 })._tag).toBe('Err')
+    expect(parseToolDescriptor({ name: 'deps-outdated', description: 'List.', timeoutMs: 120_001 })._tag).toBe('Err')
+    expect(parseToolDescriptor({ name: 'deps-outdated', description: 'List.', timeoutMs: 12.5 })._tag).toBe('Err')
+
+    const httpJob = parseJobSpec(baseJob({ backend: 'http' }))
+    expect(httpJob._tag).toBe('Ok')
+    if (httpJob._tag === 'Ok')
+      expect(httpJob.value.backend).toBe('http')
+
+    const httpHello = parseDaemonFrame({
+      _tag: 'DaemonHello',
+      version: 1,
+      token: 'secret-token',
+      daemonId: 'local-ollama',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'http', id: 'http', ready: true, detail: 'Reachable (http://127.0.0.1:11434).' }],
+    })
+    expect(httpHello._tag).toBe('Ok')
+  })
+
+  it('parses optional retryable flag on ClientVerifyResult and job.verify_result and rejects passed+non-retryable', () => {
+    const nonRetryableClient = parseClientFrame({
+      _tag: 'ClientVerifyResult',
+      jobId: 'job_1234',
+      round: 1,
+      passed: false,
+      outputTail: 'Cannot run verify command without workspaceDir.',
+      retryable: false,
+    })
+    expect(nonRetryableClient).toEqual({
+      _tag: 'Ok',
+      value: {
+        _tag: 'ClientVerifyResult',
+        jobId: 'job_1234',
+        round: 1,
+        passed: false,
+        outputTail: 'Cannot run verify command without workspaceDir.',
+        retryable: false,
+      },
+    })
+
+    const nonRetryableEvent = parseJobEventPayload({
+      type: 'job.verify_result',
+      round: 1,
+      passed: false,
+      outputTail: 'Blocked by unverified repository policy.',
+      retryable: false,
+    })
+    expect(nonRetryableEvent).toEqual({
+      _tag: 'Ok',
+      value: {
+        type: 'job.verify_result',
+        round: 1,
+        passed: false,
+        outputTail: 'Blocked by unverified repository policy.',
+        retryable: false,
+      },
+    })
+
+    expect(parseClientFrame({
+      _tag: 'ClientVerifyResult',
+      jobId: 'job_1234',
+      round: 1,
+      passed: true,
+      outputTail: 'ok',
+      retryable: false,
+    })._tag).toBe('Err')
+
+    expect(parseClientFrame({
+      _tag: 'ClientVerifyResult',
+      jobId: 'job_1234',
+      round: 1,
+      passed: false,
+      outputTail: 'err',
+      retryable: 'no',
+    })._tag).toBe('Err')
+
+    expect(parseJobEventPayload({
+      type: 'job.verify_result',
+      round: 1,
+      passed: true,
+      outputTail: 'ok',
+      retryable: false,
+    })._tag).toBe('Err')
+
+    expect(parseJobEventPayload({
+      type: 'job.verify_result',
+      round: 1,
+      passed: false,
+      outputTail: 'err',
+      retryable: 0,
+    })._tag).toBe('Err')
   })
 })

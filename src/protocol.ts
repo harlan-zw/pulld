@@ -24,6 +24,7 @@ export type ReviewVisionFit = VisionFit
 export type ReviewScopeFit = ScopeFit
 
 export const PROTOCOL_VERSION = 1 as const
+export const RELAY_CAPABILITY_ROUND_READY = 'round_ready' as const
 export const DAEMON_SUPERSEDED_CLOSE_CODE = 4009
 export const MAX_SNAPSHOT_BYTES = 25 * 1024 * 1024
 export const SNAPSHOT_TTL_MS = 15 * 60 * 1000
@@ -38,6 +39,7 @@ export const MAX_TOOL_DESCRIPTION_CHARS = 512
 export const MAX_TOOL_ARG_DESCRIPTION_CHARS = 256
 export const MAX_TOOL_ARGS_PER_DESCRIPTOR = 32
 export const MAX_TOOL_ARG_ENUM_VALUES = 32
+export const MAX_TOOL_TIMEOUT_MS = 120_000
 export const TOOL_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/
 export const TOOL_ARG_NAME_PATTERN = /^[a-z0-9][\w-]{0,63}$/i
 export const TOOL_CALL_ID_PATTERN = /^[\w.:-]{1,128}$/
@@ -46,7 +48,7 @@ export type TrustTier = 'untrusted' | 'trusted'
 export type HarnessIssueCategory = 'missing_file' | 'tool_failure' | 'credential' | 'sandbox' | 'config' | 'other'
 export type SafeOutputType = 'comment' | 'post_review' | 'reply_review_comment' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue' | 'enable_auto_merge' | 'triage_issue' | 'update_pr' | 'report_harness_issue'
 export type JobTrigger = 'pr_review' | 'issue_comment' | 'review_comment' | 'issue_opened' | 'ci_failure' | 'repair' | 'schedule' | 'post_release' | 'manual'
-export type AgentBackend = 'auto' | 'claude' | 'codex' | 'agy' | 'opencode'
+export type AgentBackend = 'auto' | 'claude' | 'codex' | 'agy' | 'opencode' | 'http'
 export type ConcreteAgentBackend = Exclude<AgentBackend, 'auto'>
 export type JobTerminalStatus = 'succeeded' | 'failed' | 'cancelled'
 export type JobState = 'queued' | 'running' | JobTerminalStatus
@@ -55,8 +57,8 @@ export const VALID_TRUST_TIERS = new Set<TrustTier>(['untrusted', 'trusted'])
 export const VALID_HARNESS_ISSUE_CATEGORIES = new Set<HarnessIssueCategory>(['missing_file', 'tool_failure', 'credential', 'sandbox', 'config', 'other'])
 export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'reply_review_comment', 'set_labels', 'propose_patch', 'create_issue', 'upsert_issue', 'enable_auto_merge', 'triage_issue', 'update_pr', 'report_harness_issue'])
 export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'review_comment', 'issue_opened', 'ci_failure', 'repair', 'schedule', 'post_release', 'manual'])
-export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode'])
-export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode'])
+export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode', 'http'])
+export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode', 'http'])
 export const VALID_MODEL_TIERS = new Set<ModelTier>(MODEL_TIERS)
 export const VALID_FINDING_SEVERITIES = new Set<ReviewFindingSeverity>(['critical', 'high', 'medium', 'low'])
 export const VALID_VISION_FITS = new Set<ReviewVisionFit>(['Aligned', 'Reconsider', 'Misaligned'])
@@ -114,6 +116,7 @@ export interface ToolDescriptor {
   readonly name: string
   readonly description: string
   readonly args?: Readonly<Record<string, ToolArgSpec>>
+  readonly timeoutMs?: number
 }
 
 export interface JobRepoContext {
@@ -305,10 +308,16 @@ export type JobEventPayload
     proposal: SafeOutputProposal
   }
   | {
+    type: 'job.round_ready'
+    round: number
+    proposalCount?: number
+  }
+  | {
     type: 'job.verify_result'
     round: number
     passed: boolean
     outputTail: string
+    retryable?: boolean
   }
   | {
     type: 'job.completed'
@@ -340,6 +349,9 @@ export interface DaemonStatus {
   drivers: DaemonDriverStatus[]
   connectedAt: number
   draining?: boolean
+  priority?: number
+  tags?: string[]
+  repos?: string[]
 }
 
 export interface JobSummary {
@@ -396,7 +408,12 @@ export type DaemonToRelayFrame
     maxConcurrency: number
     drivers: DaemonDriverStatus[]
     activeJobIds?: string[]
+    /** Per-job assignment capability tokens proving ownership of each activeJobId on reconnect. */
+    activeJobTokens?: Record<string, string>
     draining?: boolean
+    priority?: number
+    tags?: string[]
+    repos?: string[]
   }
   | {
     _tag: 'DaemonDrain'
@@ -410,9 +427,15 @@ export type DaemonToRelayFrame
   | {
     _tag: 'DaemonEvent'
     jobId: string
+    /** Per-assignment capability token proving this daemon holds the active assignment. */
+    assignmentToken?: string
     event: JobEventPayload
   }
   | ToolRequestFrame
+  | {
+    _tag: 'DaemonPing'
+    ts: number
+  }
   | {
     _tag: 'DaemonPong'
     ts: number
@@ -424,10 +447,13 @@ export type RelayToDaemonFrame
     version: 1
     daemonId: string
     pool: string
+    capabilities?: string[]
   }
   | {
     _tag: 'JobAssign'
     job: JobSpec
+    /** Per-assignment capability token authorizing only the assigned daemon to download the job's snapshot. */
+    snapshotToken?: string
   }
   | {
     _tag: 'JobVerifyFeedback'
@@ -435,6 +461,7 @@ export type RelayToDaemonFrame
     round: number
     passed: boolean
     outputTail: string
+    retryable?: boolean
   }
   | ToolResultFrame
   | {
@@ -444,6 +471,10 @@ export type RelayToDaemonFrame
   }
   | {
     _tag: 'RelayPing'
+    ts: number
+  }
+  | {
+    _tag: 'RelayPong'
     ts: number
   }
   | {
@@ -467,6 +498,7 @@ export type ClientToRelayFrame
     round: number
     passed: boolean
     outputTail: string
+    retryable?: boolean
   }
   | ToolResultFrame
   | {
@@ -697,10 +729,18 @@ export function parseToolDescriptor(raw: unknown): Result<ToolDescriptor, TaskFa
     }
   }
 
+  let timeoutMs: number | undefined
+  if (raw.timeoutMs !== undefined) {
+    if (typeof raw.timeoutMs !== 'number' || !Number.isSafeInteger(raw.timeoutMs) || raw.timeoutMs < 1 || raw.timeoutMs > MAX_TOOL_TIMEOUT_MS)
+      return err({ _tag: 'Configuration', message: `Tool "${raw.name}" timeoutMs must be an integer between 1 and ${MAX_TOOL_TIMEOUT_MS}.` })
+    timeoutMs = raw.timeoutMs
+  }
+
   return ok({
     name: raw.name,
     description: raw.description.trim(),
     ...(args !== undefined ? { args } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   })
 }
 
@@ -841,7 +881,7 @@ export function parseDriverStatuses(raw: unknown): Result<DaemonDriverStatus[], 
     if (!isPlainObject(item))
       return err({ _tag: 'Configuration', message: 'Each driver status must be an object.' })
     if (typeof item.kind !== 'string' || !VALID_CONCRETE_BACKENDS.has(item.kind as ConcreteAgentBackend))
-      return err({ _tag: 'Configuration', message: 'Driver kind must be claude, codex, agy, or opencode.' })
+      return err({ _tag: 'Configuration', message: 'Driver kind must be claude, codex, agy, opencode, or http.' })
     if (!isNonEmptyString(item.id, 128) || typeof item.ready !== 'boolean')
       return err({ _tag: 'Configuration', message: 'Driver status requires non-empty id and boolean ready.' })
     if (item.detail !== undefined && (typeof item.detail !== 'string' || item.detail.length > 512))
@@ -1519,10 +1559,31 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
         return proposal
       return ok({ type: 'job.proposal', round: raw.round, proposal: proposal.value })
     }
+    case 'job.round_ready': {
+      if (!isPositiveInt(raw.round, 20))
+        return err({ _tag: 'Configuration', message: 'job.round_ready requires positive round.' })
+      if (raw.proposalCount !== undefined && !isNonNegativeInt(raw.proposalCount, 1000))
+        return err({ _tag: 'Configuration', message: 'job.round_ready proposalCount must be a non-negative integer.' })
+      return ok({
+        type: 'job.round_ready',
+        round: raw.round,
+        ...(raw.proposalCount !== undefined ? { proposalCount: raw.proposalCount } : {}),
+      })
+    }
     case 'job.verify_result': {
       if (!isPositiveInt(raw.round, 20) || typeof raw.passed !== 'boolean' || typeof raw.outputTail !== 'string' || raw.outputTail.length > MAX_VERIFY_OUTPUT_CHARS)
         return err({ _tag: 'Configuration', message: 'Invalid job.verify_result event.' })
-      return ok({ type: 'job.verify_result', round: raw.round, passed: raw.passed, outputTail: raw.outputTail })
+      if (raw.retryable !== undefined && typeof raw.retryable !== 'boolean')
+        return err({ _tag: 'Configuration', message: 'job.verify_result retryable must be boolean.' })
+      if (raw.passed && raw.retryable === false)
+        return err({ _tag: 'Configuration', message: 'job.verify_result cannot set retryable: false when passed is true.' })
+      return ok({
+        type: 'job.verify_result',
+        round: raw.round,
+        passed: raw.passed,
+        outputTail: raw.outputTail,
+        ...(raw.retryable !== undefined ? { retryable: raw.retryable } : {}),
+      })
     }
     case 'job.completed': {
       if (raw.status !== 'succeeded' && raw.status !== 'failed' && raw.status !== 'cancelled')
@@ -1597,6 +1658,65 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
       }
       if (raw.draining !== undefined && typeof raw.draining !== 'boolean')
         return err({ _tag: 'Configuration', message: 'Invalid DaemonHello draining.' })
+      let priority: number | undefined
+      if (raw.priority !== undefined) {
+        if (typeof raw.priority !== 'number' || !Number.isSafeInteger(raw.priority) || raw.priority < -1000 || raw.priority > 1000)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello priority.' })
+        priority = raw.priority
+      }
+      let tags: string[] | undefined
+      if (raw.tags !== undefined) {
+        if (!Array.isArray(raw.tags) || raw.tags.length > 32)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello tags.' })
+        const seenTags = new Set<string>()
+        const parsedTags: string[] = []
+        for (const item of raw.tags) {
+          if (typeof item !== 'string')
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello tags entry.' })
+          const trimmed = item.trim().toLowerCase()
+          if (!/^[a-z0-9][\w.:-]{0,63}$/i.test(trimmed))
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello tags entry.' })
+          if (!seenTags.has(trimmed)) {
+            seenTags.add(trimmed)
+            parsedTags.push(trimmed)
+          }
+        }
+        tags = parsedTags
+      }
+      let repos: string[] | undefined
+      if (raw.repos !== undefined) {
+        if (!Array.isArray(raw.repos) || raw.repos.length > 128)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello repos.' })
+        const seenRepos = new Set<string>()
+        const parsedRepos: string[] = []
+        for (const item of raw.repos) {
+          if (typeof item !== 'string')
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello repos entry.' })
+          const trimmed = item.trim().toLowerCase()
+          if (!/^[a-z0-9][a-z0-9-]{0,38}\/(?:\*|[\w.-]{1,100})$/i.test(trimmed))
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello repos entry.' })
+          if (!seenRepos.has(trimmed)) {
+            seenRepos.add(trimmed)
+            parsedRepos.push(trimmed)
+          }
+        }
+        repos = parsedRepos
+      }
+      let activeJobTokens: Record<string, string> | undefined
+      if (raw.activeJobTokens !== undefined) {
+        if (!isPlainObject(raw.activeJobTokens))
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello activeJobTokens.' })
+        const entries = Object.entries(raw.activeJobTokens)
+        if (entries.length > 64)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello activeJobTokens.' })
+        const parsedTokens: Record<string, string> = {}
+        for (const [jobIdKey, tokenVal] of entries) {
+          if (!JOB_ID_PATTERN.test(jobIdKey) || !isNonEmptyString(tokenVal, 256))
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello activeJobTokens entry.' })
+          parsedTokens[jobIdKey] = tokenVal.trim()
+        }
+        activeJobTokens = parsedTokens
+      }
       return ok({
         _tag: 'DaemonHello',
         version: 1,
@@ -1607,7 +1727,11 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         maxConcurrency,
         drivers: drivers.value,
         ...(activeJobIds !== undefined ? { activeJobIds } : {}),
+        ...(activeJobTokens !== undefined ? { activeJobTokens } : {}),
         ...(raw.draining !== undefined ? { draining: raw.draining } : {}),
+        ...(priority !== undefined ? { priority } : {}),
+        ...(tags !== undefined ? { tags } : {}),
+        ...(repos !== undefined ? { repos } : {}),
       })
     }
     case 'DaemonDrain': {
@@ -1632,10 +1756,22 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
     case 'DaemonEvent': {
       if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId))
         return err({ _tag: 'Configuration', message: 'Invalid DaemonEvent jobId.' })
+      if (raw.assignmentToken !== undefined && !isNonEmptyString(raw.assignmentToken, 256))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonEvent assignmentToken.' })
       const event = parseJobEventPayload(raw.event)
       if (event._tag === 'Err')
         return event
-      return ok({ _tag: 'DaemonEvent', jobId: raw.jobId, event: event.value })
+      return ok({
+        _tag: 'DaemonEvent',
+        jobId: raw.jobId,
+        ...(raw.assignmentToken !== undefined ? { assignmentToken: raw.assignmentToken.trim() } : {}),
+        event: event.value,
+      })
+    }
+    case 'DaemonPing': {
+      if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonPing ts.' })
+      return ok({ _tag: 'DaemonPing', ts: raw.ts })
     }
     case 'DaemonPong': {
       if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts))
@@ -1677,12 +1813,17 @@ export function parseClientFrame(raw: unknown): Result<ClientToRelayFrame, TaskF
     case 'ClientVerifyResult': {
       if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId) || !isPositiveInt(raw.round, 20) || typeof raw.passed !== 'boolean' || typeof raw.outputTail !== 'string' || raw.outputTail.length > MAX_VERIFY_OUTPUT_CHARS)
         return err({ _tag: 'Configuration', message: 'Invalid ClientVerifyResult frame.' })
+      if (raw.retryable !== undefined && typeof raw.retryable !== 'boolean')
+        return err({ _tag: 'Configuration', message: 'ClientVerifyResult retryable must be boolean.' })
+      if (raw.passed && raw.retryable === false)
+        return err({ _tag: 'Configuration', message: 'ClientVerifyResult cannot set retryable: false when passed is true.' })
       return ok({
         _tag: 'ClientVerifyResult',
         jobId: raw.jobId,
         round: raw.round,
         passed: raw.passed,
         outputTail: raw.outputTail,
+        ...(raw.retryable !== undefined ? { retryable: raw.retryable } : {}),
       })
     }
     case 'ClientCancel': {

@@ -66,11 +66,13 @@ import {
   fetchHeadCiStatus,
   fetchIssueTriageEase,
   fetchOpenBotPriorFindings,
+  fetchPullRequestDiffFromGitHub,
   fetchPullRequestFiles,
   fetchRequiredContexts,
   findOpenPullRequestByHeadSha,
   formatStatePromptInstructions,
   inspectBotPrComments,
+  isWorkspaceCheckedOutAtSha,
   loadStateIssue,
   toStateIssueJson,
   verifyGitCommitRangeBinaryStatus,
@@ -79,6 +81,7 @@ import {
 import {
   buildVerifyEnv,
   buildVerifyInvocation,
+  computePatchVerifyFreezeKey,
   defaultVerifyPatch,
   ensureVerifyDependencies,
   normalizeActionBaseBranch,
@@ -241,6 +244,8 @@ export interface RunActionOptions {
   skipSnapshot?: boolean
   contextJson?: JsonObject
   verifyCommand?: string
+  /** When true (Plane 2 execution), require a configured verify command before publishing patches. */
+  requireVerify?: boolean
   lazyVerifyDeps?: boolean
   requireBwrap?: boolean
   maxVerifyRounds?: number
@@ -323,6 +328,8 @@ export interface ActionRunResult {
   verifyRounds: VerifyRoundSummary[]
   proposals: SafeOutputProposal[]
   published: PublishedOutput[]
+  diffTruncated?: boolean
+  diffComplete?: boolean
   autoRepair?: AutoRepairRunSummary
   shouldFail: boolean
 }
@@ -898,6 +905,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let repoConfig = defaultRepoPulldConfig()
   let repoConfigPinnedToBaseRef = false
   let verifiedPolicyBaseSha: string | undefined
+  let verifiedPrBaseSha: string | undefined = verifiedPayloadBaseSha
   if (options.workspaceDir) {
     if (verifiedPayloadBaseSha !== undefined) {
       let pinnedCommitConfig = await loadRepoPulldConfig(options.workspaceDir, undefined, { commitSha: verifiedPayloadBaseSha })
@@ -1988,6 +1996,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         livePrBaseSha = fetchedBaseSha
         if (populateBaseSha && prBaseSha === undefined)
           prBaseSha = fetchedBaseSha
+        if (verifiedPrBaseSha === undefined)
+          verifiedPrBaseSha = fetchedBaseSha
       }
       const fetchedHeadSha = typeof githubObject(fetchedPrObj?.head)?.sha === 'string'
         ? (githubObject(fetchedPrObj?.head)!.sha as string).trim()
@@ -2598,7 +2608,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const sameHead = lastReviewedSha?.toLowerCase() === options.headSha.toLowerCase()
     const reviewBaseChanged = sameHead && verifiedReviewInputs && existingOverview
       && extractReviewedBaseSha(existingOverview.body) !== verifiedPolicyBaseSha
-    const needsFreshEvidence = reviewBaseChanged || (pendingSecurityPass && options.dedicatedSecurityPass !== false) || repoConfig.classifierMode === 'enforce'
+    const isDedicatedSecurityPass = Boolean(
+      options.isSecurityPass
+      || options.metadata?.securityPass === true
+      || options.metadata?.passType === 'security',
+    )
+    const needsFreshEvidence = reviewBaseChanged
+      || isDedicatedSecurityPass
+      || (pendingSecurityPass && options.dedicatedSecurityPass !== false)
+      || repoConfig.classifierMode === 'enforce'
     if (lastReviewedSha && !forceFullReview && !prBaseTargetChanged && !basePolicyUnverifiedReason && !needsFreshEvidence) {
       if (isAutomaticPrEvent && sameHead) {
         if (existingOverview && verifiedReviewInputs && verifiedPolicyBaseSha && lastReviewedBaseRef === explicitPolicyBaseBranch)
@@ -2610,6 +2628,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       if (options.workspaceDir) {
         const incrementalResult = await computeIncrementalReviewDiff(options.workspaceDir, lastReviewedSha, {
+          headSha: options.headSha,
           ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
         })
         if (
@@ -2622,10 +2641,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           return returnNeutralNoOp(`Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
         }
         if (incrementalResult._tag === 'Diff') {
-          incrementalDiffText = incrementalResult.diff
+          const candidateIncrementalDiff = incrementalResult.diff
           const priorVerdictReady = Boolean(previousHeadline && /^(?:ready|fast)\b/i.test(previousHeadline))
           const intentDecision = classifyDeterministicIntentDelta({
-            incrementalDiff: incrementalDiffText,
+            incrementalDiff: candidateIncrementalDiff,
             diffTruncated: incrementalResult.truncated,
             hasProtectedOrSensitivePaths: Boolean(mergeRiskFloor?.hasProtectedPaths || mergeRiskFloor?.hasSensitivePaths),
             priorVerdictReady,
@@ -2638,7 +2657,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             await postNoReviewableChangesCheckRun(lastReviewedSha)
             return returnNeutralNoOp(`${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
           }
-          if (intentDecision._tag === 'FullReviewRequired') {
+          if (intentDecision._tag === 'FullReviewRequired' || incrementalResult.truncated) {
             effectiveContextJson = {
               ...(effectiveContextJson ?? {}),
               intentDelta: {
@@ -2649,6 +2668,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             }
           }
           else {
+            incrementalDiffText = candidateIncrementalDiff
             const contextDiffPreview = incrementalDiffText.length <= 4_000
               ? incrementalDiffText
               : `${incrementalDiffText.slice(0, 4_000)}\n... (truncated; read .pulld-incremental.patch for full diff)`
@@ -2899,15 +2919,91 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     await reviewLabels?.set(null)
   }
 
-  const diffText = options.workspaceDir && options.baseRef && (trigger === 'pr_review' || allowedOutputs.includes('post_review'))
-    ? await capturePullRequestDiffText(options.workspaceDir, options.baseRef)
+  const MAX_METADATA_PR_DIFF_CHARS = 64_000
+  const effectiveDiffBaseSha = verifiedPolicyBaseSha ?? verifiedPrBaseSha ?? verifiedPayloadBaseSha
+  const needsReviewDiff = trigger === 'pr_review' || allowedOutputs.includes('post_review')
+  let capturedDiff = options.workspaceDir && (effectiveDiffBaseSha || options.baseRef) && needsReviewDiff
+    ? await capturePullRequestDiffText(options.workspaceDir, options.baseRef, {
+        ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
+        headSha: options.headSha,
+      })
     : undefined
+  const willUploadSnapshot = !options.skipSnapshot && Boolean(options.workspaceDir)
+  if (!capturedDiff && !willUploadSnapshot && allowedOutputs.includes('post_review') && hasGitHubAuth) {
+    capturedDiff = await fetchPullRequestDiffFromGitHub({
+      repoPath,
+      ...(effectivePrNumber !== undefined ? { prNumber: effectivePrNumber } : {}),
+      ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
+      headSha: options.headSha,
+      github: githubHelper,
+      ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
+      fetch: fetchFn,
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+  }
+  const diffText = capturedDiff?.diff
+  const isDedicatedSecurityPass = Boolean(
+    options.isSecurityPass
+    || options.metadata?.securityPass === true
+    || options.metadata?.passType === 'security',
+  )
+  const baseMetadata: JsonObject | undefined = options.metadata
+    ? (isDedicatedSecurityPass && 'incremental' in options.metadata
+        ? Object.fromEntries(Object.entries(options.metadata).filter(([key]) => key !== 'incremental'))
+        : options.metadata)
+    : undefined
+  const includeMetadataPrDiff = !willUploadSnapshot && allowedOutputs.includes('post_review') && capturedDiff !== undefined
+  const metadataPrDiffTruncated = includeMetadataPrDiff
+    ? (capturedDiff!.truncated || capturedDiff!.diff.length > MAX_METADATA_PR_DIFF_CHARS)
+    : (allowedOutputs.includes('post_review') && capturedDiff?.truncated === true)
+  const metadataPrDiff = includeMetadataPrDiff
+    ? (metadataPrDiffTruncated ? capturedDiff!.diff.slice(0, MAX_METADATA_PR_DIFF_CHARS) : capturedDiff!.diff)
+    : undefined
+  const fallbackDiffCap = 64 * 1024
+  const rawContextDiff = typeof effectiveContextJson?.diff === 'string' && effectiveContextJson.diff.trim().length > 0
+    ? effectiveContextJson.diff
+    : undefined
+  const contextDiffTruncated = rawContextDiff !== undefined && rawContextDiff.length > fallbackDiffCap
+  const contextDiff = rawContextDiff !== undefined
+    ? rawContextDiff.slice(0, fallbackDiffCap)
+    : undefined
+  const snapshotHasPinnedDiff = willUploadSnapshot && capturedDiff !== undefined
+  const usesContextFallbackDiff = !snapshotHasPinnedDiff
+    && metadataPrDiff === undefined
+    && allowedOutputs.includes('post_review')
+    && contextDiff !== undefined
+    && baseMetadata?.prDiff === undefined
+  const effectivePrDiff = metadataPrDiff ?? (usesContextFallbackDiff ? contextDiff : undefined)
+  const effectivePrDiffTruncated = metadataPrDiffTruncated
+    || baseMetadata?.prDiffTruncated === true
+    || (usesContextFallbackDiff && contextDiffTruncated)
+  const hasExplicitMetadataPrDiff = typeof baseMetadata?.prDiff === 'string' && baseMetadata.prDiff.trim().length > 0
+  const securityDiffTruncated = capturedDiff?.truncated === true || effectivePrDiffTruncated
+  const securityDiffDelivered = willUploadSnapshot
+    ? snapshotHasPinnedDiff
+    : (metadataPrDiff !== undefined || hasExplicitMetadataPrDiff)
+  const securityDiffIncompleteReason = securityDiffTruncated
+    ? 'PR diff was truncated; complete diff coverage is required for security review.'
+    : !securityDiffDelivered
+        ? 'Complete pinned PR diff could not be captured; complete diff coverage is required for security review.'
+        : undefined
+  if (isDedicatedSecurityPass && securityDiffIncompleteReason) {
+    const failure: TaskFailure = {
+      _tag: 'Permanent',
+      message: securityDiffIncompleteReason,
+    }
+    const statusLabel = securityDiffTruncated ? 'PR diff truncated' : 'PR diff unavailable'
+    await cleanupPreFlightFailure(`🔴 **Security pass incomplete** · ${statusLabel}`, 'Security pass incomplete', failure.message, 'failure')
+    return err(failure)
+  }
 
   const snapshotExtraFiles: Record<string, string> = {}
   if (diffText) {
     snapshotExtraFiles['.pulld-diff.patch'] = diffText
     effectiveContextJson = {
       ...(effectiveContextJson ?? {}),
+      ...(effectiveDiffBaseSha ? { baseSha: effectiveDiffBaseSha } : {}),
+      ...(/^[a-f\d]{40}$/i.test(options.headSha.trim()) ? { headSha: options.headSha.trim() } : {}),
       diffFile: '.pulld-diff.patch',
     }
   }
@@ -2939,7 +3035,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // 2. Build and upload stripped snapshot unless skipped.
   let snapshotUrl: string | undefined
+  let snapshotHeadVerified: boolean | undefined
   if (!options.skipSnapshot && options.workspaceDir) {
+    snapshotHeadVerified = await isWorkspaceCheckedOutAtSha(options.workspaceDir, options.headSha)
     const built = await buildStrippedSnapshot({
       workspaceDir: options.workspaceDir,
       ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
@@ -3077,14 +3175,47 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   const effectiveClassifierMode = trigger === 'pr_review'
-    && !options.isSecurityPass
+    && !isDedicatedSecurityPass
     && allowedOutputs.includes('post_review')
     && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
     ? (repoConfig.classifierMode ?? 'observe')
     : undefined
-  const effectiveMetadata: JsonObject | undefined = effectiveClassifierMode !== undefined
-    ? { ...(options.metadata ?? {}), classifierMode: effectiveClassifierMode }
-    : options.metadata
+  const allowIncrementalCoverage = Boolean(incrementalDiffText) && !isDedicatedSecurityPass
+  const fallbackPrContext: JsonObject | undefined = allowedOutputs.includes('post_review') && effectivePrNumber !== undefined
+    ? {
+        prNumber: effectivePrNumber,
+        headSha: options.headSha,
+        ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+        ...(typeof effectiveContextJson?.prTitle === 'string' ? { prTitle: effectiveContextJson.prTitle } : {}),
+        ...(typeof effectiveContextJson?.diffStat === 'string' ? { diffStat: effectiveContextJson.diffStat } : {}),
+      }
+    : undefined
+  const mergedMetadata: JsonObject = {
+    ...(baseMetadata ?? {}),
+    ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
+    ...(allowIncrementalCoverage ? { incremental: true } : {}),
+    ...(effectivePrDiff !== undefined ? { prDiff: effectivePrDiff } : {}),
+    ...(effectivePrDiffTruncated ? { prDiffTruncated: true } : {}),
+    ...(snapshotHeadVerified !== undefined ? { snapshotHeadVerified } : {}),
+    ...(fallbackPrContext !== undefined && baseMetadata?.prContext === undefined
+      ? { prContext: fallbackPrContext }
+      : {}),
+  }
+  const effectiveMetadata: JsonObject | undefined = Object.keys(mergedMetadata).length > 0
+    ? mergedMetadata
+    : undefined
+
+  if (
+    options.requireVerify
+    && allowedOutputs.includes('propose_patch')
+    && !effectiveVerifyCommand
+    && (trigger === 'repair' || effectiveMetadata?.plane === 2)
+  ) {
+    return err({
+      _tag: 'Configuration',
+      message: 'A verification command is required before publishing Plane 2 patches. Set the verify input or configure verify in base .pulld.yaml.',
+    })
+  }
 
   const jobSpec: JobSpec = {
     id: jobId,
@@ -3246,6 +3377,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let verifiedPatchProposals: PatchProposal[] = []
   const verifiedBaseCommits = new Map<string, string>()
   const verifiedExpectedBaseBranches = new Map<string, string>()
+  const frozenVerifiedPatches = new Map<string, { round: number, output: string, resolvedBaseSha?: string }>()
+  let workspaceHasRunVerify = false
   const trustedGitHubServerOrigin = resolveTrustedGitHubServerOrigin(options.githubServerUrl, options.githubApiUrl)
   let patchVerified = false
   const verifyRounds: VerifyRoundSummary[] = []
@@ -3502,6 +3635,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     pendingVerifyRound = null
 
     const passedOutputs: string[] = []
+    const frozenPassedLabels: string[] = []
     const batchPinnedBaseCommits = new Map<string, string>()
     const batchExpectedBaseBranches = new Map<string, string>()
     const exactBaseRefIndices = new Set<number>()
@@ -3509,17 +3643,24 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const seenDirectPushPrNumbers = new Set<number>()
     const seenDestinationBranches = new Set<string>()
     const resolvedBatch: PatchProposal[] = []
-    const failVerifyRound = (message: string): void => {
+    const failVerifyRound = (message: string, failOpts?: { retryable?: boolean }): void => {
       const outputTail = truncateOutput(scrubToolText(message, currentScrubOpts()), MAX_VERIFY_OUTPUT_CHARS)
       patchVerified = false
       verifiedPatchProposals = []
       verifiedBaseCommits.clear()
       verifiedExpectedBaseBranches.clear()
       verifyRounds.push({ round, passed: false, outputTail })
-      sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail }, { queueIfDisconnected: true })
+      sendFrame({
+        _tag: 'ClientVerifyResult',
+        jobId: effectiveJobId,
+        round,
+        passed: false,
+        outputTail,
+        ...(failOpts?.retryable === false ? { retryable: false } : {}),
+      }, { queueIfDisconnected: true })
     }
     if (basePolicyUnverifiedReason) {
-      failVerifyRound(`Blocked by unverified repository policy: ${basePolicyUnverifiedReason}`)
+      failVerifyRound(`Blocked by unverified repository policy: ${basePolicyUnverifiedReason}`, { retryable: false })
       return
     }
     const batchPatchPolicy = await resolvePatchPathsBasePolicy(batch.map(patch => patch.diff))
@@ -3558,28 +3699,29 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             return
           }
           const prObj = githubObject(targetPrRes.value.data)
+          const pinnedTargetNonRetryable = options.requirePatchTargetPrNumber !== undefined ? { retryable: false } : undefined
           if (!prObj || prObj.state !== 'open') {
-            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} is not open.`)
+            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} is not open.`, pinnedTargetNonRetryable)
             return
           }
           const headObj = githubObject(prObj.head)
           const headRepoObj = githubObject(headObj?.repo)
           const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
           if (headRepoFullName.toLowerCase() !== options.repository.toLowerCase()) {
-            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} is from a fork and cannot be pushed to directly.`)
+            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} is from a fork and cannot be pushed to directly.`, pinnedTargetNonRetryable)
             return
           }
           const targetHeadRef = typeof headObj?.ref === 'string' && isValidGitBranchRef(headObj.ref.trim())
             ? headObj.ref.trim()
             : undefined
           if (!targetHeadRef) {
-            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} did not return a valid head branch ref.`)
+            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} did not return a valid head branch ref.`, pinnedTargetNonRetryable)
             return
           }
           if (options.requirePatchTargetPrNumber !== undefined) {
             const targetHeadSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
             if (!targetHeadSha || targetHeadSha.toLowerCase() !== options.headSha.toLowerCase()) {
-              failVerifyRound(`Target PR #${rawPatch.targetPrNumber} head moved from reviewed commit ${options.headSha.slice(0, 7)}; aborting automatic repair.`)
+              failVerifyRound(`Target PR #${rawPatch.targetPrNumber} head moved from reviewed commit ${options.headSha.slice(0, 7)}; aborting automatic repair.`, { retryable: false })
               return
             }
             batchPinnedBaseCommits.set(targetHeadRef, targetHeadSha)
@@ -3645,7 +3787,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     for (let i = 0; i < resolvedBatch.length; i++) {
       if (basePolicyUnverifiedReason) {
-        failVerifyRound(`Blocked by unverified repository policy: ${basePolicyUnverifiedReason}`)
+        failVerifyRound(`Blocked by unverified repository policy: ${basePolicyUnverifiedReason}`, { retryable: false })
         return
       }
       const patch = resolvedBatch[i]!
@@ -3675,67 +3817,101 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
 
       if (!options.workspaceDir) {
-        const outputTail = truncateOutput(
-          scrubToolText('Cannot run verify command without workspaceDir.', currentScrubOpts()),
-          MAX_VERIFY_OUTPUT_CHARS,
-        )
-        patchVerified = false
-        verifiedPatchProposals = []
-        verifiedBaseCommits.clear()
-        verifyRounds.push({ round, passed: false, outputTail })
-        sendFrame({
-          _tag: 'ClientVerifyResult',
-          jobId: effectiveJobId,
-          round,
-          passed: false,
-          outputTail,
-        }, { queueIfDisconnected: true })
+        failVerifyRound('Cannot run verify command without workspaceDir.', { retryable: false })
         return
       }
 
       const chain = resolvePatchVerifyChain(resolvedBatch, i, defaultBaseBranch, effectiveJobId, exactBaseRefIndices, destinationBranchByIndex)
       const existingPinnedSha = chain.remoteBaseRef ? batchPinnedBaseCommits.get(chain.remoteBaseRef) : undefined
-      let verifyGitAuthToken: string | undefined
-      if (chain.remoteBaseRef && !existingPinnedSha && trustedGitHubServerOrigin) {
-        if (derivedAppAuth) {
-          const cred = await derivedAppAuth.token(options.repository, 'read', options.signal)
-          if (cred._tag === 'Ok') {
-            verifyGitAuthToken = cred.value.token
-            addActionPrivateDetail(verifyGitAuthToken)
-          }
-        }
-        else if (options.githubToken?.trim()) {
-          verifyGitAuthToken = options.githubToken.trim()
-        }
-      }
-      if (verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable === undefined)
-        sessionBwrapAvailable = await probeBwrapAvailable()
+      const destinationBranch = destinationBranchByIndex.get(i) ?? resolvePatchBranchName(patch.branchName, patch.title, effectiveJobId)
+      const ancestorDiffs = chain.ancestorProposals.map(ancestor => ancestor.diff)
+      const freezeKey = computePatchVerifyFreezeKey({
+        verifyCommand,
+        headSha: options.headSha,
+        destinationBranch,
+        ...(patch.targetPrNumber !== undefined ? { targetPrNumber: patch.targetPrNumber } : {}),
+        ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
+        ...(patch.baseBranch !== undefined ? { baseBranch: patch.baseBranch } : {}),
+        title: patch.title,
+        body: patch.body,
+        ...(patch.draft !== undefined ? { draft: patch.draft } : {}),
+        ...(chain.remoteBaseRef ? { remoteBaseRef: chain.remoteBaseRef } : {}),
+        ...(existingPinnedSha ? { pinnedBaseSha: existingPinnedSha } : {}),
+        ancestorDiffs,
+        patchDiff: patch.diff,
+        ...(batchPatchPolicy.protectedPaths ? { protectedPaths: batchPatchPolicy.protectedPaths } : {}),
+        ...(options.requireBwrap === true ? { requireBwrap: true } : {}),
+        allowPushToPrBranch: batchPatchPolicy.allowPushToPrBranch,
+      })
+      const cachedOutcome = freezeKey ? frozenVerifiedPatches.get(freezeKey) : undefined
+      const frozenOutcome = cachedOutcome && cachedOutcome.round < round ? cachedOutcome : undefined
       const label = resolvedBatch.length > 1 ? ` (patch ${i + 1}/${resolvedBatch.length}: ${patch.title})` : ''
       const safeLabel = label.replace(/\r?\n/g, ' ').replaceAll('::', ': :')
-      log(`[pulld] system: Running verify round ${round}${safeLabel}: ${verifyCommand}`)
-      progressProjector?.transition('verify_round', { verifyRound: round })
-      const outcome = await withWorkspaceLock(() => verifyExecutor({
-        round,
-        proposal: patch,
-        ...(chain.ancestorProposals.length > 0 ? { ancestorProposals: chain.ancestorProposals } : {}),
-        ...(chain.remoteBaseRef ? { baseRef: chain.remoteBaseRef } : {}),
-        ...(existingPinnedSha ? { pinnedBaseSha: existingPinnedSha } : {}),
-        repository: options.repository,
-        ...(trustedGitHubServerOrigin ? { githubServerUrl: trustedGitHubServerOrigin } : {}),
-        ...(verifyGitAuthToken ? { gitAuthToken: verifyGitAuthToken } : {}),
-        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
-        verifyCommand,
-        workspaceDir: options.workspaceDir!,
-        ...(verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable !== undefined ? { bwrapAvailable: sessionBwrapAvailable } : {}),
-        ...(verifyExecutor === defaultVerifyPatch && options.requireBwrap === true ? { requireBwrap: true } : {}),
-        ...(verifyExecutor === defaultVerifyPatch && options.lazyVerifyDeps === true ? { ensureDeps: true } : {}),
-        ...(verifyExecutor === defaultVerifyPatch ? { onLog: log } : {}),
-        ...(options.signal ? { signal: options.signal } : {}),
-      }))
+      let outcome: VerifyExecutionResult
+      let storedOrReusedFrozen = false
+      if (frozenOutcome) {
+        log(`[pulld] system: Verify round ${round}${safeLabel} reused frozen verified result.`)
+        outcome = {
+          passed: true,
+          output: frozenOutcome.output,
+          ...(frozenOutcome.resolvedBaseSha ? { resolvedBaseSha: frozenOutcome.resolvedBaseSha } : {}),
+        }
+        storedOrReusedFrozen = true
+      }
+      else {
+        const canFreezeOnPristineWorkspace = !workspaceHasRunVerify && ancestorDiffs.length === 0
+        let verifyGitAuthToken: string | undefined
+        if (chain.remoteBaseRef && !existingPinnedSha && trustedGitHubServerOrigin) {
+          if (derivedAppAuth) {
+            const cred = await derivedAppAuth.token(options.repository, 'read', options.signal)
+            if (cred._tag === 'Ok') {
+              verifyGitAuthToken = cred.value.token
+              addActionPrivateDetail(verifyGitAuthToken)
+            }
+          }
+          else if (options.githubToken?.trim()) {
+            verifyGitAuthToken = options.githubToken.trim()
+          }
+        }
+        if (verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable === undefined)
+          sessionBwrapAvailable = await probeBwrapAvailable()
+        log(`[pulld] system: Running verify round ${round}${safeLabel}: ${verifyCommand}`)
+        progressProjector?.transition('verify_round', { verifyRound: round })
+        workspaceHasRunVerify = true
+        outcome = await withWorkspaceLock(() => verifyExecutor({
+          round,
+          proposal: patch,
+          ...(chain.ancestorProposals.length > 0 ? { ancestorProposals: chain.ancestorProposals } : {}),
+          ...(chain.remoteBaseRef ? { baseRef: chain.remoteBaseRef } : {}),
+          ...(existingPinnedSha ? { pinnedBaseSha: existingPinnedSha } : {}),
+          repository: options.repository,
+          ...(trustedGitHubServerOrigin ? { githubServerUrl: trustedGitHubServerOrigin } : {}),
+          ...(verifyGitAuthToken ? { gitAuthToken: verifyGitAuthToken } : {}),
+          ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+          verifyCommand,
+          workspaceDir: options.workspaceDir!,
+          ...(verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable !== undefined ? { bwrapAvailable: sessionBwrapAvailable } : {}),
+          ...(verifyExecutor === defaultVerifyPatch && options.requireBwrap === true ? { requireBwrap: true } : {}),
+          ...(verifyExecutor === defaultVerifyPatch && options.lazyVerifyDeps === true ? { ensureDeps: true } : {}),
+          ...(verifyExecutor === defaultVerifyPatch ? { onLog: log } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        }))
+        if (outcome.passed && freezeKey && canFreezeOnPristineWorkspace) {
+          frozenVerifiedPatches.set(freezeKey, {
+            round,
+            output: outcome.output,
+            ...(outcome.resolvedBaseSha ? { resolvedBaseSha: outcome.resolvedBaseSha } : {}),
+          })
+          storedOrReusedFrozen = true
+        }
+      }
       if (!outcome.passed) {
+        const frozenPrefix = resolvedBatch.length > 1 && frozenPassedLabels.length > 0
+          ? `Frozen verified patch(es) (keep unchanged to skip re-verification): ${frozenPassedLabels.join(', ')}\n`
+          : ''
         const detail = resolvedBatch.length === 1
           ? outcome.output
-          : `Patch ${i + 1} ("${patch.title}") failed verify:\n${outcome.output}`
+          : `${frozenPrefix}Patch ${i + 1} ("${patch.title}") failed verify:\n${outcome.output}`
         const outputTail = truncateOutput(scrubToolText(detail, currentScrubOpts()), MAX_VERIFY_OUTPUT_CHARS)
         patchVerified = false
         verifiedPatchProposals = []
@@ -3762,6 +3938,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       if (chain.remoteBaseRef && !existingPinnedSha && outcome.resolvedBaseSha)
         batchPinnedBaseCommits.set(chain.remoteBaseRef, outcome.resolvedBaseSha)
+      if (storedOrReusedFrozen)
+        frozenPassedLabels.push(`Patch ${i + 1} ("${patch.title}")`)
       passedOutputs.push(resolvedBatch.length === 1 ? outcome.output : `Patch ${i + 1} ("${patch.title}"):\n${outcome.output}`)
     }
 
@@ -3851,6 +4029,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             verifiedPatchProposals = []
             schedulePendingVerify(event.round)
           }
+          else if (options.requireVerify) {
+            log('[pulld] system: Refusing unverified patch proposal because verification is required and no verify command is configured.')
+          }
           else {
             const policy = validateProposalPolicy(proposal, {
               allowedOutputs,
@@ -3876,6 +4057,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         }
         break
       }
+
+      case 'job.round_ready':
+        claimed = true
+        if (event.round >= currentProposalRound && pendingVerifyRound === event.round)
+          await flushPendingVerify()
+        break
 
       case 'job.verify_result':
         claimed = true
@@ -4358,7 +4545,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const primaryAlreadyBlocked = postReviewProposal !== undefined
       && hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
     if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked && !enforceIncompleteReason) {
-      if (postReviewProposal === undefined || postReviewProposal.findings === undefined || primaryHasUnstructuredReview) {
+      if (securityDiffIncompleteReason) {
+        securityPassIncompleteReason = securityDiffIncompleteReason
+        log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
+      }
+      else if (postReviewProposal === undefined || postReviewProposal.findings === undefined || primaryHasUnstructuredReview) {
         securityPassIncompleteReason = 'primary review emitted no complete structured post_review verdict before required security pass'
         log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
       }
@@ -4382,6 +4573,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
           ...(options.skipSnapshot !== undefined ? { skipSnapshot: options.skipSnapshot } : {}),
           ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
+          ...(hasExplicitMetadataPrDiff
+            ? {
+                metadata: {
+                  prDiff: baseMetadata!.prDiff!,
+                  ...(baseMetadata?.prDiffTruncated === true ? { prDiffTruncated: true } : {}),
+                },
+              }
+            : {}),
           dryRun: true,
           isSecurityPass: true,
           dedicatedSecurityPass: false,
@@ -4430,7 +4629,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           const matchingSecReview = secReviews.length === 1 && secReviews[0]!.prNumber === postReviewProposal.prNumber
             ? secReviews[0]!
             : undefined
-          if (!matchingSecReview || matchingSecReview.findings === undefined) {
+          if (securityRes.value.diffTruncated === true || securityRes.value.diffComplete !== true || securityDiffIncompleteReason !== undefined) {
+            securityPassIncompleteReason = securityDiffIncompleteReason
+              ?? 'dedicated security pass did not verify complete pinned PR diff coverage'
+            log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
+          }
+          else if (!matchingSecReview || matchingSecReview.findings === undefined) {
             securityPassIncompleteReason = secReviews.length > 1
               ? `dedicated security pass emitted ${secReviews.length} post_review proposals instead of one structured verdict`
               : 'dedicated security pass returned no structured post_review verdict for this PR'
@@ -5131,6 +5335,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     verifyRounds,
     proposals: finalProposals,
     published,
+    ...(securityDiffTruncated ? { diffTruncated: true } : {}),
+    ...(securityDiffIncompleteReason === undefined ? { diffComplete: true } : {}),
     ...(autoRepairSummary ? { autoRepair: autoRepairSummary } : {}),
     shouldFail: finalStatus === 'failed'
       || securityPassIncompleteReason !== undefined
@@ -5727,6 +5933,7 @@ export async function runActionFromEnv(
 
   const skipSnapshot = overrides.skipSnapshot ?? (env.INPUT_SKIP_SNAPSHOT === 'true')
   const verifyCommand = overrides.verifyCommand ?? (env.INPUT_VERIFY?.trim() || undefined)
+  const requireVerify = overrides.requireVerify ?? (env.INPUT_REQUIRE_VERIFY?.trim().toLowerCase() === 'true')
   const lazyVerifyDeps = overrides.lazyVerifyDeps ?? (env.INPUT_LAZY_VERIFY_DEPS?.trim().toLowerCase() === 'true')
   const requireBwrap = overrides.requireBwrap ?? (
     env.INPUT_REQUIRE_BWRAP !== undefined && env.INPUT_REQUIRE_BWRAP.trim().length > 0
@@ -5739,15 +5946,41 @@ export async function runActionFromEnv(
   const timeoutSec = overrides.timeoutSec ?? parseOptionalInt(env.INPUT_TIMEOUT_SEC) ?? 900
   const dryRun = overrides.dryRun ?? (env.INPUT_DRY_RUN === 'true')
   const inlineFollowUps = overrides.inlineFollowUps ?? (env.INPUT_INLINE_FOLLOW_UPS === 'true' ? true : undefined)
-  const allowPushToPrBranch = overrides.allowPushToPrBranch ?? (env.INPUT_ALLOW_PUSH_TO_PR_BRANCH === 'true' ? true : undefined)
+  const rawAllowPush = env.INPUT_ALLOW_PUSH_TO_PR_BRANCH?.trim().toLowerCase()
+  const allowPushToPrBranch = overrides.allowPushToPrBranch ?? (
+    rawAllowPush === 'true'
+      ? true
+      : rawAllowPush === 'false'
+        ? false
+        : undefined
+  )
   const autoRepair = overrides.autoRepair ?? (env.INPUT_AUTO_REPAIR === 'true' ? true : undefined)
   const postWorkingComment = overrides.postWorkingComment ?? (env.INPUT_POST_WORKING_COMMENT !== 'false')
   const model = overrides.model ?? (env.INPUT_MODEL?.trim() || undefined)
   const oidcAudience = overrides.oidcAudience ?? (env.INPUT_OIDC_AUDIENCE?.trim() || undefined)
   const relayToken = overrides.relayToken ?? (env.PULLD_CLIENT_TOKEN?.trim() || undefined)
   const githubToken = overrides.githubToken ?? (env.INPUT_GITHUB_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || undefined)
-  const prNumber = overrides.prNumber ?? eventMeta.prNumber
-  const issueNumber = overrides.issueNumber ?? eventMeta.issueNumber
+  const parseOptionalPositiveInt = (raw: string | undefined, label: string): Result<number | undefined, TaskFailure> => {
+    if (!raw || raw.trim().length === 0)
+      return ok(undefined)
+    const trimmed = raw.trim()
+    if (!/^\d+$/.test(trimmed))
+      return err({ _tag: 'Configuration', message: `${label} must be a positive integer.` })
+    const n = Number(trimmed)
+    if (!Number.isSafeInteger(n) || n <= 0)
+      return err({ _tag: 'Configuration', message: `${label} must be a positive integer.` })
+    return ok(n)
+  }
+
+  const inputPrNumberRes = parseOptionalPositiveInt(env.INPUT_PR_NUMBER, 'pr-number')
+  if (inputPrNumberRes._tag === 'Err')
+    return inputPrNumberRes
+  const inputIssueNumberRes = parseOptionalPositiveInt(env.INPUT_ISSUE_NUMBER, 'issue-number')
+  if (inputIssueNumberRes._tag === 'Err')
+    return inputIssueNumberRes
+
+  const prNumber = overrides.prNumber ?? inputPrNumberRes.value ?? eventMeta.prNumber
+  const issueNumber = overrides.issueNumber ?? inputIssueNumberRes.value ?? eventMeta.issueNumber
   const serverUrl = env.GITHUB_SERVER_URL?.trim().replace(/\/+$/, '')
   const runId = env.GITHUB_RUN_ID?.trim()
   const runUrl = overrides.runUrl ?? (serverUrl && repository.trim() && runId ? `${serverUrl}/${repository.trim()}/actions/runs/${runId}` : undefined)
@@ -5823,8 +6056,14 @@ export async function runActionFromEnv(
 
   const smokeOutput = env.INPUT_SMOKE_OUTPUT?.trim()
 
+  const payloadBaseShaForDiff = typeof githubObject(githubObject(eventPayload?.pull_request)?.base)?.sha === 'string'
+    ? (githubObject(githubObject(eventPayload?.pull_request)?.base)!.sha as string).trim()
+    : undefined
   const prDiffContext = !skipSnapshot && prNumber !== undefined
-    ? await buildPullRequestDiffContext(workspaceDir, baseRef)
+    ? await buildPullRequestDiffContext(workspaceDir, baseRef, {
+        ...(payloadBaseShaForDiff ? { baseSha: payloadBaseShaForDiff } : {}),
+        headSha,
+      })
     : {}
   const eventContextJson: JsonObject = {
     ...(eventName ? { eventName } : {}),
@@ -5867,6 +6106,7 @@ export async function runActionFromEnv(
     postWorkingComment,
     ...(inlineFollowUps !== undefined ? { inlineFollowUps } : {}),
     ...(allowPushToPrBranch !== undefined ? { allowPushToPrBranch } : {}),
+    ...(requireVerify ? { requireVerify: true } : {}),
     ...(autoRepair !== undefined ? { autoRepair } : {}),
     ...(eventName ? { eventName } : {}),
     ...(eventPayload ? { eventPayload } : {}),
