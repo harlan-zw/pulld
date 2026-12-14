@@ -36,13 +36,13 @@ export default defineNuxtConfig({
       meta: [
         {
           name: 'description',
-          content: 'Run GitHub Actions pull request reviews on your own machine using your local claude, codex, or ollama. Caged in bwrap, zero CI keys.',
+          content: 'Run GitHub pull request reviews and monitors on your own machine with local claude, codex, or ollama. Zero-knowledge E2EE on relay.pulld.dev or self-host in one command.',
         },
         { name: 'theme-color', content: '#F2EFE8' },
         { property: 'og:title', content: 'Pulldemon | Stop paying for PR bots.' },
         {
           property: 'og:description',
-          content: 'Self-hosted, zero-API-key pull request daemon for GitHub Actions. Bring your own agent providers, isolated in Bubblewrap.',
+          content: 'Zero-API-key pull request daemon for GitHub. 60-second setup on relay.pulld.dev with X25519 E2EE, local web UI, execution lanes, and built-in monitors.',
         },
         { property: 'og:type', content: 'website' },
         { property: 'og:url', content: 'https://pulld.dev/' },

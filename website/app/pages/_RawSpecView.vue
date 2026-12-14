@@ -1,22 +1,21 @@
 <script setup lang="ts">
-const installSpec = `# 1. 30-second local review (no cloud setup)
-pnpm add -g pulldemon
-pulld doctor
-pulld review --base main
-pulld review --pr 42 --post
+const installSpec = `# 1. 60-second zero-infra setup on https://relay.pulld.dev (X25519 + AES-256-GCM E2EE)
+npx pulldemon login
+npx pulldemon init
+npx pulldemon service install
+npx pulldemon ui
 
-# 2. 60-second Plane 1 setup (zero workflow YAML per repo)
-git clone https://github.com/harlan-zw/pulld.git
-cd pulld/relay && pnpm install && pnpm deploy
-export PULLD_RELAY_URL="https://pulld-relay.<subdomain>.workers.dev"
-pulld app create --relay "$PULLD_RELAY_URL" --wrangler-dir .
-pulld init --relay "$PULLD_RELAY_URL"
-pulld start
-pulld doctor --relay "$PULLD_RELAY_URL"
+# 2. Optional: self-host your own Cloudflare Workers + Durable Objects relay (1 command)
+npx pulldemon relay deploy --name pulld-relay --owners <your-github-login>
 
-# 3. Opt-in Plane 2 (GitHub Actions build verify and repair patches)
-pulld onboard owner/repo --relay-url "$PULLD_RELAY_URL" --dry-run
-pulld onboard owner/repo --relay-url "$PULLD_RELAY_URL"`
+# 3. Control execution lanes live (review vs patch)
+pulld status
+pulld pause patch
+pulld resume patch
+
+# 4. Onboard repositories with built-in monitors (monitors.yml@v0)
+pulld onboard owner/repo --relay-url https://relay.pulld.dev --monitors ci-review,dependency-updates,eval-review,security-audit --dir .
+pulld monitors run --repo owner/repo --interval-hours 24 --dry-run`
 
 const fallbackAndLicenseSpec = `# Optional BYO API-key sleep fallback on your Cloudflare Relay (read-only reviews)
 pnpm exec wrangler secret put PULLD_FALLBACK_API_KEY
@@ -50,27 +49,41 @@ export PULLD_LICENSE_KEY="pulld_lic_v1.<payload>.<sig>"
             What it is
           </h1>
           <p class="text-sm leading-relaxed text-chalk/85">
-            Self-hosted pull request review CLI and daemon. Runs your signed-in local claude, codex, opencode, agy, or ollama (OpenAI-compatible HTTP) agent providers inside Bubblewrap (bwrap), macOS Seatbelt, or hardened Docker with zero uploaded provider keys.
+            Local pull request review CLI and daemon. Runs your signed-in local claude, codex, opencode, agy, or ollama (OpenAI-compatible HTTP) agent providers inside Bubblewrap (bwrap), macOS Seatbelt, or hardened Docker with zero uploaded provider keys.
           </p>
         </section>
 
         <section class="p-5 sm:p-6 space-y-2">
           <h2 class="text-xs font-bold uppercase tracking-wider text-hazard">
-            Two-plane architecture
+            Public E2EE relay, self-host, and two-plane architecture
           </h2>
           <ul class="list-disc pl-5 space-y-2 text-sm leading-relaxed text-chalk/85">
-            <li>Plane 1 (Zero-YAML reviews): Private GitHub App sends webhooks to your Cloudflare Relay. Local pulld start dials out over WSS with zero open ports, zero workflow YAML per repo, zero GitHub tokens on your machine, and zero Actions minutes.</li>
-            <li>Plane 2 (Opt-in verify and repair): GitHub Actions (pulld-exec.yml) signs in with OIDC (id-token: write), runs verify inside Bubblewrap, and keeps tool-secrets off your daemon.</li>
+            <li>Zero-knowledge public relay (https://relay.pulld.dev): npx pulldemon login signs in via GitHub OAuth, writes 0600 credentials and an X25519 keypair (~/.config/pulld/e2ee.key), and prints PULLD_PUBLIC_KEY. GitHub Actions seals snapshots with X25519 + HKDF-SHA256 + AES-256-GCM before upload so the relay routes opaque ciphertext only.</li>
+            <li>1-command self-host: Run npx pulldemon relay deploy to deploy your own Cloudflare Workers + Durable Objects relay.</li>
+            <li>Plane 1 (Zero-YAML reviews): Private GitHub App sends webhooks to your Cloudflare Relay. Local daemon dials out over WSS with zero open ports and zero workflow YAML per repo.</li>
+            <li>Plane 2 (Verified patches and monitors): Reusable GitHub Actions workflows (pulld.yml@v0, monitors.yml@v0) sign in with OIDC (id-token: write), run verify inside Bubblewrap, and keep tool-secrets off your daemon.</li>
           </ul>
         </section>
 
         <section class="p-5 sm:p-6 space-y-3">
           <h2 class="text-xs font-bold uppercase tracking-wider text-hazard">
-            Quickstart (local, Plane 1, Plane 2)
+            Quickstart (60s login, init, OS service, local UI, lanes, monitors)
           </h2>
           <div class="rounded-lg border border-white/10 overflow-hidden">
             <CodeBlock :code="installSpec" lang="bash" class="!p-4 !text-[13px]" />
           </div>
+        </section>
+
+        <section class="p-5 sm:p-6 space-y-2">
+          <h2 class="text-xs font-bold uppercase tracking-wider text-hazard">
+            Execution lanes, local UI, and monitors
+          </h2>
+          <ul class="list-disc pl-5 space-y-2 text-sm leading-relaxed text-chalk/85">
+            <li>Execution lanes: ~/.config/pulld/profile.yaml splits fast read-only lanes.review from verified lanes.patch with maxConcurrency, maxJobsPerDay, minPriorityWhenDegraded, and optional opt-in craft skills.</li>
+            <li>Local web UI: npx pulldemon ui starts a loopback-only dashboard at http://127.0.0.1:4319 with per-run bearer token auth to inspect lanes, agent providers, recent jobs, and pause or resume work.</li>
+            <li>Built-in monitors (monitors.yml@v0): ci-review, dependency-updates (with package-release-notes), eval-review, security-audit, plus custom script: monitors with runner-scoped tool-secrets.</li>
+            <li>Laptop wake catch-up: pulld monitors run (or pulld service install --with-catchup) triggers only due workflows safely after wake.</li>
+          </ul>
         </section>
 
         <section class="p-5 sm:p-6 space-y-3">
@@ -94,9 +107,9 @@ export PULLD_LICENSE_KEY="pulld_lic_v1.<payload>.<sig>"
           </h2>
           <ul class="list-disc pl-5 space-y-2 text-sm leading-relaxed text-chalk/85">
             <li>Layer 1: External forks run zero-checkout untrusted mode; base-branch .pulld.yaml and W·C·E verdict gates cannot be weakened by a PR.</li>
-            <li>Layer 2: Plane 1 uses signed GitHub App webhooks; Plane 2 uses OIDC (id-token: write). Daemon dials out over WSS with zero open ports.</li>
+            <li>Layer 2: X25519 + AES-256-GCM snapshot E2EE, signed GitHub App webhooks, OIDC (id-token: write), and outbound WSS with zero open ports.</li>
             <li>Layer 3: Daemon profile blocks edits to protectedPaths and strips PULLD_DAEMON_TOKEN before spawning agent providers.</li>
-            <li>Layer 4: Linux bwrap (--unshare-pid --tmpfs "$HOME"), macOS Seatbelt, or read-only Docker masks ~/.ssh, ~/.config/gh, daemon.env, and local repos.</li>
+            <li>Layer 4: Linux systemd --user + per-job bwrap (--unshare-pid --tmpfs "$HOME"), macOS launchd + Seatbelt, or read-only Docker masks ~/.ssh, ~/.config/gh, ~/.config/pulld/e2ee.key, daemon.env, and local repos.</li>
           </ul>
         </section>
       </div>

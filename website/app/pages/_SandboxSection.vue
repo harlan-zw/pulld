@@ -38,7 +38,8 @@ const homeEntries: HomeEntry[] = [
   { name: 'profile.yaml', perms: '-r--r--r--', visibleInCage: true, note: 'read-only' },
   { name: '.ssh/', perms: 'drwx------', visibleInCage: false, note: 'ENOENT' },
   { name: '.config/gh/', perms: 'drwx------', visibleInCage: false, note: 'ENOENT' },
-  { name: 'daemon.env', perms: '-rw-------', visibleInCage: false, note: 'ENOENT' },
+  { name: '.config/pulld/e2ee.key', perms: '-rw-------', visibleInCage: false, note: 'ENOENT' },
+  { name: '.config/pulld/daemon.env', perms: '-rw-------', visibleInCage: false, note: 'ENOENT' },
   { name: 'local-repos/', perms: 'drwxr-xr-x', visibleInCage: false, note: 'ENOENT' },
 ]
 
@@ -55,7 +56,7 @@ const isCage = computed(() => viewMode.value === 'cage')
             Untrusted PRs never touch your host.
           </h2>
           <p class="text-base sm:text-lg leading-relaxed text-chalk/68">
-            <code class="font-mono text-[15px] text-chalk">--tmpfs "$HOME"</code> replaces your home directory with an empty cage before any agent starts.
+            <code class="font-mono text-[15px] text-chalk">pulld service install</code> isolates every job with per-job <code class="font-mono text-[15px] text-chalk">bwrap</code> on Linux or Seatbelt on macOS. Snapshots on <code class="font-mono text-[15px] text-chalk">relay.pulld.dev</code> decrypt only outside the cage with your local <code class="font-mono text-[15px] text-chalk">0600</code> X25519 key.
           </p>
         </div>
 

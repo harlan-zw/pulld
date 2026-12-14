@@ -5,6 +5,7 @@ import { computed, ref, watch } from 'vue'
 
 type SetupProviderId = ProviderId | 'http'
 type TraceMode = 'healthy' | 'failover' | 'sleep'
+type LaneMode = 'review-only' | 'laptop' | 'server'
 
 const { heroProvider = 'claude' } = defineProps<{
   heroProvider?: ProviderId
@@ -19,7 +20,18 @@ const traceMode = ref<TraceMode>('failover')
 const failoverBeat = ref<1 | 2 | 3>(3)
 const failoverPaused = ref(false)
 const fleetState = ref<'tripped' | 'green'>('tripped')
-const appCreateCmd = 'pulld app create --relay "$PULLD_RELAY_URL"'
+
+const laneMode = ref<LaneMode>('laptop')
+const reviewPaused = ref(false)
+const patchPaused = ref(false)
+
+watch(laneMode, (next) => {
+  reviewPaused.value = false
+  patchPaused.value = next === 'review-only'
+})
+
+const uiCmd = 'npx pulldemon ui'
+const onboardMonitorsCmd = 'pulld onboard owner/repo --relay-url https://relay.pulld.dev --monitors ci-review,dependency-updates,eval-review,security-audit'
 
 useIntervalFn(() => {
   if (traceMode.value !== 'failover' || failoverPaused.value)
@@ -48,10 +60,10 @@ const providerList: ProviderSpec[] = [
     colorClass: 'text-brand-claude',
     label: 'Claude CLI inside bwrap or Seatbelt',
     lang: 'bash',
-    snippet: `claude auth login && pulld doctor
-pulld review --base main
-pulld init --relay "$PULLD_RELAY_URL"
-pulld start`,
+    snippet: `claude auth login && npx pulldemon login
+npx pulldemon init --mode laptop
+npx pulldemon service install
+npx pulldemon ui`,
   },
   {
     id: 'codex',
@@ -59,10 +71,10 @@ pulld start`,
     colorClass: 'text-brand-codex',
     label: 'Codex CLI inside bwrap or Seatbelt',
     lang: 'bash',
-    snippet: `codex login && pulld doctor
-pulld review --base main
-pulld init --relay "$PULLD_RELAY_URL"
-pulld start`,
+    snippet: `codex login && npx pulldemon login
+npx pulldemon init --mode laptop
+npx pulldemon service install
+npx pulldemon ui`,
   },
   {
     id: 'opencode',
@@ -70,10 +82,10 @@ pulld start`,
     colorClass: 'text-brand-opencode',
     label: 'opencode CLI inside bwrap or Seatbelt',
     lang: 'bash',
-    snippet: `opencode && pulld doctor
-pulld review --base main
-pulld init --relay "$PULLD_RELAY_URL"
-pulld start`,
+    snippet: `opencode && npx pulldemon login
+npx pulldemon init --mode laptop
+npx pulldemon service install
+npx pulldemon ui`,
   },
   {
     id: 'ollama',
@@ -84,7 +96,7 @@ pulld start`,
     snippet: `ollama pull qwen2.5-coder:32b
 export OLLAMA_HOST="http://127.0.0.1:11434"
 export OLLAMA_MODEL="qwen2.5-coder:32b"
-pulld doctor && pulld start`,
+npx pulldemon login && npx pulldemon service install`,
   },
   {
     id: 'http',
@@ -95,7 +107,7 @@ pulld doctor && pulld start`,
     snippet: `export PULLD_HTTP_BASE_URL="https://api.example.com/v1"
 export PULLD_HTTP_MODEL="gpt-4.1"
 export PULLD_HTTP_API_KEY="$API_KEY"
-pulld doctor && pulld start`,
+npx pulldemon doctor && npx pulldemon service install`,
   },
   {
     id: 'agy',
@@ -103,12 +115,83 @@ pulld doctor && pulld start`,
     colorClass: 'text-brand-agy',
     label: 'agy CLI inside bwrap or Seatbelt',
     lang: 'bash',
-    snippet: `agy && pulld doctor
-pulld review --base main
-pulld init --relay "$PULLD_RELAY_URL"
-pulld start`,
+    snippet: `agy && npx pulldemon login
+npx pulldemon init --mode laptop
+npx pulldemon service install
+npx pulldemon ui`,
   },
 ]
+
+interface LaneModeSpec {
+  reviewMaxConcurrency: number
+  patchMaxConcurrency: number
+  patchMaxJobsPerDay: number
+  yaml: string
+}
+
+const laneSpecs: Record<LaneMode, LaneModeSpec> = {
+  'review-only': {
+    reviewMaxConcurrency: 2,
+    patchMaxConcurrency: 1,
+    patchMaxJobsPerDay: 0,
+    yaml: `mode: laptop
+allowedLanes:
+  - review
+lanes:
+  review:
+    maxConcurrency: 2
+    allowMcps: false
+    skills: []
+  patch:
+    paused: true
+    maxConcurrency: 1
+    maxJobsPerDay: 0
+    minPriorityWhenDegraded: 50`,
+  },
+  'laptop': {
+    reviewMaxConcurrency: 2,
+    patchMaxConcurrency: 1,
+    patchMaxJobsPerDay: 4,
+    yaml: `mode: laptop
+lanes:
+  review:
+    maxConcurrency: 2
+    allowMcps: false
+    skills: []
+  patch:
+    maxConcurrency: 1
+    maxJobsPerDay: 4
+    minPriorityWhenDegraded: 50
+    skills: []`,
+  },
+  'server': {
+    reviewMaxConcurrency: 3,
+    patchMaxConcurrency: 2,
+    patchMaxJobsPerDay: 10,
+    yaml: `mode: server
+lanes:
+  review:
+    maxConcurrency: 3
+    allowMcps: false
+    skills: []
+  patch:
+    maxConcurrency: 2
+    maxJobsPerDay: 10
+    minPriorityWhenDegraded: 50
+    skills: []`,
+  },
+}
+
+const currentLaneSpec = computed(() => laneSpecs[laneMode.value])
+const laneControlCmd = computed(() => {
+  if (reviewPaused.value && patchPaused.value)
+    return 'pulld resume all'
+  if (patchPaused.value)
+    return 'pulld resume patch'
+  if (reviewPaused.value)
+    return 'pulld resume review'
+  return 'pulld pause patch'
+})
 
 const activeSpec = computed(() => providerList.find(p => p.id === selectedProvider.value) ?? providerList[0]!)
 const isFailover = computed(() => traceMode.value === 'failover')
@@ -185,26 +268,9 @@ const ciRuns = computed(() =>
     : ['pass', 'pass', 'pass', 'pass', 'pass', 'pass'],
 )
 
-const d1Bars = computed(() =>
-  isFleetTripped.value
-    ? [
-        { h: 46, over: false },
-        { h: 58, over: false },
-        { h: 50, over: false },
-        { h: 94, over: true },
-        { h: 64, over: false },
-      ]
-    : [
-        { h: 38, over: false },
-        { h: 48, over: false },
-        { h: 42, over: false },
-        { h: 54, over: false },
-        { h: 46, over: false },
-      ],
-)
-
 const { copy: copySnippet, copied: snippetCopied } = useClipboard()
-const { copy: copyAppCreate, copied: appCreateCopied } = useClipboard({ source: appCreateCmd })
+const { copy: copyUiCmd, copied: uiCmdCopied } = useClipboard({ source: uiCmd })
+const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ source: onboardMonitorsCmd })
 </script>
 
 <template>
@@ -380,7 +446,7 @@ const { copy: copyAppCreate, copied: appCreateCopied } = useClipboard({ source: 
               </div>
               <div class="flex gap-3">
                 <span class="text-chalk/35 select-none shrink-0">14:02:18</span>
-                <span class="text-mint font-semibold">✓ pnpm check exited 0 (0 findings)</span>
+                <span class="text-mint font-semibold">pnpm check exited 0 (0 findings)</span>
               </div>
             </template>
 
@@ -390,25 +456,25 @@ const { copy: copyAppCreate, copied: appCreateCopied } = useClipboard({ source: 
                 :class="failoverBeat >= 2 ? 'opacity-100' : 'opacity-30'"
               >
                 <span class="text-chalk/35 select-none shrink-0">14:02:05</span>
-                <span class="text-hazard font-semibold">⚠ claude returned 429. Handing task attempt to codex.</span>
+                <span class="text-hazard font-semibold">claude returned 429. Handing task attempt to codex.</span>
               </div>
               <div
                 class="flex gap-3 transition-opacity duration-300"
                 :class="failoverBeat >= 3 ? 'opacity-100' : 'opacity-30'"
               >
                 <span class="text-chalk/35 select-none shrink-0">14:02:21</span>
-                <span class="text-mint font-semibold">✓ codex finished SQLite #418 (0 findings)</span>
+                <span class="text-mint font-semibold">codex finished SQLite #418 (0 findings)</span>
               </div>
             </template>
 
             <template v-else>
               <div class="flex gap-3">
                 <span class="text-chalk/35 select-none shrink-0">02:14:01</span>
-                <span class="text-hazard font-semibold">⚠ Local daemon offline. Routing read-only review via PULLD_FALLBACK_API_KEY.</span>
+                <span class="text-hazard font-semibold">Local daemon offline. Routing read-only review via PULLD_FALLBACK_API_KEY.</span>
               </div>
               <div class="flex gap-3">
                 <span class="text-chalk/35 select-none shrink-0">02:14:15</span>
-                <span class="text-mint font-semibold">✓ Completed via Worker sleep fallback (anthropic, 1/20 hourly budget)</span>
+                <span class="text-mint font-semibold">Completed via Worker sleep fallback (anthropic, 1/20 hourly budget)</span>
               </div>
             </template>
           </div>
@@ -452,7 +518,7 @@ const { copy: copyAppCreate, copied: appCreateCopied } = useClipboard({ source: 
                 <span class="font-mono text-xs text-chalk/60 truncate">{{ activeSpec.label }}</span>
                 <button
                   type="button"
-                  class="shrink-0 min-h-9 px-3 rounded-md border font-mono text-xs font-semibold cursor-pointer transition-colors"
+                  class="shrink-0 min-h-11 sm:min-h-9 px-3 rounded-md border font-mono text-xs font-semibold cursor-pointer transition-colors"
                   :class="snippetCopied
                     ? 'border-mint/50 bg-mint text-obsidian'
                     : 'border-white/15 bg-white/[0.04] text-chalk/88 hover:border-white/32 hover:text-white'"
@@ -468,16 +534,16 @@ const { copy: copyAppCreate, copied: appCreateCopied } = useClipboard({ source: 
           <div class="border-t border-ink/10 bg-chalk-card/70 px-6 sm:px-7 py-4 flex flex-wrap items-center justify-between gap-3">
             <div class="flex items-center gap-2 font-mono text-[13px] text-ink min-w-0">
               <span class="text-brand-codex font-bold select-none">$</span>
-              <code class="truncate font-semibold">{{ appCreateCmd }}</code>
+              <code class="truncate font-semibold">{{ uiCmd }}</code>
             </div>
 
             <div class="flex items-center gap-3 shrink-0">
               <button
                 type="button"
-                class="min-h-9 px-3 rounded-md border border-ink/18 bg-white hover:border-ink/45 font-mono text-xs font-bold text-ink cursor-pointer transition-colors"
-                @click="copyAppCreate()"
+                class="min-h-11 sm:min-h-9 px-3 rounded-md border border-ink/18 bg-white hover:border-ink/45 font-mono text-xs font-bold text-ink cursor-pointer transition-colors"
+                @click="copyUiCmd()"
               >
-                {{ appCreateCopied ? 'Copied' : 'Copy' }}
+                {{ uiCmdCopied ? 'Copied' : 'Copy' }}
               </button>
               <a
                 href="https://github.com/harlan-zw/pulld/blob/main/docs/guides/sandbox.md"
@@ -488,7 +554,7 @@ const { copy: copyAppCreate, copied: appCreateCopied } = useClipboard({ source: 
                 Sandbox guide →
               </a>
               <a
-                href="https://github.com/harlan-zw/pulld#set-up-a-private-github-app-plane-1"
+                href="https://github.com/harlan-zw/pulld#60-second-quickstart-zero-infra"
                 target="_blank"
                 rel="noopener"
                 class="font-mono text-xs font-bold text-ink underline underline-offset-4 hover:text-vermilion-aa"
@@ -500,22 +566,146 @@ const { copy: copyAppCreate, copied: appCreateCopied } = useClipboard({ source: 
         </div>
       </div>
 
-      <!-- Built-in Routines: ONE Unified Hairline Hardware Rack -->
-      <div id="automations" class="pt-14 border-t border-white/10 space-y-7">
+      <!-- Execution Lanes & Local Dashboard (127.0.0.1:4319) -->
+      <div id="lanes" class="pt-14 border-t border-white/10 space-y-7">
         <div class="flex flex-wrap items-end justify-between gap-5">
           <div class="max-w-2xl space-y-2">
             <h3 class="text-2xl sm:text-3xl font-extrabold tracking-tight text-chalk text-balance">
-              Built-in routines. Zero tokens on clean runs.
+              Separate fast reviews from verified patches.
             </h3>
             <p class="text-base leading-relaxed text-chalk/68">
-              Pre-flight gates run free in GitHub Actions and keep tool secrets off your machine.
+              Configure <code class="font-mono text-[14px] text-chalk">lanes.review</code> and <code class="font-mono text-[14px] text-chalk">lanes.patch</code> in <code class="font-mono text-[14px] text-chalk">profile.yaml</code>. Inspect or pause lanes live in the loopback-only <code class="font-mono text-[14px] text-chalk">127.0.0.1:4319</code> UI or with <code class="font-mono text-[14px] text-chalk">pulld status</code>.
             </p>
           </div>
 
           <div
             class="inline-flex rounded-md bg-white/[0.05] border border-white/10 p-0.5"
             role="tablist"
-            aria-label="Fleet pre-flight state"
+            aria-label="Execution lane mode"
+          >
+            <button
+              v-for="mode in (['review-only', 'laptop', 'server'] as LaneMode[])"
+              :key="mode"
+              type="button"
+              role="tab"
+              :aria-selected="laneMode === mode"
+              class="min-h-11 sm:min-h-9 px-3 rounded-sm font-mono text-xs font-semibold cursor-pointer transition-colors"
+              :class="laneMode === mode ? 'bg-chalk text-ink' : 'text-chalk/65 hover:text-chalk'"
+              @click="laneMode = mode"
+            >
+              {{ mode }}
+            </button>
+          </div>
+        </div>
+
+        <div class="grid lg:grid-cols-[0.95fr_1.05fr] gap-6 items-stretch">
+          <!-- Left: profile.yaml lanes config -->
+          <div class="pulld-instrument flex flex-col justify-between min-w-0">
+            <div class="pulld-instrument-bar">
+              <div class="flex items-center gap-2 font-mono text-[13px]">
+                <span class="text-chalk font-semibold">~/.config/pulld/profile.yaml</span>
+              </div>
+              <span class="font-mono text-xs text-chalk/50">pulld init --mode {{ laneMode }}</span>
+            </div>
+            <CodeBlock :code="currentLaneSpec.yaml" lang="yaml" class="flex-1 !py-4 !px-5 !text-[13px]" />
+          </div>
+
+          <!-- Right: Interactive Local Dashboard Preview (127.0.0.1:4319) -->
+          <div class="pulld-instrument flex flex-col justify-between min-w-0">
+            <div class="pulld-instrument-bar">
+              <div class="flex items-center gap-2.5 font-mono text-[13px]">
+                <span class="size-2 rounded-full bg-mint pulld-pulse-dot" aria-hidden="true" />
+                <span class="text-chalk font-semibold">http://127.0.0.1:4319</span>
+                <span class="text-chalk/45">loopback only</span>
+              </div>
+              <span class="font-mono text-xs text-mint">pulld ui</span>
+            </div>
+
+            <div class="p-5 space-y-4 bg-terminal flex-1 flex flex-col justify-between">
+              <div class="grid sm:grid-cols-2 gap-3.5">
+                <!-- Review lane card -->
+                <div class="rounded-lg border border-white/10 bg-panel p-4 space-y-3">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-mono text-sm font-bold text-chalk">lanes.review</span>
+                    <span
+                      class="font-mono text-xs font-semibold"
+                      :class="reviewPaused ? 'text-hazard' : 'text-mint'"
+                    >
+                      {{ reviewPaused ? 'paused' : 'active' }}
+                    </span>
+                  </div>
+                  <div class="font-mono text-xs text-chalk/65 space-y-1">
+                    <div>maxConcurrency: <span class="text-chalk">{{ currentLaneSpec.reviewMaxConcurrency }}</span></div>
+                    <div>allowMcps: <span class="text-chalk">false</span></div>
+                  </div>
+                  <button
+                    type="button"
+                    class="w-full min-h-11 sm:min-h-9 rounded-md border font-mono text-xs font-semibold cursor-pointer transition-colors"
+                    :class="reviewPaused
+                      ? 'border-mint/50 bg-mint text-obsidian'
+                      : 'border-white/15 bg-white/[0.04] text-chalk hover:border-white/35'"
+                    @click="reviewPaused = !reviewPaused"
+                  >
+                    {{ reviewPaused ? 'Resume review lane' : 'Pause review lane' }}
+                  </button>
+                </div>
+
+                <!-- Patch lane card -->
+                <div class="rounded-lg border border-white/10 bg-panel p-4 space-y-3">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-mono text-sm font-bold text-chalk">lanes.patch</span>
+                    <span
+                      class="font-mono text-xs font-semibold"
+                      :class="patchPaused ? 'text-hazard' : 'text-mint'"
+                    >
+                      {{ patchPaused ? 'paused' : 'active' }}
+                    </span>
+                  </div>
+                  <div class="font-mono text-xs text-chalk/65 space-y-1">
+                    <div>maxConcurrency: <span class="text-chalk">{{ currentLaneSpec.patchMaxConcurrency }}</span></div>
+                    <div>maxJobsPerDay: <span class="text-chalk">{{ currentLaneSpec.patchMaxJobsPerDay }}</span></div>
+                  </div>
+                  <button
+                    type="button"
+                    class="w-full min-h-11 sm:min-h-9 rounded-md border font-mono text-xs font-semibold cursor-pointer transition-colors"
+                    :class="patchPaused
+                      ? 'border-mint/50 bg-mint text-obsidian'
+                      : 'border-white/15 bg-white/[0.04] text-chalk hover:border-white/35'"
+                    @click="patchPaused = !patchPaused"
+                  >
+                    {{ patchPaused ? 'Resume patch lane' : 'Pause patch lane' }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="rounded-md border border-white/10 bg-bar px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
+                <div class="flex items-center gap-2 text-chalk">
+                  <span class="text-mint font-bold select-none">$</span>
+                  <span>{{ laneControlCmd }}</span>
+                </div>
+                <span class="text-chalk/50">0600 Unix control socket</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Built-in Monitors: ONE Unified Hairline Hardware Rack -->
+      <div id="monitors" class="pt-14 border-t border-white/10 space-y-7">
+        <div class="flex flex-wrap items-end justify-between gap-5">
+          <div class="max-w-2xl space-y-2">
+            <h3 class="text-2xl sm:text-3xl font-extrabold tracking-tight text-chalk text-balance">
+              Built-in monitors. Zero tokens on clean runs.
+            </h3>
+            <p class="text-base leading-relaxed text-chalk/68">
+              Scheduled monitors run through <code class="font-mono text-[14px] text-chalk">monitors.yml@v0</code> in GitHub Actions and keep <code class="font-mono text-[14px] text-chalk">tool-secrets</code> off your daemon. Catch up safely after laptop wake with <code class="font-mono text-[14px] text-chalk">pulld monitors run</code>.
+            </p>
+          </div>
+
+          <div
+            class="inline-flex rounded-md bg-white/[0.05] border border-white/10 p-0.5"
+            role="tablist"
+            aria-label="Monitor pre-flight state"
           >
             <button
               type="button"
@@ -541,179 +731,179 @@ const { copy: copyAppCreate, copied: appCreateCopied } = useClipboard({ source: 
         </div>
 
         <!-- Single unified 3x2 hairline instrument rack -->
-        <div class="pulld-instrument grid sm:grid-cols-2 lg:grid-cols-3 bg-panel">
-          <!-- 1. ci-review -->
-          <div class="p-5 sm:p-6 border-b border-white/10 sm:border-r flex flex-col justify-between gap-4">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2.5 font-mono text-sm font-bold text-chalk">
-                <UIcon name="i-simple-icons-githubactions" class="size-4.5 text-brand-ghactions shrink-0" aria-hidden="true" />
-                <span>ci-review</span>
-              </div>
-              <span
-                class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold"
-                :class="isFleetTripped ? 'text-hazard' : 'text-chalk/45'"
-              >
-                <span class="size-2 rounded-full" :class="isFleetTripped ? 'bg-hazard pulld-pulse-dot' : 'bg-mint/70'" aria-hidden="true" />
-                {{ isFleetTripped ? 'Wakes' : '0 tokens' }}
-              </span>
-            </div>
-
-            <div class="grid grid-cols-6 gap-1.5" aria-hidden="true">
-              <div
-                v-for="(state, i) in ciRuns"
-                :key="i"
-                class="h-8 rounded-md border flex items-center justify-center transition-colors"
-                :class="state === 'fail'
-                  ? 'border-vermilion/60 bg-vermilion/20 text-vermilion-soft'
-                  : 'border-mint/25 bg-mint/10 text-mint'"
-              >
-                <UIcon :name="state === 'fail' ? 'i-lucide-x' : 'i-lucide-check'" class="size-3.5" />
-              </div>
-            </div>
-          </div>
-
-          <!-- 2. sentry -->
-          <div class="p-5 sm:p-6 border-b border-white/10 lg:border-r flex flex-col justify-between gap-4">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2.5 font-mono text-sm font-bold text-chalk">
-                <UIcon name="i-simple-icons-sentry" class="size-4.5 text-brand-sentry shrink-0" aria-hidden="true" />
-                <span>sentry</span>
-              </div>
-              <span
-                class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold"
-                :class="isFleetTripped ? 'text-hazard' : 'text-chalk/45'"
-              >
-                <span class="size-2 rounded-full" :class="isFleetTripped ? 'bg-hazard pulld-pulse-dot' : 'bg-mint/70'" aria-hidden="true" />
-                {{ isFleetTripped ? '2 open' : '0 tokens' }}
-              </span>
-            </div>
-
-            <div class="rounded-md border border-white/10 bg-terminal px-3 py-2 flex items-center justify-between gap-2 font-mono text-xs">
-              <span class="inline-flex items-center gap-1.5 text-chalk/80 truncate">
-                <UIcon name="i-lucide-lock" class="size-3.5 text-mint shrink-0" aria-hidden="true" />
-                <span class="truncate">SENTRY_AUTH_TOKEN</span>
-              </span>
-              <span class="text-mint shrink-0">runner</span>
-            </div>
-          </div>
-
-          <!-- 3. seo + vitals -->
-          <div class="p-5 sm:p-6 border-b border-white/10 sm:border-r lg:border-r-0 flex flex-col justify-between gap-4">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2.5 font-mono text-sm font-bold text-chalk">
-                <UIcon name="i-simple-icons-lighthouse" class="size-4.5 text-brand-lighthouse shrink-0" aria-hidden="true" />
-                <span>seo + vitals</span>
-              </div>
-              <span
-                class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold"
-                :class="isFleetTripped ? 'text-hazard' : 'text-chalk/45'"
-              >
-                <span class="size-2 rounded-full" :class="isFleetTripped ? 'bg-hazard pulld-pulse-dot' : 'bg-mint/70'" aria-hidden="true" />
-                {{ isFleetTripped ? 'Wakes' : '0 tokens' }}
-              </span>
-            </div>
-
-            <div class="grid grid-cols-3 gap-2 font-mono text-xs">
-              <div
-                class="rounded-md border px-2.5 py-1.5 transition-colors"
-                :class="isFleetTripped ? 'border-vermilion/50 bg-vermilion/14' : 'border-white/10 bg-terminal'"
-              >
-                <div class="text-chalk/45">LCP</div>
-                <div class="font-bold" :class="isFleetTripped ? 'text-vermilion-soft' : 'text-mint'">
-                  {{ isFleetTripped ? '3.4s' : '1.7s' }}
+        <div class="pulld-instrument bg-panel">
+          <div class="grid sm:grid-cols-2 lg:grid-cols-3">
+            <!-- 1. ci-review -->
+            <div class="p-5 sm:p-6 border-b border-white/10 sm:border-r flex flex-col justify-between gap-4">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2.5 font-mono text-sm font-bold text-chalk">
+                  <UIcon name="i-simple-icons-githubactions" class="size-4.5 text-brand-ghactions shrink-0" aria-hidden="true" />
+                  <span>ci-review</span>
                 </div>
-              </div>
-              <div class="rounded-md border border-white/10 bg-terminal px-2.5 py-1.5">
-                <div class="text-chalk/45">INP</div>
-                <div class="font-bold text-mint">88ms</div>
-              </div>
-              <div class="rounded-md border border-white/10 bg-terminal px-2.5 py-1.5">
-                <div class="text-chalk/45">CLS</div>
-                <div class="font-bold text-mint">0.02</div>
-              </div>
-            </div>
-          </div>
-
-          <!-- 4. deps -->
-          <div class="p-5 sm:p-6 border-b lg:border-b-0 border-white/10 lg:border-r flex flex-col justify-between gap-4">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2.5 font-mono text-sm font-bold text-chalk">
-                <UIcon name="i-simple-icons-pnpm" class="size-4.5 text-brand-pnpm shrink-0" aria-hidden="true" />
-                <span>deps</span>
-              </div>
-              <span
-                class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold"
-                :class="isFleetTripped ? 'text-hazard' : 'text-chalk/45'"
-              >
-                <span class="size-2 rounded-full" :class="isFleetTripped ? 'bg-hazard pulld-pulse-dot' : 'bg-mint/70'" aria-hidden="true" />
-                {{ isFleetTripped ? '2 PRs' : '0 tokens' }}
-              </span>
-            </div>
-
-            <div class="space-y-1.5 font-mono text-xs">
-              <div class="rounded-md border border-white/10 bg-terminal px-3 py-1.5 flex items-center justify-between text-chalk/80">
-                <span>minor + patch</span>
-                <span :class="isFleetTripped ? 'text-hazard' : 'text-mint'">
-                  {{ isFleetTripped ? 'PR #1' : 'current' }}
+                <span
+                  class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold"
+                  :class="isFleetTripped ? 'text-hazard' : 'text-chalk/45'"
+                >
+                  <span class="size-2 rounded-full" :class="isFleetTripped ? 'bg-hazard pulld-pulse-dot' : 'bg-mint/70'" aria-hidden="true" />
+                  {{ isFleetTripped ? 'Wakes' : '0 tokens' }}
                 </span>
               </div>
-              <div class="rounded-md border border-dashed border-white/12 bg-terminal/50 px-3 py-1.5 flex items-center justify-between text-chalk/48 ml-3">
-                <span>majors stacked</span>
-                <span>{{ isFleetTripped ? 'PR #2' : '0' }}</span>
+
+              <div class="grid grid-cols-6 gap-1.5" aria-hidden="true">
+                <div
+                  v-for="(state, i) in ciRuns"
+                  :key="i"
+                  class="h-8 rounded-md border flex items-center justify-center transition-colors"
+                  :class="state === 'fail'
+                    ? 'border-vermilion/60 bg-vermilion/20 text-vermilion-soft'
+                    : 'border-mint/25 bg-mint/10 text-mint'"
+                >
+                  <UIcon :name="state === 'fail' ? 'i-lucide-x' : 'i-lucide-check'" class="size-3.5" />
+                </div>
+              </div>
+            </div>
+
+            <!-- 2. dependency-updates -->
+            <div class="p-5 sm:p-6 border-b border-white/10 lg:border-r flex flex-col justify-between gap-4">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2.5 font-mono text-sm font-bold text-chalk">
+                  <UIcon name="i-simple-icons-pnpm" class="size-4.5 text-brand-pnpm shrink-0" aria-hidden="true" />
+                  <span>dependency-updates</span>
+                </div>
+                <span
+                  class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold"
+                  :class="isFleetTripped ? 'text-hazard' : 'text-chalk/45'"
+                >
+                  <span class="size-2 rounded-full" :class="isFleetTripped ? 'bg-hazard pulld-pulse-dot' : 'bg-mint/70'" aria-hidden="true" />
+                  {{ isFleetTripped ? '2 PRs' : '0 tokens' }}
+                </span>
+              </div>
+
+              <div class="space-y-1.5 font-mono text-xs">
+                <div class="rounded-md border border-white/10 bg-terminal px-3 py-1.5 flex items-center justify-between text-chalk/80">
+                  <span>minor + patch</span>
+                  <span :class="isFleetTripped ? 'text-hazard' : 'text-mint'">
+                    {{ isFleetTripped ? 'PR #1' : 'current' }}
+                  </span>
+                </div>
+                <div class="rounded-md border border-dashed border-white/12 bg-terminal/50 px-3 py-1.5 flex items-center justify-between text-chalk/55 ml-3">
+                  <span>package-release-notes</span>
+                  <span>{{ isFleetTripped ? 'PR #2' : '0' }}</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 3. eval-review -->
+            <div class="p-5 sm:p-6 border-b border-white/10 sm:border-r lg:border-r-0 flex flex-col justify-between gap-4">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2.5 font-mono text-sm font-bold text-chalk">
+                  <UIcon name="i-lucide-sliders-horizontal" class="size-4.5 text-hazard shrink-0" aria-hidden="true" />
+                  <span>eval-review</span>
+                </div>
+                <span
+                  class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold"
+                  :class="isFleetTripped ? 'text-hazard' : 'text-chalk/45'"
+                >
+                  <span class="size-2 rounded-full" :class="isFleetTripped ? 'bg-hazard pulld-pulse-dot' : 'bg-mint/70'" aria-hidden="true" />
+                  {{ isFleetTripped ? 'Drift' : '0 tokens' }}
+                </span>
+              </div>
+
+              <div class="rounded-md border border-white/10 bg-terminal px-3 py-2 flex items-center justify-between gap-2 font-mono text-xs">
+                <span class="text-chalk/75 truncate">dismissed findings replay</span>
+                <span :class="isFleetTripped ? 'text-hazard' : 'text-mint'" class="shrink-0">
+                  {{ isFleetTripped ? 'preset tune' : 'in bounds' }}
+                </span>
+              </div>
+            </div>
+
+            <!-- 4. security-audit -->
+            <div class="p-5 sm:p-6 border-b lg:border-b-0 border-white/10 lg:border-r flex flex-col justify-between gap-4">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2.5 font-mono text-sm font-bold text-chalk">
+                  <UIcon name="i-lucide-shield-alert" class="size-4.5 text-vermilion-soft shrink-0" aria-hidden="true" />
+                  <span>security-audit</span>
+                </div>
+                <span
+                  class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold"
+                  :class="isFleetTripped ? 'text-hazard' : 'text-chalk/45'"
+                >
+                  <span class="size-2 rounded-full" :class="isFleetTripped ? 'bg-hazard pulld-pulse-dot' : 'bg-mint/70'" aria-hidden="true" />
+                  {{ isFleetTripped ? '1 advisory' : '0 tokens' }}
+                </span>
+              </div>
+
+              <div class="rounded-md border border-white/10 bg-terminal px-3 py-2 flex items-center justify-between gap-2 font-mono text-xs">
+                <span class="text-chalk/75 truncate">GH_TOKEN only</span>
+                <span :class="isFleetTripped ? 'text-vermilion-soft' : 'text-mint'" class="shrink-0">
+                  {{ isFleetTripped ? 'fix PR' : 'clean' }}
+                </span>
+              </div>
+            </div>
+
+            <!-- 5. custom script: -->
+            <div class="p-5 sm:p-6 border-b sm:border-b-0 border-white/10 sm:border-r flex flex-col justify-between gap-4">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2.5 font-mono text-sm font-bold text-chalk">
+                  <UIcon name="i-simple-icons-sentry" class="size-4.5 text-brand-sentry shrink-0" aria-hidden="true" />
+                  <span>custom script:</span>
+                </div>
+                <span
+                  class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold"
+                  :class="isFleetTripped ? 'text-hazard' : 'text-chalk/45'"
+                >
+                  <span class="size-2 rounded-full" :class="isFleetTripped ? 'bg-hazard pulld-pulse-dot' : 'bg-mint/70'" aria-hidden="true" />
+                  {{ isFleetTripped ? '2 open' : '0 tokens' }}
+                </span>
+              </div>
+
+              <div class="rounded-md border border-white/10 bg-terminal px-3 py-2 flex items-center justify-between gap-2 font-mono text-xs">
+                <span class="inline-flex items-center gap-1.5 text-chalk/80 truncate">
+                  <UIcon name="i-lucide-lock" class="size-3.5 text-mint shrink-0" aria-hidden="true" />
+                  <span class="truncate">tool-secrets: SENTRY, D1</span>
+                </span>
+                <span class="text-mint shrink-0">runner</span>
+              </div>
+            </div>
+
+            <!-- 6. pulld monitors run -->
+            <div class="p-5 sm:p-6 flex flex-col justify-between gap-4">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2.5 font-mono text-sm font-bold text-chalk">
+                  <PulldemonMark :size="18" class="text-hazard shrink-0" />
+                  <span>pulld monitors run</span>
+                </div>
+                <span class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-mint">
+                  <span class="size-2 rounded-full bg-mint" aria-hidden="true" />
+                  wake safe
+                </span>
+              </div>
+
+              <div class="rounded-md border border-white/10 bg-terminal px-3 py-2 font-mono text-xs flex items-center gap-1.5">
+                <span class="text-mint font-bold">$</span>
+                <span :class="isFleetTripped ? 'text-hazard' : 'text-mint'" class="truncate">
+                  {{ isFleetTripped ? 'dispatched 2 due workflows' : '0 due (interval 24h)' }}
+                </span>
+                <span class="inline-block w-1.5 h-3.5 bg-mint pulld-caret shrink-0" aria-hidden="true" />
               </div>
             </div>
           </div>
 
-          <!-- 5. d1 + perf -->
-          <div class="p-5 sm:p-6 border-b sm:border-b-0 border-white/10 sm:border-r flex flex-col justify-between gap-4">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2.5 font-mono text-sm font-bold text-chalk">
-                <UIcon name="i-simple-icons-cloudflare" class="size-4.5 text-brand-cloudflare shrink-0" aria-hidden="true" />
-                <span>d1 + perf</span>
-              </div>
-              <span
-                class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold"
-                :class="isFleetTripped ? 'text-hazard' : 'text-chalk/45'"
-              >
-                <span class="size-2 rounded-full" :class="isFleetTripped ? 'bg-hazard pulld-pulse-dot' : 'bg-mint/70'" aria-hidden="true" />
-                {{ isFleetTripped ? 'over budget' : '0 tokens' }}
-              </span>
+          <div class="border-t border-white/10 bg-bar px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-2 font-mono text-xs text-chalk min-w-0 max-w-full">
+              <span class="text-mint font-bold select-none shrink-0">$</span>
+              <code class="truncate">{{ onboardMonitorsCmd }}</code>
             </div>
-
-            <div class="relative h-12 flex items-end gap-2 pt-2.5" aria-hidden="true">
-              <div class="absolute inset-x-0 top-3 border-t border-dashed border-hazard/55" />
-              <div
-                v-for="(bar, i) in d1Bars"
-                :key="i"
-                class="flex-1 rounded-t-sm border transition-all duration-300"
-                :class="bar.over
-                  ? 'bg-hazard/45 border-hazard'
-                  : 'bg-mint/35 border-mint/50'"
-                :style="{ height: `${bar.h}%` }"
-              />
-            </div>
-          </div>
-
-          <!-- 6. pulld digest -->
-          <div class="p-5 sm:p-6 flex flex-col justify-between gap-4">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2.5 font-mono text-sm font-bold text-chalk">
-                <PulldemonMark :size="18" class="text-hazard shrink-0" />
-                <span>pulld digest</span>
-              </div>
-              <span class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-mint">
-                <span class="size-2 rounded-full bg-mint" aria-hidden="true" />
-                0 LLM
-              </span>
-            </div>
-
-            <div class="rounded-md border border-white/10 bg-terminal px-3 py-2 font-mono text-xs flex items-center gap-1.5">
-              <span class="text-mint font-bold">$</span>
-              <span :class="isFleetTripped ? 'text-hazard' : 'text-mint'" class="truncate">
-                {{ isFleetTripped ? '5 woke (8 repos)' : '0 blocked (8 repos)' }}
-              </span>
-              <span class="inline-block w-1.5 h-3.5 bg-mint pulld-caret shrink-0" aria-hidden="true" />
-            </div>
+            <button
+              type="button"
+              class="shrink-0 min-h-11 sm:min-h-9 px-3 rounded-md border font-mono text-xs font-semibold cursor-pointer transition-colors"
+              :class="monitorsCmdCopied
+                ? 'border-mint/50 bg-mint text-obsidian'
+                : 'border-white/15 bg-white/[0.04] text-chalk/85 hover:border-white/35 hover:text-white'"
+              @click="copyMonitorsCmd()"
+            >
+              {{ monitorsCmdCopied ? 'Copied' : 'Copy' }}
+            </button>
           </div>
         </div>
       </div>
