@@ -1,4 +1,4 @@
-import type { AutomationContext, AutomationScriptReturn } from '../automation.ts'
+import type { AutomationContext, AutomationGhClient, AutomationScriptReturn } from '../automation.ts'
 import { createHash } from 'node:crypto'
 
 export const secrets = [] as const
@@ -24,18 +24,15 @@ export interface SecurityAlertSummary {
 
 export interface SecuritySourceCoverage {
   readonly source: SecurityAlertSource
-  readonly status: 'ok' | 'disabled' | 'error'
+  readonly status: 'ok' | 'disabled' | 'denied' | 'error'
   readonly openCount: number
+  readonly truncated?: boolean
   readonly reason?: string
 }
 
 interface SecurityToolContext {
   readonly repository?: string
-  readonly githubToken?: string
-  readonly env?: Readonly<Record<string, string>>
-  readonly scriptEnv?: Readonly<Record<string, string>>
-  readonly fetch?: typeof globalThis.fetch
-  readonly signal?: AbortSignal
+  readonly gh?: AutomationGhClient
 }
 
 const ALL_SOURCES: readonly SecurityAlertSource[] = ['dependabot', 'code-scanning', 'secret-scanning']
@@ -43,7 +40,7 @@ const DEFAULT_MIN_SEVERITY: SecuritySeverity = 'high'
 const DEFAULT_COOLDOWN_DAYS = 7
 const DAY_MS = 86_400_000
 const MAX_ALERTS_IN_CONTEXT = 20
-const DEFAULT_GITHUB_API = 'https://api.github.com'
+const MAX_ALERT_PAGES = 5
 const FINGERPRINT_MARKER_KEY = 'security-fingerprint'
 
 const SEVERITY_RANK: Readonly<Record<SecuritySeverity, number>> = {
@@ -245,8 +242,12 @@ function parseCooldownDays(raw: string | undefined): number {
   return Math.min(90, Math.round(parsed))
 }
 
-function isFeatureDisabledError(message: string): boolean {
-  return /\b(?:403|404)\b|not enabled|must be enabled|disabled for this repository|advanced security must be enabled|resource not accessible/i.test(message)
+function classifySourceError(message: string): 'disabled' | 'denied' | 'error' {
+  if (/not enabled|must be enabled|disabled for this repository|advanced security must be enabled|alerts are disabled|secret scanning is disabled|no analysis found/i.test(message))
+    return 'disabled'
+  if (/\b(?:401|403)\b|resource not accessible|must have .* permission|forbidden/i.test(message))
+    return 'denied'
+  return 'error'
 }
 
 function extractStateMarkerValue(body: string, key: string): string | null {
@@ -258,7 +259,7 @@ function extractStateMarkerValue(body: string, key: string): string | null {
 function formatCoverageLine(coverage: readonly SecuritySourceCoverage[]): string {
   return coverage
     .map(item => item.status === 'ok'
-      ? `${item.source}: ${item.openCount} open`
+      ? `${item.source}: ${item.openCount} open${item.truncated ? ' (truncated)' : ''}`
       : `${item.source}: ${item.status}`)
     .join(' · ')
 }
@@ -269,6 +270,14 @@ function parseRepoSlug(repo: string | undefined): { owner: string, name: string 
   if (parts.length !== 2 || !parts[0] || !parts[1] || !/^[\w.-]+$/.test(parts[0]) || !/^[\w.-]+$/.test(parts[1]))
     return null
   return { owner: parts[0], name: parts[1] }
+}
+
+function isPreviouslyReported(body: string, alert: SecurityAlertSummary): boolean {
+  if (!body)
+    return false
+  return body.includes(`${alert.source}#${alert.number}`)
+    || body.includes(alert.identifier)
+    || (alert.htmlUrl.length > 0 && body.includes(alert.htmlUrl))
 }
 
 export const tools = {
@@ -296,26 +305,11 @@ export const tools = {
       const repo = parseRepoSlug(ctx.repository)
       if (!repo)
         throw new Error('gh-security-alert requires a valid owner/name repository.')
-      const token = ctx.githubToken?.trim()
-      if (!token)
-        throw new Error('gh-security-alert requires GitHub authentication.')
+      if (!ctx.gh)
+        throw new Error('gh-security-alert requires the brokered GitHub client (ctx.gh).')
 
-      const apiBase = (ctx.env?.GITHUB_API_URL?.trim() || ctx.scriptEnv?.GITHUB_API_URL?.trim() || DEFAULT_GITHUB_API).replace(/\/+$/, '')
-      const fetchFn = ctx.fetch ?? globalThis.fetch
-      const url = `${apiBase}/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/${args.source}/alerts/${args.alertNumber}`
-      const res = await fetchFn(url, {
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Accept': 'application/vnd.github+json',
-          'User-Agent': 'pulld',
-          'X-GitHub-Api-Version': '2022-11-28',
-        },
-        ...(ctx.signal ? { signal: ctx.signal } : {}),
-      })
-      if (!res.ok)
-        throw new Error(`GitHub ${args.source} alert #${args.alertNumber} lookup failed with HTTP ${res.status}.`)
-
-      const raw = asObj(await res.json())
+      const endpoint = `repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/${args.source}/alerts/${args.alertNumber}`
+      const raw = asObj(await ctx.gh.json<unknown>(['api', endpoint]))
       if (!raw)
         throw new Error(`GitHub ${args.source} alert #${args.alertNumber} returned invalid JSON.`)
 
@@ -370,42 +364,90 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
   const minSeverity = parseMinSeverity(ctx.env?.SECURITY_MIN_SEVERITY)
   const cooldownDays = parseCooldownDays(ctx.env?.SECURITY_COOLDOWN_DAYS)
   const minRank = SEVERITY_RANK[minSeverity]
+  const repoPath = `repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
+
+  // Check repository visibility so private CodeQL and secret-scanning alert IDs are never posted to public issues.
+  let repoPrivate = false
+  try {
+    const repoMeta = asObj(await ctx.gh.json<unknown>(['api', repoPath]))
+    repoPrivate = repoMeta?.private === true
+  }
+  catch {
+    // Fail closed to non-private when repository visibility cannot be verified.
+    repoPrivate = false
+  }
 
   const allAlerts: SecurityAlertSummary[] = []
   const coverage: SecuritySourceCoverage[] = []
 
   for (const source of sources) {
-    const endpoint = `repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/${source}/alerts?state=open&per_page=100`
-    try {
-      const payload = await ctx.gh.json<unknown>(['api', endpoint])
-      const normalized = source === 'dependabot'
-        ? normalizeDependabotAlerts(payload)
-        : source === 'code-scanning'
-          ? normalizeCodeScanningAlerts(payload)
-          : normalizeSecretScanningAlerts(payload)
-      allAlerts.push(...normalized)
-      coverage.push({ source, status: 'ok', openCount: normalized.length })
-    }
-    catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause)
-      if (isFeatureDisabledError(message)) {
-        coverage.push({ source, status: 'disabled', openCount: 0, reason: asStr(message, 180) })
+    const sourceAlerts: SecurityAlertSummary[] = []
+    let status: SecuritySourceCoverage['status'] = 'ok'
+    let reason: string | undefined
+    let truncated = false
+
+    for (let page = 1; page <= MAX_ALERT_PAGES; page++) {
+      const endpoint = `${repoPath}/${source}/alerts?state=open&per_page=100&page=${page}`
+      try {
+        const payload = await ctx.gh.json<unknown>(['api', endpoint])
+        const rawItems = Array.isArray(payload) ? payload : []
+        const normalized = source === 'dependabot'
+          ? normalizeDependabotAlerts(rawItems)
+          : source === 'code-scanning'
+            ? normalizeCodeScanningAlerts(rawItems)
+            : normalizeSecretScanningAlerts(rawItems)
+        sourceAlerts.push(...normalized)
+        if (rawItems.length < 100)
+          break
+        if (page === MAX_ALERT_PAGES)
+          truncated = true
       }
-      else {
-        coverage.push({ source, status: 'error', openCount: 0, reason: asStr(message, 180) })
+      catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause)
+        if (page === 1) {
+          status = classifySourceError(message)
+          reason = asStr(message, 180)
+        }
+        else {
+          status = 'error'
+          reason = `Page ${page} failed: ${asStr(message, 160)}`
+          truncated = true
+        }
+        break
       }
     }
+
+    allAlerts.push(...sourceAlerts)
+    coverage.push({
+      source,
+      status,
+      openCount: sourceAlerts.length,
+      ...(truncated ? { truncated: true } : {}),
+      ...(reason ? { reason } : {}),
+    })
   }
 
-  const okOrDisabled = coverage.some(item => item.status !== 'error')
-  if (!okOrDisabled) {
-    const detail = coverage.map(item => `${item.source}: ${item.reason ?? 'failed'}`).join('; ')
+  const anyReadable = coverage.some(item => item.status === 'ok' || item.status === 'disabled')
+  if (!anyReadable) {
+    const detail = coverage.map(item => `${item.source} (${item.status}): ${item.reason ?? 'failed'}`).join('; ')
     throw new Error(`Security audit failed across all configured sources (${detail}).`)
   }
 
-  const actionable = allAlerts
+  const coverageComplete = coverage.every(item => (item.status === 'ok' || item.status === 'disabled') && !item.truncated)
+
+  // On non-private repositories, never disclose restricted CodeQL or secret-scanning alerts in public issues or PRs.
+  const eligibleAlerts = repoPrivate
+    ? allAlerts
+    : allAlerts.filter(alert => alert.source === 'dependabot')
+
+  const priorBody = ctx.stateIssue?.body ?? ''
+  const actionable = eligibleAlerts
     .filter(alert => SEVERITY_RANK[alert.severity] >= minRank)
     .sort((left, right) => {
+      const leftSeen = isPreviouslyReported(priorBody, left) ? 1 : 0
+      const rightSeen = isPreviouslyReported(priorBody, right) ? 1 : 0
+      if (leftSeen !== rightSeen)
+        return leftSeen - rightSeen
       const sevDiff = SEVERITY_RANK[right.severity] - SEVERITY_RANK[left.severity]
       if (sevDiff !== 0)
         return sevDiff
@@ -416,6 +458,8 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
     })
 
   if (actionable.length === 0) {
+    if (!coverageComplete || !repoPrivate)
+      return null
     return ctx.stateIssue
       ? {
           closeStateIssue: true,
@@ -425,8 +469,9 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
       : null
   }
 
+  // Fingerprint the FULL actionable set so alerts past MAX_ALERTS_IN_CONTEXT still trigger wakes.
+  const fingerprint = computeSecurityAlertsFingerprint(actionable)
   const bounded = actionable.slice(0, MAX_ALERTS_IN_CONTEXT)
-  const fingerprint = computeSecurityAlertsFingerprint(bounded)
 
   if (ctx.stateIssue && cooldownDays > 0) {
     const previousFingerprint = extractStateMarkerValue(ctx.stateIssue.body, FINGERPRINT_MARKER_KEY)
@@ -435,20 +480,38 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
       return null
   }
 
-  const allowedTools = ctx.allowedTools === undefined || ctx.allowedTools.includes('pr-list')
-    ? ['gh-security-alert', 'pr-list']
-    : ['gh-security-alert']
+  const desiredTools = ['gh-security-alert', 'pr-list']
+  const allowedTools = ctx.allowedTools === undefined
+    ? desiredTools
+    : desiredTools.filter(name => ctx.allowedTools!.includes(name))
+  const canUseAlertTool = allowedTools.includes('gh-security-alert')
+
+  const allowedOutputs: Array<'propose_patch' | 'upsert_issue'> = repoPrivate
+    ? ['propose_patch', 'upsert_issue']
+    : ['propose_patch']
+
+  const promptParts = [
+    'Triage the open repository security alerts in `.pulld-context.json`.',
+    ...(canUseAlertTool
+      ? ['Use `pulld tool gh-security-alert --source <source> --alert-number <n>` when you need full alert metadata.']
+      : []),
+    'For Dependabot alerts with a safe patched version, propose a minimal verified fix PR whose title and body cite the exact CVE or GHSA advisory ID so Pulld CVE fast-track can verify it.',
+    ...(repoPrivate
+      ? [
+          'For CodeQL findings, fix the root-cause vulnerability with a regression test.',
+          'For secret-scanning alerts, never print or commit secret material; document credential rotation steps and propose config/code hardening if applicable.',
+          `Update the single tracking issue with \`upsert_issue\` including source coverage, each active alert identifier, and the exact marker \`<!-- pulld:state-data:${FINGERPRINT_MARKER_KEY}:${fingerprint} -->\` at the top of the body.`,
+        ]
+      : [
+          'This repository is public: only propose verified Dependabot advisory patches via `propose_patch` and never publish restricted alert details to public issues.',
+        ]),
+  ]
 
   return {
-    prompt: [
-      'Triage the open repository security alerts in `.pulld-context.json`.',
-      'Use `pulld tool gh-security-alert --source <source> --alert-number <n>` when you need full alert metadata.',
-      'For Dependabot alerts with a safe patched version, propose a minimal verified fix PR whose title and body cite the exact CVE or GHSA advisory ID so Pulld CVE fast-track can verify it.',
-      'For CodeQL findings, fix the root-cause vulnerability with a regression test.',
-      'For secret-scanning alerts, never print or commit secret material; document credential rotation steps and propose config/code hardening if applicable.',
-      `Update the single tracking issue with \`upsert_issue\` including source coverage, each active alert identifier, and the exact marker \`<!-- pulld:state-data:security-fingerprint:${fingerprint} -->\` at the top of the body.`,
-    ].join(' '),
+    prompt: promptParts.join(' '),
     context: {
+      repoPrivate,
+      coverageComplete,
       minSeverity,
       totalActionable: actionable.length,
       fingerprint,
@@ -456,6 +519,7 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
         source: item.source,
         status: item.status,
         openCount: item.openCount,
+        ...(item.truncated ? { truncated: true } : {}),
         ...(item.reason !== undefined ? { reason: item.reason } : {}),
       })),
       alerts: bounded.map(alert => ({
@@ -475,7 +539,7 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
       })),
     },
     allowedTools,
-    allowedOutputs: ['propose_patch', 'upsert_issue', 'comment'],
+    allowedOutputs,
     priority: 15,
   }
 }

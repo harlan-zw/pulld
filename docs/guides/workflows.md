@@ -163,7 +163,7 @@ jobs:
 | Routine / Script | Secrets | `script-env` settings | Brokered tools | Pre-flight gate |
 | --- | --- | --- | --- | --- |
 | `routine: sentry` | `SENTRY_AUTH_TOKEN` | `SENTRY_ORG`, `SENTRY_PROJECT` or `SENTRY_PROJECTS` | `sentry-issue` | Scans one or multiple projects; skips at inbox zero. |
-| `routine: security-audit` | None (`GH_TOKEN`) | Optional `SECURITY_MIN_SEVERITY` (`high`), `SECURITY_SOURCES`, `SECURITY_COOLDOWN_DAYS` | `gh-security-alert` | Queries Dependabot, CodeQL, and Secret Scanning alerts (stripping raw secrets); skips when clean or unchanged within cooldown. |
+| `routine: security-audit` | None (`GH_TOKEN` with `security-events: read` and alert read scopes) | Optional `SECURITY_MIN_SEVERITY` (`high`), `SECURITY_SOURCES`, `SECURITY_COOLDOWN_DAYS` | `gh-security-alert` | Queries paginated Dependabot, CodeQL, and Secret Scanning alerts (stripping raw secrets, restricting issue tracking to private repos); skips when clean or unchanged. |
 | `routine: seo-review` | `NUXTSEO_TOKEN` | `NUXTSEO_ORIGIN` (or `NUXTSEO_SITE_ID`), `EXCLUDE_VITALS` | `nuxtseo-action-show` | Fetches ranked NuxtSEO actions (paging past excluded CWV rows); skips when clean. |
 | `routine: vitals-review` | `NUXTSEO_TOKEN` | `NUXTSEO_ORIGIN` (or `NUXTSEO_SITE_ID`), `VITALS_MIN_VIEWS` | `nuxtseo-scan-show` | Wakes only on poor field metrics (`>= 200` views) or persistent `>= 2`-scan lab regressions. |
 | `routine: d1-query-review` | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | Optional `D1_DATABASE_IDS`, `D1_DATABASE_PREFIXES` | `cf-d1-query-summary` | Queries Cloudflare D1 REST + GraphQL over HTTP (7d vs prior 7d), strips SQL literals/comments, and skips healthy budgets. |

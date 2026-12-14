@@ -27,6 +27,7 @@ function makeStateIssue(body: string, updatedAt = new Date().toISOString()): Sta
 function makeCtx(overrides: {
   stateIssue?: StateIssueContext | null
   env?: Readonly<Record<string, string>>
+  allowedTools?: readonly string[]
   ghJson: (args: readonly string[]) => Promise<unknown>
 }): AutomationContext {
   return {
@@ -35,6 +36,7 @@ function makeCtx(overrides: {
     workspaceDir: '/tmp',
     stateIssue: overrides.stateIssue ?? null,
     ...(overrides.env ? { env: overrides.env } : {}),
+    ...(overrides.allowedTools !== undefined ? { allowedTools: overrides.allowedTools } : {}),
     exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
     gh: {
       text: async () => '',
@@ -52,6 +54,8 @@ describe('security-audit built-in automation', () => {
     const res = await securityAudit(makeCtx({
       ghJson: async (args) => {
         const endpoint = args[1] ?? ''
+        if (endpoint === 'repos/acme/app')
+          return { private: true }
         if (endpoint.includes('/dependabot/alerts')) {
           return [{
             number: 1,
@@ -68,29 +72,47 @@ describe('security-audit built-in automation', () => {
     expect(res).toBeNull()
   })
 
-  it('closes an open state issue when all actionable alerts are resolved', async () => {
-    const res = await securityAudit(makeCtx({
+  it('closes an open state issue only when private repository coverage is complete', async () => {
+    const clean = await securityAudit(makeCtx({
       stateIssue: makeStateIssue('Previous alerts.'),
-      ghJson: async () => [],
+      ghJson: async (args) => {
+        if (args[1] === 'repos/acme/app')
+          return { private: true }
+        return []
+      },
     }))
 
-    expect(res).toMatchObject({
+    expect(clean).toMatchObject({
       closeStateIssue: true,
       title: 'Security audit: clean',
     })
+
+    // Partial permission denial must NOT close the tracking issue.
+    const partialDenied = await securityAudit(makeCtx({
+      stateIssue: makeStateIssue('Previous alerts.'),
+      ghJson: async (args) => {
+        const endpoint = args[1] ?? ''
+        if (endpoint === 'repos/acme/app')
+          return { private: true }
+        if (endpoint.includes('/dependabot/alerts'))
+          return []
+        throw new Error('HTTP 403: Resource not accessible by integration')
+      },
+    }))
+    expect(partialDenied).toBeNull()
   })
 
-  it('wakes the agent on high/critical alerts, strips raw leaked secrets, and skips unchanged runs within cooldown', async () => {
-    const rawDependabot = [{
-      number: 7,
+  it('wakes on high/critical alerts on private repos, strips leaked secrets, fingerprints past 20 alerts, and respects cooldown', async () => {
+    const rawDependabot = Array.from({ length: 21 }, (_, idx) => ({
+      number: idx + 1,
       state: 'open',
       created_at: '2026-12-10T00:00:00Z',
       updated_at: '2026-12-11T00:00:00Z',
-      html_url: 'https://github.com/acme/app/security/dependabot/7',
-      dependency: { package: { name: 'tar' }, manifest_path: 'pnpm-lock.yaml' },
-      security_advisory: { severity: 'high', cve_id: 'CVE-2026-1234', ghsa_id: 'GHSA-aaaa-bbbb-cccc', summary: 'Path traversal in tar' },
-      security_vulnerability: { first_patched_version: { identifier: '7.5.0' } },
-    }]
+      html_url: `https://github.com/acme/app/security/dependabot/${idx + 1}`,
+      dependency: { package: { name: `pkg-${idx + 1}` }, manifest_path: 'pnpm-lock.yaml' },
+      security_advisory: { severity: 'high', cve_id: `CVE-2026-${1000 + idx}`, ghsa_id: `GHSA-aaaa-bbbb-${String(idx + 1).padStart(4, '0')}`, summary: `Advisory ${idx + 1}` },
+      security_vulnerability: { first_patched_version: { identifier: '2.0.0' } },
+    }))
     const rawSecrets = [{
       number: 3,
       state: 'open',
@@ -104,6 +126,8 @@ describe('security-audit built-in automation', () => {
 
     const ghJson = async (args: readonly string[]) => {
       const endpoint = args[1] ?? ''
+      if (endpoint === 'repos/acme/app')
+        return { private: true }
       if (endpoint.includes('/dependabot/alerts'))
         return rawDependabot
       if (endpoint.includes('/code-scanning/alerts'))
@@ -118,15 +142,19 @@ describe('security-audit built-in automation', () => {
 
     expect(JSON.stringify(first)).not.toContain('sk_live_MUST_NEVER_LEAK_123456')
     expect(first.allowedTools).toContain('gh-security-alert')
+    expect(first.allowedOutputs).toEqual(['propose_patch', 'upsert_issue'])
 
-    const expectedFp = computeSecurityAlertsFingerprint([
+    // Fingerprint covers ALL 22 actionable alerts, not just the 20 sent in context.
+    const fullActionable = [
       ...normalizeDependabotAlerts(rawDependabot),
       ...normalizeSecretScanningAlerts(rawSecrets),
-    ])
+    ]
+    const expectedFp = computeSecurityAlertsFingerprint(fullActionable)
+    const truncatedFp = computeSecurityAlertsFingerprint(fullActionable.slice(0, 20))
+    expect(expectedFp).not.toBe(truncatedFp)
     expect(first.prompt).toContain(`<!-- pulld:state-data:security-fingerprint:${expectedFp} -->`)
-    expect((first.context as { fingerprint?: string } | undefined)?.fingerprint).toBe(expectedFp)
 
-    // Repeat run with matching marker inside cooldown skips at 0 tokens.
+    // Repeat run with matching full fingerprint inside cooldown skips at 0 tokens.
     const second = await securityAudit(makeCtx({
       stateIssue: makeStateIssue(`<!-- pulld:state-data:security-fingerprint:${expectedFp} -->\nTracking alerts.`),
       ghJson,
@@ -134,15 +162,59 @@ describe('security-audit built-in automation', () => {
     expect(second).toBeNull()
   })
 
-  it('fails loudly instead of reporting clean when every configured source hits a transient error', async () => {
+  it('never writes restricted CodeQL or secret-scanning alerts to public issues on public repositories', async () => {
+    const publicOnlyCodeql = await securityAudit(makeCtx({
+      ghJson: async (args) => {
+        const endpoint = args[1] ?? ''
+        if (endpoint === 'repos/acme/app')
+          return { private: false }
+        if (endpoint.includes('/code-scanning/alerts')) {
+          return [{
+            number: 9,
+            state: 'open',
+            rule: { id: 'js/ssrf', security_severity_level: 'critical', description: 'SSRF' },
+          }]
+        }
+        return []
+      },
+    }))
+    expect(publicOnlyCodeql).toBeNull()
+
+    const publicDependabot = await securityAudit(makeCtx({
+      allowedTools: [],
+      ghJson: async (args) => {
+        const endpoint = args[1] ?? ''
+        if (endpoint === 'repos/acme/app')
+          return { private: false }
+        if (endpoint.includes('/dependabot/alerts')) {
+          return [{
+            number: 4,
+            state: 'open',
+            security_advisory: { severity: 'high', ghsa_id: 'GHSA-xxxx-yyyy-zzzz', summary: 'Public dep vuln' },
+          }]
+        }
+        return []
+      },
+    }))
+    expect(publicDependabot).not.toBeNull()
+    if (!publicDependabot || typeof publicDependabot !== 'object' || !('prompt' in publicDependabot))
+      throw new Error('Expected public Dependabot wake')
+    expect(publicDependabot.allowedOutputs).toEqual(['propose_patch'])
+    expect(publicDependabot.allowedTools).toEqual([])
+    expect(publicDependabot.prompt).not.toContain('pulld tool gh-security-alert')
+  })
+
+  it('fails loudly when every configured source is denied or hits a transient error', async () => {
     await expect(securityAudit(makeCtx({
-      ghJson: async () => {
-        throw new Error('HTTP 502 Bad Gateway')
+      ghJson: async (args) => {
+        if (args[1] === 'repos/acme/app')
+          return { private: true }
+        throw new Error('HTTP 403: Resource not accessible by integration')
       },
     }))).rejects.toThrow(/Security audit failed across all configured sources/)
   })
 
-  it('normalizes CodeQL severity levels and strips secret values in the gh-security-alert tool', async () => {
+  it('normalizes CodeQL severity levels and fetches via brokered ctx.gh while stripping secrets', async () => {
     const alerts = normalizeCodeScanningAlerts([{
       number: 11,
       state: 'open',
@@ -164,16 +236,18 @@ describe('security-audit built-in automation', () => {
       { source: 'secret-scanning', alertNumber: 3 },
       {
         repository: 'acme/app',
-        githubToken: 'ghs_test_token',
-        fetch: async () => new Response(JSON.stringify({
-          number: 3,
-          state: 'open',
-          secret_type: 'github_pat',
-          secret_type_display_name: 'GitHub PAT',
-          secret: 'ghp_TOP_SECRET_VALUE',
-          validity: 'active',
-          publicly_leaked: true,
-        }), { status: 200 }),
+        gh: {
+          text: async () => '',
+          json: async () => ({
+            number: 3,
+            state: 'open',
+            secret_type: 'github_pat',
+            secret_type_display_name: 'GitHub PAT',
+            secret: 'ghp_TOP_SECRET_VALUE',
+            validity: 'active',
+            publicly_leaked: true,
+          }) as never,
+        },
       },
     )
     expect(JSON.stringify(toolOutput)).not.toContain('ghp_TOP_SECRET_VALUE')
