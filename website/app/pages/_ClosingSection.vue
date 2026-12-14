@@ -10,19 +10,19 @@ const openFaq = ref<number | null>(0)
 const faqItems = [
   {
     q: 'Do my Claude or Codex logins ever leave my machine?',
-    a: 'No. Your local CLIs stay inside bwrap on your own host. GitHub Actions sends only a short-lived OIDC token to your relay.',
+    a: 'No. Your local CLIs stay inside Bubblewrap, Seatbelt, or Docker on your own host. Your relay never stores your CLI logins.',
   },
   {
     q: 'Are external fork pull requests safe to review?',
-    a: 'Yes. Fork reviews run with zero code checkout and trust-tier: untrusted. Rules always come from your base branch.',
+    a: 'Yes. Fork reviews run with zero code checkout and trust-tier: untrusted. Rules always load from your base branch.',
   },
   {
-    q: 'What happens when a provider hits a rate limit?',
-    a: 'Pulld rotates to your next local CLI (claude, codex, agy, opencode, or ollama). Your SQLite workflow run continues without losing progress.',
+    q: 'What happens when a provider hits a rate limit or my machine sleeps?',
+    a: 'Pulld rotates to your next local agent provider on 429 errors. If your machine is asleep, optional BYO API-key sleep fallback runs read-only reviews on your relay.',
   },
   {
     q: 'Can I run Pulld on macOS or Windows?',
-    a: 'Yes. Linux uses bwrap via systemd. macOS and Windows run the same hardened read-only Docker container (--cap-drop=ALL).',
+    a: 'Yes. Linux uses Bubblewrap via systemd, macOS uses Seatbelt or Docker, and Windows runs the hardened read-only Docker container (--cap-drop=ALL).',
   },
 ]
 </script>
@@ -120,6 +120,8 @@ const faqItems = [
           <a href="#policy" class="inline-flex items-center min-h-11 hover:text-white transition-colors">Policy</a>
           <a href="#providers" class="inline-flex items-center min-h-11 hover:text-white transition-colors">Providers</a>
           <a href="#automations" class="inline-flex items-center min-h-11 hover:text-white transition-colors">Automations</a>
+          <a href="#compare" class="inline-flex items-center min-h-11 hover:text-white transition-colors">Compare</a>
+          <a href="#license" class="inline-flex items-center min-h-11 hover:text-white transition-colors">License</a>
           <a
             href="https://github.com/harlan-zw/pulld/blob/main/COMPLIANCE.md"
             target="_blank"

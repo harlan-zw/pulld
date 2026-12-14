@@ -4,7 +4,7 @@ import { useClipboard, useIntervalFn } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
 
 type SetupProviderId = ProviderId | 'http'
-type TraceMode = 'healthy' | 'failover'
+type TraceMode = 'healthy' | 'failover' | 'sleep'
 
 const { heroProvider = 'claude' } = defineProps<{
   heroProvider?: ProviderId
@@ -19,7 +19,7 @@ const traceMode = ref<TraceMode>('failover')
 const failoverBeat = ref<1 | 2 | 3>(3)
 const failoverPaused = ref(false)
 const fleetState = ref<'tripped' | 'green'>('tripped')
-const onboardCmd = 'pulld onboard owner/repo --relay-url "$PULLD_RELAY_URL" --dry-run'
+const appCreateCmd = 'pulld app create --relay "$PULLD_RELAY_URL"'
 
 useIntervalFn(() => {
   if (traceMode.value !== 'failover' || failoverPaused.value)
@@ -37,7 +37,7 @@ interface ProviderSpec {
   icon: string
   colorClass: string
   label: string
-  lang: 'bash' | 'ts'
+  lang: 'bash'
   snippet: string
 }
 
@@ -46,73 +46,77 @@ const providerList: ProviderSpec[] = [
     id: 'claude',
     icon: 'i-simple-icons-claude',
     colorClass: 'text-brand-claude',
-    label: 'Claude CLI inside bwrap systemd service',
+    label: 'Claude CLI inside bwrap or Seatbelt',
     lang: 'bash',
-    snippet: `claude auth login && pulld auth
+    snippet: `claude auth login && pulld doctor
+pulld review --base main
 pulld init --relay "$PULLD_RELAY_URL"
-# Install pulld-daemon.service + daemon.env (docs/guides/sandbox.md)
-systemctl --user enable --now pulld-daemon.service`,
+pulld start`,
   },
   {
     id: 'codex',
     icon: 'i-simple-icons-openai',
     colorClass: 'text-brand-codex',
-    label: 'Codex CLI inside bwrap systemd service',
+    label: 'Codex CLI inside bwrap or Seatbelt',
     lang: 'bash',
-    snippet: `codex login && pulld auth
+    snippet: `codex login && pulld doctor
+pulld review --base main
 pulld init --relay "$PULLD_RELAY_URL"
-# Install pulld-daemon.service + daemon.env (docs/guides/sandbox.md)
-systemctl --user enable --now pulld-daemon.service`,
-  },
-  {
-    id: 'agy',
-    icon: 'i-simple-icons-googlegemini',
-    colorClass: 'text-brand-agy',
-    label: 'agy CLI inside bwrap systemd service',
-    lang: 'bash',
-    snippet: `agy && pulld auth
-pulld init --relay "$PULLD_RELAY_URL"
-# Install pulld-daemon.service + daemon.env (docs/guides/sandbox.md)
-systemctl --user enable --now pulld-daemon.service`,
+pulld start`,
   },
   {
     id: 'opencode',
     icon: 'i-simple-icons-opencode',
     colorClass: 'text-brand-opencode',
-    label: 'opencode CLI inside bwrap systemd service',
+    label: 'opencode CLI inside bwrap or Seatbelt',
     lang: 'bash',
-    snippet: `opencode && pulld auth
+    snippet: `opencode && pulld doctor
+pulld review --base main
 pulld init --relay "$PULLD_RELAY_URL"
-# Install pulld-daemon.service + daemon.env (docs/guides/sandbox.md)
-systemctl --user enable --now pulld-daemon.service`,
+pulld start`,
   },
   {
     id: 'ollama',
     icon: 'i-simple-icons-ollama',
     colorClass: '',
-    label: 'Local Ollama configured in opencode + bwrap',
+    label: 'Local Ollama via built-in HTTP agent provider',
     lang: 'bash',
     snippet: `ollama pull qwen2.5-coder:32b
-# Set Ollama provider in opencode.json, then run pulld auth
-# Install pulld-daemon.service + daemon.env (docs/guides/sandbox.md)
-systemctl --user enable --now pulld-daemon.service`,
+export OLLAMA_HOST="http://127.0.0.1:11434"
+export OLLAMA_MODEL="qwen2.5-coder:32b"
+pulld doctor && pulld start`,
   },
   {
     id: 'http',
     icon: 'i-lucide-globe',
     colorClass: '',
-    label: 'Custom AgentDriver via startPulldDaemon',
-    lang: 'ts',
-    snippet: `import { startPulldDaemon } from 'pulldemon/daemon'
-// Pass your custom AgentDriver via startPulldDaemon({ drivers })
-// Wrap startup with bwrap or Docker (docs/guides/sandbox.md)`,
+    label: 'OpenAI-compatible HTTP endpoint',
+    lang: 'bash',
+    snippet: `export PULLD_HTTP_BASE_URL="https://api.example.com/v1"
+export PULLD_HTTP_MODEL="gpt-4.1"
+export PULLD_HTTP_API_KEY="$API_KEY"
+pulld doctor && pulld start`,
+  },
+  {
+    id: 'agy',
+    icon: 'i-simple-icons-googlegemini',
+    colorClass: 'text-brand-agy',
+    label: 'agy CLI inside bwrap or Seatbelt',
+    lang: 'bash',
+    snippet: `agy && pulld doctor
+pulld review --base main
+pulld init --relay "$PULLD_RELAY_URL"
+pulld start`,
   },
 ]
 
 const activeSpec = computed(() => providerList.find(p => p.id === selectedProvider.value) ?? providerList[0]!)
 const isFailover = computed(() => traceMode.value === 'failover')
+const isSleep = computed(() => traceMode.value === 'sleep')
 
 const claudeStatus = computed(() => {
+  if (isSleep.value)
+    return { label: 'asleep', dot: 'bg-white/25', text: 'text-chalk/45' }
   if (!isFailover.value)
     return { label: 'active', dot: 'bg-mint pulld-pulse-dot', text: 'text-mint' }
   if (failoverBeat.value === 1)
@@ -121,6 +125,8 @@ const claudeStatus = computed(() => {
 })
 
 const codexStatus = computed(() => {
+  if (isSleep.value)
+    return { label: 'asleep', dot: 'bg-white/25', text: 'text-chalk/45' }
   if (!isFailover.value || failoverBeat.value === 1)
     return { label: 'standby', dot: 'bg-white/25', text: 'text-chalk/45' }
   if (failoverBeat.value === 2)
@@ -150,24 +156,24 @@ const failoverPool = computed(() => [
     targetMode: 'failover' as TraceMode,
   },
   {
-    name: 'agy',
-    icon: 'i-simple-icons-googlegemini',
-    iconClass: 'text-brand-agy',
-    status: 'standby',
+    name: 'opencode',
+    icon: 'i-simple-icons-opencode',
+    iconClass: 'text-brand-opencode',
+    status: isSleep.value ? 'asleep' : 'standby',
     dotClass: 'bg-white/25',
     textClass: 'text-chalk/45',
     clickable: false,
     targetMode: 'failover' as TraceMode,
   },
   {
-    name: 'ollama',
-    icon: 'i-simple-icons-ollama',
-    iconClass: 'text-chalk/80',
-    status: 'local',
-    dotClass: 'bg-white/25',
-    textClass: 'text-chalk/45',
-    clickable: false,
-    targetMode: 'failover' as TraceMode,
+    name: 'relay BYO',
+    icon: 'i-simple-icons-cloudflare',
+    iconClass: 'text-brand-cloudflare',
+    status: isSleep.value ? 'active' : 'sleep only',
+    dotClass: isSleep.value ? 'bg-mint pulld-pulse-dot' : 'bg-white/25',
+    textClass: isSleep.value ? 'text-mint' : 'text-chalk/45',
+    clickable: true,
+    targetMode: 'sleep' as TraceMode,
   },
 ])
 
@@ -198,7 +204,7 @@ const d1Bars = computed(() =>
 )
 
 const { copy: copySnippet, copied: snippetCopied } = useClipboard()
-const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onboardCmd })
+const { copy: copyAppCreate, copied: appCreateCopied } = useClipboard({ source: appCreateCmd })
 </script>
 
 <template>
@@ -210,12 +216,12 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
           <span class="text-chalk/48">(Skip the per-seat PR bot.)</span>
         </h2>
         <p class="text-base sm:text-lg leading-relaxed text-chalk/70">
-          Keep your agent logins on your own hardware. If one CLI hits a rate limit, Pulld hands the SQLite workflow run to the next one.
+          Keep your agent provider logins on your own machine. On rate limits, Pulld rotates local CLIs automatically. When your laptop sleeps, an optional BYO API key handles read-only reviews on your relay.
         </p>
       </div>
 
       <div class="grid lg:grid-cols-[1.06fr_0.94fr] gap-6 items-stretch">
-        <!-- Left: Live Animated 429 Failover Console (zero dead black space) -->
+        <!-- Left: Live Animated 429 Failover + Sleep Fallback Console -->
         <div
           class="pulld-instrument flex flex-col justify-between min-w-0"
           @mouseenter="failoverPaused = true"
@@ -224,7 +230,7 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
           <div>
             <div class="pulld-instrument-bar">
               <div class="flex items-center gap-2.5 font-mono text-[13px]">
-                <span class="text-chalk font-semibold">pulld start</span>
+                <span class="text-chalk font-semibold">{{ isSleep ? 'cf-relay' : 'pulld start' }}</span>
                 <span class="text-chalk/45">SQLite #418</span>
               </div>
 
@@ -236,9 +242,9 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
                 <button
                   type="button"
                   role="tab"
-                  :aria-selected="!isFailover"
-                  class="min-h-11 sm:min-h-8 px-3 rounded-sm font-mono text-xs font-semibold cursor-pointer transition-colors"
-                  :class="!isFailover ? 'bg-chalk text-ink' : 'text-chalk/65 hover:text-chalk'"
+                  :aria-selected="traceMode === 'healthy'"
+                  class="min-h-11 sm:min-h-8 px-2.5 sm:px-3 rounded-sm font-mono text-xs font-semibold cursor-pointer transition-colors"
+                  :class="traceMode === 'healthy' ? 'bg-chalk text-ink' : 'text-chalk/65 hover:text-chalk'"
                   @click="traceMode = 'healthy'"
                 >
                   Normal run
@@ -246,12 +252,22 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
                 <button
                   type="button"
                   role="tab"
-                  :aria-selected="isFailover"
-                  class="min-h-11 sm:min-h-8 px-3 rounded-sm font-mono text-xs font-semibold cursor-pointer transition-colors"
-                  :class="isFailover ? 'bg-chalk text-ink' : 'text-chalk/65 hover:text-chalk'"
+                  :aria-selected="traceMode === 'failover'"
+                  class="min-h-11 sm:min-h-8 px-2.5 sm:px-3 rounded-sm font-mono text-xs font-semibold cursor-pointer transition-colors"
+                  :class="traceMode === 'failover' ? 'bg-chalk text-ink' : 'text-chalk/65 hover:text-chalk'"
                   @click="traceMode = 'failover'"
                 >
                   429 failover
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="traceMode === 'sleep'"
+                  class="min-h-11 sm:min-h-8 px-2.5 sm:px-3 rounded-sm font-mono text-xs font-semibold cursor-pointer transition-colors"
+                  :class="traceMode === 'sleep' ? 'bg-chalk text-ink' : 'text-chalk/65 hover:text-chalk'"
+                  @click="traceMode = 'sleep'"
+                >
+                  Sleep fallback
                 </button>
               </div>
             </div>
@@ -269,7 +285,7 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
                 <div class="flex items-center gap-2 font-mono text-[13px] font-bold text-chalk">
                   <span class="size-2 rounded-full shrink-0" :class="item.dotClass" aria-hidden="true" />
                   <UIcon :name="item.icon" class="size-3.5 shrink-0" :class="item.iconClass" aria-hidden="true" />
-                  <span>{{ item.name }}</span>
+                  <span class="truncate">{{ item.name }}</span>
                 </div>
                 <span class="font-mono text-xs pl-4 transition-colors" :class="item.textClass">
                   {{ item.status }}
@@ -280,58 +296,84 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
 
           <!-- Visual handoff stage -->
           <div class="px-5 py-6 bg-panel border-b border-white/[0.08] flex items-center justify-center gap-4 sm:gap-6">
-            <div
-              class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border transition-all duration-300"
-              :class="!isFailover || failoverBeat === 1
-                ? 'border-mint/50 bg-terminal text-chalk'
-                : 'border-hazard/50 bg-hazard/[0.07] text-chalk/70'"
-            >
-              <UIcon name="i-simple-icons-claude" class="size-5 text-brand-claude shrink-0" aria-hidden="true" />
-              <span class="font-mono text-[13px] font-bold">claude</span>
-              <span
-                class="font-mono text-xs px-1.5 py-0.5 rounded"
-                :class="!isFailover || failoverBeat === 1 ? 'bg-mint/15 text-mint' : 'bg-hazard/20 text-hazard'"
+            <template v-if="!isSleep">
+              <div
+                class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border transition-all duration-300"
+                :class="!isFailover || failoverBeat === 1
+                  ? 'border-mint/50 bg-terminal text-chalk'
+                  : 'border-hazard/50 bg-hazard/[0.07] text-chalk/70'"
               >
-                {{ !isFailover || failoverBeat === 1 ? '200' : '429' }}
-              </span>
-            </div>
+                <UIcon name="i-simple-icons-claude" class="size-5 text-brand-claude shrink-0" aria-hidden="true" />
+                <span class="font-mono text-[13px] font-bold">claude</span>
+                <span
+                  class="font-mono text-xs px-1.5 py-0.5 rounded"
+                  :class="!isFailover || failoverBeat === 1 ? 'bg-mint/15 text-mint' : 'bg-hazard/20 text-hazard'"
+                >
+                  {{ !isFailover || failoverBeat === 1 ? '200' : '429' }}
+                </span>
+              </div>
 
-            <div class="relative flex items-center w-16 sm:w-20 h-5 justify-center overflow-hidden select-none" aria-hidden="true">
-              <span
-                class="w-full border-t"
-                :class="isFailover ? 'border-dashed border-hazard/60' : 'border-white/15'"
-              />
-              <span
-                v-if="isFailover"
-                class="absolute left-0 size-2 rounded-full bg-hazard shadow-[0_0_8px_var(--color-hazard)] pulld-packet-right"
-              />
-              <UIcon
-                name="i-lucide-chevron-right"
-                class="absolute right-0 size-3.5"
-                :class="isFailover ? 'text-hazard' : 'text-white/25'"
-              />
-            </div>
+              <div class="relative flex items-center w-16 sm:w-20 h-5 justify-center overflow-hidden select-none" aria-hidden="true">
+                <span
+                  class="w-full border-t"
+                  :class="isFailover ? 'border-dashed border-hazard/60' : 'border-white/15'"
+                />
+                <span
+                  v-if="isFailover"
+                  class="absolute left-0 size-2 rounded-full bg-hazard shadow-[0_0_8px_var(--color-hazard)] pulld-packet-right"
+                />
+                <UIcon
+                  name="i-lucide-chevron-right"
+                  class="absolute right-0 size-3.5"
+                  :class="isFailover ? 'text-hazard' : 'text-white/25'"
+                />
+              </div>
 
-            <div
-              class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border transition-all duration-300"
-              :class="isFailover && failoverBeat >= 2
-                ? 'border-mint/55 bg-terminal text-chalk shadow-[0_0_24px_-10px_rgba(91,228,168,0.4)]'
-                : 'border-white/10 bg-bar text-chalk/45'"
-            >
-              <UIcon name="i-simple-icons-openai" class="size-5 text-brand-codex shrink-0" aria-hidden="true" />
-              <span class="font-mono text-[13px] font-bold">codex</span>
-              <span
-                v-if="isFailover && failoverBeat >= 2"
-                class="font-mono text-xs px-1.5 py-0.5 rounded bg-mint/15 text-mint"
+              <div
+                class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border transition-all duration-300"
+                :class="isFailover && failoverBeat >= 2
+                  ? 'border-mint/55 bg-terminal text-chalk shadow-[0_0_24px_-10px_rgba(91,228,168,0.4)]'
+                  : 'border-white/10 bg-bar text-chalk/45'"
               >
-                200
-              </span>
-            </div>
+                <UIcon name="i-simple-icons-openai" class="size-5 text-brand-codex shrink-0" aria-hidden="true" />
+                <span class="font-mono text-[13px] font-bold">codex</span>
+                <span
+                  v-if="isFailover && failoverBeat >= 2"
+                  class="font-mono text-xs px-1.5 py-0.5 rounded bg-mint/15 text-mint"
+                >
+                  200
+                </span>
+              </div>
+            </template>
+
+            <template v-else>
+              <div class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border border-white/12 bg-bar text-chalk/55">
+                <PulldemonMark :size="18" class="text-chalk/45 shrink-0" />
+                <span class="font-mono text-[13px] font-bold">local daemon</span>
+                <span class="font-mono text-xs px-1.5 py-0.5 rounded bg-white/10 text-chalk/60">
+                  asleep
+                </span>
+              </div>
+
+              <div class="relative flex items-center w-16 sm:w-20 h-5 justify-center overflow-hidden select-none" aria-hidden="true">
+                <span class="w-full border-t border-dashed border-hazard/60" />
+                <span class="absolute left-0 size-2 rounded-full bg-hazard shadow-[0_0_8px_var(--color-hazard)] pulld-packet-right" />
+                <UIcon name="i-lucide-chevron-right" class="absolute right-0 size-3.5 text-hazard" />
+              </div>
+
+              <div class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border border-mint/55 bg-terminal text-chalk shadow-[0_0_24px_-10px_rgba(91,228,168,0.4)]">
+                <UIcon name="i-simple-icons-cloudflare" class="size-5 text-brand-cloudflare shrink-0" aria-hidden="true" />
+                <span class="font-mono text-[13px] font-bold">BYO API key</span>
+                <span class="font-mono text-xs px-1.5 py-0.5 rounded bg-mint/15 text-mint">
+                  read-only
+                </span>
+              </div>
+            </template>
           </div>
 
           <!-- Compact live trace -->
           <div class="pulld-term space-y-1.5 !py-4">
-            <template v-if="!isFailover">
+            <template v-if="traceMode === 'healthy'">
               <div class="flex gap-3">
                 <span class="text-chalk/35 select-none shrink-0">14:02:01</span>
                 <span><span class="shj-var">attempt #1</span> <span class="shj-func">claude</span> <span class="text-chalk/48">in bwrap</span></span>
@@ -342,7 +384,7 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
               </div>
             </template>
 
-            <template v-else>
+            <template v-else-if="traceMode === 'failover'">
               <div
                 class="flex gap-3 transition-opacity duration-300"
                 :class="failoverBeat >= 2 ? 'opacity-100' : 'opacity-30'"
@@ -358,6 +400,17 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
                 <span class="text-mint font-semibold">✓ codex finished SQLite #418 (0 findings)</span>
               </div>
             </template>
+
+            <template v-else>
+              <div class="flex gap-3">
+                <span class="text-chalk/35 select-none shrink-0">02:14:01</span>
+                <span class="text-hazard font-semibold">⚠ Local daemon offline. Routing read-only review via PULLD_FALLBACK_API_KEY.</span>
+              </div>
+              <div class="flex gap-3">
+                <span class="text-chalk/35 select-none shrink-0">02:14:15</span>
+                <span class="text-mint font-semibold">✓ Completed via Worker sleep fallback (anthropic, 1/20 hourly budget)</span>
+              </div>
+            </template>
           </div>
         </div>
 
@@ -366,9 +419,9 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
           <div class="p-6 sm:p-7 space-y-5">
             <div class="flex items-baseline justify-between gap-3">
               <h3 class="text-lg font-extrabold tracking-tight text-ink">
-                Connect your local CLI
+                Connect your agent provider
               </h3>
-              <span class="font-mono text-[13px] text-ink/55">6 adapters</span>
+              <span class="font-mono text-[13px] text-ink-muted">6 adapters</span>
             </div>
 
             <div class="grid grid-cols-2 sm:grid-cols-3 gap-2" role="tablist" aria-label="Select agent provider">
@@ -415,16 +468,16 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
           <div class="border-t border-ink/10 bg-chalk-card/70 px-6 sm:px-7 py-4 flex flex-wrap items-center justify-between gap-3">
             <div class="flex items-center gap-2 font-mono text-[13px] text-ink min-w-0">
               <span class="text-brand-codex font-bold select-none">$</span>
-              <code class="truncate font-semibold">{{ onboardCmd }}</code>
+              <code class="truncate font-semibold">{{ appCreateCmd }}</code>
             </div>
 
             <div class="flex items-center gap-3 shrink-0">
               <button
                 type="button"
                 class="min-h-9 px-3 rounded-md border border-ink/18 bg-white hover:border-ink/45 font-mono text-xs font-bold text-ink cursor-pointer transition-colors"
-                @click="copyOnboard()"
+                @click="copyAppCreate()"
               >
-                {{ onboardCopied ? 'Copied' : 'Copy' }}
+                {{ appCreateCopied ? 'Copied' : 'Copy' }}
               </button>
               <a
                 href="https://github.com/harlan-zw/pulld/blob/main/docs/guides/sandbox.md"
@@ -435,7 +488,7 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
                 Sandbox guide →
               </a>
               <a
-                href="https://github.com/harlan-zw/pulld#setup"
+                href="https://github.com/harlan-zw/pulld#set-up-a-private-github-app-plane-1"
                 target="_blank"
                 rel="noopener"
                 class="font-mono text-xs font-bold text-ink underline underline-offset-4 hover:text-vermilion-aa"
@@ -447,7 +500,7 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
         </div>
       </div>
 
-      <!-- Built-in Routines: ONE Unified Hairline Hardware Rack (zero floating bento boxes) -->
+      <!-- Built-in Routines: ONE Unified Hairline Hardware Rack -->
       <div id="automations" class="pt-14 border-t border-white/10 space-y-7">
         <div class="flex flex-wrap items-end justify-between gap-5">
           <div class="max-w-2xl space-y-2">
@@ -592,7 +645,7 @@ const { copy: copyOnboard, copied: onboardCopied } = useClipboard({ source: onbo
                 class="inline-flex items-center gap-1.5 font-mono text-xs font-semibold"
                 :class="isFleetTripped ? 'text-hazard' : 'text-chalk/45'"
               >
-                <span class="size-2 rounded-full" :class="isFleetTripped ? 'bg-hazard' : 'bg-mint/70'" aria-hidden="true" />
+                <span class="size-2 rounded-full" :class="isFleetTripped ? 'bg-hazard pulld-pulse-dot' : 'bg-mint/70'" aria-hidden="true" />
                 {{ isFleetTripped ? '2 PRs' : '0 tokens' }}
               </span>
             </div>
