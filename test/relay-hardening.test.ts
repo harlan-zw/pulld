@@ -753,6 +753,64 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(req2.status).toBe(200)
     expect(req3.status).toBe(200)
     expect(req4.status).toBe(429)
+
+    // Workflow OIDC JWTs and tenant daemon tokens cannot reset a repository circuit breaker;
+    // only the dedicated PULLD_OPERATOR_TOKEN is accepted.
+    const operatorSecret = 'op-secret-breaker-reset-only'
+    const h2 = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: signingSecret,
+      PULLD_OPERATOR_TOKEN: operatorSecret,
+      PULLD_OIDC_JWKS_URL: 'https://oidc.example.com/mt-jwks',
+      PULLD_OIDC_ALLOWED_OWNERS: 'tenant-a',
+    })
+    const oidcReset = await h2.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${oidcA}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'tenant-a/repo' }),
+    })
+    expect(oidcReset.status).toBe(403)
+    expect(await oidcReset.json()).toMatchObject({
+      error: { message: expect.stringContaining('PULLD_OPERATOR_TOKEN') },
+    })
+
+    const daemonTokenReset = await h2.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${tokenA}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'tenant-a/repo' }),
+    })
+    expect(daemonTokenReset.status).toBe(403)
+
+    const crossTenantReset = await h2.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${tokenB}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'tenant-a/repo' }),
+    })
+    expect(crossTenantReset.status).toBe(403)
+
+    const operatorResetMissingOwner = await h2.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${operatorSecret}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'tenant-a/repo' }),
+    })
+    expect(operatorResetMissingOwner.status).toBe(400)
+
+    const operatorResetNoop = await h2.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${operatorSecret}`,
+        'content-type': 'application/json',
+        'x-pulld-tenant-owner-id': '101',
+      },
+      body: JSON.stringify({ repo: 'tenant-a/repo' }),
+    })
+    expect(operatorResetNoop.status).toBe(200)
+    expect(await operatorResetNoop.json()).toMatchObject({
+      ok: true,
+      reset: false,
+      repo: 'tenant-a/repo',
+      status: 'Ok',
+    })
     expect(req4.headers.get('retry-after')).toBeTruthy()
   })
 
@@ -1053,10 +1111,12 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       return new Response(JSON.stringify({}), { status: 200 })
     })
 
+    const OPERATOR_TOKEN = 'op-breaker-reset-secret'
     const h = await createDoHarness({
       PULLD_WEBHOOK_SECRET: webhookSecret,
       PULLD_APP_ID: '12345',
       PULLD_APP_PRIVATE_KEY: pemKey,
+      PULLD_OPERATOR_TOKEN: OPERATOR_TOKEN,
     })
 
     const daemon = await h.connectDaemon({
@@ -1207,6 +1267,23 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await h.flushWaitUntil('default')
     expect(githubCalls.some(c => c.method === 'POST' && c.path.endsWith('/actions/workflows/pulld-exec.yml/dispatches'))).toBe(true)
 
+    // Record an auto-merged PR #95 before the revert + reset so we can verify its provenance survives reset.
+    const autoMerged95Res = await sendWebhook('pull_request', 'deliv-automerge-95', {
+      action: 'closed',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'github-actions[bot]', type: 'Bot' },
+      pull_request: {
+        number: 95,
+        merged: true,
+        merged_at: '2026-12-13T11:30:00Z',
+        title: 'feat: auto-merged change before reset',
+        body: '',
+        auto_merge: { enabled_by: { login: 'github-actions[bot]' } },
+        head: { sha: '7'.repeat(40) },
+      },
+    })
+    expect(autoMerged95Res.status).toBe(202)
+
     // 7. Revert PR merge webhook persists outcome & auto-trips circuit breaker (pause_auto_merge)
     const revertRes = await sendWebhook('pull_request', 'deliv-revert-99', {
       action: 'closed',
@@ -1249,6 +1326,208 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     )
     expect(assigned100).toBeDefined()
     expect(assigned100!.job.allowedOutputs).not.toContain('enable_auto_merge')
+
+    // 8. /v1/ps exposes tripped circuit breakers; operator reset clears prior revert history and restores Ok status
+    const psBefore = await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    expect(psBefore.status).toBe(200)
+    const psBeforeJson = await psBefore.json() as { circuitBreakers?: Array<{ repo: string, status: string, recommendedAction: string }> }
+    expect(psBeforeJson.circuitBreakers).toEqual([
+      expect.objectContaining({
+        repo: 'harlan-zw/pulld',
+        status: 'Tripped',
+        recommendedAction: 'pause_auto_merge',
+      }),
+    ])
+
+    const badReset = await h.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${OPERATOR_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'invalid-repo' }),
+    })
+    expect(badReset.status).toBe(400)
+
+    // Daemon/bridge secret alone cannot lift a tripped circuit breaker.
+    const daemonSecretReset = await h.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'harlan-zw/pulld' }),
+    })
+    expect(daemonSecretReset.status).toBe(403)
+
+    const unauthReset = await h.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'harlan-zw/pulld' }),
+    })
+    expect(unauthReset.status).toBe(401)
+
+    const resetRes = await h.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${OPERATOR_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'harlan-zw/pulld' }),
+    })
+    expect(resetRes.status).toBe(200)
+    expect(await resetRes.json()).toMatchObject({
+      ok: true,
+      reset: true,
+      repo: 'harlan-zw/pulld',
+      previousStatus: 'Tripped',
+      status: 'Ok',
+    })
+
+    // Second reset on an already-Ok repo is a safe no-op.
+    const noopReset = await h.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${OPERATOR_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'harlan-zw/pulld' }),
+    })
+    expect(noopReset.status).toBe(200)
+    expect(await noopReset.json()).toMatchObject({
+      ok: true,
+      reset: false,
+      repo: 'harlan-zw/pulld',
+      status: 'Ok',
+    })
+
+    const psAfter = await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    expect(psAfter.status).toBe(200)
+    const psAfterJson = await psAfter.json() as { circuitBreakers?: unknown[] }
+    expect(psAfterJson.circuitBreakers).toEqual([])
+
+    // Merging a clean PR after reset must stay Ok (historical revert outcomes were cleared)
+    const cleanMergeRes = await sendWebhook('pull_request', 'deliv-clean-101', {
+      action: 'closed',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 101,
+        merged: true,
+        merged_at: '2026-12-13T13:00:00Z',
+        title: 'fix: clean follow-up',
+        body: '',
+        head: { sha: '9'.repeat(40) },
+      },
+    })
+    expect(cleanMergeRes.status).toBe(202)
+    expect(await cleanMergeRes.json()).toMatchObject({
+      ok: true,
+      circuitBreaker: 'Ok',
+      recommendedAction: 'keep',
+    })
+
+    // Redelivered pre-reset revert webhook (new delivery ID, same PR #99) must stay idempotent and not undo the reset.
+    const redeliveredRevertRes = await sendWebhook('pull_request', 'deliv-revert-99-retry', {
+      action: 'closed',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 99,
+        merged: true,
+        merged_at: '2026-12-13T12:00:00Z',
+        title: 'Revert "feat: risky change"',
+        body: 'Reverts #88',
+        head: { sha: 'e'.repeat(40) },
+      },
+    })
+    expect(redeliveredRevertRes.status).toBe(202)
+    expect(await redeliveredRevertRes.json()).toMatchObject({
+      ok: true,
+      circuitBreaker: 'Ok',
+      recommendedAction: 'keep',
+    })
+
+    // Later manual revert of pre-reset auto-merged PR #95 preserves autoMerged provenance and keeps pause active after a clean merge.
+    const lateRevert95Res = await sendWebhook('pull_request', 'deliv-revert-102', {
+      action: 'closed',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 102,
+        merged: true,
+        merged_at: '2026-12-13T14:00:00Z',
+        title: 'Revert "feat: auto-merged change before reset"',
+        body: 'Reverts #95',
+        head: { sha: '8'.repeat(40) },
+      },
+    })
+    expect(lateRevert95Res.status).toBe(202)
+    expect(await lateRevert95Res.json()).toMatchObject({
+      ok: true,
+      circuitBreaker: 'Tripped',
+      recommendedAction: 'pause_auto_merge',
+    })
+
+    const followUpCleanRes = await sendWebhook('pull_request', 'deliv-clean-103', {
+      action: 'closed',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 103,
+        merged: true,
+        merged_at: '2026-12-13T15:00:00Z',
+        title: 'chore: unrelated clean merge',
+        body: '',
+        head: { sha: '6'.repeat(40) },
+      },
+    })
+    expect(followUpCleanRes.status).toBe(202)
+    expect(await followUpCleanRes.json()).toMatchObject({
+      ok: true,
+      circuitBreaker: 'Tripped',
+      recommendedAction: 'pause_auto_merge',
+    })
+
+    // Reset again, then verify a second distinct revert targeting archived already-reverted PR #95 still counts as an auto-merged escape.
+    const secondReset = await h.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${OPERATOR_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'harlan-zw/pulld' }),
+    })
+    expect(secondReset.status).toBe(200)
+
+    const secondRevert95Res = await sendWebhook('pull_request', 'deliv-revert-104', {
+      action: 'closed',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 104,
+        merged: true,
+        merged_at: '2026-12-13T16:00:00Z',
+        title: 'Revert "feat: auto-merged change before reset" (follow-up)',
+        body: 'Reverts #95',
+        head: { sha: '5'.repeat(40) },
+      },
+    })
+    expect(secondRevert95Res.status).toBe(202)
+    expect(await secondRevert95Res.json()).toMatchObject({
+      ok: true,
+      circuitBreaker: 'Tripped',
+      recommendedAction: 'pause_auto_merge',
+    })
+
+    const postSecondCleanRes = await sendWebhook('pull_request', 'deliv-clean-105', {
+      action: 'closed',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 105,
+        merged: true,
+        merged_at: '2026-12-13T17:00:00Z',
+        title: 'chore: another clean merge',
+        body: '',
+        head: { sha: '4'.repeat(40) },
+      },
+    })
+    expect(postSecondCleanRes.status).toBe(202)
+    expect(await postSecondCleanRes.json()).toMatchObject({
+      ok: true,
+      circuitBreaker: 'Tripped',
+      recommendedAction: 'pause_auto_merge',
+    })
   })
 
   it('fails review check and refuses auto-merge when webhook PR review omits post_review or fails policy/CI gates', async () => {

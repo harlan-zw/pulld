@@ -1418,7 +1418,9 @@ describe('agy driver', () => {
       expect(untrustedCall.args.join(' ')).not.toContain('top-secret')
       const untrustedStat = await stat(untrustedSettingsPath)
       expect(untrustedStat.mode & 0o777).toBe(0o600)
-      expect(JSON.parse(await readFile(untrustedSettingsPath, 'utf8'))).toEqual({ mcpServers: {} })
+      expect(JSON.parse(await readFile(untrustedSettingsPath, 'utf8'))).toEqual({
+        permissions: { deny: ['mcp(*)'] },
+      })
       const untrustedStdin = JSON.parse(untrustedCall.stdinText.trim()) as { event: string, message: { content: string } }
       expect(untrustedStdin.event).toBe('user')
       expect(untrustedStdin.message.content).toContain('Review PR #42 for regressions.')
@@ -1432,7 +1434,7 @@ describe('agy driver', () => {
       expect(resumeStdin.event).toBe('user')
       expect(resumeStdin.message.content).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
 
-      const { ctx: trustedCtx } = makeContext({
+      const { ctx: trustedCtx, events: trustedEvents } = makeContext({
         trustTier: 'trusted',
         model: 'gemini-2.5-pro',
         sandbox: {
@@ -1447,15 +1449,9 @@ describe('agy driver', () => {
       expect(trustedCall.args).not.toContain('--mode')
       expect(trustedCall.args).toContain('--model')
       expect(trustedCall.args).toContain('gemini-2.5-pro')
-      const settingsIdx = trustedCall.args.indexOf('--settings')
-      expect(settingsIdx).toBeGreaterThan(-1)
-      const trustedSettingsPath = trustedCall.args[settingsIdx + 1]!
-      expect(trustedSettingsPath).toBe(join(trustedCfgDir, 'agy-settings.json'))
+      expect(trustedCall.args).not.toContain('--settings')
       expect(trustedCall.args.join(' ')).not.toContain('top-secret')
-      const trustedStat = await stat(trustedSettingsPath)
-      expect(trustedStat.mode & 0o777).toBe(0o600)
-      const parsedSettings = JSON.parse(await readFile(trustedSettingsPath, 'utf8')) as { mcpServers: Record<string, unknown> }
-      expect(parsedSettings.mcpServers).toEqual({ site: { url: 'http://127.0.0.1:4000/mcp', env: { SECRET: 'top-secret' } } })
+      expect(trustedEvents.some(e => e.type === 'agent.log' && e.summary.includes('mcpServers'))).toBe(true)
 
       const errResult = await driver.run(trustedCtx)
       expect(errResult._tag).toBe('Err')
