@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { formatActionSummaryMarkdown, loadStateIssue, mintGitHubOidcToken, parseToolSecretsInput, runAction, runActionFromEnv } from '../src/action.ts'
+import { formatActionSummaryMarkdown, loadStateIssue, mintGitHubOidcToken, parseDeferredCompletionMessage, parseToolSecretsInput, runAction, runActionFromEnv } from '../src/action.ts'
 import { buildPullRequestDiffContext, capturePullRequestDiffText, computeIncrementalReviewDiff } from '../src/action/state.ts'
 import { runCli } from '../src/cli.ts'
 import { generatePulldLicenseKeyPair, signPulldLicense } from '../src/license.ts'
@@ -9013,5 +9013,126 @@ export default async function () {
     })
     expect(envComment).not.toContain('pulld.dev')
     expect(envComment).toContain('<sub>Reviewed by Env License</sub>')
+  })
+
+  it('parses deferred completion messages, exits neutrally with Deferred check run, and forwards validated pool header and WS query param', async () => {
+    expect(parseDeferredCompletionMessage('[pulld:deferred:paused] Lane "patch" is paused on this daemon.')).toEqual({
+      reason: 'paused',
+      summary: 'Lane "patch" is paused on this daemon.',
+    })
+    expect(parseDeferredCompletionMessage('[pulld:deferred:daily_budget] Daily patch lane budget reached (5/5).')).toEqual({
+      reason: 'daily_budget',
+      summary: 'Daily patch lane budget reached (5/5).',
+    })
+    expect(parseDeferredCompletionMessage('Regular cancellation reason')).toBeNull()
+    expect(parseDeferredCompletionMessage(undefined)).toBeNull()
+
+    // Reject invalid pool name upfront.
+    const invalidPool = await runAction({
+      relayUrl: 'https://relay.example.com',
+      pool: '../bad pool',
+      repository: 'acme/app',
+      headSha: 'a'.repeat(40),
+      prompt: 'Review PR',
+      skipSnapshot: true,
+      relayToken: 'tok-test',
+      onLog: () => {},
+    })
+    expect(invalidPool._tag).toBe('Err')
+
+    const seenRelayHeaders: Array<{ url: string, pool: string | null }> = []
+    const seenWsUrls: string[] = []
+    const checkRunPatches: Array<Record<string, unknown>> = []
+    let registeredJobId = ''
+
+    const res = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.example.com',
+      INPUT_POOL: 'harlan-laptop',
+      GITHUB_REPOSITORY: 'acme/app',
+      GITHUB_SHA: 'b'.repeat(40),
+      INPUT_PROMPT: 'Review this PR.',
+      INPUT_TRIGGER: 'pr_review',
+      INPUT_ALLOWED_OUTPUTS: 'post_review,comment',
+      INPUT_PR_NUMBER: '12',
+      INPUT_SKIP_SNAPSHOT: 'true',
+      INPUT_POST_WORKING_COMMENT: 'false',
+      PULLD_CLIENT_TOKEN: 'tok-test',
+      GITHUB_TOKEN: 'ghs_test_token',
+    }, {
+      onLog: () => {},
+      appAuth: {
+        appId: 12345,
+        token: async () => ok({ token: 'ghs_app_inst_token', expiresAt: '2099-01-01T00:00:00Z', installationId: 1 }),
+        identity: async () => ok({ id: 12345, slug: 'pulld-bot' }),
+        invalidate: () => {},
+      },
+      fetch: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = init?.method ?? 'GET'
+        const headers = new Headers(init?.headers)
+        if (url.startsWith('https://relay.example.com')) {
+          seenRelayHeaders.push({ url, pool: headers.get('x-pulld-pool') })
+          if (url.endsWith('/v1/jobs') && method === 'POST') {
+            const body = JSON.parse(String(init?.body ?? '{}')) as { id?: string }
+            registeredJobId = body.id ?? 'job-deferred-1'
+            return new Response(JSON.stringify({ id: registeredJobId, job: body }), {
+              status: 201,
+              headers: { 'content-type': 'application/json' },
+            })
+          }
+        }
+        if (url.includes('/check-runs') && method === 'POST') {
+          return new Response(JSON.stringify({ id: 901 }), {
+            status: 201,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url.includes('/check-runs/901') && method === 'PATCH') {
+          checkRunPatches.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+          return new Response(JSON.stringify({ id: 901 }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (url.includes('/comments') || url.includes('/reviews') || url.includes('/labels'))
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+      createWebSocket: (url) => {
+        seenWsUrls.push(url)
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 1,
+              ts: 1,
+              jobId: registeredJobId,
+              type: 'job.completed',
+              status: 'cancelled',
+              message: '[pulld:deferred:daily_budget] Daily patch lane budget reached (5/5).',
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag !== 'Ok')
+      return
+    expect(res.value.status).toBe('neutral')
+    expect(res.value.neutralReason).toBe('deferred')
+    expect(res.value.deferredReason).toBe('daily_budget')
+    expect(res.value.shouldFail).toBe(false)
+    expect(res.value.message).toBe('Daily patch lane budget reached (5/5).')
+
+    expect(seenRelayHeaders.some(entry => entry.url.endsWith('/v1/jobs') && entry.pool === 'harlan-laptop')).toBe(true)
+    expect(seenWsUrls[0]).toContain('pool=harlan-laptop')
+
+    const finalPatch = checkRunPatches.at(-1)
+    expect(finalPatch?.conclusion).toBe('neutral')
+    expect((finalPatch?.output as Record<string, unknown> | undefined)?.title).toBe('Deferred (daily_budget)')
   })
 })

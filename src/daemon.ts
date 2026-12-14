@@ -1,6 +1,6 @@
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { AgentDriver, DriverRunContext, DriverToolBrokerConfig, DriverTurnResult, PriorVerifyFailure, VerifyFeedback } from './drivers/types.ts'
-import type { DaemonProfile, PulldPlugin } from './profile.ts'
+import type { DaemonMachineMode, DaemonProfile, ExecutionLane, PulldPlugin } from './profile.ts'
 import type {
   ConcreteAgentBackend,
   DaemonDriverStatus,
@@ -14,7 +14,7 @@ import type {
 } from './protocol.ts'
 import type { PreparedSandbox, SandboxBackend } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
-import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
+import type { JsonObject, JsonValue, Result, TaskFailure, Usage } from './types.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises'
@@ -22,6 +22,7 @@ import { createServer } from 'node:http'
 import { homedir, hostname as osHostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { formatOperatorContextPrompt, loadOperatorSandboxContext } from './agent-skills.ts'
+import { startControlServer } from './control.ts'
 import {
   buildDriverSystemPrompt,
   containsRawProposalsPayload,
@@ -30,7 +31,7 @@ import {
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
 import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
-import { mergeDaemonProfile } from './profile.ts'
+import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
@@ -47,7 +48,7 @@ import {
   PROTOCOL_VERSION,
   RELAY_CAPABILITY_ROUND_READY,
 } from './protocol.ts'
-import { captureWorkspaceDiff, prepareJobSandbox, removeDockerContainer } from './sandbox.ts'
+import { captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
@@ -80,6 +81,7 @@ export interface PulldDaemonOptions {
   removeContainer?: (containerName: string) => Promise<boolean | void>
   containerCleanupRetryDelayMs?: number
   stateDir?: string
+  controlSocketPath?: string
   isPidAlive?: (pid: number) => boolean
   env?: NodeJS.ProcessEnv
   now?: () => number
@@ -97,10 +99,57 @@ export interface PulldDaemonStopOptions {
   timeoutMs?: number
 }
 
+export interface DaemonControlLaneStatus {
+  active: number
+  maxConcurrency: number
+  todayCount: number
+  maxJobsPerDay: number | null
+  minPriorityWhenDegraded: number | null
+  paused: boolean
+}
+
+export interface DaemonControlDriverStatus {
+  id: ConcreteAgentBackend
+  ready: boolean
+  detail?: string
+  cooldownRemainingSec: number
+}
+
+export interface DaemonControlRecentJob {
+  id: string
+  repo: string
+  lane: ExecutionLane
+  trigger: JobSpec['trigger']
+  status: 'succeeded' | 'failed' | 'cancelled'
+  finishedAt: number
+  backend?: ConcreteAgentBackend
+  message?: string
+}
+
+export interface DaemonControlStatus {
+  daemonId: string
+  pool: string
+  mode: DaemonMachineMode | null
+  uptimeSec: number
+  connected: boolean
+  draining: boolean
+  sandboxBackend: SandboxBackend
+  activeJobs: number
+  maxConcurrency: number
+  allowedLanes: ExecutionLane[]
+  lanes: {
+    review: DaemonControlLaneStatus
+    patch: DaemonControlLaneStatus
+  }
+  drivers: DaemonControlDriverStatus[]
+  recentJobs: DaemonControlRecentJob[]
+}
+
 export interface PulldDaemonHandle {
   stop: (reason?: string, options?: PulldDaemonStopOptions) => Promise<void>
   activeJobIds: () => string[]
   isDraining: () => boolean
+  controlReady: Promise<void>
 }
 
 type ToolBrokerCallResponse
@@ -547,14 +596,25 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const rateLimitCooldownMs = options.rateLimitCooldownMs ?? RATE_LIMIT_COOLDOWN_MS
   const toolCallTimeoutMs = options.toolCallTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS
   const wsFactory = options.createWebSocket ?? ((url: string) => new WebSocket(url))
-  const wsUrl = buildDaemonWsUrl(options.relayUrl, options.pool, options.token)
+  const effectivePool = options.pool ?? effectiveProfile.pool
+  const wsUrl = buildDaemonWsUrl(options.relayUrl, effectivePool, options.token)
   const scrubberOpts: ScrubberOptions = { privateDetails: effectiveProfile.privateDetails }
 
   const activeJobs = new Map<string, ActiveJobEntry>()
   const driverStatuses = new Map<ConcreteAgentBackend, DaemonDriverStatus>()
   const driverCooldownUntil = new Map<ConcreteAgentBackend, number>()
+  const startedAtMs = now()
+  const activeByLane: Record<ExecutionLane, number> = { review: 0, patch: 0 }
+  const unclaimedActiveByLane: Record<ExecutionLane, number> = { review: 0, patch: 0 }
+  const pausedLanes = new Set<ExecutionLane>()
+  if (resolveLaneProfile(effectiveProfile, 'review').paused)
+    pausedLanes.add('review')
+  if (resolveLaneProfile(effectiveProfile, 'patch').paused)
+    pausedLanes.add('patch')
+  const recentJobs: DaemonControlRecentJob[] = []
 
   let currentWs: WebSocket | null = null
+  let connectedPool: string | undefined
   let helloSent = false
   let relaySupportsRoundReady = false
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -642,8 +702,111 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const pendingContainersFilePath = effectiveStateDir
     ? join(effectiveStateDir, 'pending-containers.json')
     : undefined
+  const laneUsageFilePath = effectiveStateDir
+    ? join(effectiveStateDir, 'lane-usage.json')
+    : undefined
   let containerCleanupRetryTimer: ReturnType<typeof setTimeout> | null = null
   let loggedStateDirReadOnly = false
+  let loggedLaneUsageReadOnly = false
+
+  const utcDateKey = (timestampMs: number): string => new Date(timestampMs).toISOString().slice(0, 10)
+  const laneUsageByDate = new Map<string, { review: number, patch: number }>()
+  const parseLaneUsageFile = (raw: string): Record<string, { review: number, patch: number }> => {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw) as unknown
+    }
+    catch {
+      return {}
+    }
+    if (!isPlainObject(parsed))
+      return {}
+    const out: Record<string, { review: number, patch: number }> = {}
+    for (const [dateKey, value] of Object.entries(parsed)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !isPlainObject(value))
+        continue
+      const review = typeof value.review === 'number' && Number.isSafeInteger(value.review) && value.review >= 0 ? value.review : 0
+      const patch = typeof value.patch === 'number' && Number.isSafeInteger(value.patch) && value.patch >= 0 ? value.patch : 0
+      out[dateKey] = { review, patch }
+    }
+    return out
+  }
+  if (laneUsageFilePath) {
+    try {
+      const existingRaw = readFileSync(laneUsageFilePath, 'utf8')
+      for (const [dateKey, counts] of Object.entries(parseLaneUsageFile(existingRaw)))
+        laneUsageByDate.set(dateKey, counts)
+    }
+    catch {
+      // File does not exist yet or cannot be read; start with empty daily counters.
+    }
+  }
+  const getTodayLaneCount = (lane: ExecutionLane): number => {
+    const key = utcDateKey(now())
+    return laneUsageByDate.get(key)?.[lane] ?? 0
+  }
+  const persistLaneUsageAtomic = (): void => {
+    if (!laneUsageFilePath || !effectiveStateDir)
+      return
+    const sortedKeys = [...laneUsageByDate.keys()].sort()
+    while (sortedKeys.length > 14) {
+      const oldest = sortedKeys.shift()
+      if (oldest)
+        laneUsageByDate.delete(oldest)
+    }
+    const payload: Record<string, { review: number, patch: number }> = {}
+    for (const key of sortedKeys) {
+      const entry = laneUsageByDate.get(key)
+      if (entry)
+        payload[key] = entry
+    }
+    let tmpPath: string | null = null
+    try {
+      mkdirSync(effectiveStateDir, { recursive: true, mode: 0o700 })
+      try {
+        chmodSync(effectiveStateDir, 0o700)
+      }
+      catch {
+        // Best-effort directory permissions enforcement.
+      }
+      tmpPath = `${laneUsageFilePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+      writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
+      chmodSync(tmpPath, 0o600)
+      renameSync(tmpPath, laneUsageFilePath)
+      tmpPath = null
+    }
+    catch (error: unknown) {
+      if (tmpPath) {
+        try {
+          rmSync(tmpPath, { force: true })
+        }
+        catch {
+          // Best-effort cleanup of temp file after failed atomic rename.
+        }
+      }
+      if (!loggedLaneUsageReadOnly) {
+        loggedLaneUsageReadOnly = true
+        const message = error instanceof Error ? error.message : String(error)
+        log(`Unable to persist daily lane usage in "${effectiveStateDir}" (${message}); continuing in memory.`)
+      }
+    }
+  }
+  const incrementTodayLaneCount = (lane: ExecutionLane): number => {
+    const key = utcDateKey(now())
+    const current = laneUsageByDate.get(key) ?? { review: 0, patch: 0 }
+    const updated = {
+      review: current.review + (lane === 'review' ? 1 : 0),
+      patch: current.patch + (lane === 'patch' ? 1 : 0),
+    }
+    laneUsageByDate.set(key, updated)
+    persistLaneUsageAtomic()
+    return updated[lane]
+  }
+  const recordRecentJob = (item: DaemonControlRecentJob): void => {
+    recentJobs.push(item)
+    if (recentJobs.length > 5)
+      recentJobs.splice(0, recentJobs.length - 5)
+  }
 
   const clearContainerCleanupRetryTimer = (): void => {
     if (containerCleanupRetryTimer !== null) {
@@ -1175,11 +1338,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     return false
   }
 
-  const orderedCandidateIds = (): ConcreteAgentBackend[] => {
+  const orderedCandidateIds = (
+    driverOrderOverride?: readonly ConcreteAgentBackend[],
+    ignoreDefaultAgent = false,
+  ): ConcreteAgentBackend[] => {
     const ordered: ConcreteAgentBackend[] = []
-    if (effectiveProfile.defaultAgent !== 'auto')
+    if (!ignoreDefaultAgent && effectiveProfile.defaultAgent !== 'auto')
       ordered.push(effectiveProfile.defaultAgent)
-    for (const id of effectiveProfile.driverOrder) {
+    const configuredOrder = driverOrderOverride ?? effectiveProfile.driverOrder
+    for (const id of configuredOrder) {
       if (!ordered.includes(id))
         ordered.push(id)
     }
@@ -1228,7 +1395,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
   const selectDriver = async (
     job: JobSpec,
-    selectOptions: { excludeIds?: ReadonlySet<ConcreteAgentBackend>, allowCooledFallback?: boolean } = {},
+    selectOptions: {
+      excludeIds?: ReadonlySet<ConcreteAgentBackend>
+      allowCooledFallback?: boolean
+      driverOrder?: readonly ConcreteAgentBackend[]
+      ignoreDefaultAgent?: boolean
+    } = {},
   ): Promise<AgentDriver | null> => {
     if (driverStatuses.size === 0 && options.drivers.length > 0)
       await probeAllDrivers()
@@ -1248,7 +1420,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       return exact && isReady(exact.id) ? exact : null
     }
 
-    const candidates = orderedCandidateIds()
+    const candidates = orderedCandidateIds(selectOptions.driverOrder, selectOptions.ignoreDefaultAgent)
 
     // Preserve provider binding when an explicit model is set; never cross providers or
     // forward a pinned model to a different fallback provider when its target is sandbox-blocked.
@@ -1359,12 +1531,78 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       log(`Ignoring duplicate assignment for active job ${job.id}`)
       return
     }
-    if (activeJobs.size >= effectiveProfile.concurrency) {
+
+    const lane = resolveJobLane(job)
+    const laneProfile = resolveLaneProfile(effectiveProfile, lane)
+    const hasExplicitLaneDriverOrder = effectiveProfile.lanes?.[lane]?.driverOrder !== undefined
+    const repoFullName = `${job.repo.owner}/${job.repo.name}`
+
+    if (effectiveProfile.allowedLanes !== undefined && !effectiveProfile.allowedLanes.includes(lane)) {
+      const message = `Daemon does not allow "${lane}" lane jobs.`
+      log(`Refusing job ${job.id}: ${message}`)
+      recordRecentJob({ id: job.id, repo: repoFullName, lane, trigger: job.trigger, status: 'failed', finishedAt: now(), message })
       emitJobEvent(job.id, {
         type: 'job.completed',
         status: 'failed',
-        message: 'Daemon is at maximum concurrency.',
-      })
+        message,
+      }, undefined, snapshotToken)
+      return
+    }
+
+    if (pausedLanes.has(lane)) {
+      const message = `[pulld:deferred:paused] Lane "${lane}" is paused on this daemon.`
+      log(`Deferring job ${job.id}: ${message}`)
+      recordRecentJob({ id: job.id, repo: repoFullName, lane, trigger: job.trigger, status: 'cancelled', finishedAt: now(), message })
+      emitJobEvent(job.id, {
+        type: 'job.completed',
+        status: 'cancelled',
+        message,
+      }, undefined, snapshotToken)
+      return
+    }
+
+    if (laneProfile.maxJobsPerDay !== undefined) {
+      const todayCount = getTodayLaneCount(lane)
+      if (todayCount + unclaimedActiveByLane[lane] >= laneProfile.maxJobsPerDay) {
+        const message = `[pulld:deferred:daily_budget] Daily ${lane} lane budget reached (${todayCount}/${laneProfile.maxJobsPerDay}).`
+        log(`Deferring job ${job.id}: ${message}`)
+        recordRecentJob({ id: job.id, repo: repoFullName, lane, trigger: job.trigger, status: 'cancelled', finishedAt: now(), message })
+        emitJobEvent(job.id, {
+          type: 'job.completed',
+          status: 'cancelled',
+          message,
+        }, undefined, snapshotToken)
+        return
+      }
+    }
+
+    if (laneProfile.minPriorityWhenDegraded !== undefined) {
+      const primaryDriver = job.backend !== 'auto'
+        ? job.backend
+        : orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder)[0]
+      const jobPriority = job.priority ?? 0
+      if (primaryDriver !== undefined && getCooldownUntil(primaryDriver, now()) !== undefined && jobPriority < laneProfile.minPriorityWhenDegraded) {
+        const message = `[pulld:deferred:degraded_priority] Deferred while primary provider is rate-limited (priority ${jobPriority} < ${laneProfile.minPriorityWhenDegraded}).`
+        log(`Deferring job ${job.id}: ${message}`)
+        recordRecentJob({ id: job.id, repo: repoFullName, lane, trigger: job.trigger, status: 'cancelled', finishedAt: now(), message })
+        emitJobEvent(job.id, {
+          type: 'job.completed',
+          status: 'cancelled',
+          message,
+        }, undefined, snapshotToken)
+        return
+      }
+    }
+
+    if (activeByLane[lane] >= laneProfile.maxConcurrency) {
+      log(`Rejecting job ${job.id}: ${lane} lane is at capacity (${activeByLane[lane]}/${laneProfile.maxConcurrency}).`)
+      sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'at_capacity', lane })
+      return
+    }
+
+    if (activeJobs.size >= effectiveProfile.concurrency) {
+      log(`Rejecting job ${job.id}: daemon is at maximum concurrency (${activeJobs.size}/${effectiveProfile.concurrency}).`)
+      sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'at_capacity' })
       return
     }
 
@@ -1387,19 +1625,23 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       doneResolve,
     }
     activeJobs.set(job.id, entry)
+    activeByLane[lane] += 1
+    unclaimedActiveByLane[lane] += 1
 
     let sandbox: PreparedSandbox | null = null
     let localToolBroker: LocalToolBrokerHandle | null = null
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null
     let totalUsage: Usage | undefined
-    let completionEvent: Extract<JobEventPayload, { type: 'job.completed' }> | null = null
+    const completionState: { event: Extract<JobEventPayload, { type: 'job.completed' }> | null } = { event: null }
+    let jobClaimed = false
+    let claimedBackend: ConcreteAgentBackend | undefined
 
     const finishWithStatus = (
       status: 'succeeded' | 'failed' | 'cancelled',
       message?: string,
       usage?: Usage,
     ): void => {
-      completionEvent = {
+      completionState.event = {
         type: 'job.completed',
         status,
         ...(message !== undefined ? { message } : {}),
@@ -1426,7 +1668,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       }
 
-      let activeDriver = await selectDriver(job)
+      let activeDriver = await selectDriver(job, {
+        driverOrder: laneProfile.driverOrder,
+        ignoreDefaultAgent: hasExplicitLaneDriverOrder,
+      })
       if (!activeDriver) {
         if (job.backend === 'codex' && isDriverBlockedForJob('codex', job)) {
           finishWithStatus(
@@ -1441,7 +1686,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           )
         }
         else if (job.backend === 'auto' && job.model?.trim()) {
-          const target = inferBackendFromModel(job.model) ?? orderedCandidateIds().find(id => driverStatuses.get(id)?.ready === true)
+          const target = inferBackendFromModel(job.model) ?? orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder).find(id => driverStatuses.get(id)?.ready === true)
           if (target && isDriverBlockedForJob(target, job)) {
             finishWithStatus(
               'failed',
@@ -1475,7 +1720,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           return providerEnvModel
 
         const allowGlobalModelEnv = job.backend !== 'auto'
-        const profileModel = effectiveProfile.models[driverId]?.trim()
+        const profileModel = laneProfile.models[driverId]?.trim()
 
         if (job.modelTier !== undefined) {
           const resolved = resolveProviderModel(driverId, {
@@ -1505,6 +1750,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       // Acknowledge the assignment immediately BEFORE slow snapshot download and sandbox
       // preparation so the relay clears its short claim timer and never requeues a live job.
       let activeModel = resolveDriverModel(activeDriver.id)
+      if (!jobClaimed) {
+        jobClaimed = true
+        unclaimedActiveByLane[lane] = Math.max(0, unclaimedActiveByLane[lane] - 1)
+        incrementTodayLaneCount(lane)
+      }
+      claimedBackend = activeDriver.id
       emitJobEvent(job.id, {
         type: 'job.claimed',
         daemonId,
@@ -1566,9 +1817,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
       const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
       const clampedDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, clampedTools, job.trustTier)
-      const buildJobSystemPrompt = async (agentConfigDir: string): Promise<string> => {
+      const buildJobSystemPrompt = async (agentConfigDir: string, sandboxBackend: SandboxBackend): Promise<string> => {
+        const displayRoot = sandboxBackend === 'docker' ? DOCKER_GUEST_AGENT_CONFIG_DIR : undefined
         const operatorExtraRules = job.trustTier === 'trusted'
-          ? formatOperatorContextPrompt(await loadOperatorSandboxContext(agentConfigDir))
+          ? formatOperatorContextPrompt(await loadOperatorSandboxContext(agentConfigDir, displayRoot))
           : undefined
         return buildSystemPrompt(
           job,
@@ -1579,7 +1831,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           operatorExtraRules || undefined,
         )
       }
-      let systemPrompt = await buildJobSystemPrompt(sandbox.paths.agentConfigDir)
+      let systemPrompt = await buildJobSystemPrompt(sandbox.paths.agentConfigDir, sandbox.sandboxBackend)
       const maxVerifyRounds = job.limits.maxVerifyRounds ?? 0
 
       if (job.trustTier === 'trusted' && clampedTools.length > 0)
@@ -1679,7 +1931,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             driverCooldownUntil.set(activeDriver.id, now() + rateLimitCooldownMs)
           if (failureTag === 'Capacity' || failureTag === 'ContentPolicy') {
             if (job.backend === 'auto' && !job.model?.trim() && round === 1 && !publishedProposals) {
-              const nextDriver = await selectDriver(job, { excludeIds: triedDrivers, allowCooledFallback: false })
+              const nextDriver = await selectDriver(job, {
+                excludeIds: triedDrivers,
+                allowCooledFallback: false,
+                driverOrder: laneProfile.driverOrder,
+                ignoreDefaultAgent: hasExplicitLaneDriverOrder,
+              })
               if (nextDriver) {
                 const failedDriverId = activeDriver.id
                 const previousSandbox = sandbox
@@ -1725,7 +1982,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                 sandbox = freshSandboxResult.value
                 entry.workspaceDir = sandbox.paths.workspaceDir
                 entry.stopContainers = sandbox.stopContainers
-                systemPrompt = await buildJobSystemPrompt(sandbox.paths.agentConfigDir)
+                systemPrompt = await buildJobSystemPrompt(sandbox.paths.agentConfigDir, sandbox.sandboxBackend)
 
                 if (localToolBroker) {
                   const previousBroker = localToolBroker
@@ -1740,6 +1997,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
                 triedDrivers.add(nextDriver.id)
                 activeDriver = nextDriver
+                claimedBackend = activeDriver.id
                 activeModel = resolveDriverModel(activeDriver.id)
                 activeSessionId = undefined
                 const failoverMessage = failureTag === 'ContentPolicy'
@@ -1996,8 +2254,23 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       // Release the concurrency slot before notifying the relay so an immediate follow-up
       // JobAssign never races with activeJobs cleanup.
       activeJobs.delete(job.id)
-      if (completionEvent)
-        emitJobEvent(job.id, completionEvent, finalJobScrubber, entry.assignmentToken)
+      activeByLane[lane] = Math.max(0, activeByLane[lane] - 1)
+      if (!jobClaimed)
+        unclaimedActiveByLane[lane] = Math.max(0, unclaimedActiveByLane[lane] - 1)
+      const finalCompletion = completionState.event
+      if (finalCompletion) {
+        recordRecentJob({
+          id: job.id,
+          repo: repoFullName,
+          lane,
+          trigger: job.trigger,
+          status: finalCompletion.status,
+          finishedAt: now(),
+          ...(claimedBackend !== undefined ? { backend: claimedBackend } : {}),
+          ...(finalCompletion.message !== undefined ? { message: finalCompletion.message } : {}),
+        })
+        emitJobEvent(job.id, finalCompletion, finalJobScrubber, entry.assignmentToken)
+      }
       entry.doneResolve()
     }
   }
@@ -2007,6 +2280,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       clearDisconnectGraceTimer()
     switch (frame._tag) {
       case 'RelayWelcome': {
+        connectedPool = frame.pool
         relaySupportsRoundReady = frame.capabilities?.includes(RELAY_CAPABILITY_ROUND_READY) === true
         log(`Connected to relay pool "${frame.pool}" as daemon "${frame.daemonId}".`)
         flushPendingOutboundFrames()
@@ -2108,6 +2382,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           if (pendingFrame._tag === 'DaemonEvent' && pendingFrame.assignmentToken && !reportedActiveJobTokens[pendingFrame.jobId])
             reportedActiveJobTokens[pendingFrame.jobId] = pendingFrame.assignmentToken
         }
+        const laneLimits = effectiveProfile.lanes !== undefined
+          ? {
+              review: resolveLaneProfile(effectiveProfile, 'review').maxConcurrency,
+              patch: resolveLaneProfile(effectiveProfile, 'patch').maxConcurrency,
+            }
+          : undefined
         sendFrame({
           _tag: 'DaemonHello',
           version: PROTOCOL_VERSION,
@@ -2120,6 +2400,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           activeJobIds: reportedActiveJobIds,
           ...(Object.keys(reportedActiveJobTokens).length > 0 ? { activeJobTokens: reportedActiveJobTokens } : {}),
           ...(draining ? { draining: true } : {}),
+          ...(laneLimits !== undefined ? { laneLimits } : {}),
         })
         helloSent = true
         flushPendingOutboundFrames()
@@ -2171,6 +2452,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           reconnectTimer = null
         }
         log(`Daemon "${daemonId}" was superseded by a newer connection (code ${DAEMON_SUPERSEDED_CLOSE_CODE}); stopping reconnect loop.`)
+        void controlReady.then(() => closeControlServer())
         for (const jobId of [...activeJobs.keys()])
           cancelJob(jobId, 'Daemon connection superseded by a newer instance.')
         return
@@ -2197,6 +2479,157 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         scheduleReconnect()
     })
   }
+
+  let controlServer: { close: () => Promise<void> } | null = null
+  let controlServerOwnedPath: string | undefined
+  const effectiveSandboxBackend: SandboxBackend = options.sandboxBackend ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')
+
+  const buildControlStatus = (): JsonValue => {
+    const currentTime = now()
+    const reviewLane = resolveLaneProfile(effectiveProfile, 'review')
+    const patchLane = resolveLaneProfile(effectiveProfile, 'patch')
+    const orderedDriverIds = orderedCandidateIds()
+    const driverList: JsonValue[] = orderedDriverIds
+      .filter(id => options.drivers.some(d => d.id === id) || driverStatuses.has(id))
+      .map((id) => {
+        const st = driverStatuses.get(id)
+        const cooldownUntil = getCooldownUntil(id, currentTime)
+        const cooldownRemainingSec = cooldownUntil !== undefined
+          ? Math.max(0, Math.ceil((cooldownUntil - currentTime) / 1000))
+          : 0
+        return {
+          id,
+          ready: st?.ready === true,
+          ...(st?.detail !== undefined ? { detail: st.detail } : {}),
+          cooldownRemainingSec,
+        }
+      })
+    return {
+      daemonId,
+      pool: connectedPool ?? effectivePool ?? 'default',
+      mode: effectiveProfile.mode ?? null,
+      uptimeSec: Math.max(0, Math.floor((currentTime - startedAtMs) / 1000)),
+      connected: helloSent && currentWs !== null && currentWs.readyState === 1,
+      draining,
+      sandboxBackend: effectiveSandboxBackend,
+      activeJobs: activeJobs.size,
+      maxConcurrency: effectiveProfile.concurrency,
+      allowedLanes: effectiveProfile.allowedLanes ? [...effectiveProfile.allowedLanes] : ['review', 'patch'],
+      lanes: {
+        review: {
+          active: activeByLane.review,
+          maxConcurrency: reviewLane.maxConcurrency,
+          todayCount: getTodayLaneCount('review'),
+          maxJobsPerDay: reviewLane.maxJobsPerDay ?? null,
+          minPriorityWhenDegraded: reviewLane.minPriorityWhenDegraded ?? null,
+          paused: pausedLanes.has('review'),
+        },
+        patch: {
+          active: activeByLane.patch,
+          maxConcurrency: patchLane.maxConcurrency,
+          todayCount: getTodayLaneCount('patch'),
+          maxJobsPerDay: patchLane.maxJobsPerDay ?? null,
+          minPriorityWhenDegraded: patchLane.minPriorityWhenDegraded ?? null,
+          paused: pausedLanes.has('patch'),
+        },
+      },
+      drivers: driverList,
+      recentJobs: recentJobs.map(item => ({
+        id: item.id,
+        repo: item.repo,
+        lane: item.lane,
+        trigger: item.trigger,
+        status: item.status,
+        finishedAt: item.finishedAt,
+        ...(item.backend !== undefined ? { backend: item.backend } : {}),
+        ...(item.message !== undefined ? { message: item.message } : {}),
+      })),
+    }
+  }
+
+  const parseControlLaneArg = (raw: unknown): Result<ExecutionLane | 'all', TaskFailure> => {
+    if (raw === 'review' || raw === 'patch' || raw === 'all')
+      return ok(raw)
+    return err({ _tag: 'Configuration', message: 'lane must be review, patch, or all.' })
+  }
+
+  const closeControlServer = async (): Promise<void> => {
+    const srv = controlServer
+    controlServer = null
+    if (srv) {
+      await srv.close().catch(() => {
+        // Best-effort control server shutdown.
+      })
+    }
+    if (controlServerOwnedPath) {
+      const sockPath = controlServerOwnedPath
+      controlServerOwnedPath = undefined
+      await rm(sockPath, { force: true }).catch(() => {
+        // Socket file may already be unlinked on close.
+      })
+    }
+  }
+
+  const controlSocketPath = options.controlSocketPath?.trim()
+  const controlReady: Promise<void> = controlSocketPath
+    ? startControlServer({
+        path: controlSocketPath,
+        handle: async (command, args) => {
+          if (command === 'status')
+            return ok(buildControlStatus())
+          if (command === 'pause') {
+            const laneRes = parseControlLaneArg(args.lane ?? 'patch')
+            if (laneRes._tag === 'Err')
+              return laneRes
+            const targets: ExecutionLane[] = laneRes.value === 'all' ? ['review', 'patch'] : [laneRes.value]
+            for (const target of targets)
+              pausedLanes.add(target)
+            log(`Paused ${laneRes.value === 'all' ? 'all lanes' : `${laneRes.value} lane`} via local control socket.`)
+            return ok({
+              lane: laneRes.value,
+              paused: [...pausedLanes],
+              lanes: {
+                review: pausedLanes.has('review'),
+                patch: pausedLanes.has('patch'),
+              },
+            })
+          }
+          if (command === 'resume') {
+            const laneRes = parseControlLaneArg(args.lane ?? 'all')
+            if (laneRes._tag === 'Err')
+              return laneRes
+            const targets: ExecutionLane[] = laneRes.value === 'all' ? ['review', 'patch'] : [laneRes.value]
+            for (const target of targets)
+              pausedLanes.delete(target)
+            log(`Resumed ${laneRes.value === 'all' ? 'all lanes' : `${laneRes.value} lane`} via local control socket.`)
+            return ok({
+              lane: laneRes.value,
+              paused: [...pausedLanes],
+              lanes: {
+                review: pausedLanes.has('review'),
+                patch: pausedLanes.has('patch'),
+              },
+            })
+          }
+          return err({ _tag: 'Configuration', message: `Unknown control command: ${command}.` })
+        },
+      }).then(
+        (srv) => {
+          if (stopped) {
+            void srv.close().catch(() => {
+              // Ignore close error during shutdown.
+            })
+            return
+          }
+          controlServer = srv
+          controlServerOwnedPath = controlSocketPath
+        },
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error)
+          log(`Unable to start local control socket at "${controlSocketPath}": ${message}; continuing without local control socket.`)
+        },
+      )
+    : Promise.resolve()
 
   const startupContainerSweepPromise = loadAndSweepPersistedContainers()
   connect()
@@ -2312,6 +2745,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
       forceAbortTrigger = null
       stopped = true
+      await controlReady
+      await closeControlServer()
       clearContainerCleanupRetryTimer()
       await startupContainerSweepPromise
       await retryPendingContainerCleanups()
@@ -2341,5 +2776,6 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     stop,
     activeJobIds: () => [...activeJobs.keys()],
     isDraining: () => draining,
+    controlReady,
   }
 }
