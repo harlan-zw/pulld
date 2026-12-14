@@ -129,6 +129,69 @@ export function computeEvalReviewFingerprint(input: {
   return createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 16)
 }
 
+const PAGE_SIZE_FALLBACKS = [25, 10, 5, 1] as const
+const MAX_SCAN_ITEMS = 500
+
+function isOversizedOutputError(error: unknown): boolean {
+  const message = (error instanceof Error ? error.message : String(error)).toLowerCase()
+  return message.includes('maxbuffer')
+    || message.includes('output limit')
+    || message.includes('output cap')
+    || message.includes('exceeded')
+    || message.includes('truncated')
+    || message.includes('unexpected end of json')
+    || message.includes('invalid json')
+}
+
+interface PaginatedFetchResult {
+  items: unknown[]
+  truncated: boolean
+}
+
+async function fetchPaginatedGitHubArray(
+  gh: AutomationContext['gh'],
+  buildPath: (perPage: number, page: number) => string,
+  options?: {
+    maxItems?: number
+    shouldStopAfterPage?: (pageItems: readonly unknown[]) => boolean
+  },
+): Promise<PaginatedFetchResult> {
+  const maxItems = options?.maxItems ?? MAX_SCAN_ITEMS
+
+  for (let sizeIdx = 0; sizeIdx < PAGE_SIZE_FALLBACKS.length; sizeIdx++) {
+    const perPage = PAGE_SIZE_FALLBACKS[sizeIdx]!
+    const maxPages = Math.ceil(maxItems / perPage)
+    const items: unknown[] = []
+    let truncated = false
+    let needsSmallerPage = false
+
+    for (let page = 1; page <= maxPages; page++) {
+      let raw: unknown
+      try {
+        raw = await gh.json<unknown>(['api', buildPath(perPage, page)])
+      }
+      catch (error) {
+        if (sizeIdx + 1 < PAGE_SIZE_FALLBACKS.length && isOversizedOutputError(error)) {
+          needsSmallerPage = true
+          break
+        }
+        throw error
+      }
+      const pageItems = Array.isArray(raw) ? raw : []
+      items.push(...pageItems)
+      if (pageItems.length < perPage || options?.shouldStopAfterPage?.(pageItems))
+        break
+      if (page === maxPages)
+        truncated = true
+    }
+
+    if (!needsSmallerPage)
+      return { items, truncated }
+  }
+
+  return { items: [], truncated: true }
+}
+
 export default async function evalReview(ctx: AutomationContext): Promise<AutomationScriptReturn> {
   const repo = parseRepoSlug(ctx.repository)
   if (!repo)
@@ -143,7 +206,6 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
   const cutoffIso = new Date(cutoffMs).toISOString()
   const repoPath = `repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
   const repoLower = `${repo.owner}/${repo.name}`.toLowerCase()
-  const maxPages = 5
 
   interface MergedPrItem {
     number: number
@@ -156,48 +218,49 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
     autoMerged: boolean
   }
 
+  const pullsResult = await fetchPaginatedGitHubArray(
+    ctx.gh,
+    (perPage, page) => `${repoPath}/pulls?state=closed&sort=updated&direction=desc&per_page=${perPage}&page=${page}`,
+    {
+      shouldStopAfterPage: (pageItems) => {
+        for (const raw of pageItems) {
+          const pr = asObj(raw)
+          const updatedMs = typeof pr?.updated_at === 'string' ? Date.parse(pr.updated_at) : Number.NaN
+          if (Number.isFinite(updatedMs) && updatedMs >= cutoffMs)
+            return false
+        }
+        return true
+      },
+    },
+  )
+  const pullsTruncated = pullsResult.truncated
+
   const merged: MergedPrItem[] = []
   const seenPrNumbers = new Set<number>()
-  let pullsTruncated = false
-  for (let page = 1; page <= maxPages; page++) {
-    const rawPulls = await ctx.gh.json<unknown>([
-      'api',
-      `${repoPath}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=${page}`,
-    ])
-    const pulls = Array.isArray(rawPulls) ? rawPulls : []
-    let sawWithinWindow = false
-    for (const raw of pulls) {
-      const pr = asObj(raw)
-      if (!pr)
-        continue
-      const updatedMs = typeof pr.updated_at === 'string' ? Date.parse(pr.updated_at) : Number.NaN
-      if (Number.isFinite(updatedMs) && updatedMs >= cutoffMs)
-        sawWithinWindow = true
-      const number = asPositiveInt(pr.number)
-      if (number === null || typeof pr.merged_at !== 'string' || !pr.merged_at)
-        continue
-      const mergedMs = Date.parse(pr.merged_at)
-      if (!Number.isFinite(mergedMs) || mergedMs < cutoffMs)
-        continue
-      if (seenPrNumbers.has(number))
-        continue
-      seenPrNumbers.add(number)
-      const headObj = asObj(pr.head)
-      merged.push({
-        number,
-        title: typeof pr.title === 'string' ? pr.title : '',
-        body: typeof pr.body === 'string' ? pr.body : '',
-        headSha: typeof headObj?.sha === 'string' ? headObj.sha.trim().toLowerCase() : '',
-        mergeCommitSha: typeof pr.merge_commit_sha === 'string' ? pr.merge_commit_sha.trim().toLowerCase() : '',
-        ...(typeof pr.created_at === 'string' ? { createdAt: pr.created_at } : {}),
-        mergedAt: pr.merged_at,
-        autoMerged: pr.auto_merge !== null && pr.auto_merge !== undefined,
-      })
-    }
-    if (pulls.length < 100 || !sawWithinWindow)
-      break
-    if (page === maxPages)
-      pullsTruncated = true
+  for (const raw of pullsResult.items) {
+    const pr = asObj(raw)
+    if (!pr)
+      continue
+    const number = asPositiveInt(pr.number)
+    if (number === null || typeof pr.merged_at !== 'string' || !pr.merged_at)
+      continue
+    const mergedMs = Date.parse(pr.merged_at)
+    if (!Number.isFinite(mergedMs) || mergedMs < cutoffMs)
+      continue
+    if (seenPrNumbers.has(number))
+      continue
+    seenPrNumbers.add(number)
+    const headObj = asObj(pr.head)
+    merged.push({
+      number,
+      title: typeof pr.title === 'string' ? pr.title : '',
+      body: typeof pr.body === 'string' ? pr.body : '',
+      headSha: typeof headObj?.sha === 'string' ? headObj.sha.trim().toLowerCase() : '',
+      mergeCommitSha: typeof pr.merge_commit_sha === 'string' ? pr.merge_commit_sha.trim().toLowerCase() : '',
+      ...(typeof pr.created_at === 'string' ? { createdAt: pr.created_at } : {}),
+      mergedAt: pr.merged_at,
+      autoMerged: pr.auto_merge !== null && pr.auto_merge !== undefined,
+    })
   }
 
   const matchTargetPrByCommit = (commitSha: string | undefined): number | undefined => {
@@ -266,22 +329,17 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
     }
   }
 
-  const allComments: unknown[] = []
-  let commentsTruncated = false
-  for (let page = 1; page <= maxPages; page++) {
-    const rawComments = await ctx.gh.json<unknown>([
-      'api',
-      `${repoPath}/issues/comments?since=${encodeURIComponent(cutoffIso)}&per_page=100&page=${page}`,
-    ])
-    const pageItems = Array.isArray(rawComments) ? rawComments : []
-    allComments.push(...pageItems)
-    if (pageItems.length < 100)
-      break
-    if (page === maxPages)
-      commentsTruncated = true
-  }
-  const dismissals = extractEvalDismissedSignals(allComments)
-  const scanIncomplete = pullsTruncated || commentsTruncated
+  const commentsResult = await fetchPaginatedGitHubArray(
+    ctx.gh,
+    (perPage, page) => `${repoPath}/issues/comments?since=${encodeURIComponent(cutoffIso)}&sort=updated&direction=desc&per_page=${perPage}&page=${page}`,
+  )
+  const commentsTruncated = commentsResult.truncated
+  const dismissals = extractEvalDismissedSignals(commentsResult.items)
+  const incompleteStreams = [
+    ...(pullsTruncated ? ['pulls'] : []),
+    ...(commentsTruncated ? ['issues/comments'] : []),
+  ]
+  const scanIncomplete = incompleteStreams.length > 0
 
   const breaker = evaluateOutcomeCircuitBreaker(records)
   const funnel = computeDxFunnelMetrics(records)
@@ -289,8 +347,31 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
   const needsAttention = breaker._tag !== 'Ok' || escapes.length > 0 || dismissals.length >= minDismissals
   if (!needsAttention) {
     if (scanIncomplete) {
-      // Incomplete pagination must never close an active tracking issue as healthy.
-      return null
+      const incompleteFingerprint = computeEvalReviewFingerprint({
+        breakerTag: `Incomplete:${incompleteStreams.join(',')}`,
+        escapes,
+        dismissals,
+      })
+      if (ctx.stateIssue && cooldownDays > 0) {
+        const previousFp = extractStateMarkerValue(ctx.stateIssue.body, FINGERPRINT_MARKER_KEY)
+        const updatedMs = ctx.stateIssue.updatedAt ? Date.parse(ctx.stateIssue.updatedAt) : Number.NaN
+        if (previousFp === incompleteFingerprint && Number.isFinite(updatedMs) && (nowMs - updatedMs) < cooldownDays * DAY_MS)
+          return null
+      }
+      return {
+        upsertStateIssue: true,
+        reason: `Incomplete eval-review scan coverage (${incompleteStreams.join(', ')} hit ${MAX_SCAN_ITEMS}-item cap)`,
+        title: 'Eval review: incomplete scan coverage',
+        body: [
+          `<!-- pulld:state-data:${FINGERPRINT_MARKER_KEY}:${incompleteFingerprint} -->`,
+          `Eval review stopped early after hitting the ${MAX_SCAN_ITEMS}-item pagination cap on: ${incompleteStreams.map(s => `\`${s}\``).join(', ')}.`,
+          'Coverage is incomplete, so missed escapes or dismissed findings may exist beyond the scanned pages.',
+          '',
+          renderOutcomeHealthSection(funnel, breaker),
+          '',
+          `Dismissed findings scanned in last ${windowDays}d: ${dismissals.length} (threshold: ${minDismissals}).`,
+        ].join('\n'),
+      }
     }
     return ctx.stateIssue
       ? {
@@ -330,6 +411,7 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
       minDismissals,
       fingerprint,
       scanIncomplete,
+      incompleteStreams,
       healthMarkdown: renderOutcomeHealthSection(funnel, breaker),
       breaker: {
         status: breaker._tag,

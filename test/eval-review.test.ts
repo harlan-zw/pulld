@@ -264,8 +264,8 @@ describe('eval-review automation and dismissal-aware fixtures', () => {
     ])
     expect(repeated).toHaveLength(2)
 
-    // Truncated comments pagination must not close an open state issue.
-    const fullPage = Array.from({ length: 100 }, (_, idx) => ({
+    // Truncated comments pagination must surface incomplete coverage via upsertStateIssue instead of closing.
+    const fullPage = Array.from({ length: 25 }, (_, idx) => ({
       id: idx + 1,
       user: { login: 'alice' },
       author_association: 'MEMBER',
@@ -280,7 +280,135 @@ describe('eval-review automation and dismissal-aware fixtures', () => {
         return fullPage
       },
     }))
-    expect(truncated).toBeNull()
+    expect(truncated).toMatchObject({
+      upsertStateIssue: true,
+      title: 'Eval review: incomplete scan coverage',
+    })
+  })
+
+  it('retries oversized GitHub API pages with a smaller page size', async () => {
+    const now = new Date().toISOString()
+    const requestedPaths: string[] = []
+    const decision = await evalReview(makeCtx({
+      ghJson: async (args) => {
+        const endpoint = args[1] ?? ''
+        requestedPaths.push(endpoint)
+        if (endpoint.includes('/pulls?') && endpoint.includes('per_page=25'))
+          throw new Error('Command stdout exceeded maxBuffer output limit')
+        if (endpoint.includes('/pulls?') && endpoint.includes('per_page=10') && endpoint.includes('page=1')) {
+          return [
+            {
+              number: 60,
+              title: 'feat: payment webhook',
+              body: '',
+              created_at: now,
+              updated_at: now,
+              merged_at: now,
+              auto_merge: { enabled_by: { login: 'bot' } },
+              head: { sha: 'a'.repeat(40) },
+              merge_commit_sha: 'b'.repeat(40),
+            },
+            {
+              number: 61,
+              title: 'Revert "feat: payment webhook"',
+              body: 'Reverts #60',
+              created_at: now,
+              updated_at: now,
+              merged_at: now,
+              auto_merge: null,
+              head: { sha: 'c'.repeat(40) },
+              merge_commit_sha: 'd'.repeat(40),
+            },
+          ]
+        }
+        return []
+      },
+    }))
+    expect(requestedPaths.some(p => p.includes('/pulls?') && p.includes('per_page=25'))).toBe(true)
+    expect(requestedPaths.some(p => p.includes('/pulls?') && p.includes('per_page=10'))).toBe(true)
+    expect(decision).not.toBeNull()
+    if (!decision || typeof decision !== 'object' || !('prompt' in decision))
+      throw new Error('Expected wake after shrinking page size')
+    expect((decision.context as { escapes?: unknown[] }).escapes).toHaveLength(1)
+  })
+
+  it('follows PR comment pagination and flags incomplete dismissal scans in collectEvalFixturesFromGitHub', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-eval-dismiss-pages-'))
+    const fpPage2 = '9'.repeat(64)
+
+    const page1Comments = Array.from({ length: 100 }, (_, idx) => ({
+      id: idx + 1,
+      user: { login: 'alice' },
+      author_association: 'MEMBER',
+      body: 'regular review discussion',
+    }))
+    const page2Comments = [
+      {
+        id: 101,
+        user: { login: 'github-actions[bot]' },
+        author_association: 'NONE',
+        body: `<!-- pulld:dismissed:${fpPage2} -->`,
+      },
+    ]
+
+    const paginatedFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/pulls?state=closed')) {
+        return new Response(JSON.stringify([
+          {
+            number: 70,
+            title: 'feat: multi-page comments',
+            body: '',
+            merged_at: '2026-12-10T00:00:00Z',
+            base: { sha: 'a'.repeat(40) },
+            head: { sha: 'b'.repeat(40) },
+          },
+          {
+            number: 71,
+            title: 'feat: comment error pr',
+            body: '',
+            merged_at: '2026-12-11T00:00:00Z',
+            base: { sha: 'c'.repeat(40) },
+            head: { sha: 'd'.repeat(40) },
+          },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/files')) {
+        return new Response(JSON.stringify([{ filename: 'src/index.ts', status: 'modified', additions: 4, deletions: 1 }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/issues/70/comments') && url.includes('&page=1'))
+        return new Response(JSON.stringify(page1Comments), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/issues/70/comments') && url.includes('&page=2'))
+        return new Response(JSON.stringify(page2Comments), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/issues/71/comments'))
+        return new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403, headers: { 'content-type': 'application/json' } })
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    try {
+      const res = await collectEvalFixturesFromGitHub({
+        repo: 'acme/app',
+        token: 'ghs_test',
+        outFile: join(dir, 'fixtures.jsonl'),
+        fetch: paginatedFetch,
+      })
+      expect(res._tag).toBe('Ok')
+      if (res._tag !== 'Ok')
+        return
+      const pr70 = res.value.fixtures.find(f => f.prNumber === 70)
+      const pr71 = res.value.fixtures.find(f => f.prNumber === 71)
+      expect(pr70?.dismissedFingerprints).toEqual([fpPage2])
+      expect(pr70?.dismissalsIncomplete).toBeUndefined()
+      expect(pr71?.dismissalsIncomplete).toBe(true)
+      expect(res.value.dismissalsIncomplete).toBe(true)
+      expect(res.value.incompleteDismissalPrs).toEqual([71])
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('ignores untrusted dismissed comments in extractEvalDismissedSignals', () => {
