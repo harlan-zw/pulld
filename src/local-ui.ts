@@ -15,8 +15,10 @@ const DEFAULT_SSE_POLL_MS = 2000
 const DEFAULT_EVENT_TICKET_TTL_MS = 30_000
 const MAX_PENDING_EVENT_TICKETS = 64
 
+const PULLDEMON_MARK_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none" role="img" aria-label="Pulldemon logo"><circle cx="128" cy="128" r="118" fill="#F4C224"/><path fill="#111111" fill-rule="evenodd" d="M 128 8 A 120 120 0 1 1 128 248 A 120 120 0 1 1 128 8 Z M 110 74 C 121 74 131 76 138 81 C 150 73 155 59 151 42 C 173 51 179 76 163 100 C 168 107 170 115 170 124 C 170 140 150 144 150 154 C 150 163 158 168 158 180 C 180 186 202 156 190.2 116.7 C 185.3 116.8 182.1 124.4 180.8 128.8 C 176.5 112.3 179.7 92.3 179.5 78.7 C 189.9 87.6 207.3 98 217.1 111.9 C 212.9 110 205 107.6 201.8 111.3 C 224 148 214 210 153 201 C 148 212 141 217 131 217 C 120 217 118 201 110 201 C 102 201 100 217 89 217 C 73 217 62 203 62 182 C 62 168 70 163 70 154 C 70 144 50 140 50 124 C 50 115 52 107 57 100 C 41 76 47 51 69 42 C 65 59 70 73 82 81 C 89 76 99 74 110 74 Z"/></svg>'
+
 export type LocalUiLane = 'all' | 'review' | 'patch'
-export interface LocalUiLaneBudget { readonly budget: number, readonly active: number, readonly paused: boolean }
+export interface LocalUiLaneBudget { readonly budget: number, readonly active: number, readonly paused: boolean, readonly todayCount?: number, readonly maxJobsPerDay?: number | null, readonly minPriorityWhenDegraded?: number | null }
 export interface LocalUiProviderStatus { readonly kind: string, readonly ready: boolean, readonly detail?: string, readonly cooldownUntil?: number }
 export interface LocalUiRecentJob {
   readonly jobId: string
@@ -26,6 +28,9 @@ export interface LocalUiRecentJob {
   readonly status: string
   readonly startedAt: number
   readonly finishedAt?: number
+  readonly durationMs?: number
+  readonly backend?: string
+  readonly target?: string
   readonly message?: string
 }
 export interface LocalUiStatusSnapshot {
@@ -33,11 +38,14 @@ export interface LocalUiStatusSnapshot {
   readonly message?: string
   readonly daemonId?: string
   readonly pool?: string
+  readonly mode?: string
+  readonly uptimeSec?: number
   readonly relayUrl?: string
   readonly connected?: boolean
   readonly draining?: boolean
   readonly sandbox?: string
   readonly concurrency?: number
+  readonly allowedLanes?: readonly string[]
   readonly paused?: { readonly review: boolean, readonly patch: boolean, readonly all: boolean }
   readonly lanes?: { readonly review: LocalUiLaneBudget, readonly patch: LocalUiLaneBudget }
   readonly providers?: readonly LocalUiProviderStatus[]
@@ -65,6 +73,10 @@ export interface LocalUiServerHandle {
   readonly close: () => Promise<void>
 }
 export interface ControlSocketUiBackendOptions { socketPath?: string, env?: NodeJS.ProcessEnv, e2eeKeyPath?: string, timeoutMs?: number }
+
+export function escapeHtml(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+}
 
 function constantTimeStrEqual(a: string, b: string): boolean {
   const ba = Buffer.from(a, 'utf8')
@@ -146,10 +158,22 @@ function parseLaneField(body: Record<string, unknown>): Result<LocalUiLane, Task
 function sanitizeLaneBudget(raw: unknown): LocalUiLaneBudget | undefined {
   if (!isPlainObject(raw))
     return undefined
-  const budget = typeof raw.budget === 'number' ? raw.budget : (typeof raw.maxConcurrency === 'number' ? raw.maxConcurrency : undefined)
-  return budget !== undefined && typeof raw.active === 'number' && typeof raw.paused === 'boolean'
-    ? { budget, active: raw.active, paused: raw.paused }
-    : undefined
+  const fin = (v: unknown): number | undefined => typeof v === 'number' && Number.isFinite(v) ? v : undefined
+  const budget = fin(raw.budget) ?? fin(raw.maxConcurrency)
+  const active = fin(raw.active)
+  if (budget === undefined || active === undefined || typeof raw.paused !== 'boolean')
+    return undefined
+  const todayCount = fin(raw.todayCount) !== undefined && (raw.todayCount as number) >= 0 ? (raw.todayCount as number) : undefined
+  const maxJobsPerDay = raw.maxJobsPerDay === null ? null : (fin(raw.maxJobsPerDay) !== undefined && (raw.maxJobsPerDay as number) >= 0 ? (raw.maxJobsPerDay as number) : undefined)
+  const minPriorityWhenDegraded = raw.minPriorityWhenDegraded === null ? null : fin(raw.minPriorityWhenDegraded)
+  return {
+    budget,
+    active,
+    paused: raw.paused,
+    ...(todayCount !== undefined ? { todayCount } : {}),
+    ...(maxJobsPerDay !== undefined ? { maxJobsPerDay } : {}),
+    ...(minPriorityWhenDegraded !== undefined ? { minPriorityWhenDegraded } : {}),
+  }
 }
 
 export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
@@ -160,6 +184,10 @@ export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
   const num = (v: unknown): number | undefined => typeof v === 'number' && Number.isFinite(v) ? v : undefined
   const sandbox = str(raw.sandbox) ?? str(raw.sandboxBackend)
   const concurrency = num(raw.concurrency) ?? num(raw.maxConcurrency)
+  const relayUrl = str(raw.relayUrl) ?? str(raw.relay)
+  const mode = str(raw.mode)
+  const uptimeSec = num(raw.uptimeSec) !== undefined && (raw.uptimeSec as number) >= 0 ? (raw.uptimeSec as number) : undefined
+  const allowedLanes = Array.isArray(raw.allowedLanes) ? raw.allowedLanes.filter((l): l is string => typeof l === 'string') : undefined
   const publicKey = typeof raw.publicKey === 'string' && raw.publicKey.startsWith('pulld_pk_v1.') ? raw.publicKey : undefined
 
   let lanes: LocalUiStatusSnapshot['lanes']
@@ -196,16 +224,25 @@ export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
   const recentJobs: LocalUiRecentJob[] | undefined = Array.isArray(raw.recentJobs)
     ? raw.recentJobs
         .filter((i): i is Record<string, unknown> => isPlainObject(i) && (typeof i.jobId === 'string' || typeof i.id === 'string') && typeof i.repo === 'string' && typeof i.lane === 'string' && typeof i.trigger === 'string' && typeof i.status === 'string' && (typeof i.startedAt === 'number' || typeof i.finishedAt === 'number'))
-        .map(i => ({
-          jobId: (str(i.jobId) ?? str(i.id))!,
-          repo: i.repo as string,
-          lane: i.lane as string,
-          trigger: i.trigger as string,
-          status: i.status as string,
-          startedAt: (typeof i.startedAt === 'number' ? i.startedAt : i.finishedAt) as number,
-          ...(typeof i.finishedAt === 'number' ? { finishedAt: i.finishedAt } : {}),
-          ...(str(i.message) !== undefined ? { message: i.message as string } : {}),
-        }))
+        .map((i) => {
+          const backend = str(i.backend) ?? str(i.driver)
+          const target = str(i.target) ?? (num(i.prNumber) !== undefined ? `PR #${i.prNumber}` : (num(i.issueNumber) !== undefined ? `Issue #${i.issueNumber}` : undefined))
+          const durationMs = num(i.durationMs) !== undefined && (i.durationMs as number) >= 0 ? (i.durationMs as number) : undefined
+          const message = str(i.message) ?? str(i.summary)
+          return {
+            jobId: (str(i.jobId) ?? str(i.id))!,
+            repo: i.repo as string,
+            lane: i.lane as string,
+            trigger: i.trigger as string,
+            status: i.status as string,
+            startedAt: (typeof i.startedAt === 'number' ? i.startedAt : i.finishedAt) as number,
+            ...(typeof i.finishedAt === 'number' ? { finishedAt: i.finishedAt } : {}),
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(backend !== undefined ? { backend } : {}),
+            ...(target !== undefined ? { target } : {}),
+            ...(message !== undefined ? { message } : {}),
+          }
+        })
     : undefined
 
   return {
@@ -213,11 +250,14 @@ export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
     ...(str(raw.message) !== undefined ? { message: raw.message as string } : {}),
     ...(str(raw.daemonId) !== undefined ? { daemonId: raw.daemonId as string } : {}),
     ...(str(raw.pool) !== undefined ? { pool: raw.pool as string } : {}),
-    ...(str(raw.relayUrl) !== undefined ? { relayUrl: raw.relayUrl as string } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    ...(uptimeSec !== undefined ? { uptimeSec } : {}),
+    ...(relayUrl !== undefined ? { relayUrl } : {}),
     ...(typeof raw.connected === 'boolean' ? { connected: raw.connected } : {}),
     ...(typeof raw.draining === 'boolean' ? { draining: raw.draining } : {}),
     ...(sandbox !== undefined ? { sandbox } : {}),
     ...(concurrency !== undefined ? { concurrency } : {}),
+    ...(allowedLanes !== undefined ? { allowedLanes } : {}),
     ...(paused !== undefined ? { paused } : {}),
     ...(lanes !== undefined ? { lanes } : {}),
     ...(providers !== undefined ? { providers } : {}),
@@ -234,9 +274,169 @@ function sendJson(res: ServerResponse, status: number, body: unknown, extra?: Re
 }
 
 function renderLocalUiHtml(nonce: string): string {
-  const css = ':root{color-scheme:dark;--bg:#0b0f14;--panel:#131a22;--border:#26303d;--text:#e6edf3;--muted:#8b949e;--ok:#3fb950;--warn:#d29922;--err:#f85149;--accent:#58a6ff}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;line-height:1.5}header{display:flex;align-items:center;justify-content:space-between;padding:16px 24px;border-bottom:1px solid var(--border);background:var(--panel)}h1{margin:0;font-size:18px}main{max-width:1020px;margin:0 auto;padding:20px 24px 48px;display:grid;gap:16px}.banner{padding:12px 16px;border-radius:8px;border:1px solid var(--warn);background:rgba(210,153,34,.12);color:#f2cc60;display:none}.banner.visible{display:block}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:16px}.card h2{margin:0 0 10px;font-size:14px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}.kv{display:grid;grid-template-columns:110px 1fr;gap:6px 10px;font-size:13px}.kv dt{color:var(--muted)}.kv dd{margin:0;word-break:break-all}.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}.pill.ok{background:rgba(63,185,80,.18);color:var(--ok)}.pill.warn{background:rgba(210,153,34,.18);color:var(--warn)}.pill.err{background:rgba(248,81,73,.18);color:var(--err)}.controls{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}button{background:#21262d;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 12px;font-size:13px;cursor:pointer}button:hover{border-color:var(--accent)}code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border)}th{color:var(--muted);font-weight:600}.empty{color:var(--muted);font-size:13px;margin:0}'
-  const js = `(function(){var h=location.hash||'',m=/(?:^#|&)token=([^&]+)/.exec(h),tok=m?decodeURIComponent(m[1]):'';if(h)history.replaceState(null,'','/');var $=function(id){return document.getElementById(id)},banner=$('offline-banner'),pill=$('conn-pill'),dkv=$('daemon-kv'),lkv=$('lanes-kv'),pkb=$('pubkey-box'),pbox=$('providers-box'),jbox=$('jobs-box');function setBanner(t){banner.textContent=t||'';banner.classList.toggle('visible',!!t)}function kv(el,k,v){var dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=k;dd.textContent=v;el.appendChild(dt);el.appendChild(dd)}function tbl(el,cols,rows,empty){el.textContent='';if(!rows.length){var p=document.createElement('p');p.className='empty';p.textContent=empty;el.appendChild(p);return}var t=document.createElement('table'),hr=document.createElement('tr');cols.forEach(function(c){var th=document.createElement('th');th.textContent=c;hr.appendChild(th)});t.appendChild(hr);rows.forEach(function(r){var tr=document.createElement('tr');r.forEach(function(v){var td=document.createElement('td');td.textContent=String(v);tr.appendChild(td)});t.appendChild(tr)});el.appendChild(t)}function render(s){if(!s||!s.online){pill.textContent='Offline';pill.className='pill err';setBanner((s&&s.message)||'Daemon not running. Run pulld start or pulld service install.')}else{pill.textContent=s.connected?'Online':'Reconnecting';pill.className=s.connected?'pill ok':'pill warn';setBanner('')}dkv.textContent='';kv(dkv,'Daemon ID',(s&&s.daemonId)||'n/a');kv(dkv,'Relay',(s&&s.relayUrl)||'n/a');kv(dkv,'Pool',(s&&s.pool)||'default');kv(dkv,'Sandbox',(s&&s.sandbox)||'n/a');var ac=s&&typeof s.activeJobs==='number'?s.activeJobs:((s&&s.activeJobIds&&s.activeJobIds.length)||0);kv(dkv,'Active jobs',String(ac));lkv.textContent='';var rv=s&&s.lanes&&s.lanes.review,pt=s&&s.lanes&&s.lanes.patch;kv(lkv,'Review lane',rv?(rv.active+'/'+rv.budget+(rv.paused?' (paused)':'')):'n/a');kv(lkv,'Patch lane',pt?(pt.active+'/'+pt.budget+(pt.paused?' (paused)':'')):'n/a');pkb.textContent='';if(s&&s.publicKey){var c=document.createElement('code');c.textContent=s.publicKey;pkb.appendChild(c)}else{pkb.textContent='No E2EE key found. Run pulld login to generate one.'}tbl(pbox,['Provider','State','Detail'],((s&&s.providers)||[]).map(function(p){return[p.kind,p.cooldownUntil?'Cooldown':(p.ready?'Ready':'Unavailable'),p.detail||'']}),'No agent providers reported.');tbl(jbox,['Job','Repository','Lane','Status'],((s&&s.recentJobs)||[]).map(function(j){return[j.jobId,j.repo,j.lane,j.status]}),'No recent jobs recorded.')}function api(path,init){var hdr=Object.assign({authorization:'Bearer '+tok},(init&&init.headers)||{});return fetch(path,Object.assign({},init||{},{headers:hdr}))}function refresh(){if(!tok){setBanner('Missing session token in URL fragment. Re-open the URL printed by pulld ui.');pill.textContent='Locked';pill.className='pill err';return}api('/api/status').then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(render).catch(function(e){setBanner('Status request failed: '+e.message)})}function connect(){if(!tok)return;api('/api/events-ticket',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(d){var es=new EventSource('/api/events?ticket='+encodeURIComponent(d.ticket));es.addEventListener('status',function(ev){try{render(JSON.parse(ev.data))}catch(_){}});es.onerror=function(){es.close();setTimeout(connect,3000)}}).catch(function(){setTimeout(connect,5000)})}document.querySelectorAll('button[data-action]').forEach(function(b){b.addEventListener('click',function(){api('/api/'+b.getAttribute('data-action'),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({lane:b.getAttribute('data-lane')||'all'})}).then(function(r){return r.json()}).then(function(x){if(x&&x.status)render(x.status);else if(x&&x.error)setBanner(x.error)}).catch(function(e){setBanner('Control action failed: '+e.message)})})});refresh();connect()})();`
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pulld Local Console</title><style>${css}</style></head><body><header><h1>Pulld Local Console</h1><span id="conn-pill" class="pill warn">Connecting</span></header><main><div id="offline-banner" class="banner"></div><section class="grid"><div class="card"><h2>Daemon</h2><dl class="kv" id="daemon-kv"></dl></div><div class="card"><h2>Lanes</h2><dl class="kv" id="lanes-kv"></dl><div class="controls"><button type="button" data-action="pause" data-lane="all">Pause all</button><button type="button" data-action="resume" data-lane="all">Resume all</button><button type="button" data-action="pause" data-lane="review">Pause review</button><button type="button" data-action="resume" data-lane="review">Resume review</button><button type="button" data-action="pause" data-lane="patch">Pause patch</button><button type="button" data-action="resume" data-lane="patch">Resume patch</button></div></div><div class="card"><h2>E2EE Public Key</h2><p id="pubkey-box" class="empty">Not configured</p></div></section><section class="card"><h2>Agent Providers</h2><div id="providers-box"><p class="empty">No provider data yet.</p></div></section><section class="card"><h2>Recent Jobs</h2><div id="jobs-box"><p class="empty">No recent jobs.</p></div></section></main><script nonce="${nonce}">${js}</script></body></html>`
+  const safeNonce = escapeHtml(nonce)
+  const css = [
+    ':root{color-scheme:dark;--bg:#07080a;--sf:#111111;--sf2:#17181c;--bd:#232323;--bd2:#34363d;--tx:#f2efe8;--mu:#9a9891;--ac:#f4c224;--ac-i:#111111;--ok:#5be4a8;--ok-bg:rgba(91,228,168,.13);--wn:#f4c224;--wn-bg:rgba(244,194,36,.15);--er:#f06250;--er-bg:rgba(224,53,32,.16);--fc:#f4c224;--sh:0 18px 48px rgba(0,0,0,.55);--mo:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sa:ui-sans-serif,system-ui,-apple-system,sans-serif}',
+    ':root[data-theme="light"]{color-scheme:light;--bg:#f2efe8;--sf:#faf8f4;--sf2:#ece7dc;--bd:#dcd6c8;--bd2:#beb6a4;--tx:#111316;--mu:#58554d;--ac:#f4c224;--ac-i:#111316;--ok:#127347;--ok-bg:rgba(18,115,71,.11);--wn:#855300;--wn-bg:rgba(244,194,36,.28);--er:#b8311b;--er-bg:rgba(184,49,27,.11);--fc:#111316;--sh:0 18px 48px rgba(17,19,22,.16)}',
+    '*{box-sizing:border-box}html,body{margin:0;overflow-x:hidden;background:var(--bg);color:var(--tx);font:15px/1.5 var(--sa);-webkit-font-smoothing:antialiased}button{font:inherit;color:inherit;background:0;border:0;cursor:pointer}button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--fc);outline-offset:2px}code,pre,.mo{font-family:var(--mo)}',
+    '.top{position:sticky;top:0;z-index:20;background:var(--sf);border-bottom:1px solid var(--bd)}.top-in{max-width:1080px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.brand,.chips,.hr{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.brand{gap:10px;min-width:0}.mark{width:30px;height:30px;flex:0 0 30px;display:block}.brand h1{margin:0;font-size:18px;font-weight:800;letter-spacing:-.02em}',
+    '.ch{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--bd);background:var(--sf2);color:var(--tx)}.ch.mo{font-size:11.5px;font-weight:500}.ch.ok{background:var(--ok-bg);border-color:transparent;color:var(--ok)}.ch.wn{background:var(--wn-bg);border-color:transparent;color:var(--wn)}.ch.er{background:var(--er-bg);border-color:transparent;color:var(--er)}.ch.ac{background:var(--ac);border-color:var(--ac);color:var(--ac-i)}.ch[hidden]{display:none}',
+    '.dot{width:8px;height:8px;border-radius:999px;background:currentColor;flex:0 0 8px}.ch.ok .dot{animation:pu 2.2s ease-in-out infinite}@keyframes pu{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}',
+    '.rm{font-size:12px;color:var(--mu)}.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:5px 11px;min-height:32px;border-radius:8px;border:1px solid var(--bd2);background:var(--sf2);color:var(--tx);font-size:12.5px;font-weight:600}.btn:hover:not(:disabled){border-color:var(--ac)}.btn:disabled{opacity:.48;cursor:not-allowed}.btn.pri{background:var(--ac);border-color:var(--ac);color:var(--ac-i)}kbd{font:10.5px var(--mo);padding:1px 5px;border-radius:4px;border:1px solid var(--bd2);background:var(--sf);color:var(--mu)}',
+    '.sh{max-width:1080px;margin:0 auto;padding:20px 20px 56px;display:grid;gap:18px}.bn{display:none;padding:12px 14px;border-radius:10px;border:1px solid var(--bd2);border-left:3px solid var(--wn);background:var(--wn-bg);font-size:13.5px}.bn.er{border-left-color:var(--er);background:var(--er-bg)}.bn.on{display:block}',
+    '.ms{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.m,.card{background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:14px 16px;min-width:0}.mk,.hd h2,.card h2{margin:0;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--mu)}.mv{margin-top:4px;font:700 16px var(--mo);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.hd,.lt{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}.lt h3{margin:0;font-size:16px;font-weight:700}.lg{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.sp{display:grid;grid-template-columns:1.55fr 1fr;gap:14px}',
+    '.mt{margin-top:10px}.mr{display:flex;justify-content:space-between;gap:8px;font-size:12.5px;margin-bottom:5px}.mr .k{color:var(--mu)}.mr .v{font:600 12.5px var(--mo)}.mr .v.wn{color:var(--wn)}.mr .v.er{color:var(--er)}.bar{height:7px;border-radius:999px;background:var(--sf2);overflow:hidden;border:1px solid var(--bd)}.bf{height:100%;width:0;border-radius:999px;background:var(--ac);transition:width .25s ease}.bf.ok{background:var(--ok)}.bf.wn{background:var(--wn)}.bf.er{background:var(--er)}.bf.mu{background:var(--mu)}',
+    '.pg{display:flex;flex-wrap:wrap;gap:8px}.pc{display:inline-flex;align-items:center;gap:8px;padding:7px 11px;min-height:38px;border-radius:10px;border:1px solid var(--bd);background:var(--sf2);font-size:13px}.pc:hover,.pc[aria-expanded="true"]{border-color:var(--ac)}.ps{font:600 11.5px var(--mo);padding:1px 7px;border-radius:999px}.ps.ok{background:var(--ok-bg);color:var(--ok)}.ps.wn{background:var(--wn-bg);color:var(--wn)}.ps.er{background:var(--er-bg);color:var(--er)}',
+    '.pd,.kb{margin:10px 0 0;padding:10px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);font:12px/1.5 var(--mo);white-space:pre-wrap;word-break:break-word}.kb{margin:0 0 10px;word-break:break-all}.pd[hidden]{display:none}',
+    '.fl{display:flex;gap:6px;flex-wrap:wrap}.fp{padding:5px 11px;min-height:30px;border-radius:999px;border:1px solid var(--bd);background:var(--sf2);color:var(--mu);font-size:12.5px;font-weight:600;display:inline-flex;align-items:center;gap:6px}.fp:hover{border-color:var(--bd2);color:var(--tx)}.fp[aria-pressed="true"]{background:var(--ac);border-color:var(--ac);color:var(--ac-i)}',
+    '.jl{display:grid;gap:8px}.jr{width:100%;text-align:left;display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:12px;padding:11px 13px;min-height:48px;border-radius:10px;border:1px solid var(--bd);background:var(--sf2)}.jr:hover{border-color:var(--ac)}.jm{min-width:0;width:100%}.jt{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.jrp{font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.jmg{margin-top:2px;font-size:12.5px;color:var(--mu);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.jmt{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;font:12px var(--mo);color:var(--mu)}.em{margin:0;color:var(--mu);font-size:13.5px}',
+    '.bk{position:fixed;inset:0;z-index:40;background:rgba(7,8,10,.62);opacity:0;pointer-events:none;transition:opacity .2s}.bk.open{opacity:1;pointer-events:auto}.dr{position:fixed;top:0;right:0;bottom:0;z-index:50;width:min(460px,100vw);background:var(--sf);border-left:1px solid var(--bd);box-shadow:var(--sh);transform:translateX(100%);visibility:hidden;transition:transform .22s ease,visibility .22s;display:flex;flex-direction:column}.dr.open{transform:translateX(0);visibility:visible}',
+    '.dh{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 18px;border-bottom:1px solid var(--bd)}.dh h2{margin:0;font-size:16px;font-weight:700;color:var(--tx);text-transform:none;letter-spacing:0}.db{padding:16px 18px 28px;overflow-y:auto;display:grid;gap:14px;align-content:start}.did{font:12px var(--mo);color:var(--mu);word-break:break-all}.kv{display:grid;grid-template-columns:108px minmax(0,1fr);gap:8px 12px;font-size:13.5px;margin:0}.kv dt{color:var(--mu)}.kv dd{margin:0;word-break:break-word;font:12.5px var(--mo)}.pre{margin:0;padding:12px;border-radius:10px;border:1px solid var(--bd);background:var(--bg);font:12.5px/1.55 var(--mo);white-space:pre-wrap;word-break:break-word;max-height:46vh;overflow-y:auto}',
+    '@media(max-width:767px){.top{position:static}.top-in{padding:10px 14px}.sh{padding:14px 14px 44px;gap:14px}.ms{grid-template-columns:repeat(2,minmax(0,1fr))}.lg,.sp{grid-template-columns:1fr}.jr{grid-template-columns:1fr;gap:8px}.jr>.ch{justify-self:start}.jmt{justify-content:flex-start}.btn,.fp{min-height:40px}}@media(max-width:520px){.rm{display:none}}@media(prefers-reduced-motion:reduce){.ch.ok .dot{animation:none}.bf,.bk,.dr{transition:none}}',
+  ].join('\n')
+
+  const js = `(function(){
+var h=location.hash||'',m=/(?:^#|&)token=([^&]+)/.exec(h),tok=m?decodeURIComponent(m[1]):'';
+if(h)history.replaceState(null,'','/');
+var $=function(i){return document.getElementById(i)},R=document.documentElement,bn=$('offline-banner'),cp=$('conn-pill'),cl=$('conn-label'),hd=$('h-daemon'),hs=$('h-sandbox'),hm=$('h-mode'),lr=$('last-refresh'),br=$('btn-refresh'),bt=$('btn-theme'),ma=$('m-active'),mp=$('m-pool'),mr=$('m-relay'),mu=$('m-uptime'),lg=$('lanes-grid'),bpa=$('btn-pause-all'),bra=$('btn-resume-all'),ps=$('providers-summary'),pb=$('providers-box'),pd=$('provider-detail'),pk=$('pubkey-box'),bck=$('btn-copy-key'),jb=$('jobs-box'),jf=$('job-filters'),bk=$('drawer-backdrop'),dr=$('job-drawer'),bcd=$('btn-close-drawer'),ds=$('d-status'),di=$('d-job-id'),dk=$('d-kv'),dm=$('d-message');
+var st={s:null,f:'all',at:0,p:{},sp:null,sj:null,lf:null},sv='';
+try{sv=localStorage.getItem('pulld-ui-theme')||''}catch(_){}
+var sl=window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches;
+function setT(t,w){R.setAttribute('data-theme',t);bt.textContent=t==='dark'?'Light':'Dark';bt.setAttribute('aria-label','Switch to '+(t==='dark'?'light':'dark')+' theme');bt.setAttribute('aria-pressed',t==='light'?'true':'false');if(w)try{localStorage.setItem('pulld-ui-theme',t)}catch(_){}}
+setT((sv==='light'||sv==='dark')?sv:(sl?'light':'dark'),false);
+bt.addEventListener('click',function(){setT(R.getAttribute('data-theme')==='dark'?'light':'dark',true)});
+function el(t,c,x){var n=document.createElement(t);if(c)n.className=c;if(x!==undefined)n.textContent=x;return n}
+function setBn(x,e){bn.textContent=x||'';bn.className='bn'+(e?' er':'')+(x?' on':'')}
+function fDur(ms){if(typeof ms!=='number'||!isFinite(ms)||ms<0)return 'n/a';var s=Math.floor(ms/1000);if(s<60)return s+'s';var mi=Math.floor(s/60),rs=s%60;if(mi<60)return mi+'m '+String(rs).padStart(2,'0')+'s';var hr=Math.floor(mi/60);return hr<24?(hr+'h '+(mi%60)+'m'):(Math.floor(hr/24)+'d '+(hr%24)+'h')}
+function fAgo(ts){if(!ts)return 'n/a';var d=Math.max(0,Date.now()-ts);return d<5000?'just now':d<60000?Math.floor(d/1000)+'s ago':d<3600000?Math.floor(d/60000)+'m ago':d<86400000?Math.floor(d/3600000)+'h ago':Math.floor(d/86400000)+'d ago'}
+function fHost(u){if(!u)return 'n/a';try{return new URL(u).host||u}catch(_){return u}}
+function tone(v){var s=String(v||'').toLowerCase();return /^(succeeded|completed|passed|ok)$/.test(s)?'ok':/^(running|queued|pending)$/.test(s)?'ac':/^(cancelled|canceled|skipped)$/.test(s)?'wn':'er'}
+function jDur(j){return typeof j.durationMs==='number'?j.durationMs:(typeof j.finishedAt==='number'&&typeof j.startedAt==='number')?Math.max(0,j.finishedAt-j.startedAt):String(j.status).toLowerCase()==='running'&&typeof j.startedAt==='number'?Math.max(0,Date.now()-j.startedAt):null}
+function chip(n,x,c){if(!x){n.hidden=true;n.textContent='';return}n.hidden=false;n.className='ch '+c;n.textContent=x}
+function rHead(s){
+  var c=!tok?['er','Locked']:(!s||!s.online)?['er','Offline']:s.draining?['wn','Draining']:s.connected?['ok','Connected']:['wn','Reconnecting'];
+  cp.className='ch '+c[0];cl.textContent=c[1];chip(hd,s&&s.daemonId,'mo');chip(hs,s&&s.sandbox,'mo '+(s&&s.sandbox==='none'?'wn':'ok'));chip(hm,s&&s.mode,'mo');
+  var ac=s&&typeof s.activeJobs==='number'?s.activeJobs:((s&&s.activeJobIds&&s.activeJobIds.length)||0);
+  ma.textContent=s&&s.online?(ac+(typeof s.concurrency==='number'?' / '+s.concurrency:'')):'n/a';
+  mp.textContent=(s&&s.pool)||'default';mr.textContent=fHost(s&&s.relayUrl);mr.title=(s&&s.relayUrl)||'';mu.textContent=s&&typeof s.uptimeSec==='number'?fDur(s.uptimeSec*1000):'n/a';
+}
+function rLanes(s){
+  var on=!!(s&&s.online),ls=s&&s.lanes,ab=!!st.p.all;
+  bpa.disabled=!on||ab||!!(s&&s.paused&&s.paused.all);bpa.textContent=st.p.all==='pause'?'Pausing...':'Pause all';
+  bra.disabled=!on||ab||!(s&&s.paused&&(s.paused.review||s.paused.patch));bra.textContent=st.p.all==='resume'?'Resuming...':'Resume all';
+  lg.textContent='';
+  ['review','patch'].forEach(function(k){
+    var ln=ls&&ls[k],card=el('div','card'),top=el('div','lt'),ti=el('div','chips'),pz=!!(ln&&ln.paused);
+    ti.appendChild(el('h3','',k==='review'?'Review':'Patch'));ti.appendChild(el('span','ch '+(ln?(pz?'wn':'ok'):''),ln?(pz?'Paused':'Active'):'n/a'));
+    if(ln&&typeof ln.minPriorityWhenDegraded==='number')ti.appendChild(el('span','ch mo','Degraded min P'+ln.minPriorityWhenDegraded));
+    top.appendChild(ti);
+    var act=pz?'resume':'pause',busy=!!(st.p[k]||st.p.all),b=el('button','btn'+(pz?' pri':''),busy?(act==='pause'?'Pausing...':'Resuming...'):(pz?'Resume':'Pause'));
+    b.type='button';b.disabled=!on||!ln||busy;b.setAttribute('data-action',act);b.setAttribute('data-lane',k);b.addEventListener('click',function(){actLane(act,k)});top.appendChild(b);card.appendChild(top);
+    var cm=el('div','mt'),cr=el('div','mr'),bg=ln?ln.budget:0,ac=ln?ln.active:0,cpct=bg>0?Math.min(100,Math.round((ac/bg)*100)):0;
+    cr.appendChild(el('span','k','Concurrency'));cr.appendChild(el('span','v',ln?(ac+' / '+bg):'n/a'));cm.appendChild(cr);
+    var cb=el('div','bar'),cf=el('div','bf'+(pz?' mu':(cpct>=100&&ac>0?' er':'')));cf.style.width=cpct+'%';cb.appendChild(cf);cm.appendChild(cb);card.appendChild(cm);
+    var dm2=el('div','mt'),dr2=el('div','mr'),mx=ln&&typeof ln.maxJobsPerDay==='number'&&ln.maxJobsPerDay>0?ln.maxJobsPerDay:null,td=ln&&typeof ln.todayCount==='number'?ln.todayCount:0;
+    dr2.appendChild(el('span','k','Daily budget'));
+    if(mx){var rt=td/mx,dp=Math.min(100,Math.round(rt*100)),dt=rt>=1?'er':(rt>=0.8?'wn':'ok');dr2.appendChild(el('span','v'+(dt!=='ok'?' '+dt:''),td+' / '+mx+' ('+dp+'%)'));dm2.appendChild(dr2);var db=el('div','bar'),df=el('div','bf '+dt);df.style.width=dp+'%';db.appendChild(df);dm2.appendChild(db)}
+    else{dr2.appendChild(el('span','v',ln&&typeof ln.todayCount==='number'?(td+' today (unlimited)'):'Unlimited'));dm2.appendChild(dr2)}
+    card.appendChild(dm2);lg.appendChild(card);
+  });
+}
+function rProv(s){
+  var list=(s&&s.providers)||[];pb.textContent='';
+  var okc=list.filter(function(p){return p.ready&&!(p.cooldownUntil&&p.cooldownUntil>Date.now())}).length;
+  ps.textContent=list.length?(okc+' / '+list.length+' ready'):'0 reported';
+  if(!list.length){pb.appendChild(el('p','em','No agent providers reported.'));pd.hidden=true;return}
+  var g=el('div','pg'),sel=null;
+  list.forEach(function(p){
+    var cd=p.cooldownUntil&&p.cooldownUntil>Date.now()?p.cooldownUntil:0,t=cd?'wn':(p.ready?'ok':'er'),b=el('button','pc');
+    b.type='button';b.setAttribute('aria-expanded',st.sp===p.kind?'true':'false');if(p.detail)b.title=p.detail;
+    var d=el('span','dot');d.style.color='var(--'+t+')';b.appendChild(d);b.appendChild(el('span','mo',p.kind));
+    var badge=el('span','ps '+t,cd?'Cooldown '+fDur(cd-Date.now()):(p.ready?'Ready':'Error'));
+    if(cd)badge.setAttribute('data-cd',String(cd));
+    b.appendChild(badge);b.addEventListener('click',function(){st.sp=st.sp===p.kind?null:p.kind;rProv(st.s)});
+    if(st.sp===p.kind)sel=p;g.appendChild(b);
+  });
+  pb.appendChild(g);
+  if(sel){var left=sel.cooldownUntil&&sel.cooldownUntil>Date.now()?('Cooldown remaining: '+fDur(sel.cooldownUntil-Date.now())):'';var lines=[sel.kind+': '+(left||(sel.ready?'Ready':'Unavailable'))];if(sel.detail)lines.push(sel.detail);pd.textContent=lines.join('\\n');pd.hidden=false}
+  else pd.hidden=true;
+}
+function rKey(s){
+  if(s&&s.publicKey){pk.className='kb';pk.textContent=s.publicKey;bck.hidden=false}
+  else{pk.className='em';pk.textContent='No E2EE key found. Run pulld login to generate one.';bck.hidden=true}
+}
+bck.addEventListener('click',function(){var k=st.s&&st.s.publicKey;if(k&&navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(k).then(function(){bck.textContent='Copied';setTimeout(function(){bck.textContent='Copy key'},1500)}).catch(function(){})});
+function fJobs(l,f){return f==='review'||f==='patch'?l.filter(function(j){return String(j.lane).toLowerCase()===f}):f==='running'?l.filter(function(j){return String(j.status).toLowerCase()==='running'}):l}
+function rJobs(s){
+  var all=(s&&s.recentJobs)||[];jf.textContent='';
+  [['all','All',all.length],['review','Review',fJobs(all,'review').length],['patch','Patch',fJobs(all,'patch').length],['running','Running',fJobs(all,'running').length]].forEach(function(d){
+    var b=el('button','fp');b.type='button';b.setAttribute('data-filter',d[0]);b.setAttribute('aria-pressed',st.f===d[0]?'true':'false');
+    b.appendChild(el('span','',d[1]));b.appendChild(el('span','mo',String(d[2])));b.addEventListener('click',function(){st.f=d[0];rJobs(st.s)});jf.appendChild(b);
+  });
+  var vis=fJobs(all,st.f);jb.textContent='';
+  if(!vis.length){jb.appendChild(el('p','em',all.length?'No jobs match the selected filter.':'No recent jobs recorded.'));return}
+  var w=el('div','jl');
+  vis.forEach(function(j){
+    var row=el('button','jr');row.type='button';row.setAttribute('data-job-id',j.jobId);
+    var sp=el('span','ch '+tone(j.status));sp.appendChild(el('span','dot'));sp.appendChild(el('span','',j.status));row.appendChild(sp);
+    var mn=el('div','jm'),tp=el('div','jt');tp.appendChild(el('span','jrp',j.repo));tp.appendChild(el('span','ch mo',j.target||j.trigger));mn.appendChild(tp);
+    if(j.message)mn.appendChild(el('div','jmg',j.message));row.appendChild(mn);
+    var mt=el('div','jmt');mt.appendChild(el('span','ch mo',j.lane));if(j.backend)mt.appendChild(el('span','ch mo',j.backend));
+    var dms=jDur(j);if(dms!==null){var de=el('span','ch mo',fDur(dms));if(String(j.status).toLowerCase()==='running')de.setAttribute('data-rs',String(j.startedAt));mt.appendChild(de)}
+    mt.appendChild(el('span','',fAgo(j.finishedAt||j.startedAt)));row.appendChild(mt);
+    row.addEventListener('click',function(){openDr(j,row)});w.appendChild(row);
+  });
+  jb.appendChild(w);
+  if(st.sj){var f=all.find(function(x){return x.jobId===st.sj});if(f)fillDr(f)}
+}
+function kv(p,k,v){p.appendChild(el('dt','',k));p.appendChild(el('dd','',v))}
+function fillDr(j){
+  ds.className='ch '+tone(j.status);ds.textContent=j.status;di.textContent=j.jobId;dk.textContent='';
+  kv(dk,'Repository',j.repo);kv(dk,'Target',j.target||j.trigger);if(j.target&&j.trigger)kv(dk,'Trigger',j.trigger);
+  kv(dk,'Lane',j.lane);kv(dk,'Provider',j.backend||'n/a');
+  var dms=jDur(j);kv(dk,'Duration',dms!==null?fDur(dms):'n/a');
+  kv(dk,'Started',j.startedAt?new Date(j.startedAt).toLocaleString():'n/a');
+  kv(dk,'Finished',j.finishedAt?new Date(j.finishedAt).toLocaleString():(String(j.status).toLowerCase()==='running'?'In progress':'n/a'));
+  dm.textContent=j.message||'No summary recorded for this job.';
+}
+function openDr(j,t){st.sj=j.jobId;st.lf=t||document.activeElement;fillDr(j);bk.classList.add('open');dr.classList.add('open');dr.setAttribute('aria-hidden','false');bcd.focus()}
+function closeDr(){if(!dr.classList.contains('open'))return;st.sj=null;bk.classList.remove('open');dr.classList.remove('open');dr.setAttribute('aria-hidden','true');if(st.lf&&st.lf.focus)st.lf.focus()}
+bcd.addEventListener('click',closeDr);bk.addEventListener('click',closeDr);
+document.addEventListener('keydown',function(ev){if(ev.key==='Escape')closeDr();else if((ev.key==='r'||ev.key==='R')&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey&&!/INPUT|TEXTAREA|SELECT/.test((ev.target&&ev.target.tagName)||''))refresh()});
+function render(s){st.s=s;st.at=Date.now();rHead(s);setBn(!s||!s.online?((s&&s.message)||'Daemon not running. Run pulld start or pulld service install.'):'',false);rLanes(s);rProv(s);rKey(s);rJobs(s);tick()}
+function tick(){
+  lr.textContent=st.at?('Updated '+fAgo(st.at)):'';var now=Date.now();
+  document.querySelectorAll('[data-cd]').forEach(function(n){var u=Number(n.getAttribute('data-cd'));if(u>now)n.textContent='Cooldown '+fDur(u-now);else{n.textContent='Ready';n.className='ps ok';n.removeAttribute('data-cd')}});
+  document.querySelectorAll('[data-rs]').forEach(function(n){var s=Number(n.getAttribute('data-rs'));if(s>0)n.textContent=fDur(Math.max(0,now-s))});
+}
+setInterval(tick,1000);
+function api(p,i){return fetch(p,Object.assign({},i||{},{headers:Object.assign({authorization:'Bearer '+tok},(i&&i.headers)||{})}))}
+function actLane(a,l){
+  if(!tok||st.p[l]||st.p.all)return;st.p[l]=a;rLanes(st.s);
+  api('/api/'+a,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({lane:l})}).then(function(r){return r.json()}).then(function(x){
+    delete st.p[l];if(x&&x.status)render(x.status);else{rLanes(st.s);if(x&&x.error)setBn(x.error,true)}
+  }).catch(function(e){delete st.p[l];rLanes(st.s);setBn('Control action failed: '+e.message,true)});
+}
+bpa.addEventListener('click',function(){actLane('pause','all')});bra.addEventListener('click',function(){actLane('resume','all')});
+function refresh(){
+  if(!tok){setBn('Missing session token in URL fragment. Re-open the URL printed by pulld ui.',true);rHead(null);return}
+  br.disabled=true;
+  api('/api/status').then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(s){br.disabled=false;render(s)}).catch(function(e){br.disabled=false;setBn('Status request failed: '+e.message,true)});
+}
+br.addEventListener('click',refresh);
+function connect(){
+  if(!tok)return;
+  api('/api/events-ticket',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(d){
+    var es=new EventSource('/api/events?ticket='+encodeURIComponent(d.ticket));
+    es.addEventListener('status',function(ev){try{render(JSON.parse(ev.data))}catch(_){}});
+    es.onerror=function(){es.close();setTimeout(connect,3000)};
+  }).catch(function(){setTimeout(connect,5000)});
+}
+refresh();connect();
+})();`
+
+  return `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pulld Local Console</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><style>${css}</style></head><body><header class="top"><div class="top-in"><div class="brand"><span class="mark">${PULLDEMON_MARK_SVG}</span><h1>Pulld</h1><div class="chips"><span id="h-daemon" class="ch mo" hidden></span><span id="h-sandbox" class="ch mo" hidden></span><span id="h-mode" class="ch mo" hidden></span></div></div><div class="hr"><span id="conn-pill" class="ch wn"><span class="dot" aria-hidden="true"></span><span id="conn-label">Connecting</span></span><span id="last-refresh" class="rm mo"></span><button type="button" id="btn-refresh" class="btn" title="Refresh status (R)">Refresh <kbd>R</kbd></button><button type="button" id="btn-theme" class="btn" aria-label="Switch theme">Light</button></div></div></header><main class="sh"><div id="offline-banner" class="bn" role="alert"></div><section class="ms" aria-label="Daemon telemetry"><div class="m"><div class="mk">Active Jobs</div><div id="m-active" class="mv">n/a</div></div><div class="m"><div class="mk">Pool</div><div id="m-pool" class="mv">default</div></div><div class="m"><div class="mk">Relay</div><div id="m-relay" class="mv">n/a</div></div><div class="m"><div class="mk">Uptime</div><div id="m-uptime" class="mv">n/a</div></div></section><section aria-labelledby="lanes-h"><div class="hd"><h2 id="lanes-h">Execution Lanes</h2><div class="chips"><button type="button" id="btn-pause-all" class="btn" data-action="pause" data-lane="all" disabled>Pause all</button><button type="button" id="btn-resume-all" class="btn" data-action="resume" data-lane="all" disabled>Resume all</button></div></div><div id="lanes-grid" class="lg"></div></section><section class="sp" aria-label="Agent providers and daemon key"><div class="card"><div class="hd"><h2>Agent Providers</h2><span id="providers-summary" class="ch mo">0 reported</span></div><div id="providers-box"><p class="em">No agent providers reported.</p></div><div id="provider-detail" class="pd" hidden></div></div><div class="card"><div class="hd"><h2>Daemon Key</h2><span class="ch mo">E2EE</span></div><p id="pubkey-box" class="em">Not configured</p><button type="button" id="btn-copy-key" class="btn" hidden>Copy key</button></div></section><section class="card" aria-labelledby="jobs-h"><div class="hd"><h2 id="jobs-h">Recent Jobs</h2><div id="job-filters" class="fl" role="group" aria-label="Filter recent jobs"></div></div><div id="jobs-box"><p class="em">No recent jobs recorded.</p></div></section></main><div id="drawer-backdrop" class="bk"></div><aside id="job-drawer" class="dr" aria-hidden="true" aria-labelledby="drawer-heading" role="dialog"><div class="dh"><div class="chips"><span id="d-status" class="ch"></span><h2 id="drawer-heading">Job Details</h2></div><button type="button" id="btn-close-drawer" class="btn" aria-label="Close job details">&times;</button></div><div class="db"><div id="d-job-id" class="did"></div><dl id="d-kv" class="kv"></dl><div><h3 class="mk" style="margin:0 0 6px">Summary</h3><pre id="d-message" class="pre"></pre></div></div></aside><script nonce="${safeNonce}">${js}</script></body></html>`
 }
 
 export function resolveDefaultControlSocketPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -368,13 +568,31 @@ export async function startLocalUiServer(options: StartLocalUiServerOptions): Pr
       const nonce = randomBytes(16).toString('base64url')
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
-        'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self'`,
+        'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
         'cache-control': 'no-store',
         'x-frame-options': 'DENY',
         'x-content-type-options': 'nosniff',
         'referrer-policy': 'no-referrer',
       })
       res.end(renderLocalUiHtml(nonce))
+      return
+    }
+
+    if (parsedUrl.pathname === '/favicon.svg' && req.method === 'GET') {
+      res.writeHead(200, {
+        'content-type': 'image/svg+xml; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-frame-options': 'DENY',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
+      })
+      res.end(PULLDEMON_MARK_SVG)
+      return
+    }
+
+    if (parsedUrl.pathname === '/favicon.ico' && req.method === 'GET') {
+      res.writeHead(204, { 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'x-content-type-options': 'nosniff' })
+      res.end()
       return
     }
 

@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { startControlServer } from '../src/control.ts'
 import { generateE2eeKeyPair, loadOrCreateE2eeKeyPair } from '../src/crypto.ts'
-import { createControlSocketUiBackend, startLocalUiServer } from '../src/local-ui.ts'
+import { createControlSocketUiBackend, escapeHtml, sanitizeLocalUiStatus, startLocalUiServer } from '../src/local-ui.ts'
 import { ok } from '../src/types.ts'
 
 const activeServers: LocalUiServerHandle[] = []
@@ -100,13 +100,29 @@ describe('loopback local Web UI server (src/local-ui.ts)', () => {
     const rootRes = await reqLoopback({ port: ui.port, path: '/' })
     expect(rootRes.status).toBe(200)
     expect(rootRes.headers['x-frame-options']).toBe('DENY')
+    expect(rootRes.headers['x-content-type-options']).toBe('nosniff')
+    expect(rootRes.headers['referrer-policy']).toBe('no-referrer')
     expect(rootRes.headers['cache-control']).toBe('no-store')
     const csp = String(rootRes.headers['content-security-policy'] ?? '')
     expect(csp).toContain('default-src \'none\'')
     expect(csp).toContain('script-src \'nonce-')
     expect(csp).toContain('connect-src \'self\'')
+    expect(csp).toContain('frame-ancestors \'none\'')
     expect(rootRes.body).toContain('history.replaceState')
+    expect(rootRes.body).toContain('#F4C224')
+    expect(rootRes.body).toContain('Pulldemon logo')
+    expect(rootRes.body).toContain('data-theme="light"')
+    expect(rootRes.body).toContain('id="job-drawer"')
+    expect(rootRes.body).toContain('id="job-filters"')
+    expect(rootRes.body).not.toContain('innerHTML')
+    expect(rootRes.body).not.toContain('https://')
     expect(rootRes.body).not.toContain(ui.token)
+
+    const favSvg = await reqLoopback({ port: ui.port, path: '/favicon.svg' })
+    expect(favSvg.status).toBe(200)
+    expect(String(favSvg.headers['content-type'])).toContain('image/svg+xml')
+    expect(favSvg.body).toContain('#F4C224')
+    expect((await reqLoopback({ port: ui.port, path: '/favicon.ico' })).status).toBe(204)
 
     expect((await reqLoopback({ port: ui.port, path: '/', headers: { host: 'evil.attacker.test:4319' } })).status).toBe(403)
     expect((await reqLoopback({ port: ui.port, path: '/api/status', headers: { host: '127.0.0.1.nip.io:4319', authorization: `Bearer ${ui.token}` } })).status).toBe(403)
@@ -238,5 +254,58 @@ describe('loopback local Web UI server (src/local-ui.ts)', () => {
       expect(pausedRes.value.lanes?.review.paused).toBe(true)
       expect(pausedRes.value.lanes?.patch.paused).toBe(true)
     }
+  })
+
+  it('escapes HTML entities safely and sanitizes extended daemon status fields without leaking secrets', () => {
+    expect(escapeHtml('<script>alert("x" & \'y\')</script>'))
+      .toBe('&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;')
+
+    const sanitized = sanitizeLocalUiStatus({
+      daemonId: 'pulld-laptop-1',
+      pool: 'default',
+      mode: 'laptop',
+      uptimeSec: 7540,
+      relay: 'https://relay.pulld.dev',
+      connected: true,
+      draining: false,
+      sandboxBackend: 'seatbelt',
+      maxConcurrency: 3,
+      allowedLanes: ['review', 'patch'],
+      activeJobs: 2,
+      lanes: {
+        review: { active: 1, maxConcurrency: 2, todayCount: 17, maxJobsPerDay: 20, minPriorityWhenDegraded: 2, paused: false },
+        patch: { active: 1, maxConcurrency: 1, todayCount: 3, maxJobsPerDay: null, minPriorityWhenDegraded: null, paused: true },
+      },
+      drivers: [
+        { id: 'claude', ready: true, detail: 'v2.1 ok', cooldownRemainingSec: 0 },
+        { id: 'codex', ready: false, detail: '429 rate limited <script>x</script>', cooldownRemainingSec: 120 },
+      ],
+      recentJobs: [
+        { id: 'job-1', repo: 'harlan-zw/pulld', lane: 'review', trigger: 'pr_review', status: 'succeeded', startedAt: 1700000000000, finishedAt: 1700000065000, backend: 'claude', prNumber: 42, summary: 'Found 0 blockers' },
+        { id: 'job-2', repo: 'harlan-zw/pulld', lane: 'patch', trigger: 'issue_patch', status: 'failed', finishedAt: 1700000090000, driver: 'codex', issueNumber: 19, durationMs: 4200, message: '<img src=x onerror=alert(1)>' },
+      ],
+      privateKey: 'pulld_sk_v1.secret',
+      daemonToken: 'pt1.secret',
+      unknownField: 'should-not-pass',
+    })
+
+    expect(sanitized.online).toBe(true)
+    expect(sanitized.mode).toBe('laptop')
+    expect(sanitized.uptimeSec).toBe(7540)
+    expect(sanitized.relayUrl).toBe('https://relay.pulld.dev')
+    expect(sanitized.sandbox).toBe('seatbelt')
+    expect(sanitized.concurrency).toBe(3)
+    expect(sanitized.allowedLanes).toEqual(['review', 'patch'])
+    expect(sanitized.activeJobs).toBe(2)
+    expect(sanitized.lanes?.review).toEqual({ budget: 2, active: 1, paused: false, todayCount: 17, maxJobsPerDay: 20, minPriorityWhenDegraded: 2 })
+    expect(sanitized.lanes?.patch).toEqual({ budget: 1, active: 1, paused: true, todayCount: 3, maxJobsPerDay: null, minPriorityWhenDegraded: null })
+    expect(sanitized.providers?.[0]).toEqual({ kind: 'claude', ready: true, detail: 'v2.1 ok' })
+    expect(sanitized.providers?.[1]?.kind).toBe('codex')
+    expect(sanitized.providers?.[1]?.cooldownUntil).toBeGreaterThan(Date.now())
+    expect(sanitized.recentJobs?.[0]).toMatchObject({ jobId: 'job-1', backend: 'claude', target: 'PR #42', message: 'Found 0 blockers' })
+    expect(sanitized.recentJobs?.[1]).toMatchObject({ jobId: 'job-2', backend: 'codex', target: 'Issue #19', durationMs: 4200, message: '<img src=x onerror=alert(1)>' })
+    expect('privateKey' in sanitized).toBe(false)
+    expect('daemonToken' in sanitized).toBe(false)
+    expect('unknownField' in sanitized).toBe(false)
   })
 })
