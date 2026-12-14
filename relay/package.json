@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy --keep-vars",
+    "deploy:public": "wrangler deploy --config wrangler.public.jsonc --keep-vars",
     "typecheck": "tsc --noEmit",
     "types": "wrangler types"
   },

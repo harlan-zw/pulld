@@ -1,0 +1,43 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pulld-public-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "observability": {
+    "enabled": true
+  },
+  "routes": [
+    {
+      "pattern": "relay.pulld.dev",
+      "custom_domain": true
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "BRIDGE_RELAY",
+        "class_name": "BridgeRelay"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "BridgeRelay"
+      ]
+    }
+  ],
+  // Public multi-tenant relay (`https://relay.pulld.dev`) deployed via `pnpm --dir relay deploy:public`.
+  // Required secrets on `pulld-public-relay`:
+  //   PULLD_TENANT_SIGNING_SECRET: 32-byte random HMAC key for tenant tokens and OAuth state.
+  //   PULLD_GITHUB_OAUTH_CLIENT_ID: GitHub OAuth App client ID (callback: https://relay.pulld.dev/auth/github/callback).
+  //   PULLD_GITHUB_OAUTH_CLIENT_SECRET: GitHub OAuth App client secret.
+  "vars": {
+    "PULLD_RELAY_MODE": "multi_tenant",
+    "PULLD_TENANT_RATE_LIMIT_PER_MIN": "60"
+  }
+}
