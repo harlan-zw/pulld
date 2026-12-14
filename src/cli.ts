@@ -3,6 +3,7 @@ import type { AppCreateReadyInfo, DoctorCheckStatus } from './app-manifest.ts'
 import type { DaemonControlStatus } from './daemon.ts'
 import type { AgentDriver } from './drivers/types.ts'
 import type { FleetDigestOptions, FleetDigestResult, FleetTrackingIssue } from './fleet.ts'
+import type { LocalUiServerHandle } from './local-ui.ts'
 import type {
   OnboardExecFn,
   OnboardExecOptions,
@@ -16,13 +17,14 @@ import type {
 } from './onboard.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, ToolDescriptor } from './protocol.ts'
+import type { PulldLoginReadyInfo } from './public-relay.ts'
 import type { RelayDeployPromptFn } from './relay-deploy.ts'
 import type { SandboxBackend } from './sandbox.ts'
 import type { ServiceFs } from './service.ts'
 import type { AnyPulldTool, PulldToolProcessRunner, PulldToolRegistry } from './tools.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
@@ -71,11 +73,13 @@ import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
+import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
 import { loadDaemonProfile, validateProfileRelayUrl } from './profile.ts'
 import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDescriptors } from './protocol.ts'
+import { formatPulldLoginTextOutput, runPulldLogin } from './public-relay.ts'
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
 import { detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
@@ -127,6 +131,8 @@ export interface CliDeps {
   probeSandbox?: (command: string, args: string[]) => boolean
   openUrl?: (url: string) => void
   onAppCreateReady?: (info: AppCreateReadyInfo) => void
+  onLoginReady?: (info: PulldLoginReadyInfo) => void
+  onUiReady?: (handle: LocalUiServerHandle) => Promise<void> | void
   serviceFs?: ServiceFs
   prompt?: RelayDeployPromptFn
   now?: () => number
@@ -1031,6 +1037,88 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         stdout(`${JSON.stringify(appRes.value)}\n`)
       else
         stdout(formatAppCreateTextOutput(appRes.value))
+      return 0
+    }
+
+    case 'Login': {
+      const loginRes = await runPulldLogin({
+        ...(command.relayUrl ? { relayUrl: command.relayUrl } : {}),
+        ...(command.pool ? { pool: command.pool } : {}),
+        noOpen: command.noOpen,
+        ...(command.timeoutSec !== undefined ? { timeoutSec: command.timeoutSec } : {}),
+        env,
+        ...(deps.openUrl ? { openUrl: deps.openUrl } : {}),
+        ...(deps.onLoginReady ? { onReady: deps.onLoginReady } : {}),
+        onLog: (line) => {
+          if (!command.json)
+            stdout(`${line}\n`)
+        },
+      })
+      if (loginRes._tag === 'Err')
+        return emitError(loginRes.error, command.json)
+
+      if (command.json)
+        stdout(`${JSON.stringify(loginRes.value)}\n`)
+      else
+        stdout(formatPulldLoginTextOutput(loginRes.value))
+      return 0
+    }
+
+    case 'Ui': {
+      const backend = createControlSocketUiBackend({
+        env,
+        ...(command.socketPath ? { socketPath: command.socketPath } : {}),
+      })
+      const uiRes = await startLocalUiServer({
+        port: command.port ?? DEFAULT_LOCAL_UI_PORT,
+        getStatus: backend.getStatus,
+        pause: backend.pause,
+        resume: backend.resume,
+      })
+      if (uiRes._tag === 'Err')
+        return emitError(uiRes.error, command.json)
+
+      const handle = uiRes.value
+      if (command.json) {
+        stdout(`${JSON.stringify({ url: handle.url, origin: handle.origin, port: handle.port })}\n`)
+      }
+      else {
+        stdout(`Pulld local UI listening on ${handle.url}\n`)
+      }
+
+      if (!command.noOpen) {
+        const openFn = deps.openUrl ?? ((targetUrl: string) => {
+          const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'rundll32' : 'xdg-open'
+          const openArgs = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', targetUrl] : [targetUrl]
+          try {
+            const child = spawn(cmd, openArgs, { detached: true, stdio: 'ignore' })
+            child.on('error', () => {
+              // Best-effort browser launch; the URL is already printed to stdout.
+            })
+            child.unref()
+          }
+          catch {
+            // Best-effort browser launch; the URL is already printed to stdout.
+          }
+        })
+        openFn(handle.url)
+      }
+
+      if (deps.onUiReady) {
+        await deps.onUiReady(handle)
+        await handle.close()
+        return 0
+      }
+
+      await new Promise<void>((resolveStop) => {
+        const shutdown = (): void => {
+          process.off('SIGINT', shutdown)
+          process.off('SIGTERM', shutdown)
+          void handle.close().finally(resolveStop)
+        }
+        process.on('SIGINT', shutdown)
+        process.on('SIGTERM', shutdown)
+      })
       return 0
     }
 

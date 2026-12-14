@@ -1114,6 +1114,57 @@ describe('cli onboard command', () => {
     expect(dockerErr).toContain('--docker-image')
   })
 
+  it('parses and runs pulld login and pulld ui commands cleanly', async () => {
+    const parsedLogin = parseCliArguments(['login', '--relay', 'https://custom.relay.test', '--pool', 'staging', '--no-open', '--timeout', '30', '--json'])
+    expect(parsedLogin._tag).toBe('Ok')
+    if (parsedLogin._tag === 'Ok' && parsedLogin.value._tag === 'Login') {
+      expect(parsedLogin.value.relayUrl).toBe('https://custom.relay.test')
+      expect(parsedLogin.value.pool).toBe('staging')
+      expect(parsedLogin.value.noOpen).toBe(true)
+      expect(parsedLogin.value.timeoutSec).toBe(30)
+      expect(parsedLogin.value.json).toBe(true)
+    }
+
+    const parsedUi = parseCliArguments(['ui', '--port', '0', '--socket', '/tmp/pulld.sock', '--no-open', '--json'])
+    expect(parsedUi._tag).toBe('Ok')
+    if (parsedUi._tag === 'Ok' && parsedUi.value._tag === 'Ui') {
+      expect(parsedUi.value.port).toBe(0)
+      expect(parsedUi.value.socketPath).toBe('/tmp/pulld.sock')
+      expect(parsedUi.value.noOpen).toBe(true)
+      expect(parsedUi.value.json).toBe(true)
+    }
+
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-cli-ui-login-'))
+    try {
+      let uiOut = ''
+      let uiStatusCode = 0
+      const exitCode = await runCli(['ui', '--port', '0', '--socket', join(dir, 'missing.sock'), '--no-open', '--json'], {
+        env: { XDG_CONFIG_HOME: join(dir, 'config') },
+        stdout: (chunk) => {
+          uiOut += chunk
+        },
+        stderr: () => {},
+        onUiReady: async (handle) => {
+          const res = await fetch(`${handle.origin}/api/status`, {
+            headers: { authorization: `Bearer ${handle.token}` },
+          })
+          uiStatusCode = res.status
+          const body = await res.json() as { online: boolean, message: string }
+          expect(body.online).toBe(false)
+          expect(body.message).toContain('pulld start')
+        },
+      })
+      expect(exitCode).toBe(0)
+      expect(uiStatusCode).toBe(200)
+      const parsedOut = JSON.parse(uiOut.trim()) as { url: string, port: number }
+      expect(parsedOut.url).toContain('http://127.0.0.1:')
+      expect(parsedOut.url).toContain('/#token=')
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('wires guided pulld init (--mode, --include-skills, --profile-only) without auto-installing OS services', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-cli-guided-init-'))
     tempDirs.push(dir)

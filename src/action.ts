@@ -98,6 +98,7 @@ import {
   runBuiltinAutomationModule,
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
+import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
 import { containsRawProposalsPayload, MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
 import {
@@ -138,6 +139,7 @@ import {
   isValidStateKey,
   isValidToolName,
   MAX_ALLOWED_TOOLS,
+  MAX_SNAPSHOT_BYTES,
   MAX_TOOL_ERROR_CHARS,
   MAX_TOOL_OUTPUT_CHARS,
   MAX_VERIFY_OUTPUT_CHARS,
@@ -287,6 +289,8 @@ export interface RunActionOptions {
   licenseKey?: string
   /** Optional Ed25519 public key PEM override for verifying `licenseKey` in tests or private deployments. */
   licensePublicKeyPem?: string
+  /** Optional daemon E2EE X25519 public key (`pulld_pk_v1.<base64url>`) for zero-knowledge snapshot encryption. */
+  encryptionPublicKey?: string
   /** Minimum interval between live PR progress status updates in milliseconds (default 8000ms). */
   progressMinIntervalMs?: number
   /** Optional clock override for live progress projection (defaults to `Date.now`). */
@@ -3209,11 +3213,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let snapshotHeadVerified: boolean | undefined
   if (!options.skipSnapshot && options.workspaceDir) {
     snapshotHeadVerified = await isWorkspaceCheckedOutAtSha(options.workspaceDir, options.headSha)
+    const encryptionPublicKey = options.encryptionPublicKey?.trim()
+    const snapshotMaxBytes = encryptionPublicKey
+      ? Math.floor((MAX_SNAPSHOT_BYTES - 4096) * 3 / 4)
+      : undefined
     const built = await buildStrippedSnapshot({
       workspaceDir: options.workspaceDir,
       ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
       ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
       ...(Object.keys(snapshotExtraFiles).length > 0 ? { extraFiles: snapshotExtraFiles } : {}),
+      ...(snapshotMaxBytes !== undefined ? { maxBytes: snapshotMaxBytes } : {}),
     })
     if (built._tag === 'Err') {
       await cleanupPreFlightFailure('⚪ **Error** · failed to build repository snapshot', 'Review failed', built.error.message)
@@ -3222,13 +3231,25 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     const snapshotId = `snap-${jobId}`
     const uploadEndpoint = `${relayBase}/v1/snapshots/${encodeURIComponent(snapshotId)}`
+    let uploadBody: Uint8Array = new Uint8Array(built.value.archive)
+    let uploadContentType = 'application/gzip'
+    if (encryptionPublicKey) {
+      const aad = formatSnapshotAad(jobId, options.repository)
+      const sealed = sealBytes(uploadBody, encryptionPublicKey, aad)
+      if (sealed._tag === 'Err') {
+        await cleanupPreFlightFailure('⚪ **Error** · failed to encrypt repository snapshot', 'Review failed', sealed.error.message)
+        return sealed
+      }
+      uploadBody = new Uint8Array(encodeSealedSnapshot(sealed.value))
+      uploadContentType = 'application/octet-stream'
+    }
     const uploadRes = await Promise.resolve().then(() => fetchFn(uploadEndpoint, {
       method: 'PUT',
       headers: {
         ...relayHeaders,
-        'content-type': 'application/gzip',
+        'content-type': uploadContentType,
       },
-      body: new Uint8Array(built.value.archive),
+      body: uploadBody as BodyInit,
       ...(options.signal ? { signal: options.signal } : {}),
     })).then(ok, () => err<TaskFailure>({
       _tag: 'Transient',
@@ -4827,6 +4848,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(options.oidcRequestUrl ? { oidcRequestUrl: options.oidcRequestUrl } : {}),
           ...(options.oidcRequestToken ? { oidcRequestToken: options.oidcRequestToken } : {}),
           ...(options.oidcAudience ? { oidcAudience: options.oidcAudience } : {}),
+          ...(options.encryptionPublicKey ? { encryptionPublicKey: options.encryptionPublicKey } : {}),
           ...(options.githubToken ? { githubToken: options.githubToken } : {}),
           ...(options.appPrivateKey ? { appPrivateKey: options.appPrivateKey } : {}),
           ...(options.githubApiUrl ? { githubApiUrl: options.githubApiUrl } : {}),
@@ -5415,6 +5437,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.oidcRequestUrl ? { oidcRequestUrl: options.oidcRequestUrl } : {}),
         ...(options.oidcRequestToken ? { oidcRequestToken: options.oidcRequestToken } : {}),
         ...(options.oidcAudience ? { oidcAudience: options.oidcAudience } : {}),
+        ...(options.encryptionPublicKey ? { encryptionPublicKey: options.encryptionPublicKey } : {}),
         ...(options.githubToken ? { githubToken: options.githubToken } : {}),
         ...(options.appPrivateKey ? { appPrivateKey: options.appPrivateKey } : {}),
         ...(options.githubApiUrl ? { githubApiUrl: options.githubApiUrl } : {}),
@@ -6239,6 +6262,7 @@ export async function runActionFromEnv(
   const aiPolicyUrl = overrides.aiPolicyUrl ?? (env.INPUT_AI_POLICY_URL?.trim() || env.PULLD_AI_POLICY_URL?.trim() || undefined)
   const licenseKey = overrides.licenseKey ?? (env.INPUT_LICENSE_KEY?.trim() || env.PULLD_LICENSE_KEY?.trim() || undefined)
   const licensePublicKeyPem = overrides.licensePublicKeyPem ?? (env.PULLD_LICENSE_PUBLIC_KEY?.trim() || undefined)
+  const encryptionPublicKey = overrides.encryptionPublicKey?.trim() || env.INPUT_ENCRYPTION_PUBLIC_KEY?.trim() || env.PULLD_PUBLIC_KEY?.trim() || undefined
 
   let priority = overrides.priority
   const rawPriority = env.INPUT_PRIORITY?.trim()
@@ -6367,6 +6391,7 @@ export async function runActionFromEnv(
     ...(aiPolicyUrl ? { aiPolicyUrl } : {}),
     ...(licenseKey ? { licenseKey } : {}),
     ...(licensePublicKeyPem ? { licensePublicKeyPem } : {}),
+    ...(encryptionPublicKey ? { encryptionPublicKey } : {}),
     ...(automationScript ? { automationScript } : {}),
     ...(routine ? { routine } : {}),
     ...(baseRef ? { baseRef } : {}),

@@ -185,6 +185,21 @@ export type CliCommand
     json: boolean
   }
   | {
+    _tag: 'Login'
+    relayUrl?: string
+    pool?: string
+    noOpen: boolean
+    timeoutSec?: number
+    json: boolean
+  }
+  | {
+    _tag: 'Ui'
+    port?: number
+    socketPath?: string
+    noOpen: boolean
+    json: boolean
+  }
+  | {
     _tag: 'Version'
     json: boolean
   }
@@ -964,6 +979,62 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       })
     }
 
+    case 'login': {
+      const tokens = tokenizeArgs(
+        rest,
+        new Set(['--relay', '--pool', '--timeout']),
+        new Set(['--no-open', '--json']),
+      )
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      if (tokens.value.positionals.length > 0)
+        return err({ _tag: 'Configuration', message: `Unexpected argument for login: ${tokens.value.positionals[0]}.` })
+
+      const timeoutSec = parseIntFlag(tokens.value.values.get('--timeout'), '--timeout', 1, 900)
+      if (timeoutSec._tag === 'Err')
+        return timeoutSec
+
+      const relayUrl = tokens.value.values.get('--relay')
+      const pool = tokens.value.values.get('--pool')
+      return ok({
+        _tag: 'Login',
+        ...(relayUrl ? { relayUrl } : {}),
+        ...(pool ? { pool } : {}),
+        noOpen: tokens.value.booleans.has('--no-open'),
+        ...(timeoutSec.value !== undefined ? { timeoutSec: timeoutSec.value } : {}),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
+    case 'ui': {
+      const tokens = tokenizeArgs(
+        rest,
+        new Set(['--port', '--socket']),
+        new Set(['--no-open', '--json']),
+      )
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      if (tokens.value.positionals.length > 0)
+        return err({ _tag: 'Configuration', message: `Unexpected argument for ui: ${tokens.value.positionals[0]}.` })
+
+      const port = parseIntFlag(tokens.value.values.get('--port'), '--port', 0, 65_535)
+      if (port._tag === 'Err')
+        return port
+
+      const socketPath = tokens.value.values.get('--socket')
+      return ok({
+        _tag: 'Ui',
+        ...(port.value !== undefined ? { port: port.value } : {}),
+        ...(socketPath ? { socketPath } : {}),
+        noOpen: tokens.value.booleans.has('--no-open'),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
     default:
       return err({ _tag: 'Configuration', message: `Unknown command: ${first}. Run "pulld help" for usage.` })
   }
@@ -1488,6 +1559,8 @@ export const CLI_HELP_TEXT = `pulld: Self-hosted, zero-API-key pull request daem
 Usage:
   pulld review [target] [--base REF] [--pr NUMBER] [--post] [--preset NAME] [--driver NAME] [--model ID] [--unsafe-no-sandbox] [--json]
   pulld app create --relay URL [--org ORG] [--name NAME] [--allow-patches] [--port PORT] [--wrangler-dir DIR] [--skip-relay-check] [--no-open] [--json]
+  pulld login [--relay URL] [--pool NAME] [--no-open] [--timeout SEC] [--json]
+  pulld ui [--port N] [--socket PATH] [--no-open] [--json]
   pulld relay deploy [--name NAME] [--owners LOGIN,...] [--repos OWNER/REPO,...] [--dir PATH] [--dry-run] [--json]
   pulld service <install|status|restart|logs|uninstall> [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--dry-run] [--force] [--json]
   pulld monitors run [--repo owner/repo]... [--workflow FILE] [--interval-hours N] [--force] [--dry-run] [--json]

@@ -53,6 +53,7 @@ import {
 import { err, isPlainObject, ok } from '../../src/types.ts'
 import { executeFallbackJob, isFallbackEligibleJob, resolveFallbackConfig } from './fallback.ts'
 import { handleLicenseWebhook, isLicenseWebhookEnabled } from './license-webhook.ts'
+import { handleGitHubOAuthCallback, handleGitHubOAuthStart } from './oauth.ts'
 import {
   buildOidcPolicy,
   deriveMaxTrustTier,
@@ -107,6 +108,10 @@ export interface Env {
   PULLD_OIDC_JWKS_URL?: string
   PULLD_RELAY_MODE?: string
   PULLD_TENANT_SIGNING_SECRET?: string
+  PULLD_GITHUB_OAUTH_CLIENT_ID?: string
+  PULLD_GITHUB_OAUTH_CLIENT_SECRET?: string
+  PULLD_GITHUB_OAUTH_AUTHORIZE_URL?: string
+  PULLD_GITHUB_OAUTH_TOKEN_URL?: string
   PULLD_TENANT_RATE_LIMIT_PER_MIN?: string
   PULLD_TRUSTED_ONLY_POOLS?: string
   PULLD_FALLBACK_API_KEY?: string
@@ -414,6 +419,8 @@ function isKnownRoute(pathname: string): boolean {
     || pathname === '/ws/client'
     || pathname === '/webhooks/github'
     || pathname === '/webhooks/license'
+    || pathname === '/auth/github/start'
+    || pathname === '/auth/github/callback'
   ) {
     return true
   }
@@ -1874,7 +1881,9 @@ export class BridgeRelay extends DurableObject<Env> {
     return null
   }
 
-  private async canUseOperatorFallback(spec: JobSpec, tenantOwnerId: string | null): Promise<boolean> {
+  private async canUseOperatorFallback(
+    verifiedOwner: { ownerId: string | null, ownerLogin: string | null },
+  ): Promise<boolean> {
     if (!isMultiTenantMode(this.env))
       return true
 
@@ -1888,10 +1897,10 @@ export class BridgeRelay extends DurableObject<Env> {
         .map(entry => entry.trim().toLowerCase())
         .filter(Boolean),
     )
-    const normalizedOwnerId = tenantOwnerId?.trim().toLowerCase() || null
-    const normalizedOwnerLogin = spec.repo.owner.trim().toLowerCase()
+    const normalizedOwnerId = verifiedOwner.ownerId?.trim().toLowerCase() || null
+    const normalizedOwnerLogin = verifiedOwner.ownerLogin?.trim().toLowerCase() || null
     const isAllowed = (normalizedOwnerId !== null && allowedOwners.has(normalizedOwnerId))
-      || (normalizedOwnerLogin.length > 0 && allowedOwners.has(normalizedOwnerLogin))
+      || (normalizedOwnerLogin !== null && allowedOwners.has(normalizedOwnerLogin))
     if (!isAllowed)
       return false
 
@@ -1905,6 +1914,8 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     const ownerKey = normalizedOwnerId ?? normalizedOwnerLogin
+    if (!ownerKey)
+      return false
     const decision = await this.consumeOwnerQuota(
       ownerKey,
       `fallback:${ownerKey}`,
@@ -2648,6 +2659,16 @@ export class BridgeRelay extends DurableObject<Env> {
     }
     const repoFull = `${spec.repo.owner}/${spec.repo.name}`
 
+    if (auth.value._tag === 'TenantToken') {
+      if (auth.value.claims.ownerLogin.toLowerCase() !== spec.repo.owner.trim().toLowerCase()) {
+        return errorResponse(
+          403,
+          'authorization_error',
+          `Tenant token owner ${auth.value.claims.ownerLogin} does not match job repository owner ${spec.repo.owner}.`,
+        )
+      }
+    }
+
     if (auth.value._tag === 'Oidc') {
       if (auth.value.identity.repository.toLowerCase() !== repoFull.toLowerCase()) {
         return errorResponse(
@@ -3120,7 +3141,21 @@ export class BridgeRelay extends DurableObject<Env> {
     let fallbackUsed = false
     if (state === 'queued' && connectedWorkers === 0) {
       const fallbackConfig = resolveFallbackConfig(this.env)
-      if (fallbackConfig && isFallbackEligibleJob(spec) && await this.canUseOperatorFallback(spec, tenantOwnerId)) {
+      const verifiedFallbackOwner = auth.value._tag === 'Oidc'
+        ? {
+            ownerId: auth.value.identity.repositoryOwnerId ?? tenantOwnerId,
+            ownerLogin: auth.value.identity.owner,
+          }
+        : auth.value._tag === 'TenantToken'
+          ? {
+              ownerId: auth.value.claims.ownerId,
+              ownerLogin: auth.value.claims.ownerLogin,
+            }
+          : {
+              ownerId: tenantOwnerId,
+              ownerLogin: null,
+            }
+      if (fallbackConfig && isFallbackEligibleJob(spec) && await this.canUseOperatorFallback(verifiedFallbackOwner)) {
         if (this.startFallbackExecution(spec, fallbackConfig))
           fallbackUsed = true
         current = this.getJob(spec.id)
@@ -5518,8 +5553,17 @@ export class BridgeRelay extends DurableObject<Env> {
         if (matchingWorkers === 0) {
           const fallbackConfig = resolveFallbackConfig(this.env)
           const fallbackTenantOwnerId = this.getDoIdentity().tenantOwnerId
-          if (fallbackConfig && isFallbackEligibleJob(spec) && await this.canUseOperatorFallback(spec, fallbackTenantOwnerId))
+          const verifiedWebhookOwnerLogin = classified.repo.split('/')[0]?.trim() || null
+          if (
+            fallbackConfig
+            && isFallbackEligibleJob(spec)
+            && await this.canUseOperatorFallback({
+              ownerId: fallbackTenantOwnerId,
+              ownerLogin: verifiedWebhookOwnerLogin,
+            })
+          ) {
             this.startFallbackExecution(spec, fallbackConfig)
+          }
         }
       }
     }
@@ -5774,6 +5818,12 @@ export default {
       const stub = env.BRIDGE_RELAY.getByName(isMultiTenantMode(env) ? 'license-webhook' : DEFAULT_POOL_NAME)
       return stub.fetch(withSanitizedInternalHeaders(request))
     }
+
+    if (url.pathname === '/auth/github/start')
+      return handleGitHubOAuthStart(request, env)
+
+    if (url.pathname === '/auth/github/callback')
+      return handleGitHubOAuthCallback(request, env)
 
     const pool = parsePoolName(request.headers.get('x-pulld-pool') ?? url.searchParams.get('pool'))
     if (pool._tag === 'Err')

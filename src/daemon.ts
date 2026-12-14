@@ -24,6 +24,14 @@ import { dirname, join } from 'node:path'
 import { formatOperatorContextPrompt, loadOperatorSandboxContext } from './agent-skills.ts'
 import { startControlServer } from './control.ts'
 import {
+  decodeSealedSnapshot,
+  formatSnapshotAad,
+  isSealedSnapshotBuffer,
+  loadE2eeKeyPair,
+  openBytes,
+  resolveDefaultE2eeKeyPath,
+} from './crypto.ts'
+import {
   buildDriverSystemPrompt,
   containsRawProposalsPayload,
   normalizeVerifyFailureSignature,
@@ -81,7 +89,12 @@ export interface PulldDaemonOptions {
   removeContainer?: (containerName: string) => Promise<boolean | void>
   containerCleanupRetryDelayMs?: number
   stateDir?: string
+  /** Optional explicit Unix control socket path for local UI and control commands. */
   controlSocketPath?: string
+  /** Optional inline daemon E2EE private key (`pulld_sk_v1.<base64url>`) for decrypting sealed snapshots. */
+  e2eePrivateKey?: string
+  /** Optional path to daemon E2EE key file (defaults to `~/.config/pulld/e2ee.key`). */
+  e2eeKeyPath?: string
   isPidAlive?: (pid: number) => boolean
   env?: NodeJS.ProcessEnv
   now?: () => number
@@ -598,7 +611,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const wsFactory = options.createWebSocket ?? ((url: string) => new WebSocket(url))
   const effectivePool = options.pool ?? effectiveProfile.pool
   const wsUrl = buildDaemonWsUrl(options.relayUrl, effectivePool, options.token)
-  const scrubberOpts: ScrubberOptions = { privateDetails: effectiveProfile.privateDetails }
+  const daemonPrivateDetails: string[] = [...effectiveProfile.privateDetails]
+  const registerDaemonPrivateDetail = (value: string | undefined): void => {
+    const trimmed = value?.trim()
+    if (trimmed && !daemonPrivateDetails.includes(trimmed))
+      daemonPrivateDetails.push(trimmed)
+  }
+  registerDaemonPrivateDetail(options.e2eePrivateKey)
+  registerDaemonPrivateDetail(env.PULLD_E2EE_PRIVATE_KEY)
+  const scrubberOpts: ScrubberOptions = { privateDetails: daemonPrivateDetails }
 
   const activeJobs = new Map<string, ActiveJobEntry>()
   const driverStatuses = new Map<ConcreteAgentBackend, DaemonDriverStatus>()
@@ -612,6 +633,26 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   if (resolveLaneProfile(effectiveProfile, 'patch').paused)
     pausedLanes.add('patch')
   const recentJobs: DaemonControlRecentJob[] = []
+
+  const resolveDaemonE2eePrivateKey = async (): Promise<Result<string, TaskFailure>> => {
+    const inlineKey = options.e2eePrivateKey?.trim() || env.PULLD_E2EE_PRIVATE_KEY?.trim()
+    if (inlineKey) {
+      registerDaemonPrivateDetail(inlineKey)
+      return ok(inlineKey)
+    }
+    const keyPath = options.e2eeKeyPath?.trim() || env.PULLD_E2EE_KEY_PATH?.trim() || resolveDefaultE2eeKeyPath(env)
+    const loaded = await loadE2eeKeyPair(keyPath)
+    if (loaded._tag === 'Err')
+      return loaded
+    if (!loaded.value) {
+      return err({
+        _tag: 'Authorization',
+        message: `Snapshot is end-to-end encrypted, but no daemon E2EE key was found at "${keyPath}". Run "pulld login" or configure e2eeKeyPath.`,
+      })
+    }
+    registerDaemonPrivateDetail(loaded.value.privateKey)
+    return ok(loaded.value.privateKey)
+  }
 
   let currentWs: WebSocket | null = null
   let connectedPool: string | undefined
@@ -1785,7 +1826,28 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           finishWithStatus('failed', downloadResult.error.message)
           return
         }
-        snapshotArchive = downloadResult.value
+        if (isSealedSnapshotBuffer(downloadResult.value)) {
+          const privateKeyRes = await resolveDaemonE2eePrivateKey()
+          if (privateKeyRes._tag === 'Err') {
+            finishWithStatus('failed', privateKeyRes.error.message)
+            return
+          }
+          const decodedEnvelope = decodeSealedSnapshot(downloadResult.value)
+          if (decodedEnvelope._tag === 'Err') {
+            finishWithStatus('failed', decodedEnvelope.error.message)
+            return
+          }
+          const expectedAad = formatSnapshotAad(job.id, `${job.repo.owner}/${job.repo.name}`)
+          const opened = openBytes(decodedEnvelope.value, privateKeyRes.value, expectedAad)
+          if (opened._tag === 'Err') {
+            finishWithStatus('failed', opened.error.message)
+            return
+          }
+          snapshotArchive = Buffer.from(opened.value)
+        }
+        else {
+          snapshotArchive = downloadResult.value
+        }
       }
 
       const sandboxResult = await prepareJobSandbox({
@@ -2507,6 +2569,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     return {
       daemonId,
       pool: connectedPool ?? effectivePool ?? 'default',
+      relayUrl: options.relayUrl,
       mode: effectiveProfile.mode ?? null,
       uptimeSec: Math.max(0, Math.floor((currentTime - startedAtMs) / 1000)),
       connected: helloSent && currentWs !== null && currentWs.readyState === 1,

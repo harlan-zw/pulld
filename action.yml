@@ -90,6 +90,10 @@ inputs:
     description: Optional OIDC audience (defaults to the relay origin).
     required: false
     default: ''
+  encryption-public-key:
+    description: Optional daemon E2EE X25519 public key (pulld_pk_v1.<base64url>) for end-to-end snapshot encryption.
+    required: false
+    default: ''
   skip-snapshot:
     description: Skip repo snapshot upload (used for zero-checkout fork reviews).
     required: false
@@ -177,6 +181,7 @@ runs:
         INPUT_BOT_EMAIL: ${{ inputs.bot-email }}
         INPUT_METADATA_JSON: ${{ inputs.metadata-json }}
         INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+        INPUT_ENCRYPTION_PUBLIC_KEY: ${{ inputs.encryption-public-key }}
         INPUT_SKIP_SNAPSHOT: ${{ inputs.skip-snapshot }}
         INPUT_TRIGGER: ${{ inputs.trigger }}
         INPUT_CONTEXT_FILE: ${{ inputs.context-file }}

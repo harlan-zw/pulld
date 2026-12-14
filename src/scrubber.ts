@@ -27,6 +27,7 @@ const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/\b(eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,})\b/g, '[REDACTED_JWT]'],
   [/\b(sntrys_)[\w.-]{20,}/g, '$1***'],
   [/\b(sntryu_)[\w.-]{20,}/g, '$1***'],
+  [/\bpulld_sk_v1\.[\w-]{20,}\b/g, 'pulld_sk_v1.***'],
   [/(https:\/\/)[a-f0-9]{16,}(?::[a-f0-9]{16,})?(@[^\s/]*sentry\.io\/\d+)/gi, '$1***$2'],
   [/("?(?:access_token|refresh_token|oauth_token|api_key|private_key|client_secret)"?\s*[:=]\s*"?)([^"\s,}]{12,})("?)/gi, '$1***$3'],
   [/("?\b\w*_(?:AUTH|API)_TOKEN"?\s*[:=]\s*["']?)([^\s"'`,;}]{8,})(["']?)/gi, '$1***$3'],
