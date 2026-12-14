@@ -4,6 +4,7 @@ import * as d1QueryReviewMod from './d1-query-review.ts'
 import * as dailyCheckinMod from './daily-checkin.ts'
 import * as evalReviewMod from './eval-review.ts'
 import * as perfReviewMod from './perf-review.ts'
+import * as securityAuditMod from './security-audit.ts'
 import * as sentryMod from './sentry.ts'
 import * as seoReviewMod from './seo-review.ts'
 import * as vitalsReviewMod from './vitals-review.ts'
@@ -14,6 +15,7 @@ export const BUILTIN_AUTOMATION_ROUTINES = [
   'vitals-review',
   'd1-query-review',
   'sentry',
+  'security-audit',
   'eval-review',
   'daily-checkin',
 ] as const
@@ -71,6 +73,13 @@ export const sentryAutomation: BuiltinAutomationModule = {
   default: sentryMod.default,
 }
 
+export const securityAuditAutomation: BuiltinAutomationModule = {
+  name: 'security-audit',
+  secrets: securityAuditMod.secrets,
+  tools: securityAuditMod.tools,
+  default: securityAuditMod.default,
+}
+
 export const dailyCheckinAutomation: BuiltinAutomationModule = {
   name: 'daily-checkin',
   secrets: dailyCheckinMod.secrets,
@@ -89,6 +98,7 @@ export const BUILTIN_AUTOMATIONS: Readonly<Record<BuiltinAutomationRoutineName, 
   'vitals-review': vitalsReviewAutomation,
   'd1-query-review': d1QueryReviewAutomation,
   'sentry': sentryAutomation,
+  'security-audit': securityAuditAutomation,
   'eval-review': evalReviewAutomation,
   'daily-checkin': dailyCheckinAutomation,
 }
@@ -110,6 +120,7 @@ export {
   dailyCheckinMod as dailyCheckin,
   evalReviewMod as evalReview,
   perfReviewMod as perfReview,
+  securityAuditMod as securityAudit,
   sentryMod as sentry,
   seoReviewMod as seoReview,
   vitalsReviewMod as vitalsReview,
