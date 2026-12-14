@@ -4910,7 +4910,7 @@ describe('pulld action v1', () => {
           body: 'Add two partial indexes.\n\nAll 15 tests passed locally.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/d1-query-indexes -->',
           user: { login: 'harlan-github-agent[bot]' },
           base: { ref: 'main', sha: baseSha },
-          head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          head: { ref: 'pulld/d1-query-indexes', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
           html_url: 'https://github.com/harlan-zw/pulld/pull/659',
         }), { status: 200 })
       }
@@ -4948,7 +4948,7 @@ describe('pulld action v1', () => {
           body: 'Add two partial indexes.\n\nAll 15 tests passed locally.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/d1-query-indexes -->',
           user: { login: 'harlan-github-agent[bot]' },
           base: { ref: 'main', sha: baseSha },
-          head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          head: { ref: 'pulld/d1-query-indexes', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
         },
       },
       identity: { actorLogin: 'harlan-github-agent[bot]' },
@@ -5052,6 +5052,96 @@ describe('pulld action v1', () => {
     expect(patHumanRes._tag).toBe('Ok')
     expect((patHumanSubmittedJob as Record<string, unknown> | null)?.allowedOutputs).not.toContain('update_pr')
     expect(String((patHumanSubmittedJob as Record<string, unknown> | null)?.prompt ?? '')).not.toContain('Pull Request Conformance Fix')
+
+    // 1c. Shared github-actions[bot] PR (even with marker) and dedicated bot PR without branch-bound marker do NOT enable update_pr
+    for (const deniedCase of [
+      {
+        prNumber: 661,
+        login: 'github-actions[bot]',
+        identityLogin: 'github-actions[bot]',
+        body: 'Add two partial indexes.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/d1-query-indexes -->',
+        headRef: 'pulld/d1-query-indexes',
+      },
+      {
+        prNumber: 662,
+        login: 'harlan-github-agent[bot]',
+        identityLogin: 'harlan-github-agent[bot]',
+        body: 'Other workflow PR without a Pulld patch marker.',
+        headRef: 'other-workflow/branch',
+      },
+    ]) {
+      let deniedSubmittedJob: Record<string, unknown> | null = null
+      const deniedFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+        if (method === 'GET' && url.includes(`/pulls/${deniedCase.prNumber}/files`))
+          return new Response(JSON.stringify([{ filename: 'src.txt', status: 'modified', additions: 1, deletions: 1 }]), { status: 200 })
+        if (method === 'GET' && url.endsWith(`/pulls/${deniedCase.prNumber}`)) {
+          return new Response(JSON.stringify({
+            number: deniedCase.prNumber,
+            state: 'open',
+            title: 'Non-conforming bot PR title',
+            body: deniedCase.body,
+            user: { login: deniedCase.login },
+            base: { ref: 'main', sha: baseSha },
+            head: { ref: deniedCase.headRef, sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+            html_url: `https://github.com/harlan-zw/pulld/pull/${deniedCase.prNumber}`,
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.includes(`/issues/${deniedCase.prNumber}/comments`))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.includes(`/issues/${deniedCase.prNumber}/comments`))
+          return new Response(JSON.stringify({ id: 9200 + deniedCase.prNumber, html_url: `https://github.com/harlan-zw/pulld/pull/${deniedCase.prNumber}#issuecomment-${9200 + deniedCase.prNumber}` }), { status: 201 })
+        if (method === 'PATCH' && url.includes(`/issues/comments/${9200 + deniedCase.prNumber}`))
+          return new Response(JSON.stringify({ id: 9200 + deniedCase.prNumber, html_url: `https://github.com/harlan-zw/pulld/pull/${deniedCase.prNumber}#issuecomment-${9200 + deniedCase.prNumber}` }), { status: 200 })
+        if (method === 'GET' && url.includes(`/pulls/${deniedCase.prNumber}/comments`))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.endsWith('/graphql'))
+          return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), { status: 200 })
+        if (url === 'https://relay.pulld.dev/v1/jobs' && method === 'POST') {
+          deniedSubmittedJob = body ?? null
+          return new Response(JSON.stringify({ id: String(body?.id ?? `job-denied-${deniedCase.prNumber}`), state: 'queued' }), { status: 201 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const deniedRes = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha,
+        eventName: 'pull_request',
+        eventPayload: {
+          action: 'opened',
+          pull_request: {
+            number: deniedCase.prNumber,
+            title: 'Non-conforming bot PR title',
+            body: deniedCase.body,
+            user: { login: deniedCase.login },
+            base: { ref: 'main', sha: baseSha },
+            head: { ref: deniedCase.headRef, sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          },
+        },
+        identity: { actorLogin: deniedCase.identityLogin },
+        workspaceDir: wsDir,
+        skipSnapshot: true,
+        githubToken: 'ghs_test_token',
+        relayToken: 'static-client-token',
+        fetch: deniedFetch,
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = new URL(url).searchParams.get('jobId') ?? `job-denied-${deniedCase.prNumber}`
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: deniedCase.prNumber, event: 'COMMENT', body: '', comments: [], findings: [] } } })
+            sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+          })
+          return sock
+        },
+      })
+      expect(deniedRes._tag).toBe('Ok')
+      expect((deniedSubmittedJob as Record<string, unknown> | null)?.allowedOutputs).not.toContain('update_pr')
+    }
 
     // 2. schedule / propose_patch job injects PR description rules + org template and rejects non-conforming PR body during verify
     let patchSubmittedJob: Record<string, unknown> | null = null
@@ -5283,10 +5373,10 @@ describe('pulld action v1', () => {
         pull_request: {
           number: 659,
           title: 'perf(d1): index auth sweeps and onboarding drip lookups',
-          body: 'Freeform body without template.',
+          body: 'Freeform body without template.\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/d1-query-indexes -->',
           user: { login: 'harlan-github-agent[bot]' },
           base: { ref: 'main', sha: baseSha },
-          head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          head: { ref: 'pulld/d1-query-indexes', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
         },
       },
       identity: { actorLogin: 'harlan-github-agent[bot]' },

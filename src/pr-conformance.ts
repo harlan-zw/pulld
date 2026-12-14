@@ -655,21 +655,14 @@ function normalizeGitHubLogin(login: string): string {
 export function resolvePrConformanceAuthors(
   repoOwner: string,
   config: RepoPrConformanceConfig | undefined,
-  botLogin?: string,
 ): string[] {
   if (!config)
     return []
 
-  const verifiedBotLogin = botLogin && /\[bot\]$/i.test(botLogin.trim())
-    ? botLogin.trim()
-    : undefined
-
   const rawList: string[] = config === true
-    ? [repoOwner, ...(verifiedBotLogin ? [verifiedBotLogin] : [])]
+    ? [repoOwner]
     : typeof config === 'object'
-      ? (config.authors && config.authors.length > 0
-          ? [...config.authors]
-          : [repoOwner, ...(verifiedBotLogin ? [verifiedBotLogin] : [])])
+      ? (config.authors && config.authors.length > 0 ? [...config.authors] : [repoOwner])
       : []
 
   const deduped: string[] = []
@@ -690,7 +683,6 @@ export function isPrConformanceAuthorAllowed(
   prAuthor: string | undefined,
   repoOwner: string,
   config: RepoPrConformanceConfig | undefined,
-  botLogin?: string,
 ): boolean {
   if (!config || !prAuthor?.trim())
     return false
@@ -699,7 +691,7 @@ export function isPrConformanceAuthorAllowed(
   if (!normalizedAuthor)
     return false
 
-  const allowedList = resolvePrConformanceAuthors(repoOwner, config, botLogin)
+  const allowedList = resolvePrConformanceAuthors(repoOwner, config)
   return allowedList.some(entry => normalizeGitHubLogin(entry) === normalizedAuthor)
 }
 

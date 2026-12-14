@@ -49,6 +49,8 @@ export interface SafePublisherOptions {
   policyUrl?: string
   /** Allowed GitHub author logins for `update_pr` PR conformance edits (required when publishing `update_pr`). */
   allowedPrConformanceAuthors?: readonly string[]
+  /** When true, also allows `update_pr` on Pulld-owned patch PRs verified via dedicated bot identity and branch-bound patch marker. */
+  allowImplicitOwnedPatchPrConformance?: boolean
   idempotencyKey?: string
   jobId?: string
   /** Whether post_review is allowed to emit event: 'APPROVE' (default false; clamped to COMMENT). */

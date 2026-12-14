@@ -780,9 +780,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   })
   const githubRest = githubHelper.request
 
+  const isDedicatedBotLogin = (login: string): boolean => {
+    const normalized = login.trim().toLowerCase()
+    return normalized.endsWith('[bot]') && normalized !== 'github-actions[bot]'
+  }
   let resolvedIdentity: PublisherIdentity | undefined = options.identity
   let resolvedIdentityIsVerifiedBot = Boolean(
-    options.identity?.actorLogin && /\[bot\]$/i.test(options.identity.actorLogin.trim()),
+    options.identity?.actorLogin && isDedicatedBotLogin(options.identity.actorLogin),
   )
   let botIdentityLookupAttempted = false
   const ensureBotIdentityResolved = async (): Promise<void> => {
@@ -803,7 +807,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(resolvedIdentity ?? {}),
             actorLogin,
           }
-          resolvedIdentityIsVerifiedBot = true
+          resolvedIdentityIsVerifiedBot = isDedicatedBotLogin(actorLogin)
         }
       }
       return
@@ -819,7 +823,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(options.identity ?? {}),
           actorLogin: login,
         }
-        resolvedIdentityIsVerifiedBot = userObj?.type === 'Bot' && /\[bot\]$/i.test(login)
+        resolvedIdentityIsVerifiedBot = userObj?.type === 'Bot' && isDedicatedBotLogin(login)
       }
     }
     // Best-effort: GITHUB_TOKEN installation tokens cannot call /user and default to github-actions[bot].
@@ -1965,6 +1969,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let verifiedReviewInputs = false
   let effectiveModelTier: ModelTier | undefined
   let allowedPrConformanceAuthors: readonly string[] | undefined
+  let allowImplicitOwnedPatchPrConformance = false
   const agentTrace: AgentTraceEntry[] = []
   let agentTraceBytes = 0
   const isPrPreFlight = trigger === 'pr_review'
@@ -2436,19 +2441,33 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         : typeof effectiveContextJson?.prBody === 'string'
           ? effectiveContextJson.prBody
           : undefined
-    const payloadHeadRepo = githubObject(githubObject(payloadPr?.head)?.repo)
+    const payloadPrHead = githubObject(payloadPr?.head)
+    const payloadHeadRepo = githubObject(payloadPrHead?.repo)
     const payloadHeadFullName = typeof payloadHeadRepo?.full_name === 'string' ? payloadHeadRepo.full_name.trim() : ''
+    let prHeadRef = typeof payloadPrHead?.ref === 'string' && payloadPrHead.ref.trim().length > 0
+      ? payloadPrHead.ref.trim()
+      : undefined
+    let prRecordForOwnership: Record<string, unknown> | undefined = payloadPr ?? undefined
     let isForkPr = payloadHeadFullName.length > 0 && payloadHeadFullName.toLowerCase() !== options.repository.toLowerCase()
 
-    if (!isForkPr && hasGitHubAuth && (prAuthor === undefined || prTitle === undefined || prBody === undefined)) {
+    const needsBotOwnershipMeta = Boolean(
+      prAuthor
+      && isDedicatedBotLogin(prAuthor)
+      && (prHeadRef === undefined || typeof payloadPrHead?.sha !== 'string'),
+    )
+    if (!isForkPr && hasGitHubAuth && (prAuthor === undefined || prTitle === undefined || prBody === undefined || needsBotOwnershipMeta)) {
       const prMetaRes = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
       if (prMetaRes._tag === 'Ok') {
         const fetchedPr = githubObject(prMetaRes.value.data)
         if (fetchedPr) {
-          const fetchedHeadRepo = githubObject(githubObject(fetchedPr.head)?.repo)
+          prRecordForOwnership = fetchedPr
+          const fetchedHead = githubObject(fetchedPr.head)
+          const fetchedHeadRepo = githubObject(fetchedHead?.repo)
           const fetchedHeadFullName = typeof fetchedHeadRepo?.full_name === 'string' ? fetchedHeadRepo.full_name.trim() : ''
           if (fetchedHeadFullName && fetchedHeadFullName.toLowerCase() !== options.repository.toLowerCase())
             isForkPr = true
+          if (typeof fetchedHead?.ref === 'string' && fetchedHead.ref.trim().length > 0)
+            prHeadRef = fetchedHead.ref.trim()
           if (prAuthor === undefined) {
             const fetchedUser = githubObject(fetchedPr.user)
             if (typeof fetchedUser?.login === 'string' && fetchedUser.login.trim().length > 0)
@@ -2469,8 +2488,21 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
 
-    const conformanceBotLogin = resolvedIdentityIsVerifiedBot ? resolvedIdentity?.actorLogin : undefined
-    if (!isForkPr && prTitle !== undefined && isPrConformanceAuthorAllowed(prAuthor, parsedRepo.value.owner, repoConfig.prConformance, conformanceBotLogin)) {
+    const authorAllowedByList = isPrConformanceAuthorAllowed(prAuthor, parsedRepo.value.owner, repoConfig.prConformance)
+    const hasExplicitConformanceAuthors = typeof repoConfig.prConformance === 'object'
+      && Array.isArray(repoConfig.prConformance.authors)
+      && repoConfig.prConformance.authors.length > 0
+    const authorAllowedAsOwnedPatchPr = !authorAllowedByList
+      && !hasExplicitConformanceAuthors
+      && resolvedIdentityIsVerifiedBot
+      && Boolean(prAuthor && isDedicatedBotLogin(prAuthor))
+      && prRecordForOwnership !== undefined
+      && prHeadRef !== undefined
+      && isAuthorizedExistingPatchPr(prRecordForOwnership, {
+        repository: options.repository,
+        branchName: prHeadRef,
+      }, getTrustOptions())
+    if (!isForkPr && prTitle !== undefined && (authorAllowedByList || authorAllowedAsOwnedPatchPr)) {
       const resolvedPrBody = prBody ?? ''
       const templateText = await resolveEffectivePrTemplateText()
       const conformance = checkPrConformance({
@@ -2486,8 +2518,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         allowedPrConformanceAuthors = resolvePrConformanceAuthors(
           parsedRepo.value.owner,
           repoConfig.prConformance,
-          conformanceBotLogin,
         )
+        allowImplicitOwnedPatchPrConformance = authorAllowedAsOwnedPatchPr
         effectiveContextJson = {
           ...(effectiveContextJson ?? {}),
           prConformance: {
@@ -4970,6 +5002,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
         ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
+        ...(allowImplicitOwnedPatchPrConformance ? { allowImplicitOwnedPatchPrConformance: true } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
         ...(publisherBaseSha ? { baseSha: publisherBaseSha } : {}),

@@ -3068,6 +3068,78 @@ describe('createSafeOutputsPublisher', () => {
       .toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
     expect(outsider.patches).toHaveLength(0)
 
+    // 5b. Implicit owned bot PR conformance requires dedicated bot identity AND branch-bound Pulld patch marker
+    const validSha = '1234567890abcdef1234567890abcdef12345678'
+    const ownedBotPr = makePrFetch({
+      number: 77,
+      state: 'open',
+      title: 'perf(d1): add index',
+      body: 'Summary\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/d1-indexes -->',
+      user: { login: 'harlan-github-agent[bot]' },
+      head: { ref: 'pulld/d1-indexes', sha: validSha, repo: { full_name: 'harlan-zw/pulld' } },
+      html_url: 'https://github.com/harlan-zw/pulld/pull/77',
+    })
+    const ownedBotPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: ['harlan-zw'],
+      allowImplicitOwnedPatchPrConformance: true,
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+      token: 'ghs_test_token_1234567890123456',
+      fetch: ownedBotPr.fetch,
+    })
+    expect(await ownedBotPub.publish({ type: 'update_pr', prNumber: 77, body: '### Description\n\nStructured summary.' }))
+      .toMatchObject({ _tag: 'Ok', value: { type: 'update_pr', prNumber: 77, updated: true } })
+    expect(ownedBotPr.patches).toHaveLength(1)
+    expect(String(ownedBotPr.patches[0]?.body ?? '')).toContain('<!-- pulld:patch:harlan-zw/pulld:pulld/d1-indexes -->')
+
+    // Rejects shared github-actions[bot] even when a branch-bound marker is present
+    const sharedBotPr = makePrFetch({
+      number: 77,
+      state: 'open',
+      title: 'chore: other workflow',
+      body: 'Summary\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/d1-indexes -->',
+      user: { login: 'github-actions[bot]' },
+      head: { ref: 'pulld/d1-indexes', sha: validSha, repo: { full_name: 'harlan-zw/pulld' } },
+    })
+    const sharedBotPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: ['harlan-zw'],
+      allowImplicitOwnedPatchPrConformance: true,
+      identity: { actorLogin: 'github-actions[bot]' },
+      token: 'ghs_test_token_1234567890123456',
+      fetch: sharedBotPr.fetch,
+    })
+    expect(await sharedBotPub.publish({ type: 'update_pr', prNumber: 77, body: '### Description\n\nRewritten.' }))
+      .toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(sharedBotPr.patches).toHaveLength(0)
+
+    // Rejects dedicated bot PR without a matching branch-bound patch marker
+    const unmarkedBotPr = makePrFetch({
+      number: 77,
+      state: 'open',
+      title: 'chore: another app workflow',
+      body: 'Summary without Pulld marker',
+      user: { login: 'harlan-github-agent[bot]' },
+      head: { ref: 'other-workflow/branch', sha: validSha, repo: { full_name: 'harlan-zw/pulld' } },
+    })
+    const unmarkedBotPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: ['harlan-zw'],
+      allowImplicitOwnedPatchPrConformance: true,
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+      token: 'ghs_test_token_1234567890123456',
+      fetch: unmarkedBotPr.fetch,
+    })
+    expect(await unmarkedBotPub.publish({ type: 'update_pr', prNumber: 77, body: '### Description\n\nRewritten.' }))
+      .toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(unmarkedBotPr.patches).toHaveLength(0)
+
     // 6. Idempotent no-op when neither title nor body changes (no PATCH call)
     const unchanged = makePrFetch({
       state: 'open',

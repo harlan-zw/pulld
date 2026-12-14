@@ -429,23 +429,16 @@ describe('org template, bot conformance, and propose_patch instructions', () => 
     expect(freeformBody.violations.map(v => v.code)).toContain('body_unchecked_type')
   })
 
-  it('allows the configured bot login under prConformance: true while preserving explicit author allowlists', () => {
-    expect(isPrConformanceAuthorAllowed('harlan-github-agent[bot]', 'harlan-zw', true, 'harlan-github-agent[bot]')).toBe(true)
-    expect(isPrConformanceAuthorAllowed('harlan-github-agent[bot]', 'harlan-zw', {}, 'harlan-github-agent[bot]')).toBe(true)
-    expect(isPrConformanceAuthorAllowed('external-user', 'harlan-zw', true, 'harlan-github-agent[bot]')).toBe(false)
-    expect(isPrConformanceAuthorAllowed('harlan-github-agent[bot]', 'harlan-zw', { authors: ['harlan-zw'] }, 'harlan-github-agent[bot]')).toBe(false)
+  it('keeps the default PR conformance author allowlist limited to the repo owner or explicit authors', () => {
+    expect(isPrConformanceAuthorAllowed('harlan-zw', 'harlan-zw', true)).toBe(true)
+    expect(isPrConformanceAuthorAllowed('harlan-github-agent[bot]', 'harlan-zw', true)).toBe(false)
+    expect(isPrConformanceAuthorAllowed('github-actions[bot]', 'harlan-zw', true)).toBe(false)
+    expect(isPrConformanceAuthorAllowed('ci-pat-human', 'harlan-zw', true)).toBe(false)
+    expect(isPrConformanceAuthorAllowed('harlan-github-agent[bot]', 'harlan-zw', { authors: ['harlan-github-agent[bot]'] })).toBe(true)
 
-    expect(resolvePrConformanceAuthors('harlan-zw', true, 'harlan-github-agent[bot]')).toEqual([
-      'harlan-zw',
-      'harlan-github-agent[bot]',
-    ])
-    // Non-bot logins discovered via PAT /user lookups are never added implicitly.
-    expect(resolvePrConformanceAuthors('harlan-zw', true, 'ci-pat-human')).toEqual(['harlan-zw'])
-    expect(isPrConformanceAuthorAllowed('ci-pat-human', 'harlan-zw', true, 'ci-pat-human')).toBe(false)
-    expect(resolvePrConformanceAuthors('harlan-zw', { authors: ['alice'] }, 'harlan-github-agent[bot]')).toEqual([
-      'alice',
-    ])
-    expect(resolvePrConformanceAuthors('harlan-zw', false, 'harlan-github-agent[bot]')).toEqual([])
+    expect(resolvePrConformanceAuthors('harlan-zw', true)).toEqual(['harlan-zw'])
+    expect(resolvePrConformanceAuthors('harlan-zw', { authors: ['alice'] })).toEqual(['alice'])
+    expect(resolvePrConformanceAuthors('harlan-zw', false)).toEqual([])
   })
 
   it('formats propose_patch PR prompt instructions and disclosure with optional policy URL', () => {
