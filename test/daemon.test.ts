@@ -2589,4 +2589,252 @@ describe('startPulldDaemon', () => {
       }
     }
   })
+
+  it('stops verify retries early when a later round repeats the same normalized failure', async () => {
+    const sockets: MockWebSocket[] = []
+    const resumeCalls: Array<{ round: number, feedback: VerifyFeedback }> = []
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'v1' }),
+      run: async () => ok({
+        sessionId: 'sess-repeat-1',
+        finalText: 'round 1',
+        proposals: [{
+          type: 'propose_patch',
+          title: 'Fix attempt 1',
+          body: 'attempt 1',
+          diff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+try1',
+        }],
+      }),
+      resume: async (ctx, sessionId, feedback) => {
+        resumeCalls.push({ round: ctx.round, feedback })
+        return ok({
+          sessionId,
+          finalText: `round ${ctx.round}`,
+          proposals: [{
+            type: 'propose_patch',
+            title: `Fix attempt ${ctx.round}`,
+            body: `attempt ${ctx.round}`,
+            diff: `--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+try${ctx.round}`,
+          }],
+        })
+      },
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret-token',
+      daemonId: 'daemon-repeat-stop',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      const job = makeJob({
+        id: 'job-repeat-stop',
+        limits: { timeoutSec: 60, maxVerifyRounds: 3 },
+      })
+      ws.receiveFromRelay({ _tag: 'JobAssign', job })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.event.type === 'job.proposal' && f.event.round === 1,
+      ))
+
+      ws.receiveFromRelay({
+        _tag: 'JobVerifyFeedback',
+        jobId: job.id,
+        round: 1,
+        passed: false,
+        outputTail: 'FAIL test/auth.test.ts (120ms): AssertionError: expected /login',
+      })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.event.type === 'job.proposal' && f.event.round === 2,
+      ))
+
+      // Round 2 returns the same failure with a different timing duration -> should stop before round 3
+      ws.receiveFromRelay({
+        _tag: 'JobVerifyFeedback',
+        jobId: job.id,
+        round: 2,
+        passed: false,
+        outputTail: 'FAIL test/auth.test.ts (45ms): AssertionError: expected /login',
+      })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed',
+      ))
+
+      expect(resumeCalls).toHaveLength(1)
+      expect(ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent'
+          && f.event.type === 'agent.log'
+          && f.event.stream === 'system'
+          && f.event.summary.includes('repeated the same failure as round 1'),
+      )).toBe(true)
+    }
+    finally {
+      await handle.stop('done')
+    }
+  })
+
+  it('keeps retrying truncated verify outputs and forwards prior failure summaries when errors differ', async () => {
+    const sockets: MockWebSocket[] = []
+    const resumeCalls: Array<{ jobId: string, round: number, feedback: VerifyFeedback }> = []
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'v1' }),
+      run: async ctx => ok({
+        sessionId: `sess-${ctx.job.id}`,
+        finalText: 'round 1',
+        proposals: [{
+          type: 'propose_patch',
+          title: 'Fix attempt 1',
+          body: 'attempt 1',
+          diff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+try1',
+        }],
+      }),
+      resume: async (ctx, sessionId, feedback) => {
+        resumeCalls.push({ jobId: ctx.job.id, round: ctx.round, feedback })
+        return ok({
+          sessionId,
+          finalText: `round ${ctx.round}`,
+          proposals: [{
+            type: 'propose_patch',
+            title: `Fix attempt ${ctx.round}`,
+            body: `attempt ${ctx.round}`,
+            diff: `--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+try${ctx.round}`,
+          }],
+        })
+      },
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret-token',
+      daemonId: 'daemon-converge-retries',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      // Case 1: truncated outputs never false-match as duplicate failures and allow round 3
+      const jobTruncated = makeJob({
+        id: 'job-truncated-verify',
+        limits: { timeoutSec: 60, maxVerifyRounds: 3 },
+      })
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: jobTruncated })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === jobTruncated.id && f.event.type === 'job.proposal' && f.event.round === 1,
+      ))
+      ws.receiveFromRelay({
+        _tag: 'JobVerifyFeedback',
+        jobId: jobTruncated.id,
+        round: 1,
+        passed: false,
+        outputTail: 'FAIL long output prefix\n...[truncated]',
+      })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === jobTruncated.id && f.event.type === 'job.proposal' && f.event.round === 2,
+      ))
+      ws.receiveFromRelay({
+        _tag: 'JobVerifyFeedback',
+        jobId: jobTruncated.id,
+        round: 2,
+        passed: false,
+        outputTail: 'FAIL long output prefix\n...[truncated]',
+      })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === jobTruncated.id && f.event.type === 'job.proposal' && f.event.round === 3,
+      ))
+      ws.receiveFromRelay({
+        _tag: 'JobVerifyFeedback',
+        jobId: jobTruncated.id,
+        round: 3,
+        passed: true,
+        outputTail: 'PASS',
+      })
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === jobTruncated.id && f.event.type === 'job.completed',
+      ))
+      expect(resumeCalls.filter(c => c.jobId === jobTruncated.id)).toHaveLength(2)
+
+      // Case 2: distinct failures on round 1 and round 2 proceed to round 3 with priorFailures attached
+      const jobConverge = makeJob({
+        id: 'job-converge-dead-ends',
+        limits: { timeoutSec: 60, maxVerifyRounds: 3 },
+      })
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: jobConverge })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === jobConverge.id && f.event.type === 'job.proposal' && f.event.round === 1,
+      ))
+      ws.receiveFromRelay({
+        _tag: 'JobVerifyFeedback',
+        jobId: jobConverge.id,
+        round: 1,
+        passed: false,
+        outputTail: 'FAIL test/a.test.ts: missing export foo',
+      })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === jobConverge.id && f.event.type === 'job.proposal' && f.event.round === 2,
+      ))
+      ws.receiveFromRelay({
+        _tag: 'JobVerifyFeedback',
+        jobId: jobConverge.id,
+        round: 2,
+        passed: false,
+        outputTail: 'FAIL test/b.test.ts: wrong return type bar',
+      })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === jobConverge.id && f.event.type === 'job.proposal' && f.event.round === 3,
+      ))
+      ws.receiveFromRelay({
+        _tag: 'JobVerifyFeedback',
+        jobId: jobConverge.id,
+        round: 3,
+        passed: true,
+        outputTail: 'PASS all tests',
+      })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === jobConverge.id && f.event.type === 'job.completed',
+      ))
+
+      const convergeResumes = resumeCalls.filter(c => c.jobId === jobConverge.id)
+      expect(convergeResumes).toHaveLength(2)
+      expect(convergeResumes[0]!.feedback.priorFailures).toBeUndefined()
+      expect(convergeResumes[1]!.feedback.priorFailures).toEqual([
+        { round: 1, summary: 'FAIL test/a.test.ts: missing export foo' },
+      ])
+    }
+    finally {
+      await handle.stop('done')
+    }
+  })
 })

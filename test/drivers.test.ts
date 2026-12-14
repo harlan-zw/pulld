@@ -14,9 +14,11 @@ import {
   extractProposalsFromText,
   formatToolSignature,
   formatVerifyFeedbackPrompt,
+  normalizeVerifyFailureSignature,
   parseProposalsFromText,
   probeAllDrivers,
   selectReadyDriver,
+  summarizeVerifyFailure,
 } from '../src/drivers/index.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -566,6 +568,56 @@ describe('proposals & prompts', () => {
     expect(prompt).toContain('Verification round 1 failed.')
     expect(prompt).toContain('FAIL test/foo.test.ts: expected 2 to equal 3')
     expect(prompt).toContain('pulld-proposals')
+    expect(prompt).not.toContain('Prior failed attempts')
+  })
+
+  it('includes prior failed attempt summaries in verification feedback when provided', () => {
+    const prompt = formatVerifyFeedbackPrompt({
+      round: 2,
+      maxRounds: 3,
+      remainingSec: 120,
+      passed: false,
+      outputTail: 'FAIL test/bar.test.ts: TypeError: undefined is not a function',
+      priorFailures: [
+        { round: 1, summary: 'FAIL test/foo.test.ts: expected 2 to equal 3' },
+      ],
+    })
+    expect(prompt).toContain('Verification round 2 of 3 failed (~120s remaining).')
+    expect(prompt).toContain('Prior failed attempts (do not repeat):')
+    expect(prompt).toContain('- Round 1: FAIL test/foo.test.ts: expected 2 to equal 3')
+    expect(prompt).toContain('FAIL test/bar.test.ts: TypeError: undefined is not a function')
+  })
+
+  it('normalizes identical verify failures across volatile runner metadata without collapsing assertion values', () => {
+    const first = '\u001B[31mFAIL\u001B[0m 2026-12-14T02:10:01.123Z test/auth.test.ts (142ms) in /tmp/pulld-verify-abc123/src/auth.ts\nAssertionError: expected 302 to equal 200'
+    const second = 'FAIL 2026-12-14T02:11:55.999Z test/auth.test.ts (89ms) in /tmp/pulld-verify-xyz987/src/auth.ts\nAssertionError: expected 302 to equal 200'
+    const different = 'FAIL test/auth.test.ts\nAssertionError: expected 401 to equal 200'
+    const timeoutA = 'FAIL test/retry.test.ts (12ms)\nAssertionError: expected timeout (500ms) to equal (1000ms)'
+    const timeoutB = 'FAIL test/retry.test.ts (18ms)\nAssertionError: expected timeout (200ms) to equal (1000ms)'
+
+    const sig1 = normalizeVerifyFailureSignature(first)
+    const sig2 = normalizeVerifyFailureSignature(second)
+    const sig3 = normalizeVerifyFailureSignature(different)
+
+    expect(sig1.length).toBeGreaterThan(0)
+    expect(sig1).toBe(sig2)
+    expect(sig1).not.toBe(sig3)
+    expect(normalizeVerifyFailureSignature(timeoutA)).not.toBe(normalizeVerifyFailureSignature(timeoutB))
+    expect(normalizeVerifyFailureSignature('   \n  ')).toBe('')
+    expect(normalizeVerifyFailureSignature('(no output captured)')).toBe('')
+    expect(normalizeVerifyFailureSignature('FAIL test/a.test.ts\n...[truncated]')).toBe('')
+  })
+
+  it('summarizes verify failure prioritizing error lines without ANSI codes', () => {
+    const raw = [
+      'Running vitest...',
+      '\u001B[31mFAIL\u001B[0m test/auth.test.ts > refresh cookie',
+      'AssertionError: expected /dashboard to equal /login',
+    ].join('\n')
+    const summary = summarizeVerifyFailure(raw)
+    expect(summary).toContain('FAIL test/auth.test.ts > refresh cookie')
+    expect(summary).toContain('AssertionError: expected /dashboard to equal /login')
+    expect(summary).not.toContain('\u001B[')
   })
 })
 

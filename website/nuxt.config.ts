@@ -1,0 +1,65 @@
+import { defineNuxtConfig } from 'nuxt/config'
+
+export default defineNuxtConfig({
+  modules: [
+    '@nuxt/ui',
+    '@nuxt/fonts',
+    '@nuxt/icon',
+    '@vueuse/nuxt',
+  ],
+
+  compatibilityDate: '2026-10-04',
+
+  devtools: { enabled: false },
+
+  ignore: ['**/_*.vue'],
+
+  css: ['~/assets/css/main.css'],
+
+  colorMode: {
+    preference: 'light',
+    fallback: 'light',
+  },
+
+  fonts: {
+    families: [
+      { name: 'Anton', provider: 'google', weights: [400] },
+      { name: 'Bricolage Grotesque', provider: 'google', weights: [400, 500, 600, 700, 800] },
+      { name: 'JetBrains Mono', provider: 'google', weights: [400, 500, 600, 700] },
+    ],
+  },
+
+  app: {
+    head: {
+      htmlAttrs: { lang: 'en' },
+      title: 'Pulldemon | Self-hosted GitHub Actions PR daemon',
+      meta: [
+        {
+          name: 'description',
+          content: 'Run GitHub Actions pull request reviews on your own machine using your local claude, codex, or ollama. Caged in bwrap, zero CI keys.',
+        },
+        { name: 'theme-color', content: '#F2EFE8' },
+        { property: 'og:title', content: 'Pulldemon | Stop paying for PR bots.' },
+        {
+          property: 'og:description',
+          content: 'Self-hosted, zero-API-key pull request daemon for GitHub Actions. Bring your own agent providers, isolated in Bubblewrap.',
+        },
+        { property: 'og:type', content: 'website' },
+        { property: 'og:url', content: 'https://pulld.dev/' },
+        { property: 'og:image', content: 'https://pulld.dev/brand/github-social-preview.jpg' },
+      ],
+      link: [
+        { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' },
+        { rel: 'canonical', href: 'https://pulld.dev/' },
+      ],
+    },
+  },
+
+  nitro: {
+    prerender: {
+      crawlLinks: true,
+      failOnError: true,
+      routes: ['/', '/raw'],
+    },
+  },
+})

@@ -6737,4 +6737,517 @@ export default async function () {
       await rm(wsDir, { recursive: true, force: true })
     }
   })
+
+  it('freezes passing patches in a multi-patch batch so unchanged passing patches skip re-verification on retry', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-freeze-batch-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'src-file.ts'), 'export const x = 1\n', 'utf8')
+
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const publishedProposals: SafeOutputProposal[] = []
+    const verifiedCalls: Array<{ round: number, branch: string | undefined }> = []
+
+    const patch1Diff = ROUND_1_DIFF
+    const patch2BadDiff = ROUND_2_DIFF
+    const patch2FixedDiff = [
+      'diff --git a/src-file.ts b/src-file.ts',
+      '--- a/src-file.ts',
+      '+++ b/src-file.ts',
+      '@@ -1 +1 @@',
+      '-export const x = 2',
+      '+export const x = 3',
+      '',
+    ].join('\n')
+
+    const runVerify = vi.fn(async ({ round, proposal }) => {
+      verifiedCalls.push({ round, branch: proposal.branchName })
+      if (proposal.branchName === 'chore/deps-minor-patch')
+        return { passed: true, output: 'PR 1 ok' }
+      if (proposal.diff === patch2BadDiff)
+        return { passed: false, output: 'Major update broke build' }
+      return { passed: true, output: 'PR 2 fixed ok' }
+    })
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Update dependencies.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      runVerify,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async (proposals) => {
+          publishedProposals.push(...proposals)
+          return ok([])
+        },
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const emit = (seq: number, payload: JobEventPayload) => {
+          sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: getJobId() } as JobEvent })
+        }
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as ClientToRelayFrame
+          if (frame._tag === 'ClientVerifyResult' && frame.round === 1 && !frame.passed) {
+            // Round 2: re-emit Patch 1 unchanged + fixed Patch 2
+            queueMicrotask(() => {
+              emit(4, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/deps-minor-patch',
+                  title: 'chore(deps): minor updates',
+                  body: 'PR 1',
+                  diff: patch1Diff,
+                },
+              })
+              emit(5, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/deps-major',
+                  baseBranch: 'chore/deps-minor-patch',
+                  title: 'chore(deps): major updates',
+                  body: 'PR 2 fixed',
+                  diff: patch2FixedDiff,
+                },
+              })
+            })
+          }
+          else if (frame._tag === 'ClientVerifyResult' && frame.round === 2 && frame.passed) {
+            queueMicrotask(() => {
+              emit(6, { type: 'job.completed', status: 'succeeded' })
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-minor-patch',
+              title: 'chore(deps): minor updates',
+              body: 'PR 1',
+              diff: patch1Diff,
+            },
+          })
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-major',
+              baseBranch: 'chore/deps-minor-patch',
+              title: 'chore(deps): major updates',
+              body: 'PR 2',
+              diff: patch2BadDiff,
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag !== 'Ok')
+      return
+
+    // Patch 1 verified once in round 1 and reused frozen in round 2; Patch 2 verified in round 1 (fail) and round 2 (pass)
+    expect(verifiedCalls).toEqual([
+      { round: 1, branch: 'chore/deps-minor-patch' },
+      { round: 1, branch: 'chore/deps-major' },
+      { round: 2, branch: 'chore/deps-major' },
+    ])
+    expect(res.value.verifyRounds).toHaveLength(2)
+    expect(res.value.verifyRounds[0]?.passed).toBe(false)
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('Frozen verified patch(es) (keep unchanged to skip re-verification): Patch 1 ("chore(deps): minor updates")')
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('Patch 2 ("chore(deps): major updates") failed verify:')
+    expect(res.value.verifyRounds[1]?.passed).toBe(true)
+    expect(publishedProposals).toHaveLength(2)
+  })
+
+  it('re-verifies a previously passing patch when its diff changes on retry', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-freeze-mutated-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'src-file.ts'), 'export const x = 1\n', 'utf8')
+
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const verifiedCalls: Array<{ round: number, branch: string | undefined }> = []
+
+    const patch1ModifiedDiff = [
+      'diff --git a/src-file.ts b/src-file.ts',
+      '--- a/src-file.ts',
+      '+++ b/src-file.ts',
+      '@@ -1 +1 @@',
+      '-export const x = 1',
+      '+export const x = 99',
+      '',
+    ].join('\n')
+
+    const runVerify = vi.fn(async ({ round, proposal }) => {
+      verifiedCalls.push({ round, branch: proposal.branchName })
+      if (round === 1 && proposal.branchName === 'chore/deps-major')
+        return { passed: false, output: 'Major failed' }
+      return { passed: true, output: 'ok' }
+    })
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Update dependencies.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      runVerify,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async () => ok([]),
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const emit = (seq: number, payload: JobEventPayload) => {
+          sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: getJobId() } as JobEvent })
+        }
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as ClientToRelayFrame
+          if (frame._tag === 'ClientVerifyResult' && frame.round === 1 && !frame.passed) {
+            queueMicrotask(() => {
+              emit(4, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/deps-minor-patch',
+                  title: 'chore(deps): minor updates',
+                  body: 'PR 1 modified',
+                  diff: patch1ModifiedDiff,
+                },
+              })
+              emit(5, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/deps-major',
+                  baseBranch: 'chore/deps-minor-patch',
+                  title: 'chore(deps): major updates',
+                  body: 'PR 2',
+                  diff: ROUND_2_DIFF,
+                },
+              })
+            })
+          }
+          else if (frame._tag === 'ClientVerifyResult' && frame.round === 2 && frame.passed) {
+            queueMicrotask(() => {
+              emit(6, { type: 'job.completed', status: 'succeeded' })
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-minor-patch',
+              title: 'chore(deps): minor updates',
+              body: 'PR 1',
+              diff: ROUND_1_DIFF,
+            },
+          })
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/deps-major',
+              baseBranch: 'chore/deps-minor-patch',
+              title: 'chore(deps): major updates',
+              body: 'PR 2',
+              diff: ROUND_2_DIFF,
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(verifiedCalls).toEqual([
+      { round: 1, branch: 'chore/deps-minor-patch' },
+      { round: 1, branch: 'chore/deps-major' },
+      { round: 2, branch: 'chore/deps-minor-patch' },
+      { round: 2, branch: 'chore/deps-major' },
+    ])
+  })
+
+  it('never shares frozen verification passes across different destination branches and omits unpinned remote-base patches from frozen labels', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-freeze-dest-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'src-file.ts'), 'export const x = 1\n', 'utf8')
+
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const verifiedCalls: Array<{ round: number, branch: string | undefined }> = []
+
+    const runVerify = vi.fn(async ({ round, proposal }) => {
+      verifiedCalls.push({ round, branch: proposal.branchName })
+      if (proposal.branchName === 'chore/branch-b')
+        return { passed: round >= 2, output: round >= 2 ? 'branch b ok' : 'branch b failed' }
+      return { passed: true, output: 'ok' }
+    })
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Update branches.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      runVerify,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async () => ok([]),
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const emit = (seq: number, payload: JobEventPayload) => {
+          sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: getJobId() } as JobEvent })
+        }
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as ClientToRelayFrame
+          if (frame._tag === 'ClientVerifyResult' && frame.round === 1 && !frame.passed) {
+            queueMicrotask(() => {
+              // Round 2: same diff as cached branch-a, but on a NEW destination branch-c -> must still call runVerify
+              emit(5, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/branch-c',
+                  title: 'chore: same diff',
+                  body: 'PR',
+                  diff: ROUND_1_DIFF,
+                },
+              })
+              emit(6, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/branch-b',
+                  title: 'chore: branch b',
+                  body: 'PR B',
+                  diff: ROUND_1_DIFF,
+                },
+              })
+            })
+          }
+          else if (frame._tag === 'ClientVerifyResult' && frame.round === 2 && frame.passed) {
+            queueMicrotask(() => {
+              emit(7, { type: 'job.completed', status: 'succeeded' })
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          // Patch 1: local base (cached & frozen)
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/branch-a',
+              title: 'chore: same diff',
+              body: 'PR',
+              diff: ROUND_1_DIFF,
+            },
+          })
+          // Patch 2: unpinned remote baseBranch (passes, NOT cached, NOT labeled frozen)
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/branch-remote',
+              baseBranch: 'release/v1',
+              title: 'chore: remote base',
+              body: 'PR remote',
+              diff: ROUND_1_DIFF,
+            },
+          })
+          // Patch 3: fails on round 1
+          emit(4, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/branch-b',
+              title: 'chore: branch b',
+              body: 'PR B',
+              diff: ROUND_1_DIFF,
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag !== 'Ok')
+      return
+    expect(verifiedCalls).toEqual([
+      { round: 1, branch: 'chore/branch-a' },
+      { round: 1, branch: 'chore/branch-remote' },
+      { round: 1, branch: 'chore/branch-b' },
+      { round: 2, branch: 'chore/branch-c' },
+      { round: 2, branch: 'chore/branch-b' },
+    ])
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('Frozen verified patch(es) (keep unchanged to skip re-verification): Patch 1 ("chore: same diff")')
+    expect(res.value.verifyRounds[0]?.outputTail).not.toContain('Patch 2 ("chore: remote base")')
+  })
+
+  it('does not freeze an independent patch that ran after another proposal in the shared workspace', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-freeze-clean-ws-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'src-file.ts'), 'export const x = 1\n', 'utf8')
+
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const verifiedCalls: Array<{ round: number, branch: string | undefined }> = []
+
+    const runVerify = vi.fn(async ({ round, proposal }) => {
+      verifiedCalls.push({ round, branch: proposal.branchName })
+      if (proposal.branchName === 'chore/fail-c')
+        return { passed: false, output: 'patch c failed' }
+      return { passed: true, output: 'ok' }
+    })
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Independent patches.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      runVerify,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async () => ok([]),
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const emit = (seq: number, payload: JobEventPayload) => {
+          sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: getJobId() } as JobEvent })
+        }
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as ClientToRelayFrame
+          if (frame._tag === 'ClientVerifyResult' && frame.round === 1 && !frame.passed) {
+            queueMicrotask(() => {
+              // Round 2 drops Patch 1 and keeps only independent Patch 2 -> must re-verify Patch 2!
+              emit(5, {
+                type: 'job.proposal',
+                round: 2,
+                proposal: {
+                  type: 'propose_patch',
+                  branchName: 'chore/independent-b',
+                  title: 'chore: independent b',
+                  body: 'PR B',
+                  diff: ROUND_2_DIFF,
+                },
+              })
+            })
+          }
+          else if (frame._tag === 'ClientVerifyResult' && frame.round === 2 && frame.passed) {
+            queueMicrotask(() => {
+              emit(6, { type: 'job.completed', status: 'succeeded' })
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/first-a',
+              title: 'chore: first a',
+              body: 'PR A',
+              diff: ROUND_1_DIFF,
+            },
+          })
+          // Independent (not stacked on first-a): ran after first-a dirtied the workspace, so must NOT be frozen
+          emit(3, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/independent-b',
+              title: 'chore: independent b',
+              body: 'PR B',
+              diff: ROUND_2_DIFF,
+            },
+          })
+          emit(4, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'chore/fail-c',
+              title: 'chore: fail c',
+              body: 'PR C',
+              diff: ROUND_2_DIFF,
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag !== 'Ok')
+      return
+    expect(verifiedCalls).toEqual([
+      { round: 1, branch: 'chore/first-a' },
+      { round: 1, branch: 'chore/independent-b' },
+      { round: 1, branch: 'chore/fail-c' },
+      { round: 2, branch: 'chore/independent-b' },
+    ])
+    expect(res.value.verifyRounds[0]?.outputTail).toContain('Frozen verified patch(es) (keep unchanged to skip re-verification): Patch 1 ("chore: first a")')
+    expect(res.value.verifyRounds[0]?.outputTail).not.toContain('Patch 2 ("chore: independent b")')
+  })
 })

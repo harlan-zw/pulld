@@ -1,0 +1,11 @@
+.nuxt
+.output
+.cloudflare
+.nitro
+.cache
+.data
+dist
+node_modules
+.env
+.env.*
+!.env.example
