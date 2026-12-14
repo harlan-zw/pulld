@@ -2908,4 +2908,82 @@ describe('startPulldDaemon', () => {
       await handle.stop('done')
     }
   })
+
+  it('stops verify retries immediately when JobVerifyFeedback marks retryable: false', async () => {
+    const sockets: MockWebSocket[] = []
+    const resumeCalls: Array<{ round: number, feedback: VerifyFeedback }> = []
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'v1' }),
+      run: async () => ok({
+        sessionId: 'sess-typed-nonretry',
+        finalText: 'round 1',
+        proposals: [{
+          type: 'propose_patch',
+          title: 'Fix attempt 1',
+          body: 'attempt 1',
+          diff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+try1',
+        }],
+      }),
+      resume: async (ctx, sessionId, feedback) => {
+        resumeCalls.push({ round: ctx.round, feedback })
+        return ok({ sessionId, finalText: 'unexpected retry', proposals: [] })
+      },
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret-token',
+      daemonId: 'daemon-typed-nonretry',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      const job = makeJob({
+        id: 'job-typed-nonretry',
+        limits: { timeoutSec: 60, maxVerifyRounds: 3 },
+      })
+      ws.receiveFromRelay({ _tag: 'JobAssign', job })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === job.id && f.event.type === 'job.proposal' && f.event.round === 1,
+      ))
+
+      ws.receiveFromRelay({
+        _tag: 'JobVerifyFeedback',
+        jobId: job.id,
+        round: 1,
+        passed: false,
+        outputTail: 'Cannot run verify command without workspaceDir.',
+        retryable: false,
+      })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === job.id && f.event.type === 'job.completed',
+      ))
+
+      expect(resumeCalls).toHaveLength(0)
+      expect(ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent'
+          && f.jobId === job.id
+          && f.event.type === 'agent.log'
+          && f.event.stream === 'system'
+          && f.event.summary.includes('non-retryable'),
+      )).toBe(true)
+    }
+    finally {
+      await handle.stop('done')
+    }
+  })
 })

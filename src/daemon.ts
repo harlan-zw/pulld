@@ -213,6 +213,8 @@ function parseRelayToDaemonFrame(raw: unknown): Result<RelayToDaemonFrame, TaskF
         || raw.round < 1
         || typeof raw.passed !== 'boolean'
         || typeof raw.outputTail !== 'string'
+        || (raw.retryable !== undefined && typeof raw.retryable !== 'boolean')
+        || (raw.passed && raw.retryable === false)
       ) {
         return err({ _tag: 'Configuration', message: 'Invalid JobVerifyFeedback frame.' })
       }
@@ -222,6 +224,7 @@ function parseRelayToDaemonFrame(raw: unknown): Result<RelayToDaemonFrame, TaskF
         round: raw.round,
         passed: raw.passed,
         outputTail: truncateOutput(raw.outputTail, MAX_VERIFY_OUTPUT_CHARS),
+        ...(raw.retryable !== undefined ? { retryable: raw.retryable } : {}),
       })
     }
     case 'JobCancel': {
@@ -1501,6 +1504,16 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           return
         }
 
+        if (feedback.retryable === false) {
+          emitJobEvent(job.id, {
+            type: 'agent.log',
+            stream: 'system',
+            summary: `Verify round ${round} reported a non-retryable preflight blocker; stopping verify retries.`,
+          })
+          finishWithStatus('succeeded', undefined, totalUsage)
+          return
+        }
+
         const failureSignature = normalizeVerifyFailureSignature(feedback.outputTail)
         if (failureSignature.length > 0) {
           const firstSeenRound = seenVerifyFailureSignatures.get(failureSignature)
@@ -1610,6 +1623,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           round: frame.round,
           passed: frame.passed,
           outputTail: frame.outputTail,
+          ...(frame.retryable !== undefined ? { retryable: frame.retryable } : {}),
         }
         if (entry.feedbackWaiter)
           wakeVerifyWaiter(entry, feedback)

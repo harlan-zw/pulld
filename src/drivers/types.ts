@@ -67,6 +67,7 @@ export interface VerifyFeedback {
   remainingSec?: number
   passed: boolean
   outputTail: string
+  retryable?: boolean
   priorFailures?: readonly PriorVerifyFailure[]
 }
 

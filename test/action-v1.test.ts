@@ -7250,4 +7250,134 @@ export default async function () {
     expect(res.value.verifyRounds[0]?.outputTail).toContain('Frozen verified patch(es) (keep unchanged to skip re-verification): Patch 1 ("chore: first a")')
     expect(res.value.verifyRounds[0]?.outputTail).not.toContain('Patch 2 ("chore: independent b")')
   })
+
+  it('marks ClientVerifyResult retryable: false for trusted job-wide preflight blockers and omits it for command failures', async () => {
+    const { fetchFn, getJobId } = makeRelayFetch()
+    const sockets: MockActionSocket[] = []
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Fix bug.',
+      allowedOutputs: ['propose_patch'],
+      skipSnapshot: true,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async () => ok([]),
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        sockets.push(sock)
+        const emit = (seq: number, payload: JobEventPayload) => {
+          sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: getJobId() } as JobEvent })
+        }
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as ClientToRelayFrame
+          if (frame._tag === 'ClientVerifyResult') {
+            queueMicrotask(() => {
+              emit(3, { type: 'job.completed', status: 'succeeded' })
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'pulld/no-workspace',
+              title: 'Fix bug',
+              body: 'PR',
+              diff: ROUND_1_DIFF,
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    const verifyFrame = sockets[0]!.sent.find(f => f._tag === 'ClientVerifyResult')
+    expect(verifyFrame).toMatchObject({
+      _tag: 'ClientVerifyResult',
+      round: 1,
+      passed: false,
+      retryable: false,
+    })
+
+    // Normal verify command failure (even printing preflight-looking stdout) must remain retryable
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-cmd-retryable-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'src-file.ts'), 'export const x = 1\n', 'utf8')
+    const cmdRelay = makeRelayFetch()
+    const cmdSockets: MockActionSocket[] = []
+    const cmdRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Fix bug.',
+      allowedOutputs: ['propose_patch'],
+      workspaceDir: wsDir,
+      verifyCommand: 'pnpm check',
+      relayToken: 'static-client-token',
+      fetch: cmdRelay.fetchFn,
+      runVerify: async () => ({ passed: false, output: 'Cannot run verify command without workspaceDir.' }),
+      onLog: () => {},
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fix', prNumber: 1, created: true, draft: true }),
+        publishAll: async () => ok([]),
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        cmdSockets.push(sock)
+        const emit = (seq: number, payload: JobEventPayload) => {
+          sock.receive({ _tag: 'RelayEvent', event: { ...payload, seq, ts: Date.now(), jobId: cmdRelay.getJobId() } as JobEvent })
+        }
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const frame = JSON.parse(data) as ClientToRelayFrame
+          if (frame._tag === 'ClientVerifyResult') {
+            queueMicrotask(() => {
+              emit(3, { type: 'job.completed', status: 'succeeded' })
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'codex' })
+          emit(2, {
+            type: 'job.proposal',
+            round: 1,
+            proposal: {
+              type: 'propose_patch',
+              branchName: 'pulld/cmd-fail',
+              title: 'Fix bug',
+              body: 'PR',
+              diff: ROUND_1_DIFF,
+            },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(cmdRes._tag).toBe('Ok')
+    const cmdVerifyFrame = cmdSockets[0]!.sent.find(f => f._tag === 'ClientVerifyResult')
+    expect(cmdVerifyFrame).toMatchObject({
+      _tag: 'ClientVerifyResult',
+      round: 1,
+      passed: false,
+    })
+    expect(cmdVerifyFrame && cmdVerifyFrame._tag === 'ClientVerifyResult' ? cmdVerifyFrame.retryable : 'missing').toBeUndefined()
+  })
 })

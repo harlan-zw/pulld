@@ -3773,6 +3773,7 @@ export class BridgeRelay extends DurableObject<Env> {
           round: frame.round,
           passed: frame.passed,
           outputTail: frame.outputTail,
+          ...(frame.retryable !== undefined ? { retryable: frame.retryable } : {}),
         }
         const event = this.appendJobEvent(job, payload, job.state as JobState, job.daemon_id)
         this.broadcastToClients(frame.jobId, { _tag: 'RelayEvent', event })
@@ -3784,6 +3785,7 @@ export class BridgeRelay extends DurableObject<Env> {
             round: frame.round,
             passed: frame.passed,
             outputTail: frame.outputTail,
+            ...(frame.retryable !== undefined ? { retryable: frame.retryable } : {}),
           })
         }
         sendClientFrame(ws, { _tag: 'RelayAck', jobId: frame.jobId, kind: 'verify_result', round: frame.round })

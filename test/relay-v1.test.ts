@@ -2512,4 +2512,56 @@ describe('cloudflare DO Relay v1', () => {
     })).json() as { jobs: JobSummary[] }
     expect(psAfterIdleClose.jobs.find(j => j.id === 'job_in_flight_close_01')?.state).toBe('queued')
   })
+
+  it('forwards retryable: false on ClientVerifyResult to job.verify_result and JobVerifyFeedback', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-retryable-1',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+
+    const createRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_non_retryable_verify' })),
+    })
+    expect(createRes.status).toBe(201)
+
+    const client = await h.connectClient('/ws/client?jobId=job_non_retryable_verify', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
+    expect(client.res.status).toBe(101)
+    await client.send!({
+      _tag: 'ClientVerifyResult',
+      jobId: 'job_non_retryable_verify',
+      round: 1,
+      passed: false,
+      outputTail: 'Cannot run verify command without workspaceDir.',
+      retryable: false,
+    })
+
+    const daemonFeedback = daemon.frames().find(f => f._tag === 'JobVerifyFeedback' && f.jobId === 'job_non_retryable_verify')
+    expect(daemonFeedback).toEqual({
+      _tag: 'JobVerifyFeedback',
+      jobId: 'job_non_retryable_verify',
+      round: 1,
+      passed: false,
+      outputTail: 'Cannot run verify command without workspaceDir.',
+      retryable: false,
+    })
+
+    const verifyEvent = client.frames!()
+      .filter((f): f is Extract<RelayToClientFrame, { _tag: 'RelayEvent' }> => f._tag === 'RelayEvent')
+      .find(f => f.event.type === 'job.verify_result')
+    expect(verifyEvent?.event).toMatchObject({
+      type: 'job.verify_result',
+      round: 1,
+      passed: false,
+      retryable: false,
+    })
+  })
 })
