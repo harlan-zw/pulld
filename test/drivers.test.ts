@@ -3,7 +3,7 @@ import type { DriverRunContext, VerifyFeedback } from '../src/drivers/index.ts'
 import type { DaemonDriverStatus, JobEventPayload, JobSpec } from '../src/protocol.ts'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -953,6 +953,21 @@ describe('codex driver', () => {
       expect(configToml).toContain('[mcp_servers.docs.env]\nAPI_TOKEN = "sec-docs"')
       expect(configToml).toContain('[mcp_servers."my.site"]\nurl = "http://127.0.0.1:4000/mcp"')
       expect(configToml).toContain('[mcp_servers."my.site".env]\nAPI_TOKEN = "sec-site"')
+
+      // Resume must never overwrite or chmod a host file targeted by a symlink at sessionDir/config.toml
+      const hostTarget = join(codexMcpDir, 'host-target.txt')
+      await writeFile(hostTarget, 'ORIGINAL_HOST_CONTENT', { mode: 0o644 })
+      const sessionConfigPath = join(codexMcpDir, 'session', 'config.toml')
+      await rm(sessionConfigPath, { force: true })
+      await symlink(hostTarget, sessionConfigPath)
+
+      const resumeBlocked = await driver.resume(trustedCtx, 'thr-1', VERIFY_FEEDBACK)
+      expect(resumeBlocked._tag).toBe('Err')
+      if (resumeBlocked._tag === 'Err')
+        expect(resumeBlocked.error._tag).toBe('Authorization')
+      expect(await readFile(hostTarget, 'utf8')).toBe('ORIGINAL_HOST_CONTENT')
+      const targetStat = await stat(hostTarget)
+      expect(targetStat.mode & 0o777).toBe(0o644)
     }
     finally {
       await rm(codexMcpDir, { recursive: true, force: true })
@@ -1996,6 +2011,70 @@ describe('http driver', () => {
     }
     finally {
       await rm(emptyWsDir, { recursive: true, force: true })
+    }
+  })
+
+  it('redacts custom arbitrary PULLD_HTTP_API_KEY values from HTTP error diagnostics, probe errors, logs, and proposals', async () => {
+    const customKey = 'my-custom-ollama-token+secret/42'
+    const encodedKey = encodeURIComponent(customKey)
+    let call = 0
+    const driver = createHttpDriver({
+      env: {
+        PULLD_HTTP_BASE_URL: 'https://ollama.internal/v1',
+        PULLD_HTTP_API_KEY: customKey,
+        PULLD_HTTP_MODEL: 'qwen2.5-coder:32b',
+      },
+      fetch: async () => {
+        call += 1
+        if (call === 1)
+          throw new Error(`connect failed with token ${customKey} and ${encodedKey}`)
+        if (call === 2)
+          return new Response(JSON.stringify({ error: { message: `upstream rejected ${customKey} (${encodedKey})` } }), { status: 502 })
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: 'assistant',
+              content: `Echo ${customKey}\n\`\`\`pulld-proposals\n{"proposals":[{"type":"comment","target":"pr","number":1,"body":"leaked ${customKey} and ${encodedKey}"}]}\n\`\`\``,
+            },
+            finish_reason: 'stop',
+          }],
+        }), { status: 200 })
+      },
+    })
+
+    const probe = await driver.probe()
+    expect(probe.ready).toBe(false)
+    expect(probe.detail).not.toContain(customKey)
+    expect(probe.detail).not.toContain(encodedKey)
+
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-http-redact-'))
+    try {
+      const { ctx, events } = makeContext({
+        trustTier: 'trusted',
+        job: makeJob({ allowedOutputs: ['comment'] }),
+        sandbox: { workspaceDir: wsDir, agentConfigDir: '/tmp/cfg', mcps: {} },
+      })
+
+      const errRes = await driver.run(ctx)
+      expect(errRes._tag).toBe('Err')
+      if (errRes._tag === 'Err') {
+        expect(errRes.error.message).not.toContain(customKey)
+        expect(errRes.error.message).not.toContain(encodedKey)
+      }
+
+      const okRes = await driver.run(ctx)
+      expect(okRes._tag).toBe('Ok')
+      if (okRes._tag === 'Ok') {
+        expect(okRes.value.finalText).not.toContain(customKey)
+        expect(okRes.value.finalText).not.toContain(encodedKey)
+        expect(JSON.stringify(okRes.value.proposals)).not.toContain(customKey)
+        expect(JSON.stringify(okRes.value.proposals)).not.toContain(encodedKey)
+      }
+      expect(JSON.stringify(events)).not.toContain(customKey)
+      expect(JSON.stringify(events)).not.toContain(encodedKey)
+    }
+    finally {
+      await rm(wsDir, { recursive: true, force: true })
     }
   })
 

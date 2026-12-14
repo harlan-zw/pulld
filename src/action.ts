@@ -2840,6 +2840,24 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     })
   }
   const diffText = capturedDiff?.diff
+  const isDedicatedSecurityPass = Boolean(
+    options.isSecurityPass
+    || options.metadata?.securityPass === true
+    || options.metadata?.passType === 'security',
+  )
+  const includeMetadataPrDiff = Boolean(options.skipSnapshot) && allowedOutputs.includes('post_review') && capturedDiff !== undefined
+  const metadataPrDiffTruncated = includeMetadataPrDiff
+    ? (capturedDiff!.truncated || capturedDiff!.diff.length > MAX_METADATA_PR_DIFF_CHARS)
+    : (allowedOutputs.includes('post_review') && capturedDiff?.truncated === true)
+  const securityDiffTruncated = capturedDiff?.truncated === true || metadataPrDiffTruncated
+  if (isDedicatedSecurityPass && securityDiffTruncated) {
+    const failure: TaskFailure = {
+      _tag: 'Permanent',
+      message: 'PR diff was truncated; complete diff coverage is required for security review.',
+    }
+    await cleanupPreFlightFailure('🔴 **Security pass incomplete** · PR diff truncated', 'Security pass incomplete', failure.message, 'failure')
+    return err(failure)
+  }
 
   const snapshotExtraFiles: Record<string, string> = {}
   if (diffText) {
@@ -3018,11 +3036,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     })
   }
 
-  const isDedicatedSecurityPass = Boolean(
-    options.isSecurityPass
-    || options.metadata?.securityPass === true
-    || options.metadata?.passType === 'security',
-  )
   const effectiveClassifierMode = trigger === 'pr_review'
     && !isDedicatedSecurityPass
     && allowedOutputs.includes('post_review')
@@ -3035,10 +3048,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         : options.metadata)
     : undefined
   const allowIncrementalCoverage = Boolean(incrementalDiffText) && !isDedicatedSecurityPass
-  const includeMetadataPrDiff = Boolean(options.skipSnapshot) && allowedOutputs.includes('post_review') && capturedDiff !== undefined
-  const metadataPrDiffTruncated = includeMetadataPrDiff
-    ? (capturedDiff!.truncated || capturedDiff!.diff.length > MAX_METADATA_PR_DIFF_CHARS)
-    : (allowedOutputs.includes('post_review') && capturedDiff?.truncated === true)
   const metadataPrDiff = includeMetadataPrDiff
     ? (metadataPrDiffTruncated ? capturedDiff!.diff.slice(0, MAX_METADATA_PR_DIFF_CHARS) : capturedDiff!.diff)
     : undefined
@@ -4330,7 +4339,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const primaryAlreadyBlocked = postReviewProposal !== undefined
       && hasBlockingReviewOutcome([postReviewProposal], dismissedFingerprints)
     if (securityPassRequired && pendingSecurityPass !== undefined && !primaryAlreadyBlocked && !enforceIncompleteReason) {
-      if (postReviewProposal === undefined || postReviewProposal.findings === undefined || primaryHasUnstructuredReview) {
+      if (securityDiffTruncated) {
+        securityPassIncompleteReason = 'PR diff exceeded the capture limit and was truncated; complete diff coverage is required for the dedicated security pass'
+        log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
+      }
+      else if (postReviewProposal === undefined || postReviewProposal.findings === undefined || primaryHasUnstructuredReview) {
         securityPassIncompleteReason = 'primary review emitted no complete structured post_review verdict before required security pass'
         log(`[pulld] system: Warning: ${securityPassIncompleteReason}; withholding review verdict and auto-merge.`)
       }

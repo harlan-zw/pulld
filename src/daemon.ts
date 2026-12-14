@@ -579,7 +579,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   }
   const pendingContainerCleanups = new Map<string, { stopContainers: () => Promise<readonly string[]>, attempts: number }>()
   const persistedPendingContainers = new Map<string, PersistedPendingContainer>()
-  const removeContainerFn = options.removeContainer ?? (name => removeDockerContainer(name))
+  const removeContainerFn = options.removeContainer ?? (name => removeDockerContainer(name, undefined, options.env))
   const effectiveStateDir = options.stateDir?.trim()
     || (options.sandboxBackend === 'docker'
       ? join(options.env?.XDG_STATE_HOME?.trim() || join(options.env?.HOME?.trim() || homedir(), '.local', 'state'), 'pulld')
@@ -1425,6 +1425,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ...(options.sandboxBackend !== undefined ? { sandboxBackend: options.sandboxBackend } : {}),
         ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
         ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
+        ...(options.env !== undefined ? { hostEnv: options.env } : {}),
         ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
         onContainerScheduled: recordScheduledContainer,
       })
@@ -1612,6 +1613,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   ...(options.sandboxBackend !== undefined ? { sandboxBackend: options.sandboxBackend } : {}),
                   ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
                   ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
+                  ...(options.env !== undefined ? { hostEnv: options.env } : {}),
                   ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
                   onContainerScheduled: recordScheduledContainer,
                 })

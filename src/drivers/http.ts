@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { lstat, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { validateGuardPath } from '../sandbox.ts'
-import { redactSecrets } from '../scrubber.ts'
+import { redactSecrets, scrubProposal } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt } from './proposals.ts'
@@ -143,8 +143,49 @@ function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
-function truncateSummary(text: string): string {
-  const redacted = redactSecrets(text).replace(/[\r\n]+/g, ' ').trim()
+function collectHttpSecretVariants(apiKey: string | undefined, baseUrl?: string): string[] {
+  const variants = new Set<string>()
+  const addSecret = (raw: string | undefined): void => {
+    const trimmed = raw?.trim()
+    if (!trimmed)
+      return
+    variants.add(trimmed)
+    const encoded = encodeURIComponent(trimmed)
+    if (encoded !== trimmed)
+      variants.add(encoded)
+  }
+  addSecret(apiKey)
+  if (baseUrl) {
+    try {
+      const parsed = new URL(baseUrl)
+      if (parsed.password) {
+        addSecret(parsed.password)
+        try {
+          addSecret(decodeURIComponent(parsed.password))
+        }
+        catch {
+          // Ignore malformed percent-encoding in URL password.
+        }
+      }
+    }
+    catch {
+      // Ignore unparseable URL when collecting extra secret variants.
+    }
+  }
+  return [...variants].sort((a, b) => b.length - a.length)
+}
+
+function redactHttpText(text: string, secretVariants: readonly string[]): string {
+  let out = redactSecrets(text, secretVariants.length > 0 ? { privateDetails: secretVariants } : {})
+  for (const variant of secretVariants) {
+    if (variant.length > 0 && out.includes(variant))
+      out = out.split(variant).join('[REDACTED_SECRET]')
+  }
+  return out
+}
+
+function truncateSummary(text: string, secretVariants: readonly string[]): string {
+  const redacted = redactHttpText(text, secretVariants).replace(/[\r\n]+/g, ' ').trim()
   if (redacted.length <= MAX_LOG_SUMMARY_CHARS)
     return redacted
   return `${redacted.slice(0, MAX_LOG_SUMMARY_CHARS - 3)}...`
@@ -260,8 +301,12 @@ function extractErrorMessage(bodyText: string): string {
   return trimmed.slice(0, 500)
 }
 
-function classifyHttpErrorStatus(status: number, diagnostic: string): Result<never, TaskFailure> {
-  const clean = redactSecrets(diagnostic).trim()
+function classifyHttpErrorStatus(
+  status: number,
+  diagnostic: string,
+  secretVariants: readonly string[],
+): Result<never, TaskFailure> {
+  const clean = redactHttpText(diagnostic, secretVariants).trim()
   if (isContentPolicyRefusal(clean))
     return err({ _tag: 'ContentPolicy', message: 'HTTP agent provider refused the request under its content policy.' })
   if (status === 401 || status === 403)
@@ -331,6 +376,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
 
     const endpointUrl = resolveCompletionsUrl(baseUrlRes.value)
     const apiKey = resolveApiKey()
+    const secretVariants = collectHttpSecretVariants(apiKey, baseUrlRes.value)
     const timeoutMs = Math.max(1, ctx.job.limits.timeoutSec) * 1000
     const timeoutSignal = AbortSignal.timeout(timeoutMs)
     const combinedSignal = AbortSignal.any([ctx.signal, timeoutSignal])
@@ -354,7 +400,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
         if (timeoutSignal.aborted)
           return err<TaskFailure>({ _tag: 'Transient', message: 'HTTP turn timed out.' })
         const message = error instanceof Error ? error.message : String(error)
-        return err<TaskFailure>({ _tag: 'Transient', message: `HTTP provider request failed: ${redactSecrets(message)}` })
+        return err<TaskFailure>({ _tag: 'Transient', message: `HTTP provider request failed: ${redactHttpText(message, secretVariants)}` })
       })
     if (responseRes._tag === 'Err')
       return responseRes
@@ -362,7 +408,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
     const response = responseRes.value
     const bodyText = await response.text().catch(() => '')
     if (!response.ok)
-      return classifyHttpErrorStatus(response.status, extractErrorMessage(bodyText))
+      return classifyHttpErrorStatus(response.status, extractErrorMessage(bodyText), secretVariants)
 
     let parsed: unknown
     try {
@@ -386,19 +432,23 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
       return err({ _tag: 'ContentPolicy', message: 'HTTP provider refused the request under its content policy.', ...(usage ? { usage } : {}) })
 
     const messageObj = isPlainObject(firstChoice.message) ? firstChoice.message : null
-    const finalText = (messageObj ? extractMessageContent(messageObj) : '').trim()
+    const rawFinalText = (messageObj ? extractMessageContent(messageObj) : '').trim()
+    const finalText = redactHttpText(rawFinalText, secretVariants)
 
     if (finalText.length > 0) {
       ctx.onEvent({
         type: 'agent.log',
         stream: 'text',
-        summary: truncateSummary(finalText),
+        summary: truncateSummary(finalText, secretVariants),
       })
     }
 
     rememberSession(sessionId, [...messages, { role: 'assistant', content: finalText }])
 
-    const proposals = await extractDriverTurnProposals(ctx, finalText)
+    const extractedProposals = await extractDriverTurnProposals(ctx, finalText)
+    const proposals = secretVariants.length > 0
+      ? extractedProposals.map(proposal => scrubProposal(proposal, { privateDetails: secretVariants }))
+      : extractedProposals
 
     return ok({
       sessionId,
@@ -420,6 +470,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
 
       const probeUrl = resolveModelsProbeUrl(baseUrlRes.value)
       const apiKey = resolveApiKey()
+      const secretVariants = collectHttpSecretVariants(apiKey, baseUrlRes.value)
       const timeoutSignal = AbortSignal.timeout(PROBE_TIMEOUT_MS)
       const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
       const headers: Record<string, string> = {
@@ -436,7 +487,7 @@ export function createHttpDriver(options: HttpDriverOptions = {}): AgentDriver {
             if (timeoutSignal.aborted)
               return err('HTTP agent provider probe timed out. Check that the server is running.')
             const message = error instanceof Error ? error.message : String(error)
-            return err(`Cannot reach HTTP agent provider: ${redactSecrets(message)}`)
+            return err(`Cannot reach HTTP agent provider: ${redactHttpText(message, secretVariants)}`)
           })
 
       let res = await checkEndpoint(probeUrl)

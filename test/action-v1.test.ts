@@ -2340,6 +2340,78 @@ describe('pulld action v1', () => {
     expect(missingHeadDiff).toBeUndefined()
   })
 
+  it('rejects a dedicated security pass when the PR diff is truncated so no backend can approve clipped hunks', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-sec-trunc-diff-'))
+    tempDirs.push(repoDir)
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'big.ts'), 'export const v = 0\n', 'utf8')
+    await execFileAsync('git', ['add', 'big.ts'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+    const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    await execFileAsync('git', ['checkout', '-b', 'feat/huge-sec'], { cwd: repoDir })
+    // Exceed MAX_CAPTURED_PR_DIFF_CHARS (200_000) so capturedDiff.truncated === true
+    await writeFile(join(repoDir, 'big.ts'), `export const data = "${'x'.repeat(210_000)}"\n`, 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'huge diff'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    let jobsPosted = 0
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (method === 'GET' && url.endsWith('/pulls/82')) {
+        return new Response(JSON.stringify({
+          number: 82,
+          state: 'open',
+          base: { ref: 'main', sha: baseSha },
+          head: { ref: 'feat/huge-sec', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/82/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'big.ts', status: 'modified', additions: 1, deletions: 1 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/82/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        jobsPosted += 1
+        return new Response(JSON.stringify({ id: 'job-should-not-run' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 82,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      isSecurityPass: true,
+      dedicatedSecurityPass: false,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+
+    expect(res._tag).toBe('Err')
+    if (res._tag === 'Err') {
+      expect(res.error._tag).toBe('Permanent')
+      expect(res.error.message).toMatch(/truncated/i)
+    }
+    expect(jobsPosted).toBe(0)
+  })
+
   it('delivers verified metadata.prDiff for skipSnapshot fork reviews and marks prDiffTruncated when over cap', async () => {
     const baseSha = '1'.repeat(40)
     const headSha = '2'.repeat(40)

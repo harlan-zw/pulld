@@ -369,17 +369,29 @@ export async function capturePullRequestDiffText(
   }
 
   for (const range of ranges) {
-    const diff = await execFileAsync('git', ['diff', '--no-color', range, '--', '.', ':!dist/action.mjs'], {
+    const diffOutcome = await execFileAsync('git', ['diff', '--no-color', range, '--', '.', ':!dist/action.mjs'], {
       cwd: workspaceDir,
       encoding: 'utf8',
       maxBuffer: 8 * 1024 * 1024,
-    }).then(r => r.stdout, () => null)
-    if (diff !== null) {
-      if (diff.length === 0)
+    }).then(
+      r => ({ stdout: r.stdout, maxBufferExceeded: false }),
+      (error: unknown) => {
+        const errObj = error as { code?: unknown, stdout?: unknown } | null
+        if (errObj?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+          return {
+            stdout: typeof errObj.stdout === 'string' ? errObj.stdout : '',
+            maxBufferExceeded: true,
+          }
+        }
+        return null
+      },
+    )
+    if (diffOutcome !== null) {
+      if (!diffOutcome.maxBufferExceeded && diffOutcome.stdout.length === 0)
         return undefined
       return {
-        diff: diff.slice(0, MAX_CAPTURED_PR_DIFF_CHARS),
-        truncated: diff.length > MAX_CAPTURED_PR_DIFF_CHARS,
+        diff: diffOutcome.stdout.slice(0, MAX_CAPTURED_PR_DIFF_CHARS),
+        truncated: diffOutcome.maxBufferExceeded || diffOutcome.stdout.length > MAX_CAPTURED_PR_DIFF_CHARS,
       }
     }
   }

@@ -4,8 +4,9 @@ import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
-import { chmod, mkdir, writeFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
 import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
@@ -296,24 +297,23 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     if (effort)
       args.push('-c', `model_reasoning_effort="${effort}"`)
 
-    // Write per-job MCP servers to a 0600 file inside daemon-owned read-only agentConfigDir
-    // so no MCP URLs, args, or env secrets appear on CLI argv and each server's env stays isolated.
-    // Inside sandboxes (bwrap/docker/seatbelt), wrapCommand overlays this file read-only at
-    // <sessionDir>/config.toml so Codex cannot overwrite its own MCP config while writing session state.
+    // Write per-job MCP servers once with O_CREAT | O_EXCL | O_NOFOLLOW inside daemon-owned
+    // read-only agentConfigDir so no MCP URLs, args, or env secrets appear on CLI argv and
+    // resume turns never overwrite or follow symlinks planted by earlier turns.
     let codexHomeDir: string | undefined = useSandboxedSessionDir ? ctx.sandbox.sessionDir : undefined
     if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0) {
       const codexConfigPath = join(ctx.sandbox.agentConfigDir, 'codex-config.toml')
       const configToml = renderCodexMcpConfigToml(ctx.sandbox.mcps)
-      const writeAgentConfigRes = await mkdir(ctx.sandbox.agentConfigDir, { recursive: true, mode: 0o700 })
-        .then(() => writeFile(codexConfigPath, configToml, { mode: 0o600 }))
-        .then(() => chmod(codexConfigPath, 0o600))
-        .then(
-          () => ok(codexConfigPath),
-          (error: unknown) => err<TaskFailure>({
-            _tag: 'Transient',
-            message: `Failed to write Codex MCP config file: ${error instanceof Error ? error.message : String(error)}`,
-          }),
-        )
+      const mkdirAgentRes = await mkdir(ctx.sandbox.agentConfigDir, { recursive: true, mode: 0o700 }).then(
+        () => ok(undefined),
+        (error: unknown) => err<TaskFailure>({
+          _tag: 'Transient',
+          message: `Failed to prepare Codex MCP config directory: ${error instanceof Error ? error.message : String(error)}`,
+        }),
+      )
+      if (mkdirAgentRes._tag === 'Err')
+        return mkdirAgentRes
+      const writeAgentConfigRes = installReadOnlyConfigOnceSync(codexConfigPath, configToml, 0o600)
       if (writeAgentConfigRes._tag === 'Err')
         return writeAgentConfigRes
 
@@ -323,19 +323,19 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       else {
         const targetCodexHome = ctx.sandbox.sessionDir ?? join(ctx.sandbox.agentConfigDir, 'codex-home')
         const directConfigPath = join(targetCodexHome, 'config.toml')
-        const writeDirectRes = await mkdir(targetCodexHome, { recursive: true, mode: 0o700 })
-          .then(() => writeFile(directConfigPath, configToml, { mode: 0o600 }))
-          .then(() => chmod(directConfigPath, 0o600))
-          .then(
-            () => ok(targetCodexHome),
-            (error: unknown) => err<TaskFailure>({
-              _tag: 'Transient',
-              message: `Failed to write Codex MCP config file: ${error instanceof Error ? error.message : String(error)}`,
-            }),
-          )
+        const mkdirHomeRes = await mkdir(targetCodexHome, { recursive: true, mode: 0o700 }).then(
+          () => ok(undefined),
+          (error: unknown) => err<TaskFailure>({
+            _tag: 'Transient',
+            message: `Failed to prepare Codex home directory: ${error instanceof Error ? error.message : String(error)}`,
+          }),
+        )
+        if (mkdirHomeRes._tag === 'Err')
+          return mkdirHomeRes
+        const writeDirectRes = installReadOnlyConfigOnceSync(directConfigPath, configToml, 0o400)
         if (writeDirectRes._tag === 'Err')
           return writeDirectRes
-        codexHomeDir = writeDirectRes.value
+        codexHomeDir = targetCodexHome
       }
     }
 

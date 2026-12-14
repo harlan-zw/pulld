@@ -1152,4 +1152,74 @@ describe('prepareJobSandbox', () => {
       probeExec: () => true,
     })._tag).toBe('Err')
   })
+
+  it('installs Seatbelt Codex config.toml once without EACCES on retry and rejects symlinks', async () => {
+    const sb = await prepareJobSandbox({
+      job: makeJob({ id: 'job-seatbelt-retry', trustTier: 'trusted', allowedOutputs: ['propose_patch'] }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend: 'seatbelt',
+    })
+    expect(sb._tag).toBe('Ok')
+    if (sb._tag !== 'Ok')
+      return
+    try {
+      const codexConfigHost = join(sb.value.paths.agentConfigDir, 'codex-config.toml')
+      await writeFile(codexConfigHost, '[mcp_servers.docs]\ncommand = "npx"\n', { mode: 0o600 })
+
+      // Turn 1 installs read-only 0400 sessionDir/config.toml
+      expect(() => sb.value.paths.wrapCommand!('codex', ['exec', '-'], {})).not.toThrow()
+      const sessionConfigPath = join(sb.value.paths.sessionDir!, 'config.toml')
+      expect(existsSync(sessionConfigPath)).toBe(true)
+      const st = await stat(sessionConfigPath)
+      expect(st.mode & 0o777).toBe(0o400)
+
+      // Turn 2 (verify resume/retry) must succeed without EACCES
+      expect(() => sb.value.paths.wrapCommand!('codex', ['exec', 'resume', 'thr-1'], {})).not.toThrow()
+
+      // Replacing sessionDir/config.toml with a symlink must fail closed
+      const hostVictim = join(sb.value.rootDir, 'host-victim.txt')
+      await writeFile(hostVictim, 'UNTOUCHED', 'utf8')
+      await rm(sessionConfigPath, { force: true })
+      await symlink(hostVictim, sessionConfigPath)
+      expect(() => sb.value.paths.wrapCommand!('codex', ['exec', 'resume', 'thr-1'], {})).toThrow(/symlink|regular|config\.toml/i)
+      expect(await readFile(hostVictim, 'utf8')).toBe('UNTOUCHED')
+    }
+    finally {
+      await sb.value.cleanup()
+    }
+  })
+
+  it('passes host Docker connection env vars to host docker CLI without forwarding them into the container', () => {
+    const dockerCmd = buildDockerCommand(
+      {
+        workspaceDir: '/tmp/pulld-host-env/workspace',
+        agentConfigDir: '/tmp/pulld-host-env/agent-config',
+        trustTier: 'trusted',
+        dockerImage: 'custom/pulld:v1',
+        hostEnv: {
+          DOCKER_HOST: 'unix:///run/user/1000/docker.sock',
+          DOCKER_CONTEXT: 'rootless',
+          DOCKER_TLS_VERIFY: '1',
+          DOCKER_CERT_PATH: '/home/tester/.docker/certs',
+          DOCKER_CONFIG: '/home/tester/.docker',
+          UNRELATED_SECRET: 'must-not-leak',
+        },
+      },
+      'claude',
+      ['--print'],
+      { ANTHROPIC_API_KEY: 'sk-ant-test' },
+    )
+    // Host docker CLI inherits Docker connection settings so it targets the same daemon as startup probes
+    expect(dockerCmd.env.DOCKER_HOST).toBe('unix:///run/user/1000/docker.sock')
+    expect(dockerCmd.env.DOCKER_CONTEXT).toBe('rootless')
+    expect(dockerCmd.env.DOCKER_TLS_VERIFY).toBe('1')
+    expect(dockerCmd.env.DOCKER_CERT_PATH).toBe('/home/tester/.docker/certs')
+    expect(dockerCmd.env.DOCKER_CONFIG).toBe('/home/tester/.docker')
+    expect(dockerCmd.env.UNRELATED_SECRET).toBeUndefined()
+    // None of those host Docker settings may be passed to the container via -e
+    for (const key of ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH', 'DOCKER_CONFIG']) {
+      expect(dockerCmd.args).not.toContain(key)
+    }
+    expect(dockerCmd.args).toContain('ANTHROPIC_API_KEY')
+  })
 })

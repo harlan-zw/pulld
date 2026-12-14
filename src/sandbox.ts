@@ -4,7 +4,18 @@ import type { JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, realpathSync } from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs'
 import {
   chmod,
   copyFile,
@@ -560,9 +571,97 @@ export interface DockerSandboxOptions {
   dockerImage: string
   containerName?: string
   user?: string
+  /** Host environment used to inherit Docker daemon connection variables for the host docker CLI only. */
+  hostEnv?: NodeJS.ProcessEnv
   extraRoBinds?: ReadonlyArray<{ host: string, guest?: string }>
   writableAuthDirs?: ReadonlyArray<string>
   unshareNet?: boolean
+}
+
+/**
+ * Installs a read-only config file once using O_CREAT | O_EXCL | O_NOFOLLOW.
+ * On subsequent turns (EEXIST), verifies the existing entry is a regular non-symlink
+ * file with identical content without overwriting or chmodding it.
+ */
+export function installReadOnlyConfigOnceSync(
+  targetPath: string,
+  content: string,
+  mode = 0o400,
+): Result<void, TaskFailure> {
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0
+  try {
+    const fd = openSync(
+      targetPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+      mode,
+    )
+    try {
+      writeFileSync(fd, content, 'utf8')
+      fchmodSync(fd, mode)
+    }
+    finally {
+      closeSync(fd)
+    }
+    return ok(undefined)
+  }
+  catch (error: unknown) {
+    const code = (error as { code?: unknown } | null)?.code
+    if (code !== 'EEXIST') {
+      const message = error instanceof Error ? error.message : String(error)
+      return err({ _tag: 'Transient', message: `Failed to install read-only config "${basename(targetPath)}": ${message}` })
+    }
+  }
+
+  let fd: number
+  try {
+    fd = openSync(targetPath, fsConstants.O_RDONLY | noFollow)
+  }
+  catch (error: unknown) {
+    const code = (error as { code?: unknown } | null)?.code
+    if (code === 'ELOOP') {
+      return err({
+        _tag: 'Authorization',
+        message: `Refusing to use symlinked config file "${basename(targetPath)}" inside job directory.`,
+      })
+    }
+    const message = error instanceof Error ? error.message : String(error)
+    return err({ _tag: 'Transient', message: `Failed to verify existing config "${basename(targetPath)}": ${message}` })
+  }
+
+  try {
+    const st = fstatSync(fd)
+    if (!st.isFile()) {
+      return err({
+        _tag: 'Authorization',
+        message: `Refusing to use non-regular config file "${basename(targetPath)}" inside job directory.`,
+      })
+    }
+    const existing = readFileSync(fd, 'utf8')
+    if (existing !== content) {
+      return err({
+        _tag: 'Authorization',
+        message: `Existing config file "${basename(targetPath)}" does not match daemon-owned configuration.`,
+      })
+    }
+    return ok(undefined)
+  }
+  finally {
+    closeSync(fd)
+  }
+}
+
+function assertNotSymlinkIfPresent(targetPath: string): void {
+  try {
+    const st = lstatSync(targetPath)
+    if (st.isSymbolicLink())
+      throw new Error(`Refusing to mount over symlinked path "${basename(targetPath)}" inside session directory.`)
+  }
+  catch (error: unknown) {
+    const code = (error as { code?: unknown } | null)?.code
+    if (code === 'ENOENT')
+      return
+    throw error
+  }
 }
 
 function isCoveredByPathPrefix(candidate: string, prefix: string): boolean {
@@ -688,8 +787,11 @@ export function buildBwrapCommand(
       coveredPrefixes.push(resolvedSession)
       protectedRoots.push(resolvedSession)
       const codexConfigHost = join(resolvedAgentConfig, 'codex-config.toml')
-      if (existsSync(codexConfigHost))
-        bwrapArgs.push('--ro-bind', codexConfigHost, join(resolvedSession, 'config.toml'))
+      if (existsSync(codexConfigHost)) {
+        const targetSessionConfig = join(resolvedSession, 'config.toml')
+        assertNotSymlinkIfPresent(targetSessionConfig)
+        bwrapArgs.push('--ro-bind', codexConfigHost, targetSessionConfig)
+      }
     }
   }
 
@@ -975,6 +1077,14 @@ export function buildSeatbeltCommand(
   }
 }
 
+const DOCKER_HOST_CLIENT_ENV_KEYS = [
+  'DOCKER_HOST',
+  'DOCKER_CONTEXT',
+  'DOCKER_TLS_VERIFY',
+  'DOCKER_CERT_PATH',
+  'DOCKER_CONFIG',
+] as const
+
 const DOCKER_EXCLUDED_HOST_ENV_KEYS = new Set([
   'PATH',
   'HOME',
@@ -983,6 +1093,7 @@ const DOCKER_EXCLUDED_HOST_ENV_KEYS = new Set([
   'SHELL',
   'PWD',
   'OLDPWD',
+  ...DOCKER_HOST_CLIENT_ENV_KEYS,
 ])
 
 function isPathStartBoundary(ch: string | undefined): boolean {
@@ -1154,8 +1265,10 @@ export function buildDockerCommand(
       dockerArgs.push('-v', `${resolvedSession}:${DOCKER_GUEST_SESSION_DIR}:rw`)
       addHostGuestMapping(pathMappings, resolvedSession, DOCKER_GUEST_SESSION_DIR)
       const codexConfigHost = join(resolvedAgentConfig, 'codex-config.toml')
-      if (existsSync(codexConfigHost))
+      if (existsSync(codexConfigHost)) {
+        assertNotSymlinkIfPresent(join(resolvedSession, 'config.toml'))
         dockerArgs.push('-v', `${codexConfigHost}:${DOCKER_GUEST_SESSION_DIR}/config.toml:ro`)
+      }
     }
   }
 
@@ -1231,6 +1344,17 @@ export function buildDockerCommand(
 
   const translatedCommand = translateHostPathsToGuest(command, pathMappings)
   const translatedArgs = args.map(arg => translateHostPathsToGuest(arg, pathMappings))
+
+  // Forward host Docker connection settings to the host `docker` CLI process ONLY (never via `-e`
+  // into the container) so job runs always target the same Docker daemon as startup probes and cleanup.
+  const hostClientEnv = options.hostEnv ?? process.env
+  for (const key of DOCKER_HOST_CLIENT_ENV_KEYS) {
+    const val = hostClientEnv[key]
+    if (val !== undefined && val.length > 0)
+      translatedEnv[key] = val
+    else
+      delete translatedEnv[key]
+  }
 
   dockerArgs.push('-w', DOCKER_GUEST_WORKSPACE_DIR, '--entrypoint', translatedCommand, image, ...translatedArgs)
 
@@ -1484,11 +1608,15 @@ const DOCKER_NO_SUCH_CONTAINER_RE = /no such container|not found|already in prog
 export async function removeDockerContainer(
   containerName: string,
   execImpl: typeof execFileAsync = execFileAsync,
+  hostEnv?: NodeJS.ProcessEnv,
 ): Promise<boolean> {
   const trimmed = containerName.trim()
   if (!trimmed || !/^[a-z0-9][\w.-]{0,127}$/i.test(trimmed))
     return true
-  return execImpl('docker', ['rm', '-f', trimmed], { timeout: 5_000 }).then(
+  return execImpl('docker', ['rm', '-f', trimmed], {
+    timeout: 5_000,
+    ...(hostEnv ? { env: hostEnv } : {}),
+  }).then(
     () => true,
     (error: unknown) => {
       const errObj = error as { stderr?: unknown, message?: unknown } | null
@@ -1510,6 +1638,7 @@ export interface PrepareSandboxOptions {
   dockerImage?: string
   requireSandbox?: boolean
   baseTempDir?: string
+  hostEnv?: NodeJS.ProcessEnv
   removeContainer?: (containerName: string) => Promise<boolean | void>
   onContainerScheduled?: (containerName: string) => void
 }
@@ -1663,7 +1792,7 @@ export async function prepareJobSandbox(
   const sessionDir = join(rootDir, 'session')
 
   const activeDockerContainers: string[] = []
-  const removeContainerFn = options.removeContainer ?? (name => removeDockerContainer(name))
+  const removeContainerFn = options.removeContainer ?? (name => removeDockerContainer(name, execFileAsync, options.hostEnv))
   let inFlightStop: Promise<void> | null = null
 
   const runStopPass = async (): Promise<void> => {
@@ -1831,8 +1960,9 @@ export async function prepareJobSandbox(
         const codexConfigHost = join(agentConfigDir, 'codex-config.toml')
         if (existsSync(codexConfigHost)) {
           const targetSessionConfig = join(sessionDir, 'config.toml')
-          copyFileSync(codexConfigHost, targetSessionConfig)
-          chmodSync(targetSessionConfig, 0o400)
+          const installed = installReadOnlyConfigOnceSync(targetSessionConfig, readFileSync(codexConfigHost, 'utf8'), 0o400)
+          if (installed._tag === 'Err')
+            throw new Error(installed.error.message)
         }
         return buildSeatbeltCommand(seatbeltProfilePath, command, args, env, jobTmpDir)
       }
@@ -1854,6 +1984,7 @@ export async function prepareJobSandbox(
           trustTier: options.job.trustTier,
           dockerImage,
           containerName,
+          ...(options.hostEnv ? { hostEnv: options.hostEnv } : {}),
         }, command, args, env)
       }
     }
