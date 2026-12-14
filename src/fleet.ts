@@ -42,7 +42,13 @@ import { extractStatusHeadline, formatOverviewMarker } from './review-format.ts'
 import { err, ok } from './types.ts'
 
 const LEGACY_FLEET_DIGEST_MARKER = '<!-- pulld:state:fleet-digest -->'
+const FLEET_OWNER_DIGEST_MARKER_PREFIX = '<!-- pulld:state:fleet-needs-you:owner:'
 const FLEET_DIGEST_ISSUE_TITLE = 'Pulld Fleet Digest: Needs you'
+
+function formatOwnerDigestMarker(normalizedOwner: string): string {
+  const safeSlug = normalizedOwner.replace(/^@/, '').replaceAll(/[^a-z0-9._/@-]/g, '-')
+  return `${FLEET_OWNER_DIGEST_MARKER_PREFIX}${safeSlug} -->`
+}
 const STATE_MARKER_PREFIX = '<!-- pulld:state:'
 const DIGEST_CELL_MARKER_PATTERN = /<!--|-->/g
 const MAX_DIGEST_CELL_CHARS = 240
@@ -582,8 +588,13 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
             continue
           if (!issue.body.includes(STATE_MARKER_PREFIX))
             continue
-          if (issue.body.includes(FLEET_NEEDS_YOU_MARKER) || issue.body.includes(LEGACY_FLEET_DIGEST_MARKER))
+          if (
+            issue.body.includes(FLEET_NEEDS_YOU_MARKER)
+            || issue.body.includes(LEGACY_FLEET_DIGEST_MARKER)
+            || issue.body.includes(FLEET_OWNER_DIGEST_MARKER_PREFIX)
+          ) {
             continue
+          }
           if (!isTrustedStateAuthor(issue, trustOptions))
             continue
           trackingIssues.push({
@@ -649,7 +660,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     ].join('\n')
   }
   const hasMatchedOwners = Object.keys(prOwners).length > 0
-  const body = renderFleetDigestWithExtras(
+  const rawBody = renderFleetDigestWithExtras(
     needsYouPrs,
     trackingIssues,
     warnings,
@@ -657,6 +668,15 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     outcomeHealthMarkdown,
     hasMatchedOwners ? prOwners : undefined,
   )
+  const targetMarker = normalizedOwnerFilter !== undefined
+    ? formatOwnerDigestMarker(normalizedOwnerFilter)
+    : FLEET_NEEDS_YOU_MARKER
+  const targetTitle = normalizedOwnerFilter !== undefined
+    ? `${FLEET_DIGEST_ISSUE_TITLE} (${normalizedOwnerFilter})`
+    : FLEET_DIGEST_ISSUE_TITLE
+  const body = normalizedOwnerFilter !== undefined
+    ? rawBody.replace(FLEET_NEEDS_YOU_MARKER, targetMarker)
+    : rawBody
 
   if (dryRun) {
     return ok({
@@ -687,11 +707,11 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
           continue
         if (!isTrustedStateAuthor(issue, trustOptions))
           continue
-        if (!existingPrimary && issue.body.includes(FLEET_NEEDS_YOU_MARKER)) {
+        if (!existingPrimary && issue.body.includes(targetMarker)) {
           existingPrimary = issue
           return false
         }
-        if (!existingLegacy && issue.body.includes(LEGACY_FLEET_DIGEST_MARKER))
+        if (normalizedOwnerFilter === undefined && !existingLegacy && issue.body.includes(LEGACY_FLEET_DIGEST_MARKER))
           existingLegacy = issue
       }
       return true
@@ -706,7 +726,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
       repository: digestRepo!,
       method: 'PATCH',
       body: {
-        title: FLEET_DIGEST_ISSUE_TITLE,
+        title: targetTitle,
         body,
       },
     })
@@ -736,7 +756,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     repository: digestRepo!,
     method: 'POST',
     body: {
-      title: FLEET_DIGEST_ISSUE_TITLE,
+      title: targetTitle,
       body,
     },
   })

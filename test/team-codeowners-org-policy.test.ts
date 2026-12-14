@@ -225,7 +225,54 @@ describe('runFleetDigest with org policy and CODEOWNERS routing', () => {
       fetch: mockFetch,
     })
     expect(filtered._tag).toBe('Ok')
-    if (filtered._tag === 'Ok')
+    if (filtered._tag === 'Ok') {
       expect(filtered.value.needsYouPrs.map(pr => pr.prNumber)).toEqual([13])
+      expect(filtered.value.body).toContain('<!-- pulld:state:fleet-needs-you:owner:acme/release-ops -->')
+      expect(filtered.value.body).not.toContain('<!-- pulld:state:fleet-needs-you -->')
+    }
+
+    // Publishing an owner-filtered digest must create an owner-specific issue instead of patching the shared fleet queue.
+    const publishedMutations: Array<{ method: string, url: string, title?: string, body?: string }> = []
+    const publishFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url.includes('/repos/acme/ops/issues?state=open')) {
+        return new Response(JSON.stringify([{
+          number: 5,
+          title: 'Pulld Fleet Digest: Needs you',
+          body: '<!-- pulld:state:fleet-needs-you -->\nShared fleet queue.',
+          user: { login: 'github-actions[bot]' },
+          author_association: 'NONE',
+          updated_at: '2026-12-12T00:00:00Z',
+        }]), { status: 200 })
+      }
+      if (url.includes('/repos/acme/ops/issues') && (method === 'POST' || method === 'PATCH')) {
+        const parsed = typeof init?.body === 'string' ? JSON.parse(init.body) as { title?: string, body?: string } : {}
+        publishedMutations.push({ method, url, ...parsed })
+        return new Response(JSON.stringify({ number: 99, html_url: 'https://github.com/acme/ops/issues/99' }), { status: 201 })
+      }
+      return mockFetch(input, init)
+    }
+
+    const publishedOwner = await runFleetDigest({
+      repos: ['acme/app'],
+      digestRepo: 'acme/ops',
+      token: 'ghs_test',
+      inheritOrgPolicy: true,
+      ownerFilter: '@acme/release-ops',
+      fetch: publishFetch,
+    })
+    expect(publishedOwner._tag).toBe('Ok')
+    if (publishedOwner._tag === 'Ok') {
+      expect(publishedOwner.value.action).toBe('created')
+      expect(publishedOwner.value.issueNumber).toBe(99)
+    }
+    expect(publishedMutations).toEqual([
+      expect.objectContaining({
+        method: 'POST',
+        title: 'Pulld Fleet Digest: Needs you (@acme/release-ops)',
+      }),
+    ])
+    expect(publishedMutations[0]?.body).toContain('<!-- pulld:state:fleet-needs-you:owner:acme/release-ops -->')
   })
 })
