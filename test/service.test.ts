@@ -1,7 +1,10 @@
 import type { ServiceExecFn, ServiceFs } from '../src/service.ts'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   getDaemonServiceStatus,
@@ -22,6 +25,8 @@ import {
   uninstallDaemonService,
   validateSafeServicePath,
 } from '../src/service.ts'
+
+const execFileAsync = promisify(execFile)
 
 interface MemoryFile {
   content: string
@@ -103,6 +108,9 @@ describe('pulld service builders and security invariants', () => {
     expect(launcherRes.value).toContain('daemon.env')
     expect(launcherRes.value).toContain('exec \'/opt/homebrew/bin/node\'')
     expect(launcherRes.value).not.toContain('--token')
+    expect(launcherRes.value).not.toContain('. "$ENV_FILE"')
+    expect(launcherRes.value).not.toContain('source ')
+    expect(launcherRes.value).toContain('while IFS= read -r line')
 
     const plistRes = renderLaunchdPlist({
       launcherScriptPath: '/Users/alice/.config/pulld/launch-daemon.sh',
@@ -139,14 +147,67 @@ describe('pulld service builders and security invariants', () => {
     expect(catchupRes.value).toContain('<string>run</string>')
   })
 
-  it('renders Linux systemd --user unit with bwrap --tmpfs /home/<user> and strictly forbids credential dirs', () => {
+  it('parses daemon.env literally in launch-daemon.sh without executing shell metacharacters', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-launcher-sh-'))
+    tempDirs.push(dir)
+
+    const pwnedPath = join(dir, 'pwned')
+    const outPath = join(dir, 'captured-env.txt')
+    const envFilePath = join(dir, 'daemon.env')
+    const fakeNodePath = join(dir, 'fake-node.sh')
+    const launcherPath = join(dir, 'launch-daemon.sh')
+
+    // Malicious env file containing command substitution, comments, invalid keys, and no trailing newline
+    await writeFile(
+      envFilePath,
+      [
+        '# comment line',
+        `PULLD_DAEMON_TOKEN=$(touch ${pwnedPath})`,
+        'bad-key=nope',
+        'lower_key=nope',
+        '1BAD=nope',
+        'PULLD_RELAY_URL=https://pulld-relay.alice.workers.dev/?x=1=2',
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      fakeNodePath,
+      `#!/bin/sh\nprintf 'TOKEN=%s\\nURL=%s\\nLOWER=%s\\n' "\${PULLD_DAEMON_TOKEN:-}" "\${PULLD_RELAY_URL:-}" "\${lower_key:-}" > '${outPath}'\n`,
+      'utf8',
+    )
+    await chmod(fakeNodePath, 0o700)
+
+    const launcherRes = renderLaunchdLauncherScript({
+      nodeBin: fakeNodePath,
+      pulldBin: '/opt/pulld/bin/pulld.mjs',
+      profilePath: join(dir, 'profile.yaml'),
+      envFilePath,
+    })
+    expect(launcherRes._tag).toBe('Ok')
+    if (launcherRes._tag !== 'Ok')
+      return
+
+    await writeFile(launcherPath, launcherRes.value, 'utf8')
+    await chmod(launcherPath, 0o700)
+
+    await execFileAsync('/bin/sh', [launcherPath], { env: { PATH: process.env.PATH ?? '/usr/bin:/bin' } })
+
+    expect(existsSync(pwnedPath)).toBe(false)
+    const captured = await readFile(outPath, 'utf8')
+    expect(captured).toContain(`TOKEN=$(touch ${pwnedPath})`)
+    expect(captured).toContain('URL=https://pulld-relay.alice.workers.dev/?x=1=2')
+    expect(captured).toContain('LOWER=\n')
+  })
+
+  it('renders Linux systemd --user unit with bwrap namespace isolation, --ro-bind-try profile, safe ~/.local/bin binds, and strictly forbids credential dirs', () => {
     const unitRes = renderSystemdService({
       homeDir: '/home/alice',
       nodeBin: '/home/alice/.nvm/versions/node/v24.0.0/bin/node',
-      pulldBin: '/home/alice/pkg/pulld/bin/pulld.mjs',
+      pulldBin: '/home/alice/.local/bin/pulld',
       profilePath: '/home/alice/.config/pulld/profile.yaml',
       useBwrap: true,
       bwrapBin: '/usr/bin/bwrap',
+      pathEnv: '/home/alice/.local/bin:/usr/local/bin:/usr/bin:/bin',
       cliDirs: ['/home/alice/.claude', '/home/alice/.codex'],
     })
     expect(unitRes._tag).toBe('Ok')
@@ -154,14 +215,30 @@ describe('pulld service builders and security invariants', () => {
       return
     const unit = unitRes.value
     expect(unit).toContain('EnvironmentFile=%h/.config/pulld/daemon.env')
+    expect(unit).toContain('Environment=PATH=/home/alice/.local/bin:/usr/local/bin:/usr/bin:/bin')
+    expect(unit).toContain('Environment=PULLD_OUTER_SANDBOX=1')
     expect(unit).toContain('KillSignal=SIGTERM')
     expect(unit).toContain(`TimeoutStopSec=${SERVICE_STOP_TIMEOUT_SEC}`)
     expect(unit).toContain('Restart=always')
     expect(unit).toContain('/usr/bin/bwrap')
+    expect(unit).toContain('--die-with-parent')
+    expect(unit).toContain('--unshare-pid')
+    expect(unit).toContain('--unshare-ipc')
+    expect(unit).toContain('--unshare-uts')
+    expect(unit).toContain('--new-session')
+    expect(unit).toContain('--cap-drop ALL')
     expect(unit).toContain('--tmpfs /home/alice')
-    expect(unit).toContain('--ro-bind /home/alice/.config/pulld/profile.yaml /home/alice/.config/pulld/profile.yaml')
+    expect(unit).toContain('--ro-bind-try /home/alice/.config/pulld/profile.yaml /home/alice/.config/pulld/profile.yaml')
+    expect(unit).toContain('--ro-bind /home/alice/.local/bin /home/alice/.local/bin')
+    expect(unit).not.toContain('--ro-bind /home/alice/.local /home/alice/.local')
     expect(unit).toContain('--ro-bind /home/alice/.claude /home/alice/.claude')
     expect(unit).toContain('--ro-bind /home/alice/.codex /home/alice/.codex')
+
+    // Writable stateDir --bind MUST appear AFTER all --ro-bind / --ro-bind-try mounts
+    const lastRoBindIdx = Math.max(unit.lastIndexOf('--ro-bind '), unit.lastIndexOf('--ro-bind-try '))
+    const stateBindIdx = unit.indexOf('--bind /home/alice/.local/state/pulld /home/alice/.local/state/pulld')
+    expect(stateBindIdx).toBeGreaterThan(lastRoBindIdx)
+
     expect(unit).not.toContain('--unsafe-no-sandbox')
     expect(unit).not.toContain('.ssh')
     expect(unit).not.toContain('.aws')
@@ -326,15 +403,36 @@ describe('pulld service builders and security invariants', () => {
     if (logsRes._tag === 'Ok')
       expect(logsRes.value.output).toContain('pulld daemon connected')
 
+    const uninstallEvents: string[] = []
+    const trackingFs: ServiceFs = {
+      ...linuxMem.fs,
+      rm: async (p, opts) => {
+        uninstallEvents.push(`rm:${p}`)
+        await linuxMem.fs.rm(p, opts)
+      },
+    }
+    const trackingExec: ServiceExecFn = async (cmd, args) => {
+      uninstallEvents.push(`exec:${cmd} ${args.join(' ')}`)
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+
     const uninstallRes = await uninstallDaemonService({
       platform: 'linux',
       homeDir: '/home/alice',
       env: { HOME: '/home/alice' },
-      fs: linuxMem.fs,
-      exec: linuxExec,
+      fs: trackingFs,
+      exec: trackingExec,
     })
     expect(uninstallRes._tag).toBe('Ok')
     expect(linuxMem.files.has('/home/alice/.config/systemd/user/pulld-daemon.service')).toBe(false)
+    // daemon-reload MUST run AFTER unit/timer files are removed from disk
+    const reloadIdx = uninstallEvents.indexOf('exec:systemctl --user daemon-reload')
+    const rmServiceIdx = uninstallEvents.indexOf('rm:/home/alice/.config/systemd/user/pulld-daemon.service')
+    const rmTimerIdx = uninstallEvents.indexOf('rm:/home/alice/.config/systemd/user/pulld-monitors-catchup.timer')
+    expect(rmServiceIdx).toBeGreaterThan(-1)
+    expect(rmTimerIdx).toBeGreaterThan(-1)
+    expect(reloadIdx).toBeGreaterThan(rmServiceIdx)
+    expect(reloadIdx).toBeGreaterThan(rmTimerIdx)
     // daemon.env is preserved on uninstall
     expect(linuxMem.files.has('/home/alice/.config/pulld/daemon.env')).toBe(true)
 

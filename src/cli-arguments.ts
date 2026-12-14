@@ -1,4 +1,5 @@
 import type { CollectorRoutine } from './collectors.ts'
+import type { ProfileMode } from './init-wizard.ts'
 import type { AgentBackend, JobTrigger, SafeOutputType, TrustTier } from './protocol.ts'
 import type { SandboxBackend } from './sandbox.ts'
 import type { ServiceAction, ServiceMode } from './service.ts'
@@ -14,7 +15,7 @@ export type CliCommand
     profilePath?: string
     workflowPath?: string
     relayUrl?: string
-    mode: ServiceMode
+    mode: ProfileMode
     includeSkills: boolean
     withWorkflow: boolean
     force: boolean
@@ -408,8 +409,8 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       if (tokens.value.positionals.length > 0)
         return err({ _tag: 'Configuration', message: `Unexpected argument for init: ${tokens.value.positionals[0]}.` })
       const rawMode = tokens.value.values.get('--mode')?.trim().toLowerCase() ?? 'laptop'
-      if (rawMode !== 'laptop' && rawMode !== 'server')
-        return err({ _tag: 'Configuration', message: `Unsupported --mode "${rawMode}". Use laptop or server.` })
+      if (rawMode !== 'review-only' && rawMode !== 'laptop' && rawMode !== 'server')
+        return err({ _tag: 'Configuration', message: `Unsupported --mode "${rawMode}". Use review-only, laptop, or server.` })
       const profilePath = tokens.value.values.get('--profile')
       const workflowPath = tokens.value.values.get('--workflow')
       const relayUrl = tokens.value.values.get('--relay')
@@ -1387,7 +1388,7 @@ Usage:
   pulld service <install|status|restart|logs|uninstall> [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--dry-run] [--force] [--json]
   pulld monitors run [--repo owner/repo]... [--workflow FILE] [--interval-hours N] [--force] [--dry-run] [--json]
   pulld doctor [--relay URL] [--json]
-  pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--mode laptop|server] [--include-skills] [--with-workflow] [--profile-only] [--force] [--json]
+  pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--mode review-only|laptop|server] [--include-skills] [--with-workflow] [--profile-only] [--force] [--json]
   pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
   pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--concurrency N] [--daemon-id ID] [--drain-timeout SEC] [--sandbox auto|bwrap|seatbelt|docker|none] [--docker-image IMAGE] [--unsafe-no-sandbox]

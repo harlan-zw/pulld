@@ -1199,6 +1199,30 @@ describe('cli onboard command', () => {
     expect(serverProfile.lanes.review.skills).toEqual([])
     expect(serverProfile.lanes.patch.maxJobsPerDay).toBe(10)
     expect(serverProfile.lanes.patch.skills).toHaveLength(1)
+
+    // review-only mode pauses patches and caps patch jobs at 0
+    let reviewOnlyOut = ''
+    const reviewOnlyCode = await runCli(
+      ['init', '--mode', 'review-only', '--profile-only', '--force', '--json'],
+      {
+        cwd: dir,
+        env: { HOME: dir, XDG_CONFIG_HOME: join(dir, '.config') },
+        stdout: (chunk) => {
+          reviewOnlyOut += chunk
+        },
+        stderr: () => {},
+      },
+    )
+    expect(reviewOnlyCode).toBe(0)
+    expect((JSON.parse(reviewOnlyOut) as { mode: string }).mode).toBe('review-only')
+    const reviewOnlyProfile = parseYaml(await readFile(join(dir, '.config', 'pulld', 'profile.yaml'), 'utf8')) as {
+      mode: string
+      lanes: { patch: { paused?: boolean, maxJobsPerDay: number, skills: string[] } }
+    }
+    expect(reviewOnlyProfile.mode).toBe('review-only')
+    expect(reviewOnlyProfile.lanes.patch.paused).toBe(true)
+    expect(reviewOnlyProfile.lanes.patch.maxJobsPerDay).toBe(0)
+    expect(reviewOnlyProfile.lanes.patch.skills).toEqual([])
   })
 
   it('wires pulld service, pulld relay deploy, and pulld monitors run CLI subcommands', async () => {
@@ -1251,10 +1275,11 @@ describe('cli onboard command', () => {
       },
     )
     expect(relayDryCode).toBe(0)
-    const relayDry = JSON.parse(relayDryOut) as { action: string, workerName: string, secretsToSet: string[] }
+    const relayDry = JSON.parse(relayDryOut) as { action: string, workerName: string, secretsToSet: string[], commands: string[] }
     expect(relayDry.action).toBe('dry_run')
     expect(relayDry.workerName).toBe('alice-relay')
-    expect(relayDry.secretsToSet).toEqual(['PULLD_BRIDGE_SECRET', 'PULLD_OIDC_ALLOWED_OWNERS'])
+    expect(relayDry.secretsToSet).toEqual(['PULLD_DAEMON_TOKEN', 'PULLD_OIDC_ALLOWED_OWNERS'])
+    expect(relayDry.commands[0]).toBe('wrangler deploy --name alice-relay')
 
     // 3. pulld monitors run with repeatable --repo flags
     const ghCalls: Array<{ cmd: string, args: readonly string[] }> = []

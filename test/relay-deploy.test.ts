@@ -132,9 +132,15 @@ describe('self-hosted pulld relay deploy', () => {
     expect(res.value.allowedOwners).toEqual(['alice', 'acme-org'])
     expect(res.value.allowedRepos).toEqual(['alice/app'])
     expect(res.value.secretsToSet).toEqual([
-      'PULLD_BRIDGE_SECRET',
+      'PULLD_DAEMON_TOKEN',
       'PULLD_OIDC_ALLOWED_OWNERS',
       'PULLD_OIDC_ALLOWED_REPOS',
+    ])
+    expect(res.value.commands).toEqual([
+      'wrangler deploy --name my-pulld-relay',
+      'wrangler secret put PULLD_DAEMON_TOKEN --name my-pulld-relay',
+      'wrangler secret put PULLD_OIDC_ALLOWED_OWNERS --name my-pulld-relay',
+      'wrangler secret put PULLD_OIDC_ALLOWED_REPOS --name my-pulld-relay',
     ])
     expect(res.value.daemonEnvPath).toBe('/home/alice/.config/pulld/daemon.env')
     expect(files.has('/home/alice/.config/pulld/daemon.env')).toBe(false)
@@ -193,12 +199,17 @@ describe('self-hosted pulld relay deploy', () => {
     expect(JSON.stringify(res.value)).not.toContain(fixedSecret)
     expect(formatRelayDeployTextOutput(res.value)).not.toContain(fixedSecret)
 
-    // Never pass secret on CLI argv; MUST pass via stdin
+    // Never pass secret on CLI argv; MUST deploy Worker BEFORE putting secrets via stdin
     for (const call of calls)
       expect(call.args.join(' ')).not.toContain(fixedSecret)
 
-    const bridgeCall = calls.find(c => c.args[0] === 'secret' && c.args[2] === 'PULLD_BRIDGE_SECRET')
-    expect(bridgeCall?.options?.input).toBe(fixedSecret)
+    const deployIdx = calls.findIndex(c => c.args[0] === 'deploy')
+    const tokenPutIdx = calls.findIndex(c => c.args[0] === 'secret' && c.args[2] === 'PULLD_DAEMON_TOKEN')
+    expect(deployIdx).toBeGreaterThan(-1)
+    expect(tokenPutIdx).toBeGreaterThan(deployIdx)
+
+    const daemonTokenCall = calls[tokenPutIdx]
+    expect(daemonTokenCall?.options?.input).toBe(fixedSecret)
 
     const ownersCall = calls.find(c => c.args[0] === 'secret' && c.args[2] === 'PULLD_OIDC_ALLOWED_OWNERS')
     expect(ownersCall?.options?.input).toBe('alice')
@@ -243,6 +254,8 @@ describe('self-hosted pulld relay deploy', () => {
       exec: async (_cmd, args) => {
         if (args[0] === '--version' || args[0] === 'whoami')
           return { exitCode: 0, stdout: 'ok', stderr: '' }
+        if (args[0] === 'deploy')
+          return { exitCode: 0, stdout: 'https://pulld-relay.acct.workers.dev\n', stderr: '' }
         return { exitCode: 1, stdout: '', stderr: `failed pushing ${leakedSecret}` }
       },
     })

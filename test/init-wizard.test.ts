@@ -166,5 +166,34 @@ describe('init-wizard local skill discovery and guided profile generation', () =
       skills: ['/home/alice/.claude/skills/ts-design-patterns'],
     })
     expect(parseDaemonProfile(parsedServer)._tag).toBe('Ok')
+
+    // review-only mode pauses patch lane and caps patch jobs at 0
+    const reviewOnlyYaml = buildGuidedProfileYaml({
+      mode: 'review-only',
+      relayUrl: 'https://pulld-relay.alice.workers.dev',
+    })
+    const parsedReviewOnly = parseYaml(reviewOnlyYaml) as {
+      mode: string
+      skills: string[]
+      lanes: {
+        review: { maxConcurrency: number, allowMcps: boolean, skills: string[] }
+        patch: { paused?: boolean, maxConcurrency: number, maxJobsPerDay: number, minPriorityWhenDegraded: number, skills: string[] }
+      }
+    }
+    expect(parsedReviewOnly.mode).toBe('review-only')
+    expect(parsedReviewOnly.skills).toEqual([])
+    expect(parsedReviewOnly.lanes.review).toEqual({
+      maxConcurrency: 2,
+      allowMcps: false,
+      skills: [],
+    })
+    expect(parsedReviewOnly.lanes.patch).toEqual({
+      paused: true,
+      maxConcurrency: 1,
+      maxJobsPerDay: 0,
+      minPriorityWhenDegraded: 50,
+      skills: [],
+    })
+    expect(parseDaemonProfile(parsedReviewOnly)._tag).toBe('Ok')
   })
 })

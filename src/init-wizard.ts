@@ -1,9 +1,9 @@
 import type { ConcreteAgentBackend, DaemonDriverStatus } from './protocol.ts'
-import type { ServiceMode } from './service.ts'
 import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 
+export type ProfileMode = 'review-only' | 'laptop' | 'server'
 export type LocalSkillSource = 'claude' | 'agents' | 'codex'
 
 export interface DiscoveredLocalSkill {
@@ -195,7 +195,7 @@ export async function discoverLocalSkills(homeDir: string): Promise<LocalSkillDi
 }
 
 export interface GuidedProfileOptions {
-  mode?: ServiceMode
+  mode?: ProfileMode
   relayUrl?: string
   statuses?: readonly DaemonDriverStatus[]
   driverOrder?: readonly ConcreteAgentBackend[]
@@ -219,11 +219,15 @@ function renderYamlStringList(items: readonly string[], indent: string): string[
 }
 
 /**
- * Generates `~/.config/pulld/profile.yaml` for laptop or server mode.
+ * Generates `~/.config/pulld/profile.yaml` for review-only, laptop, or server mode.
  * Always defaults `skills: []` unless explicitly opted-in craft skills are supplied.
  */
 export function buildGuidedProfileYaml(options: GuidedProfileOptions = {}): string {
-  const mode: ServiceMode = options.mode === 'server' ? 'server' : 'laptop'
+  const mode: ProfileMode = options.mode === 'server'
+    ? 'server'
+    : options.mode === 'review-only'
+      ? 'review-only'
+      : 'laptop'
   const readyFromStatuses = (options.statuses ?? []).filter(d => d.ready).map(d => d.kind)
   const resolvedOrder: readonly ConcreteAgentBackend[] = options.driverOrder && options.driverOrder.length > 0
     ? options.driverOrder
@@ -244,8 +248,9 @@ export function buildGuidedProfileYaml(options: GuidedProfileOptions = {}): stri
   }
 
   const reviewMaxConcurrency = mode === 'server' ? 3 : 2
+  const patchPaused = mode === 'review-only'
   const patchMaxConcurrency = mode === 'server' ? 2 : 1
-  const patchMaxJobsPerDay = mode === 'server' ? 10 : 4
+  const patchMaxJobsPerDay = mode === 'review-only' ? 0 : mode === 'server' ? 10 : 4
   const concurrency = reviewMaxConcurrency
 
   const lines: string[] = [
@@ -275,6 +280,7 @@ export function buildGuidedProfileYaml(options: GuidedProfileOptions = {}): stri
     '    allowMcps: false',
     '    skills: []',
     '  patch:',
+    ...(patchPaused ? ['    paused: true'] : []),
     `    maxConcurrency: ${patchMaxConcurrency}`,
     `    maxJobsPerDay: ${patchMaxJobsPerDay}`,
     '    minPriorityWhenDegraded: 50',

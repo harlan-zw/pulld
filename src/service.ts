@@ -452,7 +452,8 @@ export interface RenderLaunchdLauncherOptions {
 
 /**
  * Renders the tiny `0o700` POSIX launcher script run by macOS launchd.
- * Sources `0o600` `daemon.env` and `exec`s `pulld start --sandbox seatbelt`.
+ * Parses `KEY=VALUE` lines literally from `0o600` `daemon.env` (never executing it as shell code)
+ * and `exec`s `pulld start --sandbox seatbelt`.
  */
 export function renderLaunchdLauncherScript(options: RenderLaunchdLauncherOptions): Result<string, TaskFailure> {
   const nodeRes = validateSafeServicePath(options.nodeBin, 'node binary path')
@@ -481,9 +482,20 @@ export function renderLaunchdLauncherScript(options: RenderLaunchdLauncherOption
     'set -eu',
     `ENV_FILE=${quoteShellSingle(envFileRes.value)}`,
     'if [ -f "$ENV_FILE" ]; then',
-    '  set -a',
-    '  . "$ENV_FILE"',
-    '  set +a',
+    '  while IFS= read -r line || [ -n "$line" ]; do',
+    '    case "$line" in',
+    '      \'\'|\'#\'*) continue ;;',
+    '    esac',
+    `    key=\${line%%=*}`,
+    '    if [ "$key" = "$line" ]; then',
+    '      continue',
+    '    fi',
+    `    value=\${line#*=}`,
+    '    case "$key" in',
+    '      \'\'|[!A-Z_]*|*[!A-Z0-9_]*) continue ;;',
+    '    esac',
+    '    export "$key=$value"',
+    '  done < "$ENV_FILE"',
     'fi',
     `exec ${quoteShellSingle(nodeRes.value)} ${quoteShellSingle(pulldRes.value)} start --sandbox seatbelt --profile ${quoteShellSingle(profileRes.value)}${relayArg}`,
     '',
@@ -648,6 +660,7 @@ export interface RenderSystemdServiceOptions {
   useBwrap?: boolean
   bwrapBin?: string
   cliDirs?: readonly string[]
+  pathEnv?: string
   mode?: ServiceMode
 }
 
@@ -665,28 +678,41 @@ function isUnderSystemRoBind(targetPath: string): boolean {
     || normalized.startsWith('/sbin/')
 }
 
-function resolveBinaryBindRoot(binaryPath: string, homeDir: string): string {
+function isAncestorOrEqual(candidate: string, target: string): boolean {
+  const normCandidate = normalizePosixPath(candidate)
+  const normTarget = normalizePosixPath(target)
+  return normTarget === normCandidate || normTarget.startsWith(`${normCandidate}/`)
+}
+
+function resolveBinaryBindRoot(binaryPath: string, homeDir: string, stateDir: string): string {
   const binDir = dirname(binaryPath)
   const parentDir = dirname(binDir)
+  const normalizedHome = normalizePosixPath(homeDir)
+  const homeLocalDir = `${normalizedHome}/.local`
+  const homeConfigDir = `${normalizedHome}/.config`
   // For package layouts like <pkg>/bin/pulld.mjs or <node-prefix>/bin/node, bind the package/prefix dir
-  // unless that would expose HOME or a forbidden root directory.
+  // unless that would expose HOME, ~/.local, ~/.config, an ancestor of stateDir, or a forbidden directory.
   if (
     parentDir !== '/'
+    && parentDir !== homeLocalDir
+    && parentDir !== homeConfigDir
+    && !isAncestorOrEqual(parentDir, stateDir)
     && !isForbiddenServiceMount(parentDir, homeDir)
     && (binDir.endsWith('/bin') || binaryPath.endsWith('/bin/pulld.mjs'))
   ) {
     return parentDir
   }
-  if (!isForbiddenServiceMount(binDir, homeDir))
+  if (!isAncestorOrEqual(binDir, stateDir) && !isForbiddenServiceMount(binDir, homeDir))
     return binDir
   return binaryPath
 }
 
 /**
  * Renders a least-privilege Linux systemd `--user` unit for `pulld-daemon.service`.
- * Uses `EnvironmentFile=%h/.config/pulld/daemon.env`, wraps inside `bwrap` with `--tmpfs /home/<user>`
- * mounting ONLY detected CLI dirs, node/pulld bins, and `profile.yaml` (`:ro`), and strictly
- * forbids `.ssh`, `.aws`, `.config/gh`, `.git-credentials`, and `.gnupg`.
+ * Uses `EnvironmentFile=%h/.config/pulld/daemon.env`, wraps inside `bwrap` with PID/IPC/UTS
+ * namespace isolation and `--tmpfs /home/<user>` mounting ONLY detected CLI dirs, node/pulld bins,
+ * and `profile.yaml` (`--ro-bind-try`), and strictly forbids `.ssh`, `.aws`, `.config/gh`,
+ * `.git-credentials`, and `.gnupg`.
  */
 export function renderSystemdService(options: RenderSystemdServiceOptions): Result<string, TaskFailure> {
   const homeRes = validateSafeServicePath(options.homeDir, 'HOME path')
@@ -715,6 +741,10 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
     return stateDirRes
   if (isForbiddenServiceMount(stateDirRes.value, homeRes.value))
     return err({ _tag: 'Authorization', message: `Refusing to bind forbidden state directory "${stateDirRes.value}".` })
+
+  const pathEnvRes = validateSafeEnvPathVar(options.pathEnv ?? '/usr/local/bin:/usr/bin:/bin')
+  if (pathEnvRes._tag === 'Err')
+    return pathEnvRes
 
   let validatedRelayUrl: string | undefined
   if (options.relayUrl !== undefined) {
@@ -761,18 +791,26 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
         return
       if (isForbiddenServiceMount(target, homeRes.value))
         return
+      if (isAncestorOrEqual(target, stateDirRes.value))
+        return
       if (!roBindTargets.includes(target))
         roBindTargets.push(target)
     }
 
-    addRoBind(resolveBinaryBindRoot(nodeRes.value, homeRes.value))
-    addRoBind(resolveBinaryBindRoot(pulldRes.value, homeRes.value))
+    addRoBind(resolveBinaryBindRoot(nodeRes.value, homeRes.value, stateDirRes.value))
+    addRoBind(resolveBinaryBindRoot(pulldRes.value, homeRes.value, stateDirRes.value))
     for (const cliDir of validatedCliDirs)
       addRoBind(cliDir)
 
     const bwrapArgs: string[] = [
       bwrapBinRes.value,
       '--die-with-parent',
+      '--unshare-pid',
+      '--unshare-ipc',
+      '--unshare-uts',
+      '--new-session',
+      '--cap-drop',
+      'ALL',
     ]
     for (const sysBind of BWRAP_SYSTEM_RO_BINDS)
       bwrapArgs.push(sysBind.optional ? '--ro-bind-try' : '--ro-bind', sysBind.path, sysBind.path)
@@ -786,12 +824,9 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
       '/tmp',
       '--tmpfs',
       homeRes.value,
-      '--ro-bind',
+      '--ro-bind-try',
       profileRes.value,
       profileRes.value,
-      '--bind',
-      stateDirRes.value,
-      stateDirRes.value,
     )
 
     for (const bindPath of roBindTargets) {
@@ -799,6 +834,9 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
         continue
       bwrapArgs.push('--ro-bind', bindPath, bindPath)
     }
+
+    // Emit writable stateDir mount AFTER all read-only binds so ro-binds can never shadow it.
+    bwrapArgs.push('--bind', stateDirRes.value, stateDirRes.value)
 
     bwrapArgs.push('--', ...daemonArgs)
     execStartArgs = bwrapArgs
@@ -819,6 +857,8 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
     '[Service]',
     'Type=simple',
     `EnvironmentFile=${envFileDirective}`,
+    `Environment=PATH=${quoteSystemdArg(pathEnvRes.value)}`,
+    ...(useBwrap ? ['Environment=PULLD_OUTER_SANDBOX=1'] : []),
     `ExecStart=${execStartLine}`,
     'KillSignal=SIGTERM',
     `TimeoutStopSec=${SERVICE_STOP_TIMEOUT_SEC}`,
@@ -1102,6 +1142,7 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
       useBwrap,
       ...(detectedBwrap ? { bwrapBin: detectedBwrap } : {}),
       cliDirs,
+      ...(env.PATH ? { pathEnv: env.PATH } : {}),
       mode,
     })
     if (unitRes._tag === 'Err')
@@ -1249,7 +1290,7 @@ export async function uninstallDaemonService(
     ? [paths.launchdPlistPath, paths.launchdLauncherPath, paths.launchdCatchupPlistPath]
     : [paths.systemdServicePath, paths.systemdCatchupServicePath, paths.systemdCatchupTimerPath]
 
-  const commandsToRun: Array<{ command: string, args: string[], ignoreFailure?: boolean }> = manager === 'launchd'
+  const preRemoveCommands: Array<{ command: string, args: string[], ignoreFailure?: boolean }> = manager === 'launchd'
     ? [
         { command: 'launchctl', args: ['bootout', `gui/${uid}`, paths.launchdPlistPath], ignoreFailure: true },
         { command: 'launchctl', args: ['bootout', `gui/${uid}`, paths.launchdCatchupPlistPath], ignoreFailure: true },
@@ -1257,10 +1298,14 @@ export async function uninstallDaemonService(
     : [
         { command: 'systemctl', args: ['--user', 'disable', '--now', SERVICE_SYSTEMD_UNIT], ignoreFailure: true },
         { command: 'systemctl', args: ['--user', 'disable', '--now', SERVICE_SYSTEMD_CATCHUP_TIMER], ignoreFailure: true },
-        { command: 'systemctl', args: ['--user', 'daemon-reload'], ignoreFailure: true },
       ]
 
-  const formattedCommands = commandsToRun.map(c => `${c.command} ${c.args.join(' ')}`)
+  const postRemoveCommands: Array<{ command: string, args: string[], ignoreFailure?: boolean }> = manager === 'systemd'
+    ? [{ command: 'systemctl', args: ['--user', 'daemon-reload'], ignoreFailure: true }]
+    : []
+
+  const allCommands = [...preRemoveCommands, ...postRemoveCommands]
+  const formattedCommands = allCommands.map(c => `${c.command} ${c.args.join(' ')}`)
   const existingFiles = candidateFiles.filter(f => fs.exists(f))
 
   if (dryRun) {
@@ -1273,15 +1318,18 @@ export async function uninstallDaemonService(
     })
   }
 
-  for (const cmd of commandsToRun) {
+  for (const cmd of preRemoveCommands)
     await Promise.resolve().then(() => exec(cmd.command, cmd.args)).catch(() => null)
-  }
 
   const removedFiles: string[] = []
   for (const filePath of existingFiles) {
     await fs.rm(filePath, { force: true })
     removedFiles.push(filePath)
   }
+
+  // Reload systemd only after the removed unit/timer files are deleted from disk.
+  for (const cmd of postRemoveCommands)
+    await Promise.resolve().then(() => exec(cmd.command, cmd.args)).catch(() => null)
 
   return ok({
     action: 'uninstalled',

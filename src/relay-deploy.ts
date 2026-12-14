@@ -169,9 +169,10 @@ function resolveDaemonEnvPath(env: NodeJS.ProcessEnv, homeOverride?: string): st
 
 /**
  * Deploys the Pulld relay Worker ONLY to the user's own Cloudflare account via local `wrangler`.
- * Generates a 32-byte random `PULLD_BRIDGE_SECRET`, pipes all secrets strictly via stdin to
- * `wrangler secret put`, deploys the Worker, and writes `PULLD_DAEMON_TOKEN` and `PULLD_RELAY_URL`
- * to `0o600` `~/.config/pulld/daemon.env` without ever echoing secrets to stdout or logs.
+ * Deploys the Worker first (so first-time Cloudflare Worker creation succeeds), generates a
+ * 32-byte random `PULLD_DAEMON_TOKEN`, pipes all secrets strictly via stdin to `wrangler secret put`,
+ * and writes `PULLD_DAEMON_TOKEN` and `PULLD_RELAY_URL` to `0o600` `~/.config/pulld/daemon.env`
+ * without ever echoing secrets to stdout or logs.
  */
 export async function deploySelfHostedRelay(
   options: DeploySelfHostedRelayOptions = {},
@@ -216,15 +217,16 @@ export async function deploySelfHostedRelay(
   const relayDir = relayDirRes.value
 
   const daemonEnvPath = resolveDaemonEnvPath(env, options.homeDir)
-  const secretsToSet: string[] = ['PULLD_BRIDGE_SECRET']
+  // relay/src/index.ts `daemonSecret()` prefers PULLD_DAEMON_TOKEN over legacy PULLD_BRIDGE_SECRET.
+  const secretsToSet: string[] = ['PULLD_DAEMON_TOKEN']
   if (allowedOwners.length > 0)
     secretsToSet.push('PULLD_OIDC_ALLOWED_OWNERS')
   if (allowedRepos.length > 0)
     secretsToSet.push('PULLD_OIDC_ALLOWED_REPOS')
 
   const plannedCommands = [
-    ...secretsToSet.map(secretName => `wrangler secret put ${secretName} --name ${workerName}`),
     `wrangler deploy --name ${workerName}`,
+    ...secretsToSet.map(secretName => `wrangler secret put ${secretName} --name ${workerName}`),
   ]
 
   if (options.dryRun === true) {
@@ -275,17 +277,45 @@ export async function deploySelfHostedRelay(
     })
   }
 
+  // Deploy the Worker BEFORE putting secrets so first-time Cloudflare Worker creation succeeds.
+  const deployRes = await Promise.resolve().then(() => exec(
+    wranglerBin,
+    ['deploy', '--name', workerName],
+    { cwd: relayDir },
+  )).then(ok, (error: unknown) => err<TaskFailure>({
+    _tag: 'Transient',
+    message: `Failed to run wrangler deploy: ${error instanceof Error ? error.message : String(error)}`,
+  }))
+  if (deployRes._tag === 'Err')
+    return deployRes
+  if (deployRes.value.exitCode !== 0) {
+    const rawDetail = (deployRes.value.stderr || deployRes.value.stdout).trim() || `exit code ${deployRes.value.exitCode}`
+    return err({
+      _tag: 'Permanent',
+      message: `wrangler deploy failed: ${rawDetail}`,
+    })
+  }
+
+  const combinedOutput = `${deployRes.value.stdout}\n${deployRes.value.stderr}`
+  const relayUrl = parseDeployedWorkersDevUrl(combinedOutput, workerName)
+  if (!relayUrl) {
+    return err({
+      _tag: 'Permanent',
+      message: `wrangler deploy succeeded but did not emit a https://${workerName}.<subaccount>.workers.dev URL.`,
+    })
+  }
+
   const generateSecret = options.generateSecret ?? (() => randomBytes(32).toString('hex'))
-  const bridgeSecret = generateSecret().trim()
-  if (!/^[a-f0-9]{32,128}$/i.test(bridgeSecret)) {
+  const daemonToken = generateSecret().trim()
+  if (!/^[a-f0-9]{32,128}$/i.test(daemonToken)) {
     return err({
       _tag: 'Configuration',
-      message: 'Generated PULLD_BRIDGE_SECRET failed entropy format validation.',
+      message: 'Generated PULLD_DAEMON_TOKEN failed entropy format validation.',
     })
   }
 
   const secretPayloads: Array<{ name: string, value: string }> = [
-    { name: 'PULLD_BRIDGE_SECRET', value: bridgeSecret },
+    { name: 'PULLD_DAEMON_TOKEN', value: daemonToken },
   ]
   if (allowedOwners.length > 0)
     secretPayloads.push({ name: 'PULLD_OIDC_ALLOWED_OWNERS', value: allowedOwners.join(',') })
@@ -299,7 +329,7 @@ export async function deploySelfHostedRelay(
       { cwd: relayDir, input: item.value },
     )).then(ok, (error: unknown) => err<TaskFailure>({
       _tag: 'Transient',
-      message: `Failed to run wrangler secret put ${item.name}: ${scrubRelaySecret(error instanceof Error ? error.message : String(error), bridgeSecret)}`,
+      message: `Failed to run wrangler secret put ${item.name}: ${scrubRelaySecret(error instanceof Error ? error.message : String(error), daemonToken)}`,
     }))
     if (putRes._tag === 'Err')
       return putRes
@@ -307,43 +337,16 @@ export async function deploySelfHostedRelay(
       const rawDetail = (putRes.value.stderr || putRes.value.stdout).trim() || `exit code ${putRes.value.exitCode}`
       return err({
         _tag: 'Permanent',
-        message: `wrangler secret put ${item.name} failed: ${scrubRelaySecret(rawDetail, bridgeSecret)}`,
+        message: `wrangler secret put ${item.name} failed: ${scrubRelaySecret(rawDetail, daemonToken)}`,
       })
     }
-  }
-
-  const deployRes = await Promise.resolve().then(() => exec(
-    wranglerBin,
-    ['deploy', '--name', workerName],
-    { cwd: relayDir },
-  )).then(ok, (error: unknown) => err<TaskFailure>({
-    _tag: 'Transient',
-    message: `Failed to run wrangler deploy: ${scrubRelaySecret(error instanceof Error ? error.message : String(error), bridgeSecret)}`,
-  }))
-  if (deployRes._tag === 'Err')
-    return deployRes
-  if (deployRes.value.exitCode !== 0) {
-    const rawDetail = (deployRes.value.stderr || deployRes.value.stdout).trim() || `exit code ${deployRes.value.exitCode}`
-    return err({
-      _tag: 'Permanent',
-      message: `wrangler deploy failed: ${scrubRelaySecret(rawDetail, bridgeSecret)}`,
-    })
-  }
-
-  const combinedOutput = `${deployRes.value.stdout}\n${deployRes.value.stderr}`
-  const relayUrl = parseDeployedWorkersDevUrl(combinedOutput, workerName)
-  if (!relayUrl) {
-    return err({
-      _tag: 'Permanent',
-      message: `wrangler deploy succeeded but did not emit a https://${workerName}.<subaccount>.workers.dev URL.`,
-    })
   }
 
   const envWriteRes = await upsertDaemonEnvFile({
     envFilePath: daemonEnvPath,
     entries: {
       PULLD_RELAY_URL: relayUrl,
-      PULLD_DAEMON_TOKEN: bridgeSecret,
+      PULLD_DAEMON_TOKEN: daemonToken,
     },
     fs,
     overwriteKeys: true,
