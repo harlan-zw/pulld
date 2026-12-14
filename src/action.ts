@@ -2368,13 +2368,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const prConformanceOptions = typeof repoConfig.prConformance === 'object' && repoConfig.prConformance !== null
     ? repoConfig.prConformance
     : undefined
+  const templateBaseRef = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha ?? effectivePolicyBaseRef ?? options.baseRef
+  const loadLocalPrTemplatePinned = async (): Promise<string | null> => {
+    if (!options.workspaceDir)
+      return null
+    // On PR jobs, never fall back to reading an unpinned PR head checkout template.
+    if (isPrPreFlight && !templateBaseRef)
+      return null
+    return loadRepoPrTemplate(options.workspaceDir, templateBaseRef, prConformanceOptions?.template)
+  }
   let resolvedPrTemplateText: string | null | undefined
   const resolveEffectivePrTemplateText = async (): Promise<string | null> => {
     if (resolvedPrTemplateText !== undefined)
       return resolvedPrTemplateText
-    const localTemplate = options.workspaceDir
-      ? await loadRepoPrTemplate(options.workspaceDir, options.baseRef, prConformanceOptions?.template)
-      : null
+    const localTemplate = await loadLocalPrTemplatePinned()
     if (localTemplate !== null) {
       resolvedPrTemplateText = localTemplate
       return localTemplate
@@ -2512,7 +2519,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (allowedOutputs.includes('propose_patch') && options.requirePatchTargetPrNumber === undefined) {
     const templateText = repoConfig.prConformance
       ? await resolveEffectivePrTemplateText()
-      : (options.workspaceDir ? await loadRepoPrTemplate(options.workspaceDir, options.baseRef) : null)
+      : await loadLocalPrTemplatePinned()
     const effectiveTemplate = templateText && templateText.trim().length > 0
       ? templateText.trim()
       : (repoConfig.prConformance ? PR_CONFORMANCE_DEFAULT_TEMPLATE : null)
@@ -3713,7 +3720,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         return
       }
 
-      if (repoConfig.prConformance && patch.targetPrNumber === undefined) {
+      const isDirectPush = patch.targetPrNumber !== undefined && batchPatchPolicy.allowPushToPrBranch
+      if (repoConfig.prConformance && !isDirectPush) {
         const templateText = await resolveEffectivePrTemplateText()
         const conformance = checkPrConformance({
           title: patch.title,

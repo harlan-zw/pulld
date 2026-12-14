@@ -4402,6 +4402,125 @@ describe('pulld action v1', () => {
     expect(verifyCommandCalls).toBe(1)
     expect(publishedPatches).toHaveLength(1)
     expect(publishedPatches[0]).toMatchObject({ type: 'propose_patch', body: conformingOrgBody })
+
+    // 3. Patch with targetPrNumber when allowPushToPrBranch is false falls back to opening a PR and MUST still be conformance-checked
+    const fallbackVerifyResults: Array<{ round: number, passed: boolean, outputTail: string }> = []
+    const fallbackRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: baseSha,
+      eventName: 'schedule',
+      prompt: 'Propose patch targeting PR while direct push is disabled.',
+      allowedOutputs: ['propose_patch', 'comment'],
+      allowPushToPrBranch: false,
+      verifyCommand: 'pnpm test',
+      maxVerifyRounds: 1,
+      workspaceDir: wsDir,
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: scheduleFetch,
+      runVerify: async () => ({ passed: true, output: 'ok' }),
+      publisher: {
+        publish: async () => ok({ type: 'propose_patch', branch: 'pulld/fallback', prNumber: 661, created: true, draft: false }),
+        publishAll: async () => ok([{ type: 'propose_patch', branch: 'pulld/fallback', prNumber: 661, created: true, draft: false }]),
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        const originalSend = sock.send.bind(sock)
+        sock.send = (data: string) => {
+          originalSend(data)
+          const parsed = JSON.parse(data) as Record<string, unknown>
+          if (parsed._tag === 'ClientVerifyResult') {
+            fallbackVerifyResults.push({
+              round: Number(parsed.round),
+              passed: Boolean(parsed.passed),
+              outputTail: String(parsed.outputTail ?? ''),
+            })
+          }
+        }
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-fallback-conf'
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 1,
+              ts: 1,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'propose_patch',
+                targetPrNumber: 659,
+                title: 'Bad title.',
+                body: 'No template headings.',
+                diff: simpleDiff,
+                branchName: 'pulld/fallback',
+                draft: false,
+              },
+            },
+          })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(fallbackRes._tag).toBe('Ok')
+    expect(fallbackVerifyResults).toHaveLength(1)
+    expect(fallbackVerifyResults[0]?.passed).toBe(false)
+    expect(fallbackVerifyResults[0]?.outputTail).toContain('PR conformance check failed:')
+
+    // 4. pr_review pins template reads to verified base commit and ignores tampered working-tree PR templates
+    await mkdir(join(wsDir, '.github'), { recursive: true })
+    await writeFile(join(wsDir, '.github', 'PULL_REQUEST_TEMPLATE.md'), '## Tampered Head Template\n', 'utf8')
+    let pinnedSubmittedPrompt = ''
+    const pinnedFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (url === 'https://relay.pulld.dev/v1/jobs' && method === 'POST') {
+        pinnedSubmittedPrompt = String(body?.prompt ?? '')
+        return new Response(JSON.stringify({ id: String(body?.id ?? 'job-pinned-tpl'), state: 'queued' }), { status: 201 })
+      }
+      return reviewFetch(input, init)
+    }) as unknown as typeof globalThis.fetch
+    const pinnedReviewRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      eventName: 'pull_request',
+      eventPayload: {
+        action: 'opened',
+        pull_request: {
+          number: 659,
+          title: 'perf(d1): index auth sweeps and onboarding drip lookups',
+          body: 'Freeform body without template.',
+          user: { login: 'harlan-github-agent[bot]' },
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        },
+      },
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+      workspaceDir: wsDir,
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: pinnedFetch,
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-pinned-tpl'
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 659, event: 'COMMENT', body: '', comments: [], findings: [] } } })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(pinnedReviewRes._tag).toBe('Ok')
+    expect(pinnedSubmittedPrompt).not.toContain('Tampered Head Template')
+    expect(pinnedSubmittedPrompt).toContain('or delete this section if there is no issue')
   })
 
   it('writes details_url and scrubbed collapsible Agent trace to Check Run output.text, step summary, and review footer', async () => {

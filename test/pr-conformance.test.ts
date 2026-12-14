@@ -452,6 +452,12 @@ describe('org template, bot conformance, and propose_patch instructions', () => 
     expect(disclosure).toBe(
       '> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description. [AI policy](https://harlanzw.com/blog/ai-in-open-source).',
     )
+    expect(formatPrPatchDisclosure({ policyUrl: 'https://user:secret@harlanzw.com/policy' })).toBe(
+      '> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description.',
+    )
+    expect(formatPrPatchDisclosure({ policyUrl: 'http://harlanzw.com/policy' })).toBe(
+      '> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description.',
+    )
 
     const instructions = formatPrPatchPromptInstructions({
       template: ORG_TEMPLATE,

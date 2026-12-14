@@ -700,7 +700,7 @@ function sanitizePolicyUrl(raw: string | undefined): string | undefined {
     return undefined
   try {
     const parsed = new URL(trimmed)
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
+    if (parsed.protocol !== 'https:' || parsed.username.length > 0 || parsed.password.length > 0)
       return undefined
     return parsed.toString()
   }

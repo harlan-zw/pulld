@@ -816,16 +816,21 @@ describe('prepareJobSandbox', () => {
     }
   })
 
-  it('projects permitted symlinked skill directories while rejecting symlinks to forbidden host paths', async () => {
+  it('projects permitted symlinked skill directories while rejecting symlinks to forbidden or outside-root host paths', async () => {
     const hostRoot = await mkdtemp(join(tmpdir(), 'pulld-symlink-skills-'))
     const storeSkill = join(hostRoot, 'store', 'pull-request-summary')
+    const outsideFile = join(hostRoot, 'outside-private.md')
     const skillsLinkDir = join(hostRoot, 'linked-skills')
     const allowedLink = join(skillsLinkDir, 'pull-request-summary')
     const forbiddenLink = join(skillsLinkDir, 'etc-escape')
 
-    await mkdir(storeSkill, { recursive: true })
+    await mkdir(join(storeSkill, 'references'), { recursive: true })
     await mkdir(skillsLinkDir, { recursive: true })
+    await writeFile(outsideFile, 'private host note\n', 'utf8')
     await writeFile(join(storeSkill, 'SKILL.md'), '---\nname: pull-request-summary\ndescription: PR body skill.\n---\n', 'utf8')
+    await writeFile(join(storeSkill, 'references', 'real.md'), 'in-root reference\n', 'utf8')
+    await symlink(join(storeSkill, 'references', 'real.md'), join(storeSkill, 'in-root-link.md'))
+    await symlink(outsideFile, join(storeSkill, 'outside-link.md'))
     await symlink(storeSkill, allowedLink)
     await symlink('/etc', forbiddenLink)
 
@@ -844,6 +849,8 @@ describe('prepareJobSandbox', () => {
 
     try {
       expect(existsSync(join(result.value.paths.agentConfigDir, 'skills/pull-request-summary/SKILL.md'))).toBe(true)
+      expect(existsSync(join(result.value.paths.agentConfigDir, 'skills/pull-request-summary/in-root-link.md'))).toBe(true)
+      expect(existsSync(join(result.value.paths.agentConfigDir, 'skills/pull-request-summary/outside-link.md'))).toBe(false)
       expect(existsSync(join(result.value.paths.agentConfigDir, 'skills/etc-escape'))).toBe(false)
     }
     finally {

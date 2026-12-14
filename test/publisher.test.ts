@@ -550,6 +550,32 @@ describe('createSafeOutputsPublisher', () => {
     })
     expect(existingDisclosureRes._tag).toBe('Ok')
     expect(createdBodies[1]?.match(/🤖 AI disclosure:/g)).toHaveLength(1)
+
+    const scrubbedPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      policyUrl: 'https://user:supersecret@harlanzw.com/policy',
+      privateDetails: ['secret-host.internal'],
+      identity: {
+        disclosure: '> 🤖 AI disclosure: ran on secret-host.internal',
+      },
+      workspaceDir: '/tmp/fake-repo',
+      baseRef: 'origin/main',
+      fetch: mockFetch,
+      runGit: async () => ok(''),
+    })
+    const scrubbedRes = await scrubbedPublisher.publish({
+      type: 'propose_patch',
+      branchName: 'scrub-disclosure',
+      title: 'fix: scrub disclosure',
+      body: '### 📚 Description\n\nKeeps disclosures clean.',
+      diff: CLEAN_DIFF,
+      draft: false,
+    })
+    expect(scrubbedRes._tag).toBe('Ok')
+    expect(createdBodies[2]).not.toContain('secret-host.internal')
+    expect(createdBodies[2]).not.toContain('supersecret')
   })
 
   it('validates upsert_issue proposals, normalizes stateKey to lowercase, enforces allowedStateKey, and clamps untrusted outputs', () => {

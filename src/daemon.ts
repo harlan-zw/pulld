@@ -1263,17 +1263,20 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
       const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
       const clampedDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, clampedTools, job.trustTier)
-      const operatorExtraRules = job.trustTier === 'trusted'
-        ? formatOperatorContextPrompt(await loadOperatorSandboxContext(sandbox.paths.agentConfigDir))
-        : undefined
-      const systemPrompt = buildSystemPrompt(
-        job,
-        clampedOutputs,
-        clampedTools,
-        clampedDescriptors,
-        job.limits.maxToolCalls,
-        operatorExtraRules || undefined,
-      )
+      const buildJobSystemPrompt = async (agentConfigDir: string): Promise<string> => {
+        const operatorExtraRules = job.trustTier === 'trusted'
+          ? formatOperatorContextPrompt(await loadOperatorSandboxContext(agentConfigDir))
+          : undefined
+        return buildSystemPrompt(
+          job,
+          clampedOutputs,
+          clampedTools,
+          clampedDescriptors,
+          job.limits.maxToolCalls,
+          operatorExtraRules || undefined,
+        )
+      }
+      let systemPrompt = await buildJobSystemPrompt(sandbox.paths.agentConfigDir)
       const maxVerifyRounds = job.limits.maxVerifyRounds ?? 0
 
       if (job.trustTier === 'trusted' && clampedTools.length > 0)
@@ -1415,6 +1418,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                 }
                 sandbox = freshSandboxResult.value
                 entry.workspaceDir = sandbox.paths.workspaceDir
+                systemPrompt = await buildJobSystemPrompt(sandbox.paths.agentConfigDir)
 
                 triedDrivers.add(nextDriver.id)
                 activeDriver = nextDriver

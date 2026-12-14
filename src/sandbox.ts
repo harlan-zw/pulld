@@ -736,6 +736,7 @@ const MAX_PROJECTED_TREE_FILES = 500
 async function copyPermittedTree(
   sourcePath: string,
   destPath: string,
+  approvedRoot: string,
   state: { filesCopied: number, visitedDirs: Set<string> },
   depth = 0,
 ): Promise<void> {
@@ -747,7 +748,7 @@ async function copyPermittedTree(
     return
   if (info.isSymbolicLink()) {
     const resolvedLink = await realpath(sourcePath).catch(() => null)
-    if (!resolvedLink || !isPermittedHostPath(resolvedLink))
+    if (!resolvedLink || !isPermittedHostPath(resolvedLink) || !validateGuardPath(approvedRoot, resolvedLink))
       return
     effectiveSource = resolvedLink
     info = await stat(resolvedLink).catch(() => null)
@@ -774,7 +775,7 @@ async function copyPermittedTree(
       const childSource = join(effectiveSource, entryName)
       if (!isPermittedHostPath(childSource))
         continue
-      await copyPermittedTree(childSource, join(destPath, entryName), state, depth + 1)
+      await copyPermittedTree(childSource, join(destPath, entryName), approvedRoot, state, depth + 1)
     }
   }
 }
@@ -805,7 +806,7 @@ async function projectHostPaths(
     const base = basename(resolvedSource)
     const uniqueName = usedNames.has(base) ? `${i}-${base}` : base
     usedNames.add(uniqueName)
-    await copyPermittedTree(realSource, join(destRoot, uniqueName), state, 0)
+    await copyPermittedTree(realSource, join(destRoot, uniqueName), realSource, state, 0)
   }
 }
 
