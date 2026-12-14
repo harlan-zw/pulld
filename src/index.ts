@@ -60,6 +60,8 @@ export type {
   BuiltinAutomationRoutineName,
   BuiltinAutomationToolDefinition,
 } from './automations/index.ts'
+export { matchCodeownersForPath, matchCodeownersForPaths, parseCodeowners } from './codeowners.ts'
+export type { CodeownersRule } from './codeowners.ts'
 export { DEFAULT_DRAIN_TIMEOUT_MS, startPulldDaemon } from './daemon.ts'
 export type { PulldDaemonHandle, PulldDaemonOptions, PulldDaemonStopOptions } from './daemon.ts'
 export {
@@ -124,6 +126,8 @@ export type {
   LocalReviewResult,
   ParsedReviewTarget,
 } from './local-review.ts'
+export { applyOrgPulldPolicy, fetchOrgDefaultPulldConfig } from './org-policy.ts'
+export type { OrgPulldPolicyFetchResult } from './org-policy.ts'
 export {
   collectGitHubOutcomeRecords,
   computeDxFunnelMetrics,

@@ -112,9 +112,15 @@ import { detectCheckedControls, renderWorkingReviewComment } from './interactive
 import { resolvePulldLicense } from './license.ts'
 import {
   checkPrConformance,
+  DISCLOSURE_LINE_PATTERN,
+  fetchCommunityProfilePrTemplate,
   formatPrConformancePromptInstructions,
+  formatPrPatchDisclosure,
+  formatPrPatchPromptInstructions,
   isPrConformanceAuthorAllowed,
   loadRepoPrTemplate,
+  PR_CONFORMANCE_DEFAULT_TEMPLATE,
+  resolvePrConformanceAuthors,
 } from './pr-conformance.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
@@ -784,7 +790,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   })
   const githubRest = githubHelper.request
 
+  const isDedicatedBotLogin = (login: string): boolean => {
+    const normalized = login.trim().toLowerCase()
+    return normalized.endsWith('[bot]') && normalized !== 'github-actions[bot]'
+  }
   let resolvedIdentity: PublisherIdentity | undefined = options.identity
+  let resolvedIdentityIsVerifiedBot = Boolean(
+    options.identity?.actorLogin && isDedicatedBotLogin(options.identity.actorLogin),
+  )
   let botIdentityLookupAttempted = false
   const ensureBotIdentityResolved = async (): Promise<void> => {
     if (botIdentityLookupAttempted)
@@ -804,6 +817,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(resolvedIdentity ?? {}),
             actorLogin,
           }
+          resolvedIdentityIsVerifiedBot = isDedicatedBotLogin(actorLogin)
         }
       }
       return
@@ -819,6 +833,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(options.identity ?? {}),
           actorLogin: login,
         }
+        resolvedIdentityIsVerifiedBot = userObj?.type === 'Bot' && isDedicatedBotLogin(login)
       }
     }
     // Best-effort: GITHUB_TOKEN installation tokens cannot call /user and default to github-actions[bot].
@@ -1964,6 +1979,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let verifiedReviewInputs = false
   let effectiveModelTier: ModelTier | undefined
   let allowedPrConformanceAuthors: readonly string[] | undefined
+  let allowImplicitOwnedPatchPrConformance = false
   const agentTrace: AgentTraceEntry[] = []
   let agentTraceBytes = 0
   const isPrPreFlight = trigger === 'pr_review'
@@ -2376,8 +2392,49 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
-  // Owner-only PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, non-break-glass, and non-conforming.
+  const prConformanceOptions = typeof repoConfig.prConformance === 'object' && repoConfig.prConformance !== null
+    ? repoConfig.prConformance
+    : undefined
+  const templateBaseRef = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha ?? effectivePolicyBaseRef ?? options.baseRef
+  const loadLocalPrTemplatePinned = async (): Promise<string | null> => {
+    if (!options.workspaceDir)
+      return null
+    // On PR jobs, never fall back to reading an unpinned PR head checkout template.
+    if (isPrPreFlight && !templateBaseRef)
+      return null
+    return loadRepoPrTemplate(options.workspaceDir, templateBaseRef, prConformanceOptions?.template)
+  }
+  let resolvedPrTemplateText: string | null | undefined
+  const resolveEffectivePrTemplateText = async (): Promise<string | null> => {
+    if (resolvedPrTemplateText !== undefined)
+      return resolvedPrTemplateText
+    const localTemplate = await loadLocalPrTemplatePinned()
+    if (localTemplate !== null) {
+      resolvedPrTemplateText = localTemplate
+      return localTemplate
+    }
+    if (hasGitHubAuth) {
+      const communityTemplate = await fetchCommunityProfilePrTemplate({
+        owner: parsedRepo.value.owner,
+        repo: parsedRepo.value.name,
+        ...(options.githubApiUrl ? { apiBaseUrl: options.githubApiUrl } : {}),
+        request: async (apiPath) => {
+          const res = await githubRest('read', apiPath)
+          return res._tag === 'Ok' ? { ok: true, data: res.value.data } : { ok: false }
+        },
+      })
+      if (communityTemplate !== null) {
+        resolvedPrTemplateText = communityTemplate
+        return communityTemplate
+      }
+    }
+    resolvedPrTemplateText = null
+    return null
+  }
+
+  // Owner/bot PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, non-break-glass, and non-conforming.
   if (trigger === 'pr_review' && trustTier === 'trusted' && effectivePrNumber !== undefined && repoConfig.prConformance && !breakGlassRelaxNonEssential) {
+    await ensureBotIdentityResolved()
     const payloadPrUser = githubObject(payloadPr?.user)
     let prAuthor = typeof payloadPrUser?.login === 'string' && payloadPrUser.login.trim().length > 0
       ? payloadPrUser.login.trim()
@@ -2394,19 +2451,33 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         : typeof effectiveContextJson?.prBody === 'string'
           ? effectiveContextJson.prBody
           : undefined
-    const payloadHeadRepo = githubObject(githubObject(payloadPr?.head)?.repo)
+    const payloadPrHead = githubObject(payloadPr?.head)
+    const payloadHeadRepo = githubObject(payloadPrHead?.repo)
     const payloadHeadFullName = typeof payloadHeadRepo?.full_name === 'string' ? payloadHeadRepo.full_name.trim() : ''
+    let prHeadRef = typeof payloadPrHead?.ref === 'string' && payloadPrHead.ref.trim().length > 0
+      ? payloadPrHead.ref.trim()
+      : undefined
+    let prRecordForOwnership: Record<string, unknown> | undefined = payloadPr ?? undefined
     let isForkPr = payloadHeadFullName.length > 0 && payloadHeadFullName.toLowerCase() !== options.repository.toLowerCase()
 
-    if (!isForkPr && hasGitHubAuth && (prAuthor === undefined || prTitle === undefined || prBody === undefined)) {
+    const needsBotOwnershipMeta = Boolean(
+      prAuthor
+      && isDedicatedBotLogin(prAuthor)
+      && (prHeadRef === undefined || typeof payloadPrHead?.sha !== 'string'),
+    )
+    if (!isForkPr && hasGitHubAuth && (prAuthor === undefined || prTitle === undefined || prBody === undefined || needsBotOwnershipMeta)) {
       const prMetaRes = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
       if (prMetaRes._tag === 'Ok') {
         const fetchedPr = githubObject(prMetaRes.value.data)
         if (fetchedPr) {
-          const fetchedHeadRepo = githubObject(githubObject(fetchedPr.head)?.repo)
+          prRecordForOwnership = fetchedPr
+          const fetchedHead = githubObject(fetchedPr.head)
+          const fetchedHeadRepo = githubObject(fetchedHead?.repo)
           const fetchedHeadFullName = typeof fetchedHeadRepo?.full_name === 'string' ? fetchedHeadRepo.full_name.trim() : ''
           if (fetchedHeadFullName && fetchedHeadFullName.toLowerCase() !== options.repository.toLowerCase())
             isForkPr = true
+          if (typeof fetchedHead?.ref === 'string' && fetchedHead.ref.trim().length > 0)
+            prHeadRef = fetchedHead.ref.trim()
           if (prAuthor === undefined) {
             const fetchedUser = githubObject(fetchedPr.user)
             if (typeof fetchedUser?.login === 'string' && fetchedUser.login.trim().length > 0)
@@ -2427,24 +2498,38 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
 
-    if (!isForkPr && prTitle !== undefined && isPrConformanceAuthorAllowed(prAuthor, parsedRepo.value.owner, repoConfig.prConformance)) {
+    const authorAllowedByList = isPrConformanceAuthorAllowed(prAuthor, parsedRepo.value.owner, repoConfig.prConformance)
+    const hasExplicitConformanceAuthors = typeof repoConfig.prConformance === 'object'
+      && Array.isArray(repoConfig.prConformance.authors)
+      && repoConfig.prConformance.authors.length > 0
+    const authorAllowedAsOwnedPatchPr = !authorAllowedByList
+      && !hasExplicitConformanceAuthors
+      && resolvedIdentityIsVerifiedBot
+      && Boolean(prAuthor && isDedicatedBotLogin(prAuthor))
+      && prRecordForOwnership !== undefined
+      && prHeadRef !== undefined
+      && isAuthorizedExistingPatchPr(prRecordForOwnership, {
+        repository: options.repository,
+        branchName: prHeadRef,
+      }, getTrustOptions())
+    if (!isForkPr && prTitle !== undefined && (authorAllowedByList || authorAllowedAsOwnedPatchPr)) {
       const resolvedPrBody = prBody ?? ''
-      const templateText = options.workspaceDir
-        ? await loadRepoPrTemplate(options.workspaceDir, options.baseRef)
-        : null
+      const templateText = await resolveEffectivePrTemplateText()
       const conformance = checkPrConformance({
         title: prTitle,
         body: resolvedPrBody,
         templateText,
+        ...(prConformanceOptions?.conventionalTitle !== undefined ? { conventionalTitle: prConformanceOptions.conventionalTitle } : {}),
+        ...(prConformanceOptions?.forbidVerificationSection !== undefined ? { forbidVerificationSection: prConformanceOptions.forbidVerificationSection } : {}),
       })
       if (!conformance.conforms) {
         if (!allowedOutputs.includes('update_pr'))
           allowedOutputs = [...allowedOutputs, 'update_pr']
-        allowedPrConformanceAuthors = repoConfig.prConformance === true
-          ? [parsedRepo.value.owner]
-          : (repoConfig.prConformance.authors && repoConfig.prConformance.authors.length > 0
-              ? repoConfig.prConformance.authors
-              : [parsedRepo.value.owner])
+        allowedPrConformanceAuthors = resolvePrConformanceAuthors(
+          parsedRepo.value.owner,
+          repoConfig.prConformance,
+        )
+        allowImplicitOwnedPatchPrConformance = authorAllowedAsOwnedPatchPr
         effectiveContextJson = {
           ...(effectiveContextJson ?? {}),
           prConformance: {
@@ -2457,15 +2542,54 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             currentBody: resolvedPrBody,
           },
         }
+        const identityConformanceDisclosure = resolvedIdentity?.disclosure && DISCLOSURE_LINE_PATTERN.test(resolvedIdentity.disclosure)
+          ? resolvedIdentity.disclosure.trim()
+          : undefined
+        const customConformanceDisclosure = prConformanceOptions?.disclosure?.trim()
+        const conformanceDisclosure = customConformanceDisclosure
+          || (effectivePolicyUrl
+            ? formatPrPatchDisclosure({
+                ...(identityConformanceDisclosure ? { disclosure: identityConformanceDisclosure } : {}),
+                policyUrl: effectivePolicyUrl,
+              })
+            : identityConformanceDisclosure)
         effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${formatPrConformancePromptInstructions({
           prNumber: effectivePrNumber,
           title: prTitle,
           body: resolvedPrBody,
           violations: conformance.violations,
           template: conformance.effectiveTemplate,
+          ...(conformanceDisclosure ? { disclosure: conformanceDisclosure } : {}),
+          ...(prConformanceOptions?.conventionalTitle !== undefined ? { conventionalTitle: prConformanceOptions.conventionalTitle } : {}),
+          ...(prConformanceOptions?.forbidVerificationSection !== undefined ? { forbidVerificationSection: prConformanceOptions.forbidVerificationSection } : {}),
         })}`
         log(`[pulld] system: PR #${effectivePrNumber} failed ${conformance.violations.length} PR conformance check(s); enabling update_pr.`)
       }
+    }
+  }
+
+  // For jobs that open or update PRs via `propose_patch` (excluding direct-push repair jobs),
+  // supply the effective PR template and description contract so opened PRs conform on first publish.
+  if (allowedOutputs.includes('propose_patch') && options.requirePatchTargetPrNumber === undefined) {
+    const templateText = repoConfig.prConformance
+      ? await resolveEffectivePrTemplateText()
+      : await loadLocalPrTemplatePinned()
+    const effectiveTemplate = templateText && templateText.trim().length > 0
+      ? templateText.trim()
+      : (repoConfig.prConformance ? PR_CONFORMANCE_DEFAULT_TEMPLATE : null)
+    if (effectiveTemplate !== null) {
+      const identityDisclosure = resolvedIdentity?.disclosure && DISCLOSURE_LINE_PATTERN.test(resolvedIdentity.disclosure)
+        ? resolvedIdentity.disclosure.trim()
+        : undefined
+      const configuredDisclosure = prConformanceOptions?.disclosure ?? identityDisclosure
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${formatPrPatchPromptInstructions({
+        template: effectiveTemplate,
+        ...(configuredDisclosure ? { disclosure: configuredDisclosure } : {}),
+        ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
+        ...(effectiveIssueNumber !== undefined ? { issueNumber: effectiveIssueNumber } : {}),
+        ...(prConformanceOptions?.conventionalTitle !== undefined ? { conventionalTitle: prConformanceOptions.conventionalTitle } : {}),
+        ...(prConformanceOptions?.forbidVerificationSection !== undefined ? { forbidVerificationSection: prConformanceOptions.forbidVerificationSection } : {}),
+      })}`
     }
   }
 
@@ -3816,6 +3940,28 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         return
       }
 
+      const isDirectPush = patch.targetPrNumber !== undefined && batchPatchPolicy.allowPushToPrBranch
+      if (repoConfig.prConformance && !isDirectPush) {
+        const templateText = await resolveEffectivePrTemplateText()
+        const conformance = checkPrConformance({
+          title: patch.title,
+          body: patch.body,
+          templateText,
+          ...(prConformanceOptions?.conventionalTitle !== undefined ? { conventionalTitle: prConformanceOptions.conventionalTitle } : {}),
+          ...(prConformanceOptions?.forbidVerificationSection !== undefined ? { forbidVerificationSection: prConformanceOptions.forbidVerificationSection } : {}),
+        })
+        if (!conformance.conforms) {
+          const violationList = conformance.violations
+            .map(violation => `- [${violation.field}:${violation.code}] ${violation.message}`)
+            .join('\n')
+          const message = resolvedBatch.length === 1
+            ? `PR conformance check failed:\n${violationList}\nFix the propose_patch title and body to match the repository PR template.`
+            : `Patch ${i + 1} ("${patch.title}") failed PR conformance check:\n${violationList}\nFix the propose_patch title and body to match the repository PR template.`
+          failVerifyRound(message)
+          return
+        }
+      }
+
       if (!options.workspaceDir) {
         failVerifyRound('Cannot run verify command without workspaceDir.', { retryable: false })
         return
@@ -4965,6 +5111,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
         ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
+        ...(allowImplicitOwnedPatchPrConformance ? { allowImplicitOwnedPatchPrConformance: true } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
         ...(publisherBaseSha ? { baseSha: publisherBaseSha } : {}),

@@ -1,13 +1,15 @@
 import type { GovernanceCiStatus, RequiredContextsRead } from './action/router.ts'
+import type { CodeownersRule } from './codeowners.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
 import type { CircuitBreakerPolicy, CircuitBreakerStatus, DxFunnelMetrics, OutcomeRecord } from './outcomes.ts'
 import type { EaseTier } from './presets/merge-risk.ts'
 import type { CiEvidenceStatus, WorthTier } from './presets/scoring.ts'
 import type { TrustedStateAuthorOptions } from './publisher.ts'
-import type { NeedsYouPullRequestInput } from './repo-policy.ts'
+import type { NeedsYouPullRequestInput, RepoPulldConfig } from './repo-policy.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { fetchHeadCiStatus, fetchRequiredContexts } from './action/state.ts'
+import { matchCodeownersForPaths, parseCodeowners } from './codeowners.ts'
 import {
   createGitHubAppAuth,
   githubId,
@@ -15,6 +17,7 @@ import {
   parseRepositoryName,
 } from './github-auth.ts'
 import { createGitHubRestHelper, mapGitHubPullRequestFiles } from './github.ts'
+import { applyOrgPulldPolicy, fetchOrgDefaultPulldConfig } from './org-policy.ts'
 import {
   collectGitHubOutcomeRecords,
   computeDxFunnelMetrics,
@@ -39,7 +42,14 @@ import { extractStatusHeadline, formatOverviewMarker } from './review-format.ts'
 import { err, ok } from './types.ts'
 
 const LEGACY_FLEET_DIGEST_MARKER = '<!-- pulld:state:fleet-digest -->'
+const FLEET_OWNER_DIGEST_MARKER_PREFIX = '<!-- pulld:state:fleet-needs-you:owner:'
 const FLEET_DIGEST_ISSUE_TITLE = 'Pulld Fleet Digest: Needs you'
+
+function formatOwnerDigestMarker(normalizedOwner: string): string {
+  // Lossless, bijective encoding safe inside HTML comments (never emits `--` or `>`).
+  const encoded = encodeURIComponent(normalizedOwner).replaceAll('-', '%2D')
+  return `${FLEET_OWNER_DIGEST_MARKER_PREFIX}${encoded} -->`
+}
 const STATE_MARKER_PREFIX = '<!-- pulld:state:'
 const DIGEST_CELL_MARKER_PATTERN = /<!--|-->/g
 const MAX_DIGEST_CELL_CHARS = 240
@@ -63,6 +73,12 @@ export interface FleetDigestOptions {
   /** Maximum paginated closed-PR pages fetched per repository during outcome collection (1..10, default 5). */
   outcomeMaxPages?: number
   circuitBreakerPolicy?: Partial<CircuitBreakerPolicy>
+  /** When true, load optional `<owner>/.github/.pulld.yaml` org defaults monotonically above each repo `.pulld.yaml`. */
+  inheritOrgPolicy?: boolean
+  /** When true (or when `ownerFilter` is set), load repository CODEOWNERS and group Needs-you PRs by owner. */
+  includeCodeowners?: boolean
+  /** Optional CODEOWNERS handle filter (e.g. `@org/team` or `@alice`) to scope the Needs-you list. */
+  ownerFilter?: string
   fetch?: typeof globalThis.fetch
   signal?: AbortSignal
 }
@@ -78,6 +94,8 @@ export interface FleetTrackingIssue {
 export interface FleetDigestResult {
   body: string
   needsYouPrs: NeedsYouPullRequestInput[]
+  /** Resolved CODEOWNERS handles keyed by `owner/repo#prNumber` when CODEOWNERS rules matched. */
+  prOwners?: Record<string, string[]>
   trackingIssues: FleetTrackingIssue[]
   warnings: string[]
   dxFunnel?: DxFunnelMetrics
@@ -166,15 +184,58 @@ function parseOverviewReviewComment(body: string): {
   }
 }
 
+function normalizeOwnerFilter(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim().toLowerCase()
+  if (!trimmed)
+    return undefined
+  if (trimmed.includes('@'))
+    return trimmed
+  return `@${trimmed}`
+}
+
+function renderOwnershipSection(
+  needsYouPrs: readonly NeedsYouPullRequestInput[],
+  prOwners: Readonly<Record<string, string[]>>,
+): string | undefined {
+  const byOwner = new Map<string, string[]>()
+  for (const pr of needsYouPrs) {
+    const key = `${pr.repo}#${pr.prNumber}`
+    const owners = prOwners[key]
+    if (!owners || owners.length === 0)
+      continue
+    const label = pr.url && isSafeHttpUrl(pr.url)
+      ? `[\`${cleanDigestCodeSpan(pr.repo)}#${pr.prNumber}\`](${pr.url})`
+      : `\`${cleanDigestCodeSpan(pr.repo)}#${pr.prNumber}\``
+    for (const owner of owners) {
+      const existing = byOwner.get(owner) ?? []
+      if (!existing.includes(label)) {
+        existing.push(label)
+        byOwner.set(owner, existing)
+      }
+    }
+  }
+  if (byOwner.size === 0)
+    return undefined
+  const rows = [...byOwner.entries()]
+    .sort((left, right) => right[1].length - left[1].length || left[0].localeCompare(right[0]))
+    .map(([owner, refs]) => `- \`${cleanDigestCodeSpan(owner)}\`: ${refs.join(', ')}`)
+  return ['### Code owners', '', ...rows].join('\n')
+}
+
 function renderFleetDigestWithExtras(
   needsYouPrs: readonly NeedsYouPullRequestInput[],
   trackingIssues: readonly FleetTrackingIssue[],
   warnings: readonly string[],
   updatedAt: string,
   outcomeHealthMarkdown?: string,
+  prOwners?: Readonly<Record<string, string[]>>,
 ): string {
   const baseBody = renderFleetNeedsYouDigest(needsYouPrs, { updatedAt })
   const extraSections: string[] = []
+
+  const ownershipMarkdown = prOwners ? renderOwnershipSection(needsYouPrs, prOwners) : undefined
+  if (ownershipMarkdown)
+    extraSections.push(ownershipMarkdown)
 
   if (outcomeHealthMarkdown)
     extraSections.push(outcomeHealthMarkdown)
@@ -319,13 +380,67 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
   }
 
   const needsYouPrs: NeedsYouPullRequestInput[] = []
+  const prOwners: Record<string, string[]> = {}
   const trackingIssues: FleetTrackingIssue[] = []
   const warnings: string[] = []
+  const normalizedOwnerFilter = normalizeOwnerFilter(options.ownerFilter)
+  const shouldInheritOrgPolicy = options.inheritOrgPolicy === true
+  const shouldResolveCodeowners = options.includeCodeowners === true || normalizedOwnerFilter !== undefined
+  const orgPolicyByOwner = new Map<string, RepoPulldConfig | null>()
+
+  const codeownersByRepoRef = new Map<string, CodeownersRule[]>()
+
+  const loadRepoCodeowners = async (repoPath: string, repo: string, baseRef?: string): Promise<CodeownersRule[]> => {
+    const cacheKey = `${repo.toLowerCase()}@${baseRef ?? ''}`
+    const cached = codeownersByRepoRef.get(cacheKey)
+    if (cached)
+      return cached
+
+    const refQuery = baseRef ? `?ref=${encodeURIComponent(baseRef)}` : ''
+    for (const candidate of ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS']) {
+      const res = await github.request('read', `${repoPath}/contents/${candidate}${refQuery}`, { repository: repo })
+      if (res._tag === 'Ok') {
+        const fileObj = githubObject(res.value.data)
+        if (typeof fileObj?.content === 'string') {
+          const decoded = Buffer.from(fileObj.content.replaceAll(/\s+/g, ''), 'base64').toString('utf8')
+          const parsed = parseCodeowners(decoded)
+          codeownersByRepoRef.set(cacheKey, parsed)
+          return parsed
+        }
+        codeownersByRepoRef.set(cacheKey, [])
+        return []
+      }
+      if (res.error.status === 404 || res.error.status === 403)
+        continue
+      warnings.push(`\`${repo}\`: failed to load ${candidate}${baseRef ? ` (${baseRef})` : ''} (${res.error.message})`)
+      codeownersByRepoRef.set(cacheKey, [])
+      return []
+    }
+    codeownersByRepoRef.set(cacheKey, [])
+    return []
+  }
 
   for (const repo of repos) {
     const parsedRepo = parseRepositoryName(repo)
     if (parsedRepo._tag === 'Err')
       continue
+    const ownerLower = parsedRepo.value.owner.toLowerCase()
+    if (shouldInheritOrgPolicy && !orgPolicyByOwner.has(ownerLower)) {
+      const orgRes = await fetchOrgDefaultPulldConfig({
+        owner: parsedRepo.value.owner,
+        github,
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      if (orgRes._tag === 'Found') {
+        orgPolicyByOwner.set(ownerLower, orgRes.config)
+      }
+      else {
+        orgPolicyByOwner.set(ownerLower, null)
+        if (orgRes._tag === 'Error')
+          warnings.push(`\`${orgRes.sourceRepo}\`: invalid org .pulld.yaml (${orgRes.message}); ignoring org defaults`)
+      }
+    }
+    const orgPolicy = shouldInheritOrgPolicy ? (orgPolicyByOwner.get(ownerLower) ?? null) : null
     const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
 
     let repoConfig = defaultRepoPulldConfig()
@@ -344,6 +459,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     else if (configRes.error.status !== 404) {
       warnings.push(`\`${repo}\`: failed to load .pulld.yaml (${configRes.error.message}); using balanced defaults`)
     }
+    repoConfig = applyOrgPulldPolicy(orgPolicy, repoConfig)
 
     const requiredContextsByBase = new Map<string, RequiredContextsRead>()
     const readHeadCiStatus = async (pr: Record<string, unknown>): Promise<CiEvidenceStatus> => {
@@ -434,6 +550,22 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
       })
 
       if (assessment.needsYou) {
+        const prBaseRefRaw = githubObject(pr.base)?.ref
+        const prBaseRef = typeof prBaseRefRaw === 'string' && prBaseRefRaw.trim().length > 0
+          ? prBaseRefRaw.trim()
+          : undefined
+        const codeownersRules = shouldResolveCodeowners
+          ? await loadRepoCodeowners(repoPath, repo, prBaseRef)
+          : []
+        const matchedOwners = matchCodeownersForPaths(codeownersRules, files.map(file => file.path))
+        if (
+          normalizedOwnerFilter !== undefined
+          && !matchedOwners.some(owner => owner.toLowerCase() === normalizedOwnerFilter)
+        ) {
+          continue
+        }
+        if (matchedOwners.length > 0)
+          prOwners[`${repo}#${prNumber}`] = matchedOwners
         const title = typeof pr.title === 'string' && pr.title.trim().length > 0 ? pr.title.trim() : undefined
         const url = typeof pr.html_url === 'string' && pr.html_url.trim().length > 0 ? pr.html_url.trim() : undefined
         needsYouPrs.push({
@@ -457,8 +589,13 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
             continue
           if (!issue.body.includes(STATE_MARKER_PREFIX))
             continue
-          if (issue.body.includes(FLEET_NEEDS_YOU_MARKER) || issue.body.includes(LEGACY_FLEET_DIGEST_MARKER))
+          if (
+            issue.body.includes(FLEET_NEEDS_YOU_MARKER)
+            || issue.body.includes(LEGACY_FLEET_DIGEST_MARKER)
+            || issue.body.includes(FLEET_OWNER_DIGEST_MARKER_PREFIX)
+          ) {
             continue
+          }
           if (!isTrustedStateAuthor(issue, trustOptions))
             continue
           trackingIssues.push({
@@ -523,12 +660,30 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
       `⚠️ **Circuit breaker withheld (incomplete outcome coverage)** · collected \`${collectedCount}\` merged PRs across partial repository/window data. See warnings below before relying on fleet health.`,
     ].join('\n')
   }
-  const body = renderFleetDigestWithExtras(needsYouPrs, trackingIssues, warnings, updatedAt, outcomeHealthMarkdown)
+  const hasMatchedOwners = Object.keys(prOwners).length > 0
+  const rawBody = renderFleetDigestWithExtras(
+    needsYouPrs,
+    trackingIssues,
+    warnings,
+    updatedAt,
+    outcomeHealthMarkdown,
+    hasMatchedOwners ? prOwners : undefined,
+  )
+  const targetMarker = normalizedOwnerFilter !== undefined
+    ? formatOwnerDigestMarker(normalizedOwnerFilter)
+    : FLEET_NEEDS_YOU_MARKER
+  const targetTitle = normalizedOwnerFilter !== undefined
+    ? `${FLEET_DIGEST_ISSUE_TITLE} (${normalizedOwnerFilter})`
+    : FLEET_DIGEST_ISSUE_TITLE
+  const body = normalizedOwnerFilter !== undefined
+    ? rawBody.replace(FLEET_NEEDS_YOU_MARKER, targetMarker)
+    : rawBody
 
   if (dryRun) {
     return ok({
       body,
       needsYouPrs,
+      ...(hasMatchedOwners ? { prOwners } : {}),
       trackingIssues,
       warnings,
       ...(dxFunnel ? { dxFunnel } : {}),
@@ -553,11 +708,11 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
           continue
         if (!isTrustedStateAuthor(issue, trustOptions))
           continue
-        if (!existingPrimary && issue.body.includes(FLEET_NEEDS_YOU_MARKER)) {
+        if (!existingPrimary && issue.body.includes(targetMarker)) {
           existingPrimary = issue
           return false
         }
-        if (!existingLegacy && issue.body.includes(LEGACY_FLEET_DIGEST_MARKER))
+        if (normalizedOwnerFilter === undefined && !existingLegacy && issue.body.includes(LEGACY_FLEET_DIGEST_MARKER))
           existingLegacy = issue
       }
       return true
@@ -572,7 +727,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
       repository: digestRepo!,
       method: 'PATCH',
       body: {
-        title: FLEET_DIGEST_ISSUE_TITLE,
+        title: targetTitle,
         body,
       },
     })
@@ -587,6 +742,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     return ok({
       body,
       needsYouPrs,
+      ...(hasMatchedOwners ? { prOwners } : {}),
       trackingIssues,
       warnings,
       ...(dxFunnel ? { dxFunnel } : {}),
@@ -601,7 +757,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     repository: digestRepo!,
     method: 'POST',
     body: {
-      title: FLEET_DIGEST_ISSUE_TITLE,
+      title: targetTitle,
       body,
     },
   })
@@ -613,6 +769,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
   return ok({
     body,
     needsYouPrs,
+    ...(hasMatchedOwners ? { prOwners } : {}),
     trackingIssues,
     warnings,
     ...(dxFunnel ? { dxFunnel } : {}),

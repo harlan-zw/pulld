@@ -1,3 +1,4 @@
+import type { RepoPrConformanceConfig, RepoPrConformanceOptions } from './pr-conformance.ts'
 import type { ClassifierMode, SystemRiskProfile } from './presets/classifier.ts'
 import type { ReviewPolicy } from './presets/policy.ts'
 import type { PullRequestAssessment } from './presets/scoring.ts'
@@ -8,6 +9,7 @@ import { lstat, readFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { parse as parseYaml } from 'yaml'
+import { isSafeRepoRelativeTemplatePath } from './pr-conformance.ts'
 import {
   buildFourAxisClassifierPrompt,
   mergeSystemRiskProfiles,
@@ -51,7 +53,7 @@ export interface RepoPulldConfig {
   autoRepair?: boolean
   autoMerge?: boolean
   autoMergeLabel?: string
-  prConformance?: boolean | { authors?: string[] }
+  prConformance?: RepoPrConformanceConfig
   agent?: AgentBackend
   model?: string
   protectedPaths?: string[]
@@ -201,17 +203,18 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     autoMergeLabel = raw.labels.autoMerge.trim()
   }
 
-  let prConformance: boolean | { authors?: string[] } | undefined
+  let prConformance: RepoPrConformanceConfig | undefined
   if (raw.prConformance !== undefined) {
     if (typeof raw.prConformance === 'boolean') {
       prConformance = raw.prConformance
     }
     else if (isPlainObject(raw.prConformance)) {
-      const allowedKeys = new Set(['authors'])
+      const allowedKeys = new Set(['authors', 'template', 'disclosure', 'forbidVerificationSection', 'conventionalTitle'])
       for (const key of Object.keys(raw.prConformance)) {
         if (!allowedKeys.has(key))
           return err(configError(`Unknown prConformance option: "${key}".`))
       }
+      const parsedOptions: RepoPrConformanceOptions = {}
       if (raw.prConformance.authors !== undefined) {
         if (!Array.isArray(raw.prConformance.authors) || raw.prConformance.authors.length > MAX_PR_CONFORMANCE_AUTHORS)
           return err(configError(`prConformance.authors must be an array of at most ${MAX_PR_CONFORMANCE_AUTHORS} strings.`))
@@ -224,14 +227,36 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
           if (!cleanedAuthors.includes(trimmed))
             cleanedAuthors.push(trimmed)
         }
-        prConformance = { authors: cleanedAuthors }
+        parsedOptions.authors = cleanedAuthors
       }
-      else {
-        prConformance = {}
+      if (raw.prConformance.template !== undefined) {
+        if (typeof raw.prConformance.template !== 'string')
+          return err(configError('prConformance.template must be a repo-relative path string.'))
+        const cleanedTemplate = raw.prConformance.template.trim().replace(/^\.\//, '')
+        if (!isSafeRepoRelativeTemplatePath(cleanedTemplate))
+          return err(configError('prConformance.template must be a valid repo-relative path without traversal or control characters.'))
+        parsedOptions.template = cleanedTemplate
       }
+      if (raw.prConformance.disclosure !== undefined) {
+        // eslint-disable-next-line no-control-regex
+        if (typeof raw.prConformance.disclosure !== 'string' || raw.prConformance.disclosure.trim().length === 0 || raw.prConformance.disclosure.length > 300 || /[\u0000-\u001F\u007F]/.test(raw.prConformance.disclosure))
+          return err(configError('prConformance.disclosure must be a non-empty single-line string up to 300 chars.'))
+        parsedOptions.disclosure = raw.prConformance.disclosure.trim()
+      }
+      if (raw.prConformance.forbidVerificationSection !== undefined) {
+        if (typeof raw.prConformance.forbidVerificationSection !== 'boolean')
+          return err(configError('prConformance.forbidVerificationSection must be a boolean.'))
+        parsedOptions.forbidVerificationSection = raw.prConformance.forbidVerificationSection
+      }
+      if (raw.prConformance.conventionalTitle !== undefined) {
+        if (typeof raw.prConformance.conventionalTitle !== 'boolean')
+          return err(configError('prConformance.conventionalTitle must be a boolean.'))
+        parsedOptions.conventionalTitle = raw.prConformance.conventionalTitle
+      }
+      prConformance = parsedOptions
     }
     else {
-      return err(configError('prConformance must be a boolean or an object with an optional authors array.'))
+      return err(configError('prConformance must be a boolean or an options object.'))
     }
   }
 
