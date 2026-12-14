@@ -754,12 +754,15 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(req3.status).toBe(200)
     expect(req4.status).toBe(429)
 
-    // Workflow OIDC JWTs and cross-owner tenant tokens cannot reset a repository circuit breaker;
-    // the tenant's own operator token succeeds (use a fresh harness with higher rate limit).
+    // Workflow OIDC JWTs and tenant daemon tokens cannot reset a repository circuit breaker;
+    // only the dedicated PULLD_OPERATOR_TOKEN is accepted.
+    const operatorSecret = 'op-secret-breaker-reset-only'
     const h2 = await createDoHarness({
       PULLD_RELAY_MODE: 'multi_tenant',
       PULLD_TENANT_SIGNING_SECRET: signingSecret,
+      PULLD_OPERATOR_TOKEN: operatorSecret,
       PULLD_OIDC_JWKS_URL: 'https://oidc.example.com/mt-jwks',
+      PULLD_OIDC_ALLOWED_OWNERS: 'tenant-a',
     })
     const oidcReset = await h2.fetch('/v1/circuit-breaker/reset', {
       method: 'POST',
@@ -767,6 +770,16 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       body: JSON.stringify({ repo: 'tenant-a/repo' }),
     })
     expect(oidcReset.status).toBe(403)
+    expect(await oidcReset.json()).toMatchObject({
+      error: { message: expect.stringContaining('PULLD_OPERATOR_TOKEN') },
+    })
+
+    const daemonTokenReset = await h2.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${tokenA}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'tenant-a/repo' }),
+    })
+    expect(daemonTokenReset.status).toBe(403)
 
     const crossTenantReset = await h2.fetch('/v1/circuit-breaker/reset', {
       method: 'POST',
@@ -775,12 +788,29 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     expect(crossTenantReset.status).toBe(403)
 
-    const ownerTenantReset = await h2.fetch('/v1/circuit-breaker/reset', {
+    const operatorResetMissingOwner = await h2.fetch('/v1/circuit-breaker/reset', {
       method: 'POST',
-      headers: { 'authorization': `Bearer ${tokenA}`, 'content-type': 'application/json' },
+      headers: { 'authorization': `Bearer ${operatorSecret}`, 'content-type': 'application/json' },
       body: JSON.stringify({ repo: 'tenant-a/repo' }),
     })
-    expect(ownerTenantReset.status).toBe(200)
+    expect(operatorResetMissingOwner.status).toBe(400)
+
+    const operatorResetNoop = await h2.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${operatorSecret}`,
+        'content-type': 'application/json',
+        'x-pulld-tenant-owner-id': '101',
+      },
+      body: JSON.stringify({ repo: 'tenant-a/repo' }),
+    })
+    expect(operatorResetNoop.status).toBe(200)
+    expect(await operatorResetNoop.json()).toMatchObject({
+      ok: true,
+      reset: false,
+      repo: 'tenant-a/repo',
+      status: 'Ok',
+    })
     expect(req4.headers.get('retry-after')).toBeTruthy()
   })
 
@@ -1081,10 +1111,12 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       return new Response(JSON.stringify({}), { status: 200 })
     })
 
+    const OPERATOR_TOKEN = 'op-breaker-reset-secret'
     const h = await createDoHarness({
       PULLD_WEBHOOK_SECRET: webhookSecret,
       PULLD_APP_ID: '12345',
       PULLD_APP_PRIVATE_KEY: pemKey,
+      PULLD_OPERATOR_TOKEN: OPERATOR_TOKEN,
     })
 
     const daemon = await h.connectDaemon({
@@ -1294,10 +1326,18 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
     const badReset = await h.fetch('/v1/circuit-breaker/reset', {
       method: 'POST',
-      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      headers: { 'authorization': `Bearer ${OPERATOR_TOKEN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ repo: 'invalid-repo' }),
     })
     expect(badReset.status).toBe(400)
+
+    // Daemon/bridge secret alone cannot lift a tripped circuit breaker.
+    const daemonSecretReset = await h.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'harlan-zw/pulld' }),
+    })
+    expect(daemonSecretReset.status).toBe(403)
 
     const unauthReset = await h.fetch('/v1/circuit-breaker/reset', {
       method: 'POST',
@@ -1308,14 +1348,29 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
     const resetRes = await h.fetch('/v1/circuit-breaker/reset', {
       method: 'POST',
-      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      headers: { 'authorization': `Bearer ${OPERATOR_TOKEN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ repo: 'harlan-zw/pulld' }),
     })
     expect(resetRes.status).toBe(200)
     expect(await resetRes.json()).toMatchObject({
       ok: true,
+      reset: true,
       repo: 'harlan-zw/pulld',
       previousStatus: 'Tripped',
+      status: 'Ok',
+    })
+
+    // Second reset on an already-Ok repo is a safe no-op.
+    const noopReset = await h.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${OPERATOR_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'harlan-zw/pulld' }),
+    })
+    expect(noopReset.status).toBe(200)
+    expect(await noopReset.json()).toMatchObject({
+      ok: true,
+      reset: false,
+      repo: 'harlan-zw/pulld',
       status: 'Ok',
     })
 

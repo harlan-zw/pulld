@@ -91,6 +91,7 @@ export interface Env {
   SNAPSHOTS?: R2Bucket
   PULLD_DAEMON_TOKEN?: string
   PULLD_BRIDGE_SECRET?: string
+  PULLD_OPERATOR_TOKEN?: string
   PULLD_OIDC_ALLOWED_OWNERS?: string
   PULLD_OIDC_ALLOWED_REPOS?: string
   PULLD_OIDC_ALLOWED_WORKFLOW_REFS?: string
@@ -1988,9 +1989,20 @@ export class BridgeRelay extends DurableObject<Env> {
   }
 
   private async handleResetCircuitBreaker(request: Request): Promise<Response> {
-    const auth = await this.authenticateRequest(request)
-    if (auth._tag === 'Err')
-      return auth.error
+    const bearer = parseBearerToken(request.headers.get('authorization'))
+    if (!bearer)
+      return errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.')
+
+    const operatorSecret = this.env.PULLD_OPERATOR_TOKEN?.trim() ?? ''
+    if (!operatorSecret)
+      return errorResponse(403, 'authorization_error', 'Circuit breaker reset requires PULLD_OPERATOR_TOKEN to be configured on the relay.')
+    if (!(await timingSafeTokenEqual(bearer, operatorSecret))) {
+      return errorResponse(
+        403,
+        'authorization_error',
+        'Circuit breaker reset requires the dedicated PULLD_OPERATOR_TOKEN, not a daemon token, tenant token, or OIDC JWT.',
+      )
+    }
 
     const bodyResult = await readBoundedBytes(request, 16_384)
     if (bodyResult._tag === 'Err') {
@@ -2015,15 +2027,6 @@ export class BridgeRelay extends DurableObject<Env> {
       return errorResponse(400, 'invalid_request_error', 'Field "repo" must be a valid owner/name repository slug.')
 
     const repoLower = `${parsedRepo.value.owner}/${parsedRepo.value.name}`.toLowerCase()
-    if (auth.value._tag === 'Oidc') {
-      // Workflow OIDC tokens (including scheduled workflows) must never clear a repository circuit breaker.
-      return errorResponse(403, 'authorization_error', 'Circuit breaker reset requires an operator token, not a workflow OIDC JWT.')
-    }
-    if (auth.value._tag === 'TenantToken') {
-      const ownerPrefix = `${auth.value.claims.ownerLogin.trim().toLowerCase()}/`
-      if (!ownerPrefix || ownerPrefix === '/' || !repoLower.startsWith(ownerPrefix))
-        return errorResponse(403, 'authorization_error', 'Tenant token is not authorized for this repository owner.')
-    }
 
     const existing = this.ctx.storage.sql
       .exec<CircuitBreakerRow>(
@@ -2031,21 +2034,35 @@ export class BridgeRelay extends DurableObject<Env> {
         repoLower,
       )
       .toArray()[0]
-    const previousStatus = existing?.status_tag ?? 'Ok'
 
-    // Clear the rolling outcome window alongside the breaker status so the next clean merge does not immediately re-trip.
+    if (!existing || existing.status_tag === 'Ok') {
+      const currentStatus = existing?.status_tag ?? 'Ok'
+      return jsonResponse({
+        ok: true,
+        reset: false,
+        repo: repoLower,
+        previousStatus: currentStatus,
+        status: currentStatus,
+        recommendedAction: existing?.recommended_action ?? 'keep',
+      }, 200)
+    }
+
+    const previousStatus = existing.status_tag
+
+    // Clear the rolling outcome window alongside the tripped breaker so the next clean merge does not immediately re-trip.
     this.ctx.storage.sql.exec('DELETE FROM repo_outcomes WHERE LOWER(repo) = ?', repoLower)
     this.ctx.storage.sql.exec(
-      'INSERT OR REPLACE INTO repo_circuit_breaker (repo, status_tag, recommended_action, reasons_json, updated_at) VALUES (?, ?, ?, ?, ?)',
-      repoLower,
+      'UPDATE repo_circuit_breaker SET status_tag = ?, recommended_action = ?, reasons_json = ?, updated_at = ? WHERE LOWER(repo) = ?',
       'Ok',
       'keep',
       '[]',
       Date.now(),
+      repoLower,
     )
 
     return jsonResponse({
       ok: true,
+      reset: true,
       repo: repoLower,
       previousStatus,
       status: 'Ok',
@@ -5560,6 +5577,19 @@ export default {
 
     if (!bearer)
       return errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.')
+
+    const operatorSecret = env.PULLD_OPERATOR_TOKEN?.trim() ?? ''
+    if (url.pathname === '/v1/circuit-breaker/reset' && operatorSecret && await timingSafeTokenEqual(bearer, operatorSecret)) {
+      const headerOwnerId = request.headers.get('x-pulld-tenant-owner-id')?.trim() ?? ''
+      if (!/^\d{1,20}$/.test(headerOwnerId))
+        return errorResponse(400, 'invalid_request_error', 'Multi-tenant circuit breaker reset requires numeric X-Pulld-Tenant-Owner-Id header.')
+      const doName = deriveTenantDoName(headerOwnerId, pool.value)
+      const stub = env.BRIDGE_RELAY.getByName(doName)
+      return stub.fetch(withSanitizedInternalHeaders(request, {
+        ownerId: headerOwnerId,
+        pool: pool.value,
+      }))
+    }
 
     if (looksLikeTenantDaemonToken(bearer)) {
       const verified = await verifyTenantDaemonToken(bearer, signingSecret)
