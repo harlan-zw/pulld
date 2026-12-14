@@ -79,6 +79,7 @@ import {
 import {
   buildVerifyEnv,
   buildVerifyInvocation,
+  computePatchVerifyFreezeKey,
   defaultVerifyPatch,
   ensureVerifyDependencies,
   normalizeActionBaseBranch,
@@ -3150,6 +3151,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let verifiedPatchProposals: PatchProposal[] = []
   const verifiedBaseCommits = new Map<string, string>()
   const verifiedExpectedBaseBranches = new Map<string, string>()
+  const frozenVerifiedPatches = new Map<string, { round: number, output: string, resolvedBaseSha?: string }>()
+  let workspaceHasRunVerify = false
   const trustedGitHubServerOrigin = resolveTrustedGitHubServerOrigin(options.githubServerUrl, options.githubApiUrl)
   let patchVerified = false
   const verifyRounds: VerifyRoundSummary[] = []
@@ -3405,6 +3408,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     pendingVerifyRound = null
 
     const passedOutputs: string[] = []
+    const frozenPassedLabels: string[] = []
     const batchPinnedBaseCommits = new Map<string, string>()
     const batchExpectedBaseBranches = new Map<string, string>()
     const exactBaseRefIndices = new Set<number>()
@@ -3598,46 +3602,94 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
       const chain = resolvePatchVerifyChain(resolvedBatch, i, defaultBaseBranch, effectiveJobId, exactBaseRefIndices, destinationBranchByIndex)
       const existingPinnedSha = chain.remoteBaseRef ? batchPinnedBaseCommits.get(chain.remoteBaseRef) : undefined
-      let verifyGitAuthToken: string | undefined
-      if (chain.remoteBaseRef && !existingPinnedSha && trustedGitHubServerOrigin) {
-        if (derivedAppAuth) {
-          const cred = await derivedAppAuth.token(options.repository, 'read', options.signal)
-          if (cred._tag === 'Ok') {
-            verifyGitAuthToken = cred.value.token
-            addActionPrivateDetail(verifyGitAuthToken)
-          }
-        }
-        else if (options.githubToken?.trim()) {
-          verifyGitAuthToken = options.githubToken.trim()
-        }
-      }
-      if (verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable === undefined)
-        sessionBwrapAvailable = await probeBwrapAvailable()
+      const destinationBranch = destinationBranchByIndex.get(i) ?? resolvePatchBranchName(patch.branchName, patch.title, effectiveJobId)
+      const ancestorDiffs = chain.ancestorProposals.map(ancestor => ancestor.diff)
+      const freezeKey = computePatchVerifyFreezeKey({
+        verifyCommand,
+        headSha: options.headSha,
+        destinationBranch,
+        ...(patch.targetPrNumber !== undefined ? { targetPrNumber: patch.targetPrNumber } : {}),
+        ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
+        ...(patch.baseBranch !== undefined ? { baseBranch: patch.baseBranch } : {}),
+        title: patch.title,
+        body: patch.body,
+        ...(patch.draft !== undefined ? { draft: patch.draft } : {}),
+        ...(chain.remoteBaseRef ? { remoteBaseRef: chain.remoteBaseRef } : {}),
+        ...(existingPinnedSha ? { pinnedBaseSha: existingPinnedSha } : {}),
+        ancestorDiffs,
+        patchDiff: patch.diff,
+        ...(batchPatchPolicy.protectedPaths ? { protectedPaths: batchPatchPolicy.protectedPaths } : {}),
+        ...(options.requireBwrap === true ? { requireBwrap: true } : {}),
+        allowPushToPrBranch: batchPatchPolicy.allowPushToPrBranch,
+      })
+      const cachedOutcome = freezeKey ? frozenVerifiedPatches.get(freezeKey) : undefined
+      const frozenOutcome = cachedOutcome && cachedOutcome.round < round ? cachedOutcome : undefined
       const label = resolvedBatch.length > 1 ? ` (patch ${i + 1}/${resolvedBatch.length}: ${patch.title})` : ''
       const safeLabel = label.replace(/\r?\n/g, ' ').replaceAll('::', ': :')
-      log(`[pulld] system: Running verify round ${round}${safeLabel}: ${verifyCommand}`)
-      const outcome = await withWorkspaceLock(() => verifyExecutor({
-        round,
-        proposal: patch,
-        ...(chain.ancestorProposals.length > 0 ? { ancestorProposals: chain.ancestorProposals } : {}),
-        ...(chain.remoteBaseRef ? { baseRef: chain.remoteBaseRef } : {}),
-        ...(existingPinnedSha ? { pinnedBaseSha: existingPinnedSha } : {}),
-        repository: options.repository,
-        ...(trustedGitHubServerOrigin ? { githubServerUrl: trustedGitHubServerOrigin } : {}),
-        ...(verifyGitAuthToken ? { gitAuthToken: verifyGitAuthToken } : {}),
-        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
-        verifyCommand,
-        workspaceDir: options.workspaceDir!,
-        ...(verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable !== undefined ? { bwrapAvailable: sessionBwrapAvailable } : {}),
-        ...(verifyExecutor === defaultVerifyPatch && options.requireBwrap === true ? { requireBwrap: true } : {}),
-        ...(verifyExecutor === defaultVerifyPatch && options.lazyVerifyDeps === true ? { ensureDeps: true } : {}),
-        ...(verifyExecutor === defaultVerifyPatch ? { onLog: log } : {}),
-        ...(options.signal ? { signal: options.signal } : {}),
-      }))
+      let outcome: VerifyExecutionResult
+      let storedOrReusedFrozen = false
+      if (frozenOutcome) {
+        log(`[pulld] system: Verify round ${round}${safeLabel} reused frozen verified result.`)
+        outcome = {
+          passed: true,
+          output: frozenOutcome.output,
+          ...(frozenOutcome.resolvedBaseSha ? { resolvedBaseSha: frozenOutcome.resolvedBaseSha } : {}),
+        }
+        storedOrReusedFrozen = true
+      }
+      else {
+        const canFreezeOnPristineWorkspace = !workspaceHasRunVerify && ancestorDiffs.length === 0
+        let verifyGitAuthToken: string | undefined
+        if (chain.remoteBaseRef && !existingPinnedSha && trustedGitHubServerOrigin) {
+          if (derivedAppAuth) {
+            const cred = await derivedAppAuth.token(options.repository, 'read', options.signal)
+            if (cred._tag === 'Ok') {
+              verifyGitAuthToken = cred.value.token
+              addActionPrivateDetail(verifyGitAuthToken)
+            }
+          }
+          else if (options.githubToken?.trim()) {
+            verifyGitAuthToken = options.githubToken.trim()
+          }
+        }
+        if (verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable === undefined)
+          sessionBwrapAvailable = await probeBwrapAvailable()
+        log(`[pulld] system: Running verify round ${round}${safeLabel}: ${verifyCommand}`)
+        workspaceHasRunVerify = true
+        outcome = await withWorkspaceLock(() => verifyExecutor({
+          round,
+          proposal: patch,
+          ...(chain.ancestorProposals.length > 0 ? { ancestorProposals: chain.ancestorProposals } : {}),
+          ...(chain.remoteBaseRef ? { baseRef: chain.remoteBaseRef } : {}),
+          ...(existingPinnedSha ? { pinnedBaseSha: existingPinnedSha } : {}),
+          repository: options.repository,
+          ...(trustedGitHubServerOrigin ? { githubServerUrl: trustedGitHubServerOrigin } : {}),
+          ...(verifyGitAuthToken ? { gitAuthToken: verifyGitAuthToken } : {}),
+          ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+          verifyCommand,
+          workspaceDir: options.workspaceDir!,
+          ...(verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable !== undefined ? { bwrapAvailable: sessionBwrapAvailable } : {}),
+          ...(verifyExecutor === defaultVerifyPatch && options.requireBwrap === true ? { requireBwrap: true } : {}),
+          ...(verifyExecutor === defaultVerifyPatch && options.lazyVerifyDeps === true ? { ensureDeps: true } : {}),
+          ...(verifyExecutor === defaultVerifyPatch ? { onLog: log } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        }))
+        if (outcome.passed && freezeKey && canFreezeOnPristineWorkspace) {
+          frozenVerifiedPatches.set(freezeKey, {
+            round,
+            output: outcome.output,
+            ...(outcome.resolvedBaseSha ? { resolvedBaseSha: outcome.resolvedBaseSha } : {}),
+          })
+          storedOrReusedFrozen = true
+        }
+      }
       if (!outcome.passed) {
+        const frozenPrefix = resolvedBatch.length > 1 && frozenPassedLabels.length > 0
+          ? `Frozen verified patch(es) (keep unchanged to skip re-verification): ${frozenPassedLabels.join(', ')}\n`
+          : ''
         const detail = resolvedBatch.length === 1
           ? outcome.output
-          : `Patch ${i + 1} ("${patch.title}") failed verify:\n${outcome.output}`
+          : `${frozenPrefix}Patch ${i + 1} ("${patch.title}") failed verify:\n${outcome.output}`
         const outputTail = truncateOutput(scrubToolText(detail, currentScrubOpts()), MAX_VERIFY_OUTPUT_CHARS)
         patchVerified = false
         verifiedPatchProposals = []
@@ -3664,6 +3716,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       if (chain.remoteBaseRef && !existingPinnedSha && outcome.resolvedBaseSha)
         batchPinnedBaseCommits.set(chain.remoteBaseRef, outcome.resolvedBaseSha)
+      if (storedOrReusedFrozen)
+        frozenPassedLabels.push(`Patch ${i + 1} ("${patch.title}")`)
       passedOutputs.push(resolvedBatch.length === 1 ? outcome.output : `Patch ${i + 1} ("${patch.title}"):\n${outcome.output}`)
     }
 
