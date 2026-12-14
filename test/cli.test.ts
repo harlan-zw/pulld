@@ -1,7 +1,7 @@
 import type { OnboardExecFn, OnboardExecOptions, OnboardRepoResult } from '../src/cli.ts'
 import type { GitHubAppAuth } from '../src/github-auth.ts'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1163,6 +1163,245 @@ describe('cli onboard command', () => {
     finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it('wires guided pulld init (--mode, --include-skills, --profile-only) without auto-installing OS services', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-cli-guided-init-'))
+    tempDirs.push(dir)
+
+    await mkdir(join(dir, '.claude', 'skills', 'ts-design-patterns'), { recursive: true })
+    await writeFile(
+      join(dir, '.claude', 'skills', 'ts-design-patterns', 'SKILL.md'),
+      '---\nname: ts-design-patterns\ndescription: TypeScript craft skill.\n---\n',
+      'utf8',
+    )
+    await mkdir(join(dir, '.claude', 'skills', 'pr'), { recursive: true })
+    await writeFile(
+      join(dir, '.claude', 'skills', 'pr', 'SKILL.md'),
+      '---\nname: pr\ndescription: Host-only PR skill.\n---\n',
+      'utf8',
+    )
+
+    let execCalled = false
+    let defaultOut = ''
+    const defaultCode = await runCli(
+      ['init', '--mode', 'laptop', '--profile-only', '--relay', 'https://pulld-relay.alice.workers.dev', '--json'],
+      {
+        cwd: dir,
+        env: { HOME: dir, XDG_CONFIG_HOME: join(dir, '.config') },
+        stdout: (chunk) => {
+          defaultOut += chunk
+        },
+        stderr: () => {},
+        exec: async () => {
+          execCalled = true
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
+      },
+    )
+    expect(defaultCode).toBe(0)
+    expect(execCalled).toBe(false)
+    expect(existsSync(join(dir, '.github', 'workflows', 'pulld.yml'))).toBe(false)
+
+    const defaultJson = JSON.parse(defaultOut) as {
+      mode: string
+      includedSkills: string[]
+      discoveredSkills: { craftSuggestions: Array<{ name: string }>, excludedHostOnly: Array<{ name: string }> }
+    }
+    expect(defaultJson.mode).toBe('laptop')
+    expect(defaultJson.includedSkills).toEqual([])
+    expect(defaultJson.discoveredSkills.craftSuggestions.map(s => s.name)).toEqual(['ts-design-patterns'])
+    expect(defaultJson.discoveredSkills.excludedHostOnly.map(s => s.name)).toEqual(['pr'])
+
+    const defaultProfile = parseYaml(await readFile(join(dir, '.config', 'pulld', 'profile.yaml'), 'utf8')) as {
+      mode: string
+      skills: string[]
+      lanes: { review: { maxConcurrency: number, skills: string[] }, patch: { maxConcurrency: number, maxJobsPerDay: number, skills: string[] } }
+    }
+    expect(defaultProfile.mode).toBe('laptop')
+    expect(defaultProfile.skills).toEqual([])
+    expect(defaultProfile.lanes.patch.skills).toEqual([])
+    expect(defaultProfile.lanes.review.maxConcurrency).toBe(2)
+
+    // Opt-in --include-skills in server mode includes ONLY craft skills (never host-only)
+    let optInOut = ''
+    const optInCode = await runCli(
+      ['init', '--mode', 'server', '--include-skills', '--profile-only', '--force', '--json'],
+      {
+        cwd: dir,
+        env: { HOME: dir, XDG_CONFIG_HOME: join(dir, '.config') },
+        stdout: (chunk) => {
+          optInOut += chunk
+        },
+        stderr: () => {},
+      },
+    )
+    expect(optInCode).toBe(0)
+    const optInJson = JSON.parse(optInOut) as { mode: string, includedSkills: string[] }
+    expect(optInJson.mode).toBe('server')
+    expect(optInJson.includedSkills).toHaveLength(1)
+    expect(optInJson.includedSkills[0]).toContain('ts-design-patterns')
+    expect(optInJson.includedSkills[0]).not.toContain('/pr')
+
+    const serverProfile = parseYaml(await readFile(join(dir, '.config', 'pulld', 'profile.yaml'), 'utf8')) as {
+      mode: string
+      lanes: { review: { maxConcurrency: number, skills: string[] }, patch: { maxConcurrency: number, maxJobsPerDay: number, skills: string[] } }
+    }
+    expect(serverProfile.mode).toBe('server')
+    expect(serverProfile.lanes.review.maxConcurrency).toBe(3)
+    expect(serverProfile.lanes.review.skills).toEqual([])
+    expect(serverProfile.lanes.patch.maxJobsPerDay).toBe(10)
+    expect(serverProfile.lanes.patch.skills).toHaveLength(1)
+
+    // review-only mode pauses patches and caps patch jobs at 0
+    let reviewOnlyOut = ''
+    const reviewOnlyCode = await runCli(
+      ['init', '--mode', 'review-only', '--profile-only', '--force', '--json'],
+      {
+        cwd: dir,
+        env: { HOME: dir, XDG_CONFIG_HOME: join(dir, '.config') },
+        stdout: (chunk) => {
+          reviewOnlyOut += chunk
+        },
+        stderr: () => {},
+      },
+    )
+    expect(reviewOnlyCode).toBe(0)
+    expect((JSON.parse(reviewOnlyOut) as { mode: string }).mode).toBe('review-only')
+    const reviewOnlyProfile = parseYaml(await readFile(join(dir, '.config', 'pulld', 'profile.yaml'), 'utf8')) as {
+      mode: string
+      allowedLanes?: string[]
+      lanes: { patch: { paused?: boolean, maxJobsPerDay: number, skills: string[] } }
+    }
+    expect(reviewOnlyProfile.mode).toBe('laptop')
+    expect(reviewOnlyProfile.allowedLanes).toEqual(['review'])
+    expect(reviewOnlyProfile.lanes.patch.paused).toBe(true)
+    expect(reviewOnlyProfile.lanes.patch.maxJobsPerDay).toBe(0)
+    expect(reviewOnlyProfile.lanes.patch.skills).toEqual([])
+
+    // Invalid --relay URLs fail immediately without writing a broken profile.yaml
+    const badInitDir = await mkdtemp(join(tmpdir(), 'pulld-cli-bad-relay-'))
+    tempDirs.push(badInitDir)
+    let badRelayErr = ''
+    const badRelayCode = await runCli(
+      ['init', '--relay', 'http://insecure.example.com', '--profile-only'],
+      {
+        cwd: badInitDir,
+        env: { HOME: badInitDir, XDG_CONFIG_HOME: join(badInitDir, '.config') },
+        stdout: () => {},
+        stderr: (c) => {
+          badRelayErr += c
+        },
+      },
+    )
+    expect(badRelayCode).toBe(1)
+    expect(badRelayErr).toContain('https://')
+    expect(existsSync(join(badInitDir, '.config', 'pulld', 'profile.yaml'))).toBe(false)
+
+    let credRelayErr = ''
+    const credRelayCode = await runCli(
+      ['init', '--relay', 'https://user:pass@relay.example.com', '--profile-only'],
+      {
+        cwd: badInitDir,
+        env: { HOME: badInitDir, XDG_CONFIG_HOME: join(badInitDir, '.config') },
+        stdout: () => {},
+        stderr: (c) => {
+          credRelayErr += c
+        },
+      },
+    )
+    expect(credRelayCode).toBe(1)
+    expect(credRelayErr).toContain('credentials')
+    expect(existsSync(join(badInitDir, '.config', 'pulld', 'profile.yaml'))).toBe(false)
+  })
+
+  it('wires pulld service, pulld relay deploy, and pulld monitors run CLI subcommands', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-cli-ops-'))
+    tempDirs.push(dir)
+
+    // 1. pulld service --help and install --dry-run --json
+    let serviceHelp = ''
+    expect(await runCli(['service', '--help'], {
+      stdout: (c) => {
+        serviceHelp += c
+      },
+      stderr: () => {},
+    })).toBe(0)
+    expect(serviceHelp).toContain('pulld service')
+
+    let serviceDryOut = ''
+    const serviceDryCode = await runCli(
+      ['service', 'install', '--relay', 'https://pulld-relay.alice.workers.dev', '--mode', 'laptop', '--with-catchup', '--dry-run', '--json'],
+      {
+        cwd: dir,
+        env: { HOME: dir, PATH: '/usr/bin:/bin' },
+        platform: 'darwin',
+        stdout: (c) => {
+          serviceDryOut += c
+        },
+        stderr: () => {},
+      },
+    )
+    expect(serviceDryCode).toBe(0)
+    const serviceDry = JSON.parse(serviceDryOut) as { action: string, manager: string, sandbox: string, withCatchup: boolean }
+    expect(serviceDry.action).toBe('dry_run')
+    expect(serviceDry.manager).toBe('launchd')
+    expect(serviceDry.sandbox).toBe('seatbelt')
+    expect(serviceDry.withCatchup).toBe(true)
+
+    // 2. pulld relay deploy --dry-run --json
+    await mkdir(join(dir, 'relay'), { recursive: true })
+    await writeFile(
+      join(dir, 'relay', 'wrangler.jsonc'),
+      '{ "name": "pulld-relay", "durable_objects": { "bindings": [{ "name": "BRIDGE_RELAY", "class_name": "BridgeRelay" }] } }\n',
+      'utf8',
+    )
+    let relayDryOut = ''
+    const relayDryCode = await runCli(
+      ['relay', 'deploy', '--name', 'alice-relay', '--owners', 'alice', '--dir', join(dir, 'relay'), '--dry-run', '--json'],
+      {
+        cwd: dir,
+        env: { HOME: dir },
+        stdout: (c) => {
+          relayDryOut += c
+        },
+        stderr: () => {},
+      },
+    )
+    expect(relayDryCode).toBe(0)
+    const relayDry = JSON.parse(relayDryOut) as { action: string, workerName: string, secretsToSet: string[], commands: string[] }
+    expect(relayDry.action).toBe('dry_run')
+    expect(relayDry.workerName).toBe('alice-relay')
+    expect(relayDry.secretsToSet).toEqual(['PULLD_DAEMON_TOKEN', 'PULLD_OIDC_ALLOWED_OWNERS'])
+    expect(relayDry.commands[0]).toBe('wrangler deploy --name alice-relay')
+
+    // 3. pulld monitors run with repeatable --repo flags
+    const ghCalls: Array<{ cmd: string, args: readonly string[] }> = []
+    let monitorsOut = ''
+    const monitorsCode = await runCli(
+      ['monitors', 'run', '--repo', 'alice/one', '--repo', 'alice/two', '--workflow', 'pulld-automations.yml', '--json'],
+      {
+        cwd: dir,
+        env: { HOME: dir, XDG_STATE_HOME: join(dir, 'state') },
+        now: () => Date.parse('2026-12-14T10:00:00.000Z'),
+        exec: async (cmd, args) => {
+          ghCalls.push({ cmd, args: [...args] })
+          return { exitCode: 0, stdout: '', stderr: '' }
+        },
+        stdout: (c) => {
+          monitorsOut += c
+        },
+        stderr: () => {},
+      },
+    )
+    expect(monitorsCode).toBe(0)
+    const monitorsRes = JSON.parse(monitorsOut) as { ok: boolean, dispatchedCount: number }
+    expect(monitorsRes.ok).toBe(true)
+    expect(monitorsRes.dispatchedCount).toBe(2)
+    expect(ghCalls).toEqual([
+      { cmd: 'gh', args: ['workflow', 'run', 'pulld-automations.yml', '--repo', 'alice/one'] },
+      { cmd: 'gh', args: ['workflow', 'run', 'pulld-automations.yml', '--repo', 'alice/two'] },
+    ])
   })
 
   it('parses status, pause, resume, and start pool/socket flags, operates a live daemon control socket, and falls back to profile.relayUrl', async () => {

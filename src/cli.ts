@@ -18,7 +18,9 @@ import type {
 import type { DaemonProfile } from './profile.ts'
 import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, ToolDescriptor } from './protocol.ts'
 import type { PulldLoginReadyInfo } from './public-relay.ts'
+import type { RelayDeployPromptFn } from './relay-deploy.ts'
 import type { SandboxBackend } from './sandbox.ts'
+import type { ServiceFs } from './service.ts'
 import type { AnyPulldTool, PulldToolProcessRunner, PulldToolRegistry } from './tools.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
@@ -44,11 +46,17 @@ import {
   CLI_HELP_TEXT,
   DIGEST_HELP_TEXT,
   EVAL_HELP_TEXT,
+  MONITORS_HELP_TEXT,
   ONBOARD_HELP_TEXT,
   parseCliArguments,
   parseDigestCliArgs,
   parseEvalCliArgs,
+  parseMonitorsCliArgs,
   parseOnboardCliArgs,
+  parseRelayCliArgs,
+  parseServiceCliArgs,
+  RELAY_HELP_TEXT,
+  SERVICE_HELP_TEXT,
 } from './cli-arguments.ts'
 import { collectRoutineContext } from './collectors.ts'
 import { requestControl } from './control.ts'
@@ -63,15 +71,26 @@ import {
 } from './eval.ts'
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
+import { buildGuidedProfileYaml, discoverLocalSkills } from './init-wizard.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { createControlSocketUiBackend, DEFAULT_LOCAL_UI_PORT, startLocalUiServer } from './local-ui.ts'
+import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
-import { loadDaemonProfile } from './profile.ts'
+import { loadDaemonProfile, validateProfileRelayUrl } from './profile.ts'
 import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDescriptors } from './protocol.ts'
 import { formatPulldLoginTextOutput, runPulldLogin } from './public-relay.ts'
+import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
 import { detectSandboxBackend, VALID_SANDBOX_BACKENDS } from './sandbox.ts'
+import {
+  formatServiceInstallText,
+  getDaemonServiceStatus,
+  installDaemonService,
+  readDaemonServiceLogs,
+  restartDaemonService,
+  uninstallDaemonService,
+} from './service.ts'
 import {
   camelToKebab,
   createBuiltinReadTools,
@@ -114,6 +133,9 @@ export interface CliDeps {
   onAppCreateReady?: (info: AppCreateReadyInfo) => void
   onLoginReady?: (info: PulldLoginReadyInfo) => void
   onUiReady?: (handle: LocalUiServerHandle) => Promise<void> | void
+  serviceFs?: ServiceFs
+  prompt?: RelayDeployPromptFn
+  now?: () => number
 }
 
 const DEFAULT_PROFILE_RELATIVE = join('.config', 'pulld', 'profile.yaml')
@@ -402,28 +424,6 @@ function formatDriversTable(statuses: readonly DaemonDriverStatus[]): string {
   return lines.join('\n')
 }
 
-function buildProfileTemplate(statuses: readonly DaemonDriverStatus[]): string {
-  const readyOrder = statuses.filter(d => d.ready).map(d => d.kind)
-  const driverOrder = readyOrder.length > 0 ? readyOrder : ['claude', 'codex', 'opencode']
-  const orderYaml = driverOrder.map(d => `  - ${d}`).join('\n')
-  return `# Pulld Daemon Profile (~/.config/pulld/profile.yaml)
-# Host-curated rules, skills, and trusted repo MCP allowlists.
-defaultAgent: auto
-concurrency: 2
-driverOrder:
-${orderYaml}
-
-globalRules: []
-skills: []
-protectedPaths: []
-privateDetails: []
-
-# Opt-in MCP servers (only projected for trusted jobs, never untrusted fork PRs)
-mcps: {}
-repoMcps: {}
-`
-}
-
 function decodeWsData(data: unknown): string | null {
   if (typeof data === 'string')
     return data
@@ -569,6 +569,163 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
   const emitError = (failure: TaskFailure, json: boolean): number => {
     stderr(`${json ? JSON.stringify({ _tag: 'Err', error: failure }) : failure.message}\n`)
     return 1
+  }
+
+  if (args[0] === 'service') {
+    const parsedService = parseServiceCliArgs(args.slice(1))
+    if (parsedService._tag === 'Err')
+      return emitError(parsedService.error, args.includes('--json'))
+    if (parsedService.value.help || !parsedService.value.action) {
+      stdout(SERVICE_HELP_TEXT)
+      return 0
+    }
+
+    const commonOpts = {
+      env,
+      ...(deps.platform ? { platform: deps.platform } : {}),
+      ...(deps.exec ? { exec: deps.exec } : {}),
+      ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
+    }
+
+    switch (parsedService.value.action) {
+      case 'install': {
+        const res = await installDaemonService({
+          ...commonOpts,
+          ...(parsedService.value.relayUrl ? { relayUrl: parsedService.value.relayUrl } : {}),
+          ...(parsedService.value.tokenFile ? { tokenFile: resolve(cwd, parsedService.value.tokenFile) } : {}),
+          mode: parsedService.value.mode,
+          withCatchup: parsedService.value.withCatchup,
+          dryRun: parsedService.value.dryRun,
+          force: parsedService.value.force,
+        })
+        if (res._tag === 'Err')
+          return emitError(res.error, parsedService.value.json)
+        if (parsedService.value.json)
+          stdout(`${JSON.stringify(res.value)}\n`)
+        else
+          stdout(formatServiceInstallText(res.value))
+        return 0
+      }
+
+      case 'uninstall': {
+        const res = await uninstallDaemonService({
+          ...commonOpts,
+          dryRun: parsedService.value.dryRun,
+        })
+        if (res._tag === 'Err')
+          return emitError(res.error, parsedService.value.json)
+        if (parsedService.value.json) {
+          stdout(`${JSON.stringify(res.value)}\n`)
+        }
+        else {
+          stdout(`${res.value.action === 'dry_run' ? 'Dry run for pulld service uninstall' : 'Uninstalled pulld daemon service'} (${res.value.manager})\n`)
+          for (const filePath of res.value.removedFiles)
+            stdout(`  ${res.value.action === 'dry_run' ? 'would remove' : 'removed'} ${filePath}\n`)
+        }
+        return 0
+      }
+
+      case 'status': {
+        const res = await getDaemonServiceStatus(commonOpts)
+        if (res._tag === 'Err')
+          return emitError(res.error, parsedService.value.json)
+        if (parsedService.value.json) {
+          stdout(`${JSON.stringify(res.value)}\n`)
+        }
+        else {
+          stdout(`Manager: ${res.value.manager}\nInstalled: ${res.value.installed ? 'yes' : 'no'} (${res.value.unitPath})\nActive: ${res.value.active ? 'yes' : 'no'}\nCatch-up timer: ${res.value.catchupInstalled ? 'installed' : 'not installed'}\nDetail: ${res.value.detail}\n`)
+        }
+        return res.value.active ? 0 : 1
+      }
+
+      case 'restart': {
+        const res = await restartDaemonService({
+          ...commonOpts,
+          dryRun: parsedService.value.dryRun,
+        })
+        if (res._tag === 'Err')
+          return emitError(res.error, parsedService.value.json)
+        if (parsedService.value.json)
+          stdout(`${JSON.stringify(res.value)}\n`)
+        else
+          stdout(`${res.value.action === 'dry_run' ? 'Would run' : 'Restarted'}: ${res.value.commands.join(' && ')}\n`)
+        return 0
+      }
+
+      case 'logs': {
+        const res = await readDaemonServiceLogs({
+          ...commonOpts,
+          ...(parsedService.value.lines !== undefined ? { lines: parsedService.value.lines } : {}),
+        })
+        if (res._tag === 'Err')
+          return emitError(res.error, parsedService.value.json)
+        if (parsedService.value.json)
+          stdout(`${JSON.stringify(res.value)}\n`)
+        else
+          stdout(`${res.value.output}\n`)
+        return 0
+      }
+    }
+  }
+
+  if (args[0] === 'relay') {
+    const parsedRelay = parseRelayCliArgs(args.slice(1))
+    if (parsedRelay._tag === 'Err')
+      return emitError(parsedRelay.error, args.includes('--json'))
+    if (parsedRelay.value.help || !parsedRelay.value.subcommand) {
+      stdout(RELAY_HELP_TEXT)
+      return 0
+    }
+
+    const res = await deploySelfHostedRelay({
+      ...(parsedRelay.value.name ? { name: parsedRelay.value.name } : {}),
+      ...(parsedRelay.value.owners ? { owners: parsedRelay.value.owners } : {}),
+      ...(parsedRelay.value.repos ? { repos: parsedRelay.value.repos } : {}),
+      ...(parsedRelay.value.dir ? { dir: parsedRelay.value.dir } : {}),
+      dryRun: parsedRelay.value.dryRun,
+      cwd,
+      env,
+      ...(deps.platform ? { platform: deps.platform } : {}),
+      ...(deps.exec ? { exec: deps.exec } : {}),
+      ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
+      ...(deps.prompt ? { prompt: deps.prompt } : {}),
+    })
+    if (res._tag === 'Err')
+      return emitError(res.error, parsedRelay.value.json)
+    if (parsedRelay.value.json)
+      stdout(`${JSON.stringify(res.value)}\n`)
+    else
+      stdout(formatRelayDeployTextOutput(res.value))
+    return 0
+  }
+
+  if (args[0] === 'monitors') {
+    const parsedMonitors = parseMonitorsCliArgs(args.slice(1))
+    if (parsedMonitors._tag === 'Err')
+      return emitError(parsedMonitors.error, args.includes('--json'))
+    if (parsedMonitors.value.help || !parsedMonitors.value.subcommand) {
+      stdout(MONITORS_HELP_TEXT)
+      return 0
+    }
+
+    const res = await runMonitorsCatchup({
+      ...(parsedMonitors.value.repos.length > 0 ? { repos: parsedMonitors.value.repos } : {}),
+      ...(parsedMonitors.value.workflow ? { workflow: parsedMonitors.value.workflow } : {}),
+      ...(parsedMonitors.value.intervalHours !== undefined ? { intervalHours: parsedMonitors.value.intervalHours } : {}),
+      force: parsedMonitors.value.force,
+      dryRun: parsedMonitors.value.dryRun,
+      env,
+      ...(deps.exec ? { exec: deps.exec } : {}),
+      ...(deps.serviceFs ? { fs: deps.serviceFs } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    })
+    if (res._tag === 'Err')
+      return emitError(res.error, parsedMonitors.value.json)
+    if (parsedMonitors.value.json)
+      stdout(`${JSON.stringify(res.value)}\n`)
+    else
+      stdout(formatMonitorsCatchupTextOutput(res.value))
+    return res.value.ok ? 0 : 1
   }
 
   if (args[0] === 'onboard') {
@@ -971,31 +1128,62 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const drivers = deps.drivers ?? createDefaultDrivers({ env })
       const rawStatuses = await probeAllDrivers(drivers)
       const statuses = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
-      const workflowPath = resolve(cwd, command.workflowPath ?? join('.github', 'workflows', 'pulld.yml'))
+      const homeDir = env.HOME?.trim() || homedir()
+      const discoveredSkills = await discoverLocalSkills(homeDir)
+      const includedSkills = command.includeSkills
+        ? discoveredSkills.craftSuggestions.map(skill => skill.dirPath)
+        : []
+
+      let validatedRelayUrl: string | undefined
+      if (command.relayUrl) {
+        const relayRes = validateProfileRelayUrl(command.relayUrl)
+        if (relayRes._tag === 'Err')
+          return emitError(relayRes.error, command.json)
+        validatedRelayUrl = relayRes.value
+      }
 
       const written: string[] = []
       const skipped: string[] = []
 
       if (command.force || !existsSync(profilePath)) {
         await mkdir(dirname(profilePath), { recursive: true })
-        await writeFile(profilePath, buildProfileTemplate(statuses), 'utf8')
+        const profileYaml = buildGuidedProfileYaml({
+          mode: command.mode,
+          ...(validatedRelayUrl ? { relayUrl: validatedRelayUrl } : {}),
+          statuses,
+          includeSkills: includedSkills,
+        })
+        await writeFile(profilePath, profileYaml, 'utf8')
         written.push(profilePath)
       }
       else {
         skipped.push(profilePath)
       }
 
-      if (command.force || !existsSync(workflowPath)) {
-        await mkdir(dirname(workflowPath), { recursive: true })
-        await writeFile(workflowPath, buildWorkflowTemplate(), 'utf8')
-        written.push(workflowPath)
-      }
-      else {
-        skipped.push(workflowPath)
+      if (command.withWorkflow) {
+        const workflowPath = resolve(cwd, command.workflowPath ?? join('.github', 'workflows', 'pulld.yml'))
+        if (command.force || !existsSync(workflowPath)) {
+          await mkdir(dirname(workflowPath), { recursive: true })
+          await writeFile(workflowPath, buildWorkflowTemplate(), 'utf8')
+          written.push(workflowPath)
+        }
+        else {
+          skipped.push(workflowPath)
+        }
       }
 
       if (command.json) {
-        stdout(`${JSON.stringify({ drivers: statuses, written, skipped })}\n`)
+        stdout(`${JSON.stringify({
+          drivers: statuses,
+          mode: command.mode,
+          written,
+          skipped,
+          discoveredSkills: {
+            craftSuggestions: discoveredSkills.craftSuggestions,
+            excludedHostOnly: discoveredSkills.excludedHostOnly,
+          },
+          includedSkills,
+        })}\n`)
       }
       else {
         stdout(`${formatDriversTable(statuses)}\n\n`)
@@ -1003,6 +1191,17 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
           stdout(`Created ${p}\n`)
         for (const p of skipped)
           stdout(`Exists (use --force to overwrite): ${p}\n`)
+        if (discoveredSkills.craftSuggestions.length > 0) {
+          stdout(`\nDiscovered ${discoveredSkills.craftSuggestions.length} local craft skill(s)`)
+          if (discoveredSkills.excludedHostOnly.length > 0)
+            stdout(` (excluded ${discoveredSkills.excludedHostOnly.length} host-only skill(s))`)
+          stdout(':\n')
+          for (const skill of discoveredSkills.craftSuggestions)
+            stdout(`  - ${skill.name}: ${skill.dirPath}\n`)
+          if (!command.includeSkills)
+            stdout('Skills default to off (skills: []). Re-run with --include-skills --force to opt in.\n')
+        }
+        stdout('\nNext step (optional): preview OS background service with "pulld service install --dry-run".\n')
       }
       return 0
     }
