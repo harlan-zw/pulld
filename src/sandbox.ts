@@ -1,9 +1,21 @@
-import type { DriverSandboxPaths } from './drivers/types.ts'
+import type { DriverSandboxPaths, WorkspaceGitBaseline } from './drivers/types.ts'
 import type { DaemonProfile } from './profile.ts'
 import type { JobSpec, TrustTier } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
-import { execFile } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { execFile, execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs'
 import {
   chmod,
   copyFile,
@@ -406,13 +418,255 @@ process.exit(0)
 `
 }
 
+export type SandboxBackend = 'bwrap' | 'seatbelt' | 'docker' | 'none'
+
+export const VALID_SANDBOX_BACKENDS = new Set<SandboxBackend>(['bwrap', 'seatbelt', 'docker', 'none'])
+
+export interface DetectSandboxBackendOptions {
+  requested?: SandboxBackend | 'auto'
+  platform?: NodeJS.Platform
+  probeExec?: (command: string, args: string[]) => boolean
+  unsafeNoSandbox?: boolean
+  outerSandbox?: boolean
+  dockerImage?: string
+  requiredBinaries?: readonly string[]
+}
+
+function defaultSandboxProbe(command: string, args: string[]): boolean {
+  try {
+    execFileSync(command, args, { stdio: 'ignore', timeout: 2000 })
+    return true
+  }
+  catch {
+    return false
+  }
+}
+
+export function detectSandboxBackend(options: DetectSandboxBackendOptions = {}): Result<SandboxBackend, TaskFailure> {
+  const requested = options.requested ?? 'auto'
+  const platform = options.platform ?? process.platform
+  const probe = options.probeExec ?? defaultSandboxProbe
+  const unsafeNoSandbox = options.unsafeNoSandbox === true
+  const outerSandbox = options.outerSandbox === true
+
+  if (requested === 'none') {
+    if (unsafeNoSandbox || outerSandbox)
+      return ok('none')
+    return err({
+      _tag: 'Configuration',
+      message: 'Sandbox mode "none" is blocked by default. Pass --unsafe-no-sandbox or set PULLD_OUTER_SANDBOX=1.',
+    })
+  }
+
+  if (requested === 'bwrap') {
+    if (platform !== 'linux') {
+      return err({
+        _tag: 'Configuration',
+        message: 'Bubblewrap runs only on Linux. On macOS, pass --sandbox seatbelt or --sandbox docker.',
+      })
+    }
+    if (probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+      return ok('bwrap')
+    return err({
+      _tag: 'Configuration',
+      message: 'Bubblewrap (bwrap) is not available on this host. Install bubblewrap, or set PULLD_OUTER_SANDBOX=1 inside a container.',
+    })
+  }
+
+  if (requested === 'seatbelt') {
+    if (platform !== 'darwin') {
+      return err({
+        _tag: 'Configuration',
+        message: 'Seatbelt runs only on macOS. On Linux, pass --sandbox bwrap or --sandbox docker.',
+      })
+    }
+    if (probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
+      return ok('seatbelt')
+    return err({
+      _tag: 'Configuration',
+      message: 'Seatbelt (sandbox-exec) is not available on this host. Pass --sandbox docker instead.',
+    })
+  }
+
+  if (requested === 'docker') {
+    const dockerImage = options.dockerImage?.trim()
+    if (!dockerImage) {
+      return err({
+        _tag: 'Configuration',
+        message: 'Docker sandbox needs an image with your agent provider CLI. Pass --docker-image <image> or set PULLD_SANDBOX_DOCKER_IMAGE.',
+      })
+    }
+    if (!probe('docker', ['info', '--format', '{{.ServerVersion}}'])) {
+      return err({
+        _tag: 'Configuration',
+        message: 'Docker is not reachable on this host. Start Docker, or pass --sandbox auto.',
+      })
+    }
+    if (!probe('docker', ['image', 'inspect', dockerImage])) {
+      return err({
+        _tag: 'Configuration',
+        message: `Docker image "${dockerImage}" is not found locally. Build or pull the image, then run pulld start again.`,
+      })
+    }
+    const binaries = (options.requiredBinaries ?? []).filter(b => /^[\w.-]+$/.test(b))
+    if (binaries.length > 0) {
+      const checkCmd = binaries.map(b => `command -v ${b} >/dev/null 2>&1`).join(' || ')
+      if (!probe('docker', ['run', '--rm', '--entrypoint', '/bin/sh', dockerImage, '-c', checkCmd])) {
+        return err({
+          _tag: 'Configuration',
+          message: `Docker image "${dockerImage}" lacks your configured agent provider CLI (${binaries.join(', ')}). Install a CLI in the image, then retry.`,
+        })
+      }
+    }
+    return ok('docker')
+  }
+
+  // requested === 'auto': prefer a working per-job OS sandbox before outer-sandbox fallback.
+  if (platform === 'linux' && probe('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']))
+    return ok('bwrap')
+
+  if (platform === 'darwin' && probe('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']))
+    return ok('seatbelt')
+
+  if (outerSandbox || unsafeNoSandbox)
+    return ok('none')
+
+  return err({
+    _tag: 'Configuration',
+    message: 'No OS sandbox is available. On Linux, install bubblewrap; on macOS, enable sandbox-exec; or pass --sandbox docker. For local testing only, pass --unsafe-no-sandbox.',
+  })
+}
+
 export interface BwrapOptions {
   workspaceDir: string
   agentConfigDir: string
+  sessionDir?: string
   trustTier: TrustTier
   extraRoBinds?: ReadonlyArray<{ host: string, guest?: string }>
   writableAuthDirs?: ReadonlyArray<string>
   unshareNet?: boolean
+}
+
+export interface SeatbeltOptions {
+  workspaceDir: string
+  agentConfigDir: string
+  sessionDir?: string
+  tmpDir?: string
+  socketPath?: string
+  trustTier: TrustTier
+  extraRoPaths?: ReadonlyArray<string>
+  writableAuthDirs?: ReadonlyArray<string>
+  env?: Record<string, string>
+  unshareNet?: boolean
+  homeDir?: string
+}
+
+export const DOCKER_GUEST_WORKSPACE_DIR = '/pulld/workspace'
+export const DOCKER_GUEST_AGENT_CONFIG_DIR = '/pulld/agent-config'
+export const DOCKER_GUEST_SESSION_DIR = '/pulld/session'
+export const DOCKER_GUEST_TMP_DIR = '/pulld/tmp'
+export const DOCKER_GUEST_TOOL_SOCKET_PATH = '/pulld/run/tool-broker.sock'
+
+export interface DockerSandboxOptions {
+  workspaceDir: string
+  agentConfigDir: string
+  sessionDir?: string
+  tmpDir?: string
+  trustTier: TrustTier
+  dockerImage: string
+  containerName?: string
+  user?: string
+  /** Host environment used to inherit Docker daemon connection variables for the host docker CLI only. */
+  hostEnv?: NodeJS.ProcessEnv
+  extraRoBinds?: ReadonlyArray<{ host: string, guest?: string }>
+  writableAuthDirs?: ReadonlyArray<string>
+  unshareNet?: boolean
+}
+
+/**
+ * Installs a read-only config file once using O_CREAT | O_EXCL | O_NOFOLLOW.
+ * On subsequent turns (EEXIST), verifies the existing entry is a regular non-symlink
+ * file with identical content without overwriting or chmodding it.
+ */
+export function installReadOnlyConfigOnceSync(
+  targetPath: string,
+  content: string,
+  mode = 0o400,
+): Result<void, TaskFailure> {
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0
+  try {
+    const fd = openSync(
+      targetPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+      mode,
+    )
+    try {
+      writeFileSync(fd, content, 'utf8')
+      fchmodSync(fd, mode)
+    }
+    finally {
+      closeSync(fd)
+    }
+    return ok(undefined)
+  }
+  catch (error: unknown) {
+    const code = (error as { code?: unknown } | null)?.code
+    if (code !== 'EEXIST') {
+      const message = error instanceof Error ? error.message : String(error)
+      return err({ _tag: 'Transient', message: `Failed to install read-only config "${basename(targetPath)}": ${message}` })
+    }
+  }
+
+  let fd: number
+  try {
+    fd = openSync(targetPath, fsConstants.O_RDONLY | noFollow)
+  }
+  catch (error: unknown) {
+    const code = (error as { code?: unknown } | null)?.code
+    if (code === 'ELOOP') {
+      return err({
+        _tag: 'Authorization',
+        message: `Refusing to use symlinked config file "${basename(targetPath)}" inside job directory.`,
+      })
+    }
+    const message = error instanceof Error ? error.message : String(error)
+    return err({ _tag: 'Transient', message: `Failed to verify existing config "${basename(targetPath)}": ${message}` })
+  }
+
+  try {
+    const st = fstatSync(fd)
+    if (!st.isFile()) {
+      return err({
+        _tag: 'Authorization',
+        message: `Refusing to use non-regular config file "${basename(targetPath)}" inside job directory.`,
+      })
+    }
+    const existing = readFileSync(fd, 'utf8')
+    if (existing !== content) {
+      return err({
+        _tag: 'Authorization',
+        message: `Existing config file "${basename(targetPath)}" does not match daemon-owned configuration.`,
+      })
+    }
+    return ok(undefined)
+  }
+  finally {
+    closeSync(fd)
+  }
+}
+
+function assertNotSymlinkIfPresent(targetPath: string): void {
+  try {
+    const st = lstatSync(targetPath)
+    if (st.isSymbolicLink())
+      throw new Error(`Refusing to mount over symlinked path "${basename(targetPath)}" inside session directory.`)
+  }
+  catch (error: unknown) {
+    const code = (error as { code?: unknown } | null)?.code
+    if (code === 'ENOENT')
+      return
+    throw error
+  }
 }
 
 function isCoveredByPathPrefix(candidate: string, prefix: string): boolean {
@@ -531,6 +785,21 @@ export function buildBwrapCommand(
   const coveredPrefixes = [...boundRoPrefixes, resolvedWorkspace, resolvedAgentConfig]
   const protectedRoots = [resolvedWorkspace, resolvedAgentConfig]
 
+  if (options.sessionDir && options.sessionDir.trim().length > 0) {
+    const resolvedSession = resolve(options.sessionDir)
+    if (resolvedSession !== '/' && resolvedSession !== resolvedHome) {
+      bwrapArgs.push('--bind', resolvedSession, resolvedSession)
+      coveredPrefixes.push(resolvedSession)
+      protectedRoots.push(resolvedSession)
+      const codexConfigHost = join(resolvedAgentConfig, 'codex-config.toml')
+      if (existsSync(codexConfigHost)) {
+        const targetSessionConfig = join(resolvedSession, 'config.toml')
+        assertNotSymlinkIfPresent(targetSessionConfig)
+        bwrapArgs.push('--ro-bind', codexConfigHost, targetSessionConfig)
+      }
+    }
+  }
+
   if (options.extraRoBinds) {
     for (const bind of options.extraRoBinds) {
       const hostPath = resolve(bind.host)
@@ -588,17 +857,805 @@ export function buildBwrapCommand(
   }
 }
 
+const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.config/gh',
+  '.config/pulld/daemon.env',
+  '.git-credentials',
+  '.gitconfig',
+  '.netrc',
+]
+
+const SEATBELT_SYSTEM_READ_SUBPATHS: readonly string[] = [
+  '/usr',
+  '/System',
+  '/Library',
+  '/opt/homebrew',
+  '/bin',
+  '/sbin',
+  '/etc',
+  '/private/etc',
+  '/dev',
+  '/var/run',
+  '/private/var/run',
+]
+
+function escapeSeatbeltString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+}
+
+function collectAncestorLiterals(targetPath: string, out: Set<string>): void {
+  let current = dirname(resolve(targetPath))
+  while (current.length > 1) {
+    out.add(current)
+    const parent = dirname(current)
+    if (parent === current)
+      break
+    current = parent
+  }
+  out.add('/')
+}
+
+export function buildSeatbeltProfile(options: SeatbeltOptions): string {
+  const resolvedHome = resolve(options.homeDir ?? getEffectiveHome())
+  const resolvedWorkspace = resolve(options.workspaceDir)
+  const resolvedAgentConfig = resolve(options.agentConfigDir)
+
+  const allowedReadSubpaths = new Set<string>(SEATBELT_SYSTEM_READ_SUBPATHS)
+  const allowedReadLiterals = new Set<string>()
+  const allowedWriteSubpaths = new Set<string>(['/dev'])
+  const allowedWriteLiterals = new Set<string>()
+  const deniedWriteLiterals = new Set<string>()
+  const metadataLiterals = new Set<string>([
+    '/',
+    resolvedHome,
+    '/tmp',
+    '/private',
+    '/private/tmp',
+    '/var',
+    '/private/var',
+    '/var/folders',
+    '/private/var/folders',
+  ])
+
+  const addWithRealpath = (candidate: string, target: Set<string>): void => {
+    const resolved = resolve(candidate)
+    if (resolved === '/' || resolved === resolvedHome)
+      return
+    target.add(resolved)
+    collectAncestorLiterals(resolved, metadataLiterals)
+    try {
+      const real = realpathSync(resolved)
+      if (real !== '/' && real !== resolvedHome) {
+        target.add(real)
+        collectAncestorLiterals(real, metadataLiterals)
+      }
+    }
+    catch {
+      // Path may not exist yet (e.g. unit test fixtures); lexical path is still included.
+    }
+  }
+
+  try {
+    const realHome = realpathSync(resolvedHome)
+    if (realHome !== '/')
+      metadataLiterals.add(realHome)
+  }
+  catch {
+    // Home dir may be a synthetic path in unit tests.
+  }
+
+  // Job-scoped read/write paths
+  addWithRealpath(resolvedWorkspace, allowedReadSubpaths)
+  addWithRealpath(resolvedWorkspace, allowedWriteSubpaths)
+  addWithRealpath(resolvedAgentConfig, allowedReadSubpaths)
+
+  if (options.sessionDir && options.sessionDir.trim().length > 0) {
+    const resolvedSession = resolve(options.sessionDir)
+    addWithRealpath(resolvedSession, allowedReadSubpaths)
+    addWithRealpath(resolvedSession, allowedWriteSubpaths)
+    if (resolvedSession !== '/' && resolvedSession !== resolvedHome) {
+      // Keep Codex config.toml read-only inside writable sessionDir.
+      deniedWriteLiterals.add(join(resolvedSession, 'config.toml'))
+      try {
+        const realSession = realpathSync(resolvedSession)
+        if (realSession !== resolvedSession)
+          deniedWriteLiterals.add(join(realSession, 'config.toml'))
+      }
+      catch {
+        // Ignore realpath failures for synthetic test paths.
+      }
+    }
+  }
+
+  if (options.tmpDir && options.tmpDir.trim().length > 0) {
+    addWithRealpath(options.tmpDir, allowedReadSubpaths)
+    addWithRealpath(options.tmpDir, allowedWriteSubpaths)
+  }
+
+  if (options.socketPath && options.socketPath.trim().length > 0) {
+    const resolvedSock = resolve(options.socketPath)
+    if (isPermittedHostPath(resolvedSock) && resolvedSock !== '/' && resolvedSock !== resolvedHome) {
+      allowedReadLiterals.add(resolvedSock)
+      allowedWriteLiterals.add(resolvedSock)
+      collectAncestorLiterals(resolvedSock, metadataLiterals)
+    }
+  }
+
+  const protectedRoots = [resolvedWorkspace, resolvedAgentConfig]
+  if (options.writableAuthDirs) {
+    for (const authDir of options.writableAuthDirs) {
+      const resolvedAuth = resolve(authDir)
+      if (resolvedAuth === '/' || resolvedAuth === resolvedHome)
+        continue
+      addWithRealpath(resolvedAuth, allowedReadSubpaths)
+      addWithRealpath(resolvedAuth, allowedWriteSubpaths)
+      protectedRoots.push(resolvedAuth)
+    }
+  }
+
+  if (options.extraRoPaths) {
+    for (const roPath of options.extraRoPaths) {
+      if (!isPermittedHostPath(roPath))
+        continue
+      addWithRealpath(roPath, allowedReadSubpaths)
+    }
+  }
+
+  if (options.env) {
+    const toolDirs = collectPermittedToolRoBinds(
+      options.env,
+      [...SEATBELT_SYSTEM_READ_SUBPATHS, resolvedWorkspace, resolvedAgentConfig],
+      protectedRoots,
+    )
+    for (const toolDir of toolDirs)
+      addWithRealpath(toolDir, allowedReadSubpaths)
+  }
+
+  const lines: string[] = [
+    '(version 1)',
+    '(allow default)',
+    '(deny signal)',
+    '(allow signal (target same-sandbox))',
+    '(allow signal (target self))',
+    '(deny file-read*)',
+  ]
+
+  lines.push('(allow file-read-metadata')
+  for (const literal of metadataLiterals)
+    lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
+  lines.push(')')
+
+  lines.push('(allow file-read*')
+  for (const subpath of allowedReadSubpaths)
+    lines.push(`  (subpath "${escapeSeatbeltString(subpath)}")`)
+  for (const literal of allowedReadLiterals)
+    lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
+  lines.push(')')
+
+  // Defense-in-depth: keep high-value credential paths explicitly denied after allow rules.
+  lines.push('(deny file-read*')
+  for (const relPath of SEATBELT_DENIED_HOME_SUBPATHS) {
+    const fullPath = join(resolvedHome, relPath)
+    lines.push(`  (subpath "${escapeSeatbeltString(fullPath)}")`)
+  }
+  lines.push(')')
+
+  if (options.unshareNet === true)
+    lines.push('(deny network*)')
+
+  lines.push('(deny file-write*)')
+  lines.push('(allow file-write*')
+  for (const subpath of allowedWriteSubpaths)
+    lines.push(`  (subpath "${escapeSeatbeltString(subpath)}")`)
+  for (const literal of allowedWriteLiterals)
+    lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
+  lines.push(')')
+
+  if (deniedWriteLiterals.size > 0) {
+    lines.push('(deny file-write*')
+    for (const literal of deniedWriteLiterals)
+      lines.push(`  (literal "${escapeSeatbeltString(literal)}")`)
+    lines.push(')')
+  }
+
+  return `${lines.join('\n')}\n`
+}
+
+export function buildSeatbeltCommand(
+  profilePath: string,
+  command: string,
+  args: string[],
+  env: Record<string, string>,
+  jobTmpDir?: string,
+): { command: string, args: string[], env: Record<string, string> } {
+  const nextEnv: Record<string, string> = {
+    ...env,
+    ...(jobTmpDir ? { TMPDIR: resolve(jobTmpDir) } : {}),
+  }
+  return {
+    command: 'sandbox-exec',
+    args: ['-f', resolve(profilePath), command, ...args],
+    env: nextEnv,
+  }
+}
+
+const DOCKER_HOST_CLIENT_ENV_KEYS = [
+  'DOCKER_HOST',
+  'DOCKER_CONTEXT',
+  'DOCKER_TLS_VERIFY',
+  'DOCKER_CERT_PATH',
+  'DOCKER_CONFIG',
+] as const
+
+const DOCKER_EXCLUDED_HOST_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'PWD',
+  'OLDPWD',
+  ...DOCKER_HOST_CLIENT_ENV_KEYS,
+])
+
+function isPathStartBoundary(ch: string | undefined): boolean {
+  return (
+    ch === undefined
+    || ch === '"'
+    || ch === '\''
+    || ch === ' '
+    || ch === '\t'
+    || ch === '\n'
+    || ch === '\r'
+    || ch === '='
+    || ch === ','
+    || ch === '['
+    || ch === '{'
+    || ch === ':'
+    || ch === ';'
+    || ch === '('
+  )
+}
+
+function isPathEndBoundary(ch: string | undefined): boolean {
+  return (
+    ch === undefined
+    || ch === '/'
+    || ch === '\\'
+    || ch === '"'
+    || ch === '\''
+    || ch === ' '
+    || ch === '\t'
+    || ch === '\n'
+    || ch === '\r'
+    || ch === ','
+    || ch === '}'
+    || ch === ']'
+    || ch === ':'
+    || ch === ';'
+    || ch === ')'
+  )
+}
+
+function replacePathPrefix(value: string, pattern: string, guest: string, normalizeBackslashes: boolean): string {
+  if (!pattern || !value.includes(pattern))
+    return value
+  let out = ''
+  let cursor = 0
+  while (cursor < value.length) {
+    const idx = value.indexOf(pattern, cursor)
+    if (idx === -1) {
+      out += value.slice(cursor)
+      break
+    }
+    const before = idx > 0 ? value[idx - 1] : undefined
+    const after = value[idx + pattern.length]
+    if (!isPathStartBoundary(before) || !isPathEndBoundary(after)) {
+      out += value.slice(cursor, idx + 1)
+      cursor = idx + 1
+      continue
+    }
+    out += value.slice(cursor, idx) + guest
+    cursor = idx + pattern.length
+    if (normalizeBackslashes && (value[cursor] === '\\' || value[cursor] === '/')) {
+      // Convert trailing Windows separators inside the same path token to POSIX `/`.
+      while (cursor < value.length) {
+        const ch = value[cursor]!
+        if (ch === '"' || ch === '\'' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === ',' || ch === '}' || ch === ']' || ch === ';' || ch === ')')
+          break
+        if (ch === '\\') {
+          if (value[cursor + 1] === '\\')
+            cursor += 2
+          else
+            cursor += 1
+          out += '/'
+        }
+        else {
+          out += ch
+          cursor += 1
+        }
+      }
+    }
+  }
+  return out
+}
+
+function translateHostPathsToGuest(
+  value: string,
+  mappings: ReadonlyArray<{ host: string, guest: string }>,
+): string {
+  let translated = value
+  for (const { host, guest } of mappings) {
+    const trimmedHost = host.length > 1 ? host.replace(/[\\/]+$/, '') : host
+    const isWindowsStyle = trimmedHost.includes('\\')
+    if (isWindowsStyle) {
+      const jsonEscaped = trimmedHost.replace(/\\/g, '\\\\')
+      translated = replacePathPrefix(translated, jsonEscaped, guest, true)
+    }
+    translated = replacePathPrefix(translated, trimmedHost, guest, isWindowsStyle)
+  }
+  return translated
+}
+
+function addHostGuestMapping(
+  mappings: Array<{ host: string, guest: string }>,
+  hostPath: string,
+  guestPath: string,
+): void {
+  const seen = new Set(mappings.map(entry => entry.host))
+  if (!seen.has(hostPath)) {
+    mappings.push({ host: hostPath, guest: guestPath })
+    seen.add(hostPath)
+  }
+  if (existsSync(hostPath)) {
+    try {
+      const realHost = realpathSync(hostPath)
+      if (!seen.has(realHost))
+        mappings.push({ host: realHost, guest: guestPath })
+    }
+    catch {
+      // Ignore realpath failures for ephemeral or synthetic test paths.
+    }
+  }
+}
+
+export function buildDockerCommand(
+  options: DockerSandboxOptions,
+  command: string,
+  args: string[],
+  env: Record<string, string>,
+): { command: string, args: string[], env: Record<string, string> } {
+  const resolvedWorkspace = resolve(options.workspaceDir)
+  const resolvedAgentConfig = resolve(options.agentConfigDir)
+  const resolvedHome = resolve(getEffectiveHome())
+  const image = options.dockerImage.trim()
+  if (!image)
+    throw new Error('Docker sandbox needs an image with your agent provider CLI.')
+
+  const pathMappings: Array<{ host: string, guest: string }> = []
+  addHostGuestMapping(pathMappings, resolvedWorkspace, DOCKER_GUEST_WORKSPACE_DIR)
+  addHostGuestMapping(pathMappings, resolvedAgentConfig, DOCKER_GUEST_AGENT_CONFIG_DIR)
+
+  const dockerArgs: string[] = [
+    'run',
+    '--rm',
+    '-i',
+    ...(options.containerName?.trim() ? ['--name', options.containerName.trim()] : []),
+    '--read-only',
+    '--cap-drop=ALL',
+    '--security-opt=no-new-privileges',
+    '--tmpfs',
+    '/tmp:rw,noexec,nosuid,mode=1777',
+  ]
+
+  const containerUser = options.user?.trim()
+    || (typeof process.getuid === 'function' && typeof process.getgid === 'function'
+      ? `${process.getuid()}:${process.getgid()}`
+      : undefined)
+  if (containerUser)
+    dockerArgs.push('--user', containerUser)
+
+  if (options.unshareNet === true)
+    dockerArgs.push('--network=none')
+
+  dockerArgs.push('-v', `${resolvedWorkspace}:${DOCKER_GUEST_WORKSPACE_DIR}:rw`)
+  dockerArgs.push('-v', `${resolvedAgentConfig}:${DOCKER_GUEST_AGENT_CONFIG_DIR}:ro`)
+
+  if (options.sessionDir && options.sessionDir.trim().length > 0) {
+    const resolvedSession = resolve(options.sessionDir)
+    if (resolvedSession !== '/' && resolvedSession !== resolvedHome) {
+      dockerArgs.push('-v', `${resolvedSession}:${DOCKER_GUEST_SESSION_DIR}:rw`)
+      addHostGuestMapping(pathMappings, resolvedSession, DOCKER_GUEST_SESSION_DIR)
+      const codexConfigHost = join(resolvedAgentConfig, 'codex-config.toml')
+      if (existsSync(codexConfigHost)) {
+        assertNotSymlinkIfPresent(join(resolvedSession, 'config.toml'))
+        dockerArgs.push('-v', `${codexConfigHost}:${DOCKER_GUEST_SESSION_DIR}/config.toml:ro`)
+      }
+    }
+  }
+
+  if (options.tmpDir && options.tmpDir.trim().length > 0) {
+    const resolvedTmp = resolve(options.tmpDir)
+    if (resolvedTmp !== '/' && resolvedTmp !== resolvedHome) {
+      dockerArgs.push('-v', `${resolvedTmp}:${DOCKER_GUEST_TMP_DIR}:rw`)
+      addHostGuestMapping(pathMappings, resolvedTmp, DOCKER_GUEST_TMP_DIR)
+    }
+  }
+  else {
+    dockerArgs.push('--tmpfs', `${DOCKER_GUEST_TMP_DIR}:rw,noexec,nosuid,mode=1777`)
+  }
+
+  if (options.extraRoBinds) {
+    let extraIndex = 0
+    for (const bind of options.extraRoBinds) {
+      const hostPath = resolve(bind.host)
+      if (hostPath === '/' || hostPath === resolvedHome)
+        continue
+      const guestPath = bind.guest?.trim()
+        || (hostPath.startsWith('/') ? hostPath : `/pulld/ro/${extraIndex++}`)
+      dockerArgs.push('-v', `${hostPath}:${guestPath}:ro`)
+      if (guestPath !== hostPath)
+        addHostGuestMapping(pathMappings, hostPath, guestPath)
+    }
+  }
+
+  if (options.writableAuthDirs) {
+    let authIndex = 0
+    for (const authDir of options.writableAuthDirs) {
+      const resolvedAuth = resolve(authDir)
+      if (resolvedAuth === '/' || resolvedAuth === resolvedHome)
+        continue
+      const guestAuth = resolvedAuth.startsWith('/') ? resolvedAuth : `/pulld/auth/${authIndex++}`
+      dockerArgs.push('-v', `${resolvedAuth}:${guestAuth}:rw`)
+      if (guestAuth !== resolvedAuth)
+        addHostGuestMapping(pathMappings, resolvedAuth, guestAuth)
+    }
+  }
+
+  const toolSocketPath = env.PULLD_TOOL_SOCKET?.trim()
+  if (
+    toolSocketPath
+    && !toolSocketPath.includes('\0')
+    && isAbsolute(toolSocketPath)
+    && isPermittedHostPath(toolSocketPath)
+    && existsSync(toolSocketPath)
+  ) {
+    const resolvedSocket = resolve(toolSocketPath)
+    dockerArgs.push('-v', `${resolvedSocket}:${DOCKER_GUEST_TOOL_SOCKET_PATH}:rw`)
+    addHostGuestMapping(pathMappings, resolvedSocket, DOCKER_GUEST_TOOL_SOCKET_PATH)
+  }
+
+  pathMappings.sort((a, b) => b.host.length - a.host.length)
+
+  const translatedEnv: Record<string, string> = {}
+  for (const [key, value] of Object.entries(env))
+    translatedEnv[key] = translateHostPathsToGuest(value, pathMappings)
+  translatedEnv.TMPDIR = DOCKER_GUEST_TMP_DIR
+
+  const forwardedEnvKeys = new Set<string>()
+  for (const key of Object.keys(translatedEnv)) {
+    if (DOCKER_EXCLUDED_HOST_ENV_KEYS.has(key))
+      continue
+    forwardedEnvKeys.add(key)
+  }
+  for (const key of forwardedEnvKeys) {
+    // Pass variable name only so Docker inherits the value from the child process env
+    // without exposing provider keys or broker tokens on argv / ps.
+    dockerArgs.push('-e', key)
+  }
+
+  const translatedCommand = translateHostPathsToGuest(command, pathMappings)
+  const translatedArgs = args.map(arg => translateHostPathsToGuest(arg, pathMappings))
+
+  // Forward host Docker connection settings to the host `docker` CLI process ONLY (never via `-e`
+  // into the container) so job runs always target the same Docker daemon as startup probes and cleanup.
+  const hostClientEnv = options.hostEnv ?? process.env
+  for (const key of DOCKER_HOST_CLIENT_ENV_KEYS) {
+    const val = hostClientEnv[key]
+    if (val !== undefined && val.length > 0)
+      translatedEnv[key] = val
+    else
+      delete translatedEnv[key]
+  }
+
+  dockerArgs.push('-w', DOCKER_GUEST_WORKSPACE_DIR, '--entrypoint', translatedCommand, image, ...translatedArgs)
+
+  return {
+    command: 'docker',
+    args: dockerArgs,
+    env: translatedEnv,
+  }
+}
+
+function buildIsolatedGitEnv(): Record<string, string> {
+  const clean: Record<string, string> = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined)
+      continue
+    if (
+      key === 'GIT_DIR'
+      || key === 'GIT_WORK_TREE'
+      || key === 'GIT_INDEX_FILE'
+      || key === 'GIT_OBJECT_DIRECTORY'
+      || key === 'GIT_ALTERNATE_OBJECT_DIRECTORIES'
+      || key === 'GIT_COMMON_DIR'
+      || key === 'GIT_CONFIG_PARAMETERS'
+      || key === 'GIT_CONFIG_COUNT'
+    ) {
+      continue
+    }
+    clean[key] = value
+  }
+  clean.GIT_CONFIG_NOSYSTEM = '1'
+  clean.GIT_CONFIG_GLOBAL = '/dev/null'
+  clean.GIT_TERMINAL_PROMPT = '0'
+  return clean
+}
+
+const GIT_SHA40_RE = /^[0-9a-f]{40}$/i
+
+async function hasStageableWorkspaceEntries(workspaceDir: string): Promise<boolean> {
+  const entries = await readdir(workspaceDir)
+  return entries.some(entry => !entry.startsWith('.pulld-') && entry !== '.git')
+}
+
+async function initSealedBaselineGit(
+  workspaceDir: string,
+  baselineGitDir: string,
+): Promise<Result<WorkspaceGitBaseline, TaskFailure>> {
+  const resolvedWorkspace = resolve(workspaceDir)
+  const resolvedGitDir = resolve(baselineGitDir)
+  const indexPath = join(resolvedGitDir, 'index')
+  const gitEnv: Record<string, string> = {
+    ...buildIsolatedGitEnv(),
+    GIT_INDEX_FILE: indexPath,
+  }
+
+  const runGit = (gitArgs: string[]): Promise<Result<string, TaskFailure>> =>
+    execFileAsync('git', gitArgs, {
+      cwd: resolvedWorkspace,
+      env: gitEnv,
+      encoding: 'utf8',
+      maxBuffer: 4 * 1024 * 1024,
+    }).then(
+      res => ok(res.stdout),
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        return err<TaskFailure>({
+          _tag: 'Transient',
+          message: `Failed to initialize sealed baseline git repository: ${message}`,
+        })
+      },
+    )
+
+  // Keep workspaceDir completely free of .git so agents can never tamper with repository config.
+  await rm(join(resolvedWorkspace, '.git'), { recursive: true, force: true })
+  await rm(resolvedGitDir, { recursive: true, force: true })
+  await mkdir(resolvedGitDir, { recursive: true, mode: 0o700 })
+
+  const initRes = await runGit(['init', '--bare', '-q', resolvedGitDir])
+  if (initRes._tag === 'Err')
+    return initRes
+
+  await rm(join(resolvedGitDir, 'hooks'), { recursive: true, force: true })
+
+  const excludeDir = join(resolvedGitDir, 'info')
+  await mkdir(excludeDir, { recursive: true })
+  await writeFile(join(excludeDir, 'exclude'), '.pulld-*\n.git\n', 'utf8')
+
+  const baseGitFlags = [
+    `--git-dir=${resolvedGitDir}`,
+    `--work-tree=${resolvedWorkspace}`,
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.attributesfile=/dev/null',
+    '-c',
+    'commit.gpgsign=false',
+  ]
+
+  for (const configArgs of [
+    ['config', 'core.hooksPath', '/dev/null'],
+    ['config', 'core.fsmonitor', 'false'],
+    ['config', 'core.attributesfile', '/dev/null'],
+    ['config', 'commit.gpgsign', 'false'],
+    ['config', 'user.name', 'pulld'],
+    ['config', 'user.email', 'pulld@localhost'],
+  ]) {
+    const cfgRes = await runGit([`--git-dir=${resolvedGitDir}`, ...configArgs])
+    if (cfgRes._tag === 'Err')
+      return cfgRes
+  }
+
+  if (await hasStageableWorkspaceEntries(resolvedWorkspace)) {
+    // Stage all unpacked snapshot files (including any matching .gitignore) while excluding .pulld-* metadata.
+    const addRes = await runGit([...baseGitFlags, 'add', '-f', '--', '.', ':(exclude).pulld-*', ':(exclude).git'])
+    if (addRes._tag === 'Err')
+      return addRes
+  }
+
+  const commitRes = await runGit([
+    ...baseGitFlags,
+    'commit',
+    '-qm',
+    'pulld-baseline',
+    '--no-verify',
+    '--no-gpg-sign',
+    '--allow-empty',
+  ])
+  if (commitRes._tag === 'Err')
+    return commitRes
+
+  const shaRes = await runGit([`--git-dir=${resolvedGitDir}`, 'rev-parse', 'HEAD'])
+  if (shaRes._tag === 'Err')
+    return shaRes
+  const baseSha = shaRes.value.trim()
+  if (!GIT_SHA40_RE.test(baseSha)) {
+    return err({
+      _tag: 'Transient',
+      message: `Failed to resolve sealed baseline commit SHA: "${baseSha}".`,
+    })
+  }
+
+  return ok({
+    gitDir: resolvedGitDir,
+    baseSha,
+  })
+}
+
+export async function captureWorkspaceDiff(
+  workspaceDir: string,
+  baseline: WorkspaceGitBaseline,
+): Promise<Result<string, TaskFailure>> {
+  const resolvedWorkspace = resolve(workspaceDir)
+  const resolvedGitDir = resolve(baseline.gitDir)
+  if (!existsSync(resolvedGitDir) || !GIT_SHA40_RE.test(baseline.baseSha))
+    return ok('')
+
+  // Copy the sealed baseline index to a fresh temporary index so diff capture is read-only
+  // against the sealed gitDir and never reads agent-writable workspaceDir/.git/config.
+  const baselineIndexPath = join(resolvedGitDir, 'index')
+  const tempIndexPath = join(dirname(resolvedGitDir), `diff-index-${randomUUID()}`)
+  if (existsSync(baselineIndexPath))
+    await copyFile(baselineIndexPath, tempIndexPath)
+
+  const gitEnv: Record<string, string> = {
+    ...buildIsolatedGitEnv(),
+    GIT_INDEX_FILE: tempIndexPath,
+  }
+
+  const hardenedGitFlags = [
+    `--git-dir=${resolvedGitDir}`,
+    `--work-tree=${resolvedWorkspace}`,
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'core.attributesfile=/dev/null',
+    '-c',
+    'diff.external=',
+    '-c',
+    'diff.mnemonicPrefix=false',
+    '-c',
+    'diff.noprefix=false',
+  ]
+
+  try {
+    if (await hasStageableWorkspaceEntries(resolvedWorkspace)) {
+      const addIntent = await execFileAsync(
+        'git',
+        [...hardenedGitFlags, 'add', '-N', '--', '.', ':(exclude).pulld-*', ':(exclude).git'],
+        {
+          cwd: resolvedWorkspace,
+          env: gitEnv,
+          encoding: 'utf8',
+          maxBuffer: 4 * 1024 * 1024,
+        },
+      ).then(
+        () => ok(undefined),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error)
+          return err<TaskFailure>({
+            _tag: 'Transient',
+            message: `Failed to stage untracked workspace files for diff capture: ${message}`,
+          })
+        },
+      )
+      if (addIntent._tag === 'Err')
+        return addIntent
+    }
+
+    return await execFileAsync(
+      'git',
+      [
+        ...hardenedGitFlags,
+        'diff',
+        '--no-ext-diff',
+        '--no-textconv',
+        baseline.baseSha,
+        '--',
+        '.',
+        ':(exclude).pulld-*',
+        ':(exclude).git',
+      ],
+      {
+        cwd: resolvedWorkspace,
+        env: gitEnv,
+        encoding: 'utf8',
+        maxBuffer: 4 * 1024 * 1024,
+      },
+    ).then(
+      res => ok(res.stdout),
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        return err<TaskFailure>({
+          _tag: 'Transient',
+          message: `Failed to capture workspace diff: ${message}`,
+        })
+      },
+    )
+  }
+  finally {
+    await rm(tempIndexPath, { force: true }).catch(() => {
+      // Best-effort cleanup of temporary git index file.
+    })
+  }
+}
+
+const DOCKER_NO_SUCH_CONTAINER_RE = /no such container|not found|already in progress/i
+
+export async function removeDockerContainer(
+  containerName: string,
+  execImpl: typeof execFileAsync = execFileAsync,
+  hostEnv?: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  const trimmed = containerName.trim()
+  if (!trimmed || !/^[a-z0-9][\w.-]{0,127}$/i.test(trimmed))
+    return true
+  return execImpl('docker', ['rm', '-f', trimmed], {
+    timeout: 5_000,
+    ...(hostEnv ? { env: hostEnv } : {}),
+  }).then(
+    () => true,
+    (error: unknown) => {
+      const errObj = error as { stderr?: unknown, message?: unknown } | null
+      const detail = [
+        typeof errObj?.stderr === 'string' ? errObj.stderr : '',
+        typeof errObj?.message === 'string' ? errObj.message : String(error),
+      ].join(' ')
+      return DOCKER_NO_SUCH_CONTAINER_RE.test(detail)
+    },
+  )
+}
+
 export interface PrepareSandboxOptions {
   job: JobSpec
   profile: DaemonProfile
   snapshotArchive?: Buffer
   bwrapAvailable?: boolean
+  sandboxBackend?: SandboxBackend
+  dockerImage?: string
+  requireSandbox?: boolean
   baseTempDir?: string
+  hostEnv?: NodeJS.ProcessEnv
+  removeContainer?: (containerName: string) => Promise<boolean | void>
+  onContainerScheduled?: (containerName: string) => void
 }
 
 export interface PreparedSandbox {
+  rootDir: string
   paths: DriverSandboxPaths
   workspaceDir: string
+  gitBaseline?: WorkspaceGitBaseline
+  sandboxBackend: SandboxBackend
+  dockerContainers: readonly string[]
+  stopContainers: () => Promise<readonly string[]>
   cleanup: () => Promise<void>
 }
 
@@ -662,6 +1719,28 @@ async function stripUntrustedWorkspaceArtifacts(currentDir: string): Promise<voi
       continue
     }
     await stripUntrustedWorkspaceArtifacts(entryPath)
+  }
+}
+
+async function applyNoSnapshotPrDiff(
+  workspaceDir: string,
+  metadata: JobSpec['metadata'],
+): Promise<void> {
+  if (!metadata || metadata.webhookOrigin === true || metadata.prDiffTruncated === true)
+    return
+
+  if (typeof metadata.prDiff === 'string' && metadata.prDiff.trim().length > 0) {
+    const diffPath = join(workspaceDir, '.pulld-diff.patch')
+    await rm(diffPath, { recursive: true, force: true })
+    await writeFile(diffPath, metadata.prDiff.slice(0, MAX_PR_DIFF_OVERLAY_CHARS), { mode: 0o444 })
+    await chmod(diffPath, 0o444)
+  }
+
+  if (isPlainObject(metadata.prContext)) {
+    const contextPath = join(workspaceDir, '.pulld-context.json')
+    await rm(contextPath, { recursive: true, force: true })
+    await writeFile(contextPath, `${JSON.stringify(metadata.prContext, null, 2)}\n`, { mode: 0o444 })
+    await chmod(contextPath, 0o444)
   }
 }
 
@@ -761,19 +1840,85 @@ async function projectHostPaths(
 export async function prepareJobSandbox(
   options: PrepareSandboxOptions,
 ): Promise<Result<PreparedSandbox, TaskFailure>> {
+  const effectiveBackend: SandboxBackend = options.sandboxBackend
+    ?? (options.bwrapAvailable === true ? 'bwrap' : 'none')
+
+  if (options.requireSandbox === true && effectiveBackend === 'none') {
+    return err({
+      _tag: 'Configuration',
+      message: 'Job execution requires an OS sandbox, but sandbox mode is "none". Enable bwrap, seatbelt, or docker.',
+    })
+  }
+  if (effectiveBackend === 'docker' && !options.dockerImage?.trim()) {
+    return err({
+      _tag: 'Configuration',
+      message: 'Docker sandbox needs an image with your agent provider CLI. Pass --docker-image <image> or set PULLD_SANDBOX_DOCKER_IMAGE.',
+    })
+  }
+
   const baseTemp = options.baseTempDir ? resolve(options.baseTempDir) : tmpdir()
   await mkdir(baseTemp, { recursive: true })
   const rootDir = await mkdtemp(join(baseTemp, 'pulld-job-'))
   const workspaceDir = join(rootDir, 'workspace')
   const agentConfigDir = join(rootDir, 'agent-config')
+  const sessionDir = join(rootDir, 'session')
+
+  const activeDockerContainers: string[] = []
+  const removeContainerFn = options.removeContainer ?? (name => removeDockerContainer(name, execFileAsync, options.hostEnv))
+  let inFlightStop: Promise<void> | null = null
+
+  const runStopPass = async (): Promise<void> => {
+    if (activeDockerContainers.length === 0)
+      return
+    const snapshot = [...activeDockerContainers]
+    const results = await Promise.all(
+      snapshot.map(async (name) => {
+        try {
+          const outcome = await removeContainerFn(name)
+          return { name, removed: outcome !== false }
+        }
+        catch {
+          return { name, removed: false }
+        }
+      }),
+    )
+    for (const { name, removed } of results) {
+      if (!removed)
+        continue
+      const idx = activeDockerContainers.indexOf(name)
+      if (idx !== -1)
+        activeDockerContainers.splice(idx, 1)
+    }
+  }
+
+  const stopContainers = async (): Promise<readonly string[]> => {
+    if (inFlightStop)
+      await inFlightStop
+    if (activeDockerContainers.length === 0)
+      return []
+    const pass = runStopPass()
+    inFlightStop = pass
+    try {
+      await pass
+    }
+    finally {
+      if (inFlightStop === pass)
+        inFlightStop = null
+    }
+    return [...activeDockerContainers]
+  }
 
   const cleanup = async (): Promise<void> => {
+    const remainingContainers = await stopContainers()
     await rm(rootDir, { recursive: true, force: true })
+    if (remainingContainers.length > 0)
+      throw new Error(`Docker container cleanup failed for: ${remainingContainers.join(', ')}.`)
   }
 
   const setup = async (): Promise<Result<PreparedSandbox, TaskFailure>> => {
     await mkdir(workspaceDir, { recursive: true, mode: 0o700 })
     await mkdir(agentConfigDir, { recursive: true, mode: 0o700 })
+    await mkdir(sessionDir, { recursive: true, mode: 0o700 })
 
     if (options.snapshotArchive && options.snapshotArchive.length > 0) {
       if (options.snapshotArchive.length > MAX_SNAPSHOT_BYTES) {
@@ -819,34 +1964,117 @@ export async function prepareJobSandbox(
         return symlinkCheck
 
       await stripUntrustedWorkspaceArtifacts(workspaceDir)
+
+      // Preserve action-generated .pulld-diff.patch and .pulld-context.json across both trusted and
+      // fork/untrusted reviews (buildStrippedSnapshot strips repo-committed copies before writing
+      // action-generated artifacts). Strip .pulld-incremental.patch unless incremental coverage is enabled.
+      if (options.job.metadata?.incremental !== true)
+        await rm(join(workspaceDir, '.pulld-incremental.patch'), { force: true })
     }
 
+    // Apply trusted webhook overlays BEFORE sealing baseline.git so overlaid base-pinned
+    // files are part of the clean baseline and never reported as agent edits.
     await applyTrustedWebhookOverlays(workspaceDir, options.job.metadata)
+    if (!options.snapshotArchive)
+      await applyNoSnapshotPrDiff(workspaceDir, options.job.metadata)
+
+    let gitBaseline: WorkspaceGitBaseline | undefined
+    // Only initialize external baseline.git and automatic workspaceDiff capture when a per-job OS
+    // sandbox isolates the agent process from <rootDir>/baseline.git.
+    if (
+      effectiveBackend !== 'none'
+      && options.job.trustTier === 'trusted'
+      && options.job.allowedOutputs.includes('propose_patch')
+    ) {
+      const baselineGitDir = join(rootDir, 'baseline.git')
+      const gitInitRes = await initSealedBaselineGit(workspaceDir, baselineGitDir)
+      if (gitInitRes._tag === 'Err')
+        return gitInitRes
+      gitBaseline = gitInitRes.value
+    }
 
     await projectHostPaths(options.profile.globalRules, join(agentConfigDir, 'rules'))
     await projectHostPaths(options.profile.skills, join(agentConfigDir, 'skills'))
 
     const guardScriptPath = join(agentConfigDir, 'path-guard.mjs')
-    await writeFile(guardScriptPath, createPathGuardHookScript(workspaceDir), { mode: 0o755 })
+    const guardWorkspaceRoot = effectiveBackend === 'docker' ? DOCKER_GUEST_WORKSPACE_DIR : workspaceDir
+    await writeFile(guardScriptPath, createPathGuardHookScript(guardWorkspaceRoot), { mode: 0o755 })
     await chmod(guardScriptPath, 0o755)
 
     const repoFullName = `${options.job.repo.owner}/${options.job.repo.name}`
     const mcps = resolveRepoMcps(options.profile, repoFullName, options.job.trustTier)
     const mcpConfigPath = join(agentConfigDir, 'mcp.json')
-    await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcps }, null, 2), { mode: 0o644 })
+    await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcps }, null, 2), { mode: 0o600 })
+    await chmod(mcpConfigPath, 0o600)
 
-    const wrapCommand = options.bwrapAvailable === true
-      ? (command: string, args: string[], env: Record<string, string>) =>
-          buildBwrapCommand({
-            workspaceDir,
-            agentConfigDir,
-            trustTier: options.job.trustTier,
-          }, command, args, env)
-      : undefined
+    let wrapCommand: DriverSandboxPaths['wrapCommand']
+    if (effectiveBackend === 'bwrap') {
+      wrapCommand = (command: string, args: string[], env: Record<string, string>) =>
+        buildBwrapCommand({
+          workspaceDir,
+          agentConfigDir,
+          sessionDir,
+          trustTier: options.job.trustTier,
+        }, command, args, env)
+    }
+    else if (effectiveBackend === 'seatbelt') {
+      const jobTmpDir = join(rootDir, 'tmp')
+      await mkdir(jobTmpDir, { recursive: true, mode: 0o700 })
+      const seatbeltProfilePath = join(agentConfigDir, 'seatbelt.sb')
+      const hostStringEnv: Record<string, string> = {}
+      for (const [k, v] of Object.entries(process.env)) {
+        if (v !== undefined)
+          hostStringEnv[k] = v
+      }
+      const profileContent = buildSeatbeltProfile({
+        workspaceDir,
+        agentConfigDir,
+        sessionDir,
+        tmpDir: jobTmpDir,
+        socketPath: join(rootDir, 'tool-broker.sock'),
+        trustTier: options.job.trustTier,
+        env: hostStringEnv,
+      })
+      await writeFile(seatbeltProfilePath, profileContent, { mode: 0o600 })
+      await chmod(seatbeltProfilePath, 0o600)
+      wrapCommand = (command: string, args: string[], env: Record<string, string>) => {
+        const codexConfigHost = join(agentConfigDir, 'codex-config.toml')
+        if (existsSync(codexConfigHost)) {
+          const targetSessionConfig = join(sessionDir, 'config.toml')
+          const installed = installReadOnlyConfigOnceSync(targetSessionConfig, readFileSync(codexConfigHost, 'utf8'), 0o400)
+          if (installed._tag === 'Err')
+            throw new Error(installed.error.message)
+        }
+        return buildSeatbeltCommand(seatbeltProfilePath, command, args, env, jobTmpDir)
+      }
+    }
+    else if (effectiveBackend === 'docker') {
+      const dockerImage = options.dockerImage!.trim()
+      const jobTmpDir = join(rootDir, 'tmp')
+      await mkdir(jobTmpDir, { recursive: true, mode: 0o700 })
+      const safeJobSlug = options.job.id.replace(/[^\w.-]/g, '-').slice(0, 32) || 'job'
+      wrapCommand = (command: string, args: string[], env: Record<string, string>) => {
+        const containerName = `pulld-${safeJobSlug}-${randomUUID().slice(0, 8)}`
+        activeDockerContainers.push(containerName)
+        options.onContainerScheduled?.(containerName)
+        return buildDockerCommand({
+          workspaceDir,
+          agentConfigDir,
+          sessionDir,
+          tmpDir: jobTmpDir,
+          trustTier: options.job.trustTier,
+          dockerImage,
+          containerName,
+          ...(options.hostEnv ? { hostEnv: options.hostEnv } : {}),
+        }, command, args, env)
+      }
+    }
 
     const paths: DriverSandboxPaths = {
       workspaceDir,
       agentConfigDir,
+      sessionDir,
+      ...(gitBaseline ? { gitBaseline } : {}),
       guardScriptPath,
       mcpConfigPath,
       mcps,
@@ -854,8 +2082,15 @@ export async function prepareJobSandbox(
     }
 
     return ok({
+      rootDir,
       paths,
       workspaceDir,
+      ...(gitBaseline ? { gitBaseline } : {}),
+      sandboxBackend: effectiveBackend,
+      get dockerContainers() {
+        return [...activeDockerContainers]
+      },
+      stopContainers,
       cleanup,
     })
   }
@@ -868,8 +2103,11 @@ export async function prepareJobSandbox(
     })
   })
 
-  if (result._tag === 'Err')
-    await cleanup()
+  if (result._tag === 'Err') {
+    await cleanup().catch(() => {
+      // Best-effort cleanup of partially initialized sandbox root.
+    })
+  }
 
   return result
 }
