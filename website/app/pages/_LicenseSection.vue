@@ -26,7 +26,7 @@ licenseKey: pulld_lic_v1.<payload>.<sig>`
                   Free (MIT, forever)
                 </h3>
                 <p class="text-sm text-chalk/60 mt-1">
-                  Run on relay.pulld.dev (E2EE) or your own relay.
+                  Run on relay.pulld.dev (Plane 2 E2EE) or your own relay.
                 </p>
               </div>
               <span class="font-mono text-2xl font-bold text-mint shrink-0">$0</span>
@@ -35,7 +35,7 @@ licenseKey: pulld_lic_v1.<payload>.<sig>`
             <ul class="space-y-3 text-[15px] leading-relaxed text-chalk/85">
               <li class="flex items-start gap-2.5">
                 <UIcon name="i-lucide-check" class="size-4 text-mint shrink-0 mt-1" aria-hidden="true" />
-                <span>Every feature included: public E2EE relay, 1-command self-host, local UI, execution lanes, and monitors.</span>
+                <span>Every feature included: public relay with Plane 2 snapshot E2EE, self-hosted relay, local UI, execution lanes, and monitors.</span>
               </li>
               <li class="flex items-start gap-2.5">
                 <UIcon name="i-lucide-check" class="size-4 text-mint shrink-0 mt-1" aria-hidden="true" />

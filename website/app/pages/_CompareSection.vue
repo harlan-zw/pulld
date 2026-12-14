@@ -8,7 +8,7 @@ interface CompareRow {
 const rows: CompareRow[] = [
   {
     dimension: 'Credential custody and E2EE',
-    pulldemon: 'Local logins never leave your host. Public relay.pulld.dev routes X25519 + AES-256-GCM ciphertext only, or self-host in 1 command.',
+    pulldemon: 'Local logins stay on your host. Plane 2 GitHub Actions snapshots seal with X25519 + AES-256-GCM on relay.pulld.dev, or self-host from a repo clone.',
     hosted: 'Uploads your Claude or ChatGPT tokens to a third-party cloud.',
   },
   {
@@ -42,7 +42,7 @@ const rows: CompareRow[] = [
           Local daemon vs hosted PR bots.
         </h2>
         <p class="text-base sm:text-lg leading-relaxed text-ink/72">
-          Hosted bots store your model tokens and bill per seat. Pulldemon runs on hardware you already own with zero-knowledge E2EE transport.
+          Hosted bots store your model tokens and bill per seat. Pulldemon runs on hardware you already own with Plane 2 X25519 snapshot E2EE or a self-hosted relay.
         </p>
       </div>
 

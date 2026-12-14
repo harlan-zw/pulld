@@ -46,7 +46,7 @@ npx pulldemon login
 `pulldemon login` opens GitHub OAuth against `https://relay.pulld.dev`.
 It writes `0600` daemon credentials to `~/.config/pulld/daemon.env`.
 It also creates a `0600` X25519 keypair at `~/.config/pulld/e2ee.key` and prints your `PULLD_PUBLIC_KEY`.
-Add `PULLD_PUBLIC_KEY` as a GitHub repository variable to encrypt repository snapshots end to end.
+Add `PULLD_PUBLIC_KEY` as a GitHub repository variable to encrypt Plane 2 GitHub Actions snapshots end to end.
 
 ### 2. Run guided setup and install the OS background service
 
@@ -107,23 +107,26 @@ Pulld separates fast reviews from sandboxed patch verification across two planes
 
 ## Zero-Knowledge E2EE and Self-Hosted Relay
 
-### Zero-knowledge snapshots on `https://relay.pulld.dev`
+### Zero-knowledge snapshots on `https://relay.pulld.dev` (Plane 2)
 
-When `PULLD_PUBLIC_KEY` (`pulld_pk_v1.<key>`) is set on your repository, the GitHub Actions runner seals repository snapshots before upload using ephemeral X25519 key agreement, HKDF-SHA256, and AES-256-GCM authenticated encryption bound to job context (AAD).
+X25519 snapshot E2EE applies to GitHub Actions (Plane 2) runs (`pulld.yml@v0`, `monitors.yml@v0`, `run.yml@v0`, `verify-release.yml@v0`, and standalone `action.yml`).
+When `PULLD_PUBLIC_KEY` (`pulld_pk_v1.<key>`) is set as a repository or organization variable (or passed via the `encryption-public-key` workflow input), the GitHub Actions runner seals repository snapshots before upload using ephemeral X25519 key agreement, HKDF-SHA256, and AES-256-GCM authenticated encryption bound to job context (AAD).
 
 - Your private key (`~/.config/pulld/e2ee.key`, `0600`) stays on your local machine and is blocked from agent sandboxes.
-- `https://relay.pulld.dev` routes opaque ciphertext only. It cannot decrypt snapshots, read source code, or access your agent provider logins.
+- `https://relay.pulld.dev` routes opaque ciphertext for Plane 2 snapshots and cannot decrypt them or access your local agent provider logins.
+- Plane 1 GitHub App webhook reviews inspect the pull request diff on the relay and GitHub side without snapshot E2EE. Use Plane 2 with `PULLD_PUBLIC_KEY` or a self-hosted relay when you want end-to-end encrypted snapshots or zero third-party diff visibility.
 
 ### Self-host your own relay (1 command)
 
-To run the relay inside your own Cloudflare account (Cloudflare Workers + Durable Objects), deploy in one command:
+To run the relay inside your own Cloudflare account (Cloudflare Workers + Durable Objects), clone the repository and deploy in one command:
 
 ```bash
-npx pulldemon relay deploy --name pulld-relay --owners <your-github-login>
+git clone https://github.com/harlan-zw/pulld.git
+npx pulldemon relay deploy --dir ./pulld/relay --name pulld-relay --owners <your-github-login>
 ```
 
-`pulldemon relay deploy` deploys the Cloudflare Worker, generates and stores relay secrets, and writes `0600` credentials to `~/.config/pulld/daemon.env`.
-Pass `--dry-run` to preview the plan, or `--repos owner/repo` to restrict allowed repositories.
+`pulldemon relay deploy` deploys the Cloudflare Worker from `--dir ./pulld/relay` (or `./relay` inside a checkout), generates and stores relay secrets, and writes `0600` credentials to `~/.config/pulld/daemon.env`.
+Pass `--owners <github-login>` (or `--repos owner/repo`) to scope allowed callers, and pass `--dry-run` to preview the plan.
 
 You can also deploy with one click:
 
@@ -263,11 +266,11 @@ pulld tool sentry-issue --issue-id 123 --local --tools examples/automations/sent
 
 ### Safe laptop wake catch-up
 
-If your laptop sleeps through a scheduled GitHub Actions monitor, catch up safely after wake:
+If your laptop sleeps through a scheduled GitHub Actions monitor, catch up safely after wake (pass `--workflow pulld-monitors.yml`, since `--workflow` defaults to `pulld-automations.yml` for legacy setups):
 
 ```bash
-pulld monitors run --repo owner/repo --interval-hours 24 --dry-run
-pulld monitors run --repo owner/repo --interval-hours 24
+pulld monitors run --repo owner/repo --workflow pulld-monitors.yml --interval-hours 24 --dry-run
+pulld monitors run --repo owner/repo --workflow pulld-monitors.yml --interval-hours 24
 ```
 
 `pulld monitors run` dispatches only due workflows and records timestamps in `~/.local/state/pulld/monitors-catchup.json`.
@@ -323,8 +326,8 @@ reviewers: [correctness, security]
 
 ## Features
 
-- 🔐 **Zero credential upload and snapshot E2EE:** Local agent provider logins stay on your machine. `relay.pulld.dev` routes X25519 + AES-256-GCM ciphertext that only your `0600` local key can decrypt.
-- 🚀 **60-second setup or 1-command self-host:** Start immediately with `npx pulldemon login` on `relay.pulld.dev`, or deploy your own Cloudflare Workers + Durable Objects relay with `npx pulldemon relay deploy`.
+- 🔐 **Zero credential upload and Plane 2 snapshot E2EE:** Local agent provider logins stay on your machine. On Plane 2 GitHub Actions runs, `PULLD_PUBLIC_KEY` seals snapshots with X25519 + AES-256-GCM so `relay.pulld.dev` routes ciphertext only.
+- 🚀 **60-second setup or 1-command self-host:** Start immediately with `npx pulldemon login` on `relay.pulld.dev`, or clone `harlan-zw/pulld` and deploy your own Cloudflare Workers + Durable Objects relay with `npx pulldemon relay deploy --dir ./relay --owners <github-login>`.
 - 🖥️ **Loopback local web UI:** Run `npx pulldemon ui` (`127.0.0.1:4319`) to inspect lanes, agent providers, recent jobs, and pause or resume work live.
 - 🚦 **Execution lanes and capacity caps:** Separate `lanes.review` from `lanes.patch` with `maxConcurrency`, `maxJobsPerDay`, and `minPriorityWhenDegraded`, controlled via `pulld status`, `pause`, and `resume`.
 - 🛡️ **Hardened OS background service:** `pulld service install` sets up `launchd` + Seatbelt on macOS or `systemd --user` + per-job `bwrap` on Linux.

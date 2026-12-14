@@ -61,7 +61,7 @@ const quickstartSteps: QuickstartStep[] = [
   },
 ]
 
-const selfHostCmd = 'npx pulldemon relay deploy'
+const selfHostCmd = 'npx pulldemon relay deploy --dir ./relay --owners <github-login>'
 const copiedId = ref<string | null>(null)
 const { copy } = useClipboard()
 const { copy: copySelfHost, copied: selfHostCopied } = useClipboard({ source: selfHostCmd })
@@ -85,10 +85,10 @@ async function copyQuickstart(step: QuickstartStep) {
         </h2>
         <p class="text-base sm:text-lg leading-relaxed text-chalk/68">
           <template v-if="isPlane1">
-            Start in 60 seconds on <code class="font-mono text-[15px] text-chalk">relay.pulld.dev</code> with X25519 + AES-256-GCM snapshot encryption, or self-host on Cloudflare Workers in one command. Your daemon dials out over WSS with zero open ports.
+            Your private GitHub App sends webhook reviews through a Cloudflare Relay (<code class="font-mono text-[15px] text-chalk">relay.pulld.dev</code> or self-hosted). Your daemon dials out over WSS with zero workflow YAML per repo and zero open ports.
           </template>
           <template v-else>
-            Add <code class="font-mono text-[15px] text-chalk">pulld.yml@v0</code> or <code class="font-mono text-[15px] text-chalk">monitors.yml@v0</code> for verified patches and scheduled monitors. GitHub Actions seals snapshots with <code class="font-mono text-[15px] text-chalk">PULLD_PUBLIC_KEY</code>, signs in over OIDC, and runs verify inside Bubblewrap.
+            Add <code class="font-mono text-[15px] text-chalk">pulld.yml@v0</code> or <code class="font-mono text-[15px] text-chalk">monitors.yml@v0</code> for verified patches, monitors, and X25519 + AES-256-GCM snapshot E2EE via <code class="font-mono text-[15px] text-chalk">PULLD_PUBLIC_KEY</code>. GitHub Actions signs in over OIDC and runs verify inside Bubblewrap.
           </template>
         </p>
 
@@ -335,7 +335,7 @@ async function copyQuickstart(step: QuickstartStep) {
         <div class="border-t border-white/10 bg-bar px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
           <div class="flex flex-wrap items-center gap-2 text-sm text-chalk/72">
             <UIcon name="i-simple-icons-cloudflare" class="size-4 text-brand-cloudflare shrink-0" aria-hidden="true" />
-            <span>Prefer your own Cloudflare Workers + Durable Objects relay?</span>
+            <span>Self-host from a <code class="font-mono text-xs text-chalk">harlan-zw/pulld</code> clone:</span>
           </div>
 
           <div class="flex items-center gap-2.5 max-w-full">

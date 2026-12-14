@@ -91,23 +91,22 @@ npx pulldemon ui`,
     id: 'ollama',
     icon: 'i-simple-icons-ollama',
     colorClass: '',
-    label: 'Local Ollama via built-in HTTP agent provider',
+    label: 'Local Ollama via daemon.env + OS service',
     lang: 'bash',
     snippet: `ollama pull qwen2.5-coder:32b
-export OLLAMA_HOST="http://127.0.0.1:11434"
-export OLLAMA_MODEL="qwen2.5-coder:32b"
-npx pulldemon login && npx pulldemon service install`,
+npx pulldemon login && npx pulldemon init
+printf '\\nOLLAMA_HOST=http://127.0.0.1:11434\\nOLLAMA_MODEL=qwen2.5-coder:32b\\n' >> ~/.config/pulld/daemon.env
+npx pulldemon service install`,
   },
   {
     id: 'http',
     icon: 'i-lucide-globe',
     colorClass: '',
-    label: 'OpenAI-compatible HTTP endpoint',
+    label: 'OpenAI-compatible HTTP endpoint via daemon.env',
     lang: 'bash',
-    snippet: `export PULLD_HTTP_BASE_URL="https://api.example.com/v1"
-export PULLD_HTTP_MODEL="gpt-4.1"
-export PULLD_HTTP_API_KEY="$API_KEY"
-npx pulldemon doctor && npx pulldemon service install`,
+    snippet: `npx pulldemon login && npx pulldemon init
+printf '\\nPULLD_HTTP_BASE_URL=https://api.example.com/v1\\nPULLD_HTTP_MODEL=gpt-4.1\\nPULLD_HTTP_API_KEY=%s\\n' "$API_KEY" >> ~/.config/pulld/daemon.env
+npx pulldemon service install`,
   },
   {
     id: 'agy',

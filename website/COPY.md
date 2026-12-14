@@ -12,7 +12,7 @@ Canonical user-visible copy for `pulldemon.*`.
 | Primary CTA | `Run first review` | Hero primary dark pill |
 | Secondary CTA | `See the sandbox` | Hero secondary light pill |
 | Quickstart Command | `npx pulldemon login` | Horizon CLI dock default, closing dock, `/raw` |
-| Self-Host Relay Command | `npx pulldemon relay deploy` | How it works relay strip, `/raw` |
+| Self-Host Relay Command | `npx pulldemon relay deploy --dir ./relay --owners <github-login>` | How it works relay strip, `/raw` |
 | Local UI Command | `npx pulldemon ui` | Horizon CLI dock, How it works, Execution Lanes, `/raw` |
 | Closing Poster H2 | `PULL CLEAN. SHIP SAFE.` | Pre-footer closing poster |
 | Empty Digest | `Cage is quiet. Zero blocked pull requests across {count} repositories.` | CLI digest, empty states |

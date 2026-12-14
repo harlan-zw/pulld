@@ -56,7 +56,7 @@ const isCage = computed(() => viewMode.value === 'cage')
             Untrusted PRs never touch your host.
           </h2>
           <p class="text-base sm:text-lg leading-relaxed text-chalk/68">
-            <code class="font-mono text-[15px] text-chalk">pulld service install</code> isolates every job with per-job <code class="font-mono text-[15px] text-chalk">bwrap</code> on Linux or Seatbelt on macOS. Snapshots on <code class="font-mono text-[15px] text-chalk">relay.pulld.dev</code> decrypt only outside the cage with your local <code class="font-mono text-[15px] text-chalk">0600</code> X25519 key.
+            <code class="font-mono text-[15px] text-chalk">pulld service install</code> isolates every job with per-job <code class="font-mono text-[15px] text-chalk">bwrap</code> on Linux or Seatbelt on macOS. Plane 2 snapshots on <code class="font-mono text-[15px] text-chalk">relay.pulld.dev</code> decrypt only outside the cage with your local <code class="font-mono text-[15px] text-chalk">0600</code> X25519 key.
           </p>
         </div>
 

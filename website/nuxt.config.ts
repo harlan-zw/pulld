@@ -36,7 +36,7 @@ export default defineNuxtConfig({
       meta: [
         {
           name: 'description',
-          content: 'Run GitHub pull request reviews and monitors on your own machine with local claude, codex, or ollama. Zero-knowledge E2EE on relay.pulld.dev or self-host in one command.',
+          content: 'Run GitHub pull request reviews and monitors on your own machine with local claude, codex, or ollama. Plane 2 snapshot E2EE on relay.pulld.dev or self-host on Cloudflare Workers.',
         },
         { name: 'theme-color', content: '#F2EFE8' },
         { property: 'og:title', content: 'Pulldemon | Stop paying for PR bots.' },

@@ -5,8 +5,9 @@ npx pulldemon init
 npx pulldemon service install
 npx pulldemon ui
 
-# 2. Optional: self-host your own Cloudflare Workers + Durable Objects relay (1 command)
-npx pulldemon relay deploy --name pulld-relay --owners <your-github-login>
+# 2. Optional: self-host your own Cloudflare Workers + Durable Objects relay (from repo clone)
+git clone https://github.com/harlan-zw/pulld.git
+npx pulldemon relay deploy --dir ./pulld/relay --name pulld-relay --owners <your-github-login>
 
 # 3. Control execution lanes live (review vs patch)
 pulld status
@@ -15,7 +16,7 @@ pulld resume patch
 
 # 4. Onboard repositories with built-in monitors (monitors.yml@v0)
 pulld onboard owner/repo --relay-url https://relay.pulld.dev --monitors ci-review,dependency-updates,eval-review,security-audit --dir .
-pulld monitors run --repo owner/repo --interval-hours 24 --dry-run`
+pulld monitors run --repo owner/repo --workflow pulld-monitors.yml --interval-hours 24 --dry-run`
 
 const fallbackAndLicenseSpec = `# Optional BYO API-key sleep fallback on your Cloudflare Relay (read-only reviews)
 pnpm exec wrangler secret put PULLD_FALLBACK_API_KEY
@@ -58,9 +59,9 @@ export PULLD_LICENSE_KEY="pulld_lic_v1.<payload>.<sig>"
             Public E2EE relay, self-host, and two-plane architecture
           </h2>
           <ul class="list-disc pl-5 space-y-2 text-sm leading-relaxed text-chalk/85">
-            <li>Zero-knowledge public relay (https://relay.pulld.dev): npx pulldemon login signs in via GitHub OAuth, writes 0600 credentials and an X25519 keypair (~/.config/pulld/e2ee.key), and prints PULLD_PUBLIC_KEY. GitHub Actions seals snapshots with X25519 + HKDF-SHA256 + AES-256-GCM before upload so the relay routes opaque ciphertext only.</li>
-            <li>1-command self-host: Run npx pulldemon relay deploy to deploy your own Cloudflare Workers + Durable Objects relay.</li>
-            <li>Plane 1 (Zero-YAML reviews): Private GitHub App sends webhooks to your Cloudflare Relay. Local daemon dials out over WSS with zero open ports and zero workflow YAML per repo.</li>
+            <li>Zero-knowledge Plane 2 snapshots on https://relay.pulld.dev: npx pulldemon login signs in via GitHub OAuth, writes 0600 credentials and an X25519 keypair (~/.config/pulld/e2ee.key), and prints PULLD_PUBLIC_KEY. Plane 2 GitHub Actions workflows (pulld.yml@v0, monitors.yml@v0, run.yml@v0, action.yml) seal snapshots with X25519 + HKDF-SHA256 + AES-256-GCM before upload so the relay routes opaque ciphertext only.</li>
+            <li>Self-host relay: Clone harlan-zw/pulld and run npx pulldemon relay deploy --dir ./pulld/relay --owners &lt;github-login&gt; to deploy your own Cloudflare Workers + Durable Objects relay.</li>
+            <li>Plane 1 (Zero-YAML reviews): Private GitHub App sends webhooks to your Cloudflare Relay (diff inspected on the relay side without snapshot E2EE). Local daemon dials out over WSS with zero open ports and zero workflow YAML per repo.</li>
             <li>Plane 2 (Verified patches and monitors): Reusable GitHub Actions workflows (pulld.yml@v0, monitors.yml@v0) sign in with OIDC (id-token: write), run verify inside Bubblewrap, and keep tool-secrets off your daemon.</li>
           </ul>
         </section>

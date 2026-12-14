@@ -10,7 +10,7 @@ const openFaq = ref<number | null>(0)
 const faqItems = [
   {
     q: 'Do my Claude or Codex logins or source code leak through relay.pulld.dev?',
-    a: 'No. Local CLIs stay inside per-job bwrap, Seatbelt, or Docker on your machine. Set PULLD_PUBLIC_KEY so GitHub Actions seals snapshots with X25519 + AES-256-GCM before upload; relay.pulld.dev routes ciphertext only. You can also self-host in one command with npx pulldemon relay deploy.',
+    a: 'Local CLIs stay inside per-job bwrap, Seatbelt, or Docker on your machine. On Plane 2 GitHub Actions runs (pulld.yml, monitors.yml, run.yml), setting PULLD_PUBLIC_KEY seals snapshots with X25519 + AES-256-GCM before upload so relay.pulld.dev routes ciphertext only. Plane 1 GitHub App webhooks inspect the diff on the relay side without snapshot E2EE; clone harlan-zw/pulld and run npx pulldemon relay deploy --dir ./relay --owners <login> to self-host.',
   },
   {
     q: 'Are external fork pull requests safe to review?',

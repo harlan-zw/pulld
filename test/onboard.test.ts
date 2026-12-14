@@ -302,6 +302,7 @@ describe('monitors.yml and automations.yml workflow contracts', () => {
       'bot-name',
       'bot-email',
       'oidc-audience',
+      'encryption-public-key',
       'ai-policy-url',
       'metadata-json',
     ]) {
@@ -366,6 +367,7 @@ describe('monitors.yml and automations.yml workflow contracts', () => {
     expect(actionStep?.env?.INPUT_POOL).toBe(`\${{ inputs.pool }}`)
     expect(actionStep?.env?.INPUT_MODEL_TIER).toBe(`\${{ inputs.model-tier }}`)
     expect(actionStep?.env?.INPUT_MAX_TOOL_CALLS).toBe(`\${{ inputs.max-tool-calls }}`)
+    expect(actionStep?.env?.INPUT_ENCRYPTION_PUBLIC_KEY).toBe(`\${{ inputs.encryption-public-key || vars.PULLD_PUBLIC_KEY }}`)
     expect(actionStep?.env?.INPUT_REQUIRE_BWRAP).toBe('true')
     expect(actionStep?.env?.INPUT_TOOL_SECRETS).toBe(`\${{ secrets.tool-secrets }}`)
     expect(JSON.stringify(actionStep?.env)).not.toContain('collect-secrets')
@@ -386,6 +388,32 @@ describe('monitors.yml and automations.yml workflow contracts', () => {
     expect(steps[0]?.run).toContain('monitors.yml@v0')
     const prepareStep = steps.find(s => s.name === 'Prepare automation context and routine prompt')
     expect(prepareStep?.run).toContain('package-release-notes')
+  })
+
+  it('wires encryption-public-key input and vars.PULLD_PUBLIC_KEY fallback across reusable workflows', async () => {
+    const targets: Array<{ file: string, job: string, step: string }> = [
+      { file: 'pulld.yml', job: 'pulld', step: 'Run Pulld Action' },
+      { file: 'monitors.yml', job: 'monitor', step: 'Run Pulld Monitor Action' },
+      { file: 'automations.yml', job: 'automation', step: 'Run Pulld Automation Action' },
+      { file: 'run.yml', job: 'pulld', step: 'Run Pulld Action' },
+      { file: 'verify-release.yml', job: 'verify-release', step: 'Run Pulld Post-Release Verification Action' },
+    ]
+
+    for (const target of targets) {
+      const raw = await readFile(join(REPO_ROOT, '.github', 'workflows', target.file), 'utf8')
+      const workflow = parseYaml(raw) as {
+        on?: { workflow_call?: { inputs?: Record<string, { default?: unknown, type?: string }> } }
+        jobs?: Record<string, { steps?: Array<{ name?: string, env?: Record<string, string> }> }>
+      }
+      const input = workflow.on?.workflow_call?.inputs?.['encryption-public-key']
+      expect(input, `Missing encryption-public-key input in ${target.file}`).toBeDefined()
+      expect(input?.type).toBe('string')
+      expect(input?.default).toBe('')
+      const actionStep = workflow.jobs?.[target.job]?.steps?.find(s => s.name === target.step)
+      expect(actionStep?.env?.INPUT_ENCRYPTION_PUBLIC_KEY, `Missing INPUT_ENCRYPTION_PUBLIC_KEY in ${target.file}`).toBe(
+        `\${{ inputs.encryption-public-key || vars.PULLD_PUBLIC_KEY }}`,
+      )
+    }
   })
 
   it('validates examples/workflows/pulld-monitors.yml YAML', async () => {
