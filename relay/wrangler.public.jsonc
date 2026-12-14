@@ -31,6 +31,12 @@
       ]
     }
   ],
+  "r2_buckets": [
+    {
+      "binding": "SNAPSHOTS",
+      "bucket_name": "pulld-public-snapshots"
+    }
+  ],
   // Public multi-tenant relay (`https://relay.pulld.dev`) deployed via `pnpm --dir relay deploy:public`.
   // Required secrets on `pulld-public-relay`:
   //   PULLD_TENANT_SIGNING_SECRET: 32-byte random HMAC key for tenant tokens and OAuth state.
