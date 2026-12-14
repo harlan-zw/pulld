@@ -1,0 +1,223 @@
+import type { StateIssueContext } from '../src/action.ts'
+import type { AutomationContext } from '../src/automation.ts'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import evalReview, {
+  computeEvalReviewFingerprint,
+  extractEvalDismissedSignals,
+} from '../src/automations/eval-review.ts'
+import { resolveBuiltinAutomation } from '../src/automations/index.ts'
+import { collectEvalFixturesFromGitHub, parseEvalFixturesJsonl, serializeEvalFixturesJsonl } from '../src/eval.ts'
+
+function makeStateIssue(body: string, updatedAt = new Date().toISOString()): StateIssueContext {
+  return {
+    stateKey: 'eval-review',
+    number: 99,
+    title: 'Eval review',
+    state: 'open',
+    url: 'https://github.com/acme/app/issues/99',
+    updatedAt,
+    labels: ['pulld'],
+    body,
+    comments: [],
+  }
+}
+
+function makeCtx(overrides: {
+  stateIssue?: StateIssueContext | null
+  env?: Readonly<Record<string, string>>
+  ghJson: (args: readonly string[]) => Promise<unknown>
+}): AutomationContext {
+  return {
+    repository: 'acme/app',
+    headSha: 'a'.repeat(40),
+    workspaceDir: '/tmp',
+    stateIssue: overrides.stateIssue ?? null,
+    ...(overrides.env ? { env: overrides.env } : {}),
+    exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+    gh: {
+      text: async () => '',
+      json: overrides.ghJson as AutomationContext['gh']['json'],
+    },
+    log: () => {},
+  }
+}
+
+describe('eval-review automation and dismissal-aware fixtures', () => {
+  it('harvests trusted dismissed finding markers into eval fixtures and preserves them across JSONL round-trip', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-eval-dismiss-'))
+    const fp = 'a'.repeat(64)
+    const untrustedFp = 'b'.repeat(64)
+    try {
+      const outFile = join(dir, 'fixtures.jsonl')
+      const res = await collectEvalFixturesFromGitHub({
+        repo: 'acme/app',
+        outFile,
+        token: 'tok',
+        fetch: async (input) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+          if (url.includes('/pulls?state=closed')) {
+            return new Response(JSON.stringify([{
+              number: 10,
+              title: 'feat: add widget',
+              body: '',
+              merged_at: '2026-12-10T00:00:00Z',
+              base: { sha: '1'.repeat(40) },
+              head: { sha: '2'.repeat(40) },
+            }]), { status: 200 })
+          }
+          if (url.includes('/pulls/10/files')) {
+            return new Response(JSON.stringify([
+              { filename: 'src/widget.ts', status: 'added', additions: 20, deletions: 0 },
+            ]), { status: 200 })
+          }
+          if (url.includes('/issues/10/comments')) {
+            return new Response(JSON.stringify([
+              {
+                user: { login: 'github-actions[bot]' },
+                author_association: 'NONE',
+                body: `<!-- pulld:dismissed:${fp} -->\n⚪ **Dismissed**`,
+              },
+              {
+                user: { login: 'random-user' },
+                author_association: 'NONE',
+                body: `<!-- pulld:dismissed:${untrustedFp} -->`,
+              },
+            ]), { status: 200 })
+          }
+          return new Response('[]', { status: 200 })
+        },
+      })
+
+      expect(res._tag).toBe('Ok')
+      if (res._tag !== 'Ok')
+        return
+      expect(res.value.dismissedFindings).toBe(1)
+      expect(res.value.fixtures[0]?.dismissedFingerprints).toEqual([fp])
+
+      const parsed = parseEvalFixturesJsonl(serializeEvalFixturesJsonl(res.value.fixtures))
+      expect(parsed._tag).toBe('Ok')
+      if (parsed._tag === 'Ok')
+        expect(parsed.value[0]?.dismissedFingerprints).toEqual([fp])
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('skips at 0 tokens when outcomes are clean and dismissals stay below threshold', async () => {
+    const mod = resolveBuiltinAutomation('eval-review')
+    expect(mod?.name).toBe('eval-review')
+
+    const now = new Date().toISOString()
+    const res = await evalReview(makeCtx({
+      ghJson: async (args) => {
+        const endpoint = args[1] ?? ''
+        if (endpoint.includes('/pulls?')) {
+          return [{
+            number: 20,
+            title: 'fix: tidy helper',
+            body: '',
+            created_at: now,
+            merged_at: now,
+            auto_merge: null,
+            head: { sha: 'c'.repeat(40) },
+          }]
+        }
+        return []
+      },
+    }))
+
+    expect(res).toBeNull()
+  })
+
+  it('wakes with read-only issue proposals on post-merge revert escapes and skips unchanged runs within cooldown', async () => {
+    const now = new Date().toISOString()
+    const ghJson = async (args: readonly string[]) => {
+      const endpoint = args[1] ?? ''
+      if (endpoint.includes('/pulls?')) {
+        return [
+          {
+            number: 22,
+            title: 'Revert "feat: cache layer"',
+            body: 'Reverts #21',
+            created_at: now,
+            merged_at: now,
+            auto_merge: null,
+            head: { sha: 'd'.repeat(40) },
+          },
+          {
+            number: 21,
+            title: 'feat: cache layer',
+            body: '',
+            created_at: now,
+            merged_at: now,
+            auto_merge: { enabled_by: { login: 'pulld-app[bot]' } },
+            head: { sha: 'e'.repeat(40) },
+          },
+        ]
+      }
+      return []
+    }
+
+    const first = await evalReview(makeCtx({ ghJson }))
+    expect(first).not.toBeNull()
+    if (!first || typeof first !== 'object' || !('prompt' in first))
+      throw new Error('Expected active eval-review wake result')
+
+    expect(first.allowedOutputs).toEqual(['upsert_issue', 'comment'])
+
+    const expectedFp = computeEvalReviewFingerprint({
+      breakerTag: 'Tripped',
+      escapes: [{
+        prNumber: 21,
+        title: 'feat: cache layer',
+        outcome: 'reverted',
+        autoMerged: true,
+        mergedAt: now,
+        remedialPrNumber: 22,
+      }],
+      dismissals: [],
+    })
+    expect(first.prompt).toContain(`<!-- pulld:state-data:eval-fingerprint:${expectedFp} -->`)
+    expect((first.context as { fingerprint?: string } | undefined)?.fingerprint).toBe(expectedFp)
+
+    // Repeat run with identical fingerprint inside cooldown returns null (0 LLM spend).
+    const second = await evalReview(makeCtx({
+      stateIssue: makeStateIssue(`<!-- pulld:state-data:eval-fingerprint:${expectedFp} -->\nTracked.`),
+      ghJson,
+    }))
+    expect(second).toBeNull()
+  })
+
+  it('ignores untrusted dismissed comments in extractEvalDismissedSignals', () => {
+    const trustedFp = '1'.repeat(64)
+    const spoofedFp = '2'.repeat(64)
+    const signals = extractEvalDismissedSignals([
+      {
+        user: { login: 'github-actions[bot]' },
+        author_association: 'NONE',
+        issue_url: 'https://api.github.com/repos/acme/app/issues/55',
+        html_url: 'https://github.com/acme/app/pull/55#issuecomment-1',
+        updated_at: '2026-12-12T00:00:00Z',
+        body: `<!-- pulld:dismissed:${trustedFp} -->`,
+      },
+      {
+        user: { login: 'stranger' },
+        author_association: 'NONE',
+        issue_url: 'https://api.github.com/repos/acme/app/issues/55',
+        body: `<!-- pulld:dismissed:${spoofedFp} -->`,
+      },
+    ])
+    expect(signals).toEqual([
+      {
+        fingerprint: trustedFp,
+        prNumber: 55,
+        updatedAt: '2026-12-12T00:00:00Z',
+        htmlUrl: 'https://github.com/acme/app/pull/55#issuecomment-1',
+      },
+    ])
+  })
+})
