@@ -2,6 +2,7 @@ import type { ChildProcess } from 'node:child_process'
 import type { StateIssueContext } from './action/state.ts'
 import type { BuiltinAutomationModule, BuiltinAutomationToolDefinition } from './automations/index.ts'
 import type { AgentBackend, SafeOutputType, StateBodyMarkerUpdate, ToolArgSpec } from './protocol.ts'
+import type { TrustedStateAuthorOptions } from './publisher/types.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { AnyPulldTool, PulldToolContext } from './tools.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure } from './types.ts'
@@ -108,6 +109,8 @@ export interface AutomationContext {
   stateIssue: StateIssueContext | null
   /** Optional workflow-configured tool allowlist ceiling, when explicitly restricted by the caller. */
   allowedTools?: readonly string[]
+  /** Resolved GitHub bot identity (`actorLogin` / `appId`) used to validate trusted state comments. */
+  trustOptions?: Readonly<TrustedStateAuthorOptions>
   /** Read-only map of secrets explicitly declared via `export const secrets = [...]`. */
   secrets?: Readonly<Record<string, string>>
   /** Read-only map of sanitized non-secret environment variables. */
@@ -189,6 +192,7 @@ export interface RunAutomationScriptOptions {
   stateKey?: string
   stateIssue?: StateIssueContext | null
   allowedTools?: readonly string[]
+  trustOptions?: TrustedStateAuthorOptions
   githubToken?: string
   env?: NodeJS.ProcessEnv
   /** Non-secret caller configuration variables exposed strictly on `ctx.env` (never forwarded to `gh` or `exec` subprocesses). */
@@ -1200,6 +1204,7 @@ const handleMessage = async (msg) => {
         workspaceDir: msg.ctx.workspaceDir,
         ...(msg.ctx.stateKey !== undefined ? { stateKey: msg.ctx.stateKey } : {}),
         ...(Array.isArray(msg.ctx.allowedTools) ? { allowedTools: Object.freeze([...msg.ctx.allowedTools]) } : {}),
+        ...(msg.ctx.trustOptions && typeof msg.ctx.trustOptions === 'object' ? { trustOptions: Object.freeze({ ...msg.ctx.trustOptions }) } : {}),
         stateIssue: msg.ctx.stateIssue ?? null,
         secrets: Object.freeze({ ...secrets }),
         env: Object.freeze({ ...(msg.ctx.env ?? {}) }),
@@ -2209,6 +2214,7 @@ export async function runAutomationModule(
               workspaceDir: workspaceReal.value,
               ...(options.stateKey !== undefined ? { stateKey: options.stateKey } : {}),
               ...(options.allowedTools !== undefined ? { allowedTools: [...options.allowedTools] } : {}),
+              ...(options.trustOptions !== undefined ? { trustOptions: { ...options.trustOptions } } : {}),
               stateIssue: options.stateIssue ?? null,
               secrets: resolvedSecretsRes.value,
               env: nonSecretCtxEnv,
@@ -2574,6 +2580,7 @@ export async function runBuiltinAutomationModule(
     workspaceDir: workspaceReal.value,
     ...(options.stateKey !== undefined ? { stateKey: options.stateKey } : {}),
     ...(options.allowedTools !== undefined ? { allowedTools: Object.freeze([...options.allowedTools]) } : {}),
+    ...(options.trustOptions !== undefined ? { trustOptions: Object.freeze({ ...options.trustOptions }) } : {}),
     stateIssue: options.stateIssue ?? null,
     secrets: Object.freeze({ ...resolvedSecretsRes.value }),
     env: Object.freeze({ ...nonSecretCtxEnv }),

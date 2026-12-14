@@ -1,5 +1,6 @@
 import type { GitHubAppAuth } from './github-auth.ts'
 import type { PullRequestFile } from './presets/merge-risk.ts'
+import type { TrustedStateAuthorOptions } from './publisher/types.ts'
 import type { RepoPulldConfig } from './repo-policy.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
@@ -9,7 +10,9 @@ import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
 import { githubObject, parseRepositoryName } from './github-auth.ts'
 import { createGitHubRestHelper, mapGitHubPullRequestFiles } from './github.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
+import { isTrustedStateAuthor } from './publisher/types.ts'
 import { defaultRepoPulldConfig } from './repo-policy.ts'
+import { extractDismissedFingerprints } from './review-format.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 export type EvalFixtureLabel = 'reverted' | 'fix_forward' | 'incident' | 'clean'
@@ -28,6 +31,10 @@ export interface EvalFixture {
   label: EvalFixtureLabel
   linkedTargetPr?: number
   notes?: string
+  /** Trusted dismissed finding fingerprints recorded on this PR via Pulld interactive controls. */
+  dismissedFingerprints?: string[]
+  /** True when PR comment pagination stopped early or failed while harvesting dismissals. */
+  dismissalsIncomplete?: boolean
 }
 
 export interface EvalReplayCaseResult {
@@ -77,6 +84,9 @@ export interface CollectEvalFixturesOptions {
   limit?: number
   cleanSample?: number
   outFile?: string
+  /** Harvest trusted `pulld:dismissed:<fingerprint>` markers from PR comments (default true). */
+  includeDismissals?: boolean
+  trustOptions?: TrustedStateAuthorOptions
   token?: string
   appAuth?: GitHubAppAuth
   githubApiUrl?: string
@@ -90,6 +100,11 @@ export interface CollectEvalFixturesResult {
   totalScanned: number
   fixtures: EvalFixture[]
   counts: Record<EvalFixtureLabel, number>
+  dismissedFindings?: number
+  /** True when comment harvesting failed or hit the pagination ceiling for one or more PRs. */
+  dismissalsIncomplete?: boolean
+  /** PR numbers whose dismissal comment scan was incomplete. */
+  incompleteDismissalPrs?: number[]
 }
 
 export interface RunEvalReplayOptions {
@@ -146,6 +161,14 @@ export function parseEvalFixturesJsonl(content: string): Result<EvalFixture[], T
       label: raw.label as EvalFixtureLabel,
       ...(typeof raw.linkedTargetPr === 'number' ? { linkedTargetPr: raw.linkedTargetPr } : {}),
       ...(typeof raw.notes === 'string' ? { notes: raw.notes } : {}),
+      ...(Array.isArray(raw.dismissedFingerprints)
+        ? {
+            dismissedFingerprints: raw.dismissedFingerprints.filter(
+              (fp): fp is string => typeof fp === 'string' && /^[a-f\d]{64}$/i.test(fp),
+            ),
+          }
+        : {}),
+      ...(raw.dismissalsIncomplete === true ? { dismissalsIncomplete: true } : {}),
     })
   }
   return ok(fixtures)
@@ -278,6 +301,18 @@ export async function collectEvalFixturesFromGitHub(
 
   const fixtures: EvalFixture[] = []
   const counts: Record<EvalFixtureLabel, number> = { reverted: 0, fix_forward: 0, incident: 0, clean: 0 }
+  const includeDismissals = options.includeDismissals !== false
+  const derivedAppId = options.appAuth ? Number(options.appAuth.appId) : Number.NaN
+  const effectiveTrustOptions: TrustedStateAuthorOptions | undefined
+    = (options.trustOptions || (Number.isSafeInteger(derivedAppId) && derivedAppId > 0))
+      ? {
+          ...(Number.isSafeInteger(derivedAppId) && derivedAppId > 0 ? { appId: derivedAppId } : {}),
+          ...options.trustOptions,
+        }
+      : undefined
+  const maxCommentPages = 20
+  let dismissedFindings = 0
+  const incompleteDismissalPrs: number[] = []
 
   for (const entry of selected) {
     const filesRes = await github.request('read', `${repoPath}/pulls/${entry.pr.number}/files?per_page=100`, {
@@ -287,6 +322,41 @@ export async function collectEvalFixturesFromGitHub(
       return filesRes
     const rawFiles = Array.isArray(filesRes.value.data) ? filesRes.value.data : []
     const files = mapGitHubPullRequestFiles(rawFiles)
+
+    let dismissedFingerprints: string[] = []
+    let prDismissalsIncomplete = false
+    if (includeDismissals) {
+      const trustedBodies: string[] = []
+      for (let commentPage = 1; commentPage <= maxCommentPages; commentPage++) {
+        const commentsRes = await github.request(
+          'read',
+          `${repoPath}/issues/${entry.pr.number}/comments?per_page=100&page=${commentPage}`,
+          { signal: options.signal },
+        )
+        if (commentsRes._tag === 'Err' || !Array.isArray(commentsRes.value.data)) {
+          prDismissalsIncomplete = true
+          break
+        }
+        const pageComments = commentsRes.value.data
+        for (const rawComment of pageComments) {
+          const comment = githubObject(rawComment)
+          if (!comment || typeof comment.body !== 'string')
+            continue
+          if (!isTrustedStateAuthor(comment, effectiveTrustOptions))
+            continue
+          trustedBodies.push(comment.body)
+        }
+        if (pageComments.length < 100)
+          break
+        if (commentPage === maxCommentPages)
+          prDismissalsIncomplete = true
+      }
+      dismissedFingerprints = [...extractDismissedFingerprints(trustedBodies)].sort()
+      dismissedFindings += dismissedFingerprints.length
+      if (prDismissalsIncomplete)
+        incompleteDismissalPrs.push(entry.pr.number)
+    }
+
     counts[entry.label]++
     fixtures.push({
       id: `${options.repo}#${entry.pr.number}`,
@@ -301,6 +371,8 @@ export async function collectEvalFixturesFromGitHub(
       label: entry.label,
       ...(entry.linkedTargetPr !== undefined ? { linkedTargetPr: entry.linkedTargetPr } : {}),
       ...(entry.notes ? { notes: entry.notes } : {}),
+      ...(dismissedFingerprints.length > 0 ? { dismissedFingerprints } : {}),
+      ...(prDismissalsIncomplete ? { dismissalsIncomplete: true } : {}),
     })
   }
 
@@ -319,6 +391,10 @@ export async function collectEvalFixturesFromGitHub(
     totalScanned: mergedPrs.length,
     fixtures,
     counts,
+    dismissedFindings,
+    ...(incompleteDismissalPrs.length > 0
+      ? { dismissalsIncomplete: true, incompleteDismissalPrs }
+      : {}),
   })
 }
 

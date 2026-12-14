@@ -15,7 +15,7 @@ if (typeof definePulldTool !== 'function' || typeof createPulldToolRegistry !== 
 if (typeof runAutomationScript !== 'function' || typeof runAutomationModule !== 'function' || typeof runBuiltinAutomationModule !== 'function' || typeof loadRepoToolModule !== 'function')
   throw new Error('pulldemon/automation subpath did not export expected runtime functions.')
 
-if (BUILTIN_AUTOMATION_ROUTINES.length !== 6 || !resolveBuiltinAutomation('perf-review') || !resolveBuiltinAutomation('d1-query-review'))
+if (BUILTIN_AUTOMATION_ROUTINES.length !== 7 || !resolveBuiltinAutomation('perf-review') || !resolveBuiltinAutomation('d1-query-review') || !resolveBuiltinAutomation('eval-review'))
   throw new Error('pulldemon/automations subpath did not export expected built-in routines.')
 
 const help = execFileSync(process.execPath, [fileURLToPath(new URL('../../../bin/pulld.mjs', import.meta.url)), 'help'], options)
