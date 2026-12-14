@@ -308,7 +308,24 @@ export const tools = {
       if (!ctx.gh)
         throw new Error('gh-security-alert requires the brokered GitHub client (ctx.gh).')
 
-      const endpoint = `repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/${args.source}/alerts/${args.alertNumber}`
+      const repoPath = `repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
+      if (args.source !== 'dependabot') {
+        let repoPrivate = false
+        try {
+          const repoMeta = asObj(await ctx.gh.json<unknown>(['api', repoPath]))
+          repoPrivate = repoMeta?.private === true
+        }
+        catch {
+          repoPrivate = false
+        }
+        if (!repoPrivate) {
+          throw new Error(
+            `gh-security-alert only allows Dependabot alerts on public or unverified repositories; "${args.source}" alerts require a verified private repository.`,
+          )
+        }
+      }
+
+      const endpoint = `${repoPath}/${args.source}/alerts/${args.alertNumber}`
       const raw = asObj(await ctx.gh.json<unknown>(['api', endpoint]))
       if (!raw)
         throw new Error(`GitHub ${args.source} alert #${args.alertNumber} returned invalid JSON.`)
@@ -355,6 +372,76 @@ export const tools = {
   },
 } as const
 
+const LINK_NEXT_PATTERN = /<([^>]+)>;\s*rel="?next"?/i
+
+function extractNextAlertEndpoint(
+  headersBlock: string,
+  repoPath: string,
+  source: SecurityAlertSource,
+): string | undefined {
+  for (const line of headersBlock.split(/\r?\n/)) {
+    if (!line.toLowerCase().startsWith('link:'))
+      continue
+    const value = line.slice(5)
+    for (const part of value.split(',')) {
+      const match = LINK_NEXT_PATTERN.exec(part)
+      if (!match?.[1])
+        continue
+      const rawTarget = match[1].trim()
+      try {
+        const parsed = new URL(rawTarget, 'https://api.github.com')
+        if (!parsed.search)
+          continue
+        if (!parsed.pathname.endsWith(`/${source}/alerts`))
+          continue
+        return `${repoPath}/${source}/alerts${parsed.search}`
+      }
+      catch {
+        continue
+      }
+    }
+  }
+  return undefined
+}
+
+export function parseGhIncludeResponse(
+  raw: string,
+  repoPath: string,
+  source: SecurityAlertSource,
+): { payload: unknown, nextEndpoint?: string } {
+  const trimmed = raw.trimStart()
+  if (trimmed.startsWith('[') || trimmed.startsWith('{'))
+    return { payload: JSON.parse(trimmed) }
+
+  let remainder = trimmed
+  let lastHeaders = ''
+  while (remainder.startsWith('HTTP/')) {
+    const crlfSplit = remainder.indexOf('\r\n\r\n')
+    const lfSplit = remainder.indexOf('\n\n')
+    let splitIdx = -1
+    let sepLen = 0
+    if (crlfSplit !== -1 && (lfSplit === -1 || crlfSplit < lfSplit)) {
+      splitIdx = crlfSplit
+      sepLen = 4
+    }
+    else if (lfSplit !== -1) {
+      splitIdx = lfSplit
+      sepLen = 2
+    }
+    if (splitIdx === -1)
+      break
+    lastHeaders = remainder.slice(0, splitIdx)
+    remainder = remainder.slice(splitIdx + sepLen).trimStart()
+  }
+
+  const payload = remainder.length > 0 ? JSON.parse(remainder) : []
+  const nextEndpoint = extractNextAlertEndpoint(lastHeaders, repoPath, source)
+  return {
+    payload,
+    ...(nextEndpoint ? { nextEndpoint } : {}),
+  }
+}
+
 export default async function securityAudit(ctx: AutomationContext): Promise<AutomationScriptReturn> {
   const repo = parseRepoSlug(ctx.repository)
   if (!repo)
@@ -385,21 +472,25 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
     let status: SecuritySourceCoverage['status'] = 'ok'
     let reason: string | undefined
     let truncated = false
+    let nextEndpoint: string | undefined = `${repoPath}/${source}/alerts?state=open&per_page=50`
+    const visitedEndpoints = new Set<string>()
 
-    for (let page = 1; page <= MAX_ALERT_PAGES; page++) {
-      const endpoint = `${repoPath}/${source}/alerts?state=open&per_page=100&page=${page}`
+    for (let page = 1; page <= MAX_ALERT_PAGES && nextEndpoint; page++) {
+      if (visitedEndpoints.has(nextEndpoint))
+        break
+      visitedEndpoints.add(nextEndpoint)
       try {
-        const payload = await ctx.gh.json<unknown>(['api', endpoint])
-        const rawItems = Array.isArray(payload) ? payload : []
+        const rawResponse = await ctx.gh.text(['api', '--include', nextEndpoint])
+        const parsed = parseGhIncludeResponse(rawResponse, repoPath, source)
+        const rawItems = Array.isArray(parsed.payload) ? parsed.payload : []
         const normalized = source === 'dependabot'
           ? normalizeDependabotAlerts(rawItems)
           : source === 'code-scanning'
             ? normalizeCodeScanningAlerts(rawItems)
             : normalizeSecretScanningAlerts(rawItems)
         sourceAlerts.push(...normalized)
-        if (rawItems.length < 100)
-          break
-        if (page === MAX_ALERT_PAGES)
+        nextEndpoint = parsed.nextEndpoint
+        if (nextEndpoint && page === MAX_ALERT_PAGES)
           truncated = true
       }
       catch (cause) {

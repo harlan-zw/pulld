@@ -163,13 +163,15 @@ jobs:
 | Routine / Script | Secrets | `script-env` settings | Brokered tools | Pre-flight gate |
 | --- | --- | --- | --- | --- |
 | `routine: sentry` | `SENTRY_AUTH_TOKEN` | `SENTRY_ORG`, `SENTRY_PROJECT` or `SENTRY_PROJECTS` | `sentry-issue` | Scans one or multiple projects; skips at inbox zero. |
-| `routine: security-audit` | None (`GH_TOKEN` with `security-events: read` and alert read scopes) | Optional `SECURITY_MIN_SEVERITY` (`high`), `SECURITY_SOURCES`, `SECURITY_COOLDOWN_DAYS` | `gh-security-alert` | Queries paginated Dependabot, CodeQL, and Secret Scanning alerts (stripping raw secrets, restricting issue tracking to private repos); skips when clean or unchanged. |
+| `routine: security-audit` | `github-token` override (PAT or GitHub App token; default `GITHUB_TOKEN` lacks alert scopes) | Optional `SECURITY_MIN_SEVERITY` (`high`), `SECURITY_SOURCES`, `SECURITY_COOLDOWN_DAYS` | `gh-security-alert` | Follows cursor/link pagination over Dependabot, CodeQL, and Secret Scanning alerts (stripping raw secrets, restricting CodeQL/secret reads and tracking issues to verified private repos); skips when clean or unchanged. |
 | `routine: seo-review` | `NUXTSEO_TOKEN` | `NUXTSEO_ORIGIN` (or `NUXTSEO_SITE_ID`), `EXCLUDE_VITALS` | `nuxtseo-action-show` | Fetches ranked NuxtSEO actions (paging past excluded CWV rows); skips when clean. |
 | `routine: vitals-review` | `NUXTSEO_TOKEN` | `NUXTSEO_ORIGIN` (or `NUXTSEO_SITE_ID`), `VITALS_MIN_VIEWS` | `nuxtseo-scan-show` | Wakes only on poor field metrics (`>= 200` views) or persistent `>= 2`-scan lab regressions. |
 | `routine: d1-query-review` | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | Optional `D1_DATABASE_IDS`, `D1_DATABASE_PREFIXES` | `cf-d1-query-summary` | Queries Cloudflare D1 REST + GraphQL over HTTP (7d vs prior 7d), strips SQL literals/comments, and skips healthy budgets. |
 | `routine: perf-review` | None (`GH_TOKEN`) | Optional `PERF_MODE` (`optimize` or `regression`), `PERF_MIN_MEASUREMENTS`, `PERF_PERSISTENCE_COUNT`, `PERF_OPPORTUNITY_COOLDOWN_DAYS` | None | Reads `refs/notes/perf`; wakes on confirmed regressions, records Suspects in `regression` mode with 0 tokens, or attacks drift and largest-cost opportunities in `optimize` mode. |
 | `routine: daily-checkin` | None | Optional `CHECKIN_REPORT_PATH`, `CHECKIN_WHEN=changed` | None | Reads pre-collected `.checkin.json`; skips on explicit GREEN complete coverage or unchanged `headSha`. |
 | [ci-watch.ts](../../examples/automations/ci-watch.ts) | None (`GH_TOKEN`) | None | None | Skips or closes state issue when recent workflow runs are green. |
+
+> **Security audit credentials:** `automations.yml@v0`'s default `GITHUB_TOKEN` only requests `contents: read`, `issues: write`, and `pull-requests: write`. Pass `secrets.github-token` with a fine-grained PAT or GitHub App token carrying the minimum read scopes for your enabled `SECURITY_SOURCES`: `dependabot` requires `dependabot-alerts: read`, `code-scanning` requires `security-events: read`, and `secret-scanning` requires `secret-scanning-alerts: read` (GitHub App or PAT required; cannot use default `GITHUB_TOKEN`).
 
 ## Extend the daemon with a plugin
 

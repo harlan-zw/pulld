@@ -29,6 +29,7 @@ function makeCtx(overrides: {
   env?: Readonly<Record<string, string>>
   allowedTools?: readonly string[]
   ghJson: (args: readonly string[]) => Promise<unknown>
+  ghText?: (args: readonly string[]) => Promise<string>
 }): AutomationContext {
   return {
     repository: 'acme/app',
@@ -39,7 +40,11 @@ function makeCtx(overrides: {
     ...(overrides.allowedTools !== undefined ? { allowedTools: overrides.allowedTools } : {}),
     exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
     gh: {
-      text: async () => '',
+      text: overrides.ghText ?? (async (args) => {
+        const endpoint = args[args.length - 1] ?? ''
+        const payload = await overrides.ghJson(['api', endpoint])
+        return `HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(payload)}`
+      }),
       json: overrides.ghJson as AutomationContext['gh']['json'],
     },
     log: () => {},
@@ -238,15 +243,19 @@ describe('security-audit built-in automation', () => {
         repository: 'acme/app',
         gh: {
           text: async () => '',
-          json: async () => ({
-            number: 3,
-            state: 'open',
-            secret_type: 'github_pat',
-            secret_type_display_name: 'GitHub PAT',
-            secret: 'ghp_TOP_SECRET_VALUE',
-            validity: 'active',
-            publicly_leaked: true,
-          }) as never,
+          json: async (args) => {
+            if (args[1] === 'repos/acme/app')
+              return { private: true } as never
+            return {
+              number: 3,
+              state: 'open',
+              secret_type: 'github_pat',
+              secret_type_display_name: 'GitHub PAT',
+              secret: 'ghp_TOP_SECRET_VALUE',
+              validity: 'active',
+              publicly_leaked: true,
+            } as never
+          },
         },
       },
     )
@@ -258,5 +267,81 @@ describe('security-audit built-in automation', () => {
       validity: 'active',
       publiclyLeaked: true,
     })
+
+    // On public or unverified repositories, brokered tool blocks code-scanning and secret-scanning reads.
+    await expect(securityAuditTools['gh-security-alert'].run(
+      { source: 'code-scanning', alertNumber: 11 },
+      {
+        repository: 'acme/app',
+        gh: {
+          text: async () => '',
+          json: async () => ({ private: false }) as never,
+        },
+      },
+    )).rejects.toThrow(/verified private repository/)
+
+    // Dependabot reads still work on public repositories.
+    const publicDep = await securityAuditTools['gh-security-alert'].run(
+      { source: 'dependabot', alertNumber: 4 },
+      {
+        repository: 'acme/app',
+        gh: {
+          text: async () => '',
+          json: async () => ({
+            number: 4,
+            state: 'open',
+            security_advisory: { severity: 'high', ghsa_id: 'GHSA-1111-2222-3333', summary: 'Public dep' },
+          }) as never,
+        },
+      },
+    )
+    expect(publicDep).toMatchObject({ source: 'dependabot', number: 4 })
+  })
+
+  it('uses cursor Link rel=next pagination for Dependabot alerts without sending deprecated page parameters', async () => {
+    const requestedEndpoints: string[] = []
+    const res = await securityAudit(makeCtx({
+      env: { SECURITY_SOURCES: 'dependabot' },
+      ghJson: async (args) => {
+        if (args[1] === 'repos/acme/app')
+          return { private: true }
+        return []
+      },
+      ghText: async (args) => {
+        const endpoint = args[args.length - 1] ?? ''
+        requestedEndpoints.push(endpoint)
+        expect(new URL(endpoint, 'https://api.github.com').searchParams.has('page')).toBe(false)
+        if (!endpoint.includes('after=')) {
+          return [
+            'HTTP/2.0 200 OK',
+            'Link: <https://api.github.com/repositories/12345/dependabot/alerts?state=open&per_page=50&after=cursor_page_2>; rel="next"',
+            '',
+            JSON.stringify([{
+              number: 1,
+              state: 'open',
+              security_advisory: { severity: 'low', ghsa_id: 'GHSA-0000-0000-0001', summary: 'Low page 1' },
+            }]),
+          ].join('\r\n')
+        }
+        return [
+          'HTTP/2.0 200 OK',
+          '',
+          JSON.stringify([{
+            number: 2,
+            state: 'open',
+            security_advisory: { severity: 'critical', ghsa_id: 'GHSA-0000-0000-0002', summary: 'Critical page 2' },
+          }]),
+        ].join('\r\n')
+      },
+    }))
+
+    expect(requestedEndpoints).toEqual([
+      'repos/acme/app/dependabot/alerts?state=open&per_page=50',
+      'repos/acme/app/dependabot/alerts?state=open&per_page=50&after=cursor_page_2',
+    ])
+    expect(res).not.toBeNull()
+    if (!res || typeof res !== 'object' || !('prompt' in res))
+      throw new Error('Expected wake from second cursor page')
+    expect((res.context as { totalActionable?: number }).totalActionable).toBe(1)
   })
 })
