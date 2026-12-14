@@ -49,6 +49,27 @@ export function applyOrgPulldPolicy(
   const merged = mergeNestedRepoPulldConfig({ ...orgPolicy, nested: 'inherit' }, repoPolicy, '.')
   const preset = stricterPreset(orgPolicy.policy.preset, merged.policy.preset)
   const orgIgnorePaths = [...(orgPolicy.policy.mergeRisk.ignorePaths ?? [])]
+  const orgContainedGroups: string[][] = orgPolicy.policy.mergeRisk.containedPathGroups && orgPolicy.policy.mergeRisk.containedPathGroups.length > 0
+    ? orgPolicy.policy.mergeRisk.containedPathGroups.map(group => [...group])
+    : orgPolicy.policy.mergeRisk.containedPaths.length > 0
+      ? [[...orgPolicy.policy.mergeRisk.containedPaths]]
+      : []
+
+  const mergedPerFileContained = merged.policy.mergeRisk.perFileContainedPaths
+    ? Object.fromEntries(
+        Object.entries(merged.policy.mergeRisk.perFileContainedPaths).map(([filePath, groups]) => [
+          filePath,
+          [...orgContainedGroups, ...groups],
+        ]),
+      )
+    : undefined
+
+  const orgPerFileIgnore = orgPolicy.policy.mergeRisk.perFileIgnorePaths
+  const { perFileIgnorePaths: _droppedPerFileIgnore, perFileContainedPaths: _droppedPerFileContained, ...baseMergeRisk } = merged.policy.mergeRisk
+
+  const classifierMode = orgPolicy.classifierMode === 'enforce' || merged.classifierMode === 'enforce'
+    ? 'enforce'
+    : (merged.classifierMode ?? orgPolicy.classifierMode)
   const autoMerge = orgPolicy.autoMerge === false || merged.autoMerge === false
     ? false
     : (merged.autoMerge ?? orgPolicy.autoMerge)
@@ -63,6 +84,7 @@ export function applyOrgPulldPolicy(
     : (merged.allowPushToPrBranch ?? orgPolicy.allowPushToPrBranch)
   return {
     ...merged,
+    ...(classifierMode !== undefined ? { classifierMode } : {}),
     ...(autoMerge !== undefined ? { autoMerge } : {}),
     ...(reuseApprovalOnSameIntent !== undefined ? { reuseApprovalOnSameIntent } : {}),
     ...(autoRepair !== undefined ? { autoRepair } : {}),
@@ -79,9 +101,11 @@ export function applyOrgPulldPolicy(
       delicateMaxEase: Math.max(orgPolicy.policy.delicateMaxEase, merged.policy.delicateMaxEase) as 1 | 2 | 3,
       issueSpecMaxEase: Math.max(orgPolicy.policy.issueSpecMaxEase, merged.policy.issueSpecMaxEase) as 1 | 2 | 3,
       mergeRisk: {
-        ...merged.policy.mergeRisk,
-        // Never let repository ignorePaths hide files that the organization policy audits.
+        ...baseMergeRisk,
+        // Never let repository ignorePaths or perFileIgnorePaths hide files that the organization policy audits.
         ignorePaths: orgIgnorePaths,
+        ...(orgPerFileIgnore ? { perFileIgnorePaths: orgPerFileIgnore } : {}),
+        ...(mergedPerFileContained ? { perFileContainedPaths: mergedPerFileContained } : {}),
       },
     },
   }

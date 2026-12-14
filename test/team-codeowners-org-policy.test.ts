@@ -44,6 +44,7 @@ describe('org .pulld.yaml monotonic inheritance', () => {
   it('prevents a repository .pulld.yaml from weakening organization sensitivePaths, protectedPaths, or reviewers', () => {
     const orgParsed = parseRepoPulldConfigYaml(`
 preset: strict
+classifierMode: enforce
 autoMerge: false
 reuseApprovalOnSameIntent: false
 autoRepair: false
@@ -56,9 +57,12 @@ protectedPaths:
 mergeRisk:
   sensitivePaths:
     - 'payments/**'
+  containedPaths:
+    - 'docs/**'
 `)
     const repoParsed = parseRepoPulldConfigYaml(`
 preset: rapid
+classifierMode: observe
 autoMerge: true
 reuseApprovalOnSameIntent: true
 autoRepair: true
@@ -74,11 +78,26 @@ mergeRisk:
     if (orgParsed._tag !== 'Ok' || repoParsed._tag !== 'Ok')
       return
 
-    const merged = applyOrgPulldPolicy(orgParsed.value, repoParsed.value)
+    const repoWithPerFile = {
+      ...repoParsed.value,
+      policy: {
+        ...repoParsed.value.policy,
+        mergeRisk: {
+          ...repoParsed.value.policy.mergeRisk,
+          perFileContainedPaths: { 'src/app.ts': [['src/**']] },
+          perFileIgnorePaths: { 'src/app.ts': ['src/**'] },
+        },
+      },
+    }
+
+    const merged = applyOrgPulldPolicy(orgParsed.value, repoWithPerFile)
     expect(merged.policy.preset).toBe('strict')
+    expect(merged.classifierMode).toBe('enforce')
     expect(merged.policy.modelTier.default).toBe('flagship')
     expect(merged.policy.delicateMaxEase).toBe(orgParsed.value.policy.delicateMaxEase)
     expect(merged.policy.mergeRisk.ignorePaths).toEqual([])
+    expect(merged.policy.mergeRisk.perFileIgnorePaths).toBeUndefined()
+    expect(merged.policy.mergeRisk.perFileContainedPaths?.['src/app.ts']).toEqual([['docs/**'], ['src/**']])
     expect(merged.autoMerge).toBe(false)
     expect(merged.reuseApprovalOnSameIntent).toBe(false)
     expect(merged.autoRepair).toBe(false)
@@ -227,8 +246,29 @@ describe('runFleetDigest with org policy and CODEOWNERS routing', () => {
     expect(filtered._tag).toBe('Ok')
     if (filtered._tag === 'Ok') {
       expect(filtered.value.needsYouPrs.map(pr => pr.prNumber)).toEqual([13])
-      expect(filtered.value.body).toContain('<!-- pulld:state:fleet-needs-you:owner:acme/release-ops -->')
+      expect(filtered.value.body).toContain('<!-- pulld:state:fleet-needs-you:owner:%40acme%2Frelease%2Dops -->')
       expect(filtered.value.body).not.toContain('<!-- pulld:state:fleet-needs-you -->')
+    }
+
+    // Distinct email owners differing only by punctuation get distinct issue markers.
+    const plusOwner = await runFleetDigest({
+      repos: ['acme/app'],
+      dryRun: true,
+      ownerFilter: 'alice+ops@example.com',
+      fetch: mockFetch,
+    })
+    const dashOwner = await runFleetDigest({
+      repos: ['acme/app'],
+      dryRun: true,
+      ownerFilter: 'alice-ops@example.com',
+      fetch: mockFetch,
+    })
+    expect(plusOwner._tag).toBe('Ok')
+    expect(dashOwner._tag).toBe('Ok')
+    if (plusOwner._tag === 'Ok' && dashOwner._tag === 'Ok') {
+      const plusMarker = plusOwner.value.body.split('\n')[0]
+      const dashMarker = dashOwner.value.body.split('\n')[0]
+      expect(plusMarker).not.toBe(dashMarker)
     }
 
     // Publishing an owner-filtered digest must create an owner-specific issue instead of patching the shared fleet queue.
@@ -273,6 +313,6 @@ describe('runFleetDigest with org policy and CODEOWNERS routing', () => {
         title: 'Pulld Fleet Digest: Needs you (@acme/release-ops)',
       }),
     ])
-    expect(publishedMutations[0]?.body).toContain('<!-- pulld:state:fleet-needs-you:owner:acme/release-ops -->')
+    expect(publishedMutations[0]?.body).toContain('<!-- pulld:state:fleet-needs-you:owner:%40acme%2Frelease%2Dops -->')
   })
 })

@@ -46,8 +46,9 @@ const FLEET_OWNER_DIGEST_MARKER_PREFIX = '<!-- pulld:state:fleet-needs-you:owner
 const FLEET_DIGEST_ISSUE_TITLE = 'Pulld Fleet Digest: Needs you'
 
 function formatOwnerDigestMarker(normalizedOwner: string): string {
-  const safeSlug = normalizedOwner.replace(/^@/, '').replaceAll(/[^a-z0-9._/@-]/g, '-')
-  return `${FLEET_OWNER_DIGEST_MARKER_PREFIX}${safeSlug} -->`
+  // Lossless, bijective encoding safe inside HTML comments (never emits `--` or `>`).
+  const encoded = encodeURIComponent(normalizedOwner).replaceAll('-', '%2D')
+  return `${FLEET_OWNER_DIGEST_MARKER_PREFIX}${encoded} -->`
 }
 const STATE_MARKER_PREFIX = '<!-- pulld:state:'
 const DIGEST_CELL_MARKER_PATTERN = /<!--|-->/g
