@@ -5,6 +5,7 @@ import type { SandboxBackend } from './sandbox.ts'
 import type { ServiceAction, ServiceMode } from './service.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure } from './types.ts'
 import { VALID_COLLECTOR_ROUTINES } from './collectors.ts'
+import { BUILTIN_ONBOARD_MONITORS, normalizeOnboardMonitors } from './onboard.ts'
 import { isValidToolName, VALID_BACKENDS, VALID_SAFE_OUTPUTS, VALID_TRIGGERS, VALID_TRUST_TIERS } from './protocol.ts'
 import { VALID_SANDBOX_BACKENDS } from './sandbox.ts'
 import { err, ok } from './types.ts'
@@ -1038,6 +1039,7 @@ export interface ParsedOnboardArgs {
   githubTokenFile?: string
   aiPolicyUrl?: string
   preset?: string
+  monitors?: string[]
   prConformance: boolean
   forkCommands: boolean
   varsOnly: boolean
@@ -1059,6 +1061,7 @@ export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboa
       '--github-token-file',
       '--ai-policy-url',
       '--preset',
+      '--monitors',
       '--dir',
     ]),
     new Set(['--pr-conformance', '--fork-commands', '--vars-only', '--force', '--dry-run', '--json']),
@@ -1076,6 +1079,21 @@ export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboa
   const githubTokenFile = tokens.value.values.get('--github-token-file')
   const aiPolicyUrl = tokens.value.values.get('--ai-policy-url')
   const preset = tokens.value.values.get('--preset')
+  const rawMonitors = tokens.value.values.get('--monitors')
+  let monitors: string[] | undefined
+  if (rawMonitors !== undefined) {
+    const parts = rawMonitors.split(',').map(part => part.trim()).filter(Boolean)
+    if (parts.length === 0) {
+      return err({
+        _tag: 'Configuration',
+        message: `--monitors requires at least one monitor: ${BUILTIN_ONBOARD_MONITORS.join(', ')}.`,
+      })
+    }
+    const parsedMonitors = normalizeOnboardMonitors(parts)
+    if (parsedMonitors._tag === 'Err')
+      return parsedMonitors
+    monitors = parsedMonitors.value
+  }
   const dir = tokens.value.values.get('--dir')
 
   return ok({
@@ -1087,6 +1105,7 @@ export function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboa
     ...(githubTokenFile !== undefined ? { githubTokenFile } : {}),
     ...(aiPolicyUrl !== undefined ? { aiPolicyUrl } : {}),
     ...(preset !== undefined ? { preset } : {}),
+    ...(monitors !== undefined ? { monitors } : {}),
     prConformance: tokens.value.booleans.has('--pr-conformance'),
     forkCommands: tokens.value.booleans.has('--fork-commands'),
     varsOnly: tokens.value.booleans.has('--vars-only'),
@@ -1454,6 +1473,7 @@ Options:
   --github-token-file <path>      Optional token file piped via stdin to PULLD_GITHUB_TOKEN
   --ai-policy-url <url>           Optional HTTPS URL (sets PULLD_AI_POLICY_URL variable)
   --preset <name>                 Starter preset for .pulld.yaml (strict|balanced|frugal|rapid)
+  --monitors <csv>                Generate pulld-monitors.yml for built-in monitors (ci-review,dependency-updates,eval-review,security-audit)
   --pr-conformance                Enable prConformance: true in .pulld.yaml
   --fork-commands                 Also generate pulld-commands.yml (requires pull_request_target enabled)
   --vars-only                     Only configure GitHub variables/secrets (skip workflow files)
@@ -1473,7 +1493,7 @@ Usage:
   pulld monitors run [--repo owner/repo]... [--workflow FILE] [--interval-hours N] [--force] [--dry-run] [--json]
   pulld doctor [--relay URL] [--json]
   pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--mode review-only|laptop|server] [--include-skills] [--with-workflow] [--profile-only] [--force] [--json]
-  pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
+  pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--monitors CSV] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
   pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--pool NAME] [--concurrency N] [--daemon-id ID] [--socket PATH] [--no-control-socket] [--drain-timeout SEC] [--sandbox auto|bwrap|seatbelt|docker|none] [--docker-image IMAGE] [--unsafe-no-sandbox]
   pulld status [--socket PATH] [--relay URL] [--token TOKEN] [--json]

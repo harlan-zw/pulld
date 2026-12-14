@@ -77,20 +77,6 @@ const DETECTABLE_CLI_RELATIVE_DIRS: readonly string[] = [
   '.local/share/pnpm',
 ]
 
-const BWRAP_SYSTEM_RO_BINDS: ReadonlyArray<{ path: string, optional?: boolean }> = [
-  { path: '/usr' },
-  { path: '/bin' },
-  { path: '/lib' },
-  { path: '/lib64', optional: true },
-  { path: '/sbin', optional: true },
-  { path: '/etc/resolv.conf' },
-  { path: '/etc/hosts' },
-  { path: '/etc/nsswitch.conf', optional: true },
-  { path: '/etc/ssl' },
-  { path: '/etc/ca-certificates', optional: true },
-  { path: '/etc/ld.so.cache', optional: true },
-]
-
 export function createDefaultServiceFs(): ServiceFs {
   return {
     exists: filePath => existsSync(filePath),
@@ -232,7 +218,7 @@ function validateServiceRelayUrl(raw: string): Result<string, TaskFailure> {
 function validateSafeEnvPathVar(rawPath: string): Result<string, TaskFailure> {
   const trimmed = rawPath.trim()
   // eslint-disable-next-line no-control-regex
-  if (trimmed.length === 0 || /[\u0000-\u001F\u007F"'`$\\;<>&|%]/.test(trimmed))
+  if (trimmed.length === 0 || /[\u0000-\u001F\u007F"'`$\\;<>&|]/.test(trimmed))
     return err({ _tag: 'Configuration', message: 'PATH contains disallowed characters for service configuration.' })
   return ok(trimmed)
 }
@@ -292,9 +278,15 @@ function quoteShellSingle(value: string): string {
 }
 
 function quoteSystemdArg(value: string): string {
-  if (/^[\w./:@+=-]+$/.test(value))
-    return value
-  return `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+  const escapedSpecifiers = value.replaceAll('%', '%%')
+  if (/^[\w./:@+=-]+$/.test(escapedSpecifiers))
+    return escapedSpecifiers
+  return `"${escapedSpecifiers.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+}
+
+function quoteSystemdEnvAssignment(key: string, value: string): string {
+  const escaped = `${key}=${value}`.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%')
+  return `"${escaped}"`
 }
 
 function resolveDefaultPaths(env: NodeJS.ProcessEnv, homeOverride?: string): {
@@ -672,55 +664,11 @@ export interface RenderSystemdServiceOptions {
   mode?: ServiceMode
 }
 
-function isUnderSystemRoBind(targetPath: string): boolean {
-  const normalized = normalizePosixPath(targetPath)
-  return normalized === '/usr'
-    || normalized.startsWith('/usr/')
-    || normalized === '/bin'
-    || normalized.startsWith('/bin/')
-    || normalized === '/lib'
-    || normalized.startsWith('/lib/')
-    || normalized === '/lib64'
-    || normalized.startsWith('/lib64/')
-    || normalized === '/sbin'
-    || normalized.startsWith('/sbin/')
-}
-
-function isAncestorOrEqual(candidate: string, target: string): boolean {
-  const normCandidate = normalizePosixPath(candidate)
-  const normTarget = normalizePosixPath(target)
-  return normTarget === normCandidate || normTarget.startsWith(`${normCandidate}/`)
-}
-
-function resolveBinaryBindRoot(binaryPath: string, homeDir: string, stateDir: string): string {
-  const binDir = dirname(binaryPath)
-  const parentDir = dirname(binDir)
-  const normalizedHome = normalizePosixPath(homeDir)
-  const homeLocalDir = `${normalizedHome}/.local`
-  const homeConfigDir = `${normalizedHome}/.config`
-  // For package layouts like <pkg>/bin/pulld.mjs or <node-prefix>/bin/node, bind the package/prefix dir
-  // unless that would expose HOME, ~/.local, ~/.config, an ancestor of stateDir, or a forbidden directory.
-  if (
-    parentDir !== '/'
-    && parentDir !== homeLocalDir
-    && parentDir !== homeConfigDir
-    && !isAncestorOrEqual(parentDir, stateDir)
-    && !isForbiddenServiceMount(parentDir, homeDir)
-    && (binDir.endsWith('/bin') || binaryPath.endsWith('/bin/pulld.mjs'))
-  ) {
-    return parentDir
-  }
-  if (!isAncestorOrEqual(binDir, stateDir) && !isForbiddenServiceMount(binDir, homeDir))
-    return binDir
-  return binaryPath
-}
-
 /**
- * Renders a least-privilege Linux systemd `--user` unit for `pulld-daemon.service`.
- * Uses `EnvironmentFile=%h/.config/pulld/daemon.env`, wraps inside `bwrap` with PID/IPC/UTS
- * namespace isolation and `--tmpfs /home/<user>` mounting ONLY detected CLI dirs, node/pulld bins,
- * and `profile.yaml` (`--ro-bind-try`), and strictly forbids `.ssh`, `.aws`, `.config/gh`,
- * `.git-credentials`, and `.gnupg`.
+ * Renders a Linux systemd `--user` unit for `pulld-daemon.service`.
+ * Uses `EnvironmentFile=%h/.config/pulld/daemon.env` and runs `pulld start --sandbox bwrap`
+ * directly under `systemd --user` (without an outer `bwrap`, `PULLD_OUTER_SANDBOX=1`, or
+ * `NoNewPrivileges=yes`) so Pulld creates a fresh isolated per-job `bwrap` namespace per job.
  */
 export function renderSystemdService(options: RenderSystemdServiceOptions): Result<string, TaskFailure> {
   const homeRes = validateSafeServicePath(options.homeDir, 'HOME path')
@@ -750,6 +698,18 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
   if (isForbiddenServiceMount(stateDirRes.value, homeRes.value))
     return err({ _tag: 'Authorization', message: `Refusing to bind forbidden state directory "${stateDirRes.value}".` })
 
+  for (const rawCliDir of options.cliDirs ?? []) {
+    const cliDirRes = validateSafeServicePath(rawCliDir, 'CLI directory')
+    if (cliDirRes._tag === 'Err')
+      return cliDirRes
+    if (isForbiddenServiceMount(cliDirRes.value, homeRes.value)) {
+      return err({
+        _tag: 'Authorization',
+        message: `Refusing forbidden host credential path "${cliDirRes.value}" in daemon service configuration.`,
+      })
+    }
+  }
+
   const pathEnvRes = validateSafeEnvPathVar(options.pathEnv ?? '/usr/local/bin:/usr/bin:/bin')
   if (pathEnvRes._tag === 'Err')
     return pathEnvRes
@@ -767,93 +727,14 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
     nodeRes.value,
     pulldRes.value,
     'start',
+    '--sandbox',
+    useBwrap ? 'bwrap' : 'auto',
     '--profile',
     profileRes.value,
     ...(validatedRelayUrl ? ['--relay', validatedRelayUrl] : []),
   ]
 
-  let execStartArgs: string[]
-  if (useBwrap) {
-    const bwrapBinRes = validateSafeServicePath(options.bwrapBin ?? '/usr/bin/bwrap', 'bwrap binary path')
-    if (bwrapBinRes._tag === 'Err')
-      return bwrapBinRes
-
-    const validatedCliDirs: string[] = []
-    for (const rawCliDir of options.cliDirs ?? []) {
-      const cliDirRes = validateSafeServicePath(rawCliDir, 'CLI directory')
-      if (cliDirRes._tag === 'Err')
-        return cliDirRes
-      if (isForbiddenServiceMount(cliDirRes.value, homeRes.value)) {
-        return err({
-          _tag: 'Authorization',
-          message: `Refusing to mount forbidden host credential path "${cliDirRes.value}" in daemon bwrap sandbox.`,
-        })
-      }
-      if (!validatedCliDirs.includes(cliDirRes.value))
-        validatedCliDirs.push(cliDirRes.value)
-    }
-
-    const roBindTargets: string[] = []
-    const addRoBind = (target: string) => {
-      if (isUnderSystemRoBind(target))
-        return
-      if (isForbiddenServiceMount(target, homeRes.value))
-        return
-      if (isAncestorOrEqual(target, stateDirRes.value))
-        return
-      if (!roBindTargets.includes(target))
-        roBindTargets.push(target)
-    }
-
-    addRoBind(resolveBinaryBindRoot(nodeRes.value, homeRes.value, stateDirRes.value))
-    addRoBind(resolveBinaryBindRoot(pulldRes.value, homeRes.value, stateDirRes.value))
-    for (const cliDir of validatedCliDirs)
-      addRoBind(cliDir)
-
-    const bwrapArgs: string[] = [
-      bwrapBinRes.value,
-      '--die-with-parent',
-      '--unshare-pid',
-      '--unshare-ipc',
-      '--unshare-uts',
-      '--new-session',
-      '--cap-drop',
-      'ALL',
-    ]
-    for (const sysBind of BWRAP_SYSTEM_RO_BINDS)
-      bwrapArgs.push(sysBind.optional ? '--ro-bind-try' : '--ro-bind', sysBind.path, sysBind.path)
-
-    bwrapArgs.push(
-      '--proc',
-      '/proc',
-      '--dev',
-      '/dev',
-      '--tmpfs',
-      '/tmp',
-      '--tmpfs',
-      homeRes.value,
-      '--ro-bind-try',
-      profileRes.value,
-      profileRes.value,
-    )
-
-    for (const bindPath of roBindTargets) {
-      if (bindPath === profileRes.value || bindPath === stateDirRes.value)
-        continue
-      bwrapArgs.push('--ro-bind', bindPath, bindPath)
-    }
-
-    // Emit writable stateDir mount AFTER all read-only binds so ro-binds can never shadow it.
-    bwrapArgs.push('--bind', stateDirRes.value, stateDirRes.value)
-
-    bwrapArgs.push('--', ...daemonArgs)
-    execStartArgs = bwrapArgs
-  }
-  else {
-    execStartArgs = daemonArgs
-  }
-
-  const execStartLine = execStartArgs.map(quoteSystemdArg).join(' ')
+  const execStartLine = daemonArgs.map(quoteSystemdArg).join(' ')
   const modeLabel = options.mode === 'server' ? 'server' : 'laptop'
 
   const serviceLines = [
@@ -865,14 +746,13 @@ export function renderSystemdService(options: RenderSystemdServiceOptions): Resu
     '[Service]',
     'Type=simple',
     `EnvironmentFile=${envFileDirective}`,
-    `Environment=PATH=${quoteSystemdArg(pathEnvRes.value)}`,
-    ...(useBwrap ? ['Environment=PULLD_OUTER_SANDBOX=1'] : []),
+    `Environment=${quoteSystemdEnvAssignment('PATH', pathEnvRes.value)}`,
     `ExecStart=${execStartLine}`,
     'KillSignal=SIGTERM',
     `TimeoutStopSec=${SERVICE_STOP_TIMEOUT_SEC}`,
     'Restart=always',
     'RestartSec=5',
-    ...(useBwrap ? [] : ['NoNewPrivileges=yes', 'PrivateTmp=yes']),
+    'PrivateTmp=yes',
     '',
     '[Install]',
     'WantedBy=default.target',
@@ -1161,6 +1041,11 @@ export async function installDaemonService(options: InstallDaemonServiceOptions 
       { command: 'systemctl', args: ['--user', 'daemon-reload'] },
       { command: 'systemctl', args: ['--user', 'enable', '--now', SERVICE_SYSTEMD_UNIT] },
     )
+    if (force) {
+      commandsToRun.push(
+        { command: 'systemctl', args: ['--user', 'restart', SERVICE_SYSTEMD_UNIT] },
+      )
+    }
 
     if (withCatchup) {
       const catchupServiceRes = renderSystemdCatchupService({ nodeBin, pulldBin })

@@ -310,7 +310,7 @@ export function mergeDaemonProfile(base: DaemonProfile, override?: Partial<Daemo
   }
 }
 
-function validateProfileRelayUrl(raw: unknown): Result<string, TaskFailure> {
+export function validateProfileRelayUrl(raw: unknown): Result<string, TaskFailure> {
   // eslint-disable-next-line no-control-regex
   if (typeof raw !== 'string' || raw.trim().length === 0 || /[\u0000-\u001F\u007F]/.test(raw))
     return err({ _tag: 'Configuration', message: 'relayUrl must be a valid https:// or localhost http:// URL.' })

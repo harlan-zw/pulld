@@ -74,7 +74,7 @@ import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.
 import { formatMonitorsCatchupTextOutput, runMonitorsCatchup } from './monitors-catchup.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
-import { loadDaemonProfile } from './profile.ts'
+import { loadDaemonProfile, validateProfileRelayUrl } from './profile.ts'
 import { clampAllowedOutputsForTrustTier, parseRelayToClientFrame, parseToolDescriptors } from './protocol.ts'
 import { deploySelfHostedRelay, formatRelayDeployTextOutput } from './relay-deploy.ts'
 import { loadRepoPulldConfig } from './repo-policy.ts'
@@ -747,6 +747,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       ...(parsedOnboard.value.githubTokenFile !== undefined ? { githubTokenFile: parsedOnboard.value.githubTokenFile } : {}),
       ...(parsedOnboard.value.aiPolicyUrl !== undefined ? { aiPolicyUrl: parsedOnboard.value.aiPolicyUrl } : {}),
       ...(parsedOnboard.value.preset !== undefined ? { preset: parsedOnboard.value.preset } : {}),
+      ...(parsedOnboard.value.monitors !== undefined ? { monitors: parsedOnboard.value.monitors } : {}),
       prConformance: parsedOnboard.value.prConformance,
       forkCommands: parsedOnboard.value.forkCommands,
       varsOnly: parsedOnboard.value.varsOnly,
@@ -1047,7 +1048,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 
       let validatedRelayUrl: string | undefined
       if (command.relayUrl) {
-        const relayRes = resolveRelayUrl(command.relayUrl, env)
+        const relayRes = validateProfileRelayUrl(command.relayUrl)
         if (relayRes._tag === 'Err')
           return emitError(relayRes.error, command.json)
         validatedRelayUrl = relayRes.value

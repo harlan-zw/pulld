@@ -1227,6 +1227,41 @@ describe('cli onboard command', () => {
     expect(reviewOnlyProfile.lanes.patch.paused).toBe(true)
     expect(reviewOnlyProfile.lanes.patch.maxJobsPerDay).toBe(0)
     expect(reviewOnlyProfile.lanes.patch.skills).toEqual([])
+
+    // Invalid --relay URLs fail immediately without writing a broken profile.yaml
+    const badInitDir = await mkdtemp(join(tmpdir(), 'pulld-cli-bad-relay-'))
+    tempDirs.push(badInitDir)
+    let badRelayErr = ''
+    const badRelayCode = await runCli(
+      ['init', '--relay', 'http://insecure.example.com', '--profile-only'],
+      {
+        cwd: badInitDir,
+        env: { HOME: badInitDir, XDG_CONFIG_HOME: join(badInitDir, '.config') },
+        stdout: () => {},
+        stderr: (c) => {
+          badRelayErr += c
+        },
+      },
+    )
+    expect(badRelayCode).toBe(1)
+    expect(badRelayErr).toContain('https://')
+    expect(existsSync(join(badInitDir, '.config', 'pulld', 'profile.yaml'))).toBe(false)
+
+    let credRelayErr = ''
+    const credRelayCode = await runCli(
+      ['init', '--relay', 'https://user:pass@relay.example.com', '--profile-only'],
+      {
+        cwd: badInitDir,
+        env: { HOME: badInitDir, XDG_CONFIG_HOME: join(badInitDir, '.config') },
+        stdout: () => {},
+        stderr: (c) => {
+          credRelayErr += c
+        },
+      },
+    )
+    expect(credRelayCode).toBe(1)
+    expect(credRelayErr).toContain('credentials')
+    expect(existsSync(join(badInitDir, '.config', 'pulld', 'profile.yaml'))).toBe(false)
   })
 
   it('wires pulld service, pulld relay deploy, and pulld monitors run CLI subcommands', async () => {
@@ -1265,7 +1300,11 @@ describe('cli onboard command', () => {
 
     // 2. pulld relay deploy --dry-run --json
     await mkdir(join(dir, 'relay'), { recursive: true })
-    await writeFile(join(dir, 'relay', 'wrangler.jsonc'), '{ "name": "pulld-relay" }\n', 'utf8')
+    await writeFile(
+      join(dir, 'relay', 'wrangler.jsonc'),
+      '{ "name": "pulld-relay", "durable_objects": { "bindings": [{ "name": "BRIDGE_RELAY", "class_name": "BridgeRelay" }] } }\n',
+      'utf8',
+    )
     let relayDryOut = ''
     const relayDryCode = await runCli(
       ['relay', 'deploy', '--name', 'alice-relay', '--owners', 'alice', '--dir', join(dir, 'relay'), '--dry-run', '--json'],

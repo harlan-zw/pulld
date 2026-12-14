@@ -39,6 +39,7 @@ export interface RelayDeployResult {
   allowedOwners: string[]
   allowedRepos: string[]
   secretsToSet: string[]
+  secretsToDelete: string[]
   daemonEnvPath: string
   commands: string[]
 }
@@ -104,19 +105,39 @@ export function validateAllowedRepos(raw: string | readonly string[] | undefined
   return ok(canonical)
 }
 
-function resolveRelayDir(explicitDir: string | undefined, cwd: string, fs: ServiceFs): Result<string, TaskFailure> {
-  const hasWranglerConfig = (dirPath: string): boolean =>
-    fs.exists(join(dirPath, 'wrangler.jsonc')) || fs.exists(join(dirPath, 'wrangler.toml'))
+async function readWranglerConfigFile(dirPath: string, fs: ServiceFs): Promise<{ filePath: string, content: string } | null> {
+  for (const filename of ['wrangler.jsonc', 'wrangler.toml']) {
+    const filePath = join(dirPath, filename)
+    if (!fs.exists(filePath))
+      continue
+    const content = await fs.readFile(filePath).catch(() => null)
+    if (content !== null)
+      return { filePath, content }
+  }
+  return null
+}
 
+function isPulldRelayWranglerConfig(content: string): boolean {
+  return /\bBridgeRelay\b/.test(content)
+}
+
+async function resolveRelayDir(explicitDir: string | undefined, cwd: string, fs: ServiceFs): Promise<Result<string, TaskFailure>> {
   if (explicitDir !== undefined) {
     const trimmed = explicitDir.trim()
     if (!trimmed || trimmed.includes('\0'))
       return err({ _tag: 'Configuration', message: '--dir must be a valid relay directory path.' })
     const candidate = resolve(cwd, trimmed)
-    if (!hasWranglerConfig(candidate)) {
+    const config = await readWranglerConfigFile(candidate, fs)
+    if (!config) {
       return err({
         _tag: 'Configuration',
         message: `No wrangler.jsonc or wrangler.toml found in ${candidate}. Pass --dir pointing to the Pulld relay directory.`,
+      })
+    }
+    if (!isPulldRelayWranglerConfig(config.content)) {
+      return err({
+        _tag: 'Configuration',
+        message: `${config.filePath} does not define the Pulld BridgeRelay worker. Pass --dir pointing to the Pulld relay directory.`,
       })
     }
     return ok(candidate)
@@ -124,18 +145,19 @@ function resolveRelayDir(explicitDir: string | undefined, cwd: string, fs: Servi
 
   const currentFile = fileURLToPath(import.meta.url)
   const candidates = [
-    resolve(cwd, 'relay'),
-    cwd,
     resolve(dirname(currentFile), '../relay'),
     resolve(dirname(currentFile), '../../relay'),
+    resolve(cwd, 'relay'),
+    cwd,
   ]
   for (const candidate of candidates) {
-    if (hasWranglerConfig(candidate))
+    const config = await readWranglerConfigFile(candidate, fs)
+    if (config && isPulldRelayWranglerConfig(config.content))
       return ok(candidate)
   }
   return err({
     _tag: 'Configuration',
-    message: 'Could not locate relay/wrangler.jsonc. Pass --dir <path-to-relay>.',
+    message: 'Could not locate a Pulld BridgeRelay wrangler.jsonc. Pass --dir <path-to-relay>.',
   })
 }
 
@@ -211,7 +233,7 @@ export async function deploySelfHostedRelay(
     })
   }
 
-  const relayDirRes = resolveRelayDir(options.dir, cwd, fs)
+  const relayDirRes = await resolveRelayDir(options.dir, cwd, fs)
   if (relayDirRes._tag === 'Err')
     return relayDirRes
   const relayDir = relayDirRes.value
@@ -219,14 +241,20 @@ export async function deploySelfHostedRelay(
   const daemonEnvPath = resolveDaemonEnvPath(env, options.homeDir)
   // relay/src/index.ts `daemonSecret()` prefers PULLD_DAEMON_TOKEN over legacy PULLD_BRIDGE_SECRET.
   const secretsToSet: string[] = ['PULLD_DAEMON_TOKEN']
+  const secretsToDelete: string[] = []
   if (allowedOwners.length > 0)
     secretsToSet.push('PULLD_OIDC_ALLOWED_OWNERS')
+  else
+    secretsToDelete.push('PULLD_OIDC_ALLOWED_OWNERS')
   if (allowedRepos.length > 0)
     secretsToSet.push('PULLD_OIDC_ALLOWED_REPOS')
+  else
+    secretsToDelete.push('PULLD_OIDC_ALLOWED_REPOS')
 
   const plannedCommands = [
     `wrangler deploy --name ${workerName}`,
     ...secretsToSet.map(secretName => `wrangler secret put ${secretName} --name ${workerName}`),
+    ...secretsToDelete.map(secretName => `wrangler secret delete ${secretName} --name ${workerName} --force`),
   ]
 
   if (options.dryRun === true) {
@@ -237,6 +265,7 @@ export async function deploySelfHostedRelay(
       allowedOwners,
       allowedRepos,
       secretsToSet,
+      secretsToDelete,
       daemonEnvPath,
       commands: plannedCommands,
     })
@@ -342,6 +371,28 @@ export async function deploySelfHostedRelay(
     }
   }
 
+  for (const staleSecret of secretsToDelete) {
+    const deleteRes = await Promise.resolve().then(() => exec(
+      wranglerBin,
+      ['secret', 'delete', staleSecret, '--name', workerName, '--force'],
+      { cwd: relayDir },
+    )).then(ok, (error: unknown) => err<TaskFailure>({
+      _tag: 'Transient',
+      message: `Failed to run wrangler secret delete ${staleSecret}: ${scrubRelaySecret(error instanceof Error ? error.message : String(error), daemonToken)}`,
+    }))
+    if (deleteRes._tag === 'Err')
+      return deleteRes
+    if (deleteRes.value.exitCode !== 0) {
+      const rawDetail = (deleteRes.value.stderr || deleteRes.value.stdout).trim() || `exit code ${deleteRes.value.exitCode}`
+      if (!/not found|does not exist|no such secret|10007|could not find/i.test(rawDetail)) {
+        return err({
+          _tag: 'Permanent',
+          message: `wrangler secret delete ${staleSecret} failed: ${scrubRelaySecret(rawDetail, daemonToken)}`,
+        })
+      }
+    }
+  }
+
   const envWriteRes = await upsertDaemonEnvFile({
     envFilePath: daemonEnvPath,
     entries: {
@@ -362,6 +413,7 @@ export async function deploySelfHostedRelay(
     allowedOwners,
     allowedRepos,
     secretsToSet,
+    secretsToDelete,
     daemonEnvPath,
     commands: plannedCommands,
   })

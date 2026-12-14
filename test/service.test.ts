@@ -199,7 +199,7 @@ describe('pulld service builders and security invariants', () => {
     expect(captured).toContain('LOWER=\n')
   })
 
-  it('renders Linux systemd --user unit with bwrap namespace isolation, --ro-bind-try profile, safe ~/.local/bin binds, and strictly forbids credential dirs', () => {
+  it('renders Linux systemd --user unit running pulld start --sandbox bwrap directly without outer bwrap, PULLD_OUTER_SANDBOX, or NoNewPrivileges', () => {
     const unitRes = renderSystemdService({
       homeDir: '/home/alice',
       nodeBin: '/home/alice/.nvm/versions/node/v24.0.0/bin/node',
@@ -207,7 +207,7 @@ describe('pulld service builders and security invariants', () => {
       profilePath: '/home/alice/.config/pulld/profile.yaml',
       useBwrap: true,
       bwrapBin: '/usr/bin/bwrap',
-      pathEnv: '/home/alice/.local/bin:/usr/local/bin:/usr/bin:/bin',
+      pathEnv: '/opt/My Tools/bin:/home/alice/.local/bin:/usr/bin/%foo:/bin',
       cliDirs: ['/home/alice/.claude', '/home/alice/.codex'],
     })
     expect(unitRes._tag).toBe('Ok')
@@ -215,30 +215,17 @@ describe('pulld service builders and security invariants', () => {
       return
     const unit = unitRes.value
     expect(unit).toContain('EnvironmentFile=%h/.config/pulld/daemon.env')
-    expect(unit).toContain('Environment=PATH=/home/alice/.local/bin:/usr/local/bin:/usr/bin:/bin')
-    expect(unit).toContain('Environment=PULLD_OUTER_SANDBOX=1')
+    expect(unit).toContain('Environment="PATH=/opt/My Tools/bin:/home/alice/.local/bin:/usr/bin/%%foo:/bin"')
+    expect(unit).toContain('ExecStart=/home/alice/.nvm/versions/node/v24.0.0/bin/node /home/alice/.local/bin/pulld start --sandbox bwrap --profile /home/alice/.config/pulld/profile.yaml')
     expect(unit).toContain('KillSignal=SIGTERM')
     expect(unit).toContain(`TimeoutStopSec=${SERVICE_STOP_TIMEOUT_SEC}`)
     expect(unit).toContain('Restart=always')
-    expect(unit).toContain('/usr/bin/bwrap')
-    expect(unit).toContain('--die-with-parent')
-    expect(unit).toContain('--unshare-pid')
-    expect(unit).toContain('--unshare-ipc')
-    expect(unit).toContain('--unshare-uts')
-    expect(unit).toContain('--new-session')
-    expect(unit).toContain('--cap-drop ALL')
-    expect(unit).toContain('--tmpfs /home/alice')
-    expect(unit).toContain('--ro-bind-try /home/alice/.config/pulld/profile.yaml /home/alice/.config/pulld/profile.yaml')
-    expect(unit).toContain('--ro-bind /home/alice/.local/bin /home/alice/.local/bin')
-    expect(unit).not.toContain('--ro-bind /home/alice/.local /home/alice/.local')
-    expect(unit).toContain('--ro-bind /home/alice/.claude /home/alice/.claude')
-    expect(unit).toContain('--ro-bind /home/alice/.codex /home/alice/.codex')
+    expect(unit).toContain('PrivateTmp=yes')
 
-    // Writable stateDir --bind MUST appear AFTER all --ro-bind / --ro-bind-try mounts
-    const lastRoBindIdx = Math.max(unit.lastIndexOf('--ro-bind '), unit.lastIndexOf('--ro-bind-try '))
-    const stateBindIdx = unit.indexOf('--bind /home/alice/.local/state/pulld /home/alice/.local/state/pulld')
-    expect(stateBindIdx).toBeGreaterThan(lastRoBindIdx)
-
+    // Must NOT wrap in outer bwrap, set PULLD_OUTER_SANDBOX=1, or set NoNewPrivileges=yes (which blocks per-job bwrap)
+    expect(unit).not.toContain('/usr/bin/bwrap')
+    expect(unit).not.toContain('PULLD_OUTER_SANDBOX')
+    expect(unit).not.toContain('NoNewPrivileges')
     expect(unit).not.toContain('--unsafe-no-sandbox')
     expect(unit).not.toContain('.ssh')
     expect(unit).not.toContain('.aws')
@@ -375,9 +362,9 @@ describe('pulld service builders and security invariants', () => {
 
     const unitContent = linuxMem.files.get('/home/alice/.config/systemd/user/pulld-daemon.service')?.content ?? ''
     expect(unitContent).not.toContain(secretToken)
-    expect(unitContent).not.toContain('.ssh')
-    expect(unitContent).not.toContain('.aws')
-    expect(unitContent).toContain('/home/alice/.claude')
+    expect(unitContent).not.toContain('PULLD_OUTER_SANDBOX')
+    expect(unitContent).not.toContain('NoNewPrivileges')
+    expect(unitContent).toContain('--sandbox bwrap')
     expect(linuxCalls.map(c => `${c.cmd} ${c.args.join(' ')}`)).toEqual([
       'systemctl --user daemon-reload',
       `systemctl --user enable --now ${SERVICE_SYSTEMD_UNIT}`,
@@ -395,6 +382,25 @@ describe('pulld service builders and security invariants', () => {
       exec: linuxExec,
     })
     expect(dupInstall._tag).toBe('Err')
+
+    // Re-install with --force restarts pulld-daemon.service after daemon-reload and enable --now
+    linuxCalls.length = 0
+    const forceReinstall = await installDaemonService({
+      platform: 'linux',
+      homeDir: '/home/alice',
+      env: { HOME: '/home/alice' },
+      nodeBin: '/usr/bin/node',
+      pulldBin: '/usr/local/bin/pulld',
+      force: true,
+      fs: linuxMem.fs,
+      exec: linuxExec,
+    })
+    expect(forceReinstall._tag).toBe('Ok')
+    expect(linuxCalls.map(c => `${c.cmd} ${c.args.join(' ')}`)).toEqual([
+      'systemctl --user daemon-reload',
+      `systemctl --user enable --now ${SERVICE_SYSTEMD_UNIT}`,
+      `systemctl --user restart ${SERVICE_SYSTEMD_UNIT}`,
+    ])
 
     // Status, restart, logs, uninstall
     const statusRes = await getDaemonServiceStatus({

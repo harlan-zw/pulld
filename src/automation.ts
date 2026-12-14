@@ -2745,3 +2745,18 @@ export function evaluateBuiltInRoutineGate(input: BuiltInRoutineGateInput): Auto
 
   return null
 }
+
+export const DEFAULT_MONITOR_ALLOWED_TOOLS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  'ci-review': Object.freeze(['ci-run-log', 'issue-get', 'pr-list']),
+  'dependency-updates': Object.freeze(['pr-list', 'deps-outdated', 'package-release-notes']),
+  'eval-review': Object.freeze(['pr-list', 'issue-get']),
+  'security-audit': Object.freeze(['gh-security-alert', 'pr-list', 'issue-get', 'deps-outdated', 'package-release-notes']),
+  'stale-prs': Object.freeze(['pr-list', 'issue-get']),
+})
+
+export function getDefaultMonitorAllowedTools(routine: string): readonly string[] | undefined {
+  const normalized = routine.trim().toLowerCase()
+  return Object.hasOwn(DEFAULT_MONITOR_ALLOWED_TOOLS, normalized)
+    ? DEFAULT_MONITOR_ALLOWED_TOOLS[normalized]
+    : undefined
+}

@@ -53,9 +53,29 @@ afterEach(async () => {
     await rm(tempDirs.pop()!, { recursive: true, force: true })
 })
 
+const BRIDGE_RELAY_WRANGLER_JSONC = JSON.stringify({
+  name: 'pulld-relay',
+  durable_objects: { bindings: [{ name: 'BRIDGE_RELAY', class_name: 'BridgeRelay' }] },
+})
+
 describe('self-hosted pulld relay deploy', () => {
-  it('validates worker names, owners, repos, and refuses missing OIDC allowlist', async () => {
-    const { fs } = createMemoryFs({ '/repo/relay/wrangler.jsonc': '{}' })
+  it('validates worker names, owners, repos, BridgeRelay wrangler config, and refuses missing OIDC allowlist', async () => {
+    const { fs } = createMemoryFs({
+      '/repo/relay/wrangler.jsonc': BRIDGE_RELAY_WRANGLER_JSONC,
+      '/repo/unrelated/wrangler.jsonc': '{ "name": "some-other-worker" }',
+    })
+
+    // Unrelated Cloudflare Worker directory without BridgeRelay must be rejected
+    const unrelatedRes = await deploySelfHostedRelay({
+      name: 'pulld-relay',
+      owners: 'alice',
+      dir: '/repo/unrelated',
+      dryRun: true,
+      fs,
+    })
+    expect(unrelatedRes._tag).toBe('Err')
+    if (unrelatedRes._tag === 'Err')
+      expect(unrelatedRes.error.message).toContain('BridgeRelay')
 
     expect((await deploySelfHostedRelay({
       name: 'Invalid_Worker_Name',
@@ -99,7 +119,7 @@ describe('self-hosted pulld relay deploy', () => {
   })
 
   it('plans deployment in --dry-run without generating secrets or calling wrangler', async () => {
-    const { fs, files } = createMemoryFs({ '/repo/relay/wrangler.jsonc': '{}' })
+    const { fs, files } = createMemoryFs({ '/repo/relay/wrangler.jsonc': BRIDGE_RELAY_WRANGLER_JSONC })
     let execCalled = false
     let secretGenerated = false
 
@@ -155,7 +175,7 @@ describe('self-hosted pulld relay deploy', () => {
     const home = await mkdtemp(join(tmpdir(), 'pulld-relay-home-'))
     const relayDir = await mkdtemp(join(tmpdir(), 'pulld-relay-src-'))
     tempDirs.push(home, relayDir)
-    await writeFile(join(relayDir, 'wrangler.jsonc'), '{ "name": "pulld-relay" }\n', 'utf8')
+    await writeFile(join(relayDir, 'wrangler.jsonc'), `${BRIDGE_RELAY_WRANGLER_JSONC}\n`, 'utf8')
 
     const fixedSecret = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
     const calls: RecordedCall[] = []
@@ -226,8 +246,44 @@ describe('self-hosted pulld relay deploy', () => {
     expect(envContent).toContain(`PULLD_DAEMON_TOKEN=${fixedSecret}`)
   })
 
+  it('deletes omitted OIDC allowlist secrets on re-deploy while ignoring not-found errors', async () => {
+    const { fs } = createMemoryFs({ '/repo/relay/wrangler.jsonc': BRIDGE_RELAY_WRANGLER_JSONC })
+    const calls: RecordedCall[] = []
+    const res = await deploySelfHostedRelay({
+      name: 'my-relay',
+      owners: 'alice',
+      dir: '/repo/relay',
+      homeDir: '/home/alice',
+      env: { HOME: '/home/alice' },
+      fs,
+      generateSecret: () => 'b'.repeat(64),
+      exec: async (command, args, options) => {
+        calls.push({ command, args: [...args], options })
+        if (args[0] === '--version' || args[0] === 'whoami')
+          return { exitCode: 0, stdout: 'ok', stderr: '' }
+        if (args[0] === 'deploy')
+          return { exitCode: 0, stdout: 'https://my-relay.alice.workers.dev\n', stderr: '' }
+        if (args[0] === 'secret' && args[1] === 'put')
+          return { exitCode: 0, stdout: 'ok', stderr: '' }
+        if (args[0] === 'secret' && args[1] === 'delete')
+          return { exitCode: 1, stdout: '', stderr: 'Secret not found (10007)' }
+        return { exitCode: 1, stdout: '', stderr: 'unexpected' }
+      },
+    })
+    expect(res._tag).toBe('Ok')
+    if (res._tag !== 'Ok')
+      return
+    expect(res.value.secretsToDelete).toEqual(['PULLD_OIDC_ALLOWED_REPOS'])
+    expect(calls.some(c =>
+      c.args[0] === 'secret'
+      && c.args[1] === 'delete'
+      && c.args[2] === 'PULLD_OIDC_ALLOWED_REPOS'
+      && c.args.includes('--force'),
+    )).toBe(true)
+  })
+
   it('fails closed when wrangler is not signed in and scrubs secrets if wrangler fails', async () => {
-    const { fs } = createMemoryFs({ '/repo/relay/wrangler.jsonc': '{}' })
+    const { fs } = createMemoryFs({ '/repo/relay/wrangler.jsonc': BRIDGE_RELAY_WRANGLER_JSONC })
 
     const unauth = await deploySelfHostedRelay({
       name: 'pulld-relay',
