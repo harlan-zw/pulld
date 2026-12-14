@@ -27,6 +27,7 @@ import { DurableObject } from 'cloudflare:workers'
 import {
   applyMergedPrOutcome,
   classifyWebhookEvent,
+  evaluateOutcomeCircuitBreaker,
   verifyGitHubWebhookSignature,
 } from '../../src/advisory/index.ts'
 import { parseRepositoryName } from '../../src/github-auth.ts'
@@ -1143,9 +1144,13 @@ export class BridgeRelay extends DurableObject<Env> {
         pr_number INTEGER NOT NULL,
         record_json TEXT NOT NULL,
         merged_at TEXT NOT NULL,
+        breaker_counted INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY (repo, pr_number)
       )
     `)
+    const outcomeCols = sql.exec<{ name: string }>('PRAGMA table_info(repo_outcomes)').toArray()
+    if (!outcomeCols.some(col => col.name === 'breaker_counted'))
+      sql.exec('ALTER TABLE repo_outcomes ADD COLUMN breaker_counted INTEGER NOT NULL DEFAULT 1')
     sql.exec(`
       CREATE TABLE IF NOT EXISTS repo_circuit_breaker (
         repo TEXT PRIMARY KEY,
@@ -2035,7 +2040,7 @@ export class BridgeRelay extends DurableObject<Env> {
       )
       .toArray()[0]
 
-    if (!existing || existing.status_tag === 'Ok') {
+    if (!existing || existing.status_tag !== 'Tripped') {
       const currentStatus = existing?.status_tag ?? 'Ok'
       return jsonResponse({
         ok: true,
@@ -2049,8 +2054,9 @@ export class BridgeRelay extends DurableObject<Env> {
 
     const previousStatus = existing.status_tag
 
-    // Clear the rolling outcome window alongside the tripped breaker so the next clean merge does not immediately re-trip.
-    this.ctx.storage.sql.exec('DELETE FROM repo_outcomes WHERE LOWER(repo) = ?', repoLower)
+    // Exclude prior outcomes from the active circuit-breaker window while retaining merge provenance
+    // (`autoMerged`, `headSha`) so a later revert of a pre-reset auto-merged PR still counts as an escape.
+    this.ctx.storage.sql.exec('UPDATE repo_outcomes SET breaker_counted = 0 WHERE LOWER(repo) = ?', repoLower)
     this.ctx.storage.sql.exec(
       'UPDATE repo_circuit_breaker SET status_tag = ?, recommended_action = ?, reasons_json = ?, updated_at = ? WHERE LOWER(repo) = ?',
       'Ok',
@@ -4417,17 +4423,23 @@ export class BridgeRelay extends DurableObject<Env> {
   }): { statusTag: string, recommendedAction: string, isRevert: boolean, trippedOnRevert: boolean } {
     const repoLower = input.repo.trim().toLowerCase()
     const rows = this.ctx.storage.sql
-      .exec<{ record_json: string }>(
-        'SELECT record_json FROM repo_outcomes WHERE LOWER(repo) = ? ORDER BY merged_at ASC',
+      .exec<{ pr_number: number, record_json: string, breaker_counted: number }>(
+        'SELECT pr_number, record_json, breaker_counted FROM repo_outcomes WHERE LOWER(repo) = ? ORDER BY merged_at ASC',
         repoLower,
       )
       .toArray()
     const existing: OutcomeRecord[] = []
+    const priorByPr = new Map<number, { record: OutcomeRecord, counted: boolean }>()
     for (const row of rows) {
       try {
         const parsed = JSON.parse(row.record_json) as OutcomeRecord
-        if (parsed && typeof parsed.prNumber === 'number')
+        if (parsed && typeof parsed.prNumber === 'number') {
           existing.push(parsed)
+          priorByPr.set(parsed.prNumber, {
+            record: parsed,
+            counted: row.breaker_counted !== 0,
+          })
+        }
       }
       catch {
         // Ignore malformed outcome row.
@@ -4435,26 +4447,48 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     const applied = applyMergedPrOutcome(existing, input)
+    const countedRecords: OutcomeRecord[] = []
     for (const record of applied.records) {
+      const prior = priorByPr.get(record.prNumber)
+      const outcomeChanged = prior !== undefined && prior.record.outcome !== record.outcome
+      const counted = record.prNumber === input.prNumber || prior?.counted === true || outcomeChanged
+      if (counted)
+        countedRecords.push(record)
       this.ctx.storage.sql.exec(
-        'INSERT OR REPLACE INTO repo_outcomes (repo, pr_number, record_json, merged_at) VALUES (?, ?, ?, ?)',
+        'INSERT OR REPLACE INTO repo_outcomes (repo, pr_number, record_json, merged_at, breaker_counted) VALUES (?, ?, ?, ?, ?)',
         repoLower,
         record.prNumber,
         JSON.stringify(record),
         record.mergedAt,
+        counted ? 1 : 0,
       )
     }
+
+    let effectiveStatus = evaluateOutcomeCircuitBreaker(countedRecords)
+    if (applied.trippedOnRevert) {
+      const revertReason = applied.status.reasons[0]
+      const reasons = revertReason && !effectiveStatus.reasons.includes(revertReason)
+        ? [revertReason, ...effectiveStatus.reasons]
+        : effectiveStatus.reasons
+      effectiveStatus = {
+        ...effectiveStatus,
+        _tag: 'Tripped',
+        recommendedAction: 'pause_auto_merge',
+        reasons,
+      }
+    }
+
     this.ctx.storage.sql.exec(
       'INSERT OR REPLACE INTO repo_circuit_breaker (repo, status_tag, recommended_action, reasons_json, updated_at) VALUES (?, ?, ?, ?, ?)',
       repoLower,
-      applied.status._tag,
-      applied.status.recommendedAction,
-      JSON.stringify(applied.status.reasons),
+      effectiveStatus._tag,
+      effectiveStatus.recommendedAction,
+      JSON.stringify(effectiveStatus.reasons),
       Date.now(),
     )
     return {
-      statusTag: applied.status._tag,
-      recommendedAction: applied.status.recommendedAction,
+      statusTag: effectiveStatus._tag,
+      recommendedAction: effectiveStatus.recommendedAction,
       isRevert: applied.isRevert,
       trippedOnRevert: applied.trippedOnRevert,
     }

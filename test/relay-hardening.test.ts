@@ -1267,6 +1267,23 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await h.flushWaitUntil('default')
     expect(githubCalls.some(c => c.method === 'POST' && c.path.endsWith('/actions/workflows/pulld-exec.yml/dispatches'))).toBe(true)
 
+    // Record an auto-merged PR #95 before the revert + reset so we can verify its provenance survives reset.
+    const autoMerged95Res = await sendWebhook('pull_request', 'deliv-automerge-95', {
+      action: 'closed',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'github-actions[bot]', type: 'Bot' },
+      pull_request: {
+        number: 95,
+        merged: true,
+        merged_at: '2026-12-13T11:30:00Z',
+        title: 'feat: auto-merged change before reset',
+        body: '',
+        auto_merge: { enabled_by: { login: 'github-actions[bot]' } },
+        head: { sha: '7'.repeat(40) },
+      },
+    })
+    expect(autoMerged95Res.status).toBe(202)
+
     // 7. Revert PR merge webhook persists outcome & auto-trips circuit breaker (pause_auto_merge)
     const revertRes = await sendWebhook('pull_request', 'deliv-revert-99', {
       action: 'closed',
@@ -1400,6 +1417,47 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       ok: true,
       circuitBreaker: 'Ok',
       recommendedAction: 'keep',
+    })
+
+    // Later manual revert of pre-reset auto-merged PR #95 preserves autoMerged provenance and keeps pause active after a clean merge.
+    const lateRevert95Res = await sendWebhook('pull_request', 'deliv-revert-102', {
+      action: 'closed',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 102,
+        merged: true,
+        merged_at: '2026-12-13T14:00:00Z',
+        title: 'Revert "feat: auto-merged change before reset"',
+        body: 'Reverts #95',
+        head: { sha: '8'.repeat(40) },
+      },
+    })
+    expect(lateRevert95Res.status).toBe(202)
+    expect(await lateRevert95Res.json()).toMatchObject({
+      ok: true,
+      circuitBreaker: 'Tripped',
+      recommendedAction: 'pause_auto_merge',
+    })
+
+    const followUpCleanRes = await sendWebhook('pull_request', 'deliv-clean-103', {
+      action: 'closed',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 103,
+        merged: true,
+        merged_at: '2026-12-13T15:00:00Z',
+        title: 'chore: unrelated clean merge',
+        body: '',
+        head: { sha: '6'.repeat(40) },
+      },
+    })
+    expect(followUpCleanRes.status).toBe(202)
+    expect(await followUpCleanRes.json()).toMatchObject({
+      ok: true,
+      circuitBreaker: 'Tripped',
+      recommendedAction: 'pause_auto_merge',
     })
   })
 
