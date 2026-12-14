@@ -61,6 +61,7 @@ export interface LocalUiStatusSnapshot {
     readonly patch: LocalUiLaneBudget
   }
   readonly providers?: readonly LocalUiProviderStatus[]
+  readonly activeJobs?: number
   readonly activeJobIds?: readonly string[]
   readonly recentJobs?: readonly LocalUiRecentJob[]
   readonly publicKey?: string
@@ -293,6 +294,12 @@ export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
   if (Array.isArray(raw.activeJobIds))
     activeJobIds = raw.activeJobIds.filter((id): id is string => typeof id === 'string')
 
+  const activeJobs = typeof raw.activeJobs === 'number' && Number.isFinite(raw.activeJobs) && raw.activeJobs >= 0
+    ? raw.activeJobs
+    : (activeJobIds !== undefined
+        ? activeJobIds.length
+        : (lanes !== undefined ? lanes.review.active + lanes.patch.active : undefined))
+
   let recentJobs: LocalUiRecentJob[] | undefined
   if (Array.isArray(raw.recentJobs)) {
     recentJobs = raw.recentJobs
@@ -330,6 +337,7 @@ export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
     ...(paused !== undefined ? { paused } : {}),
     ...(lanes !== undefined ? { lanes } : {}),
     ...(providers !== undefined ? { providers } : {}),
+    ...(activeJobs !== undefined ? { activeJobs } : {}),
     ...(activeJobIds !== undefined ? { activeJobIds } : {}),
     ...(recentJobs !== undefined ? { recentJobs } : {}),
     ...(publicKey !== undefined ? { publicKey } : {}),
@@ -472,7 +480,10 @@ function renderLocalUiHtml(nonce: string): string {
     appendKv(daemonKv, 'Relay', (status && status.relayUrl) || 'n/a');
     appendKv(daemonKv, 'Pool', (status && status.pool) || 'default');
     appendKv(daemonKv, 'Sandbox', (status && status.sandbox) || 'n/a');
-    appendKv(daemonKv, 'Active jobs', String((status && status.activeJobIds && status.activeJobIds.length) || 0));
+    var activeCount = status && typeof status.activeJobs === 'number'
+      ? status.activeJobs
+      : ((status && status.activeJobIds && status.activeJobIds.length) || 0);
+    appendKv(daemonKv, 'Active jobs', String(activeCount));
 
     lanesKv.textContent = '';
     var review = status && status.lanes && status.lanes.review;

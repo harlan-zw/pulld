@@ -1,0 +1,91 @@
+# Repository monitors powered by Pulld (GitHub-native monitors + external Sentry script).
+# Copy to .github/workflows/pulld-monitors.yml or generate with:
+#   pulld onboard <owner/repo> --relay-url <url> --monitors ci-review,dependency-updates,eval-review --dir .
+# Reads PULLD_RELAY_URL from organization or repository variables automatically.
+
+name: Pulld Monitors
+
+on:
+  schedule:
+    # Daily check for CI failures and Sentry errors (07:00 UTC)
+    - cron: '0 7 * * *'
+    # Weekly check for dependency updates and eval health (Monday 09:00 UTC)
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      monitor:
+        description: Monitor to run (all, a built-in monitor, or sentry)
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - ci-review
+          - dependency-updates
+          - eval-review
+          - sentry
+
+concurrency:
+  group: pulld-monitors-${{ github.event_name == 'workflow_dispatch' && (inputs.monitor || 'all') || github.event.schedule || 'schedule' }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: read
+
+jobs:
+  ci-review:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (inputs.monitor == 'all' || inputs.monitor == 'ci-review')) ||
+      (github.event_name == 'schedule' && github.event.schedule == '0 7 * * *')
+    uses: harlan-zw/pulld/.github/workflows/monitors.yml@v0
+    secrets:
+      app-private-key: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      github-token: ${{ secrets.PULLD_GITHUB_TOKEN }}
+    with:
+      monitor: ci-review
+      verify: pnpm check
+
+  dependency-updates:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (inputs.monitor == 'all' || inputs.monitor == 'dependency-updates')) ||
+      (github.event_name == 'schedule' && github.event.schedule == '0 9 * * 1')
+    uses: harlan-zw/pulld/.github/workflows/monitors.yml@v0
+    secrets:
+      app-private-key: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      github-token: ${{ secrets.PULLD_GITHUB_TOKEN }}
+    with:
+      monitor: dependency-updates
+      verify: pnpm check
+
+  eval-review:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (inputs.monitor == 'all' || inputs.monitor == 'eval-review')) ||
+      (github.event_name == 'schedule' && github.event.schedule == '0 9 * * 1')
+    uses: harlan-zw/pulld/.github/workflows/monitors.yml@v0
+    secrets:
+      app-private-key: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      github-token: ${{ secrets.PULLD_GITHUB_TOKEN }}
+    with:
+      monitor: eval-review
+      verify: pnpm check
+
+  sentry:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (inputs.monitor == 'all' || inputs.monitor == 'sentry')) ||
+      (github.event_name == 'schedule' && github.event.schedule == '0 7 * * *')
+    uses: harlan-zw/pulld/.github/workflows/monitors.yml@v0
+    secrets:
+      tool-secrets: |
+        SENTRY_AUTH_TOKEN=${{ secrets.SENTRY_AUTH_TOKEN }}
+      app-private-key: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      github-token: ${{ secrets.PULLD_GITHUB_TOKEN }}
+    with:
+      monitor: custom
+      script: examples/automations/sentry.ts
+      script-env: |
+        SENTRY_PROJECTS=web,worker
+      verify: pnpm check

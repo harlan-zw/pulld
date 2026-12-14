@@ -184,6 +184,7 @@ export const FORBIDDEN_HOST_SUFFIXES: readonly string[] = [
   '.local/share/opencode/auth.json',
   '.gemini/antigravity-cli/antigravity-oauth-token',
   '.config/antigravity/plugin-secrets.json',
+  '.config/pulld/e2ee.key',
 ]
 
 const FORBIDDEN_EXACT_DIRS = new Set<string>([
@@ -886,6 +887,7 @@ const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
   '.gnupg',
   '.config/gh',
   '.config/pulld/daemon.env',
+  '.config/pulld/e2ee.key',
   '.git-credentials',
   '.gitconfig',
   '.netrc',

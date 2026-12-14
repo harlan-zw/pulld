@@ -90,6 +90,7 @@ import {
 } from './action/verify.ts'
 import {
   evaluateBuiltInRoutineGate,
+  getDefaultMonitorAllowedTools,
   loadRepoToolModule,
   readRepoFilePinnedToBaseRef,
   resolveGitBaseRefCommit,
@@ -145,6 +146,7 @@ import {
   normalizeStateKey,
   parseRelayToClientFrame,
   VALID_BACKENDS,
+  VALID_MODEL_TIERS,
   VALID_SAFE_OUTPUTS,
   VALID_TRIGGERS,
   VALID_TRUST_TIERS,
@@ -238,6 +240,7 @@ export interface RunActionOptions {
   trustTier?: TrustTier
   agent?: AgentBackend
   model?: string
+  modelTier?: ModelTier
   allowedOutputs?: readonly SafeOutputType[]
   allowedTools?: readonly string[]
   toolFiles?: readonly string[]
@@ -2021,7 +2024,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let breakGlassRelaxNonEssential = false
   let pendingSecurityPass: Extract<ReturnType<typeof shouldRunDedicatedSecurityPass>, { _tag: 'Run' }> | undefined
   let verifiedReviewInputs = false
-  let effectiveModelTier: ModelTier | undefined
+  let effectiveModelTier: ModelTier | undefined = options.modelTier
   let allowedPrConformanceAuthors: readonly string[] | undefined
   let allowImplicitOwnedPatchPrConformance = false
   const agentTrace: AgentTraceEntry[] = []
@@ -3310,7 +3313,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // 3. Register job via POST /v1/jobs.
   const maxToolCalls = options.maxToolCalls ?? 20
-  let allowedTools = clampAllowedToolsForTrustTier(resolvedAllowedTools, trustTier)
+  const defaultRoutineTools = resolvedAllowedTools === undefined && !automationScript && routineName
+    ? getDefaultMonitorAllowedTools(routineName)
+    : undefined
+  let allowedTools = clampAllowedToolsForTrustTier(resolvedAllowedTools ?? defaultRoutineTools, trustTier)
   let resolvedToolRegistry: PulldToolRegistry | null = options.toolRegistry ?? null
 
   if (trustTier === 'trusted' && (customLoadedTools.length > 0 || allowedTools.length > 0)) {
@@ -4401,8 +4407,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       })
 
       const wsUrl = `${wsBaseResult.value}/ws/client?${params.toString()}`
-      const socket = relayAuthToken
-        ? createWs(wsUrl, { headers: { authorization: `Bearer ${relayAuthToken}` } })
+      const wsHeaders: Record<string, string> = {
+        ...(relayAuthToken ? { authorization: `Bearer ${relayAuthToken}` } : {}),
+        ...(effectivePool ? { 'x-pulld-pool': effectivePool } : {}),
+      }
+      const socket = Object.keys(wsHeaders).length > 0
+        ? createWs(wsUrl, { headers: wsHeaders })
         : createWs(wsUrl)
       activeSocket = socket
 
@@ -6202,7 +6212,26 @@ export async function runActionFromEnv(
   const autoRepair = overrides.autoRepair ?? (env.INPUT_AUTO_REPAIR === 'true' ? true : undefined)
   const postWorkingComment = overrides.postWorkingComment ?? (env.INPUT_POST_WORKING_COMMENT !== 'false')
   const model = overrides.model ?? (env.INPUT_MODEL?.trim() || undefined)
+  let modelTier = overrides.modelTier
+  const rawModelTier = env.INPUT_MODEL_TIER?.trim().toLowerCase()
+  if (modelTier === undefined && rawModelTier) {
+    if (!VALID_MODEL_TIERS.has(rawModelTier as ModelTier))
+      return err({ _tag: 'Configuration', message: `Unsupported model-tier: "${rawModelTier}". Expected flagship, standard, or fast.` })
+    modelTier = rawModelTier as ModelTier
+  }
   const pool = overrides.pool !== undefined ? overrides.pool : (env.INPUT_POOL?.trim() || undefined)
+  if (pool !== undefined && pool.trim().length > 0 && !POOL_NAME_PATTERN.test(pool.trim()))
+    return err({ _tag: 'Configuration', message: 'Invalid pool name. Use 1 to 64 letters, digits, dots, underscores, or hyphens.' })
+  let maxToolCalls = overrides.maxToolCalls
+  const rawMaxToolCalls = env.INPUT_MAX_TOOL_CALLS?.trim()
+  if (maxToolCalls === undefined && rawMaxToolCalls) {
+    if (!/^\d+$/.test(rawMaxToolCalls))
+      return err({ _tag: 'Configuration', message: 'max-tool-calls must be an integer between 1 and 100.' })
+    const parsedMaxToolCalls = Number(rawMaxToolCalls)
+    if (!Number.isSafeInteger(parsedMaxToolCalls) || parsedMaxToolCalls < 1 || parsedMaxToolCalls > 100)
+      return err({ _tag: 'Configuration', message: 'max-tool-calls must be an integer between 1 and 100.' })
+    maxToolCalls = parsedMaxToolCalls
+  }
   const oidcAudience = overrides.oidcAudience ?? (env.INPUT_OIDC_AUDIENCE?.trim() || undefined)
   const relayToken = overrides.relayToken ?? (env.PULLD_CLIENT_TOKEN?.trim() || undefined)
   const githubToken = overrides.githubToken ?? (env.INPUT_GITHUB_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || undefined)
@@ -6368,6 +6397,8 @@ export async function runActionFromEnv(
     ...(baseRef ? { baseRef } : {}),
     ...(baseRefIsLiteralBranch !== undefined ? { baseRefIsLiteralBranch } : {}),
     ...(model ? { model } : {}),
+    ...(modelTier ? { modelTier } : {}),
+    ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
     ...(verifyCommand ? { verifyCommand } : {}),
     ...(lazyVerifyDeps ? { lazyVerifyDeps: true } : {}),
     ...(requireBwrap ? { requireBwrap: true } : {}),

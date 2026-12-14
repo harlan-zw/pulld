@@ -394,6 +394,13 @@ describe('scrubProposal', () => {
 })
 
 describe('truncateOutput', () => {
+  it('redacts pulld_sk_v1 E2EE private keys', () => {
+    const sample = 'Leaked key pulld_sk_v1.abcdefghijklmnopqrstuvwxyz0123456789_-ABCD in output'
+    const redacted = redactSecrets(sample)
+    expect(redacted).toBe('Leaked key pulld_sk_v1.*** in output')
+    expect(redacted).not.toContain('abcdefghijklmnopqrstuvwxyz')
+  })
+
   it('truncates long output cleanly with suffix', () => {
     expect(truncateOutput('short', 100)).toBe('short')
     const truncated = truncateOutput('a'.repeat(100), 30)

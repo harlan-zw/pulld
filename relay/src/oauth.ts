@@ -5,12 +5,15 @@ import { signTenantDaemonToken } from './oidc.ts'
 export const DEFAULT_GITHUB_OAUTH_AUTHORIZE_URL = 'https://github.com/login/oauth/authorize'
 export const DEFAULT_GITHUB_OAUTH_TOKEN_URL = 'https://github.com/login/oauth/access_token'
 export const DEFAULT_GITHUB_API_URL = 'https://api.github.com'
+export const OAUTH_NONCE_COOKIE_NAME = 'pulld_oauth_nonce'
+export const OAUTH_DAEMON_TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60
 
 const OAUTH_STATE_PREFIX = 'pos1'
 const OAUTH_STATE_TTL_SECONDS = 600
 const CLOCK_SKEW_SECONDS = 30
 const PORT_PATTERN = /^\d{4,5}$/
 const CLIENT_STATE_PATTERN = /^[0-9a-f]{16,128}$/i
+const COOKIE_NONCE_PATTERN = /^[0-9a-f]{32}$/i
 const POOL_PATTERN = /^[\w.-]{1,64}$/
 const GITHUB_LOGIN_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}$/i
 
@@ -20,6 +23,7 @@ const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false })
 export interface GitHubOAuthEnv {
   PULLD_RELAY_MODE?: string
   PULLD_TENANT_SIGNING_SECRET?: string
+  PULLD_OIDC_ALLOWED_OWNERS?: string
   PULLD_GITHUB_OAUTH_CLIENT_ID?: string
   PULLD_GITHUB_OAUTH_CLIENT_SECRET?: string
   PULLD_GITHUB_OAUTH_AUTHORIZE_URL?: string
@@ -32,6 +36,7 @@ export interface SignedOAuthStateClaims {
   port: number
   clientState: string
   pool: string
+  cookieNonce: string
   iat: number
   exp: number
 }
@@ -79,6 +84,47 @@ function constantTimeBytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0
 }
 
+function constantTimeStringEqual(a: string, b: string): boolean {
+  return constantTimeBytesEqual(textEncoder.encode(a), textEncoder.encode(b))
+}
+
+function generateRandomHex(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength)
+  crypto.getRandomValues(bytes)
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+}
+
+function buildOAuthNonceCookie(value: string, maxAgeSeconds: number, secure: boolean): string {
+  return `${OAUTH_NONCE_COOKIE_NAME}=${value}; HttpOnly; SameSite=Lax; Path=/auth/github/callback; Max-Age=${maxAgeSeconds}${secure ? '; Secure' : ''}`
+}
+
+function readCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (!cookieHeader)
+    return null
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=')
+    if (eqIdx < 0)
+      continue
+    const key = part.slice(0, eqIdx).trim()
+    if (key === name)
+      return part.slice(eqIdx + 1).trim()
+  }
+  return null
+}
+
+function parseAllowedOwnersSet(raw: string | undefined): Set<string> | null {
+  const trimmed = raw?.trim()
+  if (!trimmed)
+    return null
+  const set = new Set(
+    trimmed
+      .split(',')
+      .map(entry => entry.trim().toLowerCase())
+      .filter(Boolean),
+  )
+  return set.size > 0 ? set : null
+}
+
 async function computeStateHmac(signingInput: string, secret: string): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey(
     'raw',
@@ -91,7 +137,7 @@ async function computeStateHmac(signingInput: string, secret: string): Promise<U
   return new Uint8Array(sig)
 }
 
-function escapeHtmlAttr(value: string): string {
+function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
     .replace(/"/g, '&quot;')
@@ -147,7 +193,7 @@ function parseOAuthPool(raw: string | null): string | null {
 }
 
 /**
- * Signs a short-lived HMAC-SHA256 OAuth state token binding `port`, `clientState`, and `pool`.
+ * Signs a short-lived HMAC-SHA256 OAuth state token binding `port`, `clientState`, `pool`, and `cookieNonce`.
  */
 export async function signOAuthState(
   claims: Omit<SignedOAuthStateClaims, 'v'>,
@@ -161,12 +207,15 @@ export async function signOAuthState(
     throw new Error('OAuth clientState must be 16..128 hex characters.')
   if (!POOL_PATTERN.test(claims.pool))
     throw new Error('OAuth pool name is invalid.')
+  if (!COOKIE_NONCE_PATTERN.test(claims.cookieNonce))
+    throw new Error('OAuth cookieNonce must be 32 hex characters.')
 
   const normalized: SignedOAuthStateClaims = {
     v: 1,
     port: claims.port,
     clientState: claims.clientState,
     pool: claims.pool,
+    cookieNonce: claims.cookieNonce.toLowerCase(),
     iat: Math.floor(claims.iat),
     exp: Math.floor(claims.exp),
   }
@@ -224,7 +273,10 @@ export async function verifyOAuthState(
   const pool = typeof payload.pool === 'string' && POOL_PATTERN.test(payload.pool)
     ? payload.pool
     : null
-  if (port === null || clientState === null || pool === null)
+  const cookieNonce = typeof payload.cookieNonce === 'string' && COOKIE_NONCE_PATTERN.test(payload.cookieNonce)
+    ? payload.cookieNonce.toLowerCase()
+    : null
+  if (port === null || clientState === null || pool === null || cookieNonce === null)
     return err({ _tag: 'InvalidState', message: 'OAuth state claims are invalid.' })
   if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat) || typeof payload.exp !== 'number' || !Number.isFinite(payload.exp))
     return err({ _tag: 'InvalidState', message: 'OAuth state timestamps are invalid.' })
@@ -240,48 +292,56 @@ export async function verifyOAuthState(
     port,
     clientState,
     pool,
+    cookieNonce,
     iat: payload.iat,
     exp: payload.exp,
   })
 }
 
-function renderLocalCallbackPostHtml(options: {
+function renderLocalCallbackConfirmHtml(options: {
   port: number
   token: string
   state: string
   login: string
   ownerId: string
   pool: string
-  nonce: string
 }): string {
   const action = `http://127.0.0.1:${options.port}/callback`
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Completing Pulld Login</title>
+<title>Authorize Pulld Daemon</title>
 <style>
   body { background: #0d1117; color: #e6edf3; font-family: system-ui, -apple-system, sans-serif; display: grid; place-items: center; min-height: 100vh; margin: 0; }
-  main { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 24px 28px; max-width: 440px; text-align: center; }
-  h1 { font-size: 18px; margin: 0 0 8px; }
-  p { font-size: 14px; color: #8b949e; margin: 0 0 16px; }
-  button { background: #238636; color: #ffffff; border: 0; border-radius: 6px; padding: 8px 16px; font-size: 14px; cursor: pointer; }
+  main { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 24px 28px; max-width: 460px; }
+  h1 { font-size: 18px; margin: 0 0 10px; }
+  p { font-size: 14px; color: #8b949e; margin: 0 0 14px; line-height: 1.5; }
+  dl { display: grid; grid-template-columns: 96px 1fr; gap: 6px 10px; font-size: 13px; margin: 0 0 18px; background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 12px; }
+  dt { color: #8b949e; }
+  dd { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  button { width: 100%; background: #238636; color: #ffffff; border: 0; border-radius: 6px; padding: 10px 16px; font-size: 14px; font-weight: 600; cursor: pointer; }
+  button:hover { background: #2ea043; }
 </style>
 </head>
 <body>
 <main>
-  <h1>Completing Pulld login</h1>
-  <p>Handing off your daemon token to local Pulld CLI on 127.0.0.1:${options.port}.</p>
-  <form id="pulld-login-form" method="POST" action="${escapeHtmlAttr(action)}">
-    <input type="hidden" name="token" value="${escapeHtmlAttr(options.token)}">
-    <input type="hidden" name="state" value="${escapeHtmlAttr(options.state)}">
-    <input type="hidden" name="login" value="${escapeHtmlAttr(options.login)}">
-    <input type="hidden" name="ownerId" value="${escapeHtmlAttr(options.ownerId)}">
-    <input type="hidden" name="pool" value="${escapeHtmlAttr(options.pool)}">
-    <noscript><button type="submit">Continue to Pulld CLI</button></noscript>
+  <h1>Confirm local Pulld daemon login</h1>
+  <p>Click below to send your signed tenant daemon token to your local Pulld CLI. Close this tab if you did not start <code>pulld login</code>.</p>
+  <dl>
+    <dt>GitHub user</dt><dd>@${escapeHtml(options.login)}</dd>
+    <dt>Pool</dt><dd>${escapeHtml(options.pool)}</dd>
+    <dt>Target</dt><dd>127.0.0.1:${options.port}</dd>
+  </dl>
+  <form id="pulld-login-form" method="POST" action="${escapeHtml(action)}">
+    <input type="hidden" name="token" value="${escapeHtml(options.token)}">
+    <input type="hidden" name="state" value="${escapeHtml(options.state)}">
+    <input type="hidden" name="login" value="${escapeHtml(options.login)}">
+    <input type="hidden" name="ownerId" value="${escapeHtml(options.ownerId)}">
+    <input type="hidden" name="pool" value="${escapeHtml(options.pool)}">
+    <button type="submit">Authorize local daemon on 127.0.0.1:${options.port}</button>
   </form>
 </main>
-<script nonce="${escapeHtmlAttr(options.nonce)}">document.getElementById('pulld-login-form').submit();</script>
 </body>
 </html>`
 }
@@ -313,11 +373,13 @@ export async function handleGitHubOAuthStart(
     return jsonErrorResponse(400, 'invalid_request_error', 'Query parameter "pool" is invalid.')
 
   const nowSec = Math.floor((options.nowMs ?? Date.now)() / 1000)
+  const cookieNonce = generateRandomHex(16)
   const signedState = await signOAuthState(
     {
       port,
       clientState,
       pool,
+      cookieNonce,
       iat: nowSec,
       exp: nowSec + OAUTH_STATE_TTL_SECONDS,
     },
@@ -336,14 +398,15 @@ export async function handleGitHubOAuthStart(
       'location': authorizeUrl.toString(),
       'cache-control': 'no-store',
       'referrer-policy': 'no-referrer',
+      'set-cookie': buildOAuthNonceCookie(cookieNonce, OAUTH_STATE_TTL_SECONDS, url.protocol === 'https:'),
     },
   })
 }
 
 /**
- * Handles `GET /auth/github/callback`: verifies signed state, exchanges GitHub OAuth code,
- * fetches verified GitHub user identity, discards the OAuth access token, mints a tenant
- * daemon token, and hands it to localhost via a CSP-locked auto-submitting POST form.
+ * Handles `GET /auth/github/callback`: verifies signed state and HttpOnly CSRF cookie,
+ * exchanges GitHub OAuth code, verifies allowlist when configured, discards the OAuth access token,
+ * mints a bounded-expiry tenant daemon token, and renders an explicit user-confirmed POST form.
  */
 export async function handleGitHubOAuthCallback(
   request: Request,
@@ -356,22 +419,35 @@ export async function handleGitHubOAuthCallback(
     return jsonErrorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'GET' })
 
   const url = new URL(request.url)
+  const clearCookie = buildOAuthNonceCookie('', 0, url.protocol === 'https:')
+  const clearCookieHeaders = { 'set-cookie': clearCookie }
+
   const oauthError = url.searchParams.get('error')?.trim()
   if (oauthError)
-    return jsonErrorResponse(400, 'oauth_error', `GitHub authorization was cancelled or denied (${oauthError}).`)
+    return jsonErrorResponse(400, 'oauth_error', `GitHub authorization was cancelled or denied (${oauthError}).`, clearCookieHeaders)
 
   const code = url.searchParams.get('code')?.trim() ?? ''
   const rawState = url.searchParams.get('state')?.trim() ?? ''
   if (!code || code.length > 512)
-    return jsonErrorResponse(400, 'invalid_request_error', 'Missing or invalid OAuth "code" parameter.')
+    return jsonErrorResponse(400, 'invalid_request_error', 'Missing or invalid OAuth "code" parameter.', clearCookieHeaders)
   if (!rawState)
-    return jsonErrorResponse(400, 'invalid_request_error', 'Missing OAuth "state" parameter.')
+    return jsonErrorResponse(400, 'invalid_request_error', 'Missing OAuth "state" parameter.', clearCookieHeaders)
 
   const nowMs = options.nowMs ?? Date.now
   const signingSecret = env.PULLD_TENANT_SIGNING_SECRET!.trim()
   const verifiedState = await verifyOAuthState(rawState, signingSecret, nowMs)
   if (verifiedState._tag === 'Err')
-    return jsonErrorResponse(400, 'invalid_request_error', verifiedState.error.message)
+    return jsonErrorResponse(400, 'invalid_request_error', verifiedState.error.message, clearCookieHeaders)
+
+  const cookieNonce = readCookieValue(request.headers.get('cookie'), OAUTH_NONCE_COOKIE_NAME)
+  if (!cookieNonce || !constantTimeStringEqual(cookieNonce.toLowerCase(), verifiedState.value.cookieNonce)) {
+    return jsonErrorResponse(
+      403,
+      'authorization_error',
+      'OAuth login session cookie is missing or mismatched. Start "pulld login" again.',
+      clearCookieHeaders,
+    )
+  }
 
   const fetchImpl = options.fetch ?? globalThis.fetch
   const tokenUrl = env.PULLD_GITHUB_OAUTH_TOKEN_URL?.trim() || DEFAULT_GITHUB_OAUTH_TOKEN_URL
@@ -395,24 +471,24 @@ export async function handleGitHubOAuthCallback(
     })
   }
   catch {
-    return jsonErrorResponse(502, 'upstream_error', 'Failed to reach GitHub OAuth token endpoint.')
+    return jsonErrorResponse(502, 'upstream_error', 'Failed to reach GitHub OAuth token endpoint.', clearCookieHeaders)
   }
 
   if (!tokenResponse.ok)
-    return jsonErrorResponse(502, 'upstream_error', `GitHub OAuth token exchange failed with HTTP ${tokenResponse.status}.`)
+    return jsonErrorResponse(502, 'upstream_error', `GitHub OAuth token exchange failed with HTTP ${tokenResponse.status}.`, clearCookieHeaders)
 
   let tokenBody: unknown
   try {
     tokenBody = await tokenResponse.json()
   }
   catch {
-    return jsonErrorResponse(502, 'upstream_error', 'GitHub OAuth token endpoint returned invalid JSON.')
+    return jsonErrorResponse(502, 'upstream_error', 'GitHub OAuth token endpoint returned invalid JSON.', clearCookieHeaders)
   }
   const accessToken = isPlainObject(tokenBody) && typeof tokenBody.access_token === 'string'
     ? tokenBody.access_token.trim()
     : ''
   if (!accessToken)
-    return jsonErrorResponse(401, 'authentication_error', 'GitHub OAuth code exchange did not return an access token.')
+    return jsonErrorResponse(401, 'authentication_error', 'GitHub OAuth code exchange did not return an access token.', clearCookieHeaders)
 
   const githubApiBase = (env.PULLD_GITHUB_API_URL?.trim() || DEFAULT_GITHUB_API_URL).replace(/\/+$/, '')
   let userResponse: Response
@@ -427,18 +503,18 @@ export async function handleGitHubOAuthCallback(
     })
   }
   catch {
-    return jsonErrorResponse(502, 'upstream_error', 'Failed to fetch GitHub user profile.')
+    return jsonErrorResponse(502, 'upstream_error', 'Failed to fetch GitHub user profile.', clearCookieHeaders)
   }
 
   if (!userResponse.ok)
-    return jsonErrorResponse(502, 'upstream_error', `GitHub user lookup failed with HTTP ${userResponse.status}.`)
+    return jsonErrorResponse(502, 'upstream_error', `GitHub user lookup failed with HTTP ${userResponse.status}.`, clearCookieHeaders)
 
   let userBody: unknown
   try {
     userBody = await userResponse.json()
   }
   catch {
-    return jsonErrorResponse(502, 'upstream_error', 'GitHub user endpoint returned invalid JSON.')
+    return jsonErrorResponse(502, 'upstream_error', 'GitHub user endpoint returned invalid JSON.', clearCookieHeaders)
   }
 
   const rawId = isPlainObject(userBody) ? userBody.id : undefined
@@ -447,7 +523,17 @@ export async function handleGitHubOAuthCallback(
     ? String(rawId)
     : null
   if (!ownerId || !GITHUB_LOGIN_PATTERN.test(rawLogin))
-    return jsonErrorResponse(502, 'upstream_error', 'GitHub user profile is missing a valid numeric id or login.')
+    return jsonErrorResponse(502, 'upstream_error', 'GitHub user profile is missing a valid numeric id or login.', clearCookieHeaders)
+
+  const allowedOwners = parseAllowedOwnersSet(env.PULLD_OIDC_ALLOWED_OWNERS)
+  if (allowedOwners !== null && !allowedOwners.has(rawLogin.toLowerCase()) && !allowedOwners.has(ownerId.toLowerCase())) {
+    return jsonErrorResponse(
+      403,
+      'authorization_error',
+      `GitHub account "@${rawLogin}" is not in PULLD_OIDC_ALLOWED_OWNERS for this relay.`,
+      clearCookieHeaders,
+    )
+  }
 
   const nowSec = Math.floor(nowMs() / 1000)
   const daemonToken = await signTenantDaemonToken(
@@ -456,23 +542,19 @@ export async function handleGitHubOAuthCallback(
       ownerLogin: rawLogin.toLowerCase(),
       pool: verifiedState.value.pool,
       iat: nowSec,
+      exp: nowSec + OAUTH_DAEMON_TOKEN_TTL_SECONDS,
       jti: crypto.randomUUID(),
     },
     signingSecret,
   )
 
-  const nonceBytes = new Uint8Array(16)
-  crypto.getRandomValues(nonceBytes)
-  const nonce = encodeBase64Url(nonceBytes)
-
-  const html = renderLocalCallbackPostHtml({
+  const html = renderLocalCallbackConfirmHtml({
     port: verifiedState.value.port,
     token: daemonToken,
     state: verifiedState.value.clientState,
     login: rawLogin,
     ownerId,
     pool: verifiedState.value.pool,
-    nonce,
   })
 
   return new Response(html, {
@@ -483,7 +565,8 @@ export async function handleGitHubOAuthCallback(
       'referrer-policy': 'no-referrer',
       'x-frame-options': 'DENY',
       'x-content-type-options': 'nosniff',
-      'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; form-action http://127.0.0.1:${verifiedState.value.port}`,
+      'set-cookie': clearCookie,
+      'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; form-action http://127.0.0.1:${verifiedState.value.port}`,
     },
   })
 }

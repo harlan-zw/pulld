@@ -995,6 +995,7 @@ describe('prepareJobSandbox', () => {
     expect(allowReadSection).toContain('/Users/tester/.aws')
     expect(allowReadSection).toContain('/Users/tester/.config/gh')
     expect(allowReadSection).toContain('/Users/tester/.config/pulld/daemon.env')
+    expect(allowReadSection).toContain('/Users/tester/.config/pulld/e2ee.key')
     expect(profile).toContain('(deny network*)')
 
     const allowWriteSection = profile.slice(allowWriteIdx)

@@ -360,10 +360,11 @@ describe('loopback local Web UI server (src/local-ui.ts)', () => {
           connected: true,
           draining: false,
           sandboxBackend: 'bwrap',
+          activeJobs: 2,
           maxConcurrency: 2,
           lanes: {
-            review: { active: 0, maxConcurrency: 2, todayCount: 1, maxJobsPerDay: 20, paused: pausedReview },
-            patch: { active: 0, maxConcurrency: 1, todayCount: 0, maxJobsPerDay: 5, paused: pausedPatch },
+            review: { active: 1, maxConcurrency: 2, todayCount: 1, maxJobsPerDay: 20, paused: pausedReview },
+            patch: { active: 1, maxConcurrency: 1, todayCount: 0, maxJobsPerDay: 5, paused: pausedPatch },
           },
           drivers: [{ id: 'claude', ready: true, detail: 'v1', cooldownRemainingSec: 0 }],
           recentJobs: [{ id: 'job-99', repo: 'harlan-zw/pulld', lane: 'review', trigger: 'pr_review', status: 'succeeded', finishedAt: 1700000000000 }],
@@ -377,6 +378,7 @@ describe('loopback local Web UI server (src/local-ui.ts)', () => {
     expect(online.online).toBe(true)
     expect(online.daemonId).toBe('pulld-live-9')
     expect(online.sandbox).toBe('bwrap')
+    expect(online.activeJobs).toBe(2)
     expect(online.lanes?.review.budget).toBe(2)
     expect(online.lanes?.patch.budget).toBe(1)
     expect(online.providers?.[0]?.kind).toBe('claude')

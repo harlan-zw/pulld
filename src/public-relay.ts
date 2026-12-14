@@ -302,17 +302,22 @@ export async function upsertDaemonEnvFile(
   }
 
   const pendingKeys = new Map<string, string>(Object.entries(entries))
+  const writtenKeys = new Set<string>()
   const nextLines: string[] = []
   for (const line of existingLines) {
     const match = /^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=/.exec(line)
-    if (match?.[1] && pendingKeys.has(match[1])) {
+    if (match?.[1]) {
       const key = match[1]
-      nextLines.push(`${key}=${formatEnvValue(pendingKeys.get(key)!)}`)
-      pendingKeys.delete(key)
+      if (pendingKeys.has(key)) {
+        nextLines.push(`${key}=${formatEnvValue(pendingKeys.get(key)!)}`)
+        pendingKeys.delete(key)
+        writtenKeys.add(key)
+        continue
+      }
+      if (writtenKeys.has(key))
+        continue
     }
-    else {
-      nextLines.push(line)
-    }
+    nextLines.push(line)
   }
   for (const [key, value] of pendingKeys.entries())
     nextLines.push(`${key}=${formatEnvValue(value)}`)

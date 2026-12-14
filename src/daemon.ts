@@ -611,7 +611,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const wsFactory = options.createWebSocket ?? ((url: string) => new WebSocket(url))
   const effectivePool = options.pool ?? effectiveProfile.pool
   const wsUrl = buildDaemonWsUrl(options.relayUrl, effectivePool, options.token)
-  const scrubberOpts: ScrubberOptions = { privateDetails: effectiveProfile.privateDetails }
+  const daemonPrivateDetails: string[] = [...effectiveProfile.privateDetails]
+  const registerDaemonPrivateDetail = (value: string | undefined): void => {
+    const trimmed = value?.trim()
+    if (trimmed && !daemonPrivateDetails.includes(trimmed))
+      daemonPrivateDetails.push(trimmed)
+  }
+  registerDaemonPrivateDetail(options.e2eePrivateKey)
+  registerDaemonPrivateDetail(env.PULLD_E2EE_PRIVATE_KEY)
+  const scrubberOpts: ScrubberOptions = { privateDetails: daemonPrivateDetails }
 
   const activeJobs = new Map<string, ActiveJobEntry>()
   const driverStatuses = new Map<ConcreteAgentBackend, DaemonDriverStatus>()
@@ -628,8 +636,10 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
   const resolveDaemonE2eePrivateKey = async (): Promise<Result<string, TaskFailure>> => {
     const inlineKey = options.e2eePrivateKey?.trim() || env.PULLD_E2EE_PRIVATE_KEY?.trim()
-    if (inlineKey)
+    if (inlineKey) {
+      registerDaemonPrivateDetail(inlineKey)
       return ok(inlineKey)
+    }
     const keyPath = options.e2eeKeyPath?.trim() || env.PULLD_E2EE_KEY_PATH?.trim() || resolveDefaultE2eeKeyPath(env)
     const loaded = await loadE2eeKeyPair(keyPath)
     if (loaded._tag === 'Err')
@@ -640,6 +650,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         message: `Snapshot is end-to-end encrypted, but no daemon E2EE key was found at "${keyPath}". Run "pulld login" or configure e2eeKeyPath.`,
       })
     }
+    registerDaemonPrivateDetail(loaded.value.privateKey)
     return ok(loaded.value.privateKey)
   }
 

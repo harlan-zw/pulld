@@ -1,0 +1,435 @@
+import type { OnboardExecFn, OnboardRepoResult } from '../src/onboard.ts'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { parse as parseYaml } from 'yaml'
+import { runActionFromEnv } from '../src/action.ts'
+import { runCli } from '../src/cli.ts'
+import {
+  buildMonitorsWorkflowTemplate,
+  BUILTIN_ONBOARD_MONITORS,
+  runOnboardRepo,
+} from '../src/onboard.ts'
+
+const REPO_ROOT = resolve(import.meta.dirname, '..')
+const tempDirs: string[] = []
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+describe('buildMonitorsWorkflowTemplate and runOnboardRepo --monitors', () => {
+  it('builds valid pulld-monitors.yml YAML with per-monitor jobs, crons, dispatch, explicit secrets, and optional pool', () => {
+    const yamlText = buildMonitorsWorkflowTemplate(['ci-review', 'dependency-updates', 'eval-review'], {
+      pool: 'prod-monitors',
+    })
+    expect(yamlText).not.toContain('secrets: inherit')
+    expect(yamlText).not.toContain('matrix.')
+
+    const parsed = parseYaml(yamlText) as {
+      name?: string
+      on?: {
+        schedule?: Array<{ cron: string }>
+        workflow_dispatch?: { inputs?: { monitor?: { options?: string[], default?: string } } }
+      }
+      jobs?: Record<string, {
+        if?: string
+        uses?: string
+        with?: Record<string, string>
+        secrets?: Record<string, string>
+      }>
+    }
+
+    expect(parsed.name).toBe('Pulld Monitors')
+    expect(parsed.on?.schedule?.map(entry => entry.cron)).toEqual(['0 7 * * *', '0 9 * * 1'])
+    expect(parsed.on?.workflow_dispatch?.inputs?.monitor?.default).toBe('all')
+    expect(parsed.on?.workflow_dispatch?.inputs?.monitor?.options).toEqual([
+      'all',
+      'ci-review',
+      'dependency-updates',
+      'eval-review',
+    ])
+    expect(Object.keys(parsed.jobs ?? {})).toEqual([
+      'ci-review',
+      'dependency-updates',
+      'eval-review',
+    ])
+    for (const monitor of ['ci-review', 'dependency-updates', 'eval-review']) {
+      const job = parsed.jobs?.[monitor]
+      expect(job?.uses).toBe('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
+      expect(job?.if).not.toContain('matrix.')
+      expect(job?.if).toContain(`inputs.monitor == '${monitor}'`)
+      expect(job?.with).toEqual({
+        monitor,
+        pool: 'prod-monitors',
+        verify: 'pnpm test',
+      })
+      expect(job?.secrets).toEqual({
+        'app-private-key': `\${{ secrets.PULLD_APP_PRIVATE_KEY }}`,
+        'github-token': `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
+      })
+    }
+    expect(parsed.jobs?.['ci-review']?.if).toContain(`github.event.schedule == '0 7 * * *'`)
+    expect(parsed.jobs?.['dependency-updates']?.if).toContain(`github.event.schedule == '0 9 * * 1'`)
+
+    // Daily-only and weekly-only schedules emit only their relevant cron
+    const dailyOnly = parseYaml(buildMonitorsWorkflowTemplate(['ci-review'])) as {
+      on?: { schedule?: Array<{ cron: string }> }
+    }
+    expect(dailyOnly.on?.schedule?.map(entry => entry.cron)).toEqual(['0 7 * * *'])
+
+    const weeklyOnly = parseYaml(buildMonitorsWorkflowTemplate(['dependency-updates', 'security-audit'])) as {
+      on?: { schedule?: Array<{ cron: string }> }
+      jobs?: Record<string, { with?: Record<string, string> }>
+    }
+    expect(weeklyOnly.on?.schedule?.map(entry => entry.cron)).toEqual(['0 9 * * 1'])
+    expect(weeklyOnly.jobs?.['dependency-updates']?.with?.pool).toBeUndefined()
+    expect(weeklyOnly.jobs?.['security-audit']?.with?.monitor).toBe('security-audit')
+  })
+
+  it('rejects empty monitors, unsupported monitor names, and invalid pool names', () => {
+    expect(() => buildMonitorsWorkflowTemplate([])).toThrow(/At least one monitor/i)
+    expect(() => buildMonitorsWorkflowTemplate(['sentry'])).toThrow(/Unsupported monitor/i)
+    expect(() => buildMonitorsWorkflowTemplate(['ci-review'], { pool: 'bad pool!' })).toThrow(/Invalid pool/i)
+    expect(BUILTIN_ONBOARD_MONITORS).toEqual([
+      'ci-review',
+      'dependency-updates',
+      'eval-review',
+      'security-audit',
+    ])
+  })
+
+  it('plans and writes pulld-monitors.yml via runOnboardRepo respecting dryRun, force, and varsOnly', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-onboard-monitors-'))
+    tempDirs.push(dir)
+
+    const mockExec: OnboardExecFn = async () => ({ exitCode: 0, stdout: '', stderr: '' })
+
+    // 1. Rejects unsupported monitor
+    const invalidRes = await runOnboardRepo({
+      repo: 'harlan-zw/pulld',
+      relayUrl: 'https://pulld-relay.example.workers.dev',
+      monitors: ['ci-review', 'unknown-monitor'],
+      dryRun: true,
+    })
+    expect(invalidRes._tag).toBe('Err')
+
+    // 2. Dry run plans pulld-monitors.yml without writing files
+    const dryRes = await runOnboardRepo({
+      repo: 'harlan-zw/pulld',
+      relayUrl: 'https://pulld-relay.example.workers.dev',
+      monitors: ['ci-review', 'dependency-updates'],
+      dir,
+      dryRun: true,
+    })
+    expect(dryRes._tag).toBe('Ok')
+    if (dryRes._tag === 'Ok') {
+      expect(dryRes.value.plannedFiles.map(f => f.relativePath)).toEqual([
+        join('.github', 'workflows', 'pulld.yml'),
+        join('.github', 'workflows', 'pulld-monitors.yml'),
+        '.pulld.yaml',
+      ])
+    }
+    expect(existsSync(join(dir, '.github', 'workflows', 'pulld-monitors.yml'))).toBe(false)
+
+    // 3. Apply writes pulld-monitors.yml cleanly
+    const applyRes = await runOnboardRepo({
+      repo: 'harlan-zw/pulld',
+      relayUrl: 'https://pulld-relay.example.workers.dev',
+      monitors: ['ci-review', 'dependency-updates', 'security-audit'],
+      dir,
+      exec: mockExec,
+    })
+    expect(applyRes._tag).toBe('Ok')
+    const monitorsPath = join(dir, '.github', 'workflows', 'pulld-monitors.yml')
+    expect(existsSync(monitorsPath)).toBe(true)
+    const written = await readFile(monitorsPath, 'utf8')
+    expect(written).toContain('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
+    expect(written).toContain('security-audit')
+
+    // 4. Respects skip-if-exists and --force
+    await writeFile(monitorsPath, '# custom\n', 'utf8')
+    const skipRes = await runOnboardRepo({
+      repo: 'harlan-zw/pulld',
+      relayUrl: 'https://pulld-relay.example.workers.dev',
+      monitors: ['ci-review'],
+      dir,
+      exec: mockExec,
+    })
+    expect(skipRes._tag).toBe('Ok')
+    if (skipRes._tag === 'Ok')
+      expect(skipRes.value.skippedFiles).toContain(monitorsPath)
+    expect(await readFile(monitorsPath, 'utf8')).toBe('# custom\n')
+
+    const forceRes = await runOnboardRepo({
+      repo: 'harlan-zw/pulld',
+      relayUrl: 'https://pulld-relay.example.workers.dev',
+      monitors: ['ci-review'],
+      dir,
+      force: true,
+      exec: mockExec,
+    })
+    expect(forceRes._tag).toBe('Ok')
+    if (forceRes._tag === 'Ok')
+      expect(forceRes.value.writtenFiles).toContain(monitorsPath)
+    expect(await readFile(monitorsPath, 'utf8')).toContain('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
+
+    // 5. Respects varsOnly (plans zero files)
+    const varsOnlyRes = await runOnboardRepo({
+      repo: 'harlan-zw/pulld',
+      relayUrl: 'https://pulld-relay.example.workers.dev',
+      monitors: ['ci-review'],
+      varsOnly: true,
+      dir,
+      exec: mockExec,
+    })
+    expect(varsOnlyRes._tag).toBe('Ok')
+    if (varsOnlyRes._tag === 'Ok') {
+      expect(varsOnlyRes.value.plannedFiles).toEqual([])
+      expect(varsOnlyRes.value.writtenFiles).toEqual([])
+    }
+  })
+
+  it('parses --monitors CSV in pulld onboard CLI and rejects invalid monitor flags', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-cli-monitors-'))
+    tempDirs.push(dir)
+
+    const badErr: string[] = []
+    expect(await runCli([
+      'onboard',
+      'harlan-zw/pulld',
+      '--relay-url',
+      'https://pulld-relay.example.workers.dev',
+      '--monitors',
+      'ci-review,not-a-monitor',
+      '--dry-run',
+    ], {
+      stdout: () => {},
+      stderr: chunk => badErr.push(chunk),
+    })).toBe(1)
+    expect(badErr.join('')).toContain('Unsupported monitor')
+
+    const emptyErr: string[] = []
+    expect(await runCli([
+      'onboard',
+      'harlan-zw/pulld',
+      '--relay-url',
+      'https://pulld-relay.example.workers.dev',
+      '--monitors',
+      ' , ',
+      '--dry-run',
+    ], {
+      stdout: () => {},
+      stderr: chunk => emptyErr.push(chunk),
+    })).toBe(1)
+    expect(emptyErr.join('')).toContain('--monitors requires at least one monitor')
+
+    const stdout: string[] = []
+    const stderr: string[] = []
+    const code = await runCli([
+      'onboard',
+      'harlan-zw/pulld',
+      '--relay-url',
+      'https://pulld-relay.example.workers.dev',
+      '--monitors',
+      'ci-review,dependency-updates,eval-review',
+      '--dir',
+      dir,
+      '--dry-run',
+      '--json',
+    ], {
+      stdout: chunk => stdout.push(chunk),
+      stderr: chunk => stderr.push(chunk),
+    })
+    expect(code).toBe(0)
+    expect(stderr.join('')).toBe('')
+    const parsed = JSON.parse(stdout.join('')) as OnboardRepoResult
+    expect(parsed.plannedFiles.map(f => f.relativePath)).toEqual([
+      join('.github', 'workflows', 'pulld.yml'),
+      join('.github', 'workflows', 'pulld-monitors.yml'),
+      '.pulld.yaml',
+    ])
+  })
+})
+
+describe('monitors.yml and automations.yml workflow contracts', () => {
+  it('validates .github/workflows/monitors.yml YAML, inputs, clean secrets, and security hardening', async () => {
+    const raw = await readFile(join(REPO_ROOT, '.github', 'workflows', 'monitors.yml'), 'utf8')
+    const workflow = parseYaml(raw) as {
+      name?: string
+      on?: {
+        workflow_call?: {
+          inputs?: Record<string, { default?: unknown, type?: string }>
+          secrets?: Record<string, unknown>
+        }
+      }
+      jobs?: {
+        monitor?: {
+          steps?: Array<{ name?: string, env?: Record<string, string>, run?: string }>
+        }
+      }
+    }
+
+    expect(workflow.name).toBe('Pulld Monitors')
+    const inputs = workflow.on?.workflow_call?.inputs ?? {}
+    for (const key of [
+      'monitor',
+      'script',
+      'script-env',
+      'collect-command',
+      'tools',
+      'verify',
+      'max-verify-rounds',
+      'prompt',
+      'prompt-file',
+      'agent',
+      'model',
+      'model-tier',
+      'priority',
+      'pool',
+      'state-key',
+      'allowed-outputs',
+      'allowed-tools',
+      'max-tool-calls',
+      'wait-for-daemon',
+      'relay-url',
+      'app-id',
+      'bot-name',
+      'bot-email',
+      'oidc-audience',
+      'ai-policy-url',
+      'metadata-json',
+    ]) {
+      expect(inputs[key], `Missing input "${key}" in monitors.yml`).toBeDefined()
+    }
+    expect(inputs.monitor?.default).toBe('custom')
+
+    const secrets = workflow.on?.workflow_call?.secrets ?? {}
+    expect(Object.keys(secrets).sort()).toEqual([
+      'app-private-key',
+      'collect-secrets',
+      'github-token',
+      'tool-secrets',
+    ])
+
+    const steps = workflow.jobs?.monitor?.steps ?? []
+    const runtimeStep = steps.find(s => s.name === 'Checkout Pulld runtime at pinned workflow SHA')
+    expect(runtimeStep?.run).toContain('sha256sum')
+
+    const prepareStep = steps.find(s => s.name === 'Prepare monitor context and defaults')
+    expect(prepareStep?.run).toContain('pr-list,deps-outdated,package-release-notes')
+    expect(prepareStep?.run).not.toContain('security-audit)')
+
+    const bwrapStep = steps.find(s => s.name === 'Ensure bubblewrap for isolated monitor and verify')
+    expect(bwrapStep?.run).toContain('bwrap --unshare-pid')
+
+    // Ensure collect-secrets scrubber matches automations.yml verbatim (URL-encoded, base64url, Basic Auth, escape decoding, JSON tree scrubbing)
+    const collectStep = steps.find(s => s.name === 'Collect custom monitor context')
+    expect(collectStep?.run).toBeDefined()
+    for (const marker of [
+      'addEncodedVariants',
+      'addBase64Variants',
+      'toString("base64url")',
+      'BASIC_AUTH_TOKEN_RE',
+      'scrubAuthCredentials',
+      'decodeTextEscapes',
+      'scrubEscapedText',
+      'scrubJsonTree',
+      'scrubJsonDocument',
+      'scrubStructuredLine',
+      'scrubFileText(raw).text',
+    ]) {
+      expect(collectStep?.run, `Missing collect-secrets scrubber marker "${marker}" in monitors.yml`).toContain(marker)
+    }
+
+    const automationsRaw = await readFile(join(REPO_ROOT, '.github', 'workflows', 'automations.yml'), 'utf8')
+    const automationsWorkflow = parseYaml(automationsRaw) as {
+      jobs?: { automation?: { steps?: Array<{ name?: string, run?: string }> } }
+    }
+    const automationsCollect = automationsWorkflow.jobs?.automation?.steps?.find(s => s.name === 'Collect custom automation context')?.run ?? ''
+    const extractScrubberBlock = (script: string): string => {
+      const start = script.indexOf('const parsedSecrets = parseCollectSecrets(')
+      const endMarker = 'return { text: joined, changed }\n  }'
+      const end = script.indexOf(endMarker, start)
+      expect(start).toBeGreaterThan(-1)
+      expect(end).toBeGreaterThan(start)
+      return script.slice(start, end + endMarker.length)
+    }
+    expect(extractScrubberBlock(collectStep!.run!)).toBe(extractScrubberBlock(automationsCollect))
+
+    const actionStep = steps.find(s => s.name === 'Run Pulld Monitor Action')
+    expect(actionStep?.env?.INPUT_POOL).toBe(`\${{ inputs.pool }}`)
+    expect(actionStep?.env?.INPUT_MODEL_TIER).toBe(`\${{ inputs.model-tier }}`)
+    expect(actionStep?.env?.INPUT_MAX_TOOL_CALLS).toBe(`\${{ inputs.max-tool-calls }}`)
+    expect(actionStep?.env?.INPUT_REQUIRE_BWRAP).toBe('true')
+    expect(actionStep?.env?.INPUT_TOOL_SECRETS).toBe(`\${{ secrets.tool-secrets }}`)
+    expect(JSON.stringify(actionStep?.env)).not.toContain('collect-secrets')
+    expect(actionStep?.run).toContain('EXPECTED_BUNDLE_SHA256')
+  })
+
+  it('keeps .github/workflows/automations.yml valid with deprecation warning and package-release-notes', async () => {
+    const raw = await readFile(join(REPO_ROOT, '.github', 'workflows', 'automations.yml'), 'utf8')
+    const workflow = parseYaml(raw) as {
+      jobs?: {
+        automation?: {
+          steps?: Array<{ name?: string, run?: string }>
+        }
+      }
+    }
+    const steps = workflow.jobs?.automation?.steps ?? []
+    expect(steps[0]?.run).toContain('::warning::')
+    expect(steps[0]?.run).toContain('monitors.yml@v0')
+    const prepareStep = steps.find(s => s.name === 'Prepare automation context and routine prompt')
+    expect(prepareStep?.run).toContain('package-release-notes')
+  })
+
+  it('validates examples/workflows/pulld-monitors.yml YAML', async () => {
+    const raw = await readFile(join(REPO_ROOT, 'examples', 'workflows', 'pulld-monitors.yml'), 'utf8')
+    expect(raw).not.toContain('secrets: inherit')
+    expect(raw).not.toContain('matrix.')
+    const workflow = parseYaml(raw) as {
+      jobs?: Record<string, { if?: string, uses?: string, with?: Record<string, string>, secrets?: Record<string, string> }>
+    }
+    expect(Object.keys(workflow.jobs ?? {})).toEqual([
+      'ci-review',
+      'dependency-updates',
+      'eval-review',
+      'sentry',
+    ])
+    expect(workflow.jobs?.['ci-review']?.uses).toBe('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
+    expect(workflow.jobs?.['dependency-updates']?.uses).toBe('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
+    expect(workflow.jobs?.['eval-review']?.uses).toBe('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
+    expect(workflow.jobs?.sentry?.uses).toBe('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
+    expect(workflow.jobs?.sentry?.with?.script).toBe('examples/automations/sentry.ts')
+    expect(workflow.jobs?.sentry?.secrets?.['tool-secrets']).toContain('SENTRY_AUTH_TOKEN')
+  })
+
+  it('validates INPUT_POOL, INPUT_MODEL_TIER, and INPUT_MAX_TOOL_CALLS in runActionFromEnv', async () => {
+    const baseEnv = {
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      INPUT_PROMPT: 'Check monitor status.',
+    }
+
+    const badPool = await runActionFromEnv({ ...baseEnv, INPUT_POOL: 'invalid pool!' })
+    expect(badPool._tag).toBe('Err')
+    if (badPool._tag === 'Err')
+      expect(badPool.error.message).toContain('Invalid pool name')
+
+    const badTier = await runActionFromEnv({ ...baseEnv, INPUT_MODEL_TIER: 'ultra' })
+    expect(badTier._tag).toBe('Err')
+    if (badTier._tag === 'Err')
+      expect(badTier.error.message).toContain('Unsupported model-tier')
+
+    const badMaxCalls = await runActionFromEnv({ ...baseEnv, INPUT_MAX_TOOL_CALLS: '101' })
+    expect(badMaxCalls._tag).toBe('Err')
+    if (badMaxCalls._tag === 'Err')
+      expect(badMaxCalls.error.message).toContain('max-tool-calls')
+  })
+})
