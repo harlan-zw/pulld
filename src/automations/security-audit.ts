@@ -492,6 +492,21 @@ function isSafeCursorQuery(value: string | undefined): value is string {
   return hasPaginationKey
 }
 
+function parseEndpointPerPage(endpoint: string, fallback: number): number {
+  try {
+    const raw = new URL(endpoint, 'https://api.github.com').searchParams.get('per_page')
+    const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback
+  }
+  catch {
+    return fallback
+  }
+}
+
+function nextSmallerPageSize(currentPerPage: number): number | undefined {
+  return ALERT_PAGE_SIZE_FALLBACKS.find(size => size < currentPerPage)
+}
+
 function setEndpointPerPage(
   endpoint: string,
   repoPath: string,
@@ -592,7 +607,6 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
     let reason: string | undefined
     let truncated = false
     let nextCursor: string | undefined
-    let pageSizeIndex = 0
 
     const savedCursor = ctx.stateIssue
       ? extractStateMarkerValue(ctx.stateIssue.body, `${CURSOR_MARKER_PREFIX}${source}`) ?? undefined
@@ -617,21 +631,21 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
       let parsed: { payload: unknown, nextEndpoint?: string } | undefined
       let pageError: unknown
       let attemptEndpoint = currentEndpoint
-      for (let sizeIdx = pageSizeIndex; sizeIdx < ALERT_PAGE_SIZE_FALLBACKS.length; sizeIdx++) {
-        if (sizeIdx > pageSizeIndex)
-          attemptEndpoint = setEndpointPerPage(currentEndpoint, repoPath, source, ALERT_PAGE_SIZE_FALLBACKS[sizeIdx]!)
+      let attemptPerPage = parseEndpointPerPage(currentEndpoint, ALERT_PAGE_SIZE_FALLBACKS[0])
+      while (true) {
         try {
           const rawResponse = await ctx.gh.text(['api', '--include', attemptEndpoint])
           parsed = parseGhIncludeResponse(rawResponse, repoPath, source)
-          pageSizeIndex = sizeIdx
           pageError = undefined
           break
         }
         catch (cause) {
           pageError = cause
-          if (sizeIdx + 1 < ALERT_PAGE_SIZE_FALLBACKS.length && isOversizedAlertResponseError(cause))
-            continue
-          break
+          const smaller = isOversizedAlertResponseError(cause) ? nextSmallerPageSize(attemptPerPage) : undefined
+          if (smaller === undefined)
+            break
+          attemptPerPage = smaller
+          attemptEndpoint = setEndpointPerPage(currentEndpoint, repoPath, source, smaller)
         }
       }
 
@@ -778,8 +792,6 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
         }),
       }
     }
-    if (!repoPrivate)
-      return null
     return ctx.stateIssue
       ? {
           closeStateIssue: true,

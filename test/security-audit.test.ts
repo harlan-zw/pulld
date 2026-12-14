@@ -496,5 +496,33 @@ describe('security-audit built-in automation', () => {
       expect(resumedCooldown.body).toContain(`<!-- pulld:state-data:security-fingerprint:${page6Fp} -->`)
       expect(resumedCooldown.body).toContain('Tracked page 6 alert.')
     }
+
+    // Resumed cursor already at per_page=1 must fail on truncation without ever expanding per_page.
+    const perPageOneCalls: string[] = []
+    await expect(securityAudit(makeCtx({
+      env: { SECURITY_SOURCES: 'dependabot' },
+      stateIssue: makeStateIssue('<!-- pulld:state-data:security-cursor-dependabot:state=open&per_page=1&after=p6 -->'),
+      ghJson,
+      ghText: async (args) => {
+        perPageOneCalls.push(args[args.length - 1] ?? '')
+        return 'HTTP/2.0 200 OK\r\n\r\n[{"number":1}]...[truncated]'
+      },
+    }))).rejects.toThrow(/Security audit failed across all configured sources/)
+    expect(perPageOneCalls).toEqual(['repos/acme/app/dependabot/alerts?state=open&per_page=1&after=p6'])
+
+    // Public repo closes an open state issue once Dependabot alerts are clean on a full scan.
+    const publicClean = await securityAudit(makeCtx({
+      stateIssue: makeStateIssue('Previous Dependabot cursor issue.'),
+      ghJson: async (args) => {
+        if (args[1] === 'repos/acme/app')
+          return { private: false }
+        return []
+      },
+      ghText: async () => 'HTTP/2.0 200 OK\r\n\r\n[]',
+    }))
+    expect(publicClean).toMatchObject({
+      closeStateIssue: true,
+      title: 'Security audit: clean',
+    })
   })
 })
