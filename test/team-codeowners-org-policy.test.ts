@@ -1,0 +1,173 @@
+import { Buffer } from 'node:buffer'
+import { describe, expect, it } from 'vitest'
+import { matchCodeownersForPath, matchCodeownersForPaths, parseCodeowners } from '../src/codeowners.ts'
+import { runFleetDigest } from '../src/fleet.ts'
+import { applyOrgPulldPolicy } from '../src/org-policy.ts'
+import { parseRepoPulldConfigYaml } from '../src/repo-policy.ts'
+
+describe('codeowners parsing and matching', () => {
+  it('applies last-match-wins semantics, directory rules, wildcards, and unowned overrides', () => {
+    const rules = parseCodeowners(`
+      # Global fallback
+      * @acme/core
+      *.ts @acme/ts-team
+      /src/auth/ @acme/security @alice
+      docs/ @acme/docs
+      src/auth/public.ts
+    `)
+
+    expect(matchCodeownersForPath(rules, 'README.md')).toEqual(['@acme/core'])
+    expect(matchCodeownersForPath(rules, 'src/utils/math.ts')).toEqual(['@acme/ts-team'])
+    expect(matchCodeownersForPath(rules, 'src/auth/login.ts')).toEqual(['@acme/security', '@alice'])
+    expect(matchCodeownersForPath(rules, 'packages/web/docs/guide.md')).toEqual(['@acme/docs'])
+    // Explicit empty owner rule clears prior matches.
+    expect(matchCodeownersForPath(rules, 'src/auth/public.ts')).toEqual([])
+
+    expect(matchCodeownersForPaths(rules, ['src/auth/login.ts', 'docs/api.md', 'src/utils/math.ts'])).toEqual([
+      '@acme/security',
+      '@alice',
+      '@acme/docs',
+      '@acme/ts-team',
+    ])
+  })
+})
+
+describe('org .pulld.yaml monotonic inheritance', () => {
+  it('prevents a repository .pulld.yaml from weakening organization sensitivePaths, protectedPaths, or reviewers', () => {
+    const orgParsed = parseRepoPulldConfigYaml(`
+preset: strict
+reviewers:
+  - correctness
+  - security
+protectedPaths:
+  - 'infra/**'
+mergeRisk:
+  sensitivePaths:
+    - 'payments/**'
+`)
+    const repoParsed = parseRepoPulldConfigYaml(`
+preset: rapid
+reviewers:
+  - correctness
+`)
+    expect(orgParsed._tag).toBe('Ok')
+    expect(repoParsed._tag).toBe('Ok')
+    if (orgParsed._tag !== 'Ok' || repoParsed._tag !== 'Ok')
+      return
+
+    const merged = applyOrgPulldPolicy(orgParsed.value, repoParsed.value)
+    expect(merged.protectedPaths).toContain('infra/**')
+    expect(merged.policy.mergeRisk.sensitivePaths).toContain('payments/**')
+    expect(merged.policy.reviewers).toContain('security')
+    expect(merged.policy.mergeRisk.maximumChangedFiles).toBeLessThanOrEqual(orgParsed.value.policy.mergeRisk.maximumChangedFiles)
+  })
+})
+
+describe('runFleetDigest with org policy and CODEOWNERS routing', () => {
+  it('inherits <owner>/.github/.pulld.yaml, renders Code owners section, and filters by ownerFilter', async () => {
+    const encode = (text: string) => Buffer.from(text, 'utf8').toString('base64')
+    const orgYaml = 'mergeRisk:\n  sensitivePaths:\n    - "billing/**"\n'
+    const codeowners = '* @acme/core\nbilling/** @acme/payments\n'
+
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/repos/acme/.github/contents/.pulld.yaml'))
+        return new Response(JSON.stringify({ content: encode(orgYaml) }), { status: 200 })
+      if (url.endsWith('/repos/acme/app/contents/.pulld.yaml'))
+        return new Response(JSON.stringify({ content: encode('preset: rapid\n') }), { status: 200 })
+      if (url.endsWith('/repos/acme/app/contents/.github/CODEOWNERS'))
+        return new Response(JSON.stringify({ content: encode(codeowners) }), { status: 200 })
+      if (url.includes('/repos/acme/app/pulls?state=open')) {
+        return new Response(JSON.stringify([
+          {
+            number: 12,
+            title: 'feat: update checkout invoice',
+            draft: false,
+            html_url: 'https://github.com/acme/app/pull/12',
+            head: { sha: 'a'.repeat(40), repo: { full_name: 'acme/app' } },
+            base: { ref: 'main' },
+          },
+          {
+            number: 13,
+            title: 'docs: tweak readme',
+            draft: false,
+            html_url: 'https://github.com/acme/app/pull/13',
+            head: { sha: 'b'.repeat(40), repo: { full_name: 'acme/app' } },
+            base: { ref: 'main' },
+          },
+        ]), { status: 200 })
+      }
+      if (url.includes('/pulls/12/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'billing/invoice.ts', status: 'modified', additions: 5, deletions: 2 },
+        ]), { status: 200 })
+      }
+      if (url.includes('/pulls/13/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/big.ts', status: 'modified', additions: 800, deletions: 10 },
+        ]), { status: 200 })
+      }
+      if (url.includes('/issues/12/comments')) {
+        return new Response(JSON.stringify([{
+          id: 1,
+          user: { login: 'github-actions[bot]' },
+          author_association: 'NONE',
+          body: '<!-- pulld:overview:pr-12 -->\n⚪ **Delicate** · V80',
+        }]), { status: 200 })
+      }
+      if (url.includes('/issues/13/comments')) {
+        return new Response(JSON.stringify([{
+          id: 2,
+          user: { login: 'github-actions[bot]' },
+          author_association: 'NONE',
+          body: '<!-- pulld:overview:pr-13 -->\n⚪ **Delicate** · V70',
+        }]), { status: 200 })
+      }
+      if (url.includes('/rules/branches/'))
+        return new Response('[]', { status: 200 })
+      if (url.includes('/branches/main'))
+        return new Response(JSON.stringify({ protection: { required_status_checks: { contexts: ['ci'] } } }), { status: 200 })
+      if (url.includes('/check-runs')) {
+        return new Response(JSON.stringify({
+          total_count: 1,
+          check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+        }), { status: 200 })
+      }
+      if (url.includes('/status'))
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+      if (url.includes('/issues?state=open'))
+        return new Response('[]', { status: 200 })
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+    }
+
+    const full = await runFleetDigest({
+      repos: ['acme/app'],
+      dryRun: true,
+      inheritOrgPolicy: true,
+      includeCodeowners: true,
+      fetch: mockFetch,
+    })
+    expect(full._tag).toBe('Ok')
+    if (full._tag !== 'Ok')
+      return
+    expect(full.value.warnings).toEqual([])
+    expect(full.value.needsYouPrs.map(pr => pr.prNumber)).toEqual(expect.arrayContaining([12, 13]))
+    expect(full.value.prOwners).toEqual({
+      'acme/app#12': ['@acme/payments'],
+      'acme/app#13': ['@acme/core'],
+    })
+    expect(full.value.body).toContain('### Code owners')
+    expect(full.value.body).toContain('`@acme/payments`')
+
+    const filtered = await runFleetDigest({
+      repos: ['acme/app'],
+      dryRun: true,
+      inheritOrgPolicy: true,
+      ownerFilter: '@acme/payments',
+      fetch: mockFetch,
+    })
+    expect(filtered._tag).toBe('Ok')
+    if (filtered._tag === 'Ok')
+      expect(filtered.value.needsYouPrs.map(pr => pr.prNumber)).toEqual([12])
+  })
+})
