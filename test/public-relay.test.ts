@@ -1,4 +1,5 @@
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -163,6 +164,25 @@ describe('public relay GitHub OAuth endpoints and pulld login flow', () => {
         // Verify GET /callback is rejected (tokens must never pass in URL query strings).
         const getAttempt = await fetch(`${callbackUrl}?token=${encodeURIComponent(mintedToken)}&state=${state}`)
         expect(getAttempt.status).toBe(405)
+
+        // Verify malformed request URL returns HTTP 400 cleanly without crashing the callback server.
+        const malformedStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+          const req = httpRequest(
+            {
+              host: '127.0.0.1',
+              port,
+              method: 'GET',
+              path: 'http://[invalid',
+            },
+            (res) => {
+              res.resume()
+              resolveStatus(res.statusCode ?? 0)
+            },
+          )
+          req.on('error', rejectStatus)
+          req.end()
+        })
+        expect(malformedStatus).toBe(400)
 
         // Verify mismatched CSRF state is rejected with 403 and server keeps waiting for valid callback.
         const badStateRes = await fetch(callbackUrl, {

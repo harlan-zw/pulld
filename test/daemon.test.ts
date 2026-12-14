@@ -7,6 +7,7 @@ import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { requestControl } from '../src/control.ts'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
 import { DEFAULT_DAEMON_PROFILE, definePulldPlugin } from '../src/profile.ts'
 import { err, ok } from '../src/types.ts'
@@ -3592,6 +3593,91 @@ describe('startPulldDaemon', () => {
     }
     finally {
       await handle.stop('done')
+    }
+  })
+
+  it('defers paused-lane jobs neutrally with job.completed cancelled instead of DaemonJobRejected spin loop', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-daemon-pause-'))
+    const socketPath = join(dir, 'control.sock')
+    const sockets: MockWebSocket[] = []
+    let runCalls = 0
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async () => {
+        runCalls++
+        return ok({ finalText: 'done', proposals: [] })
+      },
+      resume: async () => ok({ finalText: 'resumed', proposals: [] }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret-token',
+      daemonId: 'daemon-paused-lane',
+      controlSocketPath: socketPath,
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      // Wait for control socket and pause the review lane.
+      let pausedRes = await requestControl({ path: socketPath, command: 'pause', args: { lane: 'review' } })
+      const deadline = Date.now() + 2000
+      while (pausedRes === null && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 15))
+        pausedRes = await requestControl({ path: socketPath, command: 'pause', args: { lane: 'review' } })
+      }
+      expect(pausedRes?._tag).toBe('Ok')
+
+      const pausedJob = makeJob({
+        id: 'job-paused-review-1',
+        allowedOutputs: ['post_review'],
+      })
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: pausedJob, snapshotToken: 'assign-tok-1' })
+
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === pausedJob.id && f.event.type === 'job.completed',
+      ))
+
+      expect(runCalls).toBe(0)
+      expect(ws.sentFrames.some(f => f._tag === 'DaemonJobRejected' && f.jobId === pausedJob.id)).toBe(false)
+      const completion = ws.sentFrames.find(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === pausedJob.id && f.event.type === 'job.completed',
+      )
+      expect(completion?.assignmentToken).toBe('assign-tok-1')
+      if (completion?.event.type === 'job.completed') {
+        expect(completion.event.status).toBe('cancelled')
+        expect(completion.event.message).toBe('[pulld:deferred:paused] Lane "review" is paused on this daemon.')
+      }
+
+      // Resuming the review lane lets subsequent jobs execute normally.
+      const resumedRes = await requestControl({ path: socketPath, command: 'resume', args: { lane: 'review' } })
+      expect(resumedRes?._tag).toBe('Ok')
+      const resumedJob = makeJob({
+        id: 'job-resumed-review-2',
+        allowedOutputs: ['post_review'],
+      })
+      ws.receiveFromRelay({ _tag: 'JobAssign', job: resumedJob })
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === resumedJob.id && f.event.type === 'job.completed',
+      ))
+      expect(runCalls).toBe(1)
+    }
+    finally {
+      await handle.stop('done')
+      await rm(dir, { recursive: true, force: true })
     }
   })
 })

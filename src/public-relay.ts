@@ -72,9 +72,9 @@ function defaultOpenBrowserUrl(url: string): void {
   const command = process.platform === 'darwin'
     ? 'open'
     : process.platform === 'win32'
-      ? 'cmd'
+      ? 'rundll32'
       : 'xdg-open'
-  const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url]
+  const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url]
   try {
     const child = spawn(command, args, {
       detached: true,
@@ -126,6 +126,15 @@ function isAllowedLoopbackHostHeader(hostHeader: string | undefined, boundPort: 
     return false
   const normalized = hostHeader.trim().toLowerCase()
   return normalized === `127.0.0.1:${boundPort}` || normalized === `localhost:${boundPort}`
+}
+
+function parseCallbackRequestUrl(rawUrl: string | undefined, boundPort: number): URL | null {
+  try {
+    return new URL(rawUrl ?? '/', `http://127.0.0.1:${boundPort}`)
+  }
+  catch {
+    return null
+  }
 }
 
 function readBoundedRequestBody(req: IncomingMessage, maxBytes: number): Promise<Result<string, { status: number, message: string }>> {
@@ -369,7 +378,12 @@ export async function runPulldLogin(options: RunPulldLoginOptions = {}): Promise
         return
       }
 
-      const parsedUrl = new URL(req.url ?? '/', `http://127.0.0.1:${boundPort}`)
+      const parsedUrl = parseCallbackRequestUrl(req.url, boundPort)
+      if (!parsedUrl) {
+        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+        res.end('Malformed request URL.')
+        return
+      }
       if (parsedUrl.pathname !== '/callback') {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
         res.end('Not found.')

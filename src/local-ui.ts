@@ -115,6 +115,15 @@ function isAllowedLoopbackOrigin(originHeader: string | undefined, port: number)
   return normalized === `http://127.0.0.1:${port}` || normalized === `http://localhost:${port}`
 }
 
+function parseLoopbackRequestUrl(rawUrl: string | undefined, port: number): URL | null {
+  try {
+    return new URL(rawUrl ?? '/', `http://127.0.0.1:${port}`)
+  }
+  catch {
+    return null
+  }
+}
+
 function extractBearerToken(authHeader: string | undefined): string | null {
   if (!authHeader)
     return null
@@ -760,7 +769,11 @@ export async function startLocalUiServer(
       return
     }
 
-    const parsedUrl = new URL(req.url ?? '/', `http://127.0.0.1:${boundPort}`)
+    const parsedUrl = parseLoopbackRequestUrl(req.url, boundPort)
+    if (!parsedUrl) {
+      sendJson(res, 400, { error: 'Malformed request URL.' })
+      return
+    }
     const isApi = parsedUrl.pathname.startsWith('/api/')
     if ((isApi || req.method === 'POST') && !isAllowedLoopbackOrigin(req.headers.origin, boundPort)) {
       sendJson(res, 403, { error: 'Forbidden cross-origin request.' })

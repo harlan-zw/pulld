@@ -137,6 +137,7 @@ import {
   isValidStateKey,
   isValidToolName,
   MAX_ALLOWED_TOOLS,
+  MAX_SNAPSHOT_BYTES,
   MAX_TOOL_ERROR_CHARS,
   MAX_TOOL_OUTPUT_CHARS,
   MAX_VERIFY_OUTPUT_CHARS,
@@ -3176,11 +3177,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let snapshotHeadVerified: boolean | undefined
   if (!options.skipSnapshot && options.workspaceDir) {
     snapshotHeadVerified = await isWorkspaceCheckedOutAtSha(options.workspaceDir, options.headSha)
+    const encryptionPublicKey = options.encryptionPublicKey?.trim()
+    const snapshotMaxBytes = encryptionPublicKey
+      ? Math.floor((MAX_SNAPSHOT_BYTES - 4096) * 3 / 4)
+      : undefined
     const built = await buildStrippedSnapshot({
       workspaceDir: options.workspaceDir,
       ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
       ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
       ...(Object.keys(snapshotExtraFiles).length > 0 ? { extraFiles: snapshotExtraFiles } : {}),
+      ...(snapshotMaxBytes !== undefined ? { maxBytes: snapshotMaxBytes } : {}),
     })
     if (built._tag === 'Err') {
       await cleanupPreFlightFailure('⚪ **Error** · failed to build repository snapshot', 'Review failed', built.error.message)
@@ -3191,7 +3197,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const uploadEndpoint = `${relayBase}/v1/snapshots/${encodeURIComponent(snapshotId)}`
     let uploadBody: Uint8Array = new Uint8Array(built.value.archive)
     let uploadContentType = 'application/gzip'
-    const encryptionPublicKey = options.encryptionPublicKey?.trim()
     if (encryptionPublicKey) {
       const aad = formatSnapshotAad(jobId, options.repository)
       const sealed = sealBytes(uploadBody, encryptionPublicKey, aad)

@@ -1439,8 +1439,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
     const lane = classifyJobLane(job)
     if (pausedLanes[lane]) {
-      log(`Refusing ${lane} job ${job.id} while ${lane} lane is paused.`)
-      sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'at_capacity' })
+      log(`Deferring ${lane} job ${job.id} while ${lane} lane is paused.`)
+      emitJobEvent(job.id, {
+        type: 'job.completed',
+        status: 'cancelled',
+        message: `[pulld:deferred:paused] Lane "${lane}" is paused on this daemon.`,
+      }, undefined, snapshotToken)
       return
     }
     if (activeJobs.has(job.id)) {

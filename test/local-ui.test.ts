@@ -304,6 +304,13 @@ describe('loopback local Web UI server (src/local-ui.ts)', () => {
       path: `/api/events?ticket=${encodeURIComponent(ticket)}`,
     })
     expect(replayTicket.status).toBe(401)
+
+    // 9. Malformed request URL returns HTTP 400 cleanly without crashing the server.
+    const malformedUrl = await rawLoopbackRequest({
+      port: ui.port,
+      path: 'http://[invalid',
+    })
+    expect(malformedUrl.status).toBe(400)
   })
 
   it('connects to daemon Unix control socket and falls back cleanly when daemon is offline', async () => {

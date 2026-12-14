@@ -181,6 +181,7 @@ runs:
         INPUT_BOT_EMAIL: ${{ inputs.bot-email }}
         INPUT_METADATA_JSON: ${{ inputs.metadata-json }}
         INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+        INPUT_ENCRYPTION_PUBLIC_KEY: ${{ inputs.encryption-public-key }}
         INPUT_SKIP_SNAPSHOT: ${{ inputs.skip-snapshot }}
         INPUT_TRIGGER: ${{ inputs.trigger }}
         INPUT_CONTEXT_FILE: ${{ inputs.context-file }}

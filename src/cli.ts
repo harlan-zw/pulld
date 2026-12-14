@@ -833,8 +833,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 
       if (!command.noOpen) {
         const openFn = deps.openUrl ?? ((targetUrl: string) => {
-          const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open'
-          const openArgs = process.platform === 'win32' ? ['/c', 'start', '', targetUrl] : [targetUrl]
+          const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'rundll32' : 'xdg-open'
+          const openArgs = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', targetUrl] : [targetUrl]
           try {
             const child = spawn(cmd, openArgs, { detached: true, stdio: 'ignore' })
             child.on('error', () => {
