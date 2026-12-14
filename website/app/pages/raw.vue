@@ -4,7 +4,7 @@ import RawSpecView from './_RawSpecView.vue'
 useHead({
   title: 'pulldemon (/raw) | Plain specification',
   meta: [
-    { name: 'description', content: 'Plain-text Pulldemon architecture, three-step relay and Bubblewrap daemon install, and four-layer trust boundary.' },
+    { name: 'description', content: 'Plain-text Pulldemon specification: two-plane architecture, local review, GitHub App setup, BYO sleep fallback, trust boundary, and offline Ed25519 white-label licensing.' },
   ],
 })
 </script>

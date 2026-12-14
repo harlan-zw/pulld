@@ -1803,12 +1803,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
 
     const scriptBwrap = await resolveSessionBwrapAvailable()
+    const derivedAppIdNum = derivedAppAuth ? Number(derivedAppAuth.appId) : Number.NaN
+    const automationTrustOptions = (resolvedIdentity?.actorLogin || (Number.isSafeInteger(derivedAppIdNum) && derivedAppIdNum > 0))
+      ? {
+          ...(resolvedIdentity?.actorLogin ? { actorLogin: resolvedIdentity.actorLogin } : {}),
+          ...(Number.isSafeInteger(derivedAppIdNum) && derivedAppIdNum > 0 ? { appId: derivedAppIdNum } : {}),
+        }
+      : undefined
     const commonAutomationOptions = {
       workspaceDir: options.workspaceDir,
       repository: options.repository,
       headSha: options.headSha,
       ...(stateKey ? { stateKey } : {}),
       ...(workflowAllowedTools !== undefined ? { allowedTools: workflowAllowedTools } : {}),
+      ...(automationTrustOptions ? { trustOptions: automationTrustOptions } : {}),
       stateIssue,
       ...(automationToken ? { githubToken: automationToken } : {}),
       ...(validatedScriptEnv ? { scriptEnv: validatedScriptEnv } : {}),
