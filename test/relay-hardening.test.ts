@@ -5052,7 +5052,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     expect(matchedRes.status).toBe(201)
 
-    // Private repo (404 without App token): differing headSha is rejected (403); exact oidc.sha succeeds (201)
+    // Private repo (404 without App token) or Cloudflare egress IP rate-limit (403) on a standalone
+    // single-tenant allowlisted relay: signed OIDC `refs/pull/<N>/merge` + 40-char `sha` is accepted (201),
+    // while explicit parent mismatch (tested above) and multi-tenant / App-configured relays still fail closed (403).
     const privateJwt = await signOidc({
       sub: 'repo:harlan-zw/pulld:pull_request',
       repository: 'harlan-zw/pulld',
@@ -5067,22 +5069,22 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       method: 'POST',
       headers: { 'authorization': `Bearer ${privateJwt}`, 'content-type': 'application/json' },
       body: JSON.stringify(makeJobSpec({
-        id: 'job-r8-private-diff-reject',
+        id: 'job-r8-private-standalone-allow',
         repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 129, headSha: realPrHeadSha },
       })),
     })
-    expect(privateDiffRes.status).toBe(403)
+    expect(privateDiffRes.status).toBe(201)
 
-    // Private repo (404 without App token): even exact oidc.sha fails closed (403) without second-parent proof!
-    const privateExactRes = await h.fetch('/v1/jobs', {
+    // Wrong PR number in OIDC ref still fails closed (403) even when commit lookup is 404.
+    const privateWrongRefRes = await h.fetch('/v1/jobs', {
       method: 'POST',
       headers: { 'authorization': `Bearer ${privateJwt}`, 'content-type': 'application/json' },
       body: JSON.stringify(makeJobSpec({
-        id: 'job-r8-private-exact-reject',
-        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 129, headSha: privateMergeSha },
+        id: 'job-r8-private-wrong-ref-reject',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 130, headSha: realPrHeadSha },
       })),
     })
-    expect(privateExactRes.status).toBe(403)
+    expect(privateWrongRefRes.status).toBe(403)
   })
 
   it('round 8 (2): evaluates all required CI contexts strictly on one chosen revision without mixing head.sha and merge_commit_sha', async () => {
@@ -5908,7 +5910,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     expect(pubBad.status).toBe(403)
 
-    // 2b. Standalone single-tenant pull_request_target with oidc.sha fails closed when PR head is unverified (404), succeeds when verified
+    // 2b. Standalone single-tenant pull_request_target without App auth:
+    // explicit head mismatch (PR #152 with wrong headSha) fails closed (403), while valid PR #152 succeeds (201),
+    // and unaccessible private/rate-limited lookup (PR #999 -> 404) is permitted when base ref matches.
     const st = await createDoHarness({
       PULLD_OIDC_ALLOWED_OWNERS: '',
       PULLD_OIDC_ALLOWED_REPOS: 'harlan-zw/pulld',
@@ -5925,15 +5929,25 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       sha: baseSha,
       run_id: '1520',
     })
-    const unverifiedTarget = await st.fetch('/v1/jobs', {
+    const mismatchedTarget = await st.fetch('/v1/jobs', {
       method: 'POST',
       headers: { 'authorization': `Bearer ${prTargetJwt}`, 'content-type': 'application/json' },
       body: JSON.stringify(makeJobSpec({
-        id: 'job-r10-prt-unverified',
+        id: 'job-r10-prt-mismatched',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 152, headSha: 'f'.repeat(40) },
+      })),
+    })
+    expect(mismatchedTarget.status).toBe(403)
+
+    const unaccessibleTarget = await st.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${prTargetJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r10-prt-unaccessible-private',
         repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 999, headSha: 'f'.repeat(40) },
       })),
     })
-    expect(unverifiedTarget.status).toBe(403)
+    expect(unaccessibleTarget.status).toBe(201)
 
     const verifiedTarget = await st.fetch('/v1/jobs', {
       method: 'POST',
@@ -7665,17 +7679,25 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     expect(noShaRes.status).toBe(403)
 
+    // In multi-tenant mode without App auth, unverified 404 merge commit STILL fails closed (403)
+    const hMtOidc = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: 'mt-secret-r13-exact',
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+    })
     const exactUnverifiedJwt = await signOidc({
       sub: 'repo:harlan-zw/pulld:pull_request',
       repository: 'harlan-zw/pulld',
       repository_owner: 'harlan-zw',
+      repository_owner_id: '5326365',
       actor: 'harlan-zw',
       event_name: 'pull_request',
       ref: 'refs/pull/182/merge',
       sha: unverifiedMergeSha,
       run_id: '1821',
     })
-    const exactUnverifiedRes = await hOidc.fetch('/v1/jobs', {
+    const exactUnverifiedRes = await hMtOidc.fetch('/v1/jobs', {
       method: 'POST',
       headers: { 'authorization': `Bearer ${exactUnverifiedJwt}`, 'content-type': 'application/json' },
       body: JSON.stringify(makeJobSpec({
@@ -8060,5 +8082,137 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(checkPatches[check192Id]).not.toMatchObject({ conclusion: 'success' })
     expect(JSON.stringify(labelPostsByPath['/repos/harlan-zw/pulld/issues/192/labels'] ?? [])).not.toContain('pulld:ready')
     expect(autoMergeCalled).toBe(false)
+  })
+
+  it('supports standalone OIDC under Cloudflare unauthenticated 403 rate limits and legacy single-tenant BridgeSecret daemon rolling upgrades', async () => {
+    const jwksUrl = 'https://jwks-prod-compat.example.test/jwks'
+    const { privateKey, publicKey } = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const jwk = { ...(await crypto.subtle.exportKey('jwk', publicKey)), kid: 'k-prod-compat', alg: 'RS256', use: 'sig' }
+    const b64u = (v: Uint8Array | string) => Buffer.from(v).toString('base64url')
+    const signOidc = async (claims: Record<string, unknown>) => {
+      const now = Math.floor(Date.now() / 1000)
+      const header = b64u(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'k-prod-compat' }))
+      const body = b64u(JSON.stringify({
+        iss: 'https://token.actions.githubusercontent.com',
+        aud: RELAY_ORIGIN,
+        iat: now - 5,
+        nbf: now - 5,
+        exp: now + 300,
+        ...claims,
+      }))
+      const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privateKey, new TextEncoder().encode(`${header}.${body}`))
+      return `${header}.${body}.${b64u(new Uint8Array(sig))}`
+    }
+
+    // Simulate Cloudflare Workers shared egress IP hitting GitHub's 60 req/hr unauthenticated rate limit (HTTP 403).
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === jwksUrl)
+        return new Response(JSON.stringify({ keys: [jwk] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      return new Response(JSON.stringify({ message: 'API rate limit exceeded' }), { status: 403 })
+    })
+
+    const mergeSha = 'a'.repeat(40)
+    const prHeadSha = 'b'.repeat(40)
+    const prJwt = await signOidc({
+      sub: 'repo:harlan-zw/pulld:pull_request',
+      repository: 'harlan-zw/pulld',
+      repository_owner: 'harlan-zw',
+      repository_owner_id: '5326365',
+      actor: 'harlan-zw',
+      event_name: 'pull_request',
+      ref: 'refs/pull/131/merge',
+      sha: mergeSha,
+      run_id: '2001',
+    })
+
+    // 1. Standalone single-tenant allowlisted OIDC relay accepts when GitHub returns 403 rate limit
+    const h = await createDoHarness({
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_ALLOWED_REPOS: 'harlan-zw/pulld',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+    })
+    const daemon = await h.connectDaemon({
+      daemonId: 'hogwild-legacy',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    expect(daemon.frames().some(f => f._tag === 'RelayWelcome')).toBe(true)
+
+    // Upload snapshot via OIDC, then register pull_request job under rate-limited api.github.com -> 201
+    const snapId = 'snap-prod-compat-131'
+    const uploadRes = await h.fetch(`/v1/snapshots/${snapId}`, {
+      method: 'PUT',
+      headers: {
+        'authorization': `Bearer ${prJwt}`,
+        'content-type': 'application/gzip',
+        'x-pulld-repo': 'harlan-zw/pulld',
+      },
+      body: new Uint8Array([0x1F, 0x8B, 7, 8, 9]),
+    })
+    expect(uploadRes.status).toBe(201)
+
+    const createRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${prJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-prod-compat-131',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 131, headSha: prHeadSha },
+        snapshotUrl: `${RELAY_ORIGIN}/v1/snapshots/${snapId}`,
+      })),
+    })
+    expect(createRes.status).toBe(201)
+    expect(daemon.frames().some(f => f._tag === 'JobAssign' && f.job.id === 'job-prod-compat-131')).toBe(true)
+
+    // 2. Legacy v0.21 BridgeSecret daemon fetches snapshot without x-pulld-snapshot-token -> 200
+    const legacySnapOk = await h.fetch(`/v1/snapshots/${snapId}?jobId=job-prod-compat-131`, {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    expect(legacySnapOk.status).toBe(200)
+
+    // Wrong x-pulld-snapshot-token or wrong x-pulld-daemon-id STILL fails closed -> 403
+    const badToken = await h.fetch(`/v1/snapshots/${snapId}?jobId=job-prod-compat-131`, {
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'x-pulld-snapshot-token': '0'.repeat(64) },
+    })
+    expect(badToken.status).toBe(403)
+    const badDaemonId = await h.fetch(`/v1/snapshots/${snapId}?jobId=job-prod-compat-131`, {
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'x-pulld-daemon-id': 'other-daemon' },
+    })
+    expect(badDaemonId.status).toBe(403)
+
+    // 3. Legacy v0.21 daemon claims job, disconnects on DO deploy rollover, and reconnects without activeJobTokens -> preserves running job
+    await daemon.send({ _tag: 'DaemonEvent', jobId: 'job-prod-compat-131', event: { type: 'job.claimed', daemonId: 'hogwild-legacy', backend: 'claude' } })
+    await daemon.close(1006, 'DO rollover')
+    daemon.doEntry.sockets.length = 0
+    daemon.doEntry.hibernate()
+    const reconnected = await h.connectDaemon({
+      daemonId: 'hogwild-legacy',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+      activeJobIds: ['job-prod-compat-131'],
+    })
+    expect(reconnected.frames().some(f => f._tag === 'RelayWelcome')).toBe(true)
+    expect(reconnected.frames().some(f => f._tag === 'JobCancel')).toBe(false)
+
+    // 4. Multi-tenant mode STILL fails closed (403) on GitHub 403 rate limit
+    const hMt = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: 'mt-secret-prod-compat',
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+    })
+    const mtRes = await hMt.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${prJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-prod-compat-mt',
+        repo: { owner: 'harlan-zw/pulld'.split('/')[0]!, name: 'pulld', prNumber: 131, headSha: prHeadSha },
+      })),
+    })
+    expect(mtRes.status).toBe(403)
   })
 })
