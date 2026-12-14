@@ -240,6 +240,8 @@ export interface RunActionOptions {
   skipSnapshot?: boolean
   contextJson?: JsonObject
   verifyCommand?: string
+  /** When true (Plane 2 execution), require a configured verify command before publishing patches. */
+  requireVerify?: boolean
   lazyVerifyDeps?: boolean
   requireBwrap?: boolean
   maxVerifyRounds?: number
@@ -2987,9 +2989,51 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     && (repoConfig.classifierMode !== undefined || repoConfig.systemProfile !== undefined)
     ? (repoConfig.classifierMode ?? 'observe')
     : undefined
-  const effectiveMetadata: JsonObject | undefined = effectiveClassifierMode !== undefined
-    ? { ...(options.metadata ?? {}), classifierMode: effectiveClassifierMode }
-    : options.metadata
+  const fallbackDiffCap = 64 * 1024
+  const rawContextDiff = typeof effectiveContextJson?.diff === 'string' && effectiveContextJson.diff.trim().length > 0
+    ? effectiveContextJson.diff
+    : undefined
+  const contextDiffTruncated = rawContextDiff !== undefined && rawContextDiff.length > fallbackDiffCap
+  const contextDiff = rawContextDiff !== undefined
+    ? rawContextDiff.slice(0, fallbackDiffCap)
+    : undefined
+  const fallbackPrContext: JsonObject | undefined = allowedOutputs.includes('post_review') && effectivePrNumber !== undefined
+    ? {
+        prNumber: effectivePrNumber,
+        headSha: options.headSha,
+        ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+        ...(typeof effectiveContextJson?.prTitle === 'string' ? { prTitle: effectiveContextJson.prTitle } : {}),
+        ...(typeof effectiveContextJson?.diffStat === 'string' ? { diffStat: effectiveContextJson.diffStat } : {}),
+      }
+    : undefined
+  const mergedMetadata: JsonObject = {
+    ...(options.metadata ?? {}),
+    ...(effectiveClassifierMode !== undefined ? { classifierMode: effectiveClassifierMode } : {}),
+    ...(allowedOutputs.includes('post_review') && contextDiff !== undefined && options.metadata?.prDiff === undefined
+      ? { prDiff: contextDiff }
+      : {}),
+    ...(allowedOutputs.includes('post_review') && contextDiffTruncated && options.metadata?.prDiffTruncated === undefined
+      ? { prDiffTruncated: true }
+      : {}),
+    ...(fallbackPrContext !== undefined && options.metadata?.prContext === undefined
+      ? { prContext: fallbackPrContext }
+      : {}),
+  }
+  const effectiveMetadata: JsonObject | undefined = Object.keys(mergedMetadata).length > 0
+    ? mergedMetadata
+    : undefined
+
+  if (
+    options.requireVerify
+    && allowedOutputs.includes('propose_patch')
+    && !effectiveVerifyCommand
+    && (trigger === 'repair' || effectiveMetadata?.plane === 2)
+  ) {
+    return err({
+      _tag: 'Configuration',
+      message: 'A verification command is required before publishing Plane 2 patches. Set the verify input or configure verify in base .pulld.yaml.',
+    })
+  }
 
   const jobSpec: JobSpec = {
     id: jobId,
@@ -3797,6 +3841,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             patchVerified = false
             verifiedPatchProposals = []
             schedulePendingVerify(event.round)
+          }
+          else if (options.requireVerify) {
+            log('[pulld] system: Refusing unverified patch proposal because verification is required and no verify command is configured.')
           }
           else {
             const policy = validateProposalPolicy(proposal, {
@@ -5664,6 +5711,7 @@ export async function runActionFromEnv(
 
   const skipSnapshot = overrides.skipSnapshot ?? (env.INPUT_SKIP_SNAPSHOT === 'true')
   const verifyCommand = overrides.verifyCommand ?? (env.INPUT_VERIFY?.trim() || undefined)
+  const requireVerify = overrides.requireVerify ?? (env.INPUT_REQUIRE_VERIFY?.trim().toLowerCase() === 'true')
   const lazyVerifyDeps = overrides.lazyVerifyDeps ?? (env.INPUT_LAZY_VERIFY_DEPS?.trim().toLowerCase() === 'true')
   const requireBwrap = overrides.requireBwrap ?? (
     env.INPUT_REQUIRE_BWRAP !== undefined && env.INPUT_REQUIRE_BWRAP.trim().length > 0
@@ -5676,15 +5724,41 @@ export async function runActionFromEnv(
   const timeoutSec = overrides.timeoutSec ?? parseOptionalInt(env.INPUT_TIMEOUT_SEC) ?? 900
   const dryRun = overrides.dryRun ?? (env.INPUT_DRY_RUN === 'true')
   const inlineFollowUps = overrides.inlineFollowUps ?? (env.INPUT_INLINE_FOLLOW_UPS === 'true' ? true : undefined)
-  const allowPushToPrBranch = overrides.allowPushToPrBranch ?? (env.INPUT_ALLOW_PUSH_TO_PR_BRANCH === 'true' ? true : undefined)
+  const rawAllowPush = env.INPUT_ALLOW_PUSH_TO_PR_BRANCH?.trim().toLowerCase()
+  const allowPushToPrBranch = overrides.allowPushToPrBranch ?? (
+    rawAllowPush === 'true'
+      ? true
+      : rawAllowPush === 'false'
+        ? false
+        : undefined
+  )
   const autoRepair = overrides.autoRepair ?? (env.INPUT_AUTO_REPAIR === 'true' ? true : undefined)
   const postWorkingComment = overrides.postWorkingComment ?? (env.INPUT_POST_WORKING_COMMENT !== 'false')
   const model = overrides.model ?? (env.INPUT_MODEL?.trim() || undefined)
   const oidcAudience = overrides.oidcAudience ?? (env.INPUT_OIDC_AUDIENCE?.trim() || undefined)
   const relayToken = overrides.relayToken ?? (env.PULLD_CLIENT_TOKEN?.trim() || undefined)
   const githubToken = overrides.githubToken ?? (env.INPUT_GITHUB_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || undefined)
-  const prNumber = overrides.prNumber ?? eventMeta.prNumber
-  const issueNumber = overrides.issueNumber ?? eventMeta.issueNumber
+  const parseOptionalPositiveInt = (raw: string | undefined, label: string): Result<number | undefined, TaskFailure> => {
+    if (!raw || raw.trim().length === 0)
+      return ok(undefined)
+    const trimmed = raw.trim()
+    if (!/^\d+$/.test(trimmed))
+      return err({ _tag: 'Configuration', message: `${label} must be a positive integer.` })
+    const n = Number(trimmed)
+    if (!Number.isSafeInteger(n) || n <= 0)
+      return err({ _tag: 'Configuration', message: `${label} must be a positive integer.` })
+    return ok(n)
+  }
+
+  const inputPrNumberRes = parseOptionalPositiveInt(env.INPUT_PR_NUMBER, 'pr-number')
+  if (inputPrNumberRes._tag === 'Err')
+    return inputPrNumberRes
+  const inputIssueNumberRes = parseOptionalPositiveInt(env.INPUT_ISSUE_NUMBER, 'issue-number')
+  if (inputIssueNumberRes._tag === 'Err')
+    return inputIssueNumberRes
+
+  const prNumber = overrides.prNumber ?? inputPrNumberRes.value ?? eventMeta.prNumber
+  const issueNumber = overrides.issueNumber ?? inputIssueNumberRes.value ?? eventMeta.issueNumber
   const serverUrl = env.GITHUB_SERVER_URL?.trim().replace(/\/+$/, '')
   const runId = env.GITHUB_RUN_ID?.trim()
   const runUrl = overrides.runUrl ?? (serverUrl && repository.trim() && runId ? `${serverUrl}/${repository.trim()}/actions/runs/${runId}` : undefined)
@@ -5802,6 +5876,7 @@ export async function runActionFromEnv(
     postWorkingComment,
     ...(inlineFollowUps !== undefined ? { inlineFollowUps } : {}),
     ...(allowPushToPrBranch !== undefined ? { allowPushToPrBranch } : {}),
+    ...(requireVerify ? { requireVerify: true } : {}),
     ...(autoRepair !== undefined ? { autoRepair } : {}),
     ...(eventName ? { eventName } : {}),
     ...(eventPayload ? { eventPayload } : {}),

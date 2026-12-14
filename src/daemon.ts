@@ -108,6 +108,7 @@ interface LocalToolBrokerHandle {
 
 interface ActiveJobEntry {
   jobId: string
+  assignmentToken?: string
   abortController: AbortController
   pids: Set<number>
   workspaceDir?: string
@@ -122,16 +123,46 @@ interface ActiveJobEntry {
   doneResolve: () => void
 }
 
-function buildDaemonWsUrl(relayUrl: string, pool?: string): string {
+function extractTenantRoutingFromToken(token: string): { ownerId: string, pool?: string } | null {
+  if (!token.startsWith('pt1.'))
+    return null
+  const parts = token.split('.')
+  if (parts.length !== 3 || !parts[1])
+    return null
+  try {
+    const padded = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const padLen = (4 - (padded.length % 4)) % 4
+    const decoded = JSON.parse(Buffer.from(`${padded}${'='.repeat(padLen)}`, 'base64').toString('utf8')) as unknown
+    if (!isPlainObject(decoded) || typeof decoded.ownerId !== 'string' || !/^\d{1,20}$/.test(decoded.ownerId.trim()))
+      return null
+    const pool = typeof decoded.pool === 'string' && /^[\w.-]{1,64}$/.test(decoded.pool.trim())
+      ? decoded.pool.trim()
+      : undefined
+    return { ownerId: decoded.ownerId.trim(), ...(pool !== undefined ? { pool } : {}) }
+  }
+  catch {
+    return null
+  }
+}
+
+export function buildDaemonWsUrl(relayUrl: string, pool?: string, token?: string): string {
   const trimmed = relayUrl.trim().replace(/\/+$/, '')
   const wsBase = trimmed
     .replace(/^https:\/\//i, 'wss://')
     .replace(/^http:\/\//i, 'ws://')
   const basePath = wsBase.endsWith('/ws/daemon') ? wsBase : `${wsBase}/ws/daemon`
-  if (!pool)
+  const tenantRouting = token ? extractTenantRoutingFromToken(token) : null
+  const params = new URLSearchParams()
+  const effectivePool = tenantRouting?.pool || pool
+  if (effectivePool)
+    params.set('pool', effectivePool)
+  if (tenantRouting)
+    params.set('ownerId', tenantRouting.ownerId)
+  const qs = params.toString()
+  if (!qs)
     return basePath
   const sep = basePath.includes('?') ? '&' : '?'
-  return `${basePath}${sep}pool=${encodeURIComponent(pool)}`
+  return `${basePath}${sep}${qs}`
 }
 
 function decodeMessageData(data: unknown): string | null {
@@ -164,7 +195,14 @@ function parseRelayToDaemonFrame(raw: unknown): Result<RelayToDaemonFrame, TaskF
       const parsedJob = parseJobSpec(raw.job)
       if (parsedJob._tag === 'Err')
         return parsedJob
-      return ok({ _tag: 'JobAssign', job: parsedJob.value })
+      const snapshotToken = typeof raw.snapshotToken === 'string' && raw.snapshotToken.trim().length > 0
+        ? raw.snapshotToken.trim()
+        : undefined
+      return ok({
+        _tag: 'JobAssign',
+        job: parsedJob.value,
+        ...(snapshotToken !== undefined ? { snapshotToken } : {}),
+      })
     }
     case 'JobVerifyFeedback': {
       if (
@@ -277,13 +315,19 @@ async function downloadSnapshot(
   snapshotUrl: string,
   token: string,
   signal: AbortSignal,
+  ownership?: { daemonId?: string, jobId?: string, snapshotToken?: string },
 ): Promise<Result<Buffer, TaskFailure>> {
   const validated = validateSameOriginSnapshotUrl(relayUrl, snapshotUrl)
   if (validated._tag === 'Err')
     return validated
 
   const responseResult = await fetchImpl(validated.value, {
-    headers: { Authorization: `Bearer ${token}` },
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(ownership?.daemonId ? { 'x-pulld-daemon-id': ownership.daemonId } : {}),
+      ...(ownership?.jobId ? { 'x-pulld-job-id': ownership.jobId } : {}),
+      ...(ownership?.snapshotToken ? { 'x-pulld-snapshot-token': ownership.snapshotToken } : {}),
+    },
     redirect: 'error',
     signal,
   }).then(ok, (error: unknown) => {
@@ -478,7 +522,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const rateLimitCooldownMs = options.rateLimitCooldownMs ?? RATE_LIMIT_COOLDOWN_MS
   const toolCallTimeoutMs = options.toolCallTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS
   const wsFactory = options.createWebSocket ?? ((url: string) => new WebSocket(url))
-  const wsUrl = buildDaemonWsUrl(options.relayUrl, options.pool)
+  const wsUrl = buildDaemonWsUrl(options.relayUrl, options.pool, options.token)
   const scrubberOpts: ScrubberOptions = { privateDetails: effectiveProfile.privateDetails }
 
   const activeJobs = new Map<string, ActiveJobEntry>()
@@ -576,8 +620,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
   }
 
-  const emitJobEvent = (jobId: string, event: JobEventPayload, scrubberOverride?: ScrubberOptions): void => {
+  const emitJobEvent = (
+    jobId: string,
+    event: JobEventPayload,
+    scrubberOverride?: ScrubberOptions,
+    assignmentTokenOverride?: string,
+  ): void => {
     const jobScrubber = scrubberOverride ?? getJobScrubberOpts(jobId)
+    const effectiveAssignmentToken = assignmentTokenOverride ?? activeJobs.get(jobId)?.assignmentToken
     let scrubbed: JobEventPayload = event
     if (event.type === 'agent.log') {
       const workspaceDir = activeJobs.get(jobId)?.workspaceDir
@@ -601,7 +651,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         message: truncateOutput(redactSecrets(event.message, jobScrubber), MAX_JOB_COMPLETED_MESSAGE_CHARS),
       }
     }
-    sendFrame({ _tag: 'DaemonEvent', jobId, event: scrubbed })
+    sendFrame({
+      _tag: 'DaemonEvent',
+      jobId,
+      ...(effectiveAssignmentToken !== undefined ? { assignmentToken: effectiveAssignmentToken } : {}),
+      event: scrubbed,
+    })
   }
 
   const resolveAllPendingToolCalls = (entry: ActiveJobEntry, error: string): void => {
@@ -996,7 +1051,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     })
   }
 
-  const runAssignedJob = async (job: JobSpec): Promise<void> => {
+  const runAssignedJob = async (job: JobSpec, snapshotToken?: string): Promise<void> => {
     if (draining || stopped) {
       log(`Refusing job ${job.id} while daemon is draining.`)
       sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'draining' })
@@ -1022,6 +1077,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
     const entry: ActiveJobEntry = {
       jobId: job.id,
+      ...(snapshotToken !== undefined ? { assignmentToken: snapshotToken } : {}),
       abortController: new AbortController(),
       pids: new Set<number>(),
       cancelled: false,
@@ -1110,45 +1166,6 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       }
 
-      let snapshotArchive: Buffer | undefined
-      if (job.snapshotUrl) {
-        const downloadResult = await downloadSnapshot(
-          fetchImpl,
-          options.relayUrl,
-          job.snapshotUrl,
-          options.token,
-          entry.abortController.signal,
-        )
-        if (entry.cancelled) {
-          finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.')
-          return
-        }
-        if (downloadResult._tag === 'Err') {
-          finishWithStatus('failed', downloadResult.error.message)
-          return
-        }
-        snapshotArchive = downloadResult.value
-      }
-
-      const sandboxResult = await prepareJobSandbox({
-        job,
-        profile: effectiveProfile,
-        ...(snapshotArchive ? { snapshotArchive } : {}),
-        ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
-      })
-      if (entry.cancelled) {
-        if (sandboxResult._tag === 'Ok')
-          sandbox = sandboxResult.value
-        finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.')
-        return
-      }
-      if (sandboxResult._tag === 'Err') {
-        finishWithStatus('failed', sandboxResult.error.message)
-        return
-      }
-      sandbox = sandboxResult.value
-      entry.workspaceDir = sandbox.paths.workspaceDir
-
       const jobStartedAtMs = Date.now()
       const resolveDriverModel = (driverId: ConcreteAgentBackend): string | undefined => {
         const explicitModel = job.model?.trim()
@@ -1187,6 +1204,8 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return undefined
       }
 
+      // Acknowledge the assignment immediately BEFORE slow snapshot download and sandbox
+      // preparation so the relay clears its short claim timer and never requeues a live job.
       let activeModel = resolveDriverModel(activeDriver.id)
       emitJobEvent(job.id, {
         type: 'job.claimed',
@@ -1194,6 +1213,50 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         backend: activeDriver.id,
         ...(activeModel ? { model: activeModel } : {}),
       })
+
+      let snapshotArchive: Buffer | undefined
+      if (job.snapshotUrl) {
+        const downloadResult = await downloadSnapshot(
+          fetchImpl,
+          options.relayUrl,
+          job.snapshotUrl,
+          options.token,
+          entry.abortController.signal,
+          {
+            daemonId,
+            jobId: job.id,
+            ...(snapshotToken !== undefined ? { snapshotToken } : {}),
+          },
+        )
+        if (entry.cancelled) {
+          finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.')
+          return
+        }
+        if (downloadResult._tag === 'Err') {
+          finishWithStatus('failed', downloadResult.error.message)
+          return
+        }
+        snapshotArchive = downloadResult.value
+      }
+
+      const sandboxResult = await prepareJobSandbox({
+        job,
+        profile: effectiveProfile,
+        ...(snapshotArchive ? { snapshotArchive } : {}),
+        ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
+      })
+      if (entry.cancelled) {
+        if (sandboxResult._tag === 'Ok')
+          sandbox = sandboxResult.value
+        finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.')
+        return
+      }
+      if (sandboxResult._tag === 'Err') {
+        finishWithStatus('failed', sandboxResult.error.message)
+        return
+      }
+      sandbox = sandboxResult.value
+      entry.workspaceDir = sandbox.paths.workspaceDir
 
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
       const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
@@ -1521,7 +1584,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       // JobAssign never races with activeJobs cleanup.
       activeJobs.delete(job.id)
       if (completionEvent)
-        emitJobEvent(job.id, completionEvent, finalJobScrubber)
+        emitJobEvent(job.id, completionEvent, finalJobScrubber, entry.assignmentToken)
       entry.doneResolve()
     }
   }
@@ -1549,7 +1612,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           sendFrame({ _tag: 'DaemonJobRejected', jobId: frame.job.id, reason: 'draining' })
           return
         }
-        void runAssignedJob(frame.job)
+        void runAssignedJob(frame.job, frame.snapshotToken)
         return
       }
       case 'JobVerifyFeedback': {
@@ -1621,6 +1684,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             .filter((frame): frame is Extract<DaemonToRelayFrame, { jobId: string }> => 'jobId' in frame)
             .map(frame => frame.jobId),
         ])]
+        const reportedActiveJobTokens: Record<string, string> = {}
+        for (const [activeId, activeEntry] of activeJobs) {
+          if (activeEntry.assignmentToken)
+            reportedActiveJobTokens[activeId] = activeEntry.assignmentToken
+        }
+        for (const pendingFrame of pendingOutboundFrames) {
+          if (pendingFrame._tag === 'DaemonEvent' && pendingFrame.assignmentToken && !reportedActiveJobTokens[pendingFrame.jobId])
+            reportedActiveJobTokens[pendingFrame.jobId] = pendingFrame.assignmentToken
+        }
         sendFrame({
           _tag: 'DaemonHello',
           version: PROTOCOL_VERSION,
@@ -1631,6 +1703,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           maxConcurrency: effectiveProfile.concurrency,
           drivers: statuses,
           activeJobIds: reportedActiveJobIds,
+          ...(Object.keys(reportedActiveJobTokens).length > 0 ? { activeJobTokens: reportedActiveJobTokens } : {}),
           ...(draining ? { draining: true } : {}),
         })
         helloSent = true

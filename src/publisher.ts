@@ -8,6 +8,7 @@ import type {
   TrustedStateAuthorOptions,
 } from './publisher/types.ts'
 import type { Result, TaskFailure } from './types.ts'
+import { verifyGitCommitRangeBinaryStatus } from './action/state.ts'
 import { containsRawProposalsPayload } from './drivers/proposals.ts'
 import { createGitHubAppAuth, githubObject, parseRepositoryName } from './github-auth.ts'
 import { createGitHubRestHelper } from './github.ts'
@@ -351,7 +352,9 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       return scrubbedPolicy
 
     const ctx: PublisherContext = {
-      options,
+      options: options.verifyBinaryStatus
+        ? options
+        : { ...options, verifyBinaryStatus: verifyGitCommitRangeBinaryStatus },
       owner: parsedRepo.value.owner,
       name: parsedRepo.value.name,
       repoPath: `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`,

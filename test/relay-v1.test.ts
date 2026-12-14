@@ -339,6 +339,7 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
       drivers?: Array<{ kind: 'claude' | 'codex' | 'agy' | 'opencode', id: string, ready: boolean, detail?: string, trustTiers?: Array<'trusted' | 'untrusted'> }>
       token?: string
       activeJobIds?: string[]
+      activeJobTokens?: Record<string, string>
     } = {}) {
       const res = await relayModule.default.fetch(
         new Request(`${RELAY_ORIGIN}/ws/daemon`, {
@@ -360,6 +361,7 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
         maxConcurrency: opts.maxConcurrency ?? 2,
         drivers: opts.drivers ?? [{ kind: 'claude', id: 'claude-code', ready: true }],
         ...(opts.activeJobIds !== undefined ? { activeJobIds: opts.activeJobIds } : {}),
+        ...(opts.activeJobTokens !== undefined ? { activeJobTokens: opts.activeJobTokens } : {}),
       }))
 
       return {
@@ -617,9 +619,19 @@ describe('cloudflare DO Relay v1', () => {
 
   it('enforces OIDC trustTier downgrade, output clamping, and repository mismatch 403 on POST /v1/jobs', async () => {
     const key = await createRsaTestKey('v1-oidc-trust')
+    const mergeSha = '9'.repeat(40)
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
       if (String(url).includes('/.well-known/jwks')) {
         return new Response(JSON.stringify({ keys: [key.jwk] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (String(url).includes(`/commits/${mergeSha}`)) {
+        return new Response(JSON.stringify({
+          sha: mergeSha,
+          parents: [{ sha: 'b'.repeat(40) }, { sha: HEAD_SHA }],
+        }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         })
@@ -650,7 +662,7 @@ describe('cloudflare DO Relay v1', () => {
     const untrustedJwt = await signJwt(
       key.privateKey,
       { alg: 'RS256', kid: key.kid },
-      { ...baseClaims, event_name: 'pull_request', actor: 'fork-stranger', head_ref: 'evil-pr' },
+      { ...baseClaims, event_name: 'pull_request', ref: 'refs/pull/42/merge', sha: mergeSha, actor: 'fork-stranger', head_ref: 'evil-pr' },
     )
     const downgradedRes = await h.fetch('/v1/jobs', {
       method: 'POST',
@@ -1104,11 +1116,15 @@ describe('cloudflare DO Relay v1', () => {
       outputTail: 'AssertionError: expected 1 to be 2',
     })
 
-    // Daemon reconnects with activeJobIds still containing the job.
+    const assignFrame1 = daemon1.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.id === 'job_survives_ws_recycle')!
+    expect(assignFrame1?.snapshotToken).toBeTruthy()
+
+    // Daemon reconnects with activeJobIds AND activeJobTokens proof for the job.
     const daemon2 = await h.connectDaemon({
       daemonId: 'worker-grace',
       maxConcurrency: 2,
       activeJobIds: ['job_survives_ws_recycle'],
+      activeJobTokens: { job_survives_ws_recycle: assignFrame1.snapshotToken! },
     })
 
     expect(daemon2.frames().some(
@@ -2025,9 +2041,19 @@ describe('cloudflare DO Relay v1', () => {
 
   it('returns safe optional prNumber, issueNumber, and runUrl deep-link fields on /v1/ps without leaking secrets or raw prompts', async () => {
     const key = await createRsaTestKey('kid-ps-links-1')
+    const mergeSha = '9'.repeat(40)
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
       if (String(url).includes('/ps-links-jwks')) {
         return new Response(JSON.stringify({ keys: [key.jwk] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (String(url).includes(`/commits/${mergeSha}`)) {
+        return new Response(JSON.stringify({
+          sha: mergeSha,
+          parents: [{ sha: 'b'.repeat(40) }, { sha: 'a'.repeat(40) }],
+        }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         })
@@ -2046,11 +2072,13 @@ describe('cloudflare DO Relay v1', () => {
       {
         iss: DEFAULT_GITHUB_OIDC_ISSUER,
         aud: RELAY_ORIGIN,
-        sub: 'repo:harlan-zw/pulld:ref:refs/heads/main',
+        sub: 'repo:harlan-zw/pulld:pull_request',
         repository: 'harlan-zw/pulld',
         repository_owner: 'harlan-zw',
         actor: 'harlan-zw',
         event_name: 'pull_request',
+        ref: 'refs/pull/126/merge',
+        sha: mergeSha,
         run_id: '987654321',
         iat: nowSec - 10,
         nbf: nowSec - 10,
@@ -2372,7 +2400,8 @@ describe('cloudflare DO Relay v1', () => {
       drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
       activeJobIds: [],
     }))
-    expect(replacementClient.frames<RelayToDaemonFrame>().some(f => f._tag === 'JobAssign' && f.job.id === 'job_drain_race_01')).toBe(true)
+    const replacementAssign = replacementClient.frames<RelayToDaemonFrame>().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.id === 'job_drain_race_01')!
+    expect(replacementAssign?.snapshotToken).toBeTruthy()
     await h.relay.webSocketMessage(replacementServer, JSON.stringify({
       _tag: 'DaemonEvent',
       jobId: 'job_drain_race_01',
@@ -2445,6 +2474,7 @@ describe('cloudflare DO Relay v1', () => {
       maxConcurrency: 2,
       drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
       activeJobIds: ['job_drain_race_01'],
+      activeJobTokens: { job_drain_race_01: replacementAssign.snapshotToken! },
       draining: true,
     }))
     expect(replacementReturnClient.readyState).toBe(WebSocket.OPEN)
