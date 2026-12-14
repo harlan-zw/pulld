@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { lstat, readdir, readFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { basename, join, relative } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 
 export interface ProjectedRuleFile {
@@ -126,7 +126,7 @@ async function readProjectedRules(rulesRoot: string): Promise<ProjectedRuleFile[
   return rules
 }
 
-async function discoverProjectedSkills(skillsRoot: string): Promise<ProjectedSkill[]> {
+async function discoverProjectedSkills(skillsRoot: string, displaySkillsRoot?: string): Promise<ProjectedSkill[]> {
   const rootInfo = await lstat(skillsRoot).catch(() => null)
   if (!rootInfo || !rootInfo.isDirectory())
     return []
@@ -159,6 +159,7 @@ async function discoverProjectedSkills(skillsRoot: string): Promise<ProjectedSki
 
   await inspectDir(skillsRoot, 1)
 
+  const normalizedDisplaySkillsRoot = displaySkillsRoot?.trim().replace(/\/+$/, '') || undefined
   const skills: ProjectedSkill[] = []
   const seenPaths = new Set<string>()
   for (const item of skillFiles) {
@@ -171,10 +172,15 @@ async function discoverProjectedSkills(skillsRoot: string): Promise<ProjectedSki
     if (!raw || raw.trim().length === 0)
       continue
     const parsed = parseSkillFrontmatter(raw, item.dirName)
+    let displayPath = item.filePath
+    if (normalizedDisplaySkillsRoot) {
+      const relPosix = relative(skillsRoot, item.filePath).replace(/\\/g, '/')
+      displayPath = `${normalizedDisplaySkillsRoot}/${relPosix}`
+    }
     skills.push({
       name: parsed.name,
       description: parsed.description,
-      path: item.filePath,
+      path: displayPath,
     })
   }
 
@@ -183,10 +189,15 @@ async function discoverProjectedSkills(skillsRoot: string): Promise<ProjectedSki
 }
 
 /** Loads projected operator global rules and Agent Skills metadata from `agentConfigDir`. */
-export async function loadOperatorSandboxContext(agentConfigDir: string): Promise<OperatorSandboxContext> {
+export async function loadOperatorSandboxContext(
+  agentConfigDir: string,
+  displayRoot?: string,
+): Promise<OperatorSandboxContext> {
+  const normalizedDisplayRoot = displayRoot?.trim().replace(/\/+$/, '') || undefined
+  const displaySkillsRoot = normalizedDisplayRoot ? `${normalizedDisplayRoot}/skills` : undefined
   const [rules, skills] = await Promise.all([
     readProjectedRules(join(agentConfigDir, 'rules')),
-    discoverProjectedSkills(join(agentConfigDir, 'skills')),
+    discoverProjectedSkills(join(agentConfigDir, 'skills'), displaySkillsRoot),
   ])
   return { rules, skills }
 }

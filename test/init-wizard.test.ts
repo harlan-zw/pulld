@@ -129,8 +129,24 @@ describe('init-wizard local skill discovery and guided profile generation', () =
       minPriorityWhenDegraded: 50,
       skills: [],
     })
-    // Must parse cleanly with existing DaemonProfile parser
-    expect(parseDaemonProfile(parsedLaptop)._tag).toBe('Ok')
+    // Must parse cleanly with DaemonProfile parser and preserve mode, relayUrl, and lanes
+    const laptopProfileRes = parseDaemonProfile(parsedLaptop)
+    expect(laptopProfileRes._tag).toBe('Ok')
+    if (laptopProfileRes._tag === 'Ok') {
+      expect(laptopProfileRes.value.mode).toBe('laptop')
+      expect(laptopProfileRes.value.relayUrl).toBe('https://pulld-relay.alice.workers.dev')
+      expect(laptopProfileRes.value.lanes?.review).toEqual({
+        maxConcurrency: 2,
+        allowMcps: false,
+        skills: [],
+      })
+      expect(laptopProfileRes.value.lanes?.patch).toEqual({
+        maxConcurrency: 1,
+        maxJobsPerDay: 4,
+        minPriorityWhenDegraded: 50,
+        skills: [],
+      })
+    }
 
     const serverYaml = buildGuidedProfileYaml({
       mode: 'server',
@@ -165,22 +181,35 @@ describe('init-wizard local skill discovery and guided profile generation', () =
       minPriorityWhenDegraded: 50,
       skills: ['/home/alice/.claude/skills/ts-design-patterns'],
     })
-    expect(parseDaemonProfile(parsedServer)._tag).toBe('Ok')
+    const serverProfileRes = parseDaemonProfile(parsedServer)
+    expect(serverProfileRes._tag).toBe('Ok')
+    if (serverProfileRes._tag === 'Ok') {
+      expect(serverProfileRes.value.mode).toBe('server')
+      expect(serverProfileRes.value.lanes?.review).toEqual({
+        maxConcurrency: 3,
+        allowMcps: false,
+        skills: [],
+      })
+      expect(serverProfileRes.value.lanes?.patch?.skills).toEqual(['/home/alice/.claude/skills/ts-design-patterns'])
+      expect(serverProfileRes.value.lanes?.patch?.maxJobsPerDay).toBe(10)
+    }
 
-    // review-only mode pauses patch lane and caps patch jobs at 0
+    // review-only mode uses laptop machine mode, restricts allowedLanes to review, pauses patch lane, and caps patch jobs at 0
     const reviewOnlyYaml = buildGuidedProfileYaml({
       mode: 'review-only',
       relayUrl: 'https://pulld-relay.alice.workers.dev',
     })
     const parsedReviewOnly = parseYaml(reviewOnlyYaml) as {
       mode: string
+      allowedLanes: string[]
       skills: string[]
       lanes: {
         review: { maxConcurrency: number, allowMcps: boolean, skills: string[] }
         patch: { paused?: boolean, maxConcurrency: number, maxJobsPerDay: number, minPriorityWhenDegraded: number, skills: string[] }
       }
     }
-    expect(parsedReviewOnly.mode).toBe('review-only')
+    expect(parsedReviewOnly.mode).toBe('laptop')
+    expect(parsedReviewOnly.allowedLanes).toEqual(['review'])
     expect(parsedReviewOnly.skills).toEqual([])
     expect(parsedReviewOnly.lanes.review).toEqual({
       maxConcurrency: 2,
@@ -194,6 +223,23 @@ describe('init-wizard local skill discovery and guided profile generation', () =
       minPriorityWhenDegraded: 50,
       skills: [],
     })
-    expect(parseDaemonProfile(parsedReviewOnly)._tag).toBe('Ok')
+    const reviewOnlyProfileRes = parseDaemonProfile(parsedReviewOnly)
+    expect(reviewOnlyProfileRes._tag).toBe('Ok')
+    if (reviewOnlyProfileRes._tag === 'Ok') {
+      expect(reviewOnlyProfileRes.value.mode).toBe('laptop')
+      expect(reviewOnlyProfileRes.value.allowedLanes).toEqual(['review'])
+      expect(reviewOnlyProfileRes.value.lanes?.review).toEqual({
+        maxConcurrency: 2,
+        allowMcps: false,
+        skills: [],
+      })
+      expect(reviewOnlyProfileRes.value.lanes?.patch).toEqual({
+        paused: true,
+        maxConcurrency: 1,
+        maxJobsPerDay: 0,
+        minPriorityWhenDegraded: 50,
+        skills: [],
+      })
+    }
   })
 })

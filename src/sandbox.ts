@@ -33,7 +33,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { TRUSTED_RULE_FILES } from './advisory/index.ts'
-import { resolveRepoMcps } from './profile.ts'
+import { resolveJobLane, resolveLaneProfile, resolveRepoMcps } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
@@ -2053,9 +2053,12 @@ export async function prepareJobSandbox(
       gitBaseline = gitInitRes.value
     }
 
+    const lane = resolveJobLane(options.job)
+    const laneProfile = resolveLaneProfile(options.profile, lane)
+
     if (options.job.trustTier === 'trusted') {
-      await projectHostPaths(options.profile.globalRules, join(agentConfigDir, 'rules'))
-      await projectHostPaths(options.profile.skills, join(agentConfigDir, 'skills'))
+      await projectHostPaths(laneProfile.globalRules, join(agentConfigDir, 'rules'))
+      await projectHostPaths(laneProfile.skills, join(agentConfigDir, 'skills'))
     }
 
     const guardScriptPath = join(agentConfigDir, 'path-guard.mjs')
@@ -2068,7 +2071,7 @@ export async function prepareJobSandbox(
     await chmod(guardScriptPath, 0o755)
 
     const repoFullName = `${options.job.repo.owner}/${options.job.repo.name}`
-    const mcps = resolveRepoMcps(options.profile, repoFullName, options.job.trustTier)
+    const mcps = resolveRepoMcps(options.profile, repoFullName, options.job.trustTier, laneProfile.allowMcps)
     const mcpConfigPath = join(agentConfigDir, 'mcp.json')
     await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: mcps }, null, 2), { mode: 0o600 })
     await chmod(mcpConfigPath, 0o600)

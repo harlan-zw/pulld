@@ -252,16 +252,24 @@ export function buildGuidedProfileYaml(options: GuidedProfileOptions = {}): stri
   const patchMaxConcurrency = mode === 'server' ? 2 : 1
   const patchMaxJobsPerDay = mode === 'review-only' ? 0 : mode === 'server' ? 10 : 4
   const concurrency = reviewMaxConcurrency
+  const machineMode: 'laptop' | 'server' = mode === 'server' ? 'server' : 'laptop'
 
   const lines: string[] = [
     '# Pulld Daemon Profile (~/.config/pulld/profile.yaml)',
     '# Host-curated rules, skills, lanes, and trusted repository MCP allowlists.',
-    `mode: ${mode}`,
+    `mode: ${machineMode}`,
   ]
 
   const trimmedRelay = options.relayUrl?.trim().replace(/\/+$/, '')
   if (trimmedRelay)
     lines.push(`relayUrl: ${formatYamlScalar(trimmedRelay)}`)
+
+  if (mode === 'review-only') {
+    lines.push(
+      'allowedLanes:',
+      '  - review',
+    )
+  }
 
   lines.push(
     'defaultAgent: auto',
