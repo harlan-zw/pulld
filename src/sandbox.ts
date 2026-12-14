@@ -669,23 +669,21 @@ async function applyTrustedWebhookOverlays(
   workspaceDir: string,
   metadata: JobSpec['metadata'],
 ): Promise<void> {
-  if (!metadata)
+  // Only relay-created Plane 1 webhook jobs may overwrite workspace rule files or
+  // synthesize PR diff/context overlays. Actions jobs keep their full snapshot files,
+  // using metadata.prDiff/prContext strictly for Worker sleep fallback.
+  if (!metadata || metadata.webhookOrigin !== true)
     return
 
-  const isWebhookOrigin = metadata.webhookOrigin === true
   const rawOverlay = isPlainObject(metadata.trustedOverlay) ? metadata.trustedOverlay : undefined
 
-  if (isWebhookOrigin || rawOverlay) {
-    // Wipe untrusted root rule files from the extracted PR head before writing base-pinned overlays.
-    for (const ruleFile of TRUSTED_OVERLAY_RULE_FILES)
-      await rm(join(workspaceDir, ruleFile), { recursive: true, force: true })
-  }
+  // Wipe untrusted root rule files from the extracted PR head before writing base-pinned overlays.
+  for (const ruleFile of TRUSTED_OVERLAY_RULE_FILES)
+    await rm(join(workspaceDir, ruleFile), { recursive: true, force: true })
 
-  if (isWebhookOrigin) {
-    // Prevent PR head tarballs from planting forged review context artifacts.
-    await rm(join(workspaceDir, '.pulld-diff.patch'), { recursive: true, force: true })
-    await rm(join(workspaceDir, '.pulld-context.json'), { recursive: true, force: true })
-  }
+  // Prevent PR head tarballs from planting forged review context artifacts.
+  await rm(join(workspaceDir, '.pulld-diff.patch'), { recursive: true, force: true })
+  await rm(join(workspaceDir, '.pulld-context.json'), { recursive: true, force: true })
 
   if (rawOverlay) {
     for (const [name, content] of Object.entries(rawOverlay)) {
@@ -791,7 +789,7 @@ export async function prepareJobSandbox(
         await rm(archivePath, { force: true })
         return safetyCheck
       }
-      const stripTopLevelDir = options.job.metadata?.stripTopLevelDir === true
+      const stripTopLevelDir = options.job.metadata?.webhookOrigin === true && options.job.metadata?.stripTopLevelDir === true
       const tarArgs = [
         '-xzf',
         archivePath,

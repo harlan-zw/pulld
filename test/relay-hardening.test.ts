@@ -783,7 +783,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       PULLD_FALLBACK_MODEL: 'claude-sonnet-4-5',
     })
 
-    // 1. Eligible read-only PR review job with pinned diff + trusted overlay runs via fallback
+    // 1. Eligible read-only PR review job submitted via POST /v1/jobs runs via fallback (with client trustedOverlay stripped)
     const readOnlyRes = await h.fetch('/v1/jobs', {
       method: 'POST',
       headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
@@ -804,11 +804,33 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
 
     await h.flushWaitUntil('default')
     expect(apiCalls).toBe(1)
-    expect(lastUserPrompt).toContain('<trusted_repo_rules>')
-    expect(lastUserPrompt).toContain('# Base trusted rules')
+    expect(lastUserPrompt).not.toContain('# Base trusted rules')
     expect(lastUserPrompt).toContain('<untrusted_pr_context>')
     expect(lastUserPrompt).toContain('<untrusted_pr_diff>')
     expect(lastUserPrompt).toContain('+export const ok = true')
+
+    // Relay-originated webhook jobs (carrying trustedOverlay directly inside the relay) DO include <trusted_repo_rules>
+    const directOverlayRes = await executeFallbackJob({
+      spec: makeJobSpec({
+        id: 'job_fallback_wh_rules',
+        allowedOutputs: ['post_review', 'comment'],
+        metadata: {
+          webhookOrigin: true,
+          trustedOverlay: { 'AGENTS.md': '# Base trusted rules' },
+          prContext: { prNumber: 42, baseRef: 'main' },
+          prDiff: 'diff --git a/src/app.ts b/src/app.ts\n+export const ok = true\n',
+        },
+      }),
+      config: {
+        provider: 'anthropic',
+        apiKey: 'sk-ant-test-fallback',
+        baseUrl: 'https://api.anthropic.com',
+        model: 'claude-sonnet-4-5',
+      },
+    })
+    expect(directOverlayRes._tag).toBe('Ok')
+    expect(lastUserPrompt).toContain('<trusted_repo_rules>')
+    expect(lastUserPrompt).toContain('# Base trusted rules')
 
     const clientRes = await h.fetch('/ws/client?jobId=job_fallback_ro&afterSeq=0', {
       headers: { upgrade: 'websocket', authorization: `Bearer ${BRIDGE_SECRET}` },
@@ -830,7 +852,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     expect(missingDiffRes.status).toBe(201)
     await h.flushWaitUntil('default')
-    expect(apiCalls).toBe(1)
+    expect(apiCalls).toBe(2)
     const noDiffWs = await h.fetch('/ws/client?jobId=job_fallback_no_diff&afterSeq=0', {
       headers: { upgrade: 'websocket', authorization: `Bearer ${BRIDGE_SECRET}` },
     })
@@ -853,7 +875,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     const patchJson = await patchRes.json() as { state: string, fallback?: boolean }
     expect(patchJson.state).toBe('queued')
     expect(patchJson.fallback).toBeUndefined()
-    expect(apiCalls).toBe(1)
+    expect(apiCalls).toBe(2)
   })
 
   it('enforces 25 MiB byte cap in streaming codeload proxy without gunzip', async () => {
@@ -5051,15 +5073,16 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     expect(privateDiffRes.status).toBe(403)
 
+    // Private repo (404 without App token): even exact oidc.sha fails closed (403) without second-parent proof!
     const privateExactRes = await h.fetch('/v1/jobs', {
       method: 'POST',
       headers: { 'authorization': `Bearer ${privateJwt}`, 'content-type': 'application/json' },
       body: JSON.stringify(makeJobSpec({
-        id: 'job-r8-private-exact-ok',
+        id: 'job-r8-private-exact-reject',
         repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 129, headSha: privateMergeSha },
       })),
     })
-    expect(privateExactRes.status).toBe(201)
+    expect(privateExactRes.status).toBe(403)
   })
 
   it('round 8 (2): evaluates all required CI contexts strictly on one chosen revision without mixing head.sha and merge_commit_sha', async () => {
@@ -7448,5 +7471,314 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     // The final overview written for PR #173 MUST belong to head2 (NEW REVIEW V2), NEVER overwritten by head1!
     expect(pr173OverviewWrites.length).toBeGreaterThanOrEqual(1)
     expect(pr173OverviewWrites.at(-1)).toContain(`<!-- pulld:reviewed-sha:${head2} -->`)
+  })
+
+  it('round 13 (blockers 2, 3, 4 & 5): strips client overlay metadata, enforces strict pull_request OIDC merge-parent proof, isolates fallback identity, and compares literal base branch names', async () => {
+    const jwksUrl = 'https://jwks-r13.example.test/jwks'
+    const { privateKey: oidcPriv, publicKey: oidcPub } = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const publicJwk = await crypto.subtle.exportKey('jwk', oidcPub)
+    const kid = 'kid-r13'
+    const { privateKey: appPriv } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = appPriv.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const webhookSecret = 'whsec-round13-all'
+
+    const baseSha = 'b'.repeat(40)
+    const headSha = 'a'.repeat(40)
+    const unverifiedMergeSha = '8'.repeat(40)
+    let fallbackHold!: () => void
+    let markFallbackStarted!: () => void
+    const fallbackGate = new Promise<void>((resolve) => {
+      fallbackHold = resolve
+    })
+    const fallbackStarted = new Promise<void>((resolve) => {
+      markFallbackStarted = resolve
+    })
+    const pr180Deletes: string[] = []
+    const pr180LabelPosts: unknown[] = []
+    let pr181LiveBaseRef = 'main'
+    const pr181PostedComments: string[] = []
+
+    const signOidc = async (claims: Record<string, unknown>): Promise<string> => {
+      const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url')
+      const payload = Buffer.from(JSON.stringify({
+        iss: DEFAULT_GITHUB_OIDC_ISSUER,
+        aud: RELAY_ORIGIN,
+        exp: Math.floor(Date.now() / 1000) + 300,
+        iat: Math.floor(Date.now() / 1000) - 5,
+        nbf: Math.floor(Date.now() / 1000) - 5,
+        ...claims,
+      })).toString('base64url')
+      const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', oidcPriv, new TextEncoder().encode(`${header}.${payload}`))
+      return `${header}.${payload}.${Buffer.from(sig).toString('base64url')}`
+    }
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+
+      if (url.toString() === jwksUrl) {
+        return new Response(JSON.stringify({ keys: [{ ...publicJwk, kid, use: 'sig', alg: 'RS256' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.hostname === 'api.anthropic.com') {
+        markFallbackStarted()
+        await fallbackGate
+        return new Response(JSON.stringify({
+          content: [{ type: 'text', text: JSON.stringify({ proposals: [{ type: 'comment', body: 'ok' }] }) }],
+          usage: { input_tokens: 10, output_tokens: 10 },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_r13_tok',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      // Blocker 5a: PR #180 retargeted from `main` to literal branch `origin/main`!
+      if (method === 'GET' && url.pathname.endsWith('/pulls/180')) {
+        return new Response(JSON.stringify({
+          number: 180,
+          state: 'open',
+          draft: false,
+          base: { ref: 'origin/main', sha: baseSha },
+          head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [{ name: 'pulld:ready' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/issues/180/comments')) {
+        return new Response(JSON.stringify([{
+          id: 18001,
+          user: { login: 'pulld-app[bot]' },
+          body: `<!-- pulld:overview:pr-180 -->\n<!-- pulld:reviewed-sha:${headSha} -->\n<!-- pulld:reviewed-base-sha:${baseSha} -->\n<!-- pulld:reviewed-base:main -->\n🟢 **Ready**`,
+        }]), { status: 200 })
+      }
+      if (method === 'DELETE' && url.pathname.includes('/issues/180/labels/')) {
+        pr180Deletes.push(url.pathname)
+        return new Response(null, { status: 204 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues/180/labels')) {
+        pr180LabelPosts.push(parsedBody)
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      // Blocker 5b: PR #181 reviewed against `main`, then retargeted to literal `origin/main` before publish!
+      if (method === 'GET' && url.pathname.endsWith('/pulls/181')) {
+        return new Response(JSON.stringify({
+          number: 181,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: pr181LiveBaseRef, sha: baseSha },
+          head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes('/compare/')) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+x' }],
+        }), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname === '/graphql') {
+        return new Response(JSON.stringify({
+          data: { repository: { defaultBranchRef: { name: 'main', target: { oid: baseSha } } } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes('/rules/branches/'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.pathname.includes('/branches/'))
+        return new Response(JSON.stringify({ protection: { required_status_checks: { contexts: ['ci'] } } }), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ total_count: 1, check_runs: [{ id: 1809, name: 'ci', status: 'completed', conclusion: 'success' }] }), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/status'))
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: 181001 }), { status: 201 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/181/comments')) {
+        pr181PostedComments.push(String((parsedBody as { body?: string })?.body ?? ''))
+        return new Response(JSON.stringify({ id: 181101 }), { status: 201 })
+      }
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+    })
+
+    // Blocker 2: Client POST /v1/jobs strips relay-only overlay metadata (`webhookOrigin`, `trustedOverlay`, `stripTopLevelDir`)
+    const hOverlay = await createDoHarness({})
+    const daemonOverlay = await hOverlay.connectDaemon({
+      daemonId: 'daemon-r13-overlay',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    const clientSubmit = await hOverlay.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r13-strip-overlay',
+        metadata: {
+          webhookOrigin: true,
+          stripTopLevelDir: true,
+          trustedOverlay: { 'AGENTS.md': '# POISONED BY CLIENT' },
+          prDiff: 'diff --git a/a.ts b/a.ts\n+1\n',
+        },
+      })),
+    })
+    expect(clientSubmit.status).toBe(201)
+    const assignedOverlay = daemonOverlay.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.id === 'job-r13-strip-overlay')!
+    expect(assignedOverlay).toBeDefined()
+    expect(assignedOverlay.job.metadata?.webhookOrigin).toBeUndefined()
+    expect(assignedOverlay.job.metadata?.stripTopLevelDir).toBeUndefined()
+    expect(assignedOverlay.job.metadata?.trustedOverlay).toBeUndefined()
+    expect(assignedOverlay.job.metadata?.prDiff).toBe('diff --git a/a.ts b/a.ts\n+1\n')
+
+    // Blocker 3: Single-tenant standalone pull_request OIDC with prNumber requires signed merge SHA + second-parent proof (never bypass!)
+    const hOidc = await createDoHarness({
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_ALLOWED_REPOS: 'harlan-zw/pulld',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+    })
+    const noShaJwt = await signOidc({
+      sub: 'repo:harlan-zw/pulld:pull_request',
+      repository: 'harlan-zw/pulld',
+      repository_owner: 'harlan-zw',
+      actor: 'harlan-zw',
+      event_name: 'pull_request',
+      ref: 'refs/pull/182/merge',
+      run_id: '1820',
+    })
+    const noShaRes = await hOidc.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${noShaJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r13-no-sha',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 182, headSha },
+      })),
+    })
+    expect(noShaRes.status).toBe(403)
+
+    const exactUnverifiedJwt = await signOidc({
+      sub: 'repo:harlan-zw/pulld:pull_request',
+      repository: 'harlan-zw/pulld',
+      repository_owner: 'harlan-zw',
+      actor: 'harlan-zw',
+      event_name: 'pull_request',
+      ref: 'refs/pull/182/merge',
+      sha: unverifiedMergeSha,
+      run_id: '1821',
+    })
+    const exactUnverifiedRes = await hOidc.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${exactUnverifiedJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r13-exact-unverified',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 182, headSha: unverifiedMergeSha },
+      })),
+    })
+    expect(exactUnverifiedRes.status).toBe(403)
+
+    // Blocker 4: Reserved `relay-fallback` daemonId cannot connect over WS or hijack running Worker fallback jobs!
+    const hFallback = await createDoHarness({
+      PULLD_FALLBACK_API_KEY: 'sk-ant-r13',
+      PULLD_FALLBACK_PROVIDER: 'anthropic',
+    })
+    const fbRes = await hFallback.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r13-fallback-owned',
+        allowedOutputs: ['comment'],
+      })),
+    })
+    expect(fbRes.status).toBe(201)
+    await fallbackStarted
+
+    const spoofFallback = await hFallback.connectDaemon({
+      daemonId: 'relay-fallback',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    expect(spoofFallback.frames().some(f => f._tag === 'RelayError')).toBe(true)
+    expect(spoofFallback.client.readyState).toBe(WebSocket.CLOSED)
+    fallbackHold()
+    await hFallback.flushWaitUntil('default')
+
+    // Blocker 5: Literal base branch comparison (`origin/main` !== `main`) in BOTH check_suite.completed AND publishWebhookJobOutputs!
+    const hBranch = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+    const suite180 = JSON.stringify({
+      action: 'completed',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login: 'github-actions[bot]', type: 'Bot' },
+      check_suite: { id: 1801, head_sha: headSha, conclusion: 'success', pull_requests: [{ number: 180 }] },
+    })
+    expect((await hBranch.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'check_suite',
+        'x-github-delivery': 'deliv-r13-suite-180',
+        'x-hub-signature-256': await signGitHubWebhookPayload(suite180, webhookSecret),
+      },
+      body: suite180,
+    })).status).toBe(202)
+    await hBranch.flushWaitUntil('default')
+    // Overview reviewed `main`, live PR targets literal `origin/main` -> stale `pulld:ready` MUST be cleared and never re-added!
+    expect(pr180Deletes).toContain('/repos/harlan-zw/pulld/issues/180/labels/pulld%3Aready')
+    expect(pr180LabelPosts).toHaveLength(0)
+
+    const daemonBranch = await hBranch.connectDaemon({
+      daemonId: 'daemon-r13-branch',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    const pr181Body = JSON.stringify({
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 181,
+        draft: false,
+        head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'main', sha: baseSha, repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    })
+    expect((await hBranch.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'deliv-r13-pr-181',
+        'x-hub-signature-256': await signGitHubWebhookPayload(pr181Body, webhookSecret),
+      },
+      body: pr181Body,
+    })).status).toBe(202)
+    await hBranch.flushWaitUntil('default')
+
+    const job181 = daemonBranch.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.repo.prNumber === 181)!
+    // Retarget PR #181 from `main` to literal `origin/main` before publication!
+    pr181LiveBaseRef = 'origin/main'
+    await daemonBranch.send({ _tag: 'DaemonEvent', jobId: job181.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r13-branch', backend: 'claude' } })
+    await daemonBranch.send({
+      _tag: 'DaemonEvent',
+      jobId: job181.job.id,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 181, event: 'APPROVE', body: 'ok', comments: [], findings: [] } },
+    })
+    await daemonBranch.send({ _tag: 'DaemonEvent', jobId: job181.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+    await hBranch.flushWaitUntil('default')
+    // Retargeted to literal `origin/main` -> review outputs MUST be discarded (not published as Ready for `main`)!
+    expect(pr181PostedComments).toHaveLength(0)
   })
 })

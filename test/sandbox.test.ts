@@ -718,4 +718,53 @@ describe('prepareJobSandbox', () => {
       await result.value.cleanup()
     }
   })
+
+  it('preserves full Actions snapshot context files and ignores fallback metadata or non-webhook overlays', async () => {
+    const stagingDir = await mkdtemp(join(tmpdir(), 'pulld-actions-snap-'))
+    const tarOut = join(stagingDir, 'actions.tar.gz')
+    let archive: Buffer
+    try {
+      await writeFile(join(stagingDir, 'AGENTS.md'), '# Real Actions AGENTS\n', 'utf8')
+      await writeFile(join(stagingDir, '.pulld-diff.patch'), 'FULL_ACTIONS_UNTRUNCATED_DIFF\n', 'utf8')
+      await writeFile(join(stagingDir, '.pulld-context.json'), JSON.stringify({ fullContext: true, prTitle: 'Full Actions PR' }), 'utf8')
+      await execFileAsync('tar', ['-czf', tarOut, '-C', stagingDir, 'AGENTS.md', '.pulld-diff.patch', '.pulld-context.json'])
+      archive = await readFile(tarOut)
+    }
+    finally {
+      await rm(stagingDir, { recursive: true, force: true })
+    }
+
+    const result = await prepareJobSandbox({
+      job: makeJob({
+        metadata: {
+          // Non-webhook Actions job carrying fallback-only fields + untrusted overlay attempt
+          prDiff: 'TRUNCATED_FALLBACK_DIFF',
+          prDiffTruncated: true,
+          prContext: { prNumber: 77, baseRef: 'main' },
+          trustedOverlay: { 'AGENTS.md': '# SPOOFED OVERLAY' },
+          stripTopLevelDir: true,
+        },
+      }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      snapshotArchive: archive,
+      bwrapAvailable: false,
+    })
+
+    expect(result._tag).toBe('Ok')
+    if (result._tag !== 'Ok')
+      return
+
+    try {
+      const { workspaceDir } = result.value
+      expect(await readFile(join(workspaceDir, 'AGENTS.md'), 'utf8')).toBe('# Real Actions AGENTS\n')
+      expect(await readFile(join(workspaceDir, '.pulld-diff.patch'), 'utf8')).toBe('FULL_ACTIONS_UNTRUNCATED_DIFF\n')
+      expect(JSON.parse(await readFile(join(workspaceDir, '.pulld-context.json'), 'utf8'))).toEqual({
+        fullContext: true,
+        prTitle: 'Full Actions PR',
+      })
+    }
+    finally {
+      await result.value.cleanup()
+    }
+  })
 })

@@ -347,6 +347,8 @@ const FALLBACK_BUDGET_WINDOW_MS = 60 * 60 * 1000
 const INTERNAL_TENANT_OWNER_HEADER = 'x-pulld-internal-tenant-owner-id'
 const INTERNAL_TENANT_POOL_HEADER = 'x-pulld-internal-tenant-pool'
 export const DAEMON_DISCONNECT_GRACE_MS = 30_000
+const RESERVED_FALLBACK_DAEMON_ID = 'relay-fallback'
+const RELAY_ONLY_METADATA_KEYS = new Set(['webhookOrigin', 'trustedOverlay', 'stripTopLevelDir'])
 export const CLIENT_DISCONNECT_GRACE_MS = 30_000
 const DEFAULT_POOL_NAME = 'default'
 const POOL_NAME_PATTERN = /^[\w.-]{1,64}$/
@@ -2397,6 +2399,25 @@ export class BridgeRelay extends DurableObject<Env> {
       return errorResponse(400, 'invalid_request_error', parsedSpec.error.message)
 
     let spec: JobSpec = parsedSpec.value
+    // Reserve trusted webhook policy overlay fields strictly for relay-created Plane 1 jobs;
+    // strip them from all client-submitted POST /v1/jobs payloads.
+    if (spec.metadata) {
+      let stripped = false
+      const sanitizedMetadata: Record<string, typeof spec.metadata[string]> = {}
+      for (const [key, value] of Object.entries(spec.metadata)) {
+        if (RELAY_ONLY_METADATA_KEYS.has(key)) {
+          stripped = true
+          continue
+        }
+        sanitizedMetadata[key] = value
+      }
+      if (stripped) {
+        const { metadata: _ignored, ...rest } = spec
+        spec = Object.keys(sanitizedMetadata).length > 0
+          ? { ...rest, metadata: sanitizedMetadata }
+          : rest
+      }
+    }
     const repoFull = `${spec.repo.owner}/${spec.repo.name}`
 
     if (auth.value._tag === 'Oidc') {
@@ -2492,11 +2513,7 @@ export class BridgeRelay extends DurableObject<Env> {
         return publicPr._tag === 'Verified' && publicPr.matches
       }
 
-      if (
-        isPullRequestEvent
-        && spec.repo.prNumber !== undefined
-        && (auth.value.identity.ref !== undefined || auth.value.identity.sha !== undefined || isMultiTenantMode(this.env))
-      ) {
+      if (isPullRequestEvent && spec.repo.prNumber !== undefined) {
         // On GitHub Actions `pull_request` events, `oidc.ref` is `refs/pull/<N>/merge` and `oidc.sha`
         // is the synthetic test merge commit whose second parent is `pull_request.head.sha`.
         const expectedMergeRef = `refs/pull/${spec.repo.prNumber}/merge`
@@ -2510,29 +2527,23 @@ export class BridgeRelay extends DurableObject<Env> {
               : `OIDC token for pull_request event must include ref "${expectedMergeRef}".`,
           )
         }
-        if (auth.value.identity.sha !== undefined || isMultiTenantMode(this.env)) {
-          if (auth.value.identity.sha === undefined) {
-            return errorResponse(
-              403,
-              'authorization_error',
-              'OIDC token for pull_request event must include a 40-character sha claim.',
-            )
-          }
-          const matchesSignedShaDirectly = spec.repo.headSha.trim().toLowerCase() === auth.value.identity.sha.toLowerCase()
-          const allowExactShaWithoutApp = matchesSignedShaDirectly && !isMultiTenantMode(this.env) && appAuth === null
-          if (!allowExactShaWithoutApp) {
-            const mergeParentVerified = await verifyPullRequestMergeCommitSecondParent(
-              spec.repo.prNumber,
-              auth.value.identity.sha,
-            )
-            if (!mergeParentVerified) {
-              return errorResponse(
-                403,
-                'authorization_error',
-                `Could not prove pull request #${spec.repo.prNumber} head commit ${spec.repo.headSha} is the second parent of signed merge commit ${auth.value.identity.sha}.`,
-              )
-            }
-          }
+        if (auth.value.identity.sha === undefined) {
+          return errorResponse(
+            403,
+            'authorization_error',
+            'OIDC token for pull_request event must include a 40-character sha claim.',
+          )
+        }
+        const mergeParentVerified = await verifyPullRequestMergeCommitSecondParent(
+          spec.repo.prNumber,
+          auth.value.identity.sha,
+        )
+        if (!mergeParentVerified) {
+          return errorResponse(
+            403,
+            'authorization_error',
+            `Could not prove pull request #${spec.repo.prNumber} head commit ${spec.repo.headSha} is the second parent of signed merge commit ${auth.value.identity.sha}.`,
+          )
         }
       }
       else if (isPrWorkflowEvent && (auth.value.identity.sha !== undefined || isMultiTenantMode(this.env))) {
@@ -3064,6 +3075,11 @@ export class BridgeRelay extends DurableObject<Env> {
       }
 
       const hello = frameResult.value
+      if (hello.daemonId.trim().toLowerCase() === RESERVED_FALLBACK_DAEMON_ID) {
+        sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Daemon ID is reserved for internal relay execution.' })
+        safeClose(ws, UNAUTHORIZED_CLOSE_CODE, 'Reserved daemon ID.')
+        return
+      }
       const tokenCheck = await this.verifyDaemonHelloToken(hello.token, attachment)
       if (tokenCheck._tag === 'Err') {
         sendDaemonFrame(ws, { _tag: 'RelayError', message: tokenCheck.error })
@@ -3158,6 +3174,11 @@ export class BridgeRelay extends DurableObject<Env> {
       case 'DaemonPong':
         return
       case 'DaemonHello': {
+        if (frame.daemonId.trim().toLowerCase() === RESERVED_FALLBACK_DAEMON_ID) {
+          sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Daemon ID is reserved for internal relay execution.' })
+          safeClose(ws, UNAUTHORIZED_CLOSE_CODE, 'Reserved daemon ID.')
+          return
+        }
         const tokenCheck = await this.verifyDaemonHelloToken(frame.token, attachment)
         if (tokenCheck._tag === 'Err') {
           sendDaemonFrame(ws, { _tag: 'RelayError', message: tokenCheck.error })
@@ -3494,19 +3515,25 @@ export class BridgeRelay extends DurableObject<Env> {
       return
     }
 
-    // Require proof of the current assignment: either the per-assignment capability token
-    // or the exact authenticated socket connection that received JobAssign (or proved resume).
-    if (job.assignment_token !== null) {
-      if (assignmentToken !== undefined) {
-        if (!await timingSafeTokenEqual(assignmentToken, job.assignment_token)) {
-          sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Invalid assignment token for job event.', jobId })
-          return
-        }
-      }
-      else if (job.assigned_connection_id !== attachment.connectionId) {
-        sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Job event requires proof of the active assignment.', jobId })
+    // Separate Worker fallback ownership from real daemon identities and ALWAYS require
+    // an active assignment capability token + socket ownership for every daemon event.
+    if (
+      job.daemon_id === RESERVED_FALLBACK_DAEMON_ID
+      || job.assignment_token === null
+      || job.assigned_connection_id === null
+    ) {
+      sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Job has no active daemon assignment.', jobId })
+      return
+    }
+    if (assignmentToken !== undefined) {
+      if (!await timingSafeTokenEqual(assignmentToken, job.assignment_token)) {
+        sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Invalid assignment token for job event.', jobId })
         return
       }
+    }
+    else if (job.assigned_connection_id !== attachment.connectionId) {
+      sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Job event requires proof of the active assignment.', jobId })
+      return
     }
 
     if (

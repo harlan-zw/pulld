@@ -388,9 +388,19 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
 
   it('enforces workflow ref pinning, repository binding, and removes /v1/chat/completions on v1 relay', async () => {
     const key = await createRsaTestKey('relay-oidc-key')
+    const mergeSha = '9'.repeat(40)
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
       if (String(url).includes('/.well-known/jwks')) {
         return new Response(JSON.stringify({ keys: [key.jwk] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (String(url).includes(`/commits/${mergeSha}`)) {
+        return new Response(JSON.stringify({
+          sha: mergeSha,
+          parents: [{ sha: 'b'.repeat(40) }, { sha: HEAD_SHA }],
+        }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         })
@@ -439,7 +449,11 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     }
     const relay = new BridgeRelay(ctx as never, env as never)
 
-    const validJwt = await signJwt(key.privateKey, { alg: 'RS256', kid: key.kid }, makeClaims())
+    const validJwt = await signJwt(
+      key.privateKey,
+      { alg: 'RS256', kid: key.kid },
+      makeClaims({ ref: 'refs/pull/12/merge', sha: mergeSha }),
+    )
     const wrongWorkflowJwt = await signJwt(
       key.privateKey,
       { alg: 'RS256', kid: key.kid },
@@ -539,6 +553,8 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
         run_id: '777777777',
         actor: 'harlan-zw',
         head_repository_id: '123456',
+        ref: 'refs/pull/12/merge',
+        sha: mergeSha,
       }),
     )
     const trustedJobRes = await workerHandler.fetch(

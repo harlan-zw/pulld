@@ -48,7 +48,6 @@ import {
   extractReviewedSha,
   extractStatusHeadline,
   formatOverviewMarker,
-  normalizeBranchRefName,
 } from '../../src/review-format.ts'
 import { scrubProposal } from '../../src/scrubber.ts'
 import { err, ok } from '../../src/types.ts'
@@ -656,7 +655,7 @@ async function revalidatePrRevisionBeforeReady(options: {
 
   if (!liveHeadSha || liveHeadSha !== options.expectedHeadSha.trim().toLowerCase())
     return false
-  if (!liveBaseRef || normalizeBranchRefName(liveBaseRef) !== normalizeBranchRefName(options.expectedBaseRef))
+  if (!liveBaseRef || liveBaseRef !== options.expectedBaseRef.trim())
     return false
   if (options.expectedBaseSha !== undefined) {
     if (!liveBaseSha || liveBaseSha !== options.expectedBaseSha.trim().toLowerCase())
@@ -1818,7 +1817,7 @@ export async function publishWebhookJobOutputs(options: {
       else if (
         options.record.baseRef
         && liveBaseRef
-        && normalizeBranchRefName(liveBaseRef) !== normalizeBranchRefName(options.record.baseRef)
+        && liveBaseRef !== options.record.baseRef.trim()
       ) {
         staleReason = `Pull request #${options.record.prNumber} retargeted from ${options.record.baseRef} to ${liveBaseRef}. Stale review outputs were discarded.`
       }
@@ -2495,7 +2494,7 @@ export async function handleCheckSuiteCompletedWebhook(options: {
         const reviewedBaseSha = extractReviewedBaseSha(overviewBody)
         const headMatches = reviewedSha?.toLowerCase() === liveHeadSha.toLowerCase()
         const baseRefMatches = reviewedBaseRef !== undefined
-          && normalizeBranchRefName(reviewedBaseRef) === normalizeBranchRefName(baseRef)
+          && reviewedBaseRef === baseRef
         const baseShaMatches = reviewedBaseSha !== undefined
           && liveBaseSha !== undefined
           && reviewedBaseSha.toLowerCase() === liveBaseSha.toLowerCase()
