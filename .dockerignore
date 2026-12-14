@@ -1,0 +1,13 @@
+.git
+.github
+.build
+dist
+node_modules
+coverage
+relay
+docs
+examples
+*.log
+.env
+.env.*
+.DS_Store

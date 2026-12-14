@@ -2,8 +2,9 @@ import type { AgentDriver, DriverRunContext, VerifyFeedback } from '../src/drive
 import type { DaemonProfile, PulldPlugin } from '../src/profile.ts'
 import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
 import { existsSync } from 'node:fs'
-import { stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
@@ -1414,7 +1415,7 @@ describe('startPulldDaemon', () => {
 
   it('hosts an ephemeral local tool broker for trusted jobs, forwards calls over WS, scrubs broker token, and withholds broker on untrusted jobs', async () => {
     const sockets: MockWebSocket[] = []
-    let observedTrustedBrokerUrl = ''
+    let observedTrustedBrokerUrl: string | undefined
     let observedTrustedBrokerSocketPath: string | undefined
     let observedSocketMode = 0
     let observedUnixCallOutput = ''
@@ -1424,14 +1425,14 @@ describe('startPulldDaemon', () => {
     let observedDisallowedStatus = 0
     let observedUntrustedBroker: unknown = 'unset'
 
-    const callUnixSocket = (socketPath: string, path: string, token: string, body?: string): Promise<{ status: number, body: string }> =>
+    const callUnixSocket = (socketPath: string, path: string, token?: string, body?: string): Promise<{ status: number, body: string }> =>
       new Promise((resolvePromise, rejectPromise) => {
         const req = httpRequest({
           socketPath,
           path,
           method: body !== undefined ? 'POST' : 'GET',
           headers: {
-            authorization: `Bearer ${token}`,
+            ...(token !== undefined ? { authorization: `Bearer ${token}` } : {}),
             ...(body !== undefined ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body, 'utf8')) } : {}),
           },
         }, (res) => {
@@ -1444,6 +1445,25 @@ describe('startPulldDaemon', () => {
           req.write(body)
         req.end()
       })
+
+    const callBroker = async (
+      broker: NonNullable<DriverRunContext['toolBroker']>,
+      path: string,
+      token?: string,
+      body?: string,
+    ): Promise<{ status: number, body: string }> => {
+      if (broker.socketPath)
+        return callUnixSocket(broker.socketPath, path, token, body)
+      const res = await fetch(`${broker.url}${path}`, {
+        method: body !== undefined ? 'POST' : 'GET',
+        headers: {
+          ...(token !== undefined ? { authorization: `Bearer ${token}` } : {}),
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body } : {}),
+      })
+      return { status: res.status, body: await res.text() }
+    }
 
     const driver: AgentDriver = {
       id: 'claude',
@@ -1467,50 +1487,35 @@ describe('startPulldDaemon', () => {
           summary: `leaked ${ctx.toolBroker!.token}`,
         })
 
-        const unauthRes = await fetch(`${ctx.toolBroker!.url}/tools`)
+        const unauthRes = await callBroker(ctx.toolBroker!, '/tools')
         observedUnauthorizedStatus = unauthRes.status
 
-        const listRes = await fetch(`${ctx.toolBroker!.url}/tools`, {
-          headers: { authorization: `Bearer ${ctx.toolBroker!.token}` },
-        })
-        const listJson = await listRes.json() as { ok: boolean, tools: string[], descriptors: unknown[] }
+        const listRes = await callBroker(ctx.toolBroker!, '/tools', ctx.toolBroker!.token)
+        const listJson = JSON.parse(listRes.body) as { ok: boolean, tools: string[], descriptors: unknown[] }
         expect(listJson).toEqual({ ok: true, tools: ['pr-list'], descriptors: [] })
 
-        const disallowedRes = await fetch(`${ctx.toolBroker!.url}/call`, {
-          method: 'POST',
-          headers: {
-            'authorization': `Bearer ${ctx.toolBroker!.token}`,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({ tool: 'ci-run-log', args: { runId: 1 } }),
-        })
+        const disallowedRes = await callBroker(
+          ctx.toolBroker!,
+          '/call',
+          ctx.toolBroker!.token,
+          JSON.stringify({ tool: 'ci-run-log', args: { runId: 1 } }),
+        )
         observedDisallowedStatus = disallowedRes.status
 
-        const callRes = await fetch(`${ctx.toolBroker!.url}/call`, {
-          method: 'POST',
-          headers: {
-            'authorization': `Bearer ${ctx.toolBroker!.token}`,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({ tool: 'pr-list', args: { state: 'open' } }),
-        })
-        const callJson = await callRes.json() as { ok: boolean, output?: string }
+        const callRes = await callBroker(
+          ctx.toolBroker!,
+          '/call',
+          ctx.toolBroker!.token,
+          JSON.stringify({ tool: 'pr-list', args: { state: 'open' } }),
+        )
+        const callJson = JSON.parse(callRes.body) as { ok: boolean, output?: string }
         expect(callJson.ok).toBe(true)
         observedToolOutput = callJson.output ?? ''
 
         if (process.platform !== 'win32' && ctx.toolBroker!.socketPath) {
           const sockStat = await stat(ctx.toolBroker!.socketPath)
           observedSocketMode = sockStat.mode & 0o777
-          const unixRes = await callUnixSocket(
-            ctx.toolBroker!.socketPath,
-            '/call',
-            ctx.toolBroker!.token,
-            JSON.stringify({ tool: 'pr-list', args: { state: 'open' } }),
-          )
-          expect(unixRes.status).toBe(200)
-          const unixJson = JSON.parse(unixRes.body) as { ok: boolean, output?: string }
-          expect(unixJson.ok).toBe(true)
-          observedUnixCallOutput = unixJson.output ?? ''
+          observedUnixCallOutput = callJson.output ?? ''
         }
 
         return ok({ finalText: 'trusted ok', proposals: [] })
@@ -1593,12 +1598,15 @@ describe('startPulldDaemon', () => {
       }
 
       // Broker server and Unix socket are closed and cleaned up after job finishes
-      await expect(fetch(`${observedTrustedBrokerUrl}/tools`)).rejects.toThrow()
       if (process.platform !== 'win32') {
+        expect(observedTrustedBrokerUrl).toBeUndefined()
         expect(observedTrustedBrokerSocketPath).toBeDefined()
         expect(observedSocketMode).toBe(0o600)
         expect(observedUnixCallOutput).toContain('Brokered PR')
         expect(existsSync(observedTrustedBrokerSocketPath!)).toBe(false)
+      }
+      else if (observedTrustedBrokerUrl) {
+        await expect(fetch(`${observedTrustedBrokerUrl}/tools`)).rejects.toThrow()
       }
     }
     finally {
@@ -1616,10 +1624,28 @@ describe('startPulldDaemon', () => {
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
       run: async (ctx: DriverRunContext) => {
         observedSystemPrompt = ctx.systemPrompt
-        const listRes = await fetch(`${ctx.toolBroker!.url}/tools`, {
-          headers: { authorization: `Bearer ${ctx.toolBroker!.token}` },
-        })
-        observedListJson = await listRes.json()
+        if (ctx.toolBroker!.socketPath) {
+          observedListJson = await new Promise<unknown>((resolvePromise, rejectPromise) => {
+            const req = httpRequest({
+              socketPath: ctx.toolBroker!.socketPath,
+              path: '/tools',
+              method: 'GET',
+              headers: { authorization: `Bearer ${ctx.toolBroker!.token}` },
+            }, (res) => {
+              const chunks: Buffer[] = []
+              res.on('data', (chunk: Buffer) => chunks.push(chunk))
+              res.on('end', () => resolvePromise(JSON.parse(Buffer.concat(chunks).toString('utf8'))))
+            })
+            req.on('error', rejectPromise)
+            req.end()
+          })
+        }
+        else {
+          const listRes = await fetch(`${ctx.toolBroker!.url}/tools`, {
+            headers: { authorization: `Bearer ${ctx.toolBroker!.token}` },
+          })
+          observedListJson = await listRes.json()
+        }
         return ok({ finalText: 'done', proposals: [] })
       },
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
@@ -2587,6 +2613,503 @@ describe('startPulldDaemon', () => {
       finally {
         vi.useRealTimers()
       }
+    }
+  })
+
+  it('auto-captures workspaceDiff from external sealed baseline git edits, logs rejectedReasons on partial rejection, and gates job.round_ready on relay capability', async () => {
+    const sockets: MockWebSocket[] = []
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx: DriverRunContext) => {
+        expect(ctx.sandbox.gitBaseline).toBeDefined()
+        expect(existsSync(join(ctx.sandbox.workspaceDir, '.git'))).toBe(false)
+        await writeFile(join(ctx.sandbox.workspaceDir, 'hello.ts'), 'export const greeting = "hello"\n', 'utf8')
+        await writeFile(join(ctx.sandbox.workspaceDir, '.pulld-ignore.txt'), 'metadata\n', 'utf8')
+        return ok({
+          sessionId: 'sess-autodiff',
+          proposals: [],
+          finalText: [
+            '```pulld-proposals',
+            JSON.stringify({
+              proposals: [
+                { type: 'propose_patch', title: 'Add greeting', body: 'Adds hello.ts' },
+                { type: 'set_labels', number: 1, add: ['not-allowed'] },
+              ],
+            }),
+            '```',
+          ].join('\n'),
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-autodiff',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      sandboxBackend: 'bwrap',
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      // 1. Legacy v1 RelayWelcome without capabilities -> MUST NOT emit job.round_ready
+      ws.receiveFromRelay({
+        _tag: 'RelayWelcome',
+        version: 1,
+        daemonId: 'daemon-autodiff',
+        pool: 'default',
+      })
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-autodiff-v1',
+          trustTier: 'trusted',
+          allowedOutputs: ['propose_patch'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-autodiff-v1' && f.event.type === 'job.completed'),
+      )
+      const v1Events = ws.sentFrames
+        .filter((f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> => f._tag === 'DaemonEvent' && f.jobId === 'job-autodiff-v1')
+        .map(f => f.event)
+      expect(v1Events.some(e => e.type === 'job.round_ready')).toBe(false)
+
+      // 2. Upgraded RelayWelcome advertising capabilities: ['round_ready'] -> emits job.round_ready
+      ws.receiveFromRelay({
+        _tag: 'RelayWelcome',
+        version: 1,
+        daemonId: 'daemon-autodiff',
+        pool: 'default',
+        capabilities: ['round_ready'],
+      })
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-autodiff-01',
+          trustTier: 'trusted',
+          allowedOutputs: ['propose_patch'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-autodiff-01' && f.event.type === 'job.completed'),
+      )
+
+      const jobEvents = ws.sentFrames
+        .filter((f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> => f._tag === 'DaemonEvent' && f.jobId === 'job-autodiff-01')
+        .map(f => f.event)
+
+      const patchEvent = jobEvents.find(e => e.type === 'job.proposal')
+      expect(patchEvent?.type).toBe('job.proposal')
+      if (patchEvent?.type === 'job.proposal' && patchEvent.proposal.type === 'propose_patch') {
+        expect(patchEvent.proposal.diff).toContain('diff --git a/hello.ts b/hello.ts')
+        expect(patchEvent.proposal.diff).toContain('+export const greeting = "hello"')
+        expect(patchEvent.proposal.diff).not.toContain('.pulld-ignore.txt')
+      }
+
+      const roundReady = jobEvents.find(e => e.type === 'job.round_ready')
+      expect(roundReady).toEqual({
+        type: 'job.round_ready',
+        round: 1,
+        proposalCount: 1,
+      })
+
+      const warningLog = jobEvents.find(e => e.type === 'agent.log' && e.stream === 'system' && e.summary.includes('Dropped 1 invalid proposal'))
+      expect(warningLog).toBeDefined()
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it('honors per-tool ToolDescriptor.timeoutMs in local tool broker instead of hardcoded default timeout', async () => {
+    const sockets: MockWebSocket[] = []
+    let observedStatus = 0
+    let observedBody = ''
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx: DriverRunContext) => {
+        const broker = ctx.toolBroker!
+        const body = JSON.stringify({ tool: 'fast-timeout-tool', args: {} })
+        if (broker.socketPath) {
+          const res = await new Promise<{ status: number, body: string }>((resolvePromise, rejectPromise) => {
+            const req = httpRequest({
+              socketPath: broker.socketPath,
+              path: '/call',
+              method: 'POST',
+              headers: {
+                'authorization': `Bearer ${broker.token}`,
+                'content-type': 'application/json',
+                'content-length': String(Buffer.byteLength(body, 'utf8')),
+              },
+            }, (r) => {
+              const chunks: Buffer[] = []
+              r.on('data', (chunk: Buffer) => chunks.push(chunk))
+              r.on('end', () => resolvePromise({ status: r.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }))
+            })
+            req.on('error', rejectPromise)
+            req.write(body)
+            req.end()
+          })
+          observedStatus = res.status
+          observedBody = res.body
+        }
+        else {
+          const res = await fetch(`${broker.url}/call`, {
+            method: 'POST',
+            headers: { 'authorization': `Bearer ${broker.token}`, 'content-type': 'application/json' },
+            body,
+          })
+          observedStatus = res.status
+          observedBody = await res.text()
+        }
+        return ok({ finalText: 'done', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-tool-timeout',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      toolCallTimeoutMs: 10_000,
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-tool-timeout-01',
+          trustTier: 'trusted',
+          allowedTools: ['fast-timeout-tool'],
+          toolDescriptors: [{ name: 'fast-timeout-tool', description: 'Fast tool.', timeoutMs: 80 }],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-tool-timeout-01' && f.event.type === 'job.completed'),
+      )
+
+      expect(observedStatus).toBe(504)
+      expect(observedBody).toContain('timed out after 80ms')
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
+  it('tracks failed Docker container removals after job cleanup and retries until removal succeeds', async () => {
+    const sockets: MockWebSocket[] = []
+    const removalCalls: string[] = []
+    let failInitialRemoval = true
+
+    const driver: AgentDriver = {
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
+      run: async (ctx) => {
+        // Trigger wrapCommand so prepareJobSandbox registers a Docker container ID.
+        ctx.sandbox.wrapCommand?.('codex', ['exec', '-'], {})
+        return ok({ finalText: 'done', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const logs: string[] = []
+    const retryStateDir = await mkdtemp(join(tmpdir(), 'pulld-daemon-retry-state-'))
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-docker-retry',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      sandboxBackend: 'docker',
+      dockerImage: 'custom/pulld:v1',
+      stateDir: retryStateDir,
+      containerCleanupRetryDelayMs: 25,
+      removeContainer: async (name) => {
+        removalCalls.push(name)
+        if (failInitialRemoval) {
+          failInitialRemoval = false
+          return false
+        }
+        return true
+      },
+      onLog: line => logs.push(line),
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-docker-retry-01',
+          backend: 'codex',
+          trustTier: 'trusted',
+          allowedOutputs: ['comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-docker-retry-01' && f.event.type === 'job.completed'),
+      )
+
+      // Initial cleanup failed, so the daemon schedules a retry and succeeds on attempt 2.
+      await waitFor(() => removalCalls.length >= 2)
+      expect(removalCalls).toHaveLength(2)
+      expect(removalCalls[0]).toBe(removalCalls[1])
+      expect(logs.some(line => line.includes('Scheduling retry to remove Docker container'))).toBe(true)
+    }
+    finally {
+      await handle.stop()
+      await rm(retryStateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves containers added concurrently while an earlier container cleanup retry pass is in flight', async () => {
+    const sockets: MockWebSocket[] = []
+    const attemptsByContainer = new Map<string, number>()
+    let releaseRetryA: (() => void) | undefined
+    let retryAStarted = false
+    const concurrentStateDir = await mkdtemp(join(tmpdir(), 'pulld-daemon-conc-state-'))
+
+    const driver: AgentDriver = {
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
+      run: async (ctx) => {
+        ctx.sandbox.wrapCommand?.('codex', ['exec', '-'], {})
+        return ok({ finalText: 'done', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-docker-concurrent-retry',
+      profile: { ...DEFAULT_DAEMON_PROFILE, concurrency: 2 },
+      drivers: [driver],
+      sandboxBackend: 'docker',
+      dockerImage: 'custom/pulld:v1',
+      stateDir: concurrentStateDir,
+      containerCleanupRetryDelayMs: 25,
+      removeContainer: async (name) => {
+        const count = (attemptsByContainer.get(name) ?? 0) + 1
+        attemptsByContainer.set(name, count)
+        if (count === 1)
+          return false
+        if (name.includes('job-conc-a') && count === 2) {
+          retryAStarted = true
+          await new Promise<void>((resolve) => {
+            releaseRetryA = resolve
+          })
+          return true
+        }
+        return true
+      },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      // Job A finishes and enters pendingContainerCleanups; wait until its retry pass is mid-await.
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-conc-a',
+          backend: 'codex',
+          trustTier: 'trusted',
+          allowedOutputs: ['comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => retryAStarted)
+
+      // While Job A's retry is in flight, Job B finishes and fails its initial removal.
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-conc-b',
+          backend: 'codex',
+          trustTier: 'trusted',
+          allowedOutputs: ['comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() =>
+        ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-conc-b' && f.event.type === 'job.completed'),
+      )
+
+      // Release Job A's in-flight retry; Job B must remain tracked and get retried to completion.
+      releaseRetryA?.()
+      await waitFor(() => {
+        const bKey = [...attemptsByContainer.keys()].find(k => k.includes('job-conc-b'))
+        return Boolean(bKey && (attemptsByContainer.get(bKey) ?? 0) >= 2)
+      })
+      const aKey = [...attemptsByContainer.keys()].find(k => k.includes('job-conc-a'))!
+      const bKey = [...attemptsByContainer.keys()].find(k => k.includes('job-conc-b'))!
+      expect(attemptsByContainer.get(aKey)).toBe(2)
+      expect(attemptsByContainer.get(bKey)).toBe(2)
+    }
+    finally {
+      await handle.stop()
+      await rm(concurrentStateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists unremoved Docker container IDs across daemon restarts and sweeps them on startup', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'pulld-daemon-persist-state-'))
+    const pendingFile = join(stateDir, 'pending-containers.json')
+    try {
+      // Run 1: container ID is persisted to 0600 JSON BEFORE launch (inside wrapCommand),
+      // and remains persisted across failed cleanup/shutdown.
+      const sockets1: MockWebSocket[] = []
+      let capturedContainerId = ''
+      let persistedBeforeLaunch: Array<{ containerId: string, ownerPid: number, daemonId: string }> = []
+      const driver: AgentDriver = {
+        id: 'codex',
+        probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
+        run: async (ctx) => {
+          const wrapped = ctx.sandbox.wrapCommand?.('codex', ['exec', '-'], {})
+          if (wrapped) {
+            capturedContainerId = wrapped.args[wrapped.args.indexOf('--name') + 1] ?? ''
+            // Must already be persisted on disk synchronously before spawn launches docker run.
+            if (existsSync(pendingFile))
+              persistedBeforeLaunch = JSON.parse(await readFile(pendingFile, 'utf8')) as Array<{ containerId: string, ownerPid: number, daemonId: string }>
+          }
+          return ok({ finalText: 'done', proposals: [] })
+        },
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }
+
+      const handle1 = startPulldDaemon({
+        relayUrl: 'https://relay.example.com/',
+        token: 'daemon-secret',
+        daemonId: 'daemon-persist-1',
+        profile: DEFAULT_DAEMON_PROFILE,
+        drivers: [driver],
+        sandboxBackend: 'docker',
+        dockerImage: 'custom/pulld:v1',
+        stateDir,
+        containerCleanupRetryDelayMs: 60_000,
+        removeContainer: async () => false,
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets1.push(ws)
+          return ws as unknown as WebSocket
+        },
+      })
+
+      const ws1 = sockets1[0]!
+      ws1.open()
+      await waitFor(() => ws1.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws1.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-persist-01',
+          backend: 'codex',
+          trustTier: 'trusted',
+          allowedOutputs: ['comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() =>
+        ws1.sentFrames.some(f => f._tag === 'DaemonEvent' && f.jobId === 'job-persist-01' && f.event.type === 'job.completed'),
+      )
+      await handle1.stop()
+
+      expect(capturedContainerId).toMatch(/^pulld-job-persist-01-/)
+      const expectedRecord = { containerId: capturedContainerId, ownerPid: process.pid, daemonId: 'daemon-persist-1' }
+      expect(persistedBeforeLaunch).toEqual([expectedRecord])
+      expect(existsSync(pendingFile)).toBe(true)
+      const fileStat = await stat(pendingFile)
+      expect(fileStat.mode & 0o777).toBe(0o600)
+      expect(JSON.parse(await readFile(pendingFile, 'utf8'))).toEqual([expectedRecord])
+      // Atomic rename leaves zero stray .tmp files behind in stateDir.
+      expect(await readdir(stateDir)).toEqual(['pending-containers.json'])
+
+      // Add an active sibling daemon container alongside the dead daemon's container:
+      // startup sweep must ONLY remove the dead PID's container and keep the live sibling's untouched.
+      const liveSiblingRecord = { containerId: 'pulld-live-sibling-1234', ownerPid: 11111, daemonId: 'daemon-sibling-live' }
+      const deadOwnerRecord = { containerId: capturedContainerId, ownerPid: 22222, daemonId: 'daemon-persist-1' }
+      await writeFile(pendingFile, `${JSON.stringify([liveSiblingRecord, deadOwnerRecord], null, 2)}\n`, { mode: 0o600 })
+
+      // Run 2: restarted daemon sweeps ONLY dead ownerPid (22222) and preserves live sibling (11111).
+      const swept: string[] = []
+      const handle2 = startPulldDaemon({
+        relayUrl: 'https://relay.example.com/',
+        token: 'daemon-secret',
+        daemonId: 'daemon-persist-2',
+        profile: DEFAULT_DAEMON_PROFILE,
+        drivers: [driver],
+        sandboxBackend: 'docker',
+        dockerImage: 'custom/pulld:v1',
+        stateDir,
+        isPidAlive: pid => pid === 11111,
+        removeContainer: async (name) => {
+          swept.push(name)
+          return true
+        },
+        createWebSocket: url => new MockWebSocket(url) as unknown as WebSocket,
+      })
+
+      try {
+        await waitFor(() => swept.includes(capturedContainerId))
+        expect(swept).toEqual([capturedContainerId])
+        expect(swept).not.toContain('pulld-live-sibling-1234')
+        expect(existsSync(pendingFile)).toBe(true)
+        expect(JSON.parse(await readFile(pendingFile, 'utf8'))).toEqual([liveSiblingRecord])
+      }
+      finally {
+        await handle2.stop()
+      }
+    }
+    finally {
+      await rm(stateDir, { recursive: true, force: true })
     }
   })
 

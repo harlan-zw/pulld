@@ -19,6 +19,7 @@ export const PROVIDER_MODEL_ENV_KEYS: Record<ConcreteAgentBackend, string> = {
   codex: 'PULLD_CODEX_MODEL',
   agy: 'PULLD_AGY_MODEL',
   opencode: 'PULLD_OPENCODE_MODEL',
+  http: 'PULLD_HTTP_MODEL',
 }
 
 export const PROVIDER_TIER_MODELS: Record<ConcreteAgentBackend, Record<ModelTier, string | undefined>> = {
@@ -38,6 +39,11 @@ export const PROVIDER_TIER_MODELS: Record<ConcreteAgentBackend, Record<ModelTier
     fast: undefined,
   },
   opencode: {
+    flagship: undefined,
+    standard: undefined,
+    fast: undefined,
+  },
+  http: {
     flagship: undefined,
     standard: undefined,
     fast: undefined,
