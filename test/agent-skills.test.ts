@@ -77,4 +77,33 @@ describe('loadOperatorSandboxContext and formatOperatorContextPrompt', () => {
     const formatted = formatOperatorContextPrompt(bigCtx)
     expect(formatted.length).toBeLessThan(20_000)
   })
+
+  it('rewrites projected skill paths to displayRoot when provided for Docker sandboxes', async () => {
+    const configDir = await makeTempDir()
+    const directSkillDir = join(configDir, 'skills', 'pull-request-summary')
+    const nestedSkillDir = join(configDir, 'skills', 'collection', 'clarity')
+    await mkdir(directSkillDir, { recursive: true })
+    await mkdir(nestedSkillDir, { recursive: true })
+
+    await writeFile(join(directSkillDir, 'SKILL.md'), '---\nname: pull-request-summary\ndescription: Drafts PR summaries.\n---\n', 'utf8')
+    await writeFile(join(nestedSkillDir, 'SKILL.md'), '---\nname: clarity\ndescription: Improves clarity.\n---\n', 'utf8')
+
+    const ctx = await loadOperatorSandboxContext(configDir, '/pulld/agent-config')
+    expect(ctx.skills).toEqual([
+      {
+        name: 'clarity',
+        description: 'Improves clarity.',
+        path: '/pulld/agent-config/skills/collection/clarity/SKILL.md',
+      },
+      {
+        name: 'pull-request-summary',
+        description: 'Drafts PR summaries.',
+        path: '/pulld/agent-config/skills/pull-request-summary/SKILL.md',
+      },
+    ])
+
+    const formatted = formatOperatorContextPrompt(ctx)
+    expect(formatted).toContain('/pulld/agent-config/skills/pull-request-summary/SKILL.md')
+    expect(formatted).not.toContain(configDir)
+  })
 })

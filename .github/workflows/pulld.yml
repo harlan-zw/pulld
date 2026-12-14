@@ -8,6 +8,11 @@ on:
         required: false
         default: ''
         type: string
+      pool:
+        description: Optional Pulld relay pool name for routing jobs to a dedicated daemon pool.
+        required: false
+        default: ''
+        type: string
       agent:
         description: Agent backend (auto, claude, codex, agy, or opencode).
         required: false
@@ -241,6 +246,7 @@ jobs:
           PULLD_BASE_REF: ${{ steps.pr_meta.outputs.base_ref }}
           GITHUB_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
           INPUT_RELAY_URL: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
+          INPUT_POOL: ${{ inputs.pool }}
           INPUT_AGENT: ${{ inputs.agent }}
           INPUT_MODEL: ${{ inputs.model }}
           INPUT_TRUST_TIER: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'workflow_run' || steps.pr_meta.outputs.is_fork == 'true' || (github.event_name == 'pull_request_review_comment' && github.event.pull_request.head.repo.full_name != github.repository)) && 'untrusted' || 'trusted' }}

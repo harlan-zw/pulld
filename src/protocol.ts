@@ -45,6 +45,7 @@ export const TOOL_ARG_NAME_PATTERN = /^[a-z0-9][\w-]{0,63}$/i
 export const TOOL_CALL_ID_PATTERN = /^[\w.:-]{1,128}$/
 
 export type TrustTier = 'untrusted' | 'trusted'
+export type ExecutionLane = 'review' | 'patch'
 export type HarnessIssueCategory = 'missing_file' | 'tool_failure' | 'credential' | 'sandbox' | 'config' | 'other'
 export type SafeOutputType = 'comment' | 'post_review' | 'reply_review_comment' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue' | 'enable_auto_merge' | 'triage_issue' | 'update_pr' | 'report_harness_issue'
 export type JobTrigger = 'pr_review' | 'issue_comment' | 'review_comment' | 'issue_opened' | 'ci_failure' | 'repair' | 'schedule' | 'post_release' | 'manual'
@@ -54,6 +55,14 @@ export type JobTerminalStatus = 'succeeded' | 'failed' | 'cancelled'
 export type JobState = 'queued' | 'running' | JobTerminalStatus
 
 export const VALID_TRUST_TIERS = new Set<TrustTier>(['untrusted', 'trusted'])
+export const VALID_EXECUTION_LANES = new Set<ExecutionLane>(['review', 'patch'])
+const PATCH_LANE_TRIGGERS = new Set<JobTrigger>([
+  'schedule',
+  'manual',
+  'post_release',
+  'ci_failure',
+  'repair',
+])
 export const VALID_HARNESS_ISSUE_CATEGORIES = new Set<HarnessIssueCategory>(['missing_file', 'tool_failure', 'credential', 'sandbox', 'config', 'other'])
 export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'reply_review_comment', 'set_labels', 'propose_patch', 'create_issue', 'upsert_issue', 'enable_auto_merge', 'triage_issue', 'update_pr', 'report_harness_issue'])
 export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'review_comment', 'issue_opened', 'ci_failure', 'repair', 'schedule', 'post_release', 'manual'])
@@ -341,6 +350,22 @@ export interface DaemonDriverStatus {
   trustTiers?: TrustTier[]
 }
 
+export interface DaemonLaneLimits {
+  review?: number
+  patch?: number
+}
+
+export function resolveJobLane(
+  job: Pick<JobSpec, 'trustTier' | 'trigger' | 'allowedOutputs'>,
+): ExecutionLane {
+  // Hard security invariant: untrusted jobs never enter the patch lane.
+  if (job.trustTier !== 'trusted')
+    return 'review'
+  if (PATCH_LANE_TRIGGERS.has(job.trigger) || job.allowedOutputs.includes('propose_patch'))
+    return 'patch'
+  return 'review'
+}
+
 export interface DaemonStatus {
   daemonId: string
   hostname?: string
@@ -414,6 +439,8 @@ export type DaemonToRelayFrame
     priority?: number
     tags?: string[]
     repos?: string[]
+    /** Optional per-lane concurrency caps advertised by the daemon. */
+    laneLimits?: DaemonLaneLimits
   }
   | {
     _tag: 'DaemonDrain'
@@ -423,6 +450,8 @@ export type DaemonToRelayFrame
     _tag: 'DaemonJobRejected'
     jobId: string
     reason: 'draining' | 'at_capacity'
+    /** Optional lane that is at capacity so the relay backs off only that lane. */
+    lane?: ExecutionLane
   }
   | {
     _tag: 'DaemonEvent'
@@ -1717,6 +1746,23 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         }
         activeJobTokens = parsedTokens
       }
+      let laneLimits: DaemonLaneLimits | undefined
+      if (raw.laneLimits !== undefined) {
+        if (!isPlainObject(raw.laneLimits))
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello laneLimits.' })
+        const parsedLaneLimits: DaemonLaneLimits = {}
+        for (const [laneKey, limitVal] of Object.entries(raw.laneLimits)) {
+          if (!VALID_EXECUTION_LANES.has(laneKey as ExecutionLane))
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello laneLimits key.' })
+          if (limitVal === undefined)
+            continue
+          if (!isPositiveInt(limitVal, 64))
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello laneLimits value.' })
+          parsedLaneLimits[laneKey as ExecutionLane] = limitVal
+        }
+        if (parsedLaneLimits.review !== undefined || parsedLaneLimits.patch !== undefined)
+          laneLimits = parsedLaneLimits
+      }
       return ok({
         _tag: 'DaemonHello',
         version: 1,
@@ -1732,6 +1778,7 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         ...(priority !== undefined ? { priority } : {}),
         ...(tags !== undefined ? { tags } : {}),
         ...(repos !== undefined ? { repos } : {}),
+        ...(laneLimits !== undefined ? { laneLimits } : {}),
       })
     }
     case 'DaemonDrain': {
@@ -1747,10 +1794,13 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         return err({ _tag: 'Configuration', message: 'Invalid DaemonJobRejected jobId.' })
       if (raw.reason !== 'draining' && raw.reason !== 'at_capacity')
         return err({ _tag: 'Configuration', message: 'Invalid DaemonJobRejected reason.' })
+      if (raw.lane !== undefined && (typeof raw.lane !== 'string' || !VALID_EXECUTION_LANES.has(raw.lane as ExecutionLane)))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonJobRejected lane.' })
       return ok({
         _tag: 'DaemonJobRejected',
         jobId: raw.jobId,
         reason: raw.reason,
+        ...(raw.lane !== undefined ? { lane: raw.lane as ExecutionLane } : {}),
       })
     }
     case 'DaemonEvent': {

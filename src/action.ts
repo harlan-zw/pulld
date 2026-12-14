@@ -129,6 +129,7 @@ import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
 import { evaluateCveDependencyFastTrack, mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
+import { POOL_NAME_PATTERN } from './profile.ts'
 import { createProgressProjector, DEFAULT_PROGRESS_MIN_INTERVAL_MS } from './progress.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -227,6 +228,8 @@ export interface AgentTraceEntry {
 
 export interface RunActionOptions {
   relayUrl: string
+  /** Optional relay pool name forwarded via `x-pulld-pool` header and `?pool=` WS query param. */
+  pool?: string
   repository: string
   headSha: string
   prompt?: string
@@ -236,7 +239,6 @@ export interface RunActionOptions {
   agent?: AgentBackend
   model?: string
   modelTier?: ModelTier
-  pool?: string
   allowedOutputs?: readonly SafeOutputType[]
   allowedTools?: readonly string[]
   toolFiles?: readonly string[]
@@ -327,10 +329,31 @@ export interface AutoRepairRunSummary {
   verifyRounds: VerifyRoundSummary[]
 }
 
+export interface DeferredCompletionInfo {
+  reason: string
+  summary: string
+}
+
+const DEFERRED_COMPLETION_MESSAGE_RE = /^\[pulld:deferred:([\w-]+)\]\s*(\S[\s\S]*)$/i
+
+export function parseDeferredCompletionMessage(message: string | undefined): DeferredCompletionInfo | null {
+  if (!message)
+    return null
+  const match = DEFERRED_COMPLETION_MESSAGE_RE.exec(message.trim())
+  if (!match)
+    return null
+  const reason = match[1]!.toLowerCase()
+  const summary = match[2]!.trim()
+  if (!reason || !summary)
+    return null
+  return { reason, summary }
+}
+
 export interface ActionRunResult {
   jobId: string
   status: JobTerminalStatus | 'neutral'
-  neutralReason?: 'daemon_offline' | 'daemon_busy' | 'relay_unconfigured' | 'no_op'
+  neutralReason?: 'daemon_offline' | 'daemon_busy' | 'relay_unconfigured' | 'no_op' | 'deferred'
+  deferredReason?: string
   backend?: ConcreteAgentBackend
   model?: string
   message?: string
@@ -744,6 +767,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const wsBaseResult = toWebSocketBase(relayBase)
   if (wsBaseResult._tag === 'Err')
     return wsBaseResult
+
+  const rawPool = options.pool?.trim()
+  let effectivePool: string | undefined
+  if (rawPool !== undefined && rawPool.length > 0) {
+    if (!POOL_NAME_PATTERN.test(rawPool))
+      return err({ _tag: 'Configuration', message: 'Invalid pool name. Use 1 to 64 letters, digits, dots, underscores, or hyphens.' })
+    effectivePool = rawPool
+  }
 
   if (options.priority !== undefined && (!Number.isSafeInteger(options.priority) || options.priority < -1000 || options.priority > 1000))
     return err({ _tag: 'Configuration', message: 'priority must be an integer between -1000 and 1000.' })
@@ -3167,16 +3198,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     relayAuthToken = oidc.value
   }
 
-  const normalizedPool = options.pool?.trim() || undefined
-  if (normalizedPool !== undefined && !/^[\w.-]{1,64}$/.test(normalizedPool)) {
-    const message = 'Invalid pool name. Use 1 to 64 letters, digits, dots, underscores, or hyphens.'
-    await cleanupPreFlightFailure('⚪ **Error** · invalid relay pool configuration', 'Review failed', message)
-    return err({ _tag: 'Configuration', message })
-  }
-
   const relayHeaders: Record<string, string> = {
     ...(relayAuthToken ? { authorization: `Bearer ${relayAuthToken}` } : {}),
-    ...(normalizedPool ? { 'x-pulld-pool': normalizedPool } : {}),
+    ...(effectivePool ? { 'x-pulld-pool': effectivePool } : {}),
   }
   addActionPrivateDetail(relayAuthToken)
 
@@ -3268,7 +3292,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // 3. Register job via POST /v1/jobs.
   const maxToolCalls = options.maxToolCalls ?? 20
-  const defaultRoutineTools = resolvedAllowedTools === undefined && routineName
+  const defaultRoutineTools = resolvedAllowedTools === undefined && !automationScript && routineName
     ? getDefaultMonitorAllowedTools(routineName)
     : undefined
   let allowedTools = clampAllowedToolsForTrustTier(resolvedAllowedTools ?? defaultRoutineTools, trustTier)
@@ -4358,13 +4382,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         jobId: effectiveJobId,
         afterSeq: String(lastSeq),
         cancelOnDisconnect: '1',
-        ...(normalizedPool ? { pool: normalizedPool } : {}),
+        ...(effectivePool ? { pool: effectivePool } : {}),
       })
 
       const wsUrl = `${wsBaseResult.value}/ws/client?${params.toString()}`
       const wsHeaders: Record<string, string> = {
         ...(relayAuthToken ? { authorization: `Bearer ${relayAuthToken}` } : {}),
-        ...(normalizedPool ? { 'x-pulld-pool': normalizedPool } : {}),
+        ...(effectivePool ? { 'x-pulld-pool': effectivePool } : {}),
       }
       const socket = Object.keys(wsHeaders).length > 0
         ? createWs(wsUrl, { headers: wsHeaders })
@@ -4565,6 +4589,34 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   const finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'
 
+  if (finalStatus === 'cancelled') {
+    const deferredInfo = parseDeferredCompletionMessage(terminalMessage)
+    if (deferredInfo) {
+      await cleanupPreFlightFailure(
+        `⚪ **Deferred** · ${deferredInfo.summary}`,
+        `Deferred (${deferredInfo.reason})`,
+        deferredInfo.summary,
+      )
+      const neutral: ActionRunResult = {
+        jobId: effectiveJobId,
+        status: 'neutral',
+        neutralReason: 'deferred',
+        deferredReason: deferredInfo.reason,
+        ...(backend ? { backend } : {}),
+        ...(model ? { model } : {}),
+        message: deferredInfo.summary,
+        ...(terminalUsage ? { usage: terminalUsage } : {}),
+        verifyRounds,
+        proposals: [],
+        published: [],
+        shouldFail: false,
+      }
+      log(`[pulld] system: Job deferred (${deferredInfo.reason}): ${deferredInfo.summary}. Exiting neutrally.`)
+      await writeSummaryIfConfigured(options.summaryPath, neutral, agentTrace)
+      return ok(neutral)
+    }
+  }
+
   // Issue-to-PR implementation drift guard: force draft PR if diff risk dropped sharply from triaged ease.
   if (finalStatus === 'succeeded' && effectiveIssueNumber !== undefined && hasGitHubAuth && finalProposals.some(p => p.type === 'propose_patch')) {
     const easeRes = await fetchIssueTriageEase(repoPath, effectiveIssueNumber, trustOptions, githubHelper)
@@ -4736,6 +4788,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         const securityExpectedBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
         const securityRes = await runAction({
           relayUrl: options.relayUrl,
+          ...(effectivePool ? { pool: effectivePool } : {}),
           repository: options.repository,
           headSha: options.headSha,
           prompt: `${pendingSecurityPass.prompt}\n\nEmit a structured post_review proposal containing only concrete, verifiable security findings (or an empty findings array if no security vulnerability exists).`,
@@ -4743,7 +4796,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           trustTier,
           agent: effectiveAgent,
           ...(effectiveModel ? { model: effectiveModel } : {}),
-          ...(normalizedPool ? { pool: normalizedPool } : {}),
           allowedOutputs: ['post_review', 'comment'],
           ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
           ...(securityExpectedBaseSha ? { expectedBaseSha: securityExpectedBaseSha } : {}),
@@ -5328,6 +5380,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       const repairRes = await runAction({
         relayUrl: options.relayUrl,
+        ...(effectivePool ? { pool: effectivePool } : {}),
         repository: options.repository,
         headSha: options.headSha,
         prompt: repairPrompt,
@@ -5335,7 +5388,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         trustTier: 'trusted',
         agent: effectiveAgent,
         ...(effectiveModel ? { model: effectiveModel } : {}),
-        ...(normalizedPool ? { pool: normalizedPool } : {}),
         allowedOutputs: repairAllowedOutputs,
         ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
         prNumber: autoRepairHandoff.prNumber,
@@ -6144,8 +6196,8 @@ export async function runActionFromEnv(
       return err({ _tag: 'Configuration', message: `Unsupported model-tier: "${rawModelTier}". Expected flagship, standard, or fast.` })
     modelTier = rawModelTier as ModelTier
   }
-  const pool = overrides.pool ?? (env.INPUT_POOL?.trim() || undefined)
-  if (pool !== undefined && !/^[\w.-]{1,64}$/.test(pool))
+  const pool = overrides.pool !== undefined ? overrides.pool : (env.INPUT_POOL?.trim() || undefined)
+  if (pool !== undefined && pool.trim().length > 0 && !POOL_NAME_PATTERN.test(pool.trim()))
     return err({ _tag: 'Configuration', message: 'Invalid pool name. Use 1 to 64 letters, digits, dots, underscores, or hyphens.' })
   let maxToolCalls = overrides.maxToolCalls
   const rawMaxToolCalls = env.INPUT_MAX_TOOL_CALLS?.trim()
@@ -6285,6 +6337,7 @@ export async function runActionFromEnv(
   return runAction({
     ...overrides,
     relayUrl,
+    ...(pool !== undefined ? { pool } : {}),
     repository,
     headSha,
     prompt,
@@ -6320,7 +6373,6 @@ export async function runActionFromEnv(
     ...(baseRefIsLiteralBranch !== undefined ? { baseRefIsLiteralBranch } : {}),
     ...(model ? { model } : {}),
     ...(modelTier ? { modelTier } : {}),
-    ...(pool ? { pool } : {}),
     ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
     ...(verifyCommand ? { verifyCommand } : {}),
     ...(lazyVerifyDeps ? { lazyVerifyDeps: true } : {}),
