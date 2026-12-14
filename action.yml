@@ -130,6 +130,10 @@ inputs:
     description: Optional HTTPS URL to an AI open-source policy linked in Pulld comment footers.
     required: false
     default: ''
+  license-key:
+    description: Optional offline Ed25519 Pulld license key (pulld_lic_v1) for white-label review footers.
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -183,6 +187,7 @@ runs:
         INPUT_AUTOMATION_SCRIPT: ${{ inputs.automation-script }}
         INPUT_ROUTINE: ${{ inputs.routine }}
         INPUT_AI_POLICY_URL: ${{ inputs.ai-policy-url }}
+        INPUT_LICENSE_KEY: ${{ inputs.license-key }}
       run: |
         set -euo pipefail
         node "${ACTION_PATH}/dist/action.mjs"

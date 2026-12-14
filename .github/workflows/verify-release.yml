@@ -100,6 +100,12 @@ on:
       github-token:
         description: Optional GitHub token override (defaults to GITHUB_TOKEN).
         required: false
+      license-key:
+        description: Optional offline Ed25519 Pulld license key for white-label review footers.
+        required: false
+      PULLD_LICENSE_KEY:
+        description: Optional repository or organization Pulld license key fallback (used with secrets inherit).
+        required: false
 
 jobs:
   verify-release:
@@ -287,6 +293,7 @@ jobs:
           INPUT_BOT_EMAIL: ${{ inputs.bot-email }}
           INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
           INPUT_METADATA_JSON: ${{ inputs.metadata-json }}
+          INPUT_LICENSE_KEY: ${{ secrets.license-key || secrets.PULLD_LICENSE_KEY }}
         run: |
           set -euo pipefail
           BUNDLE_PATH="${RUNNER_TEMP}/pulld-action/dist/action.mjs"

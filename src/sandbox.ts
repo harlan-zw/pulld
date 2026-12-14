@@ -731,6 +731,9 @@ function collectPermittedToolRoBinds(
           && isPermittedHostPath(parentDir)
         ) {
           candidates.push(join(parentDir, 'package.json'))
+          const runtimeDist = join(parentDir, 'dist')
+          if (basename(realDir) === 'bin' && existsSync(runtimeDist))
+            candidates.push(runtimeDist)
           const runtimeNodeModules = join(parentDir, 'node_modules')
           if (existsSync(runtimeNodeModules))
             candidates.push(runtimeNodeModules)

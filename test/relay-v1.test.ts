@@ -428,7 +428,7 @@ describe('cloudflare DO Relay v1', () => {
       ],
     })
     expect(daemon.frames()).toEqual([
-      { _tag: 'RelayWelcome', version: 1, daemonId: 'daemon-1', pool: 'default' },
+      { _tag: 'RelayWelcome', version: 1, daemonId: 'daemon-1', pool: 'default', capabilities: ['round_ready'] },
     ])
 
     const connectedHealth = await h.fetch('/health')
@@ -1238,7 +1238,7 @@ describe('cloudflare DO Relay v1', () => {
       token: daemonToken,
     })
     expect(goodDaemon.frames()).toEqual([
-      { _tag: 'RelayWelcome', version: 1, daemonId: 'daemon-token-1', pool: 'default' },
+      { _tag: 'RelayWelcome', version: 1, daemonId: 'daemon-token-1', pool: 'default', capabilities: ['round_ready'] },
     ])
 
     const psRes = await h.fetch('/v1/ps', {
@@ -2562,6 +2562,94 @@ describe('cloudflare DO Relay v1', () => {
       round: 1,
       passed: false,
       retryable: false,
+    })
+  })
+
+  it('advertises round_ready in RelayWelcome and streams + replays job.round_ready to subscribed clients', async () => {
+    const h = await createRelayHarness()
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-round-ready-1',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+
+    const welcome = daemon.frames().find(f => f._tag === 'RelayWelcome')
+    expect(welcome).toMatchObject({
+      _tag: 'RelayWelcome',
+      daemonId: 'daemon-round-ready-1',
+      capabilities: ['round_ready'],
+    })
+
+    const createRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(makeJobSpec({ id: 'job_round_ready_stream' })),
+    })
+    expect(createRes.status).toBe(201)
+
+    const liveClient = await h.connectClient('/ws/client?jobId=job_round_ready_stream', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
+    expect(liveClient.res.status).toBe(101)
+
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_round_ready_stream',
+      event: {
+        type: 'job.claimed',
+        daemonId: 'daemon-round-ready-1',
+        backend: 'claude',
+      },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_round_ready_stream',
+      event: {
+        type: 'job.proposal',
+        round: 1,
+        proposal: {
+          type: 'propose_patch',
+          title: 'Fix bug',
+          summary: 'Minimal fix.',
+          diff: 'diff --git a/a.ts b/a.ts\n',
+        },
+      },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_round_ready_stream',
+      event: {
+        type: 'job.round_ready',
+        round: 1,
+        proposalCount: 1,
+      },
+    })
+
+    const liveEvents = liveClient.frames!()
+      .filter((f): f is Extract<RelayToClientFrame, { _tag: 'RelayEvent' }> => f._tag === 'RelayEvent')
+      .map(f => f.event)
+    const roundReadyLive = liveEvents.find(e => e.type === 'job.round_ready')
+    expect(roundReadyLive).toMatchObject({
+      type: 'job.round_ready',
+      round: 1,
+      proposalCount: 1,
+    })
+
+    // Reconnecting client with afterSeq=0 also receives job.round_ready from SQLite event replay.
+    const replayClient = await h.connectClient('/ws/client?jobId=job_round_ready_stream&afterSeq=0', {
+      authorization: `Bearer ${BRIDGE_SECRET}`,
+    })
+    expect(replayClient.res.status).toBe(101)
+    const replayEvents = replayClient.frames!()
+      .filter((f): f is Extract<RelayToClientFrame, { _tag: 'RelayEvent' }> => f._tag === 'RelayEvent')
+      .map(f => f.event)
+    expect(replayEvents.find(e => e.type === 'job.round_ready')).toMatchObject({
+      type: 'job.round_ready',
+      round: 1,
+      proposalCount: 1,
     })
   })
 })

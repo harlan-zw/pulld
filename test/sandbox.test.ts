@@ -449,6 +449,76 @@ describe('buildBwrapCommand', () => {
       await rm(tempRoot, { recursive: true, force: true })
     }
   })
+
+  it('mounts sibling dist directory read-only when PATH pulld symlinks to bin/pulld.mjs (Docker image layout)', async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), 'pulld-bwrap-docker-cli-'))
+    const workspaceDir = join(tempRoot, 'workspace')
+    const agentConfigDir = join(tempRoot, 'agent-config')
+    const binDir = join(tempRoot, 'usr-local-bin')
+    const appRoot = join(tempRoot, 'app')
+    const appBinDir = join(appRoot, 'bin')
+    const appDistDir = join(appRoot, 'dist')
+    const appNodeModulesDir = join(appRoot, 'node_modules')
+    const sockFile = join(tempRoot, 'tool-broker.sock')
+
+    await mkdir(workspaceDir, { recursive: true })
+    await mkdir(agentConfigDir, { recursive: true })
+    await mkdir(binDir, { recursive: true })
+    await mkdir(appBinDir, { recursive: true })
+    await mkdir(appDistDir, { recursive: true })
+    await mkdir(appNodeModulesDir, { recursive: true })
+    await writeFile(join(appRoot, 'package.json'), '{"name":"pulldemon","type":"module"}\n', 'utf8')
+    const launcher = join(appBinDir, 'pulld.mjs')
+    await writeFile(launcher, '#!/usr/bin/env node\nimport { runCliMain } from "../dist/cli.mjs"\nvoid runCliMain()\n', 'utf8')
+    await chmod(launcher, 0o755)
+    await writeFile(join(appDistDir, 'cli.mjs'), 'export function runCliMain() {}\n', 'utf8')
+    await symlink(launcher, join(binDir, 'pulld'))
+    await writeFile(sockFile, '', 'utf8')
+
+    try {
+      const wrapped = buildBwrapCommand(
+        {
+          workspaceDir,
+          agentConfigDir,
+          trustTier: 'trusted',
+        },
+        'pulld',
+        ['tool', 'list'],
+        {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          PULLD_TOOL_SOCKET: sockFile,
+        },
+      )
+
+      for (const expectedRoPath of [appBinDir, appDistDir, join(appRoot, 'package.json'), appNodeModulesDir]) {
+        const idx = wrapped.args.indexOf(expectedRoPath)
+        expect(idx, `expected --ro-bind for ${expectedRoPath}`).toBeGreaterThan(0)
+        expect(wrapped.args[idx - 1]).toBe('--ro-bind')
+      }
+
+      // Never mount the whole app root directory itself.
+      expect(wrapped.args).not.toContain(appRoot)
+
+      // Without tool broker env vars, do not mount launcher runtime paths.
+      const withoutBroker = buildBwrapCommand(
+        {
+          workspaceDir,
+          agentConfigDir,
+          trustTier: 'untrusted',
+        },
+        'pulld',
+        ['--version'],
+        {
+          PATH: `${binDir}:/usr/bin:/bin`,
+        },
+      )
+      expect(withoutBroker.args).not.toContain(appBinDir)
+      expect(withoutBroker.args).not.toContain(appDistDir)
+    }
+    finally {
+      await rm(tempRoot, { recursive: true, force: true })
+    }
+  })
 })
 
 function createSyntheticTarGz(entries: ReadonlyArray<{ name: string, content?: string, typeFlag?: string, linkName?: string }>): Buffer {

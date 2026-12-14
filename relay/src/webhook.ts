@@ -22,6 +22,7 @@ import {
 } from '../../src/advisory/index.ts'
 import { createGitHubAppAuth, githubId, githubObject, parseRepositoryName } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
+import { resolvePulldLicense } from '../../src/license.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
 import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
@@ -60,6 +61,8 @@ export interface WebhookEnvLike {
   PULLD_GITHUB_API_URL?: string
   PULLD_CODELOAD_BASE_URL?: string
   PULLD_EXEC_WORKFLOW_FILE?: string
+  PULLD_LICENSE_KEY?: string
+  PULLD_LICENSE_PUBLIC_KEY?: string
 }
 
 export interface LazySnapshotRegistration {
@@ -684,6 +687,7 @@ interface EffectiveWebhookPolicy {
   autoMergeEnabled: boolean
   policy: ReviewPolicy
   protectedPaths: string[]
+  licenseKey?: string
 }
 
 async function resolveEffectiveWebhookPolicy(
@@ -716,6 +720,7 @@ async function resolveEffectiveWebhookPolicy(
     autoMergeEnabled: resolved.value.autoMerge === true,
     policy: resolved.value.policy,
     protectedPaths: [...(resolved.value.protectedPaths ?? [])],
+    ...(resolved.value.licenseKey ? { licenseKey: resolved.value.licenseKey } : {}),
   }
 }
 
@@ -1927,6 +1932,8 @@ export async function publishWebhookJobOutputs(options: {
   message?: string
   appAuth: GitHubAppAuth
   autoMergePaused: boolean
+  licenseKey?: string
+  licensePublicKeyPem?: string
   apiUrl?: string
   fetch?: typeof globalThis.fetch
 }): Promise<Result<PublishedOutput[], TaskFailure>> {
@@ -2069,10 +2076,23 @@ export async function publishWebhookJobOutputs(options: {
     ...(options.record.issueNumber !== undefined ? [options.record.issueNumber] : []),
   ]
 
+  const resolvedLicense = resolvePulldLicense({
+    ...(options.licenseKey ? { envKey: options.licenseKey } : {}),
+    ...(effectivePolicy.valid && effectivePolicy.licenseKey ? { repoConfigKey: effectivePolicy.licenseKey } : {}),
+    ...(options.licensePublicKeyPem ? { envPublicKeyPem: options.licensePublicKeyPem } : {}),
+  })
+  const privateDetails = [
+    ...(options.licenseKey?.trim() ? [options.licenseKey.trim()] : []),
+    ...(effectivePolicy.valid && effectivePolicy.licenseKey ? [effectivePolicy.licenseKey] : []),
+  ]
+
   const publisherOptions: SafePublisherOptions = {
     repository: options.record.repo,
     allowedOutputs: [...allowedSet],
     appAuth: options.appAuth,
+    ...(resolvedLicense.valid ? { hideBranding: true } : {}),
+    ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
+    ...(privateDetails.length > 0 ? { privateDetails } : {}),
     ...(allowedTargetNumbers.length > 0 ? { allowedTargetNumbers } : {}),
     ...(options.record.baseRef ? { baseRef: options.record.baseRef, baseRefIsLiteralBranch: true } : {}),
     ...(options.record.baseSha ? { baseSha: options.record.baseSha, reviewedBaseSha: options.record.baseSha } : {}),
