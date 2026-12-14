@@ -309,6 +309,7 @@ export type JobEventPayload
     round: number
     passed: boolean
     outputTail: string
+    retryable?: boolean
   }
   | {
     type: 'job.completed'
@@ -435,6 +436,7 @@ export type RelayToDaemonFrame
     round: number
     passed: boolean
     outputTail: string
+    retryable?: boolean
   }
   | ToolResultFrame
   | {
@@ -467,6 +469,7 @@ export type ClientToRelayFrame
     round: number
     passed: boolean
     outputTail: string
+    retryable?: boolean
   }
   | ToolResultFrame
   | {
@@ -1522,7 +1525,17 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
     case 'job.verify_result': {
       if (!isPositiveInt(raw.round, 20) || typeof raw.passed !== 'boolean' || typeof raw.outputTail !== 'string' || raw.outputTail.length > MAX_VERIFY_OUTPUT_CHARS)
         return err({ _tag: 'Configuration', message: 'Invalid job.verify_result event.' })
-      return ok({ type: 'job.verify_result', round: raw.round, passed: raw.passed, outputTail: raw.outputTail })
+      if (raw.retryable !== undefined && typeof raw.retryable !== 'boolean')
+        return err({ _tag: 'Configuration', message: 'job.verify_result retryable must be boolean.' })
+      if (raw.passed && raw.retryable === false)
+        return err({ _tag: 'Configuration', message: 'job.verify_result cannot set retryable: false when passed is true.' })
+      return ok({
+        type: 'job.verify_result',
+        round: raw.round,
+        passed: raw.passed,
+        outputTail: raw.outputTail,
+        ...(raw.retryable !== undefined ? { retryable: raw.retryable } : {}),
+      })
     }
     case 'job.completed': {
       if (raw.status !== 'succeeded' && raw.status !== 'failed' && raw.status !== 'cancelled')
@@ -1677,12 +1690,17 @@ export function parseClientFrame(raw: unknown): Result<ClientToRelayFrame, TaskF
     case 'ClientVerifyResult': {
       if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId) || !isPositiveInt(raw.round, 20) || typeof raw.passed !== 'boolean' || typeof raw.outputTail !== 'string' || raw.outputTail.length > MAX_VERIFY_OUTPUT_CHARS)
         return err({ _tag: 'Configuration', message: 'Invalid ClientVerifyResult frame.' })
+      if (raw.retryable !== undefined && typeof raw.retryable !== 'boolean')
+        return err({ _tag: 'Configuration', message: 'ClientVerifyResult retryable must be boolean.' })
+      if (raw.passed && raw.retryable === false)
+        return err({ _tag: 'Configuration', message: 'ClientVerifyResult cannot set retryable: false when passed is true.' })
       return ok({
         _tag: 'ClientVerifyResult',
         jobId: raw.jobId,
         round: raw.round,
         passed: raw.passed,
         outputTail: raw.outputTail,
+        ...(raw.retryable !== undefined ? { retryable: raw.retryable } : {}),
       })
     }
     case 'ClientCancel': {

@@ -3416,17 +3416,24 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const seenDirectPushPrNumbers = new Set<number>()
     const seenDestinationBranches = new Set<string>()
     const resolvedBatch: PatchProposal[] = []
-    const failVerifyRound = (message: string): void => {
+    const failVerifyRound = (message: string, failOpts?: { retryable?: boolean }): void => {
       const outputTail = truncateOutput(scrubToolText(message, currentScrubOpts()), MAX_VERIFY_OUTPUT_CHARS)
       patchVerified = false
       verifiedPatchProposals = []
       verifiedBaseCommits.clear()
       verifiedExpectedBaseBranches.clear()
       verifyRounds.push({ round, passed: false, outputTail })
-      sendFrame({ _tag: 'ClientVerifyResult', jobId: effectiveJobId, round, passed: false, outputTail }, { queueIfDisconnected: true })
+      sendFrame({
+        _tag: 'ClientVerifyResult',
+        jobId: effectiveJobId,
+        round,
+        passed: false,
+        outputTail,
+        ...(failOpts?.retryable === false ? { retryable: false } : {}),
+      }, { queueIfDisconnected: true })
     }
     if (basePolicyUnverifiedReason) {
-      failVerifyRound(`Blocked by unverified repository policy: ${basePolicyUnverifiedReason}`)
+      failVerifyRound(`Blocked by unverified repository policy: ${basePolicyUnverifiedReason}`, { retryable: false })
       return
     }
     const batchPatchPolicy = await resolvePatchPathsBasePolicy(batch.map(patch => patch.diff))
@@ -3465,28 +3472,29 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             return
           }
           const prObj = githubObject(targetPrRes.value.data)
+          const pinnedTargetNonRetryable = options.requirePatchTargetPrNumber !== undefined ? { retryable: false } : undefined
           if (!prObj || prObj.state !== 'open') {
-            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} is not open.`)
+            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} is not open.`, pinnedTargetNonRetryable)
             return
           }
           const headObj = githubObject(prObj.head)
           const headRepoObj = githubObject(headObj?.repo)
           const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
           if (headRepoFullName.toLowerCase() !== options.repository.toLowerCase()) {
-            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} is from a fork and cannot be pushed to directly.`)
+            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} is from a fork and cannot be pushed to directly.`, pinnedTargetNonRetryable)
             return
           }
           const targetHeadRef = typeof headObj?.ref === 'string' && isValidGitBranchRef(headObj.ref.trim())
             ? headObj.ref.trim()
             : undefined
           if (!targetHeadRef) {
-            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} did not return a valid head branch ref.`)
+            failVerifyRound(`Target PR #${rawPatch.targetPrNumber} did not return a valid head branch ref.`, pinnedTargetNonRetryable)
             return
           }
           if (options.requirePatchTargetPrNumber !== undefined) {
             const targetHeadSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : ''
             if (!targetHeadSha || targetHeadSha.toLowerCase() !== options.headSha.toLowerCase()) {
-              failVerifyRound(`Target PR #${rawPatch.targetPrNumber} head moved from reviewed commit ${options.headSha.slice(0, 7)}; aborting automatic repair.`)
+              failVerifyRound(`Target PR #${rawPatch.targetPrNumber} head moved from reviewed commit ${options.headSha.slice(0, 7)}; aborting automatic repair.`, { retryable: false })
               return
             }
             batchPinnedBaseCommits.set(targetHeadRef, targetHeadSha)
@@ -3552,7 +3560,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     for (let i = 0; i < resolvedBatch.length; i++) {
       if (basePolicyUnverifiedReason) {
-        failVerifyRound(`Blocked by unverified repository policy: ${basePolicyUnverifiedReason}`)
+        failVerifyRound(`Blocked by unverified repository policy: ${basePolicyUnverifiedReason}`, { retryable: false })
         return
       }
       const patch = resolvedBatch[i]!
@@ -3582,21 +3590,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
 
       if (!options.workspaceDir) {
-        const outputTail = truncateOutput(
-          scrubToolText('Cannot run verify command without workspaceDir.', currentScrubOpts()),
-          MAX_VERIFY_OUTPUT_CHARS,
-        )
-        patchVerified = false
-        verifiedPatchProposals = []
-        verifiedBaseCommits.clear()
-        verifyRounds.push({ round, passed: false, outputTail })
-        sendFrame({
-          _tag: 'ClientVerifyResult',
-          jobId: effectiveJobId,
-          round,
-          passed: false,
-          outputTail,
-        }, { queueIfDisconnected: true })
+        failVerifyRound('Cannot run verify command without workspaceDir.', { retryable: false })
         return
       }
 
