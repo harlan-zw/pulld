@@ -1345,12 +1345,13 @@ export function createBuiltinReadTools(): AnyPulldTool[] {
       if (githubRepo) {
         const [owner, repo] = githubRepo.split('/')
         const ghUrl = `https://api.github.com/repos/${encodeURIComponent(owner!)}/${encodeURIComponent(repo!)}/releases?per_page=30`
+        const isSameRepo = githubRepo.toLowerCase() === ctx.repository.trim().toLowerCase()
         const ghRes = await fetchAllowlistedJson({
           url: ghUrl,
           fetchFn,
           maxBytes: MAX_GITHUB_RELEASES_BYTES,
           accept: 'application/vnd.github+json',
-          ...(ctx.githubToken ? { githubToken: ctx.githubToken } : {}),
+          ...(isSameRepo && ctx.githubToken ? { githubToken: ctx.githubToken } : {}),
           signal: ctx.signal,
         })
         if (ghRes._tag === 'Err') {

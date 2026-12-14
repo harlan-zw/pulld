@@ -37,23 +37,40 @@ permissions:
   actions: read
 
 jobs:
-  native-monitors:
-    strategy:
-      fail-fast: false
-      matrix:
-        monitor:
-          - ci-review
-          - dependency-updates
-          - eval-review
+  ci-review:
     if: >-
-      (github.event_name == 'workflow_dispatch' && (inputs.monitor == 'all' || inputs.monitor == matrix.monitor)) ||
-      (github.event_name == 'schedule' && ((github.event.schedule == '0 7 * * *' && matrix.monitor == 'ci-review') || (github.event.schedule == '0 9 * * 1' && matrix.monitor != 'ci-review')))
+      (github.event_name == 'workflow_dispatch' && (inputs.monitor == 'all' || inputs.monitor == 'ci-review')) ||
+      (github.event_name == 'schedule' && github.event.schedule == '0 7 * * *')
     uses: harlan-zw/pulld/.github/workflows/monitors.yml@v0
     secrets:
       app-private-key: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
       github-token: ${{ secrets.PULLD_GITHUB_TOKEN }}
     with:
-      monitor: ${{ matrix.monitor }}
+      monitor: ci-review
+      verify: pnpm check
+
+  dependency-updates:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (inputs.monitor == 'all' || inputs.monitor == 'dependency-updates')) ||
+      (github.event_name == 'schedule' && github.event.schedule == '0 9 * * 1')
+    uses: harlan-zw/pulld/.github/workflows/monitors.yml@v0
+    secrets:
+      app-private-key: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      github-token: ${{ secrets.PULLD_GITHUB_TOKEN }}
+    with:
+      monitor: dependency-updates
+      verify: pnpm check
+
+  eval-review:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (inputs.monitor == 'all' || inputs.monitor == 'eval-review')) ||
+      (github.event_name == 'schedule' && github.event.schedule == '0 9 * * 1')
+    uses: harlan-zw/pulld/.github/workflows/monitors.yml@v0
+    secrets:
+      app-private-key: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      github-token: ${{ secrets.PULLD_GITHUB_TOKEN }}
+    with:
+      monitor: eval-review
       verify: pnpm check
 
   sentry:

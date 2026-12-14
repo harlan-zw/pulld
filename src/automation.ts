@@ -2750,7 +2750,7 @@ export const DEFAULT_MONITOR_ALLOWED_TOOLS: Readonly<Record<string, readonly str
   'ci-review': Object.freeze(['ci-run-log', 'issue-get', 'pr-list']),
   'dependency-updates': Object.freeze(['pr-list', 'deps-outdated', 'package-release-notes']),
   'eval-review': Object.freeze(['pr-list', 'issue-get']),
-  'security-audit': Object.freeze(['pr-list', 'issue-get', 'deps-outdated', 'package-release-notes']),
+  'security-audit': Object.freeze(['gh-security-alert', 'pr-list', 'issue-get', 'deps-outdated', 'package-release-notes']),
   'stale-prs': Object.freeze(['pr-list', 'issue-get']),
 })
 

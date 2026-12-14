@@ -24,11 +24,12 @@ afterEach(async () => {
 })
 
 describe('buildMonitorsWorkflowTemplate and runOnboardRepo --monitors', () => {
-  it('builds valid pulld-monitors.yml YAML with matrix, crons, dispatch, explicit secrets, and optional pool', () => {
+  it('builds valid pulld-monitors.yml YAML with per-monitor jobs, crons, dispatch, explicit secrets, and optional pool', () => {
     const yamlText = buildMonitorsWorkflowTemplate(['ci-review', 'dependency-updates', 'eval-review'], {
       pool: 'prod-monitors',
     })
     expect(yamlText).not.toContain('secrets: inherit')
+    expect(yamlText).not.toContain('matrix.')
 
     const parsed = parseYaml(yamlText) as {
       name?: string
@@ -36,14 +37,12 @@ describe('buildMonitorsWorkflowTemplate and runOnboardRepo --monitors', () => {
         schedule?: Array<{ cron: string }>
         workflow_dispatch?: { inputs?: { monitor?: { options?: string[], default?: string } } }
       }
-      jobs?: {
-        monitor?: {
-          strategy?: { 'fail-fast'?: boolean, 'matrix'?: { monitor?: string[] } }
-          uses?: string
-          with?: Record<string, string>
-          secrets?: Record<string, string>
-        }
-      }
+      jobs?: Record<string, {
+        if?: string
+        uses?: string
+        with?: Record<string, string>
+        secrets?: Record<string, string>
+      }>
     }
 
     expect(parsed.name).toBe('Pulld Monitors')
@@ -55,22 +54,28 @@ describe('buildMonitorsWorkflowTemplate and runOnboardRepo --monitors', () => {
       'dependency-updates',
       'eval-review',
     ])
-    expect(parsed.jobs?.monitor?.strategy?.['fail-fast']).toBe(false)
-    expect(parsed.jobs?.monitor?.strategy?.matrix?.monitor).toEqual([
+    expect(Object.keys(parsed.jobs ?? {})).toEqual([
       'ci-review',
       'dependency-updates',
       'eval-review',
     ])
-    expect(parsed.jobs?.monitor?.uses).toBe('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
-    expect(parsed.jobs?.monitor?.with).toEqual({
-      monitor: `\${{ matrix.monitor }}`,
-      pool: 'prod-monitors',
-      verify: 'pnpm test',
-    })
-    expect(parsed.jobs?.monitor?.secrets).toEqual({
-      'app-private-key': `\${{ secrets.PULLD_APP_PRIVATE_KEY }}`,
-      'github-token': `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
-    })
+    for (const monitor of ['ci-review', 'dependency-updates', 'eval-review']) {
+      const job = parsed.jobs?.[monitor]
+      expect(job?.uses).toBe('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
+      expect(job?.if).not.toContain('matrix.')
+      expect(job?.if).toContain(`inputs.monitor == '${monitor}'`)
+      expect(job?.with).toEqual({
+        monitor,
+        pool: 'prod-monitors',
+        verify: 'pnpm test',
+      })
+      expect(job?.secrets).toEqual({
+        'app-private-key': `\${{ secrets.PULLD_APP_PRIVATE_KEY }}`,
+        'github-token': `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
+      })
+    }
+    expect(parsed.jobs?.['ci-review']?.if).toContain(`github.event.schedule == '0 7 * * *'`)
+    expect(parsed.jobs?.['dependency-updates']?.if).toContain(`github.event.schedule == '0 9 * * 1'`)
 
     // Daily-only and weekly-only schedules emit only their relevant cron
     const dailyOnly = parseYaml(buildMonitorsWorkflowTemplate(['ci-review'])) as {
@@ -80,10 +85,11 @@ describe('buildMonitorsWorkflowTemplate and runOnboardRepo --monitors', () => {
 
     const weeklyOnly = parseYaml(buildMonitorsWorkflowTemplate(['dependency-updates', 'security-audit'])) as {
       on?: { schedule?: Array<{ cron: string }> }
-      jobs?: { monitor?: { with?: Record<string, string> } }
+      jobs?: Record<string, { with?: Record<string, string> }>
     }
     expect(weeklyOnly.on?.schedule?.map(entry => entry.cron)).toEqual(['0 9 * * 1'])
-    expect(weeklyOnly.jobs?.monitor?.with?.pool).toBeUndefined()
+    expect(weeklyOnly.jobs?.['dependency-updates']?.with?.pool).toBeUndefined()
+    expect(weeklyOnly.jobs?.['security-audit']?.with?.monitor).toBe('security-audit')
   })
 
   it('rejects empty monitors, unsupported monitor names, and invalid pool names', () => {
@@ -317,6 +323,7 @@ describe('monitors.yml and automations.yml workflow contracts', () => {
 
     const prepareStep = steps.find(s => s.name === 'Prepare monitor context and defaults')
     expect(prepareStep?.run).toContain('pr-list,deps-outdated,package-release-notes')
+    expect(prepareStep?.run).not.toContain('security-audit)')
 
     const bwrapStep = steps.find(s => s.name === 'Ensure bubblewrap for isolated monitor and verify')
     expect(bwrapStep?.run).toContain('bwrap --unshare-pid')
@@ -350,13 +357,19 @@ describe('monitors.yml and automations.yml workflow contracts', () => {
   it('validates examples/workflows/pulld-monitors.yml YAML', async () => {
     const raw = await readFile(join(REPO_ROOT, 'examples', 'workflows', 'pulld-monitors.yml'), 'utf8')
     expect(raw).not.toContain('secrets: inherit')
+    expect(raw).not.toContain('matrix.')
     const workflow = parseYaml(raw) as {
-      jobs?: {
-        'native-monitors'?: { uses?: string }
-        'sentry'?: { uses?: string, with?: Record<string, string>, secrets?: Record<string, string> }
-      }
+      jobs?: Record<string, { if?: string, uses?: string, with?: Record<string, string>, secrets?: Record<string, string> }>
     }
-    expect(workflow.jobs?.['native-monitors']?.uses).toBe('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
+    expect(Object.keys(workflow.jobs ?? {})).toEqual([
+      'ci-review',
+      'dependency-updates',
+      'eval-review',
+      'sentry',
+    ])
+    expect(workflow.jobs?.['ci-review']?.uses).toBe('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
+    expect(workflow.jobs?.['dependency-updates']?.uses).toBe('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
+    expect(workflow.jobs?.['eval-review']?.uses).toBe('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
     expect(workflow.jobs?.sentry?.uses).toBe('harlan-zw/pulld/.github/workflows/monitors.yml@v0')
     expect(workflow.jobs?.sentry?.with?.script).toBe('examples/automations/sentry.ts')
     expect(workflow.jobs?.sentry?.secrets?.['tool-secrets']).toContain('SENTRY_AUTH_TOKEN')

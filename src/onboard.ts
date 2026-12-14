@@ -268,19 +268,27 @@ export function buildMonitorsWorkflowTemplate(
   }
 
   const dispatchOptions = ['all', ...selected].map(item => `          - ${item}`).join('\n')
-  const matrixItems = selected.map(item => `          - ${item}`).join('\n')
-  const jobCondition = hasDaily && hasWeekly
-    ? `      (github.event_name == 'workflow_dispatch' && (inputs.monitor == 'all' || inputs.monitor == matrix.monitor)) ||
-      (github.event_name == 'schedule' && ((github.event.schedule == '0 7 * * *' && matrix.monitor == 'ci-review') || (github.event.schedule == '0 9 * * 1' && matrix.monitor != 'ci-review')))`
-    : `      github.event_name != 'workflow_dispatch' ||
-      inputs.monitor == 'all' ||
-      inputs.monitor == matrix.monitor`
-
-  const withLines = [
-    `      monitor: \${{ matrix.monitor }}`,
-    ...(pool ? [`      pool: ${pool}`] : []),
-    `      verify: pnpm test`,
-  ].join('\n')
+  const jobBlocks = selected.map((monitor) => {
+    const jobCondition = hasDaily && hasWeekly
+      ? monitor === 'ci-review'
+        ? `(github.event_name == 'workflow_dispatch' && (inputs.monitor == 'all' || inputs.monitor == '${monitor}')) || (github.event_name == 'schedule' && github.event.schedule == '0 7 * * *')`
+        : `(github.event_name == 'workflow_dispatch' && (inputs.monitor == 'all' || inputs.monitor == '${monitor}')) || (github.event_name == 'schedule' && github.event.schedule == '0 9 * * 1')`
+      : `github.event_name != 'workflow_dispatch' || inputs.monitor == 'all' || inputs.monitor == '${monitor}'`
+    const withLines = [
+      `      monitor: ${monitor}`,
+      ...(pool ? [`      pool: ${pool}`] : []),
+      `      verify: pnpm test`,
+    ].join('\n')
+    return `  ${monitor}:
+    if: >-
+      ${jobCondition}
+    uses: harlan-zw/pulld/.github/workflows/monitors.yml@v0
+    secrets:
+      app-private-key: \${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      github-token: \${{ secrets.PULLD_GITHUB_TOKEN }}
+    with:
+${withLines}`
+  }).join('\n\n')
 
   return `# Automated repository monitors powered by Pulld.
 # Reads PULLD_RELAY_URL from organization or repository variables automatically.
@@ -313,20 +321,7 @@ permissions:
   actions: read
 
 jobs:
-  monitor:
-    strategy:
-      fail-fast: false
-      matrix:
-        monitor:
-${matrixItems}
-    if: >-
-${jobCondition}
-    uses: harlan-zw/pulld/.github/workflows/monitors.yml@v0
-    secrets:
-      app-private-key: \${{ secrets.PULLD_APP_PRIVATE_KEY }}
-      github-token: \${{ secrets.PULLD_GITHUB_TOKEN }}
-    with:
-${withLines}
+${jobBlocks}
 `
 }
 

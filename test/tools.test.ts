@@ -457,7 +457,27 @@ describe('createBuiltinReadTools', () => {
     })
 
     expect(res.ok).toBe(true)
-    // Never sends GitHub token to npm registry; only sends it to api.github.com
+    // Never sends GitHub token to npm registry OR to third-party GitHub repositories
+    expect(seenRequests[0]).toEqual({ url: 'https://registry.npmjs.org/%40nuxt%2Fui', auth: null })
+    expect(seenRequests[1]).toEqual({
+      url: 'https://api.github.com/repos/nuxt/ui/releases?per_page=30',
+      auth: null,
+    })
+
+    // Same-repo lookup (case-insensitive) authenticates only against api.github.com
+    seenRequests.length = 0
+    const sameRepoRes = await registry.execute('package-release-notes', {
+      'package': '@nuxt/ui',
+      'from-version': '3.0.0',
+      'to-version': '4.0.0',
+      'limit': 2,
+    }, {
+      repository: 'Nuxt/UI',
+      workspaceDir: '/tmp',
+      githubToken: 'ghs_secret_github_token_1234567890',
+      fetch: mockFetch,
+    })
+    expect(sameRepoRes.ok).toBe(true)
     expect(seenRequests[0]).toEqual({ url: 'https://registry.npmjs.org/%40nuxt%2Fui', auth: null })
     expect(seenRequests[1]).toEqual({
       url: 'https://api.github.com/repos/nuxt/ui/releases?per_page=30',

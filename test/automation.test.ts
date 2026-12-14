@@ -1303,6 +1303,7 @@ describe('evaluateBuiltInRoutineGate', () => {
       'pr-list',
       'issue-get',
     ])
+    expect(getDefaultMonitorAllowedTools('security-audit')).toContain('gh-security-alert')
     expect(getDefaultMonitorAllowedTools('security-audit')).toContain('package-release-notes')
     expect(getDefaultMonitorAllowedTools('unknown-monitor')).toBeUndefined()
   })

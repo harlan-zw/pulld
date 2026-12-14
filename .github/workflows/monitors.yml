@@ -320,9 +320,6 @@ jobs:
               dependency-updates)
                 DEFAULT_PROMPT="Inspect .pulld-context.json (stateIssue, maintainer comments, openPullRequests, outdatedDependencies) and repository manifests (package.json, pnpm-workspace.yaml catalogs). Separate updates into stacked pull requests so lockfiles never conflict: (1) PR 1 for safe compatible minor and patch updates with branchName \"chore/deps-minor-patch\", baseBranch \"${DEFAULT_BRANCH}\", draft false (preserve catalog:/workspace: references and keep TypeScript on v6, never TypeScript 7); (2) PR 2 for major or breaking upgrades stacked on PR 1 with branchName \"chore/deps-major\", baseBranch \"chore/deps-minor-patch\" (or the headRefName of an already-open minor/patch dependency PR in openPullRequests; fall back to \"${DEFAULT_BRANCH}\" only if there are no minor/patch updates or open minor/patch dep PR), draft true. Use the package-release-notes tool to inspect breaking-change notes before migrating major upgrades on top of PR 1's tree, drop any blocked major upgrade rather than weakening tests, note \"Stacked on \`<baseBranch>\`\" in PR 2's description, emit PR 1 before PR 2 in pulld-proposals, and use upsert_issue (stateKey \"dependency-updates\") to record deferred/blocked upgrades or close the tracking issue when dependencies are current."
                 ;;
-              security-audit)
-                DEFAULT_PROMPT="Inspect repository manifests, lockfiles, and sensitive paths for actionable security vulnerabilities or outdated packages with security fixes. Use deps-outdated and package-release-notes to verify breaking changes before proposing a minimal verified fix PR, and use upsert_issue (stateKey \"security-audit\") to track unresolved findings or close the issue when clear."
-                ;;
             esac
           fi
           echo "default_prompt=${DEFAULT_PROMPT}" >> "$GITHUB_OUTPUT"
@@ -342,9 +339,6 @@ jobs:
                 ;;
               eval-review)
                 EFFECTIVE_ALLOWED_TOOLS="pr-list,issue-get"
-                ;;
-              security-audit)
-                EFFECTIVE_ALLOWED_TOOLS="pr-list,issue-get,deps-outdated,package-release-notes"
                 ;;
             esac
           fi
