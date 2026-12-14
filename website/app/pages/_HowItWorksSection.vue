@@ -42,27 +42,29 @@ interface QuickstartStep {
 
 const quickstartSteps: QuickstartStep[] = [
   {
-    id: 'local',
-    title: '30-second local review',
-    cmd: 'npx pulldemon review',
-    detail: 'Run pulld review on any branch or PR with zero cloud setup.',
+    id: 'login',
+    title: '1. Sign in and generate E2EE key',
+    cmd: 'npx pulldemon login',
+    detail: 'Signs in to relay.pulld.dev via GitHub OAuth, writes a 0600 X25519 keypair, and prints PULLD_PUBLIC_KEY.',
   },
   {
-    id: 'app',
-    title: '60-second GitHub App',
-    cmd: 'pulld app create',
-    detail: 'Register a private GitHub App with zero workflow YAML per repo.',
+    id: 'init-service',
+    title: '2. Guided setup and OS service',
+    cmd: 'npx pulldemon init && npx pulldemon service install',
+    detail: 'Configures review-only, laptop, or server lanes and installs launchd + Seatbelt (macOS) or systemd --user + bwrap (Linux).',
   },
   {
-    id: 'doctor',
-    title: 'Preflight check',
-    cmd: 'pulld doctor',
-    detail: 'Verify Node 24+, signed-in agent providers, OS sandbox, and relay health.',
+    id: 'ui',
+    title: '3. Open the local dashboard',
+    cmd: 'npx pulldemon ui',
+    detail: 'Opens the loopback-only 127.0.0.1:4319 dashboard to inspect lanes, agent providers, recent jobs, and pause or resume work.',
   },
 ]
 
+const selfHostCmd = 'npx pulldemon relay deploy --dir ./relay --owners <github-login>'
 const copiedId = ref<string | null>(null)
 const { copy } = useClipboard()
+const { copy: copySelfHost, copied: selfHostCopied } = useClipboard({ source: selfHostCmd })
 
 async function copyQuickstart(step: QuickstartStep) {
   await copy(step.cmd)
@@ -83,10 +85,10 @@ async function copyQuickstart(step: QuickstartStep) {
         </h2>
         <p class="text-base sm:text-lg leading-relaxed text-chalk/68">
           <template v-if="isPlane1">
-            Your private GitHub App sends PR events to your Cloudflare Relay. Your local daemon dials out over WSS with zero YAML per repo, zero GitHub tokens on your host, and zero Actions minutes.
+            Your private GitHub App sends webhook reviews through a Cloudflare Relay (<code class="font-mono text-[15px] text-chalk">relay.pulld.dev</code> or self-hosted). Your daemon dials out over WSS with zero workflow YAML per repo and zero open ports.
           </template>
           <template v-else>
-            Add <code class="font-mono text-[15px] text-chalk">pulld-exec.yml</code> only when a PR needs build verification or repair patches. GitHub Actions signs in over OIDC and runs verify inside Bubblewrap.
+            Add <code class="font-mono text-[15px] text-chalk">pulld.yml@v0</code> or <code class="font-mono text-[15px] text-chalk">monitors.yml@v0</code> for verified patches, monitors, and X25519 + AES-256-GCM snapshot E2EE via <code class="font-mono text-[15px] text-chalk">PULLD_PUBLIC_KEY</code>. GitHub Actions signs in over OIDC and runs verify inside Bubblewrap.
           </template>
         </p>
 
@@ -158,7 +160,7 @@ async function copyQuickstart(step: QuickstartStep) {
                 {{ isPlane1 ? 'GitHub App' : 'GitHub Actions' }}
               </div>
               <div class="font-mono text-xs text-chalk/50 mt-0.5">
-                {{ isPlane1 ? '0 YAML per repo' : 'pulld-exec.yml' }}
+                {{ isPlane1 ? '0 YAML per repo' : 'OIDC + E2EE seal' }}
               </div>
             </div>
           </button>
@@ -200,7 +202,7 @@ async function copyQuickstart(step: QuickstartStep) {
                 CF Relay
               </div>
               <div class="font-mono text-xs text-chalk/50 mt-0.5">
-                {{ isPlane1 ? '0 host GH tokens' : '0 CI API keys' }}
+                {{ isPlane1 ? 'relay.pulld.dev / self-host' : 'X25519 ciphertext only' }}
               </div>
             </div>
           </button>
@@ -294,36 +296,62 @@ async function copyQuickstart(step: QuickstartStep) {
         </div>
       </div>
 
-      <!-- Single hairline quickstart strip -->
-      <div class="max-w-5xl mx-auto pulld-instrument grid lg:grid-cols-3 divide-y lg:divide-y-0 lg:divide-x divide-white/10 bg-panel">
-        <div
-          v-for="step in quickstartSteps"
-          :key="step.id"
-          class="p-5 flex flex-col justify-between gap-3.5"
-        >
-          <div class="space-y-1.5">
-            <h3 class="text-[15px] font-bold text-chalk">
-              {{ step.title }}
-            </h3>
-            <p class="text-sm leading-relaxed text-chalk/65">
-              {{ step.detail }}
-            </p>
+      <!-- 60-second zero-infra quickstart + 1-command self-host relay strip -->
+      <div class="max-w-5xl mx-auto pulld-instrument bg-panel">
+        <div class="grid lg:grid-cols-3 divide-y lg:divide-y-0 lg:divide-x divide-white/10">
+          <div
+            v-for="step in quickstartSteps"
+            :key="step.id"
+            class="p-5 flex flex-col justify-between gap-3.5"
+          >
+            <div class="space-y-1.5">
+              <h3 class="text-[15px] font-bold text-chalk">
+                {{ step.title }}
+              </h3>
+              <p class="text-sm leading-relaxed text-chalk/65">
+                {{ step.detail }}
+              </p>
+            </div>
+
+            <div class="rounded-lg border border-white/10 bg-terminal px-3 py-2 flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 font-mono text-xs text-chalk min-w-0">
+                <span class="text-mint font-bold select-none">$</span>
+                <code class="truncate">{{ step.cmd }}</code>
+              </div>
+              <button
+                type="button"
+                class="shrink-0 min-h-11 sm:min-h-9 px-2.5 rounded-md border font-mono text-xs font-semibold cursor-pointer transition-colors"
+                :class="copiedId === step.id
+                  ? 'border-mint/50 bg-mint text-obsidian'
+                  : 'border-white/15 bg-white/[0.04] text-chalk/85 hover:border-white/35 hover:text-white'"
+                @click="copyQuickstart(step)"
+              >
+                {{ copiedId === step.id ? 'Copied' : 'Copy' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="border-t border-white/10 bg-bar px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-wrap items-center gap-2 text-sm text-chalk/72">
+            <UIcon name="i-simple-icons-cloudflare" class="size-4 text-brand-cloudflare shrink-0" aria-hidden="true" />
+            <span>Self-host from a <code class="font-mono text-xs text-chalk">harlan-zw/pulld</code> clone:</span>
           </div>
 
-          <div class="rounded-lg border border-white/10 bg-terminal px-3 py-2 flex items-center justify-between gap-2">
-            <div class="flex items-center gap-2 font-mono text-xs text-chalk min-w-0">
+          <div class="flex items-center gap-2.5 max-w-full">
+            <div class="rounded-lg border border-white/10 bg-terminal px-3 py-1.5 flex items-center gap-2 font-mono text-xs text-chalk min-w-0">
               <span class="text-mint font-bold select-none">$</span>
-              <code class="truncate">{{ step.cmd }}</code>
+              <code class="truncate">{{ selfHostCmd }}</code>
             </div>
             <button
               type="button"
-              class="shrink-0 min-h-9 px-2.5 rounded-md border font-mono text-xs font-semibold cursor-pointer transition-colors"
-              :class="copiedId === step.id
+              class="shrink-0 min-h-11 sm:min-h-9 px-3 rounded-md border font-mono text-xs font-semibold cursor-pointer transition-colors"
+              :class="selfHostCopied
                 ? 'border-mint/50 bg-mint text-obsidian'
                 : 'border-white/15 bg-white/[0.04] text-chalk/85 hover:border-white/35 hover:text-white'"
-              @click="copyQuickstart(step)"
+              @click="copySelfHost()"
             >
-              {{ copiedId === step.id ? 'Copied' : 'Copy' }}
+              {{ selfHostCopied ? 'Copied' : 'Copy' }}
             </button>
           </div>
         </div>

@@ -78,6 +78,11 @@ on:
         required: false
         default: ''
         type: string
+      encryption-public-key:
+        description: Optional daemon E2EE X25519 public key (pulld_pk_v1.<base64url>) for end-to-end snapshot encryption (defaults to repository or organization variable PULLD_PUBLIC_KEY).
+        required: false
+        default: ''
+        type: string
       ai-policy-url:
         description: Optional HTTPS URL to an AI open-source policy linked in Pulld comment footers (defaults to repository or organization variable PULLD_AI_POLICY_URL).
         required: false
@@ -264,6 +269,7 @@ jobs:
           INPUT_BOT_NAME: ${{ inputs.bot-name }}
           INPUT_BOT_EMAIL: ${{ inputs.bot-email }}
           INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+          INPUT_ENCRYPTION_PUBLIC_KEY: ${{ inputs.encryption-public-key || vars.PULLD_PUBLIC_KEY }}
           INPUT_AI_POLICY_URL: ${{ inputs.ai-policy-url || vars.PULLD_AI_POLICY_URL }}
           INPUT_LICENSE_KEY: ${{ secrets.license-key || secrets.PULLD_LICENSE_KEY }}
         run: |

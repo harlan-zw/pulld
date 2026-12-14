@@ -3,7 +3,7 @@ import { useClipboard } from '@vueuse/core'
 import { computed, ref } from 'vue'
 
 export type ProviderId = 'claude' | 'codex' | 'agy' | 'opencode' | 'ollama'
-type DockCommandId = 'install' | 'review' | 'app' | 'doctor'
+type DockCommandId = 'login' | 'init' | 'service' | 'ui'
 
 const activeProvider = defineModel<ProviderId>('provider', { default: 'claude' })
 
@@ -16,14 +16,14 @@ const providers: { id: ProviderId, icon: string, colorClass: string }[] = [
 ]
 
 const dockCommands: { id: DockCommandId, label: string, cmd: string }[] = [
-  { id: 'install', label: 'install', cmd: 'pnpm add -g pulldemon' },
-  { id: 'review', label: '30s local', cmd: 'npx pulldemon review' },
-  { id: 'app', label: '60s app', cmd: 'pulld app create' },
-  { id: 'doctor', label: 'check', cmd: 'pulld doctor' },
+  { id: 'login', label: '1. login', cmd: 'npx pulldemon login' },
+  { id: 'init', label: '2. init', cmd: 'npx pulldemon init' },
+  { id: 'service', label: '3. service', cmd: 'npx pulldemon service install' },
+  { id: 'ui', label: '4. ui', cmd: 'npx pulldemon ui' },
 ]
 
-const activeDock = ref<DockCommandId>('install')
-const activeCmd = computed(() => dockCommands.find(item => item.id === activeDock.value)?.cmd ?? 'pnpm add -g pulldemon')
+const activeDock = ref<DockCommandId>('login')
+const activeCmd = computed(() => dockCommands.find(item => item.id === activeDock.value)?.cmd ?? 'npx pulldemon login')
 const { copy, copied } = useClipboard({ source: activeCmd })
 </script>
 
@@ -44,6 +44,7 @@ const { copy, copied } = useClipboard({ source: activeCmd })
         <a href="#sandbox" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Sandbox</a>
         <a href="#policy" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Policy</a>
         <a href="#providers" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Providers</a>
+        <a href="#monitors" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Monitors</a>
         <a href="#compare" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Compare</a>
         <a href="#license" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">License</a>
       </nav>
