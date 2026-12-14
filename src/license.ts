@@ -8,12 +8,11 @@ export const MAX_CUSTOM_FOOTER_CHARS = 240
 
 /**
  * Default Ed25519 SPKI public key used for offline verification of `pulld_lic_v1` tokens.
- * Replace this constant (or set `PULLD_LICENSE_PUBLIC_KEY` in the environment) with your
- * production Ed25519 SPKI public key PEM before issuing paid licenses.
+ * Override with `PULLD_LICENSE_PUBLIC_KEY` in tests or private deployments.
  */
 export const DEFAULT_PULLD_LICENSE_PUBLIC_KEY_PEM = [
   '-----BEGIN PUBLIC KEY-----',
-  'MCowBQYDK2VwAyEA8ZNUoLiRAYXVHma87sVzCHw1MFLM7or0tyZo2FXzRNA=',
+  'MCowBQYDK2VwAyEAbIukDzqvhdA7y+fX5WjA2jdton1HS00ntBPZycdLQbM=',
   '-----END PUBLIC KEY-----',
 ].join('\n')
 
@@ -61,6 +60,13 @@ const BASE64URL_SEGMENT = /^[\w-]+$/
 
 function licenseErr(reason: PulldLicenseErrorReason, message: string): PulldLicenseVerification {
   return err({ _tag: 'InvalidLicense', reason, message })
+}
+
+function normalizePem(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.includes('\\n') && !trimmed.includes('\n'))
+    return trimmed.replaceAll('\\n', '\n')
+  return trimmed
 }
 
 function encodeBase64Url(input: Buffer | string): string {
@@ -148,7 +154,7 @@ export function signPulldLicense(
 
   let privateKey: ReturnType<typeof createPrivateKey>
   try {
-    privateKey = createPrivateKey(privateKeyPem)
+    privateKey = createPrivateKey(normalizePem(privateKeyPem))
   }
   catch {
     return err({ _tag: 'Configuration', message: 'Invalid Ed25519 private key PEM.' })
@@ -187,7 +193,7 @@ export function verifyPulldLicense(
 
   let publicKey: ReturnType<typeof createPublicKey>
   try {
-    publicKey = createPublicKey(publicKeyPem)
+    publicKey = createPublicKey(normalizePem(publicKeyPem))
   }
   catch {
     return licenseErr('invalid_public_key', 'Configured license public key PEM is invalid.')

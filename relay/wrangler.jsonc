@@ -62,5 +62,15 @@
   //   PULLD_APP_PRIVATE_KEY: GitHub App PEM private key.
   //   PULLD_BOT_HANDLE: Optional bot mention handle (default "pulld").
   //   PULLD_EXEC_WORKFLOW_FILE: Optional Plane 2 workflow filename (default "pulld-exec.yml").
+  //
+  // Optional offline Ed25519 white-label license verification:
+  //   PULLD_LICENSE_KEY: Optional pulld_lic_v1 token applied to Plane 1 review footers.
+  //   PULLD_LICENSE_PUBLIC_KEY: Optional Ed25519 SPKI public key PEM override.
+  //
+  // Optional license-minting billing webhook (POST /webhooks/license, returns 404 unless both signing + webhook secrets are set):
+  //   PULLD_LICENSE_SIGNING_KEY: Ed25519 PKCS#8 private key PEM for signing pulld_lic_v1 tokens.
+  //   PULLD_LICENSE_WEBHOOK_SECRET: Polar (Standard Webhooks) or Stripe webhook signing secret.
+  //   PULLD_LICENSE_DELIVERY_URL: HTTPS endpoint that receives { email, orderId, tier, licenseKey } POSTs (fails closed with 503 if unset).
+  //   PULLD_LICENSE_DELIVERY_TOKEN: Optional Bearer token sent to PULLD_LICENSE_DELIVERY_URL.
   "vars": {}
 }

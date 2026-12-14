@@ -91,6 +91,7 @@ To offload large snapshots to R2, uncomment the `SNAPSHOTS` bucket binding in `r
 | --- | --- | --- |
 | `GET` | `/health` | Returns connected daemon count (`connectedWorkers`), active job count, and aggregated `providers` readiness. |
 | `POST` | `/webhooks/github` | Receives signed Plane 1 GitHub App webhooks (requires a Plane 1 relay deployment). |
+| `POST` | `/webhooks/license` | Optional Polar/Stripe billing webhook that mints `pulld_lic_v1` Ed25519 tokens and forwards them to `PULLD_LICENSE_DELIVERY_URL`. Returns `404` when disabled. |
 | `GET` | `/v1/ps` | Lists connected daemons, recent jobs, and active (`Elevated`/`Tripped`) circuit breakers. Accepts GitHub Actions OIDC JWTs or `PULLD_DAEMON_TOKEN`. |
 | `POST` | `/v1/jobs` | Creates a job, clamps trust tier and outputs for OIDC callers, and dispatches it to a ready daemon. |
 | `POST` | `/v1/jobs/:id/cancel` | Cancels a queued or running job and notifies subscribed clients and the assigned daemon. |
@@ -105,3 +106,12 @@ To offload large snapshots to R2, uncomment the `SNAPSHOTS` bucket binding in `r
 Send the `X-Pulld-Pool` header or `pool` query parameter to isolate separate relay pools on one deployment.
 If you omit both, requests route to the `default` pool.
 Pool names allow 1 to 64 letters, digits, dots, underscores, or hyphens.
+
+## Optional White-Label Licensing and Minting Webhook
+
+- **Plane 1 white-label verification**: Set `PULLD_LICENSE_KEY` (or commit `licenseKey` in the base branch `.pulld.yaml`) to hide default review attribution footers or render a signed `customFooter`. Override the embedded Ed25519 verification key with `PULLD_LICENSE_PUBLIC_KEY` in private deployments.
+- **License-minting webhook (`POST /webhooks/license`)**: Disabled (returns `404`) until both `PULLD_LICENSE_SIGNING_KEY` (Ed25519 PKCS#8 PEM) and `PULLD_LICENSE_WEBHOOK_SECRET` are set.
+  - Verifies Polar Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`, supporting `whsec_` base64 and raw UTF-8 secrets) or Stripe (`stripe-signature` `t=...,v1=...`) with constant-time HMAC-SHA256 and a 5-minute replay window.
+  - On `order.paid` (Polar) or paid `checkout.session.completed` (Stripe), mints a non-expiring `pulld_lic_v1` token (`hideBranding: true`) and POSTs `{ email, orderId, tier, licenseKey }` to `PULLD_LICENSE_DELIVERY_URL` (with optional `Authorization: Bearer <PULLD_LICENSE_DELIVERY_TOKEN>` and `Idempotency-Key: pulld-license:<provider>:<orderId>`).
+  - Fails closed with `503` when `PULLD_LICENSE_DELIVERY_URL` is unset and `502` if delivery fails so Polar or Stripe retries automatically. Raw license keys are never returned to the webhook caller or stored in Durable Object SQLite.
+  - Delivered `(provider, orderId)` pairs are deduplicated in the Durable Object `license_deliveries` table after a 2xx delivery response, so retries after success return `200` (`duplicate: true`) without re-sending email.

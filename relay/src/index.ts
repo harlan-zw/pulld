@@ -44,10 +44,12 @@ import {
   parseJobEventPayload,
   parseJobSpec,
   PROTOCOL_VERSION,
+  RELAY_CAPABILITY_ROUND_READY,
   SNAPSHOT_TTL_MS,
 } from '../../src/protocol.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
 import { executeFallbackJob, isFallbackEligibleJob, resolveFallbackConfig } from './fallback.ts'
+import { handleLicenseWebhook, isLicenseWebhookEnabled } from './license-webhook.ts'
 import {
   buildOidcPolicy,
   deriveMaxTrustTier,
@@ -116,6 +118,12 @@ export interface Env {
   PULLD_GITHUB_API_URL?: string
   PULLD_CODELOAD_BASE_URL?: string
   PULLD_EXEC_WORKFLOW_FILE?: string
+  PULLD_LICENSE_KEY?: string
+  PULLD_LICENSE_PUBLIC_KEY?: string
+  PULLD_LICENSE_SIGNING_KEY?: string
+  PULLD_LICENSE_WEBHOOK_SECRET?: string
+  PULLD_LICENSE_DELIVERY_URL?: string
+  PULLD_LICENSE_DELIVERY_TOKEN?: string
 }
 
 type DaemonSocketAttachment
@@ -389,6 +397,7 @@ function isKnownRoute(pathname: string): boolean {
     || pathname === '/ws/daemon'
     || pathname === '/ws/client'
     || pathname === '/webhooks/github'
+    || pathname === '/webhooks/license'
   ) {
     return true
   }
@@ -1167,6 +1176,15 @@ export class BridgeRelay extends DurableObject<Env> {
         reset_at INTEGER NOT NULL
       )
     `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS license_deliveries (
+        dedup_key TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        order_id TEXT NOT NULL,
+        tier TEXT NOT NULL,
+        delivered_at INTEGER NOT NULL
+      )
+    `)
     this.schemaReady = true
   }
 
@@ -1184,6 +1202,14 @@ export class BridgeRelay extends DurableObject<Env> {
       if (request.method !== 'POST')
         return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
       return this.handleWebhook(request)
+    }
+
+    if (url.pathname === '/webhooks/license') {
+      if (!isLicenseWebhookEnabled(this.env))
+        return errorResponse(404, 'not_found', 'Not found.')
+      if (request.method !== 'POST')
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
+      return this.handleLicenseWebhook(request)
     }
 
     if (url.pathname === '/health') {
@@ -3290,6 +3316,7 @@ export class BridgeRelay extends DurableObject<Env> {
         version: PROTOCOL_VERSION,
         daemonId: hello.daemonId,
         pool: attachment.pool,
+        capabilities: [RELAY_CAPABILITY_ROUND_READY],
       })) {
         ws.serializeAttachment({
           role: 'daemon',
@@ -4734,6 +4761,8 @@ export class BridgeRelay extends DurableObject<Env> {
         ...(message !== undefined ? { message } : {}),
         appAuth,
         autoMergePaused,
+        ...(this.env.PULLD_LICENSE_KEY ? { licenseKey: this.env.PULLD_LICENSE_KEY } : {}),
+        ...(this.env.PULLD_LICENSE_PUBLIC_KEY ? { licensePublicKeyPem: this.env.PULLD_LICENSE_PUBLIC_KEY } : {}),
         ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
       })
       if (pubRes._tag === 'Ok') {
@@ -4780,6 +4809,31 @@ export class BridgeRelay extends DurableObject<Env> {
         // Best-effort check run finalization on terminal publish failure.
       })
     }
+  }
+
+  private async handleLicenseWebhook(request: Request): Promise<Response> {
+    return handleLicenseWebhook({
+      request,
+      env: this.env,
+      dedup: {
+        isDelivered: (dedupKey) => {
+          const rows = this.ctx.storage.sql
+            .exec<{ dedup_key: string }>('SELECT dedup_key FROM license_deliveries WHERE dedup_key = ? LIMIT 1', dedupKey)
+            .toArray()
+          return rows.length > 0
+        },
+        markDelivered: (record) => {
+          this.ctx.storage.sql.exec(
+            'INSERT OR IGNORE INTO license_deliveries (dedup_key, provider, order_id, tier, delivered_at) VALUES (?, ?, ?, ?, ?)',
+            record.dedupKey,
+            record.provider,
+            record.orderId,
+            record.tier,
+            record.deliveredAt,
+          )
+        },
+      },
+    })
   }
 
   private async handleWebhook(request: Request): Promise<Response> {
@@ -5535,6 +5589,15 @@ export default {
 
     if (!isKnownRoute(url.pathname))
       return errorResponse(404, 'not_found', 'Not found.')
+
+    if (url.pathname === '/webhooks/license') {
+      if (!isLicenseWebhookEnabled(env))
+        return errorResponse(404, 'not_found', 'Not found.')
+      if (request.method !== 'POST')
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
+      const stub = env.BRIDGE_RELAY.getByName(isMultiTenantMode(env) ? 'license-webhook' : DEFAULT_POOL_NAME)
+      return stub.fetch(withSanitizedInternalHeaders(request))
+    }
 
     const pool = parsePoolName(request.headers.get('x-pulld-pool') ?? url.searchParams.get('pool'))
     if (pool._tag === 'Err')
