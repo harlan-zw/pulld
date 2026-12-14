@@ -387,9 +387,9 @@ describe('security-audit built-in automation', () => {
       const perPage = Number(url.searchParams.get('per_page') ?? '10')
       const after = url.searchParams.get('after') ?? 'p1'
 
-      // Simulate 64 KiB truncation when per_page=10 on page 1 -> routine must retry with per_page=5.
+      // Simulate 64 KiB runner truncation suffix when per_page=10 on page 1 -> routine must retry with per_page=5.
       if (after === 'p1' && perPage >= 10)
-        return 'HTTP/2.0 200 OK\r\n\r\n[{"number":1,"truncated":'
+        return 'HTTP/2.0 200 OK\r\n\r\n[{"number":1}]...[truncated]'
 
       if (after === 'p6') {
         return [
@@ -437,7 +437,7 @@ describe('security-audit built-in automation', () => {
     expect(run1.body).toContain('<!-- pulld:state-data:security-fingerprint:abcdef0123456789 -->')
     expect(run1.body).toContain('Existing Dependabot summary.')
 
-    // Run 2 resumes from the saved cursor and catches the critical alert on page 6.
+    // Run 2 resumes from the saved cursor (even when query params are reordered) and catches the critical alert on page 6.
     const run2 = await securityAudit(makeCtx({
       env: { SECURITY_SOURCES: 'dependabot' },
       stateIssue: makeStateIssue(run1.body),
@@ -448,5 +448,26 @@ describe('security-audit built-in automation', () => {
     if (!run2 || typeof run2 !== 'object' || !('prompt' in run2))
       throw new Error('Expected wake from resumed page 6 cursor')
     expect((run2.context as { totalActionable?: number }).totalActionable).toBe(1)
+
+    // Public repo clears saved Dependabot cursor when resumed pass finishes clean with reordered cursor params.
+    const publicResumed = await securityAudit(makeCtx({
+      env: { SECURITY_SOURCES: 'dependabot' },
+      stateIssue: makeStateIssue('<!-- pulld:state-data:security-cursor-dependabot:after=p6&state=open&per_page=5 --> inline text'),
+      ghJson: async (args) => {
+        if (args[1] === 'repos/acme/app')
+          return { private: false }
+        return []
+      },
+      ghText: async () => 'HTTP/2.0 200 OK\r\n\r\n[]',
+    }))
+    expect(publicResumed).toMatchObject({
+      upsertStateIssue: true,
+      title: 'Security audit: cursor pass complete',
+    })
+    if (publicResumed && typeof publicResumed === 'object' && 'body' in publicResumed && typeof publicResumed.body === 'string') {
+      expect(publicResumed.body).not.toContain('security-cursor-dependabot')
+      expect(publicResumed.body).toContain('<!-- pulld:state-data:security-status:start -->')
+      expect(publicResumed.body).toContain('inline text')
+    }
   })
 })

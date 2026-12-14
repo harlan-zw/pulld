@@ -46,8 +46,11 @@ const ALERT_PAGE_SIZE_FALLBACKS = [10, 5, 2, 1] as const
 const FINGERPRINT_MARKER_KEY = 'security-fingerprint'
 const COVERAGE_MARKER_KEY = 'security-coverage'
 const CURSOR_MARKER_PREFIX = 'security-cursor-'
-const STATUS_BLOCK_START = '<!-- pulld:security-status:start -->'
-const STATUS_BLOCK_END = '<!-- pulld:security-status:end -->'
+const MAX_CURSOR_QUERY_LENGTH = 256
+const STATUS_BLOCK_START = '<!-- pulld:state-data:security-status:start -->'
+const STATUS_BLOCK_END = '<!-- pulld:state-data:security-status:end -->'
+const TRANSIENT_MARKER_PATTERN = /<!--\s*pulld:state-data:(?:security-cursor-[\w.-]+|security-coverage):[^\n<>]{0,256}-->/gi
+const ALLOWED_CURSOR_PARAM_KEYS = new Set(['state', 'per_page', 'after', 'before', 'page', 'direction', 'sort'])
 
 const SEVERITY_RANK: Readonly<Record<SecuritySeverity, number>> = {
   critical: 4,
@@ -415,6 +418,9 @@ export function parseGhIncludeResponse(
   repoPath: string,
   source: SecurityAlertSource,
 ): { payload: unknown, nextEndpoint?: string } {
+  if (raw.trimEnd().endsWith('...[truncated]'))
+    throw new Error('GitHub API response truncated at output limit.')
+
   const trimmed = raw.trimStart()
   if (trimmed.startsWith('[') || trimmed.startsWith('{'))
     return { payload: JSON.parse(trimmed) }
@@ -461,11 +467,27 @@ function isOversizedAlertResponseError(error: unknown): boolean {
 }
 
 function isSafeCursorQuery(value: string | undefined): value is string {
-  if (!value || value.length > 400)
+  if (!value || value.length > MAX_CURSOR_QUERY_LENGTH || /[\n\r<>]/.test(value))
     return false
-  if (!/^state=open&[\w=&.%+-]+$/.test(value))
+  let params: URLSearchParams
+  try {
+    params = new URLSearchParams(value)
+  }
+  catch {
     return false
-  return value.includes('after=') || value.includes('before=') || value.includes('page=')
+  }
+  if (params.get('state') !== 'open')
+    return false
+  let hasPaginationKey = false
+  for (const [key, paramVal] of params.entries()) {
+    if (!ALLOWED_CURSOR_PARAM_KEYS.has(key))
+      return false
+    if (!/^[\w.%+-]{1,200}$/.test(paramVal))
+      return false
+    if (key === 'after' || key === 'before' || key === 'page')
+      hasPaginationKey = true
+  }
+  return hasPaginationKey
 }
 
 function setEndpointPerPage(
@@ -504,15 +526,10 @@ function stripStatusBlockAndTransientMarkers(body: string): string {
   if (startIdx !== -1 && endIdx !== -1 && endIdx >= startIdx) {
     cleaned = `${cleaned.slice(0, startIdx)}${cleaned.slice(endIdx + STATUS_BLOCK_END.length)}`
   }
-  const lines = cleaned.split('\n').filter((line) => {
-    const trimmed = line.trim()
-    if (trimmed.startsWith(`<!-- pulld:state-data:${CURSOR_MARKER_PREFIX}`))
-      return false
-    if (trimmed.startsWith(`<!-- pulld:state-data:${COVERAGE_MARKER_KEY}:`))
-      return false
-    return true
-  })
-  return lines.join('\n').trim()
+  return cleaned
+    .replace(TRANSIENT_MARKER_PATTERN, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
 }
 
 function buildPreservedStatusIssueBody(input: {
@@ -693,7 +710,7 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
     })
 
   if (actionable.length === 0) {
-    if (unfinishedCursors.length > 0 || failedSources.length > 0) {
+    if (unfinishedCursors.length > 0 || !coverageComplete) {
       const updatedMs = ctx.stateIssue?.updatedAt ? Date.parse(ctx.stateIssue.updatedAt) : Number.NaN
       if (
         unfinishedCursors.length === 0
@@ -706,6 +723,7 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
         return null
       }
 
+      const truncatedWithoutCursor = coverage.filter(item => item.truncated && !item.nextCursor)
       const statusLines: string[] = []
       if (unfinishedCursors.length > 0) {
         statusLines.push(
@@ -717,13 +735,18 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
           `Incomplete security audit coverage: ${failedSources.map(item => `\`${item.source}\` (${item.status})`).join(', ')}.`,
         )
       }
+      if (truncatedWithoutCursor.length > 0) {
+        statusLines.push(
+          `Truncated security audit sources without resumable cursor: ${truncatedWithoutCursor.map(item => `\`${item.source}\``).join(', ')}.`,
+        )
+      }
       statusLines.push('', `Coverage: ${formatCoverageLine(coverage)}.`)
 
       return {
         upsertStateIssue: true,
         reason: unfinishedCursors.length > 0
           ? `Security audit paused at page limit; saved cursor for ${unfinishedCursors.map(item => item.source).join(', ')}`
-          : `Incomplete security audit coverage (${failedSources.map(item => `${item.source}:${item.status}`).join(', ')})`,
+          : `Incomplete security audit coverage (${coverage.filter(item => item.status === 'denied' || item.status === 'error' || item.truncated).map(item => `${item.source}:${item.truncated ? 'truncated' : item.status}`).join(', ')})`,
         title: unfinishedCursors.length > 0
           ? 'Security audit: scan in progress'
           : 'Security audit: incomplete coverage',
@@ -735,8 +758,6 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
         }),
       }
     }
-    if (!coverageComplete || !repoPrivate)
-      return null
     if (resumedFromCursor) {
       return {
         upsertStateIssue: true,
@@ -755,6 +776,8 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
         }),
       }
     }
+    if (!repoPrivate)
+      return null
     return ctx.stateIssue
       ? {
           closeStateIssue: true,
@@ -771,7 +794,7 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
   if (ctx.stateIssue && cooldownDays > 0 && unfinishedCursors.length === 0) {
     const previousFingerprint = extractStateMarkerValue(ctx.stateIssue.body, FINGERPRINT_MARKER_KEY)
     const updatedMs = ctx.stateIssue.updatedAt ? Date.parse(ctx.stateIssue.updatedAt) : Number.NaN
-    const coverageUnchanged = failedSources.length === 0 || previousCoverage === coverageSignature
+    const coverageUnchanged = coverageComplete || previousCoverage === coverageSignature
     if (
       previousFingerprint === fingerprint
       && coverageUnchanged
