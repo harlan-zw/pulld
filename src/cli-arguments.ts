@@ -750,6 +750,9 @@ export interface ParsedDigestArgs {
   collectOutcomes: boolean
   outcomeWindowDays?: number
   outcomeMaxPages?: number
+  inheritOrgPolicy: boolean
+  includeCodeowners: boolean
+  ownerFilter?: string
   json: boolean
   help: boolean
 }
@@ -757,8 +760,8 @@ export interface ParsedDigestArgs {
 export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigestArgs, TaskFailure> {
   const tokens = tokenizeArgs(
     args,
-    new Set(['--repos', '--digest-repo', '--outcome-window-days', '--outcome-max-pages']),
-    new Set(['--dry-run', '--outcomes', '--json']),
+    new Set(['--repos', '--digest-repo', '--outcome-window-days', '--outcome-max-pages', '--owner']),
+    new Set(['--dry-run', '--outcomes', '--inherit-org-policy', '--codeowners', '--json']),
   )
   if (tokens._tag === 'Err')
     return tokens
@@ -767,6 +770,9 @@ export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigest
 
   const repos = tokens.value.values.get('--repos')
   const digestRepo = tokens.value.values.get('--digest-repo')
+  const ownerFilter = tokens.value.values.get('--owner')?.trim()
+  if (tokens.value.values.has('--owner') && !ownerFilter)
+    return err({ _tag: 'Configuration', message: '--owner must be a non-empty CODEOWNERS handle.' })
   const rawWindowDays = tokens.value.values.get('--outcome-window-days')
   let outcomeWindowDays: number | undefined
   if (rawWindowDays !== undefined) {
@@ -790,6 +796,9 @@ export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigest
     collectOutcomes: tokens.value.booleans.has('--outcomes'),
     ...(outcomeWindowDays !== undefined ? { outcomeWindowDays } : {}),
     ...(outcomeMaxPages !== undefined ? { outcomeMaxPages } : {}),
+    inheritOrgPolicy: tokens.value.booleans.has('--inherit-org-policy'),
+    includeCodeowners: tokens.value.booleans.has('--codeowners'),
+    ...(ownerFilter !== undefined ? { ownerFilter } : {}),
     json: tokens.value.booleans.has('--json'),
     help: tokens.value.booleans.has('--help'),
   })
@@ -959,7 +968,7 @@ Usage:
 export const DIGEST_HELP_TEXT = `pulld digest: Update the pinned cross-repo Needs You fleet digest issue
 
 Usage:
-  pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--outcomes] [--outcome-window-days 1..90] [--outcome-max-pages 1..10] [--dry-run] [--json]
+  pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--outcomes] [--outcome-window-days 1..90] [--outcome-max-pages 1..10] [--inherit-org-policy] [--codeowners] [--owner @team] [--dry-run] [--json]
 `
 
 export const ONBOARD_HELP_TEXT = `pulld onboard: Configure GitHub Actions variables, secrets, and zero-touch workflows for a repository
