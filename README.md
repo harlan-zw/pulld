@@ -115,7 +115,7 @@ See [Sandbox guide](./docs/guides/sandbox.md) and [pulld-daemon-bwrap.service](.
 - 🛡️ **Local sandboxing:** Isolates agent provider runs on your machine and verifies patches inside Bubblewrap before publishing.
 - 📡 **Live throttled progress:** Updates the PR comment and Check Run (`Claimed by claude · 14 tool calls · 28s`) without spamming GitHub.
 - 📜 **Base-branch policy:** Reads presets, reviewers, and protected paths from `.pulld.yaml` on the base branch.
-- ⏱️ **Scheduled automations and isolated tools:** Runs zero-token pre-flight checks and brokered read tools (CI logs, deps, Sentry) with `tool-secrets` kept off your daemon.
+- ⏱️ **Scheduled monitors and isolated tools:** Runs zero-token pre-flight gates and brokered read tools (CI logs, deps, package release notes, Sentry) with `tool-secrets` kept off your daemon.
 
 ## Add Plane 2 GitHub Actions to a Repository
 
@@ -169,9 +169,16 @@ If you have a Pro or Team license key, set `PULLD_LICENSE_KEY` (or `licenseKey` 
 Pulld verifies `pulld_lic_v1.<payload>.<sig>` tokens offline with Ed25519 and makes zero network calls.
 A valid key hides the default line or shows your signed `customFooter`.
 
-## Automations
+## Monitors
 
-Run scheduled maintenance through `harlan-zw/pulld/.github/workflows/automations.yml@v0` with zero-token pre-flight gates and single-issue state tracking:
+Run scheduled GitHub-native monitors through `harlan-zw/pulld/.github/workflows/monitors.yml@v0` with zero-token pre-flight gates and single-issue state tracking.
+Generate `.github/workflows/pulld-monitors.yml` in one command with `pulld onboard`:
+
+```bash
+pulld onboard owner/repo --relay-url <url> --monitors ci-review,dependency-updates,eval-review --dir .
+```
+
+Or call `monitors.yml@v0` directly in a workflow:
 
 ```yaml
 permissions:
@@ -183,32 +190,37 @@ permissions:
 
 jobs:
   deps:
-    uses: harlan-zw/pulld/.github/workflows/automations.yml@v0
+    uses: harlan-zw/pulld/.github/workflows/monitors.yml@v0
     with:
-      routine: dependency-updates # or ci-review, stale-prs
+      monitor: dependency-updates # or ci-review, eval-review, security-audit, custom
       verify: pnpm check
     secrets:
-      PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
-      PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}
+      app-private-key: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      github-token: ${{ secrets.PULLD_GITHUB_TOKEN }}
 ```
 
-`dependency-updates` opens stacked pull requests (minor/patch first, majors stacked on top) and `ci-review` skips waking the daemon when recent runs are green.
+`dependency-updates` opens stacked pull requests (minor and patch updates first, majors stacked on top) and reads npm and GitHub release notes via the `package-release-notes` tool.
+`ci-review` skips waking the daemon when recent runs are green.
 
-For custom checks with isolated credentials (see [examples/automations/sentry.ts](./examples/automations/sentry.ts)), pass `script:`, optional non-secret `script-env:`, and `tool-secrets` so `SENTRY_AUTH_TOKEN` stays inside the runner and never reaches the daemon:
+For external vendor monitors such as Sentry or Cloudflare D1 (see [examples/monitors/README.md](./examples/monitors/README.md)), pass `script:`, non-secret `script-env:`, and `tool-secrets:` so vendor tokens stay inside the runner and never reach your daemon:
 
 ```yaml
 with:
+  monitor: custom
   script: examples/automations/sentry.ts
   script-env: |
     SENTRY_PROJECTS=web,worker
   verify: pnpm check
 secrets:
   tool-secrets: 'SENTRY_AUTH_TOKEN=${{ secrets.SENTRY_AUTH_TOKEN }}'
+  app-private-key: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+  github-token: ${{ secrets.PULLD_GITHUB_TOKEN }}
 ```
 
 Test custom tools locally with `SENTRY_AUTH_TOKEN` in `.env`: `pulld tool sentry-issue --issue-id 123 --local --tools examples/automations/sentry.ts --env-file .env`.
 
-Additional portable site automations (`seo-review.ts`, `vitals-review.ts`, `d1-query-review.ts`, `perf-review.ts`, `daily-checkin.ts`, and `ci-watch.ts`) live in [examples/automations/](./examples/automations/); see [Configure workflows](./docs/guides/workflows.md#example-automation-scripts).
+Existing callers on `harlan-zw/pulld/.github/workflows/automations.yml@v0` continue to work without changes; new setups should use `monitors.yml@v0`.
+Additional portable scripts (`seo-review.ts`, `vitals-review.ts`, `d1-query-review.ts`, `perf-review.ts`, `daily-checkin.ts`, and `ci-watch.ts`) live in [examples/automations/](./examples/automations/); see [examples/monitors/](./examples/monitors/) and [Configure workflows](./docs/guides/workflows.md#example-automation-scripts).
 
 ## Guides
 
@@ -228,7 +240,8 @@ Additional portable site automations (`seo-review.ts`, `vitals-review.ts`, `d1-q
 | `harlan-zw/pulld/.github/workflows/pulld.yml@v0` | Reviews, `@pulld` commands, threads, and issues. | [pulld.yml](./examples/workflows/pulld.yml) |
 | `harlan-zw/pulld/.github/workflows/run.yml@v0` | Same-repo jobs with queue priority and branch repair. | [pulld-review.yml](./examples/workflows/pulld-review.yml) |
 | `harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0` | Zero-checkout fork review (`untrusted`, read-only outputs). | [pulld-commands.yml](./examples/workflows/pulld-commands.yml) |
-| `harlan-zw/pulld/.github/workflows/automations.yml@v0` | Scheduled maintenance with `verify`, `state-key`, and scripts. | [pulld-automations.yml](./examples/workflows/pulld-automations.yml) |
+| `harlan-zw/pulld/.github/workflows/monitors.yml@v0` | Scheduled GitHub-native monitors and `script:` external monitors with `verify` and `state-key`. | [pulld-monitors.yml](./examples/workflows/pulld-monitors.yml) |
+| `harlan-zw/pulld/.github/workflows/automations.yml@v0` | Deprecated compatibility alias for scheduled routines (migrate new setups to `monitors.yml@v0`). | [pulld-automations.yml](./examples/workflows/pulld-automations.yml) |
 | `harlan-zw/pulld/.github/workflows/verify-release.yml@v0` | Post-release smoke checks that wake the daemon on failure. | [pulld-verify-release.yml](./examples/workflows/pulld-verify-release.yml) |
 
 Fleet companions ([fleet automations](./examples/workflows/pulld-fleet-automations.yml), [fleet digest](./examples/workflows/pulld-fleet-digest.yml), [stack retarget](./examples/workflows/pulld-stack-retarget.yml)) live in [examples/workflows](./examples/workflows).

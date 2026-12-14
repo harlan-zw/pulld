@@ -35,7 +35,14 @@ export type {
   RunAppCreateOptions,
   RunDoctorOptions,
 } from './app-manifest.ts'
-export { loadRepoToolModule, runAutomationModule, runAutomationScript, runBuiltinAutomationModule } from './automation.ts'
+export {
+  DEFAULT_MONITOR_ALLOWED_TOOLS,
+  getDefaultMonitorAllowedTools,
+  loadRepoToolModule,
+  runAutomationModule,
+  runAutomationScript,
+  runBuiltinAutomationModule,
+} from './automation.ts'
 export type {
   AutomationContext,
   AutomationDecision,

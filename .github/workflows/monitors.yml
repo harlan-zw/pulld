@@ -1,0 +1,1210 @@
+name: Pulld Monitors
+
+on:
+  workflow_call:
+    inputs:
+      monitor:
+        description: Built-in GitHub-native monitor (ci-review, dependency-updates, eval-review, security-audit, or custom).
+        required: false
+        default: custom
+        type: string
+      script:
+        description: Repo-relative TS/JS Monitor SDK script (e.g. .pulld/monitors/sentry.ts). Returns null to spend zero tokens.
+        required: false
+        default: ''
+        type: string
+      script-env:
+        description: Optional multiline KEY=VALUE lines or JSON object of non-secret configuration variables passed to monitor scripts and brokered tools via ctx.env.
+        required: false
+        default: ''
+        type: string
+      collect-command:
+        description: Optional shell command run in a Bubblewrap-isolated environment to collect live evidence into .pulld-context.json.
+        required: false
+        default: ''
+        type: string
+      tools:
+        description: Comma-separated repo-relative TS/JS custom read-only tool files (e.g. .pulld/tools/sentry.ts).
+        required: false
+        default: ''
+        type: string
+      verify:
+        description: Optional shell command run in-runner inside Bubblewrap to verify agent patches before publishing.
+        required: false
+        default: ''
+        type: string
+      max-verify-rounds:
+        description: Maximum warm verify rounds for proposed patches.
+        required: false
+        default: 2
+        type: number
+      prompt:
+        description: Inline task prompt for the agent (overrides the default monitor prompt).
+        required: false
+        default: ''
+        type: string
+      prompt-file:
+        description: Repository-relative path to a Markdown prompt file.
+        required: false
+        default: ''
+        type: string
+      agent:
+        description: Agent backend (auto, claude, codex, agy, or opencode).
+        required: false
+        default: auto
+        type: string
+      model:
+        description: Optional explicit model override.
+        required: false
+        default: ''
+        type: string
+      model-tier:
+        description: Optional model tier override (flagship, standard, or fast).
+        required: false
+        default: ''
+        type: string
+      priority:
+        description: Scheduling priority from -1000 to 1000 (higher claimed first; default -10 for scheduled monitors).
+        required: false
+        default: -10
+        type: number
+      pool:
+        description: Optional Pulld relay pool name.
+        required: false
+        default: ''
+        type: string
+      state-key:
+        description: GitHub Issue state key for cross-run memory; defaults to script basename or monitor name, or set to none to disable.
+        required: false
+        default: ''
+        type: string
+      allowed-outputs:
+        description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue).
+        required: false
+        default: propose_patch,upsert_issue,comment
+        type: string
+      allowed-tools:
+        description: Comma-separated brokered read-only tools (ci-run-log,pr-list,issue-get,deps-outdated,package-release-notes, or none). Defaults per monitor.
+        required: false
+        default: ''
+        type: string
+      max-tool-calls:
+        description: Maximum brokered read-only tool calls per monitor run (1 to 100).
+        required: false
+        default: 20
+        type: number
+      wait-for-daemon:
+        description: Seconds to wait for an online daemon before exiting neutrally.
+        required: false
+        default: 30
+        type: number
+      relay-url:
+        description: Optional URL of the Pulld relay Worker (defaults to repository or organization variable PULLD_RELAY_URL).
+        required: false
+        default: ''
+        type: string
+      app-id:
+        description: Optional GitHub App ID for bot-attributed publishing (defaults to repository or organization variable PULLD_APP_ID).
+        required: false
+        default: ''
+        type: string
+      bot-name:
+        description: Optional git commit author and bot display name.
+        required: false
+        default: ''
+        type: string
+      bot-email:
+        description: Optional git commit author email.
+        required: false
+        default: ''
+        type: string
+      oidc-audience:
+        description: Optional OIDC audience (defaults to the relay origin).
+        required: false
+        default: ''
+        type: string
+      ai-policy-url:
+        description: Optional HTTPS URL to an AI open-source policy linked in Pulld comment footers (defaults to repository or organization variable PULLD_AI_POLICY_URL).
+        required: false
+        default: ''
+        type: string
+      metadata-json:
+        description: Optional JSON object passed as JobSpec.metadata for downstream plugins.
+        required: false
+        default: ''
+        type: string
+    secrets:
+      tool-secrets:
+        description: Optional multiline KEY=VALUE lines or JSON object of secrets scoped only to declared monitor scripts and custom tools.
+        required: false
+      collect-secrets:
+        description: Optional multiline KEY=VALUE lines or JSON object of secrets scoped only to collect-command (never passed to the Pulld action or LLM agent).
+        required: false
+      app-private-key:
+        description: Optional GitHub App PEM private key for bot-attributed publishing.
+        required: false
+      github-token:
+        description: Optional GitHub token override (defaults to GITHUB_TOKEN).
+        required: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      id-token: write
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect package manager
+        id: pkg-manager
+        shell: bash
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            echo "manager=pnpm" >> "$GITHUB_OUTPUT"
+            if node -e 'const fs=require("node:fs"); const p=fs.existsSync("package.json")?JSON.parse(fs.readFileSync("package.json","utf8")):{}; process.exit(typeof p.packageManager==="string" && p.packageManager.startsWith("pnpm@") ? 0 : 1)' 2>/dev/null; then
+              echo "pnpm_version=" >> "$GITHUB_OUTPUT"
+            else
+              echo "pnpm_version=10" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ -f package-lock.json ]; then
+            echo "manager=npm" >> "$GITHUB_OUTPUT"
+          else
+            echo "manager=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+
+      - name: Checkout Pulld runtime at pinned workflow SHA
+        id: pulld-runtime
+        shell: bash
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$WORKFLOW_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid job.workflow_repository: ${WORKFLOW_REPO}"
+            exit 1
+          fi
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid job.workflow_sha: ${WORKFLOW_SHA}"
+            exit 1
+          fi
+          SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+          SERVER_URL="${SERVER_URL%/}"
+          if [[ ! "$SERVER_URL" =~ ^https://[^/@[:space:]]+$ ]]; then
+            echo "::error::Invalid GITHUB_SERVER_URL: ${SERVER_URL}"
+            exit 1
+          fi
+          PULLD_ACTION_DIR="${RUNNER_TEMP}/pulld-action"
+          if [ -d "$PULLD_ACTION_DIR" ]; then
+            chmod -R u+w "$PULLD_ACTION_DIR" || true
+            rm -rf "$PULLD_ACTION_DIR"
+          fi
+          mkdir -p "$PULLD_ACTION_DIR"
+          GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" init -q
+          GIT_TERMINAL_PROMPT=0 git -C "$PULLD_ACTION_DIR" \
+            -c protocol.allow=never \
+            -c protocol.https.allow=always \
+            -c credential.helper= \
+            fetch --depth 1 --no-tags -- "${SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$PULLD_ACTION_DIR" checkout -q --detach FETCH_HEAD
+          EXPECTED_COMMIT=$(git -C "$PULLD_ACTION_DIR" rev-parse "${WORKFLOW_SHA}^{commit}" 2>/dev/null || true)
+          if [ -z "$EXPECTED_COMMIT" ] || [ "$(git -C "$PULLD_ACTION_DIR" rev-parse HEAD)" != "$EXPECTED_COMMIT" ]; then
+            echo "::error::Checked out SHA does not match job.workflow_sha"
+            exit 1
+          fi
+          test -f "${PULLD_ACTION_DIR}/dist/action.mjs"
+          NODE_BIN=$(command -v node)
+          BUNDLE_SHA256=$(/usr/bin/sha256sum "${PULLD_ACTION_DIR}/dist/action.mjs" | /usr/bin/awk '{print $1}')
+          echo "node_bin=${NODE_BIN}" >> "$GITHUB_OUTPUT"
+          echo "bundle_sha256=${BUNDLE_SHA256}" >> "$GITHUB_OUTPUT"
+          chmod -R a-w "$PULLD_ACTION_DIR"
+
+      - name: Setup pnpm for dependency-updates
+        if: ${{ inputs.monitor == 'dependency-updates' && steps.pkg-manager.outputs.manager == 'pnpm' }}
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        with:
+          version: ${{ steps.pkg-manager.outputs.pnpm_version }}
+
+      - name: Collect built-in monitor context
+        if: ${{ inputs.monitor == 'ci-review' || inputs.monitor == 'dependency-updates' }}
+        shell: bash
+        env:
+          PINNED_NODE_BIN: ${{ steps.pulld-runtime.outputs.node_bin }}
+          EXPECTED_BUNDLE_SHA256: ${{ steps.pulld-runtime.outputs.bundle_sha256 }}
+          GH_TOKEN: ${{ secrets.github-token || github.token }}
+          COLLECT_MONITOR: ${{ inputs.monitor }}
+          COLLECT_REPO: ${{ github.repository }}
+          COLLECT_DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          COLLECT_OUT: /tmp/pulld-schedule-context.json
+        run: |
+          set -euo pipefail
+          BUNDLE_PATH="${RUNNER_TEMP}/pulld-action/dist/action.mjs"
+          ACTUAL_SHA256=$(/usr/bin/sha256sum "$BUNDLE_PATH" | /usr/bin/awk '{print $1}')
+          if [ -z "$EXPECTED_BUNDLE_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_BUNDLE_SHA256" ]; then
+            echo "::error::Pulld runtime bundle integrity check failed before collecting monitor context."
+            exit 1
+          fi
+          if [ -z "$PINNED_NODE_BIN" ] || [ ! -x "$PINNED_NODE_BIN" ]; then
+            echo "::error::Pinned Node.js runtime binary is unavailable."
+            exit 1
+          fi
+          rm -f "$COLLECT_OUT"
+          /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD "$PINNED_NODE_BIN" "$BUNDLE_PATH" collect "$COLLECT_MONITOR" \
+            --repo "$COLLECT_REPO" \
+            --default-branch "$COLLECT_DEFAULT_BRANCH" \
+            --out "$COLLECT_OUT"
+
+      - name: Prepare monitor context and defaults
+        id: prepare
+        shell: bash
+        env:
+          MONITOR: ${{ inputs.monitor }}
+          SCRIPT: ${{ inputs.script }}
+          STATE_KEY: ${{ inputs.state-key }}
+          PROMPT: ${{ inputs.prompt }}
+          PROMPT_FILE: ${{ inputs.prompt-file }}
+          VERIFY_CMD: ${{ inputs.verify }}
+          TOOLS_INPUT: ${{ inputs.tools }}
+          COLLECT_CMD: ${{ inputs.collect-command }}
+          ALLOWED_TOOLS: ${{ inputs.allowed-tools }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          set -euo pipefail
+          case "$MONITOR" in
+            ci-review|dependency-updates|eval-review|security-audit|custom)
+              ;;
+            *)
+              echo "::error::Unsupported monitor '${MONITOR}'. Expected ci-review, dependency-updates, eval-review, security-audit, or custom." >&2
+              exit 1
+              ;;
+          esac
+
+          if [ "$MONITOR" = "custom" ] && [ -z "$PROMPT" ] && [ -z "$PROMPT_FILE" ] && [ -z "$SCRIPT" ]; then
+            echo "::error::monitor=custom requires script, prompt, or prompt-file." >&2
+            exit 1
+          fi
+
+          CONTEXT_PATH="/tmp/pulld-schedule-context.json"
+          if [ "$MONITOR" = "custom" ] || [ ! -f "$CONTEXT_PATH" ]; then
+            CONTEXT_PATH="$CONTEXT_PATH" node -e '
+              const fs = require("node:fs")
+              const ctx = {
+                monitor: process.env.MONITOR || "custom",
+                routine: process.env.MONITOR || "custom",
+                collectedAt: new Date().toISOString(),
+              }
+              fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
+            '
+          fi
+
+          DEFAULT_PROMPT=""
+          if [ -z "$PROMPT" ] && [ -z "$PROMPT_FILE" ] && [ -z "$SCRIPT" ]; then
+            case "$MONITOR" in
+              ci-review)
+                DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context, maintainer comments, and recent failed GitHub Actions runs (including failed job log tails). Triage actionable root causes, propose a minimal verified fix PR when practical, and use upsert_issue to update or close the single tracking issue instead of opening duplicates."
+                ;;
+              dependency-updates)
+                DEFAULT_PROMPT="Inspect .pulld-context.json (stateIssue, maintainer comments, openPullRequests, outdatedDependencies) and repository manifests (package.json, pnpm-workspace.yaml catalogs). Separate updates into stacked pull requests so lockfiles never conflict: (1) PR 1 for safe compatible minor and patch updates with branchName \"chore/deps-minor-patch\", baseBranch \"${DEFAULT_BRANCH}\", draft false (preserve catalog:/workspace: references and keep TypeScript on v6, never TypeScript 7); (2) PR 2 for major or breaking upgrades stacked on PR 1 with branchName \"chore/deps-major\", baseBranch \"chore/deps-minor-patch\" (or the headRefName of an already-open minor/patch dependency PR in openPullRequests; fall back to \"${DEFAULT_BRANCH}\" only if there are no minor/patch updates or open minor/patch dep PR), draft true. Use the package-release-notes tool to inspect breaking-change notes before migrating major upgrades on top of PR 1's tree, drop any blocked major upgrade rather than weakening tests, note \"Stacked on \`<baseBranch>\`\" in PR 2's description, emit PR 1 before PR 2 in pulld-proposals, and use upsert_issue (stateKey \"dependency-updates\") to record deferred/blocked upgrades or close the tracking issue when dependencies are current."
+                ;;
+              security-audit)
+                DEFAULT_PROMPT="Inspect repository manifests, lockfiles, and sensitive paths for actionable security vulnerabilities or outdated packages with security fixes. Use deps-outdated and package-release-notes to verify breaking changes before proposing a minimal verified fix PR, and use upsert_issue (stateKey \"security-audit\") to track unresolved findings or close the issue when clear."
+                ;;
+            esac
+          fi
+          echo "default_prompt=${DEFAULT_PROMPT}" >> "$GITHUB_OUTPUT"
+
+          EFFECTIVE_ALLOWED_TOOLS=""
+          if [ "$ALLOWED_TOOLS" = "none" ]; then
+            EFFECTIVE_ALLOWED_TOOLS="none"
+          elif [ -n "$ALLOWED_TOOLS" ]; then
+            EFFECTIVE_ALLOWED_TOOLS="$ALLOWED_TOOLS"
+          else
+            case "$MONITOR" in
+              ci-review)
+                EFFECTIVE_ALLOWED_TOOLS="ci-run-log,issue-get,pr-list"
+                ;;
+              dependency-updates)
+                EFFECTIVE_ALLOWED_TOOLS="pr-list,deps-outdated,package-release-notes"
+                ;;
+              eval-review)
+                EFFECTIVE_ALLOWED_TOOLS="pr-list,issue-get"
+                ;;
+              security-audit)
+                EFFECTIVE_ALLOWED_TOOLS="pr-list,issue-get,deps-outdated,package-release-notes"
+                ;;
+            esac
+          fi
+          echo "allowed_tools=${EFFECTIVE_ALLOWED_TOOLS}" >> "$GITHUB_OUTPUT"
+
+          EFFECTIVE_STATE_KEY=""
+          if [ "$STATE_KEY" = "none" ]; then
+            EFFECTIVE_STATE_KEY=""
+          elif [ -n "$STATE_KEY" ]; then
+            EFFECTIVE_STATE_KEY="$STATE_KEY"
+          elif [ -n "$SCRIPT" ]; then
+            SCRIPT_BASE="$(basename "$SCRIPT")"
+            EFFECTIVE_STATE_KEY="${SCRIPT_BASE%.*}"
+          else
+            EFFECTIVE_STATE_KEY="$MONITOR"
+          fi
+          echo "state_key=${EFFECTIVE_STATE_KEY}" >> "$GITHUB_OUTPUT"
+
+          NEEDS_VERIFY_DEPS="false"
+          LAZY_VERIFY_DEPS="false"
+          NEEDS_PNPM_SETUP="false"
+          NEEDS_BWRAP="true"
+          if [ -n "${COLLECT_CMD//[[:space:]]/}" ]; then
+            NEEDS_PNPM_SETUP="true"
+            NEEDS_VERIFY_DEPS="true"
+          elif [ -n "${VERIFY_CMD//[[:space:]]/}" ]; then
+            NEEDS_PNPM_SETUP="true"
+            # Without collect-command, install verify dependencies lazily inside Bubblewrap only when propose_patch runs.
+            LAZY_VERIFY_DEPS="true"
+            if [ "$MONITOR" = "ci-review" ] && [ -z "${SCRIPT//[[:space:]]/}" ] && [ -f "$CONTEXT_PATH" ]; then
+              ACTIONABLE_COUNT=$(CONTEXT_PATH="$CONTEXT_PATH" node -e '
+                const fs = require("node:fs")
+                try {
+                  const ctx = JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
+                  console.log(Array.isArray(ctx.failedRuns) ? ctx.failedRuns.length : -1)
+                }
+                catch {
+                  console.log(-1)
+                }
+              ')
+              if [ "$ACTIONABLE_COUNT" = "0" ]; then
+                NEEDS_PNPM_SETUP="false"
+              fi
+            fi
+          fi
+          echo "needs_bwrap=${NEEDS_BWRAP}" >> "$GITHUB_OUTPUT"
+          echo "needs_pnpm_setup=${NEEDS_PNPM_SETUP}" >> "$GITHUB_OUTPUT"
+          echo "needs_verify_deps=${NEEDS_VERIFY_DEPS}" >> "$GITHUB_OUTPUT"
+          echo "lazy_verify_deps=${LAZY_VERIFY_DEPS}" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure bubblewrap for isolated monitor and verify
+        if: ${{ steps.prepare.outputs.needs_bwrap == 'true' }}
+        shell: bash
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
+          fi
+          if command -v bwrap >/dev/null 2>&1 && ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+          fi
+          if ! command -v bwrap >/dev/null 2>&1 || ! bwrap --unshare-pid --ro-bind / / --proc /proc /bin/true >/dev/null 2>&1; then
+            echo "::error::Bubblewrap PID namespace isolation is required for isolated monitor execution and patch verification."
+            exit 1
+          fi
+
+      - name: Setup pnpm for verify
+        if: ${{ steps.prepare.outputs.needs_pnpm_setup == 'true' && inputs.monitor != 'dependency-updates' && steps.pkg-manager.outputs.manager == 'pnpm' }}
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        with:
+          version: ${{ steps.pkg-manager.outputs.pnpm_version }}
+
+      - name: Install verify dependencies
+        id: install-deps
+        if: ${{ steps.prepare.outputs.needs_verify_deps == 'true' && steps.pkg-manager.outputs.manager != 'none' }}
+        shell: bash
+        env:
+          PKG_MANAGER: ${{ steps.pkg-manager.outputs.manager }}
+          HAS_COLLECT_COMMAND: ${{ inputs.collect-command != '' && 'true' || 'false' }}
+          GITHUB_ENV: /dev/null
+          GITHUB_PATH: /dev/null
+        run: |
+          set -euo pipefail
+          WORKSPACE="$(pwd -P)"
+          HOST_HOME="$(cd "${HOME:-/home/runner}" 2>/dev/null && pwd -P || printf '%s' "${HOME:-/home/runner}")"
+          STAGE_DIR=""
+          STAGE_DEPS_DIR=""
+          STAGE_NM_MANIFEST=""
+          STAGE_ARCHIVE=""
+          KEEP_STAGE=false
+          cleanup_stage() {
+            if [ -n "$STAGE_ARCHIVE" ] && [ -f "$STAGE_ARCHIVE" ]; then
+              rm -f "$STAGE_ARCHIVE"
+            fi
+            if [ "$KEEP_STAGE" != "true" ]; then
+              if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+                rm -rf "$STAGE_DIR"
+              fi
+              if [ -n "$STAGE_DEPS_DIR" ] && [ -d "$STAGE_DEPS_DIR" ]; then
+                rm -rf "$STAGE_DEPS_DIR"
+              fi
+              if [ -n "$STAGE_NM_MANIFEST" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
+                rm -f "$STAGE_NM_MANIFEST"
+              fi
+            fi
+          }
+          trap cleanup_stage EXIT
+          INSTALL_TARGET="$WORKSPACE"
+          if [ "$HAS_COLLECT_COMMAND" = "true" ]; then
+            STAGE_DIR="$(mktemp -d "${WORKSPACE}.pulld-install-XXXXXX")"
+            if [ -e "${WORKSPACE}/.git" ]; then
+              git -C "$WORKSPACE" archive HEAD | tar -x -C "$STAGE_DIR"
+            else
+              cp -a "${WORKSPACE}/." "$STAGE_DIR/"
+            fi
+            INSTALL_TARGET="$STAGE_DIR"
+          fi
+          BWRAP_ARGS=(
+            --die-with-parent
+            --new-session
+            --unshare-pid
+            --unshare-ipc
+            --cap-drop ALL
+            --proc /proc
+            --dev /dev
+            --tmpfs /tmp
+            --tmpfs /run
+            --perms 0700
+            --dir /tmp/pulld-verify-home
+            --dir /tmp/pulld-verify-runtime
+          )
+          BOUND_PREFIXES=()
+          is_covered() {
+            local candidate="$1" p
+            for p in "${BOUND_PREFIXES[@]}"; do
+              if [ "$candidate" = "$p" ] || [[ "$candidate" == "$p/"* ]]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          add_ro_bind() {
+            local target="$1"
+            [ -e "$target" ] || return 0
+            local resolved
+            resolved="$(realpath -e "$target" 2>/dev/null)" || return 0
+            case "$resolved" in
+              /|"$HOST_HOME"|"${HOST_HOME}/.local"|"${HOST_HOME}/.config"|/home|/root|/var|/tmp|/etc|/opt)
+                return 0
+                ;;
+            esac
+            if [ "$WORKSPACE" = "$resolved" ] || [[ "$WORKSPACE" == "$resolved/"* ]] || [ "$INSTALL_TARGET" = "$resolved" ] || [[ "$INSTALL_TARGET" == "$resolved/"* ]]; then
+              return 0
+            fi
+            if ! is_covered "$resolved"; then
+              BWRAP_ARGS+=(--ro-bind "$resolved" "$resolved")
+              BOUND_PREFIXES+=("$resolved")
+            fi
+            if [ "$target" != "$resolved" ] && ! is_covered "$target"; then
+              case "$target" in
+                /|"$HOST_HOME"|"${HOST_HOME}/.local"|"${HOST_HOME}/.config"|/home|/root|/var|/tmp|/etc|/opt)
+                  return 0
+                  ;;
+              esac
+              if [ "$WORKSPACE" != "$target" ] && [[ "$WORKSPACE" != "$target/"* ]] && [ "$INSTALL_TARGET" != "$target" ] && [[ "$INSTALL_TARGET" != "$target/"* ]]; then
+                BWRAP_ARGS+=(--ro-bind "$resolved" "$target")
+                BOUND_PREFIXES+=("$target")
+              fi
+            fi
+          }
+          for sys_path in /usr /lib /lib64 /bin /sbin /etc/hosts /etc/nsswitch.conf /etc/ssl /etc/ca-certificates /etc/ld.so.cache /etc/ld.so.conf /etc/ld.so.conf.d /etc/alternatives /etc/passwd /etc/group; do
+            if [ -e "$sys_path" ]; then
+              BWRAP_ARGS+=(--ro-bind "$sys_path" "$sys_path")
+              BOUND_PREFIXES+=("$sys_path")
+            fi
+          done
+          for etc_file in /etc/resolv.conf /etc/localtime; do
+            if [ -e "$etc_file" ]; then
+              resolved_etc="$(realpath -e "$etc_file" 2>/dev/null || true)"
+              if [ -n "$resolved_etc" ]; then
+                BWRAP_ARGS+=(--ro-bind "$resolved_etc" "$etc_file")
+              fi
+            fi
+          done
+          IFS=':' read -ra PATH_ENTRIES <<< "${PATH}:${PNPM_HOME:-}"
+          for entry in "${PATH_ENTRIES[@]}"; do
+            [ -n "$entry" ] && [ -d "$entry" ] || continue
+            add_ro_bind "$entry"
+            resolved_entry="$(realpath -e "$entry" 2>/dev/null || true)"
+            [ -n "$resolved_entry" ] || continue
+            base_name="$(basename "$resolved_entry")"
+            parent_dir="$(dirname "$resolved_entry")"
+            if [ "$base_name" = ".bin" ] && [ "$(basename "$parent_dir")" = "node_modules" ]; then
+              add_ro_bind "$(dirname "$parent_dir")"
+            elif [ "$base_name" = "bin" ] && { [ -d "${parent_dir}/lib" ] || [ -d "${parent_dir}/node_modules" ]; }; then
+              add_ro_bind "$parent_dir"
+            fi
+            for tool_bin in node npm npx pnpm yarn bun corepack; do
+              if [ -x "${entry}/${tool_bin}" ]; then
+                resolved_bin="$(realpath -e "${entry}/${tool_bin}" 2>/dev/null || true)"
+                if [ -n "$resolved_bin" ]; then
+                  bin_dir="$(dirname "$resolved_bin")"
+                  add_ro_bind "$bin_dir"
+                  bin_parent="$(dirname "$bin_dir")"
+                  if [ "$(basename "$bin_dir")" = "bin" ] && { [ -d "${bin_parent}/lib" ] || [ -d "${bin_parent}/node_modules" ]; }; then
+                    add_ro_bind "$bin_parent"
+                  elif [ -f "${bin_parent}/package.json" ]; then
+                    add_ro_bind "$bin_parent"
+                  fi
+                fi
+              fi
+            done
+          done
+          BWRAP_ARGS+=(--bind "$INSTALL_TARGET" "$INSTALL_TARGET")
+          if [ "$INSTALL_TARGET" = "$WORKSPACE" ] && [ -e "${WORKSPACE}/.git" ]; then
+            BWRAP_ARGS+=(--ro-bind "${WORKSPACE}/.git" "${WORKSPACE}/.git")
+          fi
+          BWRAP_ARGS+=(--chdir "$INSTALL_TARGET" --)
+          run_isolated() {
+            env -i \
+              PATH="$PATH" \
+              HOME="/tmp/pulld-verify-home" \
+              USER="${USER:-runner}" \
+              LANG="${LANG:-C.UTF-8}" \
+              TMPDIR=/tmp \
+              TMP=/tmp \
+              TEMP=/tmp \
+              CI=true \
+              XDG_CACHE_HOME=/tmp/pulld-verify-cache \
+              XDG_CONFIG_HOME=/tmp/pulld-verify-config \
+              XDG_STATE_HOME=/tmp/pulld-verify-state \
+              XDG_DATA_HOME=/tmp/pulld-verify-data \
+              XDG_RUNTIME_DIR=/tmp/pulld-verify-runtime \
+              COREPACK_HOME=/tmp/pulld-verify-corepack \
+              npm_config_cache=/tmp/pulld-verify-npm-cache \
+              pnpm_config_store_dir=/tmp/pulld-verify-pnpm-store \
+              pnpm_config_manage_package_manager_versions=false \
+              pnpm_config_verify_deps_before_run=false \
+              GITHUB_ENV=/dev/null \
+              GITHUB_PATH=/dev/null \
+              bwrap "${BWRAP_ARGS[@]}" bash -c "$1"
+          }
+          if [ "$PKG_MANAGER" = "pnpm" ]; then
+            if ! run_isolated 'pnpm install --frozen-lockfile'; then
+              echo "::warning::pnpm install --frozen-lockfile failed; retrying with --ignore-scripts."
+              run_isolated 'pnpm install --frozen-lockfile --ignore-scripts'
+            fi
+          elif [ "$PKG_MANAGER" = "npm" ]; then
+            run_isolated 'npm ci'
+          fi
+          if [ "$HAS_COLLECT_COMMAND" = "true" ]; then
+            if [ -e "${WORKSPACE}/.git" ]; then
+              STAGE_ARCHIVE="$(mktemp "${STAGE_DIR}.archive-XXXXXX.tar")"
+              git -C "$WORKSPACE" archive HEAD > "$STAGE_ARCHIVE"
+              /usr/bin/python3 -I -S - "$STAGE_DIR" "$STAGE_ARCHIVE" <<'PY'
+          import errno
+          import os
+          import stat
+          import sys
+          import tarfile
+
+          stage_dir, archive_path = sys.argv[1], sys.argv[2]
+          DIR_TRAVERSE_FLAGS = getattr(os, 'O_PATH', os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+
+          def ensure_dir_rwx(fd: int, mode: int) -> None:
+            if (mode & 0o700) != 0o700:
+              os.chmod(f'/proc/self/fd/{fd}', (mode & 0o7777) | 0o700)
+
+          def rmtree_at(parent_fd: int, name: str, mode: int) -> None:
+            path_fd = os.open(name, DIR_TRAVERSE_FLAGS, dir_fd=parent_fd)
+            try:
+              ensure_dir_rwx(path_fd, mode)
+            finally:
+              os.close(path_fd)
+            dir_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            try:
+              for child in os.listdir(dir_fd):
+                st = os.lstat(child, dir_fd=dir_fd)
+                if stat.S_ISDIR(st.st_mode):
+                  rmtree_at(dir_fd, child, st.st_mode)
+                else:
+                  os.unlink(child, dir_fd=dir_fd)
+            finally:
+              os.close(dir_fd)
+            os.rmdir(name, dir_fd=parent_fd)
+
+          root_fd = os.open(stage_dir, DIR_TRAVERSE_FLAGS)
+          try:
+            with tarfile.open(archive_path, 'r') as tf:
+              for member in tf.getmembers():
+                raw = member.name.rstrip('/')
+                if not raw or raw == '.' or raw.startswith('/') or '\x00' in raw:
+                  continue
+                parts = [seg for seg in raw.split('/') if seg and seg != '.']
+                if not parts or any(seg == '..' for seg in parts):
+                  continue
+                cur_fd = root_fd
+                opened = []
+                aborted = False
+                try:
+                  for seg in parts[:-1]:
+                    try:
+                      st = os.lstat(seg, dir_fd=cur_fd)
+                    except FileNotFoundError:
+                      aborted = True
+                      break
+                    if not stat.S_ISDIR(st.st_mode):
+                      os.unlink(seg, dir_fd=cur_fd)
+                      aborted = True
+                      break
+                    next_fd = os.open(seg, DIR_TRAVERSE_FLAGS, dir_fd=cur_fd)
+                    opened.append(next_fd)
+                    ensure_dir_rwx(next_fd, st.st_mode)
+                    cur_fd = next_fd
+                  if aborted:
+                    continue
+                  leaf = parts[-1]
+                  try:
+                    st = os.lstat(leaf, dir_fd=cur_fd)
+                  except FileNotFoundError:
+                    continue
+                  if member.isdir():
+                    if not stat.S_ISDIR(st.st_mode):
+                      os.unlink(leaf, dir_fd=cur_fd)
+                    else:
+                      leaf_fd = os.open(leaf, DIR_TRAVERSE_FLAGS, dir_fd=cur_fd)
+                      try:
+                        ensure_dir_rwx(leaf_fd, st.st_mode)
+                      finally:
+                        os.close(leaf_fd)
+                  else:
+                    if stat.S_ISDIR(st.st_mode):
+                      rmtree_at(cur_fd, leaf, st.st_mode)
+                    else:
+                      os.unlink(leaf, dir_fd=cur_fd)
+                except OSError as exc:
+                  if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    raise
+                finally:
+                  for fd in reversed(opened):
+                    os.close(fd)
+          finally:
+            os.close(root_fd)
+          PY
+              tar -x --no-same-owner -f "$STAGE_ARCHIVE" -C "$STAGE_DIR"
+              rm -f "$STAGE_ARCHIVE"
+            fi
+            STAGE_DEPS_DIR="${STAGE_DIR}.deps"
+            STAGE_NM_MANIFEST="${STAGE_DIR}.node_modules"
+            mkdir -p "$STAGE_DEPS_DIR"
+            : > "$STAGE_NM_MANIFEST"
+            while IFS= read -r -d '' nm_dir; do
+              rel_nm="${nm_dir#"${STAGE_DIR}/"}"
+              printf '%s\n' "$rel_nm" >> "$STAGE_NM_MANIFEST"
+              mkdir -p "$(dirname "${STAGE_DEPS_DIR}/${rel_nm}")"
+              cp -R -P --preserve=mode --no-preserve=links "$nm_dir" "${STAGE_DEPS_DIR}/${rel_nm}"
+              rm -rf "$nm_dir"
+              mkdir -p "$nm_dir"
+            done < <(find "$STAGE_DIR" -name node_modules -type d -prune -print0)
+            KEEP_STAGE=true
+            printf 'stage_dir=%s\n' "$STAGE_DIR" >> "$GITHUB_OUTPUT"
+            printf 'stage_deps_dir=%s\n' "$STAGE_DEPS_DIR" >> "$GITHUB_OUTPUT"
+            printf 'stage_nm_manifest=%s\n' "$STAGE_NM_MANIFEST" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Collect custom monitor context
+        id: collect
+        if: ${{ inputs.collect-command != '' }}
+        shell: bash
+        env:
+          COLLECT_COMMAND: ${{ inputs.collect-command }}
+          COLLECT_SECRETS: ${{ secrets.collect-secrets }}
+          COLLECT_STAGE_DIR: ${{ steps.install-deps.outputs.stage_dir }}
+          COLLECT_STAGE_DEPS_DIR: ${{ steps.install-deps.outputs.stage_deps_dir }}
+          COLLECT_STAGE_NM_MANIFEST: ${{ steps.install-deps.outputs.stage_nm_manifest }}
+          GITHUB_ENV: /dev/null
+          GITHUB_PATH: /dev/null
+        run: |
+          set -euo pipefail
+          CONTEXT_PATH="/tmp/pulld-schedule-context.json"
+          COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"
+          : > "$COLLECT_OUTPUT_FILE"
+          CONTEXT_PATH="$CONTEXT_PATH" \
+          COLLECT_OUTPUT_FILE="$COLLECT_OUTPUT_FILE" \
+          /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
+            const fs = require("node:fs")
+            const path = require("node:path")
+            const { spawnSync } = require("node:child_process")
+
+            const VALID_KEY = /^[A-Z][A-Z0-9_]{0,127}$/
+            const RESERVED_EXACT = new Set([
+              "GITHUB_TOKEN",
+              "GH_TOKEN",
+              "GITHUB_ENV",
+              "GITHUB_PATH",
+              "GITHUB_OUTPUT",
+              "GITHUB_STEP_SUMMARY",
+              "GITHUB_STATE",
+              "NODE_OPTIONS",
+              "LD_PRELOAD",
+              "LD_LIBRARY_PATH",
+              "DYLD_INSERT_LIBRARIES",
+              "DYLD_LIBRARY_PATH",
+              "PATH",
+              "HOME",
+              "USER",
+              "LOGNAME",
+              "SHELL",
+              "TMPDIR",
+              "LANG",
+              "CI",
+              "BASH_ENV",
+              "ENV",
+              "PROMPT_COMMAND",
+              "CDPATH",
+              "IFS",
+            ])
+            const RESERVED_PREFIXES = ["PULLD_", "ACTIONS_", "GITHUB_", "INPUT_", "RUNNER_", "LD_", "DYLD_", "BASH_FUNC_"]
+            const isReserved = (key) => RESERVED_EXACT.has(key) || RESERVED_PREFIXES.some(p => key.startsWith(p))
+
+            const parseCollectSecrets = (raw) => {
+              if (!raw || !raw.trim())
+                return Object.create(null)
+              const trimmed = raw.trim()
+              const out = Object.create(null)
+              if (trimmed.startsWith("{")) {
+                let parsed
+                try {
+                  parsed = JSON.parse(trimmed)
+                }
+                catch {
+                  throw new Error("collect-secrets JSON input is invalid.")
+                }
+                if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+                  throw new Error("collect-secrets JSON input must be a flat object mapping secret names to strings.")
+                for (const [key, value] of Object.entries(parsed)) {
+                  if (!VALID_KEY.test(key))
+                    throw new Error(`Invalid collect-secrets key name: "${key}".`)
+                  if (isReserved(key))
+                    throw new Error(`Secret key "${key}" is reserved and cannot be set via collect-secrets.`)
+                  if (typeof value !== "string")
+                    throw new Error(`collect-secrets value for "${key}" must be a string.`)
+                  if (value.trim().length > 0)
+                    out[key] = value
+                }
+                return out
+              }
+              const lines = raw.split(/\r?\n/)
+              for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim()
+                if (!line || line.startsWith("#"))
+                  continue
+                const normalized = line.startsWith("export ") ? line.slice("export ".length).trim() : line
+                const eqIdx = normalized.indexOf("=")
+                if (eqIdx === -1)
+                  throw new Error(`Invalid collect-secrets entry on line ${i + 1}: expected KEY=VALUE.`)
+                const key = normalized.slice(0, eqIdx).trim()
+                if (!VALID_KEY.test(key))
+                  throw new Error(`Invalid collect-secrets key name on line ${i + 1}: "${key}".`)
+                if (isReserved(key))
+                  throw new Error(`Secret key "${key}" is reserved and cannot be set via collect-secrets.`)
+                let val = normalized.slice(eqIdx + 1).trim()
+                if ((val.startsWith("\"") && val.endsWith("\"") && val.length >= 2) || (val.startsWith("\x27") && val.endsWith("\x27") && val.length >= 2))
+                  val = val.slice(1, -1)
+                if (val.length > 0)
+                  out[key] = val
+              }
+              return out
+            }
+
+            const parsedSecrets = parseCollectSecrets(process.env.COLLECT_SECRETS || "")
+            const scrubTargets = new Set()
+            const addScrubVariant = (candidate) => {
+              if (candidate.length > 0)
+                scrubTargets.add(candidate)
+              const jsonEscaped = JSON.stringify(candidate).slice(1, -1)
+              if (jsonEscaped.length > 0 && jsonEscaped !== candidate)
+                scrubTargets.add(jsonEscaped)
+            }
+            const secretValues = Object.values(parsedSecrets).filter(v => v.length > 0)
+            for (const value of secretValues) {
+              addScrubVariant(value)
+              scrubTargets.add(Buffer.from(value, "utf8").toString("base64"))
+              for (const line of value.split(/\r?\n/)) {
+                if (line.length > 0) {
+                  process.stdout.write(`::add-mask::${line}\n`)
+                  addScrubVariant(line)
+                }
+              }
+            }
+            const sortedTargets = [...scrubTargets].sort((a, b) => b.length - a.length)
+            const containsTarget = (input) => sortedTargets.some(t => input.includes(t))
+            const AUTH_HEADER_INLINE_RE = /\b((?:proxy-)?authorization\s*[:=]\s*)(?:(?:basic|bearer|digest|token|apikey)\s+)?[^\r\n"\x27,;}\]\\]+/gi
+            const scrubText = (input) => {
+              let out = input.replace(AUTH_HEADER_INLINE_RE, "$1[REDACTED]")
+              for (const target of sortedTargets)
+                out = out.replaceAll(target, "[REDACTED]")
+              return out
+            }
+
+            const workspaceRoot = fs.realpathSync(process.cwd())
+            const stageRoot = process.env.COLLECT_STAGE_DIR && fs.existsSync(process.env.COLLECT_STAGE_DIR)
+              ? fs.realpathSync(process.env.COLLECT_STAGE_DIR)
+              : ""
+            const stageDepsRoot = process.env.COLLECT_STAGE_DEPS_DIR && fs.existsSync(process.env.COLLECT_STAGE_DEPS_DIR)
+              ? fs.realpathSync(process.env.COLLECT_STAGE_DEPS_DIR)
+              : ""
+            const stageNmManifestPath = process.env.COLLECT_STAGE_NM_MANIFEST && fs.existsSync(process.env.COLLECT_STAGE_NM_MANIFEST)
+              ? process.env.COLLECT_STAGE_NM_MANIFEST
+              : ""
+            const collectRoot = stageRoot || workspaceRoot
+            const hostHome = (() => {
+              const rawHome = process.env.HOME || "/home/runner"
+              try {
+                return fs.realpathSync(rawHome)
+              }
+              catch {
+                return path.resolve(rawHome)
+              }
+            })()
+
+            const cleanEnv = {
+              PATH: process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+              HOME: "/tmp/pulld-collect-home",
+              USER: process.env.USER || "runner",
+              LANG: process.env.LANG || "C.UTF-8",
+              TMPDIR: "/tmp",
+              TMP: "/tmp",
+              TEMP: "/tmp",
+              XDG_CACHE_HOME: "/tmp/pulld-collect-cache",
+              XDG_CONFIG_HOME: "/tmp/pulld-collect-config",
+              XDG_STATE_HOME: "/tmp/pulld-collect-state",
+              XDG_DATA_HOME: "/tmp/pulld-collect-data",
+              XDG_RUNTIME_DIR: "/tmp/pulld-collect-runtime",
+              CI: "true",
+              GITHUB_ENV: "/dev/null",
+              GITHUB_PATH: "/dev/null",
+              ...parsedSecrets,
+            }
+
+            const bwrapArgs = [
+              "--die-with-parent",
+              "--new-session",
+              "--unshare-pid",
+              "--unshare-ipc",
+              "--cap-drop", "ALL",
+              "--proc", "/proc",
+              "--dev", "/dev",
+              "--tmpfs", "/tmp",
+              "--tmpfs", "/run",
+              "--perms", "0700",
+              "--dir", "/tmp/pulld-collect-home",
+              "--dir", "/tmp/pulld-collect-runtime",
+            ]
+            const boundRoPrefixes = []
+            const disallowedToolRoots = new Set([
+              "/",
+              hostHome,
+              path.join(hostHome, ".local"),
+              path.join(hostHome, ".config"),
+              "/home",
+              "/root",
+              "/var",
+              "/tmp",
+              "/etc",
+              "/opt",
+            ])
+            const isCoveredPrefix = (candidate) => boundRoPrefixes.some(p => candidate === p || candidate.startsWith(`${p}/`))
+            const isSafeToolBind = (candidate) => {
+              if (!candidate || disallowedToolRoots.has(candidate))
+                return false
+              if (workspaceRoot === candidate || workspaceRoot.startsWith(`${candidate}/`))
+                return false
+              if (collectRoot === candidate || collectRoot.startsWith(`${candidate}/`))
+                return false
+              if (stageDepsRoot && (stageDepsRoot === candidate || stageDepsRoot.startsWith(`${candidate}/`)))
+                return false
+              return true
+            }
+            const addToolRoBind = (targetPath) => {
+              if (!targetPath || !fs.existsSync(targetPath))
+                return
+              let resolved
+              try {
+                resolved = fs.realpathSync(targetPath)
+              }
+              catch {
+                return
+              }
+              if (!isSafeToolBind(resolved))
+                return
+              if (!isCoveredPrefix(resolved)) {
+                bwrapArgs.push("--ro-bind", resolved, resolved)
+                boundRoPrefixes.push(resolved)
+              }
+              const normalizedTarget = path.resolve(targetPath)
+              if (normalizedTarget !== resolved && isSafeToolBind(normalizedTarget) && !isCoveredPrefix(normalizedTarget)) {
+                bwrapArgs.push("--ro-bind", resolved, normalizedTarget)
+                boundRoPrefixes.push(normalizedTarget)
+              }
+            }
+            for (const sysPath of [
+              "/usr",
+              "/lib",
+              "/lib64",
+              "/bin",
+              "/sbin",
+              "/etc/hosts",
+              "/etc/nsswitch.conf",
+              "/etc/ssl",
+              "/etc/ca-certificates",
+              "/etc/ld.so.cache",
+              "/etc/ld.so.conf",
+              "/etc/ld.so.conf.d",
+              "/etc/alternatives",
+              "/etc/passwd",
+              "/etc/group",
+            ]) {
+              if (fs.existsSync(sysPath)) {
+                bwrapArgs.push("--ro-bind", sysPath, sysPath)
+                boundRoPrefixes.push(sysPath)
+              }
+            }
+            for (const etcFile of ["/etc/resolv.conf", "/etc/localtime"]) {
+              if (fs.existsSync(etcFile)) {
+                try {
+                  const resolvedEtc = fs.realpathSync(etcFile)
+                  bwrapArgs.push("--ro-bind", resolvedEtc, etcFile)
+                }
+                catch {
+                  // Ignore broken symlink.
+                }
+              }
+            }
+            const pathEntries = [
+              ...(cleanEnv.PATH || "").split(":"),
+              ...(process.env.PNPM_HOME ? [process.env.PNPM_HOME] : []),
+            ].filter(Boolean)
+            for (const entry of pathEntries) {
+              if (!fs.existsSync(entry))
+                continue
+              addToolRoBind(entry)
+              for (const toolBin of ["node", "npm", "npx", "pnpm", "yarn", "bun", "corepack"]) {
+                const candidateBin = path.join(entry, toolBin)
+                if (!fs.existsSync(candidateBin))
+                  continue
+                try {
+                  const resolvedBin = fs.realpathSync(candidateBin)
+                  const binDir = path.dirname(resolvedBin)
+                  addToolRoBind(binDir)
+                  const binParent = path.dirname(binDir)
+                  if (path.basename(binDir) === "bin" && (fs.existsSync(path.join(binParent, "lib")) || fs.existsSync(path.join(binParent, "node_modules"))))
+                    addToolRoBind(binParent)
+                  else if (fs.existsSync(path.join(binParent, "package.json")))
+                    addToolRoBind(binParent)
+                }
+                catch {
+                  // Ignore broken tool symlinks.
+                }
+              }
+            }
+            // Bind collectRoot read-only when running directly on workspaceRoot, or writable on disposable stageRoot.
+            if (stageRoot) {
+              bwrapArgs.push("--bind", collectRoot, collectRoot)
+            }
+            else {
+              bwrapArgs.push("--ro-bind", collectRoot, collectRoot)
+            }
+            if (stageRoot && stageDepsRoot && stageNmManifestPath) {
+              const nmRels = fs.readFileSync(stageNmManifestPath, "utf8")
+                .split(/\r?\n/)
+                .map(l => l.trim())
+                .filter(Boolean)
+                .sort((a, b) => a.length - b.length)
+              for (const rel of nmRels) {
+                const segs = rel.split("/")
+                if (segs.length === 0 || segs[segs.length - 1] !== "node_modules" || segs.some(s => !s || s === "." || s === ".." || s === ".git"))
+                  continue
+                const srcDep = path.join(stageDepsRoot, rel)
+                const dstDep = path.join(stageRoot, rel)
+                if (fs.existsSync(srcDep) && fs.existsSync(dstDep))
+                  bwrapArgs.push("--ro-bind", srcDep, dstDep)
+              }
+            }
+            const gitDir = path.join(collectRoot, ".git")
+            if (fs.existsSync(gitDir))
+              bwrapArgs.push("--ro-bind", gitDir, gitDir)
+            bwrapArgs.push("--chdir", collectRoot, "--", "bash", "-c", process.env.COLLECT_COMMAND)
+
+            const outFd = fs.openSync(process.env.COLLECT_OUTPUT_FILE, "w")
+            let exitCode = 1
+            try {
+              const res = spawnSync("bwrap", bwrapArgs, {
+                env: cleanEnv,
+                stdio: ["ignore", outFd, outFd],
+              })
+              exitCode = typeof res.status === "number" ? res.status : 1
+            }
+            finally {
+              fs.closeSync(outFd)
+            }
+
+            const outBuf = fs.readFileSync(process.env.COLLECT_OUTPUT_FILE)
+            fs.rmSync(process.env.COLLECT_OUTPUT_FILE, { force: true })
+            let raw
+            if (sortedTargets.length > 0) {
+              if (outBuf.includes(0))
+                throw new Error("Collector stdout/stderr contained binary or NUL bytes while collect-secrets is set; refusing to forward unverified output.")
+              try {
+                raw = new TextDecoder("utf-8", { fatal: true }).decode(outBuf)
+              }
+              catch {
+                throw new Error("Collector stdout/stderr contained non-UTF-8 bytes while collect-secrets is set; refusing to forward undecodable output.")
+              }
+            }
+            else {
+              raw = outBuf.toString("utf8")
+            }
+            raw = scrubText(raw)
+            if (sortedTargets.length > 0 && containsTarget(raw))
+              throw new Error("Collector output still matches a collect-secrets value after redaction.")
+            const scrubbedOutput = raw.length > 32000 ? raw.slice(-32000) : raw
+
+            const ctx = fs.existsSync(process.env.CONTEXT_PATH)
+              ? JSON.parse(fs.readFileSync(process.env.CONTEXT_PATH, "utf8"))
+              : {}
+            ctx.collectCommand = process.env.COLLECT_COMMAND
+            ctx.collectExitCode = exitCode
+            ctx.collectOutput = scrubbedOutput
+            fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
+          '
+
+      - name: Finalize collector install stage
+        if: ${{ always() && steps.install-deps.outputs.stage_dir != '' }}
+        shell: bash
+        env:
+          STAGE_DIR: ${{ steps.install-deps.outputs.stage_dir }}
+          STAGE_DEPS_DIR: ${{ steps.install-deps.outputs.stage_deps_dir }}
+          STAGE_NM_MANIFEST: ${{ steps.install-deps.outputs.stage_nm_manifest }}
+          NEEDS_VERIFY: ${{ inputs.verify != '' && 'true' || 'false' }}
+          COLLECT_OUTCOME: ${{ steps.collect.outcome }}
+          GITHUB_ENV: /dev/null
+          GITHUB_PATH: /dev/null
+        run: |
+          set -euo pipefail
+          WORKSPACE="$(pwd -P)"
+          cleanup_stage() {
+            if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+              rm -rf "$STAGE_DIR"
+            fi
+            if [ -n "$STAGE_DEPS_DIR" ] && [ -d "$STAGE_DEPS_DIR" ]; then
+              rm -rf "$STAGE_DEPS_DIR"
+            fi
+            if [ -n "$STAGE_NM_MANIFEST" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
+              rm -f "$STAGE_NM_MANIFEST"
+            fi
+          }
+          trap cleanup_stage EXIT
+          if [ "$NEEDS_VERIFY" = "true" ] && [ "$COLLECT_OUTCOME" != "failure" ] && [ -d "$STAGE_DEPS_DIR" ] && [ -f "$STAGE_NM_MANIFEST" ]; then
+            STAGE_DEPS_DIR="$STAGE_DEPS_DIR" STAGE_NM_MANIFEST="$STAGE_NM_MANIFEST" WORKSPACE="$WORKSPACE" /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD node -e '
+              const fs = require("node:fs")
+              const path = require("node:path")
+              const depsRoot = fs.realpathSync(process.env.STAGE_DEPS_DIR)
+              const workspaceRoot = fs.realpathSync(process.env.WORKSPACE)
+              const validateSegments = (root, relDir, mustBeLeaf) => {
+                const segments = relDir.split("/")
+                if (segments.length === 0 || segments[segments.length - 1] !== "node_modules")
+                  return null
+                if (segments.some(s => !s || s === "." || s === ".." || s === ".git"))
+                  return null
+                let cur = root
+                const limit = mustBeLeaf ? segments.length : segments.length - 1
+                for (let i = 0; i < limit; i++) {
+                  cur = path.join(cur, segments[i])
+                  let st = null
+                  try {
+                    st = fs.lstatSync(cur)
+                  }
+                  catch {
+                    return null
+                  }
+                  if (st.isSymbolicLink() || !st.isDirectory())
+                    return null
+                }
+                return mustBeLeaf ? cur : path.join(cur, segments[segments.length - 1])
+              }
+              const manifestLines = fs.readFileSync(process.env.STAGE_NM_MANIFEST, "utf8")
+                .split(/\r?\n/)
+                .map(l => l.trim())
+                .filter(Boolean)
+              for (const rel of manifestLines) {
+                const src = validateSegments(depsRoot, rel, true)
+                const dest = validateSegments(workspaceRoot, rel, false)
+                if (!src || !dest)
+                  continue
+                let existing = null
+                try {
+                  existing = fs.lstatSync(dest)
+                }
+                catch (err) {
+                  if (!err || err.code !== "ENOENT")
+                    throw err
+                }
+                if (existing !== null) {
+                  if (existing.isSymbolicLink())
+                    throw new Error(`Refusing to replace symlinked dependency path "${rel}".`)
+                  fs.rmSync(dest, { recursive: true, force: true })
+                }
+                fs.renameSync(src, dest)
+              }
+            '
+          fi
+
+      - name: Run Pulld Monitor Action
+        shell: bash
+        env:
+          PINNED_NODE_BIN: ${{ steps.pulld-runtime.outputs.node_bin }}
+          EXPECTED_BUNDLE_SHA256: ${{ steps.pulld-runtime.outputs.bundle_sha256 }}
+          GITHUB_TOKEN: ${{ secrets.github-token || github.token }}
+          INPUT_RELAY_URL: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
+          INPUT_TRIGGER: schedule
+          INPUT_TRUST_TIER: trusted
+          INPUT_PRIORITY: ${{ inputs.priority }}
+          INPUT_POOL: ${{ inputs.pool }}
+          INPUT_ROUTINE: ${{ inputs.monitor }}
+          INPUT_AUTOMATION_SCRIPT: ${{ inputs.script }}
+          INPUT_SCRIPT_ENV: ${{ inputs.script-env }}
+          INPUT_PROMPT: ${{ inputs.prompt || steps.prepare.outputs.default_prompt }}
+          INPUT_PROMPT_FILE: ${{ inputs.prompt-file }}
+          INPUT_AGENT: ${{ inputs.agent }}
+          INPUT_MODEL: ${{ inputs.model }}
+          INPUT_MODEL_TIER: ${{ inputs.model-tier }}
+          INPUT_ALLOWED_OUTPUTS: ${{ inputs.allowed-outputs }}
+          INPUT_ALLOWED_TOOLS: ${{ steps.prepare.outputs.allowed_tools }}
+          INPUT_MAX_TOOL_CALLS: ${{ inputs.max-tool-calls }}
+          INPUT_TOOLS: ${{ inputs.tools }}
+          INPUT_TOOL_SECRETS: ${{ secrets.tool-secrets }}
+          INPUT_VERIFY: ${{ inputs.verify }}
+          INPUT_LAZY_VERIFY_DEPS: ${{ steps.prepare.outputs.lazy_verify_deps }}
+          INPUT_REQUIRE_BWRAP: 'true'
+          INPUT_MAX_VERIFY_ROUNDS: ${{ inputs.max-verify-rounds }}
+          INPUT_WAIT_FOR_DAEMON_SEC: ${{ inputs.wait-for-daemon }}
+          INPUT_CONTEXT_FILE: /tmp/pulld-schedule-context.json
+          INPUT_STATE_KEY: ${{ steps.prepare.outputs.state_key }}
+          INPUT_APP_ID: ${{ inputs.app-id || vars.PULLD_APP_ID }}
+          INPUT_APP_PRIVATE_KEY: ${{ secrets.app-private-key }}
+          INPUT_BOT_NAME: ${{ inputs.bot-name }}
+          INPUT_BOT_EMAIL: ${{ inputs.bot-email }}
+          INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+          INPUT_METADATA_JSON: ${{ inputs.metadata-json }}
+          INPUT_AI_POLICY_URL: ${{ inputs.ai-policy-url || vars.PULLD_AI_POLICY_URL }}
+        run: |
+          set -euo pipefail
+          BUNDLE_PATH="${RUNNER_TEMP}/pulld-action/dist/action.mjs"
+          ACTUAL_SHA256=$(/usr/bin/sha256sum "$BUNDLE_PATH" | /usr/bin/awk '{print $1}')
+          if [ -z "$EXPECTED_BUNDLE_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_BUNDLE_SHA256" ]; then
+            echo "::error::Pulld runtime bundle integrity check failed before execution."
+            exit 1
+          fi
+          if [ -z "$PINNED_NODE_BIN" ] || [ ! -x "$PINNED_NODE_BIN" ]; then
+            echo "::error::Pinned Node.js runtime binary is unavailable."
+            exit 1
+          fi
+          /usr/bin/env -u NODE_OPTIONS -u LD_PRELOAD "$PINNED_NODE_BIN" "$BUNDLE_PATH"

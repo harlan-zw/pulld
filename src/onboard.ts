@@ -11,6 +11,44 @@ import { err, ok } from './types.ts'
 const MAX_ONBOARD_URL_CHARS = 2048
 const MAX_EXEC_CAPTURE_CHARS = 64 * 1024
 const ONBOARD_EXEC_TIMEOUT_MS = 30_000
+const VALID_ONBOARD_POOL_PATTERN = /^[\w.-]{1,64}$/
+
+export const BUILTIN_ONBOARD_MONITORS = [
+  'ci-review',
+  'dependency-updates',
+  'eval-review',
+  'security-audit',
+] as const
+
+export type BuiltinOnboardMonitor = (typeof BUILTIN_ONBOARD_MONITORS)[number]
+
+const VALID_ONBOARD_MONITOR_SET: ReadonlySet<string> = new Set(BUILTIN_ONBOARD_MONITORS)
+
+export function isBuiltinOnboardMonitor(value: string): value is BuiltinOnboardMonitor {
+  return VALID_ONBOARD_MONITOR_SET.has(value)
+}
+
+export function normalizeOnboardMonitors(
+  monitors: readonly string[] | undefined,
+): Result<BuiltinOnboardMonitor[] | undefined, TaskFailure> {
+  if (monitors === undefined)
+    return ok(undefined)
+  const normalized: BuiltinOnboardMonitor[] = []
+  for (const raw of monitors) {
+    const item = raw.trim().toLowerCase()
+    if (!item)
+      continue
+    if (!isBuiltinOnboardMonitor(item)) {
+      return err({
+        _tag: 'Configuration',
+        message: `Unsupported monitor "${raw}". Expected one of: ${BUILTIN_ONBOARD_MONITORS.join(', ')}.`,
+      })
+    }
+    if (!normalized.includes(item))
+      normalized.push(item)
+  }
+  return ok(normalized)
+}
 
 export interface OnboardExecOptions {
   input?: string
@@ -55,6 +93,8 @@ export interface OnboardRepoOptions {
   githubTokenFile?: string
   aiPolicyUrl?: string
   preset?: PresetBucket | string
+  monitors?: readonly string[]
+  pool?: string
   prConformance?: boolean
   forkCommands?: boolean
   varsOnly?: boolean
@@ -197,6 +237,96 @@ jobs:
     with:
       routine: \${{ inputs.routine || 'ci-review' }}
       verify: pnpm test
+`
+}
+
+export function buildMonitorsWorkflowTemplate(
+  monitors: readonly string[],
+  options?: { pool?: string },
+): string {
+  const normalizedRes = normalizeOnboardMonitors(monitors)
+  if (normalizedRes._tag === 'Err')
+    throw new Error(normalizedRes.error.message)
+  const selected = normalizedRes.value ?? []
+  if (selected.length === 0)
+    throw new Error(`At least one monitor is required: ${BUILTIN_ONBOARD_MONITORS.join(', ')}.`)
+
+  const pool = options?.pool?.trim() || undefined
+  if (pool !== undefined && !VALID_ONBOARD_POOL_PATTERN.test(pool))
+    throw new Error('Invalid pool name. Use 1 to 64 letters, digits, dots, underscores, or hyphens.')
+
+  const hasDaily = selected.includes('ci-review')
+  const hasWeekly = selected.some(m => m !== 'ci-review')
+  const scheduleLines: string[] = []
+  if (hasDaily) {
+    scheduleLines.push('    # Daily monitor check (07:00 UTC)')
+    scheduleLines.push(`    - cron: '0 7 * * *'`)
+  }
+  if (hasWeekly) {
+    scheduleLines.push('    # Weekly monitor check (Monday 09:00 UTC)')
+    scheduleLines.push(`    - cron: '0 9 * * 1'`)
+  }
+
+  const dispatchOptions = ['all', ...selected].map(item => `          - ${item}`).join('\n')
+  const matrixItems = selected.map(item => `          - ${item}`).join('\n')
+  const jobCondition = hasDaily && hasWeekly
+    ? `      (github.event_name == 'workflow_dispatch' && (inputs.monitor == 'all' || inputs.monitor == matrix.monitor)) ||
+      (github.event_name == 'schedule' && ((github.event.schedule == '0 7 * * *' && matrix.monitor == 'ci-review') || (github.event.schedule == '0 9 * * 1' && matrix.monitor != 'ci-review')))`
+    : `      github.event_name != 'workflow_dispatch' ||
+      inputs.monitor == 'all' ||
+      inputs.monitor == matrix.monitor`
+
+  const withLines = [
+    `      monitor: \${{ matrix.monitor }}`,
+    ...(pool ? [`      pool: ${pool}`] : []),
+    `      verify: pnpm test`,
+  ].join('\n')
+
+  return `# Automated repository monitors powered by Pulld.
+# Reads PULLD_RELAY_URL from organization or repository variables automatically.
+# Zero-token pre-flight gates skip waking your daemon on clean runs.
+
+name: Pulld Monitors
+
+on:
+  schedule:
+${scheduleLines.join('\n')}
+  workflow_dispatch:
+    inputs:
+      monitor:
+        description: Monitor to run (all or one built-in monitor)
+        required: false
+        default: all
+        type: choice
+        options:
+${dispatchOptions}
+
+concurrency:
+  group: pulld-monitors-\${{ github.event_name == 'workflow_dispatch' && (inputs.monitor || 'all') || github.event.schedule || 'schedule' }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: read
+
+jobs:
+  monitor:
+    strategy:
+      fail-fast: false
+      matrix:
+        monitor:
+${matrixItems}
+    if: >-
+${jobCondition}
+    uses: harlan-zw/pulld/.github/workflows/monitors.yml@v0
+    secrets:
+      app-private-key: \${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      github-token: \${{ secrets.PULLD_GITHUB_TOKEN }}
+    with:
+${withLines}
 `
 }
 
@@ -347,6 +477,21 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
     preset = trimmedPreset
   }
 
+  const monitorsRes = normalizeOnboardMonitors(options.monitors)
+  if (monitorsRes._tag === 'Err')
+    return monitorsRes
+  const normalizedMonitors = monitorsRes.value
+
+  let normalizedPool: string | undefined
+  if (options.pool !== undefined) {
+    const trimmedPool = options.pool.trim()
+    if (trimmedPool.length > 0) {
+      if (!VALID_ONBOARD_POOL_PATTERN.test(trimmedPool))
+        return err({ _tag: 'Configuration', message: 'Invalid pool name. Use 1 to 64 letters, digits, dots, underscores, or hyphens.' })
+      normalizedPool = trimmedPool
+    }
+  }
+
   const cwd = options.cwd ?? process.cwd()
   const validatePathArg = (rawPath: string | undefined, flagName: string): Result<string | undefined, TaskFailure> => {
     if (rawPath === undefined)
@@ -386,6 +531,7 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
   const varsOnly = options.varsOnly === true
   const prConformance = options.prConformance === true
   const forkCommands = options.forkCommands === true
+  const hasMonitors = normalizedMonitors !== undefined && normalizedMonitors.length > 0
   const plannedFiles: OnboardPlannedFile[] = varsOnly
     ? []
     : [
@@ -393,7 +539,15 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
         ...(forkCommands
           ? [{ relativePath: join('.github', 'workflows', 'pulld-commands.yml'), content: buildCommandsWorkflowTemplate() }]
           : []),
-        { relativePath: join('.github', 'workflows', 'pulld-automations.yml'), content: buildAutomationsWorkflowTemplate() },
+        ...(hasMonitors
+          ? [{
+              relativePath: join('.github', 'workflows', 'pulld-monitors.yml'),
+              content: buildMonitorsWorkflowTemplate(
+                normalizedMonitors,
+                ...(normalizedPool !== undefined ? [{ pool: normalizedPool }] : []),
+              ),
+            }]
+          : [{ relativePath: join('.github', 'workflows', 'pulld-automations.yml'), content: buildAutomationsWorkflowTemplate() }]),
         { relativePath: '.pulld.yaml', content: buildMinimalPulldConfigTemplate({ preset, prConformance }) },
       ]
 

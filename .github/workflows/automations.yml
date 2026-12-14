@@ -69,7 +69,7 @@ on:
         default: propose_patch,upsert_issue,comment
         type: string
       allowed-tools:
-        description: Comma-separated brokered read-only tools (ci-run-log,pr-list,issue-get,deps-outdated, or none). Defaults per routine.
+        description: Comma-separated brokered read-only tools (ci-run-log,pr-list,issue-get,deps-outdated,package-release-notes, or none). Defaults per routine.
         required: false
         default: ''
         type: string
@@ -160,6 +160,11 @@ jobs:
       issues: write
       actions: read
     steps:
+      - name: Deprecation notice
+        shell: bash
+        run: |
+          echo "::warning::automations.yml is deprecated for new setups; migrate to monitors.yml@v0 (GitHub-native monitors or script: for external integrations like Sentry and Cloudflare D1)."
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -298,7 +303,7 @@ jobs:
                 DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context, maintainer comments, and recent failed GitHub Actions runs (including failed job log tails). Triage actionable root causes, propose a minimal verified fix PR when practical, and use upsert_issue to update or close the single tracking issue instead of opening duplicates."
                 ;;
               dependency-updates)
-                DEFAULT_PROMPT="Inspect .pulld-context.json (stateIssue, maintainer comments, openPullRequests, outdatedDependencies) and repository manifests (package.json, pnpm-workspace.yaml catalogs). Separate updates into stacked pull requests so lockfiles never conflict: (1) PR 1 for safe compatible minor and patch updates with branchName \"chore/deps-minor-patch\", baseBranch \"${DEFAULT_BRANCH}\", draft false (preserve catalog:/workspace: references and keep TypeScript on v6, never TypeScript 7); (2) PR 2 for major or breaking upgrades stacked on PR 1 with branchName \"chore/deps-major\", baseBranch \"chore/deps-minor-patch\" (or the headRefName of an already-open minor/patch dependency PR in openPullRequests; fall back to \"${DEFAULT_BRANCH}\" only if there are no minor/patch updates or open minor/patch dep PR), draft true. Attempt major upgrades and migrations on top of PR 1's tree, drop any blocked major upgrade rather than weakening tests, note \"Stacked on \`<baseBranch>\`\" in PR 2's description, emit PR 1 before PR 2 in pulld-proposals, and use upsert_issue (stateKey \"dependency-updates\") to record deferred/blocked upgrades or close the tracking issue when dependencies are current."
+                DEFAULT_PROMPT="Inspect .pulld-context.json (stateIssue, maintainer comments, openPullRequests, outdatedDependencies) and repository manifests (package.json, pnpm-workspace.yaml catalogs). Separate updates into stacked pull requests so lockfiles never conflict: (1) PR 1 for safe compatible minor and patch updates with branchName \"chore/deps-minor-patch\", baseBranch \"${DEFAULT_BRANCH}\", draft false (preserve catalog:/workspace: references and keep TypeScript on v6, never TypeScript 7); (2) PR 2 for major or breaking upgrades stacked on PR 1 with branchName \"chore/deps-major\", baseBranch \"chore/deps-minor-patch\" (or the headRefName of an already-open minor/patch dependency PR in openPullRequests; fall back to \"${DEFAULT_BRANCH}\" only if there are no minor/patch updates or open minor/patch dep PR), draft true. Use the package-release-notes tool to inspect breaking-change notes before migrating major upgrades on top of PR 1's tree, drop any blocked major upgrade rather than weakening tests, note \"Stacked on \`<baseBranch>\`\" in PR 2's description, emit PR 1 before PR 2 in pulld-proposals, and use upsert_issue (stateKey \"dependency-updates\") to record deferred/blocked upgrades or close the tracking issue when dependencies are current."
                 ;;
               stale-prs)
                 DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context, maintainer comments, and open pull requests. Summarize actionable blockers or needed follow-ups in the single tracking issue via upsert_issue, or close it when no pull requests need attention."
@@ -318,7 +323,7 @@ jobs:
                 EFFECTIVE_ALLOWED_TOOLS="ci-run-log,issue-get,pr-list"
                 ;;
               dependency-updates)
-                EFFECTIVE_ALLOWED_TOOLS="pr-list,deps-outdated"
+                EFFECTIVE_ALLOWED_TOOLS="pr-list,deps-outdated,package-release-notes"
                 ;;
               stale-prs)
                 EFFECTIVE_ALLOWED_TOOLS="pr-list,issue-get"

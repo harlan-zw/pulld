@@ -493,6 +493,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       ...(parsedOnboard.value.githubTokenFile !== undefined ? { githubTokenFile: parsedOnboard.value.githubTokenFile } : {}),
       ...(parsedOnboard.value.aiPolicyUrl !== undefined ? { aiPolicyUrl: parsedOnboard.value.aiPolicyUrl } : {}),
       ...(parsedOnboard.value.preset !== undefined ? { preset: parsedOnboard.value.preset } : {}),
+      ...(parsedOnboard.value.monitors !== undefined ? { monitors: parsedOnboard.value.monitors } : {}),
       prConformance: parsedOnboard.value.prConformance,
       forkCommands: parsedOnboard.value.forkCommands,
       varsOnly: parsedOnboard.value.varsOnly,

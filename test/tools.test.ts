@@ -323,6 +323,245 @@ describe('createBuiltinReadTools', () => {
     expect(summaries.get('pr-list')?.args?.limit).toMatchObject({ type: 'int', min: 1, max: 100, default: 20 })
     expect(summaries.get('issue-get')?.args?.number).toMatchObject({ type: 'int', required: true, min: 1 })
     expect(summaries.get('deps-outdated')?.args).toEqual({})
+    expect(summaries.get('package-release-notes')?.args).toMatchObject({
+      package: { type: 'string', required: true },
+      fromVersion: { type: 'string' },
+      toVersion: { type: 'string' },
+      limit: { type: 'int', min: 1, max: 5, default: 3 },
+    })
+    expect(registry.get('package-release-notes')?.requiresWorkspaceLock).toBe(false)
+  })
+
+  it('validates package-release-notes inputs, blocks SSRF redirects, parses npm + GitHub release notes, scrubs secrets, and bounds output', async () => {
+    const registry = createPulldToolRegistry(createBuiltinReadTools())
+
+    // 1. Rejects invalid npm package names and SSRF attempts without calling fetch
+    let fetchCount = 0
+    const neverFetch: typeof globalThis.fetch = async () => {
+      fetchCount++
+      return new Response('{}', { status: 200 })
+    }
+    for (const badPkg of [
+      '../etc/passwd',
+      'https://169.254.169.254/latest/meta-data',
+      'http://localhost:8080/secret',
+      '@scope/..',
+      'UPPERCASE_PKG',
+      'pkg with spaces',
+      '@scope/pkg?evil=1',
+      '@scope/pkg#frag',
+    ]) {
+      const res = await registry.execute('package-release-notes', { package: badPkg }, {
+        repository: 'acme/widget',
+        workspaceDir: '/tmp',
+        fetch: neverFetch,
+      })
+      expect(res.ok, `Expected "${badPkg}" to be rejected`).toBe(false)
+      if (!res.ok)
+        expect(res.validationError).toBe(true)
+    }
+    expect(fetchCount).toBe(0)
+
+    // Rejects invalid semver and out-of-range limit
+    const badFrom = await registry.execute('package-release-notes', { package: 'vitest', fromVersion: 'not-semver' }, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      fetch: neverFetch,
+    })
+    expect(badFrom.ok).toBe(false)
+    const badLimit = await registry.execute('package-release-notes', { package: 'vitest', limit: 9 }, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      fetch: neverFetch,
+    })
+    expect(badLimit.ok).toBe(false)
+    expect(fetchCount).toBe(0)
+
+    // 2. Fetches npm metadata + GitHub releases, filters by version range, scrubs secrets, bounds body
+    const seenRequests: Array<{ url: string, auth: string | null }> = []
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const headers = new Headers(init?.headers)
+      seenRequests.push({ url, auth: headers.get('authorization') })
+
+      if (url === 'https://registry.npmjs.org/%40nuxt%2Fui') {
+        return new Response(JSON.stringify({
+          'name': '@nuxt/ui',
+          'dist-tags': { latest: '4.0.0' },
+          'homepage': 'https://ui.nuxt.com',
+          'repository': { type: 'git', url: 'git+https://github.com/nuxt/ui.git' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url === 'https://api.github.com/repos/nuxt/ui/releases?per_page=30') {
+        return new Response(JSON.stringify([
+          {
+            tag_name: 'v4.1.0',
+            name: 'v4.1.0',
+            published_at: '2026-05-01T00:00:00Z',
+            html_url: 'https://github.com/nuxt/ui/releases/tag/v4.1.0',
+            prerelease: false,
+            draft: false,
+            body: 'Above toVersion so excluded',
+          },
+          {
+            tag_name: 'v4.0.0',
+            name: 'v4.0.0',
+            published_at: '2026-04-01T00:00:00Z',
+            html_url: 'https://github.com/nuxt/ui/releases/tag/v4.0.0',
+            prerelease: false,
+            draft: false,
+            body: `BREAKING: drop legacy prop.\nToken leak ghp_1234567890abcdef1234567890abcdef1234\n${'x'.repeat(5000)}`,
+          },
+          {
+            tag_name: 'v3.9.0',
+            name: 'v3.9.0',
+            published_at: '2026-03-01T00:00:00Z',
+            html_url: 'https://github.com/nuxt/ui/releases/tag/v3.9.0',
+            prerelease: false,
+            draft: false,
+            body: 'Minor prep release before v4.',
+          },
+          {
+            tag_name: 'v3.0.0',
+            name: 'v3.0.0',
+            published_at: '2026-01-01T00:00:00Z',
+            html_url: 'https://github.com/nuxt/ui/releases/tag/v3.0.0',
+            prerelease: false,
+            draft: false,
+            body: 'At fromVersion so excluded',
+          },
+          {
+            tag_name: 'v4.0.0-draft',
+            name: 'Draft',
+            published_at: '',
+            html_url: 'https://github.com/nuxt/ui/releases/tag/draft',
+            prerelease: false,
+            draft: true,
+            body: 'Draft excluded',
+          },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const res = await registry.execute('package-release-notes', {
+      'package': '@nuxt/ui',
+      'from-version': '3.0.0',
+      'to-version': '4.0.0',
+      'limit': 2,
+    }, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      githubToken: 'ghs_secret_github_token_1234567890',
+      fetch: mockFetch,
+    })
+
+    expect(res.ok).toBe(true)
+    // Never sends GitHub token to npm registry; only sends it to api.github.com
+    expect(seenRequests[0]).toEqual({ url: 'https://registry.npmjs.org/%40nuxt%2Fui', auth: null })
+    expect(seenRequests[1]).toEqual({
+      url: 'https://api.github.com/repos/nuxt/ui/releases?per_page=30',
+      auth: 'Bearer ghs_secret_github_token_1234567890',
+    })
+    if (res.ok) {
+      expect(res.output.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_CHARS)
+      expect(res.output).not.toContain('ghp_1234567890abcdef')
+      expect(res.output).not.toContain('ghs_secret_github_token_1234567890')
+      const payload = JSON.parse(res.output) as {
+        package: string
+        latestVersion: string
+        repository: string
+        releases: Array<{ tagName: string, body: string }>
+      }
+      expect(payload.package).toBe('@nuxt/ui')
+      expect(payload.latestVersion).toBe('4.0.0')
+      expect(payload.repository).toBe('nuxt/ui')
+      expect(payload.releases.map(r => r.tagName)).toEqual(['v4.0.0', 'v3.9.0'])
+      expect(payload.releases[0]?.body).toContain('BREAKING: drop legacy prop.')
+      expect(payload.releases[0]?.body).toContain('...[truncated]')
+    }
+
+    // 3. Refuses redirects to private IP / non-allowlisted hosts
+    const redirectFetch: typeof globalThis.fetch = async () =>
+      new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data' } })
+    const blockedRedirect = await registry.execute('package-release-notes', { package: 'vitest' }, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      fetch: redirectFetch,
+    })
+    expect(blockedRedirect.ok).toBe(false)
+    if (!blockedRedirect.ok)
+      expect(blockedRedirect.error).toContain('disallowed host')
+
+    // 4. Ignores non-GitHub or lookalike repository URLs without calling api.github.com
+    const lookalikeUrls: string[] = []
+    const lookalikeFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      lookalikeUrls.push(url)
+      return new Response(JSON.stringify({
+        'name': 'lookalike-pkg',
+        'dist-tags': { latest: '1.0.0' },
+        'repository': { type: 'git', url: 'https://evil-github.com/owner/repo.git' },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const lookalikeRes = await registry.execute('package-release-notes', { package: 'lookalike-pkg' }, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      fetch: lookalikeFetch,
+    })
+    expect(lookalikeRes.ok).toBe(true)
+    expect(lookalikeUrls).toEqual(['https://registry.npmjs.org/lookalike-pkg'])
+    if (lookalikeRes.ok) {
+      const parsed = JSON.parse(lookalikeRes.output) as { repository?: string, releases: unknown[], note?: string }
+      expect(parsed.repository).toBeUndefined()
+      expect(parsed.releases).toEqual([])
+      expect(parsed.note).toContain('does not reference a GitHub repository')
+    }
+
+    // 5. Falls back to /latest when full npm packument exceeds response byte cap
+    const fallbackUrls: string[] = []
+    const hugePackumentFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      fallbackUrls.push(url)
+      if (url === 'https://registry.npmjs.org/huge-pkg') {
+        return new Response('{}', {
+          status: 200,
+          headers: { 'content-length': String(10 * 1024 * 1024) },
+        })
+      }
+      if (url === 'https://registry.npmjs.org/huge-pkg/latest') {
+        return new Response(JSON.stringify({
+          name: 'huge-pkg',
+          version: '2.0.0',
+          repository: { url: 'https://github.com/acme/huge-pkg.git' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url === 'https://api.github.com/repos/acme/huge-pkg/releases?per_page=30') {
+        return new Response(JSON.stringify([
+          {
+            tag_name: 'v2.0.0',
+            name: 'v2.0.0',
+            published_at: '2026-04-01T00:00:00Z',
+            html_url: 'https://github.com/acme/huge-pkg/releases/tag/v2.0.0',
+            prerelease: false,
+            draft: false,
+            body: 'Major rewrite.',
+          },
+        ]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('not found', { status: 404 })
+    }
+    const fallbackRes = await registry.execute('package-release-notes', { package: 'huge-pkg' }, {
+      repository: 'acme/widget',
+      workspaceDir: '/tmp',
+      fetch: hugePackumentFetch,
+    })
+    expect(fallbackRes.ok).toBe(true)
+    expect(fallbackUrls).toEqual([
+      'https://registry.npmjs.org/huge-pkg',
+      'https://registry.npmjs.org/huge-pkg/latest',
+      'https://api.github.com/repos/acme/huge-pkg/releases?per_page=30',
+    ])
   })
 })
 
