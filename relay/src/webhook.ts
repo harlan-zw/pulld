@@ -25,7 +25,7 @@ import { createGitHubRestHelper } from '../../src/github.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
 import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
-import { shouldRunDedicatedSecurityPass } from '../../src/presets/security.ts'
+import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from '../../src/presets/security.ts'
 import { clampAllowedOutputsForTrustTier, MAX_SNAPSHOT_BYTES, SNAPSHOT_TTL_MS } from '../../src/protocol.ts'
 import {
   publishComment,
@@ -1057,6 +1057,18 @@ function collectNestedPolicyPaths(files: readonly PullRequestFile[]): { paths: s
   }
 }
 
+function countPatchLines(patch: string): { additions: number, deletions: number } {
+  let additions = 0
+  let deletions = 0
+  for (const line of patch.split(/\r?\n/)) {
+    if (line.startsWith('+') && !line.startsWith('+++ '))
+      additions += 1
+    else if (line.startsWith('-') && !line.startsWith('--- '))
+      deletions += 1
+  }
+  return { additions, deletions }
+}
+
 function parseRawPullRequestFiles(
   rawFiles: readonly unknown[],
 ): { files: PullRequestFile[], diff?: string, hasBinaryFiles: boolean, diffTruncated: boolean } {
@@ -1078,6 +1090,7 @@ function parseRawPullRequestFiles(
       : 'modified'
     const additions = typeof fileObj?.additions === 'number' && Number.isFinite(fileObj.additions) ? fileObj.additions : 0
     const deletions = typeof fileObj?.deletions === 'number' && Number.isFinite(fileObj.deletions) ? fileObj.deletions : 0
+    const changes = typeof fileObj?.changes === 'number' && Number.isFinite(fileObj.changes) ? fileObj.changes : (additions + deletions)
     const previousFilename = typeof fileObj?.previous_filename === 'string' && fileObj.previous_filename.trim().length > 0
       ? fileObj.previous_filename.trim()
       : null
@@ -1094,9 +1107,15 @@ function parseRawPullRequestFiles(
       diffTruncated = true
 
     const patch = typeof fileObj?.patch === 'string' ? fileObj.patch : undefined
-    if (patch === undefined && (additions > 0 || deletions > 0) && status !== 'renamed') {
+    const hasLineChanges = additions > 0 || deletions > 0 || changes > 0
+    if (patch === undefined && hasLineChanges && status !== 'renamed') {
       hasBinaryFiles = true
       diffTruncated = true
+    }
+    else if (patch !== undefined && hasLineChanges) {
+      const counts = countPatchLines(patch)
+      if (counts.additions !== additions || counts.deletions !== deletions)
+        diffTruncated = true
     }
 
     if (patch) {
@@ -1737,6 +1756,170 @@ function unwrapGraphqlResponse(raw: unknown): Result<Record<string, unknown> | n
  * `publisher/review.ts` and `publisher/issue.ts` using the GitHub App installation token
  * (no `child_process` or `publisher/patch.ts` dependency).
  */
+type PostReviewProposal = Extract<SafeOutputProposal, { type: 'post_review' }>
+
+const VISION_FIT_STRICTER_RANK: Record<NonNullable<PostReviewProposal['visionFit']>, number> = {
+  Aligned: 0,
+  Reconsider: 1,
+  Misaligned: 2,
+}
+
+const SCOPE_FIT_STRICTER_RANK: Record<NonNullable<PostReviewProposal['scopeFit']>, number> = {
+  Focused: 0,
+  BatchedFollowUp: 1,
+  ScopeCreep: 2,
+  WrongPremise: 3,
+}
+
+function combineReviewProposals(proposals: readonly PostReviewProposal[]): PostReviewProposal {
+  if (proposals.length === 1)
+    return proposals[0]!
+
+  let combinedFindings: NonNullable<PostReviewProposal['findings']> = []
+  const combinedComments: NonNullable<PostReviewProposal['comments']> = []
+  const seenComments = new Set<string>()
+  const bodyParts: string[] = []
+  const seenBodies = new Set<string>()
+
+  let hasRequestChanges = false
+  let allApprove = true
+  let strictestVisionFit: PostReviewProposal['visionFit']
+  let strictestScopeFit: PostReviewProposal['scopeFit']
+  let strictestWorth: PostReviewProposal['worth']
+  let lowestValue: number | undefined
+
+  for (const proposal of proposals) {
+    if (proposal.findings && proposal.findings.length > 0)
+      combinedFindings = mergeFindingsPreferringStricter(combinedFindings, proposal.findings).findings
+    if (proposal.comments) {
+      for (const comment of proposal.comments) {
+        const key = `${comment.path}:${comment.line}:${comment.body.trim()}`
+        if (!seenComments.has(key)) {
+          seenComments.add(key)
+          combinedComments.push(comment)
+        }
+      }
+    }
+    const trimmedBody = proposal.body.trim()
+    if (trimmedBody && !seenBodies.has(trimmedBody)) {
+      seenBodies.add(trimmedBody)
+      bodyParts.push(trimmedBody)
+    }
+    if (proposal.event === 'REQUEST_CHANGES')
+      hasRequestChanges = true
+    if (proposal.event !== 'APPROVE')
+      allApprove = false
+    if (
+      proposal.visionFit !== undefined
+      && (strictestVisionFit === undefined || VISION_FIT_STRICTER_RANK[proposal.visionFit] > VISION_FIT_STRICTER_RANK[strictestVisionFit])
+    ) {
+      strictestVisionFit = proposal.visionFit
+    }
+    if (
+      proposal.scopeFit !== undefined
+      && (strictestScopeFit === undefined || SCOPE_FIT_STRICTER_RANK[proposal.scopeFit] > SCOPE_FIT_STRICTER_RANK[strictestScopeFit])
+    ) {
+      strictestScopeFit = proposal.scopeFit
+    }
+    if (
+      proposal.worth !== undefined
+      && (strictestWorth === undefined || proposal.worth < strictestWorth)
+    ) {
+      strictestWorth = proposal.worth
+    }
+    if (typeof proposal.value === 'number' && Number.isFinite(proposal.value))
+      lowestValue = lowestValue === undefined ? proposal.value : Math.min(lowestValue, proposal.value)
+  }
+
+  const hasBlocking = combinedFindings.some(f => isBlockingFinding(f))
+  const event: PostReviewProposal['event'] = (hasRequestChanges || hasBlocking)
+    ? 'REQUEST_CHANGES'
+    : allApprove
+      ? 'APPROVE'
+      : 'COMMENT'
+
+  const base = proposals[0]!
+  return {
+    ...base,
+    event,
+    body: bodyParts.join('\n\n') || base.body,
+    comments: combinedComments,
+    findings: combinedFindings,
+    ...(strictestVisionFit !== undefined ? { visionFit: strictestVisionFit } : {}),
+    ...(strictestScopeFit !== undefined ? { scopeFit: strictestScopeFit } : {}),
+    ...(strictestWorth !== undefined ? { worth: strictestWorth } : {}),
+    ...(lowestValue !== undefined ? { value: lowestValue } : {}),
+  }
+}
+
+async function evaluateFreshPrRevisionAndCi(options: {
+  repoPath: string
+  prNumber: number
+  expectedHeadSha: string
+  expectedBaseRef: string
+  expectedBaseSha?: string
+  expectedMergeCommitSha?: string
+  exemptCheckRunId?: number
+  exemptCheckRunAppId?: number
+  reviewCheckRunId?: number
+  reviewCheckAppId?: number
+  github: GitHubRestHelper
+}): Promise<
+  | { _tag: 'Stale' }
+  | {
+    _tag: 'Current'
+    ciStatus: 'passing' | 'failing' | 'missing' | 'pending'
+    ci: ReturnType<typeof evaluateHeadCiStatus>
+    requiredContexts: AdvisoryRequiredContextsRead
+    readComplete: boolean
+  }
+> {
+  const stillCurrent = await revalidatePrRevisionBeforeReady({
+    repoPath: options.repoPath,
+    prNumber: options.prNumber,
+    expectedHeadSha: options.expectedHeadSha,
+    expectedBaseRef: options.expectedBaseRef,
+    ...(options.expectedBaseSha !== undefined ? { expectedBaseSha: options.expectedBaseSha } : {}),
+    ...(options.expectedMergeCommitSha !== undefined ? { expectedMergeCommitSha: options.expectedMergeCommitSha } : {}),
+    github: options.github,
+  })
+  if (!stillCurrent)
+    return { _tag: 'Stale' }
+
+  const [requiredContexts, headEvidence] = await Promise.all([
+    fetchRequiredContextsWorker(options.repoPath, options.expectedBaseRef, options.github),
+    fetchPrCiEvidenceWorker(options.repoPath, options.expectedHeadSha, options.expectedMergeCommitSha, options.github, {
+      ...(options.reviewCheckRunId !== undefined ? { reviewCheckRunId: options.reviewCheckRunId } : {}),
+      ...(options.reviewCheckAppId !== undefined ? { reviewCheckAppId: options.reviewCheckAppId } : {}),
+    }),
+  ])
+  const ci = evaluateHeadCiStatus({
+    checkRuns: headEvidence.checkRuns,
+    commitStatuses: headEvidence.commitStatuses,
+    requiredContexts,
+    readComplete: headEvidence.readComplete,
+    ...(options.exemptCheckRunId !== undefined ? { exemptCheckRunId: options.exemptCheckRunId } : {}),
+    ...(options.exemptCheckRunAppId !== undefined ? { exemptCheckRunAppId: options.exemptCheckRunAppId } : {}),
+  })
+  let ciStatus: 'passing' | 'failing' | 'missing' | 'pending'
+  if (ci.status === 'failed')
+    ciStatus = 'failing'
+  else if (!headEvidence.readComplete || requiredContexts._tag === 'Unknown' || ci.status === 'pending')
+    ciStatus = 'pending'
+  else if (ci.status === 'passed' && ci.hasExternalCi)
+    ciStatus = 'passing'
+  else
+    ciStatus = 'missing'
+
+  return {
+    _tag: 'Current',
+    ciStatus,
+    ci,
+    requiredContexts,
+    readComplete: headEvidence.readComplete,
+  }
+}
+
 export async function publishWebhookJobOutputs(options: {
   record: WebhookJobRecord
   proposals: readonly SafeOutputProposal[]
@@ -2035,7 +2218,87 @@ export async function publishWebhookJobOutputs(options: {
     })
   }
 
+  let revisionMovedDuringPublish = false
+
+  const computeReviewRiskFlag = (
+    assessment: PullRequestAssessment,
+    ciChecked: boolean,
+    ciState: 'passing' | 'failing' | 'missing' | 'pending',
+    hasMalformedReview: boolean,
+  ): SafePublisherOptions['riskFlag'] => {
+    if (securityPassPending && securityDecision._tag === 'Run') {
+      return {
+        kind: floor.easeFloor <= effectivePolicy.policy.delicateMaxEase ? 'delicate' : 'review',
+        label: 'security pass pending',
+        reason: `Dedicated security review required (${securityDecision.reasons.join('; ')}).`,
+      }
+    }
+    if (!compareComplete) {
+      return {
+        kind: 'review',
+        label: 'incomplete diff coverage',
+        reason: 'Pull request diff was truncated or incomplete. Review remaining changes manually.',
+      }
+    }
+    if (!policyCoverageComplete) {
+      return {
+        kind: 'review',
+        label: 'incomplete policy coverage',
+        reason: 'Nested policy coverage was incomplete across touched directories. Review changes manually.',
+      }
+    }
+    if (!liveRevisionVerified) {
+      return {
+        kind: 'review',
+        label: 'unverified pull request revision',
+        reason: 'Could not verify the live pull request head and base revision. Re-run the review check.',
+      }
+    }
+    if (hasMalformedReview) {
+      return {
+        kind: 'review',
+        label: 'incomplete review output',
+        reason: 'One or more review proposals were malformed and omitted structured findings. Review changes manually.',
+      }
+    }
+    if (ciChecked && ciState === 'failing') {
+      return {
+        kind: 'review',
+        label: 'checks failing',
+        reason: 'Required CI checks failed on this commit. Fix failing checks before merge.',
+      }
+    }
+    if (ciChecked && (ciState === 'pending' || ciState === 'missing')) {
+      return {
+        kind: 'review',
+        label: ciState === 'pending' ? 'checks pending' : 'checks missing',
+        reason: ciState === 'pending'
+          ? 'Required CI checks are still running. Wait for all required checks to pass.'
+          : 'No passing external CI evidence was found for this commit.',
+      }
+    }
+    if (assessment.verdict === 'Delicate') {
+      return {
+        kind: 'delicate',
+        label: 'delicate',
+        reason: assessment.reason,
+      }
+    }
+    if (assessment.verdict === 'Review' || assessment.verdict === 'Unproven' || assessment.verdict === 'Pending') {
+      return {
+        kind: 'review',
+        label: assessment.verdict.toLowerCase(),
+        reason: assessment.reason,
+      }
+    }
+    return undefined
+  }
+
   if (options.status === 'succeeded') {
+    const validReviewProposals: PostReviewProposal[] = []
+    const nonReviewProposals: Exclude<SafeOutputProposal, PostReviewProposal | Extract<SafeOutputProposal, { type: 'enable_auto_merge' }>>[] = []
+    let sawMalformedReviewProposal = false
+
     for (const rawProposal of options.proposals) {
       if (!allowedSet.has(rawProposal.type))
         continue
@@ -2068,132 +2331,143 @@ export async function publishWebhookJobOutputs(options: {
         deferredAutoMerge.push(scrubbed)
         continue
       }
-      if (scrubbed.type === 'post_review' && !Array.isArray(scrubbed.findings))
+      if (scrubbed.type === 'post_review') {
+        if (!Array.isArray(scrubbed.findings)) {
+          sawMalformedReviewProposal = true
+          continue
+        }
+        validReviewProposals.push(scrubbed)
         continue
-      const proposal = scrubbed.type === 'post_review' && (securityPassPending || !coverageAndRevisionVerified || (preCiChecked && preCiStatus !== 'passing')) && scrubbed.event === 'APPROVE'
-        ? { ...scrubbed, event: 'COMMENT' as const }
-        : scrubbed
+      }
+      nonReviewProposals.push(scrubbed)
+    }
 
-      let reviewRiskFlag: SafePublisherOptions['riskFlag']
-      if (proposal.type === 'post_review') {
-        primaryReviewProposal = proposal
-        prelimAssessment = evaluateProposalAssessment(proposal, preCiChecked ? preCiStatus : 'pending')
-        const blocksByFinding = proposal.findings?.some(f => isBlockingFinding(f)) === true
-        const blocksByDecision = proposal.event === 'REQUEST_CHANGES'
-          || proposal.visionFit === 'Misaligned'
-          || proposal.scopeFit === 'WrongPremise'
-          || prelimAssessment.verdict === 'Blocked'
-          || prelimAssessment.verdict === 'Reject'
-        if (blocksByFinding || blocksByDecision)
-          hasBlockingFindings = true
+    // Combine ALL valid `post_review` proposals into ONE canonical review before publishing so
+    // a later clean proposal can never clear or overwrite an earlier blocking review.
+    if (validReviewProposals.length > 0) {
+      const combinedReview = combineReviewProposals(validReviewProposals)
+      let effectiveCiChecked = preCiChecked
+      let effectiveCiStatus = preCiStatus
 
-        if (securityPassPending && securityDecision._tag === 'Run') {
-          reviewRiskFlag = {
-            kind: floor.easeFloor <= effectivePolicy.policy.delicateMaxEase ? 'delicate' : 'review',
-            label: 'security pass pending',
-            reason: `Dedicated security review required (${securityDecision.reasons.join('; ')}).`,
-          }
+      let assessment = evaluateProposalAssessment(combinedReview, effectiveCiChecked ? effectiveCiStatus : 'pending')
+      const blocksByFinding = combinedReview.findings?.some(f => isBlockingFinding(f)) === true
+      const blocksByDecision = combinedReview.event === 'REQUEST_CHANGES'
+        || combinedReview.visionFit === 'Misaligned'
+        || combinedReview.scopeFit === 'WrongPremise'
+        || assessment.verdict === 'Blocked'
+        || assessment.verdict === 'Reject'
+      if (blocksByFinding || blocksByDecision)
+        hasBlockingFindings = true
+
+      let reviewRiskFlag = computeReviewRiskFlag(assessment, effectiveCiChecked, effectiveCiStatus, sawMalformedReviewProposal)
+
+      // Before publishing a Ready (unflagged, non-blocking) review overview, revalidate BOTH the
+      // live PR revision AND live required CI evidence so stale/regressed CI never renders Ready.
+      if (
+        !hasBlockingFindings
+        && reviewRiskFlag === undefined
+        && options.record.prNumber !== undefined
+        && options.record.headSha !== undefined
+        && options.record.baseRef !== undefined
+      ) {
+        const fresh = await evaluateFreshPrRevisionAndCi({
+          repoPath,
+          prNumber: options.record.prNumber,
+          expectedHeadSha: options.record.headSha,
+          expectedBaseRef: options.record.baseRef,
+          ...(options.record.baseSha !== undefined ? { expectedBaseSha: options.record.baseSha } : {}),
+          ...(liveMergeCommitSha !== undefined ? { expectedMergeCommitSha: liveMergeCommitSha } : {}),
+          ...(options.record.checkRunId !== undefined
+            ? {
+                exemptCheckRunId: options.record.checkRunId,
+                exemptCheckRunAppId: options.appAuth.appId,
+                reviewCheckRunId: options.record.checkRunId,
+                reviewCheckAppId: options.appAuth.appId,
+              }
+            : {}),
+          github,
+        })
+        if (fresh._tag === 'Stale') {
+          revisionMovedDuringPublish = true
         }
-        else if (!compareComplete) {
-          reviewRiskFlag = {
-            kind: 'review',
-            label: 'incomplete diff coverage',
-            reason: 'Pull request diff was truncated or incomplete. Review remaining changes manually.',
-          }
-        }
-        else if (!policyCoverageComplete) {
-          reviewRiskFlag = {
-            kind: 'review',
-            label: 'incomplete policy coverage',
-            reason: 'Nested policy coverage was incomplete across touched directories. Review changes manually.',
-          }
-        }
-        else if (!liveRevisionVerified) {
-          reviewRiskFlag = {
-            kind: 'review',
-            label: 'unverified pull request revision',
-            reason: 'Could not verify the live pull request head and base revision. Re-run the review check.',
-          }
-        }
-        else if (preCiChecked && preCiStatus === 'failing') {
-          reviewRiskFlag = {
-            kind: 'review',
-            label: 'checks failing',
-            reason: 'Required CI checks failed on this commit. Fix failing checks before merge.',
-          }
-        }
-        else if (preCiChecked && (preCiStatus === 'pending' || preCiStatus === 'missing')) {
-          reviewRiskFlag = {
-            kind: 'review',
-            label: preCiStatus === 'pending' ? 'checks pending' : 'checks missing',
-            reason: preCiStatus === 'pending'
-              ? 'Required CI checks are still running. Wait for all required checks to pass.'
-              : 'No passing external CI evidence was found for this commit.',
-          }
-        }
-        else if (prelimAssessment.verdict === 'Delicate') {
-          reviewRiskFlag = {
-            kind: 'delicate',
-            label: 'delicate',
-            reason: prelimAssessment.reason,
-          }
-        }
-        else if (prelimAssessment.verdict === 'Review' || prelimAssessment.verdict === 'Unproven' || prelimAssessment.verdict === 'Pending') {
-          reviewRiskFlag = {
-            kind: 'review',
-            label: prelimAssessment.verdict.toLowerCase(),
-            reason: prelimAssessment.reason,
-          }
+        else {
+          effectiveCiChecked = true
+          effectiveCiStatus = fresh.ciStatus
+          preCiChecked = true
+          preCiStatus = fresh.ciStatus
+          assessment = evaluateProposalAssessment(combinedReview, effectiveCiStatus)
+          reviewRiskFlag = computeReviewRiskFlag(assessment, effectiveCiChecked, effectiveCiStatus, sawMalformedReviewProposal)
         }
       }
 
-      let res: Result<PublishedOutput, TaskFailure> | null = null
-      switch (proposal.type) {
-        case 'post_review':
-          if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.prNumber)) {
-            const reviewCtx: PublisherContext = reviewRiskFlag
-              ? { ...ctx, options: { ...ctx.options, riskFlag: reviewRiskFlag } }
-              : ctx
-            res = await publishPostReview(reviewCtx, proposal)
-          }
-          break
-        case 'comment':
-          if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.number))
-            res = await publishComment(ctx, proposal)
-          break
-        case 'reply_review_comment':
-          if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.prNumber))
-            res = await publishReplyReviewComment(ctx, proposal)
-          break
-        case 'triage_issue':
-          if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.issueNumber))
-            res = await publishTriageIssue(ctx, proposal)
-          break
-        case 'set_labels':
-          if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.number))
-            res = await publishSetLabels(ctx, proposal)
-          break
-        case 'create_issue':
-          res = await publishCreateIssue(ctx, proposal)
-          break
-        case 'upsert_issue':
-          res = await publishUpsertIssue(ctx, proposal)
-          break
-        case 'update_pr':
-          if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.prNumber))
-            res = await publishUpdatePr(ctx, proposal)
-          break
-        default:
-          break
-      }
+      if (!revisionMovedDuringPublish) {
+        const clampedReview: PostReviewProposal = (
+          hasBlockingFindings
+          || securityPassPending
+          || !coverageAndRevisionVerified
+          || sawMalformedReviewProposal
+          || (effectiveCiChecked && effectiveCiStatus !== 'passing')
+        ) && combinedReview.event === 'APPROVE'
+          ? { ...combinedReview, event: hasBlockingFindings ? 'REQUEST_CHANGES' : 'COMMENT' }
+          : combinedReview
 
-      if (res && res._tag === 'Ok') {
-        published.push(res.value)
-        if (res.value.type === 'post_review')
-          publishedPostReview = true
+        primaryReviewProposal = clampedReview
+        prelimAssessment = assessment
+
+        if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(clampedReview.prNumber)) {
+          const reviewCtx: PublisherContext = reviewRiskFlag
+            ? { ...ctx, options: { ...ctx.options, riskFlag: reviewRiskFlag } }
+            : ctx
+          const res = await publishPostReview(reviewCtx, clampedReview)
+          if (res._tag === 'Ok') {
+            published.push(res.value)
+            publishedPostReview = true
+          }
+          else {
+            writeFailure ??= res.error
+          }
+        }
       }
-      else if (res && res._tag === 'Err') {
-        writeFailure ??= res.error
+    }
+
+    if (!revisionMovedDuringPublish) {
+      for (const proposal of nonReviewProposals) {
+        let res: Result<PublishedOutput, TaskFailure> | null = null
+        switch (proposal.type) {
+          case 'comment':
+            if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.number))
+              res = await publishComment(ctx, proposal)
+            break
+          case 'reply_review_comment':
+            if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.prNumber))
+              res = await publishReplyReviewComment(ctx, proposal)
+            break
+          case 'triage_issue':
+            if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.issueNumber))
+              res = await publishTriageIssue(ctx, proposal)
+            break
+          case 'set_labels':
+            if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.number))
+              res = await publishSetLabels(ctx, proposal)
+            break
+          case 'create_issue':
+            res = await publishCreateIssue(ctx, proposal)
+            break
+          case 'upsert_issue':
+            res = await publishUpsertIssue(ctx, proposal)
+            break
+          case 'update_pr':
+            if (allowedTargetNumbers.length === 0 || allowedTargetNumbers.includes(proposal.prNumber))
+              res = await publishUpdatePr(ctx, proposal)
+            break
+          default:
+            break
+        }
+
+        if (res && res._tag === 'Ok')
+          published.push(res.value)
+        else if (res && res._tag === 'Err')
+          writeFailure ??= res.error
       }
     }
   }
@@ -2202,15 +2476,15 @@ export async function publishWebhookJobOutputs(options: {
   // explicitly required `Pulld / Review` contexts reflect the completed check run.
   if (options.record.checkRunId !== undefined) {
     const expectsReview = options.record.prNumber !== undefined && options.record.allowedOutputs.includes('post_review')
-    const missingRequiredReview = options.status === 'succeeded' && expectsReview && !publishedPostReview
-    const ciFailing = preCiChecked && preCiStatus === 'failing'
-    const ciNotPassing = preCiChecked && preCiStatus !== 'passing'
-    const needsHumanReview = securityPassPending
+    const missingRequiredReview = !revisionMovedDuringPublish && options.status === 'succeeded' && expectsReview && !publishedPostReview
+    let ciFailing = preCiChecked && preCiStatus === 'failing'
+    let ciNotPassing = preCiChecked && preCiStatus !== 'passing'
+    let needsHumanReview = securityPassPending
       || !coverageAndRevisionVerified
       || ciNotPassing
       || (prelimAssessment !== undefined && (prelimAssessment.verdict === 'Delicate' || prelimAssessment.verdict === 'Unproven' || prelimAssessment.verdict === 'Pending'))
 
-    const conclusion = options.status === 'cancelled'
+    let conclusion: 'cancelled' | 'failure' | 'action_required' | 'neutral' | 'success' = (options.status === 'cancelled' || revisionMovedDuringPublish)
       ? 'cancelled'
       : (options.status === 'failed' || missingRequiredReview)
           ? 'failure'
@@ -2219,47 +2493,86 @@ export async function publishWebhookJobOutputs(options: {
               : needsHumanReview
                 ? 'neutral'
                 : 'success'
-    const title = options.status === 'cancelled'
-      ? '⚪ Review cancelled'
-      : options.status === 'failed'
-        ? '🔴 Review failed'
-        : missingRequiredReview
-          ? '🔴 Review incomplete'
-          : hasBlockingFindings
-            ? '🟠 Blocking findings require fixes'
-            : ciFailing
-              ? '🟠 Required checks failed'
-              : securityPassPending
-                ? '🟡 Human review required (security pass pending)'
-                : !compareComplete
-                    ? '🟡 Human review required (incomplete diff)'
-                    : !policyCoverageComplete
-                        ? '🟡 Human review required (incomplete policy coverage)'
-                        : !liveRevisionVerified
-                            ? '🟡 Human review required (unverified revision)'
-                            : ciNotPassing
-                              ? '🟡 Waiting for required checks'
-                              : needsHumanReview
-                                ? '🟡 Human review required'
-                                : '🟢 Review complete'
-    const summary = missingRequiredReview
-      ? 'Review task finished without publishing a review comment. Re-run the review check.'
-      : securityPassPending && securityDecision._tag === 'Run'
-        ? `Dedicated security review is required (${securityDecision.reasons.join('; ')}). Ready and auto-merge are withheld.`
-        : !compareComplete
-            ? 'Pull request diff was truncated or incomplete. Ready and auto-merge are withheld.'
-            : !policyCoverageComplete
-                ? 'Nested policy coverage was incomplete across touched directories. Ready and auto-merge are withheld.'
-                : !liveRevisionVerified
-                    ? 'Could not verify the live pull request head and base revision. Ready and auto-merge are withheld.'
-                    : ciFailing
-                      ? 'Required CI checks failed on this commit. Fix the failing checks before merging.'
-                      : ciNotPassing
-                        ? 'Required CI checks are pending or missing. Wait for checks to pass before merging.'
-                        : options.message
-                          || (published.length > 0
-                            ? `Published ${published.length} GitHub output(s).`
-                            : `Task finished with status ${options.status}.`)
+
+    // Before writing a `success` review Check Run, revalidate BOTH live PR revision and live CI evidence.
+    if (
+      conclusion === 'success'
+      && options.record.prNumber !== undefined
+      && options.record.headSha !== undefined
+      && options.record.baseRef !== undefined
+    ) {
+      const freshForCheck = await evaluateFreshPrRevisionAndCi({
+        repoPath,
+        prNumber: options.record.prNumber,
+        expectedHeadSha: options.record.headSha,
+        expectedBaseRef: options.record.baseRef,
+        ...(options.record.baseSha !== undefined ? { expectedBaseSha: options.record.baseSha } : {}),
+        ...(liveMergeCommitSha !== undefined ? { expectedMergeCommitSha: liveMergeCommitSha } : {}),
+        exemptCheckRunId: options.record.checkRunId,
+        exemptCheckRunAppId: options.appAuth.appId,
+        reviewCheckRunId: options.record.checkRunId,
+        reviewCheckAppId: options.appAuth.appId,
+        github,
+      })
+      if (freshForCheck._tag === 'Stale') {
+        revisionMovedDuringPublish = true
+        conclusion = 'cancelled'
+      }
+      else if (freshForCheck.ciStatus !== 'passing') {
+        preCiChecked = true
+        preCiStatus = freshForCheck.ciStatus
+        ciFailing = freshForCheck.ciStatus === 'failing'
+        ciNotPassing = true
+        needsHumanReview = true
+        conclusion = ciFailing ? 'action_required' : 'neutral'
+      }
+    }
+
+    const title = revisionMovedDuringPublish
+      ? '⚪ Review superseded'
+      : options.status === 'cancelled'
+        ? '⚪ Review cancelled'
+        : options.status === 'failed'
+          ? '🔴 Review failed'
+          : missingRequiredReview
+            ? '🔴 Review incomplete'
+            : hasBlockingFindings
+              ? '🟠 Blocking findings require fixes'
+              : ciFailing
+                ? '🟠 Required checks failed'
+                : securityPassPending
+                  ? '🟡 Human review required (security pass pending)'
+                  : !compareComplete
+                      ? '🟡 Human review required (incomplete diff)'
+                      : !policyCoverageComplete
+                          ? '🟡 Human review required (incomplete policy coverage)'
+                          : !liveRevisionVerified
+                              ? '🟡 Human review required (unverified revision)'
+                              : ciNotPassing
+                                ? '🟡 Waiting for required checks'
+                                : needsHumanReview
+                                  ? '🟡 Human review required'
+                                  : '🟢 Review complete'
+    const summary = revisionMovedDuringPublish
+      ? `Pull request #${options.record.prNumber} changed before review finished. Stale review outputs were discarded.`
+      : missingRequiredReview
+        ? 'Review task finished without publishing a review comment. Re-run the review check.'
+        : securityPassPending && securityDecision._tag === 'Run'
+          ? `Dedicated security review is required (${securityDecision.reasons.join('; ')}). Ready and auto-merge are withheld.`
+          : !compareComplete
+              ? 'Pull request diff was truncated or incomplete. Ready and auto-merge are withheld.'
+              : !policyCoverageComplete
+                  ? 'Nested policy coverage was incomplete across touched directories. Ready and auto-merge are withheld.'
+                  : !liveRevisionVerified
+                      ? 'Could not verify the live pull request head and base revision. Ready and auto-merge are withheld.'
+                      : ciFailing
+                        ? 'Required CI checks failed on this commit. Fix the failing checks before merging.'
+                        : ciNotPassing
+                          ? 'Required CI checks are pending or missing. Wait for checks to pass before merging.'
+                          : options.message
+                            || (published.length > 0
+                              ? `Published ${published.length} GitHub output(s).`
+                              : `Task finished with status ${options.status}.`)
     const checkRes = await completeReviewCheckRun({
       repo: options.record.repo,
       checkRunId: options.record.checkRunId,
@@ -2276,7 +2589,8 @@ export async function publishWebhookJobOutputs(options: {
 
   // Re-evaluate required CI AFTER Check Run completion to drive both gated `pulld:*` PR labels
   // and `enable_auto_merge` strictly from the gated verdict.
-  const shouldEvaluatePostReviewCi = options.status === 'succeeded'
+  const shouldEvaluatePostReviewCi = !revisionMovedDuringPublish
+    && options.status === 'succeeded'
     && writeFailure === undefined
     && publishedPostReview
     && primaryReviewProposal !== undefined
@@ -2287,28 +2601,33 @@ export async function publishWebhookJobOutputs(options: {
     && (deferredAutoMerge.length > 0 || existingPrStatusLabels !== undefined)
 
   if (shouldEvaluatePostReviewCi) {
-    const [requiredContexts, headEvidence] = await Promise.all([
-      fetchRequiredContextsWorker(repoPath, options.record.baseRef, github),
-      fetchPrCiEvidenceWorker(repoPath, options.record.headSha!, liveMergeCommitSha, github, {
-        ...(options.record.checkRunId !== undefined
-          ? { reviewCheckRunId: options.record.checkRunId, reviewCheckAppId: options.appAuth.appId }
-          : {}),
-      }),
-    ])
-    const ci = evaluateHeadCiStatus({
-      checkRuns: headEvidence.checkRuns,
-      commitStatuses: headEvidence.commitStatuses,
-      requiredContexts,
-      readComplete: headEvidence.readComplete,
+    const freshPostReview = await evaluateFreshPrRevisionAndCi({
+      repoPath,
+      prNumber: options.record.prNumber!,
+      expectedHeadSha: options.record.headSha!,
+      expectedBaseRef: options.record.baseRef!,
+      ...(options.record.baseSha !== undefined ? { expectedBaseSha: options.record.baseSha } : {}),
+      ...(liveMergeCommitSha !== undefined ? { expectedMergeCommitSha: liveMergeCommitSha } : {}),
+      ...(options.record.checkRunId !== undefined
+        ? { reviewCheckRunId: options.record.checkRunId, reviewCheckAppId: options.appAuth.appId }
+        : {}),
+      github,
     })
-    const liveCiStatus: 'passing' | 'failing' | 'missing' | 'pending' = ci.status === 'passed'
-      ? (ci.hasExternalCi ? 'passing' : 'missing')
-      : ci.status === 'failed'
-        ? 'failing'
-        : 'pending'
+    if (freshPostReview._tag === 'Stale') {
+      if (existingPrStatusLabels?.includes('pulld:ready')) {
+        const clearReadyRes = await removeReadyLabelIfPresent(repoPath, options.record.prNumber!, github)
+        if (clearReadyRes._tag === 'Err')
+          writeFailure ??= clearReadyRes.error
+      }
+      if (writeFailure !== undefined)
+        return err(writeFailure)
+      return ok(published)
+    }
+
+    const { ci, requiredContexts, readComplete, ciStatus: liveCiStatus } = freshPostReview
     const finalAssessment = evaluateProposalAssessment(primaryReviewProposal!, liveCiStatus)
 
-    let readyRevisionStillCurrent = true
+    let readyRevisionAndCiStillCurrent = false
     if (existingPrStatusLabels !== undefined) {
       let nextLabel: PulldStatusLabel | null
       if (hasBlockingFindings || finalAssessment.verdict === 'Blocked' || finalAssessment.verdict === 'Reject' || ci.status === 'failed') {
@@ -2317,7 +2636,7 @@ export async function publishWebhookJobOutputs(options: {
       else if (
         securityPassPending
         || !coverageAndRevisionVerified
-        || !headEvidence.readComplete
+        || !readComplete
         || requiredContexts._tag === 'Unknown'
         || finalAssessment.verdict === 'Delicate'
         || finalAssessment.verdict === 'Review'
@@ -2329,16 +2648,19 @@ export async function publishWebhookJobOutputs(options: {
         nextLabel = 'pulld:working'
       }
       else if (ci.status === 'passed' && finalAssessment.verdict === 'Fast' && finalAssessment.fastEligible) {
-        readyRevisionStillCurrent = await revalidatePrRevisionBeforeReady({
+        const recheckForReady = await evaluateFreshPrRevisionAndCi({
           repoPath,
           prNumber: options.record.prNumber!,
           expectedHeadSha: options.record.headSha!,
           expectedBaseRef: options.record.baseRef!,
           ...(options.record.baseSha !== undefined ? { expectedBaseSha: options.record.baseSha } : {}),
           ...(liveMergeCommitSha !== undefined ? { expectedMergeCommitSha: liveMergeCommitSha } : {}),
+          ...(options.record.checkRunId !== undefined
+            ? { reviewCheckRunId: options.record.checkRunId, reviewCheckAppId: options.appAuth.appId }
+            : {}),
           github,
         })
-        if (!readyRevisionStillCurrent) {
+        if (recheckForReady._tag === 'Stale') {
           if (existingPrStatusLabels.includes('pulld:ready')) {
             const clearReadyRes = await removeReadyLabelIfPresent(repoPath, options.record.prNumber!, github)
             if (clearReadyRes._tag === 'Err')
@@ -2346,7 +2668,11 @@ export async function publishWebhookJobOutputs(options: {
           }
           nextLabel = null
         }
+        else if (recheckForReady.ciStatus !== 'passing') {
+          nextLabel = recheckForReady.ciStatus === 'failing' ? 'pulld:blocked' : 'pulld:working'
+        }
         else {
+          readyRevisionAndCiStillCurrent = true
           nextLabel = 'pulld:ready'
         }
       }
@@ -2375,7 +2701,6 @@ export async function publishWebhookJobOutputs(options: {
 
     if (
       deferredAutoMerge.length > 0
-      && readyRevisionStillCurrent
       && !hasBlockingFindings
       && !securityPassPending
       && coverageAndRevisionVerified
@@ -2384,19 +2709,38 @@ export async function publishWebhookJobOutputs(options: {
       && effectivePolicy.autoMergeEnabled
       && ci.status === 'passed'
       && ci.hasExternalCi
-      && headEvidence.readComplete
+      && readComplete
       && requiredContexts._tag === 'Known'
       && finalAssessment.verdict === 'Fast'
       && finalAssessment.fastEligible
     ) {
-      for (const autoMergeProposal of deferredAutoMerge) {
-        if (allowedTargetNumbers.length > 0 && !allowedTargetNumbers.includes(autoMergeProposal.prNumber))
-          continue
-        const amRes = await publishEnableAutoMerge(ctx, autoMergeProposal)
-        if (amRes._tag === 'Ok')
-          published.push(amRes.value)
-        else
-          writeFailure ??= amRes.error
+      let canEnableAutoMerge = readyRevisionAndCiStillCurrent
+      if (!canEnableAutoMerge) {
+        const freshForAutoMerge = await evaluateFreshPrRevisionAndCi({
+          repoPath,
+          prNumber: options.record.prNumber!,
+          expectedHeadSha: options.record.headSha!,
+          expectedBaseRef: options.record.baseRef!,
+          ...(options.record.baseSha !== undefined ? { expectedBaseSha: options.record.baseSha } : {}),
+          ...(liveMergeCommitSha !== undefined ? { expectedMergeCommitSha: liveMergeCommitSha } : {}),
+          ...(options.record.checkRunId !== undefined
+            ? { reviewCheckRunId: options.record.checkRunId, reviewCheckAppId: options.appAuth.appId }
+            : {}),
+          github,
+        })
+        canEnableAutoMerge = freshForAutoMerge._tag === 'Current' && freshForAutoMerge.ciStatus === 'passing'
+      }
+
+      if (canEnableAutoMerge) {
+        for (const autoMergeProposal of deferredAutoMerge) {
+          if (allowedTargetNumbers.length > 0 && !allowedTargetNumbers.includes(autoMergeProposal.prNumber))
+            continue
+          const amRes = await publishEnableAutoMerge(ctx, autoMergeProposal)
+          if (amRes._tag === 'Ok')
+            published.push(amRes.value)
+          else
+            writeFailure ??= amRes.error
+        }
       }
     }
   }

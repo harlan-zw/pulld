@@ -2228,9 +2228,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
           files: [{
             filename: 'packages/auth/token.ts',
             status: 'modified',
-            additions: 10,
-            deletions: 2,
-            patch: '@@ -1,2 +1,10 @@\n+export function verifyToken() {}',
+            additions: 1,
+            deletions: 0,
+            patch: '@@ -1 +1,2 @@\n+export function verifyToken() {}',
           }],
         }), { status: 200 })
       }
@@ -7780,5 +7780,285 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     await hBranch.flushWaitUntil('default')
     // Retargeted to literal `origin/main` -> review outputs MUST be discarded (not published as Ready for `main`)!
     expect(pr181PostedComments).toHaveLength(0)
+  })
+
+  it('round 14 (webhook.ts blockers 1, 2 & 3): rejects partial patch line counts, combines multi-proposal reviews preserving blockers, and revalidates live revision + CI before Ready/success writes', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const webhookSecret = 'whsec-round14-webhook'
+    const baseSha = 'b'.repeat(40)
+    const head190 = '1'.repeat(40)
+    const head191 = '2'.repeat(40)
+    const head192 = '3'.repeat(40)
+
+    let nextCheckId = 190001
+    const checkPatches: Record<string, unknown> = {}
+    const commentsByPath: Record<string, string[]> = {}
+    const labelPostsByPath: Record<string, unknown[]> = {}
+    let pr192CiCalls = 0
+    let autoMergeCalled = false
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_r14_tok',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (method === 'POST' && url.pathname === '/graphql') {
+        const bodyObj = parsedBody as { query?: string }
+        if (bodyObj?.query?.includes('enablePullRequestAutoMerge')) {
+          autoMergeCalled = true
+          return new Response(JSON.stringify({ data: { enablePullRequestAutoMerge: { pullRequest: { id: 'PR_192' } } } }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          data: {
+            repository: {
+              defaultBranchRef: { name: 'main', target: { oid: baseSha } },
+              f7: { text: 'preset: balanced\nautoMerge: true\n', byteSize: 33, isBinary: false },
+            },
+          },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/190')) {
+        return new Response(JSON.stringify({
+          number: 190,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: head190, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      // Blocker 1: GitHub omits `truncated: true` but patch only has 1 `+` line while file reports additions: 5, deletions: 2!
+      if (method === 'GET' && url.pathname.includes(`/compare/${baseSha}...${head190}`)) {
+        return new Response(JSON.stringify({
+          files: [{
+            filename: 'README.md',
+            status: 'modified',
+            additions: 5,
+            deletions: 2,
+            patch: '@@ -1,2 +1,5 @@\n+only one line included',
+          }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/191')) {
+        return new Response(JSON.stringify({
+          number: 191,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: head191, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/192')) {
+        return new Response(JSON.stringify({
+          number: 192,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: head192, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes('/compare/')) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+doc' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/rules/branches/main'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/branches/main'))
+        return new Response(JSON.stringify({ protection: { required_status_checks: { contexts: ['ci'] } } }), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith(`/commits/${head192}/check-runs`)) {
+        pr192CiCalls += 1
+        // Call 1 (initial preflight) is green; Call 2+ (revalidation before Ready/success check!) flips to failure!
+        const conclusion = pr192CiCalls === 1 ? 'success' : 'failure'
+        return new Response(JSON.stringify({
+          total_count: 1,
+          check_runs: [{ id: 1929, name: 'ci', status: 'completed', conclusion }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/check-runs')) {
+        return new Response(JSON.stringify({
+          total_count: 1,
+          check_runs: [{ id: 1909, name: 'ci', status: 'completed', conclusion: 'success' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/status'))
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: nextCheckId++ }), { status: 201 })
+      if (method === 'PATCH' && url.pathname.includes('/check-runs/')) {
+        checkPatches[url.pathname.split('/').pop() ?? ''] = parsedBody
+        return new Response(JSON.stringify({ status: 'completed' }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/comments')) {
+        const list = commentsByPath[url.pathname] ?? []
+        list.push(String((parsedBody as { body?: string })?.body ?? ''))
+        commentsByPath[url.pathname] = list
+        return new Response(JSON.stringify({ id: 190100 + list.length }), { status: 201 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/reviews'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/reviews'))
+        return new Response(JSON.stringify({ id: 190201 }), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/labels')) {
+        const list = labelPostsByPath[url.pathname] ?? []
+        list.push(parsedBody)
+        labelPostsByPath[url.pathname] = list
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-r14',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    const sendPrWh = async (delivery: string, prNumber: number, headSha: string) => {
+      const body = JSON.stringify({
+        action: 'opened',
+        installation: { id: 999 },
+        repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+        sender: { login: 'harlan-zw', type: 'User' },
+        pull_request: {
+          number: prNumber,
+          draft: false,
+          head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          base: { ref: 'main', sha: baseSha, repo: { full_name: 'harlan-zw/pulld' } },
+        },
+      })
+      expect((await h.fetch('/webhooks/github', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': 'pull_request',
+          'x-github-delivery': delivery,
+          'x-hub-signature-256': await signGitHubWebhookPayload(body, webhookSecret),
+        },
+        body,
+      })).status).toBe(202)
+      await h.flushWaitUntil('default')
+    }
+
+    // 1. Partial patch line count mismatch (`additions: 5, deletions: 2` vs 1 `+` line) marks compare incomplete!
+    await sendPrWh('deliv-r14-190', 190, head190)
+    const job190 = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.repo.prNumber === 190)!
+    expect(job190.job.allowedOutputs).not.toContain('enable_auto_merge')
+    const check190Id = String(job190.job.metadata?.checkRunId)
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job190.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r14', backend: 'claude' } })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: job190.job.id,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 190, event: 'APPROVE', body: 'ok', comments: [], findings: [] } },
+    })
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job190.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+    await h.flushWaitUntil('default')
+    expect(commentsByPath['/repos/harlan-zw/pulld/issues/190/comments']?.at(-1)).not.toContain('🟢 **Ready**')
+    expect(checkPatches[check190Id]).toMatchObject({
+      conclusion: 'action_required',
+      output: expect.objectContaining({ title: '🟡 Human review required (incomplete diff)' }),
+    })
+
+    // 2. Multiple `post_review` proposals: later clean APPROVE MUST NOT clear earlier blocking REQUEST_CHANGES!
+    await sendPrWh('deliv-r14-191', 191, head191)
+    const job191 = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.repo.prNumber === 191)!
+    const check191Id = String(job191.job.metadata?.checkRunId)
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job191.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r14', backend: 'claude' } })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: job191.job.id,
+      event: {
+        type: 'job.proposal',
+        round: 1,
+        proposal: {
+          type: 'post_review',
+          prNumber: 191,
+          event: 'REQUEST_CHANGES',
+          body: 'Critical auth bypass.',
+          comments: [],
+          findings: [{
+            summary: 'Auth bypass on handler',
+            proof: 'Token verification is skipped on line 1.',
+            severity: 'high',
+            confidence: 96,
+            path: 'README.md',
+            line: 1,
+          }],
+        },
+      },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: job191.job.id,
+      event: {
+        type: 'job.proposal',
+        round: 1,
+        proposal: {
+          type: 'post_review',
+          prNumber: 191,
+          event: 'APPROVE',
+          body: 'All good!',
+          comments: [],
+          findings: [],
+        },
+      },
+    })
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job191.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+    await h.flushWaitUntil('default')
+    // Must publish ONCE with blocking verdict preserved, NEVER overwritten with Ready!
+    const comments191 = commentsByPath['/repos/harlan-zw/pulld/issues/191/comments'] ?? []
+    expect(comments191).toHaveLength(1)
+    expect(comments191[0]).toContain('🟠 **Blocked**')
+    expect(comments191[0]).not.toContain('🟢 **Ready**')
+    expect(checkPatches[check191Id]).toMatchObject({ conclusion: 'action_required' })
+    expect(JSON.stringify(labelPostsByPath['/repos/harlan-zw/pulld/issues/191/labels'] ?? [])).not.toContain('pulld:ready')
+
+    // 3. Live CI regresses between initial preflight and Ready/success check writes -> Ready overview, success check, pulld:ready, and auto-merge ALL withheld!
+    await sendPrWh('deliv-r14-192', 192, head192)
+    const job192 = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.repo.prNumber === 192)!
+    const check192Id = String(job192.job.metadata?.checkRunId)
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job192.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r14', backend: 'claude' } })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: job192.job.id,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 192, event: 'APPROVE', body: 'Clean.', comments: [], findings: [] } },
+    })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: job192.job.id,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'enable_auto_merge', prNumber: 192 } },
+    })
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job192.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+    await h.flushWaitUntil('default')
+    const comments192 = commentsByPath['/repos/harlan-zw/pulld/issues/192/comments'] ?? []
+    expect(comments192.at(-1)).not.toContain('🟢 **Ready**')
+    expect(checkPatches[check192Id]).not.toMatchObject({ conclusion: 'success' })
+    expect(JSON.stringify(labelPostsByPath['/repos/harlan-zw/pulld/issues/192/labels'] ?? [])).not.toContain('pulld:ready')
+    expect(autoMergeCalled).toBe(false)
   })
 })
