@@ -1069,8 +1069,16 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         env,
         ...(command.socketPath ? { socketPath: command.socketPath } : {}),
       })
+      const envAllowedOrigins = env.PULLD_UI_ALLOWED_ORIGIN?.trim()
+      const allowedOrigins = [
+        ...(envAllowedOrigins ? [envAllowedOrigins] : []),
+        ...(command.allowedOrigins ?? []),
+      ]
+      const configuredToken = env.PULLD_UI_TOKEN?.trim()
       const uiRes = await startLocalUiServer({
         port: command.port ?? DEFAULT_LOCAL_UI_PORT,
+        ...(allowedOrigins.length > 0 ? { allowedOrigins } : {}),
+        ...(configuredToken ? { token: configuredToken } : {}),
         getStatus: backend.getStatus,
         pause: backend.pause,
         resume: backend.resume,
@@ -1080,10 +1088,21 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 
       const handle = uiRes.value
       if (command.json) {
-        stdout(`${JSON.stringify({ url: handle.url, origin: handle.origin, port: handle.port })}\n`)
+        stdout(`${JSON.stringify(
+          handle.tokenSource === 'configured'
+            ? { origin: handle.origin, port: handle.port, allowedOrigins: handle.allowedOrigins, tokenConfigured: true }
+            : { url: handle.url, origin: handle.origin, port: handle.port, ...(handle.allowedOrigins.length > 0 ? { allowedOrigins: handle.allowedOrigins } : {}) },
+        )}\n`)
+      }
+      else if (handle.tokenSource === 'configured') {
+        stdout(`Pulld local UI listening on ${handle.origin} (using PULLD_UI_TOKEN from environment; token not logged)\n`)
+        if (handle.allowedOrigins.length > 0)
+          stdout(`Allowed proxy origins: ${handle.allowedOrigins.join(', ')}\n`)
       }
       else {
         stdout(`Pulld local UI listening on ${handle.url}\n`)
+        if (handle.allowedOrigins.length > 0)
+          stdout(`Allowed proxy origins: ${handle.allowedOrigins.join(', ')}\n`)
       }
 
       if (!command.noOpen) {
@@ -1101,7 +1120,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
             // Best-effort browser launch; the URL is already printed to stdout.
           }
         })
-        openFn(handle.url)
+        openFn(handle.tokenSource === 'configured' ? handle.origin : handle.url)
       }
 
       if (deps.onUiReady) {

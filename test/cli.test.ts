@@ -1159,6 +1159,33 @@ describe('cli onboard command', () => {
       const parsedOut = JSON.parse(uiOut.trim()) as { url: string, port: number }
       expect(parsedOut.url).toContain('http://127.0.0.1:')
       expect(parsedOut.url).toContain('/#token=')
+
+      // Configured PULLD_UI_TOKEN + --allowed-origin never logs the secret to stdout or JSON.
+      let proxyOut = ''
+      const configuredSecret = 'pulld_ui_secret_value_0123456789abcdef0123456789'
+      const proxyCode = await runCli(
+        ['ui', '--port', '0', '--socket', join(dir, 'missing.sock'), '--allowed-origin', 'https://hogwild.tailcad325.ts.net:4319', '--no-open', '--json'],
+        {
+          env: {
+            XDG_CONFIG_HOME: join(dir, 'config'),
+            PULLD_UI_TOKEN: configuredSecret,
+          },
+          stdout: (chunk) => {
+            proxyOut += chunk
+          },
+          stderr: () => {},
+          onUiReady: async (handle) => {
+            expect(handle.tokenSource).toBe('configured')
+            expect(handle.allowedOrigins).toEqual(['https://hogwild.tailcad325.ts.net:4319'])
+          },
+        },
+      )
+      expect(proxyCode).toBe(0)
+      expect(proxyOut).not.toContain(configuredSecret)
+      expect(JSON.parse(proxyOut)).toMatchObject({
+        tokenConfigured: true,
+        allowedOrigins: ['https://hogwild.tailcad325.ts.net:4319'],
+      })
     }
     finally {
       await rm(dir, { recursive: true, force: true })

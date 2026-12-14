@@ -169,6 +169,7 @@ export type {
 export {
   createControlSocketUiBackend,
   DEFAULT_LOCAL_UI_PORT,
+  parseAllowedUiOrigins,
   resolveDefaultControlSocketPath,
   sanitizeLocalUiStatus,
   startLocalUiServer,
