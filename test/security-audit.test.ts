@@ -524,5 +524,20 @@ describe('security-audit built-in automation', () => {
       closeStateIssue: true,
       title: 'Security audit: clean',
     })
+
+    // When repository visibility cannot be verified, restricted sources are recorded as errors so open issues never close prematurely.
+    const unverifiedVisibility = await securityAudit(makeCtx({
+      stateIssue: makeStateIssue('Previous private tracking issue.'),
+      ghJson: async (args) => {
+        if (args[1] === 'repos/acme/app')
+          throw new Error('HTTP 503: Service Unavailable')
+        return []
+      },
+      ghText: async () => 'HTTP/2.0 200 OK\r\n\r\n[]',
+    }))
+    expect(unverifiedVisibility).toMatchObject({
+      upsertStateIssue: true,
+      title: 'Security audit: incomplete coverage',
+    })
   })
 })

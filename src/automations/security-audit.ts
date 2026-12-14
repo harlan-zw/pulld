@@ -581,24 +581,37 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
 
   // Check repository visibility so private CodeQL and secret-scanning alert IDs are never posted to public issues.
   let repoPrivate = false
+  let repoVisibilityVerified = false
   try {
     const repoMeta = asObj(await ctx.gh.json<unknown>(['api', repoPath]))
-    repoPrivate = repoMeta?.private === true
+    if (typeof repoMeta?.private === 'boolean') {
+      repoPrivate = repoMeta.private
+      repoVisibilityVerified = true
+    }
   }
   catch {
-    // Fail closed to non-private when repository visibility cannot be verified.
+    // Fail closed to non-private and unverified when repository visibility cannot be checked.
     repoPrivate = false
+    repoVisibilityVerified = false
   }
 
-  // On non-private repositories, scan Dependabot only so restricted CodeQL and secret-scanning data never enters the run.
+  // On non-private or unverified repositories, scan Dependabot only so restricted CodeQL and secret-scanning data never enters the run.
   const scanSources = repoPrivate
     ? sources
     : sources.filter(source => source === 'dependabot')
-  if (scanSources.length === 0)
+  const skippedUnverifiedSources = !repoVisibilityVerified
+    ? sources.filter(source => source !== 'dependabot')
+    : []
+  if (scanSources.length === 0 && skippedUnverifiedSources.length === 0)
     return null
 
   const allAlerts: SecurityAlertSummary[] = []
-  const coverage: SecuritySourceCoverage[] = []
+  const coverage: SecuritySourceCoverage[] = skippedUnverifiedSources.map(source => ({
+    source,
+    status: 'error',
+    openCount: 0,
+    reason: 'Repository visibility could not be verified; skipped restricted alert source.',
+  }))
   let resumedFromCursor = false
 
   for (const source of scanSources) {
