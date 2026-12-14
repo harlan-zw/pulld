@@ -1,10 +1,9 @@
 import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, TaskFailure } from '../types.ts'
 import type { PublishedOutput, PublisherContext } from './types.ts'
-import { verifyGitCommitRangeBinaryStatus } from '../action/state.ts'
 import { classifyFindingScope, parseAddedDiffLines } from '../finding-scope.ts'
 import { githubId, githubObject } from '../github-auth.ts'
-import { everyGitHubPullRequestFileHasTextPatch, hasAmbiguousZeroLinePullRequestFile, hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from '../github.ts'
+import { everyGitHubPullRequestFileHasTextPatch, hasAmbiguousZeroLinePullRequestFile, hasBinaryNumstatEntry, hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from '../github.ts'
 import { evaluateMergeRiskFloor, isLockfilePath } from '../presets/merge-risk.ts'
 import { isBlockingFinding, resolvePullRequestValue } from '../presets/scoring.ts'
 import { isProtectedPath } from '../profile.ts'
@@ -37,6 +36,26 @@ import {
 const AI_DISCLOSURE_LINE_REGEX = /^\s*>\s*🤖\s*AI disclosure:/i
 const LEADING_PULLD_MARKER_LINE = /^<!--\s*pulld:[^>]+-->$/
 const RESOLVED_FINDING_LINE = /^🟢\s+\*\*Fixed in /u
+const COMMIT_SHA_40_PATTERN = /^[a-f\d]{40}$/i
+
+async function resolveCommitRangeBinaryStatus(
+  options: PublisherContext['options'],
+  baseSha: string | undefined,
+  headSha: string | undefined,
+): Promise<'binary' | 'clean' | 'unknown'> {
+  if (options.verifyBinaryStatus)
+    return options.verifyBinaryStatus(options.workspaceDir, baseSha, headSha, options.runGit)
+  if (!options.runGit || !options.workspaceDir || !baseSha || !headSha)
+    return 'unknown'
+  const cleanBase = baseSha.trim()
+  const cleanHead = headSha.trim()
+  if (!COMMIT_SHA_40_PATTERN.test(cleanBase) || !COMMIT_SHA_40_PATTERN.test(cleanHead))
+    return 'unknown'
+  const res = await options.runGit(['diff', '--numstat', `${cleanBase}...${cleanHead}`], options.workspaceDir)
+  if (res._tag === 'Err')
+    return 'unknown'
+  return hasBinaryNumstatEntry(res.value) ? 'binary' : 'clean'
+}
 
 const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -310,6 +329,7 @@ export async function publishPostReview(
         ...(proposal.visionFit !== undefined ? { visionFit: proposal.visionFit } : {}),
         ...(proposal.scopeFit !== undefined ? { scopeFit: proposal.scopeFit } : {}),
         ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
+        ...(proposal.event === 'REQUEST_CHANGES' ? { changesRequested: true } : {}),
         ...(options.scoreBreakdown ? { scoreBreakdown: options.scoreBreakdown } : {}),
         ...(options.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
         ...(proposal.body.trim() ? { summaryNote: neutralizeGitHubMarkdown(proposal.body.trim(), { mode: 'pr-body' }) } : {}),
@@ -813,11 +833,10 @@ export async function publishEnableAutoMerge(
     const hasAmbiguousZeroLineFiles = hasAmbiguousZeroLinePullRequestFile(filesRes.value.items)
     if (!hasBinaryFiles && (hasAmbiguousZeroLineFiles || (wantsEnforceSoftFloor && !everyGitHubPullRequestFileHasTextPatch(filesRes.value.items)))) {
       // GitHub omitted textual patch data for an ambiguous zero-line file or enforce-mode candidate: verify binary status from git, or fail closed.
-      const gitBinaryStatus = await verifyGitCommitRangeBinaryStatus(
-        options.workspaceDir,
+      const gitBinaryStatus = await resolveCommitRangeBinaryStatus(
+        options,
         liveBaseSha || options.baseSha,
         liveHeadSha || options.headSha,
-        options.runGit,
       )
       if (gitBinaryStatus === 'binary')
         hasBinaryFiles = true

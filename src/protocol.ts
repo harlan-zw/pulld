@@ -317,6 +317,7 @@ export type JobEventPayload
     round: number
     passed: boolean
     outputTail: string
+    retryable?: boolean
   }
   | {
     type: 'job.completed'
@@ -348,6 +349,9 @@ export interface DaemonStatus {
   drivers: DaemonDriverStatus[]
   connectedAt: number
   draining?: boolean
+  priority?: number
+  tags?: string[]
+  repos?: string[]
 }
 
 export interface JobSummary {
@@ -404,7 +408,12 @@ export type DaemonToRelayFrame
     maxConcurrency: number
     drivers: DaemonDriverStatus[]
     activeJobIds?: string[]
+    /** Per-job assignment capability tokens proving ownership of each activeJobId on reconnect. */
+    activeJobTokens?: Record<string, string>
     draining?: boolean
+    priority?: number
+    tags?: string[]
+    repos?: string[]
   }
   | {
     _tag: 'DaemonDrain'
@@ -418,9 +427,15 @@ export type DaemonToRelayFrame
   | {
     _tag: 'DaemonEvent'
     jobId: string
+    /** Per-assignment capability token proving this daemon holds the active assignment. */
+    assignmentToken?: string
     event: JobEventPayload
   }
   | ToolRequestFrame
+  | {
+    _tag: 'DaemonPing'
+    ts: number
+  }
   | {
     _tag: 'DaemonPong'
     ts: number
@@ -437,6 +452,8 @@ export type RelayToDaemonFrame
   | {
     _tag: 'JobAssign'
     job: JobSpec
+    /** Per-assignment capability token authorizing only the assigned daemon to download the job's snapshot. */
+    snapshotToken?: string
   }
   | {
     _tag: 'JobVerifyFeedback'
@@ -444,6 +461,7 @@ export type RelayToDaemonFrame
     round: number
     passed: boolean
     outputTail: string
+    retryable?: boolean
   }
   | ToolResultFrame
   | {
@@ -453,6 +471,10 @@ export type RelayToDaemonFrame
   }
   | {
     _tag: 'RelayPing'
+    ts: number
+  }
+  | {
+    _tag: 'RelayPong'
     ts: number
   }
   | {
@@ -476,6 +498,7 @@ export type ClientToRelayFrame
     round: number
     passed: boolean
     outputTail: string
+    retryable?: boolean
   }
   | ToolResultFrame
   | {
@@ -1550,7 +1573,17 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
     case 'job.verify_result': {
       if (!isPositiveInt(raw.round, 20) || typeof raw.passed !== 'boolean' || typeof raw.outputTail !== 'string' || raw.outputTail.length > MAX_VERIFY_OUTPUT_CHARS)
         return err({ _tag: 'Configuration', message: 'Invalid job.verify_result event.' })
-      return ok({ type: 'job.verify_result', round: raw.round, passed: raw.passed, outputTail: raw.outputTail })
+      if (raw.retryable !== undefined && typeof raw.retryable !== 'boolean')
+        return err({ _tag: 'Configuration', message: 'job.verify_result retryable must be boolean.' })
+      if (raw.passed && raw.retryable === false)
+        return err({ _tag: 'Configuration', message: 'job.verify_result cannot set retryable: false when passed is true.' })
+      return ok({
+        type: 'job.verify_result',
+        round: raw.round,
+        passed: raw.passed,
+        outputTail: raw.outputTail,
+        ...(raw.retryable !== undefined ? { retryable: raw.retryable } : {}),
+      })
     }
     case 'job.completed': {
       if (raw.status !== 'succeeded' && raw.status !== 'failed' && raw.status !== 'cancelled')
@@ -1625,6 +1658,65 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
       }
       if (raw.draining !== undefined && typeof raw.draining !== 'boolean')
         return err({ _tag: 'Configuration', message: 'Invalid DaemonHello draining.' })
+      let priority: number | undefined
+      if (raw.priority !== undefined) {
+        if (typeof raw.priority !== 'number' || !Number.isSafeInteger(raw.priority) || raw.priority < -1000 || raw.priority > 1000)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello priority.' })
+        priority = raw.priority
+      }
+      let tags: string[] | undefined
+      if (raw.tags !== undefined) {
+        if (!Array.isArray(raw.tags) || raw.tags.length > 32)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello tags.' })
+        const seenTags = new Set<string>()
+        const parsedTags: string[] = []
+        for (const item of raw.tags) {
+          if (typeof item !== 'string')
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello tags entry.' })
+          const trimmed = item.trim().toLowerCase()
+          if (!/^[a-z0-9][\w.:-]{0,63}$/i.test(trimmed))
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello tags entry.' })
+          if (!seenTags.has(trimmed)) {
+            seenTags.add(trimmed)
+            parsedTags.push(trimmed)
+          }
+        }
+        tags = parsedTags
+      }
+      let repos: string[] | undefined
+      if (raw.repos !== undefined) {
+        if (!Array.isArray(raw.repos) || raw.repos.length > 128)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello repos.' })
+        const seenRepos = new Set<string>()
+        const parsedRepos: string[] = []
+        for (const item of raw.repos) {
+          if (typeof item !== 'string')
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello repos entry.' })
+          const trimmed = item.trim().toLowerCase()
+          if (!/^[a-z0-9][a-z0-9-]{0,38}\/(?:\*|[\w.-]{1,100})$/i.test(trimmed))
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello repos entry.' })
+          if (!seenRepos.has(trimmed)) {
+            seenRepos.add(trimmed)
+            parsedRepos.push(trimmed)
+          }
+        }
+        repos = parsedRepos
+      }
+      let activeJobTokens: Record<string, string> | undefined
+      if (raw.activeJobTokens !== undefined) {
+        if (!isPlainObject(raw.activeJobTokens))
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello activeJobTokens.' })
+        const entries = Object.entries(raw.activeJobTokens)
+        if (entries.length > 64)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello activeJobTokens.' })
+        const parsedTokens: Record<string, string> = {}
+        for (const [jobIdKey, tokenVal] of entries) {
+          if (!JOB_ID_PATTERN.test(jobIdKey) || !isNonEmptyString(tokenVal, 256))
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello activeJobTokens entry.' })
+          parsedTokens[jobIdKey] = tokenVal.trim()
+        }
+        activeJobTokens = parsedTokens
+      }
       return ok({
         _tag: 'DaemonHello',
         version: 1,
@@ -1635,7 +1727,11 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         maxConcurrency,
         drivers: drivers.value,
         ...(activeJobIds !== undefined ? { activeJobIds } : {}),
+        ...(activeJobTokens !== undefined ? { activeJobTokens } : {}),
         ...(raw.draining !== undefined ? { draining: raw.draining } : {}),
+        ...(priority !== undefined ? { priority } : {}),
+        ...(tags !== undefined ? { tags } : {}),
+        ...(repos !== undefined ? { repos } : {}),
       })
     }
     case 'DaemonDrain': {
@@ -1660,10 +1756,22 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
     case 'DaemonEvent': {
       if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId))
         return err({ _tag: 'Configuration', message: 'Invalid DaemonEvent jobId.' })
+      if (raw.assignmentToken !== undefined && !isNonEmptyString(raw.assignmentToken, 256))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonEvent assignmentToken.' })
       const event = parseJobEventPayload(raw.event)
       if (event._tag === 'Err')
         return event
-      return ok({ _tag: 'DaemonEvent', jobId: raw.jobId, event: event.value })
+      return ok({
+        _tag: 'DaemonEvent',
+        jobId: raw.jobId,
+        ...(raw.assignmentToken !== undefined ? { assignmentToken: raw.assignmentToken.trim() } : {}),
+        event: event.value,
+      })
+    }
+    case 'DaemonPing': {
+      if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonPing ts.' })
+      return ok({ _tag: 'DaemonPing', ts: raw.ts })
     }
     case 'DaemonPong': {
       if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts))
@@ -1705,12 +1813,17 @@ export function parseClientFrame(raw: unknown): Result<ClientToRelayFrame, TaskF
     case 'ClientVerifyResult': {
       if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId) || !isPositiveInt(raw.round, 20) || typeof raw.passed !== 'boolean' || typeof raw.outputTail !== 'string' || raw.outputTail.length > MAX_VERIFY_OUTPUT_CHARS)
         return err({ _tag: 'Configuration', message: 'Invalid ClientVerifyResult frame.' })
+      if (raw.retryable !== undefined && typeof raw.retryable !== 'boolean')
+        return err({ _tag: 'Configuration', message: 'ClientVerifyResult retryable must be boolean.' })
+      if (raw.passed && raw.retryable === false)
+        return err({ _tag: 'Configuration', message: 'ClientVerifyResult cannot set retryable: false when passed is true.' })
       return ok({
         _tag: 'ClientVerifyResult',
         jobId: raw.jobId,
         round: raw.round,
         passed: raw.passed,
         outputTail: raw.outputTail,
+        ...(raw.retryable !== undefined ? { retryable: raw.retryable } : {}),
       })
     }
     case 'ClientCancel': {

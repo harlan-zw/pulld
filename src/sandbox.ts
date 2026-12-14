@@ -32,9 +32,14 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
+import { TRUSTED_RULE_FILES } from './advisory/index.ts'
 import { resolveRepoMcps } from './profile.ts'
 import { MAX_SNAPSHOT_BYTES } from './protocol.ts'
-import { err, ok } from './types.ts'
+import { err, isPlainObject, ok } from './types.ts'
+
+const TRUSTED_OVERLAY_RULE_FILES = new Set<string>(TRUSTED_RULE_FILES)
+const MAX_TRUSTED_OVERLAY_FILE_CHARS = 64 * 1024
+const MAX_PR_DIFF_OVERLAY_CHARS = 256 * 1024
 
 const execFileAsync = promisify(execFile)
 
@@ -1717,6 +1722,51 @@ async function stripUntrustedWorkspaceArtifacts(currentDir: string): Promise<voi
   }
 }
 
+async function applyTrustedWebhookOverlays(
+  workspaceDir: string,
+  metadata: JobSpec['metadata'],
+): Promise<void> {
+  // Only relay-created Plane 1 webhook jobs may overwrite workspace rule files or
+  // synthesize PR diff/context overlays. Actions jobs keep their full snapshot files,
+  // using metadata.prDiff/prContext strictly for Worker sleep fallback.
+  if (!metadata || metadata.webhookOrigin !== true)
+    return
+
+  const rawOverlay = isPlainObject(metadata.trustedOverlay) ? metadata.trustedOverlay : undefined
+
+  // Wipe untrusted root rule files from the extracted PR head before writing base-pinned overlays.
+  for (const ruleFile of TRUSTED_OVERLAY_RULE_FILES)
+    await rm(join(workspaceDir, ruleFile), { recursive: true, force: true })
+
+  // Prevent PR head tarballs from planting forged review context artifacts.
+  await rm(join(workspaceDir, '.pulld-diff.patch'), { recursive: true, force: true })
+  await rm(join(workspaceDir, '.pulld-context.json'), { recursive: true, force: true })
+
+  if (rawOverlay) {
+    for (const [name, content] of Object.entries(rawOverlay)) {
+      if (!TRUSTED_OVERLAY_RULE_FILES.has(name) || typeof content !== 'string')
+        continue
+      const targetPath = join(workspaceDir, name)
+      await writeFile(targetPath, content.slice(0, MAX_TRUSTED_OVERLAY_FILE_CHARS), { mode: 0o444 })
+      await chmod(targetPath, 0o444)
+    }
+  }
+
+  if (typeof metadata.prDiff === 'string' && metadata.prDiff.length > 0) {
+    const diffPath = join(workspaceDir, '.pulld-diff.patch')
+    await rm(diffPath, { recursive: true, force: true })
+    await writeFile(diffPath, metadata.prDiff.slice(0, MAX_PR_DIFF_OVERLAY_CHARS), { mode: 0o444 })
+    await chmod(diffPath, 0o444)
+  }
+
+  if (isPlainObject(metadata.prContext)) {
+    const contextPath = join(workspaceDir, '.pulld-context.json')
+    await rm(contextPath, { recursive: true, force: true })
+    await writeFile(contextPath, `${JSON.stringify(metadata.prContext, null, 2)}\n`, { mode: 0o444 })
+    await chmod(contextPath, 0o444)
+  }
+}
+
 async function copyPermittedTree(sourcePath: string, destPath: string): Promise<void> {
   const info = await lstat(sourcePath)
   if (info.isSymbolicLink())
@@ -1862,14 +1912,17 @@ export async function prepareJobSandbox(
         await rm(archivePath, { force: true })
         return safetyCheck
       }
-      const extractResult = await execFileAsync('tar', [
+      const stripTopLevelDir = options.job.metadata?.webhookOrigin === true && options.job.metadata?.stripTopLevelDir === true
+      const tarArgs = [
         '-xzf',
         archivePath,
         '-C',
         workspaceDir,
+        ...(stripTopLevelDir ? ['--strip-components=1'] : []),
         '--no-same-owner',
         '--no-same-permissions',
-      ]).then(
+      ]
+      const extractResult = await execFileAsync('tar', tarArgs).then(
         () => ok(undefined),
         (error: unknown) => {
           const message = error instanceof Error ? error.message : String(error)
@@ -1896,6 +1949,10 @@ export async function prepareJobSandbox(
       if (options.job.metadata?.incremental !== true)
         await rm(join(workspaceDir, '.pulld-incremental.patch'), { force: true })
     }
+
+    // Apply trusted webhook overlays BEFORE sealing baseline.git so overlaid base-pinned
+    // files are part of the clean baseline and never reported as agent edits.
+    await applyTrustedWebhookOverlays(workspaceDir, options.job.metadata)
 
     let gitBaseline: WorkspaceGitBaseline | undefined
     // Only initialize external baseline.git and automatic workspaceDiff capture when a per-job OS

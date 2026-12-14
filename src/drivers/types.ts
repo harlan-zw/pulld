@@ -67,12 +67,19 @@ export interface DriverTurnResult {
   usage?: Usage
 }
 
+export interface PriorVerifyFailure {
+  round: number
+  summary: string
+}
+
 export interface VerifyFeedback {
   round: number
   maxRounds?: number
   remainingSec?: number
   passed: boolean
   outputTail: string
+  retryable?: boolean
+  priorFailures?: readonly PriorVerifyFailure[]
 }
 
 export interface AgentDriver {
