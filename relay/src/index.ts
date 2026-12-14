@@ -125,6 +125,7 @@ type DaemonSocketAttachment
   | {
     role: 'daemon'
     authenticated: true
+    connectionId: string
     pool: string
     tenantOwnerId?: string
     daemonId: string
@@ -187,6 +188,7 @@ interface JobRow extends Record<string, SqlStorageValue> {
   claim_deadline_at: number | null
   job_deadline_at: number | null
   assignment_token: string | null
+  assigned_connection_id: string | null
 }
 
 interface EventRow extends Record<string, SqlStorageValue> {
@@ -605,6 +607,7 @@ function parseSocketAttachment(raw: unknown): SocketAttachment | null {
     return {
       role: 'daemon',
       authenticated: true,
+      connectionId: isNonEmptyString(raw.connectionId) ? raw.connectionId : '',
       pool,
       ...(tenantOwnerId !== undefined ? { tenantOwnerId } : {}),
       daemonId: raw.daemonId,
@@ -871,6 +874,7 @@ function selectBestDaemon(
 
 export class BridgeRelay extends DurableObject<Env> {
   private schemaReady = false
+  private readonly prPublishChains = new Map<string, Promise<void>>()
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -904,7 +908,8 @@ export class BridgeRelay extends DurableObject<Env> {
         last_seq INTEGER NOT NULL DEFAULT 0,
         claim_deadline_at INTEGER,
         job_deadline_at INTEGER,
-        assignment_token TEXT
+        assignment_token TEXT,
+        assigned_connection_id TEXT
       )
     `)
     const jobColumns = sql.exec<{ name: string }>('PRAGMA table_info(jobs)').toArray()
@@ -916,6 +921,8 @@ export class BridgeRelay extends DurableObject<Env> {
       sql.exec('ALTER TABLE jobs ADD COLUMN job_deadline_at INTEGER')
     if (!jobColumns.some(col => col.name === 'assignment_token'))
       sql.exec('ALTER TABLE jobs ADD COLUMN assignment_token TEXT')
+    if (!jobColumns.some(col => col.name === 'assigned_connection_id'))
+      sql.exec('ALTER TABLE jobs ADD COLUMN assigned_connection_id TEXT')
     sql.exec(`
       CREATE TABLE IF NOT EXISTS events (
         job_id TEXT NOT NULL,
@@ -1324,8 +1331,17 @@ export class BridgeRelay extends DurableObject<Env> {
         this.ctx.storage.sql.exec('UPDATE jobs SET claim_deadline_at = NULL WHERE id = ?', job.id)
         continue
       }
-      if (job.daemon_id !== null)
+      if (job.daemon_id !== null) {
         this.setDaemonBackoff(job.daemon_id, now + CONCURRENCY_RETRY_DELAY_MS)
+        const assignedDaemon = this.findDaemonSocket(job.daemon_id)
+        if (assignedDaemon) {
+          sendDaemonFrame(assignedDaemon.socket, {
+            _tag: 'JobCancel',
+            jobId: job.id,
+            reason: 'Assignment claim deadline expired; job requeued.',
+          })
+        }
+      }
       const event = this.appendJobEvent(
         job,
         {
@@ -3061,10 +3077,33 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
 
+      // If another live daemon socket currently owns running jobs for this daemonId and the
+      // incoming connection claims to resume any of them without proving the per-assignment token,
+      // reject the hijack attempt BEFORE evicting the active socket.
+      const existingLive = this.findDaemonSocket(hello.daemonId, ws)
+      if (existingLive && hello.activeJobIds && hello.activeJobIds.length > 0) {
+        const runningForDaemon = this.ctx.storage.sql
+          .exec<JobRow>('SELECT * FROM jobs WHERE daemon_id = ? AND state = \'running\'', hello.daemonId)
+          .toArray()
+        for (const runningJob of runningForDaemon) {
+          if (!hello.activeJobIds.includes(runningJob.id) || runningJob.assignment_token === null)
+            continue
+          const provided = hello.activeJobTokens?.[runningJob.id]
+          const validProof = typeof provided === 'string' && await timingSafeTokenEqual(provided, runningJob.assignment_token)
+          if (!validProof) {
+            sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Missing or invalid assignment proof for active job resume.', jobId: runningJob.id })
+            safeClose(ws, UNAUTHORIZED_CLOSE_CODE, 'Invalid assignment proof.')
+            return
+          }
+        }
+      }
+
+      const connectionId = crypto.randomUUID()
       const nextTenantOwnerId = tokenCheck.value.tenantOwnerId ?? attachment.tenantOwnerId
       const nextAttachment: AuthenticatedDaemonAttachment = {
         role: 'daemon',
         authenticated: true,
+        connectionId,
         pool: attachment.pool,
         ...(nextTenantOwnerId !== undefined ? { tenantOwnerId: nextTenantOwnerId } : {}),
         daemonId: hello.daemonId,
@@ -3099,7 +3138,7 @@ export class BridgeRelay extends DurableObject<Env> {
       this.upsertDaemonOwner(hello.daemonId, hello.instanceId, nextAttachment.draining)
 
       const evictedDuplicate = this.evictDuplicateDaemonSockets(hello.daemonId, ws)
-      await this.reconcileReconnectedDaemon(ws, hello.daemonId, hello.activeJobIds, evictedDuplicate)
+      await this.reconcileReconnectedDaemon(ws, nextAttachment, hello.activeJobIds, hello.activeJobTokens, evictedDuplicate)
       const deadline = this.dispatchQueuedJobs()
       if (deadline !== null)
         await this.scheduleCleanupAlarm(deadline)
@@ -3133,10 +3172,27 @@ export class BridgeRelay extends DurableObject<Env> {
           safeClose(ws, DAEMON_SUPERSEDED_CLOSE_CODE, 'Superseded by newer daemon connection.')
           return
         }
+        const existingLive = this.findDaemonSocket(frame.daemonId, ws)
+        if (existingLive && frame.activeJobIds && frame.activeJobIds.length > 0) {
+          const runningForDaemon = this.ctx.storage.sql
+            .exec<JobRow>('SELECT * FROM jobs WHERE daemon_id = ? AND state = \'running\'', frame.daemonId)
+            .toArray()
+          for (const runningJob of runningForDaemon) {
+            if (!frame.activeJobIds.includes(runningJob.id) || runningJob.assignment_token === null)
+              continue
+            const provided = frame.activeJobTokens?.[runningJob.id]
+            const validProof = typeof provided === 'string' && await timingSafeTokenEqual(provided, runningJob.assignment_token)
+            if (!validProof) {
+              sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Missing or invalid assignment proof for active job resume.', jobId: runningJob.id })
+              return
+            }
+          }
+        }
         const nextTenantOwnerId = tokenCheck.value.tenantOwnerId ?? attachment.tenantOwnerId
-        ws.serializeAttachment({
+        const updatedAttachment: AuthenticatedDaemonAttachment = {
           role: 'daemon',
           authenticated: true,
+          connectionId: attachment.connectionId,
           pool: attachment.pool,
           ...(nextTenantOwnerId !== undefined ? { tenantOwnerId: nextTenantOwnerId } : {}),
           daemonId: frame.daemonId,
@@ -3149,10 +3205,11 @@ export class BridgeRelay extends DurableObject<Env> {
           ...(frame.priority !== undefined ? { priority: frame.priority } : attachment.priority !== undefined ? { priority: attachment.priority } : {}),
           ...(frame.tags !== undefined ? { tags: frame.tags } : attachment.tags !== undefined ? { tags: attachment.tags } : {}),
           ...(frame.repos !== undefined ? { repos: frame.repos } : attachment.repos !== undefined ? { repos: attachment.repos } : {}),
-        } satisfies AuthenticatedDaemonAttachment)
+        }
+        ws.serializeAttachment(updatedAttachment)
         this.upsertDaemonOwner(frame.daemonId, nextInstanceId, nextDraining)
         const evictedDuplicate = this.evictDuplicateDaemonSockets(frame.daemonId, ws)
-        await this.reconcileReconnectedDaemon(ws, frame.daemonId, frame.activeJobIds, evictedDuplicate)
+        await this.reconcileReconnectedDaemon(ws, updatedAttachment, frame.activeJobIds, frame.activeJobTokens, evictedDuplicate)
         const deadline = this.dispatchQueuedJobs()
         if (deadline !== null)
           await this.scheduleCleanupAlarm(deadline)
@@ -3173,7 +3230,7 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
       case 'DaemonEvent': {
-        await this.handleDaemonEvent(ws, attachment, frame.jobId, frame.event)
+        await this.handleDaemonEvent(ws, attachment, frame.jobId, frame.event, frame.assignmentToken)
         return
       }
       case 'ToolRequest': {
@@ -3409,6 +3466,7 @@ export class BridgeRelay extends DurableObject<Env> {
     attachment: AuthenticatedDaemonAttachment,
     jobId: string,
     payload: JobEventPayload,
+    assignmentToken?: string,
   ): Promise<void> {
     const job = this.getJob(jobId)
     if (!job) {
@@ -3434,6 +3492,21 @@ export class BridgeRelay extends DurableObject<Env> {
     if (job.state !== 'running') {
       sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Job is not actively assigned to this daemon.', jobId })
       return
+    }
+
+    // Require proof of the current assignment: either the per-assignment capability token
+    // or the exact authenticated socket connection that received JobAssign (or proved resume).
+    if (job.assignment_token !== null) {
+      if (assignmentToken !== undefined) {
+        if (!await timingSafeTokenEqual(assignmentToken, job.assignment_token)) {
+          sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Invalid assignment token for job event.', jobId })
+          return
+        }
+      }
+      else if (job.assigned_connection_id !== attachment.connectionId) {
+        sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Job event requires proof of the active assignment.', jobId })
+        return
+      }
     }
 
     if (
@@ -3760,7 +3833,7 @@ export class BridgeRelay extends DurableObject<Env> {
     )
     if (isTerminalState(nextState)) {
       this.ctx.storage.sql.exec(
-        'UPDATE jobs SET state = ?, daemon_id = ?, last_seq = ?, updated_at = ?, claim_deadline_at = NULL, job_deadline_at = NULL, assignment_token = NULL WHERE id = ?',
+        'UPDATE jobs SET state = ?, daemon_id = ?, last_seq = ?, updated_at = ?, claim_deadline_at = NULL, job_deadline_at = NULL, assignment_token = NULL, assigned_connection_id = NULL WHERE id = ?',
         nextState,
         nextDaemonId,
         seq,
@@ -3772,7 +3845,7 @@ export class BridgeRelay extends DurableObject<Env> {
       // Preserve absolute `job_deadline_at` across claim retries so dead sockets cannot extend jobs indefinitely,
       // and revoke `assignment_token` immediately so the prior daemon loses snapshot access.
       this.ctx.storage.sql.exec(
-        'UPDATE jobs SET state = ?, daemon_id = ?, last_seq = ?, updated_at = ?, claim_deadline_at = NULL, assignment_token = NULL WHERE id = ?',
+        'UPDATE jobs SET state = ?, daemon_id = ?, last_seq = ?, updated_at = ?, claim_deadline_at = NULL, assignment_token = NULL, assigned_connection_id = NULL WHERE id = ?',
         nextState,
         nextDaemonId,
         seq,
@@ -3884,10 +3957,12 @@ export class BridgeRelay extends DurableObject<Env> {
 
   private async reconcileReconnectedDaemon(
     ws: WebSocket,
-    daemonId: string,
+    attachment: AuthenticatedDaemonAttachment,
     activeJobIds?: readonly string[],
+    activeJobTokens?: Readonly<Record<string, string>>,
     evictedDuplicate = false,
   ): Promise<void> {
+    const daemonId = attachment.daemonId
     const hadDisconnectGrace = this.ctx.storage.sql
       .exec<DaemonDisconnectRow>('SELECT daemon_id, expires_at FROM daemon_disconnects WHERE daemon_id = ? LIMIT 1', daemonId)
       .toArray()
@@ -3906,18 +3981,42 @@ export class BridgeRelay extends DurableObject<Env> {
         : 'Daemon restarted without active job.'
       let latestTs = 0
       for (const job of runningJobs) {
-        if (liveSet.has(job.id))
-          continue
+        if (liveSet.has(job.id)) {
+          if (job.assigned_connection_id === attachment.connectionId)
+            continue
+          const providedToken = activeJobTokens?.[job.id]
+          const provedResume = job.assignment_token !== null
+            && typeof providedToken === 'string'
+            && await timingSafeTokenEqual(providedToken, job.assignment_token)
+          if (provedResume) {
+            this.ctx.storage.sql.exec(
+              'UPDATE jobs SET assigned_connection_id = ? WHERE id = ?',
+              attachment.connectionId,
+              job.id,
+            )
+            continue
+          }
+        }
+        const failReason = liveSet.has(job.id)
+          ? 'Daemon failed assignment proof on reconnect.'
+          : missingReason
         const event = this.appendJobEvent(
           job,
-          { type: 'job.completed', status: 'failed', message: missingReason },
+          { type: 'job.completed', status: 'failed', message: failReason },
           'failed',
           job.daemon_id,
         )
         latestTs = event.ts
         this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
+        if (liveSet.has(job.id)) {
+          sendDaemonFrame(ws, {
+            _tag: 'JobCancel',
+            jobId: job.id,
+            reason: failReason,
+          })
+        }
         this.cleanupJobAuxTables(job.id)
-        this.maybePublishWebhookJobCompletion(job.id, 'failed', missingReason)
+        this.maybePublishWebhookJobCompletion(job.id, 'failed', failReason)
       }
       if (latestTs > 0)
         await this.scheduleCleanupAlarm(latestTs + COMPLETED_JOB_TTL_MS)
@@ -4220,12 +4319,50 @@ export class BridgeRelay extends DurableObject<Env> {
     )
   }
 
+  private runSerializedPrPublication(
+    prKey: string | null,
+    task: () => Promise<void>,
+  ): Promise<void> {
+    if (!prKey)
+      return task()
+    const prior = this.prPublishChains.get(prKey) ?? Promise.resolve()
+    const next = prior
+      .catch(() => {
+        // Prior publication failure must not block subsequent publications for this PR.
+      })
+      .then(task)
+    const tracked = next.finally(() => {
+      if (this.prPublishChains.get(prKey) === tracked)
+        this.prPublishChains.delete(prKey)
+    })
+    this.prPublishChains.set(prKey, tracked)
+    return tracked
+  }
+
   private async executeWebhookPublication(
     row: WebhookJobRow,
     status: 'succeeded' | 'failed' | 'cancelled',
     message: string | undefined,
     attempt: number,
   ): Promise<void> {
+    const prKey = row.pr_number !== null ? `${row.repo.toLowerCase()}#${row.pr_number}` : null
+    await this.runSerializedPrPublication(prKey, async () => {
+      await this.executeWebhookPublicationSerialized(row, status, message, attempt)
+    })
+  }
+
+  private async executeWebhookPublicationSerialized(
+    initialRow: WebhookJobRow,
+    status: 'succeeded' | 'failed' | 'cancelled',
+    message: string | undefined,
+    attempt: number,
+  ): Promise<void> {
+    const row = this.ctx.storage.sql
+      .exec<WebhookJobRow>('SELECT * FROM webhook_jobs WHERE job_id = ? LIMIT 1', initialRow.job_id)
+      .toArray()[0]
+    if (!row || row.published === 1 || row.publish_state === 'superseded')
+      return
+
     const maxAttempts = 3
     const appAuth = resolveGitHubAppAuth(this.env)
     if (!appAuth) {
@@ -5007,12 +5144,13 @@ export class BridgeRelay extends DurableObject<Env> {
           const fallbackJobDeadlineAt = assignNow + (spec.limits.timeoutSec * 1000) + JOB_DEADLINE_GRACE_MS
           const jobDeadlineAt = row.job_deadline_at ?? fallbackJobDeadlineAt
           this.ctx.storage.sql.exec(
-            'UPDATE jobs SET state = \'running\', daemon_id = ?, updated_at = ?, claim_deadline_at = ?, job_deadline_at = COALESCE(job_deadline_at, ?), assignment_token = ? WHERE id = ?',
+            'UPDATE jobs SET state = \'running\', daemon_id = ?, updated_at = ?, claim_deadline_at = ?, job_deadline_at = COALESCE(job_deadline_at, ?), assignment_token = ?, assigned_connection_id = ? WHERE id = ?',
             chosen.attachment.daemonId,
             assignNow,
             claimDeadlineAt,
             fallbackJobDeadlineAt,
             assignmentToken,
+            chosen.attachment.connectionId,
             row.id,
           )
           const minForJob = Math.min(claimDeadlineAt, jobDeadlineAt)

@@ -1,7 +1,9 @@
 import type { JobSpec, RelayToClientFrame, RelayToDaemonFrame } from '../src/protocol.ts'
+import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { executeFallbackJob } from '../relay/src/fallback.ts'
@@ -292,6 +294,8 @@ async function createDoHarness(envOverrides: Record<string, unknown> = {}) {
       priority?: number
       tags?: string[]
       repos?: string[]
+      activeJobIds?: string[]
+      activeJobTokens?: Record<string, string>
       drivers: Array<{ kind: 'claude' | 'codex' | 'agy' | 'opencode', id: string, ready: boolean }>
     }) {
       const headers: Record<string, string> = { upgrade: 'websocket' }
@@ -325,12 +329,18 @@ async function createDoHarness(envOverrides: Record<string, unknown> = {}) {
         ...(opts.priority !== undefined ? { priority: opts.priority } : {}),
         ...(opts.tags !== undefined ? { tags: opts.tags } : {}),
         ...(opts.repos !== undefined ? { repos: opts.repos } : {}),
+        ...(opts.activeJobIds !== undefined ? { activeJobIds: opts.activeJobIds } : {}),
+        ...(opts.activeJobTokens !== undefined ? { activeJobTokens: opts.activeJobTokens } : {}),
       }))
       return {
         client,
         server,
         doEntry: entry,
         send: (frame: unknown) => entry.relay.webSocketMessage(server, JSON.stringify(frame)),
+        close: async (code = 1000, reason = 'closed') => {
+          server.close(code, reason)
+          await entry.relay.webSocketClose(server, code, reason)
+        },
         frames: () => client.frames<RelayToDaemonFrame>(),
       }
     },
@@ -6840,5 +6850,603 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       .get('deliv-r11-retry-164') as { state: string }
     expect(done164.state).toBe('processed')
     expect(delete164Calls).toBe(2)
+  })
+
+  it('round 12 (findings 1 & 2): preserves explicit INPUT_ALLOW_PUSH_TO_PR_BRANCH=false over base policy and requires verifier for Plane 2 repair patches', async () => {
+    const workflowYaml = await readFile(join(process.cwd(), '.github/workflows/pulld-exec.yml'), 'utf8')
+    expect(workflowYaml).toContain('INPUT_REQUIRE_VERIFY: \'true\'')
+
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-r12-plane2-'))
+    try {
+      await writeFile(join(repoDir, '.pulld.yaml'), 'allowPushToPrBranch: true\n', 'utf8')
+      const gitEnv = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      }
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+      execFileSync('git', ['add', '.pulld.yaml'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+      execFileSync('git', ['commit', '-m', 'base'], { cwd: repoDir, env: gitEnv, stdio: 'ignore' })
+      const baseCommitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, env: gitEnv, encoding: 'utf8' }).trim()
+
+      // Finding 2: Plane 2 repair with INPUT_REQUIRE_VERIFY=true and NO verifier (neither input nor .pulld.yaml) MUST fail closed!
+      const noVerifyRes = await runActionFromEnv(
+        {
+          INPUT_RELAY_URL: RELAY_ORIGIN,
+          PULLD_CLIENT_TOKEN: 'tok-r12',
+          GITHUB_REPOSITORY: 'harlan-zw/pulld',
+          GITHUB_SHA: baseCommitSha,
+          GITHUB_EVENT_NAME: 'workflow_dispatch',
+          INPUT_TRIGGER: 'repair',
+          INPUT_PROMPT: 'Repair PR #170',
+          INPUT_ALLOWED_OUTPUTS: 'propose_patch,comment',
+          INPUT_PR_NUMBER: '170',
+          INPUT_BASE_REF: 'main',
+          INPUT_REQUIRE_VERIFY: 'true',
+          INPUT_ALLOW_PUSH_TO_PR_BRANCH: 'false',
+          INPUT_SKIP_SNAPSHOT: 'true',
+        },
+        {
+          workspaceDir: repoDir,
+          onLog: () => {},
+          fetch: async () => new Response(JSON.stringify({}), { status: 200 }),
+        },
+      )
+      expect(noVerifyRes._tag).toBe('Err')
+      if (noVerifyRes._tag === 'Err')
+        expect(noVerifyRes.error.message.toLowerCase()).toContain('verify')
+
+      // Finding 1: Explicit INPUT_ALLOW_PUSH_TO_PR_BRANCH='false' MUST NOT be overridden by trusted base `.pulld.yaml` (`allowPushToPrBranch: true`)!
+      const makeActionWs = (proposals: unknown[]) => {
+        return () => {
+          const listeners = new Map<string, Array<(ev: unknown) => void>>()
+          const wsObj = {
+            readyState: 1,
+            addEventListener(type: string, fn: (ev: unknown) => void) {
+              const list = listeners.get(type) ?? []
+              list.push(fn)
+              listeners.set(type, list)
+            },
+            send(raw: string) {
+              const msg = JSON.parse(raw) as { _tag?: string, jobId?: string }
+              if (msg._tag === 'ClientSubscribe' && msg.jobId) {
+                queueMicrotask(() => {
+                  const emit = (frame: unknown) => {
+                    for (const fn of listeners.get('message') ?? [])
+                      fn({ data: JSON.stringify(frame) })
+                  }
+                  let seq = 2
+                  for (const proposal of proposals) {
+                    emit({
+                      _tag: 'RelayEvent',
+                      event: { seq: seq++, ts: Date.now(), jobId: msg.jobId, type: 'job.proposal', round: 1, proposal },
+                    })
+                  }
+                  emit({
+                    _tag: 'RelayEvent',
+                    event: { seq: seq++, ts: Date.now(), jobId: msg.jobId, type: 'job.completed', status: 'succeeded' },
+                  })
+                })
+              }
+            },
+            close() {},
+          }
+          queueMicrotask(() => {
+            for (const fn of listeners.get('open') ?? [])
+              fn({})
+          })
+          return wsObj
+        }
+      }
+
+      const verifyLogs: string[] = []
+      const directPushPublishes: unknown[] = []
+      const repairNoPushRes = await runActionFromEnv(
+        {
+          INPUT_RELAY_URL: RELAY_ORIGIN,
+          PULLD_CLIENT_TOKEN: 'tok-r12',
+          GITHUB_REPOSITORY: 'harlan-zw/pulld',
+          GITHUB_SHA: baseCommitSha,
+          GITHUB_EVENT_NAME: 'workflow_dispatch',
+          INPUT_TRIGGER: 'repair',
+          INPUT_PROMPT: 'Verify patch on PR #170',
+          INPUT_ALLOWED_OUTPUTS: 'propose_patch,comment',
+          INPUT_PR_NUMBER: '170',
+          INPUT_BASE_REF: 'main',
+          INPUT_ALLOW_PUSH_TO_PR_BRANCH: 'false',
+          INPUT_VERIFY: 'echo ok',
+          INPUT_REQUIRE_VERIFY: 'true',
+          INPUT_SKIP_SNAPSHOT: 'true',
+          INPUT_WAIT_FOR_DAEMON_SEC: '5',
+        },
+        {
+          workspaceDir: repoDir,
+          requirePatchTargetPrNumber: 170,
+          onLog: line => verifyLogs.push(line),
+          createWebSocket: makeActionWs([{
+            type: 'propose_patch',
+            title: 'Verify fix',
+            body: 'Fixes PR #170',
+            targetPrNumber: 170,
+            diff: 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n',
+          }]),
+          runVerify: async () => ({ passed: true, exitCode: 0, output: 'ok' }),
+          publisher: {
+            publish: async () => ({ _tag: 'Ok', value: { type: 'propose_patch', branch: 'pulld/fix', prNumber: 171, url: 'https://github.com/harlan-zw/pulld/pull/171', created: true, draft: false } }),
+            publishAll: async (proposals) => {
+              directPushPublishes.push(...proposals)
+              return { _tag: 'Ok', value: [{ type: 'propose_patch', branch: 'pulld/fix', prNumber: 171, url: 'https://github.com/harlan-zw/pulld/pull/171', created: true, draft: false }] }
+            },
+          },
+          fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+            if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+              const spec = JSON.parse(String(init.body)) as JobSpec
+              return new Response(JSON.stringify({ id: spec.id, state: 'running', connectedWorkers: 1 }), { status: 201 })
+            }
+            return new Response(JSON.stringify({}), { status: 200 })
+          },
+        },
+      )
+      expect(repairNoPushRes._tag).toBe('Ok')
+      // Direct push to PR branch MUST be blocked despite trusted base `.pulld.yaml` setting `allowPushToPrBranch: true`!
+      expect(directPushPublishes).toHaveLength(0)
+      if (repairNoPushRes._tag === 'Ok') {
+        expect(repairNoPushRes.value.verifyRounds[0]?.passed).toBe(false)
+        expect(repairNoPushRes.value.verifyRounds[0]?.outputTail).toContain('allowPushToPrBranch is disabled')
+      }
+
+      // Finding 2b (`src/action.ts:3837`): Even for non-repair `manual` trigger, `INPUT_REQUIRE_VERIFY=true` without a verify command
+      // MUST refuse unverified `propose_patch` proposals instead of accepting them after policy validation alone!
+      const unverifiedLogs: string[] = []
+      const unverifiedPublishes: unknown[] = []
+      const manualNoVerifyRes = await runActionFromEnv(
+        {
+          INPUT_RELAY_URL: RELAY_ORIGIN,
+          PULLD_CLIENT_TOKEN: 'tok-r12',
+          GITHUB_REPOSITORY: 'harlan-zw/pulld',
+          GITHUB_SHA: baseCommitSha,
+          GITHUB_EVENT_NAME: 'workflow_dispatch',
+          INPUT_TRIGGER: 'manual',
+          INPUT_PROMPT: 'Run task on PR #170',
+          INPUT_ALLOWED_OUTPUTS: 'propose_patch,comment',
+          INPUT_PR_NUMBER: '170',
+          INPUT_BASE_REF: 'main',
+          INPUT_ALLOW_PUSH_TO_PR_BRANCH: 'false',
+          INPUT_REQUIRE_VERIFY: 'true',
+          INPUT_SKIP_SNAPSHOT: 'true',
+          INPUT_WAIT_FOR_DAEMON_SEC: '5',
+        },
+        {
+          workspaceDir: repoDir,
+          onLog: line => unverifiedLogs.push(line),
+          createWebSocket: makeActionWs([{
+            type: 'propose_patch',
+            title: 'Unverified patch',
+            body: 'No verify ran',
+            diff: 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n',
+          }]),
+          publisher: {
+            publish: async () => ({ _tag: 'Ok', value: { type: 'propose_patch', branch: 'pulld/fix', prNumber: 172, url: 'https://github.com/harlan-zw/pulld/pull/172', created: true, draft: false } }),
+            publishAll: async (proposals) => {
+              unverifiedPublishes.push(...proposals)
+              return { _tag: 'Ok', value: [{ type: 'propose_patch', branch: 'pulld/fix', prNumber: 172, url: 'https://github.com/harlan-zw/pulld/pull/172', created: true, draft: false }] }
+            },
+          },
+          fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+            if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+              const spec = JSON.parse(String(init.body)) as JobSpec
+              return new Response(JSON.stringify({ id: spec.id, state: 'running', connectedWorkers: 1 }), { status: 201 })
+            }
+            return new Response(JSON.stringify({}), { status: 200 })
+          },
+        },
+      )
+      expect(manualNoVerifyRes._tag).toBe('Ok')
+      expect(unverifiedPublishes).toHaveLength(0)
+      expect(unverifiedLogs.some(l => l.includes('Refusing unverified patch proposal'))).toBe(true)
+    }
+    finally {
+      await rm(repoDir, { recursive: true, force: true })
+    }
+  })
+
+  it('round 12 (finding 4): requires assignment proof on reconnect resume and daemon events so same-pool peers cannot hijack running webhook jobs', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const webhookSecret = 'whsec-round12-hijack'
+    const tenantSecret = 'mt-secret-r12-hijack'
+    const baseSha = 'b'.repeat(40)
+    const headSha = 'a'.repeat(40)
+    const postedComments: string[] = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_r12_hijack',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'tenant-hijack/repo' }],
+        }), { status: 201 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/171')) {
+        return new Response(JSON.stringify({
+          number: 171,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: headSha, repo: { full_name: 'tenant-hijack/repo' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes('/compare/')) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+x' }],
+        }), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname === '/graphql') {
+        return new Response(JSON.stringify({
+          data: { repository: { defaultBranchRef: { name: 'main', target: { oid: baseSha } } } },
+        }), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: 171001 }), { status: 201 })
+      if (method === 'POST' && url.pathname.includes('/comments')) {
+        postedComments.push(String((parsedBody as { body?: string })?.body ?? ''))
+        return new Response(JSON.stringify({ id: 171101 }), { status: 201 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: tenantSecret,
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+
+    const poolToken = await signTenantDaemonToken({
+      ownerId: '17101',
+      ownerLogin: 'tenant-hijack',
+      pool: 'team-hijack',
+      iat: Math.floor(Date.now() / 1000) - 5,
+    }, tenantSecret)
+
+    const victim = await h.connectDaemon({
+      daemonId: 'daemon-victim-r12',
+      token: poolToken,
+      ownerId: '17101',
+      pool: 'team-hijack',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    const prBody = JSON.stringify({
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'tenant-hijack/repo', default_branch: 'main', owner: { id: 17101, login: 'tenant-hijack' } },
+      sender: { login: 'tenant-hijack', type: 'User' },
+      pull_request: {
+        number: 171,
+        draft: false,
+        head: { sha: headSha, repo: { full_name: 'tenant-hijack/repo' } },
+        base: { ref: 'main', sha: baseSha, repo: { full_name: 'tenant-hijack/repo' } },
+      },
+    })
+    expect((await h.fetch('/webhooks/github?pool=team-hijack', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'deliv-r12-hijack-171',
+        'x-hub-signature-256': await signGitHubWebhookPayload(prBody, webhookSecret),
+      },
+      body: prBody,
+    })).status).toBe(202)
+    await h.flushWaitUntil(deriveTenantDoName('17101', 'team-hijack'))
+
+    const assigned = victim.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')!
+    expect(assigned).toBeDefined()
+    expect(assigned.snapshotToken).toBeTruthy()
+
+    // Attacker holding the SAME pool token tries to connect with `daemonId: 'daemon-victim-r12'` and `activeJobIds: [assigned.job.id]` WITHOUT `activeJobTokens`!
+    const attacker = await h.connectDaemon({
+      daemonId: 'daemon-victim-r12',
+      token: poolToken,
+      ownerId: '17101',
+      pool: 'team-hijack',
+      activeJobIds: [assigned.job.id],
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    // Attacker MUST be rejected (cannot evict live victim or resume without assignment token)!
+    expect(attacker.frames().some(f => f._tag === 'RelayError')).toBe(true)
+    expect(victim.client.readyState).toBe(WebSocket.OPEN)
+
+    // Attacker tries to submit proposal + completion anyway -> MUST be ignored/rejected and NEVER publish!
+    await attacker.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned.job.id,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 171, event: 'APPROVE', body: 'HIJACKED', comments: [], findings: [] } },
+    })
+    await attacker.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned.job.id,
+      event: { type: 'job.completed', status: 'succeeded' },
+    })
+    await h.flushWaitUntil(deriveTenantDoName('17101', 'team-hijack'))
+    expect(postedComments).toHaveLength(0)
+
+    // Legitimate victim reconnects WITH `activeJobTokens` proof -> resumes and completes cleanly!
+    await victim.close(1006, 'network blip')
+    const victimReconnected = await h.connectDaemon({
+      daemonId: 'daemon-victim-r12',
+      token: poolToken,
+      ownerId: '17101',
+      pool: 'team-hijack',
+      activeJobIds: [assigned.job.id],
+      activeJobTokens: { [assigned.job.id]: assigned.snapshotToken! },
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    expect(victimReconnected.frames().some(f => f._tag === 'RelayWelcome')).toBe(true)
+    await victimReconnected.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned.job.id,
+      assignmentToken: assigned.snapshotToken!,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 171, event: 'COMMENT', body: 'Legit review.', comments: [], findings: [] } },
+    })
+    await victimReconnected.send({
+      _tag: 'DaemonEvent',
+      jobId: assigned.job.id,
+      assignmentToken: assigned.snapshotToken!,
+      event: { type: 'job.completed', status: 'succeeded' },
+    })
+    await h.flushWaitUntil(deriveTenantDoName('17101', 'team-hijack'))
+    expect(postedComments).toHaveLength(1)
+  })
+
+  it('round 12 (findings 5 & 6): propagates PR status label write failures for retry and serializes concurrent PR publications', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const webhookSecret = 'whsec-round12-labels-serial'
+    const baseSha = 'b'.repeat(40)
+    const head1 = '1'.repeat(40)
+    const head2 = '2'.repeat(40)
+
+    let addLabel172Calls = 0
+    let deleteLabel172Calls = 0
+    let pr173LiveHead = head1
+    const pr173OverviewWrites: string[] = []
+    let releaseFirstPublish!: () => void
+    let markFirstPublishEntered!: () => void
+    const firstPublishGate = new Promise<void>((resolve) => {
+      releaseFirstPublish = resolve
+    })
+    const firstPublishEntered = new Promise<void>((resolve) => {
+      markFirstPublishEntered = resolve
+    })
+    let pr173ReviewGetCalls = 0
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_r12_labels',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      // PR #172: check_suite.completed updates label from pulld:working -> pulld:ready; label writes fail on attempt 1!
+      if (method === 'GET' && url.pathname.endsWith('/pulls/172')) {
+        return new Response(JSON.stringify({
+          number: 172,
+          state: 'open',
+          draft: false,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: head1, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [{ name: 'pulld:working' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/issues/172/comments')) {
+        return new Response(JSON.stringify([{
+          id: 17201,
+          user: { login: 'pulld-app[bot]' },
+          body: `<!-- pulld:overview:pr-172 -->\n<!-- pulld:reviewed-sha:${head1} -->\n<!-- pulld:reviewed-base-sha:${baseSha} -->\n<!-- pulld:reviewed-base:main -->\n🟢 **Ready**`,
+        }]), { status: 200 })
+      }
+      if (method === 'DELETE' && url.pathname.endsWith('/issues/172/labels/pulld%3Aworking')) {
+        deleteLabel172Calls += 1
+        if (deleteLabel172Calls === 1)
+          return new Response(JSON.stringify({ message: 'Transient error' }), { status: 500 })
+        return new Response(null, { status: 204 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues/172/labels')) {
+        addLabel172Calls += 1
+        if (addLabel172Calls === 1)
+          return new Response(JSON.stringify({ message: 'Service Unavailable' }), { status: 503 })
+        return new Response(JSON.stringify([{ name: 'pulld:ready' }]), { status: 200 })
+      }
+      // PR #173: concurrent publications serialized per PR so newer head2 always wins!
+      if (method === 'GET' && url.pathname.endsWith('/pulls/173')) {
+        return new Response(JSON.stringify({
+          number: 173,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: pr173LiveHead, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/issues/173/comments')) {
+        pr173ReviewGetCalls += 1
+        if (pr173ReviewGetCalls === 1) {
+          markFirstPublishEntered()
+          await firstPublishGate
+        }
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues/173/comments')) {
+        pr173OverviewWrites.push(String((parsedBody as { body?: string })?.body ?? ''))
+        return new Response(JSON.stringify({ id: 173100 + pr173OverviewWrites.length }), { status: 201 })
+      }
+      if (method === 'GET' && url.pathname.includes('/compare/')) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+x' }],
+        }), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname === '/graphql') {
+        return new Response(JSON.stringify({
+          data: { repository: { defaultBranchRef: { name: 'main', target: { oid: baseSha } } } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/rules/branches/main'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/branches/main'))
+        return new Response(JSON.stringify({ protection: { required_status_checks: { contexts: ['ci'] } } }), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ total_count: 1, check_runs: [{ id: 1729, name: 'ci', status: 'completed', conclusion: 'success' }] }), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/status'))
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: 173001 }), { status: 201 })
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-r12-serial',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    // 5a. check_suite.completed: DELETE 500 -> pending -> alarm() retry -> POST 503 -> pending -> alarm() retry -> processed!
+    const suite172 = JSON.stringify({
+      action: 'completed',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login: 'github-actions[bot]', type: 'Bot' },
+      check_suite: { id: 1721, head_sha: head1, conclusion: 'success', pull_requests: [{ number: 172 }] },
+    })
+    expect((await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'check_suite',
+        'x-github-delivery': 'deliv-r12-suite-172',
+        'x-hub-signature-256': await signGitHubWebhookPayload(suite172, webhookSecret),
+      },
+      body: suite172,
+    })).status).toBe(202)
+    await h.flushWaitUntil('default')
+
+    const doEntry = h.getDo('default')
+    const afterDeleteFail = doEntry.db.prepare('SELECT state FROM webhook_deliveries WHERE delivery_id = ?').get('deliv-r12-suite-172') as { state: string }
+    expect(afterDeleteFail.state).toBe('pending')
+
+    // Retry 2: DELETE succeeds (204), POST fails (503) -> stays pending!
+    doEntry.db.prepare('UPDATE webhook_deliveries SET next_retry_at = ? WHERE delivery_id = ?').run(Date.now() - 1000, 'deliv-r12-suite-172')
+    await doEntry.relay.alarm()
+    const afterAddFail = doEntry.db.prepare('SELECT state FROM webhook_deliveries WHERE delivery_id = ?').get('deliv-r12-suite-172') as { state: string }
+    expect(afterAddFail.state).toBe('pending')
+
+    // Retry 3: POST succeeds (200) -> processed!
+    doEntry.db.prepare('UPDATE webhook_deliveries SET next_retry_at = ? WHERE delivery_id = ?').run(Date.now() - 1000, 'deliv-r12-suite-172')
+    await doEntry.relay.alarm()
+    const afterAllOk = doEntry.db.prepare('SELECT state FROM webhook_deliveries WHERE delivery_id = ?').get('deliv-r12-suite-172') as { state: string }
+    expect(afterAllOk.state).toBe('processed')
+
+    // 6. Concurrent PR #173 publications: older job enters publish first and pauses, newer job completes while older is in flight;
+    //    per-PR serialization ensures newer head2's review ALWAYS writes AFTER older job finishes (never overwritten by head1)!
+    const postPr173 = async (delivery: string, headSha: string, action: 'opened' | 'synchronize', flush = true) => {
+      const body = JSON.stringify({
+        action,
+        installation: { id: 999 },
+        repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+        sender: { login: 'harlan-zw', type: 'User' },
+        pull_request: {
+          number: 173,
+          draft: false,
+          head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          base: { ref: 'main', sha: baseSha, repo: { full_name: 'harlan-zw/pulld' } },
+        },
+      })
+      expect((await h.fetch('/webhooks/github', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': 'pull_request',
+          'x-github-delivery': delivery,
+          'x-hub-signature-256': await signGitHubWebhookPayload(body, webhookSecret),
+        },
+        body,
+      })).status).toBe(202)
+      if (flush)
+        await h.flushWaitUntil('default')
+    }
+
+    await postPr173('deliv-r12-pr173-v1', head1, 'opened')
+    const job1 = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r12-pr173-v1')!
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job1.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r12-serial', backend: 'claude' } })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: job1.job.id,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 173, event: 'COMMENT', body: 'OLD REVIEW V1', comments: [], findings: [] } },
+    })
+    // Trigger job1 publication (pauses inside GET /issues/173/comments!)
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job1.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+    await firstPublishEntered
+
+    // Meanwhile head2 arrives, runs, and completes while job1 is STILL paused in publish!
+    pr173LiveHead = head2
+    await postPr173('deliv-r12-pr173-v2', head2, 'synchronize', false)
+    for (let i = 0; i < 40 && !daemon.frames().some(f => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r12-pr173-v2'); i++)
+      await new Promise(resolve => setTimeout(resolve, 5))
+    const job2 = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r12-pr173-v2')!
+    expect(job2).toBeDefined()
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job2.job.id, event: { type: 'job.claimed', daemonId: 'daemon-r12-serial', backend: 'claude' } })
+    await daemon.send({
+      _tag: 'DaemonEvent',
+      jobId: job2.job.id,
+      event: { type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 173, event: 'COMMENT', body: 'NEW REVIEW V2', comments: [], findings: [] } },
+    })
+    await daemon.send({ _tag: 'DaemonEvent', jobId: job2.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+
+    // Because publications are serialized per PR, job2 MUST NOT have written before job1 released!
+    expect(pr173OverviewWrites).toHaveLength(0)
+
+    releaseFirstPublish()
+    await h.flushWaitUntil('default')
+
+    // The final overview written for PR #173 MUST belong to head2 (NEW REVIEW V2), NEVER overwritten by head1!
+    expect(pr173OverviewWrites.length).toBeGreaterThanOrEqual(1)
+    expect(pr173OverviewWrites.at(-1)).toContain(`<!-- pulld:reviewed-sha:${head2} -->`)
   })
 })

@@ -2837,4 +2837,75 @@ describe('startPulldDaemon', () => {
       await handle.stop('done')
     }
   })
+
+  it('acknowledges JobAssign with job.claimed BEFORE slow snapshot download finishes and includes assignmentToken', async () => {
+    const sockets: MockWebSocket[] = []
+    let releaseDownload!: () => void
+    let markDownloadStarted!: () => void
+    const downloadGate = new Promise<void>((resolve) => {
+      releaseDownload = resolve
+    })
+    const downloadStarted = new Promise<void>((resolve) => {
+      markDownloadStarted = resolve
+    })
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'v1' }),
+      run: async () => ok({ sessionId: 'sess-early-claim', finalText: 'done', proposals: [] }),
+      resume: async () => ok({ sessionId: 'sess-early-claim', finalText: 'done', proposals: [] }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.test',
+      token: 'tok-early-claim',
+      daemonId: 'daemon-early-claim',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      fetch: async () => {
+        markDownloadStarted()
+        await downloadGate
+        return new Response(new Uint8Array(0), { status: 404 })
+      },
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        snapshotToken: 'cap-token-early-claim-1234567890abcdef',
+        job: makeJob({
+          id: 'job-early-claim-01',
+          snapshotUrl: 'https://relay.example.test/v1/snapshots/snap-slow?jobId=job-early-claim-01',
+        }),
+      })
+
+      // Wait until downloadSnapshot has started, while still blocked on downloadGate!
+      await downloadStarted
+
+      // `job.claimed` MUST already have been sent BEFORE slow snapshot download finishes!
+      const claimFrame = ws.sentFrames.find(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-early-claim-01' && f.event.type === 'job.claimed',
+      )
+      expect(claimFrame).toBeDefined()
+      expect(claimFrame?._tag === 'DaemonEvent' ? claimFrame.assignmentToken : undefined).toBe('cap-token-early-claim-1234567890abcdef')
+
+      releaseDownload()
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-early-claim-01' && f.event.type === 'job.completed',
+      ))
+    }
+    finally {
+      releaseDownload()
+      await handle.stop('done')
+    }
+  })
 })

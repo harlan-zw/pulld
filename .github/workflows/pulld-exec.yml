@@ -320,6 +320,7 @@ jobs:
           INPUT_MODEL: ${{ inputs.model }}
           INPUT_TRUST_TIER: trusted
           INPUT_VERIFY: ${{ inputs.verify }}
+          INPUT_REQUIRE_VERIFY: 'true'
           INPUT_REQUIRE_BWRAP: 'true'
           INPUT_ALLOW_PUSH_TO_PR_BRANCH: ${{ steps.plane2.outputs.allow_push }}
           INPUT_APP_ID: ${{ vars.PULLD_APP_ID }}

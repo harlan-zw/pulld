@@ -240,6 +240,8 @@ export interface RunActionOptions {
   skipSnapshot?: boolean
   contextJson?: JsonObject
   verifyCommand?: string
+  /** When true (Plane 2 execution), require a configured verify command before publishing patches. */
+  requireVerify?: boolean
   lazyVerifyDeps?: boolean
   requireBwrap?: boolean
   maxVerifyRounds?: number
@@ -3021,6 +3023,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ? mergedMetadata
     : undefined
 
+  if (
+    options.requireVerify
+    && allowedOutputs.includes('propose_patch')
+    && !effectiveVerifyCommand
+    && (trigger === 'repair' || effectiveMetadata?.plane === 2)
+  ) {
+    return err({
+      _tag: 'Configuration',
+      message: 'A verification command is required before publishing Plane 2 patches. Set the verify input or configure verify in base .pulld.yaml.',
+    })
+  }
+
   const jobSpec: JobSpec = {
     id: jobId,
     repo: {
@@ -3833,6 +3847,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             patchVerified = false
             verifiedPatchProposals = []
             schedulePendingVerify(event.round)
+          }
+          else if (options.requireVerify) {
+            log('[pulld] system: Refusing unverified patch proposal because verification is required and no verify command is configured.')
           }
           else {
             const policy = validateProposalPolicy(proposal, {
@@ -5700,6 +5717,7 @@ export async function runActionFromEnv(
 
   const skipSnapshot = overrides.skipSnapshot ?? (env.INPUT_SKIP_SNAPSHOT === 'true')
   const verifyCommand = overrides.verifyCommand ?? (env.INPUT_VERIFY?.trim() || undefined)
+  const requireVerify = overrides.requireVerify ?? (env.INPUT_REQUIRE_VERIFY?.trim().toLowerCase() === 'true')
   const lazyVerifyDeps = overrides.lazyVerifyDeps ?? (env.INPUT_LAZY_VERIFY_DEPS?.trim().toLowerCase() === 'true')
   const requireBwrap = overrides.requireBwrap ?? (
     env.INPUT_REQUIRE_BWRAP !== undefined && env.INPUT_REQUIRE_BWRAP.trim().length > 0
@@ -5712,7 +5730,14 @@ export async function runActionFromEnv(
   const timeoutSec = overrides.timeoutSec ?? parseOptionalInt(env.INPUT_TIMEOUT_SEC) ?? 900
   const dryRun = overrides.dryRun ?? (env.INPUT_DRY_RUN === 'true')
   const inlineFollowUps = overrides.inlineFollowUps ?? (env.INPUT_INLINE_FOLLOW_UPS === 'true' ? true : undefined)
-  const allowPushToPrBranch = overrides.allowPushToPrBranch ?? (env.INPUT_ALLOW_PUSH_TO_PR_BRANCH === 'true' ? true : undefined)
+  const rawAllowPush = env.INPUT_ALLOW_PUSH_TO_PR_BRANCH?.trim().toLowerCase()
+  const allowPushToPrBranch = overrides.allowPushToPrBranch ?? (
+    rawAllowPush === 'true'
+      ? true
+      : rawAllowPush === 'false'
+        ? false
+        : undefined
+  )
   const autoRepair = overrides.autoRepair ?? (env.INPUT_AUTO_REPAIR === 'true' ? true : undefined)
   const postWorkingComment = overrides.postWorkingComment ?? (env.INPUT_POST_WORKING_COMMENT !== 'false')
   const model = overrides.model ?? (env.INPUT_MODEL?.trim() || undefined)
@@ -5857,6 +5882,7 @@ export async function runActionFromEnv(
     postWorkingComment,
     ...(inlineFollowUps !== undefined ? { inlineFollowUps } : {}),
     ...(allowPushToPrBranch !== undefined ? { allowPushToPrBranch } : {}),
+    ...(requireVerify ? { requireVerify: true } : {}),
     ...(autoRepair !== undefined ? { autoRepair } : {}),
     ...(eventName ? { eventName } : {}),
     ...(eventPayload ? { eventPayload } : {}),

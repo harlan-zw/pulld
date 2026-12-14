@@ -339,6 +339,7 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
       drivers?: Array<{ kind: 'claude' | 'codex' | 'agy' | 'opencode', id: string, ready: boolean, detail?: string, trustTiers?: Array<'trusted' | 'untrusted'> }>
       token?: string
       activeJobIds?: string[]
+      activeJobTokens?: Record<string, string>
     } = {}) {
       const res = await relayModule.default.fetch(
         new Request(`${RELAY_ORIGIN}/ws/daemon`, {
@@ -360,6 +361,7 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
         maxConcurrency: opts.maxConcurrency ?? 2,
         drivers: opts.drivers ?? [{ kind: 'claude', id: 'claude-code', ready: true }],
         ...(opts.activeJobIds !== undefined ? { activeJobIds: opts.activeJobIds } : {}),
+        ...(opts.activeJobTokens !== undefined ? { activeJobTokens: opts.activeJobTokens } : {}),
       }))
 
       return {
@@ -1104,11 +1106,15 @@ describe('cloudflare DO Relay v1', () => {
       outputTail: 'AssertionError: expected 1 to be 2',
     })
 
-    // Daemon reconnects with activeJobIds still containing the job.
+    const assignFrame1 = daemon1.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.id === 'job_survives_ws_recycle')!
+    expect(assignFrame1?.snapshotToken).toBeTruthy()
+
+    // Daemon reconnects with activeJobIds AND activeJobTokens proof for the job.
     const daemon2 = await h.connectDaemon({
       daemonId: 'worker-grace',
       maxConcurrency: 2,
       activeJobIds: ['job_survives_ws_recycle'],
+      activeJobTokens: { job_survives_ws_recycle: assignFrame1.snapshotToken! },
     })
 
     expect(daemon2.frames().some(
@@ -2372,7 +2378,8 @@ describe('cloudflare DO Relay v1', () => {
       drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
       activeJobIds: [],
     }))
-    expect(replacementClient.frames<RelayToDaemonFrame>().some(f => f._tag === 'JobAssign' && f.job.id === 'job_drain_race_01')).toBe(true)
+    const replacementAssign = replacementClient.frames<RelayToDaemonFrame>().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.id === 'job_drain_race_01')!
+    expect(replacementAssign?.snapshotToken).toBeTruthy()
     await h.relay.webSocketMessage(replacementServer, JSON.stringify({
       _tag: 'DaemonEvent',
       jobId: 'job_drain_race_01',
@@ -2445,6 +2452,7 @@ describe('cloudflare DO Relay v1', () => {
       maxConcurrency: 2,
       drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
       activeJobIds: ['job_drain_race_01'],
+      activeJobTokens: { job_drain_race_01: replacementAssign.snapshotToken! },
       draining: true,
     }))
     expect(replacementReturnClient.readyState).toBe(WebSocket.OPEN)

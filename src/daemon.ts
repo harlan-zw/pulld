@@ -108,6 +108,7 @@ interface LocalToolBrokerHandle {
 
 interface ActiveJobEntry {
   jobId: string
+  assignmentToken?: string
   abortController: AbortController
   pids: Set<number>
   workspaceDir?: string
@@ -616,8 +617,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
   }
 
-  const emitJobEvent = (jobId: string, event: JobEventPayload, scrubberOverride?: ScrubberOptions): void => {
+  const emitJobEvent = (
+    jobId: string,
+    event: JobEventPayload,
+    scrubberOverride?: ScrubberOptions,
+    assignmentTokenOverride?: string,
+  ): void => {
     const jobScrubber = scrubberOverride ?? getJobScrubberOpts(jobId)
+    const effectiveAssignmentToken = assignmentTokenOverride ?? activeJobs.get(jobId)?.assignmentToken
     let scrubbed: JobEventPayload = event
     if (event.type === 'agent.log') {
       const workspaceDir = activeJobs.get(jobId)?.workspaceDir
@@ -641,7 +648,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         message: truncateOutput(redactSecrets(event.message, jobScrubber), MAX_JOB_COMPLETED_MESSAGE_CHARS),
       }
     }
-    sendFrame({ _tag: 'DaemonEvent', jobId, event: scrubbed })
+    sendFrame({
+      _tag: 'DaemonEvent',
+      jobId,
+      ...(effectiveAssignmentToken !== undefined ? { assignmentToken: effectiveAssignmentToken } : {}),
+      event: scrubbed,
+    })
   }
 
   const resolveAllPendingToolCalls = (entry: ActiveJobEntry, error: string): void => {
@@ -1062,6 +1074,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
     const entry: ActiveJobEntry = {
       jobId: job.id,
+      ...(snapshotToken !== undefined ? { assignmentToken: snapshotToken } : {}),
       abortController: new AbortController(),
       pids: new Set<number>(),
       cancelled: false,
@@ -1150,6 +1163,54 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       }
 
+      const jobStartedAtMs = Date.now()
+      const resolveDriverModel = (driverId: ConcreteAgentBackend): string | undefined => {
+        const explicitModel = job.model?.trim()
+        if (explicitModel)
+          return explicitModel
+
+        const providerEnvModel = env[PROVIDER_MODEL_ENV_KEYS[driverId]]?.trim()
+        if (providerEnvModel)
+          return providerEnvModel
+
+        const allowGlobalModelEnv = job.backend !== 'auto'
+        const profileModel = effectiveProfile.models[driverId]?.trim()
+
+        if (job.modelTier !== undefined) {
+          const resolved = resolveProviderModel(driverId, {
+            tier: job.modelTier,
+            env,
+            allowGlobalModelEnv,
+          })
+          if (resolved._tag === 'Ok')
+            return resolved.value
+          log(`Failed to resolve model for driver "${driverId}" with tier "${job.modelTier}": ${resolved.error.message}`)
+          return profileModel || undefined
+        }
+
+        if (profileModel)
+          return profileModel
+
+        const resolved = resolveProviderModel(driverId, {
+          env,
+          allowGlobalModelEnv,
+        })
+        if (resolved._tag === 'Ok')
+          return resolved.value
+        log(`Failed to resolve default model for driver "${driverId}": ${resolved.error.message}`)
+        return undefined
+      }
+
+      // Acknowledge the assignment immediately BEFORE slow snapshot download and sandbox
+      // preparation so the relay clears its short claim timer and never requeues a live job.
+      let activeModel = resolveDriverModel(activeDriver.id)
+      emitJobEvent(job.id, {
+        type: 'job.claimed',
+        daemonId,
+        backend: activeDriver.id,
+        ...(activeModel ? { model: activeModel } : {}),
+      })
+
       let snapshotArchive: Buffer | undefined
       if (job.snapshotUrl) {
         const downloadResult = await downloadSnapshot(
@@ -1193,52 +1254,6 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       }
       sandbox = sandboxResult.value
       entry.workspaceDir = sandbox.paths.workspaceDir
-
-      const jobStartedAtMs = Date.now()
-      const resolveDriverModel = (driverId: ConcreteAgentBackend): string | undefined => {
-        const explicitModel = job.model?.trim()
-        if (explicitModel)
-          return explicitModel
-
-        const providerEnvModel = env[PROVIDER_MODEL_ENV_KEYS[driverId]]?.trim()
-        if (providerEnvModel)
-          return providerEnvModel
-
-        const allowGlobalModelEnv = job.backend !== 'auto'
-        const profileModel = effectiveProfile.models[driverId]?.trim()
-
-        if (job.modelTier !== undefined) {
-          const resolved = resolveProviderModel(driverId, {
-            tier: job.modelTier,
-            env,
-            allowGlobalModelEnv,
-          })
-          if (resolved._tag === 'Ok')
-            return resolved.value
-          log(`Failed to resolve model for driver "${driverId}" with tier "${job.modelTier}": ${resolved.error.message}`)
-          return profileModel || undefined
-        }
-
-        if (profileModel)
-          return profileModel
-
-        const resolved = resolveProviderModel(driverId, {
-          env,
-          allowGlobalModelEnv,
-        })
-        if (resolved._tag === 'Ok')
-          return resolved.value
-        log(`Failed to resolve default model for driver "${driverId}": ${resolved.error.message}`)
-        return undefined
-      }
-
-      let activeModel = resolveDriverModel(activeDriver.id)
-      emitJobEvent(job.id, {
-        type: 'job.claimed',
-        daemonId,
-        backend: activeDriver.id,
-        ...(activeModel ? { model: activeModel } : {}),
-      })
 
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
       const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
@@ -1556,7 +1571,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       // JobAssign never races with activeJobs cleanup.
       activeJobs.delete(job.id)
       if (completionEvent)
-        emitJobEvent(job.id, completionEvent, finalJobScrubber)
+        emitJobEvent(job.id, completionEvent, finalJobScrubber, entry.assignmentToken)
       entry.doneResolve()
     }
   }
@@ -1655,6 +1670,15 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
             .filter((frame): frame is Extract<DaemonToRelayFrame, { jobId: string }> => 'jobId' in frame)
             .map(frame => frame.jobId),
         ])]
+        const reportedActiveJobTokens: Record<string, string> = {}
+        for (const [activeId, activeEntry] of activeJobs) {
+          if (activeEntry.assignmentToken)
+            reportedActiveJobTokens[activeId] = activeEntry.assignmentToken
+        }
+        for (const pendingFrame of pendingOutboundFrames) {
+          if (pendingFrame._tag === 'DaemonEvent' && pendingFrame.assignmentToken && !reportedActiveJobTokens[pendingFrame.jobId])
+            reportedActiveJobTokens[pendingFrame.jobId] = pendingFrame.assignmentToken
+        }
         sendFrame({
           _tag: 'DaemonHello',
           version: PROTOCOL_VERSION,
@@ -1665,6 +1689,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           maxConcurrency: effectiveProfile.concurrency,
           drivers: statuses,
           activeJobIds: reportedActiveJobIds,
+          ...(Object.keys(reportedActiveJobTokens).length > 0 ? { activeJobTokens: reportedActiveJobTokens } : {}),
           ...(draining ? { draining: true } : {}),
         })
         helloSent = true

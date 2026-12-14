@@ -1217,14 +1217,15 @@ async function fetchPinnedCompareFilesAndDiff(options: {
  * base-pinned GraphQL root + nested trusted policy overlay -> Check Run + lazy codeload snapshot)
  * for enqueueing in `BridgeRelay`.
  */
-async function removeReadyLabelIfPresent(
+async function removeLabelIfPresent(
   repoPath: string,
   prNumber: number,
+  labelName: string,
   github: GitHubRestHelper,
 ): Promise<Result<void, TaskFailure>> {
   const res = await github.request(
     'comment',
-    `${repoPath}/issues/${prNumber}/labels/${encodeURIComponent('pulld:ready')}`,
+    `${repoPath}/issues/${prNumber}/labels/${encodeURIComponent(labelName)}`,
     { method: 'DELETE' },
   )
   if (res._tag === 'Err') {
@@ -1233,6 +1234,14 @@ async function removeReadyLabelIfPresent(
     return res
   }
   return ok(undefined)
+}
+
+function removeReadyLabelIfPresent(
+  repoPath: string,
+  prNumber: number,
+  github: GitHubRestHelper,
+): Promise<Result<void, TaskFailure>> {
+  return removeLabelIfPresent(repoPath, prNumber, 'pulld:ready', github)
 }
 
 export async function preparePlane1WebhookJob(options: {
@@ -2349,18 +2358,18 @@ export async function publishWebhookJobOutputs(options: {
       if (nextLabel !== null) {
         for (const oldLabel of existingPrStatusLabels) {
           if (oldLabel !== nextLabel) {
-            await github.request(
-              'comment',
-              `${repoPath}/issues/${options.record.prNumber}/labels/${encodeURIComponent(oldLabel)}`,
-              { method: 'DELETE' },
-            )
+            const delRes = await removeLabelIfPresent(repoPath, options.record.prNumber!, oldLabel, github)
+            if (delRes._tag === 'Err')
+              writeFailure ??= delRes.error
           }
         }
         if (!existingPrStatusLabels.includes(nextLabel)) {
-          await github.request('comment', `${repoPath}/issues/${options.record.prNumber}/labels`, {
+          const addRes = await github.request('comment', `${repoPath}/issues/${options.record.prNumber}/labels`, {
             method: 'POST',
             body: { labels: [nextLabel] },
           })
+          if (addRes._tag === 'Err')
+            writeFailure ??= addRes.error
         }
       }
     }
@@ -2562,8 +2571,11 @@ export async function handleCheckSuiteCompletedWebhook(options: {
     }
 
     for (const old of existingStatusLabels) {
-      if (old !== nextLabel)
-        await github.request('comment', `${repoPath}/issues/${prNumber}/labels/${encodeURIComponent(old)}`, { method: 'DELETE' })
+      if (old !== nextLabel) {
+        const delRes = await removeLabelIfPresent(repoPath, prNumber, old, github)
+        if (delRes._tag === 'Err')
+          return delRes
+      }
     }
 
     if (!existingStatusLabels.includes(nextLabel)) {
@@ -2571,8 +2583,9 @@ export async function handleCheckSuiteCompletedWebhook(options: {
         method: 'POST',
         body: { labels: [nextLabel] },
       })
-      if (addRes._tag === 'Ok')
-        updatedPrs.push({ prNumber, label: nextLabel })
+      if (addRes._tag === 'Err')
+        return addRes
+      updatedPrs.push({ prNumber, label: nextLabel })
     }
   }
 

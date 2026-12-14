@@ -399,6 +399,8 @@ export type DaemonToRelayFrame
     maxConcurrency: number
     drivers: DaemonDriverStatus[]
     activeJobIds?: string[]
+    /** Per-job assignment capability tokens proving ownership of each activeJobId on reconnect. */
+    activeJobTokens?: Record<string, string>
     draining?: boolean
     priority?: number
     tags?: string[]
@@ -416,6 +418,8 @@ export type DaemonToRelayFrame
   | {
     _tag: 'DaemonEvent'
     jobId: string
+    /** Per-assignment capability token proving this daemon holds the active assignment. */
+    assignmentToken?: string
     event: JobEventPayload
   }
   | ToolRequestFrame
@@ -1657,6 +1661,21 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         }
         repos = parsedRepos
       }
+      let activeJobTokens: Record<string, string> | undefined
+      if (raw.activeJobTokens !== undefined) {
+        if (!isPlainObject(raw.activeJobTokens))
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello activeJobTokens.' })
+        const entries = Object.entries(raw.activeJobTokens)
+        if (entries.length > 64)
+          return err({ _tag: 'Configuration', message: 'Invalid DaemonHello activeJobTokens.' })
+        const parsedTokens: Record<string, string> = {}
+        for (const [jobIdKey, tokenVal] of entries) {
+          if (!JOB_ID_PATTERN.test(jobIdKey) || !isNonEmptyString(tokenVal, 256))
+            return err({ _tag: 'Configuration', message: 'Invalid DaemonHello activeJobTokens entry.' })
+          parsedTokens[jobIdKey] = tokenVal.trim()
+        }
+        activeJobTokens = parsedTokens
+      }
       return ok({
         _tag: 'DaemonHello',
         version: 1,
@@ -1667,6 +1686,7 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
         maxConcurrency,
         drivers: drivers.value,
         ...(activeJobIds !== undefined ? { activeJobIds } : {}),
+        ...(activeJobTokens !== undefined ? { activeJobTokens } : {}),
         ...(raw.draining !== undefined ? { draining: raw.draining } : {}),
         ...(priority !== undefined ? { priority } : {}),
         ...(tags !== undefined ? { tags } : {}),
@@ -1695,10 +1715,17 @@ export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskF
     case 'DaemonEvent': {
       if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId))
         return err({ _tag: 'Configuration', message: 'Invalid DaemonEvent jobId.' })
+      if (raw.assignmentToken !== undefined && !isNonEmptyString(raw.assignmentToken, 256))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonEvent assignmentToken.' })
       const event = parseJobEventPayload(raw.event)
       if (event._tag === 'Err')
         return event
-      return ok({ _tag: 'DaemonEvent', jobId: raw.jobId, event: event.value })
+      return ok({
+        _tag: 'DaemonEvent',
+        jobId: raw.jobId,
+        ...(raw.assignmentToken !== undefined ? { assignmentToken: raw.assignmentToken.trim() } : {}),
+        event: event.value,
+      })
     }
     case 'DaemonPing': {
       if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts))
