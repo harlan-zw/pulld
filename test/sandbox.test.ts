@@ -3,7 +3,7 @@ import type { JobSpec } from '../src/protocol.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -12,13 +12,24 @@ import { describe, expect, it } from 'vitest'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import {
   buildBwrapCommand,
+  buildDockerCommand,
+  buildSeatbeltCommand,
+  buildSeatbeltProfile,
+  captureWorkspaceDiff,
   createPathGuardHookScript,
+  detectSandboxBackend,
+  DOCKER_GUEST_AGENT_CONFIG_DIR,
+  DOCKER_GUEST_SESSION_DIR,
+  DOCKER_GUEST_TMP_DIR,
+  DOCKER_GUEST_TOOL_SOCKET_PATH,
+  DOCKER_GUEST_WORKSPACE_DIR,
   FORBIDDEN_HOST_SUFFIXES,
   inspectTarArchiveSafety,
   isPermittedHostPath,
   MAX_SNAPSHOT_ENTRIES,
   MAX_SNAPSHOT_UNCOMPRESSED_BYTES,
   prepareJobSandbox,
+  removeDockerContainer,
   validateGuardPath,
 } from '../src/sandbox.ts'
 
@@ -649,6 +660,569 @@ describe('prepareJobSandbox', () => {
     }
   })
 
+  it('initializes an external sealed baseline git dir outside workspaceDir, ignores agent-written .git/config, tracks gitignored snapshot files, and leaves untrusted jobs without baseline git', async () => {
+    const archive = await createTarGzBuffer(async (dir) => {
+      await mkdir(join(dir, 'src'), { recursive: true })
+      await writeFile(join(dir, '.gitignore'), 'generated.txt\n', 'utf8')
+      await writeFile(join(dir, 'generated.txt'), 'initial-ignored\n', 'utf8')
+      await writeFile(join(dir, 'src/app.ts'), 'export const value = 1\n', 'utf8')
+      await writeFile(join(dir, '.pulld-context.json'), '{"pr":1}\n', 'utf8')
+      await writeFile(join(dir, '.pulld-diff.patch'), 'diff --git a/src/app.ts b/src/app.ts\n', 'utf8')
+      await writeFile(join(dir, '.pulld-incremental.patch'), 'fake pr-committed incremental patch\n', 'utf8')
+    })
+
+    const trustedRes = await prepareJobSandbox({
+      job: makeJob({ trustTier: 'trusted', allowedOutputs: ['propose_patch'] }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      snapshotArchive: archive,
+      sandboxBackend: 'bwrap',
+    })
+    expect(trustedRes._tag).toBe('Ok')
+    if (trustedRes._tag === 'Ok') {
+      try {
+        const { rootDir, workspaceDir, paths, gitBaseline } = trustedRes.value
+        expect(gitBaseline).toBeDefined()
+        expect(paths.gitBaseline).toEqual(gitBaseline)
+        expect(gitBaseline!.gitDir).toBe(join(rootDir, 'baseline.git'))
+        expect(gitBaseline!.baseSha).toMatch(/^[0-9a-f]{40}$/)
+        expect(paths.sessionDir).toBeDefined()
+        expect(existsSync(paths.sessionDir!)).toBe(true)
+
+        // workspaceDir MUST have zero .git directory so agents cannot tamper with git config
+        expect(existsSync(join(workspaceDir, '.git'))).toBe(false)
+        expect(existsSync(join(gitBaseline!.gitDir, 'hooks'))).toBe(false)
+        // Non-incremental trusted job strips any PR-committed .pulld-incremental.patch while keeping trusted .pulld-diff.patch
+        expect(existsSync(join(workspaceDir, '.pulld-diff.patch'))).toBe(true)
+        expect(existsSync(join(workspaceDir, '.pulld-incremental.patch'))).toBe(false)
+
+        const mcpStat = await stat(paths.mcpConfigPath!)
+        expect(mcpStat.mode & 0o777).toBe(0o600)
+
+        // Unmodified workspace yields empty diff
+        const cleanDiff = await captureWorkspaceDiff(workspaceDir, gitBaseline!)
+        expect(cleanDiff).toEqual({ _tag: 'Ok', value: '' })
+
+        // Edit tracked file, edit gitignored baseline file, add a new file, mutate .pulld-* metadata,
+        // and plant a malicious .git/config inside workspaceDir trying to execute a host command.
+        const pwnMarker = join(rootDir, 'pwned-by-git-config')
+        await mkdir(join(workspaceDir, '.git'), { recursive: true })
+        await writeFile(
+          join(workspaceDir, '.git/config'),
+          `[core]\n\tfsmonitor = touch ${pwnMarker}\n[diff]\n\texternal = touch ${pwnMarker}\n`,
+          'utf8',
+        )
+        await writeFile(join(workspaceDir, 'src/app.ts'), 'export const value = 2\n', 'utf8')
+        await writeFile(join(workspaceDir, 'generated.txt'), 'updated-ignored\n', 'utf8')
+        await writeFile(join(workspaceDir, 'src/new.ts'), 'export const added = true\n', 'utf8')
+        await writeFile(join(workspaceDir, '.pulld-scratch.tmp'), 'ignore me\n', 'utf8')
+
+        const diffRes = await captureWorkspaceDiff(workspaceDir, gitBaseline!)
+        expect(existsSync(pwnMarker)).toBe(false)
+        expect(diffRes._tag).toBe('Ok')
+        if (diffRes._tag === 'Ok') {
+          expect(diffRes.value).toContain('diff --git a/src/app.ts b/src/app.ts')
+          expect(diffRes.value).toContain('-export const value = 1')
+          expect(diffRes.value).toContain('+export const value = 2')
+          expect(diffRes.value).toContain('diff --git a/generated.txt b/generated.txt')
+          expect(diffRes.value).toContain('-initial-ignored')
+          expect(diffRes.value).toContain('+updated-ignored')
+          expect(diffRes.value).toContain('diff --git a/src/new.ts b/src/new.ts')
+          expect(diffRes.value).toContain('+export const added = true')
+          expect(diffRes.value).not.toContain('.pulld-scratch.tmp')
+          expect(diffRes.value).not.toContain('.pulld-context.json')
+          expect(diffRes.value).not.toContain('.git/config')
+        }
+      }
+      finally {
+        await trustedRes.value.cleanup()
+      }
+    }
+
+    // Without a per-job OS sandbox (sandboxBackend: 'none'), baseline.git MUST NOT be created
+    const unsandboxedTrustedRes = await prepareJobSandbox({
+      job: makeJob({ trustTier: 'trusted', allowedOutputs: ['propose_patch'] }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      snapshotArchive: archive,
+      sandboxBackend: 'none',
+    })
+    expect(unsandboxedTrustedRes._tag).toBe('Ok')
+    if (unsandboxedTrustedRes._tag === 'Ok') {
+      try {
+        expect(unsandboxedTrustedRes.value.gitBaseline).toBeUndefined()
+        expect(unsandboxedTrustedRes.value.paths.gitBaseline).toBeUndefined()
+        expect(existsSync(join(unsandboxedTrustedRes.value.rootDir, 'baseline.git'))).toBe(false)
+      }
+      finally {
+        await unsandboxedTrustedRes.value.cleanup()
+      }
+    }
+
+    const untrustedRes = await prepareJobSandbox({
+      job: makeJob({ trustTier: 'untrusted', allowedOutputs: ['post_review'] }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      snapshotArchive: archive,
+    })
+    expect(untrustedRes._tag).toBe('Ok')
+    if (untrustedRes._tag === 'Ok') {
+      try {
+        expect(untrustedRes.value.paths.gitBaseline).toBeUndefined()
+        expect(existsSync(join(untrustedRes.value.workspaceDir, '.git'))).toBe(false)
+        // Fork/untrusted review preserves action-generated .pulld-diff.patch and .pulld-context.json,
+        // while stripping .pulld-incremental.patch when metadata.incremental is not true.
+        expect(existsSync(join(untrustedRes.value.workspaceDir, '.pulld-diff.patch'))).toBe(true)
+        expect(existsSync(join(untrustedRes.value.workspaceDir, '.pulld-context.json'))).toBe(true)
+        expect(existsSync(join(untrustedRes.value.workspaceDir, '.pulld-incremental.patch'))).toBe(false)
+      }
+      finally {
+        await untrustedRes.value.cleanup()
+      }
+    }
+
+    // Trusted incremental review preserves .pulld-incremental.patch
+    const incrementalRes = await prepareJobSandbox({
+      job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review'], metadata: { incremental: true } }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      snapshotArchive: archive,
+    })
+    expect(incrementalRes._tag).toBe('Ok')
+    if (incrementalRes._tag === 'Ok') {
+      try {
+        expect(existsSync(join(incrementalRes.value.workspaceDir, '.pulld-incremental.patch'))).toBe(true)
+      }
+      finally {
+        await incrementalRes.value.cleanup()
+      }
+    }
+  })
+
+  it('fails closed when requireSandbox is true and sandboxBackend is none', async () => {
+    const res = await prepareJobSandbox({
+      job: makeJob({ trustTier: 'untrusted' }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend: 'none',
+      requireSandbox: true,
+    })
+    expect(res._tag).toBe('Err')
+    if (res._tag === 'Err')
+      expect(res.error._tag).toBe('Configuration')
+  })
+
+  it('generates deny-by-default macOS Seatbelt profile and secret-free Docker wrapper with explicit --entrypoint', async () => {
+    const workspaceDir = '/tmp/pulld-sb-ws/workspace'
+    const agentConfigDir = '/tmp/pulld-sb-ws/agent-config'
+    const sessionDir = '/tmp/pulld-sb-ws/session'
+    const jobTmpDir = '/tmp/pulld-sb-ws/tmp'
+    const socketPath = '/tmp/pulld-sb-ws/tool-broker.sock'
+    const hostHome = '/Users/tester'
+
+    const profile = buildSeatbeltProfile({
+      workspaceDir,
+      agentConfigDir,
+      sessionDir,
+      tmpDir: jobTmpDir,
+      socketPath,
+      trustTier: 'trusted',
+      writableAuthDirs: [hostHome, '/Users/tester/.claude'],
+      unshareNet: true,
+      homeDir: hostHome,
+    })
+    expect(profile).toContain('(version 1)')
+    // Must restrict signals to same-sandbox/self so jobs cannot signal the daemon or sibling jobs
+    expect(profile).toContain('(deny signal)')
+    expect(profile).toContain('(allow signal (target same-sandbox))')
+    expect(profile).toContain('(allow signal (target self))')
+    // Must deny ALL file reads globally first before selectively allowing only scoped paths
+    const globalDenyReadIdx = profile.indexOf('(deny file-read*)')
+    const allowReadIdx = profile.indexOf('(allow file-read*')
+    const allowWriteIdx = profile.indexOf('(allow file-write*')
+    expect(globalDenyReadIdx).toBeGreaterThan(-1)
+    expect(allowReadIdx).toBeGreaterThan(globalDenyReadIdx)
+
+    const allowReadSection = profile.slice(allowReadIdx, allowWriteIdx)
+    expect(allowReadSection).toContain(`(subpath "${workspaceDir}")`)
+    expect(allowReadSection).toContain(`(subpath "${agentConfigDir}")`)
+    expect(allowReadSection).toContain(`(subpath "${sessionDir}")`)
+    expect(allowReadSection).toContain(`(subpath "${jobTmpDir}")`)
+    expect(allowReadSection).toContain(`(literal "${socketPath}")`)
+    expect(allowReadSection).toContain('(subpath "/Users/tester/.claude")')
+    expect(allowReadSection).toContain('(subpath "/usr")')
+    expect(allowReadSection).toContain('(subpath "/System")')
+    expect(allowReadSection).toContain('(subpath "/opt/homebrew")')
+    // Must never allow blanket $HOME, /tmp, /var, or /opt reads
+    expect(allowReadSection).not.toContain(`(subpath "${hostHome}")`)
+    expect(allowReadSection).not.toContain('(subpath "/tmp")')
+    expect(allowReadSection).not.toContain('(subpath "/var")')
+    expect(allowReadSection).not.toContain('(subpath "/opt")')
+    // Defense-in-depth credential denies come after allow file-read*
+    expect(allowReadSection).toContain('/Users/tester/.ssh')
+    expect(allowReadSection).toContain('/Users/tester/.aws')
+    expect(allowReadSection).toContain('/Users/tester/.config/gh')
+    expect(allowReadSection).toContain('/Users/tester/.config/pulld/daemon.env')
+    expect(profile).toContain('(deny network*)')
+
+    const allowWriteSection = profile.slice(allowWriteIdx)
+    expect(allowWriteSection).toContain(`(subpath "${workspaceDir}")`)
+    expect(allowWriteSection).toContain(`(subpath "${sessionDir}")`)
+    expect(allowWriteSection).toContain(`(subpath "${jobTmpDir}")`)
+    expect(allowWriteSection).toContain(`(literal "${socketPath}")`)
+    expect(allowWriteSection).toContain('(subpath "/Users/tester/.claude")')
+    // Must NOT allow blanket writes to /tmp or $HOME
+    expect(allowWriteSection).not.toContain('(subpath "/tmp")')
+    expect(allowWriteSection).not.toContain(`(subpath "${hostHome}")`)
+    // Must deny writes to sessionDir/config.toml AFTER allowing sessionDir writes
+    const denyConfigIdx = profile.indexOf(`(literal "${join(sessionDir, 'config.toml')}")`)
+    expect(denyConfigIdx).toBeGreaterThan(allowWriteIdx)
+
+    // Verify bwrap and docker overlay daemon-owned agentConfigDir/codex-config.toml read-only into sessionDir/config.toml
+    const codexOverlayDir = await mkdtemp(join(tmpdir(), 'pulld-codex-ro-overlay-'))
+    try {
+      const realAgentCfg = join(codexOverlayDir, 'agent-config')
+      const realSession = join(codexOverlayDir, 'session')
+      const realWs = join(codexOverlayDir, 'workspace')
+      await mkdir(realAgentCfg, { recursive: true })
+      await mkdir(realSession, { recursive: true })
+      await mkdir(realWs, { recursive: true })
+      const codexConfigFile = join(realAgentCfg, 'codex-config.toml')
+      await writeFile(codexConfigFile, '[mcp_servers.docs]\ncommand = "npx"\n', { mode: 0o600 })
+
+      const bwrapOverlay = buildBwrapCommand(
+        { workspaceDir: realWs, agentConfigDir: realAgentCfg, sessionDir: realSession, trustTier: 'trusted' },
+        'codex',
+        ['exec', '-'],
+        {},
+      )
+      const sessionBindIdx = bwrapOverlay.args.indexOf(realSession)
+      const roConfigIdx = bwrapOverlay.args.indexOf(codexConfigFile)
+      expect(sessionBindIdx).toBeGreaterThan(-1)
+      expect(roConfigIdx).toBeGreaterThan(sessionBindIdx)
+      expect(bwrapOverlay.args[roConfigIdx - 1]).toBe('--ro-bind')
+      expect(bwrapOverlay.args[roConfigIdx + 1]).toBe(join(realSession, 'config.toml'))
+
+      const dockerOverlay = buildDockerCommand(
+        {
+          workspaceDir: realWs,
+          agentConfigDir: realAgentCfg,
+          sessionDir: realSession,
+          trustTier: 'trusted',
+          dockerImage: 'custom/pulld:v1',
+        },
+        'codex',
+        ['exec', '-'],
+        {},
+      )
+      const dockerSessionIdx = dockerOverlay.args.indexOf(`${realSession}:${DOCKER_GUEST_SESSION_DIR}:rw`)
+      const dockerRoConfigIdx = dockerOverlay.args.indexOf(`${codexConfigFile}:${DOCKER_GUEST_SESSION_DIR}/config.toml:ro`)
+      expect(dockerSessionIdx).toBeGreaterThan(-1)
+      expect(dockerRoConfigIdx).toBeGreaterThan(dockerSessionIdx)
+    }
+    finally {
+      await rm(codexOverlayDir, { recursive: true, force: true })
+    }
+
+    const seatbeltCmd = buildSeatbeltCommand('/tmp/pulld-sb-ws/seatbelt.sb', 'claude', ['--print'], { FOO: 'bar' }, jobTmpDir)
+    expect(seatbeltCmd.command).toBe('sandbox-exec')
+    expect(seatbeltCmd.args).toEqual(['-f', '/tmp/pulld-sb-ws/seatbelt.sb', 'claude', '--print'])
+    expect(seatbeltCmd.env.TMPDIR).toBe(jobTmpDir)
+
+    const hostSocketFile = join(await mkdtemp(join(tmpdir(), 'pulld-docker-sock-')), 'tool-broker.sock')
+    await writeFile(hostSocketFile, '', 'utf8')
+    try {
+      const dockerCmd = buildDockerCommand(
+        {
+          workspaceDir,
+          agentConfigDir,
+          sessionDir,
+          tmpDir: jobTmpDir,
+          trustTier: 'trusted',
+          dockerImage: 'custom/pulld:v1',
+          user: '1000:1000',
+          unshareNet: true,
+        },
+        'codex',
+        [
+          'exec',
+          '--cd',
+          workspaceDir,
+          '--mcp-config',
+          `${agentConfigDir}/mcp.json`,
+          '--settings',
+          JSON.stringify({ hooks: { PreToolUse: [{ command: `node "${agentConfigDir}/path-guard.mjs"` }] } }),
+          '-',
+        ],
+        {
+          PATH: '/usr/bin',
+          HOME: '/home/host',
+          CODEX_HOME: sessionDir,
+          OPENCODE_CONFIG_CONTENT: JSON.stringify({ instructions: [`${agentConfigDir}/rules/*.md`] }),
+          PULLD_TOOL_SOCKET: hostSocketFile,
+          PULLD_TOOL_TOKEN: 'super-secret-broker-token',
+          OPENAI_API_KEY: 'sk-secret-key',
+        },
+      )
+      expect(dockerCmd.command).toBe('docker')
+      expect(dockerCmd.args).toContain('--read-only')
+      expect(dockerCmd.args).toContain('--cap-drop=ALL')
+      expect(dockerCmd.args).toContain('--security-opt=no-new-privileges')
+      expect(dockerCmd.args).toContain('--network=none')
+      expect(dockerCmd.args).toContain('--user')
+      expect(dockerCmd.args[dockerCmd.args.indexOf('--user') + 1]).toBe('1000:1000')
+      // Host paths map to fixed Linux guest paths inside the container
+      expect(dockerCmd.args).toContain(`${workspaceDir}:${DOCKER_GUEST_WORKSPACE_DIR}:rw`)
+      expect(dockerCmd.args).toContain(`${agentConfigDir}:${DOCKER_GUEST_AGENT_CONFIG_DIR}:ro`)
+      expect(dockerCmd.args).toContain(`${sessionDir}:${DOCKER_GUEST_SESSION_DIR}:rw`)
+      expect(dockerCmd.args).toContain(`${jobTmpDir}:${DOCKER_GUEST_TMP_DIR}:rw`)
+      expect(dockerCmd.args).toContain(`${hostSocketFile}:${DOCKER_GUEST_TOOL_SOCKET_PATH}:rw`)
+      expect(dockerCmd.args[dockerCmd.args.indexOf('-w') + 1]).toBe(DOCKER_GUEST_WORKSPACE_DIR)
+      // Agent args and env values translate host paths to guest paths
+      expect(dockerCmd.args).toContain(DOCKER_GUEST_WORKSPACE_DIR)
+      expect(dockerCmd.args).toContain(`${DOCKER_GUEST_AGENT_CONFIG_DIR}/mcp.json`)
+      expect(dockerCmd.args.some(arg => arg.includes(`${DOCKER_GUEST_AGENT_CONFIG_DIR}/path-guard.mjs`))).toBe(true)
+      expect(dockerCmd.env.CODEX_HOME).toBe(DOCKER_GUEST_SESSION_DIR)
+      expect(dockerCmd.env.OPENCODE_CONFIG_CONTENT).toContain(`${DOCKER_GUEST_AGENT_CONFIG_DIR}/rules/*.md`)
+      expect(dockerCmd.env.PULLD_TOOL_SOCKET).toBe(DOCKER_GUEST_TOOL_SOCKET_PATH)
+      expect(dockerCmd.env.TMPDIR).toBe(DOCKER_GUEST_TMP_DIR)
+      // Env vars passed by name ONLY (-e KEY), never exposing secret values in argv
+      const tokenFlagIdx = dockerCmd.args.indexOf('PULLD_TOOL_TOKEN')
+      expect(tokenFlagIdx).toBeGreaterThan(0)
+      expect(dockerCmd.args[tokenFlagIdx - 1]).toBe('-e')
+      expect(dockerCmd.args.join(' ')).not.toContain('super-secret-broker-token')
+      expect(dockerCmd.args.join(' ')).not.toContain('sk-secret-key')
+      expect(dockerCmd.env.PULLD_TOOL_TOKEN).toBe('super-secret-broker-token')
+      expect(dockerCmd.env.OPENAI_API_KEY).toBe('sk-secret-key')
+      expect(dockerCmd.args).not.toContain('PATH')
+      expect(dockerCmd.args).not.toContain('HOME')
+      // Explicit --entrypoint overrides Dockerfile's ENTRYPOINT ["pulld"]
+      const epIdx = dockerCmd.args.indexOf('--entrypoint')
+      expect(epIdx).toBeGreaterThan(-1)
+      expect(dockerCmd.args[epIdx + 1]).toBe('codex')
+      expect(dockerCmd.args[epIdx + 2]).toBe('custom/pulld:v1')
+    }
+    finally {
+      await rm(join(hostSocketFile, '..'), { recursive: true, force: true })
+    }
+
+    // removeDockerContainer treats "No such container" as removed, but returns false on daemon errors
+    expect(await removeDockerContainer('pulld-ok', (async () => ({ stdout: '', stderr: '' })) as never)).toBe(true)
+    expect(await removeDockerContainer('pulld-gone', (async () => {
+      throw Object.assign(new Error('exit 1'), { stderr: 'Error response from daemon: No such container: pulld-gone' })
+    }) as never)).toBe(true)
+    expect(await removeDockerContainer('pulld-err', (async () => {
+      throw Object.assign(new Error('exit 1'), { stderr: 'Cannot connect to the Docker daemon' })
+    }) as never)).toBe(false)
+
+    // Docker sandbox tracks unique container names, uses guest workspace path in path-guard.mjs,
+    // retains failed removals for retry, and removes them cleanly once removal succeeds.
+    const removalAttempts: string[] = []
+    let failFirstName2 = true
+    const dockerSandbox = await prepareJobSandbox({
+      job: makeJob({ id: 'job-docker-track', trustTier: 'trusted', allowedOutputs: ['comment'] }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend: 'docker',
+      dockerImage: 'custom/pulld:v1',
+      removeContainer: async (name) => {
+        removalAttempts.push(name)
+        if (failFirstName2 && removalAttempts.length === 2) {
+          failFirstName2 = false
+          return false
+        }
+        return true
+      },
+    })
+    expect(dockerSandbox._tag).toBe('Ok')
+    if (dockerSandbox._tag === 'Ok') {
+      const guardContent = await readFile(dockerSandbox.value.paths.guardScriptPath!, 'utf8')
+      expect(guardContent).toContain(JSON.stringify(DOCKER_GUEST_WORKSPACE_DIR))
+
+      const wrapped1 = dockerSandbox.value.paths.wrapCommand!('claude', ['--print'], {})
+      const wrapped2 = dockerSandbox.value.paths.wrapCommand!('claude', ['--print'], {})
+      const nameIdx1 = wrapped1.args.indexOf('--name')
+      const nameIdx2 = wrapped2.args.indexOf('--name')
+      expect(nameIdx1).toBeGreaterThan(-1)
+      expect(nameIdx2).toBeGreaterThan(-1)
+      const name1 = wrapped1.args[nameIdx1 + 1]!
+      const name2 = wrapped2.args[nameIdx2 + 1]!
+      expect(name1).not.toBe(name2)
+      expect(dockerSandbox.value.dockerContainers).toEqual([name1, name2])
+
+      // First stopContainers fails on name2: returns remaining failed IDs and retains name2 for retry
+      const remainingAfterFirst = await dockerSandbox.value.stopContainers()
+      expect(remainingAfterFirst).toEqual([name2])
+      expect(removalAttempts).toEqual([name1, name2])
+      expect(dockerSandbox.value.dockerContainers).toEqual([name2])
+
+      // Cleanup retries name2 and clears it once removal succeeds
+      await dockerSandbox.value.cleanup()
+      expect(removalAttempts).toEqual([name1, name2, name2])
+      expect(dockerSandbox.value.dockerContainers).toEqual([])
+    }
+
+    // cleanup() throws and preserves failed container IDs when removal still fails
+    let alwaysFail = true
+    const failingDockerSandbox = await prepareJobSandbox({
+      job: makeJob({ id: 'job-docker-fail-cleanup', trustTier: 'trusted', allowedOutputs: ['comment'] }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend: 'docker',
+      dockerImage: 'custom/pulld:v1',
+      removeContainer: async () => !alwaysFail,
+    })
+    expect(failingDockerSandbox._tag).toBe('Ok')
+    if (failingDockerSandbox._tag === 'Ok') {
+      const wrapped = failingDockerSandbox.value.paths.wrapCommand!('claude', ['--print'], {})
+      const containerId = wrapped.args[wrapped.args.indexOf('--name') + 1]!
+      await expect(failingDockerSandbox.value.cleanup()).rejects.toThrow(containerId)
+      expect(failingDockerSandbox.value.dockerContainers).toEqual([containerId])
+
+      alwaysFail = false
+      expect(await failingDockerSandbox.value.stopContainers()).toEqual([])
+      expect(failingDockerSandbox.value.dockerContainers).toEqual([])
+    }
+  })
+
+  it('detectSandboxBackend selects OS backend or fails closed unless unsafeNoSandbox or outerSandbox is set', () => {
+    expect(detectSandboxBackend({
+      platform: 'linux',
+      probeExec: cmd => cmd === 'bwrap',
+    })).toEqual({ _tag: 'Ok', value: 'bwrap' })
+
+    expect(detectSandboxBackend({
+      platform: 'darwin',
+      probeExec: cmd => cmd === 'sandbox-exec',
+    })).toEqual({ _tag: 'Ok', value: 'seatbelt' })
+
+    const failedClosed = detectSandboxBackend({
+      platform: 'linux',
+      probeExec: () => false,
+    })
+    expect(failedClosed._tag).toBe('Err')
+
+    expect(detectSandboxBackend({
+      platform: 'linux',
+      probeExec: () => false,
+      unsafeNoSandbox: true,
+    })).toEqual({ _tag: 'Ok', value: 'none' })
+
+    expect(detectSandboxBackend({
+      platform: 'linux',
+      probeExec: () => false,
+      outerSandbox: true,
+    })).toEqual({ _tag: 'Ok', value: 'none' })
+
+    // Prefer a working per-job OS sandbox even when PULLD_OUTER_SANDBOX=1 is set
+    expect(detectSandboxBackend({
+      platform: 'linux',
+      probeExec: cmd => cmd === 'bwrap',
+      outerSandbox: true,
+    })).toEqual({ _tag: 'Ok', value: 'bwrap' })
+
+    expect(detectSandboxBackend({
+      platform: 'darwin',
+      probeExec: cmd => cmd === 'sandbox-exec',
+      outerSandbox: true,
+    })).toEqual({ _tag: 'Ok', value: 'seatbelt' })
+
+    // Docker sandbox requires explicit --docker-image with image + CLI verification
+    expect(detectSandboxBackend({
+      requested: 'docker',
+      platform: 'darwin',
+      probeExec: cmd => cmd === 'docker',
+    })._tag).toBe('Err')
+
+    expect(detectSandboxBackend({
+      requested: 'docker',
+      platform: 'darwin',
+      dockerImage: 'my/agent-image:1',
+      requiredBinaries: ['claude'],
+      probeExec: (cmd, args) => cmd === 'docker' && (args[0] === 'info' || args[0] === 'image' || args[0] === 'run'),
+    })).toEqual({ _tag: 'Ok', value: 'docker' })
+
+    const missingCliInImage = detectSandboxBackend({
+      requested: 'docker',
+      platform: 'darwin',
+      dockerImage: 'pulld-daemon:latest',
+      requiredBinaries: ['claude', 'codex'],
+      probeExec: (cmd, args) => cmd === 'docker' && (args[0] === 'info' || args[0] === 'image'),
+    })
+    expect(missingCliInImage._tag).toBe('Err')
+    if (missingCliInImage._tag === 'Err')
+      expect(missingCliInImage.error.message).toContain('lacks your configured agent provider CLI')
+
+    expect(detectSandboxBackend({
+      requested: 'none',
+      platform: 'linux',
+      probeExec: () => true,
+    })._tag).toBe('Err')
+  })
+
+  it('installs Seatbelt Codex config.toml once without EACCES on retry and rejects symlinks', async () => {
+    const sb = await prepareJobSandbox({
+      job: makeJob({ id: 'job-seatbelt-retry', trustTier: 'trusted', allowedOutputs: ['propose_patch'] }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      sandboxBackend: 'seatbelt',
+    })
+    expect(sb._tag).toBe('Ok')
+    if (sb._tag !== 'Ok')
+      return
+    try {
+      const codexConfigHost = join(sb.value.paths.agentConfigDir, 'codex-config.toml')
+      await writeFile(codexConfigHost, '[mcp_servers.docs]\ncommand = "npx"\n', { mode: 0o600 })
+
+      // Turn 1 installs read-only 0400 sessionDir/config.toml
+      expect(() => sb.value.paths.wrapCommand!('codex', ['exec', '-'], {})).not.toThrow()
+      const sessionConfigPath = join(sb.value.paths.sessionDir!, 'config.toml')
+      expect(existsSync(sessionConfigPath)).toBe(true)
+      const st = await stat(sessionConfigPath)
+      expect(st.mode & 0o777).toBe(0o400)
+
+      // Turn 2 (verify resume/retry) must succeed without EACCES
+      expect(() => sb.value.paths.wrapCommand!('codex', ['exec', 'resume', 'thr-1'], {})).not.toThrow()
+
+      // Replacing sessionDir/config.toml with a symlink must fail closed
+      const hostVictim = join(sb.value.rootDir, 'host-victim.txt')
+      await writeFile(hostVictim, 'UNTOUCHED', 'utf8')
+      await rm(sessionConfigPath, { force: true })
+      await symlink(hostVictim, sessionConfigPath)
+      expect(() => sb.value.paths.wrapCommand!('codex', ['exec', 'resume', 'thr-1'], {})).toThrow(/symlink|regular|config\.toml/i)
+      expect(await readFile(hostVictim, 'utf8')).toBe('UNTOUCHED')
+    }
+    finally {
+      await sb.value.cleanup()
+    }
+  })
+
+  it('passes host Docker connection env vars to host docker CLI without forwarding them into the container', () => {
+    const dockerCmd = buildDockerCommand(
+      {
+        workspaceDir: '/tmp/pulld-host-env/workspace',
+        agentConfigDir: '/tmp/pulld-host-env/agent-config',
+        trustTier: 'trusted',
+        dockerImage: 'custom/pulld:v1',
+        hostEnv: {
+          DOCKER_HOST: 'unix:///run/user/1000/docker.sock',
+          DOCKER_CONTEXT: 'rootless',
+          DOCKER_TLS_VERIFY: '1',
+          DOCKER_CERT_PATH: '/home/tester/.docker/certs',
+          DOCKER_CONFIG: '/home/tester/.docker',
+          UNRELATED_SECRET: 'must-not-leak',
+        },
+      },
+      'claude',
+      ['--print'],
+      { ANTHROPIC_API_KEY: 'sk-ant-test' },
+    )
+    // Host docker CLI inherits Docker connection settings so it targets the same daemon as startup probes
+    expect(dockerCmd.env.DOCKER_HOST).toBe('unix:///run/user/1000/docker.sock')
+    expect(dockerCmd.env.DOCKER_CONTEXT).toBe('rootless')
+    expect(dockerCmd.env.DOCKER_TLS_VERIFY).toBe('1')
+    expect(dockerCmd.env.DOCKER_CERT_PATH).toBe('/home/tester/.docker/certs')
+    expect(dockerCmd.env.DOCKER_CONFIG).toBe('/home/tester/.docker')
+    expect(dockerCmd.env.UNRELATED_SECRET).toBeUndefined()
+    // None of those host Docker settings may be passed to the container via -e
+    for (const key of ['DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH', 'DOCKER_CONFIG']) {
+      expect(dockerCmd.args).not.toContain(key)
+    }
+    expect(dockerCmd.args).toContain('ANTHROPIC_API_KEY')
+  })
+
   it('strips codeload top-level dir, wipes untrusted PR rule files, and writes base-pinned overlays and PR diff context', async () => {
     // Build a GitHub codeload-style tarball whose top-level component is `<owner>-<repo>-<sha>/` (no leading `./`)
     const stagingDir = await mkdtemp(join(tmpdir(), 'pulld-codeload-src-'))
@@ -762,6 +1336,38 @@ describe('prepareJobSandbox', () => {
         fullContext: true,
         prTitle: 'Full Actions PR',
       })
+    }
+    finally {
+      await result.value.cleanup()
+    }
+  })
+
+  it('materializes read-only .pulld-diff.patch from metadata.prDiff for skipSnapshot jobs without overwriting rules', async () => {
+    const result = await prepareJobSandbox({
+      job: makeJob({
+        metadata: {
+          prDiff: 'diff --git a/src/auth.ts b/src/auth.ts\n+export const verified = true\n',
+          prContext: { prNumber: 88, baseRef: 'main' },
+          trustedOverlay: { 'AGENTS.md': '# SPOOFED OVERLAY' },
+        },
+      }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      bwrapAvailable: false,
+    })
+
+    expect(result._tag).toBe('Ok')
+    if (result._tag !== 'Ok')
+      return
+
+    try {
+      const { workspaceDir } = result.value
+      expect(await readFile(join(workspaceDir, '.pulld-diff.patch'), 'utf8')).toContain('+export const verified = true')
+      expect(JSON.parse(await readFile(join(workspaceDir, '.pulld-context.json'), 'utf8'))).toEqual({
+        prNumber: 88,
+        baseRef: 'main',
+      })
+      // Non-webhook jobs must never materialize trustedOverlay rule files
+      expect(existsSync(join(workspaceDir, 'AGENTS.md'))).toBe(false)
     }
     finally {
       await result.value.cleanup()

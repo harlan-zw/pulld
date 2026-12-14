@@ -7,7 +7,7 @@ import { claudeEnvironment } from '../claude-environment.ts'
 import { checkClaudeAuthentication } from '../claude-readiness.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
-import { formatVerifyFeedbackPrompt, modelTierToEffort, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
+import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 
 export interface ClaudeDriverOptions {
   binary?: string
@@ -177,6 +177,12 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
       '--disallowedTools',
       disallowedTools,
     ]
+
+    if (ctx.trustTier === 'trusted') {
+      const mcpNames = Object.keys(ctx.sandbox.mcps)
+      if (mcpNames.length > 0)
+        args.push('--allowedTools', mcpNames.map(name => `mcp__${name}__*`).join(','))
+    }
 
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
@@ -404,15 +410,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
     }
 
     const finalText = (resultText ?? assistantTextParts.join('\n')).trim()
-    const extracted = parseProposalsFromText(finalText, ctx.job.allowedOutputs)
-    if (extracted._tag === 'Extracted' && extracted.recovered) {
-      ctx.onEvent({
-        type: 'agent.log',
-        stream: 'system',
-        summary: 'Recovered minor JSON syntax error in pulld-proposals block.',
-      })
-    }
-    const proposals = extracted._tag === 'Extracted' ? extracted.proposals : []
+    const proposals = await extractDriverTurnProposals(ctx, finalText)
 
     return ok({
       ...(sessionId !== undefined ? { sessionId } : {}),
