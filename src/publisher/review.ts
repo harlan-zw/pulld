@@ -26,6 +26,7 @@ import {
 } from '../review-format.ts'
 import { extractClosingIssueRefs, neutralizeGitHubMarkdown, neutralizeGitHubTitle, redactSecrets } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
+import { isAuthorizedExistingPatchPr } from './patch.ts'
 import {
   decorateBody,
   isTrustedBotAuthor,
@@ -952,7 +953,8 @@ export async function publishUpdatePr(
   const allowedAuthors = (options.allowedPrConformanceAuthors ?? [])
     .map(author => author.trim().replace(/^@+/, '').toLowerCase())
     .filter(author => author.length > 0)
-  if (allowedAuthors.length === 0) {
+  const allowImplicitOwnedPatchPr = options.allowImplicitOwnedPatchPrConformance === true
+  if (allowedAuthors.length === 0 && !allowImplicitOwnedPatchPr) {
     return err({
       _tag: 'Authorization',
       message: 'update_pr requires allowedPrConformanceAuthors to be configured for this job.',
@@ -987,10 +989,22 @@ export async function publishUpdatePr(
   const userObj = githubObject(prObj.user)
   const rawAuthor = typeof userObj?.login === 'string' ? userObj.login.trim() : ''
   const prAuthorLogin = rawAuthor.replace(/^@+/, '').toLowerCase()
-  if (!prAuthorLogin || !allowedAuthors.includes(prAuthorLogin)) {
+  const authorAllowedByList = prAuthorLogin.length > 0 && allowedAuthors.includes(prAuthorLogin)
+  let authorAllowed = authorAllowedByList
+  if (!authorAllowed && allowImplicitOwnedPatchPr && prAuthorLogin.endsWith('[bot]')) {
+    const headRef = typeof headObj?.ref === 'string' ? headObj.ref.trim() : ''
+    if (headRef.length > 0) {
+      const trustOptions = await ctx.resolveTrustOptions(signal)
+      authorAllowed = isAuthorizedExistingPatchPr(prObj, {
+        repository: options.repository,
+        branchName: headRef,
+      }, trustOptions)
+    }
+  }
+  if (!authorAllowed) {
     return err({
       _tag: 'Authorization',
-      message: `Cannot update PR #${proposal.prNumber}: author "${rawAuthor || 'unknown'}" is not in allowedPrConformanceAuthors.`,
+      message: `Cannot update PR #${proposal.prNumber}: author "${rawAuthor || 'unknown'}" is not authorized for PR conformance updates.`,
     })
   }
 

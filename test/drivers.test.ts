@@ -591,6 +591,8 @@ describe('proposals & prompts', () => {
     }))
     expect(patchPrompt).toContain('omit `diff`')
     expect(patchPrompt).toContain('sealed workspace baseline')
+    expect(patchPrompt).toContain('Conventional Commit `title`')
+    expect(patchPrompt).toContain('omit Verification/Testing/Test Plan/QA sections')
   })
 
   it('formats verification feedback cleanly for resume', () => {
@@ -1747,8 +1749,8 @@ describe('opencode driver', () => {
       permission: Record<string, string>
     }
     expect(untrustedConfig.mcp).toEqual({})
-    expect(untrustedConfig.instructions[0]).toBe('/tmp/cfg/rules/*.md')
-    expect(untrustedConfig.skills[0]).toContain('/tmp/cfg/skills')
+    expect(untrustedConfig.instructions).toEqual([])
+    expect(untrustedConfig.skills).toEqual([])
     expect(untrustedConfig.permission.bash).toBe('deny')
 
     const resumeResult = await driver.resume(ctx, 'oc-sess-7', VERIFY_FEEDBACK)
@@ -1771,9 +1773,13 @@ describe('opencode driver', () => {
     const trustedCall = calls[3]!
     expect(trustedCall.args).toEqual(['run', '--standalone', '--format', 'json', '--model', 'anthropic/claude-sonnet-4-6'])
     const trustedConfig = JSON.parse(trustedCall.options.env!.OPENCODE_CONFIG_CONTENT!) as {
+      instructions: string[]
+      skills: string[]
       mcp: Record<string, { type: string, command?: string[] }>
       permission: Record<string, string>
     }
+    expect(trustedConfig.instructions[0]).toContain('/tmp/cfg/rules')
+    expect(trustedConfig.skills[0]).toContain('/tmp/cfg/skills')
     expect(trustedConfig.mcp.site).toEqual({
       type: 'local',
       command: ['node', 'mcp.js'],
