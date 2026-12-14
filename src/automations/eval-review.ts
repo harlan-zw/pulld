@@ -72,12 +72,13 @@ function extractPrNumberFromIssueUrl(url: string): number | undefined {
 }
 
 /**
- * Extracts trusted dismissed finding signals from GitHub issue/PR comments.
+ * Extracts trusted dismissed finding signals from GitHub issue/PR comments,
+ * deduplicating by `(prNumber, fingerprint)` so repeated dismissals across different PRs are counted.
  */
 export function extractEvalDismissedSignals(rawComments: unknown): EvalDismissedSignal[] {
   if (!Array.isArray(rawComments))
     return []
-  const byFingerprint = new Map<string, EvalDismissedSignal>()
+  const byPrAndFingerprint = new Map<string, EvalDismissedSignal>()
   for (const raw of rawComments) {
     const comment = asObj(raw)
     if (!comment || typeof comment.body !== 'string')
@@ -92,8 +93,9 @@ export function extractEvalDismissedSignals(rawComments: unknown): EvalDismissed
     const updatedAt = typeof comment.updated_at === 'string' ? comment.updated_at : ''
     const htmlUrl = typeof comment.html_url === 'string' ? comment.html_url : ''
     for (const fp of fingerprints) {
-      if (!byFingerprint.has(fp)) {
-        byFingerprint.set(fp, {
+      const key = `${prNumber ?? 'unknown'}:${fp}`
+      if (!byPrAndFingerprint.has(key)) {
+        byPrAndFingerprint.set(key, {
           fingerprint: fp,
           ...(prNumber !== undefined ? { prNumber } : {}),
           updatedAt,
@@ -102,7 +104,9 @@ export function extractEvalDismissedSignals(rawComments: unknown): EvalDismissed
       }
     }
   }
-  return [...byFingerprint.values()].sort((a, b) => a.fingerprint.localeCompare(b.fingerprint))
+  return [...byPrAndFingerprint.values()].sort((a, b) =>
+    (a.prNumber ?? 0) - (b.prNumber ?? 0) || a.fingerprint.localeCompare(b.fingerprint),
+  )
 }
 
 /**
@@ -119,7 +123,7 @@ export function computeEvalReviewFingerprint(input: {
       .map(item => `escape:${item.prNumber}:${item.outcome}:${item.remedialPrNumber ?? ''}`)
       .sort(),
     ...input.dismissals
-      .map(item => `dismiss:${item.fingerprint}`)
+      .map(item => `dismiss:${item.prNumber ?? 'unknown'}:${item.fingerprint}`)
       .sort(),
   ]
   return createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 16)
@@ -138,57 +142,95 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
   const cutoffMs = nowMs - windowDays * DAY_MS
   const cutoffIso = new Date(cutoffMs).toISOString()
   const repoPath = `repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
-
-  const rawPulls = await ctx.gh.json<unknown>([
-    'api',
-    `${repoPath}/pulls?state=closed&sort=updated&direction=desc&per_page=100`,
-  ])
-  const pulls = Array.isArray(rawPulls) ? rawPulls : []
+  const repoLower = `${repo.owner}/${repo.name}`.toLowerCase()
+  const maxPages = 5
 
   interface MergedPrItem {
     number: number
     title: string
     body: string
     headSha: string
+    mergeCommitSha: string
     createdAt?: string
     mergedAt: string
     autoMerged: boolean
   }
 
   const merged: MergedPrItem[] = []
-  for (const raw of pulls) {
-    const pr = asObj(raw)
-    if (!pr)
-      continue
-    const number = asPositiveInt(pr.number)
-    if (number === null || typeof pr.merged_at !== 'string' || !pr.merged_at)
-      continue
-    const mergedMs = Date.parse(pr.merged_at)
-    if (!Number.isFinite(mergedMs) || mergedMs < cutoffMs)
-      continue
-    const headObj = asObj(pr.head)
-    merged.push({
-      number,
-      title: typeof pr.title === 'string' ? pr.title : '',
-      body: typeof pr.body === 'string' ? pr.body : '',
-      headSha: typeof headObj?.sha === 'string' ? headObj.sha : '',
-      ...(typeof pr.created_at === 'string' ? { createdAt: pr.created_at } : {}),
-      mergedAt: pr.merged_at,
-      autoMerged: pr.auto_merge !== null && pr.auto_merge !== undefined,
-    })
+  const seenPrNumbers = new Set<number>()
+  let pullsTruncated = false
+  for (let page = 1; page <= maxPages; page++) {
+    const rawPulls = await ctx.gh.json<unknown>([
+      'api',
+      `${repoPath}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=${page}`,
+    ])
+    const pulls = Array.isArray(rawPulls) ? rawPulls : []
+    let sawWithinWindow = false
+    for (const raw of pulls) {
+      const pr = asObj(raw)
+      if (!pr)
+        continue
+      const updatedMs = typeof pr.updated_at === 'string' ? Date.parse(pr.updated_at) : Number.NaN
+      if (Number.isFinite(updatedMs) && updatedMs >= cutoffMs)
+        sawWithinWindow = true
+      const number = asPositiveInt(pr.number)
+      if (number === null || typeof pr.merged_at !== 'string' || !pr.merged_at)
+        continue
+      const mergedMs = Date.parse(pr.merged_at)
+      if (!Number.isFinite(mergedMs) || mergedMs < cutoffMs)
+        continue
+      if (seenPrNumbers.has(number))
+        continue
+      seenPrNumbers.add(number)
+      const headObj = asObj(pr.head)
+      merged.push({
+        number,
+        title: typeof pr.title === 'string' ? pr.title : '',
+        body: typeof pr.body === 'string' ? pr.body : '',
+        headSha: typeof headObj?.sha === 'string' ? headObj.sha.trim().toLowerCase() : '',
+        mergeCommitSha: typeof pr.merge_commit_sha === 'string' ? pr.merge_commit_sha.trim().toLowerCase() : '',
+        ...(typeof pr.created_at === 'string' ? { createdAt: pr.created_at } : {}),
+        mergedAt: pr.merged_at,
+        autoMerged: pr.auto_merge !== null && pr.auto_merge !== undefined,
+      })
+    }
+    if (pulls.length < 100 || !sawWithinWindow)
+      break
+    if (page === maxPages)
+      pullsTruncated = true
+  }
+
+  const matchTargetPrByCommit = (commitSha: string | undefined): number | undefined => {
+    const prefix = commitSha?.trim().toLowerCase()
+    if (!prefix || prefix.length < 7)
+      return undefined
+    const matched = merged.find(pr =>
+      (pr.mergeCommitSha.length >= prefix.length && pr.mergeCommitSha.startsWith(prefix))
+      || (pr.headSha.length >= prefix.length && pr.headSha.startsWith(prefix)),
+    )
+    return matched?.number
   }
 
   const revertedTargets = new Map<number, number>()
   const fixForwardTargets = new Map<number, number>()
   for (const pr of merged) {
     const rev = detectRevertTarget(pr.title, pr.body)
-    if (rev?.targetPrNumber !== undefined) {
-      revertedTargets.set(rev.targetPrNumber, pr.number)
+    if (rev !== null) {
+      if (rev.targetRepo && rev.targetRepo.trim().toLowerCase() !== repoLower)
+        continue
+      const targetPr = rev.targetPrNumber ?? matchTargetPrByCommit(rev.targetSha)
+      if (targetPr !== undefined)
+        revertedTargets.set(targetPr, pr.number)
       continue
     }
     const fix = detectFixForwardTarget(pr.title, pr.body)
-    if (fix?.targetPrNumber !== undefined)
-      fixForwardTargets.set(fix.targetPrNumber, pr.number)
+    if (fix !== null) {
+      if (fix.targetRepo && fix.targetRepo.trim().toLowerCase() !== repoLower)
+        continue
+      const targetPr = fix.targetPrNumber ?? matchTargetPrByCommit(fix.targetSha)
+      if (targetPr !== undefined)
+        fixForwardTargets.set(targetPr, pr.number)
+    }
   }
 
   const records: OutcomeRecord[] = []
@@ -224,17 +266,32 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
     }
   }
 
-  const rawComments = await ctx.gh.json<unknown>([
-    'api',
-    `${repoPath}/issues/comments?since=${encodeURIComponent(cutoffIso)}&per_page=100`,
-  ])
-  const dismissals = extractEvalDismissedSignals(rawComments)
+  const allComments: unknown[] = []
+  let commentsTruncated = false
+  for (let page = 1; page <= maxPages; page++) {
+    const rawComments = await ctx.gh.json<unknown>([
+      'api',
+      `${repoPath}/issues/comments?since=${encodeURIComponent(cutoffIso)}&per_page=100&page=${page}`,
+    ])
+    const pageItems = Array.isArray(rawComments) ? rawComments : []
+    allComments.push(...pageItems)
+    if (pageItems.length < 100)
+      break
+    if (page === maxPages)
+      commentsTruncated = true
+  }
+  const dismissals = extractEvalDismissedSignals(allComments)
+  const scanIncomplete = pullsTruncated || commentsTruncated
 
   const breaker = evaluateOutcomeCircuitBreaker(records)
   const funnel = computeDxFunnelMetrics(records)
 
   const needsAttention = breaker._tag !== 'Ok' || escapes.length > 0 || dismissals.length >= minDismissals
   if (!needsAttention) {
+    if (scanIncomplete) {
+      // Incomplete pagination must never close an active tracking issue as healthy.
+      return null
+    }
     return ctx.stateIssue
       ? {
           closeStateIssue: true,
@@ -265,13 +322,14 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
     prompt: [
       'Inspect `.pulld-context.json` for recent post-merge escapes (reverts, fix-forwards), circuit breaker status, and dismissed review findings.',
       'Identify concrete policy gaps in `.pulld.yaml` (such as missing `sensitivePaths`, `systemProfile.invariants`, or `highCostFailureModes`) or noisy rules in `REVIEW.md`.',
-      'Never recommend weakening protected paths or loosening safety floors without replay evidence.',
-      `Update the single tracking issue via \`upsert_issue\` with the exact marker \`<!-- pulld:state-data:${FINGERPRINT_MARKER_KEY}:${fingerprint} -->\` at the top, followed by: (1) the outer-loop health summary, (2) root causes for each escape or dismissal pattern, and (3) exact proposed \`.pulld.yaml\` or \`REVIEW.md\` rules verified against \`pulld eval run\`.`,
+      'Never recommend weakening protected paths or loosening safety floors without replay evidence for supported policy settings.',
+      `Update the single tracking issue via \`upsert_issue\` with the exact marker \`<!-- pulld:state-data:${FINGERPRINT_MARKER_KEY}:${fingerprint} -->\` at the top, followed by: (1) the outer-loop health summary, (2) root causes for each escape or dismissal pattern, and (3) exact proposed \`.pulld.yaml\` or \`REVIEW.md\` rules.`,
     ].join(' '),
     context: {
       windowDays,
       minDismissals,
       fingerprint,
+      scanIncomplete,
       healthMarkdown: renderOutcomeHealthSection(funnel, breaker),
       breaker: {
         status: breaker._tag,
@@ -297,8 +355,8 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
         htmlUrl: item.htmlUrl,
       })),
     },
-    ...(allowedTools.length > 0 ? { allowedTools } : {}),
-    allowedOutputs: ['upsert_issue', 'comment'],
+    allowedTools,
+    allowedOutputs: ['upsert_issue'],
     priority: 5,
   }
 }

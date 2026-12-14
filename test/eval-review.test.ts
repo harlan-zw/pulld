@@ -167,7 +167,7 @@ describe('eval-review automation and dismissal-aware fixtures', () => {
     if (!first || typeof first !== 'object' || !('prompt' in first))
       throw new Error('Expected active eval-review wake result')
 
-    expect(first.allowedOutputs).toEqual(['upsert_issue', 'comment'])
+    expect(first.allowedOutputs).toEqual(['upsert_issue'])
 
     const expectedFp = computeEvalReviewFingerprint({
       breakerTag: 'Tripped',
@@ -190,6 +190,97 @@ describe('eval-review automation and dismissal-aware fixtures', () => {
       ghJson,
     }))
     expect(second).toBeNull()
+  })
+
+  it('matches commit-SHA reverts, ignores cross-repo reverts, counts repeated dismissals across PRs, and refuses to close state issue on truncated scans', async () => {
+    const now = new Date().toISOString()
+    const mergeSha = '1234567890abcdef1234567890abcdef12345678'
+    const commitRevert = await evalReview(makeCtx({
+      ghJson: async (args) => {
+        const endpoint = args[1] ?? ''
+        if (endpoint.includes('/pulls?')) {
+          return [
+            {
+              number: 32,
+              title: 'Revert "fix: cross-repo"',
+              body: 'Reverts other/repo#30',
+              created_at: now,
+              updated_at: now,
+              merged_at: now,
+              auto_merge: null,
+              head: { sha: 'a'.repeat(40) },
+              merge_commit_sha: 'b'.repeat(40),
+            },
+            {
+              number: 31,
+              title: 'Revert "feat: router"',
+              body: `This reverts commit ${mergeSha}.`,
+              created_at: now,
+              updated_at: now,
+              merged_at: now,
+              auto_merge: null,
+              head: { sha: 'c'.repeat(40) },
+              merge_commit_sha: 'd'.repeat(40),
+            },
+            {
+              number: 30,
+              title: 'feat: router',
+              body: '',
+              created_at: now,
+              updated_at: now,
+              merged_at: now,
+              auto_merge: null,
+              head: { sha: 'e'.repeat(40) },
+              merge_commit_sha: mergeSha,
+            },
+          ]
+        }
+        return []
+      },
+    }))
+    expect(commitRevert).not.toBeNull()
+    if (!commitRevert || typeof commitRevert !== 'object' || !('prompt' in commitRevert))
+      throw new Error('Expected wake on commit-SHA revert')
+    const ctxObj = commitRevert.context as { escapes?: Array<{ prNumber: number, remedialPrNumber?: number }> }
+    expect(ctxObj.escapes).toEqual([expect.objectContaining({ prNumber: 30, remedialPrNumber: 31 })])
+
+    // Repeated dismissal of the same fingerprint on two different PRs counts as 2 signals.
+    const sameFp = 'f'.repeat(64)
+    const repeated = extractEvalDismissedSignals([
+      {
+        user: { login: 'github-actions[bot]' },
+        author_association: 'NONE',
+        issue_url: 'https://api.github.com/repos/acme/app/issues/40',
+        updated_at: now,
+        body: `<!-- pulld:dismissed:${sameFp} -->`,
+      },
+      {
+        user: { login: 'github-actions[bot]' },
+        author_association: 'NONE',
+        issue_url: 'https://api.github.com/repos/acme/app/issues/41',
+        updated_at: now,
+        body: `<!-- pulld:dismissed:${sameFp} -->`,
+      },
+    ])
+    expect(repeated).toHaveLength(2)
+
+    // Truncated comments pagination must not close an open state issue.
+    const fullPage = Array.from({ length: 100 }, (_, idx) => ({
+      id: idx + 1,
+      user: { login: 'alice' },
+      author_association: 'MEMBER',
+      body: 'normal comment',
+    }))
+    const truncated = await evalReview(makeCtx({
+      stateIssue: makeStateIssue('Existing open tracker'),
+      ghJson: async (args) => {
+        const endpoint = args[1] ?? ''
+        if (endpoint.includes('/pulls?'))
+          return []
+        return fullPage
+      },
+    }))
+    expect(truncated).toBeNull()
   })
 
   it('ignores untrusted dismissed comments in extractEvalDismissedSignals', () => {
