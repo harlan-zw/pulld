@@ -570,6 +570,9 @@ export async function publishPostReview(
   }
 
   // 3. Best-effort GraphQL auto-resolve of fixed or dismissed bot-owned inline threads.
+  // GitHub's resolveReviewThread mutation requires contents:write in addition to pull_requests:write
+  // for GitHub App installation tokens, so try contents_write first and fall back to review once
+  // for review-only installations that lack contents:write.
   let resolvedThreads = 0
   if (activeScopedFindings !== undefined && options.headSha && reviewThreadNodes !== undefined) {
     const activeFingerprints = new Set<string>(
@@ -577,6 +580,7 @@ export async function publishPostReview(
         .filter(finding => isBlockingFinding(finding) || isListedFollowUpFinding(finding))
         .map(finding => findingFingerprint(finding)),
     )
+    let resolveAccess: 'contents_write' | 'review' = 'contents_write'
     for (const rawThread of reviewThreadNodes) {
       const thread = githubObject(rawThread)
       if (!thread || thread.isResolved === true || typeof thread.id !== 'string' || thread.id.trim().length === 0)
@@ -592,7 +596,7 @@ export async function publishPostReview(
       if (threadFingerprints.length === 0 || threadFingerprints.some(fp => activeFingerprints.has(fp)))
         continue
 
-      if (githubId(firstComment.databaseId)) {
+      if (githubId(firstComment.databaseId) && !isResolvedFindingBody(firstComment.body)) {
         const resolvedBody = renderResolvedThreadBody(firstComment.body, options.headSha, options.repository)
         if (resolvedBody !== firstComment.body) {
           const patched = await github.request('review', `${repoPath}/pulls/comments/${firstComment.databaseId}`, {
@@ -606,12 +610,21 @@ export async function publishPostReview(
         }
       }
 
-      const resolved = await githubGraphql(
-        'review',
+      let resolved = await githubGraphql(
+        resolveAccess,
         RESOLVE_REVIEW_THREAD_MUTATION,
         { threadId: thread.id },
         signal,
       )
+      if (resolved._tag === 'Err' && resolveAccess === 'contents_write') {
+        resolveAccess = 'review'
+        resolved = await githubGraphql(
+          resolveAccess,
+          RESOLVE_REVIEW_THREAD_MUTATION,
+          { threadId: thread.id },
+          signal,
+        )
+      }
       if (resolved._tag === 'Ok')
         resolvedThreads++
       // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication.
