@@ -15,7 +15,6 @@ import {
   findingFingerprint,
   formatFindingMarker,
   formatOverviewMarker,
-  formatReviewFooter,
   hasRepairLineage,
   isListedFollowUpFinding,
   normalizeBranchRefName,
@@ -164,39 +163,6 @@ function deduplicateAiDisclosureLines(body: string): string {
   return kept.join('\n')
 }
 
-function applyFooterCommands(
-  renderedBody: string,
-  options: {
-    backend?: string
-    model?: string
-    runUrl?: string
-    policyUrl?: string
-    disclosure?: string
-    commands?: readonly string[]
-  },
-): string {
-  if (!options.commands || options.commands.length === 0)
-    return renderedBody
-  const baseFooter = formatReviewFooter({
-    ...(options.backend ? { backend: options.backend } : {}),
-    ...(options.model ? { model: options.model } : {}),
-    ...(options.runUrl ? { runUrl: options.runUrl } : {}),
-    ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
-    ...(options.disclosure ? { disclosure: options.disclosure } : {}),
-  })
-  const footerWithCommands = formatReviewFooter({
-    ...(options.backend ? { backend: options.backend } : {}),
-    ...(options.model ? { model: options.model } : {}),
-    ...(options.runUrl ? { runUrl: options.runUrl } : {}),
-    ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
-    ...(options.disclosure ? { disclosure: options.disclosure } : {}),
-    commands: options.commands,
-  })
-  if (footerWithCommands === baseFooter || !renderedBody.endsWith(baseFooter))
-    return renderedBody
-  return `${renderedBody.slice(0, renderedBody.length - baseFooter.length)}${footerWithCommands}`
-}
-
 function normalizeGraphqlAuthorLogin(author: Record<string, unknown> | null): string | undefined {
   if (!author || typeof author.login !== 'string')
     return undefined
@@ -316,7 +282,7 @@ export async function publishPostReview(
     ? options.baseRef.trim()
     : baseBranch
 
-  const renderedOverviewBody = scopedFindings !== undefined
+  const overviewBody = scopedFindings !== undefined
     ? renderCanonicalReviewComment({
         repository: options.repository,
         ...(options.reviewedBaseSha ? { reviewedBaseSha: options.reviewedBaseSha } : {}),
@@ -339,6 +305,9 @@ export async function publishPostReview(
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
         ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+        ...(options.commands ? { commands: options.commands } : {}),
+        ...(options.hideBranding === true ? { hideBranding: true } : {}),
+        ...(options.customFooter ? { customFooter: options.customFooter } : {}),
         ...(previousFixedSummaries ? { previousFixedSummaries } : {}),
         showControls: options.showControls ?? true,
         ...(dismissed ? { dismissedFingerprints: dismissed } : {}),
@@ -365,16 +334,11 @@ export async function publishPostReview(
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
         ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+        ...(options.commands ? { commands: options.commands } : {}),
+        ...(options.hideBranding === true ? { hideBranding: true } : {}),
+        ...(options.customFooter ? { customFooter: options.customFooter } : {}),
         ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
       })
-  const overviewBody = applyFooterCommands(renderedOverviewBody, {
-    ...(options.backend ? { backend: options.backend } : {}),
-    ...(options.model ? { model: options.model } : {}),
-    ...(options.runUrl ? { runUrl: options.runUrl } : {}),
-    ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
-    ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
-    ...(options.commands ? { commands: options.commands } : {}),
-  })
 
   let overviewId = 0
   let overviewUrl: string | undefined

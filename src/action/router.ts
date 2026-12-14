@@ -38,7 +38,7 @@ export const ZERO_TOUCH_EVENTS = new Set([
   'check_run',
 ])
 
-export const DEFAULT_AUTO_MERGE_LABEL = 'harlan-agent-auto-merge'
+export const DEFAULT_AUTO_MERGE_LABEL = 'pulld:auto-merge'
 
 export type GovernanceCiStatus = 'passed' | 'failed' | 'pending'
 

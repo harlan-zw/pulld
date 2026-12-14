@@ -109,6 +109,7 @@ import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls, renderWorkingReviewComment } from './interactive-controls.ts'
+import { resolvePulldLicense } from './license.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -127,6 +128,7 @@ import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
 import { evaluateCveDependencyFastTrack, mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
+import { createProgressProjector, DEFAULT_PROGRESS_MIN_INTERVAL_MS } from './progress.ts'
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
@@ -275,6 +277,14 @@ export interface RunActionOptions {
   eventPayload?: JsonObject
   runUrl?: string
   aiPolicyUrl?: string
+  /** Optional offline Ed25519 white-label license key (`PULLD_LICENSE_KEY`). */
+  licenseKey?: string
+  /** Optional Ed25519 public key PEM override for verifying `licenseKey` in tests or private deployments. */
+  licensePublicKeyPem?: string
+  /** Minimum interval between live PR progress status updates in milliseconds (default 8000ms). */
+  progressMinIntervalMs?: number
+  /** Optional clock override for live progress projection (defaults to `Date.now`). */
+  progressNow?: () => number
   automationScript?: string
   routine?: string
   protectedPaths?: readonly string[]
@@ -2590,6 +2600,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
   let workingCommentId: number | undefined
+  let activeWorkingRunMarker: string | undefined
   let checkRunId: number | undefined
   let dismissedFingerprints: Set<string> = new Set()
   let incrementalDiffText: string | undefined
@@ -2808,9 +2819,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
 
+    const workingRunMarker = `<!-- pulld:working-run:${options.headSha.trim().slice(0, 12)}:${randomUUID().slice(0, 8)} -->`
+    const injectWorkingRunMarker = (body: string): string => {
+      const nl = body.indexOf('\n')
+      return nl === -1 ? `${body}\n${workingRunMarker}` : `${body.slice(0, nl)}\n${workingRunMarker}${body.slice(nl)}`
+    }
+
     await reviewLabels?.set('pulld:working')
     if (effectivePostWorkingComment && !options.dryRun) {
-      const workingBody = renderWorkingReviewComment({
+      const workingBody = injectWorkingRunMarker(renderWorkingReviewComment({
         repository: options.repository,
         headSha: options.headSha,
         ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -2820,7 +2837,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
         ...(previousHeadline ? { previousHeadline } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
-      })
+      }))
       if (existingOverview) {
         const patched = await githubRest('comment', `${repoPath}/issues/comments/${existingOverview.id}`, {
           method: 'PATCH',
@@ -2870,12 +2887,35 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         log(`[pulld] system: Warning: failed to create Check Run "pulld / review": ${createdCheck.error.message}`)
       }
     }
+
+    // Preserve active working-run marker so live progress updates stay scoped to this head/run.
+    activeWorkingRunMarker = workingRunMarker
   }
 
-  const updateWorkingCommentStatus = async (statusText: string): Promise<void> => {
-    if (workingCommentId === undefined || effectivePrNumber === undefined)
+  let workingCommentSuperseded = false
+
+  const updateWorkingCommentStatus = async (
+    statusText: string,
+    opts?: { scopedLiveProgress?: boolean },
+  ): Promise<void> => {
+    if (workingCommentId === undefined || effectivePrNumber === undefined || workingCommentSuperseded)
       return
-    const statusBody = renderWorkingStatusComment({
+    if (opts?.scopedLiveProgress && activeWorkingRunMarker) {
+      const currentComment = await githubRest('comment', `${repoPath}/issues/comments/${workingCommentId}`, {
+        method: 'GET',
+      })
+      if (currentComment._tag === 'Err') {
+        log(`[pulld] system: Warning: skipped live progress update (could not verify current status comment): ${currentComment.error.message}`)
+        return
+      }
+      const liveObj = githubObject(currentComment.value.data)
+      const liveBody = typeof liveObj?.body === 'string' ? liveObj.body : ''
+      if (!liveBody.includes(activeWorkingRunMarker)) {
+        workingCommentSuperseded = true
+        return
+      }
+    }
+    const rawStatusBody = renderWorkingStatusComment({
       prNumber: effectivePrNumber,
       statusText,
       ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -2885,6 +2925,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
       ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
     })
+    const statusBody = opts?.scopedLiveProgress && activeWorkingRunMarker
+      ? (() => {
+          const nl = rawStatusBody.indexOf('\n')
+          return nl === -1
+            ? `${rawStatusBody}\n${activeWorkingRunMarker}`
+            : `${rawStatusBody.slice(0, nl)}\n${activeWorkingRunMarker}${rawStatusBody.slice(nl)}`
+        })()
+      : rawStatusBody
     const patched = await githubRest('comment', `${repoPath}/issues/comments/${workingCommentId}`, {
       method: 'PATCH',
       body: { body: statusBody },
@@ -2893,7 +2941,54 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       log(`[pulld] system: Warning: failed to update status comment: ${patched.error.message}`)
   }
 
+  const updateInProgressCheckRun = async (statusLine: string): Promise<void> => {
+    if (checkRunId === undefined || !derivedAppAuth || options.dryRun || workingCommentSuperseded)
+      return
+    const patched = await githubRest('check', `${repoPath}/check-runs/${checkRunId}`, {
+      method: 'PATCH',
+      body: {
+        status: 'in_progress',
+        ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
+        output: {
+          title: 'Reviewing pull request',
+          summary: statusLine,
+        },
+      },
+    })
+    if (patched._tag === 'Err')
+      log(`[pulld] system: Warning: failed to update Check Run "pulld / review": ${patched.error.message}`)
+  }
+
+  const progressNow = options.progressNow ?? (() => Date.now())
+  const progressProjector = !options.dryRun && (workingCommentId !== undefined || (checkRunId !== undefined && derivedAppAuth !== undefined))
+    ? createProgressProjector({
+        minIntervalMs: options.progressMinIntervalMs ?? DEFAULT_PROGRESS_MIN_INTERVAL_MS,
+        now: progressNow,
+        // Initial working comment / check run was just posted; wait one full interval before patching again.
+        initialLastEmitAtMs: progressNow(),
+        onEmit: async (payload) => {
+          await updateWorkingCommentStatus(payload.workingStatusText, { scopedLiveProgress: true })
+          await updateInProgressCheckRun(payload.statusLine)
+        },
+        onError: (error) => {
+          const msg = error instanceof Error ? error.message : String(error)
+          log(`[pulld] system: Warning: failed to project live progress: ${msg}`)
+        },
+      })
+    : undefined
+
+  const resolvedLicense = resolvePulldLicense({
+    ...(options.licenseKey ? { envKey: options.licenseKey } : {}),
+    ...(repoConfig.licenseKey ? { repoConfigKey: repoConfig.licenseKey } : {}),
+    ...(options.licensePublicKeyPem ? { publicKeyPem: options.licensePublicKeyPem } : {}),
+  })
+  if (options.licenseKey)
+    addActionPrivateDetail(options.licenseKey)
+  if (repoConfig.licenseKey)
+    addActionPrivateDetail(repoConfig.licenseKey)
+
   const completeCheckRun = async (conclusion: 'success' | 'neutral' | 'failure', title: string, summary: string): Promise<boolean> => {
+    await progressProjector?.stop()
     if (checkRunId === undefined || !derivedAppAuth)
       return true
     const telemetryParts: string[] = []
@@ -2942,6 +3037,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     summary: string,
     conclusion: 'neutral' | 'failure' = 'neutral',
   ): Promise<void> => {
+    await progressProjector?.stop()
     await updateWorkingCommentStatus(statusText)
     await completeCheckRun(conclusion, checkTitle, summary)
     await reviewLabels?.set(null)
@@ -3556,6 +3652,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return
     }
     toolCallCount += 1
+    progressProjector?.recordToolCall()
 
     const toolGithubToken = await resolveToolGithubToken()
     const toolBwrap = await resolveSessionBwrapAvailable()
@@ -3925,6 +4022,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         if (verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable === undefined)
           sessionBwrapAvailable = await probeBwrapAvailable()
         log(`[pulld] system: Running verify round ${round}${safeLabel}: ${verifyCommand}`)
+        progressProjector?.transition('verify_round', { verifyRound: round })
         workspaceHasRunVerify = true
         outcome = await withWorkspaceLock(() => verifyExecutor({
           round,
@@ -4023,6 +4121,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const handleEvent = async (event: JobEvent): Promise<void> => {
     switch (event.type) {
       case 'job.queued':
+        progressProjector?.ingestEvent(event)
         log(`[pulld] system: Queued job ${event.jobId} for ${event.repo} (${event.trustTier}).`)
         break
 
@@ -4030,11 +4129,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         claimed = true
         backend = event.backend
         model = event.model
+        progressProjector?.ingestEvent(event)
         log(`[pulld] system: Claimed by daemon ${event.daemonId} using ${event.backend}${event.model ? ` (${event.model})` : ''}.`)
         break
 
       case 'agent.log': {
         claimed = true
+        progressProjector?.ingestEvent(event)
         const scrubbedSummary = scrubToolText(event.summary, currentScrubOpts())
         if (agentTrace.length < MAX_AGENT_TRACE_ENTRIES) {
           const cleaned = cleanAgentTraceEntry({ stream: event.stream, summary: scrubbedSummary })
@@ -4111,12 +4212,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
       case 'job.verify_result':
         claimed = true
+        progressProjector?.ingestEvent(event)
         log(`[pulld] system: Verify round ${event.round} result recorded (${event.passed ? 'passed' : 'failed'}).`)
         break
 
       case 'job.completed':
         claimed = true
         await flushPendingVerify()
+        progressProjector?.ingestEvent(event)
         terminalStatus = event.status
         terminalMessage = event.message
         terminalUsage = event.usage
@@ -4598,6 +4701,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       else {
         log(`[pulld] system: Running dedicated security pass (${pendingSecurityPass.reasons.join(', ')})...`)
+        progressProjector?.transition('security_pass')
         const securityExpectedBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
         const securityRes = await runAction({
           relayUrl: options.relayUrl,
@@ -4700,6 +4804,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     // other publication and withhold all post_review and enable_auto_merge outputs.
     if (securityPassIncompleteReason) {
       postReviewProposal = undefined
+      await progressProjector?.stop()
       if (workingCommentId !== undefined) {
         await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
         securityFailureStatusUpdated = true
@@ -4799,6 +4904,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       enforceIncompleteReason = enforceIncompleteReason ?? governance.incompleteEnforceEvidenceReason
       log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
       postReviewProposal = undefined
+      await progressProjector?.stop()
       if (workingCommentId !== undefined) {
         await updateWorkingCommentStatus(`🔴 **Review incomplete** · ${enforceIncompleteReason}`)
         enforceFailureStatusUpdated = true
@@ -4979,6 +5085,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return { mode: 'observe', floor: floorTag, shadow: shadowTag, delta }
     })()
 
+    await progressProjector?.stop()
     const publisherBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
     const buildPublisher = (extra: {
       riskFlag?: ReviewRiskFlag
@@ -4996,6 +5103,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.githubToken ? { token: options.githubToken } : {}),
         ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
         ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
+        ...(resolvedLicense.valid ? { hideBranding: true } : {}),
+        ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
         ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
         ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
         ...(stateKey ? { allowedStateKey: stateKey } : {}),
@@ -5269,6 +5378,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       log(`[pulld] system: Skipping automatic repair: ${autoRepairHandoff.reason}`)
     }
   }
+
+  await progressProjector?.stop()
 
   if (finalStatus === 'succeeded') {
     const postReviewPublished = published.some(item => item.type === 'post_review')
@@ -6021,6 +6132,8 @@ export async function runActionFromEnv(
   const runId = env.GITHUB_RUN_ID?.trim()
   const runUrl = overrides.runUrl ?? (serverUrl && repository.trim() && runId ? `${serverUrl}/${repository.trim()}/actions/runs/${runId}` : undefined)
   const aiPolicyUrl = overrides.aiPolicyUrl ?? (env.INPUT_AI_POLICY_URL?.trim() || env.PULLD_AI_POLICY_URL?.trim() || undefined)
+  const licenseKey = overrides.licenseKey ?? (env.INPUT_LICENSE_KEY?.trim() || env.PULLD_LICENSE_KEY?.trim() || undefined)
+  const licensePublicKeyPem = overrides.licensePublicKeyPem ?? (env.PULLD_LICENSE_PUBLIC_KEY?.trim() || undefined)
 
   let priority = overrides.priority
   const rawPriority = env.INPUT_PRIORITY?.trim()
@@ -6146,6 +6259,8 @@ export async function runActionFromEnv(
     ...(eventPayload ? { eventPayload } : {}),
     ...(runUrl ? { runUrl } : {}),
     ...(aiPolicyUrl ? { aiPolicyUrl } : {}),
+    ...(licenseKey ? { licenseKey } : {}),
+    ...(licensePublicKeyPem ? { licensePublicKeyPem } : {}),
     ...(automationScript ? { automationScript } : {}),
     ...(routine ? { routine } : {}),
     ...(baseRef ? { baseRef } : {}),

@@ -73,6 +73,10 @@ export interface SafePublisherOptions {
   showControls?: boolean
   /** Optional accepted `@pulld` commands rendered in the review comment footer. */
   commands?: readonly string[]
+  /** Suppresses the default pulldemon attribution footer when a valid offline white-label license is active. */
+  hideBranding?: boolean
+  /** Replaces the default pulldemon attribution footer when provided by a valid offline white-label license. */
+  customFooter?: string
   /** Optional risk flag displayed in canonical PR overview headlines when zero blocking findings exist. */
   riskFlag?: ReviewRiskFlag
   /** Optional score breakdown rendered in a collapsed `<details>` block above the review comment footer. */
