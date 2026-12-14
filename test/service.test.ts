@@ -246,12 +246,16 @@ describe('pulld service builders and security invariants', () => {
     expect(unit).not.toContain('.git-credentials')
     expect(unit).not.toContain('.gnupg')
 
-    // Explicitly reject every forbidden credential directory if passed to renderSystemdService
+    // Explicitly reject every forbidden credential directory, secret file, and ancestor directory
     const forbiddenPaths = [
       '/home/alice/.ssh',
       '/home/alice/.ssh/id_ed25519',
       '/home/alice/.aws',
+      '/home/alice/.config',
       '/home/alice/.config/gh',
+      '/home/alice/.config/pulld',
+      '/home/alice/.config/pulld/daemon.env',
+      '/home/alice/.config/pulld/e2ee.key',
       '/home/alice/.git-credentials',
       '/home/alice/.gnupg',
       '/home/alice/.netrc',
@@ -271,6 +275,25 @@ describe('pulld service builders and security invariants', () => {
       expect(rejected._tag).toBe('Err')
       if (rejected._tag === 'Err')
         expect(rejected.error._tag).toBe('Authorization')
+    }
+
+    // Sibling config directories (e.g. ~/.config/opencode) remain allowed
+    expect(isForbiddenServiceMount('/home/alice/.config/opencode', '/home/alice')).toBe(false)
+    expect(isForbiddenServiceMount('/home/alice/.local/state/pulld', '/home/alice')).toBe(false)
+
+    // Mounting ~/.config or ~/.config/pulld as stateDir is also blocked
+    for (const forbiddenState of ['/home/alice/.config', '/home/alice/.config/pulld']) {
+      const rejectedState = renderSystemdService({
+        homeDir: '/home/alice',
+        nodeBin: '/usr/bin/node',
+        pulldBin: '/usr/bin/pulld',
+        profilePath: '/home/alice/.config/pulld/profile.yaml',
+        stateDir: forbiddenState,
+        useBwrap: true,
+      })
+      expect(rejectedState._tag).toBe('Err')
+      if (rejectedState._tag === 'Err')
+        expect(rejectedState.error._tag).toBe('Authorization')
     }
 
     const catchupService = renderSystemdCatchupService({

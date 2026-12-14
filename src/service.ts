@@ -44,6 +44,8 @@ export const FORBIDDEN_SERVICE_MOUNT_SUFFIXES: readonly string[] = [
   '.ssh',
   '.aws',
   '.config/gh',
+  '.config/pulld/daemon.env',
+  '.config/pulld/e2ee.key',
   '.git-credentials',
   '.gnupg',
   '.netrc',
@@ -236,8 +238,9 @@ function validateSafeEnvPathVar(rawPath: string): Result<string, TaskFailure> {
 }
 
 /**
- * Returns true if `candidatePath` points to or inside a forbidden host credential directory
- * (`.ssh`, `.aws`, `.config/gh`, `.git-credentials`, `.gnupg`, `.netrc`, `.gitconfig`)
+ * Returns true if `candidatePath` points to, is inside, or is an ancestor of a forbidden host
+ * credential path (`.ssh`, `.aws`, `.config/gh`, `.config/pulld/daemon.env`,
+ * `.config/pulld/e2ee.key`, `.git-credentials`, `.gnupg`, `.netrc`, `.gitconfig`)
  * or a broad root/home directory.
  */
 export function isForbiddenServiceMount(candidatePath: string, homeDir: string): boolean {
@@ -249,8 +252,13 @@ export function isForbiddenServiceMount(candidatePath: string, homeDir: string):
     return true
   for (const suffix of FORBIDDEN_SERVICE_MOUNT_SUFFIXES) {
     const forbiddenHomeTarget = normalizePosixPath(`${normalizedHome}/${suffix}`)
-    if (normalized === forbiddenHomeTarget || normalized.startsWith(`${forbiddenHomeTarget}/`))
+    if (
+      normalized === forbiddenHomeTarget
+      || normalized.startsWith(`${forbiddenHomeTarget}/`)
+      || forbiddenHomeTarget.startsWith(`${normalized}/`)
+    ) {
       return true
+    }
     if (normalized.endsWith(`/${suffix}`) || normalized.includes(`/${suffix}/`))
       return true
   }
