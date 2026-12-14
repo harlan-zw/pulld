@@ -23,6 +23,7 @@ Its restriction of workflow to GitHub Actions does not govern Pulld workflows.
 | Repository policy | Operator | Limits the capabilities available to workflows | repository policy |
 | Publication | GitHub adapter | Records a desired GitHub change and its confirmed result | internal only |
 | Review finding | Review preset | Evidence-backed concern attached to reviewed code | finding |
+| Monitor | Repository configuration | Scheduled or post-release zero-token gate that wakes an agent on regression or failure | monitor |
 
 ```mermaid
 flowchart LR
@@ -90,6 +91,12 @@ Avoid approval as a synonym. A human approval authorizes one specific action.
 The adapter that runs an agent turn and returns typed results and usage.
 A workflow run may use different providers across tasks.
 Avoid model as a replacement noun. A provider can offer several models.
+
+### Monitor
+
+A scheduled or post-release zero-token gate that wakes an agent only on regression or failure to open one verified fix pull request.
+Built-in monitors run with `GH_TOKEN` only.
+External monitors plug into `monitors.yml@v0` with `script:` and runner-scoped `tool-secrets:`.
 
 ## Banned
 

@@ -9,6 +9,7 @@ import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   evaluateBuiltInRoutineGate,
+  getDefaultMonitorAllowedTools,
   loadRepoToolModule,
   MAX_AUTOMATION_GH_JSON_OUTPUT_BYTES,
   MAX_AUTOMATION_GH_OUTPUT_BYTES,
@@ -1285,5 +1286,25 @@ describe('evaluateBuiltInRoutineGate', () => {
       failedRuns: [],
       openPullRequests: [],
     })).toBeNull()
+  })
+
+  it('exposes package-release-notes in default allowed tools for dependency-updates', () => {
+    expect(getDefaultMonitorAllowedTools('dependency-updates')).toEqual([
+      'pr-list',
+      'deps-outdated',
+      'package-release-notes',
+    ])
+    expect(getDefaultMonitorAllowedTools('ci-review')).toEqual([
+      'ci-run-log',
+      'issue-get',
+      'pr-list',
+    ])
+    expect(getDefaultMonitorAllowedTools('eval-review')).toEqual([
+      'pr-list',
+      'issue-get',
+    ])
+    expect(getDefaultMonitorAllowedTools('security-audit')).toContain('gh-security-alert')
+    expect(getDefaultMonitorAllowedTools('security-audit')).toContain('package-release-notes')
+    expect(getDefaultMonitorAllowedTools('unknown-monitor')).toBeUndefined()
   })
 })

@@ -22,7 +22,7 @@ Canonical user-visible copy for `pulldemon.*`.
 - **Sandbox:** `Untrusted PRs never touch your host.`
 - **Policy:** `Pull requests cannot weaken their own rules.`
 - **Providers:** `Use the CLIs you already pay for.` (muted line: `(Skip the per-seat PR bot.)`)
-- **Automations:** `Built-in routines. Zero tokens on clean runs.`
+- **Monitors:** `Built-in monitors. Zero tokens on clean runs.`
 
 ## Register Split
 
