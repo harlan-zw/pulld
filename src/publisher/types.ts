@@ -49,6 +49,8 @@ export interface SafePublisherOptions {
   policyUrl?: string
   /** Allowed GitHub author logins for `update_pr` PR conformance edits (required when publishing `update_pr`). */
   allowedPrConformanceAuthors?: readonly string[]
+  /** When true, also allows `update_pr` on Pulld-owned patch PRs verified via dedicated bot identity and branch-bound patch marker. */
+  allowImplicitOwnedPatchPrConformance?: boolean
   idempotencyKey?: string
   jobId?: string
   /** Whether post_review is allowed to emit event: 'APPROVE' (default false; clamped to COMMENT). */
@@ -71,6 +73,10 @@ export interface SafePublisherOptions {
   showControls?: boolean
   /** Optional accepted `@pulld` commands rendered in the review comment footer. */
   commands?: readonly string[]
+  /** Suppresses the default pulldemon attribution footer when a valid offline white-label license is active. */
+  hideBranding?: boolean
+  /** Replaces the default pulldemon attribution footer when provided by a valid offline white-label license. */
+  customFooter?: string
   /** Optional risk flag displayed in canonical PR overview headlines when zero blocking findings exist. */
   riskFlag?: ReviewRiskFlag
   /** Optional score breakdown rendered in a collapsed `<details>` block above the review comment footer. */
@@ -191,11 +197,13 @@ export function isTrustedStateAuthor(
   return isTrustedBotAuthor(item, options)
 }
 
+const AI_DISCLOSURE_BLOCKQUOTE_PATTERN = /^\s*>\s*🤖\s*AI disclosure:/im
+
 function formatSubtleDisclosure(disclosure: string): string {
   const trimmed = disclosure.trim()
   if (!trimmed)
     return ''
-  if (/^<sub\b[^>]*>[\s\S]*<\/sub>$/i.test(trimmed))
+  if (/^<sub\b[^>]*>[\s\S]*<\/sub>$/i.test(trimmed) || AI_DISCLOSURE_BLOCKQUOTE_PATTERN.test(trimmed))
     return trimmed
   return `<sub>${trimmed}</sub>`
 }
@@ -204,7 +212,12 @@ export function decorateBody(body: string, markers: readonly (string | undefined
   const parts: string[] = [body.trimEnd()]
   const rawDisclosure = disclosure?.trim()
   const formattedDisclosure = rawDisclosure ? formatSubtleDisclosure(rawDisclosure) : ''
-  if (formattedDisclosure && rawDisclosure && !body.includes(rawDisclosure) && !body.includes(formattedDisclosure))
+  const alreadyHasAiDisclosure = Boolean(
+    rawDisclosure
+    && AI_DISCLOSURE_BLOCKQUOTE_PATTERN.test(rawDisclosure)
+    && AI_DISCLOSURE_BLOCKQUOTE_PATTERN.test(body),
+  )
+  if (formattedDisclosure && rawDisclosure && !alreadyHasAiDisclosure && !body.includes(rawDisclosure) && !body.includes(formattedDisclosure))
     parts.push(formattedDisclosure)
   const seen = new Set<string>()
   for (const marker of markers) {

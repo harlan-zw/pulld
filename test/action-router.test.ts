@@ -247,7 +247,7 @@ describe('check_run.rerequested routing', () => {
   })
 })
 
-describe('real CI status and harlan-agent-auto-merge governance', () => {
+describe('real CI status and pulld:auto-merge governance', () => {
   const containedFloor = evaluateMergeRiskFloor([
     { path: 'src/util.ts', status: 'modified', additions: 8, deletions: 2, previousFilename: null },
     { path: 'test/util.test.ts', status: 'modified', additions: 12, deletions: 0, previousFilename: null },
@@ -401,7 +401,8 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
     expect(pendingEnforced.autoMergeAllowed).toBe(true)
   })
 
-  it('enforces real ciStatus and harlan-agent-auto-merge per-PR opt-in with strict safety fences', () => {
+  it('enforces real ciStatus and pulld:auto-merge per-PR opt-in with strict safety fences', () => {
+    expect(DEFAULT_AUTO_MERGE_LABEL).toBe('pulld:auto-merge')
     const repoDisabledConfig = { ...defaultRepoPulldConfig(), autoMerge: false }
 
     // Repo autoMerge: false blocks without opt-in label
@@ -417,7 +418,7 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
     expect(withoutLabel.autoMergeAllowed).toBe(false)
     expect(withoutLabel.autoMergeOptIn).toBe(false)
 
-    // PR with harlan-agent-auto-merge qualifies when safe and CI passed
+    // PR with pulld:auto-merge qualifies when safe and CI passed
     const withLabelPassed = evaluatePostReviewGovernance({
       postReview: cleanReview,
       floor: containedFloor,
@@ -430,7 +431,32 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
     expect(withLabelPassed.autoMergeAllowed).toBe(true)
     expect(withLabelPassed.autoMergeOptIn).toBe(true)
 
-    // Failed CI blocks auto-merge even with harlan-agent-auto-merge label
+    // Custom labels.autoMerge override in .pulld.yaml overrides the default label cleanly
+    const customLabelConfig = { ...repoDisabledConfig, autoMergeLabel: 'team:ship-it' }
+    const withCustomLabel = evaluatePostReviewGovernance({
+      postReview: cleanReview,
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: customLabelConfig,
+      ciStatus: 'passed',
+      prLabels: ['team:ship-it'],
+    })
+    expect(withCustomLabel.autoMergeAllowed).toBe(true)
+    expect(withCustomLabel.autoMergeOptIn).toBe(true)
+    const withDefaultOnly = evaluatePostReviewGovernance({
+      postReview: cleanReview,
+      floor: containedFloor,
+      trustTier: 'trusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: customLabelConfig,
+      ciStatus: 'passed',
+      prLabels: [DEFAULT_AUTO_MERGE_LABEL],
+    })
+    expect(withDefaultOnly.autoMergeAllowed).toBe(false)
+    expect(withDefaultOnly.autoMergeOptIn).toBe(false)
+
+    // Failed CI blocks auto-merge even with pulld:auto-merge label
     const failedCi = evaluatePostReviewGovernance({
       postReview: cleanReview,
       floor: containedFloor,
@@ -477,7 +503,7 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
     })
     expect(pendingEnforced.autoMergeAllowed).toBe(true)
 
-    // Sensitive paths still block even with harlan-agent-auto-merge label
+    // Sensitive paths still block even with pulld:auto-merge label
     expect(evaluatePostReviewGovernance({
       postReview: cleanReview,
       floor: sensitiveFloor,
@@ -488,7 +514,7 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
       prLabels: [DEFAULT_AUTO_MERGE_LABEL],
     }).autoMergeAllowed).toBe(false)
 
-    // Protected paths still block even with harlan-agent-auto-merge label
+    // Protected paths still block even with pulld:auto-merge label
     expect(evaluatePostReviewGovernance({
       postReview: cleanReview,
       floor: protectedFloor,
@@ -499,7 +525,7 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
       prLabels: [DEFAULT_AUTO_MERGE_LABEL],
     }).autoMergeAllowed).toBe(false)
 
-    // Untrusted/fork PRs still block even with harlan-agent-auto-merge label
+    // Untrusted/fork PRs still block even with pulld:auto-merge label
     expect(evaluatePostReviewGovernance({
       postReview: cleanReview,
       floor: containedFloor,
@@ -510,7 +536,7 @@ describe('real CI status and harlan-agent-auto-merge governance', () => {
       prLabels: [DEFAULT_AUTO_MERGE_LABEL],
     }).autoMergeAllowed).toBe(false)
 
-    // Blocking findings still block even with harlan-agent-auto-merge label
+    // Blocking findings still block even with pulld:auto-merge label
     expect(evaluatePostReviewGovernance({
       postReview: {
         ...cleanReview,

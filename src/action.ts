@@ -109,11 +109,18 @@ import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls, renderWorkingReviewComment } from './interactive-controls.ts'
+import { resolvePulldLicense } from './license.ts'
 import {
   checkPrConformance,
+  DISCLOSURE_LINE_PATTERN,
+  fetchCommunityProfilePrTemplate,
   formatPrConformancePromptInstructions,
+  formatPrPatchDisclosure,
+  formatPrPatchPromptInstructions,
   isPrConformanceAuthorAllowed,
   loadRepoPrTemplate,
+  PR_CONFORMANCE_DEFAULT_TEMPLATE,
+  resolvePrConformanceAuthors,
 } from './pr-conformance.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
@@ -121,6 +128,7 @@ import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
 import { evaluateCveDependencyFastTrack, mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
+import { createProgressProjector, DEFAULT_PROGRESS_MIN_INTERVAL_MS } from './progress.ts'
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
@@ -269,6 +277,14 @@ export interface RunActionOptions {
   eventPayload?: JsonObject
   runUrl?: string
   aiPolicyUrl?: string
+  /** Optional offline Ed25519 white-label license key (`PULLD_LICENSE_KEY`). */
+  licenseKey?: string
+  /** Optional Ed25519 public key PEM override for verifying `licenseKey` in tests or private deployments. */
+  licensePublicKeyPem?: string
+  /** Minimum interval between live PR progress status updates in milliseconds (default 8000ms). */
+  progressMinIntervalMs?: number
+  /** Optional clock override for live progress projection (defaults to `Date.now`). */
+  progressNow?: () => number
   automationScript?: string
   routine?: string
   protectedPaths?: readonly string[]
@@ -774,7 +790,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   })
   const githubRest = githubHelper.request
 
+  const isDedicatedBotLogin = (login: string): boolean => {
+    const normalized = login.trim().toLowerCase()
+    return normalized.endsWith('[bot]') && normalized !== 'github-actions[bot]'
+  }
   let resolvedIdentity: PublisherIdentity | undefined = options.identity
+  let resolvedIdentityIsVerifiedBot = Boolean(
+    options.identity?.actorLogin && isDedicatedBotLogin(options.identity.actorLogin),
+  )
   let botIdentityLookupAttempted = false
   const ensureBotIdentityResolved = async (): Promise<void> => {
     if (botIdentityLookupAttempted)
@@ -794,6 +817,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(resolvedIdentity ?? {}),
             actorLogin,
           }
+          resolvedIdentityIsVerifiedBot = isDedicatedBotLogin(actorLogin)
         }
       }
       return
@@ -809,6 +833,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(options.identity ?? {}),
           actorLogin: login,
         }
+        resolvedIdentityIsVerifiedBot = userObj?.type === 'Bot' && isDedicatedBotLogin(login)
       }
     }
     // Best-effort: GITHUB_TOKEN installation tokens cannot call /user and default to github-actions[bot].
@@ -1954,6 +1979,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let verifiedReviewInputs = false
   let effectiveModelTier: ModelTier | undefined
   let allowedPrConformanceAuthors: readonly string[] | undefined
+  let allowImplicitOwnedPatchPrConformance = false
   const agentTrace: AgentTraceEntry[] = []
   let agentTraceBytes = 0
   const isPrPreFlight = trigger === 'pr_review'
@@ -2366,8 +2392,49 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
-  // Owner-only PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, non-break-glass, and non-conforming.
+  const prConformanceOptions = typeof repoConfig.prConformance === 'object' && repoConfig.prConformance !== null
+    ? repoConfig.prConformance
+    : undefined
+  const templateBaseRef = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha ?? effectivePolicyBaseRef ?? options.baseRef
+  const loadLocalPrTemplatePinned = async (): Promise<string | null> => {
+    if (!options.workspaceDir)
+      return null
+    // On PR jobs, never fall back to reading an unpinned PR head checkout template.
+    if (isPrPreFlight && !templateBaseRef)
+      return null
+    return loadRepoPrTemplate(options.workspaceDir, templateBaseRef, prConformanceOptions?.template)
+  }
+  let resolvedPrTemplateText: string | null | undefined
+  const resolveEffectivePrTemplateText = async (): Promise<string | null> => {
+    if (resolvedPrTemplateText !== undefined)
+      return resolvedPrTemplateText
+    const localTemplate = await loadLocalPrTemplatePinned()
+    if (localTemplate !== null) {
+      resolvedPrTemplateText = localTemplate
+      return localTemplate
+    }
+    if (hasGitHubAuth) {
+      const communityTemplate = await fetchCommunityProfilePrTemplate({
+        owner: parsedRepo.value.owner,
+        repo: parsedRepo.value.name,
+        ...(options.githubApiUrl ? { apiBaseUrl: options.githubApiUrl } : {}),
+        request: async (apiPath) => {
+          const res = await githubRest('read', apiPath)
+          return res._tag === 'Ok' ? { ok: true, data: res.value.data } : { ok: false }
+        },
+      })
+      if (communityTemplate !== null) {
+        resolvedPrTemplateText = communityTemplate
+        return communityTemplate
+      }
+    }
+    resolvedPrTemplateText = null
+    return null
+  }
+
+  // Owner/bot PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, non-break-glass, and non-conforming.
   if (trigger === 'pr_review' && trustTier === 'trusted' && effectivePrNumber !== undefined && repoConfig.prConformance && !breakGlassRelaxNonEssential) {
+    await ensureBotIdentityResolved()
     const payloadPrUser = githubObject(payloadPr?.user)
     let prAuthor = typeof payloadPrUser?.login === 'string' && payloadPrUser.login.trim().length > 0
       ? payloadPrUser.login.trim()
@@ -2384,19 +2451,33 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         : typeof effectiveContextJson?.prBody === 'string'
           ? effectiveContextJson.prBody
           : undefined
-    const payloadHeadRepo = githubObject(githubObject(payloadPr?.head)?.repo)
+    const payloadPrHead = githubObject(payloadPr?.head)
+    const payloadHeadRepo = githubObject(payloadPrHead?.repo)
     const payloadHeadFullName = typeof payloadHeadRepo?.full_name === 'string' ? payloadHeadRepo.full_name.trim() : ''
+    let prHeadRef = typeof payloadPrHead?.ref === 'string' && payloadPrHead.ref.trim().length > 0
+      ? payloadPrHead.ref.trim()
+      : undefined
+    let prRecordForOwnership: Record<string, unknown> | undefined = payloadPr ?? undefined
     let isForkPr = payloadHeadFullName.length > 0 && payloadHeadFullName.toLowerCase() !== options.repository.toLowerCase()
 
-    if (!isForkPr && hasGitHubAuth && (prAuthor === undefined || prTitle === undefined || prBody === undefined)) {
+    const needsBotOwnershipMeta = Boolean(
+      prAuthor
+      && isDedicatedBotLogin(prAuthor)
+      && (prHeadRef === undefined || typeof payloadPrHead?.sha !== 'string'),
+    )
+    if (!isForkPr && hasGitHubAuth && (prAuthor === undefined || prTitle === undefined || prBody === undefined || needsBotOwnershipMeta)) {
       const prMetaRes = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
       if (prMetaRes._tag === 'Ok') {
         const fetchedPr = githubObject(prMetaRes.value.data)
         if (fetchedPr) {
-          const fetchedHeadRepo = githubObject(githubObject(fetchedPr.head)?.repo)
+          prRecordForOwnership = fetchedPr
+          const fetchedHead = githubObject(fetchedPr.head)
+          const fetchedHeadRepo = githubObject(fetchedHead?.repo)
           const fetchedHeadFullName = typeof fetchedHeadRepo?.full_name === 'string' ? fetchedHeadRepo.full_name.trim() : ''
           if (fetchedHeadFullName && fetchedHeadFullName.toLowerCase() !== options.repository.toLowerCase())
             isForkPr = true
+          if (typeof fetchedHead?.ref === 'string' && fetchedHead.ref.trim().length > 0)
+            prHeadRef = fetchedHead.ref.trim()
           if (prAuthor === undefined) {
             const fetchedUser = githubObject(fetchedPr.user)
             if (typeof fetchedUser?.login === 'string' && fetchedUser.login.trim().length > 0)
@@ -2417,24 +2498,38 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
 
-    if (!isForkPr && prTitle !== undefined && isPrConformanceAuthorAllowed(prAuthor, parsedRepo.value.owner, repoConfig.prConformance)) {
+    const authorAllowedByList = isPrConformanceAuthorAllowed(prAuthor, parsedRepo.value.owner, repoConfig.prConformance)
+    const hasExplicitConformanceAuthors = typeof repoConfig.prConformance === 'object'
+      && Array.isArray(repoConfig.prConformance.authors)
+      && repoConfig.prConformance.authors.length > 0
+    const authorAllowedAsOwnedPatchPr = !authorAllowedByList
+      && !hasExplicitConformanceAuthors
+      && resolvedIdentityIsVerifiedBot
+      && Boolean(prAuthor && isDedicatedBotLogin(prAuthor))
+      && prRecordForOwnership !== undefined
+      && prHeadRef !== undefined
+      && isAuthorizedExistingPatchPr(prRecordForOwnership, {
+        repository: options.repository,
+        branchName: prHeadRef,
+      }, getTrustOptions())
+    if (!isForkPr && prTitle !== undefined && (authorAllowedByList || authorAllowedAsOwnedPatchPr)) {
       const resolvedPrBody = prBody ?? ''
-      const templateText = options.workspaceDir
-        ? await loadRepoPrTemplate(options.workspaceDir, options.baseRef)
-        : null
+      const templateText = await resolveEffectivePrTemplateText()
       const conformance = checkPrConformance({
         title: prTitle,
         body: resolvedPrBody,
         templateText,
+        ...(prConformanceOptions?.conventionalTitle !== undefined ? { conventionalTitle: prConformanceOptions.conventionalTitle } : {}),
+        ...(prConformanceOptions?.forbidVerificationSection !== undefined ? { forbidVerificationSection: prConformanceOptions.forbidVerificationSection } : {}),
       })
       if (!conformance.conforms) {
         if (!allowedOutputs.includes('update_pr'))
           allowedOutputs = [...allowedOutputs, 'update_pr']
-        allowedPrConformanceAuthors = repoConfig.prConformance === true
-          ? [parsedRepo.value.owner]
-          : (repoConfig.prConformance.authors && repoConfig.prConformance.authors.length > 0
-              ? repoConfig.prConformance.authors
-              : [parsedRepo.value.owner])
+        allowedPrConformanceAuthors = resolvePrConformanceAuthors(
+          parsedRepo.value.owner,
+          repoConfig.prConformance,
+        )
+        allowImplicitOwnedPatchPrConformance = authorAllowedAsOwnedPatchPr
         effectiveContextJson = {
           ...(effectiveContextJson ?? {}),
           prConformance: {
@@ -2447,15 +2542,54 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             currentBody: resolvedPrBody,
           },
         }
+        const identityConformanceDisclosure = resolvedIdentity?.disclosure && DISCLOSURE_LINE_PATTERN.test(resolvedIdentity.disclosure)
+          ? resolvedIdentity.disclosure.trim()
+          : undefined
+        const customConformanceDisclosure = prConformanceOptions?.disclosure?.trim()
+        const conformanceDisclosure = customConformanceDisclosure
+          || (effectivePolicyUrl
+            ? formatPrPatchDisclosure({
+                ...(identityConformanceDisclosure ? { disclosure: identityConformanceDisclosure } : {}),
+                policyUrl: effectivePolicyUrl,
+              })
+            : identityConformanceDisclosure)
         effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${formatPrConformancePromptInstructions({
           prNumber: effectivePrNumber,
           title: prTitle,
           body: resolvedPrBody,
           violations: conformance.violations,
           template: conformance.effectiveTemplate,
+          ...(conformanceDisclosure ? { disclosure: conformanceDisclosure } : {}),
+          ...(prConformanceOptions?.conventionalTitle !== undefined ? { conventionalTitle: prConformanceOptions.conventionalTitle } : {}),
+          ...(prConformanceOptions?.forbidVerificationSection !== undefined ? { forbidVerificationSection: prConformanceOptions.forbidVerificationSection } : {}),
         })}`
         log(`[pulld] system: PR #${effectivePrNumber} failed ${conformance.violations.length} PR conformance check(s); enabling update_pr.`)
       }
+    }
+  }
+
+  // For jobs that open or update PRs via `propose_patch` (excluding direct-push repair jobs),
+  // supply the effective PR template and description contract so opened PRs conform on first publish.
+  if (allowedOutputs.includes('propose_patch') && options.requirePatchTargetPrNumber === undefined) {
+    const templateText = repoConfig.prConformance
+      ? await resolveEffectivePrTemplateText()
+      : await loadLocalPrTemplatePinned()
+    const effectiveTemplate = templateText && templateText.trim().length > 0
+      ? templateText.trim()
+      : (repoConfig.prConformance ? PR_CONFORMANCE_DEFAULT_TEMPLATE : null)
+    if (effectiveTemplate !== null) {
+      const identityDisclosure = resolvedIdentity?.disclosure && DISCLOSURE_LINE_PATTERN.test(resolvedIdentity.disclosure)
+        ? resolvedIdentity.disclosure.trim()
+        : undefined
+      const configuredDisclosure = prConformanceOptions?.disclosure ?? identityDisclosure
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${formatPrPatchPromptInstructions({
+        template: effectiveTemplate,
+        ...(configuredDisclosure ? { disclosure: configuredDisclosure } : {}),
+        ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
+        ...(effectiveIssueNumber !== undefined ? { issueNumber: effectiveIssueNumber } : {}),
+        ...(prConformanceOptions?.conventionalTitle !== undefined ? { conventionalTitle: prConformanceOptions.conventionalTitle } : {}),
+        ...(prConformanceOptions?.forbidVerificationSection !== undefined ? { forbidVerificationSection: prConformanceOptions.forbidVerificationSection } : {}),
+      })}`
     }
   }
 
@@ -2466,6 +2600,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let priorRepairLineage: RepairLineageState = { repairRound: 0, priorBlockingFingerprints: [] }
   let priorOverviewLookupFailed = false
   let workingCommentId: number | undefined
+  let activeWorkingRunMarker: string | undefined
   let checkRunId: number | undefined
   let dismissedFingerprints: Set<string> = new Set()
   let incrementalDiffText: string | undefined
@@ -2684,9 +2819,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
 
+    const workingRunMarker = `<!-- pulld:working-run:${options.headSha.trim().slice(0, 12)}:${randomUUID().slice(0, 8)} -->`
+    const injectWorkingRunMarker = (body: string): string => {
+      const nl = body.indexOf('\n')
+      return nl === -1 ? `${body}\n${workingRunMarker}` : `${body.slice(0, nl)}\n${workingRunMarker}${body.slice(nl)}`
+    }
+
     await reviewLabels?.set('pulld:working')
     if (effectivePostWorkingComment && !options.dryRun) {
-      const workingBody = renderWorkingReviewComment({
+      const workingBody = injectWorkingRunMarker(renderWorkingReviewComment({
         repository: options.repository,
         headSha: options.headSha,
         ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -2696,7 +2837,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
         ...(previousHeadline ? { previousHeadline } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
-      })
+      }))
       if (existingOverview) {
         const patched = await githubRest('comment', `${repoPath}/issues/comments/${existingOverview.id}`, {
           method: 'PATCH',
@@ -2746,12 +2887,35 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         log(`[pulld] system: Warning: failed to create Check Run "pulld / review": ${createdCheck.error.message}`)
       }
     }
+
+    // Preserve active working-run marker so live progress updates stay scoped to this head/run.
+    activeWorkingRunMarker = workingRunMarker
   }
 
-  const updateWorkingCommentStatus = async (statusText: string): Promise<void> => {
-    if (workingCommentId === undefined || effectivePrNumber === undefined)
+  let workingCommentSuperseded = false
+
+  const updateWorkingCommentStatus = async (
+    statusText: string,
+    opts?: { scopedLiveProgress?: boolean },
+  ): Promise<void> => {
+    if (workingCommentId === undefined || effectivePrNumber === undefined || workingCommentSuperseded)
       return
-    const statusBody = renderWorkingStatusComment({
+    if (opts?.scopedLiveProgress && activeWorkingRunMarker) {
+      const currentComment = await githubRest('comment', `${repoPath}/issues/comments/${workingCommentId}`, {
+        method: 'GET',
+      })
+      if (currentComment._tag === 'Err') {
+        log(`[pulld] system: Warning: skipped live progress update (could not verify current status comment): ${currentComment.error.message}`)
+        return
+      }
+      const liveObj = githubObject(currentComment.value.data)
+      const liveBody = typeof liveObj?.body === 'string' ? liveObj.body : ''
+      if (!liveBody.includes(activeWorkingRunMarker)) {
+        workingCommentSuperseded = true
+        return
+      }
+    }
+    const rawStatusBody = renderWorkingStatusComment({
       prNumber: effectivePrNumber,
       statusText,
       ...(lastReviewedSha ? { lastReviewedSha } : {}),
@@ -2761,6 +2925,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
       ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
     })
+    const statusBody = opts?.scopedLiveProgress && activeWorkingRunMarker
+      ? (() => {
+          const nl = rawStatusBody.indexOf('\n')
+          return nl === -1
+            ? `${rawStatusBody}\n${activeWorkingRunMarker}`
+            : `${rawStatusBody.slice(0, nl)}\n${activeWorkingRunMarker}${rawStatusBody.slice(nl)}`
+        })()
+      : rawStatusBody
     const patched = await githubRest('comment', `${repoPath}/issues/comments/${workingCommentId}`, {
       method: 'PATCH',
       body: { body: statusBody },
@@ -2769,7 +2941,54 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       log(`[pulld] system: Warning: failed to update status comment: ${patched.error.message}`)
   }
 
+  const updateInProgressCheckRun = async (statusLine: string): Promise<void> => {
+    if (checkRunId === undefined || !derivedAppAuth || options.dryRun || workingCommentSuperseded)
+      return
+    const patched = await githubRest('check', `${repoPath}/check-runs/${checkRunId}`, {
+      method: 'PATCH',
+      body: {
+        status: 'in_progress',
+        ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
+        output: {
+          title: 'Reviewing pull request',
+          summary: statusLine,
+        },
+      },
+    })
+    if (patched._tag === 'Err')
+      log(`[pulld] system: Warning: failed to update Check Run "pulld / review": ${patched.error.message}`)
+  }
+
+  const progressNow = options.progressNow ?? (() => Date.now())
+  const progressProjector = !options.dryRun && (workingCommentId !== undefined || (checkRunId !== undefined && derivedAppAuth !== undefined))
+    ? createProgressProjector({
+        minIntervalMs: options.progressMinIntervalMs ?? DEFAULT_PROGRESS_MIN_INTERVAL_MS,
+        now: progressNow,
+        // Initial working comment / check run was just posted; wait one full interval before patching again.
+        initialLastEmitAtMs: progressNow(),
+        onEmit: async (payload) => {
+          await updateWorkingCommentStatus(payload.workingStatusText, { scopedLiveProgress: true })
+          await updateInProgressCheckRun(payload.statusLine)
+        },
+        onError: (error) => {
+          const msg = error instanceof Error ? error.message : String(error)
+          log(`[pulld] system: Warning: failed to project live progress: ${msg}`)
+        },
+      })
+    : undefined
+
+  const resolvedLicense = resolvePulldLicense({
+    ...(options.licenseKey ? { envKey: options.licenseKey } : {}),
+    ...(repoConfig.licenseKey ? { repoConfigKey: repoConfig.licenseKey } : {}),
+    ...(options.licensePublicKeyPem ? { publicKeyPem: options.licensePublicKeyPem } : {}),
+  })
+  if (options.licenseKey)
+    addActionPrivateDetail(options.licenseKey)
+  if (repoConfig.licenseKey)
+    addActionPrivateDetail(repoConfig.licenseKey)
+
   const completeCheckRun = async (conclusion: 'success' | 'neutral' | 'failure', title: string, summary: string): Promise<boolean> => {
+    await progressProjector?.stop()
     if (checkRunId === undefined || !derivedAppAuth)
       return true
     const telemetryParts: string[] = []
@@ -2818,6 +3037,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     summary: string,
     conclusion: 'neutral' | 'failure' = 'neutral',
   ): Promise<void> => {
+    await progressProjector?.stop()
     await updateWorkingCommentStatus(statusText)
     await completeCheckRun(conclusion, checkTitle, summary)
     await reviewLabels?.set(null)
@@ -3432,6 +3652,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return
     }
     toolCallCount += 1
+    progressProjector?.recordToolCall()
 
     const toolGithubToken = await resolveToolGithubToken()
     const toolBwrap = await resolveSessionBwrapAvailable()
@@ -3719,6 +3940,28 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         return
       }
 
+      const isDirectPush = patch.targetPrNumber !== undefined && batchPatchPolicy.allowPushToPrBranch
+      if (repoConfig.prConformance && !isDirectPush) {
+        const templateText = await resolveEffectivePrTemplateText()
+        const conformance = checkPrConformance({
+          title: patch.title,
+          body: patch.body,
+          templateText,
+          ...(prConformanceOptions?.conventionalTitle !== undefined ? { conventionalTitle: prConformanceOptions.conventionalTitle } : {}),
+          ...(prConformanceOptions?.forbidVerificationSection !== undefined ? { forbidVerificationSection: prConformanceOptions.forbidVerificationSection } : {}),
+        })
+        if (!conformance.conforms) {
+          const violationList = conformance.violations
+            .map(violation => `- [${violation.field}:${violation.code}] ${violation.message}`)
+            .join('\n')
+          const message = resolvedBatch.length === 1
+            ? `PR conformance check failed:\n${violationList}\nFix the propose_patch title and body to match the repository PR template.`
+            : `Patch ${i + 1} ("${patch.title}") failed PR conformance check:\n${violationList}\nFix the propose_patch title and body to match the repository PR template.`
+          failVerifyRound(message)
+          return
+        }
+      }
+
       if (!options.workspaceDir) {
         failVerifyRound('Cannot run verify command without workspaceDir.', { retryable: false })
         return
@@ -3779,6 +4022,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         if (verifyExecutor === defaultVerifyPatch && sessionBwrapAvailable === undefined)
           sessionBwrapAvailable = await probeBwrapAvailable()
         log(`[pulld] system: Running verify round ${round}${safeLabel}: ${verifyCommand}`)
+        progressProjector?.transition('verify_round', { verifyRound: round })
         workspaceHasRunVerify = true
         outcome = await withWorkspaceLock(() => verifyExecutor({
           round,
@@ -3877,6 +4121,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const handleEvent = async (event: JobEvent): Promise<void> => {
     switch (event.type) {
       case 'job.queued':
+        progressProjector?.ingestEvent(event)
         log(`[pulld] system: Queued job ${event.jobId} for ${event.repo} (${event.trustTier}).`)
         break
 
@@ -3884,11 +4129,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         claimed = true
         backend = event.backend
         model = event.model
+        progressProjector?.ingestEvent(event)
         log(`[pulld] system: Claimed by daemon ${event.daemonId} using ${event.backend}${event.model ? ` (${event.model})` : ''}.`)
         break
 
       case 'agent.log': {
         claimed = true
+        progressProjector?.ingestEvent(event)
         const scrubbedSummary = scrubToolText(event.summary, currentScrubOpts())
         if (agentTrace.length < MAX_AGENT_TRACE_ENTRIES) {
           const cleaned = cleanAgentTraceEntry({ stream: event.stream, summary: scrubbedSummary })
@@ -3965,12 +4212,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
       case 'job.verify_result':
         claimed = true
+        progressProjector?.ingestEvent(event)
         log(`[pulld] system: Verify round ${event.round} result recorded (${event.passed ? 'passed' : 'failed'}).`)
         break
 
       case 'job.completed':
         claimed = true
         await flushPendingVerify()
+        progressProjector?.ingestEvent(event)
         terminalStatus = event.status
         terminalMessage = event.message
         terminalUsage = event.usage
@@ -4452,6 +4701,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       else {
         log(`[pulld] system: Running dedicated security pass (${pendingSecurityPass.reasons.join(', ')})...`)
+        progressProjector?.transition('security_pass')
         const securityExpectedBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
         const securityRes = await runAction({
           relayUrl: options.relayUrl,
@@ -4554,6 +4804,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     // other publication and withhold all post_review and enable_auto_merge outputs.
     if (securityPassIncompleteReason) {
       postReviewProposal = undefined
+      await progressProjector?.stop()
       if (workingCommentId !== undefined) {
         await updateWorkingCommentStatus(`🔴 **Security pass incomplete** · ${securityPassIncompleteReason}`)
         securityFailureStatusUpdated = true
@@ -4653,6 +4904,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       enforceIncompleteReason = enforceIncompleteReason ?? governance.incompleteEnforceEvidenceReason
       log(`[pulld] system: Warning: ${enforceIncompleteReason} Withholding review verdict and auto-merge.`)
       postReviewProposal = undefined
+      await progressProjector?.stop()
       if (workingCommentId !== undefined) {
         await updateWorkingCommentStatus(`🔴 **Review incomplete** · ${enforceIncompleteReason}`)
         enforceFailureStatusUpdated = true
@@ -4833,6 +5085,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return { mode: 'observe', floor: floorTag, shadow: shadowTag, delta }
     })()
 
+    await progressProjector?.stop()
     const publisherBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
     const buildPublisher = (extra: {
       riskFlag?: ReviewRiskFlag
@@ -4850,12 +5103,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.githubToken ? { token: options.githubToken } : {}),
         ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
         ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
+        ...(resolvedLicense.valid ? { hideBranding: true } : {}),
+        ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
         ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
         ...(actionPrivateDetails.length > 0 ? { privateDetails: actionPrivateDetails } : {}),
         ...(stateKey ? { allowedStateKey: stateKey } : {}),
         ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
         ...(options.requirePatchTargetPrNumber !== undefined ? { requirePatchTargetPrNumber: options.requirePatchTargetPrNumber } : {}),
         ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
+        ...(allowImplicitOwnedPatchPrConformance ? { allowImplicitOwnedPatchPrConformance: true } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(effectivePolicyBaseRef ? { baseRef: effectivePolicyBaseRef, baseRefIsLiteralBranch: policyBaseRefIsLiteralBranch } : {}),
         ...(publisherBaseSha ? { baseSha: publisherBaseSha } : {}),
@@ -5122,6 +5378,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       log(`[pulld] system: Skipping automatic repair: ${autoRepairHandoff.reason}`)
     }
   }
+
+  await progressProjector?.stop()
 
   if (finalStatus === 'succeeded') {
     const postReviewPublished = published.some(item => item.type === 'post_review')
@@ -5874,6 +6132,8 @@ export async function runActionFromEnv(
   const runId = env.GITHUB_RUN_ID?.trim()
   const runUrl = overrides.runUrl ?? (serverUrl && repository.trim() && runId ? `${serverUrl}/${repository.trim()}/actions/runs/${runId}` : undefined)
   const aiPolicyUrl = overrides.aiPolicyUrl ?? (env.INPUT_AI_POLICY_URL?.trim() || env.PULLD_AI_POLICY_URL?.trim() || undefined)
+  const licenseKey = overrides.licenseKey ?? (env.INPUT_LICENSE_KEY?.trim() || env.PULLD_LICENSE_KEY?.trim() || undefined)
+  const licensePublicKeyPem = overrides.licensePublicKeyPem ?? (env.PULLD_LICENSE_PUBLIC_KEY?.trim() || undefined)
 
   let priority = overrides.priority
   const rawPriority = env.INPUT_PRIORITY?.trim()
@@ -5999,6 +6259,8 @@ export async function runActionFromEnv(
     ...(eventPayload ? { eventPayload } : {}),
     ...(runUrl ? { runUrl } : {}),
     ...(aiPolicyUrl ? { aiPolicyUrl } : {}),
+    ...(licenseKey ? { licenseKey } : {}),
+    ...(licensePublicKeyPem ? { licensePublicKeyPem } : {}),
     ...(automationScript ? { automationScript } : {}),
     ...(routine ? { routine } : {}),
     ...(baseRef ? { baseRef } : {}),

@@ -4446,12 +4446,18 @@ export class BridgeRelay extends DurableObject<Env> {
       }
     }
 
+    const isRedelivery = priorByPr.has(input.prNumber)
     const applied = applyMergedPrOutcome(existing, input)
     const countedRecords: OutcomeRecord[] = []
+    let anyNewlyLinkedRevert = false
     for (const record of applied.records) {
       const prior = priorByPr.get(record.prNumber)
-      const outcomeChanged = prior !== undefined && prior.record.outcome !== record.outcome
-      const counted = record.prNumber === input.prNumber || prior?.counted === true || outcomeChanged
+      const newlyLinkedRevert = prior !== undefined
+        && (prior.record.outcome !== record.outcome || prior.record.linkedIncidentRef !== record.linkedIncidentRef)
+      if (newlyLinkedRevert)
+        anyNewlyLinkedRevert = true
+      const isNewPr = prior === undefined && record.prNumber === input.prNumber
+      const counted = isNewPr || prior?.counted === true || newlyLinkedRevert
       if (counted)
         countedRecords.push(record)
       this.ctx.storage.sql.exec(
@@ -4462,6 +4468,22 @@ export class BridgeRelay extends DurableObject<Env> {
         record.mergedAt,
         counted ? 1 : 0,
       )
+    }
+
+    // Redelivered webhooks for an already-recorded PR must remain idempotent and never undo a breaker reset.
+    if (isRedelivery && !anyNewlyLinkedRevert) {
+      const currentBreaker = this.ctx.storage.sql
+        .exec<CircuitBreakerRow>(
+          'SELECT repo, status_tag, recommended_action, reasons_json, updated_at FROM repo_circuit_breaker WHERE LOWER(repo) = ? LIMIT 1',
+          repoLower,
+        )
+        .toArray()[0]
+      return {
+        statusTag: currentBreaker?.status_tag ?? 'Ok',
+        recommendedAction: currentBreaker?.recommended_action ?? 'keep',
+        isRevert: applied.isRevert,
+        trippedOnRevert: false,
+      }
     }
 
     let effectiveStatus = evaluateOutcomeCircuitBreaker(countedRecords)

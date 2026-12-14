@@ -498,6 +498,86 @@ describe('createSafeOutputsPublisher', () => {
     })
   })
 
+  it('appends AI disclosure blockquote on propose_patch when policyUrl is set without duplicating existing disclosures', async () => {
+    const createdBodies: string[] = []
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.includes('/pulls?state=open'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes('/git/ref/heads/'))
+        return new Response('{}', { status: 404 })
+      if (method === 'POST' && url.endsWith('/pulls')) {
+        createdBodies.push(String(body?.body ?? ''))
+        return new Response(JSON.stringify({ number: 304, draft: false, html_url: 'https://github.com/harlan-zw/pulld/pull/304' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const policyUrl = 'https://harlanzw.com/blog/ai-in-open-source'
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      policyUrl,
+      workspaceDir: '/tmp/fake-repo',
+      baseRef: 'origin/main',
+      fetch: mockFetch,
+      runGit: async () => ok(''),
+    })
+
+    const missingDisclosureRes = await publisher.publish({
+      type: 'propose_patch',
+      branchName: 'add-disclosure',
+      title: 'perf(d1): add missing index',
+      body: '### 📚 Description\n\nAdds a partial index for auth sweeps.',
+      diff: CLEAN_DIFF,
+      draft: false,
+    })
+    expect(missingDisclosureRes._tag).toBe('Ok')
+    expect(createdBodies[0]).toContain(`> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description. [AI policy](${policyUrl}).`)
+    expect(createdBodies[0]).not.toContain('<sub>> 🤖 AI disclosure:')
+
+    const existingDisclosure = `> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description. [AI policy](${policyUrl}).`
+    const existingDisclosureRes = await publisher.publish({
+      type: 'propose_patch',
+      branchName: 'keep-single-disclosure',
+      title: 'perf(d1): keep single disclosure',
+      body: `### 📚 Description\n\nAdds a partial index for auth sweeps.\n\n${existingDisclosure}`,
+      diff: CLEAN_DIFF,
+      draft: false,
+    })
+    expect(existingDisclosureRes._tag).toBe('Ok')
+    expect(createdBodies[1]?.match(/🤖 AI disclosure:/g)).toHaveLength(1)
+
+    const scrubbedPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      policyUrl: 'https://user:supersecret@harlanzw.com/policy',
+      privateDetails: ['secret-host.internal'],
+      identity: {
+        disclosure: '> 🤖 AI disclosure: ran on secret-host.internal',
+      },
+      workspaceDir: '/tmp/fake-repo',
+      baseRef: 'origin/main',
+      fetch: mockFetch,
+      runGit: async () => ok(''),
+    })
+    const scrubbedRes = await scrubbedPublisher.publish({
+      type: 'propose_patch',
+      branchName: 'scrub-disclosure',
+      title: 'fix: scrub disclosure',
+      body: '### 📚 Description\n\nKeeps disclosures clean.',
+      diff: CLEAN_DIFF,
+      draft: false,
+    })
+    expect(scrubbedRes._tag).toBe('Ok')
+    expect(createdBodies[2]).not.toContain('secret-host.internal')
+    expect(createdBodies[2]).not.toContain('supersecret')
+  })
+
   it('validates upsert_issue proposals, normalizes stateKey to lowercase, enforces allowedStateKey, and clamps untrusted outputs', () => {
     expect(isValidStateKey('ci-review')).toBe(true)
     expect(isValidStateKey('routine:deps_v2.1')).toBe(true)
@@ -2987,6 +3067,78 @@ describe('createSafeOutputsPublisher', () => {
     expect(await outsiderPub.publish({ type: 'update_pr', prNumber: 77, title: 'feat: proper title' }))
       .toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
     expect(outsider.patches).toHaveLength(0)
+
+    // 5b. Implicit owned bot PR conformance requires dedicated bot identity AND branch-bound Pulld patch marker
+    const validSha = '1234567890abcdef1234567890abcdef12345678'
+    const ownedBotPr = makePrFetch({
+      number: 77,
+      state: 'open',
+      title: 'perf(d1): add index',
+      body: 'Summary\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/d1-indexes -->',
+      user: { login: 'harlan-github-agent[bot]' },
+      head: { ref: 'pulld/d1-indexes', sha: validSha, repo: { full_name: 'harlan-zw/pulld' } },
+      html_url: 'https://github.com/harlan-zw/pulld/pull/77',
+    })
+    const ownedBotPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: ['harlan-zw'],
+      allowImplicitOwnedPatchPrConformance: true,
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+      token: 'ghs_test_token_1234567890123456',
+      fetch: ownedBotPr.fetch,
+    })
+    expect(await ownedBotPub.publish({ type: 'update_pr', prNumber: 77, body: '### Description\n\nStructured summary.' }))
+      .toMatchObject({ _tag: 'Ok', value: { type: 'update_pr', prNumber: 77, updated: true } })
+    expect(ownedBotPr.patches).toHaveLength(1)
+    expect(String(ownedBotPr.patches[0]?.body ?? '')).toContain('<!-- pulld:patch:harlan-zw/pulld:pulld/d1-indexes -->')
+
+    // Rejects shared github-actions[bot] even when a branch-bound marker is present
+    const sharedBotPr = makePrFetch({
+      number: 77,
+      state: 'open',
+      title: 'chore: other workflow',
+      body: 'Summary\n\n<!-- pulld:patch:harlan-zw/pulld:pulld/d1-indexes -->',
+      user: { login: 'github-actions[bot]' },
+      head: { ref: 'pulld/d1-indexes', sha: validSha, repo: { full_name: 'harlan-zw/pulld' } },
+    })
+    const sharedBotPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: ['harlan-zw'],
+      allowImplicitOwnedPatchPrConformance: true,
+      identity: { actorLogin: 'github-actions[bot]' },
+      token: 'ghs_test_token_1234567890123456',
+      fetch: sharedBotPr.fetch,
+    })
+    expect(await sharedBotPub.publish({ type: 'update_pr', prNumber: 77, body: '### Description\n\nRewritten.' }))
+      .toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(sharedBotPr.patches).toHaveLength(0)
+
+    // Rejects dedicated bot PR without a matching branch-bound patch marker
+    const unmarkedBotPr = makePrFetch({
+      number: 77,
+      state: 'open',
+      title: 'chore: another app workflow',
+      body: 'Summary without Pulld marker',
+      user: { login: 'harlan-github-agent[bot]' },
+      head: { ref: 'other-workflow/branch', sha: validSha, repo: { full_name: 'harlan-zw/pulld' } },
+    })
+    const unmarkedBotPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: ['harlan-zw'],
+      allowImplicitOwnedPatchPrConformance: true,
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+      token: 'ghs_test_token_1234567890123456',
+      fetch: unmarkedBotPr.fetch,
+    })
+    expect(await unmarkedBotPub.publish({ type: 'update_pr', prNumber: 77, body: '### Description\n\nRewritten.' }))
+      .toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(unmarkedBotPr.patches).toHaveLength(0)
 
     // 6. Idempotent no-op when neither title nor body changes (no PATCH call)
     const unchanged = makePrFetch({

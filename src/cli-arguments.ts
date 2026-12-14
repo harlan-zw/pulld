@@ -129,6 +129,35 @@ export type CliCommand
     json: boolean
   }
   | {
+    _tag: 'Doctor'
+    relayUrl?: string
+    json: boolean
+  }
+  | {
+    _tag: 'Review'
+    target?: string
+    baseRef?: string
+    prNumber?: number
+    post: boolean
+    preset?: string
+    driver?: AgentBackend
+    model?: string
+    unsafeNoSandbox: boolean
+    json: boolean
+  }
+  | {
+    _tag: 'AppCreate'
+    relayUrl?: string
+    org?: string
+    name?: string
+    allowPatches: boolean
+    port?: number
+    noOpen: boolean
+    skipRelayCheck: boolean
+    wranglerDir?: string
+    json: boolean
+  }
+  | {
     _tag: 'Version'
     json: boolean
   }
@@ -738,6 +767,102 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
       return ok({ _tag: 'Auth', json: tokens.value.booleans.has('--json') })
     }
 
+    case 'doctor': {
+      const tokens = tokenizeArgs(rest, new Set(['--relay']), new Set(['--json']))
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      if (tokens.value.positionals.length > 0)
+        return err({ _tag: 'Configuration', message: `Unexpected argument for doctor: ${tokens.value.positionals[0]}.` })
+      const relayUrl = tokens.value.values.get('--relay')
+      return ok({
+        _tag: 'Doctor',
+        ...(relayUrl ? { relayUrl } : {}),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
+    case 'review': {
+      const tokens = tokenizeArgs(
+        rest,
+        new Set(['--base', '--pr', '--preset', '--driver', '--model']),
+        new Set(['--post', '--unsafe-no-sandbox', '--json']),
+      )
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      if (tokens.value.positionals.length > 1)
+        return err({ _tag: 'Configuration', message: `Unexpected argument for review: ${tokens.value.positionals[1]}.` })
+
+      const prNumber = parseIntFlag(tokens.value.values.get('--pr'), '--pr', 1, 1_000_000_000)
+      if (prNumber._tag === 'Err')
+        return prNumber
+
+      const rawDriver = tokens.value.values.get('--driver')
+      if (rawDriver !== undefined && !VALID_BACKENDS.has(rawDriver as AgentBackend))
+        return err({ _tag: 'Configuration', message: `Unsupported driver: "${rawDriver}".` })
+
+      const target = tokens.value.positionals[0]
+      const baseRef = tokens.value.values.get('--base')
+      const preset = tokens.value.values.get('--preset')
+      const model = tokens.value.values.get('--model')
+
+      return ok({
+        _tag: 'Review',
+        ...(target ? { target } : {}),
+        ...(baseRef ? { baseRef } : {}),
+        ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
+        post: tokens.value.booleans.has('--post'),
+        ...(preset ? { preset } : {}),
+        ...(rawDriver ? { driver: rawDriver as AgentBackend } : {}),
+        ...(model ? { model } : {}),
+        unsafeNoSandbox: tokens.value.booleans.has('--unsafe-no-sandbox'),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
+    case 'app': {
+      const sub = rest[0]
+      if (!sub || sub === '-h' || sub === '--help')
+        return ok({ _tag: 'Help' })
+      if (sub !== 'create')
+        return err({ _tag: 'Configuration', message: `Unknown app subcommand "${sub}". Expected "create".` })
+      const tokens = tokenizeArgs(
+        rest.slice(1),
+        new Set(['--relay', '--org', '--name', '--port', '--wrangler-dir']),
+        new Set(['--allow-patches', '--no-open', '--skip-relay-check', '--force', '--json']),
+      )
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      if (tokens.value.positionals.length > 0)
+        return err({ _tag: 'Configuration', message: `Unexpected argument for app create: ${tokens.value.positionals[0]}.` })
+
+      const port = parseIntFlag(tokens.value.values.get('--port'), '--port', 0, 65_535)
+      if (port._tag === 'Err')
+        return port
+
+      const relayUrl = tokens.value.values.get('--relay')
+      const org = tokens.value.values.get('--org')
+      const name = tokens.value.values.get('--name')
+      const wranglerDir = tokens.value.values.get('--wrangler-dir')
+      return ok({
+        _tag: 'AppCreate',
+        ...(relayUrl ? { relayUrl } : {}),
+        ...(org ? { org } : {}),
+        ...(name ? { name } : {}),
+        allowPatches: tokens.value.booleans.has('--allow-patches'),
+        ...(port.value !== undefined ? { port: port.value } : {}),
+        noOpen: tokens.value.booleans.has('--no-open'),
+        skipRelayCheck: tokens.value.booleans.has('--skip-relay-check') || tokens.value.booleans.has('--force'),
+        ...(wranglerDir ? { wranglerDir } : {}),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
     default:
       return err({ _tag: 'Configuration', message: `Unknown command: ${first}. Run "pulld help" for usage.` })
   }
@@ -750,6 +875,9 @@ export interface ParsedDigestArgs {
   collectOutcomes: boolean
   outcomeWindowDays?: number
   outcomeMaxPages?: number
+  inheritOrgPolicy: boolean
+  includeCodeowners: boolean
+  ownerFilter?: string
   json: boolean
   help: boolean
 }
@@ -757,8 +885,8 @@ export interface ParsedDigestArgs {
 export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigestArgs, TaskFailure> {
   const tokens = tokenizeArgs(
     args,
-    new Set(['--repos', '--digest-repo', '--outcome-window-days', '--outcome-max-pages']),
-    new Set(['--dry-run', '--outcomes', '--json']),
+    new Set(['--repos', '--digest-repo', '--outcome-window-days', '--outcome-max-pages', '--owner']),
+    new Set(['--dry-run', '--outcomes', '--inherit-org-policy', '--codeowners', '--json']),
   )
   if (tokens._tag === 'Err')
     return tokens
@@ -767,6 +895,9 @@ export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigest
 
   const repos = tokens.value.values.get('--repos')
   const digestRepo = tokens.value.values.get('--digest-repo')
+  const ownerFilter = tokens.value.values.get('--owner')?.trim()
+  if (tokens.value.values.has('--owner') && !ownerFilter)
+    return err({ _tag: 'Configuration', message: '--owner must be a non-empty CODEOWNERS handle.' })
   const rawWindowDays = tokens.value.values.get('--outcome-window-days')
   let outcomeWindowDays: number | undefined
   if (rawWindowDays !== undefined) {
@@ -790,6 +921,9 @@ export function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigest
     collectOutcomes: tokens.value.booleans.has('--outcomes'),
     ...(outcomeWindowDays !== undefined ? { outcomeWindowDays } : {}),
     ...(outcomeMaxPages !== undefined ? { outcomeMaxPages } : {}),
+    inheritOrgPolicy: tokens.value.booleans.has('--inherit-org-policy'),
+    includeCodeowners: tokens.value.booleans.has('--codeowners'),
+    ...(ownerFilter !== undefined ? { ownerFilter } : {}),
     json: tokens.value.booleans.has('--json'),
     help: tokens.value.booleans.has('--help'),
   })
@@ -959,7 +1093,7 @@ Usage:
 export const DIGEST_HELP_TEXT = `pulld digest: Update the pinned cross-repo Needs You fleet digest issue
 
 Usage:
-  pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--outcomes] [--outcome-window-days 1..90] [--outcome-max-pages 1..10] [--dry-run] [--json]
+  pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--outcomes] [--outcome-window-days 1..90] [--outcome-max-pages 1..10] [--inherit-org-policy] [--codeowners] [--owner @team] [--dry-run] [--json]
 `
 
 export const ONBOARD_HELP_TEXT = `pulld onboard: Configure GitHub Actions variables, secrets, and zero-touch workflows for a repository
@@ -984,9 +1118,12 @@ Options:
   --json                          Emit machine-readable JSON output
 `
 
-export const CLI_HELP_TEXT = `pulld — Headless AI Daemon for GitHub Actions
+export const CLI_HELP_TEXT = `pulld: Self-hosted, zero-API-key pull request daemon for GitHub
 
 Usage:
+  pulld review [target] [--base REF] [--pr NUMBER] [--post] [--preset NAME] [--driver NAME] [--model ID] [--unsafe-no-sandbox] [--json]
+  pulld app create --relay URL [--org ORG] [--name NAME] [--allow-patches] [--port PORT] [--wrangler-dir DIR] [--skip-relay-check] [--no-open] [--json]
+  pulld doctor [--relay URL] [--json]
   pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--force]
   pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--bot-handle HANDLE] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--pr-conformance] [--fork-commands] [--vars-only] [--dir PATH] [--dry-run] [--json]
   pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
