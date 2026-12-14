@@ -75,7 +75,7 @@ To offload large snapshots to R2, uncomment the `SNAPSHOTS` bucket binding in `r
 | `GET` | `/v1/ps` | Lists connected daemons, recent jobs, and active (`Elevated`/`Tripped`) circuit breakers. Accepts GitHub Actions OIDC JWTs or `PULLD_DAEMON_TOKEN`. |
 | `POST` | `/v1/jobs` | Creates a job, clamps trust tier and outputs for OIDC callers, and dispatches it to a ready daemon. |
 | `POST` | `/v1/jobs/:id/cancel` | Cancels a queued or running job and notifies subscribed clients and the assigned daemon. |
-| `POST` | `/v1/circuit-breaker/reset` | Resets a tripped repository circuit breaker (`{ "repo": "owner/name" }`) and clears its prior outcome window. |
+| `POST` | `/v1/circuit-breaker/reset` | Resets a tripped repository circuit breaker (`{ "repo": "owner/name" }`) and clears its prior outcome window. Requires `PULLD_DAEMON_TOKEN` or a scoped tenant token (OIDC workflow tokens are rejected). |
 | `PUT` | `/v1/snapshots/:id` | Uploads a temporary repository snapshot (15-minute TTL). Accepts GitHub Actions OIDC JWTs or `PULLD_DAEMON_TOKEN`. |
 | `GET` | `/v1/snapshots/:id` | Downloads a repository snapshot before expiry. Accepts GitHub Actions OIDC JWTs or `PULLD_DAEMON_TOKEN`. |
 | `GET` | `/ws/daemon` | Accepts hibernatable WebSocket connections from `pulld start`. Authenticates via `DaemonHello` using `PULLD_DAEMON_TOKEN`. |

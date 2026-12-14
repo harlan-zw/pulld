@@ -29,6 +29,7 @@ import {
   classifyWebhookEvent,
   verifyGitHubWebhookSignature,
 } from '../../src/advisory/index.ts'
+import { parseRepositoryName } from '../../src/github-auth.ts'
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
@@ -2009,16 +2010,16 @@ export class BridgeRelay extends DurableObject<Env> {
     const rawRepo = isPlainObject(parsedBody) && typeof parsedBody.repo === 'string'
       ? parsedBody.repo.trim()
       : ''
-    if (!rawRepo || !/^[\w.-]+\/[\w.-]+$/.test(rawRepo) || rawRepo.includes('..'))
+    const parsedRepo = parseRepositoryName(rawRepo)
+    if (parsedRepo._tag === 'Err')
       return errorResponse(400, 'invalid_request_error', 'Field "repo" must be a valid owner/name repository slug.')
 
-    const repoLower = rawRepo.toLowerCase()
+    const repoLower = `${parsedRepo.value.owner}/${parsedRepo.value.name}`.toLowerCase()
     if (auth.value._tag === 'Oidc') {
-      const trust = deriveMaxTrustTier(auth.value.identity, auth.value.policy)
-      if (trust !== 'trusted' || auth.value.identity.repository.toLowerCase() !== repoLower)
-        return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to reset this repository circuit breaker.')
+      // Workflow OIDC tokens (including scheduled workflows) must never clear a repository circuit breaker.
+      return errorResponse(403, 'authorization_error', 'Circuit breaker reset requires an operator token, not a workflow OIDC JWT.')
     }
-    else if (auth.value._tag === 'TenantToken') {
+    if (auth.value._tag === 'TenantToken') {
       const ownerPrefix = `${auth.value.claims.ownerLogin.trim().toLowerCase()}/`
       if (!ownerPrefix || ownerPrefix === '/' || !repoLower.startsWith(ownerPrefix))
         return errorResponse(403, 'authorization_error', 'Tenant token is not authorized for this repository owner.')

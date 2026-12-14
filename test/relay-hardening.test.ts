@@ -753,6 +753,34 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(req2.status).toBe(200)
     expect(req3.status).toBe(200)
     expect(req4.status).toBe(429)
+
+    // Workflow OIDC JWTs and cross-owner tenant tokens cannot reset a repository circuit breaker;
+    // the tenant's own operator token succeeds (use a fresh harness with higher rate limit).
+    const h2 = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: signingSecret,
+      PULLD_OIDC_JWKS_URL: 'https://oidc.example.com/mt-jwks',
+    })
+    const oidcReset = await h2.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${oidcA}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'tenant-a/repo' }),
+    })
+    expect(oidcReset.status).toBe(403)
+
+    const crossTenantReset = await h2.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${tokenB}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'tenant-a/repo' }),
+    })
+    expect(crossTenantReset.status).toBe(403)
+
+    const ownerTenantReset = await h2.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${tokenA}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'tenant-a/repo' }),
+    })
+    expect(ownerTenantReset.status).toBe(200)
     expect(req4.headers.get('retry-after')).toBeTruthy()
   })
 
