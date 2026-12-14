@@ -27,8 +27,10 @@ import { DurableObject } from 'cloudflare:workers'
 import {
   applyMergedPrOutcome,
   classifyWebhookEvent,
+  evaluateOutcomeCircuitBreaker,
   verifyGitHubWebhookSignature,
 } from '../../src/advisory/index.ts'
+import { parseRepositoryName } from '../../src/github-auth.ts'
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
@@ -90,6 +92,7 @@ export interface Env {
   SNAPSHOTS?: R2Bucket
   PULLD_DAEMON_TOKEN?: string
   PULLD_BRIDGE_SECRET?: string
+  PULLD_OPERATOR_TOKEN?: string
   PULLD_OIDC_ALLOWED_OWNERS?: string
   PULLD_OIDC_ALLOWED_REPOS?: string
   PULLD_OIDC_ALLOWED_WORKFLOW_REFS?: string
@@ -382,6 +385,7 @@ function isKnownRoute(pathname: string): boolean {
     pathname === '/health'
     || pathname === '/v1/ps'
     || pathname === '/v1/jobs'
+    || pathname === '/v1/circuit-breaker/reset'
     || pathname === '/ws/daemon'
     || pathname === '/ws/client'
     || pathname === '/webhooks/github'
@@ -1140,9 +1144,13 @@ export class BridgeRelay extends DurableObject<Env> {
         pr_number INTEGER NOT NULL,
         record_json TEXT NOT NULL,
         merged_at TEXT NOT NULL,
+        breaker_counted INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY (repo, pr_number)
       )
     `)
+    const outcomeCols = sql.exec<{ name: string }>('PRAGMA table_info(repo_outcomes)').toArray()
+    if (!outcomeCols.some(col => col.name === 'breaker_counted'))
+      sql.exec('ALTER TABLE repo_outcomes ADD COLUMN breaker_counted INTEGER NOT NULL DEFAULT 1')
     sql.exec(`
       CREATE TABLE IF NOT EXISTS repo_circuit_breaker (
         repo TEXT PRIMARY KEY,
@@ -1194,6 +1202,12 @@ export class BridgeRelay extends DurableObject<Env> {
       if (request.method !== 'POST')
         return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
       return this.handleCreateJob(request)
+    }
+
+    if (url.pathname === '/v1/circuit-breaker/reset') {
+      if (request.method !== 'POST')
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
+      return this.handleResetCircuitBreaker(request)
     }
 
     const cancelMatch = JOB_CANCEL_ROUTE_PATTERN.exec(url.pathname)
@@ -1941,10 +1955,124 @@ export class BridgeRelay extends DurableObject<Env> {
           .toArray()
 
     const jobs: JobSummary[] = jobRows.map(jobRowToSummary)
+    const breakerRows = auth.value._tag === 'Oidc'
+      ? this.ctx.storage.sql
+          .exec<CircuitBreakerRow>(
+            'SELECT repo, status_tag, recommended_action, reasons_json, updated_at FROM repo_circuit_breaker WHERE status_tag != \'Ok\' AND LOWER(repo) = ? ORDER BY updated_at DESC',
+            auth.value.identity.repository.toLowerCase(),
+          )
+          .toArray()
+      : this.ctx.storage.sql
+          .exec<CircuitBreakerRow>(
+            'SELECT repo, status_tag, recommended_action, reasons_json, updated_at FROM repo_circuit_breaker WHERE status_tag != \'Ok\' ORDER BY updated_at DESC',
+          )
+          .toArray()
+    const circuitBreakers = breakerRows.map((row) => {
+      let reasons: string[] = []
+      try {
+        const parsed = JSON.parse(row.reasons_json) as unknown
+        if (Array.isArray(parsed))
+          reasons = parsed.filter((item): item is string => typeof item === 'string')
+      }
+      catch {
+        // Malformed reasons JSON must not break /v1/ps listing.
+      }
+      return {
+        repo: row.repo,
+        status: row.status_tag,
+        recommendedAction: row.recommended_action,
+        reasons,
+        updatedAt: row.updated_at,
+      }
+    })
     return jsonResponse({
       ok: true,
       daemons: daemons as unknown as JsonValue,
       jobs: jobs as unknown as JsonValue,
+      circuitBreakers: circuitBreakers as unknown as JsonValue,
+    }, 200)
+  }
+
+  private async handleResetCircuitBreaker(request: Request): Promise<Response> {
+    const bearer = parseBearerToken(request.headers.get('authorization'))
+    if (!bearer)
+      return errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.')
+
+    const operatorSecret = this.env.PULLD_OPERATOR_TOKEN?.trim() ?? ''
+    if (!operatorSecret)
+      return errorResponse(403, 'authorization_error', 'Circuit breaker reset requires PULLD_OPERATOR_TOKEN to be configured on the relay.')
+    if (!(await timingSafeTokenEqual(bearer, operatorSecret))) {
+      return errorResponse(
+        403,
+        'authorization_error',
+        'Circuit breaker reset requires the dedicated PULLD_OPERATOR_TOKEN, not a daemon token, tenant token, or OIDC JWT.',
+      )
+    }
+
+    const bodyResult = await readBoundedBytes(request, 16_384)
+    if (bodyResult._tag === 'Err') {
+      if (bodyResult.error._tag === 'PayloadTooLarge')
+        return errorResponse(413, 'payload_too_large', 'Request body exceeds 16 KiB limit.')
+      return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
+    }
+
+    let parsedBody: unknown
+    try {
+      parsedBody = JSON.parse(textDecoder.decode(bodyResult.value))
+    }
+    catch {
+      return errorResponse(400, 'invalid_request_error', 'Request body must be valid JSON.')
+    }
+
+    const rawRepo = isPlainObject(parsedBody) && typeof parsedBody.repo === 'string'
+      ? parsedBody.repo.trim()
+      : ''
+    const parsedRepo = parseRepositoryName(rawRepo)
+    if (parsedRepo._tag === 'Err')
+      return errorResponse(400, 'invalid_request_error', 'Field "repo" must be a valid owner/name repository slug.')
+
+    const repoLower = `${parsedRepo.value.owner}/${parsedRepo.value.name}`.toLowerCase()
+
+    const existing = this.ctx.storage.sql
+      .exec<CircuitBreakerRow>(
+        'SELECT repo, status_tag, recommended_action, reasons_json, updated_at FROM repo_circuit_breaker WHERE LOWER(repo) = ? LIMIT 1',
+        repoLower,
+      )
+      .toArray()[0]
+
+    if (!existing || existing.status_tag !== 'Tripped') {
+      const currentStatus = existing?.status_tag ?? 'Ok'
+      return jsonResponse({
+        ok: true,
+        reset: false,
+        repo: repoLower,
+        previousStatus: currentStatus,
+        status: currentStatus,
+        recommendedAction: existing?.recommended_action ?? 'keep',
+      }, 200)
+    }
+
+    const previousStatus = existing.status_tag
+
+    // Exclude prior outcomes from the active circuit-breaker window while retaining merge provenance
+    // (`autoMerged`, `headSha`) so a later revert of a pre-reset auto-merged PR still counts as an escape.
+    this.ctx.storage.sql.exec('UPDATE repo_outcomes SET breaker_counted = 0 WHERE LOWER(repo) = ?', repoLower)
+    this.ctx.storage.sql.exec(
+      'UPDATE repo_circuit_breaker SET status_tag = ?, recommended_action = ?, reasons_json = ?, updated_at = ? WHERE LOWER(repo) = ?',
+      'Ok',
+      'keep',
+      '[]',
+      Date.now(),
+      repoLower,
+    )
+
+    return jsonResponse({
+      ok: true,
+      reset: true,
+      repo: repoLower,
+      previousStatus,
+      status: 'Ok',
+      recommendedAction: 'keep',
     }, 200)
   }
 
@@ -4295,44 +4423,94 @@ export class BridgeRelay extends DurableObject<Env> {
   }): { statusTag: string, recommendedAction: string, isRevert: boolean, trippedOnRevert: boolean } {
     const repoLower = input.repo.trim().toLowerCase()
     const rows = this.ctx.storage.sql
-      .exec<{ record_json: string }>(
-        'SELECT record_json FROM repo_outcomes WHERE LOWER(repo) = ? ORDER BY merged_at ASC',
+      .exec<{ pr_number: number, record_json: string, breaker_counted: number }>(
+        'SELECT pr_number, record_json, breaker_counted FROM repo_outcomes WHERE LOWER(repo) = ? ORDER BY merged_at ASC',
         repoLower,
       )
       .toArray()
     const existing: OutcomeRecord[] = []
+    const priorByPr = new Map<number, { record: OutcomeRecord, counted: boolean }>()
     for (const row of rows) {
       try {
         const parsed = JSON.parse(row.record_json) as OutcomeRecord
-        if (parsed && typeof parsed.prNumber === 'number')
+        if (parsed && typeof parsed.prNumber === 'number') {
           existing.push(parsed)
+          priorByPr.set(parsed.prNumber, {
+            record: parsed,
+            counted: row.breaker_counted !== 0,
+          })
+        }
       }
       catch {
         // Ignore malformed outcome row.
       }
     }
 
+    const isRedelivery = priorByPr.has(input.prNumber)
     const applied = applyMergedPrOutcome(existing, input)
+    const countedRecords: OutcomeRecord[] = []
+    let anyNewlyLinkedRevert = false
     for (const record of applied.records) {
+      const prior = priorByPr.get(record.prNumber)
+      const newlyLinkedRevert = prior !== undefined
+        && (prior.record.outcome !== record.outcome || prior.record.linkedIncidentRef !== record.linkedIncidentRef)
+      if (newlyLinkedRevert)
+        anyNewlyLinkedRevert = true
+      const isNewPr = prior === undefined && record.prNumber === input.prNumber
+      const counted = isNewPr || prior?.counted === true || newlyLinkedRevert
+      if (counted)
+        countedRecords.push(record)
       this.ctx.storage.sql.exec(
-        'INSERT OR REPLACE INTO repo_outcomes (repo, pr_number, record_json, merged_at) VALUES (?, ?, ?, ?)',
+        'INSERT OR REPLACE INTO repo_outcomes (repo, pr_number, record_json, merged_at, breaker_counted) VALUES (?, ?, ?, ?, ?)',
         repoLower,
         record.prNumber,
         JSON.stringify(record),
         record.mergedAt,
+        counted ? 1 : 0,
       )
     }
+
+    // Redelivered webhooks for an already-recorded PR must remain idempotent and never undo a breaker reset.
+    if (isRedelivery && !anyNewlyLinkedRevert) {
+      const currentBreaker = this.ctx.storage.sql
+        .exec<CircuitBreakerRow>(
+          'SELECT repo, status_tag, recommended_action, reasons_json, updated_at FROM repo_circuit_breaker WHERE LOWER(repo) = ? LIMIT 1',
+          repoLower,
+        )
+        .toArray()[0]
+      return {
+        statusTag: currentBreaker?.status_tag ?? 'Ok',
+        recommendedAction: currentBreaker?.recommended_action ?? 'keep',
+        isRevert: applied.isRevert,
+        trippedOnRevert: false,
+      }
+    }
+
+    let effectiveStatus = evaluateOutcomeCircuitBreaker(countedRecords)
+    if (applied.trippedOnRevert) {
+      const revertReason = applied.status.reasons[0]
+      const reasons = revertReason && !effectiveStatus.reasons.includes(revertReason)
+        ? [revertReason, ...effectiveStatus.reasons]
+        : effectiveStatus.reasons
+      effectiveStatus = {
+        ...effectiveStatus,
+        _tag: 'Tripped',
+        recommendedAction: 'pause_auto_merge',
+        reasons,
+      }
+    }
+
     this.ctx.storage.sql.exec(
       'INSERT OR REPLACE INTO repo_circuit_breaker (repo, status_tag, recommended_action, reasons_json, updated_at) VALUES (?, ?, ?, ?, ?)',
       repoLower,
-      applied.status._tag,
-      applied.status.recommendedAction,
-      JSON.stringify(applied.status.reasons),
+      effectiveStatus._tag,
+      effectiveStatus.recommendedAction,
+      JSON.stringify(effectiveStatus.reasons),
       Date.now(),
     )
     return {
-      statusTag: applied.status._tag,
-      recommendedAction: applied.status.recommendedAction,
+      statusTag: effectiveStatus._tag,
+      recommendedAction: effectiveStatus.recommendedAction,
       isRevert: applied.isRevert,
       trippedOnRevert: applied.trippedOnRevert,
     }
@@ -5455,6 +5633,19 @@ export default {
 
     if (!bearer)
       return errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.')
+
+    const operatorSecret = env.PULLD_OPERATOR_TOKEN?.trim() ?? ''
+    if (url.pathname === '/v1/circuit-breaker/reset' && operatorSecret && await timingSafeTokenEqual(bearer, operatorSecret)) {
+      const headerOwnerId = request.headers.get('x-pulld-tenant-owner-id')?.trim() ?? ''
+      if (!/^\d{1,20}$/.test(headerOwnerId))
+        return errorResponse(400, 'invalid_request_error', 'Multi-tenant circuit breaker reset requires numeric X-Pulld-Tenant-Owner-Id header.')
+      const doName = deriveTenantDoName(headerOwnerId, pool.value)
+      const stub = env.BRIDGE_RELAY.getByName(doName)
+      return stub.fetch(withSanitizedInternalHeaders(request, {
+        ownerId: headerOwnerId,
+        pool: pool.value,
+      }))
+    }
 
     if (looksLikeTenantDaemonToken(bearer)) {
       const verified = await verifyTenantDaemonToken(bearer, signingSecret)

@@ -294,23 +294,36 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)
       args.push('--conversation', resumeSessionId.trim())
 
-    const settingsPayload = {
-      mcpServers: ctx.trustTier === 'trusted' ? ctx.sandbox.mcps : {},
+    // `agy --settings` validates against settings.json keys (it does not accept `mcpServers`).
+    // On untrusted jobs, enforce a session-only permission deny rule for all MCP tools.
+    if (ctx.trustTier === 'untrusted') {
+      const settingsPayload = {
+        permissions: {
+          deny: ['mcp(*)'],
+        },
+      }
+      const settingsPath = join(ctx.sandbox.agentConfigDir, 'agy-settings.json')
+      const writeSettingsRes = await mkdir(ctx.sandbox.agentConfigDir, { recursive: true, mode: 0o700 })
+        .then(() => writeFile(settingsPath, JSON.stringify(settingsPayload, null, 2), { mode: 0o600 }))
+        .then(() => chmod(settingsPath, 0o600))
+        .then(
+          () => ok(settingsPath),
+          (error: unknown) => err<TaskFailure>({
+            _tag: 'Transient',
+            message: `Failed to write Antigravity settings file: ${error instanceof Error ? error.message : String(error)}`,
+          }),
+        )
+      if (writeSettingsRes._tag === 'Err')
+        return writeSettingsRes
+      args.push('--settings', writeSettingsRes.value)
     }
-    const settingsPath = join(ctx.sandbox.agentConfigDir, 'agy-settings.json')
-    const writeSettingsRes = await mkdir(ctx.sandbox.agentConfigDir, { recursive: true, mode: 0o700 })
-      .then(() => writeFile(settingsPath, JSON.stringify(settingsPayload, null, 2), { mode: 0o600 }))
-      .then(() => chmod(settingsPath, 0o600))
-      .then(
-        () => ok(settingsPath),
-        (error: unknown) => err<TaskFailure>({
-          _tag: 'Transient',
-          message: `Failed to write Antigravity MCP settings file: ${error instanceof Error ? error.message : String(error)}`,
-        }),
-      )
-    if (writeSettingsRes._tag === 'Err')
-      return writeSettingsRes
-    args.push('--settings', writeSettingsRes.value)
+    else if (Object.keys(ctx.sandbox.mcps).length > 0) {
+      ctx.onEvent({
+        type: 'agent.log',
+        stream: 'system',
+        summary: 'Antigravity CLI does not accept per-job mcpServers via --settings; skipping repo MCP overrides.',
+      })
+    }
 
     const env: Record<string, string> = {
       ...sanitizeAgyEnv(baseEnv),

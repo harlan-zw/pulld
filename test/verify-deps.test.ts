@@ -115,6 +115,7 @@ describe('ensureVerifyDependencies', () => {
       expect(calls).toHaveLength(2)
       expect(calls[0]!.file).toBe('bwrap')
       expect(calls[0]!.args).toContain('--unshare-pid')
+      expect(calls[0]!.args).not.toContain('--unshare-net')
       expect(calls[0]!.args).toContain(join(dir, '.git'))
       const bindIdx = calls[0]!.args.indexOf('--bind')
       const gitRoIdx = calls[0]!.args.lastIndexOf('--ro-bind')
@@ -194,17 +195,21 @@ describe('ensureVerifyDependencies', () => {
     }
   })
 
-  it('re-binds .git read-only in buildVerifyInvocation when present', async () => {
+  it('re-binds .git read-only and unshares network by default in buildVerifyInvocation', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-verify-git-'))
     try {
       await mkdir(join(dir, '.git'))
       const inv = buildVerifyInvocation('pnpm test', dir, true)
       expect(inv.command).toBe('bwrap')
+      expect(inv.args).toContain('--unshare-net')
       const bindIdx = inv.args.indexOf('--bind')
       const gitRoIdx = inv.args.lastIndexOf('--ro-bind')
       expect(gitRoIdx).toBeGreaterThan(bindIdx)
       expect(inv.args[gitRoIdx + 1]).toBe(join(dir, '.git'))
       expect(inv.args[gitRoIdx + 2]).toBe(join(dir, '.git'))
+
+      const netInv = buildVerifyInvocation('pnpm install', dir, true, { unshareNet: false })
+      expect(netInv.args).not.toContain('--unshare-net')
     }
     finally {
       await rm(dir, { recursive: true, force: true })

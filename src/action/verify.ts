@@ -118,6 +118,8 @@ export interface VerifyExecutionInput {
   requireBwrap?: boolean
   /** Install JS workspace dependencies lazily on the clean base commit when `node_modules` is missing. Defaults to false. */
   ensureDeps?: boolean
+  /** Allow outbound network access inside Bubblewrap during patched verify runs. Defaults to false (--unshare-net). */
+  allowNetwork?: boolean
   onLog?: (line: string) => void
   signal?: AbortSignal
 }
@@ -149,6 +151,8 @@ export interface BuildVerifyEnvOptions {
 export interface BuildVerifyInvocationOptions {
   /** Host environment used to locate HOME, RUNNER_TEMP, and safe toolchain/cache directories inside bwrap. */
   env?: NodeJS.ProcessEnv
+  /** Unshare the network namespace inside Bubblewrap (loopback stays available; defaults to true). */
+  unshareNet?: boolean
 }
 
 const SAFE_VERIFY_ENV_EXACT = new Set([
@@ -241,7 +245,8 @@ export async function ensureVerifyDependencies(
   }
 
   const runSandboxed = (shellCmd: string) => {
-    const invocation = buildVerifyInvocation(shellCmd, resolvedWorkspace, true, { env: sourceEnv })
+    // Clean-base dependency installation runs before any agent patch is applied and requires registry network access.
+    const invocation = buildVerifyInvocation(shellCmd, resolvedWorkspace, true, { env: sourceEnv, unshareNet: false })
     return runExec(invocation.command, invocation.args, execOpts)
   }
 
@@ -1133,6 +1138,7 @@ export function buildVerifyInvocation(
   const gitRoBind = existsSync(gitMetadataPath)
     ? ['--ro-bind', gitMetadataPath, gitMetadataPath]
     : []
+  const unshareNetArgs = options.unshareNet !== false ? ['--unshare-net'] : []
   // Mount --ro-bind / / before --proc /proc and --dev /dev so the new PID
   // namespace's /proc hides the parent node process's /proc/$PPID/environ.
   // Overlay clean writable tmpfs over /tmp, host $HOME (and /root, RUNNER_TEMP) BEFORE
@@ -1147,6 +1153,7 @@ export function buildVerifyInvocation(
       '--die-with-parent',
       '--unshare-pid',
       '--unshare-ipc',
+      ...unshareNetArgs,
       '--ro-bind',
       '/',
       '/',
@@ -2008,7 +2015,10 @@ export async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<V
       }
     }
 
-    const invocation = buildVerifyInvocation(input.verifyCommand, input.workspaceDir, useBwrap, { env: process.env })
+    const invocation = buildVerifyInvocation(input.verifyCommand, input.workspaceDir, useBwrap, {
+      env: process.env,
+      unshareNet: input.allowNetwork !== true,
+    })
     const verifyOutcome = await execFileAsync(invocation.command, invocation.args, {
       cwd: input.workspaceDir,
       env: buildVerifyEnv(process.env, { isolated: useBwrap }),
