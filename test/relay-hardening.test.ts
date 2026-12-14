@@ -1099,9 +1099,18 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'x-pulld-daemon-id': 'other-daemon' },
     })
     expect(wrongDaemonSnap.status).toBe(403)
-    // Matching jobId + assigned daemon succeeds (200)
-    const snapRes = await h.fetch(`${snapUrl.pathname}${snapUrl.search}`, {
+    // Matching jobId + assigned daemon WITHOUT snapshot token MUST be rejected (403)
+    const missingTokenSnap = await h.fetch(`${snapUrl.pathname}${snapUrl.search}`, {
       headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'x-pulld-daemon-id': 'daemon-wh-1' },
+    })
+    expect(missingTokenSnap.status).toBe(403)
+    // Matching jobId + assigned daemon + per-assignment snapshotToken succeeds (200)
+    const snapRes = await h.fetch(`${snapUrl.pathname}${snapUrl.search}`, {
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'x-pulld-daemon-id': 'daemon-wh-1',
+        'x-pulld-snapshot-token': assigned!.snapshotToken!,
+      },
     })
     expect(snapRes.status).toBe(200)
     expect(snapRes.headers.get('x-pulld-strip-top-level-dir')).toBe('1')
@@ -1764,14 +1773,24 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(r2Store.has('tenant/111/team-a/snap_shared_id_01')).toBe(true)
     expect(r2Store.has('tenant/222/team-a/snap_shared_id_01')).toBe(true)
 
-    const readA = await h.fetch('/v1/snapshots/snap_shared_id_01?pool=team-a', {
+    // Unassigned daemon tokens cannot read unsealed R2 snapshots (403); OIDC uploaders read their own tenant's isolated R2 object
+    const unassignedReadA = await h.fetch('/v1/snapshots/snap_shared_id_01?pool=team-a', {
       headers: { authorization: `Bearer ${tokenA}` },
+    })
+    expect(unassignedReadA.status).toBe(403)
+    const unassignedReadB = await h.fetch('/v1/snapshots/snap_shared_id_01?pool=team-a', {
+      headers: { authorization: `Bearer ${tokenB}` },
+    })
+    expect(unassignedReadB.status).toBe(403)
+
+    const readA = await h.fetch('/v1/snapshots/snap_shared_id_01?pool=team-a', {
+      headers: { authorization: `Bearer ${oidcA}` },
     })
     expect(readA.status).toBe(200)
     expect([...new Uint8Array(await readA.arrayBuffer())]).toEqual([1, 1, 1])
 
     const readB = await h.fetch('/v1/snapshots/snap_shared_id_01?pool=team-a', {
-      headers: { authorization: `Bearer ${tokenB}` },
+      headers: { authorization: `Bearer ${oidcB}` },
     })
     expect(readB.status).toBe(200)
     expect([...new Uint8Array(await readB.arrayBuffer())]).toEqual([2, 2, 2])
@@ -5611,5 +5630,584 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(liveRow142.publish_state).toBe('pending')
     // Stale delivery A was skipped and NOT dispatched to daemon!
     expect(daemon.frames().some(f => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r9-pr142-stale')).toBe(false)
+  })
+
+  it('round 10 (blocker 1): older delivery finishing after newer delivery never supersedes newer review even on stale live read', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const webhookSecret = 'whsec-round10-order'
+    const baseSha = 'b'.repeat(40)
+    const oldHead = '1'.repeat(40)
+    const newHead = '2'.repeat(40)
+
+    const checkPatches: Record<string, unknown> = {}
+    let nextCheckId = 150001
+    let releaseOldDeliveryGraphql!: () => void
+    let markOldReachedGraphql!: () => void
+    const oldDeliveryPaused = new Promise<void>((resolve) => {
+      releaseOldDeliveryGraphql = resolve
+    })
+    const oldReachedGraphql = new Promise<void>((resolve) => {
+      markOldReachedGraphql = resolve
+    })
+    let graphqlCalls = 0
+    let currentMockHead = oldHead
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_r10_order',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/150')) {
+        return new Response(JSON.stringify({
+          number: 150,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: currentMockHead, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes('/compare/')) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+x' }],
+        }), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname === '/graphql') {
+        graphqlCalls += 1
+        if (graphqlCalls === 1) {
+          markOldReachedGraphql()
+          await oldDeliveryPaused
+        }
+        return new Response(JSON.stringify({
+          data: {
+            repository: {
+              defaultBranchRef: { name: 'main', target: { oid: baseSha } },
+              f7: { text: 'preset: balanced\nautoMerge: true\n', byteSize: 33, isBinary: false },
+            },
+          },
+        }), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: nextCheckId++ }), { status: 201 })
+      if (method === 'PATCH' && url.pathname.includes('/check-runs/')) {
+        checkPatches[url.pathname.split('/').pop() ?? ''] = parsedBody
+        return new Response(JSON.stringify({ status: 'completed' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+    const daemon = await h.connectDaemon({
+      daemonId: 'daemon-r10-order',
+      maxConcurrency: 4,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    const postWh = async (delivery: string, headSha: string, action: 'opened' | 'synchronize') => {
+      const body = JSON.stringify({
+        action,
+        installation: { id: 999 },
+        repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+        sender: { login: 'harlan-zw', type: 'User' },
+        pull_request: {
+          number: 150,
+          draft: false,
+          head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          base: { ref: 'main', sha: baseSha, repo: { full_name: 'harlan-zw/pulld' } },
+        },
+      })
+      const res = await h.fetch('/webhooks/github', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': 'pull_request',
+          'x-github-delivery': delivery,
+          'x-hub-signature-256': await signGitHubWebhookPayload(body, webhookSecret),
+        },
+        body,
+      })
+      expect(res.status).toBe(202)
+    }
+
+    // Delivery A starts first (paused mid-prepare on oldHead AFTER resolving oldHead!)
+    await postWh('deliv-r10-old', oldHead, 'opened')
+    await oldReachedGraphql
+
+    // Delivery B arrives later with newHead and finishes cleanly
+    currentMockHead = newHead
+    await postWh('deliv-r10-new', newHead, 'synchronize')
+    // Wait until Delivery B is assigned to daemon
+    for (let i = 0; i < 40 && !daemon.frames().some(f => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r10-new'); i++)
+      await new Promise(resolve => setTimeout(resolve, 5))
+
+    const newJob = daemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r10-new')!
+    expect(newJob).toBeDefined()
+    const newCheckId = String(newJob.job.metadata?.checkRunId)
+
+    // Even if GitHub temporarily returns stale oldHead (eventual consistency) when Delivery A resumes,
+    // Delivery A has an older arrival sequence and MUST NOT supersede Delivery B!
+    currentMockHead = oldHead
+    releaseOldDeliveryGraphql()
+    await h.flushWaitUntil('default')
+
+    const newRow = h.getDo('default').db.prepare('SELECT publish_state FROM webhook_jobs WHERE job_id = ?').get(newJob.job.id) as { publish_state: string }
+    expect(newRow.publish_state).toBe('pending')
+    expect(checkPatches[newCheckId]).toBeUndefined()
+    expect(daemon.frames().some(f => f._tag === 'JobAssign' && f.job.metadata?.deliveryId === 'deliv-r10-old')).toBe(false)
+  })
+
+  it('round 10 (blocker 2): verifies public pull_request merge parents on blind multi-tenant relay and fails closed on unverified pull_request_target', async () => {
+    const jwksUrl = 'https://jwks-r10-oidc.example.test/jwks'
+    const { privateKey, publicKey } = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const publicJwk = await crypto.subtle.exportKey('jwk', publicKey)
+    const kid = 'kid-r10-oidc'
+
+    const baseSha = '1'.repeat(40)
+    const prHeadSha = '2'.repeat(40)
+    const mergeSha = '9'.repeat(40)
+
+    const signOidc = async (claims: Record<string, unknown>): Promise<string> => {
+      const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url')
+      const payload = Buffer.from(JSON.stringify({
+        iss: DEFAULT_GITHUB_OIDC_ISSUER,
+        aud: RELAY_ORIGIN,
+        exp: Math.floor(Date.now() / 1000) + 300,
+        iat: Math.floor(Date.now() / 1000) - 5,
+        nbf: Math.floor(Date.now() / 1000) - 5,
+        ...claims,
+      })).toString('base64url')
+      const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privateKey, new TextEncoder().encode(`${header}.${payload}`))
+      return `${header}.${payload}.${Buffer.from(sig).toString('base64url')}`
+    }
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      if (url.toString() === jwksUrl) {
+        return new Response(JSON.stringify({ keys: [{ ...publicJwk, kid, use: 'sig', alg: 'RS256' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.pathname.endsWith(`/repos/pub-org/app/commits/${mergeSha}`)) {
+        return new Response(JSON.stringify({
+          sha: mergeSha,
+          parents: [{ sha: baseSha }, { sha: prHeadSha }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.pathname.endsWith('/repos/harlan-zw/pulld/pulls/152')) {
+        return new Response(JSON.stringify({
+          number: 152,
+          state: 'open',
+          head: { sha: prHeadSha },
+          base: { ref: 'main', sha: baseSha },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+    })
+
+    // 2a. Multi-tenant blind OIDC relay (NO App credentials, NO webhook_jobs) verifies public PR merge commit parents!
+    const mt = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: 'mt-secret-r10-blind',
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+    })
+
+    const pubJwt = await signOidc({
+      sub: 'repo:pub-org/app:pull_request',
+      repository: 'pub-org/app',
+      repository_owner: 'pub-org',
+      repository_owner_id: '15101',
+      actor: 'pub-dev',
+      event_name: 'pull_request',
+      ref: 'refs/pull/151/merge',
+      sha: mergeSha,
+      run_id: '1510',
+    })
+    const pubOk = await mt.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${pubJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r10-mt-pub-ok',
+        repo: { owner: 'pub-org', name: 'app', prNumber: 151, headSha: prHeadSha },
+      })),
+    })
+    expect(pubOk.status).toBe(201)
+
+    // Forged headSha on public multi-tenant PR -> 403
+    const pubBad = await mt.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${pubJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r10-mt-pub-bad',
+        repo: { owner: 'pub-org', name: 'app', prNumber: 151, headSha: 'f'.repeat(40) },
+      })),
+    })
+    expect(pubBad.status).toBe(403)
+
+    // 2b. Standalone single-tenant pull_request_target with oidc.sha fails closed when PR head is unverified (404), succeeds when verified
+    const st = await createDoHarness({
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_ALLOWED_REPOS: 'harlan-zw/pulld',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+    })
+    const prTargetJwt = await signOidc({
+      sub: 'repo:harlan-zw/pulld:pull_request_target',
+      repository: 'harlan-zw/pulld',
+      repository_owner: 'harlan-zw',
+      actor: 'harlan-zw',
+      event_name: 'pull_request_target',
+      ref: 'refs/heads/main',
+      base_ref: 'main',
+      sha: baseSha,
+      run_id: '1520',
+    })
+    const unverifiedTarget = await st.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${prTargetJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r10-prt-unverified',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 999, headSha: 'f'.repeat(40) },
+      })),
+    })
+    expect(unverifiedTarget.status).toBe(403)
+
+    const verifiedTarget = await st.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${prTargetJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r10-prt-verified',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 152, headSha: prHeadSha },
+      })),
+    })
+    expect(verifiedTarget.status).toBe(201)
+  })
+
+  it('round 10 (blocker 3): clears stale pulld:ready when reviewed revision changes on check_suite.completed and pull_request.synchronize', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const webhookSecret = 'whsec-round10-clear-ready'
+    const baseSha = 'b'.repeat(40)
+    const oldHead = '1'.repeat(40)
+    const newHead = '2'.repeat(40)
+    const labelDeletes: string[] = []
+    const labelPosts: Array<{ path: string, body: unknown }> = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const parsedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_r10_clear',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (method === 'POST' && url.pathname === '/graphql') {
+        return new Response(JSON.stringify({
+          data: {
+            repository: {
+              defaultBranchRef: { name: 'main', target: { oid: baseSha } },
+              f7: { text: 'preset: balanced\nautoMerge: true\n', byteSize: 33, isBinary: false },
+            },
+          },
+        }), { status: 200 })
+      }
+      // PR #153 (check_suite.completed): live head moved to newHead, overview only reviewed oldHead, still has pulld:ready!
+      if (method === 'GET' && url.pathname.endsWith('/pulls/153')) {
+        return new Response(JSON.stringify({
+          number: 153,
+          state: 'open',
+          draft: false,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: newHead, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [{ name: 'pulld:ready' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/issues/153/comments')) {
+        return new Response(JSON.stringify([{
+          id: 15301,
+          user: { login: 'pulld-app[bot]' },
+          body: `<!-- pulld:overview:pr-153 -->\n<!-- pulld:reviewed-sha:${oldHead} -->\n<!-- pulld:reviewed-base-sha:${baseSha} -->\n<!-- pulld:reviewed-base:main -->\n🟢 **Ready**`,
+        }]), { status: 200 })
+      }
+      // PR #154 (pull_request.synchronize): new push arrives while pulld:ready is still applied!
+      if (method === 'GET' && url.pathname.endsWith('/pulls/154')) {
+        return new Response(JSON.stringify({
+          number: 154,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: newHead, repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [{ name: 'pulld:ready' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes('/compare/')) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+x' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/rules/branches/main'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/branches/main'))
+        return new Response(JSON.stringify({ protection: { required_status_checks: { contexts: ['ci'] } } }), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ total_count: 1, check_runs: [{ id: 1539, name: 'ci', status: 'completed', conclusion: 'success' }] }), { status: 200 })
+      if (method === 'GET' && url.pathname.endsWith('/status'))
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: 154001 }), { status: 201 })
+      if (method === 'DELETE' && url.pathname.includes('/labels/')) {
+        labelDeletes.push(url.pathname)
+        return new Response(null, { status: 204 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/labels')) {
+        labelPosts.push({ path: url.pathname, body: parsedBody })
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+
+    const suite153 = JSON.stringify({
+      action: 'completed',
+      repository: { full_name: 'harlan-zw/pulld' },
+      sender: { login: 'github-actions[bot]', type: 'Bot' },
+      check_suite: { id: 1531, head_sha: newHead, conclusion: 'success', pull_requests: [{ number: 153 }] },
+    })
+    expect((await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'check_suite',
+        'x-github-delivery': 'deliv-r10-suite-153',
+        'x-hub-signature-256': await signGitHubWebhookPayload(suite153, webhookSecret),
+      },
+      body: suite153,
+    })).status).toBe(202)
+    await h.flushWaitUntil('default')
+
+    expect(labelDeletes).toContain('/repos/harlan-zw/pulld/issues/153/labels/pulld%3Aready')
+    expect(labelPosts.filter(p => p.path.includes('/issues/153/'))).toHaveLength(0)
+
+    const sync154 = JSON.stringify({
+      action: 'synchronize',
+      installation: { id: 999 },
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 154,
+        draft: false,
+        head: { sha: newHead, repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'main', sha: baseSha, repo: { full_name: 'harlan-zw/pulld' } },
+      },
+    })
+    expect((await h.fetch('/webhooks/github', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'deliv-r10-sync-154',
+        'x-hub-signature-256': await signGitHubWebhookPayload(sync154, webhookSecret),
+      },
+      body: sync154,
+    })).status).toBe(202)
+    await h.flushWaitUntil('default')
+
+    expect(labelDeletes).toContain('/repos/harlan-zw/pulld/issues/154/labels/pulld%3Aready')
+  })
+
+  it('round 10 (blocker 4): binds daemon snapshot access to a per-assignment capability token even against same-pool daemonId spoofing', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const webhookSecret = 'whsec-round10-snap-cap'
+    const tenantSecret = 'mt-secret-r10-snap-cap'
+    const baseSha = 'b'.repeat(40)
+    const headSha = 'a'.repeat(40)
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      if (url.hostname === 'codeload.github.com')
+        return new Response(new Uint8Array([0x1F, 0x8B, 9, 8, 7]), { status: 200, headers: { 'content-type': 'application/gzip' } })
+      if (url.pathname === '/app')
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-app' }), { status: 200 })
+      if (url.pathname.endsWith('/installation'))
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      if (url.pathname.endsWith('/installations/999/access_tokens')) {
+        return new Response(JSON.stringify({
+          token: 'ghs_r10_snap',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read' },
+          repositories: [{ full_name: 'tenant-cap/repo' }],
+        }), { status: 201 })
+      }
+      if (url.pathname.endsWith('/pulls/155')) {
+        return new Response(JSON.stringify({
+          number: 155,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: headSha, repo: { full_name: 'tenant-cap/repo' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      if (url.pathname.includes('/compare/')) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0, patch: '@@ -1 +1,2 @@\n+x' }],
+        }), { status: 200 })
+      }
+      if (url.pathname === '/graphql') {
+        return new Response(JSON.stringify({
+          data: { repository: { defaultBranchRef: { name: 'main', target: { oid: baseSha } } } },
+        }), { status: 200 })
+      }
+      if (url.pathname.endsWith('/check-runs'))
+        return new Response(JSON.stringify({ id: 155001 }), { status: 201 })
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    const h = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: tenantSecret,
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_WEBHOOK_SECRET: webhookSecret,
+      PULLD_APP_ID: '12345',
+      PULLD_APP_PRIVATE_KEY: pemKey,
+    })
+
+    const poolToken = await signTenantDaemonToken({
+      ownerId: '15501',
+      ownerLogin: 'tenant-cap',
+      pool: 'team-cap',
+      iat: Math.floor(Date.now() / 1000) - 5,
+    }, tenantSecret)
+
+    // Two daemons in the EXACT same tenant pool holding the SAME pool token
+    const victimDaemon = await h.connectDaemon({
+      daemonId: 'daemon-victim',
+      token: poolToken,
+      ownerId: '15501',
+      pool: 'team-cap',
+      priority: 100,
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+    await h.connectDaemon({
+      daemonId: 'daemon-attacker',
+      token: poolToken,
+      ownerId: '15501',
+      pool: 'team-cap',
+      priority: 0,
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude', ready: true }],
+    })
+
+    const prBody = JSON.stringify({
+      action: 'opened',
+      installation: { id: 999 },
+      repository: { full_name: 'tenant-cap/repo', default_branch: 'main', owner: { id: 15501, login: 'tenant-cap' } },
+      sender: { login: 'tenant-cap', type: 'User' },
+      pull_request: {
+        number: 155,
+        draft: false,
+        head: { sha: headSha, repo: { full_name: 'tenant-cap/repo' } },
+        base: { ref: 'main', sha: baseSha, repo: { full_name: 'tenant-cap/repo' } },
+      },
+    })
+    expect((await h.fetch('/webhooks/github?pool=team-cap', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-github-event': 'pull_request',
+        'x-github-delivery': 'deliv-r10-cap-155',
+        'x-hub-signature-256': await signGitHubWebhookPayload(prBody, webhookSecret),
+      },
+      body: prBody,
+    })).status).toBe(202)
+    await h.flushWaitUntil(deriveTenantDoName('15501', 'team-cap'))
+
+    const assignFrame = victimDaemon.frames().find((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')
+    expect(assignFrame).toBeDefined()
+    expect(typeof assignFrame!.snapshotToken).toBe('string')
+    expect(assignFrame!.snapshotToken!.length).toBeGreaterThanOrEqual(32)
+
+    const snapUrl = new URL(assignFrame!.job.snapshotUrl!)
+
+    // Attacker daemon in same pool spoofs `x-pulld-daemon-id: daemon-victim` WITHOUT snapshot token -> 403!
+    const spoofedNoToken = await h.fetch(`${snapUrl.pathname}${snapUrl.search}`, {
+      headers: {
+        'authorization': `Bearer ${poolToken}`,
+        'x-pulld-daemon-id': 'daemon-victim',
+      },
+    })
+    expect(spoofedNoToken.status).toBe(403)
+
+    // Attacker daemon guesses wrong snapshot token -> 403!
+    const spoofedBadToken = await h.fetch(`${snapUrl.pathname}${snapUrl.search}`, {
+      headers: {
+        'authorization': `Bearer ${poolToken}`,
+        'x-pulld-daemon-id': 'daemon-victim',
+        'x-pulld-snapshot-token': '0'.repeat(64),
+      },
+    })
+    expect(spoofedBadToken.status).toBe(403)
+
+    // Assigned daemon with its real per-assignment snapshot token -> 200!
+    const legitRead = await h.fetch(`${snapUrl.pathname}${snapUrl.search}`, {
+      headers: {
+        'authorization': `Bearer ${poolToken}`,
+        'x-pulld-daemon-id': 'daemon-victim',
+        'x-pulld-snapshot-token': assignFrame!.snapshotToken!,
+      },
+    })
+    expect(legitRead.status).toBe(200)
+    expect([...new Uint8Array(await legitRead.arrayBuffer())]).toEqual([0x1F, 0x8B, 9, 8, 7])
+
+    // Once the job completes, the per-assignment token is revoked -> 403!
+    await victimDaemon.send({ _tag: 'DaemonEvent', jobId: assignFrame!.job.id, event: { type: 'job.completed', status: 'succeeded' } })
+    const afterDone = await h.fetch(`${snapUrl.pathname}${snapUrl.search}`, {
+      headers: {
+        'authorization': `Bearer ${poolToken}`,
+        'x-pulld-daemon-id': 'daemon-victim',
+        'x-pulld-snapshot-token': assignFrame!.snapshotToken!,
+      },
+    })
+    expect(afterDone.status).toBe(403)
   })
 })

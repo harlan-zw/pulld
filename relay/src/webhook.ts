@@ -746,6 +746,7 @@ interface VerifiedPullRequestMetadata {
   isFork: boolean
   trustTier: 'trusted' | 'untrusted'
   allowedOutputs: SafeOutputType[]
+  hasReadyLabel?: boolean
 }
 
 /**
@@ -812,6 +813,67 @@ export async function verifyMergeCommitSecondParentPublic(options: {
   return {
     _tag: 'Verified',
     matches: secondParentSha === options.expectedHeadSha.trim().toLowerCase(),
+  }
+}
+
+export async function verifyLivePullRequestHeadPublic(options: {
+  repo: string
+  prNumber: number
+  expectedHeadSha: string
+  requireOpen?: boolean
+  apiUrl?: string
+  fetchFn?: typeof globalThis.fetch
+}): Promise<{ _tag: 'Verified', matches: boolean } | { _tag: 'Unaccessible' }> {
+  const parsed = parseRepositoryName(options.repo)
+  if (parsed._tag === 'Err')
+    return { _tag: 'Unaccessible' }
+  if (!FULL_SHA_PATTERN.test(options.expectedHeadSha.trim()))
+    return { _tag: 'Verified', matches: false }
+
+  const fetchFn = options.fetchFn ?? globalThis.fetch
+  const apiUrl = (options.apiUrl?.trim() || DEFAULT_API_URL).replace(/\/+$/, '')
+  const url = `${apiUrl}/repos/${encodeURIComponent(parsed.value.owner)}/${encodeURIComponent(parsed.value.name)}/pulls/${options.prNumber}`
+
+  let res: Response
+  try {
+    res = await fetchFn(url, {
+      method: 'GET',
+      headers: {
+        'accept': 'application/vnd.github+json',
+        'user-agent': 'pulld-relay',
+        'x-github-api-version': '2022-11-28',
+      },
+    })
+  }
+  catch {
+    return { _tag: 'Unaccessible' }
+  }
+
+  if (res.status === 401 || res.status === 403 || res.status === 404 || !res.ok)
+    return { _tag: 'Unaccessible' }
+
+  let body: unknown
+  try {
+    body = await res.json()
+  }
+  catch {
+    return { _tag: 'Unaccessible' }
+  }
+
+  const prObj = githubObject(body)
+  const state = typeof prObj?.state === 'string' ? prObj.state.trim().toLowerCase() : undefined
+  if (options.requireOpen && state !== 'open')
+    return { _tag: 'Verified', matches: false }
+  const rawHeadSha = githubObject(prObj?.head)?.sha
+  const liveHeadSha = typeof rawHeadSha === 'string' && FULL_SHA_PATTERN.test(rawHeadSha.trim())
+    ? rawHeadSha.trim().toLowerCase()
+    : undefined
+  if (!liveHeadSha)
+    return { _tag: 'Verified', matches: false }
+
+  return {
+    _tag: 'Verified',
+    matches: liveHeadSha === options.expectedHeadSha.trim().toLowerCase(),
   }
 }
 
@@ -938,6 +1000,9 @@ async function resolveVerifiedPullRequest(options: {
     requestedOutputs: options.requestedOutputs,
   })
 
+  const hasReadyLabel = Array.isArray(prObj?.labels)
+    && prObj.labels.some(item => typeof githubObject(item)?.name === 'string' && String(githubObject(item)?.name).toLowerCase() === 'pulld:ready')
+
   return ok({
     baseSha,
     baseRef,
@@ -947,6 +1012,7 @@ async function resolveVerifiedPullRequest(options: {
     isFork: forkDecision.isFork,
     trustTier: forkDecision.trustTier,
     allowedOutputs: forkDecision.allowedOutputs,
+    ...(hasReadyLabel ? { hasReadyLabel: true } : {}),
   })
 }
 
@@ -1188,6 +1254,15 @@ export async function preparePlane1WebhookJob(options: {
     if (verifiedPrRes._tag === 'Err')
       return verifiedPrRes
     const verifiedPr = verifiedPrRes.value
+
+    // Clear stale `pulld:ready` immediately when a new review starts on a PR revision.
+    if (verifiedPr.hasReadyLabel) {
+      await github.request(
+        'comment',
+        `${repoPath}/issues/${options.event.prNumber}/labels/${encodeURIComponent('pulld:ready')}`,
+        { method: 'DELETE' },
+      )
+    }
 
     // 2. Fetch pinned compare files + bounded diff strictly between verified baseSha...headSha.
     const compare = await fetchPinnedCompareFilesAndDiff({
@@ -2397,12 +2472,27 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       readComplete,
     })
 
+    const existingStatusLabels: PulldStatusLabel[] = Array.isArray(pr.labels)
+      ? pr.labels
+          .map(githubObject)
+          .map(l => (typeof l?.name === 'string' ? l.name.toLowerCase() : ''))
+          .filter(isStatusLabel)
+      : []
+
     let nextLabel: PulldStatusLabel | null = null
     if (verdict === 'Blocked' || verdict === 'Changes needed' || verdict === 'Dismissal recommended' || ci.status === 'failed') {
       nextLabel = 'pulld:blocked'
     }
     else if (verdict === undefined) {
-      // Never mark Ready or remove labels without a matching same-head Pulld review verdict.
+      // Clear stale `pulld:ready` when the live PR revision lacks current review evidence
+      // (e.g., new push, retargeted base branch, or advanced base SHA).
+      if (existingStatusLabels.includes('pulld:ready')) {
+        await github.request(
+          'comment',
+          `${repoPath}/issues/${prNumber}/labels/${encodeURIComponent('pulld:ready')}`,
+          { method: 'DELETE' },
+        )
+      }
       continue
     }
     else if (!readComplete || requiredContexts._tag === 'Unknown') {
@@ -2420,13 +2510,6 @@ export async function handleCheckSuiteCompletedWebhook(options: {
 
     if (!nextLabel)
       continue
-
-    const existingStatusLabels: PulldStatusLabel[] = Array.isArray(pr.labels)
-      ? pr.labels
-          .map(githubObject)
-          .map(l => (typeof l?.name === 'string' ? l.name.toLowerCase() : ''))
-          .filter(isStatusLabel)
-      : []
 
     if (nextLabel === 'pulld:ready') {
       const stillCurrent = await revalidatePrRevisionBeforeReady({

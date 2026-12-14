@@ -438,6 +438,8 @@ export type RelayToDaemonFrame
   | {
     _tag: 'JobAssign'
     job: JobSpec
+    /** Per-assignment capability token authorizing only the assigned daemon to download the job's snapshot. */
+    snapshotToken?: string
   }
   | {
     _tag: 'JobVerifyFeedback'

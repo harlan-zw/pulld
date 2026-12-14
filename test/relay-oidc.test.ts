@@ -747,11 +747,18 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     )
     expect(reuseSealedRes.status).toBe(409)
 
-    // Bridge-secret daemon can still fetch the sealed snapshot cleanly with bound jobId
+    // Assigned bridge-secret daemon can fetch the sealed snapshot cleanly with bound jobId and assignment snapshotToken
+    const sealedAssign = daemonSocket.sent
+      .map(raw => JSON.parse(raw) as { _tag?: string, job?: { id?: string }, snapshotToken?: string })
+      .find(frame => frame._tag === 'JobAssign' && frame.job?.id === 'job_sealed_01')
+    expect(sealedAssign?.snapshotToken).toBeTruthy()
     const daemonGetRes = await workerHandler.fetch(
       new Request(`${RELAY_ORIGIN}/v1/snapshots/snap_trusted_run_01?jobId=job_sealed_01`, {
         method: 'GET',
-        headers: { authorization: 'Bearer bridge-secret' },
+        headers: {
+          'authorization': 'Bearer bridge-secret',
+          'x-pulld-snapshot-token': sealedAssign!.snapshotToken!,
+        },
       }),
       env as never,
     )

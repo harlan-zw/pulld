@@ -188,7 +188,14 @@ function parseRelayToDaemonFrame(raw: unknown): Result<RelayToDaemonFrame, TaskF
       const parsedJob = parseJobSpec(raw.job)
       if (parsedJob._tag === 'Err')
         return parsedJob
-      return ok({ _tag: 'JobAssign', job: parsedJob.value })
+      const snapshotToken = typeof raw.snapshotToken === 'string' && raw.snapshotToken.trim().length > 0
+        ? raw.snapshotToken.trim()
+        : undefined
+      return ok({
+        _tag: 'JobAssign',
+        job: parsedJob.value,
+        ...(snapshotToken !== undefined ? { snapshotToken } : {}),
+      })
     }
     case 'JobVerifyFeedback': {
       if (
@@ -298,7 +305,7 @@ async function downloadSnapshot(
   snapshotUrl: string,
   token: string,
   signal: AbortSignal,
-  ownership?: { daemonId?: string, jobId?: string },
+  ownership?: { daemonId?: string, jobId?: string, snapshotToken?: string },
 ): Promise<Result<Buffer, TaskFailure>> {
   const validated = validateSameOriginSnapshotUrl(relayUrl, snapshotUrl)
   if (validated._tag === 'Err')
@@ -309,6 +316,7 @@ async function downloadSnapshot(
       Authorization: `Bearer ${token}`,
       ...(ownership?.daemonId ? { 'x-pulld-daemon-id': ownership.daemonId } : {}),
       ...(ownership?.jobId ? { 'x-pulld-job-id': ownership.jobId } : {}),
+      ...(ownership?.snapshotToken ? { 'x-pulld-snapshot-token': ownership.snapshotToken } : {}),
     },
     redirect: 'error',
     signal,
@@ -1022,7 +1030,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     })
   }
 
-  const runAssignedJob = async (job: JobSpec): Promise<void> => {
+  const runAssignedJob = async (job: JobSpec, snapshotToken?: string): Promise<void> => {
     if (draining || stopped) {
       log(`Refusing job ${job.id} while daemon is draining.`)
       sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'draining' })
@@ -1144,7 +1152,11 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           job.snapshotUrl,
           options.token,
           entry.abortController.signal,
-          { daemonId, jobId: job.id },
+          {
+            daemonId,
+            jobId: job.id,
+            ...(snapshotToken !== undefined ? { snapshotToken } : {}),
+          },
         )
         if (entry.cancelled) {
           finishWithStatus('cancelled', entry.cancelReason ?? 'Job cancelled.')
@@ -1543,7 +1555,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           sendFrame({ _tag: 'DaemonJobRejected', jobId: frame.job.id, reason: 'draining' })
           return
         }
-        void runAssignedJob(frame.job)
+        void runAssignedJob(frame.job, frame.snapshotToken)
         return
       }
       case 'JobVerifyFeedback': {
