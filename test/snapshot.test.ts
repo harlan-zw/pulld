@@ -273,4 +273,45 @@ describe('buildStrippedSnapshot', () => {
     if (bad._tag === 'Err')
       expect(bad.error._tag).toBe('Configuration')
   })
+
+  it('strips repo-committed .pulld review artifacts before writing action-generated context and diffs', async () => {
+    const workspace = await makeTempDir('pulld-snap-spoof-')
+    await writeFile(join(workspace, 'index.ts'), 'export const x = 1\n', 'utf8')
+    await writeFile(join(workspace, '.pulld-diff.patch'), 'FAKE_PR_DIFF\n', 'utf8')
+    await writeFile(join(workspace, '.pulld-incremental.patch'), 'FAKE_PR_INCREMENTAL\n', 'utf8')
+    await writeFile(join(workspace, '.pulld-context.json'), '{"spoofed":true}\n', 'utf8')
+
+    // Without action-injected files, all three PR-committed artifacts are stripped completely.
+    const strippedOnly = await buildStrippedSnapshot({ workspaceDir: workspace })
+    expect(strippedOnly._tag).toBe('Ok')
+    if (strippedOnly._tag === 'Ok') {
+      const entries = await listTarEntries(strippedOnly.value.archive)
+      expect(entries).toContain('index.ts')
+      expect(entries).not.toContain('.pulld-diff.patch')
+      expect(entries).not.toContain('.pulld-incremental.patch')
+      expect(entries).not.toContain('.pulld-context.json')
+      expect(strippedOnly.value.strippedFiles).toContain('.pulld-diff.patch')
+      expect(strippedOnly.value.strippedFiles).toContain('.pulld-incremental.patch')
+      expect(strippedOnly.value.strippedFiles).toContain('.pulld-context.json')
+    }
+
+    // With action-injected contextJson and extraFiles, only action-generated artifacts survive.
+    const withAction = await buildStrippedSnapshot({
+      workspaceDir: workspace,
+      contextJson: { trusted: true },
+      extraFiles: {
+        '.pulld-diff.patch': 'TRUSTED_ACTION_DIFF\n',
+      },
+    })
+    expect(withAction._tag).toBe('Ok')
+    if (withAction._tag === 'Ok') {
+      const entries = await listTarEntries(withAction.value.archive)
+      expect(entries).toContain('.pulld-diff.patch')
+      expect(entries).toContain('.pulld-context.json')
+      expect(entries).not.toContain('.pulld-incremental.patch')
+      const outDir = await extractTarToDir(withAction.value.archive)
+      expect(await readFile(join(outDir, '.pulld-diff.patch'), 'utf8')).toBe('TRUSTED_ACTION_DIFF\n')
+      expect(JSON.parse(await readFile(join(outDir, '.pulld-context.json'), 'utf8'))).toEqual({ trusted: true })
+    }
+  })
 })

@@ -1,16 +1,22 @@
 import type { ChildProcess } from 'node:child_process'
+import type { McpServerConfig } from '../profile.ts'
 import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
+import { mkdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { installReadOnlyConfigOnceSync } from '../sandbox.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
-import { formatVerifyFeedbackPrompt, modelTierToEffort, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
+import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, modelTierToEffort, toolBrokerEnv } from './proposals.ts'
 
 export interface CodexDriverOptions {
   binary?: string
   env?: NodeJS.ProcessEnv
   spawn?: typeof spawn
+  /** True when the daemon runs jobs inside a per-job OS sandbox (where operator ~/.codex/auth.json is never mounted or copied). */
+  sandboxed?: boolean
 }
 
 const MAX_LOG_SUMMARY_CHARS = 2000
@@ -64,6 +70,7 @@ const CODEX_ENV_ALLOWLIST = new Set([
   'pnpm_config_manage_package_manager_versions',
   'npm_config_cache',
   'CODEX_HOME',
+  'CODEX_API_KEY',
   'OPENAI_API_KEY',
   'OPENAI_ORG_ID',
   'OPENAI_PROJECT',
@@ -172,6 +179,34 @@ function buildCombinedPrompt(systemPrompt: string, userPrompt: string): string {
   return `SYSTEM:\n${sys}\n\nUSER:\n${userPrompt}`
 }
 
+const TOML_BARE_KEY_RE = /^[\w-]+$/
+
+function formatTomlKey(key: string): string {
+  return TOML_BARE_KEY_RE.test(key) ? key : JSON.stringify(key)
+}
+
+function renderCodexMcpConfigToml(mcps: Record<string, McpServerConfig>): string {
+  const blocks: string[] = []
+  for (const [serverName, cfg] of Object.entries(mcps)) {
+    const serverKey = formatTomlKey(serverName)
+    const lines: string[] = [`[mcp_servers.${serverKey}]`]
+    if (cfg.command)
+      lines.push(`command = ${JSON.stringify(cfg.command)}`)
+    if (cfg.args !== undefined)
+      lines.push(`args = [${cfg.args.map(arg => JSON.stringify(arg)).join(', ')}]`)
+    if (cfg.url)
+      lines.push(`url = ${JSON.stringify(cfg.url)}`)
+    blocks.push(lines.join('\n'))
+    if (cfg.env && Object.keys(cfg.env).length > 0) {
+      const envLines: string[] = [`[mcp_servers.${serverKey}.env]`]
+      for (const [envKey, envVal] of Object.entries(cfg.env))
+        envLines.push(`${formatTomlKey(envKey)} = ${JSON.stringify(envVal)}`)
+      blocks.push(envLines.join('\n'))
+    }
+  }
+  return `${blocks.join('\n\n')}\n`
+}
+
 function describeCodexItem(item: Record<string, unknown>): { stream: 'thought' | 'tool' | 'text', summary: string } | null {
   const itemType = typeof item.type === 'string' ? item.type : ''
   if (itemType === 'reasoning') {
@@ -205,6 +240,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
   const binary = options.binary ?? 'codex'
   const baseEnv = options.env ?? process.env
   const spawnProcess = options.spawn ?? spawn
+  const sandboxed = options.sandboxed === true
 
   const executeTurn = async (
     ctx: DriverRunContext,
@@ -225,7 +261,17 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       : 'read-only'
 
     const sanitizedEnv = sanitizeCodexEnv(baseEnv)
-    const canResumeVerify = !ctx.sandbox.wrapCommand
+    const hasApiKey = Boolean(sanitizedEnv.OPENAI_API_KEY?.trim() || sanitizedEnv.CODEX_API_KEY?.trim())
+    // Never copy operator ~/.codex/auth.json into agent-writable job sandboxes.
+    // Multi-round sandboxed session persistence is enabled only for trusted jobs using
+    // job-scoped API-key auth (OPENAI_API_KEY / CODEX_API_KEY); untrusted jobs and OAuth
+    // logins without an API key stay --ephemeral.
+    const useSandboxedSessionDir = Boolean(ctx.sandbox.wrapCommand)
+      && ctx.trustTier === 'trusted'
+      && Boolean(ctx.sandbox.sessionDir)
+      && hasApiKey
+    const canPersistSession = !ctx.sandbox.wrapCommand || useSandboxedSessionDir
+    const canResumeVerify = canPersistSession
       && (ctx.job.limits.maxVerifyRounds ?? 0) > 0
       && ctx.job.allowedOutputs.includes('propose_patch')
     const args: string[] = resumeSessionId !== undefined && resumeSessionId.trim().length > 0
@@ -241,6 +287,9 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           ctx.sandbox.workspaceDir,
         ]
 
+    if (ctx.trustTier !== 'trusted')
+      args.push('--ignore-user-config')
+
     if (model && model.trim().length > 0)
       args.push('--model', model.trim())
 
@@ -248,14 +297,54 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     if (effort)
       args.push('-c', `model_reasoning_effort="${effort}"`)
 
-    if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0)
-      args.push('-c', `mcp_servers=${JSON.stringify(ctx.sandbox.mcps)}`)
+    // Write per-job MCP servers once with O_CREAT | O_EXCL | O_NOFOLLOW inside daemon-owned
+    // read-only agentConfigDir so no MCP URLs, args, or env secrets appear on CLI argv and
+    // resume turns never overwrite or follow symlinks planted by earlier turns.
+    let codexHomeDir: string | undefined = useSandboxedSessionDir ? ctx.sandbox.sessionDir : undefined
+    if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0) {
+      const codexConfigPath = join(ctx.sandbox.agentConfigDir, 'codex-config.toml')
+      const configToml = renderCodexMcpConfigToml(ctx.sandbox.mcps)
+      const mkdirAgentRes = await mkdir(ctx.sandbox.agentConfigDir, { recursive: true, mode: 0o700 }).then(
+        () => ok(undefined),
+        (error: unknown) => err<TaskFailure>({
+          _tag: 'Transient',
+          message: `Failed to prepare Codex MCP config directory: ${error instanceof Error ? error.message : String(error)}`,
+        }),
+      )
+      if (mkdirAgentRes._tag === 'Err')
+        return mkdirAgentRes
+      const writeAgentConfigRes = installReadOnlyConfigOnceSync(codexConfigPath, configToml, 0o600)
+      if (writeAgentConfigRes._tag === 'Err')
+        return writeAgentConfigRes
+
+      if (ctx.sandbox.wrapCommand && ctx.sandbox.sessionDir) {
+        codexHomeDir = ctx.sandbox.sessionDir
+      }
+      else {
+        const targetCodexHome = ctx.sandbox.sessionDir ?? join(ctx.sandbox.agentConfigDir, 'codex-home')
+        const directConfigPath = join(targetCodexHome, 'config.toml')
+        const mkdirHomeRes = await mkdir(targetCodexHome, { recursive: true, mode: 0o700 }).then(
+          () => ok(undefined),
+          (error: unknown) => err<TaskFailure>({
+            _tag: 'Transient',
+            message: `Failed to prepare Codex home directory: ${error instanceof Error ? error.message : String(error)}`,
+          }),
+        )
+        if (mkdirHomeRes._tag === 'Err')
+          return mkdirHomeRes
+        const writeDirectRes = installReadOnlyConfigOnceSync(directConfigPath, configToml, 0o400)
+        if (writeDirectRes._tag === 'Err')
+          return writeDirectRes
+        codexHomeDir = targetCodexHome
+      }
+    }
 
     args.push('-')
 
     const env: Record<string, string> = {
       ...sanitizedEnv,
       ...toolBrokerEnv(ctx),
+      ...(codexHomeDir ? { CODEX_HOME: codexHomeDir } : {}),
     }
     const wrapped = ctx.sandbox.wrapCommand
       ? ctx.sandbox.wrapCommand(binary, args, env)
@@ -465,18 +554,10 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     }
 
     const finalText = (turnMessage ?? lastAgentMessage ?? '').trim()
-    const extracted = parseProposalsFromText(finalText, ctx.job.allowedOutputs)
-    if (extracted._tag === 'Extracted' && extracted.recovered) {
-      ctx.onEvent({
-        type: 'agent.log',
-        stream: 'system',
-        summary: 'Recovered minor JSON syntax error in pulld-proposals block.',
-      })
-    }
-    const proposals = extracted._tag === 'Extracted' ? extracted.proposals : []
+    const proposals = await extractDriverTurnProposals(ctx, finalText)
 
     return ok({
-      ...(!ctx.sandbox.wrapCommand && sessionId !== undefined ? { sessionId } : {}),
+      ...(canPersistSession && sessionId !== undefined ? { sessionId } : {}),
       proposals,
       finalText,
       ...(usage !== undefined ? { usage } : {}),
@@ -490,6 +571,15 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
         return Promise.resolve({ kind: 'codex', id: 'codex', ready: false, detail: 'Probe cancelled.' })
 
       const env = sanitizeCodexEnv(baseEnv)
+      const hasApiKey = Boolean(env.OPENAI_API_KEY?.trim() || env.CODEX_API_KEY?.trim())
+      if (sandboxed && !hasApiKey) {
+        return Promise.resolve({
+          kind: 'codex',
+          id: 'codex',
+          ready: false,
+          detail: 'Codex in a sandbox requires OPENAI_API_KEY or CODEX_API_KEY. Pulld does not copy host auth.json into job sandboxes.',
+        })
+      }
       return new Promise<DaemonDriverStatus>((resolveStatus) => {
         let child: ChildProcess
         try {
