@@ -1,19 +1,30 @@
 <script setup lang="ts">
 import { useClipboard } from '@vueuse/core'
+import { computed, ref } from 'vue'
 
 export type ProviderId = 'claude' | 'codex' | 'agy' | 'opencode' | 'ollama'
+type DockCommandId = 'install' | 'review' | 'app' | 'doctor'
 
 const activeProvider = defineModel<ProviderId>('provider', { default: 'claude' })
 
 const providers: { id: ProviderId, icon: string, colorClass: string }[] = [
   { id: 'claude', icon: 'i-simple-icons-claude', colorClass: 'text-brand-claude' },
   { id: 'codex', icon: 'i-simple-icons-openai', colorClass: 'text-brand-codex' },
-  { id: 'agy', icon: 'i-simple-icons-googlegemini', colorClass: 'text-brand-agy' },
   { id: 'opencode', icon: 'i-simple-icons-opencode', colorClass: 'text-brand-opencode' },
   { id: 'ollama', icon: 'i-simple-icons-ollama', colorClass: '' },
+  { id: 'agy', icon: 'i-simple-icons-googlegemini', colorClass: 'text-brand-agy' },
 ]
-const installCmd = 'pnpm add -g pulldemon'
-const { copy, copied } = useClipboard({ source: installCmd })
+
+const dockCommands: { id: DockCommandId, label: string, cmd: string }[] = [
+  { id: 'install', label: 'install', cmd: 'pnpm add -g pulldemon' },
+  { id: 'review', label: '30s local', cmd: 'npx pulldemon review' },
+  { id: 'app', label: '60s app', cmd: 'pulld app create' },
+  { id: 'doctor', label: 'check', cmd: 'pulld doctor' },
+]
+
+const activeDock = ref<DockCommandId>('install')
+const activeCmd = computed(() => dockCommands.find(item => item.id === activeDock.value)?.cmd ?? 'pnpm add -g pulldemon')
+const { copy, copied } = useClipboard({ source: activeCmd })
 </script>
 
 <template>
@@ -28,12 +39,13 @@ const { copy, copied } = useClipboard({ source: installCmd })
         <span>pulldemon</span>
       </NuxtLink>
 
-      <nav class="hidden md:flex items-center gap-4 lg:gap-7 text-sm font-semibold text-ink/72" aria-label="Primary">
+      <nav class="hidden md:flex items-center gap-4 lg:gap-6 text-sm font-semibold text-ink/72" aria-label="Primary">
         <a href="#how-it-works" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">How it works</a>
         <a href="#sandbox" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Sandbox</a>
         <a href="#policy" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Policy</a>
         <a href="#providers" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Providers</a>
-        <a href="#automations" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Automations</a>
+        <a href="#compare" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Compare</a>
+        <a href="#license" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">License</a>
       </nav>
 
       <div class="flex items-center gap-2">
@@ -77,7 +89,7 @@ const { copy, copied } = useClipboard({ source: installCmd })
               Run GitHub PR reviews with your own local claude, codex, or ollama. Sandboxed in bwrap. Zero CI API keys.
             </p>
             <div class="notch-actions flex flex-wrap items-center gap-2.5">
-              <a href="#providers" class="pulld-pill-ink">
+              <a href="#how-it-works" class="pulld-pill-ink">
                 <span class="size-2 rounded-full bg-mint inline-block" aria-hidden="true" />
                 Run first review
               </a>
@@ -125,16 +137,39 @@ const { copy, copied } = useClipboard({ source: installCmd })
           </ul>
         </div>
 
-        <div class="pulld-cli-dock">
-          <span class="font-mono text-[13px] font-bold text-mint select-none">$</span>
-          <code class="font-mono text-[13px] text-chalk truncate">{{ installCmd }}</code>
-          <button
-            type="button"
-            class="min-h-9 px-4 rounded-full bg-mint text-obsidian font-mono text-[13px] font-bold hover:bg-mint-hover cursor-pointer transition-colors"
-            @click="copy()"
+        <div class="flex flex-wrap items-center gap-2 max-w-full">
+          <div
+            class="inline-flex rounded-full bg-ink/[0.06] border border-ink/12 p-0.5"
+            role="tablist"
+            aria-label="Quickstart CLI commands"
           >
-            {{ copied ? 'Copied' : 'Copy' }}
-          </button>
+            <button
+              v-for="item in dockCommands"
+              :key="item.id"
+              type="button"
+              role="tab"
+              :aria-selected="activeDock === item.id"
+              class="min-h-11 sm:min-h-8 px-2.5 rounded-full font-mono text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap"
+              :class="activeDock === item.id
+                ? 'bg-ink text-chalk'
+                : 'text-ink/70 hover:text-ink'"
+              @click="activeDock = item.id"
+            >
+              {{ item.label }}
+            </button>
+          </div>
+
+          <div class="pulld-cli-dock">
+            <span class="font-mono text-[13px] font-bold text-mint select-none">$</span>
+            <code class="font-mono text-[13px] text-chalk truncate">{{ activeCmd }}</code>
+            <button
+              type="button"
+              class="min-h-11 sm:min-h-9 px-4 rounded-full bg-mint text-obsidian font-mono text-[13px] font-bold hover:bg-mint-hover cursor-pointer transition-colors"
+              @click="copy()"
+            >
+              {{ copied ? 'Copied' : 'Copy' }}
+            </button>
+          </div>
         </div>
       </div>
     </div>
