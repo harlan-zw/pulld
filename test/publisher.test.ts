@@ -1378,6 +1378,182 @@ describe('createSafeOutputsPublisher', () => {
       expect(bestEffortRes.value.resolvedThreads).toBeUndefined()
   })
 
+  it('mints contents_write access for resolveReviewThread and preserves existing Fixed-in commit headers', async () => {
+    const fixedFp = findingFingerprint({
+      summary: 'Fixed thread needing contents write',
+      path: 'src/fixed.ts',
+    })
+    const alreadyMarkedFp = findingFingerprint({
+      summary: 'Previously fixed thread',
+      path: 'src/prev.ts',
+    })
+    const oldSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const newSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    const mintedAccesses: string[] = []
+    const resolveTokensUsed: string[] = []
+    const patchedCommentIds: string[] = []
+
+    const mockAuth = {
+      appId: 4579275,
+      identity: async () => ok({ id: 4579275, slug: 'harlan-github-agent' }),
+      invalidate: () => {},
+      token: async (_repo: string, access: string) => {
+        mintedAccesses.push(access)
+        return ok({
+          token: `ghs_${access}_token`,
+          expiresAt: '2099-01-01T00:00:00Z',
+          installationId: 1,
+        })
+      },
+    }
+
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const authHeader = new Headers(init?.headers).get('authorization') ?? ''
+
+      if (url.endsWith('/graphql') && method === 'POST') {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { query?: string, variables?: { threadId?: string } }
+        if (parsed.query?.includes('reviewThreads')) {
+          return new Response(JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: {
+                    nodes: [
+                      {
+                        id: 'PRRT_needs_contents_write',
+                        isResolved: false,
+                        comments: {
+                          nodes: [{
+                            databaseId: 801,
+                            body: `${formatFindingMarker(fixedFp)}\n🟠 **Fixed thread needing contents write** · \`high · 90%\` · blocks merge`,
+                            author: { __typename: 'Bot', login: 'harlan-github-agent' },
+                          }],
+                        },
+                      },
+                      {
+                        id: 'PRRT_already_marked',
+                        isResolved: false,
+                        comments: {
+                          nodes: [{
+                            databaseId: 802,
+                            body: `${formatFindingMarker(alreadyMarkedFp)}\n🟢 **Fixed in [\`aaaaaaa\`](https://github.com/harlan-zw/pulld/commit/${oldSha})**\n\n~~Previously fixed thread~~`,
+                            author: { __typename: 'Bot', login: 'harlan-github-agent' },
+                          }],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (parsed.query?.includes('resolveReviewThread')) {
+          resolveTokensUsed.push(authHeader)
+          // Simulate GitHub GraphQL quirk: resolveReviewThread fails with 403 unless token has contents:write.
+          if (authHeader !== 'Bearer ghs_contents_write_token') {
+            return new Response(JSON.stringify({
+              errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }],
+            }), { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+          return new Response(JSON.stringify({
+            data: { resolveReviewThread: { thread: { id: parsed.variables?.threadId, isResolved: true } } },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+      }
+      if (url.includes('/issues/44/comments') && method === 'GET')
+        return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+      if (url.endsWith('/issues/44/comments') && method === 'POST')
+        return new Response(JSON.stringify({ id: 440, html_url: 'https://github.com/harlan-zw/pulld/pull/44#issuecomment-440' }), { status: 201, headers: { 'content-type': 'application/json' } })
+      if (url.includes('/pulls/comments/') && method === 'PATCH') {
+        const id = url.split('/').pop() ?? ''
+        patchedCommentIds.push(id)
+        return new Response(JSON.stringify({ id: Number(id) }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      appAuth: mockAuth,
+      headSha: newSha,
+      identity: { actorLogin: 'harlan-github-agent[bot]', appId: 4579275 },
+      fetch: mockFetch,
+    })
+
+    const res = await publisher.publish({
+      type: 'post_review',
+      prNumber: 44,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok')
+      expect(res.value).toMatchObject({ type: 'post_review', id: 440, resolvedThreads: 2 })
+    expect(mintedAccesses).toContain('contents_write')
+    expect(resolveTokensUsed).toEqual(['Bearer ghs_contents_write_token', 'Bearer ghs_contents_write_token'])
+    // Only the unmarked thread (801) gets its body rewritten; 802 keeps its original Fixed-in commit link.
+    expect(patchedCommentIds).toEqual(['801'])
+
+    // Review-only GitHub App (where contents_write mint fails) falls back cleanly to review access.
+    const fallbackResolveTokens: string[] = []
+    const reviewOnlyAuth = {
+      ...mockAuth,
+      token: async (_repo: string, access: string) => {
+        if (access === 'contents_write')
+          return err({ _tag: 'Authorization' as const, message: 'GitHub returned HTTP 422.' })
+        return ok({
+          token: `ghs_${access}_token`,
+          expiresAt: '2099-01-01T00:00:00Z',
+          installationId: 1,
+        })
+      },
+    }
+    const fallbackFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const authHeader = new Headers(init?.headers).get('authorization') ?? ''
+      if (url.endsWith('/graphql') && method === 'POST') {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { query?: string, variables?: { threadId?: string } }
+        if (parsed.query?.includes('resolveReviewThread')) {
+          fallbackResolveTokens.push(authHeader)
+          return new Response(JSON.stringify({
+            data: { resolveReviewThread: { thread: { id: parsed.variables?.threadId, isResolved: true } } },
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+      }
+      return mockFetch(input, init)
+    }
+
+    const reviewOnlyPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      appAuth: reviewOnlyAuth,
+      headSha: newSha,
+      identity: { actorLogin: 'harlan-github-agent[bot]', appId: 4579275 },
+      fetch: fallbackFetch,
+    })
+
+    const fallbackRes = await reviewOnlyPublisher.publish({
+      type: 'post_review',
+      prNumber: 44,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+    })
+    expect(fallbackRes._tag).toBe('Ok')
+    if (fallbackRes._tag === 'Ok')
+      expect(fallbackRes.value).toMatchObject({ type: 'post_review', id: 440, resolvedThreads: 2 })
+    expect(fallbackResolveTokens).toEqual(['Bearer ghs_review_token', 'Bearer ghs_review_token'])
+  })
+
   it('publishes reply_review_comment and enforces allowedTargetNumbers', async () => {
     const requests: Array<{ method: string, path: string, body: unknown }> = []
     const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
