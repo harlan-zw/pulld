@@ -1249,6 +1249,75 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     )
     expect(assigned100).toBeDefined()
     expect(assigned100!.job.allowedOutputs).not.toContain('enable_auto_merge')
+
+    // 8. /v1/ps exposes tripped circuit breakers; operator reset clears prior revert history and restores Ok status
+    const psBefore = await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    expect(psBefore.status).toBe(200)
+    const psBeforeJson = await psBefore.json() as { circuitBreakers?: Array<{ repo: string, status: string, recommendedAction: string }> }
+    expect(psBeforeJson.circuitBreakers).toEqual([
+      expect.objectContaining({
+        repo: 'harlan-zw/pulld',
+        status: 'Tripped',
+        recommendedAction: 'pause_auto_merge',
+      }),
+    ])
+
+    const badReset = await h.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'invalid-repo' }),
+    })
+    expect(badReset.status).toBe(400)
+
+    const unauthReset = await h.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'harlan-zw/pulld' }),
+    })
+    expect(unauthReset.status).toBe(401)
+
+    const resetRes = await h.fetch('/v1/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${BRIDGE_SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ repo: 'harlan-zw/pulld' }),
+    })
+    expect(resetRes.status).toBe(200)
+    expect(await resetRes.json()).toMatchObject({
+      ok: true,
+      repo: 'harlan-zw/pulld',
+      previousStatus: 'Tripped',
+      status: 'Ok',
+    })
+
+    const psAfter = await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${BRIDGE_SECRET}` },
+    })
+    expect(psAfter.status).toBe(200)
+    const psAfterJson = await psAfter.json() as { circuitBreakers?: unknown[] }
+    expect(psAfterJson.circuitBreakers).toEqual([])
+
+    // Merging a clean PR after reset must stay Ok (historical revert outcomes were cleared)
+    const cleanMergeRes = await sendWebhook('pull_request', 'deliv-clean-101', {
+      action: 'closed',
+      repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+      sender: { login: 'harlan-zw', type: 'User' },
+      pull_request: {
+        number: 101,
+        merged: true,
+        merged_at: '2026-12-13T13:00:00Z',
+        title: 'fix: clean follow-up',
+        body: '',
+        head: { sha: '9'.repeat(40) },
+      },
+    })
+    expect(cleanMergeRes.status).toBe(202)
+    expect(await cleanMergeRes.json()).toMatchObject({
+      ok: true,
+      circuitBreaker: 'Ok',
+      recommendedAction: 'keep',
+    })
   })
 
   it('fails review check and refuses auto-merge when webhook PR review omits post_review or fails policy/CI gates', async () => {

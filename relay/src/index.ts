@@ -382,6 +382,7 @@ function isKnownRoute(pathname: string): boolean {
     pathname === '/health'
     || pathname === '/v1/ps'
     || pathname === '/v1/jobs'
+    || pathname === '/v1/circuit-breaker/reset'
     || pathname === '/ws/daemon'
     || pathname === '/ws/client'
     || pathname === '/webhooks/github'
@@ -1196,6 +1197,12 @@ export class BridgeRelay extends DurableObject<Env> {
       return this.handleCreateJob(request)
     }
 
+    if (url.pathname === '/v1/circuit-breaker/reset') {
+      if (request.method !== 'POST')
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
+      return this.handleResetCircuitBreaker(request)
+    }
+
     const cancelMatch = JOB_CANCEL_ROUTE_PATTERN.exec(url.pathname)
     if (cancelMatch) {
       if (request.method !== 'POST')
@@ -1941,10 +1948,107 @@ export class BridgeRelay extends DurableObject<Env> {
           .toArray()
 
     const jobs: JobSummary[] = jobRows.map(jobRowToSummary)
+    const breakerRows = auth.value._tag === 'Oidc'
+      ? this.ctx.storage.sql
+          .exec<CircuitBreakerRow>(
+            'SELECT repo, status_tag, recommended_action, reasons_json, updated_at FROM repo_circuit_breaker WHERE status_tag != \'Ok\' AND LOWER(repo) = ? ORDER BY updated_at DESC',
+            auth.value.identity.repository.toLowerCase(),
+          )
+          .toArray()
+      : this.ctx.storage.sql
+          .exec<CircuitBreakerRow>(
+            'SELECT repo, status_tag, recommended_action, reasons_json, updated_at FROM repo_circuit_breaker WHERE status_tag != \'Ok\' ORDER BY updated_at DESC',
+          )
+          .toArray()
+    const circuitBreakers = breakerRows.map((row) => {
+      let reasons: string[] = []
+      try {
+        const parsed = JSON.parse(row.reasons_json) as unknown
+        if (Array.isArray(parsed))
+          reasons = parsed.filter((item): item is string => typeof item === 'string')
+      }
+      catch {
+        // Malformed reasons JSON must not break /v1/ps listing.
+      }
+      return {
+        repo: row.repo,
+        status: row.status_tag,
+        recommendedAction: row.recommended_action,
+        reasons,
+        updatedAt: row.updated_at,
+      }
+    })
     return jsonResponse({
       ok: true,
       daemons: daemons as unknown as JsonValue,
       jobs: jobs as unknown as JsonValue,
+      circuitBreakers: circuitBreakers as unknown as JsonValue,
+    }, 200)
+  }
+
+  private async handleResetCircuitBreaker(request: Request): Promise<Response> {
+    const auth = await this.authenticateRequest(request)
+    if (auth._tag === 'Err')
+      return auth.error
+
+    const bodyResult = await readBoundedBytes(request, 16_384)
+    if (bodyResult._tag === 'Err') {
+      if (bodyResult.error._tag === 'PayloadTooLarge')
+        return errorResponse(413, 'payload_too_large', 'Request body exceeds 16 KiB limit.')
+      return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
+    }
+
+    let parsedBody: unknown
+    try {
+      parsedBody = JSON.parse(textDecoder.decode(bodyResult.value))
+    }
+    catch {
+      return errorResponse(400, 'invalid_request_error', 'Request body must be valid JSON.')
+    }
+
+    const rawRepo = isPlainObject(parsedBody) && typeof parsedBody.repo === 'string'
+      ? parsedBody.repo.trim()
+      : ''
+    if (!rawRepo || !/^[\w.-]+\/[\w.-]+$/.test(rawRepo) || rawRepo.includes('..'))
+      return errorResponse(400, 'invalid_request_error', 'Field "repo" must be a valid owner/name repository slug.')
+
+    const repoLower = rawRepo.toLowerCase()
+    if (auth.value._tag === 'Oidc') {
+      const trust = deriveMaxTrustTier(auth.value.identity, auth.value.policy)
+      if (trust !== 'trusted' || auth.value.identity.repository.toLowerCase() !== repoLower)
+        return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to reset this repository circuit breaker.')
+    }
+    else if (auth.value._tag === 'TenantToken') {
+      const ownerPrefix = `${auth.value.claims.ownerLogin.trim().toLowerCase()}/`
+      if (!ownerPrefix || ownerPrefix === '/' || !repoLower.startsWith(ownerPrefix))
+        return errorResponse(403, 'authorization_error', 'Tenant token is not authorized for this repository owner.')
+    }
+
+    const existing = this.ctx.storage.sql
+      .exec<CircuitBreakerRow>(
+        'SELECT repo, status_tag, recommended_action, reasons_json, updated_at FROM repo_circuit_breaker WHERE LOWER(repo) = ? LIMIT 1',
+        repoLower,
+      )
+      .toArray()[0]
+    const previousStatus = existing?.status_tag ?? 'Ok'
+
+    // Clear the rolling outcome window alongside the breaker status so the next clean merge does not immediately re-trip.
+    this.ctx.storage.sql.exec('DELETE FROM repo_outcomes WHERE LOWER(repo) = ?', repoLower)
+    this.ctx.storage.sql.exec(
+      'INSERT OR REPLACE INTO repo_circuit_breaker (repo, status_tag, recommended_action, reasons_json, updated_at) VALUES (?, ?, ?, ?, ?)',
+      repoLower,
+      'Ok',
+      'keep',
+      '[]',
+      Date.now(),
+    )
+
+    return jsonResponse({
+      ok: true,
+      repo: repoLower,
+      previousStatus,
+      status: 'Ok',
+      recommendedAction: 'keep',
     }, 200)
   }
 
