@@ -26,7 +26,7 @@ export interface LocalUiRecentJob {
   readonly lane: string
   readonly trigger: string
   readonly status: string
-  readonly startedAt: number
+  readonly startedAt?: number
   readonly finishedAt?: number
   readonly durationMs?: number
   readonly backend?: string
@@ -57,6 +57,10 @@ export interface LocalUiStatusSnapshot {
 export interface StartLocalUiServerOptions {
   host?: string
   port?: number
+  /** Optional explicit HTTPS reverse-proxy origins permitted in Host/Origin checks (e.g. Tailscale Serve or Caddy). */
+  allowedOrigins?: readonly string[]
+  /** Optional preconfigured bearer token (32 to 256 printable non-whitespace ASCII chars, e.g. from PULLD_UI_TOKEN). */
+  token?: string
   getStatus: () => Promise<LocalUiStatusSnapshot> | LocalUiStatusSnapshot
   pause: (lane: LocalUiLane) => Promise<Result<LocalUiStatusSnapshot, TaskFailure>> | Result<LocalUiStatusSnapshot, TaskFailure>
   resume: (lane: LocalUiLane) => Promise<Result<LocalUiStatusSnapshot, TaskFailure>> | Result<LocalUiStatusSnapshot, TaskFailure>
@@ -67,7 +71,9 @@ export interface LocalUiServerHandle {
   readonly host: '127.0.0.1'
   readonly port: number
   readonly origin: string
+  readonly allowedOrigins: readonly string[]
   readonly token: string
+  readonly tokenSource: 'ephemeral' | 'configured'
   readonly url: string
   readonly emitEvent: (event: string, payload: JsonValue) => void
   readonly close: () => Promise<void>
@@ -84,16 +90,67 @@ function constantTimeStrEqual(a: string, b: string): boolean {
   return ba.byteLength === bb.byteLength && timingSafeEqual(ba, bb)
 }
 
-function isAllowedHost(host: string | undefined, port: number): boolean {
-  const norm = host?.trim().toLowerCase() ?? ''
-  return norm === `127.0.0.1:${port}` || norm === `localhost:${port}`
+const VALID_UI_TOKEN_RE = /^[\x21-\x7E]{32,256}$/
+
+function hasControlOrWhitespace(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x20 || code === 0x7F)
+      return true
+  }
+  return false
 }
 
-function isAllowedOrigin(origin: string | undefined, port: number): boolean {
+export function parseAllowedUiOrigins(rawOrigins: readonly string[] | undefined): Result<{ readonly origins: readonly string[], readonly hosts: ReadonlySet<string>, readonly originSet: ReadonlySet<string> }, TaskFailure> {
+  const origins: string[] = []
+  const originSet = new Set<string>()
+  const hosts = new Set<string>()
+  for (const entry of rawOrigins ?? []) {
+    for (const part of entry.split(',')) {
+      const trimmed = part.trim()
+      if (!trimmed)
+        continue
+      if (hasControlOrWhitespace(trimmed))
+        return err({ _tag: 'Configuration', message: `Invalid allowed UI origin "${trimmed}": control characters and whitespace are not permitted.` })
+      let parsed: URL
+      try {
+        parsed = new URL(trimmed)
+      }
+      catch {
+        return err({ _tag: 'Configuration', message: `Invalid allowed UI origin "${trimmed}": expected an https:// origin URL.` })
+      }
+      if (parsed.protocol !== 'https:')
+        return err({ _tag: 'Configuration', message: `Invalid allowed UI origin "${trimmed}": reverse-proxy origins must use https://.` })
+      if (parsed.username || parsed.password)
+        return err({ _tag: 'Configuration', message: `Invalid allowed UI origin "${trimmed}": embedded credentials are not permitted.` })
+      if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash)
+        return err({ _tag: 'Configuration', message: `Invalid allowed UI origin "${trimmed}": origin must not include a path, query, or fragment.` })
+      if (!parsed.hostname || parsed.hostname.includes('*'))
+        return err({ _tag: 'Configuration', message: `Invalid allowed UI origin "${trimmed}": wildcard or empty hostnames are not permitted.` })
+      const normalizedOrigin = parsed.origin.toLowerCase()
+      const normalizedHost = parsed.host.toLowerCase()
+      if (!originSet.has(normalizedOrigin)) {
+        originSet.add(normalizedOrigin)
+        origins.push(normalizedOrigin)
+      }
+      hosts.add(normalizedHost)
+      if (!parsed.port)
+        hosts.add(`${parsed.hostname.toLowerCase()}:443`)
+    }
+  }
+  return ok({ origins, hosts, originSet })
+}
+
+function isAllowedHost(host: string | undefined, port: number, extraHosts: ReadonlySet<string>): boolean {
+  const norm = host?.trim().toLowerCase() ?? ''
+  return norm === `127.0.0.1:${port}` || norm === `localhost:${port}` || extraHosts.has(norm)
+}
+
+function isAllowedOrigin(origin: string | undefined, port: number, extraOrigins: ReadonlySet<string>): boolean {
   if (origin === undefined)
     return true
   const norm = origin.trim().toLowerCase()
-  return norm === `http://127.0.0.1:${port}` || norm === `http://localhost:${port}`
+  return norm === `http://127.0.0.1:${port}` || norm === `http://localhost:${port}` || extraOrigins.has(norm)
 }
 
 function parseLoopbackUrl(rawUrl: string | undefined, port: number): URL | null {
@@ -235,7 +292,7 @@ export function sanitizeLocalUiStatus(raw: unknown): LocalUiStatusSnapshot {
             lane: i.lane as string,
             trigger: i.trigger as string,
             status: i.status as string,
-            startedAt: (typeof i.startedAt === 'number' ? i.startedAt : i.finishedAt) as number,
+            ...(typeof i.startedAt === 'number' ? { startedAt: i.startedAt } : {}),
             ...(typeof i.finishedAt === 'number' ? { finishedAt: i.finishedAt } : {}),
             ...(durationMs !== undefined ? { durationMs } : {}),
             ...(backend !== undefined ? { backend } : {}),
@@ -283,7 +340,7 @@ function renderLocalUiHtml(nonce: string): string {
     '.ch{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--bd);background:var(--sf2);color:var(--tx)}.ch.mo{font-size:11.5px;font-weight:500}.ch.ok{background:var(--ok-bg);border-color:transparent;color:var(--ok)}.ch.wn{background:var(--wn-bg);border-color:transparent;color:var(--wn)}.ch.er{background:var(--er-bg);border-color:transparent;color:var(--er)}.ch.ac{background:var(--ac);border-color:var(--ac);color:var(--ac-i)}.ch[hidden]{display:none}',
     '.dot{width:8px;height:8px;border-radius:999px;background:currentColor;flex:0 0 8px}.ch.ok .dot{animation:pu 2.2s ease-in-out infinite}@keyframes pu{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}',
     '.rm{font-size:12px;color:var(--mu)}.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:5px 11px;min-height:32px;border-radius:8px;border:1px solid var(--bd2);background:var(--sf2);color:var(--tx);font-size:12.5px;font-weight:600}.btn:hover:not(:disabled){border-color:var(--ac)}.btn:disabled{opacity:.48;cursor:not-allowed}.btn.pri{background:var(--ac);border-color:var(--ac);color:var(--ac-i)}kbd{font:10.5px var(--mo);padding:1px 5px;border-radius:4px;border:1px solid var(--bd2);background:var(--sf);color:var(--mu)}',
-    '.sh{max-width:1080px;margin:0 auto;padding:20px 20px 56px;display:grid;gap:18px}.bn{display:none;padding:12px 14px;border-radius:10px;border:1px solid var(--bd2);border-left:3px solid var(--wn);background:var(--wn-bg);font-size:13.5px}.bn.er{border-left-color:var(--er);background:var(--er-bg)}.bn.on{display:block}',
+    '.sh{max-width:1080px;margin:0 auto;padding:20px 20px 56px;display:grid;gap:18px}.bn{display:none;padding:12px 14px;border-radius:10px;border:1px solid var(--bd2);border-left:3px solid var(--wn);background:var(--wn-bg);font-size:13.5px}.bn.er{border-left-color:var(--er);background:var(--er-bg)}.bn.on{display:block}.ul{display:none;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 14px;border-radius:12px;border:1px solid var(--bd2);background:var(--sf)}.ul.on{display:flex}.ul input[type="password"]{flex:1 1 240px;min-width:180px;padding:7px 10px;border-radius:8px;border:1px solid var(--bd2);background:var(--bg);color:var(--tx);font:13px var(--mo)}.ul label{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--mu);cursor:pointer}',
     '.ms{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.m,.card{background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:14px 16px;min-width:0}.mk,.hd h2,.card h2{margin:0;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--mu)}.mv{margin-top:4px;font:700 16px var(--mo);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.hd,.lt{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}.lt h3{margin:0;font-size:16px;font-weight:700}.lg{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.sp{display:grid;grid-template-columns:1.55fr 1fr;gap:14px}',
     '.mt{margin-top:10px}.mr{display:flex;justify-content:space-between;gap:8px;font-size:12.5px;margin-bottom:5px}.mr .k{color:var(--mu)}.mr .v{font:600 12.5px var(--mo)}.mr .v.wn{color:var(--wn)}.mr .v.er{color:var(--er)}.bar{height:7px;border-radius:999px;background:var(--sf2);overflow:hidden;border:1px solid var(--bd)}.bf{height:100%;width:0;border-radius:999px;background:var(--ac);transition:width .25s ease}.bf.ok{background:var(--ok)}.bf.wn{background:var(--wn)}.bf.er{background:var(--er)}.bf.mu{background:var(--mu)}',
@@ -297,10 +354,12 @@ function renderLocalUiHtml(nonce: string): string {
   ].join('\n')
 
   const js = `(function(){
-var h=location.hash||'',m=/(?:^#|&)token=([^&]+)/.exec(h),tok=m?decodeURIComponent(m[1]):'';
+var h=location.hash||'',m=/(?:^#|&)token=([^&]+)/.exec(h),tok='';
+if(m){tok=decodeURIComponent(m[1]);try{sessionStorage.setItem('pulld-ui-token',tok)}catch(_){}}
 if(h)history.replaceState(null,'','/');
-var $=function(i){return document.getElementById(i)},R=document.documentElement,bn=$('offline-banner'),cp=$('conn-pill'),cl=$('conn-label'),hd=$('h-daemon'),hs=$('h-sandbox'),hm=$('h-mode'),lr=$('last-refresh'),br=$('btn-refresh'),bt=$('btn-theme'),ma=$('m-active'),mp=$('m-pool'),mr=$('m-relay'),mu=$('m-uptime'),lg=$('lanes-grid'),bpa=$('btn-pause-all'),bra=$('btn-resume-all'),ps=$('providers-summary'),pb=$('providers-box'),pd=$('provider-detail'),pk=$('pubkey-box'),bck=$('btn-copy-key'),jb=$('jobs-box'),jf=$('job-filters'),bk=$('drawer-backdrop'),dr=$('job-drawer'),bcd=$('btn-close-drawer'),ds=$('d-status'),di=$('d-job-id'),dk=$('d-kv'),dm=$('d-message');
-var st={s:null,f:'all',at:0,p:{},sp:null,sj:null,lf:null},sv='';
+if(!tok){try{tok=sessionStorage.getItem('pulld-ui-token')||localStorage.getItem('pulld-ui-token')||''}catch(_){}}
+var $=function(i){return document.getElementById(i)},R=document.documentElement,bn=$('offline-banner'),ul=$('unlock-box'),ti=$('tok-input'),tr=$('tok-rem'),bu=$('btn-unlock'),bl=$('btn-lock'),cp=$('conn-pill'),cl=$('conn-label'),hd=$('h-daemon'),hs=$('h-sandbox'),hm=$('h-mode'),lr=$('last-refresh'),br=$('btn-refresh'),bt=$('btn-theme'),ma=$('m-active'),mp=$('m-pool'),mr=$('m-relay'),mu=$('m-uptime'),lg=$('lanes-grid'),bpa=$('btn-pause-all'),bra=$('btn-resume-all'),ps=$('providers-summary'),pb=$('providers-box'),pd=$('provider-detail'),pk=$('pubkey-box'),bck=$('btn-copy-key'),jb=$('jobs-box'),jf=$('job-filters'),bk=$('drawer-backdrop'),dr=$('job-drawer'),bcd=$('btn-close-drawer'),ds=$('d-status'),di=$('d-job-id'),dk=$('d-kv'),dm=$('d-message');
+var st={s:null,f:'all',at:0,p:{},sp:null,sj:null,lf:null,es:null},sv='';
 try{sv=localStorage.getItem('pulld-ui-theme')||''}catch(_){}
 var sl=window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches;
 function setT(t,w){R.setAttribute('data-theme',t);bt.textContent=t==='dark'?'Light':'Dark';bt.setAttribute('aria-label','Switch to '+(t==='dark'?'light':'dark')+' theme');bt.setAttribute('aria-pressed',t==='light'?'true':'false');if(w)try{localStorage.setItem('pulld-ui-theme',t)}catch(_){}}
@@ -336,9 +395,9 @@ function rLanes(s){
     var cm=el('div','mt'),cr=el('div','mr'),bg=ln?ln.budget:0,ac=ln?ln.active:0,cpct=bg>0?Math.min(100,Math.round((ac/bg)*100)):0;
     cr.appendChild(el('span','k','Concurrency'));cr.appendChild(el('span','v',ln?(ac+' / '+bg):'n/a'));cm.appendChild(cr);
     var cb=el('div','bar'),cf=el('div','bf'+(pz?' mu':(cpct>=100&&ac>0?' er':'')));cf.style.width=cpct+'%';cb.appendChild(cf);cm.appendChild(cb);card.appendChild(cm);
-    var dm2=el('div','mt'),dr2=el('div','mr'),mx=ln&&typeof ln.maxJobsPerDay==='number'&&ln.maxJobsPerDay>0?ln.maxJobsPerDay:null,td=ln&&typeof ln.todayCount==='number'?ln.todayCount:0;
+    var dm2=el('div','mt'),dr2=el('div','mr'),mx=ln&&typeof ln.maxJobsPerDay==='number'&&ln.maxJobsPerDay>=0?ln.maxJobsPerDay:null,td=ln&&typeof ln.todayCount==='number'?ln.todayCount:0;
     dr2.appendChild(el('span','k','Daily budget'));
-    if(mx){var rt=td/mx,dp=Math.min(100,Math.round(rt*100)),dt=rt>=1?'er':(rt>=0.8?'wn':'ok');dr2.appendChild(el('span','v'+(dt!=='ok'?' '+dt:''),td+' / '+mx+' ('+dp+'%)'));dm2.appendChild(dr2);var db=el('div','bar'),df=el('div','bf '+dt);df.style.width=dp+'%';db.appendChild(df);dm2.appendChild(db)}
+    if(mx!==null){var rt=mx===0?1:(td/mx),dp=mx===0?100:Math.min(100,Math.round(rt*100)),dt=rt>=1?'er':(rt>=0.8?'wn':'ok');dr2.appendChild(el('span','v'+(dt!=='ok'?' '+dt:''),td+' / '+mx+' ('+dp+'%)'));dm2.appendChild(dr2);var db=el('div','bar'),df=el('div','bf '+dt);df.style.width=dp+'%';db.appendChild(df);dm2.appendChild(db)}
     else{dr2.appendChild(el('span','v',ln&&typeof ln.todayCount==='number'?(td+' today (unlimited)'):'Unlimited'));dm2.appendChild(dr2)}
     card.appendChild(dm2);lg.appendChild(card);
   });
@@ -375,6 +434,7 @@ function rJobs(s){
     b.appendChild(el('span','',d[1]));b.appendChild(el('span','mo',String(d[2])));b.addEventListener('click',function(){st.f=d[0];rJobs(st.s)});jf.appendChild(b);
   });
   var vis=fJobs(all,st.f);jb.textContent='';
+  if(st.sj){var f=all.find(function(x){return x.jobId===st.sj});if(f)fillDr(f)}
   if(!vis.length){jb.appendChild(el('p','em',all.length?'No jobs match the selected filter.':'No recent jobs recorded.'));return}
   var w=el('div','jl');
   vis.forEach(function(j){
@@ -383,12 +443,11 @@ function rJobs(s){
     var mn=el('div','jm'),tp=el('div','jt');tp.appendChild(el('span','jrp',j.repo));tp.appendChild(el('span','ch mo',j.target||j.trigger));mn.appendChild(tp);
     if(j.message)mn.appendChild(el('div','jmg',j.message));row.appendChild(mn);
     var mt=el('div','jmt');mt.appendChild(el('span','ch mo',j.lane));if(j.backend)mt.appendChild(el('span','ch mo',j.backend));
-    var dms=jDur(j);if(dms!==null){var de=el('span','ch mo',fDur(dms));if(String(j.status).toLowerCase()==='running')de.setAttribute('data-rs',String(j.startedAt));mt.appendChild(de)}
+    var dms=jDur(j);if(dms!==null){var de=el('span','ch mo',fDur(dms));if(String(j.status).toLowerCase()==='running'&&typeof j.startedAt==='number')de.setAttribute('data-rs',String(j.startedAt));mt.appendChild(de)}
     mt.appendChild(el('span','',fAgo(j.finishedAt||j.startedAt)));row.appendChild(mt);
     row.addEventListener('click',function(){openDr(j,row)});w.appendChild(row);
   });
   jb.appendChild(w);
-  if(st.sj){var f=all.find(function(x){return x.jobId===st.sj});if(f)fillDr(f)}
 }
 function kv(p,k,v){p.appendChild(el('dt','',k));p.appendChild(el('dd','',v))}
 function fillDr(j){
@@ -419,24 +478,32 @@ function actLane(a,l){
   }).catch(function(e){delete st.p[l];rLanes(st.s);setBn('Control action failed: '+e.message,true)});
 }
 bpa.addEventListener('click',function(){actLane('pause','all')});bra.addEventListener('click',function(){actLane('resume','all')});
+function syncLock(){ul.className='ul'+(tok?'':' on');bl.hidden=!tok}
+function clearTok(){tok='';if(st.es){try{st.es.close()}catch(_){}st.es=null}try{sessionStorage.removeItem('pulld-ui-token');localStorage.removeItem('pulld-ui-token')}catch(_){}syncLock();rHead(null)}
+function unlock(){var v=(ti.value||'').trim();if(!v)return;tok=v;ti.value='';try{sessionStorage.setItem('pulld-ui-token',tok);if(tr.checked)localStorage.setItem('pulld-ui-token',tok);else localStorage.removeItem('pulld-ui-token')}catch(_){}syncLock();refresh();connect()}
+bu.addEventListener('click',unlock);ti.addEventListener('keydown',function(ev){if(ev.key==='Enter')unlock()});bl.addEventListener('click',function(){clearTok();setBn('Locked. Paste your UI token or open the URL with #token= to unlock.',false)});
 function refresh(){
-  if(!tok){setBn('Missing session token in URL fragment. Re-open the URL printed by pulld ui.',true);rHead(null);return}
+  syncLock();
+  if(!tok){setBn('Enter your Pulld UI token below or open the URL with #token= to unlock.',false);rHead(null);return}
   br.disabled=true;
-  api('/api/status').then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(s){br.disabled=false;render(s)}).catch(function(e){br.disabled=false;setBn('Status request failed: '+e.message,true)});
+  api('/api/status').then(function(r){if(r.status===401){clearTok();throw new Error('Unauthorized (check token)')}if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(s){br.disabled=false;render(s)}).catch(function(e){br.disabled=false;setBn('Status request failed: '+e.message,true)});
 }
 br.addEventListener('click',refresh);
 function connect(){
   if(!tok)return;
-  api('/api/events-ticket',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(d){
+  if(st.es){try{st.es.close()}catch(_){}st.es=null}
+  api('/api/events-ticket',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(function(r){if(r.status===401){clearTok();return null}if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}).then(function(d){
+    if(!d||!d.ticket)return;
     var es=new EventSource('/api/events?ticket='+encodeURIComponent(d.ticket));
+    st.es=es;
     es.addEventListener('status',function(ev){try{render(JSON.parse(ev.data))}catch(_){}});
-    es.onerror=function(){es.close();setTimeout(connect,3000)};
-  }).catch(function(){setTimeout(connect,5000)});
+    es.onerror=function(){es.close();if(st.es===es)st.es=null;if(tok)setTimeout(connect,3000)};
+  }).catch(function(){if(tok)setTimeout(connect,5000)});
 }
 refresh();connect();
 })();`
 
-  return `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pulld Local Console</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><style>${css}</style></head><body><header class="top"><div class="top-in"><div class="brand"><span class="mark">${PULLDEMON_MARK_SVG}</span><h1>Pulld</h1><div class="chips"><span id="h-daemon" class="ch mo" hidden></span><span id="h-sandbox" class="ch mo" hidden></span><span id="h-mode" class="ch mo" hidden></span></div></div><div class="hr"><span id="conn-pill" class="ch wn"><span class="dot" aria-hidden="true"></span><span id="conn-label">Connecting</span></span><span id="last-refresh" class="rm mo"></span><button type="button" id="btn-refresh" class="btn" title="Refresh status (R)">Refresh <kbd>R</kbd></button><button type="button" id="btn-theme" class="btn" aria-label="Switch theme">Light</button></div></div></header><main class="sh"><div id="offline-banner" class="bn" role="alert"></div><section class="ms" aria-label="Daemon telemetry"><div class="m"><div class="mk">Active Jobs</div><div id="m-active" class="mv">n/a</div></div><div class="m"><div class="mk">Pool</div><div id="m-pool" class="mv">default</div></div><div class="m"><div class="mk">Relay</div><div id="m-relay" class="mv">n/a</div></div><div class="m"><div class="mk">Uptime</div><div id="m-uptime" class="mv">n/a</div></div></section><section aria-labelledby="lanes-h"><div class="hd"><h2 id="lanes-h">Execution Lanes</h2><div class="chips"><button type="button" id="btn-pause-all" class="btn" data-action="pause" data-lane="all" disabled>Pause all</button><button type="button" id="btn-resume-all" class="btn" data-action="resume" data-lane="all" disabled>Resume all</button></div></div><div id="lanes-grid" class="lg"></div></section><section class="sp" aria-label="Agent providers and daemon key"><div class="card"><div class="hd"><h2>Agent Providers</h2><span id="providers-summary" class="ch mo">0 reported</span></div><div id="providers-box"><p class="em">No agent providers reported.</p></div><div id="provider-detail" class="pd" hidden></div></div><div class="card"><div class="hd"><h2>Daemon Key</h2><span class="ch mo">E2EE</span></div><p id="pubkey-box" class="em">Not configured</p><button type="button" id="btn-copy-key" class="btn" hidden>Copy key</button></div></section><section class="card" aria-labelledby="jobs-h"><div class="hd"><h2 id="jobs-h">Recent Jobs</h2><div id="job-filters" class="fl" role="group" aria-label="Filter recent jobs"></div></div><div id="jobs-box"><p class="em">No recent jobs recorded.</p></div></section></main><div id="drawer-backdrop" class="bk"></div><aside id="job-drawer" class="dr" aria-hidden="true" aria-labelledby="drawer-heading" role="dialog"><div class="dh"><div class="chips"><span id="d-status" class="ch"></span><h2 id="drawer-heading">Job Details</h2></div><button type="button" id="btn-close-drawer" class="btn" aria-label="Close job details">&times;</button></div><div class="db"><div id="d-job-id" class="did"></div><dl id="d-kv" class="kv"></dl><div><h3 class="mk" style="margin:0 0 6px">Summary</h3><pre id="d-message" class="pre"></pre></div></div></aside><script nonce="${safeNonce}">${js}</script></body></html>`
+  return `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pulld Local Console</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><style>${css}</style></head><body><header class="top"><div class="top-in"><div class="brand"><span class="mark">${PULLDEMON_MARK_SVG}</span><h1>Pulld</h1><div class="chips"><span id="h-daemon" class="ch mo" hidden></span><span id="h-sandbox" class="ch mo" hidden></span><span id="h-mode" class="ch mo" hidden></span></div></div><div class="hr"><span id="conn-pill" class="ch wn"><span class="dot" aria-hidden="true"></span><span id="conn-label">Connecting</span></span><span id="last-refresh" class="rm mo"></span><button type="button" id="btn-refresh" class="btn" title="Refresh status (R)">Refresh <kbd>R</kbd></button><button type="button" id="btn-lock" class="btn" hidden>Lock</button><button type="button" id="btn-theme" class="btn" aria-label="Switch theme">Light</button></div></div></header><main class="sh"><div id="offline-banner" class="bn" role="alert"></div><div id="unlock-box" class="ul"><input type="password" id="tok-input" placeholder="Paste PULLD_UI_TOKEN" autocomplete="off" spellcheck="false"><label><input type="checkbox" id="tok-rem" checked> Remember in this browser</label><button type="button" id="btn-unlock" class="btn pri">Unlock</button></div><section class="ms" aria-label="Daemon telemetry"><div class="m"><div class="mk">Active Jobs</div><div id="m-active" class="mv">n/a</div></div><div class="m"><div class="mk">Pool</div><div id="m-pool" class="mv">default</div></div><div class="m"><div class="mk">Relay</div><div id="m-relay" class="mv">n/a</div></div><div class="m"><div class="mk">Uptime</div><div id="m-uptime" class="mv">n/a</div></div></section><section aria-labelledby="lanes-h"><div class="hd"><h2 id="lanes-h">Execution Lanes</h2><div class="chips"><button type="button" id="btn-pause-all" class="btn" data-action="pause" data-lane="all" disabled>Pause all</button><button type="button" id="btn-resume-all" class="btn" data-action="resume" data-lane="all" disabled>Resume all</button></div></div><div id="lanes-grid" class="lg"></div></section><section class="sp" aria-label="Agent providers and daemon key"><div class="card"><div class="hd"><h2>Agent Providers</h2><span id="providers-summary" class="ch mo">0 reported</span></div><div id="providers-box"><p class="em">No agent providers reported.</p></div><div id="provider-detail" class="pd" hidden></div></div><div class="card"><div class="hd"><h2>Daemon Key</h2><span class="ch mo">E2EE</span></div><p id="pubkey-box" class="em">Not configured</p><button type="button" id="btn-copy-key" class="btn" hidden>Copy key</button></div></section><section class="card" aria-labelledby="jobs-h"><div class="hd"><h2 id="jobs-h">Recent Jobs</h2><div id="job-filters" class="fl" role="group" aria-label="Filter recent jobs"></div></div><div id="jobs-box"><p class="em">No recent jobs recorded.</p></div></section></main><div id="drawer-backdrop" class="bk"></div><aside id="job-drawer" class="dr" aria-hidden="true" aria-labelledby="drawer-heading" role="dialog"><div class="dh"><div class="chips"><span id="d-status" class="ch"></span><h2 id="drawer-heading">Job Details</h2></div><button type="button" id="btn-close-drawer" class="btn" aria-label="Close job details">&times;</button></div><div class="db"><div id="d-job-id" class="did"></div><dl id="d-kv" class="kv"></dl><div><h3 class="mk" style="margin:0 0 6px">Summary</h3><pre id="d-message" class="pre"></pre></div></div></aside><script nonce="${safeNonce}">${js}</script></body></html>`
 }
 
 export function resolveDefaultControlSocketPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -495,9 +562,27 @@ export async function startLocalUiServer(options: StartLocalUiServerOptions): Pr
   if (!Number.isSafeInteger(requestedPort) || requestedPort < 0 || requestedPort > 65_535)
     return err({ _tag: 'Configuration', message: 'Local UI port must be an integer between 0 and 65535.' })
 
+  const allowedOriginsRes = parseAllowedUiOrigins(options.allowedOrigins)
+  if (allowedOriginsRes._tag === 'Err')
+    return allowedOriginsRes
+  const { origins: allowedOrigins, hosts: allowedHosts, originSet: allowedOriginSet } = allowedOriginsRes.value
+
+  let sessionToken: string
+  let tokenSource: 'ephemeral' | 'configured'
+  if (options.token !== undefined) {
+    const trimmedToken = options.token.trim()
+    if (!VALID_UI_TOKEN_RE.test(trimmedToken))
+      return err({ _tag: 'Configuration', message: 'PULLD_UI_TOKEN must be 32 to 256 printable non-whitespace ASCII characters.' })
+    sessionToken = trimmedToken
+    tokenSource = 'configured'
+  }
+  else {
+    sessionToken = randomBytes(32).toString('base64url')
+    tokenSource = 'ephemeral'
+  }
+
   const pollIntervalMs = Math.max(250, options.pollIntervalMs ?? DEFAULT_SSE_POLL_MS)
   const eventTicketTtlMs = Math.max(1000, options.eventTicketTtlMs ?? DEFAULT_EVENT_TICKET_TTL_MS)
-  const sessionToken = randomBytes(32).toString('base64url')
   const sseClients = new Set<ServerResponse>()
   const eventTickets = new Map<string, number>()
   let boundPort = 0
@@ -555,13 +640,13 @@ export async function startLocalUiServer(options: StartLocalUiServerOptions): Pr
   ssePollTimer.unref()
 
   const server = createServer((req, res) => {
-    if (!isAllowedHost(req.headers.host, boundPort))
+    if (!isAllowedHost(req.headers.host, boundPort, allowedHosts))
       return sendJson(res, 403, { error: 'Forbidden host header.' })
     const parsedUrl = parseLoopbackUrl(req.url, boundPort)
     if (!parsedUrl)
       return sendJson(res, 400, { error: 'Malformed request URL.' })
     const isApi = parsedUrl.pathname.startsWith('/api/')
-    if ((isApi || req.method === 'POST') && !isAllowedOrigin(req.headers.origin, boundPort))
+    if ((isApi || req.method === 'POST') && !isAllowedOrigin(req.headers.origin, boundPort, allowedOriginSet))
       return sendJson(res, 403, { error: 'Forbidden cross-origin request.' })
 
     if (parsedUrl.pathname === '/' && req.method === 'GET') {
@@ -675,7 +760,9 @@ export async function startLocalUiServer(options: StartLocalUiServerOptions): Pr
     host: '127.0.0.1',
     port: boundPort,
     origin,
+    allowedOrigins,
     token: sessionToken,
+    tokenSource,
     url: `${origin}/#token=${sessionToken}`,
     emitEvent: (event: string, payload: JsonValue) => {
       if (!closed)

@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { startControlServer } from '../src/control.ts'
 import { generateE2eeKeyPair, loadOrCreateE2eeKeyPair } from '../src/crypto.ts'
-import { createControlSocketUiBackend, escapeHtml, sanitizeLocalUiStatus, startLocalUiServer } from '../src/local-ui.ts'
+import { createControlSocketUiBackend, escapeHtml, parseAllowedUiOrigins, sanitizeLocalUiStatus, startLocalUiServer } from '../src/local-ui.ts'
 import { ok } from '../src/types.ts'
 
 const activeServers: LocalUiServerHandle[] = []
@@ -304,8 +304,88 @@ describe('loopback local Web UI server (src/local-ui.ts)', () => {
     expect(sanitized.providers?.[1]?.cooldownUntil).toBeGreaterThan(Date.now())
     expect(sanitized.recentJobs?.[0]).toMatchObject({ jobId: 'job-1', backend: 'claude', target: 'PR #42', message: 'Found 0 blockers' })
     expect(sanitized.recentJobs?.[1]).toMatchObject({ jobId: 'job-2', backend: 'codex', target: 'Issue #19', durationMs: 4200, message: '<img src=x onerror=alert(1)>' })
+    expect(sanitized.recentJobs?.[1]?.startedAt).toBeUndefined()
     expect('privateKey' in sanitized).toBe(false)
     expect('daemonToken' in sanitized).toBe(false)
     expect('unknownField' in sanitized).toBe(false)
+  })
+
+  it('validates allowed HTTPS reverse-proxy origins and configured PULLD_UI_TOKEN securely', async () => {
+    expect(parseAllowedUiOrigins(['http://hogwild.local:4319'])._tag).toBe('Err')
+    expect(parseAllowedUiOrigins(['https://user:pass@hogwild.tail.ts.net'])._tag).toBe('Err')
+    expect(parseAllowedUiOrigins(['https://hogwild.tail.ts.net/subpath'])._tag).toBe('Err')
+    expect(parseAllowedUiOrigins(['https://*.tail.ts.net'])._tag).toBe('Err')
+
+    const parsed = parseAllowedUiOrigins(['https://Hogwild.tailcad325.ts.net:4319, https://pulld.example.com'])
+    expect(parsed._tag).toBe('Ok')
+    if (parsed._tag === 'Ok') {
+      expect(parsed.value.origins).toEqual(['https://hogwild.tailcad325.ts.net:4319', 'https://pulld.example.com'])
+      expect(parsed.value.hosts.has('hogwild.tailcad325.ts.net:4319')).toBe(true)
+      expect(parsed.value.hosts.has('pulld.example.com')).toBe(true)
+      expect(parsed.value.hosts.has('pulld.example.com:443')).toBe(true)
+    }
+
+    const shortTok = await startLocalUiServer({
+      port: 0,
+      token: 'too-short',
+      getStatus: () => ({ online: true }),
+      pause: () => ok({ online: true }),
+      resume: () => ok({ online: true }),
+    })
+    expect(shortTok._tag).toBe('Err')
+
+    const configuredToken = 'pulld_ui_test_token_0123456789abcdef0123456789abcdef'
+    const started = await startLocalUiServer({
+      port: 0,
+      allowedOrigins: ['https://hogwild.tailcad325.ts.net:4319'],
+      token: configuredToken,
+      getStatus: () => ({ online: true, daemonId: 'hogwild' }),
+      pause: () => ok({ online: true, daemonId: 'hogwild' }),
+      resume: () => ok({ online: true, daemonId: 'hogwild' }),
+    })
+    expect(started._tag).toBe('Ok')
+    if (started._tag !== 'Ok')
+      return
+    activeServers.push(started.value)
+    expect(started.value.tokenSource).toBe('configured')
+    expect(started.value.allowedOrigins).toEqual(['https://hogwild.tailcad325.ts.net:4319'])
+
+    // Reverse-proxy Host + Origin are accepted with the configured bearer token.
+    const proxiedGet = await reqLoopback({
+      port: started.value.port,
+      path: '/api/status',
+      headers: {
+        host: 'hogwild.tailcad325.ts.net:4319',
+        origin: 'https://hogwild.tailcad325.ts.net:4319',
+        authorization: `Bearer ${configuredToken}`,
+      },
+    })
+    expect(proxiedGet.status).toBe(200)
+    expect(JSON.parse(proxiedGet.body)).toMatchObject({ online: true, daemonId: 'hogwild' })
+
+    // Unconfigured foreign Host and Origin remain rejected with 403.
+    const badHost = await reqLoopback({
+      port: started.value.port,
+      path: '/api/status',
+      headers: {
+        host: 'evil.example.com:4319',
+        authorization: `Bearer ${configuredToken}`,
+      },
+    })
+    expect(badHost.status).toBe(403)
+
+    const badOrigin = await reqLoopback({
+      port: started.value.port,
+      method: 'POST',
+      path: '/api/pause',
+      headers: {
+        'host': 'hogwild.tailcad325.ts.net:4319',
+        'origin': 'https://evil.example.com',
+        'content-type': 'application/json',
+        'authorization': `Bearer ${configuredToken}`,
+      },
+      body: '{"lane":"all"}',
+    })
+    expect(badOrigin.status).toBe(403)
   })
 })

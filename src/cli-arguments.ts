@@ -196,6 +196,7 @@ export type CliCommand
     _tag: 'Ui'
     port?: number
     socketPath?: string
+    allowedOrigins?: string[]
     noOpen: boolean
     json: boolean
   }
@@ -1011,7 +1012,7 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
     case 'ui': {
       const tokens = tokenizeArgs(
         rest,
-        new Set(['--port', '--socket']),
+        new Set(['--port', '--socket', '--allowed-origin']),
         new Set(['--no-open', '--json']),
       )
       if (tokens._tag === 'Err')
@@ -1026,10 +1027,12 @@ export function parseCliArguments(argv: readonly string[]): Result<CliCommand, T
         return port
 
       const socketPath = tokens.value.values.get('--socket')
+      const rawAllowedOrigin = tokens.value.values.get('--allowed-origin')
       return ok({
         _tag: 'Ui',
         ...(port.value !== undefined ? { port: port.value } : {}),
         ...(socketPath ? { socketPath } : {}),
+        ...(rawAllowedOrigin ? { allowedOrigins: [rawAllowedOrigin] } : {}),
         noOpen: tokens.value.booleans.has('--no-open'),
         json: tokens.value.booleans.has('--json'),
       })
@@ -1560,7 +1563,7 @@ Usage:
   pulld review [target] [--base REF] [--pr NUMBER] [--post] [--preset NAME] [--driver NAME] [--model ID] [--unsafe-no-sandbox] [--json]
   pulld app create --relay URL [--org ORG] [--name NAME] [--allow-patches] [--port PORT] [--wrangler-dir DIR] [--skip-relay-check] [--no-open] [--json]
   pulld login [--relay URL] [--pool NAME] [--no-open] [--timeout SEC] [--json]
-  pulld ui [--port N] [--socket PATH] [--no-open] [--json]
+  pulld ui [--port N] [--socket PATH] [--allowed-origin HTTPS_ORIGIN]... [--no-open] [--json]
   pulld relay deploy [--name NAME] [--owners LOGIN,...] [--repos OWNER/REPO,...] [--dir PATH] [--dry-run] [--json]
   pulld service <install|status|restart|logs|uninstall> [--relay URL] [--token-file PATH] [--mode laptop|server] [--with-catchup] [--dry-run] [--force] [--json]
   pulld monitors run [--repo owner/repo]... [--workflow FILE] [--interval-hours N] [--force] [--dry-run] [--json]
