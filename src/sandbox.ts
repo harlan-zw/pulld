@@ -366,25 +366,25 @@ function expandHomePrefix(rawPath) {
   return rawPath
 }
 
-function validateGuardPath(baseDir, requestedPath) {
-  if (typeof requestedPath !== 'string') return false
-  const trimmed = requestedPath.trim()
-  if (trimmed.length === 0 || trimmed.includes('\\0')) return false
-  const expanded = expandHomePrefix(trimmed)
-  if (expanded === null) return false
+function isInsideDir(baseDir, resolvedTarget) {
   const base = resolve(baseDir)
-  const target = resolve(base, expanded)
-  const rel = relative(base, target)
+  const rel = relative(base, resolvedTarget)
   if (rel === '') return true
   if (rel === '..' || rel.startsWith(\`..\${sep}\`) || rel.startsWith('../') || isAbsolute(rel)) return false
   return true
 }
 
 function isAllowedPath(toolName, candidate) {
-  if (validateGuardPath(WORKSPACE_DIR, candidate)) return true
+  if (typeof candidate !== 'string') return false
+  const trimmed = candidate.trim()
+  if (trimmed.length === 0 || trimmed.includes('\\0')) return false
+  const expanded = expandHomePrefix(trimmed)
+  if (expanded === null) return false
+  const resolvedTarget = resolve(WORKSPACE_DIR, expanded)
+  if (isInsideDir(WORKSPACE_DIR, resolvedTarget)) return true
   if (READ_ONLY_TOOLS.has(toolName)) {
     for (const roDir of READ_ONLY_DIRS) {
-      if (validateGuardPath(roDir, candidate)) return true
+      if (isInsideDir(roDir, resolvedTarget)) return true
     }
   }
   return false

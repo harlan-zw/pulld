@@ -234,6 +234,20 @@ describe('createPathGuardHookScript', () => {
         tool_input: { file_path: join(agentConfigDir, 'mcp.json') },
       })
       expect(readMcpJson.code).toBe(2)
+
+      // Relative path "../skills/x" resolves against workspaceDir (outside agentConfigDir/skills) and must be blocked
+      const relativeSiblingBypass = await runGuardScript(scriptPath, {
+        tool_name: 'Read',
+        tool_input: { file_path: '../skills/escape.md' },
+      })
+      expect(relativeSiblingBypass.code).toBe(2)
+
+      // Relative path resolving directly into agentConfigDir/skills is allowed read-only
+      const relativeAllowedSkill = await runGuardScript(scriptPath, {
+        tool_name: 'Read',
+        tool_input: { file_path: '../agent-config/skills/pull-request-summary/SKILL.md' },
+      })
+      expect(relativeAllowedSkill.code).toBe(0)
     }
     finally {
       await rm(tempDir, { recursive: true, force: true })
