@@ -7,6 +7,7 @@ import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { requestControl } from '../src/control.ts'
 import { RATE_LIMIT_COOLDOWN_MS, startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
 import { DEFAULT_DAEMON_PROFILE, definePulldPlugin } from '../src/profile.ts'
 import { err, ok } from '../src/types.ts'
@@ -3155,7 +3156,7 @@ describe('startPulldDaemon', () => {
       expect(fileStat.mode & 0o777).toBe(0o600)
       expect(JSON.parse(await readFile(pendingFile, 'utf8'))).toEqual([expectedRecord])
       // Atomic rename leaves zero stray .tmp files behind in stateDir.
-      expect(await readdir(stateDir)).toEqual(['pending-containers.json'])
+      expect((await readdir(stateDir)).sort()).toEqual(['lane-usage.json', 'pending-containers.json'])
 
       // Add an active sibling daemon container alongside the dead daemon's container:
       // startup sweep must ONLY remove the dead PID's container and keep the live sibling's untouched.
@@ -3592,6 +3593,627 @@ describe('startPulldDaemon', () => {
     }
     finally {
       await handle.stop('done')
+    }
+  })
+
+  it('enforces allowedLanes, per-lane driverOrder/models, per-lane maxConcurrency, and untrusted review-lane invariant', async () => {
+    const sockets: MockWebSocket[] = []
+    const runs: Array<{ jobId: string, driver: string, model?: string }> = []
+    let releasePatch1!: () => void
+
+    const claudeDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx) => {
+        runs.push({ jobId: ctx.job.id, driver: 'claude', ...(ctx.model ? { model: ctx.model } : {}) })
+        if (ctx.job.id === 'job-patch-1') {
+          await new Promise<void>((resolve) => {
+            releasePatch1 = resolve
+          })
+        }
+        return ok({ sessionId: `s-${ctx.job.id}`, finalText: 'ok', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const codexDriver: AgentDriver = {
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
+      run: async (ctx) => {
+        runs.push({ jobId: ctx.job.id, driver: 'codex', ...(ctx.model ? { model: ctx.model } : {}) })
+        return ok({ sessionId: `s-${ctx.job.id}`, finalText: 'ok', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    // 1. Daemon restricted to allowedLanes: ['review'] refuses trusted patch jobs, allows review + untrusted.
+    const reviewOnlySockets: MockWebSocket[] = []
+    const reviewOnlyHandle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-review-only',
+      profile: {
+        ...DEFAULT_DAEMON_PROFILE,
+        allowedLanes: ['review'],
+      },
+      drivers: [claudeDriver, codexDriver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        reviewOnlySockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    try {
+      const ws = reviewOnlySockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        snapshotToken: 'tok-patch-denied',
+        job: makeJob({
+          id: 'job-patch-denied',
+          trustTier: 'trusted',
+          trigger: 'repair',
+          backend: 'auto',
+          allowedOutputs: ['propose_patch'],
+        }),
+      })
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-patch-denied' && f.event.type === 'job.completed',
+      ))
+      const deniedFrame = ws.sentFrames.find(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === 'job-patch-denied' && f.event.type === 'job.completed',
+      )!
+      expect(deniedFrame.assignmentToken).toBe('tok-patch-denied')
+      expect(deniedFrame.event.type === 'job.completed' && deniedFrame.event.status).toBe('failed')
+      expect(deniedFrame.event.type === 'job.completed' && deniedFrame.event.message).toBe('Daemon does not allow "patch" lane jobs.')
+
+      // Untrusted job claiming repair + propose_patch STILL maps to review lane and runs!
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-untrusted-repair',
+          trustTier: 'untrusted',
+          trigger: 'repair',
+          backend: 'auto',
+          allowedOutputs: ['comment', 'propose_patch'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-untrusted-repair' && f.event.type === 'job.completed',
+      ))
+      const untrustedCompleted = ws.sentFrames.find(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === 'job-untrusted-repair' && f.event.type === 'job.completed',
+      )!
+      expect(untrustedCompleted.event.type === 'job.completed' && untrustedCompleted.event.status).toBe('succeeded')
+    }
+    finally {
+      await reviewOnlyHandle.stop('done')
+    }
+
+    // 2. Per-lane driverOrder, models, and per-lane maxConcurrency rejection (`at_capacity`).
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-lanes-routing',
+      profile: {
+        ...DEFAULT_DAEMON_PROFILE,
+        concurrency: 3,
+        driverOrder: ['claude', 'codex'],
+        models: { claude: 'claude-sonnet-4-6', codex: 'gpt-5.4' },
+        lanes: {
+          review: {
+            driverOrder: ['codex', 'claude'],
+            models: { codex: 'gpt-5.4-mini' },
+            maxConcurrency: 2,
+          },
+          patch: {
+            driverOrder: ['claude', 'codex'],
+            models: { claude: 'claude-opus-4-6' },
+            maxConcurrency: 1,
+          },
+        },
+      },
+      drivers: [claudeDriver, codexDriver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      // Start patch job 1 (occupies patch lane's 1 slot).
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-patch-1',
+          trustTier: 'trusted',
+          trigger: 'repair',
+          backend: 'auto',
+          allowedOutputs: ['propose_patch'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => runs.some(r => r.jobId === 'job-patch-1'))
+
+      // Second patch job gets clean DaemonJobRejected at_capacity (requeues in relay without failing).
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-patch-2',
+          trustTier: 'trusted',
+          trigger: 'repair',
+          backend: 'auto',
+          allowedOutputs: ['propose_patch'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonJobRejected' && f.jobId === 'job-patch-2' && f.reason === 'at_capacity',
+      ))
+
+      // Concurrent review job STILL runs on codex with review lane model!
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-review-1',
+          trustTier: 'trusted',
+          trigger: 'pr_review',
+          backend: 'auto',
+          allowedOutputs: ['post_review', 'comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-review-1' && f.event.type === 'job.completed',
+      ))
+
+      releasePatch1()
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-patch-1' && f.event.type === 'job.completed',
+      ))
+
+      expect(runs.find(r => r.jobId === 'job-patch-1')).toEqual({
+        jobId: 'job-patch-1',
+        driver: 'claude',
+        model: 'claude-opus-4-6',
+      })
+      expect(runs.find(r => r.jobId === 'job-review-1')).toEqual({
+        jobId: 'job-review-1',
+        driver: 'codex',
+        model: 'gpt-5.4-mini',
+      })
+    }
+    finally {
+      await handle.stop('done')
+    }
+  })
+
+  it('persists daily lane budgets atomically across restarts, resets on new UTC day, and enforces degraded priority deferral', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'pulld-lane-budget-'))
+    let fakeNow = Date.UTC(2026, 11, 14, 12, 0, 0)
+    let failClaudeCapacity = false
+    const executedJobs: string[] = []
+
+    const claudeDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx) => {
+        if (failClaudeCapacity)
+          return err({ _tag: 'Capacity', message: 'Claude rate limited' })
+        executedJobs.push(`${ctx.job.id}:claude`)
+        return ok({ sessionId: `s-${ctx.job.id}`, finalText: 'ok', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const codexDriver: AgentDriver = {
+      id: 'codex',
+      probe: async () => ({ kind: 'codex', id: 'codex', ready: true }),
+      run: async (ctx) => {
+        executedJobs.push(`${ctx.job.id}:codex`)
+        return ok({ sessionId: `s-${ctx.job.id}`, finalText: 'ok', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const profile: DaemonProfile = {
+      ...DEFAULT_DAEMON_PROFILE,
+      driverOrder: ['claude', 'codex'],
+      lanes: {
+        patch: {
+          driverOrder: ['claude', 'codex'],
+          maxJobsPerDay: 1,
+          minPriorityWhenDegraded: 10,
+        },
+        review: {
+          driverOrder: ['claude', 'codex'],
+          minPriorityWhenDegraded: 5,
+        },
+      },
+    }
+
+    try {
+      // Run 1: exhaust patch lane daily budget (1/1) and verify atomic 0o600 persistence.
+      const sockets1: MockWebSocket[] = []
+      const handle1 = startPulldDaemon({
+        relayUrl: 'https://relay.example.com/',
+        token: 'daemon-secret',
+        daemonId: 'daemon-budget-1',
+        profile,
+        drivers: [claudeDriver, codexDriver],
+        stateDir,
+        now: () => fakeNow,
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets1.push(ws)
+          return ws as unknown as WebSocket
+        },
+      })
+      try {
+        const ws1 = sockets1[0]!
+        ws1.open()
+        await waitFor(() => ws1.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+        ws1.receiveFromRelay({
+          _tag: 'JobAssign',
+          job: makeJob({
+            id: 'job-budget-1',
+            trigger: 'repair',
+            backend: 'auto',
+            allowedOutputs: ['propose_patch'],
+            limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+          }),
+        })
+        await waitFor(() => ws1.sentFrames.some(
+          f => f._tag === 'DaemonEvent' && f.jobId === 'job-budget-1' && f.event.type === 'job.completed',
+        ))
+
+        ws1.receiveFromRelay({
+          _tag: 'JobAssign',
+          job: makeJob({
+            id: 'job-budget-2',
+            trigger: 'repair',
+            backend: 'auto',
+            allowedOutputs: ['propose_patch'],
+            limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+          }),
+        })
+        await waitFor(() => ws1.sentFrames.some(
+          f => f._tag === 'DaemonEvent' && f.jobId === 'job-budget-2' && f.event.type === 'job.completed',
+        ))
+        const deferred2 = ws1.sentFrames.find(
+          (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+            f._tag === 'DaemonEvent' && f.jobId === 'job-budget-2' && f.event.type === 'job.completed',
+        )!
+        expect(deferred2.event.type === 'job.completed' && deferred2.event.status).toBe('cancelled')
+        expect(deferred2.event.type === 'job.completed' && deferred2.event.message).toBe(
+          '[pulld:deferred:daily_budget] Daily patch lane budget reached (1/1).',
+        )
+
+        const usageFile = join(stateDir, 'lane-usage.json')
+        expect(existsSync(usageFile)).toBe(true)
+        expect((await stat(stateDir)).mode & 0o777).toBe(0o700)
+        expect((await stat(usageFile)).mode & 0o777).toBe(0o600)
+        expect(JSON.parse(await readFile(usageFile, 'utf8'))).toEqual({
+          '2026-12-14': { review: 0, patch: 1 },
+        })
+      }
+      finally {
+        await handle1.stop('done')
+      }
+
+      // Run 2: restart on same UTC day -> budget still exhausted; advance to next UTC day -> resets;
+      // then trigger Capacity cooldown on primary driver and verify degraded_priority deferral.
+      const sockets2: MockWebSocket[] = []
+      const handle2 = startPulldDaemon({
+        relayUrl: 'https://relay.example.com/',
+        token: 'daemon-secret',
+        daemonId: 'daemon-budget-2',
+        profile,
+        drivers: [claudeDriver, codexDriver],
+        stateDir,
+        now: () => fakeNow,
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets2.push(ws)
+          return ws as unknown as WebSocket
+        },
+      })
+      try {
+        const ws2 = sockets2[0]!
+        ws2.open()
+        await waitFor(() => ws2.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+        // Still same UTC date -> deferred!
+        ws2.receiveFromRelay({
+          _tag: 'JobAssign',
+          job: makeJob({
+            id: 'job-budget-restart',
+            trigger: 'repair',
+            backend: 'auto',
+            allowedOutputs: ['propose_patch'],
+            limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+          }),
+        })
+        await waitFor(() => ws2.sentFrames.some(
+          f => f._tag === 'DaemonEvent' && f.jobId === 'job-budget-restart' && f.event.type === 'job.completed',
+        ))
+        const deferredRestart = ws2.sentFrames.find(
+          (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+            f._tag === 'DaemonEvent' && f.jobId === 'job-budget-restart' && f.event.type === 'job.completed',
+        )!
+        expect(deferredRestart.event.type === 'job.completed' && deferredRestart.event.status).toBe('cancelled')
+
+        // Advance to next UTC day (2026-12-15) -> patch budget resets!
+        fakeNow = Date.UTC(2026, 11, 15, 0, 1, 0)
+        ws2.receiveFromRelay({
+          _tag: 'JobAssign',
+          job: makeJob({
+            id: 'job-budget-nextday',
+            trigger: 'repair',
+            backend: 'auto',
+            allowedOutputs: ['propose_patch'],
+            limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+          }),
+        })
+        await waitFor(() => ws2.sentFrames.some(
+          f => f._tag === 'DaemonEvent' && f.jobId === 'job-budget-nextday' && f.event.type === 'job.completed',
+        ))
+        expect(executedJobs).toContain('job-budget-nextday:claude')
+
+        // Trigger rate-limit cooldown on primary driver (claude); review job fails over to codex.
+        failClaudeCapacity = true
+        ws2.receiveFromRelay({
+          _tag: 'JobAssign',
+          job: makeJob({
+            id: 'job-trigger-cooldown',
+            trigger: 'pr_review',
+            backend: 'auto',
+            priority: 10,
+            allowedOutputs: ['comment'],
+            limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+          }),
+        })
+        await waitFor(() => ws2.sentFrames.some(
+          f => f._tag === 'DaemonEvent' && f.jobId === 'job-trigger-cooldown' && f.event.type === 'job.completed',
+        ))
+        expect(executedJobs).toContain('job-trigger-cooldown:codex')
+
+        // Now primary driver (claude) is in cooldown: low-priority review job (0 < 5) is deferred!
+        ws2.receiveFromRelay({
+          _tag: 'JobAssign',
+          job: makeJob({
+            id: 'job-degraded-low',
+            trigger: 'pr_review',
+            backend: 'auto',
+            priority: 0,
+            allowedOutputs: ['comment'],
+            limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+          }),
+        })
+        await waitFor(() => ws2.sentFrames.some(
+          f => f._tag === 'DaemonEvent' && f.jobId === 'job-degraded-low' && f.event.type === 'job.completed',
+        ))
+        const degradedFrame = ws2.sentFrames.find(
+          (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+            f._tag === 'DaemonEvent' && f.jobId === 'job-degraded-low' && f.event.type === 'job.completed',
+        )!
+        expect(degradedFrame.event.type === 'job.completed' && degradedFrame.event.status).toBe('cancelled')
+        expect(degradedFrame.event.type === 'job.completed' && degradedFrame.event.message).toContain(
+          '[pulld:deferred:degraded_priority]',
+        )
+
+        // High-priority review job (10 >= 5) runs on fallback driver (codex)!
+        ws2.receiveFromRelay({
+          _tag: 'JobAssign',
+          job: makeJob({
+            id: 'job-degraded-high',
+            trigger: 'pr_review',
+            backend: 'auto',
+            priority: 10,
+            allowedOutputs: ['comment'],
+            limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+          }),
+        })
+        await waitFor(() => ws2.sentFrames.some(
+          f => f._tag === 'DaemonEvent' && f.jobId === 'job-degraded-high' && f.event.type === 'job.completed',
+        ))
+        expect(executedJobs).toContain('job-degraded-high:codex')
+      }
+      finally {
+        await handle2.stop('done')
+      }
+    }
+    finally {
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('serves status, pause, and resume over the local Unix control socket and cleans up on stop', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'pulld-ctrl-daemon-'))
+    const socketPath = join(stateDir, 'control.sock')
+    const sockets: MockWebSocket[] = []
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'v1' }),
+      run: async ctx => ok({ sessionId: `s-${ctx.job.id}`, finalText: 'ok', proposals: [] }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-ctrl-1',
+      pool: 'laptop-pool',
+      profile: {
+        ...DEFAULT_DAEMON_PROFILE,
+        mode: 'laptop',
+        lanes: {
+          patch: { paused: true, maxJobsPerDay: 5 },
+          review: { maxJobsPerDay: 20 },
+        },
+      },
+      drivers: [driver],
+      stateDir,
+      controlSocketPath: socketPath,
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      await handle.controlReady
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({ _tag: 'RelayWelcome', version: 1, daemonId: 'daemon-ctrl-1', pool: 'laptop-pool' })
+
+      // Initial patch lane is paused from profile -> job is deferred.
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-ctrl-paused',
+          trigger: 'repair',
+          backend: 'auto',
+          allowedOutputs: ['propose_patch'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-ctrl-paused' && f.event.type === 'job.completed',
+      ))
+      const pausedCompleted = ws.sentFrames.find(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === 'job-ctrl-paused' && f.event.type === 'job.completed',
+      )!
+      expect(pausedCompleted.event.type === 'job.completed' && pausedCompleted.event.message).toContain('[pulld:deferred:paused]')
+
+      const status1 = await requestControl({ path: socketPath, command: 'status', args: {} })
+      expect(status1?._tag).toBe('Ok')
+      if (status1?._tag === 'Ok') {
+        const s = status1.value as Record<string, unknown>
+        expect(s.daemonId).toBe('daemon-ctrl-1')
+        expect(s.pool).toBe('laptop-pool')
+        expect(s.mode).toBe('laptop')
+        expect(s.connected).toBe(true)
+        const lanes = s.lanes as Record<string, Record<string, unknown>>
+        expect(lanes.patch?.paused).toBe(true)
+        expect(lanes.review?.paused).toBe(false)
+        expect((s.recentJobs as Array<Record<string, unknown>>)[0]?.id).toBe('job-ctrl-paused')
+      }
+
+      // Resume patch lane over control socket -> next patch job succeeds.
+      const resumed = await requestControl({ path: socketPath, command: 'resume', args: { lane: 'patch' } })
+      expect(resumed?._tag).toBe('Ok')
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-ctrl-resumed',
+          trigger: 'repair',
+          backend: 'auto',
+          allowedOutputs: ['propose_patch'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-ctrl-resumed' && f.event.type === 'job.completed',
+      ))
+      const resumedCompleted = ws.sentFrames.find(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === 'job-ctrl-resumed' && f.event.type === 'job.completed',
+      )!
+      expect(resumedCompleted.event.type === 'job.completed' && resumedCompleted.event.status).toBe('succeeded')
+
+      // Pause review lane via control socket.
+      const pausedRes = await requestControl({ path: socketPath, command: 'pause', args: { lane: 'review' } })
+      expect(pausedRes?._tag).toBe('Ok')
+      const status2 = await requestControl({ path: socketPath, command: 'status', args: {} })
+      expect(status2?._tag).toBe('Ok')
+      if (status2?._tag === 'Ok') {
+        const lanes = (status2.value as Record<string, unknown>).lanes as Record<string, Record<string, unknown>>
+        expect(lanes.review?.paused).toBe(true)
+        expect(lanes.patch?.paused).toBe(false)
+        expect(lanes.patch?.todayCount).toBe(1)
+      }
+    }
+    finally {
+      await handle.stop('done')
+      expect(existsSync(socketPath)).toBe(false)
+      await rm(stateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('emits Docker guest skill paths (/pulld/agent-config/skills/...) in systemPrompt when sandboxBackend is docker', async () => {
+    const hostRoot = await mkdtemp(join(tmpdir(), 'pulld-docker-skill-'))
+    const skillDir = join(hostRoot, 'clarity')
+    await mkdir(skillDir, { recursive: true })
+    await writeFile(join(skillDir, 'SKILL.md'), '---\nname: clarity\ndescription: Clear prose.\n---\n', 'utf8')
+
+    let capturedSystemPrompt = ''
+    const sockets: MockWebSocket[] = []
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx) => {
+        capturedSystemPrompt = ctx.systemPrompt
+        return ok({ sessionId: 's-docker-skill', finalText: 'ok', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'https://relay.example.com/',
+      token: 'daemon-secret',
+      daemonId: 'daemon-docker-skill',
+      profile: {
+        ...DEFAULT_DAEMON_PROFILE,
+        skills: [skillDir],
+      },
+      drivers: [driver],
+      sandboxBackend: 'docker',
+      dockerImage: 'custom/pulld:v1',
+      stateDir: join(hostRoot, 'state'),
+      removeContainer: async () => true,
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          id: 'job-docker-skill-1',
+          trustTier: 'trusted',
+          allowedOutputs: ['comment'],
+          limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+        }),
+      })
+      await waitFor(() => ws.sentFrames.some(
+        f => f._tag === 'DaemonEvent' && f.jobId === 'job-docker-skill-1' && f.event.type === 'job.completed',
+      ))
+      expect(capturedSystemPrompt).toContain('/pulld/agent-config/skills/clarity/SKILL.md')
+      expect(capturedSystemPrompt).not.toContain('pulld-job-')
+    }
+    finally {
+      await handle.stop('done')
+      await rm(hostRoot, { recursive: true, force: true })
     }
   })
 })

@@ -2652,4 +2652,58 @@ describe('cloudflare DO Relay v1', () => {
       proposalCount: 1,
     })
   })
+
+  it('rejects untrusted jobs with HTTP 403 on pools listed in PULLD_TRUSTED_ONLY_POOLS while allowing trusted jobs and other pools', async () => {
+    const h = await createRelayHarness({
+      PULLD_TRUSTED_ONLY_POOLS: 'trusted-pool, Prod-Pool',
+    })
+
+    const rejectedRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+        'x-pulld-pool': 'trusted-pool',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_untrusted_in_trusted_pool',
+        trustTier: 'untrusted',
+        allowedOutputs: ['comment'],
+      })),
+    })
+    expect(rejectedRes.status).toBe(403)
+    const rejectedBody = await rejectedRes.json() as { error?: { code?: string, message?: string } }
+    expect(rejectedBody.error?.code).toBe('authorization_error')
+    expect(rejectedBody.error?.message).toContain('trusted-pool')
+
+    const trustedRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+        'x-pulld-pool': 'trusted-pool',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_trusted_in_trusted_pool',
+        trustTier: 'trusted',
+        allowedOutputs: ['comment'],
+      })),
+    })
+    expect(trustedRes.status).toBe(201)
+
+    const publicUntrustedRes = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: {
+        'authorization': `Bearer ${BRIDGE_SECRET}`,
+        'content-type': 'application/json',
+        'x-pulld-pool': 'public-review',
+      },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job_untrusted_in_public_pool',
+        trustTier: 'untrusted',
+        allowedOutputs: ['comment'],
+      })),
+    })
+    expect(publicUntrustedRes.status).toBe(201)
+  })
 })

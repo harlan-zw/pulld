@@ -128,6 +128,7 @@ import { selectEffectiveModelTier } from './presets/policy.ts'
 import { detectImplementationDrift, resolvePullRequestValue } from './presets/scoring.ts'
 import { evaluateCveDependencyFastTrack, mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
 import { probeBwrapAvailable } from './process-runner.ts'
+import { POOL_NAME_PATTERN } from './profile.ts'
 import { createProgressProjector, DEFAULT_PROGRESS_MIN_INTERVAL_MS } from './progress.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -225,6 +226,8 @@ export interface AgentTraceEntry {
 
 export interface RunActionOptions {
   relayUrl: string
+  /** Optional relay pool name forwarded via `x-pulld-pool` header and `?pool=` WS query param. */
+  pool?: string
   repository: string
   headSha: string
   prompt?: string
@@ -323,10 +326,31 @@ export interface AutoRepairRunSummary {
   verifyRounds: VerifyRoundSummary[]
 }
 
+export interface DeferredCompletionInfo {
+  reason: string
+  summary: string
+}
+
+const DEFERRED_COMPLETION_MESSAGE_RE = /^\[pulld:deferred:([\w-]+)\]\s*(\S[\s\S]*)$/i
+
+export function parseDeferredCompletionMessage(message: string | undefined): DeferredCompletionInfo | null {
+  if (!message)
+    return null
+  const match = DEFERRED_COMPLETION_MESSAGE_RE.exec(message.trim())
+  if (!match)
+    return null
+  const reason = match[1]!.toLowerCase()
+  const summary = match[2]!.trim()
+  if (!reason || !summary)
+    return null
+  return { reason, summary }
+}
+
 export interface ActionRunResult {
   jobId: string
   status: JobTerminalStatus | 'neutral'
-  neutralReason?: 'daemon_offline' | 'daemon_busy' | 'relay_unconfigured' | 'no_op'
+  neutralReason?: 'daemon_offline' | 'daemon_busy' | 'relay_unconfigured' | 'no_op' | 'deferred'
+  deferredReason?: string
   backend?: ConcreteAgentBackend
   model?: string
   message?: string
@@ -740,6 +764,14 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const wsBaseResult = toWebSocketBase(relayBase)
   if (wsBaseResult._tag === 'Err')
     return wsBaseResult
+
+  const rawPool = options.pool?.trim()
+  let effectivePool: string | undefined
+  if (rawPool !== undefined && rawPool.length > 0) {
+    if (!POOL_NAME_PATTERN.test(rawPool))
+      return err({ _tag: 'Configuration', message: 'Invalid pool name. Use 1 to 64 letters, digits, dots, underscores, or hyphens.' })
+    effectivePool = rawPool
+  }
 
   if (options.priority !== undefined && (!Number.isSafeInteger(options.priority) || options.priority < -1000 || options.priority > 1000))
     return err({ _tag: 'Configuration', message: 'priority must be an integer between -1000 and 1000.' })
@@ -3165,6 +3197,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   const relayHeaders: Record<string, string> = {
     ...(relayAuthToken ? { authorization: `Bearer ${relayAuthToken}` } : {}),
+    ...(effectivePool ? { 'x-pulld-pool': effectivePool } : {}),
   }
   addActionPrivateDetail(relayAuthToken)
 
@@ -4343,6 +4376,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         jobId: effectiveJobId,
         afterSeq: String(lastSeq),
         cancelOnDisconnect: '1',
+        ...(effectivePool ? { pool: effectivePool } : {}),
       })
 
       const wsUrl = `${wsBaseResult.value}/ws/client?${params.toString()}`
@@ -4545,6 +4579,34 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   const finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'
 
+  if (finalStatus === 'cancelled') {
+    const deferredInfo = parseDeferredCompletionMessage(terminalMessage)
+    if (deferredInfo) {
+      await cleanupPreFlightFailure(
+        `⚪ **Deferred** · ${deferredInfo.summary}`,
+        `Deferred (${deferredInfo.reason})`,
+        deferredInfo.summary,
+      )
+      const neutral: ActionRunResult = {
+        jobId: effectiveJobId,
+        status: 'neutral',
+        neutralReason: 'deferred',
+        deferredReason: deferredInfo.reason,
+        ...(backend ? { backend } : {}),
+        ...(model ? { model } : {}),
+        message: deferredInfo.summary,
+        ...(terminalUsage ? { usage: terminalUsage } : {}),
+        verifyRounds,
+        proposals: [],
+        published: [],
+        shouldFail: false,
+      }
+      log(`[pulld] system: Job deferred (${deferredInfo.reason}): ${deferredInfo.summary}. Exiting neutrally.`)
+      await writeSummaryIfConfigured(options.summaryPath, neutral, agentTrace)
+      return ok(neutral)
+    }
+  }
+
   // Issue-to-PR implementation drift guard: force draft PR if diff risk dropped sharply from triaged ease.
   if (finalStatus === 'succeeded' && effectiveIssueNumber !== undefined && hasGitHubAuth && finalProposals.some(p => p.type === 'propose_patch')) {
     const easeRes = await fetchIssueTriageEase(repoPath, effectiveIssueNumber, trustOptions, githubHelper)
@@ -4716,6 +4778,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         const securityExpectedBaseSha = verifiedPolicyBaseSha ?? verifiedPayloadBaseSha
         const securityRes = await runAction({
           relayUrl: options.relayUrl,
+          ...(effectivePool ? { pool: effectivePool } : {}),
           repository: options.repository,
           headSha: options.headSha,
           prompt: `${pendingSecurityPass.prompt}\n\nEmit a structured post_review proposal containing only concrete, verifiable security findings (or an empty findings array if no security vulnerability exists).`,
@@ -5307,6 +5370,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
       const repairRes = await runAction({
         relayUrl: options.relayUrl,
+        ...(effectivePool ? { pool: effectivePool } : {}),
         repository: options.repository,
         headSha: options.headSha,
         prompt: repairPrompt,
@@ -6115,6 +6179,7 @@ export async function runActionFromEnv(
   const autoRepair = overrides.autoRepair ?? (env.INPUT_AUTO_REPAIR === 'true' ? true : undefined)
   const postWorkingComment = overrides.postWorkingComment ?? (env.INPUT_POST_WORKING_COMMENT !== 'false')
   const model = overrides.model ?? (env.INPUT_MODEL?.trim() || undefined)
+  const pool = overrides.pool !== undefined ? overrides.pool : (env.INPUT_POOL?.trim() || undefined)
   const oidcAudience = overrides.oidcAudience ?? (env.INPUT_OIDC_AUDIENCE?.trim() || undefined)
   const relayToken = overrides.relayToken ?? (env.PULLD_CLIENT_TOKEN?.trim() || undefined)
   const githubToken = overrides.githubToken ?? (env.INPUT_GITHUB_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || undefined)
@@ -6243,6 +6308,7 @@ export async function runActionFromEnv(
   return runAction({
     ...overrides,
     relayUrl,
+    ...(pool !== undefined ? { pool } : {}),
     repository,
     headSha,
     prompt,

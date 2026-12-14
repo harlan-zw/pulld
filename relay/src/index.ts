@@ -105,6 +105,7 @@ export interface Env {
   PULLD_RELAY_MODE?: string
   PULLD_TENANT_SIGNING_SECRET?: string
   PULLD_TENANT_RATE_LIMIT_PER_MIN?: string
+  PULLD_TRUSTED_ONLY_POOLS?: string
   PULLD_FALLBACK_API_KEY?: string
   PULLD_FALLBACK_PROVIDER?: string
   PULLD_FALLBACK_BASE_URL?: string
@@ -424,6 +425,18 @@ function parsePoolName(raw: string | null): Result<string, string> {
   if (!POOL_NAME_PATTERN.test(trimmed))
     return err('Invalid pool name. Use 1 to 64 letters, digits, dots, underscores, or hyphens.')
   return ok(trimmed)
+}
+
+function parseTrustedOnlyPools(raw: string | undefined): Set<string> {
+  const pools = new Set<string>()
+  if (!raw)
+    return pools
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim()
+    if (trimmed.length > 0 && POOL_NAME_PATTERN.test(trimmed))
+      pools.add(trimmed.toLowerCase())
+  }
+  return pools
 }
 
 function parseBearerToken(header: string | null): string | null {
@@ -2808,6 +2821,14 @@ export class BridgeRelay extends DurableObject<Env> {
     if (requestPoolResult._tag === 'Err')
       return errorResponse(400, 'invalid_request_error', requestPoolResult.error)
     const requestPool = requestPoolResult.value
+    const trustedOnlyPools = parseTrustedOnlyPools(this.env.PULLD_TRUSTED_ONLY_POOLS)
+    if (trustedOnlyPools.has(requestPool.toLowerCase()) && spec.trustTier !== 'trusted') {
+      return errorResponse(
+        403,
+        'authorization_error',
+        `Pool "${requestPool}" only accepts trusted jobs.`,
+      )
+    }
     const tenantOwnerId = this.resolveCallerTenantOwnerId(request, auth.value)
     this.recordDoIdentity(tenantOwnerId, requestPool)
     const callerOwnerRun = auth.value._tag === 'Oidc'

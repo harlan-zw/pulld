@@ -1,5 +1,6 @@
 import type { ActionWebSocket, ActionWebSocketOptions } from './action.ts'
 import type { AppCreateReadyInfo, DoctorCheckStatus } from './app-manifest.ts'
+import type { DaemonControlStatus } from './daemon.ts'
 import type { AgentDriver } from './drivers/types.ts'
 import type { FleetDigestOptions, FleetDigestResult, FleetTrackingIssue } from './fleet.ts'
 import type {
@@ -47,6 +48,7 @@ import {
   parseOnboardCliArgs,
 } from './cli-arguments.ts'
 import { collectRoutineContext } from './collectors.ts'
+import { requestControl } from './control.ts'
 import { DEFAULT_DRAIN_TIMEOUT_MS, startPulldDaemon } from './daemon.ts'
 import { createDefaultDrivers, probeAllDrivers } from './drivers/index.ts'
 import { formatToolSignature } from './drivers/proposals.ts'
@@ -115,6 +117,91 @@ function resolveDefaultProfilePath(env: NodeJS.ProcessEnv): string {
     return join(xdg, 'pulld', 'profile.yaml')
   const home = env.HOME?.trim() || homedir()
   return join(home, DEFAULT_PROFILE_RELATIVE)
+}
+
+function resolveDefaultStateDir(env: NodeJS.ProcessEnv): string {
+  return join(env.XDG_STATE_HOME?.trim() || join(env.HOME?.trim() || homedir(), '.local', 'state'), 'pulld')
+}
+
+function resolveDefaultControlSocketPath(env: NodeJS.ProcessEnv): string {
+  return join(resolveDefaultStateDir(env), 'control.sock')
+}
+
+async function loadFallbackProfileRelayUrl(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const profilePath = env.PULLD_PROFILE?.trim() || resolveDefaultProfilePath(env)
+  const loaded = await loadDaemonProfile(profilePath)
+  return loaded._tag === 'Ok' ? loaded.value.relayUrl : undefined
+}
+
+function formatDurationShort(totalSeconds: number): string {
+  const sec = Math.max(0, Math.floor(totalSeconds))
+  if (sec < 60)
+    return `${sec}s`
+  const mins = Math.floor(sec / 60)
+  const remSec = sec % 60
+  if (mins < 60)
+    return `${mins}m ${remSec}s`
+  const hours = Math.floor(mins / 60)
+  const remMin = mins % 60
+  if (hours < 24)
+    return `${hours}h ${remMin}m`
+  const days = Math.floor(hours / 24)
+  const remHours = hours % 24
+  return `${days}d ${remHours}h`
+}
+
+function formatDaemonStatusCard(
+  local: DaemonControlStatus | null,
+  relay?: { daemons: DaemonStatus[], jobs: JobSummary[], error?: string },
+): string {
+  const lines: string[] = []
+  if (local) {
+    const connState = local.draining ? 'draining' : (local.connected ? 'connected' : 'disconnected')
+    const modePart = local.mode ? ` · mode=${local.mode}` : ''
+    lines.push(`Pulld Daemon: ${local.daemonId} (${connState} · pool=${local.pool}${modePart})`)
+    lines.push(`Sandbox: ${local.sandboxBackend} · Uptime: ${formatDurationShort(local.uptimeSec)} · Active: ${local.activeJobs}/${local.maxConcurrency}`)
+    const providers = local.drivers.length > 0
+      ? local.drivers.map((d) => {
+          if (!d.ready)
+            return `${d.id} (unavailable)`
+          if (d.cooldownRemainingSec > 0)
+            return `${d.id} (cooldown ${d.cooldownRemainingSec}s)`
+          return `${d.id} (ready)`
+        }).join(', ')
+      : 'none'
+    lines.push(`Providers: ${providers}`)
+    lines.push('Lanes:')
+    for (const laneName of ['review', 'patch'] as const) {
+      const lane = local.lanes[laneName]
+      const allowed = local.allowedLanes.includes(laneName)
+      const budget = lane.maxJobsPerDay !== null ? `${lane.todayCount}/${lane.maxJobsPerDay}` : `${lane.todayCount}/unlimited`
+      const state = !allowed ? 'disallowed' : (lane.paused ? 'paused' : 'running')
+      lines.push(`  ${laneName.padEnd(7)} active=${lane.active}/${lane.maxConcurrency}  today=${budget.padEnd(11)}  state=${state}`)
+    }
+    if (local.recentJobs.length > 0) {
+      lines.push('Recent jobs:')
+      for (const job of local.recentJobs) {
+        const backendTag = job.backend ? `  ${job.backend}` : ''
+        lines.push(`  ${job.id}  ${job.status.padEnd(9)}  ${job.lane.padEnd(6)}  ${job.repo} (${job.trigger})${backendTag}`)
+      }
+    }
+    else {
+      lines.push('Recent jobs: none')
+    }
+  }
+  else {
+    lines.push('Pulld Daemon: offline (no local control socket)')
+  }
+
+  if (relay) {
+    if (relay.error) {
+      lines.push(`Relay: unavailable (${relay.error})`)
+    }
+    else {
+      lines.push(`Relay: ${relay.daemons.length} daemon(s) connected, ${relay.jobs.length} job(s)`)
+    }
+  }
+  return `${lines.join('\n')}\n`
 }
 
 function resolveLoopbackBrokerUrl(raw: string | undefined): Result<string, TaskFailure> {
@@ -243,10 +330,14 @@ async function requestLocalToolBroker(options: {
   })
 }
 
-function resolveRelayUrl(explicit: string | undefined, env: NodeJS.ProcessEnv): Result<string, TaskFailure> {
-  const url = (explicit ?? env.PULLD_RELAY_URL ?? '').trim().replace(/\/+$/, '')
+function resolveRelayUrl(
+  explicit: string | undefined,
+  env: NodeJS.ProcessEnv,
+  profileRelayUrl?: string,
+): Result<string, TaskFailure> {
+  const url = (explicit ?? env.PULLD_RELAY_URL ?? profileRelayUrl ?? '').trim().replace(/\/+$/, '')
   if (!url)
-    return err({ _tag: 'Configuration', message: 'Relay URL is required (--relay or PULLD_RELAY_URL).' })
+    return err({ _tag: 'Configuration', message: 'Relay URL is required (--relay, PULLD_RELAY_URL, or profile relayUrl).' })
   try {
     const parsed = new URL(url)
     if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol))
@@ -822,7 +913,12 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Start': {
-      const relayRes = resolveRelayUrl(command.relayUrl, env)
+      const profilePath = command.profilePath ?? env.PULLD_PROFILE ?? resolveDefaultProfilePath(env)
+      const profileRes = await loadDaemonProfile(profilePath)
+      if (profileRes._tag === 'Err')
+        return emitError(profileRes.error, command.json)
+
+      const relayRes = resolveRelayUrl(command.relayUrl, env, profileRes.value.relayUrl)
       if (relayRes._tag === 'Err')
         return emitError(relayRes.error, command.json)
 
@@ -830,17 +926,12 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       if (!token)
         return emitError({ _tag: 'Configuration', message: 'Daemon token is required (--token or PULLD_DAEMON_TOKEN).' }, command.json)
 
-      const profilePath = command.profilePath ?? env.PULLD_PROFILE ?? resolveDefaultProfilePath(env)
-      const profileRes = await loadDaemonProfile(profilePath)
-      if (profileRes._tag === 'Err')
-        return emitError(profileRes.error, command.json)
-
       const profile = command.concurrency !== undefined
         ? { ...profileRes.value, concurrency: command.concurrency }
         : profileRes.value
 
       const daemonId = command.daemonId ?? env.PULLD_DAEMON_ID
-      const pool = command.pool ?? env.PULLD_POOL
+      const pool = command.pool ?? env.PULLD_POOL ?? profile.pool
 
       let drainTimeoutMs = DEFAULT_DRAIN_TIMEOUT_MS
       if (command.drainTimeoutSec !== undefined) {
@@ -897,7 +988,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         : sandboxBackend
       stdout(`[pulld] Per-job sandbox isolation: ${sandboxLabel}\n`)
 
-      const daemonStateDir = join(env.XDG_STATE_HOME?.trim() || join(env.HOME?.trim() || homedir(), '.local', 'state'), 'pulld')
+      const daemonStateDir = resolveDefaultStateDir(env)
+      const controlSocketPath = command.noControlSocket
+        ? undefined
+        : (command.socketPath ? resolve(cwd, command.socketPath) : join(daemonStateDir, 'control.sock'))
       const daemon = startPulldDaemon({
         relayUrl: relayRes.value,
         token,
@@ -911,6 +1005,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(dockerImage ? { dockerImage } : {}),
         requireSandbox: sandboxBackend !== 'none',
         stateDir: daemonStateDir,
+        ...(controlSocketPath ? { controlSocketPath } : {}),
         env,
         fetch: fetchFn,
         onLog: (line) => {
@@ -946,8 +1041,125 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       return 0
     }
 
+    case 'Status': {
+      const socketPath = command.socketPath ? resolve(cwd, command.socketPath) : resolveDefaultControlSocketPath(env)
+      const localRes = await requestControl({
+        path: socketPath,
+        command: 'status',
+        args: {},
+        timeoutMs: 5000,
+      })
+      if (localRes !== null && localRes._tag === 'Err')
+        return emitError(localRes.error, command.json)
+
+      const localStatus = localRes !== null ? (localRes.value as unknown as DaemonControlStatus) : null
+      const fallbackRelayUrl = (!command.relayUrl && !env.PULLD_RELAY_URL)
+        ? await loadFallbackProfileRelayUrl(env)
+        : undefined
+      const rawRelayCandidate = (command.relayUrl ?? env.PULLD_RELAY_URL ?? fallbackRelayUrl ?? '').trim()
+
+      let relayInfo: { daemons: DaemonStatus[], jobs: JobSummary[], error?: string } | undefined
+      if (rawRelayCandidate) {
+        const relayRes = resolveRelayUrl(rawRelayCandidate, env)
+        if (relayRes._tag === 'Err') {
+          if (command.relayUrl)
+            return emitError(relayRes.error, command.json)
+        }
+        else {
+          const token = (command.token ?? env.PULLD_CLIENT_TOKEN ?? env.PULLD_DAEMON_TOKEN ?? env.PULLD_BRIDGE_SECRET ?? '').trim()
+          const response = await Promise.resolve().then(() => fetchFn(`${relayRes.value}/v1/ps`, {
+            method: 'GET',
+            headers: {
+              accept: 'application/json',
+              ...(token ? { authorization: `Bearer ${token}` } : {}),
+            },
+          })).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'Failed to reach relay /v1/ps.' }))
+          if (response._tag === 'Err') {
+            relayInfo = { daemons: [], jobs: [], error: response.error.message }
+          }
+          else if (!response.value.ok) {
+            relayInfo = { daemons: [], jobs: [], error: `HTTP ${response.value.status}` }
+          }
+          else {
+            const parsedJson = await response.value.json().catch(() => null)
+            const body = isPlainObject(parsedJson) ? parsedJson : {}
+            relayInfo = {
+              daemons: Array.isArray(body.daemons) ? body.daemons as DaemonStatus[] : [],
+              jobs: Array.isArray(body.jobs) ? body.jobs as JobSummary[] : [],
+            }
+          }
+        }
+      }
+
+      if (!localStatus && (!relayInfo || relayInfo.error)) {
+        const detail = relayInfo?.error
+          ? `No local Pulld daemon is running at ${socketPath} and relay /v1/ps failed (${relayInfo.error}).`
+          : `No local Pulld daemon is running at ${socketPath}.`
+        return emitError({ _tag: 'Transient', message: detail }, command.json)
+      }
+
+      if (command.json) {
+        const payload = localStatus
+          ? {
+              ...localStatus,
+              ...(relayInfo ? { relay: relayInfo } : {}),
+            }
+          : {
+              connected: false,
+              local: null,
+              relay: relayInfo,
+            }
+        stdout(`${JSON.stringify(payload)}\n`)
+        return 0
+      }
+
+      stdout(formatDaemonStatusCard(localStatus, relayInfo))
+      return 0
+    }
+
+    case 'Pause': {
+      const socketPath = command.socketPath ? resolve(cwd, command.socketPath) : resolveDefaultControlSocketPath(env)
+      const res = await requestControl({
+        path: socketPath,
+        command: 'pause',
+        args: { lane: command.lane },
+        timeoutMs: 5000,
+      })
+      if (res === null)
+        return emitError({ _tag: 'Transient', message: `No local Pulld daemon is running at ${socketPath}.` }, command.json)
+      if (res._tag === 'Err')
+        return emitError(res.error, command.json)
+      if (command.json)
+        stdout(`${JSON.stringify(res.value)}\n`)
+      else
+        stdout(command.lane === 'all' ? 'Paused all lanes on local Pulld daemon.\n' : `Paused ${command.lane} lane on local Pulld daemon.\n`)
+      return 0
+    }
+
+    case 'Resume': {
+      const socketPath = command.socketPath ? resolve(cwd, command.socketPath) : resolveDefaultControlSocketPath(env)
+      const res = await requestControl({
+        path: socketPath,
+        command: 'resume',
+        args: { lane: command.lane },
+        timeoutMs: 5000,
+      })
+      if (res === null)
+        return emitError({ _tag: 'Transient', message: `No local Pulld daemon is running at ${socketPath}.` }, command.json)
+      if (res._tag === 'Err')
+        return emitError(res.error, command.json)
+      if (command.json)
+        stdout(`${JSON.stringify(res.value)}\n`)
+      else
+        stdout(command.lane === 'all' ? 'Resumed all lanes on local Pulld daemon.\n' : `Resumed ${command.lane} lane on local Pulld daemon.\n`)
+      return 0
+    }
+
     case 'Ps': {
-      const relayRes = resolveRelayUrl(command.relayUrl, env)
+      const fallbackRelayUrl = (!command.relayUrl && !env.PULLD_RELAY_URL)
+        ? await loadFallbackProfileRelayUrl(env)
+        : undefined
+      const relayRes = resolveRelayUrl(command.relayUrl, env, fallbackRelayUrl)
       if (relayRes._tag === 'Err')
         return emitError(relayRes.error, command.json)
 
@@ -1033,7 +1245,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Submit': {
-      const relayRes = resolveRelayUrl(command.relayUrl, env)
+      const fallbackRelayUrl = (!command.relayUrl && !env.PULLD_RELAY_URL)
+        ? await loadFallbackProfileRelayUrl(env)
+        : undefined
+      const relayRes = resolveRelayUrl(command.relayUrl, env, fallbackRelayUrl)
       if (relayRes._tag === 'Err')
         return emitError(relayRes.error, command.json)
 
@@ -1121,7 +1336,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Watch': {
-      const relayRes = resolveRelayUrl(command.relayUrl, env)
+      const fallbackRelayUrl = (!command.relayUrl && !env.PULLD_RELAY_URL)
+        ? await loadFallbackProfileRelayUrl(env)
+        : undefined
+      const relayRes = resolveRelayUrl(command.relayUrl, env, fallbackRelayUrl)
       if (relayRes._tag === 'Err')
         return emitError(relayRes.error, command.json)
 
@@ -1141,7 +1359,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     }
 
     case 'Cancel': {
-      const relayRes = resolveRelayUrl(command.relayUrl, env)
+      const fallbackRelayUrl = (!command.relayUrl && !env.PULLD_RELAY_URL)
+        ? await loadFallbackProfileRelayUrl(env)
+        : undefined
+      const relayRes = resolveRelayUrl(command.relayUrl, env, fallbackRelayUrl)
       if (relayRes._tag === 'Err')
         return emitError(relayRes.error, command.json)
 

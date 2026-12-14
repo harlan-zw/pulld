@@ -9,6 +9,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import { parseCliArguments } from '../src/cli-arguments.ts'
 import { runCli, runFleetDigest, runOnboardRepo } from '../src/cli.ts'
+import { startPulldDaemon } from '../src/daemon.ts'
+import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import { FLEET_NEEDS_YOU_MARKER, parseRepoPulldConfigYaml } from '../src/repo-policy.ts'
 import { err, ok } from '../src/types.ts'
 
@@ -1110,5 +1112,144 @@ describe('cli onboard command', () => {
     )
     expect(dockerNoImageCode).toBe(1)
     expect(dockerErr).toContain('--docker-image')
+  })
+
+  it('parses status, pause, resume, and start pool/socket flags, operates a live daemon control socket, and falls back to profile.relayUrl', async () => {
+    const parsedStart = parseCliArguments(['start', '--pool', 'my-pool', '--socket', '/tmp/s.sock', '--no-control-socket'])
+    expect(parsedStart._tag).toBe('Ok')
+    if (parsedStart._tag === 'Ok' && parsedStart.value._tag === 'Start') {
+      expect(parsedStart.value.pool).toBe('my-pool')
+      expect(parsedStart.value.socketPath).toBe('/tmp/s.sock')
+      expect(parsedStart.value.noControlSocket).toBe(true)
+    }
+
+    const defaultPause = parseCliArguments(['pause'])
+    expect(defaultPause._tag).toBe('Ok')
+    if (defaultPause._tag === 'Ok' && defaultPause.value._tag === 'Pause')
+      expect(defaultPause.value.lane).toBe('patch')
+
+    const defaultResume = parseCliArguments(['resume'])
+    expect(defaultResume._tag).toBe('Ok')
+    if (defaultResume._tag === 'Ok' && defaultResume.value._tag === 'Resume')
+      expect(defaultResume.value.lane).toBe('all')
+
+    expect(parseCliArguments(['pause', 'invalid'])._tag).toBe('Err')
+    expect(parseCliArguments(['resume', 'invalid'])._tag).toBe('Err')
+
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-cli-ctrl-'))
+    tempDirs.push(dir)
+    const socketPath = join(dir, 'control.sock')
+    const profilePath = join(dir, 'profile.yaml')
+    await writeFile(profilePath, 'relayUrl: https://relay-from-profile.example.com\npool: profile-pool\n', 'utf8')
+
+    // Fallback to profile.relayUrl in `pulld ps` when --relay and PULLD_RELAY_URL are unset.
+    let psUrl = ''
+    let psOut = ''
+    const psCode = await runCli(['ps'], {
+      env: { PULLD_PROFILE: profilePath },
+      stdout: (chunk) => {
+        psOut += chunk
+      },
+      stderr: () => {},
+      fetch: async (input) => {
+        psUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        return jsonResponse({ daemons: [], jobs: [] })
+      },
+    })
+    expect(psCode).toBe(0)
+    expect(psUrl).toBe('https://relay-from-profile.example.com/v1/ps')
+    expect(psOut).toContain('DAEMONS (0)')
+
+    // Start live daemon with control socket and exercise status, pause, and resume CLI commands.
+    const fakeWs = {
+      readyState: 1,
+      addEventListener: () => {},
+      send: () => {},
+      close: () => {},
+    } as unknown as WebSocket
+    const daemon = startPulldDaemon({
+      relayUrl: 'https://relay.example.com',
+      token: 'secret',
+      daemonId: 'cli-status-daemon',
+      pool: 'laptop',
+      profile: {
+        ...DEFAULT_DAEMON_PROFILE,
+        mode: 'laptop',
+        lanes: {
+          review: { maxJobsPerDay: 20 },
+          patch: { maxJobsPerDay: 5 },
+        },
+      },
+      drivers: [{
+        id: 'claude',
+        probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+        run: async () => ok({ sessionId: 's1', finalText: 'ok', proposals: [] }),
+        resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+      }],
+      stateDir: dir,
+      controlSocketPath: socketPath,
+      createWebSocket: () => fakeWs,
+    })
+
+    try {
+      await daemon.controlReady
+
+      let pauseOut = ''
+      const pauseCode = await runCli(['pause', 'patch', '--socket', socketPath], {
+        env: {},
+        stdout: (c) => {
+          pauseOut += c
+        },
+        stderr: () => {},
+      })
+      expect(pauseCode).toBe(0)
+      expect(pauseOut).toContain('Paused patch lane')
+
+      let statusOut = ''
+      const statusCode = await runCli(['status', '--socket', socketPath], {
+        env: {},
+        stdout: (c) => {
+          statusOut += c
+        },
+        stderr: () => {},
+      })
+      expect(statusCode).toBe(0)
+      expect(statusOut).toContain('Pulld Daemon: cli-status-daemon')
+      expect(statusOut).toContain('pool=laptop')
+      expect(statusOut).toContain('mode=laptop')
+      expect(statusOut).toContain('patch')
+      expect(statusOut).toContain('state=paused')
+
+      let resumeOut = ''
+      const resumeCode = await runCli(['resume', '--socket', socketPath, '--json'], {
+        env: {},
+        stdout: (c) => {
+          resumeOut += c
+        },
+        stderr: () => {},
+      })
+      expect(resumeCode).toBe(0)
+      expect(JSON.parse(resumeOut)).toMatchObject({
+        lane: 'all',
+        lanes: { review: false, patch: false },
+      })
+
+      let statusJsonOut = ''
+      const statusJsonCode = await runCli(['status', '--socket', socketPath, '--relay', 'https://relay.example.com', '--json'], {
+        env: {},
+        stdout: (c) => {
+          statusJsonOut += c
+        },
+        stderr: () => {},
+        fetch: async () => jsonResponse({ daemons: [{ daemonId: 'cli-status-daemon', activeJobs: 0, maxConcurrency: 2, drivers: [] }], jobs: [] }),
+      })
+      expect(statusJsonCode).toBe(0)
+      const parsedStatus = JSON.parse(statusJsonOut) as Record<string, unknown>
+      expect(parsedStatus.daemonId).toBe('cli-status-daemon')
+      expect(((parsedStatus.relay as Record<string, unknown>).daemons as unknown[]).length).toBe(1)
+    }
+    finally {
+      await daemon.stop('done')
+    }
   })
 })
