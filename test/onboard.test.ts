@@ -328,6 +328,40 @@ describe('monitors.yml and automations.yml workflow contracts', () => {
     const bwrapStep = steps.find(s => s.name === 'Ensure bubblewrap for isolated monitor and verify')
     expect(bwrapStep?.run).toContain('bwrap --unshare-pid')
 
+    // Ensure collect-secrets scrubber matches automations.yml verbatim (URL-encoded, base64url, Basic Auth, escape decoding, JSON tree scrubbing)
+    const collectStep = steps.find(s => s.name === 'Collect custom monitor context')
+    expect(collectStep?.run).toBeDefined()
+    for (const marker of [
+      'addEncodedVariants',
+      'addBase64Variants',
+      'toString("base64url")',
+      'BASIC_AUTH_TOKEN_RE',
+      'scrubAuthCredentials',
+      'decodeTextEscapes',
+      'scrubEscapedText',
+      'scrubJsonTree',
+      'scrubJsonDocument',
+      'scrubStructuredLine',
+      'scrubFileText(raw).text',
+    ]) {
+      expect(collectStep?.run, `Missing collect-secrets scrubber marker "${marker}" in monitors.yml`).toContain(marker)
+    }
+
+    const automationsRaw = await readFile(join(REPO_ROOT, '.github', 'workflows', 'automations.yml'), 'utf8')
+    const automationsWorkflow = parseYaml(automationsRaw) as {
+      jobs?: { automation?: { steps?: Array<{ name?: string, run?: string }> } }
+    }
+    const automationsCollect = automationsWorkflow.jobs?.automation?.steps?.find(s => s.name === 'Collect custom automation context')?.run ?? ''
+    const extractScrubberBlock = (script: string): string => {
+      const start = script.indexOf('const parsedSecrets = parseCollectSecrets(')
+      const endMarker = 'return { text: joined, changed }\n  }'
+      const end = script.indexOf(endMarker, start)
+      expect(start).toBeGreaterThan(-1)
+      expect(end).toBeGreaterThan(start)
+      return script.slice(start, end + endMarker.length)
+    }
+    expect(extractScrubberBlock(collectStep!.run!)).toBe(extractScrubberBlock(automationsCollect))
+
     const actionStep = steps.find(s => s.name === 'Run Pulld Monitor Action')
     expect(actionStep?.env?.INPUT_POOL).toBe(`\${{ inputs.pool }}`)
     expect(actionStep?.env?.INPUT_MODEL_TIER).toBe(`\${{ inputs.model-tier }}`)
