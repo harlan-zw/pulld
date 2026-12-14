@@ -2544,6 +2544,110 @@ describe('pulld action v1', () => {
     expect(checkRuns.at(-1)?.title).toBe('Security pass incomplete')
   })
 
+  it('requires a complete pinned diff for dedicated security passes without falsely blocking complete >64KiB snapshot diffs', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-sec-complete-diff-'))
+    tempDirs.push(repoDir)
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, '.pulld.yaml'), 'preset: strict\n', 'utf8')
+    await writeFile(join(repoDir, 'medium.ts'), 'export const data = ""\n', 'utf8')
+    await execFileAsync('git', ['add', '.pulld.yaml', 'medium.ts'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
+    const baseSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    await execFileAsync('git', ['checkout', '-b', 'feat/medium-sec'], { cwd: repoDir })
+    // 80,000 chars: exceeds the 64 KiB metadata fallback cap, but well within MAX_CAPTURED_PR_DIFF_CHARS (200,000)
+    await writeFile(join(repoDir, 'medium.ts'), `export const data = "${'m'.repeat(80_000)}"\n`, 'utf8')
+    await execFileAsync('git', ['commit', '-am', 'medium diff'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    let jobsPosted = 0
+    let lastSubmittedMetadata: Record<string, unknown> | undefined
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET' && url.endsWith('/pulls/83')) {
+        return new Response(JSON.stringify({
+          number: 83,
+          state: 'open',
+          base: { ref: 'main', sha: baseSha },
+          head: { ref: 'feat/medium-sec', sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/83/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'medium.ts', status: 'modified', additions: 1, deletions: 1 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/83/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'PUT' && url.includes('/v1/snapshots/'))
+        return new Response(JSON.stringify({ url }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        jobsPosted += 1
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+        lastSubmittedMetadata = body?.metadata as Record<string, unknown> | undefined
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    // (a) Missing pinned diff (headSha absent in git and GitHub compare fails) fails closed BEFORE dispatch
+    const missingDiffRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'e'.repeat(40),
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 83,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      isSecurityPass: true,
+      dedicatedSecurityPass: false,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(missingDiffRes._tag).toBe('Err')
+    if (missingDiffRes._tag === 'Err') {
+      expect(missingDiffRes.error._tag).toBe('Permanent')
+      expect(missingDiffRes.error.message).toMatch(/pinned PR diff/i)
+    }
+    expect(jobsPosted).toBe(0)
+
+    // (b) Complete snapshot diff (80 KiB > 64 KiB fallback cap, < 200 KiB snapshot cap) must NOT be falsely blocked
+    //     even if contextJson.diff also carries a >64 KiB diff string.
+    const completeSnapshotRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      expectedBaseSha: baseSha,
+      prNumber: 83,
+      trigger: 'pr_review',
+      eventName: 'pull_request',
+      workspaceDir: repoDir,
+      contextJson: { diff: `diff --git a/medium.ts b/medium.ts\n+${'m'.repeat(80_000)}\n` },
+      isSecurityPass: true,
+      dedicatedSecurityPass: false,
+      dryRun: true,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(completeSnapshotRes._tag).toBe('Ok')
+    expect(jobsPosted).toBe(1)
+    expect(lastSubmittedMetadata?.prDiffTruncated).toBeUndefined()
+  })
+
   it('delivers verified metadata.prDiff for skipSnapshot fork reviews and marks prDiffTruncated when over cap', async () => {
     const baseSha = '1'.repeat(40)
     const headSha = '2'.repeat(40)

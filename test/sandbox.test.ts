@@ -1341,4 +1341,36 @@ describe('prepareJobSandbox', () => {
       await result.value.cleanup()
     }
   })
+
+  it('materializes read-only .pulld-diff.patch from metadata.prDiff for skipSnapshot jobs without overwriting rules', async () => {
+    const result = await prepareJobSandbox({
+      job: makeJob({
+        metadata: {
+          prDiff: 'diff --git a/src/auth.ts b/src/auth.ts\n+export const verified = true\n',
+          prContext: { prNumber: 88, baseRef: 'main' },
+          trustedOverlay: { 'AGENTS.md': '# SPOOFED OVERLAY' },
+        },
+      }),
+      profile: DEFAULT_DAEMON_PROFILE,
+      bwrapAvailable: false,
+    })
+
+    expect(result._tag).toBe('Ok')
+    if (result._tag !== 'Ok')
+      return
+
+    try {
+      const { workspaceDir } = result.value
+      expect(await readFile(join(workspaceDir, '.pulld-diff.patch'), 'utf8')).toContain('+export const verified = true')
+      expect(JSON.parse(await readFile(join(workspaceDir, '.pulld-context.json'), 'utf8'))).toEqual({
+        prNumber: 88,
+        baseRef: 'main',
+      })
+      // Non-webhook jobs must never materialize trustedOverlay rule files
+      expect(existsSync(join(workspaceDir, 'AGENTS.md'))).toBe(false)
+    }
+    finally {
+      await result.value.cleanup()
+    }
+  })
 })

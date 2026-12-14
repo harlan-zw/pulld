@@ -1722,6 +1722,28 @@ async function stripUntrustedWorkspaceArtifacts(currentDir: string): Promise<voi
   }
 }
 
+async function applyNoSnapshotPrDiff(
+  workspaceDir: string,
+  metadata: JobSpec['metadata'],
+): Promise<void> {
+  if (!metadata || metadata.webhookOrigin === true || metadata.prDiffTruncated === true)
+    return
+
+  if (typeof metadata.prDiff === 'string' && metadata.prDiff.trim().length > 0) {
+    const diffPath = join(workspaceDir, '.pulld-diff.patch')
+    await rm(diffPath, { recursive: true, force: true })
+    await writeFile(diffPath, metadata.prDiff.slice(0, MAX_PR_DIFF_OVERLAY_CHARS), { mode: 0o444 })
+    await chmod(diffPath, 0o444)
+  }
+
+  if (isPlainObject(metadata.prContext)) {
+    const contextPath = join(workspaceDir, '.pulld-context.json')
+    await rm(contextPath, { recursive: true, force: true })
+    await writeFile(contextPath, `${JSON.stringify(metadata.prContext, null, 2)}\n`, { mode: 0o444 })
+    await chmod(contextPath, 0o444)
+  }
+}
+
 async function applyTrustedWebhookOverlays(
   workspaceDir: string,
   metadata: JobSpec['metadata'],
@@ -1953,6 +1975,8 @@ export async function prepareJobSandbox(
     // Apply trusted webhook overlays BEFORE sealing baseline.git so overlaid base-pinned
     // files are part of the clean baseline and never reported as agent edits.
     await applyTrustedWebhookOverlays(workspaceDir, options.job.metadata)
+    if (!options.snapshotArchive)
+      await applyNoSnapshotPrDiff(workspaceDir, options.job.metadata)
 
     let gitBaseline: WorkspaceGitBaseline | undefined
     // Only initialize external baseline.git and automatic workspaceDiff capture when a per-job OS
