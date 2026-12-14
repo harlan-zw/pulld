@@ -142,6 +142,12 @@ on:
       collect-secrets:
         description: Optional multiline KEY=VALUE lines or JSON object of secrets scoped only to collect-command (never passed to the Pulld action or LLM agent).
         required: false
+      license-key:
+        description: Optional offline Ed25519 Pulld license key for white-label review footers.
+        required: false
+      PULLD_LICENSE_KEY:
+        description: Optional repository or organization Pulld license key fallback (used with secrets inherit).
+        required: false
 
 jobs:
   automation:
@@ -1798,6 +1804,7 @@ jobs:
           INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
           INPUT_METADATA_JSON: ${{ inputs.metadata-json }}
           INPUT_AI_POLICY_URL: ${{ inputs.ai-policy-url || vars.PULLD_AI_POLICY_URL }}
+          INPUT_LICENSE_KEY: ${{ secrets.license-key || secrets.PULLD_LICENSE_KEY }}
         run: |
           set -euo pipefail
           BUNDLE_PATH="${RUNNER_TEMP}/pulld-action/dist/action.mjs"

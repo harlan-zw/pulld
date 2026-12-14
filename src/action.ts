@@ -2977,15 +2977,18 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       })
     : undefined
 
+  const trustedRepoLicenseKey = repoPolicyTrusted ? repoConfig.licenseKey : undefined
+  const envLicensePublicKeyPem = process.env.PULLD_LICENSE_PUBLIC_KEY?.trim() || undefined
   const resolvedLicense = resolvePulldLicense({
     ...(options.licenseKey ? { envKey: options.licenseKey } : {}),
-    ...(repoConfig.licenseKey ? { repoConfigKey: repoConfig.licenseKey } : {}),
+    ...(trustedRepoLicenseKey ? { repoConfigKey: trustedRepoLicenseKey } : {}),
     ...(options.licensePublicKeyPem ? { publicKeyPem: options.licensePublicKeyPem } : {}),
+    ...(envLicensePublicKeyPem ? { envPublicKeyPem: envLicensePublicKeyPem } : {}),
   })
   if (options.licenseKey)
     addActionPrivateDetail(options.licenseKey)
-  if (repoConfig.licenseKey)
-    addActionPrivateDetail(repoConfig.licenseKey)
+  if (trustedRepoLicenseKey)
+    addActionPrivateDetail(trustedRepoLicenseKey)
 
   const completeCheckRun = async (conclusion: 'success' | 'neutral' | 'failure', title: string, summary: string): Promise<boolean> => {
     await progressProjector?.stop()

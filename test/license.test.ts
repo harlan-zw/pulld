@@ -1,5 +1,7 @@
+import type { GitHubAppAuth } from '../src/github-auth.ts'
 import { createPublicKey } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
+import { publishWebhookJobOutputs } from '../relay/src/webhook.ts'
 import {
   DEFAULT_PULLD_LICENSE_PUBLIC_KEY_PEM,
   generatePulldLicenseKeyPair,
@@ -16,18 +18,26 @@ import {
   renderCanonicalReviewComment,
   renderLegacyReviewComment,
 } from '../src/review-format.ts'
+import { ok } from '../src/types.ts'
 
 describe('offline Ed25519 license verification', () => {
-  it('ships a valid Ed25519 default public key and supports envPublicKeyPem overrides', () => {
+  it('ships the real production Ed25519 default public key and supports envPublicKeyPem overrides + escaped newlines', () => {
+    expect(DEFAULT_PULLD_LICENSE_PUBLIC_KEY_PEM).toBe([
+      '-----BEGIN PUBLIC KEY-----',
+      'MCowBQYDK2VwAyEAbIukDzqvhdA7y+fX5WjA2jdton1HS00ntBPZycdLQbM=',
+      '-----END PUBLIC KEY-----',
+    ].join('\n'))
     const parsedDefaultKey = createPublicKey(DEFAULT_PULLD_LICENSE_PUBLIC_KEY_PEM)
     expect(parsedDefaultKey.asymmetricKeyType).toBe('ed25519')
 
     const customKeys = generatePulldLicenseKeyPair()
+    const escapedPrivatePem = customKeys.privateKeyPem.trim().replaceAll('\n', '\\n')
+    const escapedPublicPem = customKeys.publicKeyPem.trim().replaceAll('\n', '\\n')
     const signed = signPulldLicense({
       tier: 'pro',
       sub: 'custom-issuer',
       hideBranding: true,
-    }, customKeys.privateKeyPem)
+    }, escapedPrivatePem)
     expect(signed._tag).toBe('Ok')
     if (signed._tag !== 'Ok')
       return
@@ -38,10 +48,10 @@ describe('offline Ed25519 license verification', () => {
       error: { _tag: 'InvalidLicense', reason: 'invalid_signature' },
     })
 
-    // Passing envPublicKeyPem (PULLD_LICENSE_PUBLIC_KEY) verifies the real signed fixture cleanly.
+    // Passing envPublicKeyPem (PULLD_LICENSE_PUBLIC_KEY, including single-line \n escaped PEM) verifies cleanly.
     expect(resolvePulldLicense({
       envKey: signed.value,
-      envPublicKeyPem: customKeys.publicKeyPem,
+      envPublicKeyPem: escapedPublicPem,
     })).toMatchObject({
       valid: true,
       source: 'env',
@@ -208,5 +218,129 @@ describe('review summary attribution footer', () => {
     })
     expect(customRendered).not.toContain('pulld.dev')
     expect(customRendered.endsWith('<sub>Internal Security Bot</sub>')).toBe(true)
+  })
+
+  it('wires Worker secret or base-pinned .pulld.yaml licenseKey into Plane 1 webhook review publishing', async () => {
+    const keys = generatePulldLicenseKeyPair()
+    const envSigned = signPulldLicense({
+      tier: 'team',
+      sub: 'acme-worker',
+      hideBranding: true,
+      customFooter: 'Reviewed by Acme Bot',
+    }, keys.privateKeyPem)
+    const repoSigned = signPulldLicense({
+      tier: 'pro',
+      sub: 'acme-repo',
+      hideBranding: true,
+    }, keys.privateKeyPem)
+    expect(envSigned._tag).toBe('Ok')
+    expect(repoSigned._tag).toBe('Ok')
+    if (envSigned._tag !== 'Ok' || repoSigned._tag !== 'Ok')
+      return
+
+    const runPlane1Publish = async (opts: {
+      licenseKey?: string
+      trustedPolicyYaml?: string
+      licensePublicKeyPem?: string
+    }): Promise<string> => {
+      const postedComments: string[] = []
+      const headSha = 'a'.repeat(40)
+      const baseSha = 'b'.repeat(40)
+      const appAuth: GitHubAppAuth = {
+        appId: 4242,
+        token: async () => ok({ token: 'ghs_test_token', expiresAt: '2099-01-01T00:00:00Z', installationId: 1 }),
+        identity: async () => ok({ id: 4242, slug: 'pulld-test' }),
+        invalidate: () => {},
+      }
+      const mockFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (method === 'GET' && url.pathname.endsWith('/pulls/12')) {
+          return new Response(JSON.stringify({
+            number: 12,
+            state: 'open',
+            head: { sha: headSha },
+            base: { ref: 'main', sha: baseSha },
+            labels: [],
+          }), { status: 200, headers: { 'content-type': 'application/json' } })
+        }
+        if (method === 'GET' && url.pathname.includes('/branches/main/protection'))
+          return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404, headers: { 'content-type': 'application/json' } })
+        if (method === 'GET' && url.pathname.includes('/rules/branches/main'))
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (method === 'GET' && url.pathname.includes('/check-runs'))
+          return new Response(JSON.stringify({ check_runs: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (method === 'GET' && url.pathname.endsWith('/status'))
+          return new Response(JSON.stringify({ statuses: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (method === 'GET' && url.pathname.endsWith('/issues/12/comments'))
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (method === 'GET' && url.pathname.endsWith('/pulls/12/comments'))
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (method === 'POST' && url.pathname.endsWith('/issues/12/comments')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+          postedComments.push(parsed.body ?? '')
+          return new Response(JSON.stringify({ id: 9001, html_url: 'https://github.com/acme/repo/pull/12#issuecomment-9001' }), { status: 201, headers: { 'content-type': 'application/json' } })
+        }
+        if (method === 'POST' && url.pathname.endsWith('/pulls/12/reviews')) {
+          return new Response(JSON.stringify({ id: 9002, html_url: 'https://github.com/acme/repo/pull/12#pullrequestreview-9002' }), { status: 201, headers: { 'content-type': 'application/json' } })
+        }
+        if (method === 'POST' && url.pathname.endsWith('/issues/12/labels'))
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+        if (method === 'POST' && url.pathname.endsWith('/labels'))
+          return new Response(JSON.stringify({ name: 'pulld:needs-review' }), { status: 201, headers: { 'content-type': 'application/json' } })
+        return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+
+      const res = await publishWebhookJobOutputs({
+        record: {
+          jobId: 'job_wh_lic_1',
+          repo: 'acme/repo',
+          prNumber: 12,
+          headSha,
+          baseRef: 'main',
+          baseSha,
+          ...(opts.trustedPolicyYaml !== undefined ? { trustedPolicyYaml: opts.trustedPolicyYaml } : {}),
+          isFork: false,
+          allowedOutputs: ['post_review', 'comment'],
+        },
+        proposals: [{
+          type: 'post_review',
+          prNumber: 12,
+          event: 'COMMENT',
+          body: 'Looks good.',
+          comments: [],
+          findings: [],
+        }],
+        status: 'succeeded',
+        appAuth,
+        autoMergePaused: false,
+        ...(opts.licenseKey !== undefined ? { licenseKey: opts.licenseKey } : {}),
+        ...(opts.licensePublicKeyPem !== undefined ? { licensePublicKeyPem: opts.licensePublicKeyPem } : {}),
+        fetch: mockFetch,
+      })
+      expect(res._tag).toBe('Ok')
+      return postedComments.join('\n')
+    }
+
+    // 1. Worker secret license suppresses default pulld.dev branding and renders customFooter.
+    const withEnvLicense = await runPlane1Publish({
+      licenseKey: envSigned.value,
+      licensePublicKeyPem: keys.publicKeyPem,
+    })
+    expect(withEnvLicense).not.toContain('pulld.dev')
+    expect(withEnvLicense).toContain('<sub>Reviewed by Acme Bot</sub>')
+
+    // 2. Base-pinned .pulld.yaml licenseKey suppresses default branding when Worker secret is unset.
+    const withRepoLicense = await runPlane1Publish({
+      trustedPolicyYaml: `preset: balanced\nlicenseKey: ${repoSigned.value}\n`,
+      licensePublicKeyPem: keys.publicKeyPem,
+    })
+    expect(withRepoLicense).not.toContain('pulld.dev')
+
+    // 3. Without a valid license, default attribution footer is preserved.
+    const withoutLicense = await runPlane1Publish({
+      licensePublicKeyPem: keys.publicKeyPem,
+    })
+    expect(withoutLicense).toContain(DEFAULT_ATTRIBUTION_FOOTER)
   })
 })

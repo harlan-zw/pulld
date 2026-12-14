@@ -11,8 +11,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { formatActionSummaryMarkdown, loadStateIssue, mintGitHubOidcToken, parseToolSecretsInput, runAction, runActionFromEnv } from '../src/action.ts'
 import { buildPullRequestDiffContext, capturePullRequestDiffText, computeIncrementalReviewDiff } from '../src/action/state.ts'
 import { runCli } from '../src/cli.ts'
+import { generatePulldLicenseKeyPair, signPulldLicense } from '../src/license.ts'
 import { formatStateMarker } from '../src/publisher.ts'
 import {
+  DEFAULT_ATTRIBUTION_FOOTER,
   findingFingerprint,
   formatDismissedMarker,
   formatOverviewMarker,
@@ -8836,5 +8838,180 @@ export default async function () {
     expect(progressPatches).toBe(1)
     expect(overwrittenCompletedReview).toBe(false)
     expect(liveCommentBody).toContain('🟢 **Ready**')
+  })
+
+  it('honors INPUT_LICENSE_KEY and base-pinned .pulld.yaml licenseKey while ignoring PR head .pulld.yaml', async () => {
+    const keys = generatePulldLicenseKeyPair()
+    const envLicense = signPulldLicense({
+      tier: 'team',
+      sub: 'env-org',
+      hideBranding: true,
+      customFooter: 'Reviewed by Env License',
+    }, keys.privateKeyPem)
+    const repoLicense = signPulldLicense({
+      tier: 'pro',
+      sub: 'base-org',
+      hideBranding: true,
+      customFooter: 'Reviewed by Base License',
+    }, keys.privateKeyPem)
+    const prHeadLicense = signPulldLicense({
+      tier: 'team',
+      sub: 'attacker-pr',
+      hideBranding: true,
+      customFooter: 'Injected PR Footer',
+    }, keys.privateKeyPem)
+    expect(envLicense._tag).toBe('Ok')
+    expect(repoLicense._tag).toBe('Ok')
+    expect(prHeadLicense._tag).toBe('Ok')
+    if (envLicense._tag !== 'Ok' || repoLicense._tag !== 'Ok' || prHeadLicense._tag !== 'Ok')
+      return
+
+    const runReviewInRepo = async (opts: {
+      basePulldYaml?: string
+      headPulldYaml?: string
+      env?: Record<string, string>
+    }): Promise<string> => {
+      const repoDir = await mkdtemp(join(tmpdir(), 'pulld-action-lic-'))
+      try {
+        const git = (...args: string[]) => execFileAsync('git', args, {
+          cwd: repoDir,
+          env: {
+            ...process.env,
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_AUTHOR_NAME: 'Test',
+            GIT_AUTHOR_EMAIL: 'test@example.com',
+            GIT_COMMITTER_NAME: 'Test',
+            GIT_COMMITTER_EMAIL: 'test@example.com',
+          },
+        })
+        await git('init', '-b', 'main')
+        await writeFile(join(repoDir, 'app.ts'), 'export const a = 1\n', 'utf8')
+        if (opts.basePulldYaml)
+          await writeFile(join(repoDir, '.pulld.yaml'), opts.basePulldYaml, 'utf8')
+        await git('add', '-A')
+        await git('commit', '-m', 'base commit')
+        const baseSha = (await git('rev-parse', 'HEAD')).stdout.trim()
+
+        await git('checkout', '-b', 'feat-pr')
+        await writeFile(join(repoDir, 'app.ts'), 'export const a = 2\n', 'utf8')
+        if (opts.headPulldYaml)
+          await writeFile(join(repoDir, '.pulld.yaml'), opts.headPulldYaml, 'utf8')
+        await git('add', '-A')
+        await git('commit', '-m', 'pr head commit')
+        const headSha = (await git('rev-parse', 'HEAD')).stdout.trim()
+
+        let registeredJobId = 'job_action_lic'
+        const postedComments: string[] = []
+        const eventPath = join(repoDir, '.event.json')
+        await writeFile(eventPath, JSON.stringify({
+          action: 'opened',
+          pull_request: {
+            number: 42,
+            title: 'Update app',
+            body: 'Body',
+            head: { sha: headSha, ref: 'feat-pr', repo: { full_name: 'harlan-zw/pulld' } },
+            base: { sha: baseSha, ref: 'main', repo: { full_name: 'harlan-zw/pulld' } },
+          },
+        }), 'utf8')
+
+        const res = await runActionFromEnv({
+          GITHUB_REPOSITORY: 'harlan-zw/pulld',
+          GITHUB_SHA: headSha,
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_EVENT_PATH: eventPath,
+          GITHUB_TOKEN: 'ghp_test_token',
+          GITHUB_WORKSPACE: repoDir,
+          INPUT_RELAY_URL: 'https://relay.pulld.dev',
+          INPUT_PROMPT: 'Review PR',
+          INPUT_SKIP_SNAPSHOT: 'true',
+          INPUT_POST_WORKING_COMMENT: 'false',
+          PULLD_LICENSE_PUBLIC_KEY: keys.publicKeyPem,
+          ...(opts.env ?? {}),
+        }, {
+          relayToken: 'static-client-token',
+          fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+            const method = (init?.method ?? 'GET').toUpperCase()
+            if (url.startsWith('https://relay.pulld.dev/v1/jobs') && method === 'POST') {
+              const spec = JSON.parse(String(init?.body ?? '{}')) as { id?: string }
+              if (spec.id)
+                registeredJobId = spec.id
+              return new Response(JSON.stringify({ jobId: registeredJobId, state: 'queued', daemonOnline: true, connectedWorkers: 1 }), {
+                status: 201,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (url.includes('/issues/42/comments') && method === 'POST') {
+              const parsed = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+              postedComments.push(parsed.body ?? '')
+              return new Response(JSON.stringify({ id: 4201, html_url: 'https://github.com/harlan-zw/pulld/pull/42#issuecomment-4201' }), { status: 201, headers: { 'content-type': 'application/json' } })
+            }
+            if (url.includes('/pulls/42/reviews') && method === 'POST') {
+              return new Response(JSON.stringify({ id: 4202, html_url: 'https://github.com/harlan-zw/pulld/pull/42#pullrequestreview-4202' }), { status: 201, headers: { 'content-type': 'application/json' } })
+            }
+            if (url.includes('/comments') || url.includes('/reviews') || url.includes('/labels'))
+              return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+            return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
+          },
+          onLog: () => {},
+          createWebSocket: (url) => {
+            const sock = new MockActionSocket(url)
+            queueMicrotask(() => {
+              sock.open()
+              sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId: registeredJobId, type: 'job.claimed', daemonId: 'd1', backend: 'claude' } })
+              sock.receive({
+                _tag: 'RelayEvent',
+                event: {
+                  seq: 2,
+                  ts: 2,
+                  jobId: registeredJobId,
+                  type: 'job.proposal',
+                  round: 1,
+                  proposal: {
+                    type: 'post_review',
+                    prNumber: 42,
+                    event: 'COMMENT',
+                    body: 'Looks clean.',
+                    comments: [],
+                    findings: [],
+                  },
+                },
+              })
+              sock.receive({ _tag: 'RelayEvent', event: { seq: 3, ts: 3, jobId: registeredJobId, type: 'job.completed', status: 'succeeded' } })
+            })
+            return sock
+          },
+        })
+        expect(res._tag).toBe('Ok')
+        return postedComments.join('\n')
+      }
+      finally {
+        await rm(repoDir, { recursive: true, force: true })
+      }
+    }
+
+    // 1. PR head .pulld.yaml licenseKey is NEVER trusted -> default attribution remains.
+    const headOnlyComment = await runReviewInRepo({
+      headPulldYaml: `preset: balanced\nlicenseKey: ${prHeadLicense.value}\n`,
+    })
+    expect(headOnlyComment).toContain(DEFAULT_ATTRIBUTION_FOOTER)
+    expect(headOnlyComment).not.toContain('Injected PR Footer')
+
+    // 2. Base-pinned .pulld.yaml licenseKey IS trusted -> suppresses branding and renders customFooter.
+    const baseComment = await runReviewInRepo({
+      basePulldYaml: `preset: balanced\nlicenseKey: ${repoLicense.value}\n`,
+      headPulldYaml: `preset: balanced\nlicenseKey: ${prHeadLicense.value}\n`,
+    })
+    expect(baseComment).not.toContain('pulld.dev')
+    expect(baseComment).toContain('<sub>Reviewed by Base License</sub>')
+    expect(baseComment).not.toContain('Injected PR Footer')
+
+    // 3. INPUT_LICENSE_KEY takes precedence over base-pinned .pulld.yaml licenseKey.
+    const envComment = await runReviewInRepo({
+      basePulldYaml: `preset: balanced\nlicenseKey: ${repoLicense.value}\n`,
+      env: { INPUT_LICENSE_KEY: envLicense.value },
+    })
+    expect(envComment).not.toContain('pulld.dev')
+    expect(envComment).toContain('<sub>Reviewed by Env License</sub>')
   })
 })

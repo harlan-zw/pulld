@@ -326,6 +326,7 @@ jobs:
           INPUT_APP_ID: ${{ vars.PULLD_APP_ID }}
           INPUT_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
           INPUT_AI_POLICY_URL: ${{ vars.PULLD_AI_POLICY_URL }}
+          INPUT_LICENSE_KEY: ${{ secrets.PULLD_LICENSE_KEY }}
         run: |
           set -euo pipefail
           BUNDLE_PATH="${RUNNER_TEMP}/pulld-action/dist/action.mjs"
