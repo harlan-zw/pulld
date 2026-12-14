@@ -9,7 +9,7 @@ pulld review --pr 42 --post
 git clone https://github.com/harlan-zw/pulld.git
 cd pulld/relay && pnpm install && pnpm deploy
 export PULLD_RELAY_URL="https://pulld-relay.<subdomain>.workers.dev"
-pulld app create --relay "$PULLD_RELAY_URL" --wrangler-dir ./relay
+pulld app create --relay "$PULLD_RELAY_URL" --wrangler-dir .
 pulld init --relay "$PULLD_RELAY_URL"
 pulld start
 pulld doctor --relay "$PULLD_RELAY_URL"
