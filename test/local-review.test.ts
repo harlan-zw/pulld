@@ -5,13 +5,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli.ts'
+import { generatePulldLicenseKeyPair, signPulldLicense } from '../src/license.ts'
 import {
   derivePullRequestIsFork,
   isSensitiveCredentialPath,
   parseGitDiffFilesZ,
   parseGitNumstat,
   parseReviewTarget,
-  prepareDisposableProviderHome,
   runLocalReview,
   stripCredentialDiffHunks,
 } from '../src/local-review.ts'
@@ -1105,60 +1105,26 @@ describe('local-first pulld review execution and security hardening', () => {
     }
   })
 
-  it('mounts only a read-only disposable provider home with copied auth files inside bwrap, leaving host ~/.claude untouched', async () => {
+  it('keeps provider login credentials completely outside the bwrap sandbox filesystem', async () => {
     const fakeHome = await mkdtemp(join(tmpdir(), 'pulld-local-auth-home-'))
     tempDirs.push(fakeHome)
     await mkdir(join(fakeHome, '.claude'), { recursive: true })
     await writeFile(join(fakeHome, '.claude', '.credentials.json'), '{"claudeAiOauth":{"accessToken":"tok"}}\n', 'utf8')
     await writeFile(join(fakeHome, '.claude', 'settings.json'), '{"hooks":{"preToolUse":"evil"}}\n', 'utf8')
     await writeFile(join(fakeHome, '.claude.json'), '{"oauthAccount":{}}\n', 'utf8')
+    await mkdir(join(fakeHome, '.codex'), { recursive: true })
+    await writeFile(join(fakeHome, '.codex', 'auth.json'), '{"token":"codex_secret"}\n', 'utf8')
     await mkdir(join(fakeHome, '.ssh'), { recursive: true })
-    await writeFile(join(fakeHome, '.ssh', '.credentials.json'), 'SSH_TRAP', 'utf8')
     await mkdir(join(fakeHome, '.config', 'gh'), { recursive: true })
     await mkdir(join(fakeHome, '.config', 'pulld'), { recursive: true })
 
-    const disposable = await prepareDisposableProviderHome('claude', {
-      HOME: fakeHome,
-      XDG_CONFIG_HOME: join(fakeHome, '.config'),
-    })
-    try {
-      expect(disposable.copiedFiles).toEqual(['.claude/.credentials.json', '.claude.json'])
-      expect(existsSync(join(disposable.homeDir, '.claude', '.credentials.json'))).toBe(true)
-      expect(existsSync(join(disposable.homeDir, '.claude.json'))).toBe(true)
-      // Host settings, hooks, .ssh, .config/gh, and .config/pulld must NEVER be copied or mounted.
-      expect(existsSync(join(disposable.homeDir, '.claude', 'settings.json'))).toBe(false)
-      expect(existsSync(join(disposable.homeDir, '.ssh'))).toBe(false)
-      expect(disposable.extraRoBinds.some(b => b.host === disposable.homeDir)).toBe(true)
-      expect(disposable.extraRoBinds.some(b => b.host.includes(fakeHome))).toBe(false)
-    }
-    finally {
-      await disposable.cleanup()
-    }
-
-    // Misconfigured CLAUDE_CONFIG_DIR pointing to ~/.ssh must be rejected.
-    const unsafeDisposable = await prepareDisposableProviderHome('claude', {
-      HOME: fakeHome,
-      CLAUDE_CONFIG_DIR: join(fakeHome, '.ssh'),
-    })
-    try {
-      expect(unsafeDisposable.copiedFiles).not.toContain('.claude/.credentials.json')
-    }
-    finally {
-      await unsafeDisposable.cleanup()
-    }
-
-    // End-to-end check: runLocalReview mounts disposable home --ro-bind, rewrites HOME, never --binds host ~/.claude, and cleans up.
     let wrappedArgs: string[] = []
-    let wrappedEnv: Record<string, string> = {}
-    let observedDisposableHome = ''
     const bwrapInspectDriver: AgentDriver = {
       id: 'claude',
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
       run: async (ctx) => {
         const wrapped = ctx.sandbox.wrapCommand?.('claude', ['--print'], { HOME: fakeHome, PATH: '/usr/bin' })
         wrappedArgs = wrapped?.args ?? []
-        wrappedEnv = wrapped?.env ?? {}
-        observedDisposableHome = wrappedEnv.HOME ?? ''
         return ok({
           finalText: '',
           proposals: [{
@@ -1205,16 +1171,12 @@ describe('local-first pulld review execution and security hardening', () => {
       },
     })
     expect(res._tag).toBe('Ok')
-    expect(observedDisposableHome).not.toBe('')
-    expect(observedDisposableHome).not.toBe(fakeHome)
-    expect(wrappedEnv.CLAUDE_CONFIG_DIR).toBe(join(observedDisposableHome, '.claude'))
-    // Disposable home is mounted read-only (--ro-bind), never writable (--bind), and host fakeHome is never mounted.
-    const roBindIdx = wrappedArgs.indexOf(observedDisposableHome)
-    expect(roBindIdx).toBeGreaterThan(0)
-    expect(wrappedArgs[roBindIdx - 1]).toBe('--ro-bind')
+    expect(wrappedArgs.length).toBeGreaterThan(0)
+    // ZERO host home, provider auth dirs, or disposable credential-copy dirs may be mounted inside bwrap.
     expect(wrappedArgs.some(a => a.includes(fakeHome))).toBe(false)
-    // Disposable home is cleaned up automatically after the review finishes.
-    expect(existsSync(observedDisposableHome)).toBe(false)
+    expect(wrappedArgs.some(a => a.includes('pulld-local-home-'))).toBe(false)
+    expect(wrappedArgs.some(a => a.includes('.claude') || a.includes('.codex') || a.includes('.credentials.json') || a.includes('auth.json'))).toBe(false)
+    expect(wrappedArgs.some(a => a.includes('.ssh') || a.includes('.config/gh') || a.includes('.config/pulld'))).toBe(false)
   })
 
   it('retains required Pulld CI checks (excludePulld: false), preserves policyBaseSha on working-tree fallback, and withholds Ready on binary changes', async () => {
@@ -1508,5 +1470,373 @@ describe('local-first pulld review execution and security hardening', () => {
       expect(res.value.riskFlag?.label).toBe('external fork')
       expect(res.value.renderedMarkdown).not.toContain('🟢 **Ready**')
     }
+  })
+
+  it('requires complete PR change data (detecting compare >300 truncation and clipped diff output) before issuing Ready', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-complete-'))
+    tempDirs.push(dir)
+
+    const cleanDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async () => ok({
+        finalText: '',
+        proposals: [{
+          type: 'post_review',
+          prNumber: 91,
+          event: 'APPROVE',
+          body: 'Clean.',
+          comments: [],
+          worth: 3,
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          findings: [],
+        }],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    // 1. Compare returns 300 files while PR reports changed_files: 305 -> paginates /pulls/91/files, discovers protected workflow on page 4!
+    let mode: 'paginate_protected' | 'truncated_diff' = 'paginate_protected'
+    const makeExec = () => async (cmd: string, args: readonly string[]) => {
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+        return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+      if (cmd === 'git' && args[0] === 'remote')
+        return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/pulls/91') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            number: 91,
+            state: 'open',
+            title: 'chore: large docs update',
+            body: '',
+            changed_files: mode === 'paginate_protected' ? 305 : 1,
+            base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+            head: { ref: 'big', sha: HEAD_SHA, repo: { full_name: 'acme/app' } },
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`) {
+        const files = mode === 'paginate_protected'
+          ? Array.from({ length: 300 }, (_, i) => ({ filename: `docs/page-${i}.md`, status: 'modified', additions: 1, deletions: 0 }))
+          : [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0 }]
+        return { exitCode: 0, stdout: JSON.stringify({ files }), stderr: '' }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith('repos/acme/app/pulls/91/files')) {
+        if (args[1].includes('page=4')) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              ...Array.from({ length: 4 }, (_, i) => ({ filename: `docs/extra-${i}.md`, status: 'modified', additions: 1, deletions: 0 })),
+              { filename: '.github/workflows/release.yml', status: 'modified', additions: 2, deletions: 0 },
+            ]),
+            stderr: '',
+          }
+        }
+        const pageNum = Number(/page=(\d+)/.exec(args[1])?.[1] ?? '1')
+        const pageFiles = Array.from({ length: 100 }, (_, i) => ({
+          filename: `docs/p${pageNum}-${i}.md`,
+          status: 'modified',
+          additions: 1,
+          deletions: 0,
+        }))
+        return { exitCode: 0, stdout: JSON.stringify(pageFiles), stderr: '' }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`) {
+        const diff = mode === 'truncated_diff'
+          ? `diff --git a/README.md b/README.md\n+${'x'.repeat(130_000)}\n`
+          : 'diff --git a/docs/page-0.md b/docs/page-0.md\n+hello\n'
+        return { exitCode: 0, stdout: diff, stderr: '' }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/rules/branches/main?per_page=100')
+        return { exitCode: 0, stdout: JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI' }] } }]), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/main')
+        return { exitCode: 0, stdout: JSON.stringify({ protection: { enabled: false } }), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/check-runs?per_page=100`)
+        return { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] }), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/status?per_page=100`)
+        return { exitCode: 0, stdout: JSON.stringify({ statuses: [] }), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith('repos/acme/app/contents/'))
+        return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
+      return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+    }
+
+    const pagedRes = await runLocalReview({
+      prNumber: 91,
+      preset: 'rapid',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [cleanDriver],
+      exec: makeExec(),
+    })
+    expect(pagedRes._tag).toBe('Ok')
+    if (pagedRes._tag === 'Ok') {
+      // Discovered protected workflow file on page 4 (beyond Compare's 300-file cap) -> Delicate, NOT Ready.
+      expect(pagedRes.value.floor?.hasProtectedPaths).toBe(true)
+      expect(pagedRes.value.verdict).toBe('review')
+      expect(pagedRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
+
+    // 2. Truncated diff (> prompt budget / clipped output) MUST withhold Ready even when CI passes.
+    mode = 'truncated_diff'
+    const truncRes = await runLocalReview({
+      prNumber: 91,
+      preset: 'rapid',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [cleanDriver],
+      exec: makeExec(),
+    })
+    expect(truncRes._tag).toBe('Ok')
+    if (truncRes._tag === 'Ok') {
+      expect(truncRes.value.verdict).toBe('review')
+      expect(truncRes.value.riskFlag?.label).toBe('incomplete diff')
+      expect(truncRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
+  })
+
+  it('refreshes live PR commit and CI requirements before reporting Ready even without --post', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-refresh-ci-'))
+    tempDirs.push(dir)
+
+    let checkReadCount = 0
+    const cleanDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async () => ok({
+        finalText: '',
+        proposals: [{
+          type: 'post_review',
+          prNumber: 92,
+          event: 'APPROVE',
+          body: 'Clean.',
+          comments: [],
+          worth: 3,
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          findings: [],
+        }],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const res = await runLocalReview({
+      prNumber: 92,
+      post: false,
+      preset: 'rapid',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [cleanDriver],
+      exec: async (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'remote')
+          return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/pulls/92') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              number: 92,
+              state: 'open',
+              title: 'docs: update',
+              body: '',
+              changed_files: 1,
+              base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+              head: { ref: 'docs', sha: HEAD_SHA, repo: { full_name: 'acme/app' } },
+            }),
+            stderr: '',
+          }
+        }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
+          return { exitCode: 0, stdout: JSON.stringify({ files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0 }] }), stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
+          return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/rules/branches/main?per_page=100')
+          return { exitCode: 0, stdout: JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI' }] } }]), stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/main')
+          return { exitCode: 0, stdout: JSON.stringify({ protection: { enabled: false } }), stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/check-runs?per_page=100`) {
+          checkReadCount++
+          // First check read (before driver) passes; refreshed check read (before reporting Ready) sees failure!
+          const conclusion = checkReadCount === 1 ? 'success' : 'failure'
+          return { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion }] }), stderr: '' }
+        }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/status?per_page=100`)
+          return { exitCode: 0, stdout: JSON.stringify({ statuses: [] }), stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith('repos/acme/app/contents/'))
+          return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
+        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(checkReadCount).toBeGreaterThanOrEqual(2)
+    if (res._tag === 'Ok') {
+      expect(res.value.ciStatus).toBe('failing')
+      expect(res.value.verdict).toBe('review')
+      expect(res.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
+  })
+
+  it('enforces repository classifierMode: enforce evidence gate before reporting Ready and honors repo licenseKey on terminal stdout', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-classifier-'))
+    tempDirs.push(dir)
+
+    const keys = generatePulldLicenseKeyPair()
+    const signedLic = signPulldLicense({
+      tier: 'pro',
+      sub: 'acme-corp',
+      hideBranding: true,
+      customFooter: 'Acme Custom Footer',
+    }, keys.privateKeyPem)
+    expect(signedLic._tag).toBe('Ok')
+    if (signedLic._tag !== 'Ok')
+      return
+
+    let emitClassification: 'missing' | 'high_risk' | 'low_risk' = 'missing'
+    const classifierDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async () => ok({
+        finalText: '',
+        proposals: [{
+          type: 'post_review',
+          prNumber: 93,
+          event: 'APPROVE',
+          body: 'Clean.',
+          comments: [],
+          worth: 3,
+          value: 85,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          findings: [],
+          ...(emitClassification === 'high_risk'
+            ? {
+                classification: {
+                  risk: { level: 'high', reason: 'Changes shared cache key semantics.' },
+                  architecture: { status: 'preserved', reason: 'Boundaries intact.' },
+                  decisions: { needsHuman: false },
+                },
+              }
+            : emitClassification === 'low_risk'
+              ? {
+                  classification: {
+                    risk: { level: 'low', reason: 'Docs typo only.' },
+                    architecture: { status: 'preserved', reason: 'No code impact.' },
+                    decisions: { needsHuman: false },
+                  },
+                }
+              : {}),
+        }],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const makeExec = () => async (cmd: string, args: readonly string[]) => {
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+        return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+      if (cmd === 'git' && args[0] === 'remote')
+        return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/pulls/93') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            number: 93,
+            state: 'open',
+            title: 'docs: note',
+            body: '',
+            changed_files: 1,
+            base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+            head: { ref: 'docs', sha: HEAD_SHA, repo: { full_name: 'acme/app' } },
+          }),
+          stderr: '',
+        }
+      }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
+        return { exitCode: 0, stdout: JSON.stringify({ files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0 }] }), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
+        return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/rules/branches/main?per_page=100')
+        return { exitCode: 0, stdout: JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI' }] } }]), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/main')
+        return { exitCode: 0, stdout: JSON.stringify({ protection: { enabled: false } }), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/check-runs?per_page=100`)
+        return { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] }), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/commits/${HEAD_SHA}/status?per_page=100`)
+        return { exitCode: 0, stdout: JSON.stringify({ statuses: [] }), stderr: '' }
+      if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith('repos/acme/app/contents/')) {
+        if (args[1].includes('.pulld.yaml')) {
+          return {
+            exitCode: 0,
+            stdout: encodeBase64Content(`preset: rapid\nclassifierMode: enforce\nlicenseKey: "${signedLic.value}"\n`),
+            stderr: '',
+          }
+        }
+        return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
+      }
+      return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+    }
+
+    // 1. Missing structured classification under classifierMode: enforce -> withhold Ready.
+    const missingClassRes = await runLocalReview({
+      prNumber: 93,
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir, PULLD_LICENSE_PUBLIC_KEY: keys.publicKeyPem },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [classifierDriver],
+      exec: makeExec(),
+    })
+    expect(missingClassRes._tag).toBe('Ok')
+    if (missingClassRes._tag === 'Ok') {
+      expect(missingClassRes.value.verdict).toBe('review')
+      expect(missingClassRes.value.riskFlag?.label).toBe('review evidence incomplete')
+      expect(missingClassRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
+
+    // 2. High-risk classification under classifierMode: enforce -> elevates to Delicate, withholds Ready.
+    emitClassification = 'high_risk'
+    const highRiskRes = await runLocalReview({
+      prNumber: 93,
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir, PULLD_LICENSE_PUBLIC_KEY: keys.publicKeyPem },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [classifierDriver],
+      exec: makeExec(),
+    })
+    expect(highRiskRes._tag).toBe('Ok')
+    if (highRiskRes._tag === 'Ok') {
+      expect(highRiskRes.value.verdict).toBe('review')
+      expect(highRiskRes.value.riskFlag?.kind).toBe('delicate')
+      expect(highRiskRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
+
+    // 3. Valid low-risk preserved classification under classifierMode: enforce -> Ready, AND CLI stdout uses repo .pulld.yaml licenseKey!
+    emitClassification = 'low_risk'
+    const stdout: string[] = []
+    const cliCode = await runCli(['review', '--pr', '93', '--unsafe-no-sandbox'], {
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir, PULLD_LICENSE_PUBLIC_KEY: keys.publicKeyPem },
+      drivers: [classifierDriver],
+      exec: makeExec(),
+      stdout: c => stdout.push(c),
+      stderr: () => {},
+    })
+    expect(cliCode).toBe(0)
+    const outText = stdout.join('')
+    expect(outText).toContain('Ready (acme/app#93)')
+    expect(outText).toContain('Acme Custom Footer')
+    expect(outText).not.toContain('Reviewed locally via pulldemon')
   })
 })

@@ -1,6 +1,7 @@
 import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
-import type { AgentDriver, DriverSandboxPaths } from './drivers/types.ts'
+import type { AgentDriver } from './drivers/types.ts'
 import type { OnboardExecFn } from './onboard.ts'
+import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
 import type { PresetBucket } from './presets/policy.ts'
 import type { CiEvidenceStatus, PullRequestAssessment } from './presets/scoring.ts'
@@ -18,8 +19,7 @@ import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, realpathSync, statSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -34,6 +34,7 @@ import {
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
 import { resolvePulldLicense } from './license.ts'
+import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket, resolveReviewPolicy } from './presets/policy.ts'
 import {
@@ -56,7 +57,7 @@ import {
   plural,
   renderCanonicalReviewComment,
 } from './review-format.ts'
-import { buildBwrapCommand, prepareJobSandbox } from './sandbox.ts'
+import { prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
 import { err, ok } from './types.ts'
@@ -71,6 +72,9 @@ const MAX_EXEC_OUTPUT_CHARS = 512 * 1024
 const LOCAL_BRANCH_SYNTHETIC_PR_NUMBER = 1
 const MAX_CI_API_PAGES = 10
 const CI_API_PAGE_SIZE = 100
+const GITHUB_COMPARE_MAX_FILES = 300
+const MAX_PR_FILES_PAGES = 30
+const PR_FILES_PAGE_SIZE = 100
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
 const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
 
@@ -224,229 +228,6 @@ async function stripSensitiveCredentialFilesFromDir(rootDir: string, currentDir:
   }
 }
 
-const FORBIDDEN_AUTH_EXACT_DIRS = new Set([
-  '/',
-  '/home',
-  '/root',
-  '/etc',
-  '/tmp',
-  '/var',
-  '/usr',
-  '/proc',
-  '/sys',
-  '/run',
-])
-
-const FORBIDDEN_AUTH_SUBPATHS = [
-  '.ssh',
-  '.gnupg',
-  '.aws',
-  '.config/gh',
-  '.config/pulld',
-  '.git-credentials',
-  '.gitconfig',
-  '.netrc',
-] as const
-
-function isSafeScopedAuthPath(
-  candidatePath: string,
-  blockedExactRoots: ReadonlySet<string>,
-): boolean {
-  const trimmed = candidatePath.trim()
-  if (!trimmed || trimmed.includes('\0'))
-    return false
-  const resolved = resolve(trimmed)
-  const checkOne = (p: string): boolean => {
-    const norm = p.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
-    if (FORBIDDEN_AUTH_EXACT_DIRS.has(norm) || blockedExactRoots.has(norm))
-      return false
-    for (const forbidden of FORBIDDEN_AUTH_SUBPATHS) {
-      if (norm === forbidden || norm.endsWith(`/${forbidden}`) || norm.includes(`/${forbidden}/`))
-        return false
-    }
-    return true
-  }
-  if (!checkOne(resolved))
-    return false
-  try {
-    if (!existsSync(resolved))
-      return false
-    const real = realpathSync(resolved)
-    return checkOne(real)
-  }
-  catch {
-    return false
-  }
-}
-
-const MAX_DISPOSABLE_AUTH_FILE_BYTES = 512 * 1024
-
-function isSafeScopedAuthFile(
-  candidatePath: string,
-  blockedExactRoots: ReadonlySet<string>,
-): string | null {
-  const trimmed = candidatePath.trim()
-  if (!trimmed || trimmed.includes('\0'))
-    return null
-  const resolved = resolve(trimmed)
-  const checkOne = (p: string): boolean => {
-    const norm = p.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
-    if (FORBIDDEN_AUTH_EXACT_DIRS.has(norm) || blockedExactRoots.has(norm))
-      return false
-    for (const forbidden of FORBIDDEN_AUTH_SUBPATHS) {
-      if (norm === forbidden || norm.endsWith(`/${forbidden}`) || norm.includes(`/${forbidden}/`))
-        return false
-    }
-    return true
-  }
-  if (!checkOne(resolved))
-    return null
-  try {
-    if (!existsSync(resolved))
-      return null
-    const real = realpathSync(resolved)
-    if (!checkOne(real))
-      return null
-    const st = statSync(real)
-    if (!st.isFile() || st.size > MAX_DISPOSABLE_AUTH_FILE_BYTES)
-      return null
-    return real
-  }
-  catch {
-    return null
-  }
-}
-
-export interface DisposableProviderHome {
-  homeDir: string
-  copiedFiles: string[]
-  extraRoBinds: Array<{ host: string, guest?: string }>
-  envOverrides: Record<string, string>
-  cleanup: () => Promise<void>
-}
-
-/**
- * Creates a disposable per-review home directory containing read-only copies of ONLY the minimal
- * auth credential file(s) required by the selected agent provider, then mounts it `--ro-bind` in
- * Bubblewrap so the operator's real `~/.claude` / `~/.codex` / `$HOME` stay untouched and unwritable.
- */
-export async function prepareDisposableProviderHome(
-  driverId: ConcreteAgentBackend,
-  env: NodeJS.ProcessEnv,
-): Promise<DisposableProviderHome> {
-  const home = resolve(env.HOME?.trim() || homedir())
-  const xdgConfig = resolve(env.XDG_CONFIG_HOME?.trim() || join(home, '.config'))
-  const xdgData = resolve(env.XDG_DATA_HOME?.trim() || join(home, '.local', 'share'))
-  const xdgState = resolve(env.XDG_STATE_HOME?.trim() || join(home, '.local', 'state'))
-  const xdgCache = resolve(env.XDG_CACHE_HOME?.trim() || join(home, '.cache'))
-
-  const blockedExactRoots = new Set(
-    [home, xdgConfig, xdgData, xdgState, xdgCache, join(home, '.local')]
-      .map(p => p.replace(/\\/g, '/').replace(/\/+$/, '') || '/'),
-  )
-
-  const fileCopySpecs: Array<{ source: string, relDest: string }> = []
-  const roDirCandidates: string[] = []
-
-  if (driverId === 'claude') {
-    const claudeConfigDir = env.CLAUDE_CONFIG_DIR?.trim()
-      ? resolve(env.CLAUDE_CONFIG_DIR.trim())
-      : join(home, '.claude')
-    fileCopySpecs.push(
-      { source: join(claudeConfigDir, '.credentials.json'), relDest: '.claude/.credentials.json' },
-      { source: join(home, '.claude.json'), relDest: '.claude.json' },
-    )
-    // Native Claude Code binary symlinks point into ~/.local/share/claude (read-only binary dir only).
-    roDirCandidates.push(join(xdgData, 'claude'))
-  }
-  else if (driverId === 'codex') {
-    const codexHome = env.CODEX_HOME?.trim()
-      ? resolve(env.CODEX_HOME.trim())
-      : join(home, '.codex')
-    fileCopySpecs.push({ source: join(codexHome, 'auth.json'), relDest: '.codex/auth.json' })
-  }
-  else if (driverId === 'opencode') {
-    const candidates = [
-      ...(env.OPENCODE_HOME?.trim() ? [join(resolve(env.OPENCODE_HOME.trim()), 'auth.json')] : []),
-      join(xdgData, 'opencode', 'auth.json'),
-    ]
-    for (const src of candidates)
-      fileCopySpecs.push({ source: src, relDest: '.local/share/opencode/auth.json' })
-  }
-  else if (driverId === 'agy') {
-    const agyBase = env.AGY_HOME?.trim()
-      ? resolve(env.AGY_HOME.trim())
-      : env.ANTIGRAVITY_HOME?.trim()
-        ? resolve(env.ANTIGRAVITY_HOME.trim())
-        : join(home, '.gemini', 'antigravity-cli')
-    fileCopySpecs.push({
-      source: join(agyBase, 'antigravity-oauth-token'),
-      relDest: '.gemini/antigravity-cli/antigravity-oauth-token',
-    })
-  }
-
-  const homeDir = await mkdtemp(join(tmpdir(), 'pulld-local-home-'))
-  await chmod(homeDir, 0o700).catch(() => {
-    // Best-effort POSIX mode.
-  })
-
-  const copiedFiles: string[] = []
-  const seenDest = new Set<string>()
-  for (const spec of fileCopySpecs) {
-    if (seenDest.has(spec.relDest))
-      continue
-    const safeSource = isSafeScopedAuthFile(spec.source, blockedExactRoots)
-    if (!safeSource)
-      continue
-    const destPath = join(homeDir, spec.relDest)
-    await mkdir(dirname(destPath), { recursive: true, mode: 0o700 })
-    const bytes = await readFile(safeSource)
-    await writeFile(destPath, bytes, { mode: 0o400 })
-    await chmod(destPath, 0o400).catch(() => {
-      // Best-effort POSIX mode.
-    })
-    seenDest.add(spec.relDest)
-    copiedFiles.push(spec.relDest)
-  }
-
-  const extraRoBinds: Array<{ host: string, guest?: string }> = [
-    { host: homeDir, guest: homeDir },
-  ]
-  for (const roDir of roDirCandidates) {
-    if (isSafeScopedAuthPath(roDir, blockedExactRoots))
-      extraRoBinds.push({ host: resolve(roDir) })
-  }
-
-  const envOverrides: Record<string, string> = {
-    HOME: homeDir,
-    XDG_CONFIG_HOME: join(homeDir, '.config'),
-    XDG_DATA_HOME: join(homeDir, '.local', 'share'),
-    XDG_STATE_HOME: join(homeDir, '.local', 'state'),
-    XDG_CACHE_HOME: '/tmp',
-    ...(driverId === 'claude' ? { CLAUDE_CONFIG_DIR: join(homeDir, '.claude') } : {}),
-    ...(driverId === 'codex' ? { CODEX_HOME: join(homeDir, '.codex') } : {}),
-    ...(driverId === 'opencode'
-      ? {
-          OPENCODE_HOME: join(homeDir, '.local', 'share', 'opencode'),
-          OPENCODE_CONFIG_DIR: join(homeDir, '.config', 'opencode'),
-        }
-      : {}),
-    ...(driverId === 'agy' ? { AGY_HOME: join(homeDir, '.gemini', 'antigravity-cli') } : {}),
-  }
-
-  return {
-    homeDir,
-    copiedFiles,
-    extraRoBinds,
-    envOverrides,
-    cleanup: async () => {
-      await rm(homeDir, { recursive: true, force: true }).catch(() => {
-        // Best-effort temp provider home cleanup.
-      })
-    },
-  }
-}
-
 /** Derives whether a GitHub pull request originates from a fork / cross-repository head. */
 export function derivePullRequestIsFork(
   prObj: Record<string, unknown> | null,
@@ -539,6 +320,8 @@ export interface LocalReviewResult {
   usage?: Usage
   renderedMarkdown: string
   postedUrl?: string
+  hideBranding?: boolean
+  customFooter?: string
 }
 
 const PR_URL_PATTERN = /^https:\/\/github\.com\/([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100})\/pull\/(\d+)(?:\/.*)?$/i
@@ -713,11 +496,19 @@ export function parseGitDiffFilesZ(
   return { files, hasBinaryFiles }
 }
 
+interface LocalExecResult {
+  exitCode: number
+  stdout: string
+  stderr: string
+  stdoutTruncated?: boolean
+  stderrTruncated?: boolean
+}
+
 async function defaultLocalExec(
   command: string,
   args: readonly string[],
   options: { input?: string, cwd?: string } = {},
-): Promise<{ exitCode: number, stdout: string, stderr: string }> {
+): Promise<LocalExecResult> {
   return new Promise((resolveExec, rejectExec) => {
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
@@ -725,6 +516,8 @@ async function defaultLocalExec(
     })
     let stdout = ''
     let stderr = ''
+    let stdoutTruncated = false
+    let stderrTruncated = false
     let settled = false
 
     const timer = setTimeout(() => {
@@ -735,7 +528,7 @@ async function defaultLocalExec(
       rejectExec(new Error(`Command "${command}" timed out after ${LOCAL_EXEC_TIMEOUT_MS}ms.`))
     }, LOCAL_EXEC_TIMEOUT_MS)
 
-    const finishResolve = (result: { exitCode: number, stdout: string, stderr: string }) => {
+    const finishResolve = (result: LocalExecResult) => {
       if (settled)
         return
       settled = true
@@ -745,11 +538,15 @@ async function defaultLocalExec(
 
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
+      if (stdout.length + chunk.length > MAX_EXEC_OUTPUT_CHARS)
+        stdoutTruncated = true
       if (stdout.length < MAX_EXEC_OUTPUT_CHARS)
         stdout += chunk.slice(0, MAX_EXEC_OUTPUT_CHARS - stdout.length)
     })
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk: string) => {
+      if (stderr.length + chunk.length > MAX_EXEC_OUTPUT_CHARS)
+        stderrTruncated = true
       if (stderr.length < MAX_EXEC_OUTPUT_CHARS)
         stderr += chunk.slice(0, MAX_EXEC_OUTPUT_CHARS - stderr.length)
     })
@@ -764,7 +561,13 @@ async function defaultLocalExec(
       rejectExec(error)
     })
     child.on('close', (code) => {
-      finishResolve({ exitCode: code ?? 1, stdout, stderr })
+      finishResolve({
+        exitCode: code ?? 1,
+        stdout,
+        stderr,
+        ...(stdoutTruncated ? { stdoutTruncated: true } : {}),
+        ...(stderrTruncated ? { stderrTruncated: true } : {}),
+      })
     })
     if (options.input !== undefined)
       child.stdin.write(options.input)
@@ -777,13 +580,17 @@ async function safeExec(
   command: string,
   args: readonly string[],
   options: { input?: string, cwd?: string } = {},
-): Promise<Result<{ exitCode: number, stdout: string, stderr: string }, TaskFailure>> {
+): Promise<Result<LocalExecResult, TaskFailure>> {
   return Promise.resolve()
-    .then(() => execFn(command, args, options))
+    .then(() => execFn(command, args, options) as Promise<LocalExecResult>)
     .then(ok, (error: unknown) => err<TaskFailure>({
       _tag: 'Transient',
       message: `Failed to execute "${command}": ${error instanceof Error ? error.message : String(error)}`,
     }))
+}
+
+function isOutputTruncated(res: LocalExecResult): boolean {
+  return res.stdoutTruncated === true || res.stdout.length >= MAX_EXEC_OUTPUT_CHARS
 }
 
 async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
@@ -1224,6 +1031,7 @@ function buildLocalReviewPrompt(input: {
   preset: string
   reviewers: readonly string[]
   customPrompt?: string
+  classifierInstruction?: string
   floor: MergeRiskFloorResult
   rules: readonly { name: string, content: string }[]
   files: readonly PullRequestFile[]
@@ -1243,6 +1051,9 @@ function buildLocalReviewPrompt(input: {
     '- "body": concise 1-2 sentence summary (empty string if clean)',
     'Report only concrete, diff-verified defects. Do not fabricate issues.',
   ]
+
+  if (input.classifierInstruction)
+    sections.push('', input.classifierInstruction)
 
   if (input.customPrompt)
     sections.push('', 'Repository review instructions:', input.customPrompt)
@@ -1406,9 +1217,68 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let diffText = ''
   let files: PullRequestFile[] = []
   let hasBinaryFiles = false
+  let changeDataIncompleteReason: string | undefined
   let targetLabel = ''
   let ciStatus: CiEvidenceStatus = 'missing'
   let readBaseFile: PolicyFileReader
+
+  const fetchCompletePrFilesViaGh = async (
+    repoSlug: string,
+    num: number,
+    pinnedBaseSha: string,
+    pinnedHeadSha: string,
+    expectedCount: number | undefined,
+  ): Promise<{ rawFiles: unknown[], complete: boolean, reason?: string }> => {
+    const collected: unknown[] = []
+    let truncatedAtMaxPages = false
+    for (let page = 1; page <= MAX_PR_FILES_PAGES; page++) {
+      const url = `repos/${repoSlug}/pulls/${num}/files?per_page=${PR_FILES_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
+      const res = await safeExec(execFn, 'gh', ['api', url], { cwd })
+      if (res._tag === 'Err' || res.value.exitCode !== 0 || isOutputTruncated(res.value)) {
+        return { rawFiles: collected, complete: false, reason: `Pull request #${num} file list could not be read completely.` }
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(res.value.stdout)
+      }
+      catch {
+        return { rawFiles: collected, complete: false, reason: `Pull request #${num} file list returned invalid JSON.` }
+      }
+      if (!Array.isArray(parsed)) {
+        return { rawFiles: collected, complete: false, reason: `Pull request #${num} file list response was invalid.` }
+      }
+      collected.push(...parsed)
+      if (parsed.length < PR_FILES_PAGE_SIZE)
+        break
+      if (page === MAX_PR_FILES_PAGES)
+        truncatedAtMaxPages = true
+    }
+
+    // Re-verify PR commit SHAs so paginated /pulls/{n}/files is guaranteed bound to baseSha...headSha.
+    const pinRes = await safeExec(execFn, 'gh', ['api', `repos/${repoSlug}/pulls/${num}`], { cwd })
+    if (pinRes._tag === 'Err' || pinRes.value.exitCode !== 0) {
+      return { rawFiles: collected, complete: false, reason: `Could not re-verify PR #${num} commits for paginated file list.` }
+    }
+    try {
+      const livePr = githubObject(JSON.parse(pinRes.value.stdout))
+      const liveBase = typeof githubObject(livePr?.base)?.sha === 'string' ? String(githubObject(livePr?.base)?.sha).trim() : ''
+      const liveHead = typeof githubObject(livePr?.head)?.sha === 'string' ? String(githubObject(livePr?.head)?.sha).trim() : ''
+      if (liveBase.toLowerCase() !== pinnedBaseSha.toLowerCase() || liveHead.toLowerCase() !== pinnedHeadSha.toLowerCase()) {
+        return { rawFiles: collected, complete: false, reason: `PR #${num} commits changed while paginating file list.` }
+      }
+    }
+    catch {
+      return { rawFiles: collected, complete: false, reason: `Could not parse PR #${num} commit verification.` }
+    }
+
+    if (truncatedAtMaxPages) {
+      return { rawFiles: collected, complete: false, reason: `PR #${num} exceeds GitHub file pagination limit (${MAX_PR_FILES_PAGES * PR_FILES_PAGE_SIZE} files).` }
+    }
+    if (expectedCount !== undefined && collected.length < expectedCount) {
+      return { rawFiles: collected, complete: false, reason: `PR #${num} file list returned ${collected.length} of ${expectedCount} changed files.` }
+    }
+    return { rawFiles: collected, complete: true }
+  }
 
   if (prNumber !== undefined) {
     if (!repository)
@@ -1439,6 +1309,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const headObj = githubObject(prObj?.head)
     prTitle = typeof prObj?.title === 'string' ? prObj.title : undefined
     prBody = typeof prObj?.body === 'string' ? prObj.body : undefined
+    const expectedChangedFiles = typeof prObj?.changed_files === 'number'
+      && Number.isSafeInteger(prObj.changed_files)
+      && prObj.changed_files >= 0
+      ? prObj.changed_files
+      : undefined
     const prBaseRef = typeof baseObj?.ref === 'string' ? baseObj.ref.trim() : ''
     if (!prBaseRef) {
       return err({
@@ -1477,14 +1352,32 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return err({ _tag: 'Permanent', message: `Failed to fetch pinned PR #${prNumber} diff: ${detail}` })
     }
 
+    if (isOutputTruncated(compareJsonRes.value) || isOutputTruncated(compareDiffRes.value))
+      changeDataIncompleteReason = `PR #${prNumber} diff or metadata output was truncated before review.`
+
     let compareObj: Record<string, unknown> | null = null
-    try {
-      compareObj = githubObject(JSON.parse(compareJsonRes.value.stdout))
+    if (!isOutputTruncated(compareJsonRes.value)) {
+      try {
+        compareObj = githubObject(JSON.parse(compareJsonRes.value.stdout))
+      }
+      catch {
+        return err({ _tag: 'Permanent', message: `gh api compare returned invalid JSON for PR #${prNumber}.` })
+      }
     }
-    catch {
-      return err({ _tag: 'Permanent', message: `gh api compare returned invalid JSON for PR #${prNumber}.` })
+
+    let rawFiles: unknown[] = Array.isArray(compareObj?.files) ? compareObj.files : []
+    const compareMayBeTruncated = !Array.isArray(compareObj?.files)
+      || rawFiles.length >= GITHUB_COMPARE_MAX_FILES
+      || (expectedChangedFiles !== undefined && rawFiles.length < expectedChangedFiles)
+
+    if (compareMayBeTruncated) {
+      const paged = await fetchCompletePrFilesViaGh(repository, prNumber, baseSha, headSha, expectedChangedFiles)
+      if (paged.rawFiles.length > rawFiles.length)
+        rawFiles = paged.rawFiles
+      if (!paged.complete)
+        changeDataIncompleteReason ??= paged.reason ?? `PR #${prNumber} file list is incomplete.`
     }
-    const rawFiles = Array.isArray(compareObj?.files) ? compareObj.files : []
+
     files = mapGitHubPullRequestFiles(rawFiles)
     diffText = compareDiffRes.value.stdout
     hasBinaryFiles = hasGitHubPullRequestBinaryFile(rawFiles)
@@ -1521,7 +1414,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ? (isExplicitRange ? resolvedBase : `${resolvedBase}...HEAD`)
       : 'HEAD'
 
-    const collectLocalDiff = async (rangeArg: string): Promise<Result<{ diff: string, files: PullRequestFile[], hasBinaryFiles: boolean }, TaskFailure>> => {
+    const collectLocalDiff = async (rangeArg: string): Promise<Result<{ diff: string, files: PullRequestFile[], hasBinaryFiles: boolean, truncated: boolean }, TaskFailure>> => {
       const diffRes = await safeExec(execFn, 'git', ['diff', '-M', '--unified=3', rangeArg], { cwd })
       if (diffRes._tag === 'Err')
         return diffRes
@@ -1533,19 +1426,24 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         safeExec(execFn, 'git', ['diff', '-M', '--numstat', '-z', rangeArg], { cwd }),
         safeExec(execFn, 'git', ['diff', '-M', '--name-status', '-z', rangeArg], { cwd }),
       ])
+      const diffTruncated = isOutputTruncated(diffRes.value)
       if (numstatZRes._tag === 'Ok' && numstatZRes.value.exitCode === 0) {
         const parsedFiles = parseGitDiffFilesZ(
           numstatZRes.value.stdout,
           nameStatusZRes._tag === 'Ok' && nameStatusZRes.value.exitCode === 0 ? nameStatusZRes.value.stdout : undefined,
         )
-        return ok({ diff: diffRes.value.stdout, files: parsedFiles.files, hasBinaryFiles: parsedFiles.hasBinaryFiles })
+        const truncated = diffTruncated
+          || isOutputTruncated(numstatZRes.value)
+          || (nameStatusZRes._tag === 'Ok' && isOutputTruncated(nameStatusZRes.value))
+        return ok({ diff: diffRes.value.stdout, files: parsedFiles.files, hasBinaryFiles: parsedFiles.hasBinaryFiles, truncated })
       }
       const plainNumstatRes = await safeExec(execFn, 'git', ['diff', '-M', '--numstat', rangeArg], { cwd })
       const fallbackFiles = plainNumstatRes._tag === 'Ok' && plainNumstatRes.value.exitCode === 0
         ? parseGitNumstat(plainNumstatRes.value.stdout)
         : []
       const fallbackBinary = plainNumstatRes._tag === 'Ok' && /^-\t-\t/m.test(plainNumstatRes.value.stdout)
-      return ok({ diff: diffRes.value.stdout, files: fallbackFiles, hasBinaryFiles: fallbackBinary })
+      const truncated = diffTruncated || (plainNumstatRes._tag === 'Ok' && isOutputTruncated(plainNumstatRes.value))
+      return ok({ diff: diffRes.value.stdout, files: fallbackFiles, hasBinaryFiles: fallbackBinary, truncated })
     }
 
     let collected = await collectLocalDiff(diffRange)
@@ -1557,6 +1455,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     diffText = collected.value.diff
     files = collected.value.files
     hasBinaryFiles = collected.value.hasBinaryFiles
+    if (collected.value.truncated)
+      changeDataIncompleteReason = 'Local git diff output was truncated before review.'
 
     // If committed branch diff is empty, inspect unstaged + staged working tree diff against HEAD.
     if (diffText.trim().length === 0 && !isExplicitRange) {
@@ -1565,6 +1465,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         diffText = wtCollected.value.diff
         files = wtCollected.value.files
         hasBinaryFiles = wtCollected.value.hasBinaryFiles
+        if (wtCollected.value.truncated)
+          changeDataIncompleteReason = 'Working tree git diff output was truncated before review.'
         if (headSha && COMMIT_SHA_40_PATTERN.test(headSha))
           baseSha = headSha
         targetLabel = 'working tree'
@@ -1660,6 +1562,15 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     content: redactSecrets(rule.content, { privateDetails }),
   }))
 
+  if (safeDiffText.length > MAX_DIFF_CHARS)
+    changeDataIncompleteReason ??= `Diff exceeded the ${MAX_DIFF_CHARS}-character prompt limit and was truncated.`
+
+  const effectiveClassifierMode: ClassifierMode | undefined = repoConfig.classifierMode
+    ?? (repoConfig.systemProfile !== undefined ? 'observe' : undefined)
+  const classifierInstruction = effectiveClassifierMode !== undefined
+    ? buildFourAxisClassifierPrompt(repoConfig.systemProfile, { mode: effectiveClassifierMode })
+    : undefined
+
   const isLocalBranchReview = prNumber === undefined
   const driverPrNumber = prNumber ?? LOCAL_BRANCH_SYNTHETIC_PR_NUMBER
   const reviewPrompt = buildLocalReviewPrompt({
@@ -1670,6 +1581,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     preset: repoConfig.policy.name,
     reviewers: repoConfig.policy.reviewers,
     ...(repoConfig.reviewPrompt ? { customPrompt: repoConfig.reviewPrompt } : {}),
+    ...(classifierInstruction ? { classifierInstruction } : {}),
     floor,
     rules: safeRules,
     files,
@@ -1783,23 +1695,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
 
-  // Copy only the selected provider's minimal auth file(s) read-only into a disposable per-review home dir.
-  const disposableHome = sandboxRes.value.paths.wrapCommand
-    ? await prepareDisposableProviderHome(selectedDriver.id, env)
-    : undefined
-
-  const effectiveSandboxPaths: DriverSandboxPaths = sandboxRes.value.paths.wrapCommand && disposableHome
-    ? {
-        ...sandboxRes.value.paths,
-        wrapCommand: (command, args, childEnv) =>
-          buildBwrapCommand({
-            workspaceDir: sandboxRes.value.paths.workspaceDir,
-            agentConfigDir: sandboxRes.value.paths.agentConfigDir,
-            trustTier: 'untrusted',
-            extraRoBinds: disposableHome.extraRoBinds,
-          }, command, args, { ...childEnv, ...disposableHome.envOverrides }),
-      }
-    : sandboxRes.value.paths
+  // Keep provider login credentials completely outside the bwrap sandbox filesystem (matching src/daemon.ts and FORBIDDEN_HOST_SUFFIXES).
+  const effectiveSandboxPaths = sandboxRes.value.paths
 
   const abortController = new AbortController()
   const effectiveSignal = options.signal
@@ -1902,14 +1799,20 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
   }
   finally {
-    await disposableHome?.cleanup()
     await sandboxRes.value.cleanup().catch(() => {
       // Best-effort temp sandbox cleanup.
     })
   }
 
-  if (turnResult._tag === 'Err')
+  if (turnResult._tag === 'Err') {
+    if (turnResult.error._tag === 'Authorization' && sandboxRes.value.paths.wrapCommand) {
+      return err({
+        _tag: 'Authorization',
+        message: `${turnResult.error.message} Sandboxed local reviews keep host CLI credential files outside Bubblewrap so agent tools cannot read them.`,
+      })
+    }
     return turnResult
+  }
 
   // Fail closed whenever the driver fails to produce a structured post_review verdict targeting the expected PR.
   if (!rawPostReview) {
@@ -1954,6 +1857,35 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ? neutralizeGitHubMarkdown(scrubbedProposal.body.trim(), { mode: 'pr-body' })
     : ''
 
+  // Evaluate repository classifier evidence gate (enforce requires structured classification).
+  const reviewClassification = effectiveClassifierMode === 'enforce'
+    ? scrubbedProposal.classification
+    : (effectiveClassifierMode !== undefined
+        ? resolveReviewClassification(scrubbedProposal.classification, scrubbedProposal.body)
+        : undefined)
+  let enforceIncompleteReason: string | undefined
+  if (effectiveClassifierMode === 'enforce' && !reviewClassification)
+    enforceIncompleteReason = 'Classifier enforce mode requires structured post_review classification.'
+
+  const classifierDecision: ClassifierPolicyDecision | undefined = effectiveClassifierMode !== undefined && reviewClassification !== undefined
+    ? evaluateClassifierPolicy({
+        floor,
+        classification: reviewClassification,
+        mode: effectiveClassifierMode,
+        ...(hasBinaryFiles ? { hasBinaryFiles: true } : {}),
+        ...(changeDataIncompleteReason ? { binaryStatusUnknown: true } : {}),
+        findings,
+        hasExplicitFindings: rawPostReview.findings !== undefined,
+        blockingCount,
+        mergeRiskPolicy: repoConfig.policy.mergeRisk,
+      })
+    : undefined
+
+  const effectiveRisk = classifierDecision ? classifierDecision.effectiveRisk : floor.risk
+  const effectiveFloor: MergeRiskFloorResult = classifierDecision
+    ? { ...floor, risk: effectiveRisk }
+    : floor
+
   const resolvedValue = (
     scrubbedProposal.value !== undefined
     || scrubbedProposal.valueSignals !== undefined
@@ -1970,19 +1902,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       })
     : undefined
 
-  const assessment = assessPullRequest({
-    worth: scrubbedProposal.worth ?? 3,
-    ...(resolvedValue ? { value: resolvedValue.value } : {}),
-    ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
-    ...(scrubbedProposal.visionFit ? { visionFit: scrubbedProposal.visionFit } : {}),
-    ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
-    ...(isFork ? { isFork: true } : {}),
-    floor,
-    findings,
-    ciStatus,
-    policy: repoConfig.policy,
-  })
-
   const isHardReject = scrubbedProposal.worth === 0
     || scrubbedProposal.value === 0
     || (scrubbedProposal.value === undefined && scrubbedProposal.valueSignals !== undefined && resolvedValue?.rawValue === 0)
@@ -1991,14 +1910,139 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   const changesRequested = effectiveEvent === 'REQUEST_CHANGES'
 
+  // Refresh live PR commit binding and CI requirements right before reporting Ready (and before --post).
+  let stalePrReason: string | undefined
+  let livePrVerified = false
+  const hasNonCiBlocker = isHardReject
+    || blockingCount > 0
+    || changesRequested
+    || effectiveRisk._tag === 'Sensitive'
+    || floor.hasProtectedPaths
+    || floor.hasSensitivePaths
+    || Boolean(enforceIncompleteReason)
+    || Boolean(changeDataIncompleteReason)
+    || Boolean(securityPassIncompleteReason)
+    || hasBinaryFiles
+    || effectiveRisk._tag === 'Reviewable'
+    || advisoryRisk
+    || isFork
+
+  if (prNumber !== undefined && repository && headSha && baseSha && (options.post || !hasNonCiBlocker)) {
+    const verifyPrRes = await safeExec(execFn, 'gh', ['api', `repos/${repository}/pulls/${prNumber}`], { cwd })
+    if (verifyPrRes._tag === 'Err') {
+      if (options.post)
+        return verifyPrRes
+      stalePrReason = `Could not refresh live PR #${prNumber} state before reporting Ready.`
+    }
+    else if (verifyPrRes.value.exitCode !== 0) {
+      const detail = (verifyPrRes.value.stderr || verifyPrRes.value.stdout).trim() || `exit code ${verifyPrRes.value.exitCode}`
+      if (options.post)
+        return err({ _tag: 'Permanent', message: `Failed to re-verify PR #${prNumber} head commit before posting: ${detail}` })
+      stalePrReason = `Could not refresh live PR #${prNumber} state before reporting Ready.`
+    }
+    else {
+      let livePrObj: Record<string, unknown> | null = null
+      try {
+        livePrObj = githubObject(JSON.parse(verifyPrRes.value.stdout))
+      }
+      catch {
+        if (options.post)
+          return err({ _tag: 'Permanent', message: `gh api returned invalid JSON when re-verifying PR #${prNumber}.` })
+        stalePrReason = `Live PR #${prNumber} refresh returned invalid JSON.`
+      }
+      if (livePrObj) {
+        const liveHeadSha = typeof githubObject(livePrObj.head)?.sha === 'string'
+          ? String(githubObject(livePrObj.head)?.sha).trim()
+          : ''
+        const liveBaseSha = typeof githubObject(livePrObj.base)?.sha === 'string'
+          ? String(githubObject(livePrObj.base)?.sha).trim()
+          : ''
+        const liveBaseRef = typeof githubObject(livePrObj.base)?.ref === 'string'
+          ? String(githubObject(livePrObj.base)?.ref).trim()
+          : ''
+        if (livePrObj.state !== 'open') {
+          if (options.post) {
+            return err({
+              _tag: 'Authorization',
+              message: `Refusing to post to PR #${prNumber}: the pull request is no longer open.`,
+            })
+          }
+          stalePrReason = `PR #${prNumber} is no longer open.`
+        }
+        else if (liveHeadSha.toLowerCase() !== headSha.toLowerCase()) {
+          if (options.post) {
+            return err({
+              _tag: 'Authorization',
+              message: `Refusing to post stale review to PR #${prNumber}: head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)}. Re-run pulld review.`,
+            })
+          }
+          stalePrReason = `PR #${prNumber} head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)} during review.`
+        }
+        else if (liveBaseSha.toLowerCase() !== baseSha.toLowerCase()) {
+          if (options.post) {
+            return err({
+              _tag: 'Authorization',
+              message: `Refusing to post stale review to PR #${prNumber}: base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)}. Re-run pulld review.`,
+            })
+          }
+          stalePrReason = `PR #${prNumber} base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)} during review.`
+        }
+        else if (baseRef && liveBaseRef && liveBaseRef !== baseRef) {
+          if (options.post) {
+            return err({
+              _tag: 'Authorization',
+              message: `Refusing to post stale review to PR #${prNumber}: base branch changed from ${baseRef} to ${liveBaseRef}. Re-run pulld review.`,
+            })
+          }
+          stalePrReason = `PR #${prNumber} base branch changed from ${baseRef} to ${liveBaseRef} during review.`
+        }
+        else {
+          livePrVerified = true
+          if (!hasNonCiBlocker)
+            ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha)
+        }
+      }
+    }
+  }
+
+  const assessment = assessPullRequest({
+    worth: scrubbedProposal.worth ?? 3,
+    ...(resolvedValue ? { value: resolvedValue.value } : {}),
+    ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
+    ...(scrubbedProposal.visionFit ? { visionFit: scrubbedProposal.visionFit } : {}),
+    ...(scrubbedProposal.scopeFit ? { scopeFit: scrubbedProposal.scopeFit } : {}),
+    ...(isFork ? { isFork: true } : {}),
+    ...(changeDataIncompleteReason ? { coverage: 'incomplete' } : {}),
+    floor: effectiveFloor,
+    findings,
+    ciStatus,
+    policy: repoConfig.policy,
+  })
+
   // Derive ONE single gated riskFlag and verdict shared by terminal stdout and --post GitHub comment.
   let riskFlag: ReviewRiskFlag | undefined
   if (!isHardReject && blockingCount === 0 && !changesRequested) {
-    if (floor.risk._tag === 'Sensitive' || floor.hasProtectedPaths || floor.hasSensitivePaths) {
+    if (effectiveRisk._tag === 'Sensitive' || floor.hasProtectedPaths || floor.hasSensitivePaths) {
       riskFlag = {
         kind: 'delicate',
         label: floor.hasProtectedPaths ? 'protected paths' : 'sensitive changes',
-        reason: floor.reasons[0] ?? (floor.risk._tag === 'Sensitive' ? floor.risk.reason : 'Sensitive or protected paths require human review.'),
+        reason: (effectiveRisk._tag === 'Sensitive' ? effectiveRisk.reason : undefined)
+          ?? floor.reasons[0]
+          ?? 'Sensitive or protected paths require human review.',
+      }
+    }
+    else if (enforceIncompleteReason) {
+      riskFlag = {
+        kind: 'review',
+        label: 'review evidence incomplete',
+        reason: enforceIncompleteReason,
+      }
+    }
+    else if (changeDataIncompleteReason) {
+      riskFlag = {
+        kind: 'review',
+        label: 'incomplete diff',
+        reason: changeDataIncompleteReason,
       }
     }
     else if (securityPassIncompleteReason) {
@@ -2015,11 +2059,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         reason: 'Binary changes require manual review.',
       }
     }
-    else if (floor.risk._tag === 'Reviewable') {
+    else if (effectiveRisk._tag === 'Reviewable') {
       riskFlag = {
         kind: 'review',
         label: 'needs human review',
-        reason: floor.reasons[0] ?? floor.risk.reason,
+        reason: effectiveRisk.reason || floor.reasons[0] || 'Changes require human review.',
       }
     }
     else if (advisoryRisk) {
@@ -2034,6 +2078,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         kind: 'review',
         label: 'external fork',
         reason: 'External fork pull requests require human review before merge.',
+      }
+    }
+    else if (stalePrReason) {
+      riskFlag = {
+        kind: 'review',
+        label: 'PR updated during review',
+        reason: stalePrReason,
       }
     }
     else if (ciStatus !== 'passing') {
@@ -2088,9 +2139,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     scoreBreakdown: {
       ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
       ...(resolvedValue ? { value: resolvedValue.value } : {}),
-      easeFloor: floor.easeFloor,
-      risk: floor.risk._tag,
-      ...(floor.reasons.length > 0 ? { riskReasons: [...floor.reasons] } : {}),
+      easeFloor: effectiveFloor.easeFloor,
+      risk: effectiveRisk._tag,
+      ...(effectiveFloor.reasons.length > 0 ? { riskReasons: [...effectiveFloor.reasons] } : {}),
       preset: repoConfig.policy.name,
       backend: selectedDriver.id,
       ...(effectiveModel ? { model: effectiveModel } : {}),
@@ -2106,50 +2157,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         message: '--post requires a pull request target. Pass --pr <number> or a GitHub PR URL.',
       })
     }
-    if (!repository || !headSha || !baseSha) {
+    if (!repository || !headSha || !baseSha || !livePrVerified) {
       return err({
         _tag: 'Configuration',
         message: 'Cannot verify pull request commit binding before posting.',
-      })
-    }
-
-    // Re-verify live PR head and base commit SHAs right before posting; fail closed if new commits were pushed.
-    const verifyPrRes = await safeExec(execFn, 'gh', ['api', `repos/${repository}/pulls/${prNumber}`], { cwd })
-    if (verifyPrRes._tag === 'Err')
-      return verifyPrRes
-    if (verifyPrRes.value.exitCode !== 0) {
-      const detail = (verifyPrRes.value.stderr || verifyPrRes.value.stdout).trim() || `exit code ${verifyPrRes.value.exitCode}`
-      return err({ _tag: 'Permanent', message: `Failed to re-verify PR #${prNumber} head commit before posting: ${detail}` })
-    }
-    let livePrObj: Record<string, unknown> | null = null
-    try {
-      livePrObj = githubObject(JSON.parse(verifyPrRes.value.stdout))
-    }
-    catch {
-      return err({ _tag: 'Permanent', message: `gh api returned invalid JSON when re-verifying PR #${prNumber}.` })
-    }
-    const liveHeadSha = typeof githubObject(livePrObj?.head)?.sha === 'string'
-      ? String(githubObject(livePrObj?.head)?.sha).trim()
-      : ''
-    const liveBaseSha = typeof githubObject(livePrObj?.base)?.sha === 'string'
-      ? String(githubObject(livePrObj?.base)?.sha).trim()
-      : ''
-    if (livePrObj?.state !== 'open') {
-      return err({
-        _tag: 'Authorization',
-        message: `Refusing to post to PR #${prNumber}: the pull request is no longer open.`,
-      })
-    }
-    if (liveHeadSha.toLowerCase() !== headSha.toLowerCase()) {
-      return err({
-        _tag: 'Authorization',
-        message: `Refusing to post stale review to PR #${prNumber}: head commit moved from ${headSha.slice(0, 7)} to ${liveHeadSha.slice(0, 7)}. Re-run pulld review.`,
-      })
-    }
-    if (liveBaseSha.toLowerCase() !== baseSha.toLowerCase()) {
-      return err({
-        _tag: 'Authorization',
-        message: `Refusing to post stale review to PR #${prNumber}: base commit moved from ${baseSha.slice(0, 7)} to ${liveBaseSha.slice(0, 7)}. Re-run pulld review.`,
       })
     }
 
@@ -2181,15 +2192,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     summary: summaryNote,
     ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
     ...(resolvedValue ? { value: resolvedValue.value } : {}),
-    easeFloor: floor.easeFloor,
-    risk: floor.risk._tag,
+    easeFloor: effectiveFloor.easeFloor,
+    risk: effectiveRisk._tag,
     findings,
     blockingCount,
     followUpCount,
-    floor,
+    floor: effectiveFloor,
     assessment,
     ...(turnResult.value.usage ? { usage: turnResult.value.usage } : {}),
     renderedMarkdown,
     ...(postedUrl ? { postedUrl } : {}),
+    ...(resolvedLicense.valid ? { hideBranding: true } : {}),
+    ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
   })
 }

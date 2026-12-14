@@ -57,7 +57,6 @@ import {
 } from './eval.ts'
 import { parseFleetReposList, runFleetDigest } from './fleet.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
-import { resolvePulldLicense } from './license.ts'
 import { formatLocalReviewTerminalOutput, runLocalReview } from './local-review.ts'
 import { buildWorkflowTemplate, formatOnboardTextOutput, runOnboardRepo } from './onboard.ts'
 import { resolveReviewPolicy } from './presets/policy.ts'
@@ -729,13 +728,9 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         stdout(`${JSON.stringify(reviewRes.value)}\n`)
       }
       else {
-        const resolvedLicense = resolvePulldLicense({
-          ...(env.PULLD_LICENSE_KEY ? { envKey: env.PULLD_LICENSE_KEY } : {}),
-          ...(env.PULLD_LICENSE_PUBLIC_KEY ? { envPublicKeyPem: env.PULLD_LICENSE_PUBLIC_KEY } : {}),
-        })
         stdout(formatLocalReviewTerminalOutput(reviewRes.value, {
-          ...(resolvedLicense.valid ? { hideBranding: true } : {}),
-          ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
+          ...(reviewRes.value.hideBranding ? { hideBranding: true } : {}),
+          ...(reviewRes.value.customFooter ? { customFooter: reviewRes.value.customFooter } : {}),
         }))
       }
       return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' ? 1 : 0
