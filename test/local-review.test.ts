@@ -47,6 +47,7 @@ describe('local-first pulld review helpers', () => {
       _tag: 'PullRequest',
       prNumber: 77,
       repository: 'acme/app',
+      hostname: 'github.com',
     })
     expect(parseReviewTarget('origin/main..HEAD')).toEqual({ _tag: 'GitRef', ref: 'origin/main..HEAD' })
   })
@@ -157,11 +158,11 @@ describe('local-first pulld review execution and security hardening', () => {
           return { exitCode: 0, stdout: 'preset: strict\nreviewPrompt: Check token expiry.\n', stderr: '' }
         if (cmd === 'git' && args[0] === 'show' && args[1] === `${BASE_SHA}:AGENTS.md`)
           return { exitCode: 0, stdout: 'Always validate bearer tokens in constant time.\n', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--unified=3'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
           return { exitCode: 0, stdout: 'diff --git a/src/auth.ts b/src/auth.ts\n+export const check = () => true\n', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--numstat'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
           return { exitCode: 0, stdout: '5\t1\tsrc/auth.ts\0', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--name-status'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
           return { exitCode: 0, stdout: 'M\0src/auth.ts\0', stderr: '' }
         return { exitCode: 1, stdout: '', stderr: `unexpected: ${cmd} ${args.join(' ')}` }
       },
@@ -203,11 +204,11 @@ describe('local-first pulld review execution and security hardening', () => {
         return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
       if (cmd === 'git' && args[0] === 'ls-tree')
         return { exitCode: 0, stdout: '', stderr: '' }
-      if (cmd === 'git' && args[0] === 'diff' && args.includes('--unified=3'))
+      if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
         return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hello\n', stderr: '' }
-      if (cmd === 'git' && args[0] === 'diff' && args.includes('--numstat'))
+      if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
         return { exitCode: 0, stdout: numstatZ, stderr: '' }
-      if (cmd === 'git' && args[0] === 'diff' && args.includes('--name-status'))
+      if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
         return { exitCode: 0, stdout: nameStatusZ, stderr: '' }
       return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd}` }
     }
@@ -631,7 +632,7 @@ describe('local-first pulld review execution and security hardening', () => {
           return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
         if (cmd === 'git' && args[0] === 'ls-tree')
           return { exitCode: 0, stdout: '', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff')
+        if (cmd === 'git' && args.includes('diff'))
           return { exitCode: 0, stdout: '', stderr: '' }
         return { exitCode: 0, stdout: '', stderr: '' }
       },
@@ -695,11 +696,11 @@ describe('local-first pulld review execution and security hardening', () => {
         }
         if (cmd === 'git' && args[0] === 'show' && args[1] === `${BASE_SHA}:.pulld.yaml`)
           return { exitCode: 0, stdout: 'preset: strict\n', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--unified=3'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
           return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--numstat'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
           return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--name-status'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
           return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
         return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
       },
@@ -969,11 +970,11 @@ describe('local-first pulld review execution and security hardening', () => {
           return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
         if (cmd === 'git' && args[0] === 'ls-tree')
           return { exitCode: 0, stdout: '', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--unified=3'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
           return { exitCode: 0, stdout: rawDiff, stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--numstat'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
           return { exitCode: 0, stdout: ['1\t0\t.env', '1\t0\tcerts/server.pem', '1\t0\tsrc/app.ts', ''].join('\0'), stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--name-status'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
           return { exitCode: 0, stdout: ['A', '.env', 'A', 'certs/server.pem', 'M', 'src/app.ts', ''].join('\0'), stderr: '' }
         return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd}` }
       },
@@ -1164,11 +1165,11 @@ describe('local-first pulld review execution and security hardening', () => {
           return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
         if (cmd === 'git' && args[0] === 'ls-tree')
           return { exitCode: 0, stdout: '', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--unified=3'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
           return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+ok\n', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--numstat'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
           return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--name-status'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
           return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
         return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd}` }
       },
@@ -1225,13 +1226,13 @@ describe('local-first pulld review execution and security hardening', () => {
           return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
         if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'main^{commit}')
           return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('main...HEAD'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('main...HEAD'))
           return { exitCode: 0, stdout: '', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('HEAD') && args.includes('--unified=3'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('HEAD') && args.includes('--unified=3'))
           return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+wt\n', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('HEAD') && args.includes('--numstat'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('HEAD') && args.includes('--numstat'))
           return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('HEAD') && args.includes('--name-status'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('HEAD') && args.includes('--name-status'))
           return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
         if (cmd === 'git' && args[0] === 'ls-tree') {
           lsTreeShas.push(args[2] ?? '')
@@ -2350,11 +2351,11 @@ describe('local-first pulld review execution and security hardening', () => {
           return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
         if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD')
           return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--name-status'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
           return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--numstat'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
           return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
-        if (cmd === 'git' && args[0] === 'diff' && args.includes('--unified=3'))
+        if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
           return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
         if (cmd === 'git' && args[0] === 'ls-tree')
           return { exitCode: 0, stdout: '', stderr: '' }
@@ -2366,6 +2367,453 @@ describe('local-first pulld review execution and security hardening', () => {
     if (res._tag === 'Err') {
       expect(res.error._tag).toBe('Configuration')
       expect(res.error.message).toContain('OPENAI_API_KEY')
+    }
+  })
+
+  it('disables diff.noprefix on local git diff and fails closed if any changed credential hunk is unstripped', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-noprefix-'))
+    tempDirs.push(dir)
+
+    const diffCalls: string[][] = []
+    let capturedPrompt = ''
+    let rawDiff = 'diff --git .env .env\n--- .env\n+++ .env\n+TOP_SECRET_CRED=leak_me_not\ndiff --git README.md README.md\n--- README.md\n+++ README.md\n+safe change\n'
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async (ctx) => {
+        capturedPrompt = ctx.userPrompt
+        return ok({
+          finalText: '',
+          proposals: [{
+            type: 'post_review',
+            prNumber: 1,
+            event: 'COMMENT',
+            body: 'Checked.',
+            comments: [],
+            worth: 3,
+            value: 75,
+            visionFit: 'Aligned',
+            scopeFit: 'Focused',
+            findings: [],
+          }],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const makeExec = () => async (cmd: string, args: readonly string[]) => {
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+        return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+      if (cmd === 'git' && args[0] === 'remote')
+        return { exitCode: 1, stdout: '', stderr: '' }
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--verify')
+        return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD')
+        return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
+      if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3')) {
+        diffCalls.push([...args])
+        return { exitCode: 0, stdout: rawDiff, stderr: '' }
+      }
+      if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
+        return { exitCode: 0, stdout: 'A\0.env\0M\0README.md\0', stderr: '' }
+      if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
+        return { exitCode: 0, stdout: '1\t0\t.env\u00001\t0\tREADME.md\u0000', stderr: '' }
+      if (cmd === 'git' && args[0] === 'ls-tree')
+        return { exitCode: 0, stdout: '', stderr: '' }
+      return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+    }
+
+    // 1. Local git diff must pass diff.noprefix=false / --src-prefix=a/ --dst-prefix=b/, and unprefixed .env hunks are stripped.
+    const res1 = await runLocalReview({
+      baseRef: 'main',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [driver],
+      exec: makeExec(),
+    })
+    expect(res1._tag).toBe('Ok')
+    expect(diffCalls[0]).toContain('diff.noprefix=false')
+    expect(diffCalls[0]).toContain('--src-prefix=a/')
+    expect(diffCalls[0]).toContain('--dst-prefix=b/')
+    expect(capturedPrompt).not.toContain('TOP_SECRET_CRED')
+    expect(capturedPrompt).toContain('safe change')
+
+    // 2. If a credential file appears in changed files but its diff section has an unrecognizable header, fail closed (omit diff).
+    rawDiff = '--- /dev/null\n+++ mystery-header\n+UNSTRIPPED_SECRET_VALUE=boom\n'
+    const res2 = await runLocalReview({
+      baseRef: 'main',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [driver],
+      exec: makeExec(),
+    })
+    expect(res2._tag).toBe('Ok')
+    expect(capturedPrompt).not.toContain('UNSTRIPPED_SECRET_VALUE')
+  })
+
+  it('fails closed when no trusted base branch can be detected instead of falling back to HEAD', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-no-base-'))
+    tempDirs.push(dir)
+
+    const res = await runLocalReview({
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      exec: async (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'remote')
+          return { exitCode: 1, stdout: '', stderr: '' }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--verify' && args[2] === 'HEAD^{commit}')
+          return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'symbolic-ref')
+          return { exitCode: 1, stdout: '', stderr: '' }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--verify')
+          return { exitCode: 1, stdout: '', stderr: 'not a valid ref' }
+        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+      },
+    })
+
+    expect(res._tag).toBe('Err')
+    if (res._tag === 'Err') {
+      expect(res.error._tag).toBe('Configuration')
+      expect(res.error.message).toContain('--base')
+    }
+  })
+
+  it('preserves GitHub hostname from PR URL across all gh api reads and --post comment writes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-gh-host-'))
+    tempDirs.push(dir)
+
+    const MERGE_SHA = '4444444444444444444444444444444444444444'
+    const ghApiCalls: string[][] = []
+    let postArgs: string[] = []
+
+    const parsed = parseReviewTarget('https://git.corp.example.com/acme/app/pull/88')
+    expect(parsed).toEqual({
+      _tag: 'PullRequest',
+      prNumber: 88,
+      repository: 'acme/app',
+      hostname: 'git.corp.example.com',
+    })
+
+    const cleanDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async () => ok({
+        finalText: '',
+        proposals: [{
+          type: 'post_review',
+          prNumber: 88,
+          event: 'APPROVE',
+          body: 'Clean.',
+          comments: [],
+          worth: 3,
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          findings: [],
+        }],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const res = await runLocalReview({
+      target: 'https://git.corp.example.com/acme/app/pull/88',
+      post: true,
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir, GH_HOST: 'other.host.example' },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [cleanDriver],
+      exec: async (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api') {
+          ghApiCalls.push([...args])
+          if (args[1] === 'repos/acme/app/pulls/88') {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                number: 88,
+                state: 'open',
+                draft: false,
+                merge_commit_sha: MERGE_SHA,
+                title: 'docs: host test',
+                body: '',
+                changed_files: 1,
+                base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+                head: { ref: 'docs', sha: HEAD_SHA, repo: { full_name: 'acme/app' } },
+              }),
+              stderr: '',
+            }
+          }
+          if (args[1] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
+            return { exitCode: 0, stdout: JSON.stringify({ files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0 }] }), stderr: '' }
+          if (args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
+            return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
+          if (args[1] === 'repos/acme/app/rules/branches/main?per_page=100')
+            return { exitCode: 0, stdout: JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI' }] } }]), stderr: '' }
+          if (args[1] === 'repos/acme/app/branches/main')
+            return { exitCode: 0, stdout: JSON.stringify({ protection: { enabled: false } }), stderr: '' }
+          if (args[1]?.includes('/check-runs'))
+            return { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] }), stderr: '' }
+          if (args[1]?.includes('/status'))
+            return { exitCode: 0, stdout: JSON.stringify({ statuses: [] }), stderr: '' }
+          if (args[1]?.startsWith('repos/acme/app/contents/'))
+            return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
+        }
+        if (cmd === 'gh' && args[0] === 'pr' && args[1] === 'comment') {
+          postArgs = [...args]
+          return { exitCode: 0, stdout: 'https://git.corp.example.com/acme/app/pull/88#issuecomment-1\n', stderr: '' }
+        }
+        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(ghApiCalls.length).toBeGreaterThan(0)
+    for (const call of ghApiCalls) {
+      const hostIdx = call.indexOf('--hostname')
+      expect(hostIdx).toBeGreaterThan(-1)
+      expect(call[hostIdx + 1]).toBe('git.corp.example.com')
+    }
+    const repoIdx = postArgs.indexOf('-R')
+    expect(repoIdx).toBeGreaterThan(-1)
+    expect(postArgs[repoIdx + 1]).toBe('git.corp.example.com/acme/app')
+  })
+
+  it('requires exactly one matching structured post_review proposal per pass and rejects duplicate proposals', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-dup-proposals-'))
+    tempDirs.push(dir)
+
+    const duplicateDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async () => ok({
+        finalText: '',
+        proposals: [
+          {
+            type: 'post_review',
+            prNumber: 1,
+            event: 'APPROVE',
+            body: 'Clean.',
+            comments: [],
+            worth: 4,
+            value: 85,
+            visionFit: 'Aligned',
+            scopeFit: 'Focused',
+            findings: [],
+          },
+          {
+            type: 'post_review',
+            prNumber: 1,
+            event: 'REQUEST_CHANGES',
+            body: 'Actually blocked.',
+            comments: [],
+            worth: 2,
+            value: 30,
+            visionFit: 'Aligned',
+            scopeFit: 'Focused',
+            findings: [{
+              summary: 'Real bug',
+              proof: 'Breaks auth',
+              severity: 'high',
+              confidence: 95,
+              path: 'src/auth.ts',
+              line: 10,
+            }],
+          },
+        ],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const res = await runLocalReview({
+      baseRef: 'main',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [duplicateDriver],
+      exec: async (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'remote')
+          return { exitCode: 1, stdout: '', stderr: '' }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--verify')
+          return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD')
+          return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
+        if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
+          return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
+        if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
+          return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
+        if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
+          return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
+        if (cmd === 'git' && args[0] === 'ls-tree')
+          return { exitCode: 0, stdout: '', stderr: '' }
+        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+      },
+    })
+
+    expect(res._tag).toBe('Err')
+    if (res._tag === 'Err')
+      expect(res.error.message).toContain('structured review')
+  })
+
+  it('withholds Ready when an active branch ruleset enforces required workflows', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-req-workflows-'))
+    tempDirs.push(dir)
+
+    const MERGE_SHA = '4444444444444444444444444444444444444444'
+    const cleanDriver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
+      run: async () => ok({
+        finalText: '',
+        proposals: [{
+          type: 'post_review',
+          prNumber: 97,
+          event: 'APPROVE',
+          body: 'Clean.',
+          comments: [],
+          worth: 3,
+          value: 80,
+          visionFit: 'Aligned',
+          scopeFit: 'Focused',
+          findings: [],
+        }],
+      }),
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const res = await runLocalReview({
+      prNumber: 97,
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [cleanDriver],
+      exec: async (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+          return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+        if (cmd === 'git' && args[0] === 'remote')
+          return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/pulls/97') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              number: 97,
+              state: 'open',
+              draft: false,
+              merge_commit_sha: MERGE_SHA,
+              title: 'docs: update',
+              body: '',
+              changed_files: 1,
+              base: { ref: 'main', sha: BASE_SHA, repo: { full_name: 'acme/app' } },
+              head: { ref: 'docs', sha: HEAD_SHA, repo: { full_name: 'acme/app' } },
+            }),
+            stderr: '',
+          }
+        }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
+          return { exitCode: 0, stdout: JSON.stringify({ files: [{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0 }] }), stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === '-H' && args[3] === `repos/acme/app/compare/${BASE_SHA}...${HEAD_SHA}`)
+          return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/rules/branches/main?per_page=100') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'CI' }] } },
+              { type: 'workflows', parameters: { workflows: [{ path: '.github/workflows/release-gate.yml', repository_id: 1 }] } },
+            ]),
+            stderr: '',
+          }
+        }
+        if (cmd === 'gh' && args[0] === 'api' && args[1] === 'repos/acme/app/branches/main')
+          return { exitCode: 0, stdout: JSON.stringify({ protection: { enabled: false } }), stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1]?.includes('/check-runs'))
+          return { exitCode: 0, stdout: JSON.stringify({ total_count: 1, check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] }), stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1]?.includes('/status'))
+          return { exitCode: 0, stdout: JSON.stringify({ statuses: [] }), stderr: '' }
+        if (cmd === 'gh' && args[0] === 'api' && args[1]?.startsWith('repos/acme/app/contents/'))
+          return { exitCode: 1, stdout: '', stderr: 'HTTP 404 Not Found' }
+        return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok') {
+      expect(res.value.ciStatus).toBe('missing')
+      expect(res.value.verdict).toBe('review')
+      expect(res.value.renderedMarkdown).not.toContain('🟢 **Ready**')
+    }
+  })
+
+  it('rejects host-only claude and opencode auth when bwrap is enabled instead of selecting them', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-local-sandbox-all-auth-'))
+    const fakeBin = join(dir, 'bin')
+    tempDirs.push(dir)
+    await mkdir(fakeBin, { recursive: true })
+
+    // Fake claude and opencode CLIs claiming host-side readiness, with NO sandbox-compatible API key env vars set.
+    await writeFile(join(fakeBin, 'claude'), '#!/bin/sh\necho \'{"loggedIn":true}\'\nexit 0\n', { mode: 0o755 })
+    await writeFile(join(fakeBin, 'opencode'), '#!/bin/sh\necho "opencode 1.0.0"\nexit 0\n', { mode: 0o755 })
+
+    const makeExec = () => async (cmd: string, args: readonly string[]) => {
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
+        return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
+      if (cmd === 'git' && args[0] === 'remote')
+        return { exitCode: 1, stdout: '', stderr: '' }
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--verify')
+        return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
+      if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD')
+        return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
+      if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
+        return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
+      if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
+        return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
+      if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
+        return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hi\n', stderr: '' }
+      if (cmd === 'git' && args[0] === 'ls-tree')
+        return { exitCode: 0, stdout: '', stderr: '' }
+      return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd} ${args.join(' ')}` }
+    }
+
+    // 1. Auto selection must NOT pick host-only claude or opencode when bwrap is enabled.
+    const autoRes = await runLocalReview({
+      baseRef: 'main',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir, PATH: `${fakeBin}:/usr/bin:/bin` },
+      bwrapAvailable: true,
+      exec: makeExec(),
+    })
+    expect(autoRes._tag).toBe('Err')
+    if (autoRes._tag === 'Err') {
+      expect(autoRes.error._tag).toBe('Configuration')
+      expect(autoRes.error.message).toMatch(/Bubblewrap|sandbox|API_KEY/i)
+    }
+
+    // 2. Explicit --driver opencode without API key must fail selection cleanly.
+    const opencodeRes = await runLocalReview({
+      baseRef: 'main',
+      driver: 'opencode',
+      cwd: dir,
+      env: { HOME: dir, XDG_CONFIG_HOME: dir, PATH: `${fakeBin}:/usr/bin:/bin` },
+      bwrapAvailable: true,
+      exec: makeExec(),
+    })
+    expect(opencodeRes._tag).toBe('Err')
+    if (opencodeRes._tag === 'Err') {
+      expect(opencodeRes.error._tag).toBe('Configuration')
+      expect(opencodeRes.error.message).toContain('OPENROUTER_API_KEY')
     }
   })
 })

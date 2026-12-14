@@ -1,5 +1,5 @@
 import type { AgentDriver } from '../src/drivers/types.ts'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -149,6 +149,7 @@ describe('github app manifest builder and localhost flow', () => {
       org: 'acme-org',
       name: 'Acme Pulld',
       port: 0,
+      timeoutMs: 250,
       wranglerDir: dir,
       fetch: mockFetch,
       openUrl: url => openedUrls.push(url),
@@ -180,6 +181,7 @@ describe('github app manifest builder and localhost flow', () => {
     expect(result.value.installUrl).toBe('https://github.com/apps/acme-pulld/installations/new')
     expect(result.value.wranglerConfigured).toBe(true)
     expect(wranglerCalls).toEqual([
+      { cmd: 'wrangler', args: ['--version'], cwd: dir },
       { cmd: 'wrangler', args: ['secret', 'put', 'PULLD_APP_ID'], input: '987654', cwd: dir },
       {
         cmd: 'wrangler',
@@ -190,6 +192,77 @@ describe('github app manifest builder and localhost flow', () => {
       { cmd: 'wrangler', args: ['secret', 'put', 'PULLD_WEBHOOK_SECRET'], input: 'whsec_test_secret_value', cwd: dir },
     ])
     expect(openedUrls.at(-1)).toBe('https://github.com/apps/acme-pulld/installations/new')
+  })
+
+  it('resolves project-local node_modules/.bin/wrangler and preflights before opening the browser', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-app-local-wrangler-'))
+    tempDirs.push(dir)
+    const binDir = join(dir, 'node_modules', '.bin')
+    await mkdir(binDir, { recursive: true })
+    const localWrangler = join(binDir, process.platform === 'win32' ? 'wrangler.cmd' : 'wrangler')
+    await writeFile(localWrangler, '#!/bin/sh\necho "wrangler 4.0.0"\n', { mode: 0o755 })
+
+    // 1. Fails closed BEFORE opening the browser or starting the callback server if wrangler preflight fails.
+    const openedOnFail: string[] = []
+    let readyCalledOnFail = false
+    const failedPreflight = await runGitHubAppCreate({
+      relayUrl: 'https://relay.example.workers.dev',
+      port: 0,
+      timeoutMs: 250,
+      wranglerDir: dir,
+      skipRelayCheck: true,
+      openUrl: url => openedOnFail.push(url),
+      onReady: () => {
+        readyCalledOnFail = true
+      },
+      exec: async () => ({ exitCode: 127, stdout: '', stderr: 'wrangler: not found' }),
+    })
+    expect(failedPreflight._tag).toBe('Err')
+    if (failedPreflight._tag === 'Err')
+      expect(failedPreflight.error._tag).toBe('Configuration')
+    expect(openedOnFail).toEqual([])
+    expect(readyCalledOnFail).toBe(false)
+
+    // 2. Uses resolved project-local wrangler path for both --version preflight and secret put.
+    const executedCmds: Array<{ cmd: string, args: readonly string[] }> = []
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/app-manifests/conv_local/conversions') && init?.method === 'POST') {
+        return new Response(JSON.stringify({
+          id: 112233,
+          slug: 'local-wrangler-pulld',
+          name: 'Local Wrangler Pulld',
+          pem: '-----BEGIN RSA PRIVATE KEY-----\nKEY\n-----END RSA PRIVATE KEY-----',
+          webhook_secret: 'whsec_local',
+          html_url: 'https://github.com/apps/local-wrangler-pulld',
+        }), { status: 201, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    const okRes = await runGitHubAppCreate({
+      relayUrl: 'https://relay.example.workers.dev',
+      port: 0,
+      timeoutMs: 250,
+      wranglerDir: dir,
+      skipRelayCheck: true,
+      noOpen: true,
+      fetch: mockFetch,
+      exec: async (cmd, args) => {
+        executedCmds.push({ cmd, args })
+        return { exitCode: 0, stdout: 'ok', stderr: '' }
+      },
+      onReady: (info) => {
+        void globalThis.fetch(`http://127.0.0.1:${info.port}/callback?code=conv_local&state=${info.state}`)
+      },
+    })
+    expect(okRes._tag).toBe('Ok')
+    expect(executedCmds[0]).toEqual({ cmd: localWrangler, args: ['--version'] })
+    expect(executedCmds.slice(1).map(c => [c.cmd, c.args[2]])).toEqual([
+      [localWrangler, 'PULLD_APP_ID'],
+      [localWrangler, 'PULLD_APP_PRIVATE_KEY'],
+      [localWrangler, 'PULLD_WEBHOOK_SECRET'],
+    ])
   })
 
   it('fails closed before starting manifest server when relay lacks POST /webhooks/github unless --skip-relay-check is passed', async () => {

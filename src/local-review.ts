@@ -149,35 +149,44 @@ function unquoteGitDiffPath(raw: string): string {
   return trimmed
 }
 
+function stripDiffPrefix(rawPath: string, prefix: 'a/' | 'b/'): string {
+  const unquoted = unquoteGitDiffPath(rawPath)
+  return unquoted.startsWith(prefix) ? unquoted.slice(prefix.length) : unquoted
+}
+
 function extractDiffSectionPaths(section: string): string[] {
   const paths = new Set<string>()
   const lines = section.split('\n')
   const header = lines[0] ?? ''
-  const gitHeaderMatch = /^diff --git (?:"?a\/([^"]+)"?|a\/(\S+)) (?:"?b\/([^"]+)"?|b\/(\S+))/.exec(header)
+  const gitHeaderMatch = /^diff --git (?:"([^"]+)"|(\S+)) (?:"([^"]+)"|(\S+))/.exec(header)
   if (gitHeaderMatch) {
-    const oldPath = gitHeaderMatch[1] ?? gitHeaderMatch[2]
-    const newPath = gitHeaderMatch[3] ?? gitHeaderMatch[4]
-    if (oldPath)
-      paths.add(oldPath)
-    if (newPath)
-      paths.add(newPath)
+    const rawOld = gitHeaderMatch[1] ?? gitHeaderMatch[2]
+    const rawNew = gitHeaderMatch[3] ?? gitHeaderMatch[4]
+    if (rawOld)
+      paths.add(stripDiffPrefix(rawOld, 'a/'))
+    if (rawNew)
+      paths.add(stripDiffPrefix(rawNew, 'b/'))
   }
   for (let i = 1; i < Math.min(lines.length, 16); i++) {
     const line = lines[i] ?? ''
     if (line.startsWith('@@ '))
       break
-    if (line.startsWith('rename from '))
+    if (line.startsWith('rename from ')) {
       paths.add(unquoteGitDiffPath(line.slice('rename from '.length)))
-    else if (line.startsWith('rename to '))
+    }
+    else if (line.startsWith('rename to ')) {
       paths.add(unquoteGitDiffPath(line.slice('rename to '.length)))
-    else if (line.startsWith('--- a/'))
-      paths.add(unquoteGitDiffPath(line.slice('--- a/'.length)))
-    else if (line.startsWith('+++ b/'))
-      paths.add(unquoteGitDiffPath(line.slice('+++ b/'.length)))
-    else if (line.startsWith('--- "a/'))
-      paths.add(unquoteGitDiffPath(`"${line.slice('--- "a/'.length)}`))
-    else if (line.startsWith('+++ "b/'))
-      paths.add(unquoteGitDiffPath(`"${line.slice('+++ "b/'.length)}`))
+    }
+    else if (line.startsWith('--- ')) {
+      const target = line.slice(4).trim()
+      if (target && target !== '/dev/null')
+        paths.add(stripDiffPrefix(target, 'a/'))
+    }
+    else if (line.startsWith('+++ ')) {
+      const target = line.slice(4).trim()
+      if (target && target !== '/dev/null')
+        paths.add(stripDiffPrefix(target, 'b/'))
+    }
   }
   return [...paths]
 }
@@ -266,7 +275,7 @@ export function derivePullRequestIsFork(
 
 export type ParsedReviewTarget
   = | { _tag: 'LocalDiff' }
-    | { _tag: 'PullRequest', prNumber: number, repository?: string }
+    | { _tag: 'PullRequest', prNumber: number, repository?: string, hostname?: string }
     | { _tag: 'GitRef', ref: string }
 
 export interface LocalReviewOptions {
@@ -326,7 +335,7 @@ export interface LocalReviewResult {
   customFooter?: string
 }
 
-const PR_URL_PATTERN = /^https:\/\/github\.com\/([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100})\/pull\/(\d+)(?:\/.*)?$/i
+const PR_PATH_PATTERN = /^\/([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100})\/pull\/(\d+)(?:\/.*)?$/i
 const PR_NUM_PATTERN = /^#?(\d+)$/
 
 /** Parses an optional positional target into a local diff, PR number/URL, or git ref/range. */
@@ -335,11 +344,25 @@ export function parseReviewTarget(target: string | undefined): ParsedReviewTarge
   if (!trimmed)
     return { _tag: 'LocalDiff' }
 
-  const urlMatch = PR_URL_PATTERN.exec(trimmed)
-  if (urlMatch?.[1] && urlMatch[2]) {
-    const prNumber = Number.parseInt(urlMatch[2], 10)
-    if (Number.isSafeInteger(prNumber) && prNumber > 0)
-      return { _tag: 'PullRequest', prNumber, repository: urlMatch[1] }
+  if (/^https:\/\//i.test(trimmed)) {
+    try {
+      const parsedUrl = new URL(trimmed)
+      const pathMatch = PR_PATH_PATTERN.exec(parsedUrl.pathname)
+      if (parsedUrl.protocol === 'https:' && parsedUrl.hostname && pathMatch?.[1] && pathMatch[2]) {
+        const prNumber = Number.parseInt(pathMatch[2], 10)
+        if (Number.isSafeInteger(prNumber) && prNumber > 0) {
+          return {
+            _tag: 'PullRequest',
+            prNumber,
+            repository: pathMatch[1],
+            hostname: parsedUrl.hostname.toLowerCase(),
+          }
+        }
+      }
+    }
+    catch {
+      // Fall through to git ref handling if URL parsing fails.
+    }
   }
 
   const numMatch = PR_NUM_PATTERN.exec(trimmed)
@@ -605,20 +628,43 @@ async function resolveGitRepoRoot(execFn: OnboardExecFn, cwd: string): Promise<s
   return undefined
 }
 
-async function detectOriginRepository(execFn: OnboardExecFn, cwd: string): Promise<string | undefined> {
+function ghApiArgs(endpoint: string, hostname?: string, extraArgs: readonly string[] = []): string[] {
+  return ['api', ...extraArgs, endpoint, ...(hostname ? ['--hostname', hostname] : [])]
+}
+
+async function detectOriginRepository(
+  execFn: OnboardExecFn,
+  cwd: string,
+): Promise<{ repository: string, hostname?: string } | undefined> {
   const res = await safeExec(execFn, 'git', ['remote', 'get-url', 'origin'], { cwd })
   if (res._tag === 'Ok' && res.value.exitCode === 0) {
     const remoteUrl = res.value.stdout.trim()
-    const match = /[:/]([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100}?)(?:\.git)?$/i.exec(remoteUrl)
-    if (match?.[1])
-      return match[1]
+    const httpsMatch = /^https?:\/\/([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::\d+)?\/([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100}?)(?:\.git)?$/i.exec(remoteUrl)
+    if (httpsMatch?.[1] && httpsMatch[2])
+      return { repository: httpsMatch[2], hostname: httpsMatch[1].toLowerCase() }
+    const sshMatch = /^(?:ssh:\/\/)?(?:[^@\s]+@)?([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)[:/]([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100}?)(?:\.git)?$/i.exec(remoteUrl)
+    if (sshMatch?.[1] && sshMatch[2])
+      return { repository: sshMatch[2], hostname: sshMatch[1].toLowerCase() }
+    const fallbackMatch = /[:/]([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100}?)(?:\.git)?$/i.exec(remoteUrl)
+    if (fallbackMatch?.[1])
+      return { repository: fallbackMatch[1] }
   }
-  const ghRepo = await safeExec(execFn, 'gh', ['repo', 'view', '--json', 'nameWithOwner'], { cwd })
+  const ghRepo = await safeExec(execFn, 'gh', ['repo', 'view', '--json', 'nameWithOwner,url'], { cwd })
   if (ghRepo._tag === 'Ok' && ghRepo.value.exitCode === 0) {
     try {
       const obj = githubObject(JSON.parse(ghRepo.value.stdout))
-      if (typeof obj?.nameWithOwner === 'string' && obj.nameWithOwner.includes('/'))
-        return obj.nameWithOwner.trim()
+      if (typeof obj?.nameWithOwner === 'string' && obj.nameWithOwner.includes('/')) {
+        let hostname: string | undefined
+        if (typeof obj.url === 'string') {
+          try {
+            hostname = new URL(obj.url).hostname.toLowerCase() || undefined
+          }
+          catch {
+            // Ignore malformed URL.
+          }
+        }
+        return { repository: obj.nameWithOwner.trim(), ...(hostname ? { hostname } : {}) }
+      }
     }
     catch {
       // Fall through cleanly when gh repo view is unavailable.
@@ -678,11 +724,22 @@ function createGitCommitFileReader(execFn: OnboardExecFn, cwd: string, commitSha
   }
 }
 
-function createGhCommitFileReader(execFn: OnboardExecFn, cwd: string, repository: string, commitSha: string): PolicyFileReader {
+function createGhCommitFileReader(
+  execFn: OnboardExecFn,
+  cwd: string,
+  repository: string,
+  commitSha: string,
+  hostname?: string,
+): PolicyFileReader {
   return async (relativePath: string): Promise<Result<string | null, TaskFailure>> => {
     const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
     const encodedPath = normalizedPath.split('/').map(encodeURIComponent).join('/')
-    const res = await safeExec(execFn, 'gh', ['api', `repos/${repository}/contents/${encodedPath}?ref=${encodeURIComponent(commitSha)}`], { cwd })
+    const res = await safeExec(
+      execFn,
+      'gh',
+      ghApiArgs(`repos/${repository}/contents/${encodedPath}?ref=${encodeURIComponent(commitSha)}`, hostname),
+      { cwd },
+    )
     if (res._tag === 'Err')
       return res
     if (res.value.exitCode !== 0) {
@@ -739,6 +796,7 @@ async function fetchRequiredContextsViaGh(
   cwd: string,
   repository: string,
   baseRef: string | undefined,
+  hostname?: string,
 ): Promise<RequiredContextsRead> {
   const branch = baseRef?.trim()
   if (!branch)
@@ -760,7 +818,7 @@ async function fetchRequiredContextsViaGh(
 
   for (let page = 1; page <= MAX_CI_API_PAGES; page++) {
     const rulesUrl = `repos/${repository}/rules/branches/${encodedBranch}?per_page=${CI_API_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
-    const rulesRes = await safeExec(execFn, 'gh', ['api', rulesUrl], { cwd })
+    const rulesRes = await safeExec(execFn, 'gh', ghApiArgs(rulesUrl, hostname), { cwd })
     if (rulesRes._tag === 'Err' || rulesRes.value.exitCode !== 0)
       return { _tag: 'Unknown', reason: 'ruleset read failed' }
     let parsedRules: unknown
@@ -775,6 +833,12 @@ async function fetchRequiredContextsViaGh(
 
     for (const rawRule of parsedRules) {
       const rule = githubObject(rawRule)
+      if (rule?.type === 'workflows') {
+        const workflows = githubObject(rule.parameters)?.workflows
+        if (!Array.isArray(workflows) || workflows.length > 0)
+          return { _tag: 'Unknown', reason: 'branch ruleset enforces required workflows that cannot be verified locally' }
+        continue
+      }
       if (rule?.type !== 'required_status_checks')
         continue
       const ruleChecks = githubObject(rule.parameters)?.required_status_checks
@@ -791,7 +855,7 @@ async function fetchRequiredContextsViaGh(
       return { _tag: 'Unknown', reason: 'ruleset response truncated after maximum page limit' }
   }
 
-  const branchRes = await safeExec(execFn, 'gh', ['api', `repos/${repository}/branches/${encodedBranch}`], { cwd })
+  const branchRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/branches/${encodedBranch}`, hostname), { cwd })
   if (branchRes._tag === 'Err' || branchRes.value.exitCode !== 0)
     return { _tag: 'Unknown', reason: 'branch protection read failed' }
   let parsedBranch: unknown
@@ -826,6 +890,7 @@ async function fetchPrCiStatusViaGh(
   baseRef: string | undefined,
   headSha: string,
   mergeCommitSha?: string,
+  hostname?: string,
 ): Promise<CiEvidenceStatus> {
   const readCheckRuns = async (commitSha: string): Promise<{ checkRuns: HeadCheckRunInput[], complete: boolean }> => {
     const encodedCommit = encodeURIComponent(commitSha)
@@ -837,7 +902,7 @@ async function fetchPrCiStatusViaGh(
 
     for (let page = 1; page <= MAX_CI_API_PAGES; page++) {
       const url = `repos/${repository}/commits/${encodedCommit}/check-runs?per_page=${CI_API_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
-      const res = await safeExec(execFn, 'gh', ['api', url], { cwd })
+      const res = await safeExec(execFn, 'gh', ghApiArgs(url, hostname), { cwd })
       if (res._tag === 'Err' || res.value.exitCode !== 0) {
         complete = false
         break
@@ -897,7 +962,7 @@ async function fetchPrCiStatusViaGh(
 
     for (let page = 1; page <= MAX_CI_API_PAGES; page++) {
       const url = `repos/${repository}/commits/${encodedCommit}/status?per_page=${CI_API_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
-      const res = await safeExec(execFn, 'gh', ['api', url], { cwd })
+      const res = await safeExec(execFn, 'gh', ghApiArgs(url, hostname), { cwd })
       if (res._tag === 'Err' || res.value.exitCode !== 0) {
         complete = false
         break
@@ -964,7 +1029,7 @@ async function fetchPrCiStatusViaGh(
     && validMergeSha.toLowerCase() !== headSha.trim().toLowerCase()
 
   const [requiredContexts, headEvidence, mergeEvidence] = await Promise.all([
-    fetchRequiredContextsViaGh(execFn, cwd, repository, baseRef),
+    fetchRequiredContextsViaGh(execFn, cwd, repository, baseRef, hostname),
     readCommitEvidence(headSha),
     hasDistinctMergeSha ? readCommitEvidence(validMergeSha) : Promise.resolve(undefined),
   ])
@@ -1113,19 +1178,64 @@ function extractStructuredPostReview(
     && proposal.findings !== undefined
     && (proposal.prNumber === expectedPrNumber || (isLocalBranchReview && proposal.prNumber === 0))
 
-  const direct = proposals.find(isMatchingPostReview)
-  if (direct)
-    return direct.prNumber === expectedPrNumber ? direct : { ...direct, prNumber: expectedPrNumber }
+  const directPostReviews = proposals.filter(
+    (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
+  )
+  if (directPostReviews.length > 0) {
+    if (directPostReviews.length !== 1 || !isMatchingPostReview(directPostReviews[0]!))
+      return undefined
+    const single = directPostReviews[0]!
+    return single.prNumber === expectedPrNumber ? single : { ...single, prNumber: expectedPrNumber }
+  }
 
   // If a driver emitted `prNumber: 0` for a local branch review, normalize inside fenced JSON before strict parsing.
   const candidateText = isLocalBranchReview
     ? finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${expectedPrNumber}`)
     : finalText
   const extracted = extractProposalsFromText(candidateText, ['post_review'])
-  const matched = extracted.find(isMatchingPostReview)
-  if (!matched)
+  const extractedPostReviews = extracted.filter(
+    (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
+  )
+  if (extractedPostReviews.length !== 1 || !isMatchingPostReview(extractedPostReviews[0]!))
     return undefined
+  const matched = extractedPostReviews[0]!
   return matched.prNumber === expectedPrNumber ? matched : { ...matched, prNumber: expectedPrNumber }
+}
+
+function getSandboxAuthRejectionDetail(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv): string | undefined {
+  if (kind === 'http')
+    return undefined
+  if (kind === 'codex') {
+    if (env.OPENAI_API_KEY?.trim() || env.CODEX_API_KEY?.trim())
+      return undefined
+    return 'Codex in a sandbox requires OPENAI_API_KEY or CODEX_API_KEY. Pulld does not copy host auth.json into job sandboxes.'
+  }
+  if (kind === 'opencode') {
+    if (
+      env.ANTHROPIC_API_KEY?.trim()
+      || env.OPENAI_API_KEY?.trim()
+      || env.GOOGLE_GENERATIVE_AI_API_KEY?.trim()
+      || env.OPENROUTER_API_KEY?.trim()
+    ) {
+      return undefined
+    }
+    return 'OpenCode in a sandbox requires ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, or OPENROUTER_API_KEY.'
+  }
+  if (kind === 'claude')
+    return 'Claude Code relies on host stored credentials kept outside Bubblewrap. Use codex (OPENAI_API_KEY), opencode (API key), http (PULLD_HTTP_BASE_URL), or pass --unsafe-no-sandbox.'
+  return 'Antigravity CLI relies on host stored credentials kept outside Bubblewrap. Use codex (OPENAI_API_KEY), opencode (API key), http (PULLD_HTTP_BASE_URL), or pass --unsafe-no-sandbox.'
+}
+
+function withSandboxCompatibleAuthProbe(driver: AgentDriver, env: NodeJS.ProcessEnv): AgentDriver {
+  return {
+    ...driver,
+    async probe(signal?: AbortSignal) {
+      const rejection = getSandboxAuthRejectionDetail(driver.id, env)
+      if (rejection)
+        return { kind: driver.id, id: driver.id, ready: false, detail: rejection }
+      return driver.probe(signal)
+    },
+  }
 }
 
 function buildLocalReviewPrompt(input: {
@@ -1312,6 +1422,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const parsedTarget = parseReviewTarget(options.target)
   const prNumber = options.prNumber ?? (parsedTarget._tag === 'PullRequest' ? parsedTarget.prNumber : undefined)
   let repository = parsedTarget._tag === 'PullRequest' ? parsedTarget.repository : undefined
+  let githubHostname = parsedTarget._tag === 'PullRequest' ? parsedTarget.hostname : undefined
   let baseRef = options.baseRef?.trim() || (parsedTarget._tag === 'GitRef' ? parsedTarget.ref : undefined)
   let baseSha: string | undefined
   let policyBaseSha: string | undefined
@@ -1341,7 +1452,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     let truncatedAtMaxPages = false
     for (let page = 1; page <= MAX_PR_FILES_PAGES; page++) {
       const url = `repos/${repoSlug}/pulls/${num}/files?per_page=${PR_FILES_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
-      const res = await safeExec(execFn, 'gh', ['api', url], { cwd })
+      const res = await safeExec(execFn, 'gh', ghApiArgs(url, githubHostname), { cwd })
       if (res._tag === 'Err' || res.value.exitCode !== 0 || isOutputTruncated(res.value)) {
         return { rawFiles: collected, complete: false, reason: `Pull request #${num} file list could not be read completely.` }
       }
@@ -1363,7 +1474,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
 
     // Re-verify PR commit SHAs so paginated /pulls/{n}/files is guaranteed bound to baseSha...headSha.
-    const pinRes = await safeExec(execFn, 'gh', ['api', `repos/${repoSlug}/pulls/${num}`], { cwd })
+    const pinRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repoSlug}/pulls/${num}`, githubHostname), { cwd })
     if (pinRes._tag === 'Err' || pinRes.value.exitCode !== 0) {
       return { rawFiles: collected, complete: false, reason: `Could not re-verify PR #${num} commits for paginated file list.` }
     }
@@ -1389,8 +1500,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }
 
   if (prNumber !== undefined) {
-    if (!repository)
-      repository = await detectOriginRepository(execFn, cwd)
+    if (!repository) {
+      const detected = await detectOriginRepository(execFn, cwd)
+      repository = detected?.repository
+      githubHostname ??= detected?.hostname
+    }
     if (!repository) {
       return err({
         _tag: 'Configuration',
@@ -1398,7 +1512,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       })
     }
 
-    const prMetaRes = await safeExec(execFn, 'gh', ['api', `repos/${repository}/pulls/${prNumber}`], { cwd })
+    const prMetaRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/pulls/${prNumber}`, githubHostname), { cwd })
     if (prMetaRes._tag === 'Err')
       return prMetaRes
     if (prMetaRes.value.exitCode !== 0) {
@@ -1449,8 +1563,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     // Fetch pinned file list (with previous_filename & binary flags) and pinned diff for exact baseSha...headSha.
     const comparePath = `repos/${repository}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`
     const [compareJsonRes, compareDiffRes] = await Promise.all([
-      safeExec(execFn, 'gh', ['api', comparePath], { cwd }),
-      safeExec(execFn, 'gh', ['api', '-H', 'Accept: application/vnd.github.v3.diff', comparePath], { cwd }),
+      safeExec(execFn, 'gh', ghApiArgs(comparePath, githubHostname), { cwd }),
+      safeExec(execFn, 'gh', ghApiArgs(comparePath, githubHostname, ['-H', 'Accept: application/vnd.github.v3.diff']), { cwd }),
     ])
     if (compareJsonRes._tag === 'Err')
       return compareJsonRes
@@ -1496,21 +1610,29 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     hasBinaryFiles = hasGitHubPullRequestBinaryFile(rawFiles)
       || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
     targetLabel = `${repository}#${prNumber}`
-    ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha)
-    readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha)
+    ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha, githubHostname)
+    readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha, githubHostname)
     policyBaseSha = baseSha
   }
   else {
-    repository = await detectOriginRepository(execFn, cwd)
+    const detected = await detectOriginRepository(execFn, cwd)
+    repository = detected?.repository
+    githubHostname ??= detected?.hostname
     const headRes = await safeExec(execFn, 'git', ['rev-parse', '--verify', 'HEAD^{commit}'], { cwd })
     if (headRes._tag === 'Ok' && headRes.value.exitCode === 0)
       headSha = headRes.value.stdout.trim() || undefined
 
     const resolvedBase = baseRef ?? await detectDefaultBaseRef(execFn, cwd)
+    if (!resolvedBase) {
+      return err({
+        _tag: 'Configuration',
+        message: 'Cannot detect a default base branch (origin/HEAD, main, or master). Pass --base <ref> so policy and diff load from a trusted base commit.',
+      })
+    }
     baseRef = resolvedBase
 
-    const isExplicitRange = Boolean(resolvedBase && resolvedBase.includes('..'))
-    const baseSpec = resolvedBase ? extractBaseSpecFromRange(resolvedBase) : 'HEAD'
+    const isExplicitRange = resolvedBase.includes('..')
+    const baseSpec = extractBaseSpecFromRange(resolvedBase)
     const resolvedBaseShaRes = await safeExec(execFn, 'git', ['rev-parse', '--verify', `${baseSpec}^{commit}`], { cwd })
     if (resolvedBaseShaRes._tag === 'Err')
       return resolvedBaseShaRes
@@ -1523,12 +1645,28 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     policyBaseSha = resolvedBaseShaRes.value.stdout.trim()
     baseSha = policyBaseSha
 
-    const diffRange = resolvedBase
-      ? (isExplicitRange ? resolvedBase : `${resolvedBase}...HEAD`)
-      : 'HEAD'
+    const diffRange = isExplicitRange ? resolvedBase : `${resolvedBase}...HEAD`
 
     const collectLocalDiff = async (rangeArg: string): Promise<Result<{ diff: string, files: PullRequestFile[], hasBinaryFiles: boolean, truncated: boolean }, TaskFailure>> => {
-      const diffRes = await safeExec(execFn, 'git', ['diff', '-M', '--unified=3', rangeArg], { cwd })
+      const diffRes = await safeExec(
+        execFn,
+        'git',
+        [
+          '-c',
+          'diff.noprefix=false',
+          '-c',
+          'diff.mnemonicPrefix=false',
+          'diff',
+          '--no-ext-diff',
+          '--no-textconv',
+          '--src-prefix=a/',
+          '--dst-prefix=b/',
+          '-M',
+          '--unified=3',
+          rangeArg,
+        ],
+        { cwd },
+      )
       if (diffRes._tag === 'Err')
         return diffRes
       if (diffRes.value.exitCode !== 0) {
@@ -1683,21 +1821,35 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   // Strip credential/private-key diff hunks and redact secrets BEFORE building prompts or snapshots.
   const { sanitizedDiff, omittedPaths } = stripCredentialDiffHunks(diffText)
+  const omittedPathSet = new Set(omittedPaths.map(p => p.replace(/\\/g, '/').replace(/^\.\//, '')))
   const credentialTouchedPaths = new Set<string>(omittedPaths)
+  let unstrippedCredentialDetected = false
   for (const file of files) {
-    if (isSensitiveCredentialPath(file.path))
+    const normPath = file.path.replace(/\\/g, '/').replace(/^\.\//, '')
+    if (isSensitiveCredentialPath(normPath)) {
       credentialTouchedPaths.add(file.path)
-    if (file.previousFilename && isSensitiveCredentialPath(file.previousFilename))
-      credentialTouchedPaths.add(file.previousFilename)
+      if (!omittedPathSet.has(normPath))
+        unstrippedCredentialDetected = true
+    }
+    if (file.previousFilename) {
+      const normPrev = file.previousFilename.replace(/\\/g, '/').replace(/^\.\//, '')
+      if (isSensitiveCredentialPath(normPrev)) {
+        credentialTouchedPaths.add(file.previousFilename)
+        if (!omittedPathSet.has(normPrev))
+          unstrippedCredentialDetected = true
+      }
+    }
   }
   if (credentialTouchedPaths.size > 0) {
     const omittedList = [...credentialTouchedPaths]
     changeDataIncompleteReason ??= `Credential filtering omitted ${omittedList.length} changed ${omittedList.length === 1 ? 'file' : 'files'} from review (${omittedList.slice(0, 3).join(', ')}).`
   }
 
-  const safeDiffText = omittedPaths.length > 0 && sanitizedDiff.trim().length === 0
-    ? '# Credential file hunks omitted from review diff for security.\n'
-    : redactSecrets(sanitizedDiff, { privateDetails })
+  const safeDiffText = unstrippedCredentialDetected && sanitizedDiff.trim().length > 0
+    ? '# Diff omitted because credential hunk filtering could not isolate all changed credential files.\n'
+    : omittedPaths.length > 0 && sanitizedDiff.trim().length === 0
+      ? '# Credential file hunks omitted from review diff for security.\n'
+      : redactSecrets(sanitizedDiff, { privateDetails })
   const safePrTitle = prTitle !== undefined ? redactSecrets(prTitle, { privateDetails }) : undefined
   const safePrBody = prBody !== undefined ? redactSecrets(prBody, { privateDetails }) : undefined
   const safeTargetLabel = redactSecrets(targetLabel, { privateDetails })
@@ -1744,12 +1896,17 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
 
-  // Select ready local agent driver using sandbox-aware authentication probes.
-  const drivers = options.drivers ?? createDefaultDrivers({
+  // Select ready local agent driver using sandbox-aware authentication probes across all providers.
+  const defaultDrivers = createDefaultDrivers({
     env,
     ...(profile ? { profile } : {}),
     sandboxed: bwrapAvailable,
   })
+  const drivers = options.drivers ?? (
+    bwrapAvailable
+      ? defaultDrivers.map(driver => withSandboxCompatibleAuthProbe(driver, env))
+      : defaultDrivers
+  )
   const statuses = await probeAllDrivers(drivers, options.signal)
   const requestedDriver = options.driver ?? repoConfig.agent ?? profile?.defaultAgent ?? 'auto'
   const driverOrder = profile?.driverOrder ?? ['claude', 'codex', 'opencode', 'agy', 'http']
@@ -1762,7 +1919,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ? ` (${requestedStatus.detail})`
       : (() => {
           const sandboxHints = statuses
-            .filter(status => !status.ready && status.detail && /sandbox|API_KEY/i.test(status.detail))
+            .filter(status => !status.ready && status.detail && /sandbox|Bubblewrap|API_KEY/i.test(status.detail))
             .map(status => `${status.kind}: ${status.detail}`)
           return sandboxHints.length > 0 ? ` (${sandboxHints.join('; ')})` : ''
         })()
@@ -2126,7 +2283,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     || isFork
 
   if (prNumber !== undefined && repository && headSha && baseSha && (options.post || !hasNonCiBlocker)) {
-    const verifyPrRes = await safeExec(execFn, 'gh', ['api', `repos/${repository}/pulls/${prNumber}`], { cwd })
+    const verifyPrRes = await safeExec(execFn, 'gh', ghApiArgs(`repos/${repository}/pulls/${prNumber}`, githubHostname), { cwd })
     if (verifyPrRes._tag === 'Err') {
       if (options.post)
         return verifyPrRes
@@ -2218,7 +2375,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           else if (liveHasMergeConflicts || prHasMergeConflicts)
             stalePrReason = `PR #${prNumber} has merge conflicts.`
           if (!hasNonCiBlocker)
-            ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha)
+            ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha, githubHostname)
         }
       }
     }
@@ -2383,7 +2540,8 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       })
     }
 
-    const commentArgs = ['pr', 'comment', String(prNumber), '--body-file', '-', '-R', repository]
+    const repoTarget = githubHostname ? `${githubHostname}/${repository}` : repository
+    const commentArgs = ['pr', 'comment', String(prNumber), '--body-file', '-', '-R', repoTarget]
     const postRes = await safeExec(execFn, 'gh', commentArgs, { cwd, input: renderedMarkdown })
     if (postRes._tag === 'Err')
       return postRes

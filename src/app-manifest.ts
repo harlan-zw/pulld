@@ -7,6 +7,7 @@ import type { Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
@@ -512,6 +513,13 @@ export async function probeRelayWebhookReadiness(
   }
 }
 
+/** Resolves project-local `<relayDir>/node_modules/.bin/wrangler` before falling back to `wrangler` on PATH. */
+export function resolveWranglerCommand(wranglerCwd: string, platform: NodeJS.Platform = process.platform): string {
+  const binaryName = platform === 'win32' ? 'wrangler.cmd' : 'wrangler'
+  const localPath = join(wranglerCwd, 'node_modules', '.bin', binaryName)
+  return existsSync(localPath) ? localPath : 'wrangler'
+}
+
 /**
  * Runs the 60-second localhost GitHub App Manifest creation flow:
  * starts a loopback server, redirects to GitHub's manifest creation page, exchanges `?code=`,
@@ -533,6 +541,33 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
   const port = options.port ?? 0
   if (!Number.isSafeInteger(port) || port < 0 || port > 65_535)
     return err({ _tag: 'Configuration', message: '--port must be an integer between 0 and 65535.' })
+
+  const env = options.env ?? process.env
+  const cwd = options.cwd ?? process.cwd()
+  const execFn = options.exec ?? defaultWranglerExec
+  let wranglerCwd: string | undefined
+  let wranglerCommand: string | undefined
+  if (options.wranglerDir) {
+    wranglerCwd = resolve(cwd, options.wranglerDir)
+    wranglerCommand = resolveWranglerCommand(wranglerCwd)
+    const preflight = await Promise.resolve().then(() => execFn(
+      wranglerCommand!,
+      ['--version'],
+      { cwd: wranglerCwd! },
+    )).then(ok, (error: unknown) => err<TaskFailure>({
+      _tag: 'Configuration',
+      message: `Wrangler CLI is not available in ${wranglerCwd} (${error instanceof Error ? error.message : String(error)}). Install dependencies in the relay directory or install wrangler on PATH.`,
+    }))
+    if (preflight._tag === 'Err')
+      return preflight
+    if (preflight.value.exitCode !== 0) {
+      const detail = (preflight.value.stderr || preflight.value.stdout).trim() || `exit code ${preflight.value.exitCode}`
+      return err({
+        _tag: 'Configuration',
+        message: `Wrangler CLI check failed in ${wranglerCwd}: ${detail}. Install dependencies in the relay directory or install wrangler on PATH.`,
+      })
+    }
+  }
 
   const state = randomBytes(16).toString('hex')
   const actionUrl = buildGitHubAppManifestActionUrl({
@@ -674,12 +709,8 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
   if (conversion._tag === 'Err')
     return conversion
   const app = conversionResult?._tag === 'Ok' ? conversionResult.value : conversion.value
-  const env = options.env ?? process.env
-  const cwd = options.cwd ?? process.cwd()
 
-  if (options.wranglerDir) {
-    const wranglerCwd = resolve(cwd, options.wranglerDir)
-    const execFn = options.exec ?? defaultWranglerExec
+  if (wranglerCwd && wranglerCommand) {
     const secretPairs: Array<[string, string]> = [
       ['PULLD_APP_ID', String(app.id)],
       ['PULLD_APP_PRIVATE_KEY', app.pem],
@@ -688,7 +719,7 @@ export async function runGitHubAppCreate(options: RunAppCreateOptions): Promise<
     const secretValues = [app.pem, app.webhookSecret]
     for (const [secretName, secretValue] of secretPairs) {
       const runRes = await Promise.resolve().then(() => execFn(
-        'wrangler',
+        wranglerCommand,
         ['secret', 'put', secretName],
         { cwd: wranglerCwd, input: secretValue },
       )).then(ok, (error: unknown) => err<TaskFailure>({
