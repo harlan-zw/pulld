@@ -381,22 +381,35 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
   const shouldResolveCodeowners = options.includeCodeowners === true || normalizedOwnerFilter !== undefined
   const orgPolicyByOwner = new Map<string, RepoPulldConfig | null>()
 
-  const loadRepoCodeowners = async (repoPath: string, repo: string): Promise<CodeownersRule[]> => {
+  const codeownersByRepoRef = new Map<string, CodeownersRule[]>()
+
+  const loadRepoCodeowners = async (repoPath: string, repo: string, baseRef?: string): Promise<CodeownersRule[]> => {
+    const cacheKey = `${repo.toLowerCase()}@${baseRef ?? ''}`
+    const cached = codeownersByRepoRef.get(cacheKey)
+    if (cached)
+      return cached
+
+    const refQuery = baseRef ? `?ref=${encodeURIComponent(baseRef)}` : ''
     for (const candidate of ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS']) {
-      const res = await github.request('read', `${repoPath}/contents/${candidate}`, { repository: repo })
+      const res = await github.request('read', `${repoPath}/contents/${candidate}${refQuery}`, { repository: repo })
       if (res._tag === 'Ok') {
         const fileObj = githubObject(res.value.data)
         if (typeof fileObj?.content === 'string') {
           const decoded = Buffer.from(fileObj.content.replaceAll(/\s+/g, ''), 'base64').toString('utf8')
-          return parseCodeowners(decoded)
+          const parsed = parseCodeowners(decoded)
+          codeownersByRepoRef.set(cacheKey, parsed)
+          return parsed
         }
+        codeownersByRepoRef.set(cacheKey, [])
         return []
       }
       if (res.error.status === 404 || res.error.status === 403)
         continue
-      warnings.push(`\`${repo}\`: failed to load ${candidate} (${res.error.message})`)
+      warnings.push(`\`${repo}\`: failed to load ${candidate}${baseRef ? ` (${baseRef})` : ''} (${res.error.message})`)
+      codeownersByRepoRef.set(cacheKey, [])
       return []
     }
+    codeownersByRepoRef.set(cacheKey, [])
     return []
   }
 
@@ -465,13 +478,6 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     }
 
     const rawPulls = Array.isArray(pullsRes.value.data) ? pullsRes.value.data : []
-    const hasOpenNonDraftPrs = rawPulls.some((rawPr) => {
-      const pr = githubObject(rawPr)
-      return pr !== null && pr.draft !== true && githubId(pr.number)
-    })
-    const codeownersRules = shouldResolveCodeowners && hasOpenNonDraftPrs
-      ? await loadRepoCodeowners(repoPath, repo)
-      : []
     for (const rawPr of rawPulls) {
       const pr = githubObject(rawPr)
       if (!pr || pr.draft === true || !githubId(pr.number))
@@ -537,6 +543,13 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
       })
 
       if (assessment.needsYou) {
+        const prBaseRefRaw = githubObject(pr.base)?.ref
+        const prBaseRef = typeof prBaseRefRaw === 'string' && prBaseRefRaw.trim().length > 0
+          ? prBaseRefRaw.trim()
+          : undefined
+        const codeownersRules = shouldResolveCodeowners
+          ? await loadRepoCodeowners(repoPath, repo, prBaseRef)
+          : []
         const matchedOwners = matchCodeownersForPaths(codeownersRules, files.map(file => file.path))
         if (
           normalizedOwnerFilter !== undefined

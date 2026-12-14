@@ -49,8 +49,24 @@ export function applyOrgPulldPolicy(
   const merged = mergeNestedRepoPulldConfig({ ...orgPolicy, nested: 'inherit' }, repoPolicy, '.')
   const preset = stricterPreset(orgPolicy.policy.preset, merged.policy.preset)
   const orgIgnorePaths = [...(orgPolicy.policy.mergeRisk.ignorePaths ?? [])]
+  const autoMerge = orgPolicy.autoMerge === false || merged.autoMerge === false
+    ? false
+    : (merged.autoMerge ?? orgPolicy.autoMerge)
+  const reuseApprovalOnSameIntent = orgPolicy.reuseApprovalOnSameIntent === false || merged.reuseApprovalOnSameIntent === false
+    ? false
+    : (merged.reuseApprovalOnSameIntent ?? orgPolicy.reuseApprovalOnSameIntent)
+  const autoRepair = orgPolicy.autoRepair === false || merged.autoRepair === false
+    ? false
+    : (merged.autoRepair ?? orgPolicy.autoRepair)
+  const allowPushToPrBranch = orgPolicy.allowPushToPrBranch === false || merged.allowPushToPrBranch === false
+    ? false
+    : (merged.allowPushToPrBranch ?? orgPolicy.allowPushToPrBranch)
   return {
     ...merged,
+    ...(autoMerge !== undefined ? { autoMerge } : {}),
+    ...(reuseApprovalOnSameIntent !== undefined ? { reuseApprovalOnSameIntent } : {}),
+    ...(autoRepair !== undefined ? { autoRepair } : {}),
+    ...(allowPushToPrBranch !== undefined ? { allowPushToPrBranch } : {}),
     policy: {
       ...merged.policy,
       preset,

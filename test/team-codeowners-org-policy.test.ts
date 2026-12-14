@@ -44,6 +44,10 @@ describe('org .pulld.yaml monotonic inheritance', () => {
   it('prevents a repository .pulld.yaml from weakening organization sensitivePaths, protectedPaths, or reviewers', () => {
     const orgParsed = parseRepoPulldConfigYaml(`
 preset: strict
+autoMerge: false
+reuseApprovalOnSameIntent: false
+autoRepair: false
+allowPushToPrBranch: false
 reviewers:
   - correctness
   - security
@@ -55,6 +59,10 @@ mergeRisk:
 `)
     const repoParsed = parseRepoPulldConfigYaml(`
 preset: rapid
+autoMerge: true
+reuseApprovalOnSameIntent: true
+autoRepair: true
+allowPushToPrBranch: true
 reviewers:
   - correctness
 mergeRisk:
@@ -71,6 +79,10 @@ mergeRisk:
     expect(merged.policy.modelTier.default).toBe('flagship')
     expect(merged.policy.delicateMaxEase).toBe(orgParsed.value.policy.delicateMaxEase)
     expect(merged.policy.mergeRisk.ignorePaths).toEqual([])
+    expect(merged.autoMerge).toBe(false)
+    expect(merged.reuseApprovalOnSameIntent).toBe(false)
+    expect(merged.autoRepair).toBe(false)
+    expect(merged.allowPushToPrBranch).toBe(false)
     expect(merged.protectedPaths).toContain('infra/**')
     expect(merged.policy.mergeRisk.sensitivePaths).toContain('payments/**')
     expect(merged.policy.reviewers).toContain('security')
@@ -118,8 +130,10 @@ describe('runFleetDigest with org policy and CODEOWNERS routing', () => {
         return new Response(JSON.stringify({ content: encode(orgYaml) }), { status: 200 })
       if (url.endsWith('/repos/acme/app/contents/.pulld.yaml'))
         return new Response(JSON.stringify({ content: encode('preset: rapid\n') }), { status: 200 })
-      if (url.endsWith('/repos/acme/app/contents/.github/CODEOWNERS'))
+      if (url.endsWith('/repos/acme/app/contents/.github/CODEOWNERS?ref=main'))
         return new Response(JSON.stringify({ content: encode(codeowners) }), { status: 200 })
+      if (url.endsWith('/repos/acme/app/contents/.github/CODEOWNERS?ref=release'))
+        return new Response(JSON.stringify({ content: encode('* @acme/release-ops\n') }), { status: 200 })
       if (url.includes('/repos/acme/app/pulls?state=open')) {
         return new Response(JSON.stringify([
           {
@@ -136,7 +150,7 @@ describe('runFleetDigest with org policy and CODEOWNERS routing', () => {
             draft: false,
             html_url: 'https://github.com/acme/app/pull/13',
             head: { sha: 'b'.repeat(40), repo: { full_name: 'acme/app' } },
-            base: { ref: 'main' },
+            base: { ref: 'release' },
           },
         ]), { status: 200 })
       }
@@ -168,7 +182,7 @@ describe('runFleetDigest with org policy and CODEOWNERS routing', () => {
       }
       if (url.includes('/rules/branches/'))
         return new Response('[]', { status: 200 })
-      if (url.includes('/branches/main'))
+      if (url.includes('/branches/main') || url.includes('/branches/release'))
         return new Response(JSON.stringify({ protection: { required_status_checks: { contexts: ['ci'] } } }), { status: 200 })
       if (url.includes('/check-runs')) {
         return new Response(JSON.stringify({
@@ -197,20 +211,21 @@ describe('runFleetDigest with org policy and CODEOWNERS routing', () => {
     expect(full.value.needsYouPrs.map(pr => pr.prNumber)).toEqual(expect.arrayContaining([12, 13]))
     expect(full.value.prOwners).toEqual({
       'acme/app#12': ['@acme/payments'],
-      'acme/app#13': ['@acme/core'],
+      'acme/app#13': ['@acme/release-ops'],
     })
     expect(full.value.body).toContain('### Code owners')
     expect(full.value.body).toContain('`@acme/payments`')
+    expect(full.value.body).toContain('`@acme/release-ops`')
 
     const filtered = await runFleetDigest({
       repos: ['acme/app'],
       dryRun: true,
       inheritOrgPolicy: true,
-      ownerFilter: '@acme/payments',
+      ownerFilter: '@acme/release-ops',
       fetch: mockFetch,
     })
     expect(filtered._tag).toBe('Ok')
     if (filtered._tag === 'Ok')
-      expect(filtered.value.needsYouPrs.map(pr => pr.prNumber)).toEqual([12])
+      expect(filtered.value.needsYouPrs.map(pr => pr.prNumber)).toEqual([13])
   })
 })
