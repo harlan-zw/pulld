@@ -314,7 +314,7 @@ describe('security-audit built-in automation', () => {
         if (!endpoint.includes('after=')) {
           return [
             'HTTP/2.0 200 OK',
-            'Link: <https://api.github.com/repositories/12345/dependabot/alerts?state=open&per_page=50&after=cursor_page_2>; rel="next"',
+            'Link: <https://api.github.com/repositories/12345/dependabot/alerts?state=open&per_page=10&after=cursor_page_2>; rel="next"',
             '',
             JSON.stringify([{
               number: 1,
@@ -336,12 +336,86 @@ describe('security-audit built-in automation', () => {
     }))
 
     expect(requestedEndpoints).toEqual([
-      'repos/acme/app/dependabot/alerts?state=open&per_page=50',
-      'repos/acme/app/dependabot/alerts?state=open&per_page=50&after=cursor_page_2',
+      'repos/acme/app/dependabot/alerts?state=open&per_page=10',
+      'repos/acme/app/dependabot/alerts?state=open&per_page=10&after=cursor_page_2',
     ])
     expect(res).not.toBeNull()
     if (!res || typeof res !== 'object' || !('prompt' in res))
       throw new Error('Expected wake from second cursor page')
     expect((res.context as { totalActionable?: number }).totalActionable).toBe(1)
+  })
+
+  it('shrinks per_page when a response exceeds output limits and persists/resumes unfinished cursors across runs', async () => {
+    const seenEndpoints: string[] = []
+    const ghJson = async (args: readonly string[]) => {
+      if (args[1] === 'repos/acme/app')
+        return { private: true }
+      return []
+    }
+
+    const ghText = async (args: readonly string[]) => {
+      const endpoint = args[args.length - 1] ?? ''
+      seenEndpoints.push(endpoint)
+      const url = new URL(endpoint, 'https://api.github.com')
+      const perPage = Number(url.searchParams.get('per_page') ?? '10')
+      const after = url.searchParams.get('after') ?? 'p1'
+
+      // Simulate 64 KiB truncation when per_page=10 on page 1 -> routine must retry with per_page=5.
+      if (after === 'p1' && perPage >= 10)
+        return 'HTTP/2.0 200 OK\r\n\r\n[{"number":1,"truncated":'
+
+      if (after === 'p6') {
+        return [
+          'HTTP/2.0 200 OK',
+          '',
+          JSON.stringify([{
+            number: 60,
+            state: 'open',
+            security_advisory: { severity: 'critical', ghsa_id: 'GHSA-9999-9999-9999', summary: 'Page 6 critical' },
+          }]),
+        ].join('\r\n')
+      }
+
+      const pageNum = Number(after.slice(1))
+      const nextAfter = `p${pageNum + 1}`
+      return [
+        'HTTP/2.0 200 OK',
+        `Link: <https://api.github.com/repositories/12345/dependabot/alerts?state=open&per_page=${perPage}&after=${nextAfter}>; rel="next"`,
+        '',
+        JSON.stringify([{
+          number: pageNum,
+          state: 'open',
+          security_advisory: { severity: 'low', ghsa_id: `GHSA-0000-0000-000${pageNum}`, summary: `Low page ${pageNum}` },
+        }]),
+      ].join('\r\n')
+    }
+
+    // Run 1 hits MAX_ALERT_PAGES (5) with only low alerts -> persists page-6 cursor via upsertStateIssue instead of skipping.
+    const run1 = await securityAudit(makeCtx({
+      env: { SECURITY_SOURCES: 'dependabot' },
+      ghJson,
+      ghText,
+    }))
+    expect(seenEndpoints.some(ep => ep.includes('per_page=10'))).toBe(true)
+    expect(seenEndpoints.some(ep => ep.includes('per_page=5'))).toBe(true)
+    expect(run1).toMatchObject({
+      upsertStateIssue: true,
+      title: 'Security audit: scan in progress',
+    })
+    if (!run1 || typeof run1 !== 'object' || !('body' in run1) || typeof run1.body !== 'string')
+      throw new Error('Expected upsertStateIssue with saved cursor')
+    expect(run1.body).toContain('<!-- pulld:state-data:security-cursor-dependabot:state=open&per_page=5&after=p6 -->')
+
+    // Run 2 resumes from the saved cursor and catches the critical alert on page 6.
+    const run2 = await securityAudit(makeCtx({
+      env: { SECURITY_SOURCES: 'dependabot' },
+      stateIssue: makeStateIssue(run1.body),
+      ghJson,
+      ghText,
+    }))
+    expect(run2).not.toBeNull()
+    if (!run2 || typeof run2 !== 'object' || !('prompt' in run2))
+      throw new Error('Expected wake from resumed page 6 cursor')
+    expect((run2.context as { totalActionable?: number }).totalActionable).toBe(1)
   })
 })

@@ -27,6 +27,7 @@ export interface SecuritySourceCoverage {
   readonly status: 'ok' | 'disabled' | 'denied' | 'error'
   readonly openCount: number
   readonly truncated?: boolean
+  readonly nextCursor?: string
   readonly reason?: string
 }
 
@@ -41,7 +42,9 @@ const DEFAULT_COOLDOWN_DAYS = 7
 const DAY_MS = 86_400_000
 const MAX_ALERTS_IN_CONTEXT = 20
 const MAX_ALERT_PAGES = 5
+const ALERT_PAGE_SIZE_FALLBACKS = [10, 5, 2, 1] as const
 const FINGERPRINT_MARKER_KEY = 'security-fingerprint'
+const CURSOR_MARKER_PREFIX = 'security-cursor-'
 
 const SEVERITY_RANK: Readonly<Record<SecuritySeverity, number>> = {
   critical: 4,
@@ -442,6 +445,48 @@ export function parseGhIncludeResponse(
   }
 }
 
+function isOversizedAlertResponseError(error: unknown): boolean {
+  const message = (error instanceof Error ? error.message : String(error)).toLowerCase()
+  return message.includes('maxbuffer')
+    || message.includes('output limit')
+    || message.includes('output cap')
+    || message.includes('exceeded')
+    || message.includes('truncated')
+    || message.includes('unexpected end of json')
+    || message.includes('unterminated string')
+    || message.includes('invalid json')
+}
+
+function isSafeCursorQuery(value: string | undefined): value is string {
+  if (!value || value.length > 400)
+    return false
+  if (!/^state=open&[\w=&.%+-]+$/.test(value))
+    return false
+  return value.includes('after=') || value.includes('before=') || value.includes('page=')
+}
+
+function setEndpointPerPage(
+  endpoint: string,
+  repoPath: string,
+  source: SecurityAlertSource,
+  perPage: number,
+): string {
+  const parsed = new URL(endpoint, 'https://api.github.com')
+  parsed.searchParams.set('per_page', String(perPage))
+  return `${repoPath}/${source}/alerts${parsed.search}`
+}
+
+function extractCursorQuery(endpoint: string): string | undefined {
+  try {
+    const parsed = new URL(endpoint, 'https://api.github.com')
+    const query = parsed.search.startsWith('?') ? parsed.search.slice(1) : parsed.search
+    return isSafeCursorQuery(query) ? query : undefined
+  }
+  catch {
+    return undefined
+  }
+}
+
 export default async function securityAudit(ctx: AutomationContext): Promise<AutomationScriptReturn> {
   const repo = parseRepoSlug(ctx.repository)
   if (!repo)
@@ -466,35 +511,59 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
 
   const allAlerts: SecurityAlertSummary[] = []
   const coverage: SecuritySourceCoverage[] = []
+  let resumedFromCursor = false
 
   for (const source of sources) {
     const sourceAlerts: SecurityAlertSummary[] = []
     let status: SecuritySourceCoverage['status'] = 'ok'
     let reason: string | undefined
     let truncated = false
-    let nextEndpoint: string | undefined = `${repoPath}/${source}/alerts?state=open&per_page=50`
+    let nextCursor: string | undefined
+    let pageSizeIndex = 0
+
+    const savedCursor = ctx.stateIssue
+      ? extractStateMarkerValue(ctx.stateIssue.body, `${CURSOR_MARKER_PREFIX}${source}`) ?? undefined
+      : undefined
+    let nextEndpoint: string | undefined
+    if (isSafeCursorQuery(savedCursor)) {
+      resumedFromCursor = true
+      nextEndpoint = `${repoPath}/${source}/alerts?${savedCursor}`
+    }
+    else {
+      nextEndpoint = `${repoPath}/${source}/alerts?state=open&per_page=${ALERT_PAGE_SIZE_FALLBACKS[0]}`
+    }
+
     const visitedEndpoints = new Set<string>()
 
     for (let page = 1; page <= MAX_ALERT_PAGES && nextEndpoint; page++) {
-      if (visitedEndpoints.has(nextEndpoint))
+      const currentEndpoint = nextEndpoint
+      if (visitedEndpoints.has(currentEndpoint))
         break
-      visitedEndpoints.add(nextEndpoint)
-      try {
-        const rawResponse = await ctx.gh.text(['api', '--include', nextEndpoint])
-        const parsed = parseGhIncludeResponse(rawResponse, repoPath, source)
-        const rawItems = Array.isArray(parsed.payload) ? parsed.payload : []
-        const normalized = source === 'dependabot'
-          ? normalizeDependabotAlerts(rawItems)
-          : source === 'code-scanning'
-            ? normalizeCodeScanningAlerts(rawItems)
-            : normalizeSecretScanningAlerts(rawItems)
-        sourceAlerts.push(...normalized)
-        nextEndpoint = parsed.nextEndpoint
-        if (nextEndpoint && page === MAX_ALERT_PAGES)
-          truncated = true
+      visitedEndpoints.add(currentEndpoint)
+
+      let parsed: { payload: unknown, nextEndpoint?: string } | undefined
+      let pageError: unknown
+      let attemptEndpoint = currentEndpoint
+      for (let sizeIdx = pageSizeIndex; sizeIdx < ALERT_PAGE_SIZE_FALLBACKS.length; sizeIdx++) {
+        if (sizeIdx > pageSizeIndex)
+          attemptEndpoint = setEndpointPerPage(currentEndpoint, repoPath, source, ALERT_PAGE_SIZE_FALLBACKS[sizeIdx]!)
+        try {
+          const rawResponse = await ctx.gh.text(['api', '--include', attemptEndpoint])
+          parsed = parseGhIncludeResponse(rawResponse, repoPath, source)
+          pageSizeIndex = sizeIdx
+          pageError = undefined
+          break
+        }
+        catch (cause) {
+          pageError = cause
+          if (sizeIdx + 1 < ALERT_PAGE_SIZE_FALLBACKS.length && isOversizedAlertResponseError(cause))
+            continue
+          break
+        }
       }
-      catch (cause) {
-        const message = cause instanceof Error ? cause.message : String(cause)
+
+      if (pageError !== undefined || !parsed) {
+        const message = pageError instanceof Error ? pageError.message : String(pageError ?? 'Unknown error')
         if (page === 1) {
           status = classifySourceError(message)
           reason = asStr(message, 180)
@@ -503,8 +572,22 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
           status = 'error'
           reason = `Page ${page} failed: ${asStr(message, 160)}`
           truncated = true
+          nextCursor = extractCursorQuery(currentEndpoint)
         }
         break
+      }
+
+      const rawItems = Array.isArray(parsed.payload) ? parsed.payload : []
+      const normalized = source === 'dependabot'
+        ? normalizeDependabotAlerts(rawItems)
+        : source === 'code-scanning'
+          ? normalizeCodeScanningAlerts(rawItems)
+          : normalizeSecretScanningAlerts(rawItems)
+      sourceAlerts.push(...normalized)
+      nextEndpoint = parsed.nextEndpoint
+      if (nextEndpoint && page === MAX_ALERT_PAGES) {
+        truncated = true
+        nextCursor = extractCursorQuery(nextEndpoint)
       }
     }
 
@@ -514,6 +597,7 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
       status,
       openCount: sourceAlerts.length,
       ...(truncated ? { truncated: true } : {}),
+      ...(nextCursor ? { nextCursor } : {}),
       ...(reason ? { reason } : {}),
     })
   }
@@ -525,6 +609,12 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
   }
 
   const coverageComplete = coverage.every(item => (item.status === 'ok' || item.status === 'disabled') && !item.truncated)
+  const unfinishedCursors = coverage
+    .filter(item => item.nextCursor !== undefined && (repoPrivate || item.source === 'dependabot'))
+    .map(item => ({ source: item.source, cursor: item.nextCursor! }))
+  const cursorMarkers = unfinishedCursors.map(
+    item => `<!-- pulld:state-data:${CURSOR_MARKER_PREFIX}${item.source}:${item.cursor} -->`,
+  )
 
   // On non-private repositories, never disclose restricted CodeQL or secret-scanning alerts in public issues or PRs.
   const eligibleAlerts = repoPrivate
@@ -549,8 +639,35 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
     })
 
   if (actionable.length === 0) {
+    if (unfinishedCursors.length > 0) {
+      return {
+        upsertStateIssue: true,
+        reason: `Security audit paused at page limit; saved cursor for ${unfinishedCursors.map(item => item.source).join(', ')}`,
+        title: 'Security audit: scan in progress',
+        body: [
+          ...cursorMarkers,
+          `Security audit reached the ${MAX_ALERT_PAGES}-page cap per run without finding actionable alerts yet.`,
+          'The next scheduled run will resume from the saved cursor marker above.',
+          '',
+          `Coverage: ${formatCoverageLine(coverage)}.`,
+        ].join('\n'),
+      }
+    }
     if (!coverageComplete || !repoPrivate)
       return null
+    if (resumedFromCursor) {
+      return {
+        upsertStateIssue: true,
+        reason: 'Completed resumed security audit cursor pass; cleared saved cursor for next full scan',
+        title: 'Security audit: cursor pass complete',
+        body: [
+          'Completed scanning remaining pages from the previous pagination cursor with no new actionable alerts.',
+          'The next scheduled run will scan from page 1.',
+          '',
+          `Coverage: ${formatCoverageLine(coverage)}.`,
+        ].join('\n'),
+      }
+    }
     return ctx.stateIssue
       ? {
           closeStateIssue: true,
@@ -564,7 +681,7 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
   const fingerprint = computeSecurityAlertsFingerprint(actionable)
   const bounded = actionable.slice(0, MAX_ALERTS_IN_CONTEXT)
 
-  if (ctx.stateIssue && cooldownDays > 0) {
+  if (ctx.stateIssue && cooldownDays > 0 && unfinishedCursors.length === 0) {
     const previousFingerprint = extractStateMarkerValue(ctx.stateIssue.body, FINGERPRINT_MARKER_KEY)
     const updatedMs = ctx.stateIssue.updatedAt ? Date.parse(ctx.stateIssue.updatedAt) : Number.NaN
     if (previousFingerprint === fingerprint && Number.isFinite(updatedMs) && (Date.now() - updatedMs) < cooldownDays * DAY_MS)
@@ -591,7 +708,7 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
       ? [
           'For CodeQL findings, fix the root-cause vulnerability with a regression test.',
           'For secret-scanning alerts, never print or commit secret material; document credential rotation steps and propose config/code hardening if applicable.',
-          `Update the single tracking issue with \`upsert_issue\` including source coverage, each active alert identifier, and the exact marker \`<!-- pulld:state-data:${FINGERPRINT_MARKER_KEY}:${fingerprint} -->\` at the top of the body.`,
+          `Update the single tracking issue with \`upsert_issue\` including source coverage, each active alert identifier, and the exact marker \`<!-- pulld:state-data:${FINGERPRINT_MARKER_KEY}:${fingerprint} -->\` at the top of the body${cursorMarkers.length > 0 ? ` along with the saved cursor markers ${cursorMarkers.map(m => `\`${m}\``).join(' ')}` : ''}.`,
         ]
       : [
           'This repository is public: only propose verified Dependabot advisory patches via `propose_patch` and never publish restricted alert details to public issues.',
@@ -606,11 +723,13 @@ export default async function securityAudit(ctx: AutomationContext): Promise<Aut
       minSeverity,
       totalActionable: actionable.length,
       fingerprint,
+      unfinishedCursors,
       coverage: coverage.map(item => ({
         source: item.source,
         status: item.status,
         openCount: item.openCount,
         ...(item.truncated ? { truncated: true } : {}),
+        ...(item.nextCursor ? { nextCursor: item.nextCursor } : {}),
         ...(item.reason !== undefined ? { reason: item.reason } : {}),
       })),
       alerts: bounded.map(alert => ({
