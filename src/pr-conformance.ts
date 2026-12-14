@@ -51,6 +51,7 @@ const HORIZONTAL_RULE_PATTERN = /^\s*[-*_]{3,}\s*$/
 export const DISCLOSURE_LINE_PATTERN = /^\s*>\s*🤖\s*AI disclosure:/i
 const PLACEHOLDER_DISCLOSURE_PATTERN = /^\s*>\s*🤖\s*AI disclosure:.*\[NAME\]\(URL\)/im
 const VERIFICATION_SECTION_PATTERN = /^#{1,4}[ \t]+(?:[^\w\s][ \t]*)*(?:verification|testing|test plan|qa|manual testing)\b/im
+const VERIFICATION_HEADING_PATTERN = /^(?:verification|testing|test plan|qa|manual testing)\b/i
 
 export interface RepoPrConformanceOptions {
   authors?: readonly string[]
@@ -364,7 +365,11 @@ export function checkPrConformance(input: CheckPrConformanceInput): PrConformanc
   const cleanedTemplate = stripCommentsAndFences(effectiveTemplate)
   const deletableHeadings = extractDeletableHeadings(effectiveTemplate)
   const templateHeadings = extractHeadings(cleanedTemplate)
-    .filter(heading => !OPTIONAL_HEADING_PATTERN.test(heading.normalized) && !deletableHeadings.has(heading.normalized))
+    .filter(heading =>
+      !OPTIONAL_HEADING_PATTERN.test(heading.normalized)
+      && !deletableHeadings.has(heading.normalized)
+      && !(enforceNoVerificationSection && VERIFICATION_HEADING_PATTERN.test(heading.normalized)),
+    )
   const requiredHeadings = templateHeadings.map(heading => heading.raw)
   const templateHasCheckboxes = CHECKBOX_LINE_MULTILINE_PATTERN.test(cleanedTemplate)
 

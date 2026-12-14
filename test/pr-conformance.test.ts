@@ -554,6 +554,21 @@ describe('org template, bot conformance, and propose_patch instructions', () => 
     })
     expect(relaxed.conforms).toBe(true)
 
+    const templateWithTesting = [
+      '## Summary',
+      '',
+      '## Testing',
+      '',
+      '<!-- describe tests -->',
+    ].join('\n')
+    const withoutTesting = checkPrConformance({
+      title: 'fix: omit verification heading when forbidden',
+      body: '## Summary\n\nFixes stale cache invalidation.',
+      templateText: templateWithTesting,
+    })
+    expect(withoutTesting.conforms).toBe(true)
+    expect(withoutTesting.requiredHeadings).toEqual(['Summary'])
+
     const dir = await createTempDir()
     await mkdir(join(dir, 'docs'), { recursive: true })
     await writeFile(join(dir, 'docs', 'CUSTOM_PR.md'), '## Custom Summary\n', 'utf8')

@@ -1846,15 +1846,20 @@ async function copyPermittedTree(
     if (state.visitedDirs.has(realDir))
       return
     state.visitedDirs.add(realDir)
-    await mkdir(destPath, { recursive: true })
-    const entries = await readdir(effectiveSource)
-    for (const entryName of entries) {
-      if (state.filesCopied >= MAX_PROJECTED_TREE_FILES)
-        break
-      const childSource = join(effectiveSource, entryName)
-      if (!isPermittedHostPath(childSource))
-        continue
-      await copyPermittedTree(childSource, join(destPath, entryName), approvedRoot, state, depth + 1)
+    try {
+      await mkdir(destPath, { recursive: true })
+      const entries = await readdir(effectiveSource)
+      for (const entryName of entries) {
+        if (state.filesCopied >= MAX_PROJECTED_TREE_FILES)
+          break
+        const childSource = join(effectiveSource, entryName)
+        if (!isPermittedHostPath(childSource))
+          continue
+        await copyPermittedTree(childSource, join(destPath, entryName), approvedRoot, state, depth + 1)
+      }
+    }
+    finally {
+      state.visitedDirs.delete(realDir)
     }
   }
 }
