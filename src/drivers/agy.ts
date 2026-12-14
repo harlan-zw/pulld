@@ -3,10 +3,12 @@ import type { DaemonDriverStatus } from '../protocol.ts'
 import type { Result, TaskFailure, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult, VerifyFeedback } from './types.ts'
 import { spawn } from 'node:child_process'
+import { chmod, mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { redactSecrets } from '../scrubber.ts'
 import { err, isPlainObject, ok } from '../types.ts'
 import { isContentPolicyRefusal } from './errors.ts'
-import { formatVerifyFeedbackPrompt, parseProposalsFromText, toolBrokerEnv } from './proposals.ts'
+import { extractDriverTurnProposals, formatVerifyFeedbackPrompt, toolBrokerEnv } from './proposals.ts'
 
 export interface AgyDriverOptions {
   binary?: string
@@ -291,8 +293,24 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
       args.push('--model', model.trim())
     if (resumeSessionId !== undefined && resumeSessionId.trim().length > 0)
       args.push('--conversation', resumeSessionId.trim())
-    if (ctx.trustTier === 'trusted' && Object.keys(ctx.sandbox.mcps).length > 0)
-      args.push('--settings', JSON.stringify({ mcpServers: ctx.sandbox.mcps }))
+
+    const settingsPayload = {
+      mcpServers: ctx.trustTier === 'trusted' ? ctx.sandbox.mcps : {},
+    }
+    const settingsPath = join(ctx.sandbox.agentConfigDir, 'agy-settings.json')
+    const writeSettingsRes = await mkdir(ctx.sandbox.agentConfigDir, { recursive: true, mode: 0o700 })
+      .then(() => writeFile(settingsPath, JSON.stringify(settingsPayload, null, 2), { mode: 0o600 }))
+      .then(() => chmod(settingsPath, 0o600))
+      .then(
+        () => ok(settingsPath),
+        (error: unknown) => err<TaskFailure>({
+          _tag: 'Transient',
+          message: `Failed to write Antigravity MCP settings file: ${error instanceof Error ? error.message : String(error)}`,
+        }),
+      )
+    if (writeSettingsRes._tag === 'Err')
+      return writeSettingsRes
+    args.push('--settings', writeSettingsRes.value)
 
     const env: Record<string, string> = {
       ...sanitizeAgyEnv(baseEnv),
@@ -546,15 +564,7 @@ export function createAgyDriver(options: AgyDriverOptions = {}): AgentDriver {
     }
 
     const finalText = (responseText && responseText.trim().length > 0 ? responseText : textParts.join('')).trim()
-    const extracted = parseProposalsFromText(finalText, ctx.job.allowedOutputs)
-    if (extracted._tag === 'Extracted' && extracted.recovered) {
-      ctx.onEvent({
-        type: 'agent.log',
-        stream: 'system',
-        summary: 'Recovered minor JSON syntax error in pulld-proposals block.',
-      })
-    }
-    const proposals = extracted._tag === 'Extracted' ? extracted.proposals : []
+    const proposals = await extractDriverTurnProposals(ctx, finalText)
 
     return ok({
       ...(sessionId !== undefined ? { sessionId } : {}),

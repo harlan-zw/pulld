@@ -308,39 +308,172 @@ export function buildIncrementalExcludePathspecs(ignorePaths?: readonly string[]
   return specs
 }
 
-export async function capturePullRequestDiffText(workspaceDir: string, baseRef: string | undefined): Promise<string | undefined> {
-  if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
-    return undefined
-  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
-    ? [baseRef]
-    : [`origin/${baseRef}`, baseRef]
-  for (const candidate of candidates) {
-    const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`, '--', '.', ':!dist/action.mjs'], {
+export const MAX_CAPTURED_PR_DIFF_CHARS = 200_000
+
+export async function isWorkspaceCheckedOutAtSha(
+  workspaceDir: string,
+  headSha: string | undefined,
+): Promise<boolean> {
+  if (!headSha || !GIT_SHA_PATTERN.test(headSha.trim()))
+    return false
+  const checkedOut = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+    cwd: workspaceDir,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024,
+  }).then(r => r.stdout.trim(), () => null)
+  return checkedOut !== null && checkedOut.toLowerCase() === headSha.trim().toLowerCase()
+}
+
+export interface CapturedPullRequestDiff {
+  diff: string
+  truncated: boolean
+}
+
+export async function capturePullRequestDiffText(
+  workspaceDir: string,
+  baseRef: string | undefined,
+  options?: { baseSha?: string, headSha?: string },
+): Promise<CapturedPullRequestDiff | undefined> {
+  const verifiedBaseSha = options?.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
+    ? options.baseSha.trim()
+    : undefined
+  const verifiedHeadSha = options?.headSha && GIT_SHA_PATTERN.test(options.headSha.trim())
+    ? options.headSha.trim()
+    : undefined
+
+  const ranges: string[] = []
+  if (verifiedBaseSha && verifiedHeadSha) {
+    // Strictly pin both verified commits; never fall back to mutable HEAD.
+    ranges.push(`${verifiedBaseSha}...${verifiedHeadSha}`)
+  }
+  else if (verifiedHeadSha) {
+    // Verified headSha without baseSha: only diff baseRef against the pinned headSha.
+    if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
+      const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+        ? [baseRef]
+        : [`origin/${baseRef}`, baseRef]
+      for (const candidate of candidates)
+        ranges.push(`${candidate}...${verifiedHeadSha}`)
+    }
+  }
+  else {
+    if (verifiedBaseSha)
+      ranges.push(`${verifiedBaseSha}...HEAD`)
+    if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
+      const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+        ? [baseRef]
+        : [`origin/${baseRef}`, baseRef]
+      for (const candidate of candidates)
+        ranges.push(`${candidate}...HEAD`)
+    }
+  }
+
+  for (const range of ranges) {
+    const diffOutcome = await execFileAsync('git', ['diff', '--no-color', range, '--', '.', ':!dist/action.mjs'], {
       cwd: workspaceDir,
       encoding: 'utf8',
       maxBuffer: 8 * 1024 * 1024,
-    }).then(r => r.stdout, () => null)
-    if (diff !== null)
-      return diff.length > 0 ? diff.slice(0, 200_000) : undefined
+    }).then(
+      r => ({ stdout: r.stdout, maxBufferExceeded: false }),
+      (error: unknown) => {
+        const errObj = error as { code?: unknown, stdout?: unknown } | null
+        if (errObj?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+          return {
+            stdout: typeof errObj.stdout === 'string' ? errObj.stdout : '',
+            maxBufferExceeded: true,
+          }
+        }
+        return null
+      },
+    )
+    if (diffOutcome !== null) {
+      if (!diffOutcome.maxBufferExceeded && diffOutcome.stdout.length === 0)
+        return undefined
+      return {
+        diff: diffOutcome.stdout.slice(0, MAX_CAPTURED_PR_DIFF_CHARS),
+        truncated: diffOutcome.maxBufferExceeded || diffOutcome.stdout.length > MAX_CAPTURED_PR_DIFF_CHARS,
+      }
+    }
   }
   return undefined
+}
+
+export async function fetchPullRequestDiffFromGitHub(options: {
+  repoPath: string
+  prNumber?: number
+  baseSha?: string
+  headSha?: string
+  github: GitHubRestHelper
+  apiUrl?: string
+  fetch?: typeof globalThis.fetch
+  signal?: AbortSignal
+}): Promise<CapturedPullRequestDiff | undefined> {
+  const tokenRes = await options.github.resolveToken('read', {
+    ...(options.signal ? { signal: options.signal } : {}),
+  })
+  if (tokenRes._tag === 'Err')
+    return undefined
+
+  const verifiedBaseSha = options.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
+    ? options.baseSha.trim()
+    : undefined
+  const verifiedHeadSha = options.headSha && GIT_SHA_PATTERN.test(options.headSha.trim())
+    ? options.headSha.trim()
+    : undefined
+  const path = verifiedBaseSha && verifiedHeadSha
+    ? `${options.repoPath}/compare/${verifiedBaseSha}...${verifiedHeadSha}`
+    : (!verifiedHeadSha && options.prNumber !== undefined)
+        ? `${options.repoPath}/pulls/${options.prNumber}`
+        : null
+  if (!path)
+    return undefined
+
+  const apiBase = (options.apiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
+  const fetchImpl = options.fetch ?? globalThis.fetch
+  const timeoutSignal = AbortSignal.timeout(15_000)
+  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal
+
+  const response = await Promise.resolve().then(() => fetchImpl(`${apiBase}${path}`, {
+    method: 'GET',
+    headers: {
+      'accept': 'application/vnd.github.v3.diff',
+      'user-agent': 'pulld',
+      'x-github-api-version': '2022-11-28',
+      ...(tokenRes.value ? { authorization: `Bearer ${tokenRes.value}` } : {}),
+    },
+    signal,
+    redirect: 'error',
+  })).catch(() => null)
+  if (!response || !response.ok)
+    return undefined
+
+  const text = await response.text().catch(() => '')
+  if (text.trim().length === 0)
+    return undefined
+  return {
+    diff: text.slice(0, MAX_CAPTURED_PR_DIFF_CHARS),
+    truncated: text.length > MAX_CAPTURED_PR_DIFF_CHARS,
+  }
 }
 
 export async function computeIncrementalReviewDiff(
   workspaceDir: string,
   sinceHeadSha: string,
-  options?: { ignorePaths?: readonly string[] },
+  options?: { headSha?: string, ignorePaths?: readonly string[] },
 ): Promise<IncrementalReviewDiffResult> {
   if (!GIT_SHA_PATTERN.test(sinceHeadSha))
     return { _tag: 'Unavailable' }
-  const isAncestor = await execFileAsync('git', ['merge-base', '--is-ancestor', sinceHeadSha, 'HEAD'], {
+  const targetRef = options?.headSha !== undefined ? options.headSha.trim() : 'HEAD'
+  if (options?.headSha !== undefined && !GIT_SHA_PATTERN.test(targetRef))
+    return { _tag: 'Unavailable' }
+  const isAncestor = await execFileAsync('git', ['merge-base', '--is-ancestor', sinceHeadSha, targetRef], {
     cwd: workspaceDir,
     maxBuffer: 64 * 1024,
   }).then(() => true, () => false)
   if (!isAncestor)
     return { _tag: 'Unavailable' }
   const excludeSpecs = buildIncrementalExcludePathspecs(options?.ignorePaths)
-  return execFileAsync('git', ['diff', '--no-color', `${sinceHeadSha}..HEAD`, '--', '.', ...excludeSpecs], {
+  return execFileAsync('git', ['diff', '--no-color', `${sinceHeadSha}..${targetRef}`, '--', '.', ...excludeSpecs], {
     cwd: workspaceDir,
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
@@ -352,20 +485,47 @@ export async function computeIncrementalReviewDiff(
   )
 }
 
-export async function buildPullRequestDiffContext(workspaceDir: string, baseRef: string | undefined): Promise<{ diffStat?: string, diff?: string }> {
-  if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
-    return {}
-  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
-    ? [baseRef]
-    : [`origin/${baseRef}`, baseRef]
-  for (const candidate of candidates) {
-    const stat = await execFileAsync('git', ['diff', '--stat', `${candidate}...HEAD`], {
+export async function buildPullRequestDiffContext(
+  workspaceDir: string,
+  baseRef: string | undefined,
+  options?: { baseSha?: string, headSha?: string },
+): Promise<{ diffStat?: string, diff?: string }> {
+  const verifiedBaseSha = options?.baseSha && GIT_SHA_PATTERN.test(options.baseSha.trim())
+    ? options.baseSha.trim()
+    : undefined
+  const verifiedHeadSha = options?.headSha && GIT_SHA_PATTERN.test(options.headSha.trim())
+    ? options.headSha.trim()
+    : undefined
+
+  const ranges: string[] = []
+  if (verifiedBaseSha && verifiedHeadSha) {
+    ranges.push(`${verifiedBaseSha}...${verifiedHeadSha}`)
+  }
+  else if (verifiedHeadSha) {
+    if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
+      const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+        ? [baseRef]
+        : [`origin/${baseRef}`, baseRef]
+      for (const candidate of candidates)
+        ranges.push(`${candidate}...${verifiedHeadSha}`)
+    }
+  }
+  else if (baseRef && /^[\w./-]{1,256}$/.test(baseRef) && !baseRef.startsWith('-') && !baseRef.includes('..')) {
+    const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+      ? [baseRef]
+      : [`origin/${baseRef}`, baseRef]
+    for (const candidate of candidates)
+      ranges.push(`${candidate}...HEAD`)
+  }
+
+  for (const range of ranges) {
+    const stat = await execFileAsync('git', ['diff', '--stat', range], {
       cwd: workspaceDir,
       encoding: 'utf8',
       maxBuffer: 2 * 1024 * 1024,
     }).then(r => r.stdout, () => null)
     if (stat && stat.trim().length > 0) {
-      const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`, '--', '.', ':!dist/action.mjs'], {
+      const diff = await execFileAsync('git', ['diff', '--no-color', range, '--', '.', ':!dist/action.mjs'], {
         cwd: workspaceDir,
         encoding: 'utf8',
         maxBuffer: 8 * 1024 * 1024,

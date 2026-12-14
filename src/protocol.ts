@@ -24,6 +24,7 @@ export type ReviewVisionFit = VisionFit
 export type ReviewScopeFit = ScopeFit
 
 export const PROTOCOL_VERSION = 1 as const
+export const RELAY_CAPABILITY_ROUND_READY = 'round_ready' as const
 export const DAEMON_SUPERSEDED_CLOSE_CODE = 4009
 export const MAX_SNAPSHOT_BYTES = 25 * 1024 * 1024
 export const SNAPSHOT_TTL_MS = 15 * 60 * 1000
@@ -38,6 +39,7 @@ export const MAX_TOOL_DESCRIPTION_CHARS = 512
 export const MAX_TOOL_ARG_DESCRIPTION_CHARS = 256
 export const MAX_TOOL_ARGS_PER_DESCRIPTOR = 32
 export const MAX_TOOL_ARG_ENUM_VALUES = 32
+export const MAX_TOOL_TIMEOUT_MS = 120_000
 export const TOOL_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/
 export const TOOL_ARG_NAME_PATTERN = /^[a-z0-9][\w-]{0,63}$/i
 export const TOOL_CALL_ID_PATTERN = /^[\w.:-]{1,128}$/
@@ -46,7 +48,7 @@ export type TrustTier = 'untrusted' | 'trusted'
 export type HarnessIssueCategory = 'missing_file' | 'tool_failure' | 'credential' | 'sandbox' | 'config' | 'other'
 export type SafeOutputType = 'comment' | 'post_review' | 'reply_review_comment' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue' | 'enable_auto_merge' | 'triage_issue' | 'update_pr' | 'report_harness_issue'
 export type JobTrigger = 'pr_review' | 'issue_comment' | 'review_comment' | 'issue_opened' | 'ci_failure' | 'repair' | 'schedule' | 'post_release' | 'manual'
-export type AgentBackend = 'auto' | 'claude' | 'codex' | 'agy' | 'opencode'
+export type AgentBackend = 'auto' | 'claude' | 'codex' | 'agy' | 'opencode' | 'http'
 export type ConcreteAgentBackend = Exclude<AgentBackend, 'auto'>
 export type JobTerminalStatus = 'succeeded' | 'failed' | 'cancelled'
 export type JobState = 'queued' | 'running' | JobTerminalStatus
@@ -55,8 +57,8 @@ export const VALID_TRUST_TIERS = new Set<TrustTier>(['untrusted', 'trusted'])
 export const VALID_HARNESS_ISSUE_CATEGORIES = new Set<HarnessIssueCategory>(['missing_file', 'tool_failure', 'credential', 'sandbox', 'config', 'other'])
 export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'reply_review_comment', 'set_labels', 'propose_patch', 'create_issue', 'upsert_issue', 'enable_auto_merge', 'triage_issue', 'update_pr', 'report_harness_issue'])
 export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'review_comment', 'issue_opened', 'ci_failure', 'repair', 'schedule', 'post_release', 'manual'])
-export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode'])
-export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode'])
+export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode', 'http'])
+export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode', 'http'])
 export const VALID_MODEL_TIERS = new Set<ModelTier>(MODEL_TIERS)
 export const VALID_FINDING_SEVERITIES = new Set<ReviewFindingSeverity>(['critical', 'high', 'medium', 'low'])
 export const VALID_VISION_FITS = new Set<ReviewVisionFit>(['Aligned', 'Reconsider', 'Misaligned'])
@@ -114,6 +116,7 @@ export interface ToolDescriptor {
   readonly name: string
   readonly description: string
   readonly args?: Readonly<Record<string, ToolArgSpec>>
+  readonly timeoutMs?: number
 }
 
 export interface JobRepoContext {
@@ -305,6 +308,11 @@ export type JobEventPayload
     proposal: SafeOutputProposal
   }
   | {
+    type: 'job.round_ready'
+    round: number
+    proposalCount?: number
+  }
+  | {
     type: 'job.verify_result'
     round: number
     passed: boolean
@@ -439,6 +447,7 @@ export type RelayToDaemonFrame
     version: 1
     daemonId: string
     pool: string
+    capabilities?: string[]
   }
   | {
     _tag: 'JobAssign'
@@ -720,10 +729,18 @@ export function parseToolDescriptor(raw: unknown): Result<ToolDescriptor, TaskFa
     }
   }
 
+  let timeoutMs: number | undefined
+  if (raw.timeoutMs !== undefined) {
+    if (typeof raw.timeoutMs !== 'number' || !Number.isSafeInteger(raw.timeoutMs) || raw.timeoutMs < 1 || raw.timeoutMs > MAX_TOOL_TIMEOUT_MS)
+      return err({ _tag: 'Configuration', message: `Tool "${raw.name}" timeoutMs must be an integer between 1 and ${MAX_TOOL_TIMEOUT_MS}.` })
+    timeoutMs = raw.timeoutMs
+  }
+
   return ok({
     name: raw.name,
     description: raw.description.trim(),
     ...(args !== undefined ? { args } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   })
 }
 
@@ -864,7 +881,7 @@ export function parseDriverStatuses(raw: unknown): Result<DaemonDriverStatus[], 
     if (!isPlainObject(item))
       return err({ _tag: 'Configuration', message: 'Each driver status must be an object.' })
     if (typeof item.kind !== 'string' || !VALID_CONCRETE_BACKENDS.has(item.kind as ConcreteAgentBackend))
-      return err({ _tag: 'Configuration', message: 'Driver kind must be claude, codex, agy, or opencode.' })
+      return err({ _tag: 'Configuration', message: 'Driver kind must be claude, codex, agy, opencode, or http.' })
     if (!isNonEmptyString(item.id, 128) || typeof item.ready !== 'boolean')
       return err({ _tag: 'Configuration', message: 'Driver status requires non-empty id and boolean ready.' })
     if (item.detail !== undefined && (typeof item.detail !== 'string' || item.detail.length > 512))
@@ -1541,6 +1558,17 @@ export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, Task
       if (proposal._tag === 'Err')
         return proposal
       return ok({ type: 'job.proposal', round: raw.round, proposal: proposal.value })
+    }
+    case 'job.round_ready': {
+      if (!isPositiveInt(raw.round, 20))
+        return err({ _tag: 'Configuration', message: 'job.round_ready requires positive round.' })
+      if (raw.proposalCount !== undefined && !isNonNegativeInt(raw.proposalCount, 1000))
+        return err({ _tag: 'Configuration', message: 'job.round_ready proposalCount must be a non-negative integer.' })
+      return ok({
+        type: 'job.round_ready',
+        round: raw.round,
+        ...(raw.proposalCount !== undefined ? { proposalCount: raw.proposalCount } : {}),
+      })
     }
     case 'job.verify_result': {
       if (!isPositiveInt(raw.round, 20) || typeof raw.passed !== 'boolean' || typeof raw.outputTail !== 'string' || raw.outputTail.length > MAX_VERIFY_OUTPUT_CHARS)
