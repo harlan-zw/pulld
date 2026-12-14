@@ -1745,7 +1745,7 @@ describe('structured post_review classification in observe mode', () => {
     // 13. Label opt-in auto-merge uses mode-aware classifier relaxation instructions when classifierMode: enforce is active.
     const labelOptInEnforce = await runEnforceCase({
       rootYamlOnSecondBaseCommit: 'preset: balanced\nautoMerge: false\nclassifierMode: enforce\n',
-      prLabels: ['harlan-agent-auto-merge'],
+      prLabels: ['pulld:auto-merge'],
       omitPrompt: true,
       files: softSizeFilesWithTest,
       proposals: [
@@ -1831,7 +1831,7 @@ describe('structured post_review classification in observe mode', () => {
     const labelOptInNestedObserve = await runEnforceCase({
       rootYamlOnSecondBaseCommit: 'preset: balanced\nautoMerge: false\nclassifierMode: enforce\n',
       nestedBaseYaml: { dir: 'packages/billing', content: 'classifierMode: observe\n' },
-      prLabels: ['harlan-agent-auto-merge'],
+      prLabels: ['pulld:auto-merge'],
       omitPrompt: true,
       files: [
         { filename: 'packages/billing/charge.ts', status: 'modified', additions: 4, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' },
@@ -4056,7 +4056,7 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
             merged_at: '2026-12-07T11:00:00Z',
             head: { sha: 'sha50' },
             auto_merge: { enabled_by: { login: 'pulld[bot]' } },
-            labels: [{ name: 'harlan-agent-auto-merge' }],
+            labels: [{ name: 'pulld:auto-merge' }],
           },
           {
             number: 49,
@@ -4152,7 +4152,7 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
             merged_at: '2026-12-07T11:00:00Z',
             head: { sha: 'sha50' },
             auto_merge: { enabled_by: { login: 'pulld[bot]' } },
-            labels: [{ name: 'harlan-agent-auto-merge' }],
+            labels: [{ name: 'pulld:auto-merge' }],
           },
           {
             number: 49,
@@ -4403,7 +4403,7 @@ describe('autoMerge veto, atomic head binding, visible follow-ups, and live flee
             head: { sha: 'sha81' },
             merge_commit_sha: 'abcdef1234567890abcdef1234567890abcdef12',
             auto_merge: null,
-            labels: [{ name: 'harlan-agent-auto-merge' }],
+            labels: [{ name: 'pulld:auto-merge' }],
           },
           {
             number: 80,

@@ -7,7 +7,13 @@ name: Pulld Fleet Digest
 on:
   schedule:
     - cron: '30 22 * * *'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      repos:
+        description: Optional comma-separated owner/repo override (defaults to PULLD_FLEET_REPOS when blank).
+        required: false
+        default: ''
+        type: string
 
 concurrency:
   group: pulld-fleet-digest
@@ -37,10 +43,15 @@ jobs:
         run: pnpm install --frozen-lockfile --prod
       - name: Update pinned fleet digest issue
         env:
-          PULLD_FLEET_REPOS: ${{ vars.PULLD_FLEET_REPOS || 'harlan-zw/pulld,harlan-zw/brundlefly,harlan-zw/mdream' }}
+          PULLD_FLEET_REPOS: ${{ inputs.repos || vars.PULLD_FLEET_REPOS }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PULLD_APP_ID: ${{ vars.PULLD_APP_ID }}
           PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
           PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node --experimental-strip-types src/cli-entry.ts digest --outcomes --outcome-window-days 14 --outcome-max-pages 10
+        run: |
+          if [ -z "$PULLD_FLEET_REPOS" ]; then
+            echo '::error::Set the PULLD_FLEET_REPOS repository variable, or pass inputs.repos on workflow_dispatch.'
+            exit 1
+          fi
+          node --experimental-strip-types src/cli-entry.ts digest --outcomes --outcome-window-days 14 --outcome-max-pages 10

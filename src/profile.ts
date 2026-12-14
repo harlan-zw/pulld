@@ -34,6 +34,8 @@ export interface DaemonProfile {
   models: Partial<Record<ConcreteAgentBackend, string>>
   /** Optional host-specific paths or hostnames scrubbed from all outbound logs/proposals. */
   privateDetails: string[]
+  /** Optional offline Ed25519 white-label license key (`pulld_lic_v1.<payload>.<sig>`). */
+  licenseKey?: string
 }
 
 export interface PublisherIdentity {
@@ -188,6 +190,11 @@ export function mergeDaemonProfile(base: DaemonProfile, override?: Partial<Daemo
     concurrency: override.concurrency ?? base.concurrency,
     models: { ...base.models, ...override.models },
     privateDetails: [...new Set([...base.privateDetails, ...(override.privateDetails ?? [])])],
+    ...(override.licenseKey !== undefined
+      ? { licenseKey: override.licenseKey }
+      : base.licenseKey !== undefined
+        ? { licenseKey: base.licenseKey }
+        : {}),
   }
 }
 
@@ -290,6 +297,14 @@ export function parseDaemonProfile(raw: unknown): Result<DaemonProfile, TaskFail
     }
   }
 
+  let licenseKey: string | undefined
+  if (raw.licenseKey !== undefined) {
+    // eslint-disable-next-line no-control-regex
+    if (typeof raw.licenseKey !== 'string' || raw.licenseKey.trim().length === 0 || /[\u0000-\u001F\u007F]/.test(raw.licenseKey))
+      return err({ _tag: 'Configuration', message: 'licenseKey must be a single-line non-empty string.' })
+    licenseKey = raw.licenseKey.trim()
+  }
+
   return ok({
     globalRules: globalRules.value,
     skills: skills.value,
@@ -301,6 +316,7 @@ export function parseDaemonProfile(raw: unknown): Result<DaemonProfile, TaskFail
     concurrency,
     models,
     privateDetails: privateDetails.value,
+    ...(licenseKey !== undefined ? { licenseKey } : {}),
   })
 }
 
