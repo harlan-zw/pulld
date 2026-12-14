@@ -302,6 +302,14 @@ export async function collectEvalFixturesFromGitHub(
   const fixtures: EvalFixture[] = []
   const counts: Record<EvalFixtureLabel, number> = { reverted: 0, fix_forward: 0, incident: 0, clean: 0 }
   const includeDismissals = options.includeDismissals !== false
+  const derivedAppId = options.appAuth ? Number(options.appAuth.appId) : Number.NaN
+  const effectiveTrustOptions: TrustedStateAuthorOptions | undefined
+    = (options.trustOptions || (Number.isSafeInteger(derivedAppId) && derivedAppId > 0))
+      ? {
+          ...(Number.isSafeInteger(derivedAppId) && derivedAppId > 0 ? { appId: derivedAppId } : {}),
+          ...options.trustOptions,
+        }
+      : undefined
   const maxCommentPages = 20
   let dismissedFindings = 0
   const incompleteDismissalPrs: number[] = []
@@ -334,7 +342,7 @@ export async function collectEvalFixturesFromGitHub(
           const comment = githubObject(rawComment)
           if (!comment || typeof comment.body !== 'string')
             continue
-          if (!isTrustedStateAuthor(comment, options.trustOptions))
+          if (!isTrustedStateAuthor(comment, effectiveTrustOptions))
             continue
           trustedBodies.push(comment.body)
         }

@@ -1,5 +1,6 @@
 import type { AutomationContext, AutomationScriptReturn } from '../automation.ts'
 import type { OutcomeRecord } from '../outcomes.ts'
+import type { TrustedStateAuthorOptions } from '../publisher/types.ts'
 import { createHash } from 'node:crypto'
 import { detectFixForwardTarget, detectRevertTarget } from '../finding-scope.ts'
 import { computeDxFunnelMetrics, evaluateOutcomeCircuitBreaker, renderOutcomeHealthSection } from '../outcomes.ts'
@@ -75,7 +76,10 @@ function extractPrNumberFromIssueUrl(url: string): number | undefined {
  * Extracts trusted dismissed finding signals from GitHub issue/PR comments,
  * deduplicating by `(prNumber, fingerprint)` so repeated dismissals across different PRs are counted.
  */
-export function extractEvalDismissedSignals(rawComments: unknown): EvalDismissedSignal[] {
+export function extractEvalDismissedSignals(
+  rawComments: unknown,
+  trustOptions?: TrustedStateAuthorOptions,
+): EvalDismissedSignal[] {
   if (!Array.isArray(rawComments))
     return []
   const byPrAndFingerprint = new Map<string, EvalDismissedSignal>()
@@ -83,7 +87,7 @@ export function extractEvalDismissedSignals(rawComments: unknown): EvalDismissed
     const comment = asObj(raw)
     if (!comment || typeof comment.body !== 'string')
       continue
-    if (!isTrustedStateAuthor(comment))
+    if (!isTrustedStateAuthor(comment, trustOptions))
       continue
     const fingerprints = extractDismissedFingerprints([comment.body])
     if (fingerprints.size === 0)
@@ -334,7 +338,7 @@ export default async function evalReview(ctx: AutomationContext): Promise<Automa
     (perPage, page) => `${repoPath}/issues/comments?since=${encodeURIComponent(cutoffIso)}&sort=updated&direction=desc&per_page=${perPage}&page=${page}`,
   )
   const commentsTruncated = commentsResult.truncated
-  const dismissals = extractEvalDismissedSignals(commentsResult.items)
+  const dismissals = extractEvalDismissedSignals(commentsResult.items, ctx.trustOptions)
   const incompleteStreams = [
     ...(pullsTruncated ? ['pulls'] : []),
     ...(commentsTruncated ? ['issues/comments'] : []),

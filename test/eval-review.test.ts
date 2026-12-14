@@ -28,6 +28,7 @@ function makeStateIssue(body: string, updatedAt = new Date().toISOString()): Sta
 function makeCtx(overrides: {
   stateIssue?: StateIssueContext | null
   env?: Readonly<Record<string, string>>
+  trustOptions?: AutomationContext['trustOptions']
   ghJson: (args: readonly string[]) => Promise<unknown>
 }): AutomationContext {
   return {
@@ -36,6 +37,7 @@ function makeCtx(overrides: {
     workspaceDir: '/tmp',
     stateIssue: overrides.stateIssue ?? null,
     ...(overrides.env ? { env: overrides.env } : {}),
+    ...(overrides.trustOptions ? { trustOptions: overrides.trustOptions } : {}),
     exec: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
     gh: {
       text: async () => '',
@@ -438,5 +440,18 @@ describe('eval-review automation and dismissal-aware fixtures', () => {
         htmlUrl: 'https://github.com/acme/app/pull/55#issuecomment-1',
       },
     ])
+
+    // Custom GitHub App bot dismissals are accepted when trustOptions supplies appId/actorLogin.
+    const appSignals = extractEvalDismissedSignals([
+      {
+        user: { login: 'pulld-app[bot]' },
+        performed_via_github_app: { id: 98765 },
+        author_association: 'NONE',
+        issue_url: 'https://api.github.com/repos/acme/app/issues/56',
+        updated_at: '2026-12-12T00:00:00Z',
+        body: `<!-- pulld:dismissed:${trustedFp} -->`,
+      },
+    ], { appId: 98765, actorLogin: 'pulld-app[bot]' })
+    expect(appSignals).toHaveLength(1)
   })
 })
