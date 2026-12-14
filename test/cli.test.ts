@@ -1235,18 +1235,37 @@ describe('cli onboard command', () => {
       })
 
       let statusJsonOut = ''
+      let statusRelayPoolHeader: string | null = null
       const statusJsonCode = await runCli(['status', '--socket', socketPath, '--relay', 'https://relay.example.com', '--json'], {
         env: {},
         stdout: (c) => {
           statusJsonOut += c
         },
         stderr: () => {},
-        fetch: async () => jsonResponse({ daemons: [{ daemonId: 'cli-status-daemon', activeJobs: 0, maxConcurrency: 2, drivers: [] }], jobs: [] }),
+        fetch: async (_input, init) => {
+          statusRelayPoolHeader = new Headers(init?.headers).get('x-pulld-pool')
+          return jsonResponse({ daemons: [{ daemonId: 'cli-status-daemon', activeJobs: 0, maxConcurrency: 2, drivers: [] }], jobs: [] })
+        },
       })
       expect(statusJsonCode).toBe(0)
+      expect(statusRelayPoolHeader).toBe('laptop')
       const parsedStatus = JSON.parse(statusJsonOut) as Record<string, unknown>
       expect(parsedStatus.daemonId).toBe('cli-status-daemon')
       expect(((parsedStatus.relay as Record<string, unknown>).daemons as unknown[]).length).toBe(1)
+
+      // When local socket is offline, pulld status falls back to profile.pool / PULLD_POOL for x-pulld-pool.
+      let offlinePoolHeader: string | null = null
+      const offlineStatusCode = await runCli(['status', '--socket', join(dir, 'missing.sock'), '--json'], {
+        env: { PULLD_PROFILE: profilePath },
+        stdout: () => {},
+        stderr: () => {},
+        fetch: async (_input, init) => {
+          offlinePoolHeader = new Headers(init?.headers).get('x-pulld-pool')
+          return jsonResponse({ daemons: [], jobs: [] })
+        },
+      })
+      expect(offlineStatusCode).toBe(0)
+      expect(offlinePoolHeader).toBe('profile-pool')
     }
     finally {
       await daemon.stop('done')

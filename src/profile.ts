@@ -1,25 +1,17 @@
-import type { AgentBackend, ConcreteAgentBackend, JobSpec, JobTrigger, SafeOutputProposal } from './protocol.ts'
+import type { AgentBackend, ConcreteAgentBackend, ExecutionLane, JobSpec, SafeOutputProposal } from './protocol.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
-import { VALID_BACKENDS, VALID_CONCRETE_BACKENDS } from './protocol.ts'
+import { resolveJobLane, VALID_BACKENDS, VALID_CONCRETE_BACKENDS, VALID_EXECUTION_LANES } from './protocol.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
-export type ExecutionLane = 'review' | 'patch'
+export { resolveJobLane, VALID_EXECUTION_LANES }
+export type { ExecutionLane }
 export type DaemonMachineMode = 'laptop' | 'server'
 
-export const VALID_EXECUTION_LANES = new Set<ExecutionLane>(['review', 'patch'])
 export const VALID_DAEMON_MACHINE_MODES = new Set<DaemonMachineMode>(['laptop', 'server'])
 export const POOL_NAME_PATTERN = /^[\w.-]{1,64}$/
-
-const PATCH_LANE_TRIGGERS = new Set<JobTrigger>([
-  'schedule',
-  'manual',
-  'post_release',
-  'ci_failure',
-  'repair',
-])
 
 export interface LaneProfileConfig {
   driverOrder?: ConcreteAgentBackend[]
@@ -204,17 +196,6 @@ export function isProtectedPath(filePath: string, extraPatterns: readonly string
     const barePrefix = normalizedPattern.replace(/\/(?:\*\*)?$/, '')
     return barePrefix !== normalizedPattern && barePrefix.length > 0 && matchesGlob(normalized, barePrefix)
   })
-}
-
-export function resolveJobLane(
-  job: Pick<JobSpec, 'trustTier' | 'trigger' | 'allowedOutputs'>,
-): ExecutionLane {
-  // Hard security invariant: untrusted jobs never enter the patch lane.
-  if (job.trustTier !== 'trusted')
-    return 'review'
-  if (PATCH_LANE_TRIGGERS.has(job.trigger) || job.allowedOutputs.includes('propose_patch'))
-    return 'patch'
-  return 'review'
 }
 
 export function resolveLaneProfile(profile: DaemonProfile, lane: ExecutionLane): ResolvedLaneProfile {

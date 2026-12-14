@@ -5,6 +5,7 @@ import type {
   RelayToClientFrame,
   RelayToDaemonFrame,
 } from '../src/protocol.ts'
+import { createHmac, generateKeyPairSync } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_GITHUB_OIDC_ISSUER } from '../relay/src/oidc.ts'
@@ -288,6 +289,7 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
 
   const db = new DatabaseSync(':memory:')
   const sockets: Array<{ ws: MockSocket, tags: string[] }> = []
+  const waitUntilPromises: Array<Promise<unknown>> = []
   let alarmTs: number | null = null
 
   const ctx = {
@@ -295,6 +297,9 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
       sql: createSqlStorageAdapter(db),
       getAlarm: async () => alarmTs,
       setAlarm: async (ts: number) => { alarmTs = ts },
+    },
+    waitUntil(promise: Promise<unknown>) {
+      waitUntilPromises.push(promise)
     },
     acceptWebSocket(ws: MockSocket, tags: string[] = []) {
       sockets.push({ ws, tags })
@@ -325,6 +330,12 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
     env,
     get relay() { return relay },
     getAlarm: () => alarmTs,
+    async flushWaitUntil() {
+      while (waitUntilPromises.length > 0) {
+        const batch = waitUntilPromises.splice(0, waitUntilPromises.length)
+        await Promise.allSettled(batch)
+      }
+    },
     simulateHibernation() {
       // Instantiate a fresh BridgeRelay over the exact same SQLite DB and serialized socket attachments.
       relay = new relayModule.BridgeRelay(ctx, env)
@@ -335,14 +346,17 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
     async connectDaemon(opts: {
       daemonId?: string
       hostname?: string
+      pool?: string
       maxConcurrency?: number
+      laneLimits?: { review?: number, patch?: number }
       drivers?: Array<{ kind: 'claude' | 'codex' | 'agy' | 'opencode', id: string, ready: boolean, detail?: string, trustTiers?: Array<'trusted' | 'untrusted'> }>
       token?: string
       activeJobIds?: string[]
       activeJobTokens?: Record<string, string>
     } = {}) {
+      const wsPath = opts.pool ? `/ws/daemon?pool=${encodeURIComponent(opts.pool)}` : '/ws/daemon'
       const res = await relayModule.default.fetch(
-        new Request(`${RELAY_ORIGIN}/ws/daemon`, {
+        new Request(`${RELAY_ORIGIN}${wsPath}`, {
           method: 'GET',
           headers: { upgrade: 'websocket' },
         }),
@@ -362,6 +376,7 @@ async function createRelayHarness(envOverrides: Record<string, unknown> = {}) {
         drivers: opts.drivers ?? [{ kind: 'claude', id: 'claude-code', ready: true }],
         ...(opts.activeJobIds !== undefined ? { activeJobIds: opts.activeJobIds } : {}),
         ...(opts.activeJobTokens !== undefined ? { activeJobTokens: opts.activeJobTokens } : {}),
+        ...(opts.laneLimits !== undefined ? { laneLimits: opts.laneLimits } : {}),
       }))
 
       return {
@@ -2705,5 +2720,240 @@ describe('cloudflare DO Relay v1', () => {
       })),
     })
     expect(publicUntrustedRes.status).toBe(201)
+  })
+
+  it('rejects untrusted Plane 1 GitHub webhook jobs on PULLD_TRUSTED_ONLY_POOLS before inserting into jobs and closes the Check Run', async () => {
+    const webhookSecret = 'whsec-trusted-only-test'
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pemKey = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const checkRunPatches: Array<{ path: string, body: Record<string, unknown> }> = []
+
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      if (method === 'GET' && url.pathname.endsWith('/installation')) {
+        return new Response(JSON.stringify({ id: 999 }), { status: 200 })
+      }
+      if (method === 'POST' && /\/app\/installations\/\d+\/access_tokens$/.test(url.pathname)) {
+        return new Response(JSON.stringify({
+          token: 'ghs_inst_test',
+          expires_at: '2099-01-01T00:00:00Z',
+          permissions: { metadata: 'read', contents: 'read', issues: 'write', pull_requests: 'write', checks: 'write', statuses: 'read', actions: 'write' },
+          repositories: [{ full_name: 'harlan-zw/pulld' }],
+        }), { status: 201 })
+      }
+      if (url.pathname === '/graphql') {
+        return new Response(JSON.stringify({
+          data: {
+            repository: {
+              defaultBranchRef: { name: 'main', target: { oid: 'b'.repeat(40) } },
+            },
+          },
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname === '/app') {
+        return new Response(JSON.stringify({ id: 12345, slug: 'pulld-bot' }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/91')) {
+        return new Response(JSON.stringify({
+          number: 91,
+          state: 'open',
+          draft: false,
+          changed_files: 1,
+          title: 'Fork PR',
+          body: 'External contribution',
+          head: { sha: 'c'.repeat(40), ref: 'patch-1', repo: { full_name: 'external/pulld' } },
+          base: { sha: 'b'.repeat(40), ref: 'main', repo: { full_name: 'harlan-zw/pulld' } },
+          labels: [],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes('/compare/')) {
+        return new Response(JSON.stringify({
+          files: [{ filename: 'src/index.ts', status: 'modified', additions: 2, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' }],
+        }), { status: 200 })
+      }
+      if (method === 'GET' && (url.pathname.endsWith('/issues/91/comments') || url.pathname.endsWith('/pulls/91/reviews'))) {
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      if (method === 'GET' && url.pathname.includes('/contents/')) {
+        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/check-runs')) {
+        return new Response(JSON.stringify({ id: 77701 }), { status: 201 })
+      }
+      if (method === 'PATCH' && url.pathname.endsWith('/check-runs/77701')) {
+        checkRunPatches.push({ path: url.pathname, body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> })
+        return new Response(JSON.stringify({ id: 77701 }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    try {
+      const h = await createRelayHarness({
+        PULLD_WEBHOOK_SECRET: webhookSecret,
+        PULLD_APP_ID: '12345',
+        PULLD_APP_PRIVATE_KEY: pemKey,
+        PULLD_TRUSTED_ONLY_POOLS: 'trusted-pool',
+      })
+      const daemon = await h.connectDaemon({
+        daemonId: 'daemon-trusted-wh',
+        pool: 'trusted-pool',
+        maxConcurrency: 2,
+      })
+
+      const payload = JSON.stringify({
+        action: 'opened',
+        installation: { id: 999 },
+        repository: { full_name: 'harlan-zw/pulld', default_branch: 'main' },
+        sender: { login: 'external', type: 'User' },
+        pull_request: {
+          number: 91,
+          draft: false,
+          head: { sha: 'c'.repeat(40), repo: { full_name: 'external/pulld' } },
+          base: { ref: 'main', sha: 'b'.repeat(40), repo: { full_name: 'harlan-zw/pulld' } },
+        },
+      })
+      const sig = `sha256=${createHmac('sha256', webhookSecret).update(payload).digest('hex')}`
+      const whRes = await h.fetch('/webhooks/github?pool=trusted-pool', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': 'pull_request',
+          'x-github-delivery': 'deliv-untrusted-trusted-pool',
+          'x-hub-signature-256': sig,
+        },
+        body: payload,
+      })
+      expect(whRes.status).toBe(202)
+      await h.flushWaitUntil()
+
+      // Zero jobs inserted into SQLite and zero assignments sent to daemon.
+      const jobsCount = h.db.prepare('SELECT COUNT(*) AS count FROM jobs').get() as { count: number }
+      expect(jobsCount.count).toBe(0)
+      expect(daemon.frames().some(f => f._tag === 'JobAssign')).toBe(false)
+
+      // Created Check Run was closed cleanly as neutral.
+      expect(checkRunPatches.length).toBe(1)
+      expect(checkRunPatches[0]?.body.conclusion).toBe('neutral')
+      expect((checkRunPatches[0]?.body.output as Record<string, unknown>)?.summary).toContain('trusted-pool')
+    }
+    finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('prevents a full patch lane from starving queued review jobs via laneLimits and per-lane at_capacity backoff', async () => {
+    // 1. Proactive laneLimits advertised in DaemonHello: 1 running patch job + 1 queued patch job must NOT starve a queued review job.
+    const h1 = await createRelayHarness()
+    const daemon1 = await h1.connectDaemon({
+      daemonId: 'daemon-lane-limits',
+      maxConcurrency: 3,
+      laneLimits: { patch: 1, review: 2 },
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+
+    const submitJob = async (harness: typeof h1, spec: JobSpec) => {
+      const res = await harness.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: {
+          'authorization': `Bearer ${BRIDGE_SECRET}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(spec),
+      })
+      expect(res.status).toBe(201)
+    }
+
+    // Patch job 1 occupies the single patch slot.
+    await submitJob(h1, makeJobSpec({
+      id: 'job_patch_running',
+      trustTier: 'trusted',
+      trigger: 'repair',
+      allowedOutputs: ['propose_patch'],
+      priority: 100,
+    }))
+    // Patch job 2 has higher priority but patch lane is full -> stays queued!
+    await submitJob(h1, makeJobSpec({
+      id: 'job_patch_queued',
+      trustTier: 'trusted',
+      trigger: 'repair',
+      allowedOutputs: ['propose_patch'],
+      priority: 100,
+    }))
+    // Review job arrives with lower priority -> dispatches IMMEDIATELY because review lane has capacity!
+    await submitJob(h1, makeJobSpec({
+      id: 'job_review_unstarved',
+      trustTier: 'trusted',
+      trigger: 'pr_review',
+      allowedOutputs: ['post_review', 'comment'],
+      priority: 0,
+    }))
+
+    const assignedIds1 = daemon1.frames()
+      .filter((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')
+      .map(f => f.job.id)
+    expect(assignedIds1).toEqual(['job_patch_running', 'job_review_unstarved'])
+
+    // Completing patch job 1 immediately dispatches queued patch job 2.
+    await daemon1.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_patch_running',
+      event: { type: 'job.claimed', daemonId: 'daemon-lane-limits', backend: 'claude' },
+    })
+    await daemon1.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_patch_running',
+      event: { type: 'job.completed', status: 'succeeded' },
+    })
+    const assignedIdsAfterComplete = daemon1.frames()
+      .filter((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')
+      .map(f => f.job.id)
+    expect(assignedIdsAfterComplete).toEqual(['job_patch_running', 'job_review_unstarved', 'job_patch_queued'])
+
+    // 2. Reactive per-lane backoff: even without laneLimits, DaemonJobRejected { reason: 'at_capacity', lane: 'patch' }
+    // backs off ONLY the patch lane so a queued review job dispatches immediately!
+    const h2 = await createRelayHarness()
+    const daemon2 = await h2.connectDaemon({
+      daemonId: 'daemon-lane-backoff',
+      maxConcurrency: 3,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+    })
+
+    await submitJob(h2, makeJobSpec({
+      id: 'job_patch_active_2',
+      trustTier: 'trusted',
+      trigger: 'repair',
+      allowedOutputs: ['propose_patch'],
+    }))
+    await daemon2.send({
+      _tag: 'DaemonEvent',
+      jobId: 'job_patch_active_2',
+      event: { type: 'job.claimed', daemonId: 'daemon-lane-backoff', backend: 'claude' },
+    })
+    await submitJob(h2, makeJobSpec({
+      id: 'job_patch_rejected_2',
+      trustTier: 'trusted',
+      trigger: 'repair',
+      allowedOutputs: ['propose_patch'],
+    }))
+    // Daemon rejects the second patch job with lane: 'patch' (lane at capacity).
+    await daemon2.send({
+      _tag: 'DaemonJobRejected',
+      jobId: 'job_patch_rejected_2',
+      reason: 'at_capacity',
+      lane: 'patch',
+    })
+
+    // Now submit a review job: must dispatch immediately instead of waiting on patch backoff!
+    await submitJob(h2, makeJobSpec({
+      id: 'job_review_during_patch_backoff',
+      trustTier: 'trusted',
+      trigger: 'pr_review',
+      allowedOutputs: ['post_review', 'comment'],
+    }))
+    const assignedIds2 = daemon2.frames()
+      .filter((f): f is Extract<RelayToDaemonFrame, { _tag: 'JobAssign' }> => f._tag === 'JobAssign')
+      .map(f => f.job.id)
+    expect(assignedIds2).toContain('job_review_during_patch_backoff')
   })
 })

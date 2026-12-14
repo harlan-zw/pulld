@@ -14,6 +14,7 @@ import type {
   OnboardRepoOptions,
   OnboardRepoResult,
 } from './onboard.ts'
+import type { DaemonProfile } from './profile.ts'
 import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, ToolDescriptor } from './protocol.ts'
 import type { SandboxBackend } from './sandbox.ts'
 import type { AnyPulldTool, PulldToolProcessRunner, PulldToolRegistry } from './tools.ts'
@@ -127,10 +128,15 @@ function resolveDefaultControlSocketPath(env: NodeJS.ProcessEnv): string {
   return join(resolveDefaultStateDir(env), 'control.sock')
 }
 
-async function loadFallbackProfileRelayUrl(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+async function loadFallbackProfile(env: NodeJS.ProcessEnv): Promise<DaemonProfile | undefined> {
   const profilePath = env.PULLD_PROFILE?.trim() || resolveDefaultProfilePath(env)
   const loaded = await loadDaemonProfile(profilePath)
-  return loaded._tag === 'Ok' ? loaded.value.relayUrl : undefined
+  return loaded._tag === 'Ok' ? loaded.value : undefined
+}
+
+async function loadFallbackProfileRelayUrl(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const profile = await loadFallbackProfile(env)
+  return profile?.relayUrl
 }
 
 function formatDurationShort(totalSeconds: number): string {
@@ -1053,10 +1059,10 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         return emitError(localRes.error, command.json)
 
       const localStatus = localRes !== null ? (localRes.value as unknown as DaemonControlStatus) : null
-      const fallbackRelayUrl = (!command.relayUrl && !env.PULLD_RELAY_URL)
-        ? await loadFallbackProfileRelayUrl(env)
-        : undefined
-      const rawRelayCandidate = (command.relayUrl ?? env.PULLD_RELAY_URL ?? fallbackRelayUrl ?? '').trim()
+      const needsFallbackProfile = (!command.relayUrl && !env.PULLD_RELAY_URL) || (!localStatus?.pool?.trim() && !env.PULLD_POOL?.trim())
+      const fallbackProfile = needsFallbackProfile ? await loadFallbackProfile(env) : undefined
+      const rawRelayCandidate = (command.relayUrl ?? env.PULLD_RELAY_URL ?? fallbackProfile?.relayUrl ?? '').trim()
+      const effectivePool = (localStatus?.pool?.trim() || env.PULLD_POOL?.trim() || fallbackProfile?.pool?.trim() || undefined)
 
       let relayInfo: { daemons: DaemonStatus[], jobs: JobSummary[], error?: string } | undefined
       if (rawRelayCandidate) {
@@ -1072,6 +1078,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
             headers: {
               accept: 'application/json',
               ...(token ? { authorization: `Bearer ${token}` } : {}),
+              ...(effectivePool ? { 'x-pulld-pool': effectivePool } : {}),
             },
           })).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'Failed to reach relay /v1/ps.' }))
           if (response._tag === 'Err') {

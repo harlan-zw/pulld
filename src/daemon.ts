@@ -1577,7 +1577,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     }
 
     if (laneProfile.minPriorityWhenDegraded !== undefined) {
-      const primaryDriver = laneProfile.driverOrder[0]
+      const primaryDriver = job.backend !== 'auto'
+        ? job.backend
+        : orderedCandidateIds(laneProfile.driverOrder, hasExplicitLaneDriverOrder)[0]
       const jobPriority = job.priority ?? 0
       if (primaryDriver !== undefined && getCooldownUntil(primaryDriver, now()) !== undefined && jobPriority < laneProfile.minPriorityWhenDegraded) {
         const message = `[pulld:deferred:degraded_priority] Deferred while primary provider is rate-limited (priority ${jobPriority} < ${laneProfile.minPriorityWhenDegraded}).`
@@ -1594,7 +1596,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
     if (activeByLane[lane] >= laneProfile.maxConcurrency) {
       log(`Rejecting job ${job.id}: ${lane} lane is at capacity (${activeByLane[lane]}/${laneProfile.maxConcurrency}).`)
-      sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'at_capacity' })
+      sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'at_capacity', lane })
       return
     }
 
@@ -2380,6 +2382,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           if (pendingFrame._tag === 'DaemonEvent' && pendingFrame.assignmentToken && !reportedActiveJobTokens[pendingFrame.jobId])
             reportedActiveJobTokens[pendingFrame.jobId] = pendingFrame.assignmentToken
         }
+        const laneLimits = effectiveProfile.lanes !== undefined
+          ? {
+              review: resolveLaneProfile(effectiveProfile, 'review').maxConcurrency,
+              patch: resolveLaneProfile(effectiveProfile, 'patch').maxConcurrency,
+            }
+          : undefined
         sendFrame({
           _tag: 'DaemonHello',
           version: PROTOCOL_VERSION,
@@ -2392,6 +2400,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           activeJobIds: reportedActiveJobIds,
           ...(Object.keys(reportedActiveJobTokens).length > 0 ? { activeJobTokens: reportedActiveJobTokens } : {}),
           ...(draining ? { draining: true } : {}),
+          ...(laneLimits !== undefined ? { laneLimits } : {}),
         })
         helloSent = true
         flushPendingOutboundFrames()

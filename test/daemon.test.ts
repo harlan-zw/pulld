@@ -3728,6 +3728,10 @@ describe('startPulldDaemon', () => {
       const ws = sockets[0]!
       ws.open()
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      const helloFrame = ws.sentFrames.find(
+        (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonHello' }> => f._tag === 'DaemonHello',
+      )!
+      expect(helloFrame.laneLimits).toEqual({ review: 2, patch: 1 })
 
       // Start patch job 1 (occupies patch lane's 1 slot).
       ws.receiveFromRelay({
@@ -3743,7 +3747,7 @@ describe('startPulldDaemon', () => {
       })
       await waitFor(() => runs.some(r => r.jobId === 'job-patch-1'))
 
-      // Second patch job gets clean DaemonJobRejected at_capacity (requeues in relay without failing).
+      // Second patch job gets clean DaemonJobRejected at_capacity with lane: 'patch' (requeues without starving review lane).
       ws.receiveFromRelay({
         _tag: 'JobAssign',
         job: makeJob({
@@ -3756,7 +3760,7 @@ describe('startPulldDaemon', () => {
         }),
       })
       await waitFor(() => ws.sentFrames.some(
-        f => f._tag === 'DaemonJobRejected' && f.jobId === 'job-patch-2' && f.reason === 'at_capacity',
+        f => f._tag === 'DaemonJobRejected' && f.jobId === 'job-patch-2' && f.reason === 'at_capacity' && f.lane === 'patch',
       ))
 
       // Concurrent review job STILL runs on codex with review lane model!
@@ -4026,6 +4030,23 @@ describe('startPulldDaemon', () => {
           f => f._tag === 'DaemonEvent' && f.jobId === 'job-degraded-high' && f.event.type === 'job.completed',
         ))
         expect(executedJobs).toContain('job-degraded-high:codex')
+
+        // Explicit backend: 'codex' job is NOT deferred by claude cooldown (codex is healthy).
+        ws2.receiveFromRelay({
+          _tag: 'JobAssign',
+          job: makeJob({
+            id: 'job-degraded-explicit-codex',
+            trigger: 'pr_review',
+            backend: 'codex',
+            priority: 0,
+            allowedOutputs: ['comment'],
+            limits: { timeoutSec: 30, maxVerifyRounds: 0 },
+          }),
+        })
+        await waitFor(() => ws2.sentFrames.some(
+          f => f._tag === 'DaemonEvent' && f.jobId === 'job-degraded-explicit-codex' && f.event.type === 'job.completed',
+        ))
+        expect(executedJobs).toContain('job-degraded-explicit-codex:codex')
       }
       finally {
         await handle2.stop('done')
