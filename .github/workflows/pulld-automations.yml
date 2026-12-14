@@ -1,4 +1,4 @@
-name: Pulld Automations
+name: Pulld Monitors
 
 on:
   schedule:
@@ -6,17 +6,18 @@ on:
   workflow_dispatch:
     inputs:
       routine:
-        description: Automation routine to run.
+        description: Monitor to run.
         required: false
         default: ci-review
         type: choice
         options:
           - ci-review
           - dependency-updates
-          - stale-prs
+          - eval-review
+          - security-audit
 
 concurrency:
-  group: pulld-automations-${{ inputs.routine || 'ci-review' }}
+  group: pulld-monitors-${{ inputs.routine || 'ci-review' }}
   cancel-in-progress: false
 
 permissions:
@@ -25,15 +26,16 @@ permissions:
   pull-requests: write
   issues: write
   actions: read
+  security-events: read
 
 jobs:
-  automation:
+  monitor:
     if: ${{ vars.PULLD_RELAY_URL != '' }}
-    uses: ./.github/workflows/automations.yml
+    uses: ./.github/workflows/monitors.yml
     secrets: inherit
     with:
       relay-url: ${{ vars.PULLD_RELAY_URL }}
-      routine: ${{ inputs.routine || 'ci-review' }}
+      monitor: ${{ inputs.routine || 'ci-review' }}
       verify: pnpm check
       priority: -10
       allowed-outputs: propose_patch,upsert_issue,comment
