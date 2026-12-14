@@ -224,6 +224,7 @@ export function buildGitHubAppManifest(options: BuildGitHubAppManifestOptions): 
         issues: 'write',
         checks: 'write',
         statuses: 'read',
+        actions: 'write',
         metadata: 'read',
       }
     : {
@@ -231,6 +232,7 @@ export function buildGitHubAppManifest(options: BuildGitHubAppManifestOptions): 
         pull_requests: 'write',
         issues: 'write',
         checks: 'write',
+        statuses: 'read',
         metadata: 'read',
       }
 
@@ -249,6 +251,7 @@ export function buildGitHubAppManifest(options: BuildGitHubAppManifestOptions): 
       'pull_request_review_comment',
       'issues',
       'check_run',
+      'check_suite',
     ],
     default_permissions: permissions,
   })
@@ -906,14 +909,22 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     })
   }
 
-  // 2. Installed local drivers
+  // 2. OS sandbox readiness (checked before drivers so sandboxed provider auth matches execution)
+  const sandboxResult = options.checkSandbox
+    ? options.checkSandbox()
+    : defaultCheckSandbox(platform, env)
+
+  // 3. Installed local drivers
   const profilePath = options.profilePath
     ?? env.PULLD_PROFILE
     ?? (env.XDG_CONFIG_HOME?.trim()
       ? join(env.XDG_CONFIG_HOME.trim(), 'pulld', 'profile.yaml')
       : join(env.HOME?.trim() || homedir(), '.config', 'pulld', 'profile.yaml'))
   const agyExplicitlyConfigured = await isAgyExplicitlyConfiguredInProfile(profilePath)
-  const drivers = options.drivers ?? createDefaultDrivers({ env })
+  const drivers = options.drivers ?? createDefaultDrivers({
+    env,
+    sandboxed: sandboxResult.status === 'pass',
+  })
   const rawStatuses = await probeAllDrivers(drivers)
   const visibleDrivers = filterVisibleDriverStatuses(rawStatuses, { agyExplicitlyConfigured })
   const readyDrivers = visibleDrivers.filter(d => d.ready)
@@ -935,10 +946,6 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     })
   }
 
-  // 3. OS sandbox readiness
-  const sandboxResult = options.checkSandbox
-    ? options.checkSandbox()
-    : defaultCheckSandbox(platform, env)
   checks.push({
     id: 'sandbox',
     label: 'OS sandbox',

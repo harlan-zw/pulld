@@ -19,10 +19,11 @@ import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment } from './action/router.ts'
 import {
   buildDriverSystemPrompt,
@@ -36,7 +37,7 @@ import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './git
 import { resolvePulldLicense } from './license.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
-import { isPresetBucket, resolveReviewPolicy } from './presets/policy.ts'
+import { isPresetBucket } from './presets/policy.ts'
 import {
   assessPullRequest,
   hasAdvisoryFindingRisk,
@@ -60,7 +61,7 @@ import {
 import { prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
-import { err, ok } from './types.ts'
+import { err, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -77,6 +78,7 @@ const MAX_PR_FILES_PAGES = 30
 const PR_FILES_PAGE_SIZE = 100
 const COMMIT_SHA_40_PATTERN = /^[0-9a-f]{40}$/i
 const TRUSTED_RULE_FILES = ['REVIEW.md', 'AGENTS.md', 'CLAUDE.md', 'VISION.md', 'GLOSSARY.md'] as const
+const ROOT_TRUSTED_RULE_SET = new Set<string>(TRUSTED_RULE_FILES)
 
 const CREDENTIAL_FILE_EXTENSIONS = new Set([
   '.pem',
@@ -823,10 +825,10 @@ async function fetchPrCiStatusViaGh(
   repository: string,
   baseRef: string | undefined,
   headSha: string,
+  mergeCommitSha?: string,
 ): Promise<CiEvidenceStatus> {
-  const encodedHead = encodeURIComponent(headSha)
-
-  const readCheckRuns = async (): Promise<{ checkRuns: HeadCheckRunInput[], complete: boolean }> => {
+  const readCheckRuns = async (commitSha: string): Promise<{ checkRuns: HeadCheckRunInput[], complete: boolean }> => {
+    const encodedCommit = encodeURIComponent(commitSha)
     const checkRuns: HeadCheckRunInput[] = []
     let complete = true
     let totalRawRuns = 0
@@ -834,7 +836,7 @@ async function fetchPrCiStatusViaGh(
     let lastPageCount = 0
 
     for (let page = 1; page <= MAX_CI_API_PAGES; page++) {
-      const url = `repos/${repository}/commits/${encodedHead}/check-runs?per_page=${CI_API_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
+      const url = `repos/${repository}/commits/${encodedCommit}/check-runs?per_page=${CI_API_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
       const res = await safeExec(execFn, 'gh', ['api', url], { cwd })
       if (res._tag === 'Err' || res.value.exitCode !== 0) {
         complete = false
@@ -885,7 +887,8 @@ async function fetchPrCiStatusViaGh(
     return { checkRuns, complete }
   }
 
-  const readCommitStatuses = async (): Promise<{ commitStatuses: HeadCommitStatusInput[], complete: boolean }> => {
+  const readCommitStatuses = async (commitSha: string): Promise<{ commitStatuses: HeadCommitStatusInput[], complete: boolean }> => {
+    const encodedCommit = encodeURIComponent(commitSha)
     const commitStatuses: HeadCommitStatusInput[] = []
     let complete = true
     let totalRawStatuses = 0
@@ -893,7 +896,7 @@ async function fetchPrCiStatusViaGh(
     let lastPageCount = 0
 
     for (let page = 1; page <= MAX_CI_API_PAGES; page++) {
-      const url = `repos/${repository}/commits/${encodedHead}/status?per_page=${CI_API_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
+      const url = `repos/${repository}/commits/${encodedCommit}/status?per_page=${CI_API_PAGE_SIZE}${page > 1 ? `&page=${page}` : ''}`
       const res = await safeExec(execFn, 'gh', ['api', url], { cwd })
       if (res._tag === 'Err' || res.value.exitCode !== 0) {
         complete = false
@@ -938,26 +941,128 @@ async function fetchPrCiStatusViaGh(
     return { commitStatuses, complete }
   }
 
-  const [requiredContexts, checkRunsRead, statusesRead] = await Promise.all([
+  const readCommitEvidence = async (commitSha: string): Promise<{
+    checkRuns: HeadCheckRunInput[]
+    commitStatuses: HeadCommitStatusInput[]
+    readComplete: boolean
+  }> => {
+    const [checkRunsRead, statusesRead] = await Promise.all([
+      readCheckRuns(commitSha),
+      readCommitStatuses(commitSha),
+    ])
+    return {
+      checkRuns: checkRunsRead.checkRuns,
+      commitStatuses: statusesRead.commitStatuses,
+      readComplete: checkRunsRead.complete && statusesRead.complete,
+    }
+  }
+
+  const validMergeSha = mergeCommitSha && COMMIT_SHA_40_PATTERN.test(mergeCommitSha.trim())
+    ? mergeCommitSha.trim()
+    : undefined
+  const hasDistinctMergeSha = validMergeSha !== undefined
+    && validMergeSha.toLowerCase() !== headSha.trim().toLowerCase()
+
+  const [requiredContexts, headEvidence, mergeEvidence] = await Promise.all([
     fetchRequiredContextsViaGh(execFn, cwd, repository, baseRef),
-    readCheckRuns(),
-    readCommitStatuses(),
+    readCommitEvidence(headSha),
+    hasDistinctMergeSha ? readCommitEvidence(validMergeSha) : Promise.resolve(undefined),
   ])
 
-  const readComplete = checkRunsRead.complete && statusesRead.complete
+  // Match the shared test-merge CI gate (review-labels.ts / relay webhook.ts):
+  // select `merge_commit_sha` whenever it carries CI evidence of its own, and evaluate every
+  // required context strictly on that single revision.
+  const mergeHasEvidence = mergeEvidence !== undefined
+    && (mergeEvidence.checkRuns.length > 0 || mergeEvidence.commitStatuses.length > 0)
+  const chosenEvidence = mergeHasEvidence ? mergeEvidence : headEvidence
+  const readComplete = headEvidence.readComplete && (mergeEvidence?.readComplete ?? true)
+
   const assessment = computeHeadCiAssessment({
-    checkRuns: checkRunsRead.checkRuns,
-    commitStatuses: statusesRead.commitStatuses,
+    checkRuns: chosenEvidence.checkRuns,
+    commitStatuses: chosenEvidence.commitStatuses,
     requiredContexts,
     excludePulld: false,
   })
   if (assessment.status === 'failed')
     return 'failing'
-  if (!readComplete || requiredContexts._tag === 'Unknown')
+  // Without a valid GitHub test-merge commit, Ready cannot be proven even if head.sha passed.
+  if (!validMergeSha || !readComplete || requiredContexts._tag === 'Unknown')
     return 'missing'
   if (assessment.status === 'passed')
     return 'passing'
   return 'pending'
+}
+
+function isRepoPulldConfigPath(relPath: string): boolean {
+  return relPath === '.pulld.yaml' || relPath.endsWith('/.pulld.yaml')
+}
+
+/**
+ * Stages only git-tracked regular files (excluding untracked, gitignored, symlinked,
+ * credential, and working-tree rule/policy files) into a clean directory before snapshot packing.
+ */
+export async function stageTrackedLocalWorkspace(options: {
+  cwd: string
+  stagingDir: string
+  rules: readonly { name: string, content: string }[]
+  exec?: OnboardExecFn
+}): Promise<Result<{ stagedFiles: number, skippedCredentialPaths: string[] }, TaskFailure>> {
+  const execFn = options.exec ?? defaultLocalExec
+  const listed = await safeExec(execFn, 'git', ['ls-files', '-z'], { cwd: options.cwd })
+  if (listed._tag === 'Err')
+    return listed
+  if (listed.value.exitCode !== 0 || isOutputTruncated(listed.value)) {
+    return err({
+      _tag: 'Permanent',
+      message: 'Failed to enumerate git-tracked files for local review snapshot.',
+    })
+  }
+
+  const realWorkspaceRoot = await realpath(options.cwd).catch(() => resolve(options.cwd))
+  const rootPrefix = realWorkspaceRoot.endsWith(sep) ? realWorkspaceRoot : `${realWorkspaceRoot}${sep}`
+  const skippedCredentialPaths: string[] = []
+  let stagedFiles = 0
+
+  for (const rawEntry of listed.value.stdout.split('\0')) {
+    if (!rawEntry)
+      continue
+    const relPath = rawEntry.replace(/\\/g, '/').replace(/^\/+/, '')
+    if (!relPath || relPath.includes('\0'))
+      continue
+    const segments = relPath.split('/')
+    if (segments.some(seg => seg === '' || seg === '.' || seg === '..' || seg === '.git'))
+      continue
+    // Never stage working-tree copies of repo policy or root rule files; base-pinned copies are written below.
+    if (isRepoPulldConfigPath(relPath) || ROOT_TRUSTED_RULE_SET.has(relPath))
+      continue
+    if (isSensitiveCredentialPath(relPath)) {
+      skippedCredentialPaths.push(relPath)
+      continue
+    }
+
+    const fullPath = resolve(options.cwd, relPath)
+    const info = await lstat(fullPath).catch(() => null)
+    if (!info || info.isSymbolicLink() || !info.isFile())
+      continue
+
+    const realFilePath = await realpath(fullPath).catch(() => null)
+    if (!realFilePath || !realFilePath.startsWith(rootPrefix))
+      continue
+
+    const destPath = join(options.stagingDir, relPath)
+    await mkdir(dirname(destPath), { recursive: true })
+    await copyFile(realFilePath, destPath)
+    stagedFiles++
+  }
+
+  for (const rule of options.rules) {
+    const dest = join(options.stagingDir, rule.name)
+    await mkdir(dirname(dest), { recursive: true })
+    await writeFile(dest, rule.content, 'utf8')
+    stagedFiles++
+  }
+
+  return ok({ stagedFiles, skippedCredentialPaths })
 }
 
 async function packMinimalStrippedArchive(input: {
@@ -1211,6 +1316,9 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let baseSha: string | undefined
   let policyBaseSha: string | undefined
   let headSha: string | undefined
+  let mergeCommitSha: string | undefined
+  let prDraft = false
+  let prHasMergeConflicts = false
   let prTitle: string | undefined
   let prBody: string | undefined
   let isFork = false
@@ -1324,6 +1432,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     // Always use the PR's actual target branch ref from GitHub for CI requirements and metadata.
     baseRef = prBaseRef
     isFork = derivePullRequestIsFork(prObj, repository)
+    prDraft = prObj?.draft === true
+    prHasMergeConflicts = typeof prObj?.mergeable_state === 'string'
+      && prObj.mergeable_state.trim().toLowerCase() === 'dirty'
+    const rawInitialMergeSha = typeof prObj?.merge_commit_sha === 'string' ? prObj.merge_commit_sha.trim() : ''
+    mergeCommitSha = COMMIT_SHA_40_PATTERN.test(rawInitialMergeSha) ? rawInitialMergeSha : undefined
     baseSha = typeof baseObj?.sha === 'string' ? baseObj.sha.trim() : undefined
     headSha = typeof headObj?.sha === 'string' ? headObj.sha.trim() : undefined
     if (!baseSha || !COMMIT_SHA_40_PATTERN.test(baseSha) || !headSha || !COMMIT_SHA_40_PATTERN.test(headSha)) {
@@ -1383,7 +1496,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     hasBinaryFiles = hasGitHubPullRequestBinaryFile(rawFiles)
       || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
     targetLabel = `${repository}#${prNumber}`
-    ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha)
+    ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, baseRef, headSha, mergeCommitSha)
     readBaseFile = createGhCommitFileReader(execFn, cwd, repository, baseSha)
     policyBaseSha = baseSha
   }
@@ -1481,21 +1594,40 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     readBaseFile = createGitCommitFileReader(execFn, cwd, policyBaseSha)
   }
 
-  // Load root + nested `.pulld.yaml` strictly from the pinned base commit SHA (never mutable working tree).
-  const touchedPaths = files.flatMap(file => [file.path, ...(file.previousFilename ? [file.previousFilename] : [])])
-  const configRes = await loadEffectiveRepoPulldConfigFromReader(touchedPaths, readBaseFile)
-  if (configRes._tag === 'Err')
-    return configRes
-  let repoConfig = configRes.value
+  // Validate optional --preset (applied strictly as a default when base .pulld.yaml omits `preset`,
+  // preserving every explicit base-branch policy requirement).
+  let defaultPreset: PresetBucket | undefined
   if (options.preset) {
     const trimmedPreset = options.preset.trim()
     if (!isPresetBucket(trimmedPreset))
       return err({ _tag: 'Configuration', message: `Unsupported preset "${options.preset}". Use strict, balanced, frugal, or rapid.` })
-    const policyRes = resolveReviewPolicy({ preset: trimmedPreset })
-    if (policyRes._tag === 'Err')
-      return policyRes
-    repoConfig = { ...repoConfig, policy: policyRes.value }
+    defaultPreset = trimmedPreset
   }
+
+  const readPolicyLayer: PolicyFileReader = async (relativePath) => {
+    const res = await readBaseFile(relativePath)
+    if (res._tag === 'Err' || !defaultPreset || relativePath !== '.pulld.yaml')
+      return res
+    if (res.value === null || res.value.trim().length === 0)
+      return ok(`preset: ${defaultPreset}\n`)
+    let parsed: unknown
+    try {
+      parsed = parseYaml(res.value)
+    }
+    catch {
+      return res
+    }
+    if (!isPlainObject(parsed) || parsed.preset !== undefined)
+      return res
+    return ok(stringifyYaml({ preset: defaultPreset, ...parsed }))
+  }
+
+  // Load root + nested `.pulld.yaml` strictly from the pinned base commit SHA (never mutable working tree).
+  const touchedPaths = files.flatMap(file => [file.path, ...(file.previousFilename ? [file.previousFilename] : [])])
+  const configRes = await loadEffectiveRepoPulldConfigFromReader(touchedPaths, readPolicyLayer)
+  if (configRes._tag === 'Err')
+    return configRes
+  const repoConfig = configRes.value
 
   if (diffText.trim().length === 0) {
     return ok({
@@ -1551,6 +1683,18 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   // Strip credential/private-key diff hunks and redact secrets BEFORE building prompts or snapshots.
   const { sanitizedDiff, omittedPaths } = stripCredentialDiffHunks(diffText)
+  const credentialTouchedPaths = new Set<string>(omittedPaths)
+  for (const file of files) {
+    if (isSensitiveCredentialPath(file.path))
+      credentialTouchedPaths.add(file.path)
+    if (file.previousFilename && isSensitiveCredentialPath(file.previousFilename))
+      credentialTouchedPaths.add(file.previousFilename)
+  }
+  if (credentialTouchedPaths.size > 0) {
+    const omittedList = [...credentialTouchedPaths]
+    changeDataIncompleteReason ??= `Credential filtering omitted ${omittedList.length} changed ${omittedList.length === 1 ? 'file' : 'files'} from review (${omittedList.slice(0, 3).join(', ')}).`
+  }
+
   const safeDiffText = omittedPaths.length > 0 && sanitizedDiff.trim().length === 0
     ? '# Credential file hunks omitted from review diff for security.\n'
     : redactSecrets(sanitizedDiff, { privateDetails })
@@ -1588,16 +1732,43 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     diffText: safeDiffText,
   })
 
-  // Select ready local agent driver.
-  const drivers = options.drivers ?? createDefaultDrivers({ env })
+  // Probe OS sandbox availability BEFORE driver selection so sandbox-compatible auth checks
+  // match the actual wrapped execution environment (never selecting host-only OAuth logins in bwrap).
+  const bwrapAvailable = options.bwrapAvailable !== undefined
+    ? options.bwrapAvailable
+    : await probeBwrapAvailable()
+  if (!bwrapAvailable && options.unsafeNoSandbox !== true) {
+    return err({
+      _tag: 'Configuration',
+      message: 'Bubblewrap (bwrap) is required to isolate untrusted local reviews. Install Bubblewrap, or pass --unsafe-no-sandbox to run without OS isolation.',
+    })
+  }
+
+  // Select ready local agent driver using sandbox-aware authentication probes.
+  const drivers = options.drivers ?? createDefaultDrivers({
+    env,
+    ...(profile ? { profile } : {}),
+    sandboxed: bwrapAvailable,
+  })
   const statuses = await probeAllDrivers(drivers, options.signal)
   const requestedDriver = options.driver ?? repoConfig.agent ?? profile?.defaultAgent ?? 'auto'
-  const driverOrder = profile?.driverOrder ?? ['claude', 'codex', 'opencode', 'agy']
+  const driverOrder = profile?.driverOrder ?? ['claude', 'codex', 'opencode', 'agy', 'http']
   const selectedDriver = selectReadyDriver(drivers, statuses, requestedDriver, driverOrder)
   if (!selectedDriver) {
+    const requestedStatus = requestedDriver !== 'auto'
+      ? statuses.find(status => status.kind === requestedDriver)
+      : undefined
+    const detailSuffix = requestedStatus?.detail
+      ? ` (${requestedStatus.detail})`
+      : (() => {
+          const sandboxHints = statuses
+            .filter(status => !status.ready && status.detail && /sandbox|API_KEY/i.test(status.detail))
+            .map(status => `${status.kind}: ${status.detail}`)
+          return sandboxHints.length > 0 ? ` (${sandboxHints.join('; ')})` : ''
+        })()
     const requestedNote = requestedDriver === 'auto'
-      ? 'No signed-in local agent provider found (claude, codex, or opencode).'
-      : `Requested agent provider "${requestedDriver}" is not installed or signed in.`
+      ? `No signed-in local agent provider found (claude, codex, or opencode)${detailSuffix}.`
+      : `Requested agent provider "${requestedDriver}" is not ready${detailSuffix}.`
     return err({
       _tag: 'Configuration',
       message: `${requestedNote} Run "pulld doctor" to check local setup.`,
@@ -1641,20 +1812,50 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   let snapshotArchive: Buffer
   if (isLocalBranchReview && options.exec === undefined) {
-    const builtSnapshot = await buildStrippedSnapshot({
-      workspaceDir: cwd,
-      baseRef: policyBaseSha ?? baseSha,
-      contextJson,
-      extraFiles: { '.pulld-diff.patch': safeDiffText },
-    })
-    if (builtSnapshot._tag === 'Ok') {
-      snapshotArchive = builtSnapshot.value.archive
+    const trackedTempRoot = await mkdtemp(join(tmpdir(), 'pulld-local-tracked-'))
+    const trackedStagingDir = join(trackedTempRoot, 'workspace')
+    try {
+      await mkdir(trackedStagingDir, { recursive: true })
+      const staged = await stageTrackedLocalWorkspace({
+        cwd,
+        stagingDir: trackedStagingDir,
+        rules: safeRules,
+        exec: execFn,
+      })
+      if (staged._tag === 'Ok') {
+        const builtSnapshot = await buildStrippedSnapshot({
+          workspaceDir: trackedStagingDir,
+          contextJson,
+          extraFiles: { '.pulld-diff.patch': safeDiffText },
+        })
+        if (builtSnapshot._tag === 'Ok') {
+          const touchedSet = new Set(touchedPaths.map(p => p.replace(/\\/g, '/').replace(/^\.\//, '')))
+          const strippedChangedCreds = builtSnapshot.value.strippedFiles.filter(
+            p => touchedSet.has(p) && isSensitiveCredentialPath(p),
+          )
+          if (strippedChangedCreds.length > 0) {
+            changeDataIncompleteReason ??= `Credential filtering omitted ${strippedChangedCreds.length} changed ${strippedChangedCreds.length === 1 ? 'file' : 'files'} from review (${strippedChangedCreds.slice(0, 3).join(', ')}).`
+          }
+          snapshotArchive = builtSnapshot.value.archive
+        }
+        else {
+          const minimal = await packMinimalStrippedArchive({ contextJson, diffText: safeDiffText, rules: safeRules })
+          if (minimal._tag === 'Err')
+            return minimal
+          snapshotArchive = minimal.value
+        }
+      }
+      else {
+        const minimal = await packMinimalStrippedArchive({ contextJson, diffText: safeDiffText, rules: safeRules })
+        if (minimal._tag === 'Err')
+          return minimal
+        snapshotArchive = minimal.value
+      }
     }
-    else {
-      const minimal = await packMinimalStrippedArchive({ contextJson, diffText: safeDiffText, rules: safeRules })
-      if (minimal._tag === 'Err')
-        return minimal
-      snapshotArchive = minimal.value
+    finally {
+      await rm(trackedTempRoot, { recursive: true, force: true }).catch(() => {
+        // Best-effort cleanup of tracked workspace staging dir.
+      })
     }
   }
   else {
@@ -1663,10 +1864,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       return minimal
     snapshotArchive = minimal.value
   }
-
-  const bwrapAvailable = options.bwrapAvailable !== undefined
-    ? options.bwrapAvailable
-    : await probeBwrapAvailable()
 
   const sandboxRes = await prepareJobSandbox({
     job: jobSpec,
@@ -1873,6 +2070,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         classification: reviewClassification,
         mode: effectiveClassifierMode,
         ...(hasBinaryFiles ? { hasBinaryFiles: true } : {}),
+        ...(prHasMergeConflicts ? { hasMergeConflicts: true } : {}),
         ...(changeDataIncompleteReason ? { binaryStatusUnknown: true } : {}),
         findings,
         hasExplicitFindings: rawPostReview.findings !== undefined,
@@ -1960,6 +2158,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
         const liveBaseRef = typeof githubObject(livePrObj.base)?.ref === 'string'
           ? String(githubObject(livePrObj.base)?.ref).trim()
           : ''
+        const rawLiveMergeSha = typeof livePrObj.merge_commit_sha === 'string'
+          ? livePrObj.merge_commit_sha.trim()
+          : ''
+        const liveMergeSha = COMMIT_SHA_40_PATTERN.test(rawLiveMergeSha) ? rawLiveMergeSha : undefined
+        const liveDraft = livePrObj.draft === true
+        const liveHasMergeConflicts = typeof livePrObj.mergeable_state === 'string'
+          && livePrObj.mergeable_state.trim().toLowerCase() === 'dirty'
+
         if (livePrObj.state !== 'open') {
           if (options.post) {
             return err({
@@ -1996,10 +2202,23 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
           }
           stalePrReason = `PR #${prNumber} base branch changed from ${baseRef} to ${liveBaseRef} during review.`
         }
+        else if (mergeCommitSha && liveMergeSha?.toLowerCase() !== mergeCommitSha.toLowerCase()) {
+          if (options.post) {
+            return err({
+              _tag: 'Authorization',
+              message: `Refusing to post stale review to PR #${prNumber}: test-merge commit moved from ${mergeCommitSha.slice(0, 7)} to ${liveMergeSha ? liveMergeSha.slice(0, 7) : 'unavailable'}. Re-run pulld review.`,
+            })
+          }
+          stalePrReason = `PR #${prNumber} test-merge commit moved from ${mergeCommitSha.slice(0, 7)} to ${liveMergeSha ? liveMergeSha.slice(0, 7) : 'unavailable'} during review.`
+        }
         else {
           livePrVerified = true
+          if (liveDraft || prDraft)
+            stalePrReason = `PR #${prNumber} is still a draft.`
+          else if (liveHasMergeConflicts || prHasMergeConflicts)
+            stalePrReason = `PR #${prNumber} has merge conflicts.`
           if (!hasNonCiBlocker)
-            ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha)
+            ciStatus = await fetchPrCiStatusViaGh(execFn, cwd, repository, liveBaseRef || baseRef, liveHeadSha, liveMergeSha)
         }
       }
     }

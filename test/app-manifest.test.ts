@@ -48,11 +48,20 @@ describe('github app manifest builder and localhost flow', () => {
         url: 'https://relay.example.workers.dev/webhooks/github',
         active: true,
       })
+      expect(reviewOnly.value.default_events).toEqual([
+        'pull_request',
+        'issue_comment',
+        'pull_request_review_comment',
+        'issues',
+        'check_run',
+        'check_suite',
+      ])
       expect(reviewOnly.value.default_permissions).toEqual({
         contents: 'read',
         pull_requests: 'write',
         issues: 'write',
         checks: 'write',
+        statuses: 'read',
         metadata: 'read',
       })
     }
@@ -63,8 +72,18 @@ describe('github app manifest builder and localhost flow', () => {
       allowPatches: true,
     })
     expect(withPatches._tag).toBe('Ok')
-    if (withPatches._tag === 'Ok')
-      expect(withPatches.value.default_permissions.contents).toBe('write')
+    if (withPatches._tag === 'Ok') {
+      expect(withPatches.value.default_events).toContain('check_suite')
+      expect(withPatches.value.default_permissions).toEqual({
+        contents: 'write',
+        pull_requests: 'write',
+        issues: 'write',
+        checks: 'write',
+        statuses: 'read',
+        actions: 'write',
+        metadata: 'read',
+      })
+    }
 
     expect(buildGitHubAppManifest({
       relayUrl: 'http://insecure.example.com',
