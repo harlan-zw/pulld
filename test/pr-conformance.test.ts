@@ -522,4 +522,36 @@ describe('org template, bot conformance, and propose_patch instructions', () => 
     })
     expect(rejected).toBeNull()
   })
+
+  it('honors configurable prConformance options (conventionalTitle, forbidVerificationSection, custom template path)', async () => {
+    const relaxed = checkPrConformance({
+      title: 'Update billing copy.',
+      body: [
+        '### 🔗 Linked issue',
+        '',
+        'None',
+        '',
+        '### ❓ Type of change',
+        '',
+        '- [x] 👌 Enhancement',
+        '',
+        '### 📚 Description',
+        '',
+        'Updates invoice wording for annual plans.',
+        '',
+        '### Testing',
+        '',
+        'Verified checkout preview.',
+      ].join('\n'),
+      conventionalTitle: false,
+      forbidVerificationSection: false,
+    })
+    expect(relaxed.conforms).toBe(true)
+
+    const dir = await createTempDir()
+    await mkdir(join(dir, 'docs'), { recursive: true })
+    await writeFile(join(dir, 'docs', 'CUSTOM_PR.md'), '## Custom Summary\n', 'utf8')
+    expect(await loadRepoPrTemplate(dir, undefined, 'docs/CUSTOM_PR.md')).toBe('## Custom Summary\n')
+    expect(await loadRepoPrTemplate(dir, undefined, '../escape.md')).toBeNull()
+  })
 })

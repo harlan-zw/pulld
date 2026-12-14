@@ -2365,12 +2365,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
+  const prConformanceOptions = typeof repoConfig.prConformance === 'object' && repoConfig.prConformance !== null
+    ? repoConfig.prConformance
+    : undefined
   let resolvedPrTemplateText: string | null | undefined
   const resolveEffectivePrTemplateText = async (): Promise<string | null> => {
     if (resolvedPrTemplateText !== undefined)
       return resolvedPrTemplateText
     const localTemplate = options.workspaceDir
-      ? await loadRepoPrTemplate(options.workspaceDir, options.baseRef)
+      ? await loadRepoPrTemplate(options.workspaceDir, options.baseRef, prConformanceOptions?.template)
       : null
     if (localTemplate !== null) {
       resolvedPrTemplateText = localTemplate
@@ -2455,6 +2458,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         title: prTitle,
         body: resolvedPrBody,
         templateText,
+        ...(prConformanceOptions?.conventionalTitle !== undefined ? { conventionalTitle: prConformanceOptions.conventionalTitle } : {}),
+        ...(prConformanceOptions?.forbidVerificationSection !== undefined ? { forbidVerificationSection: prConformanceOptions.forbidVerificationSection } : {}),
       })
       if (!conformance.conforms) {
         if (!allowedOutputs.includes('update_pr'))
@@ -2476,14 +2481,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             currentBody: resolvedPrBody,
           },
         }
-        const conformanceDisclosure = effectivePolicyUrl
-          ? formatPrPatchDisclosure({
-              ...(resolvedIdentity?.disclosure ? { disclosure: resolvedIdentity.disclosure } : {}),
-              policyUrl: effectivePolicyUrl,
-            })
-          : (resolvedIdentity?.disclosure && DISCLOSURE_LINE_PATTERN.test(resolvedIdentity.disclosure)
-              ? resolvedIdentity.disclosure.trim()
-              : undefined)
+        const identityConformanceDisclosure = resolvedIdentity?.disclosure && DISCLOSURE_LINE_PATTERN.test(resolvedIdentity.disclosure)
+          ? resolvedIdentity.disclosure.trim()
+          : undefined
+        const customConformanceDisclosure = prConformanceOptions?.disclosure?.trim()
+        const conformanceDisclosure = customConformanceDisclosure
+          || (effectivePolicyUrl
+            ? formatPrPatchDisclosure({
+                ...(identityConformanceDisclosure ? { disclosure: identityConformanceDisclosure } : {}),
+                policyUrl: effectivePolicyUrl,
+              })
+            : identityConformanceDisclosure)
         effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${formatPrConformancePromptInstructions({
           prNumber: effectivePrNumber,
           title: prTitle,
@@ -2491,6 +2499,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           violations: conformance.violations,
           template: conformance.effectiveTemplate,
           ...(conformanceDisclosure ? { disclosure: conformanceDisclosure } : {}),
+          ...(prConformanceOptions?.conventionalTitle !== undefined ? { conventionalTitle: prConformanceOptions.conventionalTitle } : {}),
+          ...(prConformanceOptions?.forbidVerificationSection !== undefined ? { forbidVerificationSection: prConformanceOptions.forbidVerificationSection } : {}),
         })}`
         log(`[pulld] system: PR #${effectivePrNumber} failed ${conformance.violations.length} PR conformance check(s); enabling update_pr.`)
       }
@@ -2507,11 +2517,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ? templateText.trim()
       : (repoConfig.prConformance ? PR_CONFORMANCE_DEFAULT_TEMPLATE : null)
     if (effectiveTemplate !== null) {
+      const identityDisclosure = resolvedIdentity?.disclosure && DISCLOSURE_LINE_PATTERN.test(resolvedIdentity.disclosure)
+        ? resolvedIdentity.disclosure.trim()
+        : undefined
+      const configuredDisclosure = prConformanceOptions?.disclosure ?? identityDisclosure
       effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${formatPrPatchPromptInstructions({
         template: effectiveTemplate,
-        ...(resolvedIdentity?.disclosure ? { disclosure: resolvedIdentity.disclosure } : {}),
+        ...(configuredDisclosure ? { disclosure: configuredDisclosure } : {}),
         ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
         ...(effectiveIssueNumber !== undefined ? { issueNumber: effectiveIssueNumber } : {}),
+        ...(prConformanceOptions?.conventionalTitle !== undefined ? { conventionalTitle: prConformanceOptions.conventionalTitle } : {}),
+        ...(prConformanceOptions?.forbidVerificationSection !== undefined ? { forbidVerificationSection: prConformanceOptions.forbidVerificationSection } : {}),
       })}`
     }
   }
@@ -3703,6 +3719,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           title: patch.title,
           body: patch.body,
           templateText,
+          ...(prConformanceOptions?.conventionalTitle !== undefined ? { conventionalTitle: prConformanceOptions.conventionalTitle } : {}),
+          ...(prConformanceOptions?.forbidVerificationSection !== undefined ? { forbidVerificationSection: prConformanceOptions.forbidVerificationSection } : {}),
         })
         if (!conformance.conforms) {
           const violationList = conformance.violations

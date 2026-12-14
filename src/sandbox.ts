@@ -334,13 +334,22 @@ export function validateGuardPath(workspaceDir: string, requestedPath: string): 
   return true
 }
 
-export function createPathGuardHookScript(workspaceDir: string): string {
+export function createPathGuardHookScript(
+  workspaceDir: string,
+  readOnlyAllowedDirs: readonly string[] = [],
+): string {
   const resolvedWorkspace = resolve(workspaceDir)
+  const resolvedReadOnlyDirs = readOnlyAllowedDirs
+    .map(dir => dir.trim())
+    .filter(dir => dir.length > 0)
+    .map(dir => resolve(dir))
   return `#!/usr/bin/env node
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 const WORKSPACE_DIR = ${JSON.stringify(resolvedWorkspace)}
+const READ_ONLY_DIRS = ${JSON.stringify(resolvedReadOnlyDirs)}
+const READ_ONLY_TOOLS = new Set(['Read', 'Grep', 'Glob'])
 const INSPECTED_FIELDS = ['file_path', 'path', 'pattern']
 
 function getEffectiveHome() {
@@ -371,6 +380,16 @@ function validateGuardPath(baseDir, requestedPath) {
   return true
 }
 
+function isAllowedPath(toolName, candidate) {
+  if (validateGuardPath(WORKSPACE_DIR, candidate)) return true
+  if (READ_ONLY_TOOLS.has(toolName)) {
+    for (const roDir of READ_ONLY_DIRS) {
+      if (validateGuardPath(roDir, candidate)) return true
+    }
+  }
+  return false
+}
+
 const chunks = []
 for await (const chunk of process.stdin) {
   chunks.push(chunk)
@@ -389,12 +408,13 @@ catch {
   process.exit(2)
 }
 
+const toolName = payload && typeof payload === 'object' && typeof payload.tool_name === 'string' ? payload.tool_name : ''
 const toolInput = payload && typeof payload === 'object' ? payload.tool_input : null
 if (toolInput && typeof toolInput === 'object') {
   for (const field of INSPECTED_FIELDS) {
     const candidate = toolInput[field]
     if (typeof candidate === 'string' && candidate.trim().length > 0) {
-      if (!validateGuardPath(WORKSPACE_DIR, candidate)) {
+      if (!isAllowedPath(toolName, candidate)) {
         process.stderr.write(\`Blocked path outside workspace: \${candidate}\\n\`)
         process.exit(2)
       }
@@ -710,24 +730,51 @@ async function applyTrustedWebhookOverlays(
   }
 }
 
-async function copyPermittedTree(sourcePath: string, destPath: string): Promise<void> {
-  const info = await lstat(sourcePath)
-  if (info.isSymbolicLink())
+const MAX_PROJECTED_TREE_DEPTH = 6
+const MAX_PROJECTED_TREE_FILES = 500
+
+async function copyPermittedTree(
+  sourcePath: string,
+  destPath: string,
+  state: { filesCopied: number, visitedDirs: Set<string> },
+  depth = 0,
+): Promise<void> {
+  if (depth > MAX_PROJECTED_TREE_DEPTH || state.filesCopied >= MAX_PROJECTED_TREE_FILES)
     return
+  let effectiveSource = sourcePath
+  let info = await lstat(sourcePath).catch(() => null)
+  if (!info)
+    return
+  if (info.isSymbolicLink()) {
+    const resolvedLink = await realpath(sourcePath).catch(() => null)
+    if (!resolvedLink || !isPermittedHostPath(resolvedLink))
+      return
+    effectiveSource = resolvedLink
+    info = await stat(resolvedLink).catch(() => null)
+    if (!info)
+      return
+  }
   if (info.isFile()) {
+    state.filesCopied++
     await mkdir(dirname(destPath), { recursive: true })
-    await copyFile(sourcePath, destPath)
+    await copyFile(effectiveSource, destPath)
     await chmod(destPath, 0o444)
     return
   }
   if (info.isDirectory()) {
+    const realDir = await realpath(effectiveSource).catch(() => effectiveSource)
+    if (state.visitedDirs.has(realDir))
+      return
+    state.visitedDirs.add(realDir)
     await mkdir(destPath, { recursive: true })
-    const entries = await readdir(sourcePath)
+    const entries = await readdir(effectiveSource)
     for (const entryName of entries) {
-      const childSource = join(sourcePath, entryName)
+      if (state.filesCopied >= MAX_PROJECTED_TREE_FILES)
+        break
+      const childSource = join(effectiveSource, entryName)
       if (!isPermittedHostPath(childSource))
         continue
-      await copyPermittedTree(childSource, join(destPath, entryName))
+      await copyPermittedTree(childSource, join(destPath, entryName), state, depth + 1)
     }
   }
 }
@@ -740,6 +787,7 @@ async function projectHostPaths(
     return
   await mkdir(destRoot, { recursive: true })
   const usedNames = new Set<string>()
+  const state = { filesCopied: 0, visitedDirs: new Set<string>() }
   for (let i = 0; i < paths.length; i++) {
     const rawPath = paths[i]
     if (!rawPath || !isPermittedHostPath(rawPath))
@@ -748,13 +796,16 @@ async function projectHostPaths(
     if (expanded === null)
       continue
     const resolvedSource = resolve(expanded)
-    const exists = await stat(resolvedSource).then(() => true, () => false)
+    const realSource = await realpath(resolvedSource).catch(() => null)
+    if (!realSource || !isPermittedHostPath(realSource))
+      continue
+    const exists = await stat(realSource).then(() => true, () => false)
     if (!exists)
       continue
     const base = basename(resolvedSource)
     const uniqueName = usedNames.has(base) ? `${i}-${base}` : base
     usedNames.add(uniqueName)
-    await copyPermittedTree(resolvedSource, join(destRoot, uniqueName))
+    await copyPermittedTree(realSource, join(destRoot, uniqueName), state, 0)
   }
 }
 
@@ -827,7 +878,10 @@ export async function prepareJobSandbox(
     await projectHostPaths(options.profile.skills, join(agentConfigDir, 'skills'))
 
     const guardScriptPath = join(agentConfigDir, 'path-guard.mjs')
-    await writeFile(guardScriptPath, createPathGuardHookScript(workspaceDir), { mode: 0o755 })
+    const guardReadOnlyDirs = options.job.trustTier === 'trusted'
+      ? [join(agentConfigDir, 'skills'), join(agentConfigDir, 'rules')]
+      : []
+    await writeFile(guardScriptPath, createPathGuardHookScript(workspaceDir, guardReadOnlyDirs), { mode: 0o755 })
     await chmod(guardScriptPath, 0o755)
 
     const repoFullName = `${options.job.repo.owner}/${options.job.repo.name}`

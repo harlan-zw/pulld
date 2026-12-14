@@ -20,6 +20,7 @@ import { chmod, mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { hostname as osHostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { formatOperatorContextPrompt, loadOperatorSandboxContext } from './agent-skills.ts'
 import {
   buildDriverSystemPrompt,
   containsRawProposalsPayload,
@@ -435,6 +436,7 @@ function buildSystemPrompt(
   allowedTools: readonly string[],
   toolDescriptors: readonly ToolDescriptor[],
   maxToolCalls?: number,
+  extraRules?: string,
 ): string {
   return buildDriverSystemPrompt(
     {
@@ -443,7 +445,7 @@ function buildSystemPrompt(
       ...(allowedTools.length > 0 ? { allowedTools: [...allowedTools] } : {}),
       ...(toolDescriptors.length > 0 ? { toolDescriptors: [...toolDescriptors] } : {}),
     },
-    undefined,
+    extraRules,
     maxToolCalls !== undefined ? { maxToolCalls } : undefined,
   )
 }
@@ -1261,7 +1263,17 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const clampedOutputs = clampAllowedOutputsForTrustTier(job.allowedOutputs, job.trustTier)
       const clampedTools = clampAllowedToolsForTrustTier(job.allowedTools, job.trustTier)
       const clampedDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, clampedTools, job.trustTier)
-      const systemPrompt = buildSystemPrompt(job, clampedOutputs, clampedTools, clampedDescriptors, job.limits.maxToolCalls)
+      const operatorExtraRules = job.trustTier === 'trusted'
+        ? formatOperatorContextPrompt(await loadOperatorSandboxContext(sandbox.paths.agentConfigDir))
+        : undefined
+      const systemPrompt = buildSystemPrompt(
+        job,
+        clampedOutputs,
+        clampedTools,
+        clampedDescriptors,
+        job.limits.maxToolCalls,
+        operatorExtraRules || undefined,
+      )
       const maxVerifyRounds = job.limits.maxVerifyRounds ?? 0
 
       if (job.trustTier === 'trusted' && clampedTools.length > 0)

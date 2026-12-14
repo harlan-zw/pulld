@@ -115,7 +115,7 @@ function mapOpenCodeMcps(mcps: Record<string, McpServerConfig>): Record<string, 
 function buildOpenCodeConfigContent(ctx: DriverRunContext): string {
   const trusted = ctx.trustTier === 'trusted'
   const config = {
-    instructions: [join(ctx.sandbox.agentConfigDir, '*.md')],
+    instructions: [join(ctx.sandbox.agentConfigDir, 'rules', '**', '*.md')],
     skills: [join(ctx.sandbox.agentConfigDir, 'skills')],
     mcp: trusted ? mapOpenCodeMcps(ctx.sandbox.mcps) : {},
     permission: trusted
