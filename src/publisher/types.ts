@@ -191,11 +191,13 @@ export function isTrustedStateAuthor(
   return isTrustedBotAuthor(item, options)
 }
 
+const AI_DISCLOSURE_BLOCKQUOTE_PATTERN = /^\s*>\s*🤖\s*AI disclosure:/im
+
 function formatSubtleDisclosure(disclosure: string): string {
   const trimmed = disclosure.trim()
   if (!trimmed)
     return ''
-  if (/^<sub\b[^>]*>[\s\S]*<\/sub>$/i.test(trimmed))
+  if (/^<sub\b[^>]*>[\s\S]*<\/sub>$/i.test(trimmed) || AI_DISCLOSURE_BLOCKQUOTE_PATTERN.test(trimmed))
     return trimmed
   return `<sub>${trimmed}</sub>`
 }
@@ -204,7 +206,12 @@ export function decorateBody(body: string, markers: readonly (string | undefined
   const parts: string[] = [body.trimEnd()]
   const rawDisclosure = disclosure?.trim()
   const formattedDisclosure = rawDisclosure ? formatSubtleDisclosure(rawDisclosure) : ''
-  if (formattedDisclosure && rawDisclosure && !body.includes(rawDisclosure) && !body.includes(formattedDisclosure))
+  const alreadyHasAiDisclosure = Boolean(
+    rawDisclosure
+    && AI_DISCLOSURE_BLOCKQUOTE_PATTERN.test(rawDisclosure)
+    && AI_DISCLOSURE_BLOCKQUOTE_PATTERN.test(body),
+  )
+  if (formattedDisclosure && rawDisclosure && !alreadyHasAiDisclosure && !body.includes(rawDisclosure) && !body.includes(formattedDisclosure))
     parts.push(formattedDisclosure)
   const seen = new Set<string>()
   for (const marker of markers) {

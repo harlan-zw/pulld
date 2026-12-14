@@ -183,6 +183,7 @@ export function buildDriverSystemPrompt(
     sections.push(
       '',
       'Every `propose_patch` proposal must include a non-empty unified `diff` string (`diff --git a/... b/...`). Do not omit `diff`: the sandbox has no `.git` directory and cannot capture a workspace diff automatically.',
+      'For `propose_patch` pull requests (without `targetPrNumber`), use a Conventional Commit `title` (`type(scope): description`, <= 70 chars, no trailing period). Keep `body` concise (why the change is needed, then 1 to 2 sentences on what changed), follow any supplied repository PR template, and omit Verification/Testing/Test Plan/QA sections or test-run narration (CI reports test results).',
       'To stack PR #2 on top of PR #1, set `baseBranch` on PR #2 to PR #1\'s `branchName` (or an existing open same-repo PR\'s `headRefName`) and emit PR #1 before PR #2 in `proposals`.',
       'The daemon sandbox starts without `node_modules` or `gh` credentials. Do not download Node or pnpm tarballs or run full project builds inside scratch directories; emit `propose_patch` directly so GitHub Actions installs dependencies and runs the authoritative `verify` loop (with warm retry rounds). Only run lightweight local checks when the required binary is already on `PATH`.',
     )

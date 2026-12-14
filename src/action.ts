@@ -109,9 +109,15 @@ import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls, renderWorkingReviewComment } from './interactive-controls.ts'
 import {
   checkPrConformance,
+  DISCLOSURE_LINE_PATTERN,
+  fetchCommunityProfilePrTemplate,
   formatPrConformancePromptInstructions,
+  formatPrPatchDisclosure,
+  formatPrPatchPromptInstructions,
   isPrConformanceAuthorAllowed,
   loadRepoPrTemplate,
+  PR_CONFORMANCE_DEFAULT_TEMPLATE,
+  resolvePrConformanceAuthors,
 } from './pr-conformance.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
@@ -2359,8 +2365,39 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
-  // Owner-only PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, non-break-glass, and non-conforming.
+  let resolvedPrTemplateText: string | null | undefined
+  const resolveEffectivePrTemplateText = async (): Promise<string | null> => {
+    if (resolvedPrTemplateText !== undefined)
+      return resolvedPrTemplateText
+    const localTemplate = options.workspaceDir
+      ? await loadRepoPrTemplate(options.workspaceDir, options.baseRef)
+      : null
+    if (localTemplate !== null) {
+      resolvedPrTemplateText = localTemplate
+      return localTemplate
+    }
+    if (hasGitHubAuth) {
+      const communityTemplate = await fetchCommunityProfilePrTemplate({
+        owner: parsedRepo.value.owner,
+        repo: parsedRepo.value.name,
+        ...(options.githubApiUrl ? { apiBaseUrl: options.githubApiUrl } : {}),
+        request: async (apiPath) => {
+          const res = await githubRest('read', apiPath)
+          return res._tag === 'Ok' ? { ok: true, data: res.value.data } : { ok: false }
+        },
+      })
+      if (communityTemplate !== null) {
+        resolvedPrTemplateText = communityTemplate
+        return communityTemplate
+      }
+    }
+    resolvedPrTemplateText = null
+    return null
+  }
+
+  // Owner/bot PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, non-break-glass, and non-conforming.
   if (trigger === 'pr_review' && trustTier === 'trusted' && effectivePrNumber !== undefined && repoConfig.prConformance && !breakGlassRelaxNonEssential) {
+    await ensureBotIdentityResolved()
     const payloadPrUser = githubObject(payloadPr?.user)
     let prAuthor = typeof payloadPrUser?.login === 'string' && payloadPrUser.login.trim().length > 0
       ? payloadPrUser.login.trim()
@@ -2410,11 +2447,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
 
-    if (!isForkPr && prTitle !== undefined && isPrConformanceAuthorAllowed(prAuthor, parsedRepo.value.owner, repoConfig.prConformance)) {
+    const conformanceBotLogin = resolvedIdentity?.actorLogin
+    if (!isForkPr && prTitle !== undefined && isPrConformanceAuthorAllowed(prAuthor, parsedRepo.value.owner, repoConfig.prConformance, conformanceBotLogin)) {
       const resolvedPrBody = prBody ?? ''
-      const templateText = options.workspaceDir
-        ? await loadRepoPrTemplate(options.workspaceDir, options.baseRef)
-        : null
+      const templateText = await resolveEffectivePrTemplateText()
       const conformance = checkPrConformance({
         title: prTitle,
         body: resolvedPrBody,
@@ -2423,11 +2459,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (!conformance.conforms) {
         if (!allowedOutputs.includes('update_pr'))
           allowedOutputs = [...allowedOutputs, 'update_pr']
-        allowedPrConformanceAuthors = repoConfig.prConformance === true
-          ? [parsedRepo.value.owner]
-          : (repoConfig.prConformance.authors && repoConfig.prConformance.authors.length > 0
-              ? repoConfig.prConformance.authors
-              : [parsedRepo.value.owner])
+        allowedPrConformanceAuthors = resolvePrConformanceAuthors(
+          parsedRepo.value.owner,
+          repoConfig.prConformance,
+          conformanceBotLogin,
+        )
         effectiveContextJson = {
           ...(effectiveContextJson ?? {}),
           prConformance: {
@@ -2440,15 +2476,43 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             currentBody: resolvedPrBody,
           },
         }
+        const conformanceDisclosure = effectivePolicyUrl
+          ? formatPrPatchDisclosure({
+              ...(resolvedIdentity?.disclosure ? { disclosure: resolvedIdentity.disclosure } : {}),
+              policyUrl: effectivePolicyUrl,
+            })
+          : (resolvedIdentity?.disclosure && DISCLOSURE_LINE_PATTERN.test(resolvedIdentity.disclosure)
+              ? resolvedIdentity.disclosure.trim()
+              : undefined)
         effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${formatPrConformancePromptInstructions({
           prNumber: effectivePrNumber,
           title: prTitle,
           body: resolvedPrBody,
           violations: conformance.violations,
           template: conformance.effectiveTemplate,
+          ...(conformanceDisclosure ? { disclosure: conformanceDisclosure } : {}),
         })}`
         log(`[pulld] system: PR #${effectivePrNumber} failed ${conformance.violations.length} PR conformance check(s); enabling update_pr.`)
       }
+    }
+  }
+
+  // For jobs that open or update PRs via `propose_patch` (excluding direct-push repair jobs),
+  // supply the effective PR template and description contract so opened PRs conform on first publish.
+  if (allowedOutputs.includes('propose_patch') && options.requirePatchTargetPrNumber === undefined) {
+    const templateText = repoConfig.prConformance
+      ? await resolveEffectivePrTemplateText()
+      : (options.workspaceDir ? await loadRepoPrTemplate(options.workspaceDir, options.baseRef) : null)
+    const effectiveTemplate = templateText && templateText.trim().length > 0
+      ? templateText.trim()
+      : (repoConfig.prConformance ? PR_CONFORMANCE_DEFAULT_TEMPLATE : null)
+    if (effectiveTemplate !== null) {
+      effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${formatPrPatchPromptInstructions({
+        template: effectiveTemplate,
+        ...(resolvedIdentity?.disclosure ? { disclosure: resolvedIdentity.disclosure } : {}),
+        ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
+        ...(effectiveIssueNumber !== undefined ? { issueNumber: effectiveIssueNumber } : {}),
+      })}`
     }
   }
 
@@ -3631,6 +3695,25 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           outputTail,
         }, { queueIfDisconnected: true })
         return
+      }
+
+      if (repoConfig.prConformance && patch.targetPrNumber === undefined) {
+        const templateText = await resolveEffectivePrTemplateText()
+        const conformance = checkPrConformance({
+          title: patch.title,
+          body: patch.body,
+          templateText,
+        })
+        if (!conformance.conforms) {
+          const violationList = conformance.violations
+            .map(violation => `- [${violation.field}:${violation.code}] ${violation.message}`)
+            .join('\n')
+          const message = resolvedBatch.length === 1
+            ? `PR conformance check failed:\n${violationList}\nFix the propose_patch title and body to match the repository PR template.`
+            : `Patch ${i + 1} ("${patch.title}") failed PR conformance check:\n${violationList}\nFix the propose_patch title and body to match the repository PR template.`
+          failVerifyRound(message)
+          return
+        }
       }
 
       if (!options.workspaceDir) {

@@ -498,6 +498,60 @@ describe('createSafeOutputsPublisher', () => {
     })
   })
 
+  it('appends AI disclosure blockquote on propose_patch when policyUrl is set without duplicating existing disclosures', async () => {
+    const createdBodies: string[] = []
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.includes('/pulls?state=open'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes('/git/ref/heads/'))
+        return new Response('{}', { status: 404 })
+      if (method === 'POST' && url.endsWith('/pulls')) {
+        createdBodies.push(String(body?.body ?? ''))
+        return new Response(JSON.stringify({ number: 304, draft: false, html_url: 'https://github.com/harlan-zw/pulld/pull/304' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const policyUrl = 'https://harlanzw.com/blog/ai-in-open-source'
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      policyUrl,
+      workspaceDir: '/tmp/fake-repo',
+      baseRef: 'origin/main',
+      fetch: mockFetch,
+      runGit: async () => ok(''),
+    })
+
+    const missingDisclosureRes = await publisher.publish({
+      type: 'propose_patch',
+      branchName: 'add-disclosure',
+      title: 'perf(d1): add missing index',
+      body: '### 📚 Description\n\nAdds a partial index for auth sweeps.',
+      diff: CLEAN_DIFF,
+      draft: false,
+    })
+    expect(missingDisclosureRes._tag).toBe('Ok')
+    expect(createdBodies[0]).toContain(`> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description. [AI policy](${policyUrl}).`)
+    expect(createdBodies[0]).not.toContain('<sub>> 🤖 AI disclosure:')
+
+    const existingDisclosure = `> 🤖 AI disclosure: [Pulld](https://github.com/harlan-zw/pulld) modified this description. [AI policy](${policyUrl}).`
+    const existingDisclosureRes = await publisher.publish({
+      type: 'propose_patch',
+      branchName: 'keep-single-disclosure',
+      title: 'perf(d1): keep single disclosure',
+      body: `### 📚 Description\n\nAdds a partial index for auth sweeps.\n\n${existingDisclosure}`,
+      diff: CLEAN_DIFF,
+      draft: false,
+    })
+    expect(existingDisclosureRes._tag).toBe('Ok')
+    expect(createdBodies[1]?.match(/🤖 AI disclosure:/g)).toHaveLength(1)
+  })
+
   it('validates upsert_issue proposals, normalizes stateKey to lowercase, enforces allowedStateKey, and clamps untrusted outputs', () => {
     expect(isValidStateKey('ci-review')).toBe(true)
     expect(isValidStateKey('routine:deps_v2.1')).toBe(true)

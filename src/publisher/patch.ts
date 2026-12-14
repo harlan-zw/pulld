@@ -25,6 +25,7 @@ import {
   resolvePathThroughSymlinks,
   resolveSymlinkAliasedPaths,
 } from '../manifest-guard.ts'
+import { formatPrPatchDisclosure } from '../pr-conformance.ts'
 import { isProtectedPath } from '../profile.ts'
 import { isValidGitBranchRef } from '../protocol.ts'
 import { neutralizeGitHubMarkdown, neutralizeGitHubTitle } from '../scrubber.ts'
@@ -1350,7 +1351,9 @@ export async function publishProposePatch(
     publishedBranchAliases.set(proposal.branchName.trim(), branchName)
 
   const patchMarker = formatPatchMarker(options.repository, branchName)
-  const body = decorateBody(safeBody, [patchMarker, marker], options.identity?.disclosure)
+  const effectiveDisclosure = options.identity?.disclosure
+    ?? (options.policyUrl ? formatPrPatchDisclosure({ policyUrl: options.policyUrl }) : undefined)
+  const body = decorateBody(safeBody, [patchMarker, marker], effectiveDisclosure)
   const draft = proposal.draft ?? true
 
   if (existingPr && githubId(existingPr.number)) {

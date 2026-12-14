@@ -561,6 +561,8 @@ describe('proposals & prompts', () => {
       allowedOutputs: ['propose_patch'],
     }))
     expect(patchPrompt).not.toContain('omit `diff` so the daemon can capture `git diff`')
+    expect(patchPrompt).toContain('Conventional Commit `title`')
+    expect(patchPrompt).toContain('omit Verification/Testing/Test Plan/QA sections')
   })
 
   it('formats verification feedback cleanly for resume', () => {
