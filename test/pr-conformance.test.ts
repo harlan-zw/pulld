@@ -439,6 +439,9 @@ describe('org template, bot conformance, and propose_patch instructions', () => 
       'harlan-zw',
       'harlan-github-agent[bot]',
     ])
+    // Non-bot logins discovered via PAT /user lookups are never added implicitly.
+    expect(resolvePrConformanceAuthors('harlan-zw', true, 'ci-pat-human')).toEqual(['harlan-zw'])
+    expect(isPrConformanceAuthorAllowed('ci-pat-human', 'harlan-zw', true, 'ci-pat-human')).toBe(false)
     expect(resolvePrConformanceAuthors('harlan-zw', { authors: ['alice'] }, 'harlan-github-agent[bot]')).toEqual([
       'alice',
     ])

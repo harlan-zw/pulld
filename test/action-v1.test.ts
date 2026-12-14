@@ -4978,6 +4978,81 @@ describe('pulld action v1', () => {
     expect(String(reviewPrPatches[0]?.body ?? '')).toContain('### ❓ Type of change')
     expect(String(reviewPrPatches[0]?.body ?? '')).toContain('<!-- pulld:patch:harlan-zw/pulld:pulld/d1-query-indexes -->')
 
+    // 1b. A human PAT login discovered via GET /user is NOT implicitly added to prConformance: true
+    let patHumanSubmittedJob: Record<string, unknown> | null = null
+    const patHumanFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url === 'https://api.github.com/user')
+        return new Response(JSON.stringify({ login: 'ci-pat-human', type: 'User' }), { status: 200 })
+      if (method === 'GET' && url.includes('/pulls/660/files'))
+        return new Response(JSON.stringify([{ filename: 'src.txt', status: 'modified', additions: 1, deletions: 1 }]), { status: 200 })
+      if (method === 'GET' && url.endsWith('/pulls/660')) {
+        return new Response(JSON.stringify({
+          number: 660,
+          state: 'open',
+          title: 'Update something without conventional prefix',
+          body: 'Plain non-conforming description.',
+          user: { login: 'ci-pat-human' },
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+          html_url: 'https://github.com/harlan-zw/pulld/pull/660',
+        }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/660/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.includes('/issues/660/comments'))
+        return new Response(JSON.stringify({ id: 9202, html_url: 'https://github.com/harlan-zw/pulld/pull/660#issuecomment-9202' }), { status: 201 })
+      if (method === 'PATCH' && url.includes('/issues/comments/9202'))
+        return new Response(JSON.stringify({ id: 9202, html_url: 'https://github.com/harlan-zw/pulld/pull/660#issuecomment-9202' }), { status: 200 })
+      if (method === 'GET' && url.includes('/pulls/660/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.endsWith('/graphql'))
+        return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), { status: 200 })
+      if (url === 'https://relay.pulld.dev/v1/jobs' && method === 'POST') {
+        patHumanSubmittedJob = body ?? null
+        return new Response(JSON.stringify({ id: String(body?.id ?? 'job-pat-human'), state: 'queued' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const patHumanRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      eventName: 'pull_request',
+      eventPayload: {
+        action: 'opened',
+        pull_request: {
+          number: 660,
+          title: 'Update something without conventional prefix',
+          body: 'Plain non-conforming description.',
+          user: { login: 'ci-pat-human' },
+          base: { ref: 'main', sha: baseSha },
+          head: { sha: headSha, repo: { full_name: 'harlan-zw/pulld' } },
+        },
+      },
+      workspaceDir: wsDir,
+      skipSnapshot: true,
+      githubToken: 'ghp_human_pat_token',
+      relayToken: 'static-client-token',
+      fetch: patHumanFetch,
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-pat-human'
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.proposal', round: 1, proposal: { type: 'post_review', prNumber: 660, event: 'COMMENT', body: '', comments: [], findings: [] } } })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(patHumanRes._tag).toBe('Ok')
+    expect((patHumanSubmittedJob as Record<string, unknown> | null)?.allowedOutputs).not.toContain('update_pr')
+    expect(String((patHumanSubmittedJob as Record<string, unknown> | null)?.prompt ?? '')).not.toContain('Pull Request Conformance Fix')
+
     // 2. schedule / propose_patch job injects PR description rules + org template and rejects non-conforming PR body during verify
     let patchSubmittedJob: Record<string, unknown> | null = null
     let verifyCommandCalls = 0

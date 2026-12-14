@@ -781,6 +781,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const githubRest = githubHelper.request
 
   let resolvedIdentity: PublisherIdentity | undefined = options.identity
+  let resolvedIdentityIsVerifiedBot = Boolean(
+    options.identity?.actorLogin && /\[bot\]$/i.test(options.identity.actorLogin.trim()),
+  )
   let botIdentityLookupAttempted = false
   const ensureBotIdentityResolved = async (): Promise<void> => {
     if (botIdentityLookupAttempted)
@@ -800,6 +803,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(resolvedIdentity ?? {}),
             actorLogin,
           }
+          resolvedIdentityIsVerifiedBot = true
         }
       }
       return
@@ -815,6 +819,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(options.identity ?? {}),
           actorLogin: login,
         }
+        resolvedIdentityIsVerifiedBot = userObj?.type === 'Bot' && /\[bot\]$/i.test(login)
       }
     }
     // Best-effort: GITHUB_TOKEN installation tokens cannot call /user and default to github-actions[bot].
@@ -2464,7 +2469,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
 
-    const conformanceBotLogin = resolvedIdentity?.actorLogin
+    const conformanceBotLogin = resolvedIdentityIsVerifiedBot ? resolvedIdentity?.actorLogin : undefined
     if (!isForkPr && prTitle !== undefined && isPrConformanceAuthorAllowed(prAuthor, parsedRepo.value.owner, repoConfig.prConformance, conformanceBotLogin)) {
       const resolvedPrBody = prBody ?? ''
       const templateText = await resolveEffectivePrTemplateText()

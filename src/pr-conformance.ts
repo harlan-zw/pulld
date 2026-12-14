@@ -660,12 +660,16 @@ export function resolvePrConformanceAuthors(
   if (!config)
     return []
 
+  const verifiedBotLogin = botLogin && /\[bot\]$/i.test(botLogin.trim())
+    ? botLogin.trim()
+    : undefined
+
   const rawList: string[] = config === true
-    ? [repoOwner, ...(botLogin ? [botLogin] : [])]
+    ? [repoOwner, ...(verifiedBotLogin ? [verifiedBotLogin] : [])]
     : typeof config === 'object'
       ? (config.authors && config.authors.length > 0
           ? [...config.authors]
-          : [repoOwner, ...(botLogin ? [botLogin] : [])])
+          : [repoOwner, ...(verifiedBotLogin ? [verifiedBotLogin] : [])])
       : []
 
   const deduped: string[] = []
