@@ -884,6 +884,8 @@ export async function verifyLivePullRequestHead(options: {
   appAuth: GitHubAppAuth
   /** Optional synthetic merge commit SHA (from GitHub Actions `pull_request` OIDC `sha` claim). */
   mergeCommitSha?: string
+  /** When true, require direct proof that `expectedHeadSha` is the second parent of `mergeCommitSha` (never fall back to live PR head). */
+  requireMergeCommitParent?: boolean
   requireOpen?: boolean
   apiUrl?: string
   fetchFn?: typeof globalThis.fetch
@@ -921,6 +923,11 @@ export async function verifyLivePullRequestHead(options: {
         })
       }
     }
+    if (options.requireMergeCommitParent)
+      return ok({ matches: false })
+  }
+  else if (options.requireMergeCommitParent) {
+    return ok({ matches: false })
   }
 
   const prRes = await github.request('read', `${repoPath}/pulls/${options.prNumber}`)
@@ -1210,6 +1217,24 @@ async function fetchPinnedCompareFilesAndDiff(options: {
  * base-pinned GraphQL root + nested trusted policy overlay -> Check Run + lazy codeload snapshot)
  * for enqueueing in `BridgeRelay`.
  */
+async function removeReadyLabelIfPresent(
+  repoPath: string,
+  prNumber: number,
+  github: GitHubRestHelper,
+): Promise<Result<void, TaskFailure>> {
+  const res = await github.request(
+    'comment',
+    `${repoPath}/issues/${prNumber}/labels/${encodeURIComponent('pulld:ready')}`,
+    { method: 'DELETE' },
+  )
+  if (res._tag === 'Err') {
+    if (res.error.status === 404)
+      return ok(undefined)
+    return res
+  }
+  return ok(undefined)
+}
+
 export async function preparePlane1WebhookJob(options: {
   event: Extract<ClassifiedWebhookEvent, { _tag: 'ReviewPr' | 'CommentCommand' | 'ReviewCommentReply' | 'TriageIssue' }>
   deliveryId: string
@@ -1217,10 +1242,12 @@ export async function preparePlane1WebhookJob(options: {
   pool: string
   appAuth: GitHubAppAuth
   autoMergePaused: boolean
+  /** When true on revision-bound ReviewPr deliveries, abort cleanly before side effects if live PR head moved past payload headSha. */
+  requirePayloadHeadMatch?: boolean
   apiUrl?: string
   fetch?: typeof globalThis.fetch
   nowMs?: number
-}): Promise<Result<PreparedWebhookJob, TaskFailure>> {
+}): Promise<Result<PreparedWebhookJob | { _tag: 'StaleRevision', liveHeadSha: string }, TaskFailure>> {
   const fetchFn = options.fetch ?? globalThis.fetch
   const apiUrl = (options.apiUrl?.trim() || DEFAULT_API_URL).replace(/\/+$/, '')
   const now = options.nowMs ?? Date.now()
@@ -1255,13 +1282,19 @@ export async function preparePlane1WebhookJob(options: {
       return verifiedPrRes
     const verifiedPr = verifiedPrRes.value
 
+    if (
+      options.requirePayloadHeadMatch
+      && verifiedPr.headSha.toLowerCase() !== options.event.headSha.trim().toLowerCase()
+    ) {
+      return ok({ _tag: 'StaleRevision', liveHeadSha: verifiedPr.headSha })
+    }
+
     // Clear stale `pulld:ready` immediately when a new review starts on a PR revision.
+    // Propagate non-404 failures so the webhook delivery retries via alarm().
     if (verifiedPr.hasReadyLabel) {
-      await github.request(
-        'comment',
-        `${repoPath}/issues/${options.event.prNumber}/labels/${encodeURIComponent('pulld:ready')}`,
-        { method: 'DELETE' },
-      )
+      const clearReadyRes = await removeReadyLabelIfPresent(repoPath, options.event.prNumber, github)
+      if (clearReadyRes._tag === 'Err')
+        return clearReadyRes
     }
 
     // 2. Fetch pinned compare files + bounded diff strictly between verified baseSha...headSha.
@@ -2299,11 +2332,9 @@ export async function publishWebhookJobOutputs(options: {
         })
         if (!readyRevisionStillCurrent) {
           if (existingPrStatusLabels.includes('pulld:ready')) {
-            await github.request(
-              'comment',
-              `${repoPath}/issues/${options.record.prNumber}/labels/${encodeURIComponent('pulld:ready')}`,
-              { method: 'DELETE' },
-            )
+            const clearReadyRes = await removeReadyLabelIfPresent(repoPath, options.record.prNumber!, github)
+            if (clearReadyRes._tag === 'Err')
+              writeFailure ??= clearReadyRes.error
           }
           nextLabel = null
         }
@@ -2486,12 +2517,11 @@ export async function handleCheckSuiteCompletedWebhook(options: {
     else if (verdict === undefined) {
       // Clear stale `pulld:ready` when the live PR revision lacks current review evidence
       // (e.g., new push, retargeted base branch, or advanced base SHA).
+      // Propagate non-404 failures so the webhook delivery retries via alarm().
       if (existingStatusLabels.includes('pulld:ready')) {
-        await github.request(
-          'comment',
-          `${repoPath}/issues/${prNumber}/labels/${encodeURIComponent('pulld:ready')}`,
-          { method: 'DELETE' },
-        )
+        const clearReadyRes = await removeReadyLabelIfPresent(repoPath, prNumber, github)
+        if (clearReadyRes._tag === 'Err')
+          return clearReadyRes
       }
       continue
     }
@@ -2523,11 +2553,9 @@ export async function handleCheckSuiteCompletedWebhook(options: {
       })
       if (!stillCurrent) {
         if (existingStatusLabels.includes('pulld:ready')) {
-          await github.request(
-            'comment',
-            `${repoPath}/issues/${prNumber}/labels/${encodeURIComponent('pulld:ready')}`,
-            { method: 'DELETE' },
-          )
+          const clearReadyRes = await removeReadyLabelIfPresent(repoPath, prNumber, github)
+          if (clearReadyRes._tag === 'Err')
+            return clearReadyRes
         }
         continue
       }

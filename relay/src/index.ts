@@ -2175,6 +2175,15 @@ export class BridgeRelay extends DurableObject<Env> {
     if (auth.value._tag === 'TenantToken' && requestedJobId === undefined)
       return errorResponse(403, 'authorization_error', 'Daemon snapshot reads require a bound job ID and assignment token.')
 
+    if (auth.value._tag === 'BridgeSecret' && requestedJobId === undefined && binding?.sealed === 1 && binding.job_id) {
+      const boundJob = this.getJob(binding.job_id)
+      if (boundJob && boundJob.state === 'running' && boundJob.assignment_token !== null) {
+        const accessErr = await verifyAssignedDaemonAccess(boundJob)
+        if (accessErr)
+          return accessErr
+      }
+    }
+
     if (requestedJobId !== undefined) {
       if (!binding || binding.sealed !== 1)
         return errorResponse(403, 'authorization_error', 'Snapshot is not bound to the requested job.')
@@ -2402,10 +2411,35 @@ export class BridgeRelay extends DurableObject<Env> {
 
       const appAuth = resolveGitHubAppAuth(this.env)
 
+      const verifyPullRequestMergeCommitSecondParent = async (
+        prNumber: number,
+        mergeCommitSha: string,
+      ): Promise<boolean> => {
+        if (appAuth) {
+          const mergeCheck = await verifyLivePullRequestHead({
+            repo: repoFull,
+            prNumber,
+            expectedHeadSha: spec.repo.headSha,
+            appAuth,
+            mergeCommitSha,
+            requireMergeCommitParent: true,
+            ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+          })
+          return mergeCheck._tag === 'Ok' && mergeCheck.value.matches
+        }
+
+        const publicParent = await verifyMergeCommitSecondParentPublic({
+          repo: repoFull,
+          mergeCommitSha,
+          expectedHeadSha: spec.repo.headSha,
+          ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+        })
+        return publicParent._tag === 'Verified' && publicParent.matches
+      }
+
       const verifySubmittedPrHead = async (
         prNumber: number,
         requireOpen: boolean,
-        mergeCommitSha?: string,
       ): Promise<boolean> => {
         if (appAuth) {
           const prCheck = await verifyLivePullRequestHead({
@@ -2413,7 +2447,6 @@ export class BridgeRelay extends DurableObject<Env> {
             prNumber,
             expectedHeadSha: spec.repo.headSha,
             appAuth,
-            ...(mergeCommitSha !== undefined ? { mergeCommitSha } : {}),
             requireOpen,
             ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
           })
@@ -2433,17 +2466,6 @@ export class BridgeRelay extends DurableObject<Env> {
         if (verifiedRow)
           return true
 
-        if (mergeCommitSha) {
-          const publicParent = await verifyMergeCommitSecondParentPublic({
-            repo: repoFull,
-            mergeCommitSha,
-            expectedHeadSha: spec.repo.headSha,
-            ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
-          })
-          if (publicParent._tag === 'Verified')
-            return publicParent.matches
-        }
-
         const publicPr = await verifyLivePullRequestHeadPublic({
           repo: repoFull,
           prNumber,
@@ -2460,7 +2482,7 @@ export class BridgeRelay extends DurableObject<Env> {
         && (auth.value.identity.ref !== undefined || auth.value.identity.sha !== undefined || isMultiTenantMode(this.env))
       ) {
         // On GitHub Actions `pull_request` events, `oidc.ref` is `refs/pull/<N>/merge` and `oidc.sha`
-        // is the synthetic test merge commit rather than `pull_request.head.sha`.
+        // is the synthetic test merge commit whose second parent is `pull_request.head.sha`.
         const expectedMergeRef = `refs/pull/${spec.repo.prNumber}/merge`
         const actualRef = auth.value.identity.ref?.trim().toLowerCase()
         if (actualRef !== expectedMergeRef) {
@@ -2473,20 +2495,25 @@ export class BridgeRelay extends DurableObject<Env> {
           )
         }
         if (auth.value.identity.sha !== undefined || isMultiTenantMode(this.env)) {
-          const matchesSignedShaDirectly = auth.value.identity.sha !== undefined
-            && spec.repo.headSha.trim().toLowerCase() === auth.value.identity.sha.toLowerCase()
+          if (auth.value.identity.sha === undefined) {
+            return errorResponse(
+              403,
+              'authorization_error',
+              'OIDC token for pull_request event must include a 40-character sha claim.',
+            )
+          }
+          const matchesSignedShaDirectly = spec.repo.headSha.trim().toLowerCase() === auth.value.identity.sha.toLowerCase()
           const allowExactShaWithoutApp = matchesSignedShaDirectly && !isMultiTenantMode(this.env) && appAuth === null
           if (!allowExactShaWithoutApp) {
-            const prHeadVerified = await verifySubmittedPrHead(
+            const mergeParentVerified = await verifyPullRequestMergeCommitSecondParent(
               spec.repo.prNumber,
-              false,
               auth.value.identity.sha,
             )
-            if (!prHeadVerified) {
+            if (!mergeParentVerified) {
               return errorResponse(
                 403,
                 'authorization_error',
-                `Could not verify pull request #${spec.repo.prNumber} head commit ${spec.repo.headSha}.`,
+                `Could not prove pull request #${spec.repo.prNumber} head commit ${spec.repo.headSha} is the second parent of signed merge commit ${auth.value.identity.sha}.`,
               )
             }
           }
@@ -3389,8 +3416,8 @@ export class BridgeRelay extends DurableObject<Env> {
       return
     }
 
-    if (job.daemon_id !== null && job.daemon_id !== attachment.daemonId) {
-      sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Job is owned by another daemon.', jobId })
+    if (job.daemon_id === null || job.daemon_id !== attachment.daemonId) {
+      sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Job is not assigned to this daemon.', jobId })
       return
     }
 
@@ -3401,6 +3428,11 @@ export class BridgeRelay extends DurableObject<Env> {
         if (deadline !== null)
           await this.scheduleCleanupAlarm(deadline)
       }
+      return
+    }
+
+    if (job.state !== 'running') {
+      sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Job is not actively assigned to this daemon.', jobId })
       return
     }
 
@@ -4652,6 +4684,10 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
 
+      const normalizedEventName = options.eventName.trim().toLowerCase()
+      const isRevisionDrivenReview = classified._tag === 'ReviewPr' && normalizedEventName === 'pull_request'
+      const isExplicitReviewRerequest = classified._tag === 'ReviewPr' && normalizedEventName === 'check_run'
+
       if (classified._tag === 'ReviewPr') {
         // Short-circuit BEFORE preparation if a newer webhook delivery has already recorded a review for this PR.
         const newerReview = this.ctx.storage.sql
@@ -4678,10 +4714,16 @@ export class BridgeRelay extends DurableObject<Env> {
         pool: options.pool,
         appAuth,
         autoMergePaused,
+        ...(classified._tag === 'ReviewPr' ? { requirePayloadHeadMatch: true } : {}),
         ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
       })
       if (prepared._tag === 'Err') {
         await markFailure(prepared.error._tag !== 'Configuration' && prepared.error._tag !== 'Authorization')
+        return
+      }
+      const preparedValue = prepared.value
+      if ('_tag' in preparedValue) {
+        markProcessed()
         return
       }
 
@@ -4697,7 +4739,7 @@ export class BridgeRelay extends DurableObject<Env> {
         compareComplete,
         policyCoverageComplete,
         lazySnapshot,
-      } = prepared.value
+      } = preparedValue
       const ts = Date.now()
       if (this.getJob(spec.id)) {
         markProcessed()
@@ -4734,14 +4776,33 @@ export class BridgeRelay extends DurableObject<Env> {
           )
           .toArray()[0]
 
-        if (isStaleLiveHead || newerRecordedReview !== undefined) {
+        // Revision-driven pull_request deliveries must not duplicate or cancel an active review
+        // already running for the exact same head SHA; explicit re-requests (`check_run.rerequested`
+        // or `@pulld review`) are handled separately and may replay on the live head.
+        const duplicateSameHeadReview = isRevisionDrivenReview && !isExplicitReviewRerequest
+          ? this.ctx.storage.sql
+            .exec<{ job_id: string }>(
+              `SELECT job_id FROM webhook_jobs
+                 WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review'
+                   AND LOWER(head_sha) = ? AND job_id != ? AND published = 0
+                   AND publish_state IN ('pending', 'publishing')
+                 LIMIT 1`,
+              repoFull.toLowerCase(),
+              spec.repo.prNumber,
+              spec.repo.headSha.trim().toLowerCase(),
+              spec.id,
+            )
+            .toArray()[0]
+          : undefined
+
+        if (isStaleLiveHead || newerRecordedReview !== undefined || duplicateSameHeadReview !== undefined) {
           if (checkRunId !== undefined) {
             await completeReviewCheckRun({
               repo: repoFull,
               checkRunId,
               conclusion: 'cancelled',
               title: '⚪ Review superseded',
-              summary: `Pull request #${spec.repo.prNumber} already has a newer revision or review. Stale delivery was skipped.`,
+              summary: `Pull request #${spec.repo.prNumber} already has a newer revision or active review. Stale delivery was skipped.`,
               appAuth,
               ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
             }).catch(() => {
@@ -4757,25 +4818,27 @@ export class BridgeRelay extends DurableObject<Env> {
       // so concurrent deliveries cannot race or cancel a newer review's Check Run.
       let supersededPriorReviews: Array<{ job_id: string, check_run_id: number | null }> = []
       if (spec.trigger === 'pr_review' && spec.repo.prNumber !== undefined && liveHeadMatches) {
+        const supersedeFilterSql = isRevisionDrivenReview
+          ? `WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review'
+               AND delivery_seq < ? AND job_id != ? AND LOWER(head_sha) != ?
+               AND published = 0 AND publish_state IN ('pending', 'publishing')`
+          : `WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review'
+               AND delivery_seq < ? AND job_id != ?
+               AND published = 0 AND publish_state IN ('pending', 'publishing')`
+        const supersedeArgs = isRevisionDrivenReview
+          ? [repoFull.toLowerCase(), spec.repo.prNumber, options.deliverySeq, spec.id, spec.repo.headSha.trim().toLowerCase()]
+          : [repoFull.toLowerCase(), spec.repo.prNumber, options.deliverySeq, spec.id]
+
         supersededPriorReviews = this.ctx.storage.sql
           .exec<{ job_id: string, check_run_id: number | null }>(
-            `SELECT job_id, check_run_id FROM webhook_jobs
-             WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review' AND delivery_seq < ? AND job_id != ? AND published = 0 AND publish_state IN ('pending', 'publishing')`,
-            repoFull.toLowerCase(),
-            spec.repo.prNumber,
-            options.deliverySeq,
-            spec.id,
+            `SELECT job_id, check_run_id FROM webhook_jobs ${supersedeFilterSql}`,
+            ...supersedeArgs,
           )
           .toArray()
         if (supersededPriorReviews.length > 0) {
           this.ctx.storage.sql.exec(
-            `UPDATE webhook_jobs
-             SET publish_state = 'superseded', next_publish_at = NULL
-             WHERE LOWER(repo) = ? AND pr_number = ? AND job_trigger = 'pr_review' AND delivery_seq < ? AND job_id != ? AND published = 0 AND publish_state IN ('pending', 'publishing')`,
-            repoFull.toLowerCase(),
-            spec.repo.prNumber,
-            options.deliverySeq,
-            spec.id,
+            `UPDATE webhook_jobs SET publish_state = 'superseded', next_publish_at = NULL ${supersedeFilterSql}`,
+            ...supersedeArgs,
           )
         }
       }
