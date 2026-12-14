@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { describe, expect, it } from 'vitest'
+import { parseDigestCliArgs } from '../src/cli-arguments.ts'
 import { matchCodeownersForPath, matchCodeownersForPaths, parseCodeowners } from '../src/codeowners.ts'
 import { runFleetDigest } from '../src/fleet.ts'
 import { applyOrgPulldPolicy } from '../src/org-policy.ts'
@@ -12,16 +13,23 @@ describe('codeowners parsing and matching', () => {
       * @acme/core
       *.ts @acme/ts-team
       /src/auth/ @acme/security @alice
+      /scripts/* @acme/ops
       docs/ @acme/docs
       src/auth/public.ts
+      src/auth/secret.ts not-a-valid-owner
     `)
 
     expect(matchCodeownersForPath(rules, 'README.md')).toEqual(['@acme/core'])
     expect(matchCodeownersForPath(rules, 'src/utils/math.ts')).toEqual(['@acme/ts-team'])
     expect(matchCodeownersForPath(rules, 'src/auth/login.ts')).toEqual(['@acme/security', '@alice'])
+    expect(matchCodeownersForPath(rules, 'scripts/deploy.sh')).toEqual(['@acme/ops'])
+    // Trailing single star matches direct children only, not nested subdirectories.
+    expect(matchCodeownersForPath(rules, 'scripts/nested/deploy.sh')).toEqual(['@acme/core'])
     expect(matchCodeownersForPath(rules, 'packages/web/docs/guide.md')).toEqual(['@acme/docs'])
     // Explicit empty owner rule clears prior matches.
     expect(matchCodeownersForPath(rules, 'src/auth/public.ts')).toEqual([])
+    // Malformed owner line does not clear earlier ownership.
+    expect(matchCodeownersForPath(rules, 'src/auth/secret.ts')).toEqual(['@acme/security', '@alice'])
 
     expect(matchCodeownersForPaths(rules, ['src/auth/login.ts', 'docs/api.md', 'src/utils/math.ts'])).toEqual([
       '@acme/security',
@@ -49,6 +57,9 @@ mergeRisk:
 preset: rapid
 reviewers:
   - correctness
+mergeRisk:
+  ignorePaths:
+    - 'src/**'
 `)
     expect(orgParsed._tag).toBe('Ok')
     expect(repoParsed._tag).toBe('Ok')
@@ -56,10 +67,42 @@ reviewers:
       return
 
     const merged = applyOrgPulldPolicy(orgParsed.value, repoParsed.value)
+    expect(merged.policy.preset).toBe('strict')
+    expect(merged.policy.modelTier.default).toBe('flagship')
+    expect(merged.policy.delicateMaxEase).toBe(orgParsed.value.policy.delicateMaxEase)
+    expect(merged.policy.mergeRisk.ignorePaths).toEqual([])
     expect(merged.protectedPaths).toContain('infra/**')
     expect(merged.policy.mergeRisk.sensitivePaths).toContain('payments/**')
     expect(merged.policy.reviewers).toContain('security')
     expect(merged.policy.mergeRisk.maximumChangedFiles).toBeLessThanOrEqual(orgParsed.value.policy.mergeRisk.maximumChangedFiles)
+  })
+
+  it('parses --inherit-org-policy, --codeowners, and --owner flags in pulld digest CLI', () => {
+    const parsed = parseDigestCliArgs([
+      '--repos',
+      'acme/app',
+      '--inherit-org-policy',
+      '--codeowners',
+      '--owner',
+      '@acme/security',
+      '--dry-run',
+    ])
+    expect(parsed).toEqual({
+      _tag: 'Ok',
+      value: {
+        repos: 'acme/app',
+        dryRun: true,
+        collectOutcomes: false,
+        inheritOrgPolicy: true,
+        includeCodeowners: true,
+        ownerFilter: '@acme/security',
+        json: false,
+        help: false,
+      },
+    })
+
+    const emptyOwner = parseDigestCliArgs(['--owner', '   '])
+    expect(emptyOwner._tag).toBe('Err')
   })
 })
 

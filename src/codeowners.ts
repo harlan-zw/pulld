@@ -93,10 +93,15 @@ function matchesCodeownersPattern(rawPattern: string, normalizedPath: string): b
     return new RegExp(`${prefix}${body}/`).test(normalizedPath)
   }
 
-  if (anchored || hasInternalSlash)
-    return new RegExp(`^${body}(?:/.*)?$`).test(normalizedPath)
+  // A trailing single-star wildcard (e.g. `docs/*`) matches direct children only, not nested subdirectories.
+  const lastSegment = stripped.slice(stripped.lastIndexOf('/') + 1)
+  const endsWithSingleStar = lastSegment.includes('*') && !lastSegment.includes('**')
+  const suffix = endsWithSingleStar ? '$' : '(?:/.*)?$'
 
-  return new RegExp(`(?:^|/)${body}(?:/.*)?$`).test(normalizedPath)
+  if (anchored || hasInternalSlash)
+    return new RegExp(`^${body}${suffix}`).test(normalizedPath)
+
+  return new RegExp(`(?:^|/)${body}${suffix}`).test(normalizedPath)
 }
 
 /**
@@ -114,11 +119,20 @@ export function parseCodeowners(text: string): CodeownersRule[] {
     if (tokens.length === 0)
       continue
     const pattern = tokens[0]!
+    const rawOwners = tokens.slice(1)
+    if (rawOwners.length === 0) {
+      // Explicit empty owner rule clears prior matches.
+      rules.push({ pattern, owners: [] })
+      continue
+    }
     const owners: string[] = []
-    for (const owner of tokens.slice(1)) {
+    for (const owner of rawOwners) {
       if (VALID_OWNER_PATTERN.test(owner) && !owners.some(existing => existing.toLowerCase() === owner.toLowerCase()))
         owners.push(owner)
     }
+    // Skip malformed lines where owner tokens were provided but none were valid handles.
+    if (owners.length === 0)
+      continue
     rules.push({ pattern, owners })
   }
   return rules

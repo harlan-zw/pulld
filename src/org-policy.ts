@@ -1,4 +1,6 @@
 import type { GitHubRestHelper } from './github.ts'
+import type { ModelTier } from './model-tier.ts'
+import type { PresetBucket } from './presets/policy.ts'
 import type { RepoPulldConfig } from './repo-policy.ts'
 import { Buffer } from 'node:buffer'
 import { githubObject } from './github-auth.ts'
@@ -9,12 +11,34 @@ export type OrgPulldPolicyFetchResult
     | { _tag: 'Absent' }
     | { _tag: 'Error', message: string, sourceRepo: string }
 
+const PRESET_STRICTNESS: Readonly<Record<PresetBucket, number>> = {
+  strict: 4,
+  balanced: 3,
+  frugal: 2,
+  rapid: 1,
+}
+
+const MODEL_TIER_STRICTNESS: Readonly<Record<ModelTier, number>> = {
+  flagship: 3,
+  standard: 2,
+  fast: 1,
+}
+
+function stricterPreset(a: PresetBucket, b: PresetBucket): PresetBucket {
+  return PRESET_STRICTNESS[a] >= PRESET_STRICTNESS[b] ? a : b
+}
+
+function stricterModelTier(a: ModelTier, b: ModelTier): ModelTier {
+  return MODEL_TIER_STRICTNESS[a] >= MODEL_TIER_STRICTNESS[b] ? a : b
+}
+
 /**
  * Applies an organization default `.pulld.yaml` (`<owner>/.github/.pulld.yaml`) as a monotonic
  * parent floor above a repository's `.pulld.yaml`.
  *
  * Repositories can tighten org defaults (extra sensitive paths, protected paths, stricter preset,
- * additional reviewers, or invariants) and can never weaken them.
+ * additional reviewers, or invariants) and can never weaken them or widen `ignorePaths` beyond
+ * the organization policy.
  */
 export function applyOrgPulldPolicy(
   orgPolicy: RepoPulldConfig | null | undefined,
@@ -22,7 +46,29 @@ export function applyOrgPulldPolicy(
 ): RepoPulldConfig {
   if (!orgPolicy)
     return repoPolicy
-  return mergeNestedRepoPulldConfig({ ...orgPolicy, nested: 'inherit' }, repoPolicy, '.')
+  const merged = mergeNestedRepoPulldConfig({ ...orgPolicy, nested: 'inherit' }, repoPolicy, '.')
+  const preset = stricterPreset(orgPolicy.policy.preset, merged.policy.preset)
+  const orgIgnorePaths = [...(orgPolicy.policy.mergeRisk.ignorePaths ?? [])]
+  return {
+    ...merged,
+    policy: {
+      ...merged.policy,
+      preset,
+      name: preset,
+      modelTier: {
+        default: stricterModelTier(orgPolicy.policy.modelTier.default, merged.policy.modelTier.default),
+        stage1: stricterModelTier(orgPolicy.policy.modelTier.stage1, merged.policy.modelTier.stage1),
+        elevated: stricterModelTier(orgPolicy.policy.modelTier.elevated, merged.policy.modelTier.elevated),
+      },
+      delicateMaxEase: Math.max(orgPolicy.policy.delicateMaxEase, merged.policy.delicateMaxEase) as 1 | 2 | 3,
+      issueSpecMaxEase: Math.max(orgPolicy.policy.issueSpecMaxEase, merged.policy.issueSpecMaxEase) as 1 | 2 | 3,
+      mergeRisk: {
+        ...merged.policy.mergeRisk,
+        // Never let repository ignorePaths hide files that the organization policy audits.
+        ignorePaths: orgIgnorePaths,
+      },
+    },
+  }
 }
 
 /**
