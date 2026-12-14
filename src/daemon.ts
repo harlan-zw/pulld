@@ -22,6 +22,16 @@ import { createServer } from 'node:http'
 import { homedir, hostname as osHostname, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { formatOperatorContextPrompt, loadOperatorSandboxContext } from './agent-skills.ts'
+import { startControlServer } from './control.ts'
+import {
+  decodeSealedSnapshot,
+  derivePublicKeyFromPrivateKey,
+  formatSnapshotAad,
+  isSealedSnapshotBuffer,
+  loadE2eeKeyPair,
+  openBytes,
+  resolveDefaultE2eeKeyPath,
+} from './crypto.ts'
 import {
   buildDriverSystemPrompt,
   containsRawProposalsPayload,
@@ -80,6 +90,12 @@ export interface PulldDaemonOptions {
   removeContainer?: (containerName: string) => Promise<boolean | void>
   containerCleanupRetryDelayMs?: number
   stateDir?: string
+  /** Optional explicit Unix control socket path for local UI and control commands. */
+  controlSocketPath?: string
+  /** Optional inline daemon E2EE private key (`pulld_sk_v1.<base64url>`) for decrypting sealed snapshots. */
+  e2eePrivateKey?: string
+  /** Optional path to daemon E2EE key file (defaults to `~/.config/pulld/e2ee.key`). */
+  e2eeKeyPath?: string
   isPidAlive?: (pid: number) => boolean
   env?: NodeJS.ProcessEnv
   now?: () => number
@@ -553,6 +569,72 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const activeJobs = new Map<string, ActiveJobEntry>()
   const driverStatuses = new Map<ConcreteAgentBackend, DaemonDriverStatus>()
   const driverCooldownUntil = new Map<ConcreteAgentBackend, number>()
+  const pausedLanes: { review: boolean, patch: boolean } = { review: false, patch: false }
+  interface RecentJobSummary {
+    jobId: string
+    repo: string
+    lane: 'review' | 'patch'
+    trigger: string
+    status: 'running' | 'succeeded' | 'failed' | 'cancelled'
+    startedAt: number
+    finishedAt?: number
+    message?: string
+  }
+  const recentJobs: RecentJobSummary[] = []
+  const MAX_RECENT_JOBS = 50
+  const classifyJobLane = (job: JobSpec): 'review' | 'patch' =>
+    job.allowedOutputs.includes('propose_patch') ? 'patch' : 'review'
+  const recordJobStart = (job: JobSpec): void => {
+    recentJobs.unshift({
+      jobId: job.id,
+      repo: `${job.repo.owner}/${job.repo.name}`,
+      lane: classifyJobLane(job),
+      trigger: job.trigger,
+      status: 'running',
+      startedAt: now(),
+    })
+    if (recentJobs.length > MAX_RECENT_JOBS)
+      recentJobs.length = MAX_RECENT_JOBS
+  }
+  const recordJobFinish = (jobId: string, status: 'succeeded' | 'failed' | 'cancelled', message?: string): void => {
+    const found = recentJobs.find(item => item.jobId === jobId)
+    if (!found)
+      return
+    found.status = status
+    found.finishedAt = now()
+    if (message !== undefined)
+      found.message = redactSecrets(message, scrubberOpts).slice(0, 512)
+  }
+
+  const resolveDaemonE2eePrivateKey = async (): Promise<Result<string, TaskFailure>> => {
+    const inlineKey = options.e2eePrivateKey?.trim() || env.PULLD_E2EE_PRIVATE_KEY?.trim()
+    if (inlineKey)
+      return ok(inlineKey)
+    const keyPath = options.e2eeKeyPath?.trim() || env.PULLD_E2EE_KEY_PATH?.trim() || resolveDefaultE2eeKeyPath(env)
+    const loaded = await loadE2eeKeyPair(keyPath)
+    if (loaded._tag === 'Err')
+      return loaded
+    if (!loaded.value) {
+      return err({
+        _tag: 'Authorization',
+        message: `Snapshot is end-to-end encrypted, but no daemon E2EE key was found at "${keyPath}". Run "pulld login" or configure e2eeKeyPath.`,
+      })
+    }
+    return ok(loaded.value.privateKey)
+  }
+
+  const resolveDaemonE2eePublicKey = async (): Promise<string | undefined> => {
+    const inlineKey = options.e2eePrivateKey?.trim() || env.PULLD_E2EE_PRIVATE_KEY?.trim()
+    if (inlineKey) {
+      const derived = derivePublicKeyFromPrivateKey(inlineKey)
+      return derived._tag === 'Ok' ? derived.value : undefined
+    }
+    const keyPath = options.e2eeKeyPath?.trim() || env.PULLD_E2EE_KEY_PATH?.trim() || resolveDefaultE2eeKeyPath(env)
+    const loaded = await loadE2eeKeyPair(keyPath)
+    if (loaded._tag === 'Ok' && loaded.value)
+      return loaded.value.publicKey
+    return undefined
+  }
 
   let currentWs: WebSocket | null = null
   let helloSent = false
@@ -1355,6 +1437,12 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'draining' })
       return
     }
+    const lane = classifyJobLane(job)
+    if (pausedLanes[lane]) {
+      log(`Refusing ${lane} job ${job.id} while ${lane} lane is paused.`)
+      sendFrame({ _tag: 'DaemonJobRejected', jobId: job.id, reason: 'at_capacity' })
+      return
+    }
     if (activeJobs.has(job.id)) {
       log(`Ignoring duplicate assignment for active job ${job.id}`)
       return
@@ -1387,6 +1475,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       doneResolve,
     }
     activeJobs.set(job.id, entry)
+    recordJobStart(job)
 
     let sandbox: PreparedSandbox | null = null
     let localToolBroker: LocalToolBrokerHandle | null = null
@@ -1399,6 +1488,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       message?: string,
       usage?: Usage,
     ): void => {
+      recordJobFinish(job.id, status, message)
       completionEvent = {
         type: 'job.completed',
         status,
@@ -1534,7 +1624,28 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           finishWithStatus('failed', downloadResult.error.message)
           return
         }
-        snapshotArchive = downloadResult.value
+        if (isSealedSnapshotBuffer(downloadResult.value)) {
+          const privateKeyRes = await resolveDaemonE2eePrivateKey()
+          if (privateKeyRes._tag === 'Err') {
+            finishWithStatus('failed', privateKeyRes.error.message)
+            return
+          }
+          const decodedEnvelope = decodeSealedSnapshot(downloadResult.value)
+          if (decodedEnvelope._tag === 'Err') {
+            finishWithStatus('failed', decodedEnvelope.error.message)
+            return
+          }
+          const expectedAad = formatSnapshotAad(job.id, `${job.repo.owner}/${job.repo.name}`)
+          const opened = openBytes(decodedEnvelope.value, privateKeyRes.value, expectedAad)
+          if (opened._tag === 'Err') {
+            finishWithStatus('failed', opened.error.message)
+            return
+          }
+          snapshotArchive = Buffer.from(opened.value)
+        }
+        else {
+          snapshotArchive = downloadResult.value
+        }
       }
 
       const sandboxResult = await prepareJobSandbox({
@@ -2198,6 +2309,99 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
     })
   }
 
+  const buildDaemonControlStatus = async (): Promise<JsonObject> => {
+    const currentTime = now()
+    const publicKey = await resolveDaemonE2eePublicKey()
+    let activeReview = 0
+    let activePatch = 0
+    for (const item of recentJobs) {
+      if (item.status !== 'running')
+        continue
+      if (item.lane === 'patch')
+        activePatch++
+      else
+        activeReview++
+    }
+    const providers = [...driverStatuses.values()].map((status) => {
+      const cooldownUntil = getCooldownUntil(status.kind, currentTime)
+      return {
+        kind: status.kind,
+        ready: status.ready,
+        ...(status.detail !== undefined ? { detail: status.detail } : {}),
+        ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
+      }
+    })
+    return {
+      online: true,
+      daemonId,
+      pool: options.pool ?? 'default',
+      relayUrl: options.relayUrl,
+      connected: helloSent,
+      draining,
+      sandbox: options.sandboxBackend ?? (options.bwrapAvailable ? 'bwrap' : 'none'),
+      concurrency: effectiveProfile.concurrency,
+      paused: {
+        review: pausedLanes.review,
+        patch: pausedLanes.patch,
+        all: pausedLanes.review && pausedLanes.patch,
+      },
+      lanes: {
+        review: {
+          budget: effectiveProfile.concurrency,
+          active: activeReview,
+          paused: pausedLanes.review,
+        },
+        patch: {
+          budget: effectiveProfile.concurrency,
+          active: activePatch,
+          paused: pausedLanes.patch,
+        },
+      },
+      providers,
+      activeJobIds: [...activeJobs.keys()],
+      recentJobs: recentJobs.map(item => ({
+        jobId: item.jobId,
+        repo: item.repo,
+        lane: item.lane,
+        trigger: item.trigger,
+        status: item.status,
+        startedAt: item.startedAt,
+        ...(item.finishedAt !== undefined ? { finishedAt: item.finishedAt } : {}),
+        ...(item.message !== undefined ? { message: item.message } : {}),
+      })),
+      ...(publicKey !== undefined ? { publicKey } : {}),
+    }
+  }
+
+  let controlServerClose: (() => Promise<void>) | null = null
+  const controlServerReady: Promise<void> = options.controlSocketPath
+    ? startControlServer({
+        path: options.controlSocketPath,
+        handle: async (command, args) => {
+          if (command === 'status')
+            return ok(await buildDaemonControlStatus())
+          if (command === 'pause' || command === 'resume') {
+            const rawLane = typeof args.lane === 'string' ? args.lane.trim().toLowerCase() : 'all'
+            if (rawLane !== 'all' && rawLane !== 'review' && rawLane !== 'patch')
+              return err({ _tag: 'Configuration', message: 'Lane must be "all", "review", or "patch".' })
+            const nextPaused = command === 'pause'
+            if (rawLane === 'all' || rawLane === 'review')
+              pausedLanes.review = nextPaused
+            if (rawLane === 'all' || rawLane === 'patch')
+              pausedLanes.patch = nextPaused
+            log(`${nextPaused ? 'Paused' : 'Resumed'} ${rawLane} lane via local control socket.`)
+            return ok(await buildDaemonControlStatus())
+          }
+          return err({ _tag: 'Configuration', message: `Unsupported control command: "${command}".` })
+        },
+      }).then((handle) => {
+        controlServerClose = handle.close
+      }).catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        log(`Failed to start local control socket at "${options.controlSocketPath}": ${message}`)
+      })
+    : Promise.resolve()
+
   const startupContainerSweepPromise = loadAndSweepPersistedContainers()
   connect()
 
@@ -2312,6 +2516,14 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
 
       forceAbortTrigger = null
       stopped = true
+      await controlServerReady
+      if (controlServerClose) {
+        await controlServerClose().catch((error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error)
+          log(`Failed to close local control socket: ${message}`)
+        })
+        controlServerClose = null
+      }
       clearContainerCleanupRetryTimer()
       await startupContainerSweepPromise
       await retryPendingContainerCleanups()

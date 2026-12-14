@@ -62,6 +62,30 @@ export type {
 } from './automations/index.ts'
 export { matchCodeownersForPath, matchCodeownersForPaths, parseCodeowners } from './codeowners.ts'
 export type { CodeownersRule } from './codeowners.ts'
+export {
+  decodeSealedSnapshot,
+  derivePublicKeyFromPrivateKey,
+  E2EE_ENVELOPE_ALG,
+  E2EE_ENVELOPE_VERSION,
+  E2EE_PRIVATE_KEY_PREFIX,
+  E2EE_PUBLIC_KEY_PREFIX,
+  encodeSealedSnapshot,
+  formatSnapshotAad,
+  generateE2eeKeyPair,
+  isSealedEnvelope,
+  isSealedSnapshotBuffer,
+  loadE2eeKeyPair,
+  loadOrCreateE2eeKeyPair,
+  openBytes,
+  openJson,
+  parseE2eePrivateKey,
+  parseE2eePublicKey,
+  resolveDefaultE2eeKeyPath,
+  sealBytes,
+  sealJson,
+  SNAPSHOT_E2EE_MAGIC,
+} from './crypto.ts'
+export type { E2eeKeyPair, SealedEnvelope } from './crypto.ts'
 export { DEFAULT_DRAIN_TIMEOUT_MS, startPulldDaemon } from './daemon.ts'
 export type { PulldDaemonHandle, PulldDaemonOptions, PulldDaemonStopOptions } from './daemon.ts'
 export {
@@ -126,6 +150,23 @@ export type {
   LocalReviewResult,
   ParsedReviewTarget,
 } from './local-review.ts'
+export {
+  createControlSocketUiBackend,
+  DEFAULT_LOCAL_UI_PORT,
+  resolveDefaultControlSocketPath,
+  sanitizeLocalUiStatus,
+  startLocalUiServer,
+} from './local-ui.ts'
+export type {
+  ControlSocketUiBackendOptions,
+  LocalUiLane,
+  LocalUiLaneBudget,
+  LocalUiProviderStatus,
+  LocalUiRecentJob,
+  LocalUiServerHandle,
+  LocalUiStatusSnapshot,
+  StartLocalUiServerOptions,
+} from './local-ui.ts'
 export { applyOrgPulldPolicy, fetchOrgDefaultPulldConfig } from './org-policy.ts'
 export type { OrgPulldPolicyFetchResult } from './org-policy.ts'
 export {
@@ -179,6 +220,19 @@ export type {
   ToolDescriptor,
   TrustTier,
 } from './protocol.ts'
+export {
+  DEFAULT_PUBLIC_RELAY_URL,
+  formatPulldLoginTextOutput,
+  resolveDefaultDaemonEnvPath,
+  runPulldLogin,
+  upsertDaemonEnvFile,
+  validateLoginRelayUrl,
+} from './public-relay.ts'
+export type {
+  PulldLoginReadyInfo,
+  PulldLoginResult,
+  RunPulldLoginOptions,
+} from './public-relay.ts'
 export { createSafeOutputsPublisher } from './publisher.ts'
 export type { PublishedOutput, SafeOutputsPublisher, SafePublisherOptions } from './publisher.ts'
 export {

@@ -50,6 +50,7 @@ import {
 import { err, isPlainObject, ok } from '../../src/types.ts'
 import { executeFallbackJob, isFallbackEligibleJob, resolveFallbackConfig } from './fallback.ts'
 import { handleLicenseWebhook, isLicenseWebhookEnabled } from './license-webhook.ts'
+import { handleGitHubOAuthCallback, handleGitHubOAuthStart } from './oauth.ts'
 import {
   buildOidcPolicy,
   deriveMaxTrustTier,
@@ -104,6 +105,10 @@ export interface Env {
   PULLD_OIDC_JWKS_URL?: string
   PULLD_RELAY_MODE?: string
   PULLD_TENANT_SIGNING_SECRET?: string
+  PULLD_GITHUB_OAUTH_CLIENT_ID?: string
+  PULLD_GITHUB_OAUTH_CLIENT_SECRET?: string
+  PULLD_GITHUB_OAUTH_AUTHORIZE_URL?: string
+  PULLD_GITHUB_OAUTH_TOKEN_URL?: string
   PULLD_TENANT_RATE_LIMIT_PER_MIN?: string
   PULLD_FALLBACK_API_KEY?: string
   PULLD_FALLBACK_PROVIDER?: string
@@ -398,6 +403,8 @@ function isKnownRoute(pathname: string): boolean {
     || pathname === '/ws/client'
     || pathname === '/webhooks/github'
     || pathname === '/webhooks/license'
+    || pathname === '/auth/github/start'
+    || pathname === '/auth/github/callback'
   ) {
     return true
   }
@@ -5598,6 +5605,12 @@ export default {
       const stub = env.BRIDGE_RELAY.getByName(isMultiTenantMode(env) ? 'license-webhook' : DEFAULT_POOL_NAME)
       return stub.fetch(withSanitizedInternalHeaders(request))
     }
+
+    if (url.pathname === '/auth/github/start')
+      return handleGitHubOAuthStart(request, env)
+
+    if (url.pathname === '/auth/github/callback')
+      return handleGitHubOAuthCallback(request, env)
 
     const pool = parsePoolName(request.headers.get('x-pulld-pool') ?? url.searchParams.get('pool'))
     if (pool._tag === 'Err')

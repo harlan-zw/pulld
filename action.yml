@@ -90,6 +90,10 @@ inputs:
     description: Optional OIDC audience (defaults to the relay origin).
     required: false
     default: ''
+  encryption-public-key:
+    description: Optional daemon E2EE X25519 public key (pulld_pk_v1.<base64url>) for end-to-end snapshot encryption.
+    required: false
+    default: ''
   skip-snapshot:
     description: Skip repo snapshot upload (used for zero-checkout fork reviews).
     required: false
