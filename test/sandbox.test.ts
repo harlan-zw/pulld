@@ -629,11 +629,11 @@ describe('prepareJobSandbox', () => {
       expect(existsSync(join(workspaceDir, '.mcp.json'))).toBe(false)
       expect(existsSync(join(workspaceDir, '.git/hooks'))).toBe(false)
 
-      // Permitted rules & skills projected, forbidden ones skipped
-      expect(existsSync(join(paths.agentConfigDir, 'rules/GLOBAL_RULE.md'))).toBe(true)
+      // Untrusted tier NEVER receives projected operator rules or skills
+      expect(existsSync(join(paths.agentConfigDir, 'rules/GLOBAL_RULE.md'))).toBe(false)
       expect(existsSync(join(paths.agentConfigDir, 'rules/id_rsa'))).toBe(false)
       expect(existsSync(join(paths.agentConfigDir, 'rules/.credentials.json'))).toBe(false)
-      expect(existsSync(join(paths.agentConfigDir, 'skills/my-skill/SKILL.md'))).toBe(true)
+      expect(existsSync(join(paths.agentConfigDir, 'skills/my-skill/SKILL.md'))).toBe(false)
       expect(existsSync(join(paths.agentConfigDir, 'skills/passwd'))).toBe(false)
 
       // Guard script generated
@@ -653,28 +653,33 @@ describe('prepareJobSandbox', () => {
 
       await cleanup()
       expect(existsSync(workspaceDir)).toBe(false)
+
+      // Trusted job receives permitted rules & skills (skipping forbidden ones) and allowlisted MCPs
+      const trustedResult = await prepareJobSandbox({
+        job: makeJob({ trustTier: 'trusted' }),
+        profile,
+        bwrapAvailable: false,
+      })
+      expect(trustedResult._tag).toBe('Ok')
+      if (trustedResult._tag === 'Ok') {
+        try {
+          expect(existsSync(join(trustedResult.value.paths.agentConfigDir, 'rules/GLOBAL_RULE.md'))).toBe(true)
+          expect(existsSync(join(trustedResult.value.paths.agentConfigDir, 'rules/id_rsa'))).toBe(false)
+          expect(existsSync(join(trustedResult.value.paths.agentConfigDir, 'rules/.credentials.json'))).toBe(false)
+          expect(existsSync(join(trustedResult.value.paths.agentConfigDir, 'skills/my-skill/SKILL.md'))).toBe(true)
+          expect(existsSync(join(trustedResult.value.paths.agentConfigDir, 'skills/passwd'))).toBe(false)
+          expect(trustedResult.value.paths.mcps).toEqual({
+            docs: { command: 'node', args: ['mcp.js'] },
+          })
+          expect(trustedResult.value.paths.wrapCommand).toBeUndefined()
+        }
+        finally {
+          await trustedResult.value.cleanup()
+        }
+      }
     }
     finally {
       await rm(hostAssets, { recursive: true, force: true })
-    }
-
-    // Trusted job receives allowlisted MCPs
-    const trustedResult = await prepareJobSandbox({
-      job: makeJob({ trustTier: 'trusted' }),
-      profile,
-      bwrapAvailable: false,
-    })
-    expect(trustedResult._tag).toBe('Ok')
-    if (trustedResult._tag === 'Ok') {
-      try {
-        expect(trustedResult.value.paths.mcps).toEqual({
-          docs: { command: 'node', args: ['mcp.js'] },
-        })
-        expect(trustedResult.value.paths.wrapCommand).toBeUndefined()
-      }
-      finally {
-        await trustedResult.value.cleanup()
-      }
     }
   })
 

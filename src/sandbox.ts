@@ -875,8 +875,10 @@ export async function prepareJobSandbox(
 
     await applyTrustedWebhookOverlays(workspaceDir, options.job.metadata)
 
-    await projectHostPaths(options.profile.globalRules, join(agentConfigDir, 'rules'))
-    await projectHostPaths(options.profile.skills, join(agentConfigDir, 'skills'))
+    if (options.job.trustTier === 'trusted') {
+      await projectHostPaths(options.profile.globalRules, join(agentConfigDir, 'rules'))
+      await projectHostPaths(options.profile.skills, join(agentConfigDir, 'skills'))
+    }
 
     const guardScriptPath = join(agentConfigDir, 'path-guard.mjs')
     const guardReadOnlyDirs = options.job.trustTier === 'trusted'
