@@ -26,13 +26,14 @@ permissions:
   pull-requests: write
   issues: write
   actions: read
-  security-events: read
 
 jobs:
   monitor:
     if: ${{ vars.PULLD_RELAY_URL != '' }}
     uses: ./.github/workflows/monitors.yml
-    secrets: inherit
+    secrets:
+      app-private-key: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      github-token: ${{ secrets.PULLD_GITHUB_TOKEN }}
     with:
       relay-url: ${{ vars.PULLD_RELAY_URL }}
       monitor: ${{ inputs.routine || 'ci-review' }}
