@@ -742,7 +742,8 @@ describe('startPulldDaemon', () => {
     { first: '  ', recover: false },
     { first: '', recover: false },
     { first: '{"proposals": []}', recover: false, rateLimit: true },
-  ])('requires one complete review for the assigned PR before publishing ($first)', async ({ first, recover, rateLimit }) => {
+    { first: 'A maintainer must choose the refund policy.', recover: false, interrupted: true },
+  ])('requires one complete review for the assigned PR before publishing ($first)', async ({ first, recover, rateLimit, interrupted }) => {
     const ws = new MockWebSocket('ws://localhost')
     const attempts: DriverRunContext[] = []
     const driver: AgentDriver = {
@@ -756,6 +757,9 @@ describe('startPulldDaemon', () => {
         const finalText = attempts.length === 1 || !recover
           ? first
           : '{"proposals":[{"type":"post_review","event":"REQUEST_CHANGES","prNumber":7,"findings":[]}]}'
+        ctx.onEvent({ type: 'agent.log', stream: 'text', summary: finalText })
+        if (interrupted)
+          return err({ _tag: 'Capacity', message: 'Interrupted after feedback.', usage })
         return ok({ finalText, proposals: [], usage })
       },
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
@@ -776,7 +780,7 @@ describe('startPulldDaemon', () => {
         job: makeJob({ backend: 'auto', trustTier: 'untrusted', allowedOutputs: ['post_review'] }),
       })
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
-      expect(attempts).toHaveLength(2)
+      expect(attempts).toHaveLength(interrupted ? 1 : 2)
       const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
       const proposals = events.filter(e => e.type === 'job.proposal')
       expect(proposals.map(e => e.proposal)).toMatchObject(recover
@@ -784,7 +788,7 @@ describe('startPulldDaemon', () => {
         : [])
       expect(events.find(e => e.type === 'job.completed')).toMatchObject({
         status: recover ? 'succeeded' : 'failed',
-        usage: { inputTokens: 6, outputTokens: 4 },
+        usage: interrupted ? { inputTokens: 3, outputTokens: 2 } : { inputTokens: 6, outputTokens: 4 },
       })
     }
     finally {
@@ -792,12 +796,13 @@ describe('startPulldDaemon', () => {
     }
   })
 
-  it.each(['budget', 'incomplete', 'recovered', 'with comments', 'disabled comments', 'raw comments', 'prior comment', 'recovered with comments', 'prose', 'backticks'] as const)('retains diagnostics without publishing discarded reviews (%s)', async (scenario) => {
+  it.each(['budget', 'incomplete', 'recovered', 'with comments', 'disabled comments', 'raw comments', 'prior comment', 'recovered with comments', 'prose', 'backticks', 'stream only', 'stream before empty'] as const)('retains diagnostics without publishing discarded reviews (%s)', async (scenario) => {
     const ws = new MockWebSocket('ws://localhost')
     const mixed = scenario === 'with comments' || scenario === 'recovered with comments'
     const recover = scenario === 'recovered with comments' || scenario === 'recovered' || scenario === 'prose' || scenario === 'backticks'
     const feedback = scenario === 'with comments' || scenario === 'disabled comments' || scenario === 'raw comments' || scenario === 'prior comment'
-    const retry = scenario !== 'budget' && !feedback
+    const streamed = scenario === 'stream only' || scenario === 'stream before empty'
+    const retry = scenario !== 'budget' && !feedback && !streamed
     let attempts = 0
     const priorWrites: boolean[] = []
     const driver: AgentDriver = {
@@ -810,8 +815,12 @@ describe('startPulldDaemon', () => {
         if (attempts === 1) {
           await writeFile(marker, 'first response')
           const comment = { type: 'comment', target: 'pr', number: 7, body: 'Approval requires a product decision.' } as const
+          if (streamed)
+            context.onEvent({ type: 'agent.log', stream: 'text', summary: comment.body })
+          if (scenario === 'stream before empty')
+            context.onEvent({ type: 'agent.log', stream: 'text', summary: '{"proposals":[]}' })
           const raw = scenario === 'raw comments' || scenario === 'prior comment'
-          const finalText = raw ? JSON.stringify({ proposals: [comment] }) : ''
+          const finalText = raw ? JSON.stringify({ proposals: [comment] }) : scenario === 'stream before empty' ? '{"proposals":[]}' : ''
           return ok({
             finalText: scenario === 'prior comment' ? `${finalText}\n{"proposals":[]}` : finalText,
             proposals: [
@@ -861,6 +870,8 @@ describe('startPulldDaemon', () => {
       const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
       const proposals = events.flatMap(e => e.type === 'job.proposal' ? [e.proposal] : [])
       expect(attempts).toBe(retry ? 2 : 1)
+      if (streamed)
+        expect(events.filter(e => e.type === 'agent.log' && e.summary === 'Approval requires a product decision.')).toHaveLength(1)
       expect(priorWrites).toEqual(retry ? [false, false] : [false])
       expect(proposals.map(p => p.type)).toEqual(['report_harness_issue', ...(recover ? ['post_review'] : []), ...(recover && mixed ? ['comment'] : [])])
       expect(JSON.stringify(proposals)).not.toContain('private-fixture-dir')

@@ -781,8 +781,8 @@ async function registerRelayJob(options: {
 }): Promise<Result<Response, TaskFailure & { conclusion: 'failure' | 'neutral' }>> {
   const budgetMs = Math.max(1, Math.floor(Math.min(options.timeoutSec, 30) * 1000))
   const deadline = Date.now() + budgetMs
-  const timeout = AbortSignal.timeout(budgetMs)
-  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
+  // Limit retry scheduling only. The relay may already have accepted an in-flight POST.
+  const signal = options.signal ?? new AbortController().signal
   for (let attempt = 0; ; attempt++) {
     let response: Response
     try {
@@ -794,8 +794,8 @@ async function registerRelayJob(options: {
         return err({ _tag: 'Permanent', conclusion: 'neutral', message: 'Relay job registration was cancelled.' })
       return err({
         _tag: 'Transient',
-        conclusion: attempt > 0 || timeout.aborted ? 'failure' : 'neutral',
-        message: timeout.aborted ? 'Relay job registration timed out.' : 'Failed to register job with relay.',
+        conclusion: attempt > 0 ? 'failure' : 'neutral',
+        message: 'Failed to register job with relay.',
       })
     }
     if (response.ok || response.status === 503)

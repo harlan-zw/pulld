@@ -6249,6 +6249,19 @@ describe('pulld action v1', () => {
       expect(await result).toMatchObject({ _tag: 'Ok', value: { neutralReason: 'daemon_offline' } })
     })
 
+    it('keeps listening to a submitted registration after the retry window closes', async () => {
+      const result = await runAction({
+        ...options,
+        timeoutSec: 0.01,
+        fetch: async (_url, init) => {
+          await new Promise(resolve => setTimeout(resolve, 50))
+          init?.signal?.throwIfAborted()
+          return Response.json({}, { status: 503 })
+        },
+      })
+      expect(result).toMatchObject({ _tag: 'Ok', value: { neutralReason: 'daemon_offline' } })
+    })
+
     it('fails after one retry if GitHub stays unavailable', async () => {
       vi.useFakeTimers()
       const register = vi.fn(async () => unavailable())

@@ -14,10 +14,8 @@ type ReviewResponse
     | { _tag: 'Incomplete' | 'Rejected', reason: string, proposals: SafeOutputProposal[] }
 
 // A retry replaces the entire answer. Require positive evidence that it was empty.
-function isEmptyResponse(turn: DriverTurnResult): boolean {
-  if (turn.proposals.some(proposal => proposal.type !== 'report_harness_issue'))
-    return false
-  const text = turn.finalText.trim()
+function isEmptyResponseText(raw: string): boolean {
+  const text = raw.trim()
   if (!text)
     return true
   const fence = /^(`{3,}|~{3,})[ \t]*(?:(?:pulld-proposals|json)[ \t]*)?\r?\n([\s\S]*?)\r?\n\1$/i.exec(text)
@@ -25,7 +23,7 @@ function isEmptyResponse(turn: DriverTurnResult): boolean {
   return /^\{\s*"proposals"\s*:\s*\[\s*\]\s*\}$/.test(fence?.[2]?.trim() ?? text)
 }
 
-function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowComments: boolean): ReviewResponse {
+function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowComments: boolean, streamedFeedback: boolean): ReviewResponse {
   let proposals = turn.proposals.filter(p => p.type === 'post_review' || p.type === 'report_harness_issue' || (allowComments && p.type === 'comment'))
   // Local branches have no GitHub number. Some providers emit zero as a placeholder.
   const text = localBranch ? turn.finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${prNumber}`) : turn.finalText
@@ -40,7 +38,7 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
     proposals = proposals.map(p => p.type === 'post_review' && p.prNumber === 0 ? { ...p, prNumber } : p)
   const reviews = proposals.filter(p => p.type === 'post_review')
   const review = reviews[0]
-  if (!review && isEmptyResponse(turn))
+  if (!review && !streamedFeedback && isEmptyResponseText(text) && turn.proposals.every(p => p.type === 'report_harness_issue'))
     return { _tag: 'Incomplete', reason: 'Return one post_review proposal. An empty proposals array cannot complete the review.', proposals }
   if (!review || review.prNumber !== prNumber || !Array.isArray(review.findings))
     return { _tag: 'Rejected', reason: 'Expected one structured review for this PR with a findings array. Inspect the partial answer.', proposals }
@@ -87,14 +85,27 @@ export async function runReviewTurn(
   let usage: Usage | undefined
   let correction: string | undefined
   while (true) {
-    const result = await driver.run(correction ? { ...context, userPrompt: `${context.userPrompt}\n\n${correction}` } : context)
+    // Some drivers stream assistant messages that are absent from the final answer.
+    let streamedFeedback = false
+    const { onEvent, userPrompt } = context
+    const result = await driver.run({
+      ...context,
+      userPrompt: correction ? `${userPrompt}\n\n${correction}` : userPrompt,
+      onEvent(event) {
+        if (event.type === 'agent.log' && event.stream === 'text' && !isEmptyResponseText(event.summary))
+          streamedFeedback = true
+        onEvent(event)
+      },
+    })
     if (result._tag === 'Err') {
       const total = mergeUsage(usage, result.error.usage)
+      if (streamedFeedback && (result.error._tag === 'Capacity' || result.error._tag === 'ContentPolicy'))
+        return err({ _tag: 'Permanent', message: `Review interrupted for PR #${prNumber}. Inspect the partial answer before retrying.`, ...(total ? { usage: total } : {}) })
       return total ? err({ ...result.error, usage: total }) : result
     }
     const turn = result.value
     usage = mergeUsage(usage, turn.usage)
-    const response = readReview(turn, prNumber, options.localBranch === true, context.job.allowedOutputs.includes('comment'))
+    const response = readReview(turn, prNumber, options.localBranch === true, context.job.allowedOutputs.includes('comment'), streamedFeedback)
     if (response._tag === 'Complete')
       return ok({ ...turn, proposals: response.proposals, review: response.review, ...(usage ? { usage } : {}) })
 
