@@ -2,12 +2,15 @@ import type { PulldLicenseTier } from '../../src/license.ts'
 import type { Result } from '../../src/types.ts'
 import { Buffer } from 'node:buffer'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
-import { signPulldLicense } from '../../src/license.ts'
+import { signPulldLicense, verifyPulldLicense } from '../../src/license.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
 
 export type LicenseWebhookProvider = 'polar' | 'stripe'
 
 export interface LicenseWebhookEnvLike {
+  PULLD_LICENSE_PUBLIC_KEY?: string
+  PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID?: string
+  PULLD_LICENSE_STRIPE_PRICE_ID?: string
   PULLD_LICENSE_SIGNING_KEY?: string
   PULLD_LICENSE_WEBHOOK_SECRET?: string
   PULLD_LICENSE_PRO_PRODUCT_ID?: string
@@ -245,25 +248,53 @@ function positiveAmount(value: unknown): boolean {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
 
-// Checkout events do not include the full list of purchases. Accept only a single paid product.
-async function loadStripeProduct(orderId: string, key: string, fetchFn: typeof globalThis.fetch): Promise<Result<string | null, string>> {
-  const failed = err('Could not verify Stripe checkout items.')
-  let items: unknown
+export function licenseProducts(env: LicenseWebhookEnvLike) {
+  const pro = readCleanString(env.PULLD_LICENSE_PRO_PRODUCT_ID)
+  const team = readCleanString(env.PULLD_LICENSE_TEAM_PRODUCT_ID)
+  if (pro === team
+    || (env.PULLD_LICENSE_PRO_PRODUCT_ID !== undefined && !pro)
+    || (env.PULLD_LICENSE_TEAM_PRODUCT_ID !== undefined && !team)) {
+    return null
+  }
+  return { pro, team }
+}
+
+// Live sales require the key shipped in the CLI. A sandbox must use a separate pair.
+export function stripeLicenseMode(env: LicenseWebhookEnvLike, key: string): 'live' | 'test' | null {
+  // An expired probe exercises the same key formats and algorithms as real licenses.
+  const probe = signPulldLicense({ tier: 'pro', sub: 'checkout', hideBranding: true, exp: 1 }, env.PULLD_LICENSE_SIGNING_KEY ?? '')
+  if (probe._tag === 'Err')
+    return null
+  if (verifyPulldLicense(probe.value, undefined, 0)._tag === 'Ok')
+    return key.startsWith('rk_live_') ? 'live' : null
+  if (key.startsWith('rk_test_') && verifyPulldLicense(probe.value, env.PULLD_LICENSE_PUBLIC_KEY, 0)._tag === 'Ok')
+    return 'test'
+  return null
+}
+
+export async function stripeRead(path: string, key: string, fetchFn: typeof globalThis.fetch): Promise<unknown> {
   try {
-    const response = await fetchFn(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(orderId)}/line_items?limit=2`, {
-      headers: { authorization: `Bearer ${key}` },
+    const response = await fetchFn(`https://api.stripe.com/v1/${path}`, {
+      headers: { 'authorization': `Bearer ${key}`, 'stripe-version': '2026-08-26.dahlia' },
       redirect: 'manual',
       signal: AbortSignal.timeout(5000),
     })
     if (!response.ok) {
       await response.body?.cancel()
-      return failed
+      return null
     }
-    items = await response.json()
+    return await response.json()
   }
   catch {
-    return failed
+    // Unavailable data suppresses checkout. Paid events return 502 for retry.
+    return null
   }
+}
+
+// Checkout events do not include the full list of purchases. Accept only a single paid product.
+async function loadStripeProduct(orderId: string, key: string, fetchFn: typeof globalThis.fetch, pro: string | undefined, priceId: string | undefined): Promise<Result<string | null, string>> {
+  const failed = err('Could not verify Stripe checkout items.')
+  const items = await stripeRead(`checkout/sessions/${encodeURIComponent(orderId)}/line_items?limit=2`, key, fetchFn)
   if (!isPlainObject(items) || !Array.isArray(items.data) || typeof items.has_more !== 'boolean')
     return failed
   if (items.has_more || items.data.length !== 1)
@@ -271,13 +302,17 @@ async function loadStripeProduct(orderId: string, key: string, fetchFn: typeof g
   const item: unknown = items.data[0]
   if (!isPlainObject(item) || !isPlainObject(item.price) || typeof item.price.product !== 'string')
     return failed
+  if (priceId && item.price.product === pro && (item.price.id !== priceId || item.quantity !== 1
+    || item.amount_discount !== 0 || item.price.type !== 'one_time')) {
+    return ok(null)
+  }
   return ok(positiveAmount(item.amount_total) ? item.price.product : null)
 }
 
 type ParsedPaidOrder
   = | { _tag: 'Ignore', provider: LicenseWebhookProvider, eventType: string, reason?: string }
     | { _tag: 'PaidOrder', provider: 'polar', orderId: string, email?: string, productId: string }
-    | { _tag: 'PaidOrder', provider: 'stripe', orderId: string, email?: string }
+    | { _tag: 'PaidOrder', provider: 'stripe', orderId: string, livemode: unknown, email?: string }
     | { _tag: 'Invalid', message: string }
 
 function parsePolarEvent(payload: Record<string, unknown>): ParsedPaidOrder {
@@ -313,7 +348,7 @@ function parsePolarEvent(payload: Record<string, unknown>): ParsedPaidOrder {
 
 function parseStripeEvent(payload: Record<string, unknown>): ParsedPaidOrder {
   const eventType = readCleanString(payload.type, 128) ?? ''
-  if (eventType !== 'checkout.session.completed')
+  if (eventType !== 'checkout.session.completed' && eventType !== 'checkout.session.async_payment_succeeded')
     return { _tag: 'Ignore', provider: 'stripe', eventType }
 
   const data = isPlainObject(payload.data) ? payload.data : null
@@ -337,6 +372,7 @@ function parseStripeEvent(payload: Record<string, unknown>): ParsedPaidOrder {
   return {
     _tag: 'PaidOrder',
     provider: 'stripe',
+    livemode: session.livemode,
     orderId,
     ...(email ? { email } : {}),
   }
@@ -350,7 +386,7 @@ function detectProvider(headers: Headers): LicenseWebhookProvider | null {
   return null
 }
 
-function parseDeliveryUrl(raw: string | undefined): Result<string, string> {
+export function parseDeliveryUrl(raw: string | undefined): Result<string, string> {
   const trimmed = raw?.trim() ?? ''
   if (trimmed.length === 0)
     return err('License delivery endpoint is not configured.')
@@ -361,7 +397,7 @@ function parseDeliveryUrl(raw: string | undefined): Result<string, string> {
   catch {
     return err('License delivery endpoint URL is invalid.')
   }
-  if (parsed.protocol !== 'https:')
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password)
     return err('License delivery endpoint must use HTTPS.')
   return ok(parsed.toString())
 }
@@ -451,13 +487,10 @@ export async function handleLicenseWebhook(options: {
     }, 200)
   }
 
-  const pro = readCleanString(options.env.PULLD_LICENSE_PRO_PRODUCT_ID)
-  const team = readCleanString(options.env.PULLD_LICENSE_TEAM_PRODUCT_ID)
-  if (pro === team
-    || (options.env.PULLD_LICENSE_PRO_PRODUCT_ID !== undefined && !pro)
-    || (options.env.PULLD_LICENSE_TEAM_PRODUCT_ID !== undefined && !team)) {
+  const products = licenseProducts(options.env)
+  if (!products)
     return errorResponse(503, 'configuration_error', 'Configure a distinct product ID for each license tier you sell.')
-  }
+  const { pro, team } = products
 
   const fetchFn = options.fetch ?? globalThis.fetch
   let productId: string | null
@@ -465,7 +498,17 @@ export async function handleLicenseWebhook(options: {
     const key = options.env.PULLD_LICENSE_STRIPE_RESTRICTED_KEY?.trim()
     if (!key)
       return errorResponse(503, 'configuration_error', 'Configure a restricted Stripe key to read Checkout Sessions.')
-    const product = await loadStripeProduct(parsed.orderId, key, fetchFn)
+    const priceId = options.env.PULLD_LICENSE_STRIPE_PRICE_ID?.trim()
+    if (options.env.PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID?.trim() || priceId) {
+      if (!priceId || !/^price_[a-zA-Z0-9]+$/.test(priceId))
+        return errorResponse(503, 'configuration_error', 'Configure the one-time Stripe price ID.')
+      if (!parsed.email)
+        return errorResponse(503, 'delivery_error', 'Stripe Checkout must supply a buyer email for license delivery.')
+      const mode = stripeLicenseMode(options.env, key)
+      if (!mode || parsed.livemode !== (mode === 'live'))
+        return errorResponse(503, 'configuration_error', 'Check the Stripe mode and license signing key.')
+    }
+    const product = await loadStripeProduct(parsed.orderId, key, fetchFn, pro, priceId)
     if (product._tag === 'Err')
       return errorResponse(502, 'product_lookup_error', product.error)
     productId = product.value

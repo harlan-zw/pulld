@@ -54,6 +54,7 @@ import {
 } from '../../src/protocol.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
 import { executeFallbackJob, isFallbackEligibleJob, resolveFallbackConfig } from './fallback.ts'
+import { checkoutResponse, createLicenseCheckout } from './license-checkout.ts'
 import { handleLicenseWebhook, isLicenseWebhookEnabled } from './license-webhook.ts'
 import { DEFAULT_GITHUB_API_URL, handleGitHubOAuthCallback, handleGitHubOAuthStart, publicGitHubReads } from './oauth.ts'
 import {
@@ -133,7 +134,6 @@ export interface Env extends LicenseWebhookEnvLike {
   PULLD_CODELOAD_BASE_URL?: string
   PULLD_EXEC_WORKFLOW_FILE?: string
   PULLD_LICENSE_KEY?: string
-  PULLD_LICENSE_PUBLIC_KEY?: string
 }
 
 type DaemonSocketAttachment
@@ -422,6 +422,7 @@ function isKnownRoute(pathname: string): boolean {
     || pathname === '/ws/daemon'
     || pathname === '/ws/client'
     || pathname === '/webhooks/github'
+    || pathname === '/license/checkout'
     || pathname === '/webhooks/license'
     || pathname === '/auth/github/start'
     || pathname === '/auth/github/callback'
@@ -966,6 +967,7 @@ function selectBestDaemon(
 }
 
 export class BridgeRelay extends DurableObject<Env> {
+  private readonly licenseCheckout = createLicenseCheckout(this.env)
   private schemaReady = false
   private readonly prPublishChains = new Map<string, Promise<void>>()
 
@@ -1289,6 +1291,9 @@ export class BridgeRelay extends DurableObject<Env> {
         return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
       return this.handleWebhook(request)
     }
+
+    if (url.pathname === '/license/checkout')
+      return this.licenseCheckout()
 
     if (url.pathname === '/webhooks/license') {
       if (!isLicenseWebhookEnabled(this.env))
@@ -5839,6 +5844,15 @@ export default {
 
     if (!isKnownRoute(url.pathname))
       return errorResponse(404, 'not_found', 'Not found.')
+
+    if (url.pathname === '/license/checkout') {
+      if (request.method !== 'GET')
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'GET' })
+      if (!env.PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID?.trim())
+        return checkoutResponse(null)
+      const stub = env.BRIDGE_RELAY.getByName(isMultiTenantMode(env) ? 'license-webhook' : DEFAULT_POOL_NAME)
+      return stub.fetch(withSanitizedInternalHeaders(request))
+    }
 
     if (url.pathname === '/webhooks/license') {
       if (!isLicenseWebhookEnabled(env))
