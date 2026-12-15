@@ -6714,11 +6714,23 @@ describe('pulld action v1', () => {
               },
             },
           })
+          // Older daemons can also send a clean review after the malformed block.
           sock.receive({
             _tag: 'RelayEvent',
             event: {
               seq: 3,
               ts: 3,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'post_review', prNumber: 92, event: 'COMMENT', body: '', comments: [], findings: [] },
+            },
+          })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 4,
+              ts: 4,
               jobId,
               type: 'job.completed',
               status: 'succeeded',

@@ -247,6 +247,18 @@ export function containsRawProposalsPayload(text: string): boolean {
   return false
 }
 
+/** A proposal inside a comment is neither publishable text nor a reliable verdict. */
+export function containsNestedProposals(proposal: unknown): boolean {
+  if (!isPlainObject(proposal))
+    return false
+  if (proposal.type !== 'comment' && proposal.type !== 'post_review' && proposal.type !== 'reply_review_comment')
+    return false
+  const hasPayload = (body: unknown) => typeof body === 'string'
+    && (containsRawProposalsPayload(body) || /"proposals"\s*:\s*\[/.test(body))
+  return hasPayload(proposal.body) || (Array.isArray(proposal.comments)
+    && proposal.comments.some(comment => isPlainObject(comment) && hasPayload(comment.body)))
+}
+
 // JSON.parse keeps the last value for repeated keys. Scan valid JSON before
 // trusting its verdict, including escaped spellings and nested findings.
 function hasDuplicateKeys(raw: string): boolean {
@@ -558,6 +570,8 @@ export function reviewCandidates(text: string, progress = false): Extract<SafeOu
         return null
       sawEnvelope = true
       for (const proposal of envelope.proposals) {
+        if (containsNestedProposals(proposal))
+          return null
         if (!isPlainObject(proposal) || typeof proposal.type !== 'string' || !VALID_SAFE_OUTPUTS.has(proposal.type as SafeOutputType))
           return null
         if (proposal.type !== 'post_review') {

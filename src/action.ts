@@ -98,7 +98,7 @@ import {
 } from './automation.ts'
 import { resolveBuiltinAutomation } from './automations/index.ts'
 import { encodeSealedSnapshot, formatSnapshotAad, sealBytes } from './crypto.ts'
-import { containsRawProposalsPayload, MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
+import { containsNestedProposals, MALFORMED_PROPOSALS_DIAGNOSTIC } from './drivers/proposals.ts'
 import { detectFixForwardTarget, detectRevertTarget } from './finding-scope.ts'
 import { verifyGitCommitRangeBinaryStatus } from './git-diff.ts'
 import {
@@ -4332,7 +4332,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             }
           }
         }
-        else if (proposal.type === 'comment' && containsRawProposalsPayload(proposal.body)) {
+        else if (containsNestedProposals(proposal)) {
           malformedProposalsSummary = MALFORMED_PROPOSALS_DIAGNOSTIC
           log(`[pulld] system: ${MALFORMED_PROPOSALS_DIAGNOSTIC}`)
         }
@@ -4654,12 +4654,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   // The relay may narrow permissions. It cannot remove the requested review requirement.
   const requiresReview = requiresReviewVerdict(trigger, jobSpec.allowedOutputs)
 
+  // A clean verdict cannot supersede malformed output, even in a secondary pass.
+  if (requiresReview && finalStatus === 'succeeded' && malformedProposalsSummary) {
+    finalStatus = 'failed'
+    terminalMessage = malformedProposalsSummary
+  }
   // Older daemons can emit multiple passes. Require evidence from each before consolidation.
-  if (requiresReview && finalStatus === 'succeeded' && !options.dryRun && !options.isSecurityPass) {
+  else if (requiresReview && finalStatus === 'succeeded' && !options.dryRun && !options.isSecurityPass) {
     const reviews = finalProposals.filter(proposal => proposal.type === 'post_review')
     if (!reviews.length || reviews.some(review => review.prNumber !== effectivePrNumber || !Array.isArray(review.findings))) {
       finalStatus = 'failed'
-      terminalMessage = malformedProposalsSummary ?? 'Review incomplete. The daemon did not return a structured review for this pull request.'
+      terminalMessage = 'Review incomplete. The daemon did not return a structured review for this pull request.'
     }
     else if (repoConfig.classifierMode === 'enforce' && reviews.some(review => review.classification === undefined)) {
       finalStatus = 'failed'

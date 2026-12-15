@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { requiresReviewVerdict } from '../protocol.ts'
 import { scrubProposal } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
-import { extractDriverTurnProposals, parseProposalsFromText, reviewCandidates } from './proposals.ts'
+import { containsNestedProposals, extractDriverTurnProposals, parseProposalsFromText, reviewCandidates } from './proposals.ts'
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 export type ReviewTurn = DriverTurnResult & { review: Review }
@@ -56,6 +56,8 @@ function isEmptyResponseText(raw: string, logSummary = false): boolean {
 
 function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowed: readonly SafeOutputType[], streamedFeedback: boolean): ReviewResponse {
   let proposals = turn.proposals.filter(p => p.type === 'report_harness_issue' || allowed.includes(p.type))
+  if (turn.proposals.some(containsNestedProposals))
+    return { _tag: 'Rejected', reason: 'Return one structured review. Do not embed proposals in comments.', proposals }
   // Local branches have no GitHub number. Some providers emit zero as a placeholder.
   const text = localBranch ? turn.finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${prNumber}`) : turn.finalText
   if (!proposals.some(p => p.type === 'post_review')) {
