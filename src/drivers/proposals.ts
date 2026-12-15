@@ -228,9 +228,35 @@ export function containsRawProposalsPayload(text: string): boolean {
   return false
 }
 
+// JSON.parse keeps the last value for repeated keys. Scan valid JSON before
+// trusting its verdict, including escaped spellings and nested findings.
+function hasDuplicateKeys(raw: string): boolean {
+  const scopes: Set<string>[] = []
+  for (const match of raw.matchAll(/[{}]|("(?:[^"\\]|\\.)*")(?:\s*:)?/g)) {
+    const token = match[0]
+    if (token === '{') {
+      scopes.push(new Set())
+    }
+    else if (token === '}') {
+      scopes.pop()
+    }
+    else if (token.endsWith(':')) {
+      const keys = scopes.at(-1)!
+      const key = JSON.parse(match[1]!) as string
+      if (keys.has(key))
+        return true
+      keys.add(key)
+    }
+  }
+  return false
+}
+
+const duplicateKeys = Symbol('duplicate JSON keys')
+
 function parseJsonSafely(raw: string): unknown {
   try {
-    return JSON.parse(raw) as unknown
+    const value: unknown = JSON.parse(raw)
+    return hasDuplicateKeys(raw) ? duplicateKeys : value
   }
   catch {
     return null
@@ -435,6 +461,8 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
       if (!envelope) {
         // Keep plain JSON examples separate from the surrounding prose.
         const object = parseJsonSafely(candidate)
+        if (object === duplicateKeys)
+          return null
         if (!isPlainObject(object) || 'proposals' in object || object.type === 'post_review')
           unparsed.push(candidate)
         continue

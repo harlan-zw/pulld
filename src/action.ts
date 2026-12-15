@@ -2878,8 +2878,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     )
     // An old overview cannot prove that today's required passes ran.
     const sameHead = lastReviewedSha?.toLowerCase() === options.headSha.toLowerCase()
-    const reviewBaseChanged = sameHead && verifiedReviewInputs && existingOverview
-      && extractReviewedBaseSha(existingOverview.body) !== verifiedPolicyBaseSha
+    // Even an artifact-only push needs a new review when the base moved.
+    const currentBaseSha = verifiedPrBaseSha ?? verifiedPolicyBaseSha
+    const reviewBaseChanged = currentBaseSha && existingOverview
+      && extractReviewedBaseSha(existingOverview.body) !== currentBaseSha
     const isDedicatedSecurityPass = Boolean(
       options.isSecurityPass
       || options.metadata?.securityPass === true

@@ -2707,6 +2707,9 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'finding string', rejection: null },
     { format: 'invalid comments', rejection: null },
     { format: 'conflicting driver', rejection: null },
+    { format: 'duplicate proposals', rejection: null },
+    { format: 'duplicate escaped event', rejection: null },
+    { format: 'duplicate findings with trailing comma', rejection: null },
     { format: 'malformed', rejection: null },
     { format: 'unbalanced preamble', rejection: null },
     { format: 'mixed', rejection: null },
@@ -2791,6 +2794,14 @@ describe('local-first pulld review execution and security hardening', () => {
             return ok({ finalText: '{"proposals":[', proposals: [] })
           if (format === 'conflicting driver')
             return ok({ finalText: JSON.stringify({ proposals: [blocking] }), proposals: clean })
+          if (format === 'duplicate proposals')
+            return ok({ finalText: `{"proposals":[${JSON.stringify(blocking)}],"proposals":${JSON.stringify(clean)}}`, proposals: clean })
+          if (format === 'duplicate escaped event')
+            return ok({ finalText: JSON.stringify({ proposals: clean }).replace('"event":', '"event":"REQUEST_CHANGES","\\u0065vent":'), proposals: [] })
+          if (format === 'duplicate findings with trailing comma') {
+            const duplicate = JSON.stringify(clean[0]).replace('"findings":[]', `"findings":${JSON.stringify(blocking.findings)},"findings":[],`)
+            return ok({ finalText: ['```pulld-proposals', `{"proposals":[${duplicate}]}`, '```'].join('\n'), proposals: [] })
+          }
           if (format === 'partial classification') {
             const review = { type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], classification: { decisions: { needsHuman: true } } }
             return ok({ finalText: JSON.stringify({ proposals: [review] }), proposals: [] })

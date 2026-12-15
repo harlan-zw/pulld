@@ -2195,6 +2195,7 @@ describe('pulld action v1', () => {
             body: [
               '<!-- pulld:overview:pr-77 -->',
               `<!-- pulld:reviewed-sha:${reviewedSha} -->`,
+              `<!-- pulld:reviewed-base-sha:${mainBaseSha77} -->`,
               '🟠 **Blocked** · 1 issue to fix before merge',
               '',
               '<sub>pulld automated review</sub>',
@@ -6446,7 +6447,7 @@ describe('pulld action v1', () => {
     }
   })
 
-  it.each(['Ready', 'Blocked', 'Changes needed', 'Dismissal recommended', 'Review incomplete'])('preserves %s on ignored files without waking the daemon', async (verdict) => {
+  it.each(['Ready', 'Blocked', 'Changes needed', 'Dismissal recommended', 'Review incomplete', 'Blocked on old base'])('checks the base before reusing %s on ignored files', async (verdict) => {
     const repoDir = await mkdtemp(join(tmpdir(), 'pulld-noop-artifact-'))
     tempDirs.push(repoDir)
 
@@ -6463,6 +6464,8 @@ describe('pulld action v1', () => {
     await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repoDir })
 
     await execFileAsync('git', ['checkout', '-b', 'feat/rebuild-only'], { cwd: repoDir })
+    const oldBase = verdict === 'Blocked on old base'
+    const reviewedBase = oldBase ? 'c'.repeat(40) : (await execFileAsync('git', ['rev-parse', 'main'], { cwd: repoDir })).stdout.trim()
     await writeFile(join(repoDir, 'app.ts'), 'export const version = 2\n', 'utf8')
     await execFileAsync('git', ['commit', '-am', 'feat: bump version'], { cwd: repoDir })
     const reviewedSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
@@ -6511,9 +6514,10 @@ describe('pulld action v1', () => {
           body: [
             '<!-- pulld:overview:pr-91 -->',
             `<!-- pulld:reviewed-sha:${reviewedSha} -->`,
+            `<!-- pulld:reviewed-base-sha:${reviewedBase} -->`,
             verdict === 'Review incomplete'
               ? '🔴 **Review incomplete** · Check the job log.\n\n<sub>Previous: Blocked · changes requested</sub>'
-              : `${verdict === 'Ready' ? '🟢' : '🟠'} **${verdict}** · V65`,
+              : `${verdict === 'Ready' ? '🟢' : '🟠'} **${oldBase ? 'Blocked' : verdict}** · V65`,
             '<sub>pulld automated review</sub>',
           ].join('\n'),
         }]), { status: 200 })
@@ -6546,6 +6550,11 @@ describe('pulld action v1', () => {
       onLog: () => {},
     })
 
+    if (oldBase) {
+      expect(relayCalled).toBe(true)
+      expect(checkRunBodies).not.toContainEqual(expect.objectContaining({ conclusion: 'failure' }))
+      return
+    }
     expect(res).toMatchObject({ _tag: 'Ok', value: { shouldFail: verdict !== 'Ready' } })
     expect(relayCalled).toBe(false)
     expect(overviewPatched).toBe(false)
