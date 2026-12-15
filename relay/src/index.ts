@@ -2717,7 +2717,6 @@ export class BridgeRelay extends DurableObject<Env> {
           repo: repoFull,
           mergeCommitSha,
           expectedHeadSha: spec.repo.headSha,
-          retryNotFound: isMultiTenantMode(this.env),
           ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
         })
       }

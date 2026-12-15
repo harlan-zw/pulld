@@ -47,6 +47,7 @@ import {
   clampToolDescriptorsForTrustTier,
   DAEMON_SUPERSEDED_CLOSE_CODE,
   inferBackendFromModel,
+  isReadOnlyReview,
   isValidToolName,
   MAX_SNAPSHOT_BYTES,
   MAX_TOOL_ARGS_BYTES,
@@ -1962,9 +1963,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const seenVerifyFailureSignatures = new Map<string, number>()
       const priorVerifyFailures: PriorVerifyFailure[] = []
       let reviewRetried = false
-      const readOnlyReview = job.trigger === 'pr_review'
-        && clampedOutputs.includes('post_review')
-        && clampedOutputs.every(type => type === 'post_review' || type === 'comment' || type === 'report_harness_issue')
+      const readOnlyReview = isReadOnlyReview(job.trigger, clampedOutputs)
       const runFirstTurn = (driver: AgentDriver) => {
         const context = makeContext(round, activeModel)
         if (readOnlyReview && job.repo.prNumber !== undefined) {

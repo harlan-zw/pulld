@@ -446,7 +446,7 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
     // A truncated answer can contain a complete finding before its closing
     // delimiters go missing. Only retry an empty envelope or unstructured text.
     unparsed.push(block.slice(cursor))
-    if (unparsed.some(part => /"proposals"\s*:\s*\[\s*\{|"type"\s*:\s*"post_review"/.test(part)))
+    if (unparsed.some(part => /\{\s*"proposals"\s*:\s*\[\s*\{/.test(part) || (block !== outside && /"type"\s*:\s*"post_review"/.test(part))))
       return null
   }
   return reviews

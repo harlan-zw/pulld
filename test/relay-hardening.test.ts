@@ -5295,7 +5295,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     const forgedHeadSha = '3'.repeat(40)
     const publicMergeSha = '8'.repeat(40)
     const privateMergeSha = '9'.repeat(40)
-    let publicFailure: 'timeout' | 'oversize' | 'rate-limit' | undefined
+    let publicFailure: 'timeout' | 'oversize' | 'rate-limit' | 'not-found' | undefined
     let privateStatus = 404
 
     const signOidc = async (claims: Record<string, unknown>): Promise<string> => {
@@ -5324,6 +5324,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       if (fallbackAvailable && url.pathname.endsWith(`/git/commits/${publicMergeSha}`))
         return Response.json({ sha: publicMergeSha, parents: [{ sha: baseSha }, { sha: realPrHeadSha }] })
       if (url.pathname.endsWith(`/commits/${publicMergeSha}`)) {
+        if (publicFailure === 'not-found')
+          return new Response(null, { status: 404 })
         if (publicFailure === 'timeout')
           throw new DOMException('GitHub timed out', 'TimeoutError')
         if (publicFailure === 'oversize') {
@@ -5411,6 +5413,18 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       expect(recovered.status).toBe(201)
       fallbackAvailable = false
     }
+
+    publicFailure = 'not-found'
+    fallbackAvailable = true
+    const mismatch = await h.fetch('/v1/jobs', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${publicJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify(makeJobSpec({
+        id: 'job-r8-secondary-mismatch',
+        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 128, headSha: forgedHeadSha },
+      })),
+    })
+    expect(mismatch.status).toBe(403)
 
     // Private repo (404 or 403 without App access) on a standalone
     // single-tenant allowlisted relay: signed OIDC `refs/pull/<N>/merge` + 40-char `sha` is accepted (201),

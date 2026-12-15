@@ -115,7 +115,9 @@ function makeRelayFetch() {
 }
 
 describe('pulld action v1', () => {
-  it.each(['empty', 'unstructured', 'different PR', 'failed', 'diagnostic'] as const)('fails an incomplete review-only run (%s) and keeps the previous SHA', async (scenario) => {
+  it.each(['empty', 'unstructured', 'different PR', 'failed', 'diagnostic', 'mixed empty', 'mixed failed', 'mixed comment', 'mixed narrowed'] as const)('fails an incomplete review-only run (%s) and keeps the previous SHA', async (scenario) => {
+    const mixed = scenario.startsWith('mixed')
+    let conclusion: string | undefined
     const relay = makeRelayFetch()
     const headSha = 'a'.repeat(40)
     const previousSha = 'b'.repeat(40)
@@ -129,7 +131,17 @@ describe('pulld action v1', () => {
       prompt: 'Review PR #42.',
       eventName: 'pull_request',
       trustTier: 'untrusted',
-      allowedOutputs: ['post_review'],
+      allowedOutputs: mixed ? ['post_review', 'comment'] : ['post_review'],
+      ...(mixed
+        ? {
+            appAuth: {
+              appId: 42,
+              token: async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 }),
+              identity: async () => ok({ id: 42, slug: 'pulld-bot' }),
+              invalidate: () => {},
+            },
+          }
+        : {}),
       relayUrl: 'https://relay.pulld.dev',
       relayToken: 'relay-token',
       githubToken: 'gh-token',
@@ -139,8 +151,18 @@ describe('pulld action v1', () => {
       onLog: () => {},
       fetch: async (input, init) => {
         const url = new URL(String(input))
+        if (scenario === 'mixed narrowed' && url.pathname === '/v1/jobs') {
+          await relay.fetchFn(input, init)
+          return Response.json({ id: relay.getJobId(), allowedOutputs: ['comment'] }, { status: 201 })
+        }
         if (url.hostname === 'relay.pulld.dev')
           return relay.fetchFn(input, init)
+        if (url.pathname.endsWith('/check-runs') && init?.method === 'POST')
+          return Response.json({ id: 912 }, { status: 201 })
+        if (url.pathname.endsWith('/check-runs/912') && init?.method === 'PATCH') {
+          conclusion = JSON.parse(String(init.body)).conclusion ?? conclusion
+          return Response.json({ id: 912 })
+        }
         if (url.pathname.endsWith('/pulls/42/files'))
           return Response.json([{ filename: 'src/math.ts', additions: 1, deletions: 1, status: 'modified', patch: '-return 1\n+return 2' }])
         if (url.pathname.endsWith('/issues/42/comments'))
@@ -157,6 +179,19 @@ describe('pulld action v1', () => {
         queueMicrotask(() => {
           sock.open()
           const jobId = relay.getJobId()
+          if (scenario === 'mixed comment') {
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 1,
+                ts: 1,
+                jobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: { type: 'comment', target: 'pr', number: 42, body: 'Missing verdict' },
+              },
+            })
+          }
           if (scenario === 'diagnostic') {
             sock.receive({
               _tag: 'RelayEvent',
@@ -189,12 +224,14 @@ describe('pulld action v1', () => {
               },
             })
           }
-          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: scenario === 'failed' ? 'failed' : 'succeeded' } })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: scenario.endsWith('failed') ? 'failed' : 'succeeded' } })
         })
         return sock
       },
     })
     expect(result, result._tag === 'Err' ? result.error.message : undefined).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true, published: [] } })
+    if (mixed)
+      expect(conclusion).toBe('failure')
     expect(body).toContain('Review incomplete')
     if (scenario === 'diagnostic') {
       expect(result).toMatchObject({ value: { proposals: [{ type: 'report_harness_issue', summary: expect.stringContaining('Missing tool') }] } })
@@ -4148,7 +4185,7 @@ describe('pulld action v1', () => {
     // Empty incremental diff (headSha === lastReviewedSha) must not add incremental review prompt note
     expect(registeredPrompt).not.toContain('Incremental review:')
 
-    // 2. Succeeded job with 0 proposals updates working comment to Skipped (not stuck on Reviewing)
+    // 2. An empty review keeps the last reviewed commit.
     patchedComments.length = 0
     const zeroProposalRes = await runAction({
       relayUrl: 'https://relay.pulld.dev',
@@ -4173,8 +4210,8 @@ describe('pulld action v1', () => {
         return sock
       },
     })
-    expect(zeroProposalRes._tag).toBe('Ok')
-    expect(patchedComments[1]).toContain('⚪ **Skipped**')
+    expect(zeroProposalRes).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true } })
+    expect(patchedComments[1]).toContain('🔴 **Review incomplete**')
 
     // 3. CLI init writes zero-touch @v0 workflow (no @main, no hardcoded relay-url) and watch uses PULLD_DAEMON_TOKEN fallback
     const cliDir = await mkdtemp(join(tmpdir(), 'pulld-cli-init-'))
@@ -6352,7 +6389,7 @@ describe('pulld action v1', () => {
     })
   })
 
-  it('sets neutral Skipped Check Run when pr_review emits 0 post_review outputs, reflects riskFlag title, and appends usage telemetry', async () => {
+  it('fails incomplete reviews, reflects the risk flag and includes usage in checks', async () => {
     const mockAppAuth = {
       appId: 92,
       token: vi.fn(async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 })),
@@ -6360,7 +6397,7 @@ describe('pulld action v1', () => {
       invalidate: vi.fn(),
     }
 
-    // Case 1: pr_review succeeded with 0 post_review outputs -> neutral Skipped + usage telemetry
+    // An empty review still reports usage.
     const skippedCheckPatches: Array<Record<string, unknown>> = []
     const fetchSkipped = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -6423,16 +6460,16 @@ describe('pulld action v1', () => {
     expect(skippedCheckPatches).toHaveLength(1)
     expect(skippedCheckPatches[0]).toMatchObject({
       status: 'completed',
-      conclusion: 'neutral',
+      conclusion: 'failure',
       output: {
-        title: 'Skipped',
+        title: 'Review incomplete',
       },
     })
     const skippedSummary = String((skippedCheckPatches[0]?.output as { summary?: string })?.summary ?? '')
     expect(skippedSummary).toContain('claude (claude-opus-5-5)')
     expect(skippedSummary).toContain('1200 in / 300 out ($0.0425)')
 
-    // Case 1b: pr_review with raw pulld-proposals comment proposal or malformed log -> suppresses PR comment and emits neutral Skipped diagnostic
+    // A malformed review keeps the diagnostic and suppresses the raw proposal.
     const malformedCheckPatches: Array<Record<string, unknown>> = []
     const malformedCommentPosts: string[] = []
     const fetchMalformed = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -6514,9 +6551,9 @@ describe('pulld action v1', () => {
     expect(malformedCheckPatches).toHaveLength(1)
     expect(malformedCheckPatches[0]).toMatchObject({
       status: 'completed',
-      conclusion: 'neutral',
+      conclusion: 'failure',
       output: {
-        title: 'Skipped',
+        title: 'Review incomplete',
       },
     })
     const malformedSummary = String((malformedCheckPatches[0]?.output as { summary?: string })?.summary ?? '')
@@ -9026,7 +9063,7 @@ export default async function () {
       expect(liveCommentBody).toContain('🟢 **Ready**')
     }
     else {
-      expect(commentEdits).toEqual([expect.stringContaining('review produced no output')])
+      expect(commentEdits).toEqual([expect.stringContaining('Review incomplete')])
     }
     if (hasApp)
       expect(checkProgress).toEqual(expect.arrayContaining([expect.stringContaining('Claimed by claude')]))

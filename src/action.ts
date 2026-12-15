@@ -134,6 +134,7 @@ import { createProgressProjector, DEFAULT_PROGRESS_MIN_INTERVAL_MS } from './pro
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
+  isReadOnlyReview,
   isValidGitBranchRef,
   isValidStateKey,
   isValidToolName,
@@ -4583,13 +4584,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let finalProposals = deduplicateFinalProposals(assembledProposals)
 
   let finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'
+  // The relay may narrow permissions. It cannot remove the requested review requirement.
+  const requiresReview = isReadOnlyReview(trigger, jobSpec.allowedOutputs) || isReadOnlyReview(trigger, allowedOutputs)
 
   // Older daemons can emit multiple passes. Require evidence from each before consolidation.
-  if (reviewOnly && finalStatus === 'succeeded' && !options.dryRun && !options.isSecurityPass) {
+  if (requiresReview && finalStatus === 'succeeded' && !options.dryRun && !options.isSecurityPass) {
     const reviews = finalProposals.filter(proposal => proposal.type === 'post_review')
     if (!reviews.length || reviews.some(review => review.prNumber !== effectivePrNumber || !Array.isArray(review.findings))) {
       finalStatus = 'failed'
-      terminalMessage = 'Review incomplete. The daemon did not return a structured review for this pull request.'
+      terminalMessage = malformedProposalsSummary ?? 'Review incomplete. The daemon did not return a structured review for this pull request.'
     }
   }
 
@@ -4677,7 +4680,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   })
 
-  if (reviewOnly && finalStatus === 'failed')
+  if (requiresReview && finalStatus === 'failed')
     finalProposals = reportedHarnessIssues
 
   const securityPassRequired = trigger === 'pr_review'
@@ -5558,12 +5561,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
   else {
     await cleanupPreFlightFailure(
-      reviewOnly && finalStatus === 'failed'
+      requiresReview && finalStatus === 'failed'
         ? '🔴 **Review incomplete** · Check the job log. Re-run the workflow.'
         : '⚪ **Error** · review job did not complete',
       'Review incomplete',
       terminalMessage ?? `Job finished with status "${finalStatus}".`,
-      reviewOnly && finalStatus === 'failed' ? 'failure' : 'neutral',
+      requiresReview && finalStatus === 'failed' ? 'failure' : 'neutral',
     )
   }
 
