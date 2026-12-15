@@ -25,11 +25,29 @@ afterEach(async () => {
 })
 
 describe('repository reviews', () => {
-  it.each(['pulld-review.yml', 'pulld-commands.yml'])('keeps App signing keys out of %s', async (file) => {
-    const workflow = parseYaml(await readFile(join(REPO_ROOT, '.github', 'workflows', file), 'utf8'))
-    for (const job of Object.values(workflow.jobs) as Array<{ secrets?: unknown }>) {
-      expect(job.secrets).toEqual({ PULLD_LICENSE_KEY: `\${{ secrets.PULLD_LICENSE_KEY }}` })
-    }
+  it('separates pull request code from the App publisher', async () => {
+    const load = async (file: string) => parseYaml(await readFile(join(REPO_ROOT, '.github', 'workflows', file), 'utf8'))
+    const automation = await load('pulld-review.yml')
+    const publisher = await load('pulld-commands.yml')
+    expect(automation.jobs.review.secrets).toEqual({ PULLD_LICENSE_KEY: `\${{ secrets.PULLD_LICENSE_KEY }}` })
+    expect(publisher.on).toEqual({
+      pull_request_target: {
+        branches: ['main'],
+        types: expect.arrayContaining(['opened', 'synchronize', 'reopened', 'ready_for_review', 'labeled']),
+      },
+    })
+    expect(publisher.permissions.contents).toBe('read')
+    expect(publisher.jobs.pulld.environment).toBe('pulld-review')
+    const actions = publisher.jobs.pulld.steps.filter((step: { uses?: string }) => step.uses)
+    expect(actions).toEqual([expect.objectContaining({
+      uses: 'harlan-zw/pulld@v0',
+      with: expect.objectContaining({
+        'trust-tier': 'untrusted',
+        'skip-snapshot': 'true',
+        'allowed-outputs': 'post_review',
+        'app-private-key': `\${{ secrets.PULLD_REVIEW_APP_PRIVATE_KEY }}`,
+      }),
+    })])
   })
 })
 
