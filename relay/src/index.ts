@@ -2732,6 +2732,12 @@ export class BridgeRelay extends DurableObject<Env> {
 
       const appAuth = resolveGitHubAppAuth(this.env)
       const githubOwnerId = auth.value.identity.repositoryOwnerId ?? ''
+      // Reject repeat submissions from the same workflow before spending a read.
+      // Keep the final check below for concurrent requests and other callers.
+      const prior = this.getJob(spec.id)
+      if (prior && prior.repo.toLowerCase() === repoFull.toLowerCase() && prior.owner_run === this.oidcOwnerRun(auth.value.identity))
+        return errorResponse(409, 'conflict', `Job ${spec.id} already exists.`)
+
       // A workflow identity proves repository ownership, not enrollment in this pool.
       // Only a connected daemon can use the shared OAuth app allocation.
       const connected = githubOwnerId && !appAuth && this.listAuthenticatedDaemons().some(({ attachment }) =>

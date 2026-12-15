@@ -450,11 +450,15 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     const headSha = 'a'.repeat(40)
     const merge = 'b'.repeat(40)
     let reads = 0
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    let anonymous = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input)
       if (url === jwksUrl)
         return Response.json({ keys: [key.jwk] })
-      reads++
+      if (new Headers(init?.headers).has('authorization'))
+        reads++
+      else
+        anonymous++
       if (url.includes('/pulls/'))
         return Response.json({ state: 'open', head: { sha: headSha } })
       if (url.includes('/git/commits/'))
@@ -496,23 +500,24 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(reads).toBe(12)
     for (const instance of relay.instances.values())
       instance.hibernate()
-    const denied = await register(1, 'workflow_dispatch', 'other')
-    expect(denied.status).toBe(502)
-    expect(denied.headers.get('retry-after')).toBe('50')
-    expect(await denied.json()).toMatchObject({ error: { code: 'github_unavailable' } })
+    expect((await register(1, 'workflow_dispatch', 'other')).status).toBe(201)
+    expect(anonymous).toBe(1)
     expect(reads).toBe(12)
 
     for (let owner = 2; owner <= 6; owner++) {
       for (let i = 0; i < 6; i++)
         expect((await register(owner)).status).toBe(201)
     }
-    const full = await register(7)
-    expect(full.status).toBe(502)
-    expect(full.headers.get('retry-after')).toBe('50')
+    expect((await register(7)).status).toBe(201)
+    expect(anonymous).toBe(3)
     expect(reads).toBe(72)
     now += 50_000
     expect((await register(1, 'workflow_dispatch')).status).toBe(201)
     expect(reads).toBe(73)
+    id--
+    expect((await register(1, 'workflow_dispatch')).status).toBe(409)
+    expect(reads).toBe(73)
+    expect(anonymous).toBe(3)
   })
 
   it('registers WebSocket hibernation auto-response pair and replies to DaemonPing', async () => {

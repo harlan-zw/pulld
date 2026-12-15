@@ -168,10 +168,12 @@ export function publicGitHubReads(
       if (url.origin !== DEFAULT_GITHUB_API_URL || !url.pathname.startsWith('/repos/') || init?.method !== 'GET')
         throw new Error('Expected a public GitHub repository read.')
       const quota = await reserve(client)
-      if (!quota.allowed)
-        return new Response(null, { status: 429, headers: { 'retry-after': String(quota.retryAfterSec ?? 60) } })
       const headers = new Headers(init.headers)
-      headers.set('authorization', `Basic ${btoa(`${client}:${secret}`)}`)
+      // An exhausted local allocation must not displace the original public read.
+      if (quota.allowed)
+        headers.set('authorization', `Basic ${btoa(`${client}:${secret}`)}`)
+      else
+        headers.delete('authorization')
       return fetch(url.toString(), { ...init, headers, redirect: 'manual' })
     },
   }
