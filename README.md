@@ -33,6 +33,25 @@ On [PR #160](https://github.com/harlan-zw/pulld/pull/160#discussion_r4911346084)
 
 ## Review a change before you push
 
+### Ask your coding agent
+
+From your project, install the [Pulld review skill](https://github.com/harlan-zw/pulld/tree/main/skills/pulld-review) for your agent.
+
+```bash
+npx skills add harlan-zw/pulld --skill pulld-review
+```
+
+Open a new chat in that project and ask your agent for a review.
+
+> Use pulld-review on my uncommitted edits with my configured provider. If setup is missing, preview the diff here.
+
+The skill checks your setup and runs the CLI on tracked edits, including staged changes.
+The CLI sends the diff and review context to your configured agent provider.
+A chat preview uses your current agent alone and gives no Pulld verdict.
+Neither path posts to GitHub.
+
+### Run the CLI directly
+
 Use Node.js 24+ and a Git checkout with changes.
 You need Bubblewrap on Linux or Seatbelt on macOS.
 
