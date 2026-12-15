@@ -25,6 +25,7 @@ import { randomUUID } from 'node:crypto'
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment } from './action/router.ts'
@@ -58,7 +59,7 @@ import {
 } from './review-format.ts'
 import { prepareJobSandbox } from './sandbox.ts'
 import { neutralizeGitHubMarkdown, redactSecrets, scrubProposal } from './scrubber.ts'
-import { buildStrippedSnapshot } from './snapshot.ts'
+import { buildStrippedSnapshot, isStrippedSnapshotPath, MAX_SNAPSHOT_FILE_BYTES } from './snapshot.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -305,6 +306,8 @@ export interface LocalReviewOptions {
 }
 
 export interface LocalReviewResult extends ReviewBranding {
+  /** Additional context made available alongside the patch. */
+  context?: 'commit' | 'working_tree' | 'diff_only'
   licenseWarning?: string
   status: 'reviewed' | 'no_changes'
   targetLabel: string
@@ -685,16 +688,6 @@ async function detectDefaultBaseRef(execFn: OnboardExecFn, cwd: string): Promise
   return undefined
 }
 
-function extractBaseSpecFromRange(ref: string): string {
-  const threeDot = ref.indexOf('...')
-  if (threeDot !== -1)
-    return ref.slice(0, threeDot).trim() || 'HEAD'
-  const twoDot = ref.indexOf('..')
-  if (twoDot !== -1)
-    return ref.slice(0, twoDot).trim() || 'HEAD'
-  return ref.trim()
-}
-
 function createGitCommitFileReader(execFn: OnboardExecFn, cwd: string, commitSha: string): PolicyFileReader {
   return async (relativePath: string): Promise<Result<string | null, TaskFailure>> => {
     const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
@@ -1061,18 +1054,79 @@ function isRepoPulldConfigPath(relPath: string): boolean {
   return relPath === '.pulld.yaml' || relPath.endsWith('/.pulld.yaml')
 }
 
+interface CommitFile {
+  path: string
+  oid: string
+  size: number
+}
+
+// Read raw blobs in bounded batches. A checkout could run Git filters or change bytes.
+async function writeCommitFiles(cwd: string, stagingDir: string, files: CommitFile[]) {
+  const batch = execFileAsync('git', ['cat-file', '--batch'], {
+    cwd,
+    encoding: 'buffer',
+    timeout: LOCAL_EXEC_TIMEOUT_MS,
+    maxBuffer: 10 * 1024 * 1024,
+  })
+  const [{ stdout }] = await Promise.all([
+    batch,
+    pipeline(files.map(file => `${file.oid}\n`), batch.child.stdin!),
+  ])
+  let offset = 0
+  for (const file of files) {
+    const header = `${file.oid} blob ${file.size}\n`
+    const start = offset + header.length
+    const end = start + file.size
+    if (stdout.toString('ascii', offset, start) !== header || stdout[end] !== 10)
+      throw new Error('Git returned an incomplete snapshot.')
+    const dest = join(stagingDir, file.path)
+    await mkdir(dirname(dest), { recursive: true })
+    await writeFile(dest, stdout.subarray(start, end), { flag: 'wx' })
+    offset = end + 1
+  }
+}
+
+async function stageCommit(cwd: string, stagingDir: string, sha: string) {
+  const { stdout } = await execFileAsync('git', ['ls-tree', '-rlz', '--full-tree', sha], {
+    cwd,
+    timeout: LOCAL_EXEC_TIMEOUT_MS,
+    maxBuffer: 32 * 1024 * 1024,
+  })
+  const files: CommitFile[] = []
+  let bytes = 0
+  for (const entry of stdout.split('\0')) {
+    const match = /^100(?:644|755) blob ([\da-f]{40}) +(\d+)\t(.+)$/s.exec(entry)
+    if (!match)
+      continue
+    const [, oid, length, path] = match
+    const size = Number(length)
+    if (!oid || !path || size > MAX_SNAPSHOT_FILE_BYTES || path.includes('\\') || path.includes('\uFFFD')
+      || path.split('/').some(part => !part || part === '.' || part === '..')
+      || isStrippedSnapshotPath(path) || isSensitiveCredentialPath(path)
+      || isRepoPulldConfigPath(path) || ROOT_TRUSTED_RULE_SET.has(path)) {
+      continue
+    }
+    files.push({ path, oid, size })
+    bytes += size
+    if (bytes >= 8 * 1024 * 1024 || files.length >= 1024) {
+      await writeCommitFiles(cwd, stagingDir, files)
+      files.length = 0
+      bytes = 0
+    }
+  }
+  if (files.length)
+    await writeCommitFiles(cwd, stagingDir, files)
+}
+
 /**
  * Stages only git-tracked regular files (excluding untracked, gitignored, symlinked,
  * credential, and working-tree rule/policy files) into a clean directory before snapshot packing.
  */
-export async function stageTrackedLocalWorkspace(options: {
+async function stageTrackedLocalWorkspace(options: {
   cwd: string
   stagingDir: string
-  rules: readonly { name: string, content: string }[]
-  exec?: OnboardExecFn
-}): Promise<Result<{ stagedFiles: number, skippedCredentialPaths: string[] }, TaskFailure>> {
-  const execFn = options.exec ?? defaultLocalExec
-  const listed = await safeExec(execFn, 'git', ['ls-files', '-z'], { cwd: options.cwd })
+}): Promise<Result<void, TaskFailure>> {
+  const listed = await safeExec(defaultLocalExec, 'git', ['ls-files', '-z'], { cwd: options.cwd })
   if (listed._tag === 'Err')
     return listed
   if (listed.value.exitCode !== 0 || isOutputTruncated(listed.value)) {
@@ -1084,8 +1138,6 @@ export async function stageTrackedLocalWorkspace(options: {
 
   const realWorkspaceRoot = await realpath(options.cwd).catch(() => resolve(options.cwd))
   const rootPrefix = realWorkspaceRoot.endsWith(sep) ? realWorkspaceRoot : `${realWorkspaceRoot}${sep}`
-  const skippedCredentialPaths: string[] = []
-  let stagedFiles = 0
 
   for (const rawEntry of listed.value.stdout.split('\0')) {
     if (!rawEntry)
@@ -1099,10 +1151,8 @@ export async function stageTrackedLocalWorkspace(options: {
     // Never stage working-tree copies of repo policy or root rule files; base-pinned copies are written below.
     if (isRepoPulldConfigPath(relPath) || ROOT_TRUSTED_RULE_SET.has(relPath))
       continue
-    if (isSensitiveCredentialPath(relPath)) {
-      skippedCredentialPaths.push(relPath)
+    if (isSensitiveCredentialPath(relPath) || isStrippedSnapshotPath(relPath))
       continue
-    }
 
     const fullPath = resolve(options.cwd, relPath)
     const info = await lstat(fullPath).catch(() => null)
@@ -1116,17 +1166,8 @@ export async function stageTrackedLocalWorkspace(options: {
     const destPath = join(options.stagingDir, relPath)
     await mkdir(dirname(destPath), { recursive: true })
     await copyFile(realFilePath, destPath)
-    stagedFiles++
   }
-
-  for (const rule of options.rules) {
-    const dest = join(options.stagingDir, rule.name)
-    await mkdir(dirname(dest), { recursive: true })
-    await writeFile(dest, rule.content, 'utf8')
-    stagedFiles++
-  }
-
-  return ok({ stagedFiles, skippedCredentialPaths })
+  return ok(undefined)
 }
 
 async function packMinimalStrippedArchive(input: {
@@ -1268,6 +1309,13 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
     `Preset: ${result.preset}${result.backend ? ` · Agent provider: ${result.backend}${result.model ? ` (${result.model})` : ''}` : ''}`,
   ]
 
+  if (result.context === 'commit')
+    lines.push(`Files from ${result.headSha?.slice(0, 7)}. Local edits excluded.`)
+  else if (result.context === 'working_tree')
+    lines.push('Tracked working tree files included.')
+  else if (result.context === 'diff_only')
+    lines.push('Diff and rules only. No repository files included.')
+
   if (result.riskFlag?.reason && result.verdict === 'review')
     lines.push(`Needs human review: ${result.riskFlag.reason}`)
 
@@ -1366,6 +1414,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   let hasBinaryFiles = false
   let changeDataIncompleteReason: string | undefined
   let targetLabel = ''
+  let workspaceCommit: string | undefined
   let ciStatus: CiEvidenceStatus = 'missing'
   let readBaseFile: PolicyFileReader
 
@@ -1546,10 +1595,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     const detected = await detectOriginRepository(execFn, cwd)
     repository = detected?.repository
     githubHostname ??= detected?.hostname
-    const headRes = await safeExec(execFn, 'git', ['rev-parse', '--verify', 'HEAD^{commit}'], { cwd })
-    if (headRes._tag === 'Ok' && headRes.value.exitCode === 0)
-      headSha = headRes.value.stdout.trim() || undefined
-
     const resolvedBase = baseRef ?? await detectDefaultBaseRef(execFn, cwd)
     if (!resolvedBase) {
       return err({
@@ -1559,8 +1604,19 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
     baseRef = resolvedBase
 
-    const isExplicitRange = resolvedBase.includes('..')
-    const baseSpec = extractBaseSpecFromRange(resolvedBase)
+    const [left, operator, right, extra] = resolvedBase.split(/(\.{2,3})/)
+    const isExplicitRange = operator !== undefined
+    const baseSpec = left?.trim() || 'HEAD'
+    const headSpec = right?.trim() || 'HEAD'
+    if (baseSpec.startsWith('-') || headSpec.startsWith('-') || extra !== undefined)
+      return err({ _tag: 'Configuration', message: 'Choose a Git ref or a single commit range.' })
+    const headRes = await safeExec(execFn, 'git', ['rev-parse', '--verify', `${headSpec}^{commit}`], { cwd })
+    if (headRes._tag === 'Err')
+      return headRes
+    headSha = headRes.value.stdout.trim()
+    if (headRes.value.exitCode !== 0 || !COMMIT_SHA_40_PATTERN.test(headSha))
+      return err({ _tag: 'Configuration', message: `Cannot resolve review commit "${headSpec}".` })
+    workspaceCommit = headSha
     const resolvedBaseShaRes = await safeExec(execFn, 'git', ['rev-parse', '--verify', `${baseSpec}^{commit}`], { cwd })
     if (resolvedBaseShaRes._tag === 'Err')
       return resolvedBaseShaRes
@@ -1573,7 +1629,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     policyBaseSha = resolvedBaseShaRes.value.stdout.trim()
     baseSha = policyBaseSha
 
-    const diffRange = isExplicitRange ? resolvedBase : `${resolvedBase}...HEAD`
+    const diffRange = `${baseSha}${operator ?? '...'}${headSha}`
 
     const collectLocalDiff = async (rangeArg: string): Promise<Result<{ diff: string, files: PullRequestFile[], hasBinaryFiles: boolean, truncated: boolean }, TaskFailure>> => {
       const diffRes = await safeExec(
@@ -1627,7 +1683,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
     let collected = await collectLocalDiff(diffRange)
     if (collected._tag === 'Err' && resolvedBase && !isExplicitRange)
-      collected = await collectLocalDiff(`${resolvedBase}..HEAD`)
+      collected = await collectLocalDiff(`${baseSha}..${headSha}`)
     if (collected._tag === 'Err')
       return collected
 
@@ -1639,8 +1695,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
     // If committed branch diff is empty, inspect unstaged + staged working tree diff against HEAD.
     if (diffText.trim().length === 0 && !isExplicitRange) {
-      const wtCollected = await collectLocalDiff('HEAD')
-      if (wtCollected._tag === 'Ok' && wtCollected.value.diff.trim().length > 0) {
+      const wtCollected = await collectLocalDiff(headSha)
+      if (wtCollected._tag === 'Err')
+        return wtCollected
+      if (wtCollected.value.diff.trim().length > 0) {
+        workspaceCommit = undefined
         diffText = wtCollected.value.diff
         files = wtCollected.value.files
         hasBinaryFiles = wtCollected.value.hasBinaryFiles
@@ -1653,7 +1712,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
 
     if (!targetLabel)
-      targetLabel = resolvedBase ? `${resolvedBase}..HEAD` : 'HEAD'
+      targetLabel = isExplicitRange ? resolvedBase : `${resolvedBase}..HEAD`
     hasBinaryFiles = hasBinaryFiles || /^(?:Binary files .+ differ|GIT binary patch)$/m.test(diffText)
     ciStatus = 'missing'
     // Always load `.pulld.yaml` and trusted rule files from the target base commit, even for working-tree diffs.
@@ -1865,19 +1924,20 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     diffFile: '.pulld-diff.patch',
   }
 
-  let snapshotArchive: Buffer
-  if (isLocalBranchReview && options.exec === undefined) {
+  let snapshotArchive: Buffer | undefined
+  let context: LocalReviewResult['context'] = 'diff_only'
+  if (isLocalBranchReview && options.exec === undefined && selectedDriver.id !== 'http') {
     const trackedTempRoot = await mkdtemp(join(tmpdir(), 'pulld-local-tracked-'))
     const trackedStagingDir = join(trackedTempRoot, 'workspace')
     try {
       await mkdir(trackedStagingDir, { recursive: true })
-      const staged = await stageTrackedLocalWorkspace({
-        cwd,
-        stagingDir: trackedStagingDir,
-        rules: safeRules,
-        exec: execFn,
-      })
+      const staged = workspaceCommit
+        ? await stageCommit(cwd, trackedStagingDir, workspaceCommit).then(ok, () =>
+            err<TaskFailure>({ _tag: 'Permanent', message: 'Cannot read the reviewed commit files. Using the diff and rules only.' }))
+        : await stageTrackedLocalWorkspace({ cwd, stagingDir: trackedStagingDir })
       if (staged._tag === 'Ok') {
+        for (const rule of safeRules)
+          await writeFile(join(trackedStagingDir, rule.name), rule.content, 'utf8')
         const builtSnapshot = await buildStrippedSnapshot({
           workspaceDir: trackedStagingDir,
           contextJson,
@@ -1892,19 +1952,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
             changeDataIncompleteReason ??= `Credential filtering omitted ${strippedChangedCreds.length} changed ${strippedChangedCreds.length === 1 ? 'file' : 'files'} from review (${strippedChangedCreds.slice(0, 3).join(', ')}).`
           }
           snapshotArchive = builtSnapshot.value.archive
+          context = workspaceCommit ? 'commit' : 'working_tree'
         }
         else {
-          const minimal = await packMinimalStrippedArchive({ contextJson, diffText: safeDiffText, rules: safeRules })
-          if (minimal._tag === 'Err')
-            return minimal
-          snapshotArchive = minimal.value
+          options.onLog?.('Could not pack repository files. Using the diff and rules only.')
         }
       }
       else {
-        const minimal = await packMinimalStrippedArchive({ contextJson, diffText: safeDiffText, rules: safeRules })
-        if (minimal._tag === 'Err')
-          return minimal
-        snapshotArchive = minimal.value
+        options.onLog?.(staged.error.message)
       }
     }
     finally {
@@ -1913,7 +1968,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       })
     }
   }
-  else {
+  if (!snapshotArchive) {
     const minimal = await packMinimalStrippedArchive({ contextJson, diffText: safeDiffText, rules: safeRules })
     if (minimal._tag === 'Err')
       return minimal
@@ -2412,6 +2467,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
 
   return ok({
     status: 'reviewed',
+    context,
     targetLabel,
     ...(repository ? { repository } : {}),
     ...(prNumber !== undefined ? { prNumber } : {}),

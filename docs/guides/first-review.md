@@ -29,9 +29,15 @@ Your agent provider receives the diff and review context.
 Pulld prints a verdict and findings in your terminal.
 
 Pulld compares your branch commits with the base branch.
-If that diff is empty, Pulld reviews staged and unstaged changes to tracked files.
+For a committed change, Pulld reads tracked files from the reviewed commit and excludes your local edits.
+For a range such as `main..feature`, Pulld reads files from the commit at the right end.
+If the branch diff is empty, Pulld reviews staged and unstaged changes to tracked files.
+Explicit ranges never include local edits.
 Use `--base main` to choose the base branch explicitly.
 Pulld reads `.pulld.yaml` and trusted rules from the base commit.
+With `--json`, check `context` for `commit`, `working_tree` or `diff_only`.
+If Pulld cannot prepare repository files, it sends only the diff and review context.
+HTTP providers and reviews by pull request number or URL also use this smaller context.
 
 If your checkout has no changes, review the latest commit in a repository with at least two commits.
 
