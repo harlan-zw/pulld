@@ -20,6 +20,12 @@ import { buildDaemonWsUrl } from '../src/daemon.ts'
 
 vi.mock('cloudflare:workers', () => {
   return {
+    WorkerEntrypoint: class WorkerEntrypoint {
+      env: unknown
+      constructor(_ctx: unknown, env: unknown) {
+        this.env = env
+      }
+    },
     DurableObject: class DurableObject {
       ctx: unknown
       env: unknown
@@ -434,6 +440,115 @@ describe('public pull request merge proof', () => {
 })
 
 describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App', () => {
+  it('routes private relay verification through the OAuth app for allowlisted OIDC jobs', async () => {
+    const started = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(started - started % 60_000 + 10_000)
+    const key = await createRsaTestKey('private-reads')
+    const jwksUrl = 'https://oidc.example.com/private-reads'
+    const headSha = 'a'.repeat(40)
+    const merge = 'b'.repeat(40)
+    const reads: string[] = []
+    let status = 200
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      if (url === jwksUrl)
+        return Response.json({ keys: [key.jwk] })
+      if (new Headers(init?.headers).get('authorization') !== `Basic ${btoa('client:fixture')}`)
+        return new Response(null, { status: 403, headers: { 'retry-after': '120' } })
+      reads.push(url)
+      if (status !== 200)
+        return new Response(null, { status })
+      return url.includes('/pulls/')
+        ? Response.json({ state: 'open', head: { sha: headSha } })
+        : Response.json({ sha: merge, parents: [{ sha: 'c'.repeat(40) }, { sha: headSha }] })
+    })
+
+    const service = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: 'signing-fixture',
+      PULLD_GITHUB_OAUTH_CLIENT_ID: 'client',
+      PULLD_GITHUB_OAUTH_CLIENT_SECRET: 'fixture',
+    })
+    const modulePath: string = '../relay/src/public.ts'
+    const { GitHubVerifier } = await import(modulePath) as { GitHubVerifier: new (ctx: unknown, env: unknown) => object }
+    const verifier = new GitHubVerifier({}, service.env)
+    const reviewRef = 'harlan-zw/app/.github/workflows/pulld-commands.yml@refs/heads/main'
+    const reusable = 'harlan-zw/pulld/.github/workflows/pulld.yml@refs/tags/v0'
+    const register = async (event: string, sha = headSha, owner = 'harlan-zw', apiUrl?: string, visibility = 'public', overrides = {}) => {
+      const relay = await createDoHarness({
+        PULLD_OIDC_JWKS_URL: jwksUrl,
+        PULLD_GITHUB_API_URL: apiUrl,
+        GITHUB_VERIFIER: verifier,
+        PULLD_OIDC_ALLOWED_WORKFLOW_REFS: reusable,
+        PULLD_OIDC_REVIEW_WORKFLOW_REF: reviewRef,
+      })
+      const now = Math.floor(Date.now() / 1000)
+      const jwt = await signJwt(key.privateKey, { alg: 'RS256', kid: key.kid }, {
+        iss: DEFAULT_GITHUB_OIDC_ISSUER,
+        aud: RELAY_ORIGIN,
+        sub: `repo:${owner}/app:${event}`,
+        repository: `${owner}/app`,
+        repository_owner: owner,
+        repository_owner_id: '5326365',
+        repository_visibility: visibility,
+        workflow_ref: reviewRef,
+        environment: 'pulld-review',
+        ...(event === 'pull_request' ? { job_workflow_ref: reusable } : {}),
+        ...overrides,
+        actor: owner,
+        event_name: event,
+        ref: event === 'pull_request' ? 'refs/pull/42/merge' : 'refs/heads/main',
+        sha: merge,
+        run_id: '42',
+        iat: now - 5,
+        exp: now + 300,
+      })
+      return relay.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: { 'authorization': `Bearer ${jwt}`, 'content-type': 'application/json' },
+        body: JSON.stringify(makeJobSpec({ repo: { owner, name: 'app', prNumber: 42, headSha: sha } })),
+      })
+    }
+
+    for (const overrides of [
+      { workflow_ref: reviewRef.replace('heads/main', 'heads/feature') },
+      { job_workflow_ref: reviewRef.replace('commands', 'other') },
+      { environment: 'other' },
+    ]) {
+      expect((await register('pull_request_target', headSha, 'harlan-zw', undefined, 'public', overrides)).status).toBe(403)
+    }
+    expect((await register('pull_request_target')).status).toBe(201)
+    expect((await register('pull_request')).status).toBe(201)
+    expect((await register('pull_request_target', merge)).status).toBe(403)
+    expect((await register('pull_request', merge)).status).toBe(403)
+    expect((await register('pull_request', headSha, 'other')).status).toBe(403)
+    expect((await register('pull_request', headSha, 'harlan-zw', 'https://git.example.test')).status).toBe(502)
+    expect(reads).toEqual([
+      'https://api.github.com/repos/harlan-zw/app/pulls/42',
+      `https://api.github.com/repos/harlan-zw/app/commits/${merge}`,
+      'https://api.github.com/repos/harlan-zw/app/pulls/42',
+      `https://api.github.com/repos/harlan-zw/app/commits/${merge}`,
+    ])
+
+    status = 401
+    expect((await register('pull_request_target')).status).toBe(502)
+    expect((await register('pull_request')).status).toBe(502)
+    status = 503
+    expect((await register('pull_request_target')).status).toBe(502)
+    status = 404
+    expect((await register('pull_request_target')).status).toBe(403)
+    expect((await register('pull_request_target', headSha, 'harlan-zw', undefined, 'private')).status).toBe(201)
+    status = 200
+    for (let i = 0; i < 3; i++)
+      expect((await register('pull_request_target')).status).toBe(201)
+    const limited = await register('pull_request_target')
+    expect(limited.status).toBe(502)
+    expect(limited.headers.get('retry-after')).toBe('50')
+    service.env.PULLD_GITHUB_OAUTH_CLIENT_SECRET = ''
+    expect((await register('pull_request_target')).status).toBe(502)
+    expect(reads).toHaveLength(12)
+  })
+
   it('shares the public GitHub read budget across owners and counts fallback reads across pools', async () => {
     let now = Date.parse('2026-12-15T11:05:10Z')
     vi.spyOn(Date, 'now').mockImplementation(() => now)

@@ -154,6 +154,7 @@ export function isGitHubOAuthLoginEnabled(env: GitHubOAuthEnv): boolean {
 export function publicGitHubReads(
   env: GitHubOAuthEnv,
   reserve?: (client: string) => Promise<{ allowed: boolean, retryAfterSec?: number }>,
+  mode: 'best-effort' | 'authenticated' = 'best-effort',
 ): { apiUrl: string, fetchFn: typeof globalThis.fetch } {
   const apiUrl = (env.PULLD_GITHUB_API_URL?.trim() || DEFAULT_GITHUB_API_URL).replace(/\/+$/, '')
   if (!reserve || apiUrl !== DEFAULT_GITHUB_API_URL || !isGitHubOAuthLoginEnabled(env))
@@ -168,6 +169,8 @@ export function publicGitHubReads(
       if (url.origin !== DEFAULT_GITHUB_API_URL || !url.pathname.startsWith('/repos/') || init?.method !== 'GET')
         throw new Error('Expected a public GitHub repository read.')
       const quota = await reserve(client)
+      if (!quota.allowed && mode === 'authenticated')
+        return new Response(null, { status: 429, headers: { 'retry-after': String(quota.retryAfterSec ?? 60) } })
       const headers = new Headers(init.headers)
       // An exhausted local allocation must not displace the original public read.
       if (quota.allowed)

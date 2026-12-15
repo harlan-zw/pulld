@@ -756,7 +756,7 @@ interface VerifiedPullRequestMetadata {
 
 export type PublicRevisionProof
   = | { _tag: 'Verified', matches: boolean }
-    | { _tag: 'Unaccessible' }
+    | { _tag: 'Unaccessible', notFound?: boolean }
     | { _tag: 'Retry', retryAfterSec: number }
 
 async function publicReadFailure(res: Response): Promise<TaskFailure | Extract<PublicRevisionProof, { _tag: 'Retry' }>> {
@@ -816,7 +816,7 @@ export async function verifyMergeCommitSecondParentPublic(options: {
       // A secondary read cannot turn a transient failure into a standalone exemption.
       if (path === 'git/commits' && !primaryNotFound)
         continue
-      return { _tag: 'Unaccessible' }
+      return { _tag: 'Unaccessible', notFound: primaryNotFound && res.status === 404 }
     }
     const body = await readGitHubJson(res)
     if (body._tag === 'Err')
@@ -870,7 +870,7 @@ export async function verifyLivePullRequestHeadPublic(options: {
 
   if (!res.ok) {
     const failure = await publicReadFailure(res)
-    return failure._tag === 'Retry' ? failure : { _tag: 'Unaccessible' }
+    return failure._tag === 'Retry' ? failure : { _tag: 'Unaccessible', notFound: res.status === 404 }
   }
 
   let body: unknown

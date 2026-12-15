@@ -20,6 +20,7 @@ export interface OidcPolicy {
   /** When true (multi-tenant universal relay mode), accepts any GitHub Actions OIDC JWT carrying a numeric repository_owner_id. */
   allowAnyOwner?: boolean
   allowedWorkflowRefs?: ReadonlySet<string>
+  reviewWorkflowRef?: string
   allowedTrustedActors: readonly string[]
   audience: string
   issuer: string
@@ -32,6 +33,7 @@ export interface VerifiedOidcIdentity {
   owner: string
   subject: string
   repositoryOwnerId?: string
+  repositoryVisibility?: string
   repositoryId?: string
   headRepositoryId?: string
   headRepository?: string
@@ -116,6 +118,7 @@ export function buildOidcPolicy(options: {
   allowedRepos?: string
   allowAnyOwner?: boolean
   allowedWorkflowRefs?: string
+  reviewWorkflowRef?: string
   allowedTrustedActors?: string
   audience?: string
   requestOrigin: string
@@ -135,6 +138,7 @@ export function buildOidcPolicy(options: {
     allowedOwners,
     allowedRepos,
     ...(options.allowAnyOwner ? { allowAnyOwner: true } : {}),
+    ...(options.reviewWorkflowRef ? { reviewWorkflowRef: options.reviewWorkflowRef } : {}),
     ...(allowedWorkflowRefs.size > 0 ? { allowedWorkflowRefs } : {}),
     allowedTrustedActors,
     audience,
@@ -482,12 +486,22 @@ export async function verifyGitHubOidcJwt(options: VerifyOidcJwtOptions): Promis
       return err({ _tag: 'Forbidden', message: `Repository ${repository} is not authorized to use this relay.` })
   }
 
-  const workflowRef = optionalNonEmptyString(payload.job_workflow_ref)
-
-  if (options.policy.allowedWorkflowRefs && options.policy.allowedWorkflowRefs.size > 0) {
-    if (!workflowRef || !workflowRefMatches(workflowRef, options.policy.allowedWorkflowRefs))
-      return err({ _tag: 'Forbidden', message: 'OIDC job_workflow_ref is not authorized to use this relay.' })
-  }
+  // Direct jobs identify the workflow with workflow_ref. A different reusable
+  // workflow must still pass the operator's job_workflow_ref rules.
+  const jobRef = optionalNonEmptyString(payload.job_workflow_ref)
+  const reviewRef = options.policy.reviewWorkflowRef
+  const directReview = reviewRef !== undefined
+    && payload.workflow_ref === reviewRef
+    && (payload.job_workflow_ref === undefined || jobRef === reviewRef)
+    && reviewRef.startsWith(`${repository}/.github/workflows/`)
+    && reviewRef.endsWith('@refs/heads/main')
+    && payload.event_name === 'pull_request_target'
+    && payload.environment === 'pulld-review'
+    && payload.ref === 'refs/heads/main'
+  const workflowRef = directReview ? reviewRef : jobRef
+  const allowedRefs = options.policy.allowedWorkflowRefs
+  if (!directReview && allowedRefs?.size && (!jobRef || !workflowRefMatches(jobRef, allowedRefs)))
+    return err({ _tag: 'Forbidden', message: 'OIDC job_workflow_ref is not authorized to use this relay.' })
 
   const repositoryId = typeof payload.repository_id === 'number' && Number.isSafeInteger(payload.repository_id)
     ? String(payload.repository_id)
@@ -512,6 +526,7 @@ export async function verifyGitHubOidcJwt(options: VerifyOidcJwtOptions): Promis
     repository,
     owner: claimedOwner,
     subject,
+    ...(typeof payload.repository_visibility === 'string' ? { repositoryVisibility: payload.repository_visibility } : {}),
     ...(repositoryOwnerId !== undefined ? { repositoryOwnerId } : {}),
     ...(repositoryId !== undefined ? { repositoryId } : {}),
     ...(headRepositoryId !== undefined ? { headRepositoryId } : {}),
