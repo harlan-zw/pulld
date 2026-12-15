@@ -743,7 +743,8 @@ describe('startPulldDaemon', () => {
     { first: '', recover: false },
     { first: '{"proposals": []}', recover: false, rateLimit: true },
     { first: 'A maintainer must choose the refund policy.', recover: false, interrupted: true },
-  ])('requires one complete review for the assigned PR before publishing ($first)', async ({ first, recover, rateLimit, interrupted }) => {
+    { first: '', recover: false, usedTool: true },
+  ])('requires one complete review for the assigned PR before publishing ($first)', async ({ first, recover, rateLimit, interrupted, usedTool }) => {
     const ws = new MockWebSocket('ws://localhost')
     const attempts: DriverRunContext[] = []
     const driver: AgentDriver = {
@@ -758,6 +759,8 @@ describe('startPulldDaemon', () => {
           ? first
           : '{"proposals":[{"type":"post_review","event":"REQUEST_CHANGES","prNumber":7,"findings":[]}]}'
         ctx.onEvent({ type: 'agent.log', stream: 'text', summary: finalText.replace(/[\r\n]+/g, ' ') })
+        if (usedTool)
+          ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: 'Ran build script.' })
         if (interrupted)
           return err({ _tag: 'Capacity', message: 'Interrupted after feedback.', usage })
         return ok({ finalText, proposals: [], usage })
@@ -780,7 +783,7 @@ describe('startPulldDaemon', () => {
         job: makeJob({ backend: 'auto', trustTier: 'untrusted', allowedOutputs: ['post_review'] }),
       })
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
-      expect(attempts).toHaveLength(interrupted ? 1 : 2)
+      expect(attempts).toHaveLength(interrupted || usedTool ? 1 : 2)
       const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
       const proposals = events.filter(e => e.type === 'job.proposal')
       expect(proposals.map(e => e.proposal)).toMatchObject(recover
@@ -788,7 +791,7 @@ describe('startPulldDaemon', () => {
         : [])
       expect(events.find(e => e.type === 'job.completed')).toMatchObject({
         status: recover ? 'succeeded' : 'failed',
-        usage: interrupted ? { inputTokens: 3, outputTokens: 2 } : { inputTokens: 6, outputTokens: 4 },
+        usage: interrupted || usedTool ? { inputTokens: 3, outputTokens: 2 } : { inputTokens: 6, outputTokens: 4 },
       })
     }
     finally {

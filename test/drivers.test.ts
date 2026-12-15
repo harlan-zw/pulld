@@ -888,6 +888,42 @@ describe('claude driver', () => {
   })
 })
 
+describe('completed review messages', () => {
+  it.each(['codex', 'claude', 'deltas', 'agy'] as const)('rejects an earlier veto from %s even beyond the log preview', async (backend) => {
+    const clean = JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings: [] }] })
+    const blocked = `${'Checking files. '.repeat(300)}\n${clean.replace('COMMENT', 'REQUEST_CHANGES')}`
+    function stream(text: string) {
+      const messages = {
+        codex: [
+          { type: 'item.completed', item: { type: 'agent_message', text } },
+          { type: 'item.completed', item: { type: 'agent_message', text: clean } },
+          { type: 'turn.completed', message: clean },
+        ],
+        claude: [
+          { type: 'assistant', message: { content: [{ type: 'text', text }] } },
+          { type: 'result', result: clean, is_error: false },
+        ],
+        deltas: [
+          { type: 'content_block_delta', delta: { type: 'text_delta', text: text.slice(0, -9) } },
+          { type: 'content_block_delta', delta: { type: 'text_delta', text: text.slice(-9) } },
+          { type: 'result', result: clean, is_error: false },
+        ],
+        agy: [
+          { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: text, state: 'DONE' } },
+          { event: 'result', result: { status: 'SUCCESS', response: clean } },
+        ],
+      }[backend]
+      return { stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }
+    }
+    const { spawn } = createMockSpawn([stream(blocked), stream(clean), stream('Reading files.')])
+    const driver = { codex: createCodexDriver, claude: createClaudeDriver, deltas: createClaudeDriver, agy: createAgyDriver }[backend]({ spawn })
+    const { ctx } = makeContext({ job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'propose_patch'] }) })
+    expect(await driver.run(ctx)).toMatchObject({ _tag: 'Err', error: { _tag: 'Permanent', message: expect.stringMatching(/review/i) } })
+    for (let i = 0; i < 2; i++)
+      expect(await driver.run(ctx)).toMatchObject({ _tag: 'Ok', value: { proposals: [{ type: 'post_review', event: 'COMMENT' }] } })
+  })
+})
+
 describe('codex driver', () => {
   it('probes with codex login status, enforces read-only vs workspace-write, streams JSONL, and resumes', async () => {
     const { spawn, calls } = createMockSpawn([

@@ -2,12 +2,40 @@ import type { SafeOutputProposal, SafeOutputType } from '../protocol.ts'
 import type { Result, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts'
 import { isDeepStrictEqual } from 'node:util'
+import { requiresReviewVerdict } from '../protocol.ts'
 import { scrubProposal } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
-import { parseProposalsFromText, reviewCandidates } from './proposals.ts'
+import { extractDriverTurnProposals, parseProposalsFromText, reviewCandidates } from './proposals.ts'
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 export type ReviewTurn = DriverTurnResult & { review: Review }
+
+/** Some CLIs repeat the final answer after emitting one or more complete assistant messages. */
+export async function finishAssistantTurn(
+  context: DriverRunContext,
+  turn: Omit<DriverTurnResult, 'proposals'>,
+  messages: readonly string[],
+): Promise<Result<DriverTurnResult>> {
+  if (requiresReviewVerdict(context.job.trigger, context.job.allowedOutputs)) {
+    const final = reviewCandidates(turn.finalText)
+    for (const message of messages) {
+      if (message.trim() === turn.finalText)
+        continue
+      const earlier = reviewCandidates(message)
+      if (earlier?.length === 0)
+        continue
+      if (earlier?.length !== 1 || !isDeepStrictEqual(earlier, final)) {
+        return err({
+          _tag: 'Permanent',
+          message: 'Assistant messages contain conflicting or incomplete reviews. Inspect the review before continuing.',
+          ...(turn.usage ? { usage: turn.usage } : {}),
+        })
+      }
+    }
+  }
+  const proposals = await extractDriverTurnProposals(context, turn.finalText)
+  return ok({ ...turn, proposals })
+}
 
 type ReviewResponse
   = | { _tag: 'Complete', review: Review, proposals: SafeOutputProposal[] }
@@ -101,11 +129,14 @@ export async function runReviewTurn(
   while (true) {
     // Some drivers stream assistant messages that are absent from the final answer.
     let streamedFeedback = false
+    let usedTool = false
     const { onEvent, userPrompt } = context
     const result = await driver.run({
       ...context,
       userPrompt: correction ? `${userPrompt}\n\n${correction}` : userPrompt,
       onEvent(event) {
+        if (event.type === 'agent.log' && event.stream === 'tool')
+          usedTool = true
         if (event.type === 'agent.log' && event.stream === 'text' && !isEmptyResponseText(event.summary, true))
           streamedFeedback = true
         onEvent(event)
@@ -113,7 +144,7 @@ export async function runReviewTurn(
     })
     if (result._tag === 'Err') {
       const total = mergeUsage(usage, result.error.usage)
-      if (streamedFeedback && (result.error._tag === 'Capacity' || result.error._tag === 'ContentPolicy'))
+      if ((streamedFeedback || usedTool) && (result.error._tag === 'Capacity' || result.error._tag === 'ContentPolicy'))
         return err({ _tag: 'Permanent', message: `Review interrupted for PR #${prNumber}. Inspect the partial answer before retrying.`, ...(total ? { usage: total } : {}) })
       return total ? err({ ...result.error, usage: total }) : result
     }
@@ -131,7 +162,7 @@ export async function runReviewTurn(
         return err({ ...discarded.error, ...(usage ? { usage } : {}) })
     }
     const readOnly = allowed.every(type => type === 'post_review' || type === 'comment' || type === 'report_harness_issue')
-    if (!readOnly || response._tag === 'Rejected' || correction || context.signal.aborted || context.toolBroker
+    if (!readOnly || usedTool || response._tag === 'Rejected' || correction || context.signal.aborted || context.toolBroker
       || Object.keys(context.sandbox.mcps).length > 0 || context.job.limits.maxTurns !== undefined) {
       return err({
         _tag: 'Permanent',
