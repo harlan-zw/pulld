@@ -1,7 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "pulld-relay",
-  "main": "src/index.ts",
+  "main": "src/private.ts",
   "compatibility_date": "2026-01-01",
   "compatibility_flags": [
     "nodejs_compat"
@@ -16,6 +16,19 @@
         "class_name": "BridgeRelay"
       }
     ]
+  },
+  // Only the managed deployment shares the public relay's OAuth app quota.
+  "env": {
+    "managed": {
+      "name": "pulld-relay",
+      "vars": {},
+      "durable_objects": {
+        "bindings": [{ "name": "BRIDGE_RELAY", "class_name": "BridgeRelay" }]
+      },
+      "services": [
+        { "binding": "GITHUB_VERIFIER", "service": "pulld-public-relay", "entrypoint": "GitHubVerifier" }
+      ]
+    }
   },
   "migrations": [
     {

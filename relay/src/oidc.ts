@@ -32,6 +32,7 @@ export interface VerifiedOidcIdentity {
   owner: string
   subject: string
   repositoryOwnerId?: string
+  repositoryVisibility?: string
   repositoryId?: string
   headRepositoryId?: string
   headRepository?: string
@@ -512,6 +513,7 @@ export async function verifyGitHubOidcJwt(options: VerifyOidcJwtOptions): Promis
     repository,
     owner: claimedOwner,
     subject,
+    ...(typeof payload.repository_visibility === 'string' ? { repositoryVisibility: payload.repository_visibility } : {}),
     ...(repositoryOwnerId !== undefined ? { repositoryOwnerId } : {}),
     ...(repositoryId !== undefined ? { repositoryId } : {}),
     ...(headRepositoryId !== undefined ? { headRepositoryId } : {}),

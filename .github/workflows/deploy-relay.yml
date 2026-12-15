@@ -46,13 +46,18 @@ jobs:
       - name: Typecheck relay Worker
         run: pnpm --dir relay typecheck
       - name: Dry-run Wrangler bundle
-        run: pnpm --dir relay exec wrangler deploy --dry-run --keep-vars
+        run: pnpm --dir relay exec wrangler deploy --dry-run --env "" --keep-vars
+      - name: Dry-run managed relay bundle
+        run: pnpm --dir relay exec wrangler deploy --env managed --dry-run --keep-vars
       - name: Dry-run Wrangler public relay bundle
         run: pnpm --dir relay exec wrangler deploy --config wrangler.public.jsonc --dry-run --keep-vars
 
   deploy:
-    needs: verify
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [verify, deploy-public]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' &&
+      (needs.deploy-public.result == 'success' || vars.PULLD_PUBLIC_RELAY_URL == '') &&
+      github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     environment: production
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -87,7 +92,13 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: pnpm --dir relay deploy
+          PUBLIC_RELAY_URL: ${{ vars.PULLD_PUBLIC_RELAY_URL }}
+        run: |
+          if [ -n "$PUBLIC_RELAY_URL" ]; then
+            pnpm --dir relay exec wrangler deploy --env managed --keep-vars
+          else
+            pnpm --dir relay deploy
+          fi
       - name: Smoke relay health endpoint
         env:
           RELAY_URL: ${{ vars.PULLD_RELAY_URL }}

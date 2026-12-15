@@ -25,6 +25,7 @@ import type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 import type { FallbackConfig } from './fallback.ts'
 import type { LicenseDeliveryRecord, LicenseWebhookEnvLike } from './license-webhook.ts'
 import type { OidcPolicy, TenantDaemonTokenClaims, VerifiedOidcIdentity } from './oidc.ts'
+import type { GitHubVerifier } from './public.ts'
 import type { PublicRevisionProof, WebhookJobRecord } from './webhook.ts'
 import { DurableObject } from 'cloudflare:workers'
 import {
@@ -54,7 +55,7 @@ import {
 import { err, isPlainObject, ok } from '../../src/types.ts'
 import { executeFallbackJob, isFallbackEligibleJob, resolveFallbackConfig } from './fallback.ts'
 import { handleLicenseWebhook, isLicenseWebhookEnabled } from './license-webhook.ts'
-import { handleGitHubOAuthCallback, handleGitHubOAuthStart, publicGitHubReads } from './oauth.ts'
+import { DEFAULT_GITHUB_API_URL, handleGitHubOAuthCallback, handleGitHubOAuthStart, publicGitHubReads } from './oauth.ts'
 import {
   buildOidcPolicy,
   deriveMaxTrustTier,
@@ -64,6 +65,7 @@ import {
   verifyGitHubOidcJwt,
   verifyTenantDaemonToken,
 } from './oidc.ts'
+import { requestQuota } from './quota.ts'
 import {
   completeReviewCheckRun,
   dispatchPlane2Workflow,
@@ -96,6 +98,7 @@ export type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 
 export interface Env extends LicenseWebhookEnvLike {
   BRIDGE_RELAY: DurableObjectNamespace<BridgeRelay>
+  GITHUB_VERIFIER?: Service<GitHubVerifier>
   SNAPSHOTS?: R2Bucket
   PULLD_DAEMON_TOKEN?: string
   PULLD_BRIDGE_SECRET?: string
@@ -1864,37 +1867,7 @@ export class BridgeRelay extends DurableObject<Env> {
     if (!namespace || typeof namespace.getByName !== 'function')
       return this.consumeLocalQuota(bucket, limit, windowMs)
 
-    return this.requestQuota(`quota:${normalizedOwner}`, { bucket, limit, windowMs })
-  }
-
-  private async requestQuota(
-    name: string,
-    quota: { bucket: string, limit: number, windowMs: number } | { githubOwnerId: string },
-  ): Promise<{ allowed: boolean, retryAfterSec?: number }> {
-    try {
-      const quotaStub = this.env.BRIDGE_RELAY.getByName(name)
-      const res = await quotaStub.fetch(new Request('https://internal.pulld/internal/quota', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(quota),
-      }))
-      if (!res.ok)
-        return { allowed: false, retryAfterSec: 60 }
-      const data: unknown = await res.json()
-      if (isPlainObject(data) && typeof data.allowed === 'boolean') {
-        const retryAfterSec = typeof data.retryAfterSec === 'number' && Number.isFinite(data.retryAfterSec)
-          ? data.retryAfterSec
-          : undefined
-        return {
-          allowed: data.allowed,
-          ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
-        }
-      }
-      return { allowed: false, retryAfterSec: 60 }
-    }
-    catch {
-      return { allowed: false, retryAfterSec: 60 }
-    }
+    return requestQuota(this.env, `quota:${normalizedOwner}`, { bucket, limit, windowMs })
   }
 
   private async checkTenantRateLimit(ownerKey: string): Promise<Response | null> {
@@ -2744,8 +2717,15 @@ export class BridgeRelay extends DurableObject<Env> {
         attachment.tenantOwnerId === githubOwnerId && !attachment.draining && daemonMatchesRepo(attachment.repos, repoFull),
       )
       const publicReads = publicGitHubReads(this.env, connected
-        ? client => this.requestQuota(`github-quota:${client}`, { githubOwnerId })
+        ? client => requestQuota(this.env, `github-quota:${client}`, { githubOwnerId })
         : undefined)
+
+      // Single-tenant OIDC requires an allowed owner or repository. Only the managed
+      // deployment binds this service. Keep custom GitHub hosts and App reads local.
+      const verifier = !isMultiTenantMode(this.env) && publicReads.apiUrl === DEFAULT_GITHUB_API_URL
+        ? this.env.GITHUB_VERIFIER
+        : undefined
+      const revision = { githubOwnerId, repo: repoFull, expectedHeadSha: spec.repo.headSha }
 
       const verifyPullRequestMergeCommitSecondParent = async (
         prNumber: number,
@@ -2766,6 +2746,8 @@ export class BridgeRelay extends DurableObject<Env> {
           return { _tag: 'Verified', matches: mergeCheck.value.matches }
         }
 
+        if (verifier)
+          return verifier.verify({ ...revision, mergeCommitSha }).catch(() => ({ _tag: 'Retry' as const, retryAfterSec: 5 }))
         return verifyMergeCommitSecondParentPublic({
           repo: repoFull,
           mergeCommitSha,
@@ -2805,6 +2787,8 @@ export class BridgeRelay extends DurableObject<Env> {
         if (verifiedRow)
           return { _tag: 'Verified', matches: true }
 
+        if (verifier)
+          return verifier.verify({ ...revision, prNumber, requireOpen }).catch(() => ({ _tag: 'Retry' as const, retryAfterSec: 5 }))
         return verifyLivePullRequestHeadPublic({
           repo: repoFull,
           prNumber,
@@ -2813,7 +2797,9 @@ export class BridgeRelay extends DurableObject<Env> {
           ...publicReads,
         })
       }
+      const visibility = auth.value.identity.repositoryVisibility
       const allowUnaccessibleStandaloneOidc = !appAuth && !isMultiTenantMode(this.env)
+        && (!verifier || visibility === 'private' || visibility === 'internal')
 
       if (isPullRequestEvent && spec.repo.prNumber !== undefined) {
         // On GitHub Actions `pull_request` events, `oidc.ref` is `refs/pull/<N>/merge` and `oidc.sha`
