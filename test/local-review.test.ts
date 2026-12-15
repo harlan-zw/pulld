@@ -241,10 +241,14 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(driverInvokedWithoutSandbox).toBe(false)
 
     // 1. Driver emits prose only with no structured post_review -> fail closed (Err).
+    let incompleteCalls = 0
     const unstructuredDriver: AgentDriver = {
       id: 'claude',
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
-      run: async () => ok({ finalText: 'Looks fine to me!', proposals: [] }),
+      run: async () => {
+        incompleteCalls++
+        return ok({ finalText: 'Looks fine to me!', proposals: [] })
+      },
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
     }
     const unstructuredRes = await runLocalReview({
@@ -256,7 +260,8 @@ describe('local-first pulld review execution and security hardening', () => {
       drivers: [unstructuredDriver],
       exec: baseGitExec('1\t0\tREADME.md\0', 'M\0README.md\0'),
     })
-    expect(unstructuredRes._tag).toBe('Err')
+    expect(unstructuredRes).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('Review incomplete') } })
+    expect(incompleteCalls).toBe(2)
 
     // 2. Local diff with zero findings and unverified CI must NOT report Ready (both stdout and markdown say Review).
     const cleanDriver: AgentDriver = {
@@ -279,17 +284,39 @@ describe('local-first pulld review execution and security hardening', () => {
       }),
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
     }
+    const localAttempts: DriverRunContext[] = []
+    const retryDriver: AgentDriver = {
+      ...cleanDriver,
+      run: async (ctx) => {
+        localAttempts.push(ctx)
+        if (localAttempts.length === 1) {
+          return ok({
+            finalText: '{"proposals":[{"type":"post_review","prNumber":1,"event":"COMMENT","findings":"bad"}]}',
+            proposals: [],
+            usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.01 },
+          })
+        }
+        const result = await cleanDriver.run(ctx)
+        if (result._tag === 'Err')
+          return result
+        return ok({ ...result.value, usage: { inputTokens: 12, outputTokens: 7, costUsd: 0.02 } })
+      },
+    }
     const localUnverified = await runLocalReview({
       baseRef: 'main',
       cwd: dir,
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
       bwrapAvailable: false,
       unsafeNoSandbox: true,
-      drivers: [cleanDriver],
+      drivers: [retryDriver],
       exec: baseGitExec('1\t0\tREADME.md\0', 'M\0README.md\0'),
     })
     expect(localUnverified._tag).toBe('Ok')
+    expect(localAttempts).toHaveLength(2)
+    expect(localAttempts[1]!.userPrompt).toContain('findings must be an array')
+    expect(localAttempts[1]!.userPrompt).not.toContain('"findings":"bad"')
     if (localUnverified._tag === 'Ok') {
+      expect(localUnverified.value.usage).toEqual({ inputTokens: 22, outputTokens: 12, costUsd: 0.03 })
       expect(localUnverified.value.ciStatus).toBe('missing')
       expect(localUnverified.value.verdict).toBe('review')
       expect(localUnverified.value.renderedMarkdown).toContain('⚪ **Review**')

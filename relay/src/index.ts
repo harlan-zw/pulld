@@ -23,6 +23,7 @@ import type {
 } from '../../src/protocol.ts'
 import type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 import type { FallbackConfig } from './fallback.ts'
+import type { LicenseDeliveryRecord, LicenseWebhookEnvLike } from './license-webhook.ts'
 import type { OidcPolicy, TenantDaemonTokenClaims, VerifiedOidcIdentity } from './oidc.ts'
 import type { WebhookJobRecord } from './webhook.ts'
 import { DurableObject } from 'cloudflare:workers'
@@ -93,7 +94,7 @@ export type {
 } from '../../src/protocol.ts'
 export type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 
-export interface Env {
+export interface Env extends LicenseWebhookEnvLike {
   BRIDGE_RELAY: DurableObjectNamespace<BridgeRelay>
   SNAPSHOTS?: R2Bucket
   PULLD_DAEMON_TOKEN?: string
@@ -129,10 +130,6 @@ export interface Env {
   PULLD_EXEC_WORKFLOW_FILE?: string
   PULLD_LICENSE_KEY?: string
   PULLD_LICENSE_PUBLIC_KEY?: string
-  PULLD_LICENSE_SIGNING_KEY?: string
-  PULLD_LICENSE_WEBHOOK_SECRET?: string
-  PULLD_LICENSE_DELIVERY_URL?: string
-  PULLD_LICENSE_DELIVERY_TOKEN?: string
 }
 
 type DaemonSocketAttachment
@@ -4983,11 +4980,11 @@ export class BridgeRelay extends DurableObject<Env> {
       request,
       env: this.env,
       dedup: {
-        isDelivered: (dedupKey) => {
+        deliveredTier: (dedupKey) => {
           const rows = this.ctx.storage.sql
-            .exec<{ dedup_key: string }>('SELECT dedup_key FROM license_deliveries WHERE dedup_key = ? LIMIT 1', dedupKey)
+            .exec<Pick<LicenseDeliveryRecord, 'tier'>>('SELECT tier FROM license_deliveries WHERE dedup_key = ? LIMIT 1', dedupKey)
             .toArray()
-          return rows.length > 0
+          return rows[0]?.tier
         },
         markDelivered: (record) => {
           this.ctx.storage.sql.exec(

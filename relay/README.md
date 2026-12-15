@@ -118,8 +118,26 @@ Pulld verifies the signature offline. A valid one-time key removes the promotion
 The automated review disclosure stays visible.
 Private deployments can set `PULLD_LICENSE_PUBLIC_KEY` to override the embedded Ed25519 verification key.
 
-- **License-minting webhook (`POST /webhooks/license`)**: Disabled (returns `404`) until both `PULLD_LICENSE_SIGNING_KEY` (Ed25519 PKCS#8 PEM) and `PULLD_LICENSE_WEBHOOK_SECRET` are set.
-  - Verifies Polar Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`, supporting `whsec_` base64 and raw UTF-8 secrets) or Stripe (`stripe-signature` `t=...,v1=...`) with constant-time HMAC-SHA256 and a 5-minute replay window.
-  - On `order.paid` (Polar) or paid `checkout.session.completed` (Stripe), mints a non-expiring `pulld_lic_v1` token (`hideBranding: true`) and POSTs `{ email, orderId, tier, licenseKey }` to `PULLD_LICENSE_DELIVERY_URL` (with optional `Authorization: Bearer <PULLD_LICENSE_DELIVERY_TOKEN>` and `Idempotency-Key: pulld-license:<provider>:<orderId>`).
-  - Fails closed with `503` when `PULLD_LICENSE_DELIVERY_URL` is unset and `502` if delivery fails so Polar or Stripe retries automatically. Raw license keys are never returned to the webhook caller or stored in Durable Object SQLite.
-  - Delivered `(provider, orderId)` pairs are deduplicated in the Durable Object `license_deliveries` table after a 2xx delivery response, so retries after success return `200` (`duplicate: true`) without re-sending email.
+### Issue keys for one-time purchases
+
+Before upgrading a relay that issues keys, configure the products below.
+Missing product settings pause delivery. Existing keys continue to work offline.
+
+1. Choose one billing provider per relay. Use a dedicated one-time product for each tier you sell.
+2. Set `PULLD_LICENSE_PRO_PRODUCT_ID`, `PULLD_LICENSE_TEAM_PRODUCT_ID` or both. Use distinct product IDs from your provider.
+3. For Stripe, store `PULLD_LICENSE_STRIPE_RESTRICTED_KEY` as a Worker secret. Grant read access to Checkout Sessions.
+4. Set `PULLD_LICENSE_DELIVERY_URL` to an HTTPS endpoint. Optionally set `PULLD_LICENSE_DELIVERY_TOKEN` for Bearer authentication.
+5. Store the Ed25519 PKCS#8 PEM in `PULLD_LICENSE_SIGNING_KEY` and the provider secret in `PULLD_LICENSE_WEBHOOK_SECRET`.
+
+`POST /webhooks/license` returns `404` until both signing secrets exist.
+The relay verifies each signature within five minutes. It ignores subscriptions, zero totals and unrelated products.
+Only the configured product ID determines the tier. Names and metadata cannot select a tier.
+
+- For [Polar orders](https://polar.sh/docs/api-reference/webhooks/order.paid), the relay checks `data.product_id` on paid `order.paid` events.
+- For Stripe, use `checkout.session.completed` with a paid, single-product checkout.
+  The relay reads [Checkout line items](https://docs.stripe.com/api/checkout/sessions/line_items) and matches `price.product`. Mixed carts receive no key.
+
+The endpoint receives `{ email, orderId, tier, licenseKey }` with a non-expiring key.
+Honor `Idempotency-Key: pulld-license:<provider>:<orderId>` to prevent duplicate delivery during retries.
+The relay records successful deliveries in `license_deliveries` without storing keys. It acknowledges later duplicates without sending another request.
+Configuration errors return `503`. Failed Stripe lookups and failed deliveries return `502` so the provider can retry.

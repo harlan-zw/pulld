@@ -2214,6 +2214,13 @@ describe('driver registry & failover selection', () => {
     ])
   })
 
+  it('gives the provider a publishable clean review example for the actual PR', () => {
+    const job = makeJob({ allowedOutputs: ['post_review'] })
+    expect(extractProposalsFromText(buildDriverSystemPrompt(job), job.allowedOutputs)).toMatchObject([
+      { type: 'post_review', prNumber: 42, event: 'COMMENT', findings: [] },
+    ])
+  })
+
   it('renders per-tool flag signatures and call budget in buildDriverSystemPrompt for trusted jobs only', () => {
     const signature = formatToolSignature({
       name: 'sentry-issue',

@@ -38,6 +38,7 @@ import {
   parseProposalsFromText,
   summarizeVerifyFailure,
 } from './drivers/proposals.ts'
+import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { mergeDaemonProfile, resolveJobLane, resolveLaneProfile } from './profile.ts'
 import {
@@ -336,23 +337,6 @@ function parseRelayToDaemonFrame(raw: unknown): Result<RelayToDaemonFrame, TaskF
     }
     default:
       return err({ _tag: 'Configuration', message: `Unsupported relay frame: ${raw._tag}.` })
-  }
-}
-
-function mergeUsage(prev: Usage | undefined, next: Usage | undefined): Usage | undefined {
-  if (!next)
-    return prev
-  if (!prev)
-    return next
-  const cached = (prev.cachedInputTokens ?? 0) + (next.cachedInputTokens ?? 0)
-  const costUsd = prev.costUsd !== null && next.costUsd !== null
-    ? prev.costUsd + next.costUsd
-    : (prev.costUsd ?? next.costUsd)
-  return {
-    inputTokens: prev.inputTokens + next.inputTokens,
-    outputTokens: prev.outputTokens + next.outputTokens,
-    ...(cached > 0 ? { cachedInputTokens: cached } : {}),
-    costUsd,
   }
 }
 
@@ -1976,7 +1960,17 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const triedDrivers = new Set<ConcreteAgentBackend>([activeDriver.id])
       const seenVerifyFailureSignatures = new Map<string, number>()
       const priorVerifyFailures: PriorVerifyFailure[] = []
-      let turnOutcome = await raceWithAbort(activeDriver.run(makeContext(round, activeModel)), entry)
+      let reviewRetried = false
+      const runFirstTurn = (driver: AgentDriver) => {
+        const context = makeContext(round, activeModel)
+        if (job.trigger === 'pr_review' && job.repo.prNumber !== undefined && clampedOutputs.length === 1 && clampedOutputs[0] === 'post_review') {
+          return runReviewTurn(driver, context, job.repo.prNumber, {
+            onRetry: () => { reviewRetried = true },
+          })
+        }
+        return driver.run(context)
+      }
+      let turnOutcome = await raceWithAbort(runFirstTurn(activeDriver), entry)
 
       while (true) {
         if (entry.cancelled) {
@@ -1993,7 +1987,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
           if (failureTag === 'Capacity')
             driverCooldownUntil.set(activeDriver.id, now() + rateLimitCooldownMs)
           if (failureTag === 'Capacity' || failureTag === 'ContentPolicy') {
-            if (job.backend === 'auto' && !job.model?.trim() && round === 1 && !publishedProposals) {
+            if (job.backend === 'auto' && !job.model?.trim() && round === 1 && !publishedProposals && !reviewRetried) {
               const nextDriver = await selectDriver(job, {
                 excludeIds: triedDrivers,
                 allowCooledFallback: false,
@@ -2078,7 +2072,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   backend: activeDriver.id,
                   ...(activeModel ? { model: activeModel } : {}),
                 })
-                turnOutcome = await raceWithAbort(activeDriver.run(makeContext(round, activeModel)), entry)
+                turnOutcome = await raceWithAbort(runFirstTurn(activeDriver), entry)
                 continue
               }
             }

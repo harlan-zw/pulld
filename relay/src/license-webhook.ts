@@ -10,6 +10,9 @@ export type LicenseWebhookProvider = 'polar' | 'stripe'
 export interface LicenseWebhookEnvLike {
   PULLD_LICENSE_SIGNING_KEY?: string
   PULLD_LICENSE_WEBHOOK_SECRET?: string
+  PULLD_LICENSE_PRO_PRODUCT_ID?: string
+  PULLD_LICENSE_TEAM_PRODUCT_ID?: string
+  PULLD_LICENSE_STRIPE_RESTRICTED_KEY?: string
   PULLD_LICENSE_DELIVERY_URL?: string
   PULLD_LICENSE_DELIVERY_TOKEN?: string
 }
@@ -23,7 +26,7 @@ export interface LicenseDeliveryRecord {
 }
 
 export interface LicenseWebhookDedupStore {
-  isDelivered: (dedupKey: string) => boolean
+  deliveredTier: (dedupKey: string) => PulldLicenseTier | undefined
   markDelivered: (record: LicenseDeliveryRecord) => void
 }
 
@@ -238,31 +241,43 @@ function readCleanString(value: unknown, maxLen = 256): string | undefined {
   return trimmed
 }
 
-function parseExplicitTier(raw: unknown): PulldLicenseTier | undefined {
-  if (typeof raw !== 'string')
-    return undefined
-  const lower = raw.trim().toLowerCase()
-  if (lower === 'team')
-    return 'team'
-  if (lower === 'pro')
-    return 'pro'
-  return undefined
+function positiveAmount(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
 
-function inferTierFromLabel(raw: unknown): PulldLicenseTier | undefined {
-  if (typeof raw !== 'string')
-    return undefined
-  const lower = raw.trim().toLowerCase()
-  if (lower.includes('team'))
-    return 'team'
-  if (lower.includes('pro'))
-    return 'pro'
-  return undefined
+// Checkout events do not include the full list of purchases. Accept only a single paid product.
+async function loadStripeProduct(orderId: string, key: string, fetchFn: typeof globalThis.fetch): Promise<Result<string | null, string>> {
+  const failed = err('Could not verify Stripe checkout items.')
+  let items: unknown
+  try {
+    const response = await fetchFn(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(orderId)}/line_items?limit=2`, {
+      headers: { authorization: `Bearer ${key}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    })
+    if (!response.ok) {
+      await response.body?.cancel()
+      return failed
+    }
+    items = await response.json()
+  }
+  catch {
+    return failed
+  }
+  if (!isPlainObject(items) || !Array.isArray(items.data) || typeof items.has_more !== 'boolean')
+    return failed
+  if (items.has_more || items.data.length !== 1)
+    return ok(null)
+  const item: unknown = items.data[0]
+  if (!isPlainObject(item) || !isPlainObject(item.price) || typeof item.price.product !== 'string')
+    return failed
+  return ok(positiveAmount(item.amount_total) ? item.price.product : null)
 }
 
 type ParsedPaidOrder
   = | { _tag: 'Ignore', provider: LicenseWebhookProvider, eventType: string, reason?: string }
-    | { _tag: 'PaidOrder', provider: LicenseWebhookProvider, orderId: string, email?: string, tier: PulldLicenseTier }
+    | { _tag: 'PaidOrder', provider: 'polar', orderId: string, email?: string, productId: string }
+    | { _tag: 'PaidOrder', provider: 'stripe', orderId: string, email?: string }
     | { _tag: 'Invalid', message: string }
 
 function parsePolarEvent(payload: Record<string, unknown>): ParsedPaidOrder {
@@ -278,29 +293,21 @@ function parsePolarEvent(payload: Record<string, unknown>): ParsedPaidOrder {
   if (!orderId)
     return { _tag: 'Invalid', message: 'Polar order.paid payload is missing valid data.id.' }
 
+  if (data.paid !== true || !positiveAmount(data.total_amount) || data.subscription_id !== null || typeof data.product_id !== 'string')
+    return { _tag: 'Ignore', provider: 'polar', eventType, reason: 'ineligible_order' }
+
   const customer = isPlainObject(data.customer) ? data.customer : null
   const user = isPlainObject(data.user) ? data.user : null
   const email = readCleanString(customer?.email, 256)
     ?? readCleanString(user?.email, 256)
     ?? readCleanString(data.billing_email, 256)
 
-  const metadata = isPlainObject(data.metadata) ? data.metadata : null
-  const product = isPlainObject(data.product) ? data.product : null
-  const productMetadata = isPlainObject(product?.metadata) ? product.metadata : null
-  const productPrice = isPlainObject(data.product_price) ? data.product_price : null
-
-  const tier: PulldLicenseTier = parseExplicitTier(metadata?.tier)
-    ?? parseExplicitTier(productMetadata?.tier)
-    ?? inferTierFromLabel(product?.name)
-    ?? inferTierFromLabel(productPrice?.name)
-    ?? 'pro'
-
   return {
     _tag: 'PaidOrder',
     provider: 'polar',
     orderId,
     ...(email ? { email } : {}),
-    tier,
+    productId: data.product_id,
   }
 }
 
@@ -314,9 +321,10 @@ function parseStripeEvent(payload: Record<string, unknown>): ParsedPaidOrder {
   if (!session)
     return { _tag: 'Invalid', message: 'Stripe checkout.session.completed payload is missing data.object.' }
 
-  const paymentStatus = readCleanString(session.payment_status, 64)?.toLowerCase()
-  if (paymentStatus !== 'paid')
+  if (session.payment_status !== 'paid' || !positiveAmount(session.amount_total))
     return { _tag: 'Ignore', provider: 'stripe', eventType, reason: 'unpaid' }
+  if (session.mode !== 'payment')
+    return { _tag: 'Ignore', provider: 'stripe', eventType, reason: 'ineligible_order' }
 
   const orderId = readCleanString(session.id, 256)
   if (!orderId)
@@ -326,15 +334,11 @@ function parseStripeEvent(payload: Record<string, unknown>): ParsedPaidOrder {
   const email = readCleanString(customerDetails?.email, 256)
     ?? readCleanString(session.customer_email, 256)
 
-  const metadata = isPlainObject(session.metadata) ? session.metadata : null
-  const tier: PulldLicenseTier = parseExplicitTier(metadata?.tier) ?? 'pro'
-
   return {
     _tag: 'PaidOrder',
     provider: 'stripe',
     orderId,
     ...(email ? { email } : {}),
-    tier,
   }
 }
 
@@ -436,15 +440,39 @@ export async function handleLicenseWebhook(options: {
   }
 
   const dedupKey = `${parsed.provider}:${parsed.orderId}`
-  if (options.dedup?.isDelivered(dedupKey)) {
+  const deliveredTier = options.dedup?.deliveredTier(dedupKey)
+  if (deliveredTier) {
     return jsonResponse({
       ok: true,
       duplicate: true,
       provider: parsed.provider,
       orderId: parsed.orderId,
-      tier: parsed.tier,
+      tier: deliveredTier,
     }, 200)
   }
+
+  const pro = readCleanString(options.env.PULLD_LICENSE_PRO_PRODUCT_ID)
+  const team = readCleanString(options.env.PULLD_LICENSE_TEAM_PRODUCT_ID)
+  if (pro === team)
+    return errorResponse(503, 'configuration_error', 'Configure a distinct product ID for each license tier you sell.')
+
+  const fetchFn = options.fetch ?? globalThis.fetch
+  let productId: string | null
+  if (parsed.provider === 'stripe') {
+    const key = options.env.PULLD_LICENSE_STRIPE_RESTRICTED_KEY?.trim()
+    if (!key)
+      return errorResponse(503, 'configuration_error', 'Configure a restricted Stripe key to read Checkout Sessions.')
+    const product = await loadStripeProduct(parsed.orderId, key, fetchFn)
+    if (product._tag === 'Err')
+      return errorResponse(502, 'product_lookup_error', product.error)
+    productId = product.value
+  }
+  else {
+    productId = parsed.productId
+  }
+  const tier = productId === pro ? 'pro' : productId === team ? 'team' : null
+  if (!tier)
+    return jsonResponse({ ok: true, ignored: true, provider: parsed.provider, reason: 'ineligible_product' }, 200)
 
   const deliveryUrlRes = parseDeliveryUrl(options.env.PULLD_LICENSE_DELIVERY_URL)
   if (deliveryUrlRes._tag === 'Err')
@@ -452,7 +480,7 @@ export async function handleLicenseWebhook(options: {
 
   const signed = signPulldLicense(
     {
-      tier: parsed.tier,
+      tier,
       // The signed payload is readable. Keep buyer details in the delivery request.
       sub: `order:${createHash('sha256').update(dedupKey).digest('hex')}`,
       hideBranding: true,
@@ -463,7 +491,6 @@ export async function handleLicenseWebhook(options: {
     return errorResponse(503, 'configuration_error', 'License signing key is invalid.')
 
   const deliveryToken = options.env.PULLD_LICENSE_DELIVERY_TOKEN?.trim()
-  const fetchFn = options.fetch ?? globalThis.fetch
   let deliveryRes: Response
   try {
     deliveryRes = await fetchFn(deliveryUrlRes.value, {
@@ -476,7 +503,7 @@ export async function handleLicenseWebhook(options: {
       body: JSON.stringify({
         email: parsed.email ?? null,
         orderId: parsed.orderId,
-        tier: parsed.tier,
+        tier,
         licenseKey: signed.value,
       }),
       redirect: 'error',
@@ -497,7 +524,7 @@ export async function handleLicenseWebhook(options: {
     dedupKey,
     provider: parsed.provider,
     orderId: parsed.orderId,
-    tier: parsed.tier,
+    tier,
     deliveredAt: now * 1000,
   })
 
@@ -506,6 +533,6 @@ export async function handleLicenseWebhook(options: {
     delivered: true,
     provider: parsed.provider,
     orderId: parsed.orderId,
-    tier: parsed.tier,
+    tier,
   }, 200)
 }

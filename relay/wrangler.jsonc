@@ -70,6 +70,9 @@
   // Optional license-minting billing webhook (POST /webhooks/license, returns 404 unless both signing + webhook secrets are set):
   //   PULLD_LICENSE_SIGNING_KEY: Ed25519 PKCS#8 private key PEM for signing pulld_lic_v1 tokens.
   //   PULLD_LICENSE_WEBHOOK_SECRET: Polar (Standard Webhooks) or Stripe webhook signing secret.
+  //   PULLD_LICENSE_PRO_PRODUCT_ID: One-time Pro product ID. Configure at least one tier.
+  //   PULLD_LICENSE_TEAM_PRODUCT_ID: One-time Team product ID. Use distinct IDs for each tier.
+  //   PULLD_LICENSE_STRIPE_RESTRICTED_KEY: Stripe only. Grant read access to Checkout Sessions.
   //   PULLD_LICENSE_DELIVERY_URL: HTTPS endpoint that receives { email, orderId, tier, licenseKey } POSTs (fails closed with 503 if unset).
   //   PULLD_LICENSE_DELIVERY_TOKEN: Optional Bearer token sent to PULLD_LICENSE_DELIVERY_URL.
   "vars": {}

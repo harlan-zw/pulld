@@ -1653,7 +1653,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
-  let trustTier: TrustTier = checkRunHeadIsFork ? 'untrusted' : (options.trustTier ?? 'trusted')
+  const isExternalFork = checkRunHeadIsFork || extractEventMetadata(eventPayload, options.repository).isFork === true
+  let trustTier: TrustTier = isExternalFork ? 'untrusted' : (options.trustTier ?? 'trusted')
   const effectivePrLabels = extractLabelNames(
     payloadPr?.labels ?? resolvedCheckRunPr?.labels ?? (isPayloadPrComment ? payloadIssue?.labels : undefined),
   )
@@ -2367,7 +2368,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           || autoMergeOptIn
         ),
         isCveFastTrack: cveFastTrack._tag === 'Eligible',
-        isExternalFork: trustTier === 'untrusted',
+        isExternalFork,
+        trustTier,
         ...(repoConfig.systemProfile ? { systemProfile: repoConfig.systemProfile } : {}),
       })
 
@@ -2420,7 +2422,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           worth: 3,
           hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
           hasSensitivePaths: mergeRiskFloor.hasSensitivePaths,
-          isExternalFork: trustTier === 'untrusted',
+          isExternalFork,
+          trustTier,
           isTrivial: mergeRiskFloor.isProseOnly || mergeRiskFloor.prodFiles === 0,
         })
       }
@@ -4574,7 +4577,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     assembledProposals.push(...verifiedPatchProposals)
   const finalProposals = deduplicateFinalProposals(assembledProposals)
 
-  const finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'
+  let finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'
+
+  // Older daemons can emit multiple passes. Require evidence from each before consolidation.
+  if (reviewOnly && finalStatus === 'succeeded' && !options.dryRun && !options.isSecurityPass) {
+    const reviews = finalProposals.filter(proposal => proposal.type === 'post_review')
+    if (!reviews.length || reviews.some(review => review.prNumber !== effectivePrNumber || !Array.isArray(review.findings))) {
+      finalStatus = 'failed'
+      terminalMessage = 'Review incomplete. The daemon did not return a structured review for this pull request.'
+      finalProposals.length = 0
+    }
+  }
 
   if (finalStatus === 'cancelled') {
     const deferredInfo = parseDeferredCompletionMessage(terminalMessage)
@@ -4952,6 +4965,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       floor: mergeRiskFloor,
       ...(allPrChangedPaths ? { allChangedPaths: allPrChangedPaths } : {}),
       trustTier,
+      isExternalFork,
       dismissedFingerprints,
       repoConfig,
       ciStatus: effectiveCiStatus,
@@ -4994,9 +5008,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const checkRunHeadRepo = githubObject(githubObject(resolvedCheckRunPr?.head)?.repo)
     const checkRunHeadFullName = typeof checkRunHeadRepo?.full_name === 'string' ? checkRunHeadRepo.full_name.trim() : ''
     const knownHeadFullName = payloadHeadFullName || checkRunHeadFullName
-    let isForkPr = checkRunHeadIsFork
-      || (payloadPrHead !== null && payloadPrHead.repo === null)
-      || (knownHeadFullName.length > 0 && knownHeadFullName.toLowerCase() !== options.repository.toLowerCase())
+    let isForkPr = isExternalFork || (payloadPrHead !== null && payloadPrHead.repo === null)
 
     // Require positive same-repository evidence before dispatching automatic repair.
     if (!isForkPr && knownHeadFullName.length === 0 && trigger === 'pr_review' && effectiveAutoRepair && trustTier === 'trusted') {
@@ -5540,9 +5552,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
   else {
     await cleanupPreFlightFailure(
-      '⚪ **Error** · review job did not complete',
+      reviewOnly && finalStatus === 'failed'
+        ? '🔴 **Review incomplete** · Check the job log. Re-run the workflow.'
+        : '⚪ **Error** · review job did not complete',
       'Review incomplete',
       terminalMessage ?? `Job finished with status "${finalStatus}".`,
+      reviewOnly && finalStatus === 'failed' ? 'failure' : 'neutral',
     )
   }
 
@@ -6031,7 +6046,7 @@ export async function runActionFromEnv(
     return err({ _tag: 'Configuration', message: 'GITHUB_REPOSITORY is required.' })
 
   const eventPayload = overrides.eventPayload ?? await readEventPayload(env.GITHUB_EVENT_PATH)
-  const eventMeta = extractEventMetadata(eventPayload)
+  const eventMeta = extractEventMetadata(eventPayload, repository)
   const eventName = overrides.eventName ?? (env.GITHUB_EVENT_NAME?.trim() || undefined)
   const headSha = overrides.headSha ?? (env.INPUT_HEAD_SHA?.trim() || env.PULLD_HEAD_SHA?.trim() || eventMeta.headSha || env.GITHUB_SHA?.trim() || '')
   if (!headSha.trim())
@@ -6071,11 +6086,11 @@ export async function runActionFromEnv(
   if (rawAgent !== undefined && !VALID_BACKENDS.has(rawAgent as AgentBackend))
     return err({ _tag: 'Configuration', message: `Unsupported agent backend: "${rawAgent}".` })
 
-  const rawTrustTier = overrides.trustTier ?? (env.INPUT_TRUST_TIER?.trim() || (eventMeta.isFork ? 'untrusted' : 'trusted'))
+  const rawTrustTier = overrides.trustTier ?? (env.INPUT_TRUST_TIER?.trim() || 'trusted')
   if (!VALID_TRUST_TIERS.has(rawTrustTier as TrustTier))
     return err({ _tag: 'Configuration', message: `trust-tier must be trusted or untrusted, got "${rawTrustTier}".` })
   // Fork PRs are always clamped to untrusted regardless of workflow input.
-  const trustTier: TrustTier = eventMeta.isFork ? 'untrusted' : (rawTrustTier as TrustTier)
+  const trustTier: TrustTier = eventMeta.requiresUntrustedTier ? 'untrusted' : (rawTrustTier as TrustTier)
 
   let explicitAllowedOutputs: SafeOutputType[] | undefined
   if (overrides.allowedOutputs) {

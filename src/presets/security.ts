@@ -1,4 +1,4 @@
-import type { ReviewFindingProposal } from '../protocol.ts'
+import type { ReviewFindingProposal, TrustTier } from '../protocol.ts'
 import type { SystemRiskProfile } from './classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './merge-risk.ts'
 import type { SpecialistRole } from './policy.ts'
@@ -17,6 +17,7 @@ export interface SecurityPassGateInput {
   isAutoMergeCandidate: boolean
   isCveFastTrack?: boolean
   isExternalFork?: boolean
+  trustTier?: TrustTier
   systemProfile?: SystemRiskProfile
 }
 
@@ -162,6 +163,8 @@ export function shouldRunDedicatedSecurityPass(input: SecurityPassGateInput): Se
     reasons.push('touches sensitive paths')
   if (input.isExternalFork)
     reasons.push('external fork pull request')
+  else if (input.trustTier === 'untrusted')
+    reasons.push('untrusted review')
   if (input.isAutoMergeCandidate)
     reasons.push('zero-human auto-merge candidate')
 

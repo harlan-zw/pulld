@@ -581,6 +581,7 @@ export function evaluatePostReviewGovernance(input: {
   /** Complete list of touched PR file paths before ignorePaths filtering. */
   allChangedPaths?: readonly string[]
   trustTier: TrustTier
+  isExternalFork?: boolean
   dismissedFingerprints: ReadonlySet<string>
   repoConfig: RepoPulldConfig
   ciStatus?: GovernanceCiStatus
@@ -783,7 +784,7 @@ export function evaluatePostReviewGovernance(input: {
         floor: effectiveFloor,
         ...(activeFindings !== undefined ? { findings: activeFindings } : {}),
         isUntrustedAuthor: trustTier === 'untrusted',
-        isFork: trustTier === 'untrusted',
+        isFork: input.isExternalFork === true,
         isProseOnly: effectiveFloor.isProseOnly,
         hasTargetedTest: effectiveFloor.testFiles > 0,
         repairRound: lineageStats.repairRound,
@@ -846,11 +847,18 @@ export function evaluatePostReviewGovernance(input: {
         reason: 'Critical-worth change requires human sign-off.',
       }
     }
-    else if (trustTier === 'untrusted') {
+    else if (input.isExternalFork) {
       riskFlag = {
         kind: 'review',
         label: 'fork PR',
         reason: 'External fork pull request requires maintainer review.',
+      }
+    }
+    else if (trustTier === 'untrusted') {
+      riskFlag = {
+        kind: 'review',
+        label: 'needs human review',
+        reason: 'This workflow requires a maintainer to review the change.',
       }
     }
     else if (scopeFit === 'ScopeCreep') {
@@ -948,8 +956,8 @@ export function evaluatePostReviewGovernance(input: {
     autoMergeDenyReason = 'pull request touches protected paths'
   else if (effectiveFloor.hasSensitivePaths)
     autoMergeDenyReason = 'pull request touches sensitive paths'
-  else if (trustTier === 'untrusted')
-    autoMergeDenyReason = 'untrusted or external fork pull requests are not eligible'
+  else if (trustTier === 'untrusted' || input.isExternalFork)
+    autoMergeDenyReason = 'this workflow requires maintainer review'
   else if (ciStatus === 'failed')
     autoMergeDenyReason = 'CI checks failed on pull request head'
   else if (ciStatus !== 'passed' && !(ciStatus === 'pending' && input.requiredChecksEnforced === true))
@@ -1250,13 +1258,14 @@ export async function readEventPayload(eventPath: string | undefined): Promise<J
   return parsed as JsonObject
 }
 
-export function extractEventMetadata(parsed: JsonObject | undefined): {
+export function extractEventMetadata(parsed: JsonObject | undefined, repository?: string): {
   prNumber?: number
   issueNumber?: number
   headSha?: string
   baseRef?: string
   defaultBranch?: string
   isFork?: boolean
+  requiresUntrustedTier?: boolean
   prTitle?: string
   prBody?: string
   issueTitle?: string
@@ -1306,27 +1315,20 @@ export function extractEventMetadata(parsed: JsonObject | undefined): {
   const defaultBranch = typeof repo?.default_branch === 'string' && repo.default_branch.trim().length > 0
     ? repo.default_branch.trim()
     : undefined
-  const repoFull = typeof repo?.full_name === 'string' && repo.full_name.trim().length > 0
-    ? repo.full_name.trim().toLowerCase()
-    : undefined
-  const repoId = githubId(repo?.id) ? repo.id : undefined
-  const headRepoFull = typeof prHeadRepo?.full_name === 'string' && prHeadRepo.full_name.trim().length > 0
-    ? prHeadRepo.full_name.trim().toLowerCase()
-    : undefined
-  const checkRunHeadRepoFull = typeof checkRunPrHeadRepo?.full_name === 'string' && checkRunPrHeadRepo.full_name.trim().length > 0
-    ? checkRunPrHeadRepo.full_name.trim().toLowerCase()
-    : undefined
-  const checkRunHeadRepoId = githubId(checkRunPrHeadRepo?.id) ? checkRunPrHeadRepo.id : undefined
-  const wfHeadRepoFull = typeof wfHeadRepo?.full_name === 'string' && wfHeadRepo.full_name.trim().length > 0
-    ? wfHeadRepo.full_name.trim().toLowerCase()
-    : undefined
-  const isPrFork = pr !== null && (!repoFull || !headRepoFull || repoFull !== headRepoFull)
-  const isWorkflowRunFork = workflowRun !== null && (!repoFull || !wfHeadRepoFull || repoFull !== wfHeadRepoFull)
-  const isCheckRunFork = checkRunPr !== null && (
-    (checkRunHeadRepoFull !== undefined && repoFull !== undefined && checkRunHeadRepoFull !== repoFull)
-    || (checkRunHeadRepoId !== undefined && repoId !== undefined && checkRunHeadRepoId !== repoId)
-  )
-  const isFork = isPrFork || isWorkflowRunFork || isCheckRunFork
+  // A missing repository restricts execution, but only a known mismatch proves a fork.
+  const fullName = (value: Record<string, unknown> | null) =>
+    typeof value?.full_name === 'string' ? value.full_name.trim().toLowerCase() : ''
+  const repoFull = fullName(repo)
+  const target = repository?.trim().toLowerCase()
+  const isFork = [prHeadRepo, wfHeadRepo, checkRunPrHeadRepo].some((head) => {
+    if (githubId(head?.id) && githubId(repo?.id) && head.id !== repo.id)
+      return true
+    const name = fullName(head)
+    return name && ((repoFull && repoFull !== name) || (target && target !== name))
+  })
+  const requiresUntrustedTier = isFork
+    || (pr !== null && (!repoFull || !fullName(prHeadRepo)))
+    || (workflowRun !== null && (!repoFull || !fullName(wfHeadRepo)))
   const prTitle = typeof pr?.title === 'string' ? pr.title : undefined
   const prBody = typeof pr?.body === 'string' ? pr.body.slice(0, 16_000) : undefined
   const issueTitle = typeof issue?.title === 'string' ? issue.title : undefined
@@ -1340,6 +1342,7 @@ export function extractEventMetadata(parsed: JsonObject | undefined): {
     ...(baseRef ? { baseRef } : {}),
     ...(defaultBranch ? { defaultBranch } : {}),
     ...(isFork ? { isFork } : {}),
+    ...(requiresUntrustedTier ? { requiresUntrustedTier } : {}),
     ...(prTitle ? { prTitle } : {}),
     ...(prBody ? { prBody } : {}),
     ...(issueTitle ? { issueTitle } : {}),

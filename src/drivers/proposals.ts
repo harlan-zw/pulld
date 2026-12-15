@@ -84,6 +84,7 @@ export function buildDriverSystemPrompt(
   const toolDescriptors = clampToolDescriptorsForTrustTier(job.toolDescriptors, allowedTools, job.trustTier)
   const effectiveMaxToolCalls = options?.maxToolCalls ?? job.limits.maxToolCalls
   const classifierActive = isClassifierModeActive(job, options)
+  const reviewPr = job.trigger === 'pr_review' && allowed.includes('post_review') ? job.repo.prNumber : undefined
   const repoFullName = `${job.repo.owner}/${job.repo.name}`
 
   const contextLines = [
@@ -140,9 +141,12 @@ export function buildDriverSystemPrompt(
     `Allowed output types for this job: ${schemaTypes.join(', ')}.`,
     'Do not emit any output type outside this allowlist.',
     'At the end of your response, emit a fenced `pulld-proposals` JSON block containing `{"proposals":[...]}`:',
+    ...(reviewPr ? ['Return one post_review. For a clean diff, use an empty findings array as shown below.'] : []),
     '',
     '```pulld-proposals',
-    '{"proposals": []}',
+    reviewPr
+      ? `{"proposals":[{"type":"post_review","prNumber":${reviewPr},"event":"COMMENT","body":"","findings":[],"comments":[]}]}`
+      : '{"proposals": []}',
     '```',
     '',
     'Valid schemas for allowed output types:',

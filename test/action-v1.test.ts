@@ -115,6 +115,142 @@ function makeRelayFetch() {
 }
 
 describe('pulld action v1', () => {
+  it.each(['empty', 'unstructured', 'different PR', 'failed'] as const)('fails an incomplete review-only run (%s) and keeps the previous SHA', async (scenario) => {
+    const relay = makeRelayFetch()
+    const headSha = 'a'.repeat(40)
+    const previousSha = 'b'.repeat(40)
+    let body = `<!-- pulld:overview:pr-42 -->\n<!-- pulld:reviewed-sha:${previousSha} -->\n🟢 **Ready**`
+    const comment = () => ({ id: 73, body, user: { login: 'github-actions[bot]', type: 'Bot' } })
+    const result = await runAction({
+      repository: 'owner/repo',
+      headSha,
+      trigger: 'pr_review',
+      prNumber: 42,
+      prompt: 'Review PR #42.',
+      eventName: 'pull_request',
+      trustTier: 'untrusted',
+      allowedOutputs: ['post_review'],
+      relayUrl: 'https://relay.pulld.dev',
+      relayToken: 'relay-token',
+      githubToken: 'gh-token',
+      skipSnapshot: true,
+      dedicatedSecurityPass: false,
+      onLog: () => {},
+      fetch: async (input, init) => {
+        const url = new URL(String(input))
+        if (url.hostname === 'relay.pulld.dev')
+          return relay.fetchFn(input, init)
+        if (url.pathname.endsWith('/pulls/42/files'))
+          return Response.json([{ filename: 'src/math.ts', additions: 1, deletions: 1, status: 'modified', patch: '-return 1\n+return 2' }])
+        if (url.pathname.endsWith('/issues/42/comments'))
+          return Response.json([comment()])
+        if (url.pathname.endsWith('/issues/comments/73')) {
+          if (init?.method === 'PATCH')
+            body = JSON.parse(String(init.body)).body
+          return Response.json(comment())
+        }
+        return Response.json([])
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = relay.getJobId()
+          if (scenario === 'unstructured' || scenario === 'different PR') {
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 1,
+                ts: 1,
+                jobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: {
+                  type: 'post_review',
+                  event: 'COMMENT',
+                  body: 'Looks good',
+                  comments: [],
+                  ...(scenario === 'different PR' ? { prNumber: 43, findings: [] } : { prNumber: 42 }),
+                },
+              },
+            })
+          }
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: scenario === 'failed' ? 'failed' : 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(result, result._tag === 'Err' ? result.error.message : undefined).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true, published: [] } })
+    expect(body).toContain('Review incomplete')
+    expect(body).toContain('Re-run the workflow')
+    expect(body).toContain(`pulld:reviewed-sha:${previousSha}`)
+    expect(body).not.toContain(`pulld:reviewed-sha:${headSha}`)
+  })
+
+  it.each([
+    ['same repository', 'Owner/Repo', false],
+    ['external repository', 'other/repo', true],
+    ['unknown repository', null, false],
+  ] as const)('uses head identity on untrusted reviews from %s', async (_scenario, fullName, isFork) => {
+    const relay = makeRelayFetch()
+    const headSha = 'a'.repeat(40)
+    const head = { sha: headSha, repo: fullName ? { full_name: fullName } : null }
+    const pr = { number: 42, state: 'open', head, base: { ref: 'main', sha: 'b'.repeat(40) } }
+    let overview = ''
+    const result = await runAction({
+      repository: 'owner/repo',
+      headSha,
+      eventName: 'pull_request',
+      eventPayload: { action: 'opened', pull_request: pr, repository: { full_name: 'owner/repo' } },
+      trustTier: 'untrusted',
+      allowedOutputs: ['post_review'],
+      relayUrl: 'https://relay.pulld.dev',
+      relayToken: 'relay-token',
+      githubToken: 'gh-token',
+      skipSnapshot: true,
+      postWorkingComment: false,
+      dedicatedSecurityPass: false,
+      onLog: () => {},
+      fetch: async (input, init) => {
+        const url = new URL(String(input))
+        if (url.hostname === 'relay.pulld.dev')
+          return relay.fetchFn(input, init)
+        if (url.pathname.endsWith('/pulls/42/files'))
+          return Response.json([{ filename: 'src/math.ts', additions: 1, deletions: 1, status: 'modified', patch: '-return 1\n+return 2' }])
+        if (url.pathname.endsWith('/pulls/42'))
+          return Response.json(pr)
+        if (url.pathname.endsWith('/issues/42/comments') && init?.method === 'POST') {
+          overview = JSON.parse(String(init.body)).body
+          return Response.json({ id: 42 }, { status: 201 })
+        }
+        return Response.json([])
+      },
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = relay.getJobId()
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 1,
+              ts: 1,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'post_review', prNumber: 42, event: 'COMMENT', body: '', comments: [], findings: [], value: 75 },
+            },
+          })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'succeeded' } })
+    expect(overview).toContain('**Review**')
+    expect(/fork/i.test(overview)).toBe(isFork)
+  })
+
   it.each([
     ['clean', 'passed', 'ready'],
     ['delicate', 'passed', 'needs-review'],

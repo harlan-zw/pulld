@@ -735,6 +735,63 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it.each([
+    { first: '{"proposals":[]}', recover: true },
+    { first: '{"proposals":[', recover: true },
+    { first: '{"proposals":[{"type":"post_review","event":"COMMENT","prNumber":8,"findings":[]}]}', recover: true },
+    { first: '{"proposals":[{"type":"post_review","event":"COMMENT","prNumber":7,"comments":[],"body":"ok"}]}', recover: false },
+    { first: '', recover: false },
+    { first: 'Invalid review before rate limit', recover: false, rateLimit: true },
+  ])('requires one complete review for the assigned PR before publishing ($first)', async ({ first, recover, rateLimit }) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const attempts: DriverRunContext[] = []
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx) => {
+        attempts.push(ctx)
+        const usage = { inputTokens: 3, outputTokens: 2, costUsd: null }
+        if (rateLimit && attempts.length === 2)
+          return err({ _tag: 'Capacity', message: 'Rate limited on retry.', usage })
+        const finalText = attempts.length === 1 || !recover
+          ? first
+          : '{"proposals":[{"type":"post_review","event":"REQUEST_CHANGES","prNumber":7,"findings":[]}]}'
+        return ok({ finalText, proposals: [], usage })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-review',
+      profile: { ...DEFAULT_DAEMON_PROFILE, driverOrder: ['claude', 'codex'] },
+      drivers: [driver, { ...driver, id: 'codex', probe: async () => ({ kind: 'codex', id: 'codex', ready: true }) }],
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ backend: 'auto', trustTier: 'untrusted', allowedOutputs: ['post_review'] }),
+      })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      expect(attempts).toHaveLength(2)
+      const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
+      const proposals = events.filter(e => e.type === 'job.proposal')
+      expect(proposals.map(e => e.proposal)).toMatchObject(recover
+        ? [{ type: 'post_review', prNumber: 7, event: 'REQUEST_CHANGES', findings: [] }]
+        : [])
+      expect(events.find(e => e.type === 'job.completed')).toMatchObject({
+        status: recover ? 'succeeded' : 'failed',
+        usage: { inputTokens: 6, outputTokens: 4 },
+      })
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it('suppresses fallback PR comment when finalText contains malformed or empty pulld-proposals JSON', async () => {
     const sockets: MockWebSocket[] = []
     let turnIndex = 0

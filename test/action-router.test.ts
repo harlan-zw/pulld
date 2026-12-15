@@ -57,6 +57,16 @@ class MockActionSocket implements ActionWebSocket {
   }
 }
 
+it('requires a known mismatch before calling a restricted review a fork', () => {
+  const repository = { full_name: 'owner/repo', id: 100 }
+  const unknown = extractEventMetadata({ repository, pull_request: { number: 1, head: { repo: null } } })
+  expect(unknown.isFork).toBeUndefined()
+  expect(unknown.requiresUntrustedTier).toBe(true)
+  const different = extractEventMetadata({ repository, pull_request: { number: 1, head: { repo: { id: 101 } } } })
+  expect(different.isFork).toBe(true)
+  expect(different.requiresUntrustedTier).toBe(true)
+})
+
 describe('check_run.rerequested routing', () => {
   it('routes rerequested pulld check runs and ignores non-pulld or non-rerequested events', () => {
     expect(ZERO_TOUCH_EVENTS.has('check_run')).toBe(true)
