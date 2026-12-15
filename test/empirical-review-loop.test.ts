@@ -3521,7 +3521,8 @@ describe('incomplete required security pass fails closed', () => {
       allowedOutputs: ['post_review', 'comment'],
       skipSnapshot: true,
       postWorkingComment: false,
-      autoRepair: false,
+      autoRepair: true,
+      allowPushToPrBranch: false,
       relayToken: 'static-client-token',
       appAuth: makeMockAppAuth(),
       fetch: mockFetch,
@@ -3582,8 +3583,14 @@ describe('incomplete required security pass fails closed', () => {
     expect(postedComments).toHaveLength(1)
     expect(postedComments[0]).toContain('JWT signature check skipped for alg none')
     expect(postedComments[0]).not.toContain('Ready')
+    expect(res).toMatchObject({ value: { shouldFail: false } })
     expect(completedCheckRuns.at(-1)?.conclusion).toBe('neutral')
     expect(completedCheckRuns.at(-1)?.title).toBe('Changes needed')
+    const summary = completedCheckRuns.at(-1)?.summary
+    expect(summary).toContain('This neutral check does not block merging.')
+    expect(summary).toContain('Review the findings')
+    expect(summary).toContain('allowPushToPrBranch')
+    expect(summary).not.toContain('budget exhausted')
   })
 
   it.each([true, false])('preserves explicit merge vetoes across duplicate reviews (hard rejection %s)', async (hardReject) => {

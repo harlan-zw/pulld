@@ -138,7 +138,7 @@ The full workflow can label open, non-draft pull requests when it has write acce
 | Label | Meaning |
 | --- | --- |
 | `pulld:ready` | Pulld marked the current commit Ready and CI passed. |
-| `pulld:needs-review` | Pulld marked the change Review or Delicate, or could not read CI. |
+| `pulld:needs-review` | Pulld marked the change Review or Delicate, or could not confirm that CI passed. |
 | `pulld:blocked` | Pulld found a blocker, recommended dismissal or saw a failed check. |
 | `pulld:working` | Pulld is reviewing, repairing or waiting for CI. |
 
@@ -154,6 +154,7 @@ Caller permissions alone cannot expand the shared job's token.
 Pulld uses checks on GitHub's test merge commit when available. Otherwise it checks the branch commit.
 Missing CI never counts as passing.
 Pulld rechecks active CI every 30 seconds for up to four minutes after review.
+If CI is missing or still running after that wait, Pulld sets `pulld:needs-review`.
 If CI finishes later or you rerun a check, rerun the Pulld workflow to refresh the status.
 
 ## Next steps

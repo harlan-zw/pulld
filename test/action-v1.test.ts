@@ -337,27 +337,28 @@ describe('pulld action v1', () => {
     ['reuse blocked', 'passed', 'blocked'],
     ['reuse blocked', 'without App', 'blocked'],
     ['clean', 'failed', 'blocked'],
-    ['clean', 'missing', 'working'],
+    ['clean', 'missing', 'needs-review'],
+    ['clean', 'still running', 'needs-review'],
     ['clean', 'settling', 'ready'],
     ['delicate', 'late failure', 'blocked'],
     ['clean', 'unreadable', 'needs-review'],
     ['clean', 'merge failed', 'blocked'],
-    ['clean', 'merge pending', 'working'],
+    ['clean', 'merge pending', 'needs-review'],
     ['clean', 'merge empty', 'ready'],
     ['clean', 'merge unreadable', 'needs-review'],
     ['fork', 'passed', null],
     ['missing files', 'passed', null],
     ['clean', 'status failed', 'blocked'],
-    ['clean', 'wrong app', 'working'],
+    ['clean', 'wrong app', 'needs-review'],
     ['clean', 'failed namesake', 'blocked'],
-    ['clean', 'missing namesake', 'working'],
+    ['clean', 'missing namesake', 'needs-review'],
     ['clean', 'status namesake', 'blocked'],
     ['new policy', 'passed', null],
     ['no workspace', 'passed', null],
     ['new base', 'passed', null],
     ['already reviewed', 'passed', 'ready'],
-    ['already reviewed', 'only previous review', 'working'],
-    ['already reviewed', 'previous App removed', 'working'],
+    ['already reviewed', 'only previous review', 'needs-review'],
+    ['already reviewed', 'previous App removed', 'needs-review'],
     ['already reviewed', 'prior review with failing namesake', 'blocked'],
     ['already reviewed', 'superseded', 'blocked'],
     ['clean', 'superseded during label creation', null],
@@ -367,6 +368,7 @@ describe('pulld action v1', () => {
     ['clean', 'head changed during write', null],
     ['clean', 'base changed during write', null],
     ['clean', 'merge changed during write', null],
+    ['clean', 'merge changed while reading', 'needs-review'],
     ['untrusted comment', 'passed', null],
     ['repair', 'passed', null],
     ['publish failed', 'passed', null],
@@ -405,7 +407,7 @@ describe('pulld action v1', () => {
       labels.add('pulld:blocked')
     }
     let checks = 0
-    const late = ci === 'settling' || ci === 'late failure'
+    const late = ci === 'settling' || ci === 'late failure' || ci === 'still running'
     const relay = makeRelayFetch()
     const fetchFn: typeof globalThis.fetch = async (input, init) => {
       const url = new URL(String(input))
@@ -465,8 +467,11 @@ describe('pulld action v1', () => {
           return Response.json({}, { status: 403 })
         return Response.json({ check_runs: ci === 'merge pending' ? [{ name: 'other', status: 'completed', conclusion: 'success' }] : [] })
       }
-      if (path === `/commits/${mergeSha}/status`)
+      if (path === `/commits/${mergeSha}/status`) {
+        if (ci === 'merge changed while reading')
+          mergeSha = 'f'.repeat(40)
         return Response.json({ statuses: ci === 'merge failed' ? [{ context: 'test', state: 'failure' }] : [] })
+      }
       if (path === `/commits/${sha}/check-runs`) {
         if (ci === 'superseded')
           supersede()
@@ -477,7 +482,7 @@ describe('pulld action v1', () => {
             ...(ci === 'prior review with failing namesake' ? [{ name: 'pulld / review', app: { id: 89 }, status: 'completed', conclusion: 'failure' }] : []),
           ] })
         }
-        const running = late && checks++ === 0
+        const running = late && (checks++ === 0 || ci === 'still running')
         return Response.json({ check_runs: [
           { name: 'pulld / pulld', status: 'in_progress', app: { slug: 'github-actions' }, details_url: `${runUrl}/job/1` },
           ...(ci === 'required merge job failed' ? [{ name: 'review / pulld', app: { id: 42 }, status: 'completed', conclusion: 'success' }] : []),
@@ -608,6 +613,10 @@ describe('pulld action v1', () => {
       })
       if (late) {
         await vi.waitFor(() => expect(checks).toBe(1), { timeout: 3000 })
+        if (ci === 'still running') {
+          await vi.advanceTimersByTimeAsync(210_000)
+          expect(labels.has('pulld:working')).toBe(true)
+        }
         await vi.advanceTimersByTimeAsync(60_000)
       }
       expect((await action)._tag).toBe(scenario === 'publish failed' ? 'Err' : 'Ok')

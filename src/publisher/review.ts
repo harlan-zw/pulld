@@ -450,10 +450,15 @@ export async function publishPostReview(
     // Best-effort GraphQL query errors (e.g. insufficient scope or mocks without /graphql) must never block posting the verdict.
   }
 
+  const activeFingerprints = new Set(
+    activeScopedFindings
+      ?.filter(finding => isBlockingFinding(finding) || isListedFollowUpFinding(finding))
+      .map(finding => findingFingerprint(finding)),
+  )
   let reviewId: number | undefined
   if (candidates.length > 0) {
     const existingFingerprints = new Set<string>()
-    const existingBotLocations: Array<{ path: string, line: number }> = []
+    const existingBotLocations: Array<{ path: string, line: number, fingerprint: string }> = []
     const commentsPageRes = await github.paginate(
       'review',
       `${repoPath}/pulls/${proposal.prNumber}/comments?per_page=100`,
@@ -471,8 +476,9 @@ export async function publishPostReview(
               continue
             if (isResolvedFindingBody(item.body))
               continue
-            const fingerprints = extractFindingFingerprints(item.body)
-            if (fingerprints.length === 0)
+            const fingerprints = extractFindingFingerprints(item.body).filter(fp => !dismissed?.has(fp))
+            const [fingerprint] = fingerprints
+            if (!fingerprint)
               continue
             for (const fp of fingerprints)
               existingFingerprints.add(fp)
@@ -480,7 +486,7 @@ export async function publishPostReview(
               ? item.line
               : undefined
             if (typeof item.path === 'string' && item.path.trim().length > 0 && activeLine !== undefined)
-              existingBotLocations.push({ path: normalizeInlinePath(item.path), line: activeLine })
+              existingBotLocations.push({ path: normalizeInlinePath(item.path), line: activeLine, fingerprint })
           }
         },
       },
@@ -488,21 +494,18 @@ export async function publishPostReview(
     if (commentsPageRes._tag === 'Err')
       return commentsPageRes
 
-    const toPost = candidates
-      .filter((candidate) => {
-        if (existingFingerprints.has(candidate.fingerprint))
-          return false
-        const candidatePath = normalizeInlinePath(candidate.path)
-        return !existingBotLocations.some(
-          existing => existing.path === candidatePath && Math.abs(existing.line - candidate.line) <= 5,
-        )
-      })
-      .map(({ path, line, side, body }) => ({
-        path,
-        line,
-        ...(side !== undefined ? { side } : {}),
-        body,
-      }))
+    const toPost: Array<Omit<CandidateInlineComment, 'fingerprint'>> = []
+    for (const { fingerprint, ...comment } of candidates) {
+      if (existingFingerprints.has(fingerprint))
+        continue
+      const path = normalizeInlinePath(comment.path)
+      const nearby = existingBotLocations.find(existing => existing.path === path && Math.abs(existing.line - comment.line) <= 5)
+      // A nearby thread represents this finding even when the reviewer reworded it.
+      if (nearby)
+        activeFingerprints.add(nearby.fingerprint)
+      else
+        toPost.push(comment)
+    }
 
     if (toPost.length > 0) {
       const reviewRes = await github.request('review', `${repoPath}/pulls/${proposal.prNumber}/reviews`, {
@@ -558,11 +561,6 @@ export async function publishPostReview(
   // for review-only installations that lack contents:write.
   let resolvedThreads = 0
   if (activeScopedFindings !== undefined && options.headSha && reviewThreadNodes !== undefined) {
-    const activeFingerprints = new Set<string>(
-      activeScopedFindings
-        .filter(finding => isBlockingFinding(finding) || isListedFollowUpFinding(finding))
-        .map(finding => findingFingerprint(finding)),
-    )
     let resolveAccess: 'contents_write' | 'review' = 'contents_write'
     for (const rawThread of reviewThreadNodes) {
       const thread = githubObject(rawThread)

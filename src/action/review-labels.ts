@@ -94,7 +94,7 @@ export function createReviewLabels(target: ReviewTarget) {
     if (!live.eligible)
       next = null
     if (next === 'pulld:ready' && (!checkedMerge || checkedMerge !== live.mergeSha))
-      next = 'pulld:working'
+      next = 'pulld:needs-review'
     for (const old of live.names) {
       if (old === next)
         continue
@@ -188,12 +188,12 @@ export function createReviewLabels(target: ReviewTarget) {
       const hasCI = commitStatuses.length > 0 || checkRuns.some(run => external(run) && !reviewJob(run) && run.name !== 'pulld / review')
       if (live.mergeSha && ci === 'passed' && hasCI)
         return publish(verdict === 'Ready' ? 'pulld:ready' : 'pulld:needs-review')
+      const running = checkRuns.some(run => run.status !== 'completed') || commitStatuses.some(s => s.state === 'pending')
+      // Show working only while this run can still refresh the label.
+      if (!running || attempt >= 8)
+        return publish('pulld:needs-review')
       if (attempt === 0)
         await publish(verdict === 'Ready' ? 'pulld:working' : 'pulld:needs-review')
-      const running = checkRuns.some(run => run.status !== 'completed') || commitStatuses.some(s => s.state === 'pending')
-      // Only wait for observed activity. Missing CI cannot establish readiness.
-      if (!running || attempt >= 8)
-        return
       await new Promise<void>((resolve) => {
         const finish = () => {
           clearTimeout(timer)
