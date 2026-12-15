@@ -50,13 +50,37 @@ jobs:
           APP_ID: ${{ vars.PULLD_REVIEW_APP_ID }}
         run: |
           test -n "$APP_KEY" && [[ "$APP_ID" =~ ^[1-9][0-9]*$ ]]
-      - name: Review the diff as Pulld Review
+      # Fetch history for the pinned three-dot diff. Only the base commit enters the workspace.
+      - name: Check out the trusted base
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the review context
+        id: context
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git rev-parse refs/remotes/origin/main)" = "$BASE_SHA"
+          git merge-base "$BASE_SHA" "$HEAD_SHA" >/dev/null
+          file="$RUNNER_TEMP/pulld-context.json"
+          echo '{"workspaceRevision":"base","reviewContext":"Files show the base revision. Read .pulld-diff.patch for the proposed changes."}' > "$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+      - name: Review as Pulld Review
         uses: harlan-zw/pulld@v0
         with:
           relay-url: ${{ vars.PULLD_RELAY_URL }}
           trust-tier: untrusted
           allowed-outputs: post_review
-          skip-snapshot: 'true'
+          skip-snapshot: ${{ steps.context.outputs.file == '' }}
+          context-file: ${{ steps.context.outputs.file }}
+          encryption-public-key: ${{ vars.PULLD_PUBLIC_KEY }}
           app-id: ${{ vars.PULLD_REVIEW_APP_ID }}
           app-private-key: ${{ secrets.PULLD_REVIEW_APP_PRIVATE_KEY }}
           ai-policy-url: ${{ vars.PULLD_AI_POLICY_URL }}

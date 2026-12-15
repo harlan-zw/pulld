@@ -1,4 +1,5 @@
 import type { OnboardExecFn, OnboardRepoResult } from '../src/onboard.ts'
+import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -40,14 +41,90 @@ describe('repository reviews', () => {
     expect(publisher.jobs.pulld.environment).toBe('pulld-review')
     const actions = publisher.jobs.pulld.steps.filter((step: { uses?: string }) => step.uses)
     expect(actions).toEqual([expect.objectContaining({
+      uses: expect.stringMatching(/^actions\/checkout@[a-f0-9]{40}$/),
+      if: 'github.event.pull_request.head.repo.full_name == github.repository',
+      with: {
+        'ref': `\${{ github.event.pull_request.base.sha }}`,
+        'fetch-depth': 0,
+        'persist-credentials': false,
+      },
+    }), expect.objectContaining({
       uses: 'harlan-zw/pulld@v0',
       with: expect.objectContaining({
         'trust-tier': 'untrusted',
-        'skip-snapshot': 'true',
+        'skip-snapshot': `\${{ steps.context.outputs.file == \'\' }}`,
+        'context-file': `\${{ steps.context.outputs.file }}`,
         'allowed-outputs': 'post_review',
         'app-private-key': `\${{ secrets.PULLD_REVIEW_APP_PRIVATE_KEY }}`,
       }),
     })])
+  })
+
+  it('ships base files with the pinned patch and refuses a changed checkout', async () => {
+    const workflow = parseYaml(await readFile(join(REPO_ROOT, '.github/workflows/pulld-commands.yml'), 'utf8'))
+    const context = workflow.jobs.pulld.steps.find((step: { id?: string }) => step.id === 'context')
+    expect(context?.if).toBe('github.event.pull_request.head.repo.full_name == github.repository')
+
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-review-context-'))
+    tempDirs.push(dir)
+    const cwd = join(dir, 'checkout')
+    await mkdir(cwd)
+    const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    git('config', 'user.name', 'Fixture')
+    git('config', 'user.email', 'fixture@example.com')
+    await writeFile(join(cwd, 'price.ts'), 'export const price = 10\n')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    const base = git('rev-parse', 'HEAD')
+    git('update-ref', 'refs/remotes/origin/main', base)
+    git('checkout', '-qb', 'feature')
+    await writeFile(join(cwd, 'price.ts'), 'export const price = 15\n')
+    git('commit', '-qam', 'change')
+    const head = git('rev-parse', 'HEAD')
+    const output = join(dir, 'output')
+    const prepare = () => execFileSync('bash', ['-c', context.run], {
+      cwd,
+      env: { ...process.env, GITHUB_OUTPUT: output, RUNNER_TEMP: dir, BASE_SHA: base, HEAD_SHA: head },
+      stdio: 'pipe',
+    })
+    expect(prepare).toThrow()
+    git('checkout', '-q', '--detach', base)
+    prepare()
+    const file = (await readFile(output, 'utf8')).trim().replace(/^file=/, '')
+    const archive = join(dir, 'review.tar.gz')
+    const result = await runActionFromEnv({
+      GITHUB_WORKSPACE: cwd,
+      GITHUB_EVENT_NAME: 'pull_request_target',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_BASE_REF: 'main',
+      INPUT_CONTEXT_FILE: file,
+      INPUT_RELAY_URL: 'https://relay.example.test',
+      INPUT_TRUST_TIER: 'untrusted',
+      INPUT_ALLOWED_OUTPUTS: 'post_review',
+    }, {
+      eventPayload: {
+        action: 'opened',
+        number: 42,
+        pull_request: { number: 42, head: { sha: head, repo: { full_name: 'harlan-zw/pulld' } }, base: { ref: 'main', sha: base } },
+      },
+      relayToken: 'fixture',
+      dryRun: true,
+      postWorkingComment: false,
+      onLog: () => {},
+      fetch: async (_, init) => {
+        if (init?.method === 'PUT' && init.body instanceof Uint8Array) {
+          await writeFile(archive, init.body)
+          return Response.json({ ok: true })
+        }
+        return Response.json({ message: 'offline' }, { status: 503 })
+      },
+    })
+    expect(result._tag).toBe('Ok')
+    const read = (path: string) => execFileSync('tar', ['-xOzf', archive, `./${path}`], { encoding: 'utf8' })
+    expect(read('price.ts')).toBe('export const price = 10\n')
+    expect(read('.pulld-diff.patch')).toContain('+export const price = 15')
+    expect(JSON.parse(read('.pulld-context.json'))).toMatchObject({ baseSha: base, headSha: head, workspaceRevision: 'base' })
   })
 })
 
