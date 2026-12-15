@@ -137,12 +137,16 @@ function parseCodexUsage(payload: Record<string, unknown>): Usage | undefined {
   }
 }
 
-function classifyCodexFailure(diagnostic: string, usage?: Usage): Result<never, TaskFailure> {
+function classifyCodexFailure(diagnostic: string, usage: Usage | undefined, keyName: 'CODEX_API_KEY' | 'OPENAI_API_KEY' | undefined): Result<never, TaskFailure> {
   const withUsage = usage ? { usage } : {}
   if (isContentPolicyRefusal(diagnostic))
     return err({ _tag: 'ContentPolicy', message: 'Codex refused the request under its content policy.', ...withUsage })
-  if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic))
-    return err({ _tag: 'Authorization', message: 'Codex authentication failed. Run codex login, then retry.', ...withUsage })
+  if (/invalid.?api.?key|authentication|unauthorized|not logged in|login required|please (?:run.*login|log in)|oauth.*expired|token.*expired|\b401\b|\b403\b/i.test(diagnostic)) {
+    const message = keyName
+      ? `Codex authentication failed. Check ${keyName} and model access, then retry.`
+      : 'Codex authentication failed. Run codex login, then retry.'
+    return err({ _tag: 'Authorization', message, ...withUsage })
+  }
   if (/rate.?limit|usage.?limit|quota|too many requests|(?:hit|reached|exceeded).{0,60}(?:limit|budget)|credit balance|\b429\b/i.test(diagnostic))
     return err({ _tag: 'Capacity', message: 'Codex reached its usage limit. Retry after capacity returns.', ...withUsage })
   if (/connection|network|timed? ?out|overloaded|temporar|\b50[0234]\b|\b529\b|econn|enotfound|fetch failed/i.test(diagnostic))
@@ -262,7 +266,13 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
       : 'read-only'
 
     const sanitizedEnv = sanitizeCodexEnv(baseEnv)
-    const hasApiKey = Boolean(sanitizedEnv.OPENAI_API_KEY?.trim() || sanitizedEnv.CODEX_API_KEY?.trim())
+    const keyName = sanitizedEnv.CODEX_API_KEY?.trim() ? 'CODEX_API_KEY' : 'OPENAI_API_KEY'
+    const apiKey = sanitizedEnv[keyName]?.trim()
+    // codex exec reads CODEX_API_KEY when the sandbox has no host login.
+    if (ctx.sandbox.wrapCommand && apiKey) {
+      sanitizedEnv.CODEX_API_KEY = apiKey
+      delete sanitizedEnv.OPENAI_API_KEY
+    }
     // Never copy operator ~/.codex/auth.json into agent-writable job sandboxes.
     // Multi-round sandboxed session persistence is enabled only for trusted jobs using
     // job-scoped API-key auth (OPENAI_API_KEY / CODEX_API_KEY); untrusted jobs and OAuth
@@ -270,7 +280,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
     const useSandboxedSessionDir = Boolean(ctx.sandbox.wrapCommand)
       && ctx.trustTier === 'trusted'
       && Boolean(ctx.sandbox.sessionDir)
-      && hasApiKey
+      && Boolean(apiKey)
     const canPersistSession = !ctx.sandbox.wrapCommand || useSandboxedSessionDir
     const canResumeVerify = canPersistSession
       && (ctx.job.limits.maxVerifyRounds ?? 0) > 0
@@ -554,7 +564,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
     if (outcome.exitCode !== 0 || isError) {
       const diagnostic = [...errorLines, outcome.stderr].filter(Boolean).join('\n')
-      return classifyCodexFailure(diagnostic, usage)
+      return classifyCodexFailure(diagnostic, usage, ctx.sandbox.wrapCommand ? keyName : undefined)
     }
 
     return finishAssistantTurn(ctx, {
@@ -580,10 +590,14 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           detail: 'Codex in a sandbox requires OPENAI_API_KEY or CODEX_API_KEY. Pulld does not copy host auth.json into job sandboxes.',
         })
       }
+      if (sandboxed) {
+        delete env.CODEX_API_KEY
+        delete env.OPENAI_API_KEY
+      }
       return new Promise<DaemonDriverStatus>((resolveStatus) => {
         let child: ChildProcess
         try {
-          child = spawnProcess(binary, ['login', 'status'], {
+          child = spawnProcess(binary, sandboxed ? ['--version'] : ['login', 'status'], {
             env,
             detached: true,
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -614,7 +628,7 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
 
         const timer = setTimeout(() => {
           killProcessGroup(child, 'SIGKILL')
-          settle({ kind: 'codex', id: 'codex', ready: false, detail: 'Codex login status timed out.' })
+          settle({ kind: 'codex', id: 'codex', ready: false, detail: 'Codex probe timed out.' })
         }, PROBE_TIMEOUT_MS)
         timer.unref()
         signal?.addEventListener('abort', onAbort, { once: true })
@@ -632,7 +646,15 @@ export function createCodexDriver(options: CodexDriverOptions = {}): AgentDriver
           settle({ kind: 'codex', id: 'codex', ready: false, detail })
         })
         child.on('close', (exitCode) => {
-          if (exitCode === 0) {
+          if (sandboxed) {
+            settle({
+              kind: 'codex',
+              id: 'codex',
+              ready: exitCode === 0,
+              detail: exitCode === 0 ? 'Codex CLI and API key configured. Review verifies access.' : 'Codex version check failed.',
+            })
+          }
+          else if (exitCode === 0) {
             settle({ kind: 'codex', id: 'codex', ready: true, detail: stdout.trim().slice(0, 256) || 'Authenticated.' })
           }
           else {
