@@ -33,6 +33,7 @@ import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { evaluateMainHealthGate, fetchDefaultBranchHealth } from './action/baseline.ts'
 import { createReviewLabels } from './action/review-labels.ts'
+import { readPullRequestStatus } from './action/review-status.ts'
 import {
   buildAutoRepairPrompt,
   computeNextRepairLineage,
@@ -313,6 +314,8 @@ export interface RunActionOptions {
   githubServerUrl?: string
   appAuth?: GitHubAppAuth
   identity?: PublisherIdentity
+  /** Separate review publisher for read-only PR status replies. */
+  statusReviewAppId?: number
   publisher?: SafeOutputsPublisher
   summaryPath?: string
   maxReconnects?: number
@@ -1427,7 +1430,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       else {
         const command = parsedCommand.command
         if (command._tag === 'Help' || command._tag === 'Status' || command._tag === 'Configuration') {
+          let prStatus: string | undefined
+          if (command._tag === 'Status' && isPayloadPrComment && effectivePrNumber !== undefined && hasGitHubAuth && !options.dryRun) {
+            if (!options.statusReviewAppId)
+              await ensureBotIdentityResolved()
+            prStatus = await readPullRequestStatus({
+              github: githubHelper,
+              repoPath,
+              prNumber: effectivePrNumber,
+              trust: options.statusReviewAppId ? { appId: options.statusReviewAppId } : getTrustOptions(),
+              runUrl: safeRunUrl,
+            })
+          }
           const replyBody = renderDeterministicCommandReply(command._tag, {
+            ...(prStatus ? { prStatus } : {}),
             repoConfig,
             agent: effectiveAgent,
             ...(effectiveModel ? { model: effectiveModel } : {}),
@@ -6261,6 +6277,7 @@ export async function runActionFromEnv(
   let identity = overrides.identity
   let appAuth = overrides.appAuth
   const appId = parseOptionalInt(env.INPUT_APP_ID)
+  const statusReviewAppId = overrides.statusReviewAppId ?? parseOptionalInt(env.PULLD_REVIEW_APP_ID)
   const appPrivateKey = env.INPUT_APP_PRIVATE_KEY?.trim()
   if (!identity && (env.INPUT_BOT_NAME || env.INPUT_BOT_EMAIL || env.INPUT_DISCLOSURE || appId)) {
     identity = {
@@ -6508,6 +6525,7 @@ export async function runActionFromEnv(
     ...(githubServerUrl ? { githubServerUrl } : {}),
     ...(appAuth ? { appAuth } : {}),
     ...(identity ? { identity } : {}),
+    ...(statusReviewAppId ? { statusReviewAppId } : {}),
     ...(summaryPath ? { summaryPath } : {}),
     ...(prNumber !== undefined ? { prNumber } : {}),
     ...(issueNumber !== undefined ? { issueNumber } : {}),

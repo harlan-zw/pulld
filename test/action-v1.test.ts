@@ -21,6 +21,7 @@ import {
   formatTriageMarker,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
+  renderWorkingStatusComment,
 } from '../src/review-format.ts'
 import { createPulldToolRegistry, definePulldTool } from '../src/tools.ts'
 import { err, ok } from '../src/types.ts'
@@ -1959,6 +1960,125 @@ describe('pulld action v1', () => {
       expect(fallbackRes.value.neutralReason).toBe('daemon_offline')
     }
     expect(fetchFn).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['late pass', 'Review: Ready', 'CI: passed'],
+    ['failed merge', 'CI: failed', 'Fix the failing checks'],
+    ['pending', 'CI: pending', 'Wait for CI'],
+    ['missing', 'CI: missing', 'Check that CI ran'],
+    ['unreadable', 'CI: unverified', 'Check read access'],
+    ['blocked', 'Review: Blocked', 'Address the findings'],
+    ['manual', 'Review: maintainer needed', 'Ask a maintainer'],
+    ['old base', 'Review: stale', '@pulld review'],
+    ['old head', 'Review: stale', '@pulld review'],
+    ['untrusted', 'Review: unavailable', '@pulld review'],
+    ['cancelled', 'Review: cancelled', '@pulld review'],
+    ['running', 'Review: in progress', 'Wait for the review'],
+    ['different run head', 'Review: unverified', 'Check the review run'],
+    ['cancelled job', 'Review: cancelled', '@pulld review'],
+    ['review app', 'Review: Ready', 'CI: passed'],
+    ['different app', 'Review: unavailable', '@pulld review'],
+    ['busy', 'Review: waiting', 'Retry the review'],
+    ['raced', 'changed', '@pulld status'],
+    ['replaced', 'changed', '@pulld status'],
+    ['issue', 'Policy preset', 'Agent:'],
+  ] as const)('answers @pulld status without dispatching a job or changing the review (%s)', async (scenario, summary, action) => {
+    const sha = 'a'.repeat(40)
+    const base = { ref: 'main', sha: 'b'.repeat(40) }
+    const merge = 'c'.repeat(40)
+    const runUrl = 'https://github.com/owner/repo/actions/runs/123'
+    const review = { repository: 'owner/repo', headSha: scenario === 'old head' ? merge : sha, prNumber: 47 }
+    const body = ['cancelled', 'running', 'different run head', 'cancelled job', 'busy'].includes(scenario)
+      ? renderWorkingStatusComment({ ...review, runUrl, ...(scenario === 'busy' ? { statusText: '⚪ **Waiting** · Pulld daemon busy.' } : {}) })
+      : renderCanonicalReviewComment({
+          ...review,
+          baseRef: base.ref,
+          reviewedBaseSha: scenario === 'old base' ? merge : base.sha,
+          findings: [],
+          changesRequested: scenario === 'blocked',
+          ...(scenario === 'manual' ? { riskFlag: { kind: 'review', label: 'needs human review', reason: 'Check this change.' } as const } : {}),
+        })
+    const split = scenario === 'review app' || scenario === 'different app'
+    const comment = split
+      ? { id: 91, body, user: { login: 'reviewer[bot]' }, performed_via_github_app: { id: scenario === 'review app' ? 88 : 89 } }
+      : { id: 91, body, user: { login: scenario === 'untrusted' ? 'someone' : 'github-actions[bot]' } }
+    const writes: string[] = []
+    let reply = ''
+    let reads = 0
+    let ciReads = 0
+    const result = await runActionFromEnv({
+      GITHUB_REPOSITORY: 'owner/repo',
+      GITHUB_SHA: base.sha,
+      GITHUB_EVENT_NAME: 'issue_comment',
+      ...(split ? { PULLD_REVIEW_APP_ID: '88' } : {}),
+    }, {
+      eventPayload: {
+        action: 'created',
+        issue: { number: 47, ...(scenario === 'issue' ? {} : { pull_request: {} }) },
+        comment: { body: '@pulld status', author_association: 'OWNER' },
+      },
+      prompt: '',
+      relayUrl: 'https://relay.pulld.dev',
+      githubToken: 'gh-token',
+      onLog: () => {},
+      fetch: async (input, init) => {
+        const url = new URL(String(input))
+        const path = url.pathname.replace('/repos/owner/repo', '')
+        if (url.hostname !== 'api.github.com' || (init?.method ?? 'GET') !== 'GET') {
+          writes.push(path)
+          reply = JSON.parse(String(init?.body)).body
+          return Response.json({ id: 92 })
+        }
+        if (path === '/pulls/47') {
+          reads++
+          return Response.json({ state: 'open', head: { sha: scenario === 'raced' && reads > 1 ? merge : sha }, base, merge_commit_sha: merge })
+        }
+        if (path === '/issues/47/comments')
+          return Response.json([comment])
+        if (path === '/issues/comments/91')
+          return Response.json(scenario === 'replaced' ? { ...comment, body: 'changed' } : comment)
+        if (path === '/actions/runs/123') {
+          if (scenario === 'cancelled job')
+            return Response.json({}, { status: 403 })
+          return Response.json({ html_url: runUrl, head_sha: scenario === 'different run head' ? merge : sha, status: scenario === 'running' ? 'in_progress' : 'completed', conclusion: scenario === 'running' ? null : 'cancelled' })
+        }
+        if (path === '/branches/main')
+          return Response.json({ protection: { required_status_checks: { checks: [{ context: 'test' }] } } })
+        if (path === '/rules/branches/main')
+          return Response.json([])
+        if (path.endsWith('/status'))
+          return Response.json({ statuses: [] })
+        if (path.endsWith('/check-runs')) {
+          ciReads++
+          if (scenario === 'unreadable')
+            return Response.json({}, { status: 403 })
+          const isMerge = path.includes(merge)
+          if (!isMerge && scenario === 'cancelled job')
+            return Response.json({ check_runs: [{ name: 'review / pulld', status: 'completed', conclusion: 'cancelled', details_url: `${runUrl}/job/456`, app: { slug: 'github-actions' } }] })
+          const failure = scenario === 'failed merge' && isMerge
+          return Response.json({ check_runs: scenario === 'missing' || (isMerge && !failure)
+            ? []
+            : [
+                { name: 'test', status: scenario === 'pending' ? 'in_progress' : 'completed', conclusion: failure ? 'failure' : 'success' },
+              ] })
+        }
+        return Response.json({}, { status: 404 })
+      },
+    })
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'succeeded' } })
+    expect(writes).toEqual(['/issues/47/comments'])
+    expect(reply).toContain(summary)
+    expect(reply).toContain(action)
+    if (scenario === 'cancelled job')
+      expect(reply).toContain('CI: missing')
+    if (scenario === 'issue') {
+      expect(reads).toBe(0)
+    }
+    else {
+      expect(reply).not.toContain('Policy preset')
+      expect(ciReads).toBeLessThanOrEqual(2)
+    }
   })
 
   it('exits neutrally with zero relay calls for plain issue_comment and posts deterministic @pulld help reply', async () => {
