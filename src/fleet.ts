@@ -1,14 +1,14 @@
-import type { GovernanceCiStatus, RequiredContextsRead } from './action/router.ts'
+import type { RequiredContextsRead } from './action/router.ts'
 import type { CodeownersRule } from './codeowners.ts'
 import type { GitHubAppAuth } from './github-auth.ts'
 import type { CircuitBreakerPolicy, CircuitBreakerStatus, DxFunnelMetrics, OutcomeRecord } from './outcomes.ts'
 import type { EaseTier } from './presets/merge-risk.ts'
-import type { CiEvidenceStatus, WorthTier } from './presets/scoring.ts'
 import type { TrustedStateAuthorOptions } from './publisher.ts'
 import type { NeedsYouPullRequestInput, RepoPulldConfig } from './repo-policy.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
-import { fetchHeadCiStatus, fetchRequiredContexts } from './action/state.ts'
+import { readReviewCi, reviewForRevision } from './action/review-status.ts'
+import { fetchRequiredContexts } from './action/state.ts'
 import { matchCodeownersForPaths, parseCodeowners } from './codeowners.ts'
 import {
   createGitHubAppAuth,
@@ -26,7 +26,7 @@ import {
   renderOutcomeHealthSection,
 } from './outcomes.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
-import { assessPullRequest, sanitizeValue, valueToWorth } from './presets/scoring.ts'
+import { assessPullRequest } from './presets/scoring.ts'
 import {
   isTrustedBotAuthor,
   isTrustedStateAuthor,
@@ -105,12 +105,6 @@ export interface FleetDigestResult {
   action: 'created' | 'updated' | 'dry_run'
 }
 
-function fleetCiStatus(status: GovernanceCiStatus): CiEvidenceStatus {
-  if (status === 'passed')
-    return 'passing'
-  return status === 'failed' ? 'failing' : 'pending'
-}
-
 export function parseFleetReposList(raw: string | readonly string[] | undefined): string[] {
   if (!raw)
     return []
@@ -157,31 +151,36 @@ function isSafeHttpUrl(value: string): boolean {
   }
 }
 
-function parseOverviewReviewComment(body: string): {
-  worth: WorthTier
-  value?: number
-  isBlocked: boolean
-  isDelicate: boolean
-  isReady: boolean
-  isReject: boolean
-} {
-  const headline = extractStatusHeadline(body) ?? ''
-  const valueMatch = /\bV(\d{1,3})\b/.exec(headline) ?? /\bV(\d{1,3})\b/.exec(body)
-  const parsedValue = valueMatch?.[1] !== undefined
-    ? sanitizeValue(Number(valueMatch[1]))
-    : undefined
-  const worth: WorthTier = parsedValue !== undefined
-    ? valueToWorth(parsedValue)
-    : 3
+function fleetReview(body: string | undefined, revision: Parameters<typeof reviewForRevision>[1]) {
+  if (!body)
+    return 'No trusted review. Request a review.'
+  const headline = extractStatusHeadline(body)
+  if (headline?.startsWith('Waiting'))
+    return 'Waiting. Retry when the Pulld daemon is available.'
+  if (headline?.startsWith('Reviewing'))
+    return 'Reviewing. Wait for the review run to finish.'
+  if (headline?.startsWith('Skipped'))
+    return 'Skipped. Check the run and retry the review.'
+  if (headline?.startsWith('Error'))
+    return 'Review failed. Check the run and retry the review.'
 
-  return {
-    worth,
-    ...(parsedValue !== undefined ? { value: parsedValue } : {}),
-    isBlocked: /^(?:blocked|changes needed)\b/i.test(headline),
-    isDelicate: /^delicate\b/i.test(headline),
-    isReady: /^(?:ready|fast)\b/i.test(headline),
-    isReject: /^(?:dismissal recommended|reject)\b/i.test(headline),
-  }
+  const verdict = reviewForRevision(body, revision)
+  if (verdict === 'stale')
+    return 'Stale review. Request a review of the current change.'
+  if (verdict === 'Blocked')
+    return 'Blocked. Address the findings before merging.'
+  // The canonical score is the final headline field. Previous verdicts can appear below it.
+  const score = / · V(100|[1-9]?\d)$/.exec(headline ?? '')
+  if (verdict === 'incomplete' || !score)
+    return 'Unverified review. Request a new review.'
+  return { verdict, value: verdict === 'Dismissal recommended' ? 0 : Number(score[1]) }
+}
+
+const ciFollowUp = {
+  failed: 'CI failed. Fix the failing checks.',
+  pending: 'Wait for CI and the test merge commit.',
+  missing: 'Check that CI ran on this change.',
+  unverified: 'Cannot verify CI. Check access to checks and branch rules.',
 }
 
 function normalizeOwnerFilter(raw: string | undefined): string | undefined {
@@ -226,16 +225,24 @@ function renderFleetDigestWithExtras(
   needsYouPrs: readonly NeedsYouPullRequestInput[],
   trackingIssues: readonly FleetTrackingIssue[],
   warnings: readonly string[],
+  followUps: readonly string[],
   updatedAt: string,
   outcomeHealthMarkdown?: string,
   prOwners?: Readonly<Record<string, string[]>>,
 ): string {
-  const baseBody = renderFleetNeedsYouDigest(needsYouPrs, { updatedAt })
+  const baseBody = renderFleetNeedsYouDigest(needsYouPrs, {
+    updatedAt,
+    incomplete: warnings.length > 0,
+    hasFollowUps: followUps.length > 0,
+  })
   const extraSections: string[] = []
 
   const ownershipMarkdown = prOwners ? renderOwnershipSection(needsYouPrs, prOwners) : undefined
   if (ownershipMarkdown)
     extraSections.push(ownershipMarkdown)
+
+  if (followUps.length > 0)
+    extraSections.push(['### Review and CI follow-up', '', ...followUps].join('\n'))
 
   if (outcomeHealthMarkdown)
     extraSections.push(outcomeHealthMarkdown)
@@ -383,6 +390,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
   const prOwners: Record<string, string[]> = {}
   const trackingIssues: FleetTrackingIssue[] = []
   const warnings: string[] = []
+  const followUps: string[] = []
   const normalizedOwnerFilter = normalizeOwnerFilter(options.ownerFilter)
   const shouldInheritOrgPolicy = options.inheritOrgPolicy === true
   const shouldResolveCodeowners = options.includeCodeowners === true || normalizedOwnerFilter !== undefined
@@ -462,110 +470,122 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     repoConfig = applyOrgPulldPolicy(orgPolicy, repoConfig)
 
     const requiredContextsByBase = new Map<string, RequiredContextsRead>()
-    const readHeadCiStatus = async (pr: Record<string, unknown>): Promise<CiEvidenceStatus> => {
-      const headSha = githubObject(pr.head)?.sha
-      const baseRef = githubObject(pr.base)?.ref
-      if (typeof headSha !== 'string' || headSha.trim().length === 0)
-        return 'pending'
-      const base = typeof baseRef === 'string' ? baseRef.trim() : ''
-      let requiredContexts = requiredContextsByBase.get(base)
-      if (!requiredContexts) {
-        requiredContexts = await fetchRequiredContexts(repoPath, base || undefined, github, repo)
-        requiredContextsByBase.set(base, requiredContexts)
-        if (requiredContexts._tag === 'Unknown')
-          warnings.push(`\`${repo}\`: required checks unknown for base \`${base || 'unknown'}\` (${requiredContexts.reason}); CI reads as pending`)
-      }
-      return fleetCiStatus(await fetchHeadCiStatus(repoPath, headSha.trim(), github, requiredContexts, repo))
-    }
-
-    const pullsRes = await github.request('read', `${repoPath}/pulls?state=open&per_page=30`, { repository: repo })
+    const pageOptions = { repository: repo, maxPages: MAX_STATE_ISSUE_PAGES, requireArray: true }
+    const pullsRes = await github.paginate('read', `${repoPath}/pulls?state=open&per_page=100`, pageOptions)
     if (pullsRes._tag === 'Err') {
       warnings.push(`\`${repo}\`: ${pullsRes.error.message}`)
       continue
     }
+    if (pullsRes.value.truncated)
+      warnings.push(`\`${repo}\`: reached the page limit for open pull requests`)
 
-    const rawPulls = Array.isArray(pullsRes.value.data) ? pullsRes.value.data : []
-    for (const rawPr of rawPulls) {
+    for (const rawPr of pullsRes.value.items) {
       const pr = githubObject(rawPr)
-      if (!pr || pr.draft === true || !githubId(pr.number))
+      if (!pr || !githubId(pr.number)) {
+        warnings.push(`\`${repo}\`: invalid pull request data`)
+        continue
+      }
+      if (pr.draft === true)
         continue
 
       const prNumber = pr.number
-      const filesRes = await github.request('read', `${repoPath}/pulls/${prNumber}/files?per_page=100`, { repository: repo })
-      if (filesRes._tag === 'Err') {
-        warnings.push(`\`${repo}#${prNumber}\`: failed to load changed files (${filesRes.error.message})`)
+      const ref = `${repo}#${prNumber}`
+      const filesRes = await github.paginate('read', `${repoPath}/pulls/${prNumber}/files?per_page=100`, pageOptions)
+      if (filesRes._tag === 'Err' || filesRes.value.truncated) {
+        warnings.push(`\`${ref}\`: failed to load changed files (${filesRes._tag === 'Err' ? filesRes.error.message : 'page limit reached'})`)
+        continue
+      }
+      const files = mapGitHubPullRequestFiles(filesRes.value.items)
+      if (files.length !== filesRes.value.items.length) {
+        warnings.push(`\`${ref}\`: invalid changed file data`)
+        continue
+      }
+      const baseObj = githubObject(pr.base)
+      const base = typeof baseObj?.ref === 'string' ? baseObj.ref.trim() : ''
+      const codeownersRules = shouldResolveCodeowners ? await loadRepoCodeowners(repoPath, repo, base || undefined) : []
+      const matchedOwners = matchCodeownersForPaths(codeownersRules, files.map(file => file.path))
+      if (normalizedOwnerFilter !== undefined && !matchedOwners.some(owner => owner.toLowerCase() === normalizedOwnerFilter))
+        continue
+
+      const commentsRes = await github.paginate('read', `${repoPath}/issues/${prNumber}/comments?per_page=100`, pageOptions)
+      if (commentsRes._tag === 'Err' || commentsRes.value.truncated) {
+        warnings.push(`\`${ref}\`: failed to load review comments (${commentsRes._tag === 'Err' ? commentsRes.error.message : 'page limit reached'})`)
+        continue
+      }
+      const overviewMarker = formatOverviewMarker(prNumber)
+      let latestOverviewBody: string | undefined
+      let invalidComment = false
+      for (const item of commentsRes.value.items) {
+        const comment = githubObject(item)
+        if (typeof comment?.body !== 'string') {
+          invalidComment = true
+          break
+        }
+        if (comment.body.trimStart().startsWith(overviewMarker) && isTrustedBotAuthor(comment, trustOptions))
+          latestOverviewBody = comment.body
+      }
+      if (invalidComment) {
+        warnings.push(`\`${ref}\`: invalid review comment data`)
         continue
       }
 
-      const files = mapGitHubPullRequestFiles(filesRes.value.data)
       const floor = evaluateMergeRiskFloor(files, repoConfig.policy.mergeRisk, {
         ...(repoConfig.protectedPaths ? { extraProtectedPaths: repoConfig.protectedPaths } : {}),
       })
-
-      const commentsRes = await github.request('read', `${repoPath}/issues/${prNumber}/comments?per_page=50`, { repository: repo })
-      if (commentsRes._tag === 'Err') {
-        warnings.push(`\`${repo}#${prNumber}\`: failed to load review comments (${commentsRes.error.message})`)
+      const followUp = (reason: string) => {
+        const risk = floor.hasProtectedPaths ? ' Protected paths changed.' : floor.hasSensitivePaths ? ' Sensitive paths changed.' : ''
+        followUps.push(`- ${ref} · ${reason}${risk}`)
+      }
+      const headObj = githubObject(pr.head)
+      const headSha = typeof headObj?.sha === 'string' ? headObj.sha : ''
+      const baseSha = typeof baseObj?.sha === 'string' ? baseObj.sha : ''
+      const overview = fleetReview(latestOverviewBody, { headSha, base, baseSha })
+      if (typeof overview === 'string') {
+        followUp(overview)
         continue
       }
 
-      const overviewMarker = formatOverviewMarker(prNumber)
-      const rawComments = Array.isArray(commentsRes.value.data) ? commentsRes.value.data : []
-      let latestOverviewBody: string | undefined
-      for (let i = rawComments.length - 1; i >= 0; i--) {
-        const comment = githubObject(rawComments[i])
-        if (!comment || typeof comment.body !== 'string')
-          continue
-        if (!comment.body.includes(overviewMarker))
-          continue
-        if (!isTrustedBotAuthor(comment, trustOptions) && !isTrustedStateAuthor(comment, trustOptions))
-          continue
-        latestOverviewBody = comment.body
-        break
+      let requiredContexts = requiredContextsByBase.get(base)
+      if (!requiredContexts) {
+        requiredContexts = await fetchRequiredContexts(repoPath, base, github, repo)
+        requiredContextsByBase.set(base, requiredContexts)
+        if (requiredContexts._tag === 'Unknown')
+          warnings.push(`\`${repo}\`: required checks unknown for base \`${base}\` (${requiredContexts.reason})`)
       }
-
-      const overview = latestOverviewBody !== undefined ? parseOverviewReviewComment(latestOverviewBody) : null
-      const headObj = githubObject(pr.head)
+      const mergeSha = typeof pr.merge_commit_sha === 'string' && /^[a-f\d]{40}$/i.test(pr.merge_commit_sha) ? pr.merge_commit_sha : undefined
+      const { ci } = await readReviewCi({
+        github,
+        repoPath,
+        repository: repo,
+        headSha,
+        requiredContexts,
+        trust: trustOptions,
+        runUrl: undefined,
+      }, base, mergeSha)
+      if (ci !== 'passed') {
+        if (ci === 'unverified' && requiredContexts._tag !== 'Unknown')
+          warnings.push(`\`${ref}\`: incomplete CI data`)
+        followUp(ciFollowUp[ci])
+        continue
+      }
       const headRepoObj = githubObject(headObj?.repo)
       const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
       const isExternalFork = headRepoFullName.length === 0 || headRepoFullName.toLowerCase() !== repo.toLowerCase()
-
       const assessment = assessPullRequest({
-        worth: overview ? (overview.isReject ? 0 : overview.worth) : 3,
-        ...(overview
-          ? (overview.isReject
-              ? { value: 0 }
-              : overview.value !== undefined
-                ? { value: overview.value }
-                : {})
-          : {}),
+        value: overview.value,
         floor,
-        ...(overview?.isDelicate ? { agentEase: Math.min(floor.easeFloor, repoConfig.policy.delicateMaxEase) as EaseTier } : {}),
-        ciStatus: overview ? await readHeadCiStatus(pr) : 'pending',
+        ...(overview.verdict === 'Delicate' ? { agentEase: Math.min(floor.easeFloor, repoConfig.policy.delicateMaxEase) as EaseTier } : {}),
+        ciStatus: 'passing',
         hasTargetedTest: floor.testFiles > 0 || floor.prodFiles === 0 || !repoConfig.policy.fastMerge.requireTestChange,
         isProseOnly: floor.isProseOnly,
-        ...(overview?.isBlocked ? { findings: [{ severity: 'high', confidence: 90 }] } : {}),
-        mergeProofEligible: overview?.isReady === true,
+        mergeProofEligible: overview.verdict === 'Ready',
         isFork: isExternalFork,
         policy: repoConfig.policy,
       })
 
       if (assessment.needsYou) {
-        const prBaseRefRaw = githubObject(pr.base)?.ref
-        const prBaseRef = typeof prBaseRefRaw === 'string' && prBaseRefRaw.trim().length > 0
-          ? prBaseRefRaw.trim()
-          : undefined
-        const codeownersRules = shouldResolveCodeowners
-          ? await loadRepoCodeowners(repoPath, repo, prBaseRef)
-          : []
-        const matchedOwners = matchCodeownersForPaths(codeownersRules, files.map(file => file.path))
-        if (
-          normalizedOwnerFilter !== undefined
-          && !matchedOwners.some(owner => owner.toLowerCase() === normalizedOwnerFilter)
-        ) {
-          continue
-        }
         if (matchedOwners.length > 0)
-          prOwners[`${repo}#${prNumber}`] = matchedOwners
+          prOwners[ref] = matchedOwners
         const title = typeof pr.title === 'string' && pr.title.trim().length > 0 ? pr.title.trim() : undefined
         const url = typeof pr.html_url === 'string' && pr.html_url.trim().length > 0 ? pr.html_url.trim() : undefined
         needsYouPrs.push({
@@ -580,8 +600,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     }
 
     const issuesPageRes = await github.paginate('read', `${repoPath}/issues?state=open&per_page=100`, {
-      maxPages: MAX_STATE_ISSUE_PAGES,
-      repository: repo,
+      ...pageOptions,
       onPage: (items) => {
         for (const rawIssue of items) {
           const issue = githubObject(rawIssue)
@@ -612,6 +631,8 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
       warnings.push(`\`${repo}\`: failed to load tracking issues (${issuesPageRes.error.message})`)
       continue
     }
+    if (issuesPageRes.value.truncated)
+      warnings.push(`\`${repo}\`: reached the page limit for tracking issues`)
   }
 
   const updatedAt = options.updatedAt ?? new Date().toISOString()
@@ -665,6 +686,7 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
     needsYouPrs,
     trackingIssues,
     warnings,
+    followUps,
     updatedAt,
     outcomeHealthMarkdown,
     hasMatchedOwners ? prOwners : undefined,

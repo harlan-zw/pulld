@@ -111,4 +111,16 @@ Run the zero-LLM fleet digest to summarize pull requests needing human attention
 pulld digest --repos owner/repo-a,owner/repo-b --target owner/control-repo
 ```
 
+Pulld ranks a PR when its trusted review matches the head commit, base branch and base commit.
+The review must include a score, and CI must pass.
+Pulld lists missing reviews, retries, author changes and CI problems separately.
+If a review lacks base information, request a new review.
+
+Pulld reads up to ten pages each for open PRs, changed files, comments and tracking issues.
+If a read fails or more pages remain, the digest shows **Partial scan**.
+Check the warnings before acting on the queue.
+
+**Auto-merge recorded** counts PRs where GitHub recorded an auto-merge request. A person may have approved them.
+Merge and approval times start when the PR opened. Approval timing includes only PRs with usable approval timestamps.
+
 See [examples/workflows/pulld-fleet-digest.yml](../../examples/workflows/pulld-fleet-digest.yml) and [examples/workflows/pulld-fleet-automations.yml](../../examples/workflows/pulld-fleet-automations.yml) to automate daily digests and weekly fleet runs.

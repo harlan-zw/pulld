@@ -367,6 +367,8 @@ export function createGitHubRestHelper(options: GitHubRestHelperOptions): GitHub
 
       const links = parseGitHubLinkHeader(res.value.linkHeader)
       nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+      if (links.next && !nextPath)
+        return ok({ items, truncated: true })
     }
 
     return ok({ items, truncated: nextPath !== null })
