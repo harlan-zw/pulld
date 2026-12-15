@@ -144,7 +144,7 @@ describe('pulld action v1', () => {
     const headSha = 'a'.repeat(40)
     const previousSha = 'b'.repeat(40)
     let body = `<!-- pulld:overview:pr-42 -->\n<!-- pulld:reviewed-sha:${previousSha} -->\n🟢 **Ready**`
-    const comment = () => ({ id: 73, body, user: { login: 'github-actions[bot]', type: 'Bot' } })
+    const comment = () => ({ id: 73, body, user: { login: mixed ? 'pulld-bot[bot]' : 'github-actions[bot]', type: 'Bot' } })
     const result = await runAction({
       repository: 'owner/repo',
       headSha,
@@ -436,7 +436,12 @@ describe('pulld action v1', () => {
           liveHead = 'b'.repeat(40)
         return Response.json({ id: 91 })
       }
-      const comment = { id: 91, body: overview, user: { login: scenario === 'untrusted comment' ? 'other' : 'github-actions[bot]' } }
+      const comment = {
+        id: 91,
+        body: overview,
+        user: { login: scenario === 'untrusted comment' ? 'other' : ci === 'previous App removed' ? 'github-actions[bot]' : 'pulld-bot[bot]' },
+        ...(scenario === 'untrusted comment' || ci === 'previous App removed' ? {} : { performed_via_github_app: { id: 88 } }),
+      }
       if (path === '/issues/comments/91')
         return Response.json(comment)
       if (path === '/issues/47/comments')
@@ -4197,7 +4202,7 @@ describe('pulld action v1', () => {
       if (method === 'GET' && url.includes('/issues/81/comments')) {
         return new Response(JSON.stringify([{
           id: 8101,
-          user: { login: 'github-actions[bot]' },
+          user: { login: 'pulld-bot[bot]' },
           body: `<!-- pulld:overview:pr-81 -->\n<!-- pulld:reviewed-sha:${headSha} -->\n🟢 **Ready**\n\n<sub>pulld automated review</sub>`,
         }]), { status: 200 })
       }
@@ -6287,7 +6292,7 @@ describe('pulld action v1', () => {
       const register = vi.fn(async () => unavailable(seconds))
       const previousSha = 'b'.repeat(40)
       let body = `<!-- pulld:overview:pr-42 -->\n<!-- pulld:reviewed-sha:${previousSha} -->\n🟠 **Blocked**`
-      const comment = () => ({ id: 73, body, user: { login: 'github-actions[bot]', type: 'Bot' } })
+      const comment = () => ({ id: 73, body, user: { login: 'pulld-bot[bot]', type: 'Bot' } })
       let conclusion: string | undefined
       let checkSummary: string | undefined
       const result = runAction({
@@ -6538,7 +6543,7 @@ describe('pulld action v1', () => {
       if (method === 'GET' && url.includes('/issues/91/comments')) {
         return new Response(JSON.stringify([{
           id: 9101,
-          user: { login: 'github-actions[bot]' },
+          user: { login: 'pulld-bot[bot]' },
           body: [
             '<!-- pulld:overview:pr-91 -->',
             `<!-- pulld:reviewed-sha:${reviewedSha} -->`,

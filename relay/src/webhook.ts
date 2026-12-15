@@ -41,7 +41,7 @@ import {
   publishReplyReviewComment,
   publishUpdatePr,
 } from '../../src/publisher/review.ts'
-import { formatIdempotencyMarker, isTrustedBotAuthor } from '../../src/publisher/types.ts'
+import { formatIdempotencyMarker, isReviewAuthor } from '../../src/publisher/types.ts'
 import { loadEffectiveRepoPulldConfigFromReader, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
 import {
   extractReviewedBaseRef,
@@ -2863,8 +2863,8 @@ export async function handleCheckSuiteCompletedWebhook(options: {
         .find(item =>
           item !== null
           && typeof item.body === 'string'
-          && item.body.includes(marker)
-          && isTrustedBotAuthor(item, trustOptions),
+          && item.body.trimStart().startsWith(marker)
+          && isReviewAuthor(item, trustOptions),
         )
       const overviewBody = typeof overview?.body === 'string' ? overview.body : ''
       if (overviewBody) {

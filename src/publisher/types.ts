@@ -162,6 +162,19 @@ export function isTrustedMaintainerAuthor(item: Record<string, unknown>): boolea
   return typeof item.author_association === 'string' && TRUSTED_AUTHOR_ASSOCIATIONS.has(item.author_association.toUpperCase())
 }
 
+/** A trusted historical comment may belong to another publisher. */
+export function isReviewAuthor(item: Record<string, unknown>, options: TrustedStateAuthorOptions): boolean {
+  const login = githubObject(item.user)?.login
+  const actor = options.actorLogin?.trim().toLowerCase()
+  const appId = githubObject(item.performed_via_github_app)?.id
+  const author = typeof login === 'string' ? login.trim().toLowerCase() : ''
+  if (options.appId !== undefined && githubId(appId))
+    return appId === options.appId && (!actor || author === actor)
+  if (actor)
+    return author === actor
+  return options.appId === undefined && BUILTIN_TRUSTED_BOT_LOGINS.has(author)
+}
+
 export function isTrustedBotAuthor(
   item: Record<string, unknown>,
   options: TrustedStateAuthorOptions = {},

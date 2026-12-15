@@ -170,7 +170,7 @@ jobs:
 `
 }
 
-const REVIEW_ONLY_WORKFLOW = `name: Pulld
+const REVIEW_ONLY_WORKFLOW = `name: Pull requests
 
 on:
   pull_request:
@@ -189,7 +189,6 @@ permissions:
 
 jobs:
   pulld:
-    name: Review
     if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -212,8 +211,6 @@ jobs:
         with:
           trust-tier: untrusted
           allowed-outputs: post_review
-          app-id: \${{ vars.PULLD_REVIEW_APP_ID }}
-          app-private-key: \${{ secrets.PULLD_REVIEW_APP_PRIVATE_KEY }}
           relay-url: \${{ vars.PULLD_RELAY_URL }}
           encryption-public-key: \${{ vars.PULLD_PUBLIC_KEY }}
           license-key: \${{ secrets.PULLD_LICENSE_KEY }}
