@@ -4,6 +4,23 @@ import { isPlainObject } from './types.ts'
 
 export const FENCED_PULLD_PROPOSALS_HEADER_REGEX = /^[ \t]*(?:`{3,}|~{3,})[ \t]*pulld-proposals\b/im
 
+// The protocol normalizes optional fields. A review cannot silently drop data
+// from a comment, finding or classification when accepting a verdict.
+export function droppedReviewFields(raw: unknown, parsed: unknown): boolean {
+  if (Array.isArray(raw))
+    return !Array.isArray(parsed) || raw.some((value, index) => droppedReviewFields(value, parsed[index]))
+  if (!isPlainObject(raw))
+    return false
+  if (!isPlainObject(parsed))
+    return true
+  return Object.entries(raw).some(([key, value]) => {
+    if (Object.hasOwn(parsed, key))
+      return droppedReviewFields(value, parsed[key])
+    // The protocol omits empty optional values after validation.
+    return value !== null && !(typeof value === 'string' && !value.trim()) && !(Array.isArray(value) && !value.length)
+  })
+}
+
 function isReviewFinding(value: unknown): boolean {
   return isPlainObject(value) && 'severity' in value && 'confidence' in value
 }

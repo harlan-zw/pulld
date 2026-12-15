@@ -2,7 +2,7 @@ import type { ClassifierMode } from '../presets/classifier.ts'
 import type { JobSpec, ModelTier, SafeOutputProposal, SafeOutputType, ToolArgSpec, ToolDescriptor } from '../protocol.ts'
 import type { DriverRunContext, VerifyFeedback } from './types.ts'
 import { createHash } from 'node:crypto'
-import { containsNestedProposals, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely } from '../proposal-payload.ts'
+import { containsNestedProposals, droppedReviewFields, extractBalancedJsonObjects, FENCED_PULLD_PROPOSALS_HEADER_REGEX, parseJsonSafely } from '../proposal-payload.ts'
 import { clampAllowedToolsForTrustTier, clampToolDescriptorsForTrustTier, parseSafeOutputProposal, VALID_SAFE_OUTPUTS } from '../protocol.ts'
 import { captureWorkspaceDiff } from '../sandbox.ts'
 import { camelToKebab } from '../tools.ts'
@@ -424,23 +424,6 @@ function containsReviewData(value: unknown): boolean {
     }
   }
   return false
-}
-
-// The protocol normalizes optional fields. A review cannot silently drop data
-// from a comment, finding or classification when accepting a verdict.
-function droppedReviewFields(raw: unknown, parsed: unknown): boolean {
-  if (Array.isArray(raw))
-    return !Array.isArray(parsed) || raw.some((value, index) => droppedReviewFields(value, parsed[index]))
-  if (!isPlainObject(raw))
-    return false
-  if (!isPlainObject(parsed))
-    return true
-  return Object.entries(raw).some(([key, value]) => {
-    if (Object.hasOwn(parsed, key))
-      return droppedReviewFields(value, parsed[key])
-    // The protocol omits empty optional values after validation.
-    return value !== null && !(typeof value === 'string' && !value.trim()) && !(Array.isArray(value) && !value.length)
-  })
 }
 
 // Review callers must see rejected proposals too. The normal publication parser

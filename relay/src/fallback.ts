@@ -1,7 +1,7 @@
 import type { ConcreteAgentBackend, JobSpec, SafeOutputProposal, SafeOutputType } from '../../src/protocol.ts'
 import type { Result, Usage } from '../../src/types.ts'
 import { TRUSTED_RULE_FILES } from '../../src/advisory/index.ts'
-import { containsNestedProposals, parseJsonSafely } from '../../src/proposal-payload.ts'
+import { containsNestedProposals, droppedReviewFields, parseJsonSafely } from '../../src/proposal-payload.ts'
 import { parseSafeOutputProposal } from '../../src/protocol.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
 
@@ -167,40 +167,33 @@ function parseFallbackProposals(text: string, spec: JobSpec): Result<SafeOutputP
   )
   const requiresPostReview = allowedSet.has('post_review')
   const rawList = extractRawProposalCandidates(text, requiresPostReview)
-  // Filtering can hide a conflicting verdict in an otherwise disabled reply.
-  if (requiresPostReview && rawList) {
-    const reviews = rawList.filter(item => isPlainObject(item) && item.type === 'post_review')
-    if (reviews.length !== 1 || rawList.some(containsNestedProposals))
-      return err({ _tag: 'FallbackError', message: 'Fallback review must contain one verdict without nested proposals.' })
-  }
-
   const proposals: SafeOutputProposal[] = []
-  let hasStructuredReviewWithFindings = false
-
-  if (rawList) {
-    for (const item of rawList) {
-      const parsed = parseSafeOutputProposal(item)
-      if (parsed._tag !== 'Ok' || !allowedSet.has(parsed.value.type))
-        continue
+  let reviewed = false
+  for (const item of rawList ?? []) {
+    const parsed = parseSafeOutputProposal(item)
+    // A disabled output may still carry a conflicting verdict. Validate the
+    // entire response before allowing any subset to reach the publisher.
+    if (parsed._tag === 'Err') {
+      if (requiresPostReview)
+        return err({ _tag: 'FallbackError', message: 'Fallback review contains an invalid proposal.' })
+      continue
+    }
+    if (requiresPostReview) {
+      if (containsNestedProposals(item) || droppedReviewFields(item, parsed.value))
+        return err({ _tag: 'FallbackError', message: 'Fallback review contains misplaced review data.' })
       if (parsed.value.type === 'post_review') {
-        const rawHasExplicitFindings = isPlainObject(item) && Array.isArray(item.findings)
-        if (!rawHasExplicitFindings || !Array.isArray(parsed.value.findings))
-          continue
-        hasStructuredReviewWithFindings = true
+        if (reviewed || (spec.repo.prNumber !== undefined && parsed.value.prNumber !== spec.repo.prNumber))
+          return err({ _tag: 'FallbackError', message: 'Fallback review must contain one verdict for this pull request.' })
+        reviewed = isPlainObject(item) && Array.isArray(item.findings) && Array.isArray(parsed.value.findings)
+        if (!reviewed)
+          return err({ _tag: 'FallbackError', message: 'Fallback review must include an explicit findings array.' })
       }
+    }
+    if (allowedSet.has(parsed.value.type))
       proposals.push(parsed.value)
-    }
   }
-
-  if (requiresPostReview) {
-    if (!hasStructuredReviewWithFindings) {
-      return err({
-        _tag: 'FallbackError',
-        message: 'Fallback review response must include a structured post_review proposal with an explicit findings array.',
-      })
-    }
-    return ok(proposals)
-  }
+  if (requiresPostReview && !reviewed)
+    return err({ _tag: 'FallbackError', message: 'Fallback review response must include a structured post_review proposal with an explicit findings array.' })
 
   if (proposals.length > 0)
     return ok(proposals)
