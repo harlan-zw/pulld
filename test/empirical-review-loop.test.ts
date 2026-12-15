@@ -1035,6 +1035,7 @@ describe('structured post_review classification in observe mode', () => {
 
   it('enforces classifierMode: enforce end-to-end in runAction for escalation, soft-floor relaxation, and Sensitive monotonicity', async () => {
     const runEnforceCase = async (options: {
+      separateReviewRounds?: boolean
       files: Array<{ filename: string, status: string, additions: number, deletions: number, patch?: string }> | null
       proposals: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
       securityPassProposals?: Array<Extract<JobEventPayload, { type: 'job.proposal' }>['proposal']>
@@ -1240,7 +1241,7 @@ describe('structured post_review classification in observe mode', () => {
             }
             emit(1, { type: 'job.claimed', daemonId: 'daemon-1', backend: 'claude' })
             turnProposals.forEach((proposal, idx) => {
-              emit(idx + 2, { type: 'job.proposal', round: 1, proposal })
+              emit(idx + 2, { type: 'job.proposal', round: options.separateReviewRounds && idx > 0 ? 2 : 1, proposal })
             })
             emit(turnProposals.length + 2, { type: 'job.completed', status: 'succeeded' })
           })
@@ -1418,6 +1419,32 @@ describe('structured post_review classification in observe mode', () => {
       conclusion: 'failure',
       title: 'Review incomplete',
     })
+
+    // No verdict can borrow a classification from another verdict.
+    const unclassified = { type: 'post_review' as const, prNumber: 29, event: 'COMMENT' as const, body: '', comments: [], findings: [], value: 82 }
+    const classified = {
+      ...unclassified,
+      classification: {
+        risk: { level: 'low', reason: 'Small change.' },
+        architecture: { status: 'preserved', reason: 'No changes.' },
+        decisions: { needsHuman: false },
+      },
+    } as const
+    for (const separateReviewRounds of [false, true]) {
+      const mixed = await runEnforceCase({
+        separateReviewRounds,
+        files: [{ filename: 'src/helper.ts', status: 'modified', additions: 1, deletions: 1, patch: '@@ -1 +1 @@\n-a\n+b' }],
+        proposals: [
+          classified,
+          unclassified,
+          { type: 'enable_auto_merge', prNumber: 29, mergeMethod: 'SQUASH' },
+        ],
+      })
+      expect(mixed.res).toMatchObject({ _tag: 'Ok', value: { shouldFail: true } })
+      expect(mixed.completedCheckRuns.at(-1)).toMatchObject({ conclusion: 'failure', title: 'Review incomplete' })
+      expect(mixed.autoMergeGraphqlCalls).toBe(0)
+      expect(mixed.postedComments).toHaveLength(0)
+    }
 
     const legacyApproveNoFindings = await runEnforceCase({
       files: [

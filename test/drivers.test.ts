@@ -889,7 +889,7 @@ describe('claude driver', () => {
 })
 
 describe('completed review messages', () => {
-  it.each(['codex', 'claude', 'deltas', 'agy'] as const)('rejects an earlier veto from %s even beyond the log preview', async (backend) => {
+  it.each(['codex', 'claude', 'blocks', 'deltas', 'agy'] as const)('rejects an earlier veto from %s even beyond the log preview', async (backend) => {
     const clean = JSON.stringify({ proposals: [{ type: 'post_review', prNumber: 42, event: 'COMMENT', findings: [] }] })
     const blocked = `${'Checking files. '.repeat(300)}\n${clean.replace('COMMENT', 'REQUEST_CHANGES')}`
     function stream(text: string) {
@@ -901,6 +901,10 @@ describe('completed review messages', () => {
         ],
         claude: [
           { type: 'assistant', message: { content: [{ type: 'text', text }] } },
+          { type: 'result', result: clean, is_error: false },
+        ],
+        blocks: [
+          { type: 'assistant', message: { content: [{ type: 'text', text: text.slice(0, -9) }, { type: 'text', text: text.slice(-9) }] } },
           { type: 'result', result: clean, is_error: false },
         ],
         deltas: [
@@ -916,7 +920,7 @@ describe('completed review messages', () => {
       return { stdoutChunks: messages.map(message => `${JSON.stringify(message)}\n`) }
     }
     const { spawn } = createMockSpawn([stream(blocked), stream(clean), stream('Reading files.')])
-    const driver = { codex: createCodexDriver, claude: createClaudeDriver, deltas: createClaudeDriver, agy: createAgyDriver }[backend]({ spawn })
+    const driver = { codex: createCodexDriver, claude: createClaudeDriver, blocks: createClaudeDriver, deltas: createClaudeDriver, agy: createAgyDriver }[backend]({ spawn })
     const { ctx } = makeContext({ job: makeJob({ trustTier: 'trusted', allowedOutputs: ['post_review', 'propose_patch'] }) })
     expect(await driver.run(ctx)).toMatchObject({ _tag: 'Err', error: { _tag: 'Permanent', message: expect.stringMatching(/review/i) } })
     for (let i = 0; i < 2; i++)

@@ -237,6 +237,7 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
         sessionId = parsed.session_id.trim()
 
       if (parsed.type === 'assistant' && isPlainObject(parsed.message) && Array.isArray(parsed.message.content)) {
+        const message: string[] = []
         for (const block of parsed.message.content) {
           if (!isPlainObject(block) || typeof block.type !== 'string')
             continue
@@ -246,11 +247,14 @@ export function createClaudeDriver(options: ClaudeDriverOptions = {}): AgentDriv
           else if (block.type === 'tool_use' && typeof block.name === 'string' && block.name.trim().length > 0) {
             ctx.onEvent({ type: 'agent.log', stream: 'tool', summary: formatToolSummary(block.name.trim(), block.input) })
           }
-          else if (block.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0) {
-            assistantTextParts.push(block.text)
-            ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
+          else if (block.type === 'text' && typeof block.text === 'string') {
+            message.push(block.text)
+            if (block.text.trim())
+              ctx.onEvent({ type: 'agent.log', stream: 'text', summary: truncateSummary(block.text) })
           }
         }
+        if (message.length)
+          assistantTextParts.push(message.join(''))
         return
       }
 

@@ -4660,6 +4660,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       finalStatus = 'failed'
       terminalMessage = malformedProposalsSummary ?? 'Review incomplete. The daemon did not return a structured review for this pull request.'
     }
+    else if (repoConfig.classifierMode === 'enforce' && reviews.some(review => review.classification === undefined)) {
+      finalStatus = 'failed'
+      terminalMessage = 'Review incomplete. Classifier enforce mode requires a structured classification for each review.'
+    }
   }
 
   if (finalStatus === 'cancelled') {
