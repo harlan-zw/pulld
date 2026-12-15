@@ -288,6 +288,7 @@ export async function publishPostReview(
         ...(options.commands ? { commands: options.commands } : {}),
         ...(options.hideBranding === true ? { hideBranding: true } : {}),
         ...(options.customFooter ? { customFooter: options.customFooter } : {}),
+        ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
         ...(previousFixedSummaries ? { previousFixedSummaries } : {}),
         showControls: options.showControls ?? true,
         ...(dismissed ? { dismissedFingerprints: dismissed } : {}),
@@ -317,6 +318,7 @@ export async function publishPostReview(
         ...(options.commands ? { commands: options.commands } : {}),
         ...(options.hideBranding === true ? { hideBranding: true } : {}),
         ...(options.customFooter ? { customFooter: options.customFooter } : {}),
+        ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
         ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
       })
 

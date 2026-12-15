@@ -127,7 +127,7 @@ export function buildWorkflowTemplate(): string {
 # Set PULLD_RELAY_URL once as an organization or repository variable.
 # Customize review behavior in .pulld.yaml without editing this file.
 
-name: Pulld
+name: Pull requests
 
 on:
   pull_request:
@@ -155,6 +155,7 @@ permissions:
 
 jobs:
   pulld:
+    name: review
     if: >-
       (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && ((github.event.action != 'closed' && !github.event.pull_request.draft) || (github.event.action == 'closed' && github.event.pull_request.merged == true)))) &&
       (github.event_name != 'issue_comment' || (github.event.sender.type == 'User' && ((github.event.action == 'created' && !contains(github.event.comment.body || '', '<!-- pulld:') && (contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))) || (vars.PULLD_BOT_HANDLE == '' && vars.PULLD_APP_ID != '' && contains(github.event.comment.body || '', '@')))) || (github.event.action == 'edited' && contains(github.event.comment.body || '', '<!-- pulld:action:') && contains(github.event.changes.body.from || '', '<!-- pulld:action:') && contains(github.event.comment.body || '', '[x]'))))) &&
@@ -188,6 +189,7 @@ permissions:
 
 jobs:
   pulld:
+    name: Review
     if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -210,6 +212,8 @@ jobs:
         with:
           trust-tier: untrusted
           allowed-outputs: post_review
+          app-id: \${{ vars.PULLD_REVIEW_APP_ID }}
+          app-private-key: \${{ secrets.PULLD_REVIEW_APP_PRIVATE_KEY }}
           relay-url: \${{ vars.PULLD_RELAY_URL }}
           encryption-public-key: \${{ vars.PULLD_PUBLIC_KEY }}
           license-key: \${{ secrets.PULLD_LICENSE_KEY }}

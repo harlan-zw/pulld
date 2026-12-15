@@ -324,7 +324,7 @@ reviewers: [correctness, security]
 
 Reviews, monitors and the dashboard are free under [MIT](./LICENSE.md).
 Your agent provider may charge for usage.
-Each review summary links to [pulldemon](https://pulld.dev) once. Inline findings stay free of promotional links.
+Each review summary links to [Pulld](https://pulld.dev) once. Inline findings stay free of promotional links.
 
 An optional one-time key removes the promotional link. The automated review disclosure stays visible.
 [Purchase is coming soon](https://pulld.dev/#license).
@@ -332,6 +332,10 @@ An optional one-time key removes the promotional link. The automated review disc
 If you have a key, set `PULLD_LICENSE_KEY` where you publish reviews.
 Use a GitHub Actions secret for workflows or a local environment variable for `review --post`.
 Pulld verifies the signature offline. Never commit a key.
+
+A signed key can replace the summary link with your own name, logo and destination.
+Set `reviewBrand` with a plain `name`, an HTTPS `logoUrl` and an HTTPS `url` when signing the key.
+Use either `reviewBrand` or `customFooter`. The GitHub App that publishes the review controls its avatar.
 
 ## Guides
 

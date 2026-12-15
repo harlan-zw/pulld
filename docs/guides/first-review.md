@@ -112,6 +112,11 @@ When the daemon has a free slot, rerun the workflow on the latest commit.
 Push a second change and check that Pulld updates the same review summary.
 
 The workflow encrypts the snapshot before upload and allows only `post_review` output.
+
+By default, GitHub Actions posts the review. To use your own GitHub App, install it on the repository.
+Set the repository variable `PULLD_REVIEW_APP_ID` and the Actions secret `PULLD_REVIEW_APP_PRIVATE_KEY`.
+The App supplies the avatar and posts the separate `pulld / review` check.
+Leave App webhooks off when Actions already starts the reviews.
 It skips forks, drafts, issue events, commands, patches and monitors.
 For other workflows, see [Run Pulld in GitHub Actions](github-ci-bridge.md).
 

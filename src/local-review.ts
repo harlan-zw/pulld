@@ -1,6 +1,7 @@
 import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
 import type { ReviewTurn } from './drivers/review.ts'
 import type { AgentDriver, DriverRunContext } from './drivers/types.ts'
+import type { ReviewBranding } from './license.ts'
 import type { OnboardExecFn } from './onboard.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
@@ -31,7 +32,7 @@ import { buildDriverSystemPrompt } from './drivers/index.ts'
 import { mergeUsage, runReviewTurn } from './drivers/review.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
-import { licenseWarning, resolvePulldLicense } from './license.ts'
+import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import { detectLocalSandbox, localProfilePath, probeLocalReview } from './local-readiness.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
@@ -303,7 +304,7 @@ export interface LocalReviewOptions {
   onLog?: (line: string) => void
 }
 
-export interface LocalReviewResult {
+export interface LocalReviewResult extends ReviewBranding {
   licenseWarning?: string
   status: 'reviewed' | 'no_changes'
   targetLabel: string
@@ -331,8 +332,6 @@ export interface LocalReviewResult {
   usage?: Usage
   renderedMarkdown: string
   postedUrl?: string
-  hideBranding?: boolean
-  customFooter?: string
 }
 
 const PR_PATH_PATTERN = /^\/([a-z0-9][a-z0-9-]{0,38}\/[\w.-]{1,100})\/pull\/(\d+)(?:\/.*)?$/i
@@ -1232,10 +1231,7 @@ function buildLocalReviewPrompt(input: {
 }
 
 /** Formats a crisp, human-readable W·C·E review verdict and findings summary for stdout. */
-export function formatLocalReviewTerminalOutput(result: LocalReviewResult, options?: {
-  hideBranding?: boolean
-  customFooter?: string
-}): string {
+export function formatLocalReviewTerminalOutput(result: LocalReviewResult, options: ReviewBranding = result): string {
   if (result.status === 'no_changes') {
     const hint = result.prNumber === undefined && result.baseRef !== 'HEAD~1'
       ? 'To review the latest commit, run npx pulldemon review --base HEAD~1\n'
@@ -1325,14 +1321,13 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   if (result.postedUrl)
     lines.push('', `Posted review comment: ${result.postedUrl}`)
 
-  const attribution = formatAttributionFooter({
-    ...(options?.hideBranding ? { hideBranding: true } : {}),
-    ...(options?.customFooter ? { customFooter: options.customFooter } : {}),
-  })
+  const attribution = formatAttributionFooter(options)
   if (attribution) {
-    const plainAttribution = options?.customFooter
-      ? attribution.replace(/<[^>]+>/g, '').trim()
-      : 'Reviewed locally via pulldemon · https://pulld.dev'
+    const plainAttribution = options.hideBranding && options.reviewBrand
+      ? `Reviewed locally via ${options.reviewBrand.name} · ${options.reviewBrand.url}`
+      : options.customFooter
+        ? attribution.replace(/<[^>]+>/g, '').trim()
+        : 'Reviewed locally via Pulld · https://pulld.dev'
     if (plainAttribution)
       lines.push('', plainAttribution)
   }
@@ -2373,8 +2368,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(summaryNote ? { summaryNote } : {}),
     backend: selectedDriver.id,
     ...(effectiveModel ? { model: effectiveModel } : {}),
-    ...(resolvedLicense.valid ? { hideBranding: true } : {}),
-    ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
+    ...reviewBranding(resolvedLicense),
     showControls: false,
     scoreBreakdown: {
       ...(scrubbedProposal.worth !== undefined ? { worth: scrubbedProposal.worth } : {}),
@@ -2444,7 +2438,6 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     renderedMarkdown,
     ...(postedUrl ? { postedUrl } : {}),
     ...(warning ? { licenseWarning: warning } : {}),
-    ...(resolvedLicense.valid ? { hideBranding: true } : {}),
-    ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
+    ...reviewBranding(resolvedLicense),
   })
 }

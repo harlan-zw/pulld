@@ -87,6 +87,8 @@ describe('review-only onboarding', () => {
     expect(plan.plannedFiles.map(file => file.relativePath)).toEqual([join('.github', 'workflows', 'pulld.yml')])
     expect(existsSync(join(dir, '.github'))).toBe(false)
     const workflow = parseYaml(plan.plannedFiles[0]!.content)
+    expect(workflow.name).toBe('Pulld')
+    expect(workflow.jobs.pulld.name).toBe('Review')
     expect(workflow.on).toEqual({ pull_request: { types: ['opened', 'synchronize', 'reopened', 'ready_for_review'] } })
     expect(workflow.permissions.contents).toBe('read')
     expect(workflow.permissions.issues).toBeUndefined()
@@ -97,6 +99,8 @@ describe('review-only onboarding', () => {
       with: expect.objectContaining({
         'trust-tier': 'untrusted',
         'allowed-outputs': 'post_review',
+        'app-id': `\${{ vars.PULLD_REVIEW_APP_ID }}`,
+        'app-private-key': `\${{ secrets.PULLD_REVIEW_APP_PRIVATE_KEY }}`,
         'relay-url': `\${{ vars.PULLD_RELAY_URL }}`,
         'encryption-public-key': `\${{ vars.PULLD_PUBLIC_KEY }}`,
         'license-key': `\${{ secrets.PULLD_LICENSE_KEY }}`,

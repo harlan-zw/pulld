@@ -82,22 +82,22 @@ describe('review-format helpers', () => {
 
   it('formats subtle footer and cleans disclosure wrappers', () => {
     expect(formatReviewFooter({ backend: 'claude' })).toBe(
-      '<sub>pulld automated review · `claude` · a person merges</sub>',
+      '<sub>Automated review · `claude` · a person merges</sub>',
     )
     expect(formatReviewFooter({
       disclosure: '<sub>_Automated by harlan-github-agent[bot]_</sub>',
       backend: 'codex',
       model: 'o3',
     })).toBe('<sub>Automated by harlan-github-agent[bot] · `codex` · `o3` · a person merges</sub>')
-    expect(formatReviewFooter({ includeMergeNote: false })).toBe('<sub>pulld automated review</sub>')
+    expect(formatReviewFooter({ includeMergeNote: false })).toBe('<sub>Automated review</sub>')
     expect(formatReviewFooter({
       backend: 'claude',
       commands: ['@pulld review', '@pulld repair'],
-    })).toBe('<sub>pulld automated review · `claude` · `@pulld review` · `@pulld repair` · a person merges</sub>')
+    })).toBe('<sub>Automated review · `claude` · `@pulld review` · `@pulld repair` · a person merges</sub>')
     expect(formatReviewFooter({
       commands: ['  ', '`@pulld review`'],
       includeMergeNote: false,
-    })).toBe('<sub>pulld automated review · `@pulld review`</sub>')
+    })).toBe('<sub>Automated review · `@pulld review`</sub>')
     expect(formatReviewFooter({
       backend: 'claude',
       model: 'claude-sonnet-4-6',
@@ -105,14 +105,14 @@ describe('review-format helpers', () => {
       policyUrl: 'https://harlanzw.com/blog/ai-in-open-source',
       commands: ['@pulld review'],
     })).toBe(
-      '<sub>pulld automated review · `claude` · `claude-sonnet-4-6` · [run logs](https://github.com/harlan-zw/pulld/actions/runs/123456789) · [AI policy](https://harlanzw.com/blog/ai-in-open-source) · `@pulld review` · a person merges</sub>',
+      '<sub>Automated review · `claude` · `claude-sonnet-4-6` · [run logs](https://github.com/harlan-zw/pulld/actions/runs/123456789) · [AI policy](https://harlanzw.com/blog/ai-in-open-source) · `@pulld review` · a person merges</sub>',
     )
     expect(formatReviewFooter({
       backend: 'claude',
       policyUrl: 'https://harlanzw.com/blog/ai-in-open-source',
       includeMergeNote: false,
     })).toBe(
-      '<sub>pulld automated review · `claude` · [AI policy](https://harlanzw.com/blog/ai-in-open-source)</sub>',
+      '<sub>Automated review · `claude` · [AI policy](https://harlanzw.com/blog/ai-in-open-source)</sub>',
     )
     for (const badUrl of [
       'http://github.com/harlan-zw/pulld/actions/runs/1',
@@ -123,7 +123,7 @@ describe('review-format helpers', () => {
       'https://user:pass@github.com/harlan-zw/pulld/actions/runs/1',
     ]) {
       expect(formatReviewFooter({ backend: 'claude', runUrl: badUrl, policyUrl: badUrl }), badUrl).toBe(
-        '<sub>pulld automated review · `claude` · a person merges</sub>',
+        '<sub>Automated review · `claude` · a person merges</sub>',
       )
     }
   })
@@ -612,7 +612,7 @@ describe('renderInlineFindingComment & renderResolvedFindingHeader & renderLegac
     expect(card).toContain('Untrusted bot comments are currently loaded into scheduled runs.')
     expect(card).toContain('**Fix:** Use `isTrustedMaintainerAuthor` when filtering comments.')
     expect(card).toContain('```suggestion\nif (!isTrustedMaintainerAuthor(commentObj))\n  continue\n```')
-    expect(card.endsWith('<sub>pulld automated review</sub>')).toBe(true)
+    expect(card.endsWith('<sub>Automated review</sub>')).toBe(true)
     assertNoForbiddenDashes(card)
 
     const advisoryFinding: ReviewFindingProposal = {
@@ -704,7 +704,7 @@ describe('renderIssueTriageComment', () => {
     expect(rendered).toContain('<details><summary><b>Implementation plan</b></summary>')
     expect(rendered).toContain('1. Update diff parser.\n2. Add regression test.')
     expect(rendered).toContain('- [ ] Implement this plan <!-- pulld:action:implement-plan -->')
-    expect(rendered.endsWith('<sub>pulld automated review</sub>')).toBe(true)
+    expect(rendered.endsWith('<sub>Automated review</sub>')).toBe(true)
     expect(parseActionCheckboxes(rendered)).toEqual([
       {
         action: { kind: 'implement-plan' },
@@ -745,7 +745,7 @@ describe('renderIssueTriageComment', () => {
     })
     expect(duplicate).toContain('⚪ **Duplicate of #42**')
     expect(duplicate.endsWith(
-      '<sub>pulld automated review · [run logs](https://github.com/harlan-zw/pulld/actions/runs/555) · [AI policy](https://harlanzw.com/blog/ai-in-open-source)</sub>',
+      '<sub>Automated review · [run logs](https://github.com/harlan-zw/pulld/actions/runs/555) · [AI policy](https://harlanzw.com/blog/ai-in-open-source)</sub>',
     )).toBe(true)
     assertNoForbiddenDashes(duplicate)
   })

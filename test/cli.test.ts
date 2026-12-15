@@ -83,6 +83,7 @@ describe('cli init and digest commands', () => {
       on?: { pull_request?: { types?: string[] } }
       jobs?: { pulld?: { if?: string, uses?: string, secrets?: Record<string, string> } }
     }
+    expect(parsed).toMatchObject({ name: 'Pull requests', jobs: { pulld: { name: 'review' } } })
     expect(parsed.on?.pull_request?.types).toContain('closed')
     expect(parsed.jobs?.pulld?.if).toContain('github.event.action != \'closed\'')
     expect(parsed.jobs?.pulld?.if).toContain('github.event.pull_request.merged == true')

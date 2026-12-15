@@ -9436,6 +9436,7 @@ export default async function () {
       headPulldYaml: `preset: balanced\nlicenseKey: ${prHeadLicense.value}\n`,
     })
     expect(headOnlyComment).toContain(DEFAULT_ATTRIBUTION_FOOTER)
+    expect(headOnlyComment).toContain('<strong>Pulld</strong>')
     expect(headOnlyComment).not.toContain('Injected PR Footer')
 
     // 2. Base-pinned .pulld.yaml licenseKey IS trusted -> suppresses branding and renders customFooter.
@@ -9454,6 +9455,20 @@ export default async function () {
     })
     expect(envComment).not.toContain('pulld.dev')
     expect(envComment).toContain('<sub>Reviewed by Env License</sub>')
+
+    const branded = signPulldLicense({
+      tier: 'team',
+      sub: 'sample-org',
+      hideBranding: true,
+      reviewBrand: { name: 'Sample Agent', logoUrl: 'https://example.org/agent.svg', url: 'https://example.org/agent' },
+    }, keys.privateKeyPem)
+    expect(branded._tag).toBe('Ok')
+    if (branded._tag !== 'Ok')
+      return
+    const brandedComment = await runReviewInRepo({ env: { INPUT_LICENSE_KEY: branded.value } })
+    expect(brandedComment).toContain('https://example.org/agent.svg')
+    expect(brandedComment).toContain('<strong>Sample Agent</strong>')
+    expect(brandedComment).not.toContain('pulld.dev')
 
     const logs: string[] = []
     const reviewOnly = await runReviewInRepo({

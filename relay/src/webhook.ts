@@ -22,7 +22,7 @@ import {
 } from '../../src/advisory/index.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
-import { resolvePulldLicense } from '../../src/license.ts'
+import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
 import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
@@ -2106,8 +2106,7 @@ export async function publishWebhookJobOutputs(options: {
     repository: options.record.repo,
     allowedOutputs: [...allowedSet],
     appAuth: options.appAuth,
-    ...(resolvedLicense.valid ? { hideBranding: true } : {}),
-    ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
+    ...reviewBranding(resolvedLicense),
     ...(privateDetails.length > 0 ? { privateDetails } : {}),
     ...(allowedTargetNumbers.length > 0 ? { allowedTargetNumbers } : {}),
     ...(options.record.baseRef ? { baseRef: options.record.baseRef, baseRefIsLiteralBranch: true } : {}),

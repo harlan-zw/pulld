@@ -1005,10 +1005,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         stdout(`${JSON.stringify(reviewRes.value)}\n`)
       }
       else {
-        stdout(formatLocalReviewTerminalOutput(reviewRes.value, {
-          ...(reviewRes.value.hideBranding ? { hideBranding: true } : {}),
-          ...(reviewRes.value.customFooter ? { customFooter: reviewRes.value.customFooter } : {}),
-        }))
+        stdout(formatLocalReviewTerminalOutput(reviewRes.value))
       }
       return reviewRes.value.verdict === 'blocked' || reviewRes.value.verdict === 'dismiss' ? 1 : 0
     }

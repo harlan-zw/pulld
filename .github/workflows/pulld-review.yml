@@ -1,4 +1,4 @@
-name: Pulld Review
+name: Pull requests
 
 on:
   pull_request:
@@ -33,4 +33,8 @@ jobs:
       (github.event_name != 'issues' || (github.event.sender.type == 'User' && !(github.event.action == 'opened' && github.event.issue.user.type == 'Bot') && !contains(github.event.issue.body || '', '<!-- pulld:state:') && (github.event.action == 'opened' || (github.event.action == 'labeled' && (github.event.label.name == 'pulld:implement' || github.event.label.name == 'ready'))))) &&
       (github.event_name != 'check_run' || (github.event.action == 'rerequested' && startsWith(github.event.check_run.name || '', 'pulld')))
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
-    secrets: inherit
+    with:
+      app-id: ${{ vars.PULLD_REVIEW_APP_ID }}
+    secrets:
+      app-private-key: ${{ secrets.PULLD_REVIEW_APP_PRIVATE_KEY }}
+      PULLD_LICENSE_KEY: ${{ secrets.PULLD_LICENSE_KEY }}

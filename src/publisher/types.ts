@@ -1,5 +1,6 @@
 import type { GitHubAccess, GitHubAppAuth } from '../github-auth.ts'
 import type { GitHubRestHelper } from '../github.ts'
+import type { ReviewBranding } from '../license.ts'
 import type { ClassifierMode } from '../presets/classifier.ts'
 import type { MergeRiskPolicy } from '../presets/merge-risk.ts'
 import type { ReviewPolicy } from '../presets/policy.ts'
@@ -15,7 +16,7 @@ export const MAX_STATE_ISSUE_PAGES = 10
 const TRUSTED_AUTHOR_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
 const BUILTIN_TRUSTED_BOT_LOGINS = new Set(['github-actions[bot]'])
 
-export interface SafePublisherOptions {
+export interface SafePublisherOptions extends ReviewBranding {
   repository: string
   allowedOutputs: readonly SafeOutputType[]
   token?: string
@@ -73,10 +74,6 @@ export interface SafePublisherOptions {
   showControls?: boolean
   /** Optional accepted `@pulld` commands rendered in the review comment footer. */
   commands?: readonly string[]
-  /** Suppresses the default pulldemon attribution footer when a valid offline white-label license is active. */
-  hideBranding?: boolean
-  /** Replaces the default pulldemon attribution footer when provided by a valid offline white-label license. */
-  customFooter?: string
   /** Optional risk flag displayed in canonical PR overview headlines when zero blocking findings exist. */
   riskFlag?: ReviewRiskFlag
   /** Optional score breakdown rendered in a collapsed `<details>` block above the review comment footer. */

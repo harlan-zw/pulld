@@ -7,6 +7,7 @@ import {
   generatePulldLicenseKeyPair,
   PULLD_LICENSE_PREFIX,
   resolvePulldLicense,
+  reviewBranding,
   signPulldLicense,
   verifyPulldLicense,
 } from '../src/license.ts'
@@ -186,6 +187,42 @@ describe('offline Ed25519 license verification', () => {
 })
 
 describe('review summary attribution footer', () => {
+  const brand = { name: 'Acme & Co', logoUrl: 'https://acme.test/agent.svg', url: 'https://acme.test/review?a=1&b=2' }
+
+  it('uses one signed name, logo and link across all review states', () => {
+    const keys = generatePulldLicenseKeyPair()
+    const token = signPulldLicense({ tier: 'team', sub: 'acme', hideBranding: true, reviewBrand: brand }, keys.privateKeyPem)
+    expect(token._tag).toBe('Ok')
+    if (token._tag !== 'Ok')
+      return
+    const branding = reviewBranding(resolvePulldLicense({ envKey: token.value, publicKeyPem: keys.publicKeyPem }))
+    for (const body of [
+      renderWorkingStatusComment({ prNumber: 12, headSha: 'a'.repeat(40), ...branding }),
+      renderWorkingStatusComment({ prNumber: 12, statusText: 'Waiting', ...branding }),
+      renderCanonicalReviewComment({ prNumber: 12, findings: [], ...branding }),
+      renderLegacyReviewComment({ prNumber: 12, event: 'COMMENT', body: 'Ready.', ...branding }),
+    ]) {
+      expect(body.match(/<a href=/g)).toHaveLength(1)
+      expect(body).toContain('href="https://acme.test/review?a=1&amp;b=2"><img src="https://acme.test/agent.svg"')
+      expect(body).toContain('<strong>Acme &amp; Co</strong></a> <sub>·</sub> <sub>Automated review')
+      expect(body).not.toContain('pulld.dev')
+    }
+  })
+
+  it.each([
+    { reviewBrand: { ...brand, logoUrl: '' } },
+    { reviewBrand: { ...brand, name: ' ' } },
+    { reviewBrand: { ...brand, name: '<b>Example</b>' } },
+    { reviewBrand: { ...brand, name: '[Acme](https://other.test)' } },
+    { reviewBrand: { ...brand, url: 'https://name@acme.test' } },
+    { reviewBrand: { ...brand, url: 'http://acme.test' } },
+    { reviewBrand: { ...brand, logoUrl: 'https://acme.test/image" alt="other' } },
+    { reviewBrand: brand, customFooter: 'Other company' },
+  ])('rejects incomplete, unsafe or mixed review branding (%#)', (fields) => {
+    const signed = signPulldLicense({ tier: 'team', sub: 'acme', hideBranding: true, ...fields }, generatePulldLicenseKeyPair().privateKeyPem)
+    expect(signed).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+  })
+
   it('signs each free summary once, without advertising in inline findings', () => {
     const reviews = [
       renderWorkingStatusComment({ prNumber: 12, headSha: 'b'.repeat(40) }),
@@ -195,10 +232,11 @@ describe('review summary attribution footer', () => {
     ]
     for (const body of reviews) {
       expect(body.match(/href="https:\/\/pulld\.dev"/g)).toHaveLength(1)
-      expect(body.split('\n').at(-1)).toMatch(/mark-color\.svg.*<strong>pulldemon<\/strong>.*Automated review/)
+      expect(body.split('\n').at(-1)).toMatch(/mark-color\.svg.*<strong>Pulld<\/strong>.*Automated review/)
     }
     const inline = renderInlineFindingComment({ summary: 'Check units', proof: 'Expected cents.', severity: 'high', confidence: 90 })
     expect(inline).not.toContain('pulld.dev')
+    expect(inline).toContain('<sub>Automated review</sub>')
   })
 
   it('keeps licensed summaries free of promotion while a review is running', () => {
@@ -352,6 +390,14 @@ describe('review summary attribution footer', () => {
     })
     expect(withEnvLicense).not.toContain('pulld.dev')
     expect(withEnvLicense).toContain('<sub>Reviewed by Acme Bot</sub>')
+
+    const custom = signPulldLicense({ tier: 'team', sub: 'acme', hideBranding: true, reviewBrand: brand }, keys.privateKeyPem)
+    expect(custom._tag).toBe('Ok')
+    if (custom._tag === 'Ok') {
+      const summary = await runPlane1Publish({ licenseKey: custom.value, licensePublicKeyPem: keys.publicKeyPem })
+      expect(summary).toContain('<strong>Acme &amp; Co</strong>')
+      expect(summary).not.toContain('pulld.dev')
+    }
 
     // 2. Base-pinned .pulld.yaml licenseKey suppresses default branding when Worker secret is unset.
     const withRepoLicense = await runPlane1Publish({

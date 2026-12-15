@@ -153,6 +153,8 @@ export type {
   PulldLicenseTier,
   PulldLicenseVerification,
   ResolvedPulldLicense,
+  ReviewBrand,
+  ReviewBranding,
 } from './license.ts'
 export {
   formatLocalReviewTerminalOutput,
