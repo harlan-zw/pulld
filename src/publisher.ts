@@ -8,7 +8,7 @@ import type {
   TrustedStateAuthorOptions,
 } from './publisher/types.ts'
 import type { Result, TaskFailure } from './types.ts'
-import { containsRawProposalsPayload } from './drivers/proposals.ts'
+import { containsNestedProposals } from './drivers/proposals.ts'
 import { verifyGitCommitRangeBinaryStatus } from './git-diff.ts'
 import { createGitHubAppAuth, githubObject, parseRepositoryName } from './github-auth.ts'
 import { createGitHubRestHelper } from './github.ts'
@@ -82,7 +82,7 @@ export function validateProposalPolicy(
     })
   }
 
-  if (proposal.type === 'comment' && containsRawProposalsPayload(proposal.body)) {
+  if (containsNestedProposals(proposal)) {
     return err({
       _tag: 'Configuration',
       message: 'Comment proposal cannot contain raw pulld-proposals JSON payloads.',

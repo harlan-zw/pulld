@@ -247,16 +247,46 @@ export function containsRawProposalsPayload(text: string): boolean {
   return false
 }
 
+function commentContainsProposals(body: unknown): boolean {
+  if (typeof body !== 'string')
+    return false
+  // A declared block remains reserved even when its contents are malformed.
+  if (FENCED_PULLD_PROPOSALS_HEADER_REGEX.test(body))
+    return true
+  const objects = extractBalancedJsonObjects(body)
+  if (!objects.length)
+    return containsRawProposalsPayload(body)
+  for (const text of objects) {
+    const decoded = parseJsonSafely(text)
+    if (!isPlainObject(decoded)) {
+      if (containsRawProposalsPayload(text) || reviewSignal.test(text))
+        return true
+      continue
+    }
+    // Decode keys before inspecting the envelope. Ordinary API examples can
+    // also have a proposals array without containing Pulld output.
+    if (!Array.isArray(decoded.proposals))
+      continue
+    for (const entry of decoded.proposals) {
+      if (!isPlainObject(entry))
+        continue
+      if (typeof entry.type === 'string' && VALID_SAFE_OUTPUTS.has(entry.type as SafeOutputType))
+        return true
+      if ('findings' in entry || entry.event === 'REQUEST_CHANGES')
+        return true
+    }
+  }
+  return false
+}
+
 /** A proposal inside a comment is neither publishable text nor a reliable verdict. */
 export function containsNestedProposals(proposal: unknown): boolean {
   if (!isPlainObject(proposal))
     return false
   if (proposal.type !== 'comment' && proposal.type !== 'post_review' && proposal.type !== 'reply_review_comment')
     return false
-  const hasPayload = (body: unknown) => typeof body === 'string'
-    && (containsRawProposalsPayload(body) || /"proposals"\s*:\s*\[/.test(body))
-  return hasPayload(proposal.body) || (Array.isArray(proposal.comments)
-    && proposal.comments.some(comment => isPlainObject(comment) && hasPayload(comment.body)))
+  return commentContainsProposals(proposal.body) || (Array.isArray(proposal.comments)
+    && proposal.comments.some(comment => isPlainObject(comment) && commentContainsProposals(comment.body)))
 }
 
 // JSON.parse keeps the last value for repeated keys. Scan valid JSON before

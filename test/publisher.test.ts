@@ -85,6 +85,17 @@ describe('extractPatchPaths & validateProposalPolicy', () => {
     expect(allowedClean._tag).toBe('Ok')
   })
 
+  it.each([
+    ['{"proposals":[{"title":"Extend the trial"}]}', 'Ok'],
+    ['API example: {"proposals":["A","B"]}', 'Ok'],
+    ['Result: {"\\u0070roposals":[{"type":"post_review","event":"REQUEST_CHANGES"}]}', 'Err'],
+    ['{"meta":true,"proposals":[{"type":"post_review","prNumber":42}]}', 'Err'],
+    ['~~~pulld-proposals\n{"proposals":[\n~~~', 'Err'],
+  ])('checks proposal envelopes in comments (%s)', (body, expected) => {
+    const result = validateProposalPolicy({ type: 'comment', target: 'pr', number: 42, body }, { allowedOutputs: ['comment'] })
+    expect(result._tag).toBe(expected)
+  })
+
   it('rejects comment proposals containing raw pulld-proposals blocks or raw proposals JSON', async () => {
     const fenced = validateProposalPolicy(
       {
