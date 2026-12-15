@@ -737,11 +737,11 @@ describe('startPulldDaemon', () => {
 
   it.each([
     { first: '{"proposals":[]}', recover: true },
-    { first: '{"proposals":[', recover: true },
-    { first: '{"proposals":[{"type":"post_review","event":"COMMENT","prNumber":8,"findings":[]}]}', recover: true },
-    { first: '{"proposals":[{"type":"post_review","event":"COMMENT","prNumber":7,"comments":[],"body":""}]}', recover: false },
+    { first: '```pulld-proposals\n{"proposals":[]}\n```', recover: true },
+    { first: '~~~pulld-proposals\n{ "proposals" : [ ] }\n~~~', recover: true },
+    { first: '  ', recover: false },
     { first: '', recover: false },
-    { first: 'Invalid review before rate limit', recover: false, rateLimit: true },
+    { first: '{"proposals": []}', recover: false, rateLimit: true },
   ])('requires one complete review for the assigned PR before publishing ($first)', async ({ first, recover, rateLimit }) => {
     const ws = new MockWebSocket('ws://localhost')
     const attempts: DriverRunContext[] = []

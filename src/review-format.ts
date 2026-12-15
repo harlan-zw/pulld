@@ -62,7 +62,7 @@ const FOLLOW_UP_HEAD_REGEX = /^-\s+`(?:critical|high|medium|low)\s*·\s*\d+%`\s+
 const FOLLOW_UP_LOCATION_SUFFIX_REGEX = /\s+·\s+(\[`[^`]+`\]\(https:\/\/github\.com\/[^)]+\)|`[^`]+`\s+\(base\))$/
 const BLOCKING_HEAD_REGEX = /^\d+\.\s+\*\*([^*]+)\*\*\s+`(?:critical|high|medium|low)\s*·\s*\d+%`/
 const BLOCKING_LOCATION_PREFIX_REGEX = /^(\[`[^`]+`\]\(https:\/\/github\.com\/[^)]+\)|`[^`]+`\s+\(base\))(?:\s+·\s+(\S.*))?$/
-const STATUS_HEADLINE_REGEX = /^[⚪🟢🟠🟣]\s+\*\*/u
+const STATUS_HEADLINE_REGEX = /^[⚪🟢🟠🟣🔴]\s+\*\*/u
 const LEADING_PULLD_MARKER_REGEX = /^<!--\s*pulld:[^>]+-->$/
 const RESOLVED_HEADER_LINE_REGEX = /^🟢\s+\*\*Fixed in\b/u
 const FINDING_STATUS_LINE_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*(.*)$/u
@@ -626,7 +626,7 @@ export function extractStatusHeadline(overviewBody: string): string | undefined 
       continue
     const plain = cleanLine(
       trimmed
-        .replace(/^[⚪🟢🟠🟣]\s+/u, '')
+        .replace(/^[⚪🟢🟠🟣🔴]\s+/u, '')
         .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
         .replaceAll('**', '')
         .replaceAll('`', '')

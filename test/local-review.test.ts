@@ -305,7 +305,7 @@ describe('local-first pulld review execution and security hardening', () => {
       exec: baseGitExec('1\t0\tREADME.md\0', 'M\0README.md\0'),
     })
     expect(unstructuredRes).toMatchObject({ _tag: 'Err', error: { message: expect.stringContaining('Review incomplete') } })
-    expect(incompleteCalls).toBe(2)
+    expect(incompleteCalls).toBe(1)
 
     // 2. Local diff with zero findings and unverified CI must NOT report Ready (both stdout and markdown say Review).
     const cleanDriver: AgentDriver = {
@@ -336,7 +336,7 @@ describe('local-first pulld review execution and security hardening', () => {
         if (localAttempts.length === 1) {
           await writeFile(join(ctx.sandbox.workspaceDir, 'first-turn.txt'), 'first attempt')
           return ok({
-            finalText: '{"proposals":[{"type":"post_review","prNumber":1,"event":"COMMENT","body":"","comments":[]}]}',
+            finalText: '{"proposals":[]}',
             proposals: [],
             usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.01 },
           })
@@ -360,8 +360,8 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(localUnverified._tag).toBe('Ok')
     expect(localAttempts).toHaveLength(2)
     expect(localAttempts[1]!.sandbox.workspaceDir).not.toBe(localAttempts[0]!.sandbox.workspaceDir)
-    expect(localAttempts[1]!.userPrompt).toContain('Include a findings array')
-    expect(localAttempts[1]!.userPrompt).not.toContain('"comments":[]')
+    expect(localAttempts[1]!.userPrompt).toContain('Include the findings array')
+    expect(localAttempts[1]!.userPrompt).not.toContain('"proposals":[]')
     if (localUnverified._tag === 'Ok') {
       expect(localUnverified.value.usage).toEqual({ inputTokens: 22, outputTokens: 12, costUsd: 0.03 })
       expect(localUnverified.value.ciStatus).toBe('missing')
@@ -2721,6 +2721,12 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'metadata before proposals', rejection: null },
     { format: 'missing closing fence', rejection: null },
     { format: 'incomplete envelope after prose', rejection: null },
+    { format: 'plain feedback', rejection: null },
+    { format: 'feedback before empty envelope', rejection: null },
+    { format: 'feedback after empty envelope', rejection: null },
+    { format: 'metadata', rejection: null },
+    { format: 'unknown review field', rejection: null },
+    { format: 'truncated array', rejection: null },
   ] as const)('never retries conflicting or rejected reviews ($format, $rejection)', async ({ format, rejection }) => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-dup-proposals-'))
     tempDirs.push(dir)
@@ -2769,6 +2775,20 @@ describe('local-first pulld review execution and security hardening', () => {
         const clean = proposals.slice(0, 1)
         if (attempts === 1) {
           const blocking = proposals[1]!
+          const feedback = 'A maintainer must decide whether to change the fee.'
+          const empty = '```pulld-proposals\n{"proposals":[]}\n```'
+          if (format === 'plain feedback')
+            return ok({ finalText: feedback, proposals: [] })
+          if (format === 'feedback before empty envelope')
+            return ok({ finalText: `${feedback}\n${empty}`, proposals: [] })
+          if (format === 'feedback after empty envelope')
+            return ok({ finalText: `${empty}\n${feedback}`, proposals: [] })
+          if (format === 'metadata')
+            return ok({ finalText: JSON.stringify({ proposals: [], decision: feedback }), proposals: [] })
+          if (format === 'unknown review field')
+            return ok({ finalText: JSON.stringify({ proposals: [{ type: 'post_review', event: 'COMMENT', prNumber: 1, body: '', comments: [], decision: feedback }] }), proposals: [] })
+          if (format === 'truncated array')
+            return ok({ finalText: '{"proposals":[', proposals: [] })
           if (format === 'conflicting driver')
             return ok({ finalText: JSON.stringify({ proposals: [blocking] }), proposals: clean })
           if (format === 'partial classification') {

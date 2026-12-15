@@ -6419,7 +6419,7 @@ describe('pulld action v1', () => {
     }
   })
 
-  it.each(['Ready', 'Blocked', 'Changes needed', 'Dismissal recommended'])('preserves %s on ignored files without waking the daemon', async (verdict) => {
+  it.each(['Ready', 'Blocked', 'Changes needed', 'Dismissal recommended', 'Review incomplete'])('preserves %s on ignored files without waking the daemon', async (verdict) => {
     const repoDir = await mkdtemp(join(tmpdir(), 'pulld-noop-artifact-'))
     tempDirs.push(repoDir)
 
@@ -6481,7 +6481,14 @@ describe('pulld action v1', () => {
         return new Response(JSON.stringify([{
           id: 9101,
           user: { login: 'github-actions[bot]' },
-          body: `<!-- pulld:overview:pr-91 -->\n<!-- pulld:reviewed-sha:${reviewedSha} -->\n${verdict === 'Ready' ? '🟢' : '🟠'} **${verdict}** · V65\n\n<sub>pulld automated review</sub>`,
+          body: [
+            '<!-- pulld:overview:pr-91 -->',
+            `<!-- pulld:reviewed-sha:${reviewedSha} -->`,
+            verdict === 'Review incomplete'
+              ? '🔴 **Review incomplete** · Check the job log.\n\n<sub>Previous: Blocked · changes requested</sub>'
+              : `${verdict === 'Ready' ? '🟢' : '🟠'} **${verdict}** · V65`,
+            '<sub>pulld automated review</sub>',
+          ].join('\n'),
         }]), { status: 200 })
       }
       if (method === 'GET' && url.includes('/pulls/91/comments'))

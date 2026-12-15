@@ -13,55 +13,46 @@ type ReviewResponse
   = | { _tag: 'Complete', review: Review, proposals: SafeOutputProposal[] }
     | { _tag: 'Incomplete' | 'Rejected', reason: string, proposals: SafeOutputProposal[] }
 
-// Do not reinterpret scores or classification here. Only an empty placeholder is safe to replace.
-function isEmptyReview(review: Review): boolean {
-  const { type: _type, prNumber: _prNumber, event, body, comments, findings, ...metadata } = review
-  return event === 'COMMENT' && !body.trim() && comments.length === 0
-    && !findings?.length && Object.keys(metadata).length === 0
+// A retry replaces the entire answer. Require positive evidence that it was empty.
+function isEmptyResponse(turn: DriverTurnResult): boolean {
+  if (turn.proposals.some(proposal => proposal.type !== 'report_harness_issue'))
+    return false
+  const text = turn.finalText.trim()
+  if (!text)
+    return true
+  const fence = /^(`{3,}|~{3,})[ \t]*(?:(?:pulld-proposals|json)[ \t]*)?\r?\n([\s\S]*?)\r?\n\1$/i.exec(text)
+  // Match the entire envelope so duplicate keys, prose and other fields cannot be dropped.
+  return /^\{\s*"proposals"\s*:\s*\[\s*\]\s*\}$/.test(fence?.[2]?.trim() ?? text)
 }
 
 function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowComments: boolean): ReviewResponse {
   let proposals = turn.proposals.filter(p => p.type === 'post_review' || p.type === 'report_harness_issue' || (allowComments && p.type === 'comment'))
-  let reason = 'Return one post_review proposal. An empty proposals array cannot complete the review.'
   // Local branches have no GitHub number. Some providers emit zero as a placeholder.
   const text = localBranch ? turn.finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${prNumber}`) : turn.finalText
   if (!proposals.some(p => p.type === 'post_review')) {
     const parsed = parseProposalsFromText(text, allowComments ? ['post_review', 'comment'] : ['post_review'])
-    if (parsed._tag === 'Malformed') {
-      reason = 'Use valid JSON inside a pulld-proposals fence.'
-    }
-    else {
-      // Only send fixed review schema diagnostics back to the provider. Never echo raw output.
-      reason = parsed.rejectedReasons?.find(r => /^(?:post_review |Review (?:finding|comment) |Each review finding |Invalid review comment)/.test(r)) ?? reason
-      if (parsed._tag === 'Extracted') {
-        const supplied = new Set(proposals.map(p => p.type))
-        proposals.push(...parsed.proposals.filter(p => !supplied.has(p.type)))
-      }
+    if (parsed._tag === 'Extracted') {
+      const supplied = new Set(proposals.map(p => p.type))
+      proposals.push(...parsed.proposals.filter(p => !supplied.has(p.type)))
     }
   }
   if (localBranch)
     proposals = proposals.map(p => p.type === 'post_review' && p.prNumber === 0 ? { ...p, prNumber } : p)
   const reviews = proposals.filter(p => p.type === 'post_review')
   const review = reviews[0]
+  if (!review && isEmptyResponse(turn))
+    return { _tag: 'Incomplete', reason: 'Return one post_review proposal. An empty proposals array cannot complete the review.', proposals }
+  if (!review || review.prNumber !== prNumber || !Array.isArray(review.findings))
+    return { _tag: 'Rejected', reason: 'Expected one structured review for this PR with a findings array. Inspect the partial answer.', proposals }
   const candidates = reviewCandidates(text)
   if (candidates === null)
     return { _tag: 'Rejected', reason: 'The structured review was cut off or malformed. Inspect the review before continuing.', proposals }
   // Drivers may have scrubbed the typed proposal already. Compare both after the same normalization.
-  const candidate = candidates.reviews[0]
-  const conflicting = candidate && (!review || !isDeepStrictEqual(scrubProposal(candidate), scrubProposal(review)))
-  if (reviews.length > 1 || candidates.reviews.length > 1 || conflicting)
+  const candidate = candidates[0]
+  const conflicting = candidate && !isDeepStrictEqual(scrubProposal(candidate), scrubProposal(review))
+  if (reviews.length > 1 || candidates.length > 1 || conflicting)
     return { _tag: 'Rejected', reason: 'Return exactly one structured review using post_review.', proposals }
-  if (review && review.prNumber === prNumber && Array.isArray(review.findings))
-    return { _tag: 'Complete', review, proposals }
-  // Consult all output here, including comments omitted by the workflow allowlist.
-  const hasFeedback = candidates.hasFeedback || turn.proposals.some(p => p.type !== 'post_review' && p.type !== 'report_harness_issue')
-  if (hasFeedback || (review && !isEmptyReview(review)))
-    return { _tag: 'Rejected', reason: 'The incomplete structured review contains feedback. Inspect it before continuing.', proposals }
-  if (!review)
-    return { _tag: 'Incomplete', reason, proposals }
-  if (review.prNumber !== prNumber)
-    return { _tag: 'Incomplete', reason: `Set prNumber to ${prNumber}.`, proposals }
-  return { _tag: 'Incomplete', reason: 'Include a findings array. Use [] for a clean review.', proposals }
+  return { _tag: 'Complete', review, proposals }
 }
 
 export function mergeUsage(prev: Usage | undefined, next: Usage | undefined): Usage | undefined {

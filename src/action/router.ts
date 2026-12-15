@@ -316,7 +316,7 @@ export function extractEffectivePreviousHeadline(overviewBody: string): string |
   const headline = extractStatusHeadline(overviewBody)
   if (!headline)
     return undefined
-  if (/^(?:Reviewing|Waiting|Skipped|Error)\b/i.test(headline)) {
+  if (/^(?:Reviewing|Waiting|Skipped|Error|Review incomplete|Security pass incomplete)\b/i.test(headline)) {
     const prevMatch = PREVIOUS_HEADLINE_SUB_REGEX.exec(overviewBody)
     return prevMatch?.[1]?.trim() || undefined
   }
