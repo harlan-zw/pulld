@@ -113,6 +113,11 @@ Push a second change and check that Pulld updates the same review summary.
 
 The workflow encrypts the snapshot before upload and allows only `post_review` output.
 It skips forks, drafts, issue events, commands, patches and monitors.
+
+GitHub Actions posts the review. Keep App signing keys out of generated pull request workflows.
+If you switch publishers, start on a new pull request. Each publisher updates only its own summary.
+Earlier summaries stay in the conversation as history.
+
 For other workflows, see [Run Pulld in GitHub Actions](github-ci-bridge.md).
 
 Reviews are free. An optional one-time key removes the promotional link and keeps the automated review disclosure.

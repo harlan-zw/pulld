@@ -127,7 +127,7 @@ export function buildWorkflowTemplate(): string {
 # Set PULLD_RELAY_URL once as an organization or repository variable.
 # Customize review behavior in .pulld.yaml without editing this file.
 
-name: Pulld
+name: Pull requests
 
 on:
   pull_request:
@@ -155,6 +155,7 @@ permissions:
 
 jobs:
   pulld:
+    name: review
     if: >-
       (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && ((github.event.action != 'closed' && !github.event.pull_request.draft) || (github.event.action == 'closed' && github.event.pull_request.merged == true)))) &&
       (github.event_name != 'issue_comment' || (github.event.sender.type == 'User' && ((github.event.action == 'created' && !contains(github.event.comment.body || '', '<!-- pulld:') && (contains(github.event.comment.body || '', '@pulld') || (vars.PULLD_BOT_HANDLE != '' && contains(github.event.comment.body || '', format('@{0}', vars.PULLD_BOT_HANDLE))) || (vars.PULLD_BOT_HANDLE == '' && vars.PULLD_APP_ID != '' && contains(github.event.comment.body || '', '@')))) || (github.event.action == 'edited' && contains(github.event.comment.body || '', '<!-- pulld:action:') && contains(github.event.changes.body.from || '', '<!-- pulld:action:') && contains(github.event.comment.body || '', '[x]'))))) &&
@@ -169,7 +170,7 @@ jobs:
 `
 }
 
-const REVIEW_ONLY_WORKFLOW = `name: Pulld
+const REVIEW_ONLY_WORKFLOW = `name: Pull requests
 
 on:
   pull_request:

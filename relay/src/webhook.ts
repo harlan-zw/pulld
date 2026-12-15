@@ -22,7 +22,7 @@ import {
 } from '../../src/advisory/index.ts'
 import { createGitHubAppAuth, githubHttpFailure, githubId, githubObject, parseRepositoryName, readGitHubJson } from '../../src/github-auth.ts'
 import { createGitHubRestHelper } from '../../src/github.ts'
-import { resolvePulldLicense } from '../../src/license.ts'
+import { resolvePulldLicense, reviewBranding } from '../../src/license.ts'
 import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
 import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
@@ -42,7 +42,7 @@ import {
   publishReplyReviewComment,
   publishUpdatePr,
 } from '../../src/publisher/review.ts'
-import { formatIdempotencyMarker, isTrustedBotAuthor } from '../../src/publisher/types.ts'
+import { formatIdempotencyMarker, isReviewAuthor } from '../../src/publisher/types.ts'
 import { loadEffectiveRepoPulldConfigFromReader, PULLD_CONFIG_FILENAME } from '../../src/repo-policy.ts'
 import {
   extractReviewedBaseRef,
@@ -2107,8 +2107,7 @@ export async function publishWebhookJobOutputs(options: {
     repository: options.record.repo,
     allowedOutputs: [...allowedSet],
     appAuth: options.appAuth,
-    ...(resolvedLicense.valid ? { hideBranding: true } : {}),
-    ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
+    ...reviewBranding(resolvedLicense),
     ...(privateDetails.length > 0 ? { privateDetails } : {}),
     ...(allowedTargetNumbers.length > 0 ? { allowedTargetNumbers } : {}),
     ...(options.record.baseRef ? { baseRef: options.record.baseRef, baseRefIsLiteralBranch: true } : {}),
@@ -2869,8 +2868,8 @@ export async function handleCheckSuiteCompletedWebhook(options: {
         .find(item =>
           item !== null
           && typeof item.body === 'string'
-          && item.body.includes(marker)
-          && isTrustedBotAuthor(item, trustOptions),
+          && item.body.trimStart().startsWith(marker)
+          && isReviewAuthor(item, trustOptions),
         )
       const overviewBody = typeof overview?.body === 'string' ? overview.body : ''
       if (overviewBody) {

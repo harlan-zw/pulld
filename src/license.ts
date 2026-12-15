@@ -18,13 +18,24 @@ export const DEFAULT_PULLD_LICENSE_PUBLIC_KEY_PEM = [
 
 export type PulldLicenseTier = 'pro' | 'team'
 
-export interface PulldLicensePayload {
+export interface ReviewBrand {
+  name: string
+  logoUrl: string
+  url: string
+}
+
+export interface ReviewBranding {
+  hideBranding?: boolean
+  customFooter?: string
+  reviewBrand?: ReviewBrand
+}
+
+export interface PulldLicensePayload extends ReviewBranding {
   tier: PulldLicenseTier
   sub: string
   /** Optional Unix epoch expiration timestamp in seconds. */
   exp?: number
   hideBranding: true
-  customFooter?: string
 }
 
 export type PulldLicenseErrorReason
@@ -48,6 +59,38 @@ export interface ResolvedPulldLicense {
   payload?: PulldLicensePayload
   reason?: PulldLicenseErrorReason
   source?: 'env' | 'repo' | 'profile'
+}
+
+/** Keep the license subject and expiry out of review output. */
+export function reviewBranding(license: ResolvedPulldLicense): ReviewBranding {
+  if (!license.valid || !license.payload)
+    return {}
+  const { customFooter, reviewBrand } = license.payload
+  return {
+    hideBranding: true,
+    ...(customFooter ? { customFooter } : {}),
+    ...(reviewBrand ? { reviewBrand } : {}),
+  }
+}
+
+function isBrandUrl(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length > 400 || !value.startsWith('https://') || /[\p{C}\s"<>\\]/u.test(value))
+    return false
+  try {
+    const url = new URL(value)
+    return !url.username && !url.password
+  }
+  catch {
+    return false
+  }
+}
+
+export function isReviewBrand(value: unknown): value is ReviewBrand {
+  return isPlainObject(value)
+    && typeof value.name === 'string'
+    && /^[\p{L}\p{N}][\p{L}\p{N}\p{M} .&'’+-]{0,59}$/u.test(value.name)
+    && isBrandUrl(value.url)
+    && isBrandUrl(value.logoUrl)
 }
 
 export interface PulldLicenseKeyPair {
@@ -122,12 +165,23 @@ function parseLicensePayloadObject(raw: unknown): Result<PulldLicensePayload, Pu
     customFooter = raw.customFooter.trim()
   }
 
+  let reviewBrand: ReviewBrand | undefined
+  if (raw.reviewBrand !== undefined) {
+    if (customFooter)
+      return licenseErr('invalid_payload', 'Use either reviewBrand or customFooter in your license.')
+    if (!isReviewBrand(raw.reviewBrand))
+      return licenseErr('invalid_payload', 'Set a plain name, an HTTPS logoUrl and an HTTPS url for reviewBrand.')
+    const { name, logoUrl, url } = raw.reviewBrand
+    reviewBrand = { name, logoUrl, url }
+  }
+
   return ok({
     tier: tier as PulldLicenseTier,
     sub: sub.trim(),
     ...(exp !== undefined ? { exp } : {}),
     hideBranding: true,
     ...(customFooter !== undefined ? { customFooter } : {}),
+    ...(reviewBrand ? { reviewBrand } : {}),
   })
 }
 

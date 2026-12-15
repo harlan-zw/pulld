@@ -28,6 +28,7 @@ import { err, ok } from '../types.ts'
 import { isAuthorizedExistingPatchPr } from './patch.ts'
 import {
   decorateBody,
+  isReviewAuthor,
   isTrustedBotAuthor,
   MAX_STATE_ISSUE_PAGES,
   normalizeBaseBranch,
@@ -227,7 +228,7 @@ export async function publishPostReview(
             && githubId(item.id)
             && typeof item.body === 'string'
             && item.body.trimStart().startsWith(overviewMarker)
-            && isTrustedBotAuthor(item, trustOptions),
+            && isReviewAuthor(item, trustOptions),
           ) ?? undefined
         return existingOverview === undefined
       },
@@ -288,6 +289,7 @@ export async function publishPostReview(
         ...(options.commands ? { commands: options.commands } : {}),
         ...(options.hideBranding === true ? { hideBranding: true } : {}),
         ...(options.customFooter ? { customFooter: options.customFooter } : {}),
+        ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
         ...(previousFixedSummaries ? { previousFixedSummaries } : {}),
         showControls: options.showControls ?? true,
         ...(dismissed ? { dismissedFingerprints: dismissed } : {}),
@@ -317,6 +319,7 @@ export async function publishPostReview(
         ...(options.commands ? { commands: options.commands } : {}),
         ...(options.hideBranding === true ? { hideBranding: true } : {}),
         ...(options.customFooter ? { customFooter: options.customFooter } : {}),
+        ...(options.reviewBrand ? { reviewBrand: options.reviewBrand } : {}),
         ...(hasRepairLineage(effectiveRepairLineage) ? { repairLineage: effectiveRepairLineage } : {}),
       })
 
@@ -570,7 +573,7 @@ export async function publishPostReview(
       if (!firstComment || typeof firstComment.body !== 'string')
         continue
       const authorLogin = normalizeGraphqlAuthorLogin(githubObject(firstComment.author))
-      if (!authorLogin || !isTrustedBotAuthor({ user: { login: authorLogin } }, trustOptions))
+      if (!authorLogin || !isReviewAuthor({ user: { login: authorLogin } }, trustOptions))
         continue
       const threadFingerprints = extractFindingFingerprints(firstComment.body)
       if (threadFingerprints.length === 0 || threadFingerprints.some(fp => activeFingerprints.has(fp)))

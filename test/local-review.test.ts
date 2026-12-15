@@ -194,7 +194,7 @@ describe('local-first pulld review execution and security hardening', () => {
     const text = stdout.join('')
     expect(text).toContain('Blocked (main..HEAD)')
     expect(text).toContain('Token expiry is not checked')
-    expect(text).toContain('Reviewed locally via pulldemon')
+    expect(text).toContain('Reviewed locally via Pulld')
   })
 
   const baseGitExec = (numstatZ: string, nameStatusZ: string) => async (cmd: string, args: readonly string[]) => {
@@ -619,7 +619,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(postedBody).toContain(`<!-- pulld:reviewed-base-sha:${BASE_SHA} -->`)
     expect(postedBody).not.toContain('ghp_1234567890abcdefghijklmnop')
     expect(postedBody).not.toContain('deadbeef')
-    expect(postedBody).toContain('<strong>pulldemon</strong>')
+    expect(postedBody).toContain('<strong>Pulld</strong>')
 
     // 1b. When required branch context is missing or unreadable, withhold Ready (ciStatus pending/missing -> Review).
     requiredContextMode = 'missing_required'
@@ -1926,7 +1926,7 @@ describe('local-first pulld review execution and security hardening', () => {
     const outText = stdout.join('')
     expect(outText).toContain('Ready (acme/app#93)')
     expect(outText).toContain('Acme Custom Footer')
-    expect(outText).not.toContain('Reviewed locally via pulldemon')
+    expect(outText).not.toContain('Reviewed locally via Pulld')
   })
 
   it('reuses the test-merge CI gate (merge_commit_sha) before printing or posting Ready', async () => {

@@ -111,7 +111,7 @@ import { parseGitHubCommand } from './github-commands.ts'
 import { createGitHubRestHelper } from './github.ts'
 import { classifyDeterministicIntentDelta } from './intent-delta.ts'
 import { detectCheckedControls } from './interactive-controls.ts'
-import { licenseWarning, resolvePulldLicense } from './license.ts'
+import { licenseWarning, resolvePulldLicense, reviewBranding } from './license.ts'
 import {
   checkPrConformance,
   DISCLOSURE_LINE_PATTERN,
@@ -2742,9 +2742,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const warning = licenseWarning(resolvedLicense)
   if (warning && !options.isSecurityPass)
     log(`[pulld] ${warning}`)
-  const branding = resolvedLicense.valid
-    ? { hideBranding: true, ...(resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}) }
-    : {}
+  const branding = reviewBranding(resolvedLicense)
 
   // Load prior review state and publish the initial review status.
   let lastReviewedSha: string | undefined

@@ -1,3 +1,4 @@
+import type { ReviewBrand, ReviewBranding } from './license.ts'
 import type {
   ReviewCommentItem,
   ReviewFindingProposal,
@@ -8,6 +9,7 @@ import type {
 } from './protocol.ts'
 import { createHash } from 'node:crypto'
 import { formatActionCheckbox } from './interactive-controls.ts'
+import { isReviewBrand } from './license.ts'
 import {
   hasAdvisoryFindingRisk,
   isBlockingFinding,
@@ -133,7 +135,7 @@ export interface RepairLineageState {
   priorBlockingFingerprints: string[]
 }
 
-export interface CanonicalReviewInput {
+export interface CanonicalReviewInput extends ReviewBranding {
   repository?: string
   headSha?: string
   reviewedBaseSha?: string
@@ -158,10 +160,6 @@ export interface CanonicalReviewInput {
   policyUrl?: string
   disclosure?: string
   commands?: readonly string[]
-  /** Suppresses the default pulldemon attribution line when a valid white-label license is active. */
-  hideBranding?: boolean
-  /** Replaces the default pulldemon attribution line when provided by a valid white-label license. */
-  customFooter?: string
   previousFixedSummaries?: readonly string[]
   showControls?: boolean
   dismissedFingerprints?: ReadonlySet<string>
@@ -171,7 +169,7 @@ export interface CanonicalReviewInput {
   omitReviewedShaMarker?: boolean
 }
 
-export interface LegacyReviewInput {
+export interface LegacyReviewInput extends ReviewBranding {
   repository?: string
   headSha?: string
   reviewedBaseSha?: string
@@ -186,10 +184,6 @@ export interface LegacyReviewInput {
   policyUrl?: string
   disclosure?: string
   commands?: readonly string[]
-  /** Suppresses the default pulldemon attribution line when a valid white-label license is active. */
-  hideBranding?: boolean
-  /** Replaces the default pulldemon attribution line when provided by a valid white-label license. */
-  customFooter?: string
   riskFlag?: ReviewRiskFlag
   repairLineage?: RepairLineageState
   /** Omit the `pulld:reviewed-sha` marker so unverified reviews cannot be reused to skip later runs. */
@@ -682,30 +676,35 @@ function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
   return trimmed
 }
 
-export const DEFAULT_ATTRIBUTION_FOOTER = '<a href="https://pulld.dev"><img src="https://pulld.dev/brand/mark-color.svg" width="18" height="18" alt="" align="absmiddle"> <strong>pulldemon</strong></a>'
+function brandLink(brand: ReviewBrand): string {
+  const escape = (value: string) => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+  return `<a href="${escape(brand.url)}"><img src="${escape(brand.logoUrl)}" width="18" height="18" alt="" align="absmiddle"> <strong>${escape(brand.name)}</strong></a>`
+}
 
-export interface AttributionFooterOptions {
-  hideBranding?: boolean
-  customFooter?: string
+export const DEFAULT_ATTRIBUTION_FOOTER = brandLink({ name: 'Pulld', logoUrl: 'https://pulld.dev/brand/mark-color.svg', url: 'https://pulld.dev' })
+
+export interface AttributionFooterOptions extends ReviewBranding {
   disclosure?: string
 }
 
 /** Formats the single-line attribution footer for PR review summaries, respecting offline white-label licenses. */
 export function formatAttributionFooter(options: AttributionFooterOptions = {}): string {
+  if (options.hideBranding && isReviewBrand(options.reviewBrand))
+    return brandLink(options.reviewBrand)
   const custom = cleanDisclosureText(options.customFooter)
   if (custom.length > 0)
     return `<sub>${custom}</sub>`
   if (options.hideBranding === true)
     return ''
   const existingDisclosure = options.disclosure?.toLowerCase() ?? ''
-  if (existingDisclosure.includes('pulld.dev') || existingDisclosure.includes('pulldemon'))
+  if (/\bpulld(?:emon)?\b/.test(existingDisclosure))
     return ''
   return DEFAULT_ATTRIBUTION_FOOTER
 }
 
 /** Single subtle `<sub>` footer line at the bottom of a review comment or card. */
 export function formatReviewFooter(options: ReviewFooterOptions = {}): string {
-  const base = cleanDisclosureText(options.disclosure) || 'pulld automated review'
+  const base = cleanDisclosureText(options.disclosure) || 'Automated review'
   const parts: string[] = [base]
   const backend = options.backend ? cleanLine(options.backend).replaceAll('`', '') : ''
   const model = options.model ? cleanLine(options.model).replaceAll('`', '') : ''
@@ -736,10 +735,10 @@ export function formatReviewFooter(options: ReviewFooterOptions = {}): string {
 /** Keep promotion on the one updated summary. Inline findings carry only the disclosure. */
 function formatSummaryFooter(input: ReviewFooterOptions & AttributionFooterOptions): string {
   const attribution = formatAttributionFooter(input)
-  const disclosure = formatReviewFooter({ ...input, disclosure: cleanDisclosureText(input.disclosure) || 'Automated review' })
+  const disclosure = formatReviewFooter(input)
   if (!attribution)
     return disclosure
-  return attribution === DEFAULT_ATTRIBUTION_FOOTER
+  return attribution.startsWith('<a ')
     ? `${attribution} <sub>·</sub> ${disclosure}`
     : `${disclosure}\n${attribution}`
 }
@@ -1103,6 +1102,7 @@ export function renderWorkingStatusComment(input: WorkingReviewComment): string 
     formatSummaryFooter({
       ...(input.hideBranding ? { hideBranding: true } : {}),
       ...(input.customFooter ? { customFooter: input.customFooter } : {}),
+      ...(input.reviewBrand ? { reviewBrand: input.reviewBrand } : {}),
       ...('statusText' in input && runUrl ? { runUrl } : {}),
       ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
       ...(input.disclosure ? { disclosure: input.disclosure } : {}),

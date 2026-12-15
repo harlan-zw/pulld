@@ -26,6 +26,7 @@ import {
   isTrustedStateAuthor,
   MAX_STATE_ISSUE_PAGES,
 } from '../publisher.ts'
+import { isReviewAuthor } from '../publisher/types.ts'
 import {
   extractDismissedFingerprints,
   extractFindingFingerprints,
@@ -578,7 +579,7 @@ export async function inspectBotPrComments(
           if (!item || !githubId(item.id) || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
             continue
           botCommentBodies.push(item.body)
-          if (overview === null && item.body.trimStart().startsWith(overviewMarker))
+          if (overview === null && isReviewAuthor(item, trustOptions) && item.body.trimStart().startsWith(overviewMarker))
             overview = { id: item.id, body: item.body }
         }
       },

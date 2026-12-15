@@ -1,26 +1,63 @@
-name: Pulld Commands
+name: Pulld Review
 
 on:
   pull_request_target:
-    types: [labeled]
-
-concurrency:
-  group: pulld-commands-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
-  id-token: write
+  pull-requests: read
   checks: read
   statuses: read
+  id-token: write
+
+concurrency:
+  group: pulld-app-${{ github.event.pull_request.number }}-${{ github.event.action == 'labeled' && github.event.label.name || 'head' }}
+  cancel-in-progress: true
 
 jobs:
-  command:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open' && github.event.label.name == 'pulld:review' && github.event.sender.type == 'User'
-    uses: harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0
-    secrets:
-      PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
-      PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}
-      PULLD_LICENSE_KEY: ${{ secrets.PULLD_LICENSE_KEY }}
+  pulld:
+    if: >-
+      vars.PULLD_REVIEW_APP_ID != '' && !github.event.pull_request.draft &&
+      ((github.event.action != 'labeled' && github.event.pull_request.head.repo.full_name == github.repository) ||
+       (github.event.action == 'labeled' && github.event.label.name == 'pulld:review' && github.event.sender.type == 'User'))
+    environment: pulld-review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # The protected job never checks out or executes the pull request.
+      - name: Verify the current pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RELAY: ${{ vars.PULLD_RELAY_URL }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test -n "$HEAD_REPO"
+          test -n "$RELAY"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+            jq -e --arg head "$HEAD_SHA" --arg repo "$HEAD_REPO" '
+              .state == "open" and (.draft | not) and .base.ref == "main"
+              and .head.repo.full_name == $repo and .head.sha == $head
+            ' >/dev/null
+      - name: Require the protected publisher
+        env:
+          APP_KEY: ${{ secrets.PULLD_REVIEW_APP_PRIVATE_KEY }}
+          APP_ID: ${{ vars.PULLD_REVIEW_APP_ID }}
+        run: |
+          test -n "$APP_KEY" && [[ "$APP_ID" =~ ^[1-9][0-9]*$ ]]
+      - name: Review the diff as Pulld Review
+        uses: harlan-zw/pulld@v0
+        with:
+          relay-url: ${{ vars.PULLD_RELAY_URL }}
+          trust-tier: untrusted
+          allowed-outputs: post_review
+          skip-snapshot: 'true'
+          app-id: ${{ vars.PULLD_REVIEW_APP_ID }}
+          app-private-key: ${{ secrets.PULLD_REVIEW_APP_PRIVATE_KEY }}
+          ai-policy-url: ${{ vars.PULLD_AI_POLICY_URL }}
+          license-key: ${{ secrets.PULLD_LICENSE_KEY }}

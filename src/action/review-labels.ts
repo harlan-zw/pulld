@@ -1,7 +1,7 @@
 import type { GitHubRestHelper } from '../github.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import { githubObject } from '../github-auth.ts'
-import { isTrustedBotAuthor } from '../publisher.ts'
+import { isReviewAuthor } from '../publisher/types.ts'
 import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, extractStatusHeadline, formatOverviewMarker } from '../review-format.ts'
 import { computeHeadCiAssessment, extractLabelNames, isBlockingReviewHeadline } from './router.ts'
 import { fetchHeadCiEvidence, fetchRequiredContexts } from './state.ts'
@@ -69,7 +69,7 @@ export function createReviewLabels(target: ReviewTarget) {
       return
     }
     const comment = githubObject(res.value.data)
-    if (comment && isTrustedBotAuthor(comment, target.trust) && typeof comment.body === 'string'
+    if (comment && isReviewAuthor(comment, target.trust) && typeof comment.body === 'string'
       && comment.body.trimStart().startsWith(formatOverviewMarker(prNumber))) {
       return comment.body
     }

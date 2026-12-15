@@ -24,6 +24,33 @@ afterEach(async () => {
   }
 })
 
+describe('repository reviews', () => {
+  it('separates pull request code from the App publisher', async () => {
+    const load = async (file: string) => parseYaml(await readFile(join(REPO_ROOT, '.github', 'workflows', file), 'utf8'))
+    const automation = await load('pulld-review.yml')
+    const publisher = await load('pulld-commands.yml')
+    expect(automation.jobs.review.secrets).toEqual({ PULLD_LICENSE_KEY: `\${{ secrets.PULLD_LICENSE_KEY }}` })
+    expect(publisher.on).toEqual({
+      pull_request_target: {
+        branches: ['main'],
+        types: expect.arrayContaining(['opened', 'synchronize', 'reopened', 'ready_for_review', 'labeled']),
+      },
+    })
+    expect(publisher.permissions.contents).toBe('read')
+    expect(publisher.jobs.pulld.environment).toBe('pulld-review')
+    const actions = publisher.jobs.pulld.steps.filter((step: { uses?: string }) => step.uses)
+    expect(actions).toEqual([expect.objectContaining({
+      uses: 'harlan-zw/pulld@v0',
+      with: expect.objectContaining({
+        'trust-tier': 'untrusted',
+        'skip-snapshot': 'true',
+        'allowed-outputs': 'post_review',
+        'app-private-key': `\${{ secrets.PULLD_REVIEW_APP_PRIVATE_KEY }}`,
+      }),
+    })])
+  })
+})
+
 describe('review-only onboarding', () => {
   const repo = 'alice/demo'
   const relayUrl = 'https://relay.pulld.dev'
@@ -87,6 +114,9 @@ describe('review-only onboarding', () => {
     expect(plan.plannedFiles.map(file => file.relativePath)).toEqual([join('.github', 'workflows', 'pulld.yml')])
     expect(existsSync(join(dir, '.github'))).toBe(false)
     const workflow = parseYaml(plan.plannedFiles[0]!.content)
+    expect(workflow.name).toBe('Pull requests')
+    expect(workflow.jobs.pulld.name ?? 'pulld').toBe('pulld')
+    expect(plan.plannedFiles[0]!.content).not.toContain('PRIVATE_KEY')
     expect(workflow.on).toEqual({ pull_request: { types: ['opened', 'synchronize', 'reopened', 'ready_for_review'] } })
     expect(workflow.permissions.contents).toBe('read')
     expect(workflow.permissions.issues).toBeUndefined()

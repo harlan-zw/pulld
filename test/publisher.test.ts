@@ -895,7 +895,9 @@ describe('createSafeOutputsPublisher', () => {
           author_association: 'NONE',
           user: { login: 'random-attacker' },
         }
-        const list = store.trustedOverview ? [attackerComment, store.trustedOverview] : [attackerComment]
+        const oldSummary = { ...attackerComment, id: 9002, user: { login: 'github-actions[bot]' } }
+        const previousApp = { ...attackerComment, id: 9003, user: { login: 'previous-app[bot]' } }
+        const list = [attackerComment, oldSummary, previousApp, ...(store.trustedOverview ? [store.trustedOverview] : [])]
         return new Response(JSON.stringify(list), { status: 200 })
       }
       if (method === 'POST' && url.pathname.endsWith('/issues/47/comments')) {
