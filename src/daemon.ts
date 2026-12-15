@@ -47,7 +47,6 @@ import {
   clampToolDescriptorsForTrustTier,
   DAEMON_SUPERSEDED_CLOSE_CODE,
   inferBackendFromModel,
-  isReadOnlyReview,
   isValidToolName,
   MAX_SNAPSHOT_BYTES,
   MAX_TOOL_ARGS_BYTES,
@@ -57,6 +56,7 @@ import {
   parseToolResultFrame,
   PROTOCOL_VERSION,
   RELAY_CAPABILITY_ROUND_READY,
+  requiresReviewVerdict,
 } from './protocol.ts'
 import { captureWorkspaceDiff, DOCKER_GUEST_AGENT_CONFIG_DIR, prepareJobSandbox, removeDockerContainer } from './sandbox.ts'
 import { redactSecrets, scrubProposal, truncateOutput } from './scrubber.ts'
@@ -1963,7 +1963,9 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const seenVerifyFailureSignatures = new Map<string, number>()
       const priorVerifyFailures: PriorVerifyFailure[] = []
       let reviewRetried = false
-      const readOnlyReview = isReadOnlyReview(job.trigger, clampedOutputs)
+      // All reviews need a verdict. Only repeat a turn with read-only outputs.
+      const readOnlyReview = requiresReviewVerdict(job.trigger, clampedOutputs)
+        && clampedOutputs.every(type => type === 'post_review' || type === 'comment' || type === 'report_harness_issue')
       const runFirstTurn = (driver: AgentDriver) => {
         const context = makeContext(round, activeModel)
         if (readOnlyReview && job.repo.prNumber !== undefined) {

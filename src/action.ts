@@ -134,7 +134,6 @@ import { createProgressProjector, DEFAULT_PROGRESS_MIN_INTERVAL_MS } from './pro
 import {
   clampAllowedOutputsForTrustTier,
   clampAllowedToolsForTrustTier,
-  isReadOnlyReview,
   isValidGitBranchRef,
   isValidStateKey,
   isValidToolName,
@@ -145,6 +144,7 @@ import {
   MAX_VERIFY_OUTPUT_CHARS,
   normalizeStateKey,
   parseRelayToClientFrame,
+  requiresReviewVerdict,
   VALID_BACKENDS,
   VALID_MODEL_TIERS,
   VALID_SAFE_OUTPUTS,
@@ -4585,7 +4585,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   let finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'
   // The relay may narrow permissions. It cannot remove the requested review requirement.
-  const requiresReview = isReadOnlyReview(trigger, jobSpec.allowedOutputs) || isReadOnlyReview(trigger, allowedOutputs)
+  const requiresReview = requiresReviewVerdict(trigger, jobSpec.allowedOutputs)
 
   // Older daemons can emit multiple passes. Require evidence from each before consolidation.
   if (requiresReview && finalStatus === 'succeeded' && !options.dryRun && !options.isSecurityPass) {

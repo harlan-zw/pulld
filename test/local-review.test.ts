@@ -2652,6 +2652,9 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'truncated finding', rejection: null },
     { format: 'truncated with clean', rejection: null },
     { format: 'truncated after clean', rejection: null },
+    { format: 'metadata before proposals', rejection: null },
+    { format: 'missing closing fence', rejection: null },
+    { format: 'incomplete envelope after prose', rejection: null },
   ] as const)('never retries conflicting or rejected reviews ($format, $rejection)', async ({ format, rejection }) => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-dup-proposals-'))
     tempDirs.push(dir)
@@ -2710,6 +2713,12 @@ describe('local-first pulld review execution and security hardening', () => {
             return ok({ finalText: JSON.stringify({ proposals: [{ ...clean[0], ...data }] }), proposals: [] })
           }
           const partial = JSON.stringify({ proposals: [{ ...blocking, event: 'COMMENT' }] }).slice(0, -3)
+          if (format === 'metadata before proposals')
+            return ok({ finalText: partial.replace('{', '{"version":1,'), proposals: [] })
+          if (format === 'missing closing fence')
+            return ok({ finalText: ['```pulld-proposals', JSON.stringify(blocking).slice(0, -1)].join('\n'), proposals: [] })
+          if (format === 'incomplete envelope after prose')
+            return ok({ finalText: `Review:\n${partial.replace('{', '{"version":1,')}`, proposals: [] })
           if (format === 'truncated')
             return ok({ finalText: partial, proposals: [] })
           if (format === 'truncated finding')

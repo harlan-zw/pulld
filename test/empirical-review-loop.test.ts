@@ -3064,7 +3064,7 @@ describe('incomplete required security pass fails closed', () => {
     expect(completedCheckRuns.length).toBeGreaterThan(0)
     const finalCheck = completedCheckRuns.at(-1)
     expect(finalCheck?.conclusion).toBe('failure')
-    expect(finalCheck?.title).toBe('Security pass incomplete')
+    expect(finalCheck?.title).toBe('Review incomplete')
   })
 
   it('fails check run and preserves prior findings without resolving threads when the dedicated security pass fails', async () => {

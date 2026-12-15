@@ -820,7 +820,7 @@ describe('startPulldDaemon', () => {
         if (scenario === 'prose' || scenario === 'backticks') {
           const body = scenario === 'backticks' ? 'The sample uses ``` for Markdown.' : ''
           const review = { type: 'post_review', prNumber: 7, event: 'COMMENT', body, findings: [] }
-          const preamble = scenario === 'prose' ? 'The schema uses "type": "post_review" and {"value": 5}.' : ''
+          const preamble = scenario === 'prose' ? 'The schema uses {"value": 5} and "type": "post_review".' : ''
           const finalText = [preamble, '```pulld-proposals', JSON.stringify({ proposals: [review] }), '```'].join('\n')
           return ok({ finalText, proposals: [] })
         }

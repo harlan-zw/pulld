@@ -429,11 +429,16 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
     const unparsed: string[] = []
     for (const candidate of whole ? [block] : extractBalancedJsonObjects(block)) {
       const envelope = whole ?? parseProposalsJsonWithRecovery(candidate)
-      if (!envelope)
-        continue
       const start = block.indexOf(candidate, cursor)
       unparsed.push(block.slice(cursor, start))
       cursor = start + candidate.length
+      if (!envelope) {
+        // Keep plain JSON examples separate from the surrounding prose.
+        const object = parseJsonSafely(candidate)
+        if (!isPlainObject(object) || 'proposals' in object || object.type === 'post_review')
+          unparsed.push(candidate)
+        continue
+      }
       for (const proposal of envelope.proposals) {
         if (!isPlainObject(proposal) || proposal.type !== 'post_review')
           continue
@@ -446,8 +451,14 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
     // A truncated answer can contain a complete finding before its closing
     // delimiters go missing. Only retry an empty envelope or unstructured text.
     unparsed.push(block.slice(cursor))
-    if (unparsed.some(part => /\{\s*"proposals"\s*:\s*\[\s*\{/.test(part) || (block !== outside && /"type"\s*:\s*"post_review"/.test(part))))
-      return null
+    for (const part of unparsed) {
+      const start = part.indexOf('{')
+      if (start < 0)
+        continue
+      const payload = part.slice(start)
+      if (/"proposals"\s*:\s*\[\s*\{/.test(payload) || /"type"\s*:\s*"post_review"/.test(payload))
+        return null
+    }
   }
   return reviews
 }

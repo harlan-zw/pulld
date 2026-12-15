@@ -115,8 +115,30 @@ function makeRelayFetch() {
 }
 
 describe('pulld action v1', () => {
-  it.each(['empty', 'unstructured', 'different PR', 'failed', 'diagnostic', 'mixed empty', 'mixed failed', 'mixed comment', 'mixed narrowed'] as const)('fails an incomplete review-only run (%s) and keeps the previous SHA', async (scenario) => {
+  it.each([
+    'empty',
+    'unstructured',
+    'different PR',
+    'failed',
+    'diagnostic',
+    'mixed empty',
+    'mixed failed',
+    'mixed comment',
+    'mixed narrowed',
+    'mixed replies',
+    'mixed labels',
+    'mixed merge',
+    'mixed patch',
+    'mixed update',
+  ] as const)('fails an incomplete PR review (%s) and keeps the previous SHA', async (scenario) => {
     const mixed = scenario.startsWith('mixed')
+    const extra = new Map<string, SafeOutputProposal['type']>([
+      ['mixed replies', 'reply_review_comment'],
+      ['mixed labels', 'set_labels'],
+      ['mixed merge', 'enable_auto_merge'],
+      ['mixed patch', 'propose_patch'],
+      ['mixed update', 'update_pr'],
+    ]).get(scenario)
     let conclusion: string | undefined
     const relay = makeRelayFetch()
     const headSha = 'a'.repeat(40)
@@ -130,8 +152,8 @@ describe('pulld action v1', () => {
       prNumber: 42,
       prompt: 'Review PR #42.',
       eventName: 'pull_request',
-      trustTier: 'untrusted',
-      allowedOutputs: mixed ? ['post_review', 'comment'] : ['post_review'],
+      trustTier: extra && extra !== 'reply_review_comment' ? 'trusted' : 'untrusted',
+      allowedOutputs: mixed ? ['post_review', 'comment', ...(extra ? [extra] : [])] : ['post_review'],
       ...(mixed
         ? {
             appAuth: {
