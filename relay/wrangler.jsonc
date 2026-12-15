@@ -21,7 +21,9 @@
   "env": {
     "managed": {
       "name": "pulld-relay",
-      "vars": {},
+      "vars": {
+        "PULLD_OIDC_REVIEW_WORKFLOW_REF": "harlan-zw/pulld/.github/workflows/pulld-commands.yml@refs/heads/main"
+      },
       "durable_objects": {
         "bindings": [{ "name": "BRIDGE_RELAY", "class_name": "BridgeRelay" }]
       },

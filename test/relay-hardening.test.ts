@@ -472,11 +472,15 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     const modulePath: string = '../relay/src/public.ts'
     const { GitHubVerifier } = await import(modulePath) as { GitHubVerifier: new (ctx: unknown, env: unknown) => object }
     const verifier = new GitHubVerifier({}, service.env)
-    const register = async (event: string, sha = headSha, owner = 'harlan-zw', apiUrl?: string, visibility = 'public') => {
+    const reviewRef = 'harlan-zw/app/.github/workflows/pulld-commands.yml@refs/heads/main'
+    const reusable = 'harlan-zw/pulld/.github/workflows/pulld.yml@refs/tags/v0'
+    const register = async (event: string, sha = headSha, owner = 'harlan-zw', apiUrl?: string, visibility = 'public', overrides = {}) => {
       const relay = await createDoHarness({
         PULLD_OIDC_JWKS_URL: jwksUrl,
         PULLD_GITHUB_API_URL: apiUrl,
         GITHUB_VERIFIER: verifier,
+        PULLD_OIDC_ALLOWED_WORKFLOW_REFS: reusable,
+        PULLD_OIDC_REVIEW_WORKFLOW_REF: reviewRef,
       })
       const now = Math.floor(Date.now() / 1000)
       const jwt = await signJwt(key.privateKey, { alg: 'RS256', kid: key.kid }, {
@@ -487,6 +491,10 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         repository_owner: owner,
         repository_owner_id: '5326365',
         repository_visibility: visibility,
+        workflow_ref: reviewRef,
+        environment: 'pulld-review',
+        ...(event === 'pull_request' ? { job_workflow_ref: reusable } : {}),
+        ...overrides,
         actor: owner,
         event_name: event,
         ref: event === 'pull_request' ? 'refs/pull/42/merge' : 'refs/heads/main',
@@ -502,6 +510,13 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       })
     }
 
+    for (const overrides of [
+      { workflow_ref: reviewRef.replace('heads/main', 'heads/feature') },
+      { job_workflow_ref: reviewRef.replace('commands', 'other') },
+      { environment: 'other' },
+    ]) {
+      expect((await register('pull_request_target', headSha, 'harlan-zw', undefined, 'public', overrides)).status).toBe(403)
+    }
     expect((await register('pull_request_target')).status).toBe(201)
     expect((await register('pull_request')).status).toBe(201)
     expect((await register('pull_request_target', merge)).status).toBe(403)

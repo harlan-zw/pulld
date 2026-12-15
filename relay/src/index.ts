@@ -106,6 +106,7 @@ export interface Env extends LicenseWebhookEnvLike {
   PULLD_OIDC_ALLOWED_OWNERS?: string
   PULLD_OIDC_ALLOWED_REPOS?: string
   PULLD_OIDC_ALLOWED_WORKFLOW_REFS?: string
+  PULLD_OIDC_REVIEW_WORKFLOW_REF?: string
   PULLD_OIDC_ALLOWED_TRUSTED_ACTORS?: string
   PULLD_OIDC_AUDIENCE?: string
   PULLD_OIDC_ISSUER?: string
@@ -1772,6 +1773,7 @@ export class BridgeRelay extends DurableObject<Env> {
       ...(this.env.PULLD_OIDC_ALLOWED_REPOS ? { allowedRepos: this.env.PULLD_OIDC_ALLOWED_REPOS } : {}),
       ...(allowAnyOwner ? { allowAnyOwner: true } : {}),
       ...(this.env.PULLD_OIDC_ALLOWED_WORKFLOW_REFS ? { allowedWorkflowRefs: this.env.PULLD_OIDC_ALLOWED_WORKFLOW_REFS } : {}),
+      ...(!allowAnyOwner && this.env.PULLD_OIDC_REVIEW_WORKFLOW_REF ? { reviewWorkflowRef: this.env.PULLD_OIDC_REVIEW_WORKFLOW_REF } : {}),
       ...(this.env.PULLD_OIDC_ALLOWED_TRUSTED_ACTORS ? { allowedTrustedActors: this.env.PULLD_OIDC_ALLOWED_TRUSTED_ACTORS } : {}),
       ...(this.env.PULLD_OIDC_AUDIENCE ? { audience: this.env.PULLD_OIDC_AUDIENCE } : {}),
       ...(this.env.PULLD_OIDC_ISSUER ? { issuer: this.env.PULLD_OIDC_ISSUER } : {}),
