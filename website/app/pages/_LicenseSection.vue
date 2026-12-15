@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { liveCheckoutUrl } from '~/checkout'
+import { liveCheckoutUrl } from '../../../relay/src/license-offer'
 
 const section = useTemplateRef<HTMLElement>('section')
 const visible = useElementVisibility(section)

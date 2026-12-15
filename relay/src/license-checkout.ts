@@ -1,12 +1,8 @@
+import type { Checkout } from './license-offer.ts'
 import type { LicenseWebhookEnvLike } from './license-webhook.ts'
 import { isPlainObject } from '../../src/types.ts'
+import { isPaymentLink } from './license-offer.ts'
 import { isLicenseWebhookEnabled, licenseProducts, parseDeliveryUrl, stripeLicenseMode, stripeRead } from './license-webhook.ts'
-
-interface Checkout {
-  url: string
-  currency: string
-  unitAmount: number
-}
 
 async function lookupPaymentLink(env: LicenseWebhookEnvLike): Promise<Checkout | null> {
   const id = env.PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID?.trim()
@@ -24,8 +20,7 @@ async function lookupPaymentLink(env: LicenseWebhookEnvLike): Promise<Checkout |
     return null
   const link = await stripeRead(`payment_links/${id}?expand[]=line_items&expand[]=optional_items`, key, globalThis.fetch)
   if (!isPlainObject(link) || link.id !== id || link.active !== true || link.livemode !== (mode === 'live')
-    || link.allow_promotion_codes !== false || typeof link.url !== 'string'
-    || !(mode === 'live' ? /^https:\/\/buy\.stripe\.com\/[a-z0-9]+$/i : /^https:\/\/buy\.stripe\.com\/test_[a-z0-9]+$/i).test(link.url)) {
+    || link.allow_promotion_codes !== false || !isPaymentLink(link.url, mode)) {
     return null
   }
   if (link.optional_items !== null && !(Array.isArray(link.optional_items) && link.optional_items.length === 0))

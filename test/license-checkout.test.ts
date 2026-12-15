@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { liveCheckoutUrl } from '../website/app/checkout.ts'
+import { liveCheckoutUrl } from '../relay/src/license-offer.ts'
 
 describe('license card', () => {
   const checkout = { url: 'https://buy.stripe.com/abc123', currency: 'usd', unitAmount: 4900 }
