@@ -797,12 +797,16 @@ describe('startPulldDaemon', () => {
     const mixed = scenario === 'with comments'
     const recover = mixed || scenario === 'recovered'
     let attempts = 0
+    const priorWrites: boolean[] = []
     const driver: AgentDriver = {
       id: 'claude',
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
-      run: async () => {
+      run: async (context) => {
         attempts++
+        const marker = join(context.sandbox.workspaceDir, 'discarded-turn.txt')
+        priorWrites.push(existsSync(marker))
         if (attempts === 1) {
+          await writeFile(marker, 'first response')
           return ok({
             finalText: '',
             proposals: [
@@ -845,6 +849,7 @@ describe('startPulldDaemon', () => {
       const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
       const proposals = events.flatMap(e => e.type === 'job.proposal' ? [e.proposal] : [])
       expect(attempts).toBe(scenario === 'budget' ? 1 : 2)
+      expect(priorWrites).toEqual(scenario === 'budget' ? [false] : [false, false])
       expect(proposals.map(p => p.type)).toEqual(['report_harness_issue', ...(recover ? ['post_review'] : []), ...(mixed ? ['comment'] : [])])
       expect(JSON.stringify(proposals)).not.toContain('private-fixture-dir')
       expect(JSON.stringify(proposals)).not.toContain('Discard this partial answer')

@@ -800,7 +800,7 @@ export async function verifyMergeCommitSecondParentPublic(options: {
       })
       if (failure._tag === 'Capacity' && failure.retryAt)
         return { _tag: 'Retry', retryAfterSec: Math.ceil((Date.parse(failure.retryAt) - now) / 1000) }
-      if (failure._tag === 'Transient' || (res.status === 404 && path === 'commits'))
+      if (failure._tag === 'Transient' || (res.status === 404 && path === 'commits' && options.allowSecondaryRead !== false))
         continue
       return { _tag: 'Unaccessible' }
     }

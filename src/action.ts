@@ -4580,7 +4580,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const assembledProposals: SafeOutputProposal[] = [...nonPatchProposals]
   if (patchVerified && verifiedPatchProposals.length > 0)
     assembledProposals.push(...verifiedPatchProposals)
-  const finalProposals = deduplicateFinalProposals(assembledProposals)
+  let finalProposals = deduplicateFinalProposals(assembledProposals)
 
   let finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'
 
@@ -4590,7 +4590,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (!reviews.length || reviews.some(review => review.prNumber !== effectivePrNumber || !Array.isArray(review.findings))) {
       finalStatus = 'failed'
       terminalMessage = 'Review incomplete. The daemon did not return a structured review for this pull request.'
-      finalProposals.length = 0
     }
   }
 
@@ -4677,6 +4676,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(cleanDetails ? { details: cleanDetails } : {}),
     }
   })
+
+  if (reviewOnly && finalStatus === 'failed')
+    finalProposals = reportedHarnessIssues
 
   const securityPassRequired = trigger === 'pr_review'
     && pendingSecurityPass !== undefined

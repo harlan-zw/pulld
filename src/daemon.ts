@@ -1835,7 +1835,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         }
       }
 
-      const sandboxResult = await prepareJobSandbox({
+      const prepareSandbox = () => prepareJobSandbox({
         job,
         profile: effectiveProfile,
         ...(snapshotArchive ? { snapshotArchive } : {}),
@@ -1847,6 +1847,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
         onContainerScheduled: recordScheduledContainer,
       })
+      const sandboxResult = await prepareSandbox()
       if (entry.cancelled) {
         if (sandboxResult._tag === 'Ok')
           sandbox = sandboxResult.value
@@ -1969,6 +1970,24 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         if (readOnlyReview && job.repo.prNumber !== undefined) {
           return runReviewTurn(driver, context, job.repo.prNumber, {
             onRetry: () => { reviewRetried = true },
+            freshContext: async () => {
+              const fresh = await prepareSandbox()
+              if (fresh._tag === 'Err')
+                return fresh
+              // The job can finish while a replacement workspace is being extracted.
+              if (context.signal.aborted) {
+                await cleanupSandboxWithRetry(fresh.value, job.id, 'after cancelled retry')
+                return err({ _tag: 'Permanent', message: 'Review cancelled before retry.' })
+              }
+              const previous = sandbox
+              sandbox = fresh.value
+              entry.workspaceDir = sandbox.paths.workspaceDir
+              entry.stopContainers = sandbox.stopContainers
+              if (previous)
+                await cleanupSandboxWithRetry(previous, job.id, 'before review retry')
+              systemPrompt = await buildJobSystemPrompt(fresh.value.paths.agentConfigDir, fresh.value.sandboxBackend)
+              return ok(makeContext(round, activeModel))
+            },
             onDiscard: async (diagnostics) => {
               const emitted = await processAndEmitProposals(diagnostics, round)
               return emitted._tag === 'Err' ? emitted : ok(undefined)
@@ -2015,18 +2034,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
                   finishWithStatus('failed', `Job timed out after ${job.limits.timeoutSec}s.`, totalUsage)
                   return
                 }
-                const freshSandboxResult = await prepareJobSandbox({
-                  job,
-                  profile: effectiveProfile,
-                  ...(snapshotArchive ? { snapshotArchive } : {}),
-                  ...(options.bwrapAvailable !== undefined ? { bwrapAvailable: options.bwrapAvailable } : {}),
-                  ...(options.sandboxBackend !== undefined ? { sandboxBackend: options.sandboxBackend } : {}),
-                  ...(options.dockerImage !== undefined ? { dockerImage: options.dockerImage } : {}),
-                  ...(options.requireSandbox !== undefined ? { requireSandbox: options.requireSandbox } : {}),
-                  ...(options.env !== undefined ? { hostEnv: options.env } : {}),
-                  ...(options.removeContainer !== undefined ? { removeContainer: options.removeContainer } : {}),
-                  onContainerScheduled: recordScheduledContainer,
-                })
+                const freshSandboxResult = await prepareSandbox()
                 if (entry.cancelled) {
                   if (freshSandboxResult._tag === 'Ok')
                     sandbox = freshSandboxResult.value

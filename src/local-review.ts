@@ -1,6 +1,6 @@
 import type { HeadCheckRunInput, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './action/router.ts'
 import type { ReviewTurn } from './drivers/review.ts'
-import type { AgentDriver } from './drivers/types.ts'
+import type { AgentDriver, DriverRunContext } from './drivers/types.ts'
 import type { OnboardExecFn } from './onboard.ts'
 import type { ClassifierMode, ClassifierPolicyDecision } from './presets/classifier.ts'
 import type { MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
@@ -16,6 +16,7 @@ import type {
 } from './protocol.ts'
 import type { PolicyFileReader } from './repo-policy.ts'
 import type { ReviewRiskFlag } from './review-format.ts'
+import type { PreparedSandbox } from './sandbox.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
@@ -1924,36 +1925,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     snapshotArchive = minimal.value
   }
 
-  const sandboxRes = await prepareJobSandbox({
-    job: jobSpec,
-    profile: {
-      ...profile,
-      mcps: {},
-      repoMcps: {},
-    },
-    snapshotArchive,
-    sandboxBackend: sandbox.value,
-    requireSandbox: options.unsafeNoSandbox !== true,
-  })
-  if (sandboxRes._tag === 'Err')
-    return sandboxRes
-
-  // Ensure zero credential files (such as *.pem, *.key, id_rsa, .env*, .npmrc) survive snapshot extraction.
-  await stripSensitiveCredentialFilesFromDir(sandboxRes.value.workspaceDir)
-
-  // Require verified OS filesystem isolation for untrusted local reviews unless explicitly bypassed.
-  if (!sandboxRes.value.paths.wrapCommand && options.unsafeNoSandbox !== true) {
-    await sandboxRes.value.cleanup().catch(() => {
-      // Best-effort temp sandbox cleanup.
-    })
-    return err({
-      _tag: 'Configuration',
-      message: 'The sandbox did not provide a local review command wrapper.',
-    })
-  }
-
-  // Keep provider login credentials completely outside the sandbox filesystem (matching src/daemon.ts and FORBIDDEN_HOST_SUFFIXES).
-  const effectiveSandboxPaths = sandboxRes.value.paths
+  const sandboxes: PreparedSandbox[] = []
 
   const abortController = new AbortController()
   const effectiveSignal = options.signal
@@ -1968,20 +1940,45 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       ...(finding.fix !== undefined ? { fix: neutralizeGitHubMarkdown(finding.fix, { mode: 'pr-body' }) } : {}),
     }))
 
-  const runPass = (job: JobSpec, round: number) => runReviewTurn(selectedDriver, {
-    job,
-    trustTier: 'untrusted',
-    round,
-    ...(effectiveModel ? { model: effectiveModel } : {}),
-    systemPrompt: buildDriverSystemPrompt(job),
-    userPrompt: job.prompt,
-    sandbox: effectiveSandboxPaths,
-    signal: effectiveSignal,
-    onEvent: (event) => {
-      if (event.type === 'agent.log')
-        options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
-    },
-  }, driverPrNumber, { localBranch: isLocalBranchReview })
+  const runPass = async (job: JobSpec, round: number): Promise<Result<ReviewTurn>> => {
+    const freshContext = async (): Promise<Result<DriverRunContext>> => {
+      const prepared = await prepareJobSandbox({
+        job,
+        profile: { ...profile, mcps: {}, repoMcps: {} },
+        snapshotArchive,
+        sandboxBackend: sandbox.value,
+        requireSandbox: options.unsafeNoSandbox !== true,
+      })
+      if (prepared._tag === 'Err')
+        return prepared
+      sandboxes.push(prepared.value)
+      await stripSensitiveCredentialFilesFromDir(prepared.value.workspaceDir)
+      if (!prepared.value.paths.wrapCommand && options.unsafeNoSandbox !== true) {
+        return err({
+          _tag: 'Configuration',
+          message: 'The sandbox did not provide a local review command wrapper.',
+        })
+      }
+      return ok({
+        job,
+        trustTier: 'untrusted',
+        round,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        systemPrompt: buildDriverSystemPrompt(job),
+        userPrompt: job.prompt,
+        sandbox: prepared.value.paths,
+        signal: effectiveSignal,
+        onEvent: (event) => {
+          if (event.type === 'agent.log')
+            options.onLog?.(`[pulld] ${event.stream}: ${event.summary}`)
+        },
+      })
+    }
+    const initial = await freshContext()
+    if (initial._tag === 'Err')
+      return initial
+    return runReviewTurn(selectedDriver, initial.value, driverPrNumber, { localBranch: isLocalBranchReview, freshContext })
+  }
 
   let rawPostReview: ReviewTurn['review']
   let usage: Usage | undefined
@@ -1992,7 +1989,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   try {
     const turnResult = await runPass(jobSpec, 1)
     if (turnResult._tag === 'Err') {
-      if (turnResult.error._tag === 'Authorization' && sandboxRes.value.paths.wrapCommand) {
+      if (turnResult.error._tag === 'Authorization' && sandboxes.at(-1)?.paths.wrapCommand) {
         return err({
           _tag: 'Authorization',
           message: `${turnResult.error.message} Sandboxed local reviews keep host CLI credential files outside the sandbox.`,
@@ -2045,9 +2042,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     }
   }
   finally {
-    await sandboxRes.value.cleanup().catch(() => {
-      // Best-effort temp sandbox cleanup.
-    })
+    for (const prepared of sandboxes) {
+      await prepared.cleanup().catch((error: unknown) => {
+        options.onLog?.(`[pulld] Review sandbox cleanup failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    }
   }
 
   const scrubbedProposal = scrubProposal(rawPostReview, { privateDetails }) as Extract<SafeOutputProposal, { type: 'post_review' }>

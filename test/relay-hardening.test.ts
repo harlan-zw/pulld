@@ -5295,6 +5295,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     const forgedHeadSha = '3'.repeat(40)
     const publicMergeSha = '8'.repeat(40)
     const privateMergeSha = '9'.repeat(40)
+    let publicFailure: 'timeout' | 'oversize' | 'rate-limit' | undefined
+    let privateStatus = 404
 
     const signOidc = async (claims: Record<string, unknown>): Promise<string> => {
       const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url')
@@ -5319,13 +5321,24 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         })
       }
       if (url.pathname.endsWith(`/commits/${publicMergeSha}`)) {
+        if (publicFailure === 'timeout')
+          throw new DOMException('GitHub timed out', 'TimeoutError')
+        if (publicFailure === 'oversize') {
+          return Response.json({
+            sha: publicMergeSha,
+            parents: [{ sha: baseSha }, { sha: realPrHeadSha }],
+            diff: 'a'.repeat(8 * 1024 * 1024),
+          })
+        }
+        if (publicFailure === 'rate-limit')
+          return new Response(null, { status: 403, headers: { 'retry-after': '90' } })
         return new Response(JSON.stringify({
           sha: publicMergeSha,
           parents: [{ sha: baseSha }, { sha: realPrHeadSha }],
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       if (url.pathname.endsWith(`/commits/${privateMergeSha}`))
-        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
+        return new Response(null, { status: privateStatus })
       return new Response('not found', { status: 404 })
     })
 
@@ -5369,7 +5382,21 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     expect(matchedRes.status).toBe(201)
 
-    // Private repo (404 without App token) or Cloudflare egress IP rate-limit (403) on a standalone
+    for (const failure of ['timeout', 'oversize', 'rate-limit'] as const) {
+      publicFailure = failure
+      const retry = await h.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: { 'authorization': `Bearer ${publicJwt}`, 'content-type': 'application/json' },
+        body: JSON.stringify(makeJobSpec({
+          id: `job-r8-${failure}`,
+          repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 128, headSha: forgedHeadSha },
+        })),
+      })
+      expect(retry.status, failure).toBe(502)
+      expect(retry.headers.get('retry-after')).toBe(failure === 'rate-limit' ? '90' : '5')
+    }
+
+    // Private repo (404 or 403 without App access) on a standalone
     // single-tenant allowlisted relay: signed OIDC `refs/pull/<N>/merge` + 40-char `sha` is accepted (201),
     // while explicit parent mismatch (tested above) and multi-tenant / App-configured relays still fail closed (403).
     const privateJwt = await signOidc({
@@ -5382,15 +5409,17 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       sha: privateMergeSha,
       run_id: '811',
     })
-    const privateDiffRes = await h.fetch('/v1/jobs', {
-      method: 'POST',
-      headers: { 'authorization': `Bearer ${privateJwt}`, 'content-type': 'application/json' },
-      body: JSON.stringify(makeJobSpec({
-        id: 'job-r8-private-standalone-allow',
-        repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 129, headSha: realPrHeadSha },
-      })),
-    })
-    expect(privateDiffRes.status).toBe(201)
+    for (privateStatus of [403, 404]) {
+      const privateDiffRes = await h.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: { 'authorization': `Bearer ${privateJwt}`, 'content-type': 'application/json' },
+        body: JSON.stringify(makeJobSpec({
+          id: `job-r8-private-standalone-allow-${privateStatus}`,
+          repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 129, headSha: realPrHeadSha },
+        })),
+      })
+      expect(privateDiffRes.status).toBe(201)
+    }
 
     // Wrong PR number in OIDC ref still fails closed (403) even when commit lookup is 404.
     const privateWrongRefRes = await h.fetch('/v1/jobs', {

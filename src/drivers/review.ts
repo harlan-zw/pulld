@@ -2,7 +2,7 @@ import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts'
 import { err, ok } from '../types.ts'
-import { parseProposalsFromText } from './proposals.ts'
+import { parseProposalsFromText, reviewCandidates } from './proposals.ts'
 
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 export type ReviewTurn = DriverTurnResult & { review: Review }
@@ -10,6 +10,13 @@ export type ReviewTurn = DriverTurnResult & { review: Review }
 type ReviewResponse
   = | { _tag: 'Complete', review: Review, proposals: SafeOutputProposal[] }
     | { _tag: 'Incomplete' | 'Rejected', reason: string, proposals: SafeOutputProposal[] }
+
+function hasEvidence(review: Record<string, unknown>): boolean {
+  return review.event === 'REQUEST_CHANGES' || review.worth === 0 || review.value === 0
+    || review.visionFit === 'Misaligned' || review.scopeFit === 'WrongPremise'
+    || (Array.isArray(review.findings) && review.findings.length > 0)
+    || (Array.isArray(review.comments) && review.comments.length > 0)
+}
 
 function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowComments: boolean): ReviewResponse {
   let proposals = turn.proposals.filter(p => p.type === 'post_review' || p.type === 'report_harness_issue' || (allowComments && p.type === 'comment'))
@@ -34,21 +41,20 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
     proposals = proposals.map(p => p.type === 'post_review' && p.prNumber === 0 ? { ...p, prNumber } : p)
   const reviews = proposals.filter(p => p.type === 'post_review')
   const review = reviews[0]
+  const candidates = reviewCandidates(turn.finalText)
+  // A fresh answer could silently replace a blocker in one of the conflicting verdicts.
+  if (reviews.length > 1 || candidates.length > 1)
+    return { _tag: 'Rejected', reason: 'Return exactly one structured review using post_review.', proposals }
+  if (review && review.prNumber === prNumber && Array.isArray(review.findings))
+    return { _tag: 'Complete', review, proposals }
+  // An unrelated field can invalidate an entire proposal, including genuine findings.
+  if (candidates.some(hasEvidence) || (review && hasEvidence(review)))
+    return { _tag: 'Rejected', reason: 'The incomplete structured review contains findings or a rejection. Inspect the review before continuing.', proposals }
   if (!review)
     return { _tag: 'Incomplete', reason, proposals }
-  // A fresh answer could silently replace a blocker in one of the conflicting verdicts.
-  if (reviews.length > 1)
-    return { _tag: 'Rejected', reason: 'Return exactly one structured review using post_review.', proposals }
   if (review.prNumber !== prNumber)
     return { _tag: 'Incomplete', reason: `Set prNumber to ${prNumber}.`, proposals }
-  if (!Array.isArray(review.findings)) {
-    if (review.event === 'REQUEST_CHANGES' || review.worth === 0 || review.value === 0
-      || review.visionFit === 'Misaligned' || review.scopeFit === 'WrongPremise') {
-      return { _tag: 'Rejected', reason: 'The structured review rejected this change but omitted findings.', proposals }
-    }
-    return { _tag: 'Incomplete', reason: 'Include a findings array. Use [] for a clean review.', proposals }
-  }
-  return { _tag: 'Complete', review, proposals }
+  return { _tag: 'Incomplete', reason: 'Include a findings array. Use [] for a clean review.', proposals }
 }
 
 export function mergeUsage(prev: Usage | undefined, next: Usage | undefined): Usage | undefined {
@@ -74,10 +80,11 @@ export async function runReviewTurn(
   context: DriverRunContext,
   prNumber: number,
   options: {
+    freshContext: () => Promise<Result<DriverRunContext>>
     localBranch?: boolean
     onRetry?: () => void
     onDiscard?: (proposals: SafeOutputProposal[]) => Promise<Result<void>>
-  } = {},
+  },
 ): Promise<Result<ReviewTurn>> {
   let usage: Usage | undefined
   let correction: string | undefined
@@ -108,6 +115,12 @@ export async function runReviewTurn(
       })
     }
     options.onRetry?.()
+    const fresh = await options.freshContext()
+    if (fresh._tag === 'Err')
+      return err({ ...fresh.error, ...(usage ? { usage } : {}) })
+    if (context.signal.aborted || fresh.value.signal.aborted)
+      return err({ _tag: 'Permanent', message: 'Review cancelled before retry.', ...(usage ? { usage } : {}) })
+    context = fresh.value
     context.onEvent({ type: 'agent.log', stream: 'system', summary: `Retrying the review once. ${response.reason}` })
     correction = [
       `Your previous response failed validation. ${response.reason}`,

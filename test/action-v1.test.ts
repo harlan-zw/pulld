@@ -115,7 +115,7 @@ function makeRelayFetch() {
 }
 
 describe('pulld action v1', () => {
-  it.each(['empty', 'unstructured', 'different PR', 'failed'] as const)('fails an incomplete review-only run (%s) and keeps the previous SHA', async (scenario) => {
+  it.each(['empty', 'unstructured', 'different PR', 'failed', 'diagnostic'] as const)('fails an incomplete review-only run (%s) and keeps the previous SHA', async (scenario) => {
     const relay = makeRelayFetch()
     const headSha = 'a'.repeat(40)
     const previousSha = 'b'.repeat(40)
@@ -135,6 +135,7 @@ describe('pulld action v1', () => {
       githubToken: 'gh-token',
       skipSnapshot: true,
       dedicatedSecurityPass: false,
+      privateDetails: ['private-fixture-dir'],
       onLog: () => {},
       fetch: async (input, init) => {
         const url = new URL(String(input))
@@ -156,6 +157,19 @@ describe('pulld action v1', () => {
         queueMicrotask(() => {
           sock.open()
           const jobId = relay.getJobId()
+          if (scenario === 'diagnostic') {
+            sock.receive({
+              _tag: 'RelayEvent',
+              event: {
+                seq: 1,
+                ts: 1,
+                jobId,
+                type: 'job.proposal',
+                round: 1,
+                proposal: { type: 'report_harness_issue', category: 'sandbox', summary: 'Missing tool in private-fixture-dir' },
+              },
+            })
+          }
           if (scenario === 'unstructured' || scenario === 'different PR') {
             sock.receive({
               _tag: 'RelayEvent',
@@ -182,6 +196,10 @@ describe('pulld action v1', () => {
     })
     expect(result, result._tag === 'Err' ? result.error.message : undefined).toMatchObject({ _tag: 'Ok', value: { status: 'failed', shouldFail: true, published: [] } })
     expect(body).toContain('Review incomplete')
+    if (scenario === 'diagnostic') {
+      expect(result).toMatchObject({ value: { proposals: [{ type: 'report_harness_issue', summary: expect.stringContaining('Missing tool') }] } })
+      expect(JSON.stringify(result)).not.toContain('private-fixture-dir')
+    }
     expect(body).toContain('Re-run the workflow')
     expect(body).toContain(`pulld:reviewed-sha:${previousSha}`)
     expect(body).not.toContain(`pulld:reviewed-sha:${headSha}`)

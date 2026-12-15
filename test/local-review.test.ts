@@ -291,12 +291,14 @@ describe('local-first pulld review execution and security hardening', () => {
       run: async (ctx) => {
         localAttempts.push(ctx)
         if (localAttempts.length === 1) {
+          await writeFile(join(ctx.sandbox.workspaceDir, 'first-turn.txt'), 'first attempt')
           return ok({
             finalText: '{"proposals":[{"type":"post_review","prNumber":1,"event":"COMMENT","findings":"bad"}]}',
             proposals: [],
             usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.01 },
           })
         }
+        expect(existsSync(join(ctx.sandbox.workspaceDir, 'first-turn.txt'))).toBe(false)
         const result = await cleanDriver.run(ctx)
         if (result._tag === 'Err')
           return result
@@ -314,6 +316,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
     expect(localUnverified._tag).toBe('Ok')
     expect(localAttempts).toHaveLength(2)
+    expect(localAttempts[1]!.sandbox.workspaceDir).not.toBe(localAttempts[0]!.sandbox.workspaceDir)
     expect(localAttempts[1]!.userPrompt).toContain('findings must be an array')
     expect(localAttempts[1]!.userPrompt).not.toContain('"findings":"bad"')
     if (localUnverified._tag === 'Ok') {
@@ -2632,10 +2635,17 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'parsed', rejection: { worth: 0 } },
     { format: 'parsed', rejection: { visionFit: 'Misaligned' } },
     { format: 'parsed', rejection: { scopeFit: 'WrongPremise' } },
+    { format: 'malformed', rejection: null },
+    { format: 'unbalanced preamble', rejection: null },
+    { format: 'mixed', rejection: null },
+    { format: 'wrong target', rejection: null },
+    { format: 'rejected metadata', rejection: null },
+    { format: 'multiple blocks', rejection: null },
+    { format: 'two envelopes in one fence', rejection: null },
   ] as const)('never retries conflicting or rejected reviews ($format, $rejection)', async ({ format, rejection }) => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-dup-proposals-'))
     tempDirs.push(dir)
-    const proposals: SafeOutputProposal[] = [
+    const proposals: Extract<SafeOutputProposal, { type: 'post_review' }>[] = [
       {
         type: 'post_review',
         prNumber: 1,
@@ -2677,7 +2687,29 @@ describe('local-first pulld review execution and security hardening', () => {
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
       run: async () => {
         attempts++
-        const result = attempts === 1 ? first : proposals.slice(0, 1)
+        const clean = proposals.slice(0, 1)
+        if (attempts === 1) {
+          const blocking = proposals[1]!
+          const malformed = { ...blocking, event: 'COMMENT', findings: [...blocking.findings!, { summary: 'Missing evidence' }] }
+          if (format === 'malformed')
+            return ok({ finalText: JSON.stringify({ proposals: [malformed] }), proposals: [] })
+          if (format === 'unbalanced preamble') {
+            const finalText = ['Notes {', '```pulld-proposals', JSON.stringify({ proposals: [malformed] }), '```'].join('\n')
+            return ok({ finalText, proposals: [] })
+          }
+          if (format === 'mixed')
+            return ok({ finalText: JSON.stringify({ proposals: [...clean, malformed] }), proposals: clean })
+          if (format === 'wrong target')
+            return ok({ finalText: '', proposals: [{ ...blocking, prNumber: 999 }] })
+          if (format === 'rejected metadata')
+            return ok({ finalText: JSON.stringify({ proposals: [{ ...blocking, findings: [], comments: 'bad' }] }), proposals: [] })
+          if (format === 'multiple blocks' || format === 'two envelopes in one fence') {
+            const blocks = [blocking, clean[0]].map(review => JSON.stringify({ proposals: [review] })).join('\n')
+            const finalText = format === 'multiple blocks' ? blocks : ['```pulld-proposals', blocks, '```'].join('\n')
+            return ok({ finalText, proposals: clean })
+          }
+        }
+        const result = attempts === 1 ? first : clean
         return format === 'raw'
           ? ok({ finalText: JSON.stringify({ proposals: result }), proposals: [] })
           : ok({ finalText: '', proposals: result })

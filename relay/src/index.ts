@@ -2791,7 +2791,7 @@ export class BridgeRelay extends DurableObject<Env> {
           spec.repo.prNumber,
           auth.value.identity.sha,
         )
-        if (mergeParentCheck._tag === 'Retry' && !allowUnaccessibleStandaloneOidc) {
+        if (mergeParentCheck._tag === 'Retry') {
           return errorResponse(
             502,
             'github_unavailable',

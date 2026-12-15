@@ -408,6 +408,34 @@ function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[]
   return null
 }
 
+function splitProposalFences(text: string): { fencedBlocks: string[], outside: string } {
+  const fencedPattern = /(`{3,}|~{3,})[ \t]*pulld-proposals[^\n]*\n([\s\S]*?)\1/gi
+  const fencedBlocks: string[] = []
+  const outside = text.replace(fencedPattern, (_match, _fence, body: string) => {
+    fencedBlocks.push(body)
+    return '\n'
+  })
+  return { fencedBlocks, outside }
+}
+
+// Review callers must see rejected proposals too. The normal publication parser
+// intentionally keeps only valid proposals from the last usable envelope.
+export function reviewCandidates(text: string): Record<string, unknown>[] {
+  const reviews: Record<string, unknown>[] = []
+  const { fencedBlocks, outside } = splitProposalFences(text)
+  for (const block of [...fencedBlocks, outside]) {
+    const whole = parseProposalsJsonWithRecovery(block)
+    const envelopes = whole ? [whole] : extractBalancedJsonObjects(block).map(parseProposalsJsonWithRecovery)
+    for (const envelope of envelopes) {
+      for (const proposal of envelope?.proposals ?? []) {
+        if (isPlainObject(proposal) && proposal.type === 'post_review')
+          reviews.push(proposal)
+      }
+    }
+  }
+  return reviews
+}
+
 export function parseProposalsFromText(
   text: string,
   allowedOutputs: readonly SafeOutputType[],
@@ -421,14 +449,7 @@ export function parseProposalsFromText(
   let extracted: { proposals: unknown[], recovered: boolean } | null = null
 
   // 1. Prefer the last valid fenced ```pulld-proposals (or ~~~pulld-proposals) block.
-  const fencedPattern = /(`{3,}|~{3,})[ \t]*pulld-proposals[^\n]*\n([\s\S]*?)\1/gi
-  const fencedBlocks: string[] = []
-  let match = fencedPattern.exec(text)
-  while (match !== null) {
-    if (match[2] !== undefined)
-      fencedBlocks.push(match[2])
-    match = fencedPattern.exec(text)
-  }
+  const { fencedBlocks } = splitProposalFences(text)
 
   for (let i = fencedBlocks.length - 1; i >= 0; i--) {
     const block = fencedBlocks[i]
