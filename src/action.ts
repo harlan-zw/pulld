@@ -21,7 +21,7 @@ import type {
   TrustTier,
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
-import type { PolicyFileReader, ZeroTouchEventInput } from './repo-policy.ts'
+import type { ZeroTouchEventInput } from './repo-policy.ts'
 import type { ObserveShadowMarkerState, RepairLineageState, ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
 import type { AnyPulldTool, PulldToolExecutionResult, PulldToolRegistry } from './tools.ts'
 import type { ArchitectureStatus, FourAxisClassification, JsonObject, Result, RiskLevel, TaskFailure, Usage } from './types.ts'
@@ -32,6 +32,7 @@ import { appendFile, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { evaluateMainHealthGate, fetchDefaultBranchHealth } from './action/baseline.ts'
+import { refreshReviewLabel } from './action/refresh-label.ts'
 import { createReviewLabels } from './action/review-labels.ts'
 import { readPullRequestStatus } from './action/review-status.ts'
 import {
@@ -72,6 +73,7 @@ import {
   fetchRequiredContexts,
   findOpenPullRequestByHeadSha,
   formatStatePromptInstructions,
+  gitHubPolicyReader,
   inspectBotPrComments,
   isWorkspaceCheckedOutAtSha,
   loadStateIssue,
@@ -170,7 +172,6 @@ import {
   loadEffectiveRepoPulldConfig,
   loadEffectiveRepoPulldConfigFromReader,
   loadRepoPulldConfig,
-  MAX_PULLD_CONFIG_FILE_BYTES,
   resolveZeroTouchDefaults,
 } from './repo-policy.ts'
 import {
@@ -973,31 +974,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   // Load repository `.pulld.yaml` defaults (best-effort fallback to balanced defaults).
   // Pin to baseRef (or PR base / default branch) whenever available so PR checkouts cannot self-authorize policy.
-  const createGitHubPolicyFileReader = (commitSha: string): PolicyFileReader => async (relativePath) => {
-    const normalized = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
-    if (!normalized)
-      return err({ _tag: 'Configuration', message: `Invalid repository policy path: ${relativePath}.` })
-    const encodedPath = normalized.split('/').map(encodeURIComponent).join('/')
-    const res = await githubRest('read', `${repoPath}/contents/${encodedPath}?ref=${encodeURIComponent(commitSha)}`)
-    if (res._tag === 'Err') {
-      if (res.error.status === 404)
-        return ok(null)
-      return err(res.error)
-    }
-    const obj = githubObject(res.value.data)
-    if (!obj || Array.isArray(res.value.data) || obj.type !== 'file')
-      return err({ _tag: 'Configuration', message: `${normalized} at ${commitSha.slice(0, 7)} must be a regular file.` })
-    if (typeof obj.size !== 'number' || !Number.isFinite(obj.size) || obj.size < 0 || obj.size > MAX_PULLD_CONFIG_FILE_BYTES)
-      return err({ _tag: 'Configuration', message: `${normalized} exceeds the ${MAX_PULLD_CONFIG_FILE_BYTES} byte limit.` })
-    if (obj.size === 0)
-      return ok('')
-    if (obj.encoding !== 'base64' || typeof obj.content !== 'string')
-      return err({ _tag: 'Configuration', message: `${normalized} at ${commitSha.slice(0, 7)} returned unsupported content encoding.` })
-    const decoded = Buffer.from(obj.content.replaceAll(/\s+/g, ''), 'base64')
-    if (decoded.byteLength > MAX_PULLD_CONFIG_FILE_BYTES)
-      return err({ _tag: 'Configuration', message: `${normalized} exceeds the ${MAX_PULLD_CONFIG_FILE_BYTES} byte limit.` })
-    return ok(decoded.toString('utf8'))
-  }
+  const createGitHubPolicyFileReader = (commitSha: string) => gitHubPolicyReader(githubHelper, repoPath, commitSha)
 
   const payloadPrForPolicy = githubObject(options.eventPayload?.pull_request)
   const payloadIssueForPolicy = githubObject(options.eventPayload?.issue)
@@ -6155,6 +6132,17 @@ export async function runActionFromEnv(
     process.stdout.write(`${line}\n`)
   })
   const summaryPath = overrides.summaryPath ?? (env.GITHUB_STEP_SUMMARY?.trim() || undefined)
+  const refresh = env.INPUT_REFRESH_REVIEW_LABEL?.trim().toLowerCase()
+  if (refresh && refresh !== 'false') {
+    if (refresh !== 'true')
+      return err({ _tag: 'Configuration', message: 'Set refresh-review-label to true or false.' })
+    const result = await refreshReviewLabel(env, overrides, log)
+    if (result._tag === 'Ok') {
+      log(`[pulld] system: ${result.value.message}`)
+      await writeSummaryIfConfigured(summaryPath, result.value)
+    }
+    return result
+  }
   const relayUrl = overrides.relayUrl?.trim() || env.INPUT_RELAY_URL?.trim() || env.PULLD_RELAY_URL?.trim() || ''
   if (!relayUrl) {
     const neutral: ActionRunResult = {

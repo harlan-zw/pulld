@@ -1,0 +1,29 @@
+name: Refresh Pulld label
+
+on:
+  workflow_run:
+    # Replace Check with the names of your CI workflows.
+    workflows: [Check]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+  checks: read
+  statuses: read
+
+concurrency:
+  group: pulld-refresh-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: harlan-zw/pulld@v0
+        with:
+          refresh-review-label: 'true'
+          app-id: ${{ vars.PULLD_APP_ID }}

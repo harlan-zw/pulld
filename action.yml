@@ -6,6 +6,10 @@ branding:
   color: gray-dark
 
 inputs:
+  refresh-review-label:
+    description: On workflow_run completion, recheck CI once for an existing Pulld review label. No relay or agent required.
+    required: false
+    default: 'false'
   relay-url:
     description: URL of the Pulld relay Worker. Optional; falls back to PULLD_RELAY_URL and exits neutrally when unset.
     required: false
@@ -143,7 +147,7 @@ runs:
   using: composite
   steps:
     - name: Ensure bubblewrap for isolated verify
-      if: ${{ runner.os == 'Linux' && inputs.trust-tier == 'trusted' }}
+      if: ${{ runner.os == 'Linux' && inputs.trust-tier == 'trusted' && inputs.refresh-review-label == 'false' }}
       shell: bash
       run: |
         if ! command -v bwrap >/dev/null 2>&1; then
@@ -161,6 +165,7 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_REFRESH_REVIEW_LABEL: ${{ inputs.refresh-review-label }}
         INPUT_RELAY_URL: ${{ inputs.relay-url }}
         INPUT_PROMPT: ${{ inputs.prompt }}
         INPUT_PROMPT_FILE: ${{ inputs.prompt-file }}
