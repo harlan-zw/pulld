@@ -84,7 +84,7 @@ const installSpec = [
           </h2>
           <ul class="list-disc pl-5 space-y-2 text-sm leading-relaxed text-chalk/85">
             <li>Rate-limit failover: Rotates local agent providers automatically on 429 without losing SQLite workflow run state.</li>
-            <li>Every feature ships free under MIT. Each review summary links to pulldemon once.</li>
+            <li>Every feature ships free under MIT. Each review summary links to Pulld once.</li>
             <li>Optional one-time keys remove the promotional link. The automated review disclosure remains visible. Keep PULLD_LICENSE_KEY in the publisher environment or GitHub Actions secrets. Sales are not open yet.</li>
           </ul>
         </section>

@@ -19,7 +19,7 @@
           <div class="rounded-xl bg-terminal p-4 font-mono text-sm text-chalk/80">
             <p>
               <a class="inline-flex items-center gap-1.5 align-middle font-sans font-extrabold text-mint hover:underline" href="#first-review">
-                <PulldemonMark variant="color" :size="18" /> pulldemon
+                <PulldemonMark variant="color" :size="18" /> Pulld
               </a>
               · Automated review · <code>http</code> · a person merges
             </p>
