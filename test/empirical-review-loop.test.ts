@@ -780,11 +780,22 @@ describe('fix-forward detection, outcome circuit breaker, DX funnel metrics, and
     expect(exitOk).toBe(0)
     expect(JSON.parse(cliOut).incidentRecall).toBe(1)
 
+    let report = ''
+    expect(await runCli(['eval', 'run', '--file', outFile], {
+      cwd: dir,
+      stdout: (chunk) => { report += chunk },
+    })).toBe(0)
+    expect(report).toContain('Policy replay')
+    expect(report).toContain('No agent reviewed these changes')
+    expect(report).toContain('Incidents held for review: 100% (2/2)')
+    expect(report).toContain('Clean cases held for review: 0% (0/1)')
+
     const regressed = scoreEvalReplay(
       [{ fixtureId: 'a#1', repo: 'a/b', prNumber: 1, label: 'reverted', flagged: false, allowedZeroHuman: true, blockingFindings: 0, reason: 'missed' }],
       { incidentRecall: 0.8, cleanNoiseRate: 0.1, zeroHumanPrecision: 0.95 },
     )
     expect(regressed.baselineDiff?.regressed).toBe(true)
+    expect(regressed.baselineDiff?.reasons[0]).toContain('80 percentage points')
   })
 })
 
@@ -3510,7 +3521,8 @@ describe('incomplete required security pass fails closed', () => {
       allowedOutputs: ['post_review', 'comment'],
       skipSnapshot: true,
       postWorkingComment: false,
-      autoRepair: false,
+      autoRepair: true,
+      allowPushToPrBranch: false,
       relayToken: 'static-client-token',
       appAuth: makeMockAppAuth(),
       fetch: mockFetch,
@@ -3571,8 +3583,14 @@ describe('incomplete required security pass fails closed', () => {
     expect(postedComments).toHaveLength(1)
     expect(postedComments[0]).toContain('JWT signature check skipped for alg none')
     expect(postedComments[0]).not.toContain('Ready')
+    expect(res).toMatchObject({ value: { shouldFail: false } })
     expect(completedCheckRuns.at(-1)?.conclusion).toBe('neutral')
     expect(completedCheckRuns.at(-1)?.title).toBe('Changes needed')
+    const summary = completedCheckRuns.at(-1)?.summary
+    expect(summary).toContain('This neutral check does not block merging.')
+    expect(summary).toContain('Review the findings')
+    expect(summary).toContain('allowPushToPrBranch')
+    expect(summary).not.toContain('budget exhausted')
   })
 
   it.each([true, false])('preserves explicit merge vetoes across duplicate reviews (hard rejection %s)', async (hardReject) => {

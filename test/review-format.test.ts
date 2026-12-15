@@ -513,7 +513,7 @@ describe('renderCanonicalReviewComment', () => {
     assertNoForbiddenDashes(misalignedWithoutWorth)
   })
 
-  it('renders Blocked with numbered 2-line blocking rows, fixed rows, and escaped continuation lines', () => {
+  it('renders Blocked with numbered 2-line blocking rows, previous blockers, and escaped continuation lines', () => {
     const findings: ReviewFindingProposal[] = [
       {
         summary: 'Untrusted bot comments can steer scheduled runs.',
@@ -552,7 +552,7 @@ describe('renderCanonicalReviewComment', () => {
       `1. **Untrusted bot comments can steer scheduled runs** \`critical · 90%\`  \n   [\`action.ts:292\`](https://github.com/harlan-zw/pulld/blob/${SHA}/src/action.ts#L292) · Fix: restrict state comments to maintainers.`,
     )
     expect(rendered).toContain('2. **Missing bounds check on pagination** `high · 85%`  \n   Fix: # cap pagination at 10 pages.')
-    expect(rendered).toContain('- ~~Reject forged state markers~~ fixed')
+    expect(rendered).toContain('- Previous blocker · Reject forged state markers')
     expect(rendered).toContain('Two security gaps need fixes before merge.')
     expect(rendered).not.toContain('No blocking issues found')
     expect(extractBlockingSummaries(rendered)).toEqual([

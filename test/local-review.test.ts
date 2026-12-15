@@ -365,6 +365,8 @@ describe('local-first pulld review execution and security hardening', () => {
     if (localUnverified._tag === 'Ok') {
       expect(localUnverified.value.usage).toEqual({ inputTokens: 22, outputTokens: 12, costUsd: 0.03 })
       expect(localUnverified.value.ciStatus).toBe('missing')
+      expect(localUnverified.value.context).toBe('diff_only')
+      expect(formatLocalReviewTerminalOutput(localUnverified.value)).toContain('Diff and rules only')
       expect(localUnverified.value.verdict).toBe('review')
       expect(localUnverified.value.renderedMarkdown).toContain('⚪ **Review**')
       expect(localUnverified.value.renderedMarkdown).not.toContain('🟢 **Ready**')
@@ -1308,13 +1310,13 @@ describe('local-first pulld review execution and security hardening', () => {
           return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
         if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'main^{commit}')
           return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('main...HEAD'))
+        if (cmd === 'git' && args.includes('diff') && args.includes(`${BASE_SHA}...${HEAD_SHA}`))
           return { exitCode: 0, stdout: '', stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('HEAD') && args.includes('--unified=3'))
+        if (cmd === 'git' && args.includes('diff') && args.includes(HEAD_SHA) && args.includes('--unified=3'))
           return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+wt\n', stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('HEAD') && args.includes('--numstat'))
+        if (cmd === 'git' && args.includes('diff') && args.includes(HEAD_SHA) && args.includes('--numstat'))
           return { exitCode: 0, stdout: '1\t0\tREADME.md\0', stderr: '' }
-        if (cmd === 'git' && args.includes('diff') && args.includes('HEAD') && args.includes('--name-status'))
+        if (cmd === 'git' && args.includes('diff') && args.includes(HEAD_SHA) && args.includes('--name-status'))
           return { exitCode: 0, stdout: 'M\0README.md\0', stderr: '' }
         if (cmd === 'git' && args[0] === 'ls-tree') {
           lsTreeShas.push(args[2] ?? '')
@@ -2327,6 +2329,86 @@ describe('local-first pulld review execution and security hardening', () => {
     }
   })
 
+  it.each(['main', 'main..reviewed', 'main...reviewed'])('reviews files and patch at the same commit for %s', async (target) => {
+    const cwd = await mkdtemp(join(tmpdir(), 'pulld-commit-context-'))
+    tempDirs.push(cwd)
+    const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    git('config', 'user.name', 'Fixture')
+    git('config', 'user.email', 'fixture@example.org')
+    git('remote', 'add', 'origin', 'https://github.com/acme/app.git')
+    await writeFile(join(cwd, 'README.md'), 'original\n')
+    await writeFile(join(cwd, 'REVIEW.md'), 'trusted\n')
+    git('add', '.')
+    git('commit', '-qm', 'docs: add original')
+    git('switch', '-qc', 'feature')
+    await writeFile(join(cwd, 'README.md'), 'committed\n')
+    await writeFile(join(cwd, 'REVIEW.md'), 'changed\n')
+    await writeFile(join(cwd, 'file with spaces.md'), 'other\n')
+    git('add', '.')
+    git('commit', '-qm', 'docs: make change')
+    const reviewed = git('rev-parse', 'HEAD')
+    git('branch', 'reviewed')
+    if (target !== 'main') {
+      git('rm', '-q', 'file with spaces.md')
+      git('commit', '-qm', 'docs: remove file')
+    }
+    await writeFile(join(cwd, 'README.md'), 'staged\n')
+    git('add', 'README.md')
+    await writeFile(join(cwd, 'README.md'), 'unstaged\n')
+
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Fixture' }),
+      run: async ({ sandbox }) => {
+        const read = (path: string) => readFile(join(sandbox.workspaceDir, path), 'utf8')
+        expect(await read('.pulld-diff.patch')).toContain('+committed')
+        expect(await read('README.md')).toBe('committed\n')
+        expect(await read('file with spaces.md')).toBe('other\n')
+        expect((await read('REVIEW.md')).trim()).toBe('trusted')
+        return ok({
+          finalText: '',
+          proposals: [{ type: 'post_review', prNumber: 1, event: 'COMMENT', body: 'Checked.', comments: [], findings: [] }],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const result = await runLocalReview({
+      cwd,
+      target,
+      drivers: [driver],
+      env: { HOME: cwd, XDG_CONFIG_HOME: cwd },
+      bwrapAvailable: true,
+    })
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', headSha: reviewed, context: 'commit' } })
+    if (result._tag === 'Ok') {
+      expect(formatLocalReviewTerminalOutput(result.value)).toContain(reviewed.slice(0, 7))
+      expect(result.value.targetLabel).toBe(target === 'main' ? 'main..HEAD' : target)
+    }
+
+    if (target === 'main') {
+      const http = createHttpDriver({
+        baseUrl: 'http://127.0.0.1:11434',
+        model: 'local',
+        fetch: async (_input, init) => {
+          if (init?.method === 'GET')
+            return Response.json({ data: [] })
+          const content = JSON.stringify({ proposals: [{ type: 'post_review', event: 'COMMENT', prNumber: 1, body: 'Checked.', findings: [] }] })
+          return Response.json({ choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }] })
+        },
+      })
+      const httpResult = await runLocalReview({
+        cwd,
+        target,
+        driver: 'http',
+        drivers: [http],
+        env: { HOME: cwd, XDG_CONFIG_HOME: cwd },
+        bwrapAvailable: true,
+      })
+      expect(httpResult).toMatchObject({ _tag: 'Ok', value: { context: 'diff_only' } })
+    }
+  })
+
   it('excludes gitignored and untracked host files from staged local review snapshots', async () => {
     const repoDir = await mkdtemp(join(tmpdir(), 'pulld-local-tracked-only-'))
     tempDirs.push(repoDir)
@@ -2397,6 +2479,7 @@ describe('local-first pulld review execution and security hardening', () => {
       drivers: [inspectingDriver],
     })
     expect(res._tag).toBe('Ok')
+    expect(res).toMatchObject({ value: { context: 'working_tree' } })
     expect(hasTrackedReadme).toBe(true)
     expect(hasUntrackedHostFile).toBe(false)
     expect(hasIgnoredLog).toBe(false)

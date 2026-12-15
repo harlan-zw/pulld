@@ -220,8 +220,13 @@ Built-in monitors run with `GH_TOKEN` only:
 
 - **`ci-review`**: Inspects recent CI failures and skips waking the daemon when runs are green.
 - **`dependency-updates`**: Opens stacked pull requests (minor and patch updates first, majors stacked on top) and reads npm and GitHub release notes via the `package-release-notes` tool.
-- **`eval-review`**: Tracks dismissed review findings and replays policy presets against historic pull requests.
+- **`eval-review`**: Tracks dismissed findings, reverts and follow-up fixes.
 - **`security-audit`**: Checks dependency security advisories and wakes an agent only when actionable findings appear.
+
+Use `pulld eval collect --repo owner/repo` and `pulld eval run --repo owner/repo` to replay repository policy.
+Replay uses changed file metadata without calling an agent provider.
+In JSON, `incidentRecall` measures the share of known incident cases held for review.
+It does not measure whether a reviewer identified the defect.
 
 ### Custom external monitors (`script:`)
 

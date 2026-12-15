@@ -440,9 +440,9 @@ export function scoreEvalReplay(
     const noiseDelta = cleanNoiseRate !== null ? round3(cleanNoiseRate - baseline.cleanNoiseRate) : null
     const reasons: string[] = []
     if (recallDelta !== null && recallDelta < -0.02)
-      reasons.push(`Incident recall dropped by ${Math.abs(round3(recallDelta * 100))}% below baseline.`)
+      reasons.push(`The incident flag rate fell ${Math.abs(round3(recallDelta * 100))} percentage points below baseline.`)
     if (noiseDelta !== null && noiseDelta > 0.05)
-      reasons.push(`Clean-PR noise rate rose by ${round3(noiseDelta * 100)}% above baseline.`)
+      reasons.push(`The clean PR flag rate rose ${round3(noiseDelta * 100)} percentage points above baseline.`)
     baselineDiff = {
       regressed: reasons.length > 0,
       recallDelta,

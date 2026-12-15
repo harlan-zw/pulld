@@ -1194,10 +1194,10 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     ...(input.observeShadow ? [formatObserveShadowMarker(input.observeShadow)] : []),
   ]
 
-  const fixedLines = (input.previousFixedSummaries ?? [])
+  const previousLines = (input.previousFixedSummaries ?? [])
     .map(cleanFindingSummary)
     .filter(summary => summary.length > 0)
-    .map(summary => `- ~~${summary}~~ fixed`)
+    .map(summary => `- Previous blocker · ${summary}`)
 
   const commitRef = commitLink(input.repository, input.headSha)
   const cleanReviewLine = !isHardReject && blocking.length === 0 && input.changesRequested !== true
@@ -1224,8 +1224,8 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
   ]
 
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
-  const fixedAndReviewLines: string[] = [
-    ...(fixedLines.length > 0 ? [...fixedLines, ''] : []),
+  const summaryLines: string[] = [
+    ...(previousLines.length > 0 ? [...previousLines, ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
     ...(riskReasonLine ? [riskReasonLine, ''] : []),
     ...(cleanSummaryNote ? [cleanSummaryNote, ''] : []),
@@ -1235,7 +1235,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     - BODY_SAFETY_MARGIN
     - FIT_NOTES_RESERVE
     - lineSize(headerAndSummary)
-    - lineSize(fixedAndReviewLines)
+    - lineSize(summaryLines)
     - lineSize(below)
 
   const fittedBlockingLines: string[] = []
@@ -1258,7 +1258,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     ...(omittedBlocking > 0
       ? [`<sub>${plural(omittedBlocking, 'more issue', 'more issues')} not listed to fit GitHub's size limit.</sub>`, '']
       : []),
-    ...fixedAndReviewLines,
+    ...summaryLines,
   ]
 
   const remainingBudget = GITHUB_BODY_LIMIT - BODY_SAFETY_MARGIN - lineSize(above) - lineSize(below)

@@ -1024,7 +1024,7 @@ describe('createSafeOutputsPublisher', () => {
     const reviewPostsRun1 = requests.filter(r => r.method === 'POST' && r.path.endsWith('/pulls/47/reviews'))
     expect(reviewPostsRun1.every(r => r.body?.body === '' && r.body?.event === 'COMMENT')).toBe(true)
 
-    // Run 2 (re-push with shifted line number on same finding): PATCHes #9100 in place, marks fixed blocking item, and skips duplicate inline thread!
+    // Run 2 (re-push with shifted line number on same finding): PATCHes #9100 in place, lists the previous blocker, and skips duplicate inline thread!
     const requestCountBeforeRun2 = requests.length
     const second = await publisher.publish({
       type: 'post_review',
@@ -1050,7 +1050,8 @@ describe('createSafeOutputsPublisher', () => {
     if (second._tag === 'Ok')
       expect(second.value).toMatchObject({ type: 'post_review', id: 9100, updated: true })
 
-    expect(store.trustedOverview?.body).toContain('- ~~Out-of-diff issue still shown in overview~~ fixed')
+    expect(store.trustedOverview?.body).toContain('- Previous blocker · Out-of-diff issue still shown in overview')
+    expect(store.trustedOverview?.body).not.toContain('~~ fixed')
 
     const run2Requests = requests.slice(requestCountBeforeRun2)
     expect(run2Requests.some(r => r.method === 'PATCH' && r.path.endsWith('/issues/comments/9100'))).toBe(true)
@@ -2026,6 +2027,9 @@ describe('createSafeOutputsPublisher', () => {
     const existingBotFp = findingFingerprint({ path: 'src/handler.ts', summary: 'Original wording on line 100' })
     const dismissedFp = findingFingerprint(dismissedFinding)
     const followUpFp = findingFingerprint(followUpFinding)
+    const activeBody = `${formatFindingMarker(existingBotFp)}\n🟠 **Original wording on line 100**`
+    const patchedRoots: string[] = []
+    const resolvedThreads: string[] = []
 
     const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
@@ -2045,7 +2049,14 @@ describe('createSafeOutputsPublisher', () => {
             path: 'src/handler.ts',
             line: 100,
             original_line: 100,
-            body: `${formatFindingMarker(existingBotFp)}\n🟠 **Original wording on line 100**`,
+            body: activeBody,
+            user: { login: 'harlan-github-agent[bot]' },
+          },
+          {
+            id: 903,
+            path: dismissedFinding.path,
+            line: dismissedFinding.line,
+            body: `${formatFindingMarker(dismissedFp)}\n🟠 **Dismissed blocking alert**`,
             user: { login: 'harlan-github-agent[bot]' },
           },
           {
@@ -2062,6 +2073,8 @@ describe('createSafeOutputsPublisher', () => {
         postedInline.push(...comments)
         return new Response(JSON.stringify({ id: 881 }), { status: 200 })
       }
+      if (method === 'PATCH' && url.pathname.includes('/pulls/comments/'))
+        patchedRoots.push(url.pathname)
       return new Response('{}', { status: 404 })
     }) as unknown as typeof globalThis.fetch
 
@@ -2073,6 +2086,15 @@ describe('createSafeOutputsPublisher', () => {
       dismissedFingerprints: new Set([dismissedFp]),
       identity: { actorLogin: 'harlan-github-agent[bot]' },
       fetch: mockFetch,
+      graphql: async (query, variables) => {
+        if (query.includes('resolveReviewThread')) {
+          resolvedThreads.push(String(variables?.threadId))
+          return ok({ resolveReviewThread: { thread: { id: variables?.threadId, isResolved: true } } })
+        }
+        const root = { databaseId: 901, body: activeBody, author: { login: 'harlan-github-agent[bot]' } }
+        const thread = { id: 'PRRT_open', isResolved: false, comments: { nodes: [root] } }
+        return ok({ repository: { pullRequest: { reviewThreads: { nodes: [thread] } } } })
+      },
     })
 
     const res = await publisher.publish({
@@ -2084,6 +2106,7 @@ describe('createSafeOutputsPublisher', () => {
       findings: [
         dismissedFinding,
         followUpFinding,
+        { ...dismissedFinding, summary: 'Separate blocker next to a dismissed finding', line: 11 },
         {
           summary: 'Slightly reworded finding 3 lines below existing bot thread',
           proof: 'Same hunk, different fingerprint.',
@@ -2127,8 +2150,10 @@ describe('createSafeOutputsPublisher', () => {
     expect(overviewBody).toContain(`  - [ ] File issue <!-- pulld:action:file-issue:${followUpFp} -->`)
     expect(overviewBody).toContain(`  - [ ] Dismiss <!-- pulld:action:dismiss:${followUpFp} -->`)
 
-    // Only line 106 (>5 lines away) and human-commented line 50 were posted as inline threads.
+    expect(resolvedThreads).toEqual([])
+    expect(patchedRoots).toEqual([])
     expect(postedInline.map(c => `${c.path}:${c.line}`)).toEqual([
+      'src/dismissed.ts:11',
       'src/handler.ts:106',
       'src/human-commented.ts:50',
     ])

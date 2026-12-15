@@ -1530,6 +1530,9 @@ Usage:
 
 export const EVAL_HELP_TEXT = `pulld eval: Collect historic PR outcome fixtures and replay policies against them
 
+Replay uses changed file metadata. It measures which changes the policy holds for review.
+It does not run an agent provider or check whether a reviewer found a specific defect.
+
 Usage:
   pulld eval collect --repo <owner/repo> [--limit N] [--clean-sample N] [--out FILE] [--json]
   pulld eval run --file <fixtures.jsonl> [--preset strict|balanced|frugal|rapid] [--baseline-recall 0.8] [--baseline-noise 0.2] [--json]

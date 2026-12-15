@@ -4756,6 +4756,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   let postReviewGovernance: ReturnType<typeof evaluatePostReviewGovernance> | undefined
   let postReviewScoreBreakdown: ReviewScoreBreakdown | undefined
   let autoRepairSummary: AutoRepairRunSummary | undefined
+  let skippedRepairReason: string | undefined
   let autoMergeUnsafeStateReason: string | undefined
 
   const rawHarnessIssues = finalProposals.filter(
@@ -5564,6 +5565,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
     else if (trigger === 'pr_review' && effectiveAutoRepair && governance.blockingCount > 0 && autoRepairHandoff._tag === 'Skip') {
+      skippedRepairReason = autoRepairHandoff.reason
       log(`[pulld] system: Skipping automatic repair: ${autoRepairHandoff.reason}`)
     }
   }
@@ -5627,14 +5629,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         await completeCheckRun('failure', 'Changes needed', 'The reviewer requested changes before merge.')
       }
       else if (blocked) {
-        const blockedSummary = autoRepairSummary
-          ? (autoRepairSummary.pushedToPrBranch
-              ? `Blocking review findings remain. Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds} pushed a verified fix to PR #${effectivePrNumber}.`
-              : `Blocking review findings remain. Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds} finished with status "${autoRepairSummary.status}".`)
-          : (postReviewGovernance?.assessment?.verdict === 'Delicate' && postReviewGovernance.blockingCount > 0
-              ? 'Blocking review findings remain. Repair budget exhausted; escalated for human review.'
-              : 'Blocking review findings remain.')
-        await completeCheckRun('neutral', 'Changes needed', blockedSummary)
+        const summary = ['This neutral check does not block merging.']
+        if (autoRepairSummary) {
+          const round = `Automatic repair round ${autoRepairSummary.round}/${autoRepairSummary.maxRounds}`
+          summary.push(autoRepairSummary.pushedToPrBranch
+            ? `${round} pushed a verified fix to PR #${effectivePrNumber}.`
+            : `${round} finished with status "${autoRepairSummary.status}".`)
+        }
+        else if (skippedRepairReason) {
+          summary.push(skippedRepairReason)
+        }
+        summary.push(autoRepairSummary?.pushedToPrBranch
+          ? 'Review the latest commit before merging.'
+          : 'Review the findings and push a fix or explain your decision.')
+        await completeCheckRun('neutral', 'Changes needed', summary.join(' '))
       }
       else if (postReviewGovernance?.riskFlag) {
         const riskWord = postReviewGovernance.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review'

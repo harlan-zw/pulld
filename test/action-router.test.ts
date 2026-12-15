@@ -1198,6 +1198,40 @@ describe('report_harness_issue handling in runAction', () => {
     expect(lowerPreservesOwnSignals).toContain('impact 70 · craft 76 · proof 74')
   })
 
+  it('shows the specific decision on restricted reviews and still requires a maintainer', () => {
+    const review = (needsHuman: boolean) => evaluatePostReviewGovernance({
+      postReview: {
+        type: 'post_review',
+        prNumber: 308,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [],
+        value: 80,
+        classification: {
+          risk: { level: 'low', reason: 'Copy change.' },
+          architecture: { status: 'preserved', reason: 'No new dependencies.' },
+          decisions: needsHuman ? { needsHuman, question: 'Confirm rollout on internal.lan?' } : { needsHuman },
+        },
+      },
+      floor: evaluateMergeRiskFloor([
+        { path: 'README.md', status: 'modified', additions: 1, deletions: 1, previousFilename: null },
+      ], BUILTIN_REVIEW_POLICIES.balanced.mergeRisk),
+      trustTier: 'untrusted',
+      dismissedFingerprints: new Set(),
+      repoConfig: { ...defaultRepoPulldConfig(), autoMerge: true, classifierMode: 'enforce' },
+      ciStatus: 'passed',
+      privateDetails: ['internal.lan'],
+    })
+    const decision = review(true)
+    expect(decision.autoMergeAllowed).toBe(false)
+    expect(decision.riskFlag?.reason).toContain('Confirm rollout on [REDACTED_PRIVATE]?')
+    expect(review(false)).toMatchObject({
+      autoMergeAllowed: false,
+      riskFlag: { kind: 'review', label: 'needs human review' },
+    })
+  })
+
   it('enforces classifierMode: enforce in evaluatePostReviewGovernance while preserving observe mode behavior', () => {
     const balanced = BUILTIN_REVIEW_POLICIES.balanced
     const observeConfig = { ...defaultRepoPulldConfig(), autoMerge: true, classifierMode: 'observe' as const }

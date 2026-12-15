@@ -858,13 +858,6 @@ export function evaluatePostReviewGovernance(input: {
         reason: 'External fork pull request requires maintainer review.',
       }
     }
-    else if (trustTier === 'untrusted') {
-      riskFlag = {
-        kind: 'review',
-        label: 'needs human review',
-        reason: 'This workflow requires a maintainer to review the change.',
-      }
-    }
     else if (scopeFit === 'ScopeCreep') {
       riskFlag = {
         kind: 'review',
@@ -937,6 +930,13 @@ export function evaluatePostReviewGovernance(input: {
         kind: 'review',
         label: 'production change',
         reason: 'Repository fastMerge.docsAndDepsOnly policy requires human review for production code changes.',
+      }
+    }
+    else if (trustTier === 'untrusted') {
+      riskFlag = {
+        kind: 'review',
+        label: 'needs human review',
+        reason: 'This workflow requires a maintainer to review the change.',
       }
     }
   }
@@ -1065,17 +1065,9 @@ export function evaluateAutoRepairHandoff(input: AutoRepairHandoffInput): AutoRe
     ...(input.repoConfig.protectedPaths ?? []),
     ...(input.protectedPaths ?? []),
   ]
-  const protectedFindingPaths = [...new Set(
-    stats.blockingFindings
-      .map(f => f.path?.trim())
-      .filter((path): path is string => typeof path === 'string' && path.length > 0 && isProtectedPath(path, extraProtected)),
-  )]
-  if (protectedFindingPaths.length > 0) {
-    return {
-      _tag: 'Skip',
-      reason: `Blocking finding(s) target protected path(s): ${protectedFindingPaths.join(', ')}.`,
-    }
-  }
+  // Keep the check summary free of agent-supplied paths. The review already links each finding.
+  if (stats.blockingFindings.some(f => f.path?.trim() && isProtectedPath(f.path.trim(), extraProtected)))
+    return { _tag: 'Skip', reason: 'A blocking finding affects a protected path.' }
 
   if (input.repairHistoryUnavailable === true)
     return { _tag: 'Skip', reason: 'Prior repair history could not be read; skipping automatic repair.' }
