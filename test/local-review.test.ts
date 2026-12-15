@@ -2642,6 +2642,10 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'rejected metadata', rejection: null },
     { format: 'multiple blocks', rejection: null },
     { format: 'two envelopes in one fence', rejection: null },
+    { format: 'truncated', rejection: null },
+    { format: 'truncated finding', rejection: null },
+    { format: 'truncated with clean', rejection: null },
+    { format: 'truncated after clean', rejection: null },
   ] as const)('never retries conflicting or rejected reviews ($format, $rejection)', async ({ format, rejection }) => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-dup-proposals-'))
     tempDirs.push(dir)
@@ -2690,6 +2694,15 @@ describe('local-first pulld review execution and security hardening', () => {
         const clean = proposals.slice(0, 1)
         if (attempts === 1) {
           const blocking = proposals[1]!
+          const partial = JSON.stringify({ proposals: [{ ...blocking, event: 'COMMENT' }] }).slice(0, -3)
+          if (format === 'truncated')
+            return ok({ finalText: partial, proposals: [] })
+          if (format === 'truncated finding')
+            return ok({ finalText: ['```pulld-proposals', partial.slice(0, -12)].join('\n'), proposals: [] })
+          if (format === 'truncated with clean')
+            return ok({ finalText: ['```pulld-proposals', partial, '```', JSON.stringify({ proposals: clean })].join('\n'), proposals: clean })
+          if (format === 'truncated after clean')
+            return ok({ finalText: [JSON.stringify({ proposals: clean }), partial].join('\n'), proposals: clean })
           const malformed = { ...blocking, event: 'COMMENT', findings: [...blocking.findings!, { summary: 'Missing evidence' }] }
           if (format === 'malformed')
             return ok({ finalText: JSON.stringify({ proposals: [malformed] }), proposals: [] })

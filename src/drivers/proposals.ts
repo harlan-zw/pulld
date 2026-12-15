@@ -420,18 +420,30 @@ function splitProposalFences(text: string): { fencedBlocks: string[], outside: s
 
 // Review callers must see rejected proposals too. The normal publication parser
 // intentionally keeps only valid proposals from the last usable envelope.
-export function reviewCandidates(text: string): Record<string, unknown>[] {
+export function reviewCandidates(text: string): Record<string, unknown>[] | null {
   const reviews: Record<string, unknown>[] = []
   const { fencedBlocks, outside } = splitProposalFences(text)
   for (const block of [...fencedBlocks, outside]) {
     const whole = parseProposalsJsonWithRecovery(block)
-    const envelopes = whole ? [whole] : extractBalancedJsonObjects(block).map(parseProposalsJsonWithRecovery)
-    for (const envelope of envelopes) {
-      for (const proposal of envelope?.proposals ?? []) {
+    let cursor = 0
+    const unparsed: string[] = []
+    for (const candidate of whole ? [block] : extractBalancedJsonObjects(block)) {
+      const envelope = whole ?? parseProposalsJsonWithRecovery(candidate)
+      if (!envelope)
+        continue
+      const start = block.indexOf(candidate, cursor)
+      unparsed.push(block.slice(cursor, start))
+      cursor = start + candidate.length
+      for (const proposal of envelope.proposals) {
         if (isPlainObject(proposal) && proposal.type === 'post_review')
           reviews.push(proposal)
       }
     }
+    // A truncated answer can contain a complete finding before its closing
+    // delimiters go missing. Only retry an empty envelope or unstructured text.
+    unparsed.push(block.slice(cursor))
+    if (unparsed.some(part => /"proposals"\s*:\s*\[\s*\{|"post_review"|"REQUEST_CHANGES"|"(?:findings|comments|event|worth|value|visionFit|scopeFit)"\s*:/.test(part)))
+      return null
   }
   return reviews
 }

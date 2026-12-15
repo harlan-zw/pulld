@@ -5312,6 +5312,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       return `${header}.${payload}.${Buffer.from(sig).toString('base64url')}`
     }
 
+    let fallbackAvailable = false
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
       if (url.toString() === jwksUrl) {
@@ -5320,6 +5321,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
           headers: { 'content-type': 'application/json' },
         })
       }
+      if (fallbackAvailable && url.pathname.endsWith(`/git/commits/${publicMergeSha}`))
+        return Response.json({ sha: publicMergeSha, parents: [{ sha: baseSha }, { sha: realPrHeadSha }] })
       if (url.pathname.endsWith(`/commits/${publicMergeSha}`)) {
         if (publicFailure === 'timeout')
           throw new DOMException('GitHub timed out', 'TimeoutError')
@@ -5394,6 +5397,19 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       })
       expect(retry.status, failure).toBe(502)
       expect(retry.headers.get('retry-after')).toBe(failure === 'rate-limit' ? '90' : '5')
+      if (failure === 'rate-limit')
+        continue
+      fallbackAvailable = true
+      const recovered = await h.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: { 'authorization': `Bearer ${publicJwt}`, 'content-type': 'application/json' },
+        body: JSON.stringify(makeJobSpec({
+          id: `job-r8-recovered-${failure}`,
+          repo: { owner: 'harlan-zw', name: 'pulld', prNumber: 128, headSha: realPrHeadSha },
+        })),
+      })
+      expect(recovered.status).toBe(201)
+      fallbackAvailable = false
     }
 
     // Private repo (404 or 403 without App access) on a standalone

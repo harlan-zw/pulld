@@ -763,7 +763,7 @@ export async function verifyMergeCommitSecondParentPublic(options: {
   repo: string
   mergeCommitSha: string
   expectedHeadSha: string
-  allowSecondaryRead?: boolean
+  retryNotFound?: boolean
   apiUrl?: string
   fetchFn?: typeof globalThis.fetch
 }): Promise<MergeParentProof> {
@@ -779,8 +779,7 @@ export async function verifyMergeCommitSecondParentPublic(options: {
   const merge = options.mergeCommitSha.trim().toLowerCase()
   const head = options.expectedHeadSha.trim().toLowerCase()
   // The Git database endpoint can return the same object without computing the diff.
-  const paths = options.allowSecondaryRead === false ? ['commits'] : ['commits', 'git/commits']
-  for (const path of paths) {
+  for (const path of ['commits', 'git/commits']) {
     const res = await fetchFn(`${repo}/${path}/${merge}`, {
       method: 'GET',
       headers: {
@@ -800,7 +799,10 @@ export async function verifyMergeCommitSecondParentPublic(options: {
       })
       if (failure._tag === 'Capacity' && failure.retryAt)
         return { _tag: 'Retry', retryAfterSec: Math.ceil((Date.parse(failure.retryAt) - now) / 1000) }
-      if (failure._tag === 'Transient' || (res.status === 404 && path === 'commits' && options.allowSecondaryRead !== false))
+      if (failure._tag === 'Transient' || (res.status === 404 && path === 'commits' && options.retryNotFound !== false))
+        continue
+      // A secondary read cannot turn a transient failure into a standalone exemption.
+      if (path === 'git/commits' && options.retryNotFound === false)
         continue
       return { _tag: 'Unaccessible' }
     }
@@ -810,8 +812,11 @@ export async function verifyMergeCommitSecondParentPublic(options: {
     const commit = githubObject(body.value)
     if (typeof commit?.sha !== 'string' || commit.sha.toLowerCase() !== merge)
       return { _tag: 'Verified', matches: false }
-    if (!Array.isArray(commit.parents) || commit.parents.length < 2)
+    if (!Array.isArray(commit.parents) || commit.parents.length < 2) {
+      if (path === 'git/commits' && options.retryNotFound === false)
+        continue
       return { _tag: 'Unaccessible' }
+    }
     const second = githubObject(commit.parents[1])?.sha
     return { _tag: 'Verified', matches: typeof second === 'string' && second.toLowerCase() === head }
   }

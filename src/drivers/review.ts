@@ -42,6 +42,8 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
   const reviews = proposals.filter(p => p.type === 'post_review')
   const review = reviews[0]
   const candidates = reviewCandidates(turn.finalText)
+  if (candidates === null)
+    return { _tag: 'Rejected', reason: 'The structured review was cut off or malformed. Inspect the review before continuing.', proposals }
   // A fresh answer could silently replace a blocker in one of the conflicting verdicts.
   if (reviews.length > 1 || candidates.length > 1)
     return { _tag: 'Rejected', reason: 'Return exactly one structured review using post_review.', proposals }
