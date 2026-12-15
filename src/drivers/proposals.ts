@@ -454,7 +454,7 @@ function parseProposalsJsonWithRecovery(rawJson: string): { proposals: unknown[]
 }
 
 function splitProposalFences(text: string): { fencedBlocks: string[], outside: string } {
-  const fencedPattern = /(`{3,}|~{3,})[ \t]*pulld-proposals[^\n]*\n([\s\S]*?)^[ \t]*\1[ \t]*\r?$/gim
+  const fencedPattern = /^[ \t]*(`{3,}|~{3,})[ \t]*pulld-proposals[ \t]*\r?\n([\s\S]*?)^[ \t]*\1[ \t]*\r?$/gim
   const fencedBlocks: string[] = []
   const outside = text.replace(fencedPattern, (_match, _fence, body: string) => {
     fencedBlocks.push(body)
@@ -463,13 +463,38 @@ function splitProposalFences(text: string): { fencedBlocks: string[], outside: s
   return { fencedBlocks, outside }
 }
 
+// A bare JSON example in prose is fine unless it contains a misplaced verdict.
+function containsReviewData(value: unknown): boolean {
+  const pending = [value]
+  while (pending.length > 0) {
+    const item = pending.pop()
+    if (isPlainObject(item)) {
+      if ('proposals' in item || 'findings' in item || 'event' in item || 'classification' in item || item.type === 'post_review')
+        return true
+      for (const child of Object.values(item))
+        pending.push(child)
+    }
+    else if (Array.isArray(item)) {
+      for (const child of item)
+        pending.push(child)
+    }
+  }
+  return false
+}
+
 // Review callers must see rejected proposals too. The normal publication parser
 // intentionally keeps only valid proposals from the last usable envelope.
 export function reviewCandidates(text: string): Extract<SafeOutputProposal, { type: 'post_review' }>[] | null {
   const reviews: Extract<SafeOutputProposal, { type: 'post_review' }>[] = []
   const { fencedBlocks, outside } = splitProposalFences(text)
-  for (const block of [...fencedBlocks, outside]) {
+  // Only prose may contain embedded JSON. A declared output block must parse
+  // as one complete envelope, never as a selection of its nested objects.
+  if (FENCED_PULLD_PROPOSALS_HEADER_REGEX.test(outside))
+    return null
+  for (const [index, block] of [...fencedBlocks, outside].entries()) {
     const whole = parseProposalsJsonWithRecovery(block)
+    if (index < fencedBlocks.length && !whole)
+      return null
     let cursor = 0
     const unparsed: string[] = []
     for (const candidate of whole ? [block] : extractBalancedJsonObjects(block)) {
@@ -480,7 +505,7 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
       if (!envelope) {
         // Keep plain JSON examples separate from the surrounding prose.
         const object = parseJsonSafely(candidate)
-        if (object === duplicateKeys || (isPlainObject(object) && ('proposals' in object || 'findings' in object || 'event' in object || object.type === 'post_review')))
+        if (object === duplicateKeys || containsReviewData(object))
           return null
         if (!isPlainObject(object))
           unparsed.push(candidate)
@@ -493,7 +518,7 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
         if (!isPlainObject(proposal) || typeof proposal.type !== 'string' || !VALID_SAFE_OUTPUTS.has(proposal.type as SafeOutputType))
           return null
         if (proposal.type !== 'post_review') {
-          if ('findings' in proposal || 'event' in proposal || 'classification' in proposal || 'review' in proposal || 'proposals' in proposal)
+          if (containsReviewData(proposal))
             return null
           continue
         }

@@ -2723,6 +2723,13 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'rejected metadata', rejection: null },
     { format: 'multiple blocks', rejection: null },
     { format: 'two envelopes in one fence', rejection: null },
+    { format: 'wrapped verdict', rejection: null },
+    { format: 'invalid fence', rejection: null },
+    { format: 'empty fence', rejection: null },
+    { format: 'unclosed fence', rejection: null },
+    { format: 'bad header', rejection: null },
+    { format: 'bare wrapper', rejection: null },
+    { format: 'leading garbage in fence', rejection: null },
     { format: 'truncated', rejection: null },
     { format: 'truncated finding', rejection: null },
     { format: 'truncated with clean', rejection: null },
@@ -2861,6 +2868,22 @@ describe('local-first pulld review execution and security hardening', () => {
           if (format === 'multiple blocks' || format === 'two envelopes in one fence') {
             const blocks = [blocking, clean[0]].map(review => JSON.stringify({ proposals: [review] })).join('\n')
             const finalText = format === 'multiple blocks' ? blocks : ['```pulld-proposals', blocks, '```'].join('\n')
+            return ok({ finalText, proposals: clean })
+          }
+          const wrapped = JSON.stringify({ result: { proposals: [blocking] } })
+          const valid = JSON.stringify({ proposals: clean })
+          const invalid = {
+            'wrapped verdict': ['```pulld-proposals', wrapped, '```'].join('\n'),
+            'invalid fence': '```pulld-proposals\nREQUEST_CHANGES\n```',
+            'empty fence': '~~~pulld-proposals\n\n~~~',
+            'unclosed fence': '```pulld-proposals\nREQUEST_CHANGES',
+            'bad header': [`~~~pulld-proposals ${wrapped}`, valid, '~~~'].join('\n'),
+            'bare wrapper': wrapped,
+            'leading garbage in fence': ['```pulld-proposals', 'REQUEST_CHANGES', valid, '```'].join('\n'),
+          }
+          if (format in invalid) {
+            const firstBlock = invalid[format as keyof typeof invalid]
+            const finalText = firstBlock.includes(valid) ? firstBlock : [firstBlock, '```pulld-proposals', valid, '```'].join('\n')
             return ok({ finalText, proposals: clean })
           }
         }
