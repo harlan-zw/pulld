@@ -5685,6 +5685,19 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     expect(okRes._tag).toBe('Ok')
     if (okRes._tag === 'Ok')
       expect(okRes.value.proposals[0]?.type).toBe('post_review')
+
+    const review = { type: 'post_review', prNumber: 42, event: 'COMMENT', body: 'ok', comments: [], findings: [] }
+    const conflict = { ...review, event: 'REQUEST_CHANGES' }
+    const fence = (proposal: unknown) => ['```json pulld-proposals', JSON.stringify({ proposals: [proposal] }), '```'].join('\n')
+    expect((await runWithContent(fence(review)))._tag).toBe('Ok')
+    for (const invalid of [
+      [fence(review), fence(conflict)].join('\n'),
+      JSON.stringify({ proposals: [review, conflict] }),
+      JSON.stringify({ proposals: [review], ignored: conflict }),
+      JSON.stringify({ proposals: [review, { ...conflict, findings: null }] }),
+    ]) {
+      expect((await runWithContent(invalid))._tag).toBe('Err')
+    }
   })
 
   it.each([

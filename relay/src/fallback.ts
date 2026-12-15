@@ -121,7 +121,23 @@ function buildFallbackSystemPrompt(spec: JobSpec): string {
   ].filter(Boolean).join('\n')
 }
 
-function extractRawProposalCandidates(text: string): unknown[] | null {
+function extractRawProposalCandidates(text: string, requiresReview: boolean): unknown[] | null {
+  if (requiresReview) {
+    // Never select one verdict from a partial or multi-block response.
+    const trimmed = text.trim()
+    const fence = PROPOSALS_FENCE_PATTERN.exec(trimmed) ?? JSON_FENCE_PATTERN.exec(trimmed)
+    if (fence && fence[0] !== trimmed)
+      return null
+    const parsed = parseJsonSafely(fence?.[1] ?? trimmed)
+    if (Array.isArray(parsed))
+      return parsed
+    if (!isPlainObject(parsed))
+      return null
+    if (Array.isArray(parsed.proposals))
+      return Object.keys(parsed).length === 1 ? parsed.proposals : null
+    return parsed.type === 'post_review' ? [parsed] : null
+  }
+
   const candidates: string[] = []
   const taggedMatch = PROPOSALS_FENCE_PATTERN.exec(text)
   if (taggedMatch?.[1])
@@ -150,10 +166,13 @@ function parseFallbackProposals(text: string, spec: JobSpec): Result<SafeOutputP
     spec.allowedOutputs.filter(output => FALLBACK_ELIGIBLE_OUTPUTS.has(output)),
   )
   const requiresPostReview = allowedSet.has('post_review')
-  const rawList = extractRawProposalCandidates(text)
+  const rawList = extractRawProposalCandidates(text, requiresPostReview)
   // Filtering can hide a conflicting verdict in an otherwise disabled reply.
-  if (requiresPostReview && rawList?.some(containsNestedProposals))
-    return err({ _tag: 'FallbackError', message: 'Fallback review contains a nested verdict.' })
+  if (requiresPostReview && rawList) {
+    const reviews = rawList.filter(item => isPlainObject(item) && item.type === 'post_review')
+    if (reviews.length !== 1 || rawList.some(containsNestedProposals))
+      return err({ _tag: 'FallbackError', message: 'Fallback review must contain one verdict without nested proposals.' })
+  }
 
   const proposals: SafeOutputProposal[] = []
   let hasStructuredReviewWithFindings = false
