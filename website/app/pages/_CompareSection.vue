@@ -8,17 +8,17 @@ interface CompareRow {
 const rows: CompareRow[] = [
   {
     dimension: 'Credential custody and E2EE',
-    pulldemon: 'Local logins stay on your host. Plane 2 GitHub Actions snapshots seal with X25519 + AES-256-GCM on relay.pulld.dev, or self-host from a repo clone.',
-    hosted: 'Uploads your Claude or ChatGPT tokens to a third-party cloud.',
+    pulldemon: 'Keep provider credentials local. Set PULLD_PUBLIC_KEY to encrypt GitHub Actions snapshots before upload.',
+    hosted: 'Credential requirements depend on the hosted provider.',
   },
   {
     dimension: 'Review runner cost',
-    pulldemon: '$0 per seat. Uses your existing CLI subscriptions with public relay.pulld.dev or your own Cloudflare Workers relay.',
+    pulldemon: '$0 per seat. Provider and GitHub Actions charges may apply.',
     hosted: 'Per-org or per-seat monthly fees plus GitHub Actions runner minutes.',
   },
   {
     dimension: 'Onboarding and setup',
-    pulldemon: '60-second setup via npx pulldemon login, init, service install, and ui. Optional monitors.yml@v0 for scheduled checks.',
+    pulldemon: 'Review locally with Node.js 24+, an OS sandbox and a compatible provider. Connect GitHub when ready.',
     hosted: 'Adds workflow YAML files in every repo or requires hosted runner permissions.',
   },
   {
@@ -42,7 +42,7 @@ const rows: CompareRow[] = [
           Local daemon vs hosted PR bots.
         </h2>
         <p class="text-base sm:text-lg leading-relaxed text-ink/72">
-          Hosted bots store your model tokens and bill per seat. Pulldemon runs on hardware you already own with Plane 2 X25519 snapshot E2EE or a self-hosted relay.
+          Run reviews on your own machine and choose which repositories connect to GitHub.
         </p>
       </div>
 

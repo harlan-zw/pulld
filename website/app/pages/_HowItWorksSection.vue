@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { useClipboard, useIntervalFn } from '@vueuse/core'
 import { computed, ref } from 'vue'
+import { automaticReviewSteps, selfHostCommand } from '~/quickstart'
 
 type HopId = 1 | 2 | 3 | 4
 type PlaneId = 'plane1' | 'plane2'
 
-const activePlane = ref<PlaneId>('plane1')
+const activePlane = ref<PlaneId>('plane2')
 const activeHop = ref<HopId>(1)
 const paused = ref(false)
 const cliIdx = ref(0)
@@ -33,47 +34,7 @@ function selectHop(id: HopId) {
   activeHop.value = id
 }
 
-interface QuickstartStep {
-  id: string
-  title: string
-  cmd: string
-  detail: string
-}
-
-const quickstartSteps: QuickstartStep[] = [
-  {
-    id: 'login',
-    title: '1. Sign in and generate E2EE key',
-    cmd: 'npx pulldemon login',
-    detail: 'Signs in to relay.pulld.dev via GitHub OAuth, writes a 0600 X25519 keypair, and prints PULLD_PUBLIC_KEY.',
-  },
-  {
-    id: 'init-service',
-    title: '2. Guided setup and OS service',
-    cmd: 'npx pulldemon init && npx pulldemon service install',
-    detail: 'Configures review-only, laptop, or server lanes and installs launchd + Seatbelt (macOS) or systemd --user + bwrap (Linux).',
-  },
-  {
-    id: 'ui',
-    title: '3. Open the local dashboard',
-    cmd: 'npx pulldemon ui',
-    detail: 'Opens the loopback-only 127.0.0.1:4319 dashboard to inspect lanes, agent providers, recent jobs, and pause or resume work.',
-  },
-]
-
-const selfHostCmd = 'npx pulldemon relay deploy --dir ./relay --owners <github-login>'
-const copiedId = ref<string | null>(null)
-const { copy } = useClipboard()
-const { copy: copySelfHost, copied: selfHostCopied } = useClipboard({ source: selfHostCmd })
-
-async function copyQuickstart(step: QuickstartStep) {
-  await copy(step.cmd)
-  copiedId.value = step.id
-  setTimeout(() => {
-    if (copiedId.value === step.id)
-      copiedId.value = null
-  }, 1600)
-}
+const { copy, copied, text } = useClipboard({ legacy: true })
 </script>
 
 <template>
@@ -85,10 +46,11 @@ async function copyQuickstart(step: QuickstartStep) {
         </h2>
         <p class="text-base sm:text-lg leading-relaxed text-chalk/68">
           <template v-if="isPlane1">
-            Your private GitHub App sends webhook reviews through a Cloudflare Relay (<code class="font-mono text-[15px] text-chalk">relay.pulld.dev</code> or self-hosted). Your daemon dials out over WSS with zero workflow YAML per repo and zero open ports.
+            Install your own GitHub App to receive reviews without workflow files. Your relay can read webhook diffs.
           </template>
           <template v-else>
-            Add <code class="font-mono text-[15px] text-chalk">pulld.yml@v0</code> or <code class="font-mono text-[15px] text-chalk">monitors.yml@v0</code> for verified patches, monitors, and X25519 + AES-256-GCM snapshot E2EE via <code class="font-mono text-[15px] text-chalk">PULLD_PUBLIC_KEY</code>. GitHub Actions signs in over OIDC and runs verify inside Bubblewrap.
+            GitHub Actions encrypts repository snapshots with your public key. The relay forwards them to your daemon for review.
+            On the public relay, use a personal public repository. Review-only setup skips forks.
           </template>
         </p>
 
@@ -106,7 +68,7 @@ async function copyQuickstart(step: QuickstartStep) {
               :class="isPlane1 ? 'bg-chalk text-ink' : 'text-chalk/70 hover:text-chalk'"
               @click="activePlane = 'plane1'"
             >
-              Plane 1: Reviews (0 YAML)
+              GitHub App
             </button>
             <button
               type="button"
@@ -116,7 +78,7 @@ async function copyQuickstart(step: QuickstartStep) {
               :class="!isPlane1 ? 'bg-chalk text-ink' : 'text-chalk/70 hover:text-chalk'"
               @click="activePlane = 'plane2'"
             >
-              Plane 2: Verify &amp; repair (opt-in)
+              GitHub Actions
             </button>
           </div>
         </div>
@@ -202,7 +164,7 @@ async function copyQuickstart(step: QuickstartStep) {
                 CF Relay
               </div>
               <div class="font-mono text-xs text-chalk/50 mt-0.5">
-                {{ isPlane1 ? 'relay.pulld.dev / self-host' : 'X25519 ciphertext only' }}
+                {{ isPlane1 ? 'Self-hosted' : 'Encrypted snapshot' }}
               </div>
             </div>
           </button>
@@ -254,7 +216,7 @@ async function copyQuickstart(step: QuickstartStep) {
 
           <!-- Track 3 -> 4 -->
           <div class="flex lg:flex-col items-center justify-center gap-2 lg:gap-1.5 lg:w-20 select-none" aria-hidden="true">
-            <span class="font-mono text-[11px] text-chalk/50">{{ isPlane1 ? 'findings' : 'verify' }}</span>
+            <span class="font-mono text-[11px] text-chalk/50">findings</span>
             <div class="hidden lg:flex relative items-center w-full h-5 justify-center overflow-hidden">
               <span class="w-full border-t border-white/18" />
               <span class="absolute left-0 size-2 rounded-full bg-mint shadow-[0_0_10px_var(--color-mint)] pulld-packet-right" />
@@ -286,75 +248,58 @@ async function copyQuickstart(step: QuickstartStep) {
             </div>
             <div>
               <div class="text-[15px] font-bold text-chalk">
-                {{ isPlane1 ? 'PR Review' : 'PR Verified' }}
+                PR review
               </div>
               <div class="font-mono text-xs text-mint mt-0.5">
-                {{ isPlane1 ? '0 Actions min' : 'exit 0 in bwrap' }}
+                {{ isPlane1 ? '0 Actions min' : 'Review summary' }}
               </div>
             </div>
           </button>
         </div>
       </div>
 
-      <!-- 60-second zero-infra quickstart + 1-command self-host relay strip -->
-      <div class="max-w-5xl mx-auto pulld-instrument bg-panel">
-        <div class="grid lg:grid-cols-3 divide-y lg:divide-y-0 lg:divide-x divide-white/10">
-          <div
-            v-for="step in quickstartSteps"
-            :key="step.id"
-            class="p-5 flex flex-col justify-between gap-3.5"
+      <div v-if="!isPlane1" class="max-w-5xl mx-auto pulld-instrument">
+        <ol class="divide-y divide-chalk/10">
+          <li
+            v-for="(step, index) in automaticReviewSteps"
+            :key="step.title"
+            class="p-5 sm:p-6 grid lg:grid-cols-2 gap-4 items-center"
           >
             <div class="space-y-1.5">
-              <h3 class="text-[15px] font-bold text-chalk">
-                {{ step.title }}
+              <h3 class="font-bold text-chalk">
+                {{ index + 1 }}. {{ step.title }}
               </h3>
-              <p class="text-sm leading-relaxed text-chalk/65">
+              <p class="text-base leading-relaxed text-chalk/75">
                 {{ step.detail }}
               </p>
             </div>
-
-            <div class="rounded-lg border border-white/10 bg-terminal px-3 py-2 flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 font-mono text-xs text-chalk min-w-0">
-                <span class="text-mint font-bold select-none">$</span>
-                <code class="truncate">{{ step.cmd }}</code>
-              </div>
+            <div class="rounded-lg border border-chalk/10 bg-terminal px-3 py-2 flex flex-wrap items-center justify-between gap-3">
+              <code class="flex-1 min-w-0 font-mono text-sm whitespace-pre-wrap wrap-anywhere">{{ step.command }}</code>
               <button
                 type="button"
-                class="shrink-0 min-h-11 sm:min-h-9 px-2.5 rounded-md border font-mono text-xs font-semibold cursor-pointer transition-colors"
-                :class="copiedId === step.id
-                  ? 'border-mint/50 bg-mint text-obsidian'
-                  : 'border-white/15 bg-white/[0.04] text-chalk/85 hover:border-white/35 hover:text-white'"
-                @click="copyQuickstart(step)"
+                class="shrink-0 min-h-11 px-3 rounded-md border border-chalk/20 font-mono text-sm font-semibold cursor-pointer hover:border-mint hover:text-mint transition-colors"
+                :aria-label="'Copy ' + step.title"
+                @click="copy(step.command)"
               >
-                {{ copiedId === step.id ? 'Copied' : 'Copy' }}
+                {{ copied && text === step.command ? 'Copied' : 'Copy' }}
               </button>
             </div>
-          </div>
-        </div>
-
-        <div class="border-t border-white/10 bg-bar px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div class="flex flex-wrap items-center gap-2 text-sm text-chalk/72">
-            <UIcon name="i-simple-icons-cloudflare" class="size-4 text-brand-cloudflare shrink-0" aria-hidden="true" />
-            <span>Self-host from a <code class="font-mono text-xs text-chalk">harlan-zw/pulld</code> clone:</span>
-          </div>
-
-          <div class="flex items-center gap-2.5 max-w-full">
-            <div class="rounded-lg border border-white/10 bg-terminal px-3 py-1.5 flex items-center gap-2 font-mono text-xs text-chalk min-w-0">
-              <span class="text-mint font-bold select-none">$</span>
-              <code class="truncate">{{ selfHostCmd }}</code>
-            </div>
-            <button
-              type="button"
-              class="shrink-0 min-h-11 sm:min-h-9 px-3 rounded-md border font-mono text-xs font-semibold cursor-pointer transition-colors"
-              :class="selfHostCopied
-                ? 'border-mint/50 bg-mint text-obsidian'
-                : 'border-white/15 bg-white/[0.04] text-chalk/85 hover:border-white/35 hover:text-white'"
-              @click="copySelfHost()"
-            >
-              {{ selfHostCopied ? 'Copied' : 'Copy' }}
-            </button>
-          </div>
-        </div>
+          </li>
+        </ol>
+        <p class="bg-bar p-5 sm:p-6 border-t border-chalk/10 text-chalk/80">
+          To apply the plan, remove <code class="font-mono text-sm">--dry-run</code>. Pulld sets two repository variables and writes one workflow.
+          Review and commit the file. Open a pull request from the same repository to test it.
+        </p>
+      </div>
+      <div v-else class="max-w-5xl mx-auto pulld-instrument p-5 sm:p-6 space-y-3">
+        <h3 class="font-bold">Self-host from a clone of harlan-zw/pulld</h3>
+        <code class="block font-mono text-sm wrap-anywhere">{{ selfHostCommand }}</code>
+        <a
+          class="inline-flex items-center min-h-11 font-bold underline underline-offset-4 hover:text-mint"
+          href="https://github.com/harlan-zw/pulld#private-github-app-plane-1"
+        >
+          Set up your GitHub App
+        </a>
       </div>
     </div>
   </section>

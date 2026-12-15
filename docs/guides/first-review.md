@@ -1,102 +1,119 @@
 # Run your first review
 
-Set up Pulld in five steps with zero API keys on GitHub runners.
-You need Node.js 24 or newer, one local agent CLI login, a Cloudflare account for the relay, and one GitHub repository.
+## Review a local change
 
-## 1. Authenticate a local agent CLI
+Use Node.js 24+ and a Git checkout with changes.
+Install Bubblewrap on Linux or use Seatbelt on macOS.
+You can review a local change without GitHub, a daemon or a relay.
 
-Install and sign in to at least one supported CLI (`claude`, `codex`, `agy`, or `opencode`).
-Check that Pulld detects your local driver:
-
-```bash
-pulld auth
-```
-
-Pulld invokes your local CLI directly and never reads or uploads your OAuth tokens.
-
-## 2. Deploy the Cloudflare relay
-
-Deploy the Durable Object relay from `relay/` (see [relay/README.md](../../relay/README.md)).
-Note the deployed Worker URL, such as `https://pulld-relay.<your-subdomain>.workers.dev`.
-
-Configure two relay settings on the Worker:
-
-- `PULLD_DAEMON_TOKEN`: Shared token used by your local daemon over outbound WebSocket.
-- `PULLD_OIDC_ALLOWED_REPOS` or `PULLD_OIDC_ALLOWED_OWNERS`: GitHub Actions OIDC allowlist so workflows authenticate with short-lived OIDC JWTs and zero repository secrets.
-
-## 3. Start the local daemon
-
-Generate `~/.config/pulld/profile.yaml` and connect your daemon to the relay:
+For a local model, start Ollama and use the name of an installed model.
 
 ```bash
-pulld init --relay https://pulld-relay.<your-subdomain>.workers.dev
-export PULLD_DAEMON_TOKEN="<your-daemon-token>"
-pulld start --relay https://pulld-relay.<your-subdomain>.workers.dev
+export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
+export PULLD_HTTP_MODEL=qwen2.5-coder:32b
 ```
 
-Confirm your daemon is online from another terminal:
+For sandboxed Codex or OpenCode, install the CLI and set a local provider key such as `OPENAI_API_KEY`.
+A CLI login alone won't work.
+
+From the checkout, check your sandbox and agent provider. Then run the review.
 
 ```bash
-pulld ps --relay https://pulld-relay.<your-subdomain>.workers.dev
+npx pulldemon doctor
+npx pulldemon review
 ```
 
-For production Linux hosts, run `pulld start` inside Bubblewrap using [Sandbox the Pulld Daemon](sandbox.md).
+To select Ollama explicitly, use `npx pulldemon review --driver http`.
+If your diff exceeds 64,000 characters, use a CLI agent provider.
+Your agent provider receives the diff and review context.
+Pulld prints a verdict and findings in your terminal.
 
-## 4. Add the zero-touch GitHub Actions workflow
+Pulld compares your branch commits with the base branch.
+If that diff is empty, Pulld reviews staged and unstaged changes to tracked files.
+Use `--base main` to choose the base branch explicitly.
+Pulld reads `.pulld.yaml` and trusted rules from the base commit.
 
-1. In GitHub Settings, add the organization or repository variable `PULLD_RELAY_URL` with your relay Worker URL.
-2. Add `.github/workflows/pulld.yml` to your repository (see [examples/workflows/pulld.yml](../../examples/workflows/pulld.yml)):
+## Connect GitHub
 
-```yaml
-name: Pulld
+For automatic reviews, use a public repository you own personally.
+Run these commands from its checkout with the same provider settings as your local review.
+For private or organization repositories, [deploy your own relay](../../relay/README.md).
 
-on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-  issue_comment:
-    types: [created, edited]
-  pull_request_review_comment:
-    types: [created]
-  issues:
-    types: [opened, labeled]
+### 1. Set up your machine
 
-permissions:
-  id-token: write
-  contents: write
-  pull-requests: write
-  issues: write
-  checks: read
-  statuses: read
-
-jobs:
-  pulld:
-    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
-    uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
-```
-
-3. Optionally add `.pulld.yaml` on your default branch to choose review roles, ignored paths, and merge gates.
-
-## 5. Trigger and inspect your first review
-
-Open a non-draft pull request from a branch in the repository, or comment `@pulld review` on an open pull request.
-
-1. GitHub Actions mints a short-lived OIDC token and dispatches the job to `PULLD_RELAY_URL`.
-2. Pulld posts a live `Reviewing` status comment on the pull request while the daemon runs.
-3. Your local daemon inspects the stripped snapshot, evaluates the diff, and sends structured proposals back to the runner.
-4. Safe Outputs Publisher validates the proposals against `allowed-outputs` and replaces the placeholder with the final review.
-
-Monitor or manage jobs from your terminal at any time:
+Sign in to the GitHub CLI with permission to set repository variables.
+Use the repository owner's GitHub account for Pulld login.
+Keep the default pool on `https://relay.pulld.dev`.
 
 ```bash
-pulld ps --relay https://pulld-relay.<your-subdomain>.workers.dev
-pulld watch <jobId> --relay https://pulld-relay.<your-subdomain>.workers.dev
-pulld cancel <jobId> --relay https://pulld-relay.<your-subdomain>.workers.dev
+gh auth status
+npx pulldemon login
+npx pulldemon init --mode review-only
 ```
+
+Login saves daemon credentials in `~/.config/pulld/daemon.env` and a snapshot key pair in `~/.config/pulld/e2ee.key`.
+Keep both files private.
+
+On a fresh setup, `init --mode review-only` writes `~/.config/pulld/profile.yaml` with the patch lane paused.
+If you already have a profile, check its [lane settings](../../README.md#execution-lanes-and-capacity-controls).
+Plain `init` now writes only the profile.
+For the full workflow, use `init --with-workflow` instead.
+
+### 2. Start the service
+
+Add your provider settings to `~/.config/pulld/daemon.env` before installing the service.
+Keep the existing login entries and file permissions (`0600`).
+Use plain `KEY=VALUE` lines without `export`. For the Ollama example, add these lines with your model name.
+
+```dotenv
+PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
+PULLD_HTTP_MODEL=qwen2.5-coder:32b
+```
+
+```bash
+npx pulldemon service install
+npx pulldemon status
+```
+
+Check that the daemon connects to the relay and your provider is ready.
+The service uses `systemd --user` on Linux or `launchd` on macOS.
+Keep this machine and your provider online for automatic reviews.
+
+### 3. Preview and apply the workflow
+
+Replace `owner/repo` with your repository. The preview makes no GitHub requests or file changes.
+
+```bash
+npx pulldemon onboard owner/repo --review-only --dir . --dry-run
+```
+
+Check the repository name, relay URL and public key.
+Applying the plan sets the `PULLD_RELAY_URL` and `PULLD_PUBLIC_KEY` repository variables.
+It writes one local workflow. It stops if a different workflow already exists at that path.
+
+```bash
+npx pulldemon onboard owner/repo --review-only --dir .
+git add .github/workflows/pulld.yml
+git diff --cached -- .github/workflows/pulld.yml
+git commit -m "ci: review pull requests with Pulld" -- .github/workflows/pulld.yml
+```
+
+Push the branch and merge the workflow into your default branch.
+Open a non-draft pull request from another branch in the same repository.
+Check the Actions run and the review on the pull request.
+
+The workflow encrypts the snapshot before upload and allows only `post_review` output.
+It skips forks, drafts, issue events, commands, patches and monitors.
+For other workflows, see [Run Pulld in GitHub Actions](github-ci-bridge.md).
+
+Reviews are free. An optional one-time key removes the promotional link and keeps the automated review disclosure.
+If you have a key, add `PULLD_LICENSE_KEY` as a GitHub Actions secret.
+Never commit the key or upload your agent provider credentials.
 
 ## Read the pull request list
 
-Pulld creates these GitHub labels as needed for open, non-draft pull requests within the repository.
-Fork reviews use the overview comment because fork pushes can skip automatic review.
+Review-only setup skips labels.
+The full workflow can label open, non-draft pull requests when it has write access to labels.
 
 | Label | Meaning |
 | --- | --- |
@@ -106,7 +123,8 @@ Fork reviews use the overview comment because fork pushes can skip automatic rev
 | `pulld:working` | Pulld is reviewing, repairing or waiting for CI. |
 
 Filter the list with `is:pr is:open label:"pulld:ready"`.
-The separate `pulld:review` label requests a review. Status labels never request a merge.
+If you enable fork reviews separately, `pulld:review` requests a review.
+Status labels never request a merge.
 
 Pulld checks the current commit before it changes labels. A skipped new commit has no verdict.
 The publishing identity needs label write access and read access to checks, commit statuses and branch rules.
