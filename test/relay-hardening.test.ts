@@ -347,6 +347,12 @@ async function createDoHarness(envOverrides: Record<string, unknown> = {}) {
   }
 }
 
+async function connectReviewDaemon(relay: Awaited<ReturnType<typeof createDoHarness>>, ownerId: string, secret: string, pool = 'default') {
+  const now = Math.floor(Date.now() / 1000)
+  const token = await signTenantDaemonToken({ ownerId, ownerLogin: `org-${ownerId}`, pool, iat: now - 5, exp: now + 3600 }, secret)
+  return relay.connectDaemon({ daemonId: `owner-${ownerId}`, ownerId, token, pool, drivers: [{ kind: 'claude', id: 'claude', ready: true }] })
+}
+
 function toBase64Url(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
@@ -481,6 +487,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       })
     }
 
+    for (let owner = 1; owner <= 7; owner++)
+      await connectReviewDaemon(relay, String(owner), 'fixture-signing-secret')
+    await connectReviewDaemon(relay, '1', 'fixture-signing-secret', 'other')
     // Each review takes two API reads. The sixth review fills the owner's allocation.
     for (let i = 0; i < 6; i++)
       expect((await register(1)).status).toBe(201)
@@ -6392,8 +6401,10 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       PULLD_GITHUB_OAUTH_CLIENT_ID: 'public-client',
       PULLD_GITHUB_OAUTH_CLIENT_SECRET: 'fixture-secret',
     }
-    const register = async (apiUrl?: string, headSha = prHeadSha) => {
+    const register = async (apiUrl?: string, headSha = prHeadSha, online = true) => {
       const relay = await createDoHarness({ ...login, PULLD_GITHUB_API_URL: apiUrl })
+      if (online)
+        await connectReviewDaemon(relay, '15101', login.PULLD_TENANT_SIGNING_SECRET)
       return relay.fetch('/v1/jobs', {
         method: 'POST',
         headers: { 'authorization': `Bearer ${pubJwt}`, 'content-type': 'application/json' },
@@ -6403,6 +6414,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         })),
       })
     }
+    expect((await register(undefined, prHeadSha, false)).status).toBe(502)
+    expect(reads.at(-1)).toMatchObject({ host: 'api.github.com', auth: null })
     expect((await register()).status).toBe(201)
     expect(reads.at(-1)).toMatchObject({ host: 'api.github.com', auth: appAuth, redirect: 'manual' })
     expect((await register(undefined, baseSha)).status).toBe(403)

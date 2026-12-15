@@ -153,10 +153,10 @@ export function isGitHubOAuthLoginEnabled(env: GitHubOAuthEnv): boolean {
 /** Use the OAuth app's public data quota for PR verification on GitHub.com. */
 export function publicGitHubReads(
   env: GitHubOAuthEnv,
-  reserve: (client: string) => Promise<{ allowed: boolean, retryAfterSec?: number }>,
+  reserve?: (client: string) => Promise<{ allowed: boolean, retryAfterSec?: number }>,
 ): { apiUrl: string, fetchFn: typeof globalThis.fetch } {
   const apiUrl = (env.PULLD_GITHUB_API_URL?.trim() || DEFAULT_GITHUB_API_URL).replace(/\/+$/, '')
-  if (apiUrl !== DEFAULT_GITHUB_API_URL || !isGitHubOAuthLoginEnabled(env))
+  if (!reserve || apiUrl !== DEFAULT_GITHUB_API_URL || !isGitHubOAuthLoginEnabled(env))
     return { apiUrl, fetchFn: globalThis.fetch }
 
   const client = env.PULLD_GITHUB_OAUTH_CLIENT_ID!.trim()

@@ -2732,7 +2732,14 @@ export class BridgeRelay extends DurableObject<Env> {
 
       const appAuth = resolveGitHubAppAuth(this.env)
       const githubOwnerId = auth.value.identity.repositoryOwnerId ?? ''
-      const publicReads = publicGitHubReads(this.env, client => this.requestQuota(`github-quota:${client}`, { githubOwnerId }))
+      // A workflow identity proves repository ownership, not enrollment in this pool.
+      // Only a connected daemon can use the shared OAuth app allocation.
+      const connected = githubOwnerId && !appAuth && this.listAuthenticatedDaemons().some(({ attachment }) =>
+        attachment.tenantOwnerId === githubOwnerId && !attachment.draining && daemonMatchesRepo(attachment.repos, repoFull),
+      )
+      const publicReads = publicGitHubReads(this.env, connected
+        ? client => this.requestQuota(`github-quota:${client}`, { githubOwnerId })
+        : undefined)
 
       const verifyPullRequestMergeCommitSecondParent = async (
         prNumber: number,
