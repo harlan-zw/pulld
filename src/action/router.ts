@@ -613,6 +613,7 @@ export function evaluatePostReviewGovernance(input: {
   effectiveValue: number | undefined
   valueAdjustments: string[]
   assessment: PullRequestAssessment | undefined
+  changesRequested: boolean
   blockingCount: number
   repairRound: number
   repeatedBlockingFindings: number
@@ -638,11 +639,8 @@ export function evaluatePostReviewGovernance(input: {
         : postReview.findings)
     : undefined
   const lineageStats = collectBlockingLineageStats(activeFindings, input.repairLineage)
-  const blockingCount = activeFindings !== undefined
-    ? lineageStats.blockingFindings.length
-    : postReview?.event === 'REQUEST_CHANGES'
-      ? 1
-      : 0
+  const changesRequested = postReview?.event === 'REQUEST_CHANGES'
+  const blockingCount = lineageStats.blockingFindings.length
   const advisoryRisk = activeFindings !== undefined ? hasAdvisoryFindingRisk(activeFindings) : false
   // Enforce mode strictly requires structured `post_review.classification` and explicit `findings` array (never prose fallback).
   const structuredClassification = postReview?.classification
@@ -673,7 +671,7 @@ export function evaluatePostReviewGovernance(input: {
           ...(input.binaryStatusUnknown ? { binaryStatusUnknown: true } : {}),
           ...(activeFindings !== undefined ? { findings: activeFindings } : {}),
           hasExplicitFindings: activeFindings !== undefined,
-          blockingCount,
+          blockingCount: Math.max(blockingCount, changesRequested ? 1 : 0),
           mergeRiskPolicy: repoConfig.policy.mergeRisk,
         })
       : undefined)
@@ -782,6 +780,7 @@ export function evaluatePostReviewGovernance(input: {
         ...(visionFit !== undefined ? { visionFit } : {}),
         ...(scopeFit !== undefined ? { scopeFit } : {}),
         floor: effectiveFloor,
+        changesRequested,
         ...(activeFindings !== undefined ? { findings: activeFindings } : {}),
         isUntrustedAuthor: trustTier === 'untrusted',
         isFork: input.isExternalFork === true,
@@ -825,7 +824,7 @@ export function evaluatePostReviewGovernance(input: {
     : 0
 
   let riskFlag: ReviewRiskFlag | undefined
-  if (blockingCount === 0 && !isHardReject) {
+  if (blockingCount === 0 && !isHardReject && !changesRequested) {
     if (effectiveFloor?.hasProtectedPaths) {
       riskFlag = {
         kind: 'delicate',
@@ -938,7 +937,9 @@ export function evaluatePostReviewGovernance(input: {
   }
 
   let autoMergeDenyReason: string | undefined
-  if (repoConfig.autoMerge === false && !autoMergeOptIn)
+  if (changesRequested)
+    autoMergeDenyReason = 'the reviewer requested changes'
+  else if (repoConfig.autoMerge === false && !autoMergeOptIn)
     autoMergeDenyReason = `repository autoMerge is disabled and pull request lacks "${effectiveAutoMergeLabel}" label`
   else if (!effectiveFloor)
     autoMergeDenyReason = 'merge risk floor could not be verified'
@@ -992,6 +993,7 @@ export function evaluatePostReviewGovernance(input: {
     effectiveValue,
     valueAdjustments,
     assessment,
+    changesRequested,
     blockingCount,
     repairRound: lineageStats.repairRound,
     repeatedBlockingFindings: lineageStats.repeatedBlockingFindings,
@@ -1199,6 +1201,8 @@ export function hasBlockingReviewOutcome(
   for (const proposal of proposals) {
     if (proposal.type !== 'post_review')
       continue
+    if (proposal.event === 'REQUEST_CHANGES')
+      return true
     const hasZeroValue = proposal.value === 0
       || (proposal.value === undefined && proposal.valueSignals !== undefined && resolvePullRequestValue({ valueSignals: proposal.valueSignals }).rawValue === 0)
     if (proposal.worth === 0 || hasZeroValue || proposal.visionFit === 'Misaligned' || proposal.scopeFit === 'WrongPremise')
@@ -1209,9 +1213,6 @@ export function hasBlockingReviewOutcome(
         : proposal.findings
       if (active.some(isBlockingFinding))
         return true
-    }
-    else if (proposal.event === 'REQUEST_CHANGES') {
-      return true
     }
   }
   return false

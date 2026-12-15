@@ -707,10 +707,10 @@ async function writeSummaryIfConfigured(
 const MAX_RELAY_ERROR_DETAIL_CHARS = 300
 const MAX_RELAY_ERROR_BODY_BYTES = 64 * 1024
 
-async function readRelayErrorDetail(
+async function readRelayError(
   response: Response,
   privateDetails?: readonly string[],
-): Promise<string | null> {
+): Promise<{ code: string, detail: string | null } | null> {
   const rawText = await response.text().catch(() => {
     // Unreadable error response body falls back to HTTP status only.
     return ''
@@ -740,7 +740,7 @@ async function readRelayErrorDetail(
     .replace(/\s+/g, ' ')
     .trim()
   if (!cleanMessage)
-    return null
+    return { code: rawCode, detail: null }
   const cleanCode = rawCode
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001F\u007F]+/g, ' ')
@@ -751,9 +751,76 @@ async function readRelayErrorDetail(
     combined,
     privateDetails && privateDetails.length > 0 ? { privateDetails } : {},
   )
-  if (scrubbed.length <= MAX_RELAY_ERROR_DETAIL_CHARS)
-    return scrubbed
-  return `${scrubbed.slice(0, MAX_RELAY_ERROR_DETAIL_CHARS - 1).trimEnd()}…`
+  const detail = scrubbed.length <= MAX_RELAY_ERROR_DETAIL_CHARS
+    ? scrubbed
+    : `${scrubbed.slice(0, MAX_RELAY_ERROR_DETAIL_CHARS - 1).trimEnd()}…`
+  return { code: rawCode, detail }
+}
+
+function waitForRegistrationRetry(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted)
+      return resolve()
+    const timer = setTimeout(done, ms)
+    function done() {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    signal.addEventListener('abort', done, { once: true })
+  })
+}
+
+async function registerRelayJob(options: {
+  send: (signal: AbortSignal) => Promise<Response>
+  timeoutSec: number
+  signal: AbortSignal | undefined
+  privateDetails: readonly string[]
+  log: (message: string) => void
+}): Promise<Result<Response, TaskFailure & { conclusion: 'failure' | 'neutral' }>> {
+  const budgetMs = Math.max(1, Math.floor(Math.min(options.timeoutSec, 30) * 1000))
+  const deadline = Date.now() + budgetMs
+  const timeout = AbortSignal.timeout(budgetMs)
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
+  for (let attempt = 0; ; attempt++) {
+    let response: Response
+    try {
+      signal.throwIfAborted()
+      response = await options.send(signal)
+    }
+    catch {
+      if (options.signal?.aborted)
+        return err({ _tag: 'Permanent', conclusion: 'neutral', message: 'Relay job registration was cancelled.' })
+      return err({
+        _tag: 'Transient',
+        conclusion: attempt > 0 || timeout.aborted ? 'failure' : 'neutral',
+        message: timeout.aborted ? 'Relay job registration timed out.' : 'Failed to register job with relay.',
+      })
+    }
+    if (response.ok || response.status === 503)
+      return ok(response)
+
+    const failure = await readRelayError(response, options.privateDetails)
+    const githubUnavailable = response.status === 502 && failure?.code === 'github_unavailable'
+    const retryAfter = response.headers.get('retry-after')
+    if (attempt === 0 && githubUnavailable && retryAfter && /^[1-9]\d*$/.test(retryAfter)) {
+      const delayMs = Number(retryAfter) * 1000
+      if (Date.now() + delayMs < deadline) {
+        options.log(`[pulld] system: GitHub could not verify the merge commit. Retrying registration in ${retryAfter}s.`)
+        await waitForRegistrationRetry(delayMs, signal)
+        if (Date.now() < deadline)
+          continue
+      }
+    }
+    const status = response.status
+    return err({
+      _tag: status >= 500 ? 'Transient' : status === 401 || status === 403 ? 'Authorization' : 'Permanent',
+      conclusion: githubUnavailable || attempt > 0 ? 'failure' : 'neutral',
+      message: failure?.detail
+        ? `Relay job registration failed with HTTP ${status}: ${failure.detail}`
+        : `Relay job registration failed with HTTP ${status}.`,
+    })
+  }
 }
 
 export async function runAction(options: RunActionOptions): Promise<Result<ActionRunResult, TaskFailure>> {
@@ -3248,7 +3315,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       return uploadRes
     }
     if (!uploadRes.value.ok) {
-      const detail = await readRelayErrorDetail(uploadRes.value, actionPrivateDetails)
+      const detail = (await readRelayError(uploadRes.value, actionPrivateDetails))?.detail
       const failure: TaskFailure = {
         _tag: uploadRes.value.status >= 500 ? 'Transient' : uploadRes.value.status === 401 || uploadRes.value.status === 403 ? 'Authorization' : 'Permanent',
         message: detail
@@ -3431,21 +3498,23 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(effectiveMetadata ? { metadata: effectiveMetadata } : {}),
   }
 
-  const registerRes = await Promise.resolve().then(() => fetchFn(`${relayBase}/v1/jobs`, {
-    method: 'POST',
-    headers: {
-      ...relayHeaders,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify(jobSpec),
-    ...(options.signal ? { signal: options.signal } : {}),
-  })).then(ok, () => err<TaskFailure>({
-    _tag: 'Transient',
-    message: 'Failed to register job with relay.',
-  }))
+  const registrationBody = JSON.stringify(jobSpec)
+  const registerRes = await registerRelayJob({
+    send: signal => fetchFn(`${relayBase}/v1/jobs`, {
+      method: 'POST',
+      headers: { ...relayHeaders, 'content-type': 'application/json' },
+      body: registrationBody,
+      signal,
+    }),
+    signal: options.signal,
+    timeoutSec: jobSpec.limits.timeoutSec,
+    privateDetails: actionPrivateDetails,
+    log,
+  })
   if (registerRes._tag === 'Err') {
-    await cleanupPreFlightFailure('⚪ **Error** · failed to register job with Pulld relay', 'Review failed', registerRes.error.message)
-    return registerRes
+    const { conclusion, ...failure } = registerRes.error
+    await cleanupPreFlightFailure('⚪ **Error** · failed to register job with Pulld relay', 'Review failed', failure.message, conclusion)
+    return err(failure)
   }
 
   const finishWaiting = async (id: string, reason: 'daemon_offline' | 'daemon_busy', rounds: VerifyRoundSummary[], waitSec?: number) => {
@@ -3476,18 +3545,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   if (registerRes.value.status === 503)
     return finishWaiting(jobId, 'daemon_offline', [])
-
-  if (!registerRes.value.ok) {
-    const detail = await readRelayErrorDetail(registerRes.value, actionPrivateDetails)
-    const failure: TaskFailure = {
-      _tag: registerRes.value.status >= 500 ? 'Transient' : registerRes.value.status === 401 || registerRes.value.status === 403 ? 'Authorization' : 'Permanent',
-      message: detail
-        ? `Relay job registration failed with HTTP ${registerRes.value.status}: ${detail}`
-        : `Relay job registration failed with HTTP ${registerRes.value.status}.`,
-    }
-    await cleanupPreFlightFailure('⚪ **Error** · failed to register job with Pulld relay', 'Review failed', failure.message)
-    return err(failure)
-  }
 
   const registerJson = await registerRes.value.json().catch(() => null)
   const relayJob = isPlainObject(registerJson) && isPlainObject(registerJson.job) ? registerJson.job : registerJson
@@ -4965,7 +5022,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           ...(preFlightBinaryStatusUnknown ? { binaryStatusUnknown: true } : {}),
           ...(postReviewActiveFindings !== undefined ? { findings: postReviewActiveFindings } : {}),
           hasExplicitFindings: postReviewActiveFindings !== undefined,
-          ...(postReviewActiveFindings === undefined && postReviewProposal.event === 'REQUEST_CHANGES' ? { blockingCount: 1 } : {}),
+          ...(postReviewProposal.event === 'REQUEST_CHANGES' ? { blockingCount: 1 } : {}),
           mergeRiskPolicy: repoConfig.policy.mergeRisk,
         })
       : undefined
@@ -5529,6 +5586,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           malformedProposalsSummary ?? 'Review produced no post_review output.',
         )
       }
+      else if (postReviewGovernance?.changesRequested) {
+        await completeCheckRun('failure', 'Changes needed', 'The reviewer requested changes before merge.')
+      }
       else if (blocked) {
         const blockedSummary = autoRepairSummary
           ? (autoRepairSummary.pushedToPrBranch
@@ -5584,6 +5644,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(securityDiffIncompleteReason === undefined ? { diffComplete: true } : {}),
     ...(autoRepairSummary ? { autoRepair: autoRepairSummary } : {}),
     shouldFail: finalStatus === 'failed'
+      || postReviewGovernance?.changesRequested === true
       || securityPassIncompleteReason !== undefined
       || enforceIncompleteReason !== undefined
       || autoMergeUnsafeStateReason !== undefined

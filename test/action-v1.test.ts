@@ -6188,6 +6188,102 @@ describe('pulld action v1', () => {
     expect(submittedJobs[1]?.allowedOutputs).toEqual(['propose_patch', 'comment'])
   })
 
+  describe('relay registration retry', () => {
+    const options = {
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'sample/delivery',
+      headSha: 'a'.repeat(40),
+      prompt: 'Review changes.',
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      onLog: () => {},
+    }
+    function unavailable(seconds = '5', code = 'github_unavailable', status = 502) {
+      return Response.json({ ok: false, error: { code, message: 'Try later.' } }, {
+        status,
+        headers: seconds ? { 'retry-after': seconds } : {},
+      })
+    }
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it('waits the requested delay and submits the identical job once more', async () => {
+      vi.useFakeTimers()
+      const attempts: string[] = []
+      const result = runAction({
+        ...options,
+        fetch: async (_url, init) => {
+          attempts.push(String(init?.body))
+          return attempts.length === 1 ? unavailable() : Response.json({}, { status: 503 })
+        },
+      })
+      await vi.advanceTimersByTimeAsync(4999)
+      expect(attempts).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(attempts).toEqual([attempts[0], attempts[0]])
+      expect(await result).toMatchObject({ _tag: 'Ok', value: { neutralReason: 'daemon_offline' } })
+    })
+
+    it('fails after one retry if GitHub stays unavailable', async () => {
+      vi.useFakeTimers()
+      const register = vi.fn(async () => unavailable())
+      let conclusion: string | undefined
+      const result = runAction({
+        ...options,
+        trigger: 'pr_review',
+        prNumber: 42,
+        appAuth: {
+          appId: 42,
+          token: async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 }),
+          identity: async () => ok({ id: 42, slug: 'pulld-bot' }),
+          invalidate: () => {},
+        },
+        fetch: async (input, init) => {
+          const path = new URL(String(input)).pathname
+          if (path === '/v1/jobs')
+            return register()
+          if (path.endsWith('/check-runs') && init?.method === 'POST')
+            return Response.json({ id: 42 }, { status: 201 })
+          if (path.endsWith('/check-runs/42') && init?.method === 'PATCH')
+            conclusion = JSON.parse(String(init.body)).conclusion ?? conclusion
+          return Response.json([])
+        },
+      })
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(register).toHaveBeenCalledTimes(2)
+      expect(await result).toMatchObject({ _tag: 'Err', error: { _tag: 'Transient', message: expect.stringContaining('[github_unavailable]') } })
+      expect(conclusion).toBe('failure')
+    })
+
+    it.each([
+      { seconds: '5', code: 'different_error' },
+      { seconds: '5', status: 403 },
+      { seconds: '' },
+      { seconds: '5.5' },
+      { seconds: '31' },
+      { seconds: '5', timeoutSec: 3 },
+    ])('does not retry unrelated or out-of-budget responses %j', async ({ seconds, code, status, timeoutSec }) => {
+      vi.useFakeTimers()
+      const fetch = vi.fn(async () => unavailable(seconds, code, status))
+      const result = runAction({ ...options, fetch, timeoutSec: timeoutSec ?? 900 })
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(fetch).toHaveBeenCalledOnce()
+      expect((await result)._tag).toBe('Err')
+    })
+
+    it('stops during the retry delay when cancelled', async () => {
+      vi.useFakeTimers()
+      const controller = new AbortController()
+      const fetch = vi.fn(async () => unavailable())
+      const result = runAction({ ...options, fetch, signal: controller.signal })
+      await vi.advanceTimersByTimeAsync(500)
+      controller.abort()
+      expect(await result).toMatchObject({ _tag: 'Err', error: { message: expect.stringMatching(/cancelled/i) } })
+      expect(fetch).toHaveBeenCalledOnce()
+    })
+  })
+
   it('surfaces scrubbed relay HTTP error details on job registration and snapshot upload, falling back cleanly on non-JSON', async () => {
     const wsDir = await mkdtemp(join(tmpdir(), 'pulld-relay-err-'))
     tempDirs.push(wsDir)

@@ -445,6 +445,8 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
         const parsed = parseSafeOutputProposal(proposal)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
+        if (proposal.classification !== undefined && parsed.value.classification === undefined && !parsed.value.findings)
+          return null
         reviews.push(parsed.value)
       }
     }

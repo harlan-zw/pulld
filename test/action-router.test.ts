@@ -973,6 +973,32 @@ describe('report_harness_issue handling in runAction', () => {
     }
   })
 
+  it.each([[], [{ summary: 'Nit', proof: 'Extra space', severity: 'low' as const, confidence: 60 }]].map(findings => ({ findings })))('honors a request for changes without blocking findings (case %$)', ({ findings }) => {
+    const review: Extract<SafeOutputProposal, { type: 'post_review' }> = {
+      type: 'post_review',
+      prNumber: 7,
+      event: 'REQUEST_CHANGES',
+      body: '',
+      comments: [],
+      findings,
+      value: 94,
+    }
+    const input = {
+      floor: evaluateMergeRiskFloor([
+        { path: 'docs/guide.md', status: 'modified', additions: 1, deletions: 0, previousFilename: null },
+      ], BUILTIN_REVIEW_POLICIES.balanced.mergeRisk),
+      trustTier: 'trusted' as const,
+      dismissedFingerprints: new Set<string>(),
+      repoConfig: { ...defaultRepoPulldConfig(), autoMerge: true },
+      ciStatus: 'passed' as const,
+    }
+    expect(evaluatePostReviewGovernance({ ...input, postReview: { ...review, event: 'COMMENT' } }).autoMergeAllowed).toBe(true)
+    const decision = evaluatePostReviewGovernance({ ...input, postReview: review })
+    expect(decision.autoMergeAllowed).toBe(false)
+    expect(decision.assessment?.verdict).toBe('Blocked')
+    expect(hasBlockingReviewOutcome([review])).toBe(true)
+  })
+
   it('decouples continuous high value (>= 90) from Delicate/auto-merge denial, enforces low-value and zero-value gates, and consolidates multi-pass value cleanly', async () => {
     const balanced = BUILTIN_REVIEW_POLICIES.balanced
     const repoEnabledConfig = { ...defaultRepoPulldConfig(), autoMerge: true }

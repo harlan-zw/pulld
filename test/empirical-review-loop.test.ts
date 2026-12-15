@@ -3548,10 +3548,10 @@ describe('incomplete required security pass fails closed', () => {
     expect(completedCheckRuns.at(-1)?.title).toBe('Changes needed')
   })
 
-  it('preserves explicit merge vetoes across duplicate post_review proposals and fails closed when security pass emits multiple reviews', async () => {
+  it.each([true, false])('preserves explicit merge vetoes across duplicate reviews (hard rejection %s)', async (hardReject) => {
     const repoDir = await makeStrictPulldRepo()
 
-    // Case A: duplicate primary reviews where 2nd review vetoes with worth: 0 & visionFit: Misaligned
+    // The event alone can veto a merge even when both reviews have an empty findings array.
     let jobIdA = ''
     const postedA: string[] = []
     const checksA: Array<{ conclusion?: string, title?: string }> = []
@@ -3627,7 +3627,7 @@ describe('incomplete required security pass fails closed', () => {
           emit(3, {
             type: 'job.proposal',
             round: 1,
-            proposal: { type: 'post_review', prNumber: 10, event: 'REQUEST_CHANGES', body: 'Out of scope', comments: [], findings: [], worth: 0, visionFit: 'Misaligned', scopeFit: 'WrongPremise' },
+            proposal: { type: 'post_review', prNumber: 10, event: 'REQUEST_CHANGES', body: 'Out of scope', comments: [], findings: [], ...(hardReject ? { worth: 0, visionFit: 'Misaligned', scopeFit: 'WrongPremise' } as const : {}) },
           })
           emit(4, { type: 'job.proposal', round: 1, proposal: { type: 'enable_auto_merge', prNumber: 10 } })
           emit(5, { type: 'job.completed', status: 'succeeded' })
@@ -3640,8 +3640,13 @@ describe('incomplete required security pass fails closed', () => {
     expect(postedA).toHaveLength(1)
     expect(postedA[0]).not.toContain('Ready')
     expect(checksA.at(-1)?.title).toBe('Changes needed')
+    expect(checksA.at(-1)?.conclusion).toBe('failure')
+    expect(resA).toMatchObject({ value: { shouldFail: true } })
+  })
 
-    // Case B: security pass emits 2 post_review proposals (first clean, second blocking) + comment error -> check stays failure
+  it('fails closed when the dedicated pass emits multiple reviews', async () => {
+    const repoDir = await makeStrictPulldRepo()
+    const repoDirBaseSha10 = execFileSync('git', ['rev-parse', 'main'], { cwd: repoDir, encoding: 'utf8' }).trim()
     let jobIdB = ''
     let jobCountB = 0
     const checksB: Array<{ conclusion?: string, title?: string }> = []

@@ -72,6 +72,8 @@ export interface PullRequestAssessmentInput {
   coverage?: 'complete' | 'incomplete'
   /** Findings from review agent(s). */
   findings?: ReadonlyArray<Pick<ScoringFindingInput, 'severity' | 'confidence'>>
+  /** An explicit request for changes can stand on its own, without a finding. */
+  changesRequested?: boolean
   /** True when the gate ran a full merge-proof review. */
   mergeProofEligible?: boolean
   /** True when a lightweight sanity review ran without full merge proof. */
@@ -399,6 +401,9 @@ export function assessPullRequest(input: PullRequestAssessmentInput): PullReques
       return make('Delicate', false, true, true, 'Repair budget exhausted with open blocking findings; escalated to Needs you.')
     return make('Blocked', false, visionFit === 'Reconsider', false, `${blockingFindings} blocking ${blockingFindings === 1 ? 'finding requires' : 'findings require'} repair before merge.`)
   }
+
+  if (input.changesRequested)
+    return make('Blocked', false, true, true, 'The reviewer requested changes before merge.')
 
   if (input.ciStatus === 'failing') {
     const repairExhausted = (input.repairRound ?? 0) >= policy.repairMaxRounds

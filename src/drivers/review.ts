@@ -2,7 +2,6 @@ import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts'
 import { isDeepStrictEqual } from 'node:util'
-import { resolvePullRequestValue } from '../presets/scoring.ts'
 import { err, ok } from '../types.ts'
 import { parseProposalsFromText, reviewCandidates } from './proposals.ts'
 
@@ -13,10 +12,11 @@ type ReviewResponse
   = | { _tag: 'Complete', review: Review, proposals: SafeOutputProposal[] }
     | { _tag: 'Incomplete' | 'Rejected', reason: string, proposals: SafeOutputProposal[] }
 
-function hasEvidence(review: Review): boolean {
-  return review.event === 'REQUEST_CHANGES' || review.worth === 0 || resolvePullRequestValue(review).rawValue === 0
-    || review.visionFit === 'Misaligned' || review.scopeFit === 'WrongPremise'
-    || (review.findings?.length ?? 0) > 0 || review.comments.length > 0
+// Do not reinterpret scores or classification here. Only an empty placeholder is safe to replace.
+function isEmptyReview(review: Review): boolean {
+  const { type: _type, prNumber: _prNumber, event, body, comments, findings, ...metadata } = review
+  return event === 'COMMENT' && !body.trim() && comments.length === 0
+    && !findings?.length && Object.keys(metadata).length === 0
 }
 
 function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowComments: boolean): ReviewResponse {
@@ -50,8 +50,8 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
     return { _tag: 'Rejected', reason: 'Return exactly one structured review using post_review.', proposals }
   if (review && review.prNumber === prNumber && Array.isArray(review.findings))
     return { _tag: 'Complete', review, proposals }
-  if (review && hasEvidence(review))
-    return { _tag: 'Rejected', reason: 'The incomplete structured review contains findings or a rejection. Inspect the review before continuing.', proposals }
+  if (review && !isEmptyReview(review))
+    return { _tag: 'Rejected', reason: 'The incomplete structured review contains feedback. Inspect it before continuing.', proposals }
   if (!review)
     return { _tag: 'Incomplete', reason, proposals }
   if (review.prNumber !== prNumber)

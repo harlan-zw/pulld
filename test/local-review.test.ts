@@ -360,6 +360,7 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(reqChangesRes._tag).toBe('Ok')
     if (reqChangesRes._tag === 'Ok') {
       expect(reqChangesRes.value.verdict).toBe('blocked')
+      expect(reqChangesRes.value.assessment?.verdict).toBe('Blocked')
       expect(reqChangesRes.value.renderedMarkdown).toContain('🟠 **Blocked**')
       expect(reqChangesRes.value.renderedMarkdown).not.toContain('🟢 **Ready**')
     }
@@ -2635,9 +2636,31 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'parsed', rejection: { worth: 0 } },
     { format: 'parsed', rejection: { visionFit: 'Misaligned' } },
     { format: 'parsed', rejection: { scopeFit: 'WrongPremise' } },
+    { format: 'parsed', rejection: { event: 'APPROVE' } },
+    { format: 'parsed', rejection: { value: 12 } },
+    { format: 'parsed', rejection: { worth: 1 } },
+    { format: 'parsed', rejection: { worth: 5 } },
+    { format: 'raw', rejection: { visionFit: 'Reconsider' } },
+    { format: 'parsed', rejection: { scopeFit: 'ScopeCreep' } },
+    { format: 'parsed', rejection: { body: 'Requires a product decision before merging.' } },
+    { format: 'raw', rejection: {
+      classification: {
+        risk: { level: 'low', reason: 'No risk found.' },
+        architecture: { status: 'preserved', reason: 'No changed boundaries.' },
+        decisions: { needsHuman: true, question: 'Should this setting ship by default?' },
+      },
+    } },
+    { format: 'parsed', rejection: {
+      classification: {
+        risk: { level: 'medium', reason: 'Unverified assumption.' },
+        architecture: { status: 'concern', reason: 'New coupling.' },
+        decisions: { needsHuman: false, hasUnverifiedAssumptions: true },
+      },
+    } },
     { format: 'parsed', rejection: { valueSignals: { impact: 0, craft: 0, proof: 0 } } },
     { format: 'raw', rejection: { valueSignals: { impact: 1, craft: 0, proof: 0 } } },
     { format: 'finding object', rejection: null },
+    { format: 'partial classification', rejection: null },
     { format: 'finding string', rejection: null },
     { format: 'invalid comments', rejection: null },
     { format: 'conflicting driver', rejection: null },
@@ -2693,7 +2716,7 @@ describe('local-first pulld review execution and security hardening', () => {
     ]
     let attempts = 0
     const first: SafeOutputProposal[] = rejection
-      ? [{ type: 'post_review', prNumber: 1, event: 'COMMENT', body: 'Reject.', comments: [], ...rejection }]
+      ? [{ type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], ...rejection }]
       : proposals
     const conflictingDriver: AgentDriver = {
       id: 'claude',
@@ -2705,6 +2728,10 @@ describe('local-first pulld review execution and security hardening', () => {
           const blocking = proposals[1]!
           if (format === 'conflicting driver')
             return ok({ finalText: JSON.stringify({ proposals: [blocking] }), proposals: clean })
+          if (format === 'partial classification') {
+            const review = { type: 'post_review', prNumber: 1, event: 'COMMENT', body: '', comments: [], classification: { decisions: { needsHuman: true } } }
+            return ok({ finalText: JSON.stringify({ proposals: [review] }), proposals: [] })
+          }
           if (format === 'finding object' || format === 'finding string' || format === 'invalid comments') {
             const finding = blocking.findings![0]!
             const data = format === 'invalid comments'

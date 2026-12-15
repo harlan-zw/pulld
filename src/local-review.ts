@@ -2244,6 +2244,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   }
 
   const assessment = assessPullRequest({
+    changesRequested,
     worth: scrubbedProposal.worth ?? 3,
     ...(resolvedValue ? { value: resolvedValue.value } : {}),
     ...(scrubbedProposal.valueSignals ? { valueSignals: scrubbedProposal.valueSignals } : {}),
