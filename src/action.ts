@@ -173,6 +173,7 @@ import {
   resolveZeroTouchDefaults,
 } from './repo-policy.ts'
 import {
+  commitLink,
   extractFindingSummaryByFingerprint,
   extractRepairLineage,
   extractReviewedBaseRef,
@@ -779,7 +780,7 @@ async function registerRelayJob(options: {
   signal: AbortSignal | undefined
   privateDetails: readonly string[]
   log: (message: string) => void
-}): Promise<Result<Response, TaskFailure & { conclusion: 'failure' | 'neutral' }>> {
+}): Promise<Result<Response, TaskFailure & { conclusion: 'failure' | 'neutral', githubRetry?: string }>> {
   const budgetMs = Math.max(1, Math.floor(Math.min(options.timeoutSec, 30) * 1000))
   const deadline = Date.now() + budgetMs
   // Limit retry scheduling only. The relay may already have accepted an in-flight POST.
@@ -805,19 +806,30 @@ async function registerRelayJob(options: {
     const failure = await readRelayError(response, options.privateDetails)
     const githubUnavailable = response.status === 502 && failure?.code === 'github_unavailable'
     const retryAfter = response.headers.get('retry-after')
-    if (attempt === 0 && githubUnavailable && retryAfter && /^[1-9]\d*$/.test(retryAfter)) {
-      const delayMs = Number(retryAfter) * 1000
-      if (Date.now() + delayMs < deadline) {
-        options.log(`[pulld] system: GitHub could not verify the merge commit. Retrying registration in ${retryAfter}s.`)
+    if (githubUnavailable) {
+      const delayMs = retryAfter && /^[1-9]\d*$/.test(retryAfter) ? Number(retryAfter) * 1000 : 0
+      const retryAt = Date.now() + delayMs
+      if (attempt === 0 && delayMs > 0 && retryAt < deadline) {
+        options.log(`[pulld] system: GitHub could not verify the pull request. Retrying registration in ${retryAfter}s.`)
         await waitForRegistrationRetry(delayMs, signal)
         if (Date.now() < deadline)
           continue
       }
+      // Never copy relay-provided prose into GitHub comments or check summaries.
+      const githubRetry = delayMs > 0 && delayMs <= 86_400_000
+        ? `Rerun the workflow after ${new Date(Math.ceil(retryAt / 1000) * 1000).toISOString().slice(0, 19).replace('T', ' ')} UTC.`
+        : 'Rerun the workflow later.'
+      return err({
+        _tag: 'Transient',
+        conclusion: 'failure',
+        githubRetry,
+        message: `[github_unavailable] GitHub could not verify the pull request. ${githubRetry}`,
+      })
     }
     const status = response.status
     return err({
       _tag: status >= 500 ? 'Transient' : status === 401 || status === 403 ? 'Authorization' : 'Permanent',
-      conclusion: githubUnavailable || attempt > 0 ? 'failure' : 'neutral',
+      conclusion: attempt > 0 ? 'failure' : 'neutral',
       message: failure?.detail
         ? `Relay job registration failed with HTTP ${status}: ${failure.detail}`
         : `Relay job registration failed with HTTP ${status}.`,
@@ -3522,8 +3534,15 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     log,
   })
   if (registerRes._tag === 'Err') {
-    const { conclusion, ...failure } = registerRes.error
-    await cleanupPreFlightFailure('⚪ **Error** · failed to register job with Pulld relay', 'Review failed', failure.message, conclusion)
+    const { conclusion, githubRetry, ...failure } = registerRes.error
+    if (githubRetry) {
+      const commit = /^[a-f\d]{40}$/i.test(options.headSha) ? commitLink(options.repository, options.headSha) : 'this commit'
+      const summary = `Pulld could not review ${commit} because GitHub could not verify the pull request. ${githubRetry}`
+      await cleanupPreFlightFailure(`⚪ **Review incomplete** · ${summary}`, 'Review incomplete', summary, conclusion)
+    }
+    else {
+      await cleanupPreFlightFailure('⚪ **Error** · failed to register job with Pulld relay', 'Review failed', failure.message, conclusion)
+    }
     return err(failure)
   }
 
