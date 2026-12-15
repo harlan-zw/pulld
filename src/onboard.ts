@@ -4,9 +4,11 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { loadE2eeKeyPair, parseE2eePublicKey, resolveDefaultE2eeKeyPath } from './crypto.ts'
 import { githubId, parseRepositoryName } from './github-auth.ts'
 import { isPresetBucket } from './presets/policy.ts'
-import { err, ok } from './types.ts'
+import { DEFAULT_PUBLIC_RELAY_URL } from './public-relay.ts'
+import { err, isPlainObject, ok } from './types.ts'
 
 const MAX_ONBOARD_URL_CHARS = 2048
 const MAX_EXEC_CAPTURE_CHARS = 64 * 1024
@@ -87,6 +89,9 @@ export interface OnboardPlannedFile {
 export interface OnboardRepoOptions {
   repo: string
   relayUrl: string
+  reviewOnly?: boolean
+  publicKey?: string
+  env?: NodeJS.ProcessEnv
   appId?: string | number
   botHandle?: string
   appPrivateKeyFile?: string
@@ -108,6 +113,7 @@ export interface OnboardRepoOptions {
 
 export interface OnboardRepoResult {
   repo: string
+  reviewOnly?: true
   action: 'applied' | 'dry_run'
   variables: OnboardPlannedVariable[]
   secrets: OnboardPlannedSecret[]
@@ -159,14 +165,61 @@ jobs:
     secrets:
       PULLD_APP_PRIVATE_KEY: \${{ secrets.PULLD_APP_PRIVATE_KEY }}
       PULLD_GITHUB_TOKEN: \${{ secrets.PULLD_GITHUB_TOKEN }}
+      PULLD_LICENSE_KEY: \${{ secrets.PULLD_LICENSE_KEY }}
 `
 }
+
+const REVIEW_ONLY_WORKFLOW = `name: Pulld
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: pulld-review-\${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+  checks: read
+  statuses: read
+
+jobs:
+  pulld:
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check Pulld repository variables
+        env:
+          RELAY: \${{ vars.PULLD_RELAY_URL }}
+          PUBLIC_KEY: \${{ vars.PULLD_PUBLIC_KEY }}
+        run: |
+          if [[ ! "$RELAY" =~ [^[:space:]] || ! "$PUBLIC_KEY" =~ [^[:space:]] ]]; then
+            echo "::error::Set PULLD_RELAY_URL and PULLD_PUBLIC_KEY with pulld onboard --review-only."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: \${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: harlan-zw/pulld@v0
+        with:
+          trust-tier: untrusted
+          allowed-outputs: post_review
+          relay-url: \${{ vars.PULLD_RELAY_URL }}
+          encryption-public-key: \${{ vars.PULLD_PUBLIC_KEY }}
+          license-key: \${{ secrets.PULLD_LICENSE_KEY }}
+`
 
 function buildCommandsWorkflowTemplate(): string {
   return `# Opt-in label-triggered fork-safe pull request review (pulld:review).
 # Note: GitHub disables pull_request_target on public repositories by default unless enabled in repository/org Actions settings; otherwise label events produce startup_failure.
 # Runs with zero checkout (trust-tier: untrusted, outputs clamped to post_review,comment).
-# Passes only Pulld bot identity secrets explicitly (no blanket secret inheritance on pull_request_target).
+# Passes only the bot identity and optional license key.
 
 name: Pulld Commands
 
@@ -193,6 +246,7 @@ jobs:
     secrets:
       PULLD_APP_PRIVATE_KEY: \${{ secrets.PULLD_APP_PRIVATE_KEY }}
       PULLD_GITHUB_TOKEN: \${{ secrets.PULLD_GITHUB_TOKEN }}
+      PULLD_LICENSE_KEY: \${{ secrets.PULLD_LICENSE_KEY }}
 `
 }
 
@@ -426,19 +480,81 @@ async function defaultOnboardExec(
   })
 }
 
-/**
- * Configures a GitHub repository for Pulld by setting repository variables and stdin-piped
- * secrets via `gh`, and optionally generating zero-touch workflows plus `.pulld.yaml`.
- */
-export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Result<OnboardRepoResult, TaskFailure>> {
-  const parsedRepo = parseRepositoryName(options.repo)
-  if (parsedRepo._tag === 'Err')
-    return err({ _tag: 'Configuration', message: `Invalid repository "${options.repo}": ${parsedRepo.error.message}` })
-  const canonicalRepo = `${parsedRepo.value.owner}/${parsedRepo.value.name}`
+type OnboardPlan = Pick<OnboardRepoResult, 'variables' | 'secrets' | 'plannedFiles' | 'reviewOnly'>
 
-  const relayRes = validateHttpsUrl(options.relayUrl, '--relay-url', true)
-  if (relayRes._tag === 'Err')
-    return relayRes
+async function reviewPublicKey(options: OnboardRepoOptions): Promise<Result<string, TaskFailure>> {
+  if (options.publicKey !== undefined) {
+    const key = parseE2eePublicKey(options.publicKey)
+    return key._tag === 'Err' ? key : ok(options.publicKey.trim())
+  }
+  const existing = await loadE2eeKeyPair(resolveDefaultE2eeKeyPath(options.env))
+  if (existing._tag === 'Err')
+    return existing
+  if (!existing.value)
+    return err({ _tag: 'Configuration', message: 'Run "pulld login" first or pass your daemon public key with --public-key.' })
+  return ok(existing.value.publicKey)
+}
+
+async function planReviews(options: OnboardRepoOptions, relayUrl: string): Promise<Result<OnboardPlan, TaskFailure>> {
+  if (options.varsOnly || options.monitors || options.forkCommands || options.pool !== undefined)
+    return err({ _tag: 'Configuration', message: '--review-only cannot use --vars-only, monitors, fork commands or a custom pool.' })
+  if (options.appId !== undefined || options.botHandle !== undefined || options.githubTokenFile !== undefined || options.appPrivateKeyFile !== undefined)
+    return err({ _tag: 'Configuration', message: '--review-only uses the built-in GitHub Actions token. Remove custom bot and credential options.' })
+  if (options.preset !== undefined || options.prConformance || options.aiPolicyUrl !== undefined)
+    return err({ _tag: 'Configuration', message: 'Remove --preset, --pr-conformance and --ai-policy-url for --review-only setup.' })
+
+  const key = await reviewPublicKey(options)
+  if (key._tag === 'Err')
+    return key
+  return ok({
+    reviewOnly: true,
+    variables: [
+      // Configure encryption before enabling dispatch through the relay.
+      { name: 'PULLD_PUBLIC_KEY', value: key.value },
+      { name: 'PULLD_RELAY_URL', value: relayUrl },
+    ],
+    secrets: [],
+    plannedFiles: [{ relativePath: join('.github', 'workflows', 'pulld.yml'), content: REVIEW_ONLY_WORKFLOW }],
+  })
+}
+
+async function checkPublicRelayRepo(repo: string, cwd: string, exec: OnboardExecFn): Promise<Result<void, TaskFailure>> {
+  const result = await Promise.resolve().then(() =>
+    exec('gh', ['repo', 'view', repo, '--json', 'nameWithOwner,visibility,isInOrganization'], { cwd }),
+  ).then(ok, (error: unknown) => err<TaskFailure>({
+    _tag: 'Transient',
+    message: `Cannot inspect ${repo} with gh. ${error instanceof Error ? error.message : String(error)}`,
+  }))
+  if (result._tag === 'Err')
+    return result
+  if (result.value.exitCode !== 0)
+    return err({ _tag: 'Permanent', message: `Cannot inspect ${repo}. Check the repository name and run "gh auth status".` })
+  let metadata: unknown
+  try {
+    metadata = JSON.parse(result.value.stdout)
+  }
+  catch {
+    return err({ _tag: 'Transient', message: `GitHub returned invalid repository details for ${repo}.` })
+  }
+  if (!isPlainObject(metadata) || typeof metadata.nameWithOwner !== 'string' || metadata.nameWithOwner.toLowerCase() !== repo.toLowerCase())
+    return err({ _tag: 'Configuration', message: `GitHub did not confirm the repository name ${repo}. Check the owner and repository name.` })
+  if (metadata.isInOrganization !== false || metadata.visibility !== 'PUBLIC')
+    return err({ _tag: 'Configuration', message: 'For review-only setup on relay.pulld.dev, choose a personal public repository or use a self-hosted relay.' })
+  return ok(undefined)
+}
+
+function validatePathArg(rawPath: string | undefined, flagName: string, cwd: string): Result<string | undefined, TaskFailure> {
+  if (rawPath === undefined)
+    return ok(undefined)
+  const trimmed = rawPath.trim()
+  if (trimmed.length === 0 || trimmed.includes('\0'))
+    return err({ _tag: 'Configuration', message: `${flagName} must be a non-empty file path.` })
+  return ok(resolve(cwd, trimmed))
+}
+
+function planWorkflows(options: OnboardRepoOptions, relayUrl: string, cwd: string): Result<OnboardPlan, TaskFailure> {
+  if (options.publicKey !== undefined)
+    return err({ _tag: 'Configuration', message: '--public-key requires --review-only.' })
 
   let normalizedAiPolicyUrl: string | undefined
   if (options.aiPolicyUrl !== undefined) {
@@ -487,28 +603,15 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
     }
   }
 
-  const cwd = options.cwd ?? process.cwd()
-  const validatePathArg = (rawPath: string | undefined, flagName: string): Result<string | undefined, TaskFailure> => {
-    if (rawPath === undefined)
-      return ok(undefined)
-    const trimmed = rawPath.trim()
-    if (trimmed.length === 0 || trimmed.includes('\0'))
-      return err({ _tag: 'Configuration', message: `${flagName} must be a non-empty file path.` })
-    return ok(resolve(cwd, trimmed))
-  }
-
-  const appPrivateKeyPath = validatePathArg(options.appPrivateKeyFile, '--app-private-key-file')
+  const appPrivateKeyPath = validatePathArg(options.appPrivateKeyFile, '--app-private-key-file', cwd)
   if (appPrivateKeyPath._tag === 'Err')
     return appPrivateKeyPath
-  const githubTokenPath = validatePathArg(options.githubTokenFile, '--github-token-file')
+  const githubTokenPath = validatePathArg(options.githubTokenFile, '--github-token-file', cwd)
   if (githubTokenPath._tag === 'Err')
     return githubTokenPath
-  const targetDir = validatePathArg(options.dir, '--dir')
-  if (targetDir._tag === 'Err')
-    return targetDir
 
   const variables: OnboardPlannedVariable[] = [
-    { name: 'PULLD_RELAY_URL', value: relayRes.value },
+    { name: 'PULLD_RELAY_URL', value: relayUrl },
   ]
   if (normalizedAppId !== undefined)
     variables.push({ name: 'PULLD_APP_ID', value: normalizedAppId })
@@ -545,19 +648,39 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
           : [{ relativePath: join('.github', 'workflows', 'pulld-automations.yml'), content: buildAutomationsWorkflowTemplate() }]),
         { relativePath: '.pulld.yaml', content: buildMinimalPulldConfigTemplate({ preset, prConformance }) },
       ]
+  return ok({ variables, secrets, plannedFiles })
+}
+
+/** Preview or apply one repository plan. No GitHub calls run during preview. */
+export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Result<OnboardRepoResult, TaskFailure>> {
+  const parsedRepo = parseRepositoryName(options.repo)
+  if (parsedRepo._tag === 'Err')
+    return err({ _tag: 'Configuration', message: `Invalid repository "${options.repo}": ${parsedRepo.error.message}` })
+  const canonicalRepo = `${parsedRepo.value.owner}/${parsedRepo.value.name}`
+  const relayRes = validateHttpsUrl(options.relayUrl, '--relay-url', true)
+  if (relayRes._tag === 'Err')
+    return relayRes
+  const cwd = options.cwd ?? process.cwd()
+  const targetDir = validatePathArg(options.dir, '--dir', cwd)
+  if (targetDir._tag === 'Err')
+    return targetDir
+  const plan = options.reviewOnly
+    ? await planReviews(options, relayRes.value)
+    : planWorkflows(options, relayRes.value, cwd)
+  if (plan._tag === 'Err')
+    return plan
 
   if (options.dryRun === true) {
     return ok({
       repo: canonicalRepo,
+      ...plan.value,
       action: 'dry_run',
-      variables,
-      secrets,
-      plannedFiles,
       writtenFiles: [],
       skippedFiles: [],
     })
   }
 
+  const { variables, secrets, plannedFiles } = plan.value
   const readFileFn: OnboardReadFileFn = options.readFile ?? (filePath => readFile(filePath, 'utf8'))
   const secretPayloads = new Map<string, string>()
   for (const secret of secrets) {
@@ -574,6 +697,25 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
   }
 
   const execFn: OnboardExecFn = options.exec ?? defaultOnboardExec
+
+  if (plan.value.reviewOnly) {
+    if (!targetDir.value)
+      return err({ _tag: 'Configuration', message: 'Pass --dir . from the repository root or preview with --dry-run.' })
+    for (const file of plannedFiles) {
+      const destination = join(targetDir.value, file.relativePath)
+      const existing = await readFile(destination, 'utf8').then(ok, (error: NodeJS.ErrnoException) =>
+        error.code === 'ENOENT' ? ok(null) : err<TaskFailure>({ _tag: 'Configuration', message: `Cannot read the workflow at ${destination}.` }))
+      if (existing._tag === 'Err')
+        return existing
+      if (!options.force && existing.value !== null && existing.value !== file.content)
+        return err({ _tag: 'Configuration', message: `A different workflow exists at ${destination}. Review it before replacing it with --force.` })
+    }
+    if (new URL(relayRes.value).origin === DEFAULT_PUBLIC_RELAY_URL) {
+      const checked = await checkPublicRelayRepo(canonicalRepo, cwd, execFn)
+      if (checked._tag === 'Err')
+        return checked
+    }
+  }
 
   for (const variable of variables) {
     const execRes = await Promise.resolve().then(() => execFn(
@@ -613,7 +755,7 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
 
   const writtenFiles: string[] = []
   const skippedFiles: string[] = []
-  if (!varsOnly && targetDir.value !== undefined) {
+  if (targetDir.value !== undefined) {
     const force = options.force === true
     for (const file of plannedFiles) {
       const destination = join(targetDir.value, file.relativePath)
@@ -621,18 +763,22 @@ export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Resul
         skippedFiles.push(destination)
         continue
       }
-      await mkdir(dirname(destination), { recursive: true })
-      await writeFile(destination, file.content, 'utf8')
+      const written = await mkdir(dirname(destination), { recursive: true })
+        .then(() => writeFile(destination, file.content, { encoding: 'utf8', flag: force ? 'w' : 'wx' }))
+        .then(ok, (error: unknown) => err<TaskFailure>({
+          _tag: 'Permanent',
+          message: `GitHub settings applied. Cannot write ${destination}. ${error instanceof Error ? error.message : String(error)}`,
+        }))
+      if (written._tag === 'Err')
+        return written
       writtenFiles.push(destination)
     }
   }
 
   return ok({
     repo: canonicalRepo,
+    ...plan.value,
     action: 'applied',
-    variables,
-    secrets,
-    plannedFiles,
     writtenFiles,
     skippedFiles,
   })
@@ -642,7 +788,7 @@ export function formatOnboardTextOutput(result: OnboardRepoResult, options: { va
   const lines: string[] = []
   lines.push(result.action === 'dry_run'
     ? `Dry run for ${result.repo} (no changes applied)`
-    : `Onboarded ${result.repo}`)
+    : result.reviewOnly ? `Prepared pull request reviews for ${result.repo}` : `Onboarded ${result.repo}`)
 
   lines.push('')
   lines.push('GitHub Actions variables:')
@@ -686,5 +832,12 @@ export function formatOnboardTextOutput(result: OnboardRepoResult, options: { va
       lines.push(`  - ${file.relativePath}`)
   }
 
+  if (result.reviewOnly) {
+    lines.push('', 'Only non-draft pull requests from this repository trigger reviews.')
+    if (result.action === 'dry_run')
+      lines.push('To apply, run the command with --dir . and remove --dry-run.')
+    else
+      lines.push('Commit the workflow, start your daemon and open a pull request to confirm the first review.')
+  }
   return `${lines.join('\n')}\n`
 }

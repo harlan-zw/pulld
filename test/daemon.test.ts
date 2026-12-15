@@ -519,7 +519,7 @@ describe('startPulldDaemon', () => {
     const observedRuns: Array<{ jobId: string, driverId: string, model: string | undefined }> = []
     const logs: string[] = []
 
-    const makeDriver = (id: 'claude' | 'codex'): AgentDriver => ({
+    const makeDriver = (id: AgentDriver['id']): AgentDriver => ({
       id,
       probe: async () => ({ kind: id, id, ready: true }),
       run: async (ctx: DriverRunContext) => {
@@ -641,6 +641,19 @@ describe('startPulldDaemon', () => {
     })
     expect(invalidEnvTier).toEqual({ claimedModel: undefined, driverModel: undefined })
     expect(logs.some(line => line.includes('Invalid model tier'))).toBe(true)
+
+    const httpReview = await runScenario({
+      job: makeJob({
+        id: 'job-model-http',
+        backend: 'auto',
+        trustTier: 'untrusted',
+        allowedOutputs: ['post_review'],
+        modelTier: 'flagship',
+      }),
+      drivers: [makeDriver('http')],
+      profileModels: { http: 'local-review-model' },
+    })
+    expect(httpReview).toEqual({ claimedModel: 'local-review-model', driverModel: 'local-review-model' })
   })
 
   it('strips sandbox workspace and root temp path prefixes from agent.log summaries before emitting over relay', async () => {

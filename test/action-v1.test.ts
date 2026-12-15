@@ -1999,6 +1999,7 @@ describe('pulld action v1', () => {
     expect(patchedBodies[0]).toContain('<sub>Previous: Blocked · 1 issue to fix before merge</sub>')
 
     expect(patchedBodies[1]).toContain('⚪ **Waiting** · no Pulld daemon online')
+    expect(patchedBodies[1]).toContain('Re-run the workflow')
     expect(patchedBodies[1]).toContain(`<!-- pulld:reviewed-sha:${reviewedSha} -->`)
     expect(patchedBodies[1]).toContain('<sub>Previous: Blocked · 1 issue to fix before merge</sub>')
 
@@ -4024,7 +4025,7 @@ describe('pulld action v1', () => {
     // 3. CLI init writes zero-touch @v0 workflow (no @main, no hardcoded relay-url) and watch uses PULLD_DAEMON_TOKEN fallback
     const cliDir = await mkdtemp(join(tmpdir(), 'pulld-cli-init-'))
     tempDirs.push(cliDir)
-    const initCode = await runCli(['init', '--force'], {
+    const initCode = await runCli(['init', '--with-workflow', '--force'], {
       cwd: cliDir,
       env: { HOME: cliDir, XDG_CONFIG_HOME: cliDir },
       stdout: () => {},
@@ -8904,6 +8905,7 @@ export default async function () {
       basePulldYaml?: string
       headPulldYaml?: string
       env?: Record<string, string>
+      logs?: string[]
     }): Promise<string> => {
       const repoDir = await mkdtemp(join(tmpdir(), 'pulld-action-lic-'))
       try {
@@ -8987,7 +8989,7 @@ export default async function () {
               return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
             return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
           },
-          onLog: () => {},
+          onLog: line => opts.logs?.push(line),
           createWebSocket: (url) => {
             const sock = new MockActionSocket(url)
             queueMicrotask(() => {
@@ -9047,6 +9049,17 @@ export default async function () {
     })
     expect(envComment).not.toContain('pulld.dev')
     expect(envComment).toContain('<sub>Reviewed by Env License</sub>')
+
+    const logs: string[] = []
+    const reviewOnly = await runReviewInRepo({
+      env: { INPUT_ALLOWED_OUTPUTS: 'post_review', INPUT_LICENSE_KEY: 'invalid-test-license' },
+      logs,
+    })
+    expect(reviewOnly).toContain(DEFAULT_ATTRIBUTION_FOOTER)
+    expect(reviewOnly).not.toContain('@pulld repair')
+    expect(reviewOnly).not.toContain('@pulld review')
+    expect(logs.join(' ')).toContain('Using the default review footer')
+    expect(logs.join(' ')).not.toContain('invalid-test-license')
   })
 
   it('parses deferred completion messages, exits neutrally with Deferred check run, and forwards validated pool header and WS query param', async () => {

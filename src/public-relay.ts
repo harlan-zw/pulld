@@ -400,7 +400,14 @@ export function formatPulldLoginTextOutput(result: PulldLoginResult): string {
     `Saved daemon credentials (0600): ${result.daemonEnvPath}`,
     `${result.keyCreated ? 'Created' : 'Loaded'} E2EE key pair (0600): ${result.e2eeKeyPath}`,
     '',
-    'Add this public key to your repository variables for end-to-end encrypted snapshots:',
+    ...(result.pool === 'default' && result.relayUrl === DEFAULT_PUBLIC_RELAY_URL
+      ? [
+          'From your public repository, replace REPO and preview automatic reviews:',
+          `npx pulldemon onboard ${result.login}/REPO --review-only --dir . --dry-run`,
+          '',
+        ]
+      : []),
+    'Public key for encrypted snapshots:',
     `PULLD_PUBLIC_KEY=${result.publicKey}`,
     '',
   ].join('\n')

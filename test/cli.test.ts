@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import { parseCliArguments } from '../src/cli-arguments.ts'
 import { runCli, runFleetDigest, runOnboardRepo } from '../src/cli.ts'
+import { loadOrCreateE2eeKeyPair, resolveDefaultE2eeKeyPath } from '../src/crypto.ts'
 import { startPulldDaemon } from '../src/daemon.ts'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import { FLEET_NEEDS_YOU_MARKER, parseRepoPulldConfigYaml } from '../src/repo-policy.ts'
@@ -31,11 +32,41 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 describe('cli init and digest commands', () => {
-  it('writes a valid zero-touch workflow with explicit bot identity secrets on pulld init', async () => {
+  it('keeps machine setup separate from connecting a repository with the login key', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-first-review-'))
+    tempDirs.push(dir)
+    const env = { HOME: dir, XDG_CONFIG_HOME: dir }
+    const login = await loadOrCreateE2eeKeyPair(resolveDefaultE2eeKeyPath(env))
+    if (login._tag === 'Err')
+      throw new Error(login.error.message)
+    const output: string[] = []
+    const deps = {
+      cwd: dir,
+      env,
+      drivers: [],
+      stdout: (text: string) => output.push(text),
+      stderr: (text: string) => output.push(text),
+      exec: async () => { throw new Error('Unexpected command') },
+    }
+    expect(await runCli(['init', '--mode', 'review-only'], deps)).toBe(0)
+    expect(existsSync(join(dir, '.github'))).toBe(false)
+    output.length = 0
+    expect(await runCli(['onboard', 'alice/demo', '--review-only', '--dir', '.', '--dry-run', '--json'], deps)).toBe(0)
+    const preview = output.join('')
+    const plan = JSON.parse(preview) as OnboardRepoResult
+    expect(plan.variables).toEqual(expect.arrayContaining([
+      { name: 'PULLD_RELAY_URL', value: 'https://relay.pulld.dev' },
+      { name: 'PULLD_PUBLIC_KEY', value: login.value.keyPair.publicKey },
+    ]))
+    expect(preview).not.toContain(login.value.keyPair.privateKey)
+    expect(existsSync(join(dir, '.github'))).toBe(false)
+  })
+
+  it('writes a workflow with explicit secrets when requested during init', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-cli-test-'))
     tempDirs.push(dir)
 
-    const exitCode = await runCli(['init', '--force'], {
+    const exitCode = await runCli(['init', '--with-workflow', '--force'], {
       cwd: dir,
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
       stdout: () => {},
@@ -59,6 +90,7 @@ describe('cli init and digest commands', () => {
     expect(parsed.jobs?.pulld?.secrets).toEqual({
       PULLD_APP_PRIVATE_KEY: `\${{ secrets.PULLD_APP_PRIVATE_KEY }}`,
       PULLD_GITHUB_TOKEN: `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
+      PULLD_LICENSE_KEY: `\${{ secrets.PULLD_LICENSE_KEY }}`,
     })
 
     const reusableText = await readFile(join(process.cwd(), '.github', 'workflows', 'pulld.yml'), 'utf8')
@@ -474,6 +506,7 @@ describe('cli onboard command', () => {
     expect(pulldWorkflow.jobs?.pulld?.secrets).toEqual({
       PULLD_APP_PRIVATE_KEY: `\${{ secrets.PULLD_APP_PRIVATE_KEY }}`,
       PULLD_GITHUB_TOKEN: `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
+      PULLD_LICENSE_KEY: `\${{ secrets.PULLD_LICENSE_KEY }}`,
     })
     expect(pulldWorkflow.jobs?.pulld?.if).toContain('!github.event.pull_request.draft')
     expect(pulldWorkflow.jobs?.pulld?.if).toContain('issue_comment')
@@ -566,6 +599,7 @@ describe('cli onboard command', () => {
     expect(commandsWorkflow.jobs?.command?.secrets).toEqual({
       PULLD_APP_PRIVATE_KEY: `\${{ secrets.PULLD_APP_PRIVATE_KEY }}`,
       PULLD_GITHUB_TOKEN: `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
+      PULLD_LICENSE_KEY: `\${{ secrets.PULLD_LICENSE_KEY }}`,
     })
   })
 

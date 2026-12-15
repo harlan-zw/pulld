@@ -25,16 +25,11 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { computeHeadCiAssessment } from './action/router.ts'
-import {
-  buildDriverSystemPrompt,
-  createDefaultDrivers,
-  extractProposalsFromText,
-  probeAllDrivers,
-  selectReadyDriver,
-} from './drivers/index.ts'
+import { buildDriverSystemPrompt, extractProposalsFromText } from './drivers/index.ts'
 import { githubObject } from './github-auth.ts'
 import { hasGitHubPullRequestBinaryFile, mapGitHubPullRequestFiles } from './github.ts'
-import { resolvePulldLicense } from './license.ts'
+import { licenseWarning, resolvePulldLicense } from './license.ts'
+import { detectLocalSandbox, localProfilePath, probeLocalReview } from './local-readiness.ts'
 import { buildFourAxisClassifierPrompt, evaluateClassifierPolicy, resolveReviewClassification } from './presets/classifier.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { isPresetBucket } from './presets/policy.ts'
@@ -47,8 +42,7 @@ import {
   sortReviewFindings,
 } from './presets/scoring.ts'
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from './presets/security.ts'
-import { probeBwrapAvailable } from './process-runner.ts'
-import { DEFAULT_DAEMON_PROFILE, loadDaemonProfile } from './profile.ts'
+import { loadDaemonProfile } from './profile.ts'
 import { MAX_PROMPT_CHARS } from './protocol.ts'
 import { loadEffectiveRepoPulldConfigFromReader } from './repo-policy.ts'
 import {
@@ -294,9 +288,11 @@ export interface LocalReviewOptions {
   licensePublicKeyPem?: string
   drivers?: readonly AgentDriver[]
   exec?: OnboardExecFn
+  platform?: NodeJS.Platform
+  probeSandbox?: (command: string, args: string[]) => boolean
   /** Optional Bubblewrap availability override (probed automatically when omitted). */
   bwrapAvailable?: boolean
-  /** Explicitly opt out of required OS filesystem isolation (Bubblewrap / bwrap) when unavailable. */
+  /** Explicitly opt out of required OS filesystem isolation when unavailable. */
   unsafeNoSandbox?: boolean
   /** Set false to skip running an isolated second security turn (withholds Ready when security pass is required). */
   dedicatedSecurityPass?: boolean
@@ -305,6 +301,7 @@ export interface LocalReviewOptions {
 }
 
 export interface LocalReviewResult {
+  licenseWarning?: string
   status: 'reviewed' | 'no_changes'
   targetLabel: string
   repository?: string
@@ -1202,42 +1199,6 @@ function extractStructuredPostReview(
   return matched.prNumber === expectedPrNumber ? matched : { ...matched, prNumber: expectedPrNumber }
 }
 
-function getSandboxAuthRejectionDetail(kind: ConcreteAgentBackend, env: NodeJS.ProcessEnv): string | undefined {
-  if (kind === 'http')
-    return undefined
-  if (kind === 'codex') {
-    if (env.OPENAI_API_KEY?.trim() || env.CODEX_API_KEY?.trim())
-      return undefined
-    return 'Codex in a sandbox requires OPENAI_API_KEY or CODEX_API_KEY. Pulld does not copy host auth.json into job sandboxes.'
-  }
-  if (kind === 'opencode') {
-    if (
-      env.ANTHROPIC_API_KEY?.trim()
-      || env.OPENAI_API_KEY?.trim()
-      || env.GOOGLE_GENERATIVE_AI_API_KEY?.trim()
-      || env.OPENROUTER_API_KEY?.trim()
-    ) {
-      return undefined
-    }
-    return 'OpenCode in a sandbox requires ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY, or OPENROUTER_API_KEY.'
-  }
-  if (kind === 'claude')
-    return 'Claude Code relies on host stored credentials kept outside Bubblewrap. Use codex (OPENAI_API_KEY), opencode (API key), http (PULLD_HTTP_BASE_URL), or pass --unsafe-no-sandbox.'
-  return 'Antigravity CLI relies on host stored credentials kept outside Bubblewrap. Use codex (OPENAI_API_KEY), opencode (API key), http (PULLD_HTTP_BASE_URL), or pass --unsafe-no-sandbox.'
-}
-
-function withSandboxCompatibleAuthProbe(driver: AgentDriver, env: NodeJS.ProcessEnv): AgentDriver {
-  return {
-    ...driver,
-    async probe(signal?: AbortSignal) {
-      const rejection = getSandboxAuthRejectionDetail(driver.id, env)
-      if (rejection)
-        return { kind: driver.id, id: driver.id, ready: false, detail: rejection }
-      return driver.probe(signal)
-    },
-  }
-}
-
 function buildLocalReviewPrompt(input: {
   targetLabel: string
   prNumber: number
@@ -1309,8 +1270,12 @@ export function formatLocalReviewTerminalOutput(result: LocalReviewResult, optio
   hideBranding?: boolean
   customFooter?: string
 }): string {
-  if (result.status === 'no_changes')
-    return `No changes to review (${result.targetLabel}).\n`
+  if (result.status === 'no_changes') {
+    const hint = result.prNumber === undefined && result.baseRef !== 'HEAD~1'
+      ? 'To review the latest commit, run npx pulldemon review --base HEAD~1\n'
+      : ''
+    return `No changes to review (${result.targetLabel}).\n${hint}`
+  }
 
   const verdictLabel: Record<LocalReviewResult['verdict'], string> = {
     ready: 'Ready',
@@ -1787,13 +1752,10 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     })
   }
 
-  // Load daemon profile (optional, falls back cleanly to defaults).
-  const profilePath = options.profilePath
-    ?? env.PULLD_PROFILE
-    ?? (env.XDG_CONFIG_HOME?.trim()
-      ? join(env.XDG_CONFIG_HOME.trim(), 'pulld', 'profile.yaml')
-      : join(env.HOME?.trim() || homedir(), '.config', 'pulld', 'profile.yaml'))
-  const profile = options.profile ?? await loadDaemonProfile(profilePath).then(r => (r._tag === 'Ok' ? r.value : undefined))
+  const loaded = options.profile ? ok(options.profile) : await loadDaemonProfile(options.profilePath ?? localProfilePath(env))
+  if (loaded._tag === 'Err')
+    return loaded
+  const profile = loaded.value
 
   const floor = evaluateMergeRiskFloor(files, repoConfig.policy.mergeRisk, {
     ...(repoConfig.protectedPaths ? { extraProtectedPaths: repoConfig.protectedPaths } : {}),
@@ -1809,14 +1771,14 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const effectiveEnvLicenseKey = options.licenseKey ?? env.PULLD_LICENSE_KEY
   const effectiveEnvLicensePublicKey = options.licensePublicKeyPem ?? env.PULLD_LICENSE_PUBLIC_KEY
   const privateDetails = [
-    ...(profile?.privateDetails ?? []),
+    ...profile.privateDetails,
     cwd,
     ...(initialCwd !== cwd ? [initialCwd] : []),
     homedir(),
     ...(env.HOME?.trim() && env.HOME.trim() !== homedir() ? [env.HOME.trim()] : []),
     ...(effectiveEnvLicenseKey ? [effectiveEnvLicenseKey] : []),
     ...(repoConfig.licenseKey ? [repoConfig.licenseKey] : []),
-    ...(profile?.licenseKey ? [profile.licenseKey] : []),
+    ...(profile.licenseKey ? [profile.licenseKey] : []),
   ]
 
   // Strip credential/private-key diff hunks and redact secrets BEFORE building prompts or snapshots.
@@ -1884,55 +1846,28 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     diffText: safeDiffText,
   })
 
-  // Probe OS sandbox availability BEFORE driver selection so sandbox-compatible auth checks
-  // match the actual wrapped execution environment (never selecting host-only OAuth logins in bwrap).
-  const bwrapAvailable = options.bwrapAvailable !== undefined
-    ? options.bwrapAvailable
-    : await probeBwrapAvailable()
-  if (!bwrapAvailable && options.unsafeNoSandbox !== true) {
+  const sandbox = detectLocalSandbox(options)
+  if (sandbox._tag === 'Err') {
     return err({
       _tag: 'Configuration',
-      message: 'Bubblewrap (bwrap) is required to isolate untrusted local reviews. Install Bubblewrap, or pass --unsafe-no-sandbox to run without OS isolation.',
+      message: `${sandbox.error.detail} ${sandbox.error.remedy} Use --unsafe-no-sandbox only for trusted local tests.`,
     })
   }
 
-  // Select ready local agent driver using sandbox-aware authentication probes across all providers.
-  const defaultDrivers = createDefaultDrivers({
+  const model = options.model ?? repoConfig.model
+  const { selection } = await probeLocalReview({
     env,
-    ...(profile ? { profile } : {}),
-    sandboxed: bwrapAvailable,
+    profile,
+    sandboxed: sandbox.value !== 'none',
+    requested: options.driver ?? repoConfig.agent ?? profile.defaultAgent,
+    ...(model !== undefined ? { model } : {}),
+    ...(options.drivers ? { drivers: options.drivers } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
   })
-  const drivers = options.drivers ?? (
-    bwrapAvailable
-      ? defaultDrivers.map(driver => withSandboxCompatibleAuthProbe(driver, env))
-      : defaultDrivers
-  )
-  const statuses = await probeAllDrivers(drivers, options.signal)
-  const requestedDriver = options.driver ?? repoConfig.agent ?? profile?.defaultAgent ?? 'auto'
-  const driverOrder = profile?.driverOrder ?? ['claude', 'codex', 'opencode', 'agy', 'http']
-  const selectedDriver = selectReadyDriver(drivers, statuses, requestedDriver, driverOrder)
-  if (!selectedDriver) {
-    const requestedStatus = requestedDriver !== 'auto'
-      ? statuses.find(status => status.kind === requestedDriver)
-      : undefined
-    const detailSuffix = requestedStatus?.detail
-      ? ` (${requestedStatus.detail})`
-      : (() => {
-          const sandboxHints = statuses
-            .filter(status => !status.ready && status.detail && /sandbox|Bubblewrap|API_KEY/i.test(status.detail))
-            .map(status => `${status.kind}: ${status.detail}`)
-          return sandboxHints.length > 0 ? ` (${sandboxHints.join('; ')})` : ''
-        })()
-    const requestedNote = requestedDriver === 'auto'
-      ? `No signed-in local agent provider found (claude, codex, or opencode)${detailSuffix}.`
-      : `Requested agent provider "${requestedDriver}" is not ready${detailSuffix}.`
-    return err({
-      _tag: 'Configuration',
-      message: `${requestedNote} Run "pulld doctor" to check local setup.`,
-    })
-  }
-
-  const effectiveModel = options.model ?? repoConfig.model ?? profile?.models?.[selectedDriver.id]
+  if (selection._tag === 'Err')
+    return err({ _tag: 'Configuration', message: `${selection.error.detail} ${selection.error.remedy}` })
+  const selectedDriver = selection.value
+  const effectiveModel = model ?? profile.models[selectedDriver.id]
   const repoParts = repository?.split('/') ?? ['local', 'workspace']
   const jobSpec: JobSpec = {
     id: `local-${randomUUID().replace(/-/g, '').slice(0, 12)}`,
@@ -1944,7 +1879,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
       prNumber: driverPrNumber,
     },
     trigger: 'pr_review',
-    // Always run local reviews as untrusted (read-only tools, zero MCPs, stripped workspace, bwrap when available).
+    // Always run local reviews as untrusted (read-only tools, zero MCPs, stripped workspace).
     trustTier: 'untrusted',
     prompt: reviewPrompt,
     backend: selectedDriver.id,
@@ -2025,12 +1960,13 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const sandboxRes = await prepareJobSandbox({
     job: jobSpec,
     profile: {
-      ...(profile ?? DEFAULT_DAEMON_PROFILE),
+      ...profile,
       mcps: {},
       repoMcps: {},
     },
     snapshotArchive,
-    bwrapAvailable,
+    sandboxBackend: sandbox.value,
+    requireSandbox: options.unsafeNoSandbox !== true,
   })
   if (sandboxRes._tag === 'Err')
     return sandboxRes
@@ -2038,18 +1974,18 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   // Ensure zero credential files (such as *.pem, *.key, id_rsa, .env*, .npmrc) survive snapshot extraction.
   await stripSensitiveCredentialFilesFromDir(sandboxRes.value.workspaceDir)
 
-  // Require verified OS filesystem isolation (bwrap) for untrusted local reviews unless explicitly bypassed.
+  // Require verified OS filesystem isolation for untrusted local reviews unless explicitly bypassed.
   if (!sandboxRes.value.paths.wrapCommand && options.unsafeNoSandbox !== true) {
     await sandboxRes.value.cleanup().catch(() => {
       // Best-effort temp sandbox cleanup.
     })
     return err({
       _tag: 'Configuration',
-      message: 'Bubblewrap (bwrap) is required to isolate untrusted local reviews. Install Bubblewrap, or pass --unsafe-no-sandbox to run without OS isolation.',
+      message: 'The sandbox did not provide a local review command wrapper.',
     })
   }
 
-  // Keep provider login credentials completely outside the bwrap sandbox filesystem (matching src/daemon.ts and FORBIDDEN_HOST_SUFFIXES).
+  // Keep provider login credentials completely outside the sandbox filesystem (matching src/daemon.ts and FORBIDDEN_HOST_SUFFIXES).
   const effectiveSandboxPaths = sandboxRes.value.paths
 
   const abortController = new AbortController()
@@ -2162,7 +2098,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     if (turnResult.error._tag === 'Authorization' && sandboxRes.value.paths.wrapCommand) {
       return err({
         _tag: 'Authorization',
-        message: `${turnResult.error.message} Sandboxed local reviews keep host CLI credential files outside Bubblewrap so agent tools cannot read them.`,
+        message: `${turnResult.error.message} Sandboxed local reviews keep host CLI credential files outside the sandbox.`,
       })
     }
     return turnResult
@@ -2488,10 +2424,11 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
   const resolvedLicense = resolvePulldLicense({
     ...(effectiveEnvLicenseKey ? { envKey: effectiveEnvLicenseKey } : {}),
     ...(repoConfig.licenseKey ? { repoConfigKey: repoConfig.licenseKey } : {}),
-    ...(profile?.licenseKey ? { profileKey: profile.licenseKey } : {}),
+    ...(profile.licenseKey ? { profileKey: profile.licenseKey } : {}),
     ...(effectiveEnvLicensePublicKey ? { envPublicKeyPem: effectiveEnvLicensePublicKey } : {}),
   })
 
+  const warning = licenseWarning(resolvedLicense)
   const rawRenderedMarkdown = renderCanonicalReviewComment({
     ...(repository ? { repository } : {}),
     ...(headSha ? { headSha } : {}),
@@ -2579,6 +2516,7 @@ export async function runLocalReview(options: LocalReviewOptions = {}): Promise<
     ...(turnResult.value.usage ? { usage: turnResult.value.usage } : {}),
     renderedMarkdown,
     ...(postedUrl ? { postedUrl } : {}),
+    ...(warning ? { licenseWarning: warning } : {}),
     ...(resolvedLicense.valid ? { hideBranding: true } : {}),
     ...(resolvedLicense.valid && resolvedLicense.payload?.customFooter ? { customFooter: resolvedLicense.payload.customFooter } : {}),
   })

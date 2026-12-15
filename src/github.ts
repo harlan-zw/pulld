@@ -162,6 +162,25 @@ export function hasBinaryNumstatEntry(numstatOutput: string): boolean {
   return false
 }
 
+const COMMIT_SHA_40_PATTERN = /^[a-f\d]{40}$/i
+
+/** Only a verified three-dot diff can settle an ambiguous GitHub file list. */
+export async function checkCommitRangeBinaryStatus(
+  workspaceDir: string | undefined,
+  baseSha: string | undefined,
+  headSha: string | undefined,
+  runGit?: (args: string[], cwd: string) => Promise<Result<string, TaskFailure>>,
+): Promise<'binary' | 'clean' | 'unknown'> {
+  const base = baseSha?.trim()
+  const head = headSha?.trim()
+  if (!workspaceDir || !runGit || !base || !head || !COMMIT_SHA_40_PATTERN.test(base) || !COMMIT_SHA_40_PATTERN.test(head))
+    return 'unknown'
+  const diff = await runGit(['diff', '--numstat', `${base}...${head}`], workspaceDir)
+  if (diff._tag === 'Err')
+    return 'unknown'
+  return hasBinaryNumstatEntry(diff.value) ? 'binary' : 'clean'
+}
+
 export interface GitHubRestResponse {
   status: number
   data: unknown

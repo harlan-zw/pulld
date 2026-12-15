@@ -1,13 +1,3 @@
-import type { RepairLineageState } from './review-format.ts'
-import {
-  commitLink,
-  formatOverviewMarker,
-  formatRepairLineageMarker,
-  formatReviewedShaMarker,
-  formatReviewFooter,
-  hasRepairLineage,
-} from './review-format.ts'
-
 export type InteractiveAction
   = | { kind: 'fix', fingerprint: string }
     | { kind: 'file-issue', fingerprint: string }
@@ -21,26 +11,12 @@ export interface ParsedActionCheckbox {
   rawLine: string
 }
 
-export interface WorkingReviewCommentInput {
-  repository?: string
-  headSha: string
-  lastReviewedSha?: string
-  repairLineage?: RepairLineageState
-  prNumber: number
-  runUrl?: string
-  policyUrl?: string
-  previousHeadline?: string
-  disclosure?: string
-}
-
 const CHECKBOX_LINE_PATTERN = /^\s*[-*]\s+\[([ x])\]\s+/i
 const ACTION_MARKER_PATTERN = /<!--\s*pulld:action:([^\s<>]+)\s*-->/
 const FINGERPRINT_ACTION_PATTERN = /^(fix|file-issue|dismiss):([\w.-]{1,128})$/
 const MARKER_FRAGMENT_PATTERN = /<!--|-->|🤖/g
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_PATTERN = /[\u0000-\u0008\v\f\u000E-\u001F\u007F]/g
-// eslint-disable-next-line no-control-regex
-const UNSAFE_URL_CHAR_PATTERN = /[\s<>()[\]\u0000-\u001F\u007F]/
 
 function cleanInlineText(value: string): string {
   return value
@@ -89,18 +65,6 @@ function decodeInteractiveAction(encoded: string): InteractiveAction | null {
 
   const kind = match[1] as 'fix' | 'file-issue' | 'dismiss'
   return { kind, fingerprint: match[2] }
-}
-
-function safeHttpUrl(rawUrl: string | undefined): string | undefined {
-  if (!rawUrl)
-    return undefined
-  const trimmed = rawUrl.trim()
-  if (!trimmed || UNSAFE_URL_CHAR_PATTERN.test(trimmed) || !URL.canParse(trimmed))
-    return undefined
-  const parsed = new URL(trimmed)
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
-    return undefined
-  return parsed.href
 }
 
 /** Formats a Markdown task-list checkbox carrying a hidden `pulld:action` marker. */
@@ -177,43 +141,4 @@ export function detectCheckedControls(beforeBody: string, afterBody: string): In
   }
 
   return triggered
-}
-
-/** Renders the lightweight in-progress review placeholder comment with optional run link and previous headline. */
-export function renderWorkingReviewComment(input: WorkingReviewCommentInput): string {
-  const trimmedSha = input.headSha.trim()
-  const trimmedLastReviewedSha = input.lastReviewedSha?.trim() ?? ''
-  const shaRef = commitLink(input.repository, trimmedSha)
-  const validRunUrl = safeHttpUrl(input.runUrl)
-  const runPart = validRunUrl ? `[view run](${validRunUrl})` : ''
-
-  let status = '⚪ **Reviewing**'
-  if (shaRef && runPart)
-    status = `⚪ **Reviewing** ${shaRef} · ${runPart}`
-  else if (shaRef)
-    status = `⚪ **Reviewing** ${shaRef}`
-  else if (runPart)
-    status = `⚪ **Reviewing** · ${runPart}`
-
-  const lines: string[] = [
-    formatOverviewMarker(input.prNumber),
-    ...(trimmedLastReviewedSha ? [formatReviewedShaMarker(trimmedLastReviewedSha)] : []),
-    ...(hasRepairLineage(input.repairLineage) ? [formatRepairLineageMarker(input.repairLineage!)] : []),
-    status,
-  ]
-
-  const cleanedPrevious = input.previousHeadline ? cleanInlineText(input.previousHeadline) : ''
-  if (cleanedPrevious)
-    lines.push('', `<sub>Previous: ${cleanedPrevious}</sub>`)
-
-  lines.push(
-    '',
-    formatReviewFooter({
-      ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
-      ...(input.disclosure ? { disclosure: input.disclosure } : {}),
-      includeMergeNote: false,
-    }),
-  )
-
-  return lines.join('\n')
 }

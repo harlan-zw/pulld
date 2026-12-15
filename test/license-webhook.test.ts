@@ -153,7 +153,7 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
       _tag: 'Ok',
       value: {
         tier: 'team',
-        sub: 'buyer@acme.dev',
+        sub: expect.stringMatching(/^order:[0-9a-f]{64}$/),
         hideBranding: true,
       },
     })
@@ -324,7 +324,7 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
       _tag: 'Ok',
       value: {
         tier: 'pro',
-        sub: 'founder@startup.io',
+        sub: expect.stringMatching(/^order:[0-9a-f]{64}$/),
         hideBranding: true,
       },
     })
