@@ -7,37 +7,48 @@ import { parseProposalsFromText } from './proposals.ts'
 type Review = Extract<SafeOutputProposal, { type: 'post_review' }>
 export type ReviewTurn = DriverTurnResult & { review: Review }
 
-export function validateReview(proposals: readonly SafeOutputProposal[], prNumber: number): Result<Review, string> {
+type ReviewResponse
+  = | { _tag: 'Complete', review: Review, proposals: SafeOutputProposal[] }
+    | { _tag: 'Incomplete' | 'Rejected', reason: string, proposals: SafeOutputProposal[] }
+
+function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean, allowComments: boolean): ReviewResponse {
+  let proposals = turn.proposals.filter(p => p.type === 'post_review' || p.type === 'report_harness_issue' || (allowComments && p.type === 'comment'))
+  let reason = 'Return one post_review proposal. An empty proposals array cannot complete the review.'
+  if (!proposals.some(p => p.type === 'post_review')) {
+    // Local branches have no GitHub number. Some providers emit zero as a placeholder.
+    const text = localBranch ? turn.finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${prNumber}`) : turn.finalText
+    const parsed = parseProposalsFromText(text, allowComments ? ['post_review', 'comment'] : ['post_review'])
+    if (parsed._tag === 'Malformed') {
+      reason = 'Use valid JSON inside a pulld-proposals fence.'
+    }
+    else {
+      // Only send fixed review schema diagnostics back to the provider. Never echo raw output.
+      reason = parsed.rejectedReasons?.find(r => /^(?:post_review |Review (?:finding|comment) |Each review finding |Invalid review comment)/.test(r)) ?? reason
+      if (parsed._tag === 'Extracted') {
+        const supplied = new Set(proposals.map(p => p.type))
+        proposals.push(...parsed.proposals.filter(p => !supplied.has(p.type)))
+      }
+    }
+  }
+  if (localBranch)
+    proposals = proposals.map(p => p.type === 'post_review' && p.prNumber === 0 ? { ...p, prNumber } : p)
   const reviews = proposals.filter(p => p.type === 'post_review')
   const review = reviews[0]
-  if (!review || reviews.length !== 1)
-    return err('Return exactly one structured review using post_review.')
+  if (!review)
+    return { _tag: 'Incomplete', reason, proposals }
+  // A fresh answer could silently replace a blocker in one of the conflicting verdicts.
+  if (reviews.length > 1)
+    return { _tag: 'Rejected', reason: 'Return exactly one structured review using post_review.', proposals }
   if (review.prNumber !== prNumber)
-    return err(`Set prNumber to ${prNumber}.`)
-  if (!Array.isArray(review.findings))
-    return err('Include a findings array. Use [] for a clean review.')
-  return ok(review)
-}
-
-function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boolean): Result<Review, string> {
-  if (turn.proposals.some(p => p.type === 'post_review')) {
-    const proposals = localBranch
-      ? turn.proposals.map(p => p.type === 'post_review' && p.prNumber === 0 ? { ...p, prNumber } : p)
-      : turn.proposals
-    return validateReview(proposals, prNumber)
+    return { _tag: 'Incomplete', reason: `Set prNumber to ${prNumber}.`, proposals }
+  if (!Array.isArray(review.findings)) {
+    if (review.event === 'REQUEST_CHANGES' || review.worth === 0 || review.value === 0
+      || review.visionFit === 'Misaligned' || review.scopeFit === 'WrongPremise') {
+      return { _tag: 'Rejected', reason: 'The structured review rejected this change but omitted findings.', proposals }
+    }
+    return { _tag: 'Incomplete', reason: 'Include a findings array. Use [] for a clean review.', proposals }
   }
-
-  // Local branches have no GitHub number. Some providers emit zero as a placeholder.
-  const text = localBranch ? turn.finalText.replace(/"prNumber"\s*:\s*0\b/g, `"prNumber": ${prNumber}`) : turn.finalText
-  const parsed = parseProposalsFromText(text, ['post_review'])
-  if (parsed._tag === 'Malformed')
-    return err('Use valid JSON inside a pulld-proposals fence.')
-  if (parsed._tag === 'Empty') {
-    // Only send fixed review schema diagnostics back to the provider. Never echo raw output.
-    const reason = parsed.rejectedReasons?.find(r => /^(?:post_review |Review (?:finding|comment) |Each review finding |Invalid review comment)/.test(r))
-    return err(reason ?? 'Return one post_review proposal. An empty proposals array cannot complete the review.')
-  }
-  return validateReview(parsed.proposals, prNumber)
+  return { _tag: 'Complete', review, proposals }
 }
 
 export function mergeUsage(prev: Usage | undefined, next: Usage | undefined): Usage | undefined {
@@ -62,7 +73,11 @@ export async function runReviewTurn(
   driver: AgentDriver,
   context: DriverRunContext,
   prNumber: number,
-  options: { localBranch?: boolean, onRetry?: () => void } = {},
+  options: {
+    localBranch?: boolean
+    onRetry?: () => void
+    onDiscard?: (proposals: SafeOutputProposal[]) => Promise<Result<void>>
+  } = {},
 ): Promise<Result<ReviewTurn>> {
   let usage: Usage | undefined
   let correction: string | undefined
@@ -74,23 +89,28 @@ export async function runReviewTurn(
     }
     const turn = result.value
     usage = mergeUsage(usage, turn.usage)
-    const review = readReview(turn, prNumber, options.localBranch === true)
-    if (review._tag === 'Ok') {
-      const proposals = [review.value, ...turn.proposals.filter(p => p.type === 'report_harness_issue')]
-      return ok({ ...turn, proposals, review: review.value, ...(usage ? { usage } : {}) })
-    }
+    const response = readReview(turn, prNumber, options.localBranch === true, context.job.allowedOutputs.includes('comment'))
+    if (response._tag === 'Complete')
+      return ok({ ...turn, proposals: response.proposals, review: response.review, ...(usage ? { usage } : {}) })
 
-    if (correction || context.signal.aborted || context.toolBroker || Object.keys(context.sandbox.mcps).length > 0 || context.job.limits.maxTurns === 1) {
+    const diagnostics = response.proposals.filter(p => p.type === 'report_harness_issue')
+    if (diagnostics.length && options.onDiscard) {
+      const discarded = await options.onDiscard(diagnostics)
+      if (discarded._tag === 'Err')
+        return err({ ...discarded.error, ...(usage ? { usage } : {}) })
+    }
+    if (response._tag === 'Rejected' || correction || context.signal.aborted || context.toolBroker
+      || Object.keys(context.sandbox.mcps).length > 0 || context.job.limits.maxTurns !== undefined) {
       return err({
         _tag: 'Permanent',
-        message: `Review incomplete for PR #${prNumber}. ${review.error}`,
+        message: `Review incomplete for PR #${prNumber}. ${response.reason}`,
         ...(usage ? { usage } : {}),
       })
     }
     options.onRetry?.()
-    context.onEvent({ type: 'agent.log', stream: 'system', summary: `Retrying the review once. ${review.error}` })
+    context.onEvent({ type: 'agent.log', stream: 'system', summary: `Retrying the review once. ${response.reason}` })
     correction = [
-      `Your previous response failed validation. ${review.error}`,
+      `Your previous response failed validation. ${response.reason}`,
       `Return one post_review for PR #${prNumber}. Include the findings array, even when empty.`,
     ].join('\n')
   }

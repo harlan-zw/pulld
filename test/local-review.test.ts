@@ -1,4 +1,5 @@
 import type { AgentDriver, DriverRunContext } from '../src/drivers/types.ts'
+import type { SafeOutputProposal } from '../src/protocol.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -2623,49 +2624,64 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(postArgs[repoIdx + 1]).toBe('git.corp.example.com/acme/app')
   })
 
-  it('requires exactly one matching structured post_review proposal per pass and rejects duplicate proposals', async () => {
+  it.each([
+    { format: 'parsed', rejection: null },
+    { format: 'raw', rejection: null },
+    { format: 'raw', rejection: { event: 'REQUEST_CHANGES' } },
+    { format: 'parsed', rejection: { value: 0 } },
+    { format: 'parsed', rejection: { worth: 0 } },
+    { format: 'parsed', rejection: { visionFit: 'Misaligned' } },
+    { format: 'parsed', rejection: { scopeFit: 'WrongPremise' } },
+  ] as const)('never retries conflicting or rejected reviews ($format, $rejection)', async ({ format, rejection }) => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-dup-proposals-'))
     tempDirs.push(dir)
-
-    const duplicateDriver: AgentDriver = {
+    const proposals: SafeOutputProposal[] = [
+      {
+        type: 'post_review',
+        prNumber: 1,
+        event: 'APPROVE',
+        body: 'Clean.',
+        comments: [],
+        worth: 4,
+        value: 85,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        findings: [],
+      },
+      {
+        type: 'post_review',
+        prNumber: 1,
+        event: 'REQUEST_CHANGES',
+        body: 'Actually blocked.',
+        comments: [],
+        worth: 2,
+        value: 30,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        findings: [{
+          summary: 'Real bug',
+          proof: 'Breaks auth',
+          severity: 'high',
+          confidence: 95,
+          path: 'src/auth.ts',
+          line: 10,
+        }],
+      },
+    ]
+    let attempts = 0
+    const first: SafeOutputProposal[] = rejection
+      ? [{ type: 'post_review', prNumber: 1, event: 'COMMENT', body: 'Reject.', comments: [], ...rejection }]
+      : proposals
+    const conflictingDriver: AgentDriver = {
       id: 'claude',
       probe: async () => ({ kind: 'claude', id: 'claude', ready: true, detail: 'Signed in' }),
-      run: async () => ok({
-        finalText: '',
-        proposals: [
-          {
-            type: 'post_review',
-            prNumber: 1,
-            event: 'APPROVE',
-            body: 'Clean.',
-            comments: [],
-            worth: 4,
-            value: 85,
-            visionFit: 'Aligned',
-            scopeFit: 'Focused',
-            findings: [],
-          },
-          {
-            type: 'post_review',
-            prNumber: 1,
-            event: 'REQUEST_CHANGES',
-            body: 'Actually blocked.',
-            comments: [],
-            worth: 2,
-            value: 30,
-            visionFit: 'Aligned',
-            scopeFit: 'Focused',
-            findings: [{
-              summary: 'Real bug',
-              proof: 'Breaks auth',
-              severity: 'high',
-              confidence: 95,
-              path: 'src/auth.ts',
-              line: 10,
-            }],
-          },
-        ],
-      }),
+      run: async () => {
+        attempts++
+        const result = attempts === 1 ? first : proposals.slice(0, 1)
+        return format === 'raw'
+          ? ok({ finalText: JSON.stringify({ proposals: result }), proposals: [] })
+          : ok({ finalText: '', proposals: result })
+      },
       resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
     }
 
@@ -2675,7 +2691,7 @@ describe('local-first pulld review execution and security hardening', () => {
       env: { HOME: dir, XDG_CONFIG_HOME: dir },
       bwrapAvailable: false,
       unsafeNoSandbox: true,
-      drivers: [duplicateDriver],
+      drivers: [conflictingDriver],
       exec: async (cmd, args) => {
         if (cmd === 'git' && args[0] === 'rev-parse' && args[1] === '--show-toplevel')
           return { exitCode: 0, stdout: `${dir}\n`, stderr: '' }
@@ -2698,6 +2714,7 @@ describe('local-first pulld review execution and security hardening', () => {
     })
 
     expect(res._tag).toBe('Err')
+    expect(attempts).toBe(1)
     if (res._tag === 'Err')
       expect(res.error.message).toContain('structured review')
   })

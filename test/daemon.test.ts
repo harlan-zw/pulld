@@ -792,6 +792,69 @@ describe('startPulldDaemon', () => {
     }
   })
 
+  it.each(['budget', 'incomplete', 'recovered', 'with comments'] as const)('retains diagnostics without publishing discarded reviews (%s)', async (scenario) => {
+    const ws = new MockWebSocket('ws://localhost')
+    const mixed = scenario === 'with comments'
+    const recover = mixed || scenario === 'recovered'
+    let attempts = 0
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async () => {
+        attempts++
+        if (attempts === 1) {
+          return ok({
+            finalText: '',
+            proposals: [
+              { type: 'report_harness_issue', category: 'sandbox', summary: 'Missing tool in private-fixture-dir' },
+              { type: 'comment', target: 'pr', number: 7, body: 'Discard this partial answer' },
+            ],
+          })
+        }
+        if (!recover)
+          return ok({ finalText: '', proposals: [] })
+        return ok({
+          finalText: '',
+          proposals: [
+            { type: 'post_review', prNumber: 7, event: 'COMMENT', body: '', comments: [], findings: [] },
+            { type: 'comment', target: 'pr', number: 7, body: 'Verified note' },
+          ],
+        })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-diagnostics',
+      profile: { ...DEFAULT_DAEMON_PROFILE, privateDetails: ['private-fixture-dir'] },
+      drivers: [driver],
+      createWebSocket: () => ws as unknown as WebSocket,
+    })
+    try {
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({
+          allowedOutputs: mixed ? ['comment', 'post_review'] : ['post_review'],
+          limits: { timeoutSec: 30, ...(scenario === 'budget' ? { maxTurns: 4 } : {}) },
+        }),
+      })
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
+      const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
+      const proposals = events.flatMap(e => e.type === 'job.proposal' ? [e.proposal] : [])
+      expect(attempts).toBe(scenario === 'budget' ? 1 : 2)
+      expect(proposals.map(p => p.type)).toEqual(['report_harness_issue', ...(recover ? ['post_review'] : []), ...(mixed ? ['comment'] : [])])
+      expect(JSON.stringify(proposals)).not.toContain('private-fixture-dir')
+      expect(JSON.stringify(proposals)).not.toContain('Discard this partial answer')
+      expect(events.find(e => e.type === 'job.completed')?.status).toBe(recover ? 'succeeded' : 'failed')
+    }
+    finally {
+      await handle.stop()
+    }
+  })
+
   it('suppresses fallback PR comment when finalText contains malformed or empty pulld-proposals JSON', async () => {
     const sockets: MockWebSocket[] = []
     let turnIndex = 0
@@ -836,6 +899,7 @@ describe('startPulldDaemon', () => {
           _tag: 'JobAssign',
           job: makeJob({
             id: jobId,
+            trigger: 'issue_comment',
             allowedOutputs: ['comment', 'post_review'],
             limits: { timeoutSec: 30, maxVerifyRounds: 0 },
           }),

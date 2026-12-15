@@ -1961,11 +1961,18 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       const seenVerifyFailureSignatures = new Map<string, number>()
       const priorVerifyFailures: PriorVerifyFailure[] = []
       let reviewRetried = false
+      const readOnlyReview = job.trigger === 'pr_review'
+        && clampedOutputs.includes('post_review')
+        && clampedOutputs.every(type => type === 'post_review' || type === 'comment' || type === 'report_harness_issue')
       const runFirstTurn = (driver: AgentDriver) => {
         const context = makeContext(round, activeModel)
-        if (job.trigger === 'pr_review' && job.repo.prNumber !== undefined && clampedOutputs.length === 1 && clampedOutputs[0] === 'post_review') {
+        if (readOnlyReview && job.repo.prNumber !== undefined) {
           return runReviewTurn(driver, context, job.repo.prNumber, {
             onRetry: () => { reviewRetried = true },
+            onDiscard: async (diagnostics) => {
+              const emitted = await processAndEmitProposals(diagnostics, round)
+              return emitted._tag === 'Err' ? emitted : ok(undefined)
+            },
           })
         }
         return driver.run(context)
