@@ -3112,6 +3112,8 @@ describe('incomplete required security pass fails closed', () => {
           { id: 502, body: priorOverviewBody, user: { login: 'pulld-bot[bot]', type: 'Bot' }, performed_via_github_app: { id: 42, slug: 'pulld-bot' } },
         ]), { status: 200, headers: { 'content-type': 'application/json' } })
       }
+      if (method === 'GET' && url.includes('/issues/comments/502'))
+        return Response.json({ id: 502, body: patchedComments.at(-1) ?? priorOverviewBody })
       if (method === 'PATCH' && url.includes('/issues/comments/502')) {
         const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
         patchedComments.push(body.body ?? '')
