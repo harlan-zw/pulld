@@ -252,7 +252,7 @@ async function loadStripeProduct(orderId: string, key: string, fetchFn: typeof g
   try {
     const response = await fetchFn(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(orderId)}/line_items?limit=2`, {
       headers: { authorization: `Bearer ${key}` },
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(5000),
     })
     if (!response.ok) {
@@ -506,7 +506,7 @@ export async function handleLicenseWebhook(options: {
         tier,
         licenseKey: signed.value,
       }),
-      redirect: 'error',
+      redirect: 'manual',
     })
   }
   catch {

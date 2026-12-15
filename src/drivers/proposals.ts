@@ -469,8 +469,10 @@ function containsReviewData(value: unknown): boolean {
   while (pending.length > 0) {
     const item = pending.pop()
     if (isPlainObject(item)) {
-      if ('proposals' in item || 'findings' in item || 'event' in item || 'classification' in item || item.type === 'post_review')
+      if ('proposals' in item || 'findings' in item || 'event' in item || 'classification' in item || item.type === 'post_review'
+        || 'severity' in item || 'confidence' in item || 'proof' in item || 'needsHuman' in item) {
         return true
+      }
       for (const child of Object.values(item))
         pending.push(child)
     }
@@ -480,6 +482,16 @@ function containsReviewData(value: unknown): boolean {
     }
   }
   return false
+}
+
+// The protocol normalizes optional fields. A review cannot silently drop data
+// from a comment, finding or classification when accepting a verdict.
+function droppedReviewFields(raw: unknown, parsed: unknown): boolean {
+  if (Array.isArray(raw))
+    return !Array.isArray(parsed) || raw.some((value, index) => droppedReviewFields(value, parsed[index]))
+  if (!isPlainObject(raw))
+    return false
+  return !isPlainObject(parsed) || Object.keys(raw).some(key => !Object.hasOwn(parsed, key) || droppedReviewFields(raw[key], parsed[key]))
 }
 
 // Review callers must see rejected proposals too. The normal publication parser
@@ -525,7 +537,7 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
         const parsed = parseSafeOutputProposal(proposal)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
-        if (Object.keys(proposal).some(key => !Object.hasOwn(parsed.value, key)))
+        if (droppedReviewFields(proposal, parsed.value))
           return null
         reviews.push(parsed.value)
       }
@@ -538,7 +550,7 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
       if (start < 0)
         continue
       const payload = part.slice(start)
-      if (/"(?:proposals|findings|event)"\s*:/.test(payload) || /"type"\s*:\s*"post_review"/.test(payload))
+      if (/"(?:proposals|findings|event|classification|severity|confidence|proof|needsHuman)"\s*:/.test(payload) || /"type"\s*:\s*"post_review"/.test(payload))
         return null
     }
   }

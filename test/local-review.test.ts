@@ -2729,6 +2729,11 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'unclosed fence', rejection: null },
     { format: 'bad header', rejection: null },
     { format: 'bare wrapper', rejection: null },
+    { format: 'bare finding', rejection: null },
+    { format: 'wrapped finding', rejection: null },
+    { format: 'truncated stray finding', rejection: null },
+    { format: 'finding in comment', rejection: null },
+    { format: 'finding on other proposal', rejection: null },
     { format: 'leading garbage in fence', rejection: null },
     { format: 'truncated', rejection: null },
     { format: 'truncated finding', rejection: null },
@@ -2792,6 +2797,20 @@ describe('local-first pulld review execution and security hardening', () => {
         if (attempts === 1) {
           const blocking = proposals[1]!
           const feedback = 'A maintainer must decide whether to change the fee.'
+          const finding = blocking.findings![0]!
+          if (format === 'bare finding' || format === 'wrapped finding' || format === 'truncated stray finding') {
+            const raw = format === 'wrapped finding' ? JSON.stringify({ report: [finding] }) : JSON.stringify(finding)
+            const stray = format === 'truncated stray finding' ? raw.slice(0, -2) : raw
+            return ok({ finalText: [JSON.stringify({ proposals: clean }), stray].join('\n'), proposals: clean })
+          }
+          if (format === 'finding in comment') {
+            const comment = { ...finding, path: 'src/a.ts', line: 1, body: 'See finding.' }
+            return ok({ finalText: JSON.stringify({ proposals: [{ ...clean[0], comments: [comment] }] }), proposals: [] })
+          }
+          if (format === 'finding on other proposal') {
+            const comment = { type: 'comment', target: 'pr', number: 1, body: 'Note.', extra: finding }
+            return ok({ finalText: JSON.stringify({ proposals: [...clean, comment] }), proposals: clean })
+          }
           if (format === 'missing type' || format === 'mislabelled finding' || format === 'unknown type') {
             const type = format === 'missing type' ? undefined : format === 'unknown type' ? 'review' : 'comment'
             const second = { ...blocking, type, target: 'pr', number: 1 }
@@ -2831,7 +2850,6 @@ describe('local-first pulld review execution and security hardening', () => {
             return ok({ finalText: JSON.stringify({ proposals: [review] }), proposals: [] })
           }
           if (format === 'finding object' || format === 'finding string' || format === 'invalid comments') {
-            const finding = blocking.findings![0]!
             const data = format === 'invalid comments'
               ? { comments: { path: finding.path, body: finding.summary } }
               : { findings: format === 'finding string' ? finding.summary : finding }

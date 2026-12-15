@@ -162,6 +162,7 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
   })
 
   it.each([
+    Response.redirect('https://unexpected.example/checkout', 307),
     new Response('unavailable', { status: 503 }),
     new Response('invalid JSON'),
     Response.json({ data: [{ amount_total: 4900, price: {} }], has_more: false }),
@@ -171,8 +172,19 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
     expect(failed.status).toBe(502)
     expect(lookup).toHaveBeenCalledExactlyOnceWith('https://api.stripe.com/v1/checkout/sessions/cs_live_abc/line_items?limit=2', expect.objectContaining({
       headers: { authorization: 'Bearer rk_test_mock' },
-      redirect: 'error',
+      redirect: 'manual',
     }))
+  })
+
+  it('stops at a delivery redirect without forwarding the license', async () => {
+    const delivery = vi.fn(async () => Response.redirect('https://unexpected.example/delivery', 307))
+    const result = await handleLicenseWebhook({
+      request: signedOrder('polar', polarOrder),
+      env: { ...env, PULLD_LICENSE_PRO_PRODUCT_ID: 'polar_pro' },
+      fetch: delivery,
+    })
+    expect(result.status).toBe(502)
+    expect(delivery).toHaveBeenCalledExactlyOnceWith(env.PULLD_LICENSE_DELIVERY_URL, expect.objectContaining({ redirect: 'manual' }))
   })
 
   it('returns 404 when PULLD_LICENSE_SIGNING_KEY or PULLD_LICENSE_WEBHOOK_SECRET is missing', async () => {
