@@ -46,6 +46,7 @@ import {
   hasBlockingReviewOutcome,
   hasPulldStateMarker,
   inferTriggerFromEvent,
+  isBlockingReviewHeadline,
   isBotGitHubActor,
   isTrustedCheckboxEditor,
   isTrustedCommentAuthor,
@@ -2771,28 +2772,36 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (trigger === 'repair')
     await reviewLabels?.set('pulld:working')
 
-  const postNoReviewableChangesCheckRun = async (sinceSha: string): Promise<void> => {
+  const reusePreviousReview = async (sinceSha: string, reason: string): Promise<Result<ActionRunResult>> => {
     if (sinceSha !== options.headSha)
       await reviewLabels?.set(null)
-    if (!derivedAppAuth || options.dryRun)
-      return
-    const createdCheck = await githubRest('check', `${repoPath}/check-runs`, {
-      method: 'POST',
-      body: {
-        name: 'pulld / review',
-        head_sha: options.headSha,
-        status: 'completed',
-        conclusion: 'neutral',
-        completed_at: new Date().toISOString(),
-        ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
-        output: {
-          title: 'No reviewable changes since last review',
-          summary: `Only ignored or build artifact files changed since \`${sinceSha.slice(0, 7)}\`. Skipped waking daemon (0 LLM spend).`,
+    const blocked = isBlockingReviewHeadline(previousHeadline)
+    const message = blocked ? `The review of ${sinceSha.slice(0, 7)} still requires changes. Push a fix for a new review.` : reason
+    if (derivedAppAuth && !options.dryRun) {
+      const createdCheck = await githubRest('check', `${repoPath}/check-runs`, {
+        method: 'POST',
+        body: {
+          name: 'pulld / review',
+          head_sha: options.headSha,
+          status: 'completed',
+          conclusion: blocked ? 'failure' : 'neutral',
+          completed_at: new Date().toISOString(),
+          ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
+          output: {
+            title: blocked ? 'Changes needed' : 'No reviewable changes since last review',
+            summary: message,
+          },
         },
-      },
-    })
-    if (createdCheck._tag === 'Err')
-      log(`[pulld] system: Warning: failed to post no-op Check Run "pulld / review": ${createdCheck.error.message}`)
+      })
+      if (createdCheck._tag === 'Err')
+        log(`[pulld] system: Warning: failed to post Check Run "pulld / review": ${createdCheck.error.message}`)
+    }
+    if (!blocked)
+      return returnNeutralNoOp(message)
+    const result: ActionRunResult = { jobId, status: 'failed', message, verifyRounds: [], proposals: [], published: [], shouldFail: true }
+    log(`[pulld] system: ${message}`)
+    await writeSummaryIfConfigured(options.summaryPath, result)
+    return ok(result)
   }
 
   if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth) {
@@ -2886,8 +2895,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           await reviewLabels?.settle(existingOverview.id)
         else
           await reviewLabels?.set(null)
-        await postNoReviewableChangesCheckRun(lastReviewedSha)
-        return returnNeutralNoOp(`Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
+        return reusePreviousReview(lastReviewedSha, `Head ${options.headSha.slice(0, 7)} already reviewed. No reviewable changes since last review.`)
       }
       if (options.workspaceDir) {
         const incrementalResult = await computeIncrementalReviewDiff(options.workspaceDir, lastReviewedSha, {
@@ -2900,8 +2908,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           && !mergeRiskFloor?.hasProtectedPaths
           && !mergeRiskFloor?.hasSensitivePaths
         ) {
-          await postNoReviewableChangesCheckRun(lastReviewedSha)
-          return returnNeutralNoOp(`Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
+          return reusePreviousReview(lastReviewedSha, `Only ignored or build artifact files changed since ${lastReviewedSha.slice(0, 7)}. No reviewable changes since last review.`)
         }
         if (incrementalResult._tag === 'Diff') {
           const candidateIncrementalDiff = incrementalResult.diff
@@ -2917,8 +2924,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
           })
           if (intentDecision._tag === 'ShortCircuitReview' && isAutomaticPrEvent && repoConfig.reuseApprovalOnSameIntent !== false) {
-            await postNoReviewableChangesCheckRun(lastReviewedSha)
-            return returnNeutralNoOp(`${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
+            return reusePreviousReview(lastReviewedSha, `${intentDecision.reason} Skipped redundant re-review (0 LLM spend).`)
           }
           if (intentDecision._tag === 'FullReviewRequired' || incrementalResult.truncated) {
             effectiveContextJson = {
@@ -5653,7 +5659,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   if (reviewLabels && finalStatus === 'succeeded') {
     const overview = published.find(item => item.type === 'post_review')
-    if (trigger === 'pr_review' && overview?.id && !result.shouldFail && verifiedReviewInputs)
+    if (trigger === 'pr_review' && overview?.id && verifiedReviewInputs && (!result.shouldFail || postReviewGovernance?.changesRequested))
       await reviewLabels.settle(overview.id, checkRunId)
     else
       await reviewLabels.set(null)

@@ -3,7 +3,7 @@ import type { TrustedStateAuthorOptions } from '../publisher.ts'
 import { githubObject } from '../github-auth.ts'
 import { isTrustedBotAuthor } from '../publisher.ts'
 import { extractReviewedBaseRef, extractReviewedBaseSha, extractReviewedSha, extractStatusHeadline, formatOverviewMarker } from '../review-format.ts'
-import { computeHeadCiAssessment, extractLabelNames } from './router.ts'
+import { computeHeadCiAssessment, extractLabelNames, isBlockingReviewHeadline } from './router.ts'
 import { fetchHeadCiEvidence, fetchRequiredContexts } from './state.ts'
 
 // pulld:review and pulld:repair are maintainer commands. Never add or remove them.
@@ -149,7 +149,7 @@ export function createReviewLabels(target: ReviewTarget) {
       if (!target.baseSha || extractReviewedBaseSha(body) !== target.baseSha)
         return publish(null)
       const verdict = extractStatusHeadline(body)?.split(' · ')[0]
-      if (verdict === 'Blocked' || verdict === 'Changes needed' || verdict === 'Dismissal recommended')
+      if (isBlockingReviewHeadline(verdict))
         return publish('pulld:blocked')
       if (verdict !== 'Ready' && verdict !== 'Delicate' && verdict !== 'Review')
         return

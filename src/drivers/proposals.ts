@@ -420,8 +420,12 @@ function splitProposalFences(text: string): { fencedBlocks: string[], outside: s
 
 // Review callers must see rejected proposals too. The normal publication parser
 // intentionally keeps only valid proposals from the last usable envelope.
-export function reviewCandidates(text: string): Extract<SafeOutputProposal, { type: 'post_review' }>[] | null {
+export function reviewCandidates(text: string): {
+  reviews: Extract<SafeOutputProposal, { type: 'post_review' }>[]
+  hasFeedback: boolean
+} | null {
   const reviews: Extract<SafeOutputProposal, { type: 'post_review' }>[] = []
+  let hasFeedback = false
   const { fencedBlocks, outside } = splitProposalFences(text)
   for (const block of [...fencedBlocks, outside]) {
     const whole = parseProposalsJsonWithRecovery(block)
@@ -435,13 +439,21 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
       if (!envelope) {
         // Keep plain JSON examples separate from the surrounding prose.
         const object = parseJsonSafely(candidate)
+        if (isPlainObject(object) && (object.type === 'comment' || object.type === 'reply_review_comment'))
+          hasFeedback = true
         if (!isPlainObject(object) || 'proposals' in object || object.type === 'post_review')
           unparsed.push(candidate)
         continue
       }
       for (const proposal of envelope.proposals) {
-        if (!isPlainObject(proposal) || proposal.type !== 'post_review')
+        if (!isPlainObject(proposal))
           continue
+        if (proposal.type !== 'post_review') {
+          // A driver may omit comments from its typed output when the workflow only accepts reviews.
+          if (proposal.type !== 'report_harness_issue')
+            hasFeedback = true
+          continue
+        }
         const parsed = parseSafeOutputProposal(proposal)
         if (parsed._tag === 'Err' || parsed.value.type !== 'post_review')
           return null
@@ -462,7 +474,7 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
         return null
     }
   }
-  return reviews
+  return { reviews, hasFeedback }
 }
 
 export function parseProposalsFromText(

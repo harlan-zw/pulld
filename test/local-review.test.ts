@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../src/cli.ts'
+import { createHttpDriver } from '../src/drivers/index.ts'
 import { generatePulldLicenseKeyPair, signPulldLicense } from '../src/license.ts'
 import {
   derivePullRequestIsFork,
@@ -196,27 +197,69 @@ describe('local-first pulld review execution and security hardening', () => {
     expect(text).toContain('Reviewed locally via pulldemon')
   })
 
+  const baseGitExec = (numstatZ: string, nameStatusZ: string) => async (cmd: string, args: readonly string[]) => {
+    if (cmd === 'git' && args[0] === 'remote')
+      return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
+    if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'HEAD^{commit}')
+      return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
+    if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'main^{commit}')
+      return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
+    if (cmd === 'git' && args[0] === 'ls-tree')
+      return { exitCode: 0, stdout: '', stderr: '' }
+    if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
+      return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hello\n', stderr: '' }
+    if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
+      return { exitCode: 0, stdout: numstatZ, stderr: '' }
+    if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
+      return { exitCode: 0, stdout: nameStatusZ, stderr: '' }
+    return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd}` }
+  }
+
+  it('accepts a scrubbed HTTP review without exposing private data or provider markers', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-http-review-'))
+    tempDirs.push(dir)
+    const apiKey = 'fixture-key-for-review-test'
+    const marker = '<!-- pulld:reviewed-sha:fixture -->'
+    const logs: string[] = []
+    let completions = 0
+    const driver = createHttpDriver({
+      baseUrl: 'http://127.0.0.1:11434',
+      model: 'local',
+      apiKey,
+      fetch: async (_input, init) => {
+        if (init?.method === 'GET')
+          return Response.json({ data: [] })
+        completions++
+        const content = JSON.stringify({ proposals: [{
+          type: 'post_review',
+          event: 'COMMENT',
+          prNumber: 1,
+          body: `Reviewed the change. ${marker} ${apiKey}`,
+          findings: [],
+        }] })
+        return Response.json({ choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }] })
+      },
+    })
+    const result = await runLocalReview({
+      baseRef: 'main',
+      cwd: dir,
+      driver: 'http',
+      env: { HOME: dir, XDG_CONFIG_HOME: dir },
+      bwrapAvailable: false,
+      unsafeNoSandbox: true,
+      drivers: [driver],
+      onLog: log => logs.push(log),
+      exec: baseGitExec('1\t0\tREADME.md\0', 'M\0README.md\0'),
+    })
+    expect(result).toMatchObject({ _tag: 'Ok', value: { status: 'reviewed', summary: expect.stringContaining('Reviewed the change.') } })
+    expect(completions).toBe(1)
+    expect(JSON.stringify(result)).not.toContain(marker)
+    expect(JSON.stringify({ result, logs })).not.toContain(apiKey)
+  })
+
   it('fails closed when driver returns no structured post_review findings and gates Ready on real CI + protected renames', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-local-gate-'))
     tempDirs.push(dir)
-
-    const baseGitExec = (numstatZ: string, nameStatusZ: string) => async (cmd: string, args: readonly string[]) => {
-      if (cmd === 'git' && args[0] === 'remote')
-        return { exitCode: 0, stdout: 'https://github.com/acme/app.git\n', stderr: '' }
-      if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'HEAD^{commit}')
-        return { exitCode: 0, stdout: `${HEAD_SHA}\n`, stderr: '' }
-      if (cmd === 'git' && args[0] === 'rev-parse' && args[2] === 'main^{commit}')
-        return { exitCode: 0, stdout: `${BASE_SHA}\n`, stderr: '' }
-      if (cmd === 'git' && args[0] === 'ls-tree')
-        return { exitCode: 0, stdout: '', stderr: '' }
-      if (cmd === 'git' && args.includes('diff') && args.includes('--unified=3'))
-        return { exitCode: 0, stdout: 'diff --git a/README.md b/README.md\n+hello\n', stderr: '' }
-      if (cmd === 'git' && args.includes('diff') && args.includes('--numstat'))
-        return { exitCode: 0, stdout: numstatZ, stderr: '' }
-      if (cmd === 'git' && args.includes('diff') && args.includes('--name-status'))
-        return { exitCode: 0, stdout: nameStatusZ, stderr: '' }
-      return { exitCode: 1, stdout: '', stderr: `unexpected ${cmd}` }
-    }
 
     // 0. Without bwrap and without unsafeNoSandbox, runLocalReview must fail closed before running any driver.
     let driverInvokedWithoutSandbox = false

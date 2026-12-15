@@ -792,10 +792,12 @@ describe('startPulldDaemon', () => {
     }
   })
 
-  it.each(['budget', 'incomplete', 'recovered', 'with comments', 'prose', 'backticks'] as const)('retains diagnostics without publishing discarded reviews (%s)', async (scenario) => {
+  it.each(['budget', 'incomplete', 'recovered', 'with comments', 'disabled comments', 'raw comments', 'prior comment', 'recovered with comments', 'prose', 'backticks'] as const)('retains diagnostics without publishing discarded reviews (%s)', async (scenario) => {
     const ws = new MockWebSocket('ws://localhost')
-    const mixed = scenario === 'with comments'
-    const recover = mixed || scenario === 'recovered' || scenario === 'prose' || scenario === 'backticks'
+    const mixed = scenario === 'with comments' || scenario === 'recovered with comments'
+    const recover = scenario === 'recovered with comments' || scenario === 'recovered' || scenario === 'prose' || scenario === 'backticks'
+    const feedback = scenario === 'with comments' || scenario === 'disabled comments' || scenario === 'raw comments' || scenario === 'prior comment'
+    const retry = scenario !== 'budget' && !feedback
     let attempts = 0
     const priorWrites: boolean[] = []
     const driver: AgentDriver = {
@@ -807,15 +809,18 @@ describe('startPulldDaemon', () => {
         priorWrites.push(existsSync(marker))
         if (attempts === 1) {
           await writeFile(marker, 'first response')
+          const comment = { type: 'comment', target: 'pr', number: 7, body: 'Approval requires a product decision.' } as const
+          const raw = scenario === 'raw comments' || scenario === 'prior comment'
+          const finalText = raw ? JSON.stringify({ proposals: [comment] }) : ''
           return ok({
-            finalText: '',
+            finalText: scenario === 'prior comment' ? `${finalText}\n{"proposals":[]}` : finalText,
             proposals: [
               { type: 'report_harness_issue', category: 'sandbox', summary: 'Missing tool in private-fixture-dir' },
-              { type: 'comment', target: 'pr', number: 7, body: 'Discard this partial answer' },
+              ...(!raw && feedback ? [comment] : []),
             ],
           })
         }
-        if (!recover)
+        if (!recover && !feedback)
           return ok({ finalText: '', proposals: [] })
         if (scenario === 'prose' || scenario === 'backticks') {
           const body = scenario === 'backticks' ? 'The sample uses ``` for Markdown.' : ''
@@ -855,11 +860,11 @@ describe('startPulldDaemon', () => {
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
       const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
       const proposals = events.flatMap(e => e.type === 'job.proposal' ? [e.proposal] : [])
-      expect(attempts).toBe(scenario === 'budget' ? 1 : 2)
-      expect(priorWrites).toEqual(scenario === 'budget' ? [false] : [false, false])
-      expect(proposals.map(p => p.type)).toEqual(['report_harness_issue', ...(recover ? ['post_review'] : []), ...(mixed ? ['comment'] : [])])
+      expect(attempts).toBe(retry ? 2 : 1)
+      expect(priorWrites).toEqual(retry ? [false, false] : [false])
+      expect(proposals.map(p => p.type)).toEqual(['report_harness_issue', ...(recover ? ['post_review'] : []), ...(recover && mixed ? ['comment'] : [])])
       expect(JSON.stringify(proposals)).not.toContain('private-fixture-dir')
-      expect(JSON.stringify(proposals)).not.toContain('Discard this partial answer')
+      expect(JSON.stringify(proposals)).not.toContain('Approval requires a product decision.')
       expect(events.find(e => e.type === 'job.completed')?.status).toBe(recover ? 'succeeded' : 'failed')
     }
     finally {

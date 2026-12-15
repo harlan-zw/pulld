@@ -304,6 +304,11 @@ export function hasAutoMergeOptInLabel(
   return prLabels.some(label => label.trim().toLowerCase() === target)
 }
 
+export function isBlockingReviewHeadline(headline: string | undefined): boolean {
+  const verdict = headline?.split(' · ')[0]
+  return verdict === 'Blocked' || verdict === 'Changes needed' || verdict === 'Dismissal recommended'
+}
+
 const PREVIOUS_HEADLINE_SUB_REGEX = /<sub>Previous:[\t ]*([^\t <\r\n][^<\r\n]*)<\/sub>/i
 const PULLD_STATE_MARKER_PATTERN = /<!--\s*pulld:state:[^>]+-->/i
 

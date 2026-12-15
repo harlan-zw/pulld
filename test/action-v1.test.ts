@@ -332,6 +332,9 @@ describe('pulld action v1', () => {
     ['clean', 'passed', 'ready'],
     ['delicate', 'passed', 'needs-review'],
     ['rejected', 'passed', 'blocked'],
+    ['changes requested', 'passed', 'blocked'],
+    ['reuse blocked', 'passed', 'blocked'],
+    ['reuse blocked', 'without App', 'blocked'],
     ['clean', 'failed', 'blocked'],
     ['clean', 'missing', 'working'],
     ['clean', 'settling', 'ready'],
@@ -374,7 +377,10 @@ describe('pulld action v1', () => {
     const sha = 'a'.repeat(40)
     const labels = new Set(['bug', 'pulld:review', 'pulld:auto-merge', 'pulld:ready'])
     const writes: string[] = []
-    const reused = scenario === 'already reviewed' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
+    const reused = scenario === 'already reviewed' || scenario === 'reuse blocked' || scenario === 'new policy' || scenario === 'missing files' || scenario === 'new base'
+    const veto = scenario === 'changes requested' || scenario === 'reuse blocked'
+    const withApp = veto && ci !== 'without App'
+    let checkConclusion: string | undefined
     let mergeSha = 'c'.repeat(40)
     const runUrl = 'https://github.com/owner/repo/actions/runs/123'
     const base = { ref: 'main', sha: 'b'.repeat(40) }
@@ -388,7 +394,7 @@ describe('pulld action v1', () => {
       base.sha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspaceDir })).stdout.trim()
     }
     let overview = reused
-      ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: sha, baseRef: 'main', reviewedBaseSha: scenario === 'new base' ? 'e'.repeat(40) : base.sha, prNumber: 47, findings: [] })
+      ? renderCanonicalReviewComment({ repository: 'owner/repo', headSha: sha, baseRef: 'main', reviewedBaseSha: scenario === 'new base' ? 'e'.repeat(40) : base.sha, prNumber: 47, findings: [], changesRequested: veto })
       : ''
     let liveHead = sha
     const supersede = () => {
@@ -405,6 +411,10 @@ describe('pulld action v1', () => {
       const path = url.pathname.replace('/repos/owner/repo', '')
       const method = init?.method ?? 'GET'
       const body = JSON.parse(String(init?.body ?? '{}'))
+      if (withApp && (path === '/check-runs' || path === '/check-runs/123') && method !== 'GET') {
+        checkConclusion = body.conclusion ?? checkConclusion
+        return Response.json({ id: 123 }, { status: method === 'POST' ? 201 : 200 })
+      }
       if (url.hostname === 'relay.pulld.dev')
         return relay.fetchFn(input, init)
       if (path === '/pulls/47') {
@@ -523,6 +533,16 @@ describe('pulld action v1', () => {
         prNumber: 47,
         trigger: scenario === 'repair' ? 'repair' : 'pr_review',
         ...(ci === 'previous App removed' ? {} : { identity: { appId: 88 } }),
+        ...(withApp
+          ? {
+              appAuth: {
+                appId: 88,
+                token: async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 }),
+                identity: async () => ok({ id: 88, slug: 'pulld-bot' }),
+                invalidate: () => {},
+              },
+            }
+          : {}),
         runUrl,
         ...(reused ? { eventName: 'pull_request' } : {}),
         ...(workspaceDir ? { workspaceDir, eventPayload: { action: 'reopened', pull_request: { base, head: { sha }, labels: ['pulld:auto-merge'] } } } : {}),
@@ -553,7 +573,7 @@ describe('pulld action v1', () => {
                   proposal: {
                     type: 'post_review',
                     prNumber: 47,
-                    event: 'COMMENT',
+                    event: veto ? 'REQUEST_CHANGES' : 'COMMENT',
                     body: '',
                     comments: [],
                     findings: [],
@@ -572,7 +592,11 @@ describe('pulld action v1', () => {
         await vi.advanceTimersByTimeAsync(60_000)
       }
       expect((await action)._tag).toBe(scenario === 'publish failed' ? 'Err' : 'Ok')
-      if (scenario === 'already reviewed' || scenario === 'missing files')
+      if (veto)
+        expect(await action).toMatchObject({ value: { shouldFail: true } })
+      if (withApp)
+        expect(checkConclusion).toBe('failure')
+      if (scenario === 'already reviewed' || scenario === 'missing files' || scenario === 'reuse blocked')
         expect(relay.getJobId()).toBe('')
       else if (scenario === 'fork')
         expect(writes).toEqual(['remove pulld:ready'])
@@ -6395,7 +6419,7 @@ describe('pulld action v1', () => {
     }
   })
 
-  it('short-circuits automatic pr_review on dist/action.mjs and ignorePaths-only commits with zero daemon wake', async () => {
+  it.each(['Ready', 'Blocked', 'Changes needed', 'Dismissal recommended'])('preserves %s on ignored files without waking the daemon', async (verdict) => {
     const repoDir = await mkdtemp(join(tmpdir(), 'pulld-noop-artifact-'))
     tempDirs.push(repoDir)
 
@@ -6457,7 +6481,7 @@ describe('pulld action v1', () => {
         return new Response(JSON.stringify([{
           id: 9101,
           user: { login: 'github-actions[bot]' },
-          body: `<!-- pulld:overview:pr-91 -->\n<!-- pulld:reviewed-sha:${reviewedSha} -->\n🟢 **Ready**\n\n<sub>pulld automated review</sub>`,
+          body: `<!-- pulld:overview:pr-91 -->\n<!-- pulld:reviewed-sha:${reviewedSha} -->\n${verdict === 'Ready' ? '🟢' : '🟠'} **${verdict}** · V65\n\n<sub>pulld automated review</sub>`,
         }]), { status: 200 })
       }
       if (method === 'GET' && url.includes('/pulls/91/comments'))
@@ -6488,11 +6512,7 @@ describe('pulld action v1', () => {
       onLog: () => {},
     })
 
-    expect(res._tag).toBe('Ok')
-    if (res._tag === 'Ok') {
-      expect(res.value.status).toBe('neutral')
-      expect(res.value.neutralReason).toBe('no_op')
-    }
+    expect(res).toMatchObject({ _tag: 'Ok', value: { shouldFail: verdict !== 'Ready' } })
     expect(relayCalled).toBe(false)
     expect(overviewPatched).toBe(false)
     expect(checkRunBodies).toHaveLength(1)
@@ -6500,9 +6520,9 @@ describe('pulld action v1', () => {
       name: 'pulld / review',
       head_sha: headSha,
       status: 'completed',
-      conclusion: 'neutral',
+      conclusion: verdict === 'Ready' ? 'neutral' : 'failure',
       output: {
-        title: 'No reviewable changes since last review',
+        title: verdict === 'Ready' ? 'No reviewable changes since last review' : 'Changes needed',
       },
     })
   })

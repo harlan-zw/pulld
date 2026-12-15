@@ -2,6 +2,7 @@ import type { SafeOutputProposal } from '../protocol.ts'
 import type { Result, Usage } from '../types.ts'
 import type { AgentDriver, DriverRunContext, DriverTurnResult } from './types.ts'
 import { isDeepStrictEqual } from 'node:util'
+import { scrubProposal } from '../scrubber.ts'
 import { err, ok } from '../types.ts'
 import { parseProposalsFromText, reviewCandidates } from './proposals.ts'
 
@@ -45,12 +46,16 @@ function readReview(turn: DriverTurnResult, prNumber: number, localBranch: boole
   const candidates = reviewCandidates(text)
   if (candidates === null)
     return { _tag: 'Rejected', reason: 'The structured review was cut off or malformed. Inspect the review before continuing.', proposals }
-  // A fresh answer could silently replace a blocker in one of the conflicting verdicts.
-  if (reviews.length > 1 || candidates.length > 1 || (candidates[0] && !isDeepStrictEqual(candidates[0], review)))
+  // Drivers may have scrubbed the typed proposal already. Compare both after the same normalization.
+  const candidate = candidates.reviews[0]
+  const conflicting = candidate && (!review || !isDeepStrictEqual(scrubProposal(candidate), scrubProposal(review)))
+  if (reviews.length > 1 || candidates.reviews.length > 1 || conflicting)
     return { _tag: 'Rejected', reason: 'Return exactly one structured review using post_review.', proposals }
   if (review && review.prNumber === prNumber && Array.isArray(review.findings))
     return { _tag: 'Complete', review, proposals }
-  if (review && !isEmptyReview(review))
+  // Consult all output here, including comments omitted by the workflow allowlist.
+  const hasFeedback = candidates.hasFeedback || turn.proposals.some(p => p.type !== 'post_review' && p.type !== 'report_harness_issue')
+  if (hasFeedback || (review && !isEmptyReview(review)))
     return { _tag: 'Rejected', reason: 'The incomplete structured review contains feedback. Inspect it before continuing.', proposals }
   if (!review)
     return { _tag: 'Incomplete', reason, proposals }
