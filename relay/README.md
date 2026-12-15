@@ -4,7 +4,8 @@ Deploy a private relay on Cloudflare Workers and Durable Objects for Pulld jobs,
 The Durable Object hibernates when idle, so idle connections cost zero compute duration.
 
 Your local agent provider credentials never touch the relay.
-You can deploy your own Worker below or use the optional universal relay at `https://relay.pulld.dev`.
+For a personal public repository, [connect GitHub](../docs/guides/first-review.md#connect-github) through `https://relay.pulld.dev`.
+For local reviews, skip relay setup entirely.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/harlan-zw/pulld/tree/main/relay)
 
@@ -109,7 +110,14 @@ Pool names allow 1 to 64 letters, digits, dots, underscores, or hyphens.
 
 ## Optional White-Label Licensing and Minting Webhook
 
-- **Plane 1 white-label verification**: Set `PULLD_LICENSE_KEY` (or commit `licenseKey` in the base branch `.pulld.yaml`) to hide default review attribution footers or render a signed `customFooter`. Override the embedded Ed25519 verification key with `PULLD_LICENSE_PUBLIC_KEY` in private deployments.
+For Plane 1 reviews, store `PULLD_LICENSE_KEY` as a Worker secret.
+For GitHub Actions, use an Actions secret with the same name.
+Never commit a license key.
+
+Pulld verifies the signature offline. A valid one-time key removes the promotional link from review summaries.
+The automated review disclosure stays visible.
+Private deployments can set `PULLD_LICENSE_PUBLIC_KEY` to override the embedded Ed25519 verification key.
+
 - **License-minting webhook (`POST /webhooks/license`)**: Disabled (returns `404`) until both `PULLD_LICENSE_SIGNING_KEY` (Ed25519 PKCS#8 PEM) and `PULLD_LICENSE_WEBHOOK_SECRET` are set.
   - Verifies Polar Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`, supporting `whsec_` base64 and raw UTF-8 secrets) or Stripe (`stripe-signature` `t=...,v1=...`) with constant-time HMAC-SHA256 and a 5-minute replay window.
   - On `order.paid` (Polar) or paid `checkout.session.completed` (Stripe), mints a non-expiring `pulld_lic_v1` token (`hideBranding: true`) and POSTs `{ email, orderId, tier, licenseKey }` to `PULLD_LICENSE_DELIVERY_URL` (with optional `Authorization: Bearer <PULLD_LICENSE_DELIVERY_TOKEN>` and `Idempotency-Key: pulld-license:<provider>:<orderId>`).

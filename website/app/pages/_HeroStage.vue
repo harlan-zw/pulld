@@ -1,32 +1,3 @@
-<script setup lang="ts">
-import { useClipboard } from '@vueuse/core'
-import { computed, ref } from 'vue'
-
-export type ProviderId = 'claude' | 'codex' | 'agy' | 'opencode' | 'ollama'
-type DockCommandId = 'login' | 'init' | 'service' | 'ui'
-
-const activeProvider = defineModel<ProviderId>('provider', { default: 'claude' })
-
-const providers: { id: ProviderId, icon: string, colorClass: string }[] = [
-  { id: 'claude', icon: 'i-simple-icons-claude', colorClass: 'text-brand-claude' },
-  { id: 'codex', icon: 'i-simple-icons-openai', colorClass: 'text-brand-codex' },
-  { id: 'opencode', icon: 'i-simple-icons-opencode', colorClass: 'text-brand-opencode' },
-  { id: 'ollama', icon: 'i-simple-icons-ollama', colorClass: '' },
-  { id: 'agy', icon: 'i-simple-icons-googlegemini', colorClass: 'text-brand-agy' },
-]
-
-const dockCommands: { id: DockCommandId, label: string, cmd: string }[] = [
-  { id: 'login', label: '1. login', cmd: 'npx pulldemon login' },
-  { id: 'init', label: '2. init', cmd: 'npx pulldemon init' },
-  { id: 'service', label: '3. service', cmd: 'npx pulldemon service install' },
-  { id: 'ui', label: '4. ui', cmd: 'npx pulldemon ui' },
-]
-
-const activeDock = ref<DockCommandId>('login')
-const activeCmd = computed(() => dockCommands.find(item => item.id === activeDock.value)?.cmd ?? 'npx pulldemon login')
-const { copy, copied } = useClipboard({ source: activeCmd })
-</script>
-
 <template>
   <div class="hero-sweep flex flex-col justify-between">
     <header class="pulld-wrap w-full pt-4 pb-1.5 flex items-center justify-between gap-4 relative z-20">
@@ -39,13 +10,10 @@ const { copy, copied } = useClipboard({ source: activeCmd })
         <span>pulldemon</span>
       </NuxtLink>
 
-      <nav class="hidden md:flex items-center gap-4 lg:gap-6 text-sm font-semibold text-ink/72" aria-label="Primary">
+      <nav class="hidden lg:flex items-center gap-4 lg:gap-6 text-sm font-semibold text-ink/72" aria-label="Primary">
         <a href="#how-it-works" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">How it works</a>
         <a href="#sandbox" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Sandbox</a>
-        <a href="#policy" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Policy</a>
         <a href="#providers" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Providers</a>
-        <a href="#monitors" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Monitors</a>
-        <a href="#compare" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">Compare</a>
         <a href="#license" class="min-h-11 inline-flex items-center whitespace-nowrap hover:text-ink transition-colors">License</a>
       </nav>
 
@@ -87,10 +55,10 @@ const { copy, copied } = useClipboard({ source: activeCmd })
 
           <div class="poster-notch max-w-[380px] flex flex-col gap-3.5">
             <p class="text-[16.5px] font-semibold leading-[1.42] text-ink/90">
-              Run GitHub PR reviews with your own local claude, codex, or ollama. Sandboxed in bwrap. Zero CI API keys.
+              Review changes in your terminal. Use your own agent provider. Connect GitHub when you’re ready.
             </p>
             <div class="notch-actions flex flex-wrap items-center gap-2.5">
-              <a href="#how-it-works" class="pulld-pill-ink">
+              <a href="#first-review" class="pulld-pill-ink">
                 <span class="size-2 rounded-full bg-mint inline-block" aria-hidden="true" />
                 Run first review
               </a>
@@ -111,69 +79,6 @@ const { copy, copied } = useClipboard({ source: activeCmd })
 
       <div class="workbench-spacer" aria-hidden="true" />
     </section>
-
-    <div class="relative z-15 bg-chalk/92 border-y border-ink/13">
-      <div class="pulld-wrap py-3 flex flex-wrap items-center justify-between gap-3.5">
-        <div class="flex flex-wrap items-center gap-3">
-          <span class="text-sm font-bold text-ink-muted">Works with</span>
-          <ul class="flex flex-wrap items-center gap-2" aria-label="Supported local agent providers">
-            <li v-for="p in providers" :key="p.id">
-              <button
-                type="button"
-                class="min-h-11 sm:min-h-9 px-3.5 rounded-full border font-mono text-[13px] font-semibold cursor-pointer transition-colors inline-flex items-center gap-2"
-                :class="activeProvider === p.id
-                  ? 'bg-ink text-chalk border-ink'
-                  : 'bg-white/85 text-ink border-ink/15 hover:border-ink/40'"
-                @click="activeProvider = p.id"
-              >
-                <UIcon
-                  :name="p.icon"
-                  class="size-3.5 shrink-0"
-                  :class="p.colorClass || (activeProvider === p.id ? 'text-chalk' : 'text-ink')"
-                  aria-hidden="true"
-                />
-                <span>{{ p.id }}</span>
-              </button>
-            </li>
-          </ul>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2 max-w-full">
-          <div
-            class="inline-flex rounded-full bg-ink/[0.06] border border-ink/12 p-0.5"
-            role="tablist"
-            aria-label="Quickstart CLI commands"
-          >
-            <button
-              v-for="item in dockCommands"
-              :key="item.id"
-              type="button"
-              role="tab"
-              :aria-selected="activeDock === item.id"
-              class="min-h-11 sm:min-h-8 px-2.5 rounded-full font-mono text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap"
-              :class="activeDock === item.id
-                ? 'bg-ink text-chalk'
-                : 'text-ink/70 hover:text-ink'"
-              @click="activeDock = item.id"
-            >
-              {{ item.label }}
-            </button>
-          </div>
-
-          <div class="pulld-cli-dock">
-            <span class="font-mono text-[13px] font-bold text-mint select-none">$</span>
-            <code class="font-mono text-[13px] text-chalk truncate">{{ activeCmd }}</code>
-            <button
-              type="button"
-              class="min-h-11 sm:min-h-9 px-4 rounded-full bg-mint text-obsidian font-mono text-[13px] font-bold hover:bg-mint-hover cursor-pointer transition-colors"
-              @click="copy()"
-            >
-              {{ copied ? 'Copied' : 'Copy' }}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
   </div>
 </template>
 

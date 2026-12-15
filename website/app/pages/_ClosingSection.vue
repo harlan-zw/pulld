@@ -1,28 +1,25 @@
 <script setup lang="ts">
-import { useClipboard } from '@vueuse/core'
 import { ref } from 'vue'
-
-const installCmd = 'npx pulldemon login'
-const { copy, copied } = useClipboard({ source: installCmd })
+import ReviewCommand from './_ReviewCommand.vue'
 
 const openFaq = ref<number | null>(0)
 
 const faqItems = [
   {
-    q: 'Do my Claude or Codex logins or source code leak through relay.pulld.dev?',
-    a: 'Local CLIs stay inside per-job bwrap, Seatbelt, or Docker on your machine. On Plane 2 GitHub Actions runs (pulld.yml, monitors.yml, run.yml), setting PULLD_PUBLIC_KEY seals snapshots with X25519 + AES-256-GCM before upload so relay.pulld.dev routes ciphertext only. Plane 1 GitHub App webhooks inspect the diff on the relay side without snapshot E2EE; clone harlan-zw/pulld and run npx pulldemon relay deploy --dir ./relay --owners <login> to self-host.',
+    q: 'What can my provider and the relay see?',
+    a: 'Local reviews send your diff and review context to your provider without using a relay. GitHub Actions encrypts snapshots before upload when PULLD_PUBLIC_KEY is set. A GitHub App relay can read webhook diffs.',
   },
   {
     q: 'Are external fork pull requests safe to review?',
-    a: 'Yes. Fork reviews run with zero code checkout and trust-tier: untrusted. Rules always load from your base branch, and lanes.review disables MCPs by default.',
+    a: 'Review-only setup skips fork pull requests. The separate fork review workflow uses untrusted mode and reads policy from the base branch.',
   },
   {
     q: 'What happens when a provider hits a rate limit or my laptop sleeps?',
-    a: 'Pulld rotates to your next local agent provider on 429 errors. On wake, pulld monitors run catches up due scheduled workflows safely, or an optional BYO API-key sleep fallback handles read-only reviews on your relay.',
+    a: 'Pulld can switch to another configured provider after a rate limit. If your machine sleeps, a review may time out. Check the daemon and retry when it reconnects.',
   },
   {
     q: 'How do I run Pulld as a background service on macOS, Linux, or Windows?',
-    a: 'Run npx pulldemon service install. macOS installs a launchd agent with Seatbelt, Linux installs a systemd --user unit with per-job bwrap, and Windows runs the hardened read-only Docker container (--cap-drop=ALL).',
+    a: 'After login and setup, run npx pulldemon service install. The installer supports launchd on macOS and systemd user services on Linux. Windows has no native service installer.',
   },
 ]
 </script>
@@ -71,20 +68,10 @@ const faqItems = [
               class="pulld-pill-ink"
             >
               <UIcon name="i-simple-icons-github" class="size-4" aria-hidden="true" />
-              Deploy from GitHub
+              View on GitHub
             </a>
 
-            <div class="pulld-cli-dock">
-              <span class="font-mono text-[13px] font-bold text-mint select-none">$</span>
-              <code class="font-mono text-[13px] text-chalk truncate">{{ installCmd }}</code>
-              <button
-                type="button"
-                class="min-h-9 px-4 rounded-full bg-mint text-obsidian font-mono text-[13px] font-bold hover:bg-mint-hover cursor-pointer transition-colors"
-                @click="copy()"
-              >
-                {{ copied ? 'Copied' : 'Copy' }}
-              </button>
-            </div>
+            <ReviewCommand />
           </div>
 
           <!-- Unboxed mascot studio photo melted seamlessly into Warm Chalk -->

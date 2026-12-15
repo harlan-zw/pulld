@@ -32,17 +32,17 @@ export default defineNuxtConfig({
   app: {
     head: {
       htmlAttrs: { lang: 'en' },
-      title: 'Pulldemon | Self-hosted GitHub Actions PR daemon',
+      title: 'Pulldemon | Local code review and GitHub PR reviews',
       meta: [
         {
           name: 'description',
-          content: 'Run GitHub pull request reviews and monitors on your own machine with local claude, codex, or ollama. Plane 2 snapshot E2EE on relay.pulld.dev or self-host on Cloudflare Workers.',
+          content: 'Review changes in your terminal with your own agent provider. Connect GitHub for automatic pull request reviews and optional monitors.',
         },
         { name: 'theme-color', content: '#F2EFE8' },
         { property: 'og:title', content: 'Pulldemon | Stop paying for PR bots.' },
         {
           property: 'og:description',
-          content: 'Zero-API-key pull request daemon for GitHub. 60-second setup on relay.pulld.dev with X25519 E2EE, local web UI, execution lanes, and built-in monitors.',
+          content: 'See a real finding and fix. Try a review in your terminal before connecting GitHub.',
         },
         { property: 'og:type', content: 'website' },
         { property: 'og:url', content: 'https://pulld.dev/' },

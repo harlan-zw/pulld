@@ -1,37 +1,28 @@
 <script setup lang="ts">
-import type { ProviderId } from './_HeroStage.vue'
 import { useClipboard, useIntervalFn } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
+import { doctorCommand, reviewCommand, uiCommand } from '~/quickstart'
 
-type SetupProviderId = ProviderId | 'http'
-type TraceMode = 'healthy' | 'failover' | 'sleep'
+type SetupProviderId = 'codex' | 'opencode' | 'ollama' | 'http'
+type TraceMode = 'healthy' | 'failover' | 'offline'
 type LaneMode = 'review-only' | 'laptop' | 'server'
 
-const { heroProvider = 'claude' } = defineProps<{
-  heroProvider?: ProviderId
-}>()
-
-const selectedProvider = ref<SetupProviderId>(heroProvider)
-watch(() => heroProvider, (next) => {
-  selectedProvider.value = next
-})
-
+const selectedProvider = ref<SetupProviderId>('codex')
 const traceMode = ref<TraceMode>('failover')
 const failoverBeat = ref<1 | 2 | 3>(3)
 const failoverPaused = ref(false)
 const fleetState = ref<'tripped' | 'green'>('tripped')
 
-const laneMode = ref<LaneMode>('laptop')
+const laneMode = ref<LaneMode>('review-only')
 const reviewPaused = ref(false)
-const patchPaused = ref(false)
+const patchPaused = ref(true)
 
 watch(laneMode, (next) => {
   reviewPaused.value = false
   patchPaused.value = next === 'review-only'
 })
 
-const uiCmd = 'npx pulldemon ui'
-const onboardMonitorsCmd = 'pulld onboard owner/repo --relay-url https://relay.pulld.dev --monitors ci-review,dependency-updates,eval-review,security-audit'
+const onboardMonitorsCmd = 'npx pulldemon onboard owner/repo --relay-url https://relay.pulld.dev --monitors ci-review,dependency-updates,eval-review,security-audit --dir .'
 
 useIntervalFn(() => {
   if (traceMode.value !== 'failover' || failoverPaused.value)
@@ -55,69 +46,46 @@ interface ProviderSpec {
 
 const providerList: ProviderSpec[] = [
   {
-    id: 'claude',
-    icon: 'i-simple-icons-claude',
-    colorClass: 'text-brand-claude',
-    label: 'Claude CLI inside bwrap or Seatbelt',
-    lang: 'bash',
-    snippet: `claude auth login && npx pulldemon login
-npx pulldemon init --mode laptop
-npx pulldemon service install
-npx pulldemon ui`,
-  },
-  {
     id: 'codex',
     icon: 'i-simple-icons-openai',
     colorClass: 'text-brand-codex',
-    label: 'Codex CLI inside bwrap or Seatbelt',
+    label: 'Codex CLI',
     lang: 'bash',
-    snippet: `codex login && npx pulldemon login
-npx pulldemon init --mode laptop
-npx pulldemon service install
-npx pulldemon ui`,
+    snippet: `# Set OPENAI_API_KEY or CODEX_API_KEY locally.
+${doctorCommand}
+${reviewCommand} --driver codex`,
   },
   {
     id: 'opencode',
     icon: 'i-simple-icons-opencode',
     colorClass: 'text-brand-opencode',
-    label: 'opencode CLI inside bwrap or Seatbelt',
+    label: 'OpenCode CLI',
     lang: 'bash',
-    snippet: `opencode && npx pulldemon login
-npx pulldemon init --mode laptop
-npx pulldemon service install
-npx pulldemon ui`,
+    snippet: `# Set your provider key locally, e.g. ANTHROPIC_API_KEY.
+${doctorCommand}
+${reviewCommand} --driver opencode`,
   },
   {
     id: 'ollama',
     icon: 'i-simple-icons-ollama',
     colorClass: '',
-    label: 'Local Ollama via daemon.env + OS service',
+    label: 'Local Ollama server',
     lang: 'bash',
-    snippet: `ollama pull qwen2.5-coder:32b
-npx pulldemon login && npx pulldemon init
-printf '\\nOLLAMA_HOST=http://127.0.0.1:11434\\nOLLAMA_MODEL=qwen2.5-coder:32b\\n' >> ~/.config/pulld/daemon.env
-npx pulldemon service install`,
+    snippet: `# Use the name of an installed model.
+export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
+export PULLD_HTTP_MODEL=qwen2.5-coder:32b
+${reviewCommand} --driver http`,
   },
   {
     id: 'http',
     icon: 'i-lucide-globe',
     colorClass: '',
-    label: 'OpenAI-compatible HTTP endpoint via daemon.env',
+    label: 'OpenAI-compatible HTTP endpoint',
     lang: 'bash',
-    snippet: `npx pulldemon login && npx pulldemon init
-printf '\\nPULLD_HTTP_BASE_URL=https://api.example.com/v1\\nPULLD_HTTP_MODEL=gpt-4.1\\nPULLD_HTTP_API_KEY=%s\\n' "$API_KEY" >> ~/.config/pulld/daemon.env
-npx pulldemon service install`,
-  },
-  {
-    id: 'agy',
-    icon: 'i-simple-icons-googlegemini',
-    colorClass: 'text-brand-agy',
-    label: 'agy CLI inside bwrap or Seatbelt',
-    lang: 'bash',
-    snippet: `agy && npx pulldemon login
-npx pulldemon init --mode laptop
-npx pulldemon service install
-npx pulldemon ui`,
+    snippet: `# Set PULLD_HTTP_BASE_URL and PULLD_HTTP_MODEL.
+# Set PULLD_HTTP_API_KEY if required.
+${doctorCommand}
+${reviewCommand} --driver http`,
   },
 ]
 
@@ -183,6 +151,8 @@ lanes:
 
 const currentLaneSpec = computed(() => laneSpecs[laneMode.value])
 const laneControlCmd = computed(() => {
+  if (laneMode.value === 'review-only')
+    return reviewPaused.value ? 'pulld resume review' : 'pulld pause review'
   if (reviewPaused.value && patchPaused.value)
     return 'pulld resume all'
   if (patchPaused.value)
@@ -194,10 +164,10 @@ const laneControlCmd = computed(() => {
 
 const activeSpec = computed(() => providerList.find(p => p.id === selectedProvider.value) ?? providerList[0]!)
 const isFailover = computed(() => traceMode.value === 'failover')
-const isSleep = computed(() => traceMode.value === 'sleep')
+const isOffline = computed(() => traceMode.value === 'offline')
 
 const claudeStatus = computed(() => {
-  if (isSleep.value)
+  if (isOffline.value)
     return { label: 'asleep', dot: 'bg-white/25', text: 'text-chalk/45' }
   if (!isFailover.value)
     return { label: 'active', dot: 'bg-mint pulld-pulse-dot', text: 'text-mint' }
@@ -207,7 +177,7 @@ const claudeStatus = computed(() => {
 })
 
 const codexStatus = computed(() => {
-  if (isSleep.value)
+  if (isOffline.value)
     return { label: 'asleep', dot: 'bg-white/25', text: 'text-chalk/45' }
   if (!isFailover.value || failoverBeat.value === 1)
     return { label: 'standby', dot: 'bg-white/25', text: 'text-chalk/45' }
@@ -241,21 +211,21 @@ const failoverPool = computed(() => [
     name: 'opencode',
     icon: 'i-simple-icons-opencode',
     iconClass: 'text-brand-opencode',
-    status: isSleep.value ? 'asleep' : 'standby',
+    status: isOffline.value ? 'asleep' : 'standby',
     dotClass: 'bg-white/25',
     textClass: 'text-chalk/45',
     clickable: false,
     targetMode: 'failover' as TraceMode,
   },
   {
-    name: 'relay BYO',
+    name: 'relay',
     icon: 'i-simple-icons-cloudflare',
     iconClass: 'text-brand-cloudflare',
-    status: isSleep.value ? 'active' : 'sleep only',
-    dotClass: isSleep.value ? 'bg-mint pulld-pulse-dot' : 'bg-white/25',
-    textClass: isSleep.value ? 'text-mint' : 'text-chalk/45',
+    status: isOffline.value ? 'waiting' : 'online',
+    dotClass: isOffline.value ? 'bg-hazard pulld-pulse-dot' : 'bg-white/25',
+    textClass: isOffline.value ? 'text-hazard' : 'text-chalk/45',
     clickable: true,
-    targetMode: 'sleep' as TraceMode,
+    targetMode: 'offline' as TraceMode,
   },
 ])
 
@@ -268,7 +238,7 @@ const ciRuns = computed(() =>
 )
 
 const { copy: copySnippet, copied: snippetCopied } = useClipboard()
-const { copy: copyUiCmd, copied: uiCmdCopied } = useClipboard({ source: uiCmd })
+const { copy: copyUiCmd, copied: uiCmdCopied } = useClipboard({ source: uiCommand })
 const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ source: onboardMonitorsCmd })
 </script>
 
@@ -277,16 +247,15 @@ const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ sour
     <div class="pulld-wrap space-y-16">
       <div class="max-w-2xl space-y-3">
         <h2 class="pulld-section-h2 text-chalk">
-          Use the CLIs you already pay for.<br>
-          <span class="text-chalk/48">(Skip the per-seat PR bot.)</span>
+          Choose your agent provider.
         </h2>
         <p class="text-base sm:text-lg leading-relaxed text-chalk/70">
-          Keep your agent provider logins on your own machine. On rate limits, Pulld rotates local CLIs automatically. When your laptop sleeps, an optional BYO API key handles read-only reviews on your relay.
+          Use an installed CLI with a local API key or connect a model over HTTP. Your provider may charge for usage.
         </p>
       </div>
 
       <div class="grid lg:grid-cols-[1.06fr_0.94fr] gap-6 items-stretch">
-        <!-- Left: Live Animated 429 Failover + Sleep Fallback Console -->
+        <!-- Left: Live Animated 429 Failover + Offline Example -->
         <div
           class="pulld-instrument flex flex-col justify-between min-w-0"
           @mouseenter="failoverPaused = true"
@@ -295,7 +264,7 @@ const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ sour
           <div>
             <div class="pulld-instrument-bar">
               <div class="flex items-center gap-2.5 font-mono text-[13px]">
-                <span class="text-chalk font-semibold">{{ isSleep ? 'cf-relay' : 'pulld start' }}</span>
+                <span class="text-chalk font-semibold">Daemon example</span>
                 <span class="text-chalk/45">SQLite #418</span>
               </div>
 
@@ -327,12 +296,12 @@ const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ sour
                 <button
                   type="button"
                   role="tab"
-                  :aria-selected="traceMode === 'sleep'"
+                  :aria-selected="traceMode === 'offline'"
                   class="min-h-11 sm:min-h-8 px-2.5 sm:px-3 rounded-sm font-mono text-xs font-semibold cursor-pointer transition-colors"
-                  :class="traceMode === 'sleep' ? 'bg-chalk text-ink' : 'text-chalk/65 hover:text-chalk'"
-                  @click="traceMode = 'sleep'"
+                  :class="traceMode === 'offline' ? 'bg-chalk text-ink' : 'text-chalk/65 hover:text-chalk'"
+                  @click="traceMode = 'offline'"
                 >
-                  Sleep fallback
+                  Offline
                 </button>
               </div>
             </div>
@@ -361,7 +330,7 @@ const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ sour
 
           <!-- Visual handoff stage -->
           <div class="px-5 py-6 bg-panel border-b border-white/[0.08] flex items-center justify-center gap-4 sm:gap-6">
-            <template v-if="!isSleep">
+            <template v-if="!isOffline">
               <div
                 class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border transition-all duration-300"
                 :class="!isFailover || failoverBeat === 1
@@ -426,12 +395,9 @@ const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ sour
                 <UIcon name="i-lucide-chevron-right" class="absolute right-0 size-3.5 text-hazard" />
               </div>
 
-              <div class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border border-mint/55 bg-terminal text-chalk shadow-[0_0_24px_-10px_rgba(91,228,168,0.4)]">
+              <div class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border border-hazard/55 bg-terminal text-hazard">
                 <UIcon name="i-simple-icons-cloudflare" class="size-5 text-brand-cloudflare shrink-0" aria-hidden="true" />
-                <span class="font-mono text-[13px] font-bold">BYO API key</span>
-                <span class="font-mono text-xs px-1.5 py-0.5 rounded bg-mint/15 text-mint">
-                  read-only
-                </span>
+                <span class="font-mono text-[13px] font-bold">Waiting</span>
               </div>
             </template>
           </div>
@@ -469,11 +435,11 @@ const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ sour
             <template v-else>
               <div class="flex gap-3">
                 <span class="text-chalk/35 select-none shrink-0">02:14:01</span>
-                <span class="text-hazard font-semibold">Local daemon offline. Routing read-only review via PULLD_FALLBACK_API_KEY.</span>
+                <span class="text-hazard font-semibold">No daemon online. Pulld reports Waiting.</span>
               </div>
               <div class="flex gap-3">
                 <span class="text-chalk/35 select-none shrink-0">02:14:15</span>
-                <span class="text-mint font-semibold">Completed via Worker sleep fallback (anthropic, 1/20 hourly budget)</span>
+                <span class="text-mint font-semibold">Start the daemon and retry the review.</span>
               </div>
             </template>
           </div>
@@ -484,12 +450,11 @@ const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ sour
           <div class="p-6 sm:p-7 space-y-5">
             <div class="flex items-baseline justify-between gap-3">
               <h3 class="text-lg font-extrabold tracking-tight text-ink">
-                Connect your agent provider
+                Try a local review
               </h3>
-              <span class="font-mono text-[13px] text-ink-muted">6 adapters</span>
             </div>
 
-            <div class="grid grid-cols-2 sm:grid-cols-3 gap-2" role="tablist" aria-label="Select agent provider">
+            <div class="grid grid-cols-2 gap-2" role="tablist" aria-label="Select agent provider">
               <button
                 v-for="item in providerList"
                 :key="item.id"
@@ -533,7 +498,7 @@ const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ sour
           <div class="border-t border-ink/10 bg-chalk-card/70 px-6 sm:px-7 py-4 flex flex-wrap items-center justify-between gap-3">
             <div class="flex items-center gap-2 font-mono text-[13px] text-ink min-w-0">
               <span class="text-brand-codex font-bold select-none">$</span>
-              <code class="truncate font-semibold">{{ uiCmd }}</code>
+              <code class="truncate font-semibold">{{ uiCommand }}</code>
             </div>
 
             <div class="flex items-center gap-3 shrink-0">
@@ -553,7 +518,7 @@ const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ sour
                 Sandbox guide →
               </a>
               <a
-                href="https://github.com/harlan-zw/pulld#60-second-quickstart-zero-infra"
+                href="https://github.com/harlan-zw/pulld/blob/main/docs/guides/first-review.md"
                 target="_blank"
                 rel="noopener"
                 class="font-mono text-xs font-bold text-ink underline underline-offset-4 hover:text-vermilion-aa"
@@ -664,7 +629,11 @@ const { copy: copyMonitorsCmd, copied: monitorsCmdCopied } = useClipboard({ sour
                     <div>maxConcurrency: <span class="text-chalk">{{ currentLaneSpec.patchMaxConcurrency }}</span></div>
                     <div>maxJobsPerDay: <span class="text-chalk">{{ currentLaneSpec.patchMaxJobsPerDay }}</span></div>
                   </div>
+                  <p v-if="laneMode === 'review-only'" class="text-sm text-chalk/75">
+                    Review-only mode disables patches.
+                  </p>
                   <button
+                    v-else
                     type="button"
                     class="w-full min-h-11 sm:min-h-9 rounded-md border font-mono text-xs font-semibold cursor-pointer transition-colors"
                     :class="patchPaused

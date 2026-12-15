@@ -26,69 +26,50 @@
 
 ## Why Pulld
 
-Pulld runs GitHub pull request reviews and reactive workflows through your own local `claude`, `codex`, `opencode`, `agy`, or `ollama` logins.
+Review changes in your terminal. Use your own agent provider. Connect GitHub when you’re ready.
 
-Your agent provider credentials stay on your machine.
-You upload no API keys to GitHub secrets or any remote relay.
-An outbound daemon runs work inside an OS sandbox with no open ports and no SaaS lock-in.
+On [PR #160](https://github.com/harlan-zw/pulld/pull/160#discussion_r4911346084), Pulld found that the GitHub Actions workflow ignored the snapshot encryption key.
+[The fix](https://github.com/harlan-zw/pulld/commit/7fea7f1938c4150a39fa705b7aadd89c3a774c19) passed `PULLD_PUBLIC_KEY` to the action.
 
-## 60-Second Quickstart (Zero Infra)
+## Review a change before you push
 
-Start with the default public relay (`https://relay.pulld.dev`) in three commands.
-Requires Node.js 24+ and at least one signed-in local agent provider CLI.
+Use Node.js 24+ and a Git checkout with changes.
+You need Bubblewrap on Linux or Seatbelt on macOS.
 
-### 1. Sign in and generate your E2EE keypair
-
-```bash
-npx pulldemon login
-```
-
-`pulldemon login` opens GitHub OAuth against `https://relay.pulld.dev`.
-It writes `0600` daemon credentials to `~/.config/pulld/daemon.env`.
-It also creates a `0600` X25519 keypair at `~/.config/pulld/e2ee.key` and prints your `PULLD_PUBLIC_KEY`.
-Add `PULLD_PUBLIC_KEY` as a GitHub repository variable to encrypt Plane 2 GitHub Actions snapshots end to end.
-
-### 2. Run guided setup and install the OS background service
+With a compatible agent provider configured, run these commands from the checkout.
 
 ```bash
-npx pulldemon init
-npx pulldemon service install
+npx pulldemon doctor
+npx pulldemon review
 ```
 
-`pulldemon init` configures `~/.config/pulld/profile.yaml` for `review-only`, `laptop`, or `server` mode.
-It sets up separate `lanes.review` and `lanes.patch` budgets and lets you opt in to local craft skills (host-only skills are excluded automatically).
+Pulld sends the diff and review context to your agent provider.
+It prints the verdict and findings in your terminal.
+You need no GitHub login, relay or daemon.
 
-`pulldemon service install` registers a hardened background service for your OS:
-
-- **macOS:** `launchd` user agent with Seatbelt sandboxing.
-- **Linux:** `systemd --user` service with per-job Bubblewrap (`bwrap`) isolation.
-
-To preview files before writing them, pass `--dry-run`.
-To schedule safe laptop wake catch-up for monitors, pass `--with-catchup`.
-
-### 3. Open the local dashboard
+For a local model, start Ollama and replace the example model with one you have installed.
 
 ```bash
-npx pulldemon ui
+export PULLD_HTTP_BASE_URL=http://127.0.0.1:11434
+export PULLD_HTTP_MODEL=qwen2.5-coder:32b
+npx pulldemon doctor
+npx pulldemon review --driver http
 ```
 
-`pulldemon ui` opens a loopback-only dashboard at `http://127.0.0.1:4319` using a per-run bearer token in the URL fragment.
-Inspect daemon connectivity, `review` and `patch` lane budgets, agent provider readiness, recent jobs, and your `PULLD_PUBLIC_KEY`, or pause and resume lanes live.
+Sandboxed Codex and OpenCode need a local API key.
+Keep provider credentials off GitHub and the relay.
 
-### Local-only branch review (no relay)
+## Automate pull request reviews
 
-To review a local branch or pull request with no relay and no GitHub Actions, run:
+[Connect a personal public repository](./docs/guides/first-review.md#connect-github) to the default pool on `https://relay.pulld.dev`.
+Your daemon reviews encrypted snapshots from the same repository.
+GitHub Actions posts the review. This setup skips drafts, forks, commands, patches and scheduled work.
 
-```bash
-pnpm add -g pulldemon
-pulld doctor
-pulld review --base main
-pulld review --pr 42 --post
-```
+The examples below use `pulld` for the installed CLI. You can substitute `npx pulldemon`.
 
-`pulld review` reads `.pulld.yaml` and trusted rule files (`REVIEW.md`, `AGENTS.md`, `CLAUDE.md`, `VISION.md`, `GLOSSARY.md`) from the base commit.
-It runs your local agent provider inside your OS sandbox and prints the verdict and findings to stdout.
-If Bubblewrap is unavailable on your host, install it or pass `--unsafe-no-sandbox`.
+**Upgrading?** `pulld init` now writes only your local profile.
+Use `pulld init --with-workflow` to generate the full GitHub Actions workflow during setup.
+For reviews alone, use `pulld onboard owner/repo --review-only --dir .` after login.
 
 ## How it works
 
@@ -103,7 +84,7 @@ Pulld separates fast reviews from sandboxed patch verification across two planes
 | Plane | Setup | What it runs |
 | --- | --- | --- |
 | **Plane 1: Zero-YAML reviews** | Private GitHub App + Cloudflare Relay (`relay.pulld.dev` or self-hosted) | Pull request reviews, `@pulld` commands, thread replies, and live status updates. Needs no workflow files in target repos. |
-| **Plane 2: Verified patches and tools** | Reusable GitHub Actions workflow (`@v0`) | In-runner `verify` inside Bubblewrap, scheduled monitors, and `tool-secrets` kept off your daemon. |
+| **Plane 2: GitHub Actions** | Review action or reusable workflow (`@v0`) | Reviews with encrypted snapshots when configured. Full workflows also support verified patches, monitors and runner-only `tool-secrets`. |
 
 For GitHub Actions reviews, live progress appears in `pulld / review` when a GitHub App creates the check run. The PR comment shows the initial status and final result.
 
@@ -280,7 +261,7 @@ To install automatic wake catch-up alongside your daemon service, pass `--with-c
 
 Existing callers on `harlan-zw/pulld/.github/workflows/automations.yml@v0` continue to work without changes.
 Use `monitors.yml@v0` for all new setups.
-Additional portable scripts (`seo-review.ts`, `vitals-review.ts`, `d1-query-review.ts`, `perf-review.ts`, `daily-checkin.ts`, and `ci-watch.ts`) live in [examples/automations/](./examples/automations/); see [examples/monitors/](./examples/monitors/) and [Configure workflows](./docs/guides/workflows.md#example-automation-scripts).
+Additional portable scripts (`seo-review.ts`, `vitals-review.ts`, `d1-query-review.ts`, `perf-review.ts`, `daily-checkin.ts`, and `ci-watch.ts`) live in [examples/automations/](./examples/automations/); see [examples/monitors/](./examples/monitors/) and [Configure workflows](./docs/guides/workflows.md#automations-and-isolated-read-tools).
 
 ## Add Plane 2 GitHub Actions to a Repository
 
@@ -315,6 +296,7 @@ jobs:
     secrets:
       PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
       PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}
+      PULLD_LICENSE_KEY: ${{ secrets.PULLD_LICENSE_KEY }}
 ```
 
 Optionally add `.pulld.yaml` on your default branch (see [Configure workflows](./docs/guides/workflows.md) for all fields):
@@ -329,28 +311,33 @@ reviewers: [correctness, security]
 ## Features
 
 - 🔐 **Zero credential upload and Plane 2 snapshot E2EE:** Local agent provider logins stay on your machine. On Plane 2 GitHub Actions runs, `PULLD_PUBLIC_KEY` seals snapshots with X25519 + AES-256-GCM so `relay.pulld.dev` routes ciphertext only.
-- 🚀 **60-second setup or 1-command self-host:** Start immediately with `npx pulldemon login` on `relay.pulld.dev`, or clone `harlan-zw/pulld` and deploy your own Cloudflare Workers + Durable Objects relay with `npx pulldemon relay deploy --dir ./relay --owners <github-login>`.
+- 🚀 Use the **public relay** for personal public repositories or [deploy your own](./relay/README.md) on Cloudflare.
 - 🖥️ **Loopback local web UI:** Run `npx pulldemon ui` (`127.0.0.1:4319`) to inspect lanes, agent providers, recent jobs, and pause or resume work live.
 - 🚦 **Execution lanes and capacity caps:** Separate `lanes.review` from `lanes.patch` with `maxConcurrency`, `maxJobsPerDay`, and `minPriorityWhenDegraded`, controlled via `pulld status`, `pause`, and `resume`.
 - 🛡️ **Hardened OS background service:** `pulld service install` sets up `launchd` + Seatbelt on macOS or `systemd --user` + per-job `bwrap` on Linux.
-- 🔁 **Multi-provider failover:** Rotates `claude`, `codex`, `opencode`, `agy`, and `ollama` automatically on rate limits.
+- 🔁 Pulld can switch to another ready agent provider when one hits a **rate limit**.
 - 📜 **Base-branch policy:** Reads presets, reviewers, and protected paths from `.pulld.yaml` on the base branch so pull requests cannot weaken their own rules.
 - ⏱️ **Zero-token monitors:** Built-in monitors (`ci-review`, `dependency-updates`, `eval-review`, `security-audit`), custom `script:` monitors with runner-scoped `tool-secrets:`, and safe laptop wake catch-up (`pulld monitors run`).
 - 📡 **Live throttled progress:** Updates the pull request comment and Check Run without spamming GitHub.
 
-## White-Labeling and Offline License Keys
+## Free under MIT. One optional link.
 
-Pull request review summaries include one attribution line by default (`Reviewed locally via pulldemon`).
+Reviews, monitors and the dashboard are free under [MIT](./LICENSE.md).
+Your agent provider may charge for usage.
+By default, review summaries link to Pulld with “Reviewed locally via pulldemon”.
 
-If you have a Pro or Team license key, set `PULLD_LICENSE_KEY` (or `licenseKey` in `.pulld.yaml` or `profile.yaml`).
-Pulld verifies `pulld_lic_v1.<payload>.<sig>` tokens offline with Ed25519 and makes zero network calls.
-A valid key hides the default line or shows your signed `customFooter`.
+An optional one-time key removes the promotional link. The automated review disclosure stays visible.
+[Purchase is coming soon](https://pulld.dev/#license).
+
+If you have a key, set `PULLD_LICENSE_KEY` where you publish reviews.
+Use a GitHub Actions secret for workflows or a local environment variable for `review --post`.
+Pulld verifies the signature offline. Never commit a key.
 
 ## Guides
 
 | Guide | Covers |
 | --- | --- |
-| [Run your first review](./docs/guides/first-review.md) | Relay, local daemon, and first pull request review. |
+| [Run your first review](./docs/guides/first-review.md) | Review a local change, then connect GitHub if you want automatic reviews. |
 | [Run Pulld in GitHub Actions](./docs/guides/github-ci-bridge.md) | OIDC trust flow and fork-safe reviews. |
 | [Configure workflows](./docs/guides/workflows.md) | `.pulld.yaml` policy, state keys, and codemode scripts. |
 | [Sandbox the Pulld daemon](./docs/guides/sandbox.md) | Threat model and Bubblewrap (`bwrap`) isolation. |

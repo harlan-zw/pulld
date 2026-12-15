@@ -1,35 +1,24 @@
 <script setup lang="ts">
-const installSpec = `# 1. 60-second zero-infra setup on https://relay.pulld.dev (X25519 + AES-256-GCM E2EE)
-npx pulldemon login
-npx pulldemon init
-npx pulldemon service install
-npx pulldemon ui
+import { automaticReviewSteps, doctorCommand, reviewCommand, selfHostCommand, uiCommand } from '~/quickstart'
 
-# 2. Optional: self-host your own Cloudflare Workers + Durable Objects relay (from repo clone)
-git clone https://github.com/harlan-zw/pulld.git
-npx pulldemon relay deploy --dir ./pulld/relay --name pulld-relay --owners <your-github-login>
-
-# 3. Control execution lanes live (review vs patch)
-pulld status
-pulld pause patch
-pulld resume patch
-
-# 4. Onboard repositories with built-in monitors (monitors.yml@v0)
-pulld onboard owner/repo --relay-url https://relay.pulld.dev --monitors ci-review,dependency-updates,eval-review,security-audit --dir .
-pulld monitors run --repo owner/repo --workflow pulld-monitors.yml --interval-hours 24 --dry-run`
-
-const fallbackAndLicenseSpec = `# Optional BYO API-key sleep fallback on your Cloudflare Relay (read-only reviews)
-pnpm exec wrangler secret put PULLD_FALLBACK_API_KEY
-# Configure in relay env: PULLD_FALLBACK_PROVIDER=anthropic|openai
-# Optional guards: PULLD_FALLBACK_ALLOWED_OWNERS, PULLD_FALLBACK_BUDGET_PER_HOUR
-
-# Optional offline Ed25519 white-label license key (zero network calls)
-export PULLD_LICENSE_KEY="pulld_lic_v1.<payload>.<sig>"
-# Or set licenseKey in .pulld.yaml or profile.yaml`
+const installSpec = [
+  '# Review a local Git checkout with changes. No GitHub login required.',
+  doctorCommand,
+  reviewCommand,
+  '',
+  '# Optional GitHub Actions reviews on your personal public repository',
+  ...automaticReviewSteps.flatMap(step => [`# ${step.detail}`, step.command]),
+  '# Remove --dry-run to set both variables and write the workflow.',
+  '# Review and commit the workflow. Open a PR from this repository.',
+  uiCommand,
+  '',
+  '# Optional self-hosting from the root of a harlan-zw/pulld clone',
+  selfHostCommand,
+].join('\n')
 </script>
 
 <template>
-  <main class="min-h-screen bg-obsidian text-chalk font-mono px-5 py-10">
+  <main class="min-h-screen bg-obsidian text-chalk font-mono px-5 py-10 wrap-anywhere">
     <div class="max-w-3xl mx-auto space-y-6">
       <div class="flex flex-wrap items-center justify-between gap-4 border-b border-white/15 pb-4">
         <div class="flex items-center gap-3">
@@ -47,11 +36,22 @@ export PULLD_LICENSE_KEY="pulld_lic_v1.<payload>.<sig>"
       <div class="pulld-instrument divide-y divide-white/10">
         <section class="p-5 sm:p-6 space-y-2">
           <h1 class="text-xs font-bold uppercase tracking-wider text-hazard">
-            What it is
+            Review a local change
           </h1>
           <p class="text-sm leading-relaxed text-chalk/85">
-            Local pull request review CLI and daemon. Runs your signed-in local claude, codex, opencode, agy, or ollama (OpenAI-compatible HTTP) agent providers inside Bubblewrap (bwrap), macOS Seatbelt, or hardened Docker with zero uploaded provider keys.
+            Use Node.js 24+, Bubblewrap on Linux or Seatbelt on macOS, and a compatible agent provider.
+            Sandboxed Codex and OpenCode require a local API key. Your provider receives your diff and review context.
+            Pulld prints results in the terminal by default.
           </p>
+        </section>
+
+        <section class="p-5 sm:p-6 space-y-3">
+          <h2 class="text-xs font-bold uppercase tracking-wider text-hazard">
+            Local trial and optional GitHub setup
+          </h2>
+          <div class="rounded-lg border border-white/10 overflow-hidden">
+            <CodeBlock :code="installSpec" lang="bash" class="!p-4 !text-sm whitespace-pre-wrap [&_.shj-cmnt]:text-chalk/70" />
+          </div>
         </section>
 
         <section class="p-5 sm:p-6 space-y-2">
@@ -59,20 +59,11 @@ export PULLD_LICENSE_KEY="pulld_lic_v1.<payload>.<sig>"
             Public E2EE relay, self-host, and two-plane architecture
           </h2>
           <ul class="list-disc pl-5 space-y-2 text-sm leading-relaxed text-chalk/85">
-            <li>Zero-knowledge Plane 2 snapshots on https://relay.pulld.dev: npx pulldemon login signs in via GitHub OAuth, writes 0600 credentials and an X25519 keypair (~/.config/pulld/e2ee.key), and prints PULLD_PUBLIC_KEY. Plane 2 GitHub Actions workflows (pulld.yml@v0, monitors.yml@v0, run.yml@v0, action.yml) seal snapshots with X25519 + HKDF-SHA256 + AES-256-GCM before upload so the relay routes opaque ciphertext only.</li>
-            <li>Self-host relay: Clone harlan-zw/pulld and run npx pulldemon relay deploy --dir ./pulld/relay --owners &lt;github-login&gt; to deploy your own Cloudflare Workers + Durable Objects relay.</li>
+            <li>GitHub login generates an X25519 key pair. GitHub Actions needs the PULLD_PUBLIC_KEY variable to encrypt snapshots before upload.</li>
+            <li>The review-only setup writes a workflow and sets PULLD_RELAY_URL and PULLD_PUBLIC_KEY via the GitHub CLI.</li>
             <li>Plane 1 (Zero-YAML reviews): Private GitHub App sends webhooks to your Cloudflare Relay (diff inspected on the relay side without snapshot E2EE). Local daemon dials out over WSS with zero open ports and zero workflow YAML per repo.</li>
             <li>Plane 2 (Verified patches and monitors): Reusable GitHub Actions workflows (pulld.yml@v0, monitors.yml@v0) sign in with OIDC (id-token: write), run verify inside Bubblewrap, and keep tool-secrets off your daemon.</li>
           </ul>
-        </section>
-
-        <section class="p-5 sm:p-6 space-y-3">
-          <h2 class="text-xs font-bold uppercase tracking-wider text-hazard">
-            Quickstart (60s login, init, OS service, local UI, lanes, monitors)
-          </h2>
-          <div class="rounded-lg border border-white/10 overflow-hidden">
-            <CodeBlock :code="installSpec" lang="bash" class="!p-4 !text-[13px]" />
-          </div>
         </section>
 
         <section class="p-5 sm:p-6 space-y-2">
@@ -89,17 +80,13 @@ export PULLD_LICENSE_KEY="pulld_lic_v1.<payload>.<sig>"
 
         <section class="p-5 sm:p-6 space-y-3">
           <h2 class="text-xs font-bold uppercase tracking-wider text-hazard">
-            Failover, sleep fallback, and white-label license
+            Failover and licensing
           </h2>
           <ul class="list-disc pl-5 space-y-2 text-sm leading-relaxed text-chalk/85">
             <li>Rate-limit failover: Rotates local agent providers automatically on 429 without losing SQLite workflow run state.</li>
-            <li>BYO sleep fallback: When your local machine is asleep, your Cloudflare Relay can run read-only diff reviews using your own Anthropic or OpenAI API key, capped per hour and scoped to allowed owners.</li>
-            <li>MIT forever: Every feature ships free under MIT with one subtle Reviewed locally via pulldemon footer.</li>
-            <li>White-label key: One-time offline Ed25519 key (PULLD_LICENSE_KEY or licenseKey in .pulld.yaml) hides the footer or renders a signed customFooter with zero network calls and zero telemetry.</li>
+            <li>Every feature ships free under MIT. Review summaries include a Reviewed locally via pulldemon link.</li>
+            <li>Optional one-time keys remove the promotional link. The automated review disclosure remains visible. Keep PULLD_LICENSE_KEY in the publisher environment or GitHub Actions secrets. Sales are not open yet.</li>
           </ul>
-          <div class="rounded-lg border border-white/10 overflow-hidden">
-            <CodeBlock :code="fallbackAndLicenseSpec" lang="bash" class="!p-4 !text-[13px]" />
-          </div>
         </section>
 
         <section class="p-5 sm:p-6 space-y-2">
