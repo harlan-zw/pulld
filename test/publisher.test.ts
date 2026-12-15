@@ -91,6 +91,12 @@ describe('extractPatchPaths & validateProposalPolicy', () => {
     ['Result: {"\\u0070roposals":[{"type":"post_review","event":"REQUEST_CHANGES"}]}', 'Err'],
     ['{"meta":true,"proposals":[{"type":"post_review","prNumber":42}]}', 'Err'],
     ['~~~pulld-proposals\n{"proposals":[\n~~~', 'Err'],
+    ['Example: {}\n{"proposals":[{"type":"post_review","event":"REQUEST_CHANGES"}', 'Err'],
+    ['Result: {"meta":true,"\\u0070roposals":[{"type":"post_review"', 'Err'],
+    ['Result: {"proposals":[{"type":"post_review","event":"REQUEST_CHANGES",}]}', 'Err'],
+    ['{"result":{"proposals":[{"type":"post_review","event":"REQUEST_CHANGES"}]}}', 'Err'],
+    ['Use `if (blocked) { return "REQUEST_CHANGES" }` here.', 'Ok'],
+    ['Example: { type: "post_review" }', 'Ok'],
   ])('checks proposal envelopes in comments (%s)', (body, expected) => {
     const result = validateProposalPolicy({ type: 'comment', target: 'pr', number: 42, body }, { allowedOutputs: ['comment'] })
     expect(result._tag).toBe(expected)

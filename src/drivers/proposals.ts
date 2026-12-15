@@ -247,36 +247,52 @@ export function containsRawProposalsPayload(text: string): boolean {
   return false
 }
 
+function hasProposalEnvelope(object: unknown): boolean {
+  const pending = [object]
+  while (pending.length) {
+    const item = pending.pop()
+    if (!isPlainObject(item) && !Array.isArray(item))
+      continue
+    if (isPlainObject(item) && Array.isArray(item.proposals)) {
+      for (const entry of item.proposals) {
+        if (!isPlainObject(entry))
+          continue
+        if (typeof entry.type === 'string' && VALID_SAFE_OUTPUTS.has(entry.type as SafeOutputType))
+          return true
+        if ('findings' in entry || entry.event === 'REQUEST_CHANGES')
+          return true
+      }
+    }
+    for (const child of Object.values(item))
+      pending.push(child)
+  }
+  return false
+}
+
 function commentContainsProposals(body: unknown): boolean {
   if (typeof body !== 'string')
     return false
-  // A declared block remains reserved even when its contents are malformed.
   if (FENCED_PULLD_PROPOSALS_HEADER_REGEX.test(body))
     return true
-  const objects = extractBalancedJsonObjects(body)
-  if (!objects.length)
-    return containsRawProposalsPayload(body)
-  for (const text of objects) {
+  // Decode complete examples separately. A partial envelope can precede or
+  // follow an unrelated JSON example in the same comment.
+  let cursor = 0
+  const unparsed: string[] = []
+  for (const text of extractBalancedJsonObjects(body)) {
+    const start = body.indexOf(text, cursor)
+    unparsed.push(body.slice(cursor, start))
+    cursor = start + text.length
     const decoded = parseJsonSafely(text)
-    if (!isPlainObject(decoded)) {
-      if (containsRawProposalsPayload(text) || reviewSignal.test(text))
-        return true
-      continue
-    }
-    // Decode keys before inspecting the envelope. Ordinary API examples can
-    // also have a proposals array without containing Pulld output.
-    if (!Array.isArray(decoded.proposals))
-      continue
-    for (const entry of decoded.proposals) {
-      if (!isPlainObject(entry))
-        continue
-      if (typeof entry.type === 'string' && VALID_SAFE_OUTPUTS.has(entry.type as SafeOutputType))
-        return true
-      if ('findings' in entry || entry.event === 'REQUEST_CHANGES')
-        return true
-    }
+    if (decoded === null)
+      unparsed.push(text)
+    else if (hasProposalEnvelope(decoded))
+      return true
   }
-  return false
+  unparsed.push(body.slice(cursor))
+  return unparsed.some((part) => {
+    const decoded = part.replace(/\\u([\da-f]{4})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+    return /[{,]\s*["']?proposals["']?\s*:\s*\[/.test(decoded)
+  })
 }
 
 /** A proposal inside a comment is neither publishable text nor a reliable verdict. */
