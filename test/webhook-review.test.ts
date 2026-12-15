@@ -11,6 +11,8 @@ describe('webhook review publication', () => {
   it.each<[string, SafeOutputProposal[]]>([
     ['after a clean review', [clean, hidden]],
     ['before a clean review', [hidden, clean]],
+    ['in a truncated finding', [clean, { ...hidden, body: '{"summary":"Wrong fee","proof":"Fee mismatch","severity":"high","confidence":98' }]],
+    ['in an unfinished array', [clean, { ...hidden, body: '{"prNumber":12,"findings":[{"summary":"Wrong fee"' }]],
     ['inside a review', [{ ...clean, body }]],
     ['without an envelope', [clean, { ...hidden, body: 'Details: {"type":"post_review","event":"REQUEST_CHANGES"}' }]],
   ])('fails the check without publishing when a verdict appears %s', async (_, proposals) => {

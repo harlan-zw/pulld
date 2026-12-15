@@ -59,6 +59,13 @@ function commentContainsProposals(body: unknown): boolean {
   unparsed.push(body.slice(cursor))
   return unparsed.some((part) => {
     const decoded = part.replace(/\\u([\da-f]{4})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+    // Only scan incomplete JSON here. Complete examples use the structural check above.
+    const keys = new Set(Array.from(decoded.matchAll(/["'](summary|proof|severity|confidence|findings|prNumber)["']\s*:/g), match => match[1]))
+    if ((keys.has('severity') && keys.has('confidence'))
+      || (keys.has('summary') && keys.has('proof'))
+      || (keys.has('findings') && (keys.has('prNumber') || keys.has('severity')))) {
+      return true
+    }
     return /[{,]\s*["']?proposals["']?\s*:\s*\[/.test(decoded)
       || /[{,]\s*(?:"type"\s*:\s*"post_review"|"event"\s*:\s*"REQUEST_CHANGES")/.test(decoded)
   })

@@ -2752,6 +2752,7 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'standalone verdict in comment', rejection: null },
     { format: 'verdict in review body', rejection: null },
     { format: 'verdict in inline comment', rejection: null },
+    { format: 'partial finding in comment', rejection: null },
     { format: 'partial verdict after example', rejection: null },
     { format: 'truncated', rejection: null },
     { format: 'truncated finding', rejection: null },
@@ -2837,6 +2838,11 @@ describe('local-first pulld review execution and security hardening', () => {
             return ok({ finalText: JSON.stringify({ proposals: entries }), proposals: [] })
           }
           const finding = blocking.findings![0]!
+          if (format === 'partial finding in comment') {
+            const body = `Example: {}\nFinding: ${JSON.stringify(finding).slice(0, -1)}`
+            const comment = { type: 'comment', target: 'pr', number: 1, body }
+            return ok({ finalText: JSON.stringify({ proposals: [...clean, comment] }), proposals: clean })
+          }
           if (format === 'bare finding' || format === 'wrapped finding' || format === 'truncated stray finding') {
             const raw = format === 'wrapped finding' ? JSON.stringify({ report: [finding] }) : JSON.stringify(finding)
             const stray = format === 'truncated stray finding' ? raw.slice(0, -2) : raw

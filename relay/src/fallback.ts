@@ -1,6 +1,7 @@
 import type { ConcreteAgentBackend, JobSpec, SafeOutputProposal, SafeOutputType } from '../../src/protocol.ts'
 import type { Result, Usage } from '../../src/types.ts'
 import { TRUSTED_RULE_FILES } from '../../src/advisory/index.ts'
+import { containsNestedProposals, parseJsonSafely } from '../../src/proposal-payload.ts'
 import { parseSafeOutputProposal } from '../../src/protocol.ts'
 import { err, isPlainObject, ok } from '../../src/types.ts'
 
@@ -133,13 +134,7 @@ function extractRawProposalCandidates(text: string): unknown[] | null {
     candidates.push(trimmed)
 
   for (const snippet of candidates) {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(snippet)
-    }
-    catch {
-      continue
-    }
+    const parsed = parseJsonSafely(snippet)
     if (Array.isArray(parsed))
       return parsed
     if (isPlainObject(parsed) && Array.isArray(parsed.proposals))
@@ -156,6 +151,10 @@ function parseFallbackProposals(text: string, spec: JobSpec): Result<SafeOutputP
   )
   const requiresPostReview = allowedSet.has('post_review')
   const rawList = extractRawProposalCandidates(text)
+  // Filtering can hide a conflicting verdict in an otherwise disabled reply.
+  if (requiresPostReview && rawList?.some(containsNestedProposals))
+    return err({ _tag: 'FallbackError', message: 'Fallback review contains a nested verdict.' })
+
   const proposals: SafeOutputProposal[] = []
   let hasStructuredReviewWithFindings = false
 
