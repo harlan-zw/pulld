@@ -3,6 +3,7 @@ import type { GitHubRestHelper } from '../github.ts'
 import type { EaseTier, PullRequestFile } from '../presets/merge-risk.ts'
 import type { PublisherIdentity } from '../profile.ts'
 import type { TrustedStateAuthorOptions } from '../publisher.ts'
+import type { PolicyFileReader } from '../repo-policy.ts'
 import type { JsonObject, Result, TaskFailure } from '../types.ts'
 import type { GovernanceCiStatus, HeadCheckRunInput, HeadCiAssessment, HeadCommitStatusInput, RequiredCheckSpec, RequiredContextsRead } from './router.ts'
 import { execFile } from 'node:child_process'
@@ -27,6 +28,7 @@ import {
   MAX_STATE_ISSUE_PAGES,
 } from '../publisher.ts'
 import { isReviewAuthor } from '../publisher/types.ts'
+import { MAX_PULLD_CONFIG_FILE_BYTES } from '../repo-policy.ts'
 import {
   extractDismissedFingerprints,
   extractFindingFingerprints,
@@ -557,6 +559,34 @@ function extractInlineFindingSummary(body: string): string | undefined {
     }
   }
   return extractStatusHeadline(body)
+}
+
+export function gitHubPolicyReader(github: GitHubRestHelper, repoPath: string, commitSha: string): PolicyFileReader {
+  return async (relativePath) => {
+    const normalized = relativePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/^\/+/, '').replace(/\/+$/, '')
+    if (!normalized)
+      return err({ _tag: 'Configuration', message: `Invalid repository policy path: ${relativePath}.` })
+    const encodedPath = normalized.split('/').map(encodeURIComponent).join('/')
+    const res = await github.request('read', `${repoPath}/contents/${encodedPath}?ref=${encodeURIComponent(commitSha)}`)
+    if (res._tag === 'Err') {
+      if (res.error.status === 404)
+        return ok(null)
+      return err(res.error)
+    }
+    const obj = githubObject(res.value.data)
+    if (!obj || Array.isArray(res.value.data) || obj.type !== 'file')
+      return err({ _tag: 'Configuration', message: `${normalized} at ${commitSha.slice(0, 7)} must be a regular file.` })
+    if (typeof obj.size !== 'number' || !Number.isFinite(obj.size) || obj.size < 0 || obj.size > MAX_PULLD_CONFIG_FILE_BYTES)
+      return err({ _tag: 'Configuration', message: `${normalized} exceeds the ${MAX_PULLD_CONFIG_FILE_BYTES} byte limit.` })
+    if (obj.size === 0)
+      return ok('')
+    if (obj.encoding !== 'base64' || typeof obj.content !== 'string')
+      return err({ _tag: 'Configuration', message: `${normalized} at ${commitSha.slice(0, 7)} returned unsupported content encoding.` })
+    const decoded = Buffer.from(obj.content.replaceAll(/\s+/g, ''), 'base64')
+    if (decoded.byteLength > MAX_PULLD_CONFIG_FILE_BYTES)
+      return err({ _tag: 'Configuration', message: `${normalized} exceeds the ${MAX_PULLD_CONFIG_FILE_BYTES} byte limit.` })
+    return ok(decoded.toString('utf8'))
+  }
 }
 
 export async function inspectBotPrComments(

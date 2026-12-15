@@ -16,6 +16,11 @@ export PULLD_HTTP_MODEL=qwen2.5-coder:32b
 For sandboxed Codex or OpenCode, install the CLI and set a local provider key such as `OPENAI_API_KEY`.
 A CLI login alone won't work.
 
+For Codex, `CODEX_API_KEY` takes precedence over `OPENAI_API_KEY`.
+`doctor` checks the CLI and local configuration. The first review checks provider access.
+If Codex rejects the key, check that key and model access.
+If you have configured OpenCode, you can choose it with `npx pulldemon review --driver opencode`.
+
 From the checkout, check your sandbox and agent provider. Then run the review.
 
 ```bash
@@ -155,7 +160,35 @@ Pulld uses checks on GitHub's test merge commit when available. Otherwise it che
 Missing CI never counts as passing.
 Pulld rechecks active CI every 30 seconds for up to four minutes after review.
 If CI is missing or still running after that wait, Pulld sets `pulld:needs-review`.
-If CI finishes later or you rerun a check, rerun the Pulld workflow to refresh the status.
+If CI finishes later, rerun Pulld or enable automatic label updates.
+
+## Refresh the label when CI finishes
+
+If you use the full workflow, copy [pulld-refresh.yml](../../examples/workflows/pulld-refresh.yml) into `.github/workflows/` on the default branch.
+Replace `Check` with the names of your CI workflows.
+If a GitHub App publishes the review, set `app-id` to that App’s numeric ID.
+Otherwise, leave it empty for `github-actions[bot]`.
+
+Each completed CI run triggers one check of the current review and CI results.
+For example, a successful rerun can change `pulld:blocked` to `pulld:ready` when only CI failed.
+A review blocker keeps the blocked label even when CI passes.
+
+The refresh requires an existing status label on an open, non-draft pull request from the same repository.
+It skips `pulld:working` and reviews for a different commit or base.
+It runs without a checkout, relay or agent. It never posts a comment or requests a merge.
+
+## Check a pull request without another review
+
+If the full workflow handles comments, a maintainer can post `@pulld status` on the pull request.
+Pulld checks the current commit, the base branch, the review and CI once.
+It replies with the commit, the verdict, the CI result and the next step.
+It leaves labels, checks and the original review unchanged. It makes no agent call.
+
+If the review still says Reviewing, Pulld checks the linked workflow run for cancellation.
+If GitHub limits read access, Pulld reports what it could verify.
+When a separate GitHub App publishes reviews, the shared workflow uses `PULLD_REVIEW_APP_ID` to identify its comments.
+
+Use `@pulld configuration` for repository settings. On an issue, `@pulld status` still shows settings.
 
 ## Next steps
 

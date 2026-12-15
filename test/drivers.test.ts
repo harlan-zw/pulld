@@ -929,6 +929,56 @@ describe('completed review messages', () => {
 })
 
 describe('codex driver', () => {
+  it('points sandbox authentication failures to the configured key instead of host login', async () => {
+    const { spawn } = createMockSpawn([{ exitCode: 1, stderr: '401 Unauthorized: invalid_api_key' }])
+    const driver = createCodexDriver({ spawn, sandboxed: true, env: { OPENAI_API_KEY: 'fixture-only' } })
+    const { ctx } = makeContext({
+      trustTier: 'untrusted',
+      sandbox: {
+        workspaceDir: '/tmp/ws',
+        agentConfigDir: '/tmp/config',
+        mcps: {},
+        wrapCommand: (command, args, env) => ({ command, args, env }),
+      },
+    })
+    const result = await driver.run(ctx)
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: expect.stringContaining('OPENAI_API_KEY') } })
+    if (result._tag === 'Err')
+      expect(result.error.message).not.toMatch(/codex login|fixture-only/)
+  })
+
+  it.each([
+    ['fixture-openai', undefined, 'fixture-openai'],
+    ['fixture-openai', 'fixture-codex', 'fixture-codex'],
+    ['fixture-openai', ' ', 'fixture-openai'],
+  ])('runs a sandboxed Codex review without relying on host login (%s, %s)', async (openai, codex, expected) => {
+    const { spawn, calls } = createMockSpawn([
+      { stdoutChunks: ['codex-cli 0.177.4\n'], exitCode: 0 },
+      { stdoutChunks: [`${JSON.stringify({ type: 'turn.completed', message: VALID_COMMENT_BLOCK })}\n`] },
+    ])
+    const driver = createCodexDriver({
+      sandboxed: true,
+      spawn,
+      env: { OPENAI_API_KEY: openai, CODEX_API_KEY: codex },
+    })
+    const { ctx } = makeContext({
+      trustTier: 'untrusted',
+      sandbox: {
+        workspaceDir: '/tmp/ws',
+        agentConfigDir: '/tmp/config',
+        mcps: {},
+        wrapCommand: (command, args, env) => ({ command, args, env }),
+      },
+    })
+    expect((await driver.probe()).ready).toBe(true)
+    expect((await driver.run(ctx))._tag).toBe('Ok')
+    expect(calls[1]!.options.env?.CODEX_API_KEY).toBe(expected)
+    expect(calls[1]!.args.join(' ')).not.toContain(expected)
+    expect(calls[0]!.args).toEqual(['--version'])
+    expect(calls[0]!.options.env?.CODEX_API_KEY).toBeUndefined()
+    expect(calls[0]!.options.env?.OPENAI_API_KEY).toBeUndefined()
+  })
+
   it('probes with codex login status, enforces read-only vs workspace-write, streams JSONL, and resumes', async () => {
     const { spawn, calls } = createMockSpawn([
       { stdoutChunks: ['Logged in using ChatGPT\n'], exitCode: 0 },
