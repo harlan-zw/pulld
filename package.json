@@ -1,7 +1,7 @@
 {
   "name": "pulldemon",
   "type": "module",
-  "version": "0.24.4",
+  "version": "0.25.0",
   "description": "Self-hosted, zero-API-key, agent-agnostic pull request daemon for GitHub primitives.",
   "homepage": "https://pulld.dev",
   "license": "MIT",
