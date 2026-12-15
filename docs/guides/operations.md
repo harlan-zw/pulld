@@ -23,6 +23,23 @@ Check local agent CLI authentication without starting a job:
 pulld auth
 ```
 
+## Diagnose a review that fails before dispatch
+
+A connected daemon can be idle while the relay rejects a review.
+Open the failed GitHub Actions run and find the registration error.
+
+| Run log | What to check |
+| --- | --- |
+| HTTP 403 with `job_workflow_ref` | Compare the reusable workflow path and ref with the [relay allowlist](../../relay/README.md#3-configure-daemon-token-and-oidc-allowlist-plane-2). |
+| `github_unavailable` | The relay could not verify the pull request. If the review shows a UTC retry time, rerun the workflow after that time. |
+
+For a direct review job on a private relay, check `PULLD_OIDC_REVIEW_WORKFLOW_REF` if you restrict workflow refs.
+Set it to the exact [workflow ref](https://docs.github.com/en/actions/reference/security/oidc) ending in `@refs/heads/main`.
+This rule requires `pull_request_target` on `main` and the `pulld-review` environment.
+Keep the repository or owner allowlist in place.
+
+After the retry, confirm the review links to the latest commit on the pull request.
+
 ## Submit, watch, and cancel jobs
 
 Enqueue a manual job, stream live events with reconnect replay, or cancel a running job:
