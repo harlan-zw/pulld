@@ -886,12 +886,18 @@ describe('startPulldDaemon', () => {
     }
   })
 
-  it.each(['conflicting', 'missing', 'valid', 'typed', 'verification', 'empty optional fields'] as const)('checks the whole review before allowing writes (%s)', async (scenario) => {
+  it.each(['conflicting', 'missing', 'valid', 'typed', 'verification', 'empty optional fields', 'unrelated list', 'escaped envelope'] as const)('checks the whole review before allowing writes (%s)', async (scenario) => {
     const ws = new MockWebSocket('ws://localhost')
     const review = { type: 'post_review', event: 'COMMENT', prNumber: 7, findings: [], body: '', comments: [] } as const
     const merge = { type: 'enable_auto_merge', prNumber: 7 } as const
     const clean = ['```pulld-proposals', JSON.stringify({ proposals: [review, merge] }), '```'].join('\n')
     const run = vi.fn<AgentDriver['run']>(async () => {
+      if (scenario === 'unrelated list' || scenario === 'escaped envelope') {
+        const body = scenario === 'unrelated list'
+          ? 'The endpoint returns {"proposals":[{"title":"New plans"}]}.'
+          : '{"\\u0070roposals":[{"type":"post_review","event":"REQUEST_CHANGES","prNumber":7,"findings":[]}]}'
+        return ok({ finalText: JSON.stringify({ proposals: [{ ...review, body }, merge] }), proposals: [] })
+      }
       if (scenario === 'empty optional fields') {
         const classification = {
           risk: { level: 'low', reason: 'Local change.' },
@@ -943,7 +949,7 @@ describe('startPulldDaemon', () => {
       }
       await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonEvent' && f.event.type === 'job.completed'))
       const events = ws.sentFrames.flatMap(f => f._tag === 'DaemonEvent' ? [f.event] : [])
-      const valid = scenario === 'valid' || scenario === 'typed' || scenario === 'empty optional fields'
+      const valid = scenario === 'valid' || scenario === 'typed' || scenario === 'empty optional fields' || scenario === 'unrelated list'
       expect(run).toHaveBeenCalledOnce()
       const expected = scenario === 'verification' ? ['post_review', 'propose_patch'] : valid ? ['post_review', 'enable_auto_merge'] : []
       expect(events.flatMap(e => e.type === 'job.proposal' ? [e.proposal.type] : [])).toEqual(expected)

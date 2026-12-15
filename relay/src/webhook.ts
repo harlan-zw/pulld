@@ -27,6 +27,7 @@ import { evaluateMergeRiskFloor } from '../../src/presets/merge-risk.ts'
 import { BUILTIN_REVIEW_POLICIES } from '../../src/presets/policy.ts'
 import { assessPullRequest, isBlockingFinding, resolvePullRequestValue } from '../../src/presets/scoring.ts'
 import { mergeFindingsPreferringStricter, shouldRunDedicatedSecurityPass } from '../../src/presets/security.ts'
+import { containsNestedProposals } from '../../src/proposal-payload.ts'
 import { clampAllowedOutputsForTrustTier, MAX_SNAPSHOT_BYTES, SNAPSHOT_TTL_MS } from '../../src/protocol.ts'
 import {
   publishComment,
@@ -2179,8 +2180,12 @@ export async function publishWebhookJobOutputs(options: {
 
   // Read live external CI status BEFORE rendering the overview comment or Review Check Run so
   // neither Ready nor Check Run success is ever published while required checks are pending, missing, or failing.
+  // A legacy daemon can send a conflicting verdict in a disabled output.
+  // Reject the entire batch before filtering, scoring or publishing it.
+  const nestedVerdict = options.status === 'succeeded' && options.proposals.some(containsNestedProposals)
+  const proposals = nestedVerdict ? [] : options.proposals
   const hasReviewProposal = options.status === 'succeeded'
-    && options.proposals.some(p =>
+    && proposals.some(p =>
       p.type === 'post_review'
       && allowedSet.has('post_review')
       && isAuthorizedTargetPr(p.prNumber)
@@ -2334,7 +2339,7 @@ export async function publishWebhookJobOutputs(options: {
     const nonReviewProposals: Exclude<SafeOutputProposal, PostReviewProposal | Extract<SafeOutputProposal, { type: 'enable_auto_merge' }>>[] = []
     let sawMalformedReviewProposal = false
 
-    for (const rawProposal of options.proposals) {
+    for (const rawProposal of proposals) {
       if (!allowedSet.has(rawProposal.type))
         continue
       const scrubbed = scrubProposal(rawProposal)
@@ -2511,7 +2516,7 @@ export async function publishWebhookJobOutputs(options: {
   // explicitly required `Pulld / Review` contexts reflect the completed check run.
   if (options.record.checkRunId !== undefined) {
     const expectsReview = options.record.prNumber !== undefined && options.record.allowedOutputs.includes('post_review')
-    const missingRequiredReview = !revisionMovedDuringPublish && options.status === 'succeeded' && expectsReview && !publishedPostReview
+    const missingRequiredReview = !revisionMovedDuringPublish && options.status === 'succeeded' && (expectsReview || nestedVerdict) && !publishedPostReview
     let ciFailing = preCiChecked && preCiStatus === 'failing'
     let ciNotPassing = preCiChecked && preCiStatus !== 'passing'
     let needsHumanReview = securityPassPending
