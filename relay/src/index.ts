@@ -54,7 +54,7 @@ import {
 import { err, isPlainObject, ok } from '../../src/types.ts'
 import { executeFallbackJob, isFallbackEligibleJob, resolveFallbackConfig } from './fallback.ts'
 import { handleLicenseWebhook, isLicenseWebhookEnabled } from './license-webhook.ts'
-import { handleGitHubOAuthCallback, handleGitHubOAuthStart } from './oauth.ts'
+import { handleGitHubOAuthCallback, handleGitHubOAuthStart, publicGitHubReads } from './oauth.ts'
 import {
   buildOidcPolicy,
   deriveMaxTrustTier,
@@ -2717,7 +2717,7 @@ export class BridgeRelay extends DurableObject<Env> {
           repo: repoFull,
           mergeCommitSha,
           expectedHeadSha: spec.repo.headSha,
-          ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+          ...publicGitHubReads(this.env),
         })
       }
 
@@ -2757,7 +2757,7 @@ export class BridgeRelay extends DurableObject<Env> {
           prNumber,
           expectedHeadSha: spec.repo.headSha,
           requireOpen,
-          ...(this.env.PULLD_GITHUB_API_URL ? { apiUrl: this.env.PULLD_GITHUB_API_URL } : {}),
+          ...publicGitHubReads(this.env),
         })
         if (publicPr._tag === 'Unaccessible')
           return 'Unaccessible'

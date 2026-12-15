@@ -150,6 +150,27 @@ export function isGitHubOAuthLoginEnabled(env: GitHubOAuthEnv): boolean {
     && Boolean(env.PULLD_TENANT_SIGNING_SECRET?.trim())
 }
 
+/** Use the OAuth app's public data quota for PR verification on GitHub.com. */
+export function publicGitHubReads(env: GitHubOAuthEnv): { apiUrl: string, fetchFn: typeof globalThis.fetch } {
+  const apiUrl = (env.PULLD_GITHUB_API_URL?.trim() || DEFAULT_GITHUB_API_URL).replace(/\/+$/, '')
+  if (apiUrl !== DEFAULT_GITHUB_API_URL || !isGitHubOAuthLoginEnabled(env))
+    return { apiUrl, fetchFn: globalThis.fetch }
+
+  const client = env.PULLD_GITHUB_OAUTH_CLIENT_ID!.trim()
+  const secret = env.PULLD_GITHUB_OAUTH_CLIENT_SECRET!.trim()
+  return {
+    apiUrl,
+    fetchFn: async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input))
+      if (url.origin !== DEFAULT_GITHUB_API_URL || !url.pathname.startsWith('/repos/') || init?.method !== 'GET')
+        throw new Error('Expected a public GitHub repository read.')
+      const headers = new Headers(init.headers)
+      headers.set('authorization', `Basic ${btoa(`${client}:${secret}`)}`)
+      return fetch(url.toString(), { ...init, headers, redirect: 'manual' })
+    },
+  }
+}
+
 function parseCallbackPort(raw: string | null): number | null {
   const trimmed = raw?.trim() ?? ''
   if (!PORT_RE.test(trimmed))

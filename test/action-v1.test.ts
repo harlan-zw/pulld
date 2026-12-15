@@ -6277,10 +6277,19 @@ describe('pulld action v1', () => {
       expect(result).toMatchObject({ _tag: 'Ok', value: { neutralReason: 'daemon_offline' } })
     })
 
-    it('fails after one retry if GitHub stays unavailable', async () => {
+    it.each([
+      { seconds: '5', attempts: 2, retry: 'Rerun the workflow after 2026-12-15 11:05:44 UTC.' },
+      { seconds: '2638', attempts: 1, retry: 'Rerun the workflow after 2026-12-15 11:49:32 UTC.' },
+      { seconds: '9'.repeat(20), attempts: 1, retry: 'Rerun the workflow later.' },
+    ])('marks the current commit unreviewed when GitHub stays unavailable ($seconds)', async ({ seconds, attempts, retry }) => {
       vi.useFakeTimers()
-      const register = vi.fn(async () => unavailable())
+      vi.setSystemTime(new Date('2026-12-15T11:05:34Z'))
+      const register = vi.fn(async () => unavailable(seconds))
+      const previousSha = 'b'.repeat(40)
+      let body = `<!-- pulld:overview:pr-42 -->\n<!-- pulld:reviewed-sha:${previousSha} -->\n🟠 **Blocked**`
+      const comment = () => ({ id: 73, body, user: { login: 'github-actions[bot]', type: 'Bot' } })
       let conclusion: string | undefined
+      let checkSummary: string | undefined
       const result = runAction({
         ...options,
         trigger: 'pr_review',
@@ -6295,17 +6304,34 @@ describe('pulld action v1', () => {
           const path = new URL(String(input)).pathname
           if (path === '/v1/jobs')
             return register()
+          if (path.endsWith('/issues/42/comments'))
+            return Response.json([comment()])
+          if (path.endsWith('/issues/comments/73')) {
+            if (init?.method === 'PATCH')
+              body = JSON.parse(String(init.body)).body
+            return Response.json(comment())
+          }
           if (path.endsWith('/check-runs') && init?.method === 'POST')
             return Response.json({ id: 42 }, { status: 201 })
-          if (path.endsWith('/check-runs/42') && init?.method === 'PATCH')
-            conclusion = JSON.parse(String(init.body)).conclusion ?? conclusion
+          if (path.endsWith('/check-runs/42') && init?.method === 'PATCH') {
+            const patch = JSON.parse(String(init.body))
+            conclusion = patch.conclusion ?? conclusion
+            checkSummary = patch.output?.summary ?? checkSummary
+          }
           return Response.json([])
         },
       })
       await vi.advanceTimersByTimeAsync(30_000)
-      expect(register).toHaveBeenCalledTimes(2)
+      expect(register).toHaveBeenCalledTimes(attempts)
       expect(await result).toMatchObject({ _tag: 'Err', error: { _tag: 'Transient', message: expect.stringContaining('[github_unavailable]') } })
       expect(conclusion).toBe('failure')
+      expect(body).toContain('**Review incomplete**')
+      expect(body).toContain('`aaaaaaa`')
+      expect(body).toContain(retry)
+      expect(body).toContain('<sub>Previous: Blocked</sub>')
+      expect(body).toContain(`<!-- pulld:reviewed-sha:${previousSha} -->`)
+      expect(checkSummary).toContain(retry)
+      expect(`${body} ${checkSummary}`).not.toContain('Try later.')
     })
 
     it.each([

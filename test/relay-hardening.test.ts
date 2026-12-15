@@ -6203,6 +6203,8 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     const publicJwk = await crypto.subtle.exportKey('jwk', publicKey)
     const kid = 'kid-r10-oidc'
     let rateLimited = false
+    const reads: Array<{ host: string, auth: string | null, redirect?: RequestRedirect }> = []
+    const appAuth = `Basic ${btoa('public-client:fixture-secret')}`
 
     const baseSha = '1'.repeat(40)
     const prHeadSha = '2'.repeat(40)
@@ -6222,7 +6224,7 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
       return `${header}.${payload}.${Buffer.from(sig).toString('base64url')}`
     }
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
       if (url.toString() === jwksUrl) {
         return new Response(JSON.stringify({ keys: [{ ...publicJwk, kid, use: 'sig', alg: 'RS256' }] }), {
@@ -6231,7 +6233,9 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
         })
       }
       if (url.pathname.endsWith(`/repos/pub-org/app/commits/${mergeSha}`)) {
-        if (rateLimited)
+        const auth = new Headers(init?.headers).get('authorization')
+        reads.push({ host: url.host, auth, ...(init?.redirect ? { redirect: init.redirect } : {}) })
+        if (rateLimited && auth !== appAuth)
           return new Response(null, { status: 403, headers: { 'retry-after': '120' } })
         return new Response(JSON.stringify({
           sha: mergeSha,
@@ -6300,6 +6304,32 @@ describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App',
     })
     expect(retryLater.status).toBe(502)
     expect(retryLater.headers.get('retry-after')).toBe('120')
+
+    // When the shared anonymous quota is exhausted, use the OAuth app for public data.
+    const login = {
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: 'mt-secret-r10-blind',
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+      PULLD_GITHUB_OAUTH_CLIENT_ID: 'public-client',
+      PULLD_GITHUB_OAUTH_CLIENT_SECRET: 'fixture-secret',
+    }
+    const register = async (apiUrl?: string, headSha = prHeadSha) => {
+      const relay = await createDoHarness({ ...login, PULLD_GITHUB_API_URL: apiUrl })
+      return relay.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: { 'authorization': `Bearer ${pubJwt}`, 'content-type': 'application/json' },
+        body: JSON.stringify(makeJobSpec({
+          id: 'job-r10-public-oauth',
+          repo: { owner: 'pub-org', name: 'app', prNumber: 151, headSha },
+        })),
+      })
+    }
+    expect((await register()).status).toBe(201)
+    expect(reads.at(-1)).toMatchObject({ host: 'api.github.com', auth: appAuth, redirect: 'manual' })
+    expect((await register(undefined, baseSha)).status).toBe(403)
+    expect((await register('https://git.example.test')).status).toBe(502)
+    expect(reads.at(-1)).toMatchObject({ host: 'git.example.test', auth: null })
 
     // 2b. Standalone single-tenant pull_request_target without App auth:
     // explicit head mismatch (PR #152 with wrong headSha) fails closed (403), while valid PR #152 succeeds (201),
