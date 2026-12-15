@@ -428,6 +428,84 @@ describe('public pull request merge proof', () => {
 })
 
 describe('relay DO hardening, multi-tenant mode, fallback & Plane 1 GitHub App', () => {
+  it('shares the public GitHub read budget across owners and counts fallback reads across pools', async () => {
+    let now = Date.parse('2026-12-15T11:05:10Z')
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const key = await createRsaTestKey('public-read-budget')
+    const jwksUrl = 'https://oidc.example.com/public-read-budget'
+    const relay = await createDoHarness({
+      PULLD_RELAY_MODE: 'multi_tenant',
+      PULLD_TENANT_SIGNING_SECRET: 'fixture-signing-secret',
+      PULLD_OIDC_ALLOWED_OWNERS: '',
+      PULLD_OIDC_JWKS_URL: jwksUrl,
+      PULLD_GITHUB_OAUTH_CLIENT_ID: 'public-client',
+      PULLD_GITHUB_OAUTH_CLIENT_SECRET: 'fixture-secret',
+    })
+    const headSha = 'a'.repeat(40)
+    const merge = 'b'.repeat(40)
+    let reads = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url === jwksUrl)
+        return Response.json({ keys: [key.jwk] })
+      reads++
+      if (url.includes('/pulls/'))
+        return Response.json({ state: 'open', head: { sha: headSha } })
+      if (url.includes('/git/commits/'))
+        return Response.json({ sha: merge, parents: [{ sha: 'c'.repeat(40) }, { sha: headSha }] })
+      return new Response(null, { status: 404 })
+    })
+
+    let id = 0
+    const register = async (ownerId: number, event = 'pull_request', pool = 'default') => {
+      const owner = `org-${ownerId}`
+      const jwt = await signJwt(key.privateKey, { alg: 'RS256', kid: key.kid }, {
+        iss: DEFAULT_GITHUB_OIDC_ISSUER,
+        aud: RELAY_ORIGIN,
+        sub: `repo:${owner}/app:${event}`,
+        repository: `${owner}/app`,
+        repository_owner: owner,
+        repository_owner_id: String(ownerId),
+        actor: owner,
+        event_name: event,
+        ref: event === 'pull_request' ? 'refs/pull/42/merge' : 'refs/heads/main',
+        sha: merge,
+        run_id: '42',
+        iat: now / 1000 - 5,
+        exp: now / 1000 + 300,
+      })
+      return relay.fetch('/v1/jobs', {
+        method: 'POST',
+        headers: { 'authorization': `Bearer ${jwt}`, 'content-type': 'application/json', 'x-pulld-pool': pool },
+        body: JSON.stringify(makeJobSpec({ id: `quota-${++id}`, repo: { owner, name: 'app', prNumber: 42, headSha } })),
+      })
+    }
+
+    // Each review takes two API reads. The sixth review fills the owner's allocation.
+    for (let i = 0; i < 6; i++)
+      expect((await register(1)).status).toBe(201)
+    expect(reads).toBe(12)
+    for (const instance of relay.instances.values())
+      instance.hibernate()
+    const denied = await register(1, 'workflow_dispatch', 'other')
+    expect(denied.status).toBe(502)
+    expect(denied.headers.get('retry-after')).toBe('50')
+    expect(await denied.json()).toMatchObject({ error: { code: 'github_unavailable' } })
+    expect(reads).toBe(12)
+
+    for (let owner = 2; owner <= 6; owner++) {
+      for (let i = 0; i < 6; i++)
+        expect((await register(owner)).status).toBe(201)
+    }
+    const full = await register(7)
+    expect(full.status).toBe(502)
+    expect(full.headers.get('retry-after')).toBe('50')
+    expect(reads).toBe(72)
+    now += 50_000
+    expect((await register(1, 'workflow_dispatch')).status).toBe(201)
+    expect(reads).toBe(73)
+  })
+
   it('registers WebSocket hibernation auto-response pair and replies to DaemonPing', async () => {
     const h = await createDoHarness()
     const doEntry = h.getDo('default')

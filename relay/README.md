@@ -9,7 +9,8 @@ For local reviews, skip relay setup entirely.
 
 The public relay uses its [OAuth app quota](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#primary-rate-limit-for-oauth-apps) to verify public pull requests and merge commits.
 Only the relay sends the app credentials to `api.github.com`. It skips redirects and custom API hosts.
-If GitHub limits these reads, rerun the workflow after the time in the review summary.
+Each minute, the relay allows 72 verification reads across the app and 12 per repository owner across all pools.
+Each fallback request uses another read. If the relay or GitHub limits reads, rerun the workflow after the displayed time.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/harlan-zw/pulld/tree/main/relay)
 

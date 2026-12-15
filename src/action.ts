@@ -809,7 +809,7 @@ async function registerRelayJob(options: {
       const delayMs = retryAfter && /^[1-9]\d*$/.test(retryAfter) ? Number(retryAfter) * 1000 : 0
       const retryAt = Date.now() + delayMs
       if (attempt === 0 && delayMs > 0 && retryAt < deadline) {
-        options.log(`[pulld] system: GitHub could not verify the merge commit. Retrying registration in ${retryAfter}s.`)
+        options.log(`[pulld] system: GitHub could not verify the pull request. Retrying registration in ${retryAfter}s.`)
         await waitForRegistrationRetry(delayMs, signal)
         if (Date.now() < deadline)
           continue
@@ -822,7 +822,7 @@ async function registerRelayJob(options: {
         _tag: 'Transient',
         conclusion: 'failure',
         githubRetry,
-        message: `[github_unavailable] GitHub could not verify the merge commit. ${githubRetry}`,
+        message: `[github_unavailable] GitHub could not verify the pull request. ${githubRetry}`,
       })
     }
     const status = response.status
@@ -3536,7 +3536,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const { conclusion, githubRetry, ...failure } = registerRes.error
     if (githubRetry) {
       const commit = /^[a-f\d]{40}$/i.test(options.headSha) ? commitLink(options.repository, options.headSha) : 'this commit'
-      const summary = `Pulld could not review ${commit} because GitHub could not verify the merge. ${githubRetry}`
+      const summary = `Pulld could not review ${commit} because GitHub could not verify the pull request. ${githubRetry}`
       await cleanupPreFlightFailure(`⚪ **Review incomplete** · ${summary}`, 'Review incomplete', summary, conclusion)
     }
     else {

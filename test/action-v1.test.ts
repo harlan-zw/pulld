@@ -6326,6 +6326,7 @@ describe('pulld action v1', () => {
       expect(await result).toMatchObject({ _tag: 'Err', error: { _tag: 'Transient', message: expect.stringContaining('[github_unavailable]') } })
       expect(conclusion).toBe('failure')
       expect(body).toContain('**Review incomplete**')
+      expect(body).toContain('GitHub could not verify the pull request')
       expect(body).toContain('`aaaaaaa`')
       expect(body).toContain(retry)
       expect(body).toContain('<sub>Previous: Blocked</sub>')

@@ -151,7 +151,10 @@ export function isGitHubOAuthLoginEnabled(env: GitHubOAuthEnv): boolean {
 }
 
 /** Use the OAuth app's public data quota for PR verification on GitHub.com. */
-export function publicGitHubReads(env: GitHubOAuthEnv): { apiUrl: string, fetchFn: typeof globalThis.fetch } {
+export function publicGitHubReads(
+  env: GitHubOAuthEnv,
+  reserve: (client: string) => Promise<{ allowed: boolean, retryAfterSec?: number }>,
+): { apiUrl: string, fetchFn: typeof globalThis.fetch } {
   const apiUrl = (env.PULLD_GITHUB_API_URL?.trim() || DEFAULT_GITHUB_API_URL).replace(/\/+$/, '')
   if (apiUrl !== DEFAULT_GITHUB_API_URL || !isGitHubOAuthLoginEnabled(env))
     return { apiUrl, fetchFn: globalThis.fetch }
@@ -164,6 +167,9 @@ export function publicGitHubReads(env: GitHubOAuthEnv): { apiUrl: string, fetchF
       const url = new URL(input instanceof Request ? input.url : String(input))
       if (url.origin !== DEFAULT_GITHUB_API_URL || !url.pathname.startsWith('/repos/') || init?.method !== 'GET')
         throw new Error('Expected a public GitHub repository read.')
+      const quota = await reserve(client)
+      if (!quota.allowed)
+        return new Response(null, { status: 429, headers: { 'retry-after': String(quota.retryAfterSec ?? 60) } })
       const headers = new Headers(init.headers)
       headers.set('authorization', `Basic ${btoa(`${client}:${secret}`)}`)
       return fetch(url.toString(), { ...init, headers, redirect: 'manual' })
