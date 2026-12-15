@@ -270,12 +270,10 @@ function hasDuplicateKeys(raw: string): boolean {
   return false
 }
 
-const duplicateKeys = Symbol('duplicate JSON keys')
-
 function parseJsonSafely(raw: string): unknown {
   try {
     const value: unknown = JSON.parse(raw)
-    return hasDuplicateKeys(raw) ? duplicateKeys : value
+    return hasDuplicateKeys(raw) ? null : value
   }
   catch {
     return null
@@ -491,7 +489,14 @@ function droppedReviewFields(raw: unknown, parsed: unknown): boolean {
     return !Array.isArray(parsed) || raw.some((value, index) => droppedReviewFields(value, parsed[index]))
   if (!isPlainObject(raw))
     return false
-  return !isPlainObject(parsed) || Object.keys(raw).some(key => !Object.hasOwn(parsed, key) || droppedReviewFields(raw[key], parsed[key]))
+  if (!isPlainObject(parsed))
+    return true
+  return Object.entries(raw).some(([key, value]) => {
+    if (Object.hasOwn(parsed, key))
+      return droppedReviewFields(value, parsed[key])
+    // The protocol omits empty optional values after validation.
+    return value !== null && !(typeof value === 'string' && !value.trim()) && !(Array.isArray(value) && !value.length)
+  })
 }
 
 // Review callers must see rejected proposals too. The normal publication parser
@@ -501,8 +506,9 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
   const { fencedBlocks, outside } = splitProposalFences(text)
   // Only prose may contain embedded JSON. A declared output block must parse
   // as one complete envelope, never as a selection of its nested objects.
-  if (FENCED_PULLD_PROPOSALS_HEADER_REGEX.test(outside))
+  if (fencedBlocks.length > 1 || FENCED_PULLD_PROPOSALS_HEADER_REGEX.test(outside))
     return null
+  let sawEnvelope = false
   for (const [index, block] of [...fencedBlocks, outside].entries()) {
     const whole = parseProposalsJsonWithRecovery(block)
     if (index < fencedBlocks.length && !whole)
@@ -517,15 +523,14 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
       if (!envelope) {
         // Keep plain JSON examples separate from the surrounding prose.
         const object = parseJsonSafely(candidate)
-        if (object === duplicateKeys || containsReviewData(object))
+        if (!isPlainObject(object) || containsReviewData(object))
           return null
-        if (!isPlainObject(object))
-          unparsed.push(candidate)
         continue
       }
       // Never infer a clean verdict from only the entries the output parser kept.
-      if (envelope.extraFields)
+      if (sawEnvelope || envelope.extraFields)
         return null
+      sawEnvelope = true
       for (const proposal of envelope.proposals) {
         if (!isPlainObject(proposal) || typeof proposal.type !== 'string' || !VALID_SAFE_OUTPUTS.has(proposal.type as SafeOutputType))
           return null
@@ -542,15 +547,11 @@ export function reviewCandidates(text: string): Extract<SafeOutputProposal, { ty
         reviews.push(parsed.value)
       }
     }
-    // A truncated answer can contain a complete finding before its closing
-    // delimiters go missing. Do not let a second, complete answer mask it.
+    // Every object must have parsed above. Stray delimiters and verdict
+    // fragments are ambiguous even when their field names are malformed.
     unparsed.push(block.slice(cursor))
     for (const part of unparsed) {
-      const start = part.indexOf('{')
-      if (start < 0)
-        continue
-      const payload = part.slice(start)
-      if (/"(?:proposals|findings|event|classification|severity|confidence|proof|needsHuman)"\s*:/.test(payload) || /"type"\s*:\s*"post_review"/.test(payload))
+      if (/[{}]|\bREQUEST_CHANGES\b|["'](?:proposals|findings|event|classification|severity|confidence|proof|needsHuman)["']\s*:/i.test(part))
         return null
     }
   }

@@ -2735,6 +2735,11 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'finding in comment', rejection: null },
     { format: 'finding on other proposal', rejection: null },
     { format: 'leading garbage in fence', rejection: null },
+    { format: 'invalid bare json', rejection: null },
+    { format: 'unquoted keys', rejection: null },
+    { format: 'orphaned event', rejection: null },
+    { format: 'cut off object', rejection: null },
+    { format: 'second envelope', rejection: null },
     { format: 'truncated', rejection: null },
     { format: 'truncated finding', rejection: null },
     { format: 'truncated with clean', rejection: null },
@@ -2891,6 +2896,11 @@ describe('local-first pulld review execution and security hardening', () => {
           const wrapped = JSON.stringify({ result: { proposals: [blocking] } })
           const valid = JSON.stringify({ proposals: clean })
           const invalid = {
+            'invalid bare json': '{\'proposals\':[{\'type\':\'post_review\',\'event\':\'REQUEST_CHANGES\'}]}',
+            'unquoted keys': '{proposals:[{type: "post_review", event: "REQUEST_CHANGES"}]}',
+            'orphaned event': '"event":"REQUEST_CHANGES"',
+            'cut off object': '{"propo',
+            'second envelope': '{"proposals":[]}',
             'wrapped verdict': ['```pulld-proposals', wrapped, '```'].join('\n'),
             'invalid fence': '```pulld-proposals\nREQUEST_CHANGES\n```',
             'empty fence': '~~~pulld-proposals\n\n~~~',
