@@ -2749,6 +2749,7 @@ describe('local-first pulld review execution and security hardening', () => {
     { format: 'stray risk', rejection: null },
     { format: 'misplaced score', rejection: null },
     { format: 'verdict in comment', rejection: null },
+    { format: 'standalone verdict in comment', rejection: null },
     { format: 'verdict in review body', rejection: null },
     { format: 'verdict in inline comment', rejection: null },
     { format: 'partial verdict after example', rejection: null },
@@ -2814,6 +2815,10 @@ describe('local-first pulld review execution and security hardening', () => {
         if (attempts === 1) {
           const blocking = proposals[1]!
           const feedback = 'A maintainer must decide whether to change the fee.'
+          if (format === 'standalone verdict in comment') {
+            const comment = { type: 'comment', target: 'pr', number: 1, body: JSON.stringify(blocking) }
+            return ok({ finalText: JSON.stringify({ proposals: [...clean, comment] }), proposals: clean })
+          }
           if (format === 'partial verdict after example') {
             const body = `Example: {}\n{"proposals":[${JSON.stringify(blocking)}`
             const comment = { type: 'comment', target: 'pr', number: 1, body }

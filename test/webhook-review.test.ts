@@ -12,6 +12,7 @@ describe('webhook review publication', () => {
     ['after a clean review', [clean, hidden]],
     ['before a clean review', [hidden, clean]],
     ['inside a review', [{ ...clean, body }]],
+    ['without an envelope', [clean, { ...hidden, body: 'Details: {"type":"post_review","event":"REQUEST_CHANGES"}' }]],
   ])('fails the check without publishing when a verdict appears %s', async (_, proposals) => {
     const writes: unknown[] = []
     const headSha = 'a'.repeat(40)

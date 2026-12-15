@@ -4,20 +4,31 @@ import { isPlainObject } from './types.ts'
 
 export const FENCED_PULLD_PROPOSALS_HEADER_REGEX = /^[ \t]*(?:`{3,}|~{3,})[ \t]*pulld-proposals\b/im
 
-function hasProposalEnvelope(object: unknown): boolean {
+function isReviewFinding(value: unknown): boolean {
+  return isPlainObject(value) && 'severity' in value && 'confidence' in value
+}
+
+function hasProposalOrVerdict(object: unknown): boolean {
   const pending = [object]
   while (pending.length) {
     const item = pending.pop()
     if (!isPlainObject(item) && !Array.isArray(item))
       continue
-    if (isPlainObject(item) && Array.isArray(item.proposals)) {
-      for (const entry of item.proposals) {
-        if (!isPlainObject(entry))
-          continue
-        if (typeof entry.type === 'string' && VALID_SAFE_OUTPUTS.has(entry.type as SafeOutputType))
-          return true
-        if ('findings' in entry || entry.event === 'REQUEST_CHANGES')
-          return true
+    if (isPlainObject(item)) {
+      // A misplaced review can stand alone or sit inside another JSON object.
+      if (item.type === 'post_review' || item.event === 'REQUEST_CHANGES')
+        return true
+      if (isReviewFinding(item) && 'summary' in item && 'proof' in item)
+        return true
+      if (Array.isArray(item.findings) && ('prNumber' in item || item.findings.some(isReviewFinding)))
+        return true
+      if (Array.isArray(item.proposals)) {
+        for (const entry of item.proposals) {
+          if (!isPlainObject(entry))
+            continue
+          if ('findings' in entry || (typeof entry.type === 'string' && VALID_SAFE_OUTPUTS.has(entry.type as SafeOutputType)))
+            return true
+        }
       }
     }
     for (const child of Object.values(item))
@@ -42,13 +53,14 @@ function commentContainsProposals(body: unknown): boolean {
     const decoded = parseJsonSafely(text)
     if (decoded === null)
       unparsed.push(text)
-    else if (hasProposalEnvelope(decoded))
+    else if (hasProposalOrVerdict(decoded))
       return true
   }
   unparsed.push(body.slice(cursor))
   return unparsed.some((part) => {
     const decoded = part.replace(/\\u([\da-f]{4})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
     return /[{,]\s*["']?proposals["']?\s*:\s*\[/.test(decoded)
+      || /[{,]\s*(?:"type"\s*:\s*"post_review"|"event"\s*:\s*"REQUEST_CHANGES")/.test(decoded)
   })
 }
 

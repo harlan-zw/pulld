@@ -6680,7 +6680,7 @@ describe('pulld action v1', () => {
       return new Response('{}', { status: 404 })
     }) as unknown as typeof globalThis.fetch
 
-    const malformedRes = await runAction({
+    const runMalformed = (commentBody: string) => runAction({
       relayUrl: 'https://relay.pulld.dev',
       repository: 'harlan-zw/pulld',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
@@ -6710,7 +6710,7 @@ describe('pulld action v1', () => {
                 type: 'comment',
                 target: 'pr',
                 number: 92,
-                body: '```pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":92,"comments":[]}}]}\n```',
+                body: commentBody,
               },
             },
           })
@@ -6740,6 +6740,7 @@ describe('pulld action v1', () => {
         return sock
       },
     })
+    const malformedRes = await runMalformed('```pulld-proposals\n{"proposals":[{"type":"post_review","prNumber":92,"comments":[]}}]}\n```')
     expect(malformedRes._tag).toBe('Ok')
     expect(malformedCommentPosts.some(body => body.includes('pulld-proposals'))).toBe(false)
     expect(malformedCheckPatches).toHaveLength(1)
@@ -6752,6 +6753,11 @@ describe('pulld action v1', () => {
     })
     const malformedSummary = String((malformedCheckPatches[0]?.output as { summary?: string })?.summary ?? '')
     expect(malformedSummary).toContain('Malformed pulld-proposals JSON; raw output suppressed from PR comments')
+
+    const standalone = '{"type":"post_review","prNumber":92,"event":"REQUEST_CHANGES","comments":[],"findings":[]}'
+    await runMalformed(standalone)
+    expect(malformedCheckPatches[1]).toMatchObject({ conclusion: 'failure', output: { title: 'Review incomplete' } })
+    expect(malformedCommentPosts.some(body => body.includes(standalone))).toBe(false)
 
     // Case 2: pr_review with protected path riskFlag (Delicate) + worth 4 (V80) -> title "Delicate · V80" + telemetry
     const delicateCheckPatches: Array<Record<string, unknown>> = []
