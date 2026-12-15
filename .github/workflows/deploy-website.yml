@@ -6,11 +6,13 @@ on:
   pull_request:
     paths:
       - 'website/**'
+      - relay/src/license-offer.ts
       - .github/workflows/deploy-website.yml
   push:
     branches: [main]
     paths:
       - 'website/**'
+      - relay/src/license-offer.ts
       - .github/workflows/deploy-website.yml
   workflow_dispatch: {}
 

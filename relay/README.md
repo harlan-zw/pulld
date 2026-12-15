@@ -99,6 +99,7 @@ To offload large snapshots to R2, uncomment the `SNAPSHOTS` bucket binding in `r
 | --- | --- | --- |
 | `GET` | `/health` | Returns connected daemon count (`connectedWorkers`), active job count, and aggregated `providers` readiness. |
 | `POST` | `/webhooks/github` | Receives signed Plane 1 GitHub App webhooks (requires a Plane 1 relay deployment). |
+| `GET` | `/license/checkout` | Returns the Stripe Payment Link, currency and unit amount in minor units. Unavailable checkout returns `{ "url": null }`. |
 | `POST` | `/webhooks/license` | Optional Polar/Stripe billing webhook that mints `pulld_lic_v1` Ed25519 tokens and forwards them to `PULLD_LICENSE_DELIVERY_URL`. Returns `404` when disabled. |
 | `GET` | `/v1/ps` | Lists connected daemons, recent jobs, and active (`Elevated`/`Tripped`) circuit breakers. Accepts GitHub Actions OIDC JWTs or `PULLD_DAEMON_TOKEN`. |
 | `POST` | `/v1/jobs` | Creates a job, clamps trust tier and outputs for OIDC callers, and dispatches it to a ready daemon. |
@@ -141,10 +142,35 @@ The relay verifies each signature within five minutes. It ignores subscriptions,
 Only the configured product ID determines the tier. Names and metadata cannot select a tier.
 
 - For [Polar orders](https://polar.sh/docs/api-reference/webhooks/order.paid), the relay checks `data.product_id` on paid `order.paid` events.
-- For Stripe, use `checkout.session.completed` with a paid, single-product checkout.
+- For Stripe, subscribe to `checkout.session.completed` and `checkout.session.async_payment_succeeded` for [delayed payments](https://docs.stripe.com/checkout/fulfillment).
   The relay reads [Checkout line items](https://docs.stripe.com/api/checkout/sessions/line_items) and matches `price.product`. Mixed carts receive no key.
 
 The endpoint receives `{ email, orderId, tier, licenseKey }` with a non-expiring key.
 Honor `Idempotency-Key: pulld-license:<provider>:<orderId>` to prevent duplicate delivery during retries.
 The relay records successful deliveries in `license_deliveries` without storing keys. It acknowledges later duplicates without sending another request.
 Configuration errors return `503`. Failed Stripe lookups and failed deliveries return `502` so the provider can retry.
+
+### Offer a one-time key on pulld.dev
+
+Leave `PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID` unset until the delivery service and webhook work.
+The site reads `GET https://relay.pulld.dev/license/checkout` when the license section enters view.
+It only links to live US$49 checkouts on `buy.stripe.com`. Stripe displays the final total.
+Self-hosted relays can configure their own prices.
+
+1. Configure the Stripe webhook and delivery settings above. Require a buyer email.
+2. Create a [Stripe Payment Link](https://docs.stripe.com/payment-links) for the Pro product with one fixed, positive one-time price.
+   Set `PULLD_LICENSE_STRIPE_PRICE_ID` to its price ID (`price_…`).
+   Keep quantity at one. Disable adjustable quantities, promotion codes and optional items.
+3. Grant the restricted key read access to Payment Links and Checkout Sessions.
+4. Use a separate relay for sandbox orders. Use a test restricted key and a separate Ed25519 pair.
+   Set `PULLD_LICENSE_PUBLIC_KEY` to the matching test public key.
+5. Set `PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID` to the sandbox link ID (`plink_…`).
+   Check the returned URL, complete a sandbox payment, and verify the delivered key offline against the test public key.
+   Retry the same event and confirm the buyer receives only one key.
+6. For sales, repeat setup on the public relay with live Stripe settings and a signing key matching the CLI's embedded key.
+   Confirm delivery before setting the live link ID.
+
+The relay caches Stripe link checks for up to one minute.
+To stop sales, deactivate the link in Stripe and unset the link ID. Keep the webhook active for paid orders.
+The relay checks delivery configuration. It cannot confirm receipt by the buyer.
+Run `pnpm exec vitest run test/license-webhook.test.ts test/license-checkout.test.ts` for a local simulation without Stripe or email.

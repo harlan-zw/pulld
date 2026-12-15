@@ -1,5 +1,21 @@
+<script setup lang="ts">
+import { liveCheckoutUrl } from '../../../relay/src/license-offer'
+
+const section = useTemplateRef<HTMLElement>('section')
+const visible = useElementVisibility(section)
+const { data, execute } = useFetch('https://relay.pulld.dev/license/checkout', {
+  server: false,
+  immediate: false,
+  retry: 0,
+  timeout: 7000,
+  credentials: 'omit',
+  transform: liveCheckoutUrl,
+})
+whenever(visible, () => execute(), { once: true })
+</script>
+
 <template>
-  <section id="license" class="pulld-band-dark">
+  <section id="license" ref="section" class="pulld-band-dark">
     <div class="pulld-wrap space-y-8">
       <div class="max-w-2xl space-y-3">
         <h2 class="pulld-section-h2 text-chalk">
@@ -12,7 +28,7 @@
       </div>
       <div class="pulld-instrument grid lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-chalk/10">
         <div class="p-6 sm:p-8 space-y-4">
-          <div class="flex items-baseline justify-between gap-4">
+          <div class="flex min-h-11 items-center justify-between gap-4">
             <h3 class="text-xl font-extrabold tracking-tight">Default footer</h3>
             <span class="font-mono text-lg font-bold text-mint">$0</span>
           </div>
@@ -32,9 +48,16 @@
           </a>
         </div>
         <div class="p-6 sm:p-8 space-y-4">
-          <div class="flex flex-wrap items-baseline justify-between gap-2">
+          <div class="flex min-h-11 flex-wrap items-center justify-between gap-2">
             <h3 class="text-xl font-extrabold tracking-tight">With a one-time key</h3>
-            <span class="font-mono text-sm font-bold text-hazard">Coming soon</span>
+            <a
+              v-if="data"
+              :href="data"
+              class="inline-flex items-center min-h-11 px-4 rounded-full bg-mint text-obsidian text-sm font-bold hover:bg-mint-hover"
+            >
+              Buy on Stripe for US$49
+            </a>
+            <span v-else class="font-mono text-sm font-bold text-hazard">Coming soon</span>
           </div>
           <div class="rounded-xl bg-terminal p-4 font-mono text-sm text-chalk/80">
             <p>Automated review · <code>http</code> · a person merges</p>

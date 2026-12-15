@@ -174,7 +174,7 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
     const failed = await handleLicenseWebhook({ request: signedOrder('stripe', checkout), env: { ...env, ...stripeConfig }, fetch: lookup })
     expect(failed.status).toBe(502)
     expect(lookup).toHaveBeenCalledExactlyOnceWith('https://api.stripe.com/v1/checkout/sessions/cs_live_abc/line_items?limit=2', expect.objectContaining({
-      headers: { authorization: 'Bearer rk_test_mock' },
+      headers: { 'authorization': 'Bearer rk_test_mock', 'stripe-version': '2026-08-26.dahlia' },
       redirect: 'manual',
     }))
   })
@@ -534,6 +534,188 @@ describe('license-minting webhook (POST /webhooks/license)', () => {
     finally {
       globalThis.fetch = originalFetch
       db.close()
+    }
+  })
+
+  const keys = generatePulldLicenseKeyPair()
+  const linkEnv = {
+    ...env,
+    ...stripeConfig,
+    PULLD_LICENSE_SIGNING_KEY: keys.privateKeyPem,
+    PULLD_LICENSE_PUBLIC_KEY: keys.publicKeyPem,
+    PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID: 'plink_abc',
+    PULLD_LICENSE_STRIPE_PRICE_ID: 'price_abc',
+  }
+  const link = {
+    id: 'plink_abc',
+    url: 'https://buy.stripe.com/test_abc',
+    active: true,
+    livemode: false,
+    allow_promotion_codes: false,
+    optional_items: [],
+    line_items: {
+      has_more: false,
+      data: [{ quantity: 1, adjustable_quantity: null, price: { id: 'price_abc', currency: 'usd', active: true, type: 'one_time', unit_amount: 4900, product: 'prod_pro' } }],
+    },
+  }
+
+  async function checkoutRelay(config: Record<string, string>) {
+    const path: string = '../relay/src/index.ts'
+    const { default: worker, BridgeRelay } = await import(path)
+    const db = new DatabaseSync(':memory:')
+    const relay = new BridgeRelay({ storage: { sql: createFakeSql(db) } }, config)
+    const bindings = { ...config, BRIDGE_RELAY: { getByName: () => relay } }
+    return {
+      request: (input: Request) => worker.fetch(input, bindings) as Promise<Response>,
+      checkout: () => worker.fetch(new Request('https://relay.example/license/checkout'), bindings) as Promise<Response>,
+      close: () => db.close(),
+    }
+  }
+
+  it('takes a Stripe sandbox payment through delayed confirmation, one delivery and offline verification', async () => {
+    const relay = await checkoutRelay(linkEnv)
+    const deliveries = new Map<string, string>()
+    const requests: string[] = []
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const target = new URL(url)
+      requests.push(target.pathname)
+      if (target.pathname === '/v1/payment_links/plink_abc') {
+        expect(target.searchParams.getAll('expand[]')).toEqual(['line_items', 'optional_items'])
+        return Response.json(link)
+      }
+      if (target.pathname === '/v1/checkout/sessions/cs_test_123/line_items')
+        return Response.json({ has_more: false, data: [{ ...link.line_items.data[0], amount_total: 4900, amount_discount: 0 }] })
+      if (url !== linkEnv.PULLD_LICENSE_DELIVERY_URL)
+        throw new Error('Unexpected destination')
+      const id = new Headers(init.headers).get('idempotency-key')
+      if (!id)
+        return new Response(null, { status: 400 })
+      const prior = deliveries.get(id)
+      if (!prior) {
+        deliveries.set(id, String(init.body))
+        // The receiver committed the order but lost the acknowledgement.
+        return new Response(null, { status: 503 })
+      }
+      expect(init.body).toBe(prior)
+      return new Response(null, { status: 204 })
+    })
+    function event(type: string, paid: boolean) {
+      const object = { ...checkout, id: 'cs_test_123', livemode: false, payment_link: link.id, payment_status: paid ? 'paid' : 'unpaid' }
+      const body = JSON.stringify({ type, data: { object } })
+      const headers = signStripeHeaders({ body, secret: env.PULLD_LICENSE_WEBHOOK_SECRET, timestampSec: Math.floor(Date.now() / 1000) })
+      return new Request('https://relay.example/webhooks/license', { method: 'POST', headers, body })
+    }
+    try {
+      const response = await relay.checkout()
+      expect(response.status).toBe(200)
+      expect(response.headers.get('access-control-allow-origin')).toBe('https://pulld.dev')
+      expect(await response.json()).toEqual({ url: link.url, currency: 'usd', unitAmount: 4900 })
+      expect(await (await relay.checkout()).json()).toEqual({ url: link.url, currency: 'usd', unitAmount: 4900 })
+      expect(await (await relay.request(event('checkout.session.completed', false))).json()).toMatchObject({ ignored: true })
+      expect(deliveries.size).toBe(0)
+      expect((await relay.request(event('checkout.session.async_payment_succeeded', true))).status).toBe(502)
+      expect(await (await relay.request(event('checkout.session.async_payment_succeeded', true))).json()).toMatchObject({ delivered: true })
+      expect(await (await relay.request(event('checkout.session.completed', true))).json()).toMatchObject({ duplicate: true })
+      expect(requests).toEqual([
+        '/v1/payment_links/plink_abc',
+        '/v1/checkout/sessions/cs_test_123/line_items',
+        '/pulld-licenses',
+        '/v1/checkout/sessions/cs_test_123/line_items',
+        '/pulld-licenses',
+      ])
+      expect(deliveries.size).toBe(1)
+      const delivery = JSON.parse(deliveries.get('pulld-license:stripe:cs_test_123')!)
+      expect(delivery.email).toBe(checkout.customer_details.email)
+      expect(verifyPulldLicense(delivery.licenseKey, keys.publicKeyPem)).toMatchObject({ _tag: 'Ok', value: { hideBranding: true, tier: 'pro' } })
+      expect(verifyPulldLicense(delivery.licenseKey)._tag).toBe('Err')
+    }
+    finally {
+      vi.unstubAllGlobals()
+      relay.close()
+    }
+  })
+
+  it.each([
+    { quantity: 2 },
+    { price: { product: 'prod_pro', id: 'price_other' } },
+    { amount_discount: 100 },
+  ])('does not deliver a different purchase of the same product (%$)', async (overrides) => {
+    const item = { ...link.line_items.data[0], amount_total: 4900, amount_discount: 0, ...overrides }
+    const fetch = vi.fn(async () => Response.json({ has_more: false, data: [item] }))
+    const response = await handleLicenseWebhook({
+      request: signedOrder('stripe', { ...checkout, payment_link: link.id, livemode: false }),
+      env: linkEnv,
+      fetch,
+    })
+    expect(await response.json()).toMatchObject({ ignored: true })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    { livemode: true },
+    { livemode: false, customer_details: null },
+  ])('requests retry before issuing a key for an incomplete Stripe order (%$)', async (overrides) => {
+    const relay = await checkoutRelay(linkEnv)
+    const fetch = vi.fn(async () => stripeItems('prod_pro'))
+    vi.stubGlobal('fetch', fetch)
+    try {
+      const request = signedOrder('stripe', { ...checkout, payment_link: link.id, ...overrides })
+      expect((await relay.request(request)).status).toBe(503)
+      expect(fetch).not.toHaveBeenCalled()
+    }
+    finally {
+      vi.unstubAllGlobals()
+      relay.close()
+    }
+  })
+
+  it.each([
+    { PULLD_LICENSE_STRIPE_PAYMENT_LINK_ID: '' },
+    { PULLD_LICENSE_STRIPE_PRICE_ID: '' },
+    { PULLD_LICENSE_WEBHOOK_SECRET: '' },
+    { PULLD_LICENSE_SIGNING_KEY: '' },
+    { PULLD_LICENSE_PUBLIC_KEY: generatePulldLicenseKeyPair().publicKeyPem },
+    { PULLD_LICENSE_STRIPE_RESTRICTED_KEY: '' },
+    { PULLD_LICENSE_STRIPE_RESTRICTED_KEY: 'rk_live_mock' },
+    { PULLD_LICENSE_PRO_PRODUCT_ID: '' },
+    { PULLD_LICENSE_TEAM_PRODUCT_ID: 'prod_pro' },
+    { PULLD_LICENSE_DELIVERY_URL: 'http://delivery.example' },
+  ])('withholds checkout before contacting Stripe for configuration %j', async (overrides) => {
+    const relay = await checkoutRelay({ ...linkEnv, ...overrides })
+    const fetch = vi.fn(async () => Response.json(link))
+    vi.stubGlobal('fetch', fetch)
+    try {
+      expect(await (await relay.checkout()).json()).toEqual({ url: null })
+      expect(fetch).not.toHaveBeenCalled()
+    }
+    finally {
+      vi.unstubAllGlobals()
+      relay.close()
+    }
+  })
+
+  it.each([
+    { active: false },
+    { id: 'plink_other' },
+    { livemode: true },
+    { url: 'https://example.com' },
+    { optional_items: [{ price: 'price_extra' }] },
+    { line_items: { ...link.line_items, has_more: true } },
+    { line_items: { has_more: false, data: [] } },
+    { line_items: { has_more: false, data: [{ ...link.line_items.data[0], quantity: 2 }] } },
+    { line_items: { has_more: false, data: [{ ...link.line_items.data[0], adjustable_quantity: { enabled: true } }] } },
+    ...[{ id: 'price_other' }, { product: 'prod_other' }, { type: 'recurring' }, { unit_amount: 0 }].map(price => ({
+      line_items: { has_more: false, data: [{ quantity: 1, adjustable_quantity: null, price: { ...link.line_items.data[0]!.price, ...price } }] },
+    })),
+  ])('withholds an ineligible payment link %j', async (overrides) => {
+    const relay = await checkoutRelay(linkEnv)
+    vi.stubGlobal('fetch', async () => Response.json({ ...link, ...overrides }))
+    try {
+      expect(await (await relay.checkout()).json()).toEqual({ url: null })
+    }
+    finally {
+      vi.unstubAllGlobals()
+      relay.close()
     }
   })
 })
